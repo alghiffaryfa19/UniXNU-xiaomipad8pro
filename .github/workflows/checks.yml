@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Host tests (no Apple content, no out/, no tablet)
         run: python3 scripts/ci/self-tests.py --junit "$RUNNER_TEMP/self-tests.xml"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: self-tests-report
