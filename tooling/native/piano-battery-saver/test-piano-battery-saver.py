@@ -34,7 +34,7 @@ exit 0
     'launchctl': '[ -e "$MODEL/launchctl-fail" ] && exit 3\nexit 0\n',
     'stat': 'cat "$MODEL/console-user"\n',
     'id': 'case "$1" in -u) echo 501 ;; -g) echo 20 ;; esac\n',
-    'dscl': 'echo "NFSHomeDirectory: /Users/tester"\n',
+    'dscl': 'echo "NFSHomeDirectory: /Users/user"\n',
     'pgrep': 'cat "$MODEL/pgrep/$2" 2>/dev/null\nexit 0\n',
     'taskpolicy': 'exit 0\n',
     'notifyutil': 'n=$(cat "$MODEL/events" 2>/dev/null || echo 0)\ni=0\nwhile [ "$i" -lt "$n" ]; do echo "com.apple.system.powersources.source 0"; i=$((i+1)); done\nexit 0\n',
@@ -49,7 +49,7 @@ STILL = plistlib.dumps({'AllSpacesAndDisplays': {'Desktop': {'Content': {'Choice
     {'Provider': 'com.apple.wallpaper.choice.image', 'Files': [{'relative': 'file:///System/Library/CoreServices/DefaultDesktop.heic'}]}]}}}},
     fmt=plistlib.FMT_BINARY)
 USERS = plistlib.dumps({'AllSpacesAndDisplays': {'Desktop': {'Content': {'Choices': [
-    {'Provider': 'com.apple.wallpaper.choice.image', 'Files': [{'relative': 'file:///Users/tester/Pictures/mine.png'}]}]}}}},
+    {'Provider': 'com.apple.wallpaper.choice.image', 'Files': [{'relative': 'file:///Users/user/Pictures/mine.png'}]}]}}}},
     fmt=plistlib.FMT_BINARY)
 BATTERY = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t71%; discharging; 5:00 remaining present: true\n"
 AC = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t97%; AC attached; not charging present: true\n"
@@ -68,14 +68,14 @@ class Saver(unittest.TestCase):
             p.write_text('#!/bin/sh\n' + LOG + body)
             p.chmod(0o755)
         self.state = self.root / 'private/var/db/piano-userland/battery-saver'
-        self.store = self.root / 'Users/tester/Library/Application Support/com.apple.wallpaper/Store'
+        self.store = self.root / 'Users/user/Library/Application Support/com.apple.wallpaper/Store'
         self.store.mkdir(parents=True)
         self.index = self.store / 'Index.plist'
         self.index.write_bytes(AERIAL)
         still = self.root / 'usr/local/share/piano/wallpaper'
         still.mkdir(parents=True)
         (still / 'Index.plist').write_bytes(STILL)
-        (self.model / 'console-user').write_text('tester\n')
+        (self.model / 'console-user').write_text('user\n')
         (self.model / 'md/_').write_text('off\n')                       # "/": Indexing disabled (the installed system today)
         (self.model / 'md/_System_Volumes_Data').write_text('on\n')
         self.power(BATTERY)
