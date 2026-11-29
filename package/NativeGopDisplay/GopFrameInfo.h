@@ -26,6 +26,14 @@ enum : uint32_t { kOff = 0, kContinuous = 1, kAbsolute = 2 };   // the clock of 
 constexpr int32_t kPhaseDefaultUs = 500, kPhaseMinUs = -4000, kPhaseMaxUs = 4000;
 
 constexpr bool validMode(uint32_t mode) { return mode <= kAbsolute; }
+// machdep.native_gop_frame_info_send (root, 0|1; boot arg native-gop-display-frame-info-send, default 1), the same-boot control and
+// the live kill switch: with 0 a flipped swap reports nothing, exactly like a swap that was not flipped (the schema stays
+// published: WindowServer asked for it when it opened the display). Booted with 0, no time ever reaches add_timing and the timers
+// free-run at the mode's 120.0000 Hz from their start phase, as without the arg: today's heartbeat. Set to 1, the next flipped
+// swap's time locks them (add_timing counts whole periods since its last time). Set back to 0 after a lock, they keep the last
+// reference and the averaged (panel) period, so they drift only slowly: that arm is not today's beat; the phase sysctl sweeps
+// the heartbeat across the period instead.
+constexpr bool validSend(int64_t value) { return value == 0 || value == 1; }
 constexpr bool validPhaseUs(int64_t us) { return us >= kPhaseMinUs && us <= kPhaseMaxUs; }
 // The fixed 120 Hz flip path of the internal panel with completion at the worker's end (the latch) only.
 constexpr bool enabled(uint32_t mode, unsigned abi, bool internal, uint32_t modeHz, uint32_t publishedHz, bool contract, bool flip,
@@ -62,6 +70,12 @@ constexpr uint64_t stamp(uint64_t latch, uint64_t period, int64_t phase)
     if (back > 0 || uint64_t(-back) >= latch)
         return 0;
     return latch - uint64_t(-back);
+}
+
+// The time the completing swap hands to notify_swap_done_gated: its stamp while sending, else 0 (nothing is sent for it).
+constexpr uint64_t reported(bool send, uint64_t latch, uint64_t period, int64_t phase)
+{
+    return send ? stamp(latch, period, phase) : 0;
 }
 
 struct Packet {
@@ -111,6 +125,7 @@ struct Pending {
 };
 struct Stats {
     uint64_t queries = 0, masks = 0, badMasks = 0, stamped = 0, unstamped = 0, packets = 0, sendErrors = 0, notAdvancing = 0;
+    uint64_t held = 0;   // latched swaps not reported because machdep.native_gop_frame_info_send was 0 (also in unstamped)
 };
 
 }  // namespace gopframeinfo

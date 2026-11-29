@@ -147,6 +147,66 @@ static void testPhaseLock()
     CHECK(ca.refused == 1);
 }
 
+// machdep.native_gop_frame_info_send: 0 reports nothing for a latched swap (the consumer keeps its reference and its timer
+// free-runs at the mode's period), 1 re-locks at the next flipped swap; the switch never makes a time in the future.
+static void testSendSwitch()
+{
+    CHECK(validSend(0) && validSend(1) && !validSend(2) && !validSend(-1));
+    const uint64_t P = 200000, L = 1000000000ull;
+    for (int64_t phase : {int64_t(-24000), int64_t(0), int64_t(12000)}) {
+        CHECK(reported(true, L, P, phase) == stamp(L, P, phase));
+        CHECK(reported(false, L, P, phase) == 0);
+        CHECK(reported(true, 0, P, phase) == 0 && reported(false, 0, P, phase) == 0);
+    }
+    // The same-boot A/B on the consumer model: 120 s locked, 120 s with send 0, 120 s locked again.
+    const double nominal = 1.0 / 120, panel = 1.0 / 119.9984, tick = 1.0 / 24e6;
+    const int64_t phase = 500 * 24;
+    Consumer ca(nominal);
+    uint64_t previous = 0, sent = 0, heldCount = 0;
+    double lockedWorst = 0, offDrift = 0, offStart = 0;
+    for (unsigned k = 1; k < 120 * 360; ++k) {
+        const unsigned second = k / 120;
+        const bool send = second < 120 || second >= 240;
+        const double latch = 100 + k * panel;
+        const uint64_t seen = uint64_t(latch / tick);
+        const uint64_t s = reported(send, seen, P, phase);
+        if (!send) ++heldCount;
+        if (s) {
+            const Packet p = pack(3, k, s, previous);
+            CHECK(p.count == 6);
+            CHECK(s * tick <= latch + 1e-9);   // never in the future
+            previous = s;
+            ++sent;
+            ca.add(s * tick, (seen + 240) * tick);
+        }
+        const double next = ca.tickAfter(latch + 100e-6), want = latch + 500e-6;
+        double off = std::fmod(next - want, panel);
+        if (off > panel / 2) off -= panel;
+        if (off < -panel / 2) off += panel;
+        if ((second >= 10 && second < 120) || second >= 250)
+            lockedWorst = std::fabs(off) > lockedWorst ? std::fabs(off) : lockedWorst;
+        if (k == 120 * 121) offStart = off;
+        if (second >= 121 && second < 240 && std::fabs(off - offStart) > offDrift) offDrift = std::fabs(off - offStart);
+    }
+    CHECK(ca.refused == 0 && heldCount == 120 * 120 && sent > 120 * 230);
+    CHECK(lockedWorst < 50e-6);   // locked before the switch-off and again within 10 s after the switch-on
+    // Held after a lock, the consumer keeps the panel's averaged period, not the nominal one: the drift over 120 s stays well under
+    // a period, so that arm is "free-running at the last lock", not today's beat (the tablet A/B boots with send 0 for today's).
+    CHECK(offDrift < panel / 4);
+    // Booted with send 0: no time reaches the consumer, its timer runs at the nominal period from its start: today's beat, which
+    // sweeps more than 7 ms against the panel in 700 s (as testPhaseLock's free-running check).
+    Consumer cold(nominal);
+    double coldStart = 0, coldDrift = 0;
+    for (unsigned k = 1; k < 120 * 700; ++k) {
+        const double latch = 100 + k * panel;
+        CHECK(reported(false, uint64_t(latch / tick), P, phase) == 0);
+        double f = std::fmod(cold.tickAfter(latch) - latch, panel);
+        if (k == 1) coldStart = f;
+        if (std::fabs(f - coldStart) > coldDrift) coldDrift = std::fabs(f - coldStart);
+    }
+    CHECK(cold.samples == 0 && cold.last == 0 && coldDrift > 7e-3);
+}
+
 int main()
 {
     testSchema();
@@ -154,6 +214,7 @@ int main()
     testHandoff();
     testStamp();
     testPhaseLock();
+    testSendSwitch();
     std::printf("gop_frame_info_host: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
