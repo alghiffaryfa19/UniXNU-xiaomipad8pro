@@ -255,6 +255,26 @@ test_gate(void)
 }
 
 static int
+test_cluster_wakers(void)
+{
+	/* the tablet: CPUs 0-5 one cluster, 6-7 the other; the boot CPU is 0 and parks 1-7 */
+	uint32_t cluster[8] = { 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0xc0, 0xc0 };
+	CHECK(piano_rpmh_cluster_wakers(0xfe, 0x3f, cluster, 8) == 0x40);   /* one CPU of the other cluster, none of the boot CPU's */
+	CHECK(piano_rpmh_cluster_wakers(0xbe, 0x3f, cluster, 8) == 0x80);   /* CPU 6 not parked (offline): CPU 7 */
+	CHECK(piano_rpmh_cluster_wakers(0x3e, 0x3f, cluster, 8) == 0);      /* the other cluster not parked at all */
+	CHECK(piano_rpmh_cluster_wakers(0x7f, 0xc0, cluster, 8) == 0x01);   /* the boot CPU in the small cluster */
+	CHECK(piano_rpmh_cluster_wakers(0, 0x3f, cluster, 8) == 0);
+	/* three clusters, and a CPU whose cluster is not known (it never idled): skipped, the next of its cluster is taken */
+	uint32_t three[8] = { 0x03, 0x03, 0, 0x1c, 0x1c, 0xe0, 0xe0, 0xe0 };
+	CHECK(piano_rpmh_cluster_wakers(0xfe, 0x03, three, 8) == ((1u << 3) | (1u << 5)));
+	three[5] = 0x1c;    /* a mask that does not hold its own CPU: not trusted */
+	CHECK(piano_rpmh_cluster_wakers(0xfe, 0x03, three, 8) == ((1u << 3) | (1u << 6)));
+	/* never more CPUs than the array has, never the boot cluster's */
+	CHECK(piano_rpmh_cluster_wakers(0xffffffffu, 0x3f, cluster, 8) == 0x40);
+	return 0;
+}
+
+static int
 test_flush_empty(void)
 {
 	/* stage 1: no entry. The gate passes, both sets are disarmed (four writes of 0, read back), nothing else is written */
@@ -583,7 +603,7 @@ test_dumps(void)
 int
 main(void)
 {
-	if (test_layout_offsets() || test_table() || test_gate() || test_flush_empty() || test_flush_votes() || test_refusals() ||
+	if (test_layout_offsets() || test_table() || test_gate() || test_cluster_wakers() || test_flush_empty() || test_flush_votes() || test_refusals() ||
 	    test_write_failures() || test_dumps()) {
 		return 1;
 	}

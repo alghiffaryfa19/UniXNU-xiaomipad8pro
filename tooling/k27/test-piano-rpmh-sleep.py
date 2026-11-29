@@ -148,7 +148,11 @@ class RpmhSleepTests(unittest.TestCase):
         for call in ('piano_rpmh_precheck(n);', 'loop_level = piano_rpmh_flush_now(n, level);', 'piano_rpmh_after_wake();'):
             i = new.index(call)
             self.assertEqual(new[i - 1], 'if (piano_sleep_rpmh != 0) {', call)
-            self.assertEqual(new[i + 1], '}', call)
+        i = new.index('loop_level = piano_rpmh_flush_now(n, level);')
+        # the clusters are asked again only on the way to ss3, inside the argument's block
+        self.assertEqual(new[i + 1:i + 5], ['if (loop_level == 3) {', 'piano_rpmh_clusters_again(want, pc->cluster_mask);', '}', '}'])
+        # the parked CPUs' counters are read (never written) before the park and after the wake
+        self.assertEqual(sum('piano_park_cluster_counts(want, &' in line for line in new), 2)
         # and nothing else new stores to the suspend's state, parks, signals or touches a timer
         for line in added:
             for word in ('piano_park_frozen', 'piano_park_release', 'piano_park_signal', 'CNTV_', 'rtclock_base_abstime',
@@ -174,6 +178,12 @@ class RpmhSleepTests(unittest.TestCase):
         self.assertLess(disarm, active)
         self.assertLess(disarm, release)
         self.assertLess(release, unmask)
+        # the clusters are asked again between the flush and the loop, by a signal to the CPUs the policy names
+        again = function_body(self.pm1, 'piano_rpmh_clusters_again')
+        self.assertIn('const uint32_t wakers = piano_rpmh_cluster_wakers(want, boot_cluster, cluster, MAX_CPUS);', again)
+        self.assertIn('(void)cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);', again)
+        self.assertLess(flush, body.index('piano_rpmh_clusters_again(want, pc->cluster_mask);'))
+        self.assertLess(body.index('piano_rpmh_clusters_again(want, pc->cluster_mask);'), loop)
         # between the loop and the disarm only the wake's time stamp and the argument's guard
         self.assertEqual(body[loop + 1:disarm], ['const uint64_t cnt1 = piano_counter();', 'if (piano_sleep_rpmh != 0) {'])
         # the abort path (a CPU did not freeze, a driver cancelled) returns before the flush: nothing was written, nothing to disarm
@@ -184,7 +194,7 @@ class RpmhSleepTests(unittest.TestCase):
         # no console from the freeze (the acknowledged one: past the abort's return) to the unmasking
         self.assertFalse([line for line in body[returns[-1]:unmask] if 'printf(' in line or 'panic(' in line])
         for name in ('piano_rpmh_flush_now', 'piano_rpmh_after_wake', 'piano_rpmh_gate_now', 'piano_rsc_rd', 'piano_rsc_wr',
-                     'piano_rsc_pause'):
+                     'piano_rsc_pause', 'piano_rpmh_clusters_again', 'piano_idle_returns'):
             text = ' '.join(function_body(self.pm1, name))
             for word in ('printf', 'panic', 'ml_io_map', 'lock', 'thread_', 'delay('):
                 self.assertNotIn(word, text, name)

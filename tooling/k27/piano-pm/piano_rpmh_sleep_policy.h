@@ -366,6 +366,35 @@ piano_rpmh_loop_level(int level, uint32_t mode, int reason)
 	return level > 2 ? 2 : level;
 }
 
+/*
+ * After a flush, before the boot CPU asks for the system state: one parked CPU of every cluster the boot CPU is not in is woken
+ * once more, so that it asks for its cluster's state again. Why: in OS-initiated mode a cluster's state is granted only to the
+ * CPU that is really the last of its cluster to suspend. While the CPUs park, the one that completes its cluster by the idle
+ * mask can still be ahead of another that is on its way into its own state: it is DENIED, falls back to its CPU state, and
+ * nobody is left to ask (a parked CPU's timer is masked; Linux's idle loop simply comes round again). Woken at the freeze's
+ * end, with every other CPU of its cluster suspended for certain, it is the last and asks again. The system state wants every
+ * cluster down first, as Linux's power domains order it. WANT: the parked CPUs; BOOT_CLUSTER: the boot CPU's cluster (its state
+ * is part of ss3's own request); CLUSTER[cpu]: each CPU's cluster mask (0: not known, that CPU is skipped). Returns the CPUs.
+ */
+static inline uint32_t
+piano_rpmh_cluster_wakers(uint32_t want, uint32_t boot_cluster, const uint32_t *cluster, unsigned ncpu)
+{
+	uint32_t left = want & ~boot_cluster, wakers = 0;
+	for (unsigned cpu = 0; cpu < ncpu && cpu < 32; cpu++) {
+		const uint32_t bit = 1u << cpu;
+		if ((left & bit) == 0) {
+			continue;
+		}
+		left &= ~bit;
+		if (cluster[cpu] == 0 || (cluster[cpu] & bit) == 0) {
+			continue;
+		}
+		wakers |= bit;
+		left &= ~cluster[cpu];
+	}
+	return wakers;
+}
+
 /* ---- 3. the flush ---- */
 
 struct piano_rpmh_flush {

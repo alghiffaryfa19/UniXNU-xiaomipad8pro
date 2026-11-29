@@ -47,10 +47,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  bsd/dev/arm64/sysctl.c                |  29 +-
  iokit/Kernel/IOPMrootDomain.cpp       |  21 ++
- osfmk/arm64/piano_pm.c                | 359 +++++++++++++++++++-
+ osfmk/arm64/piano_pm.c                | 425 ++++++++++++++++++++++-
  osfmk/arm64/piano_pm.h                |  13 +
- osfmk/arm64/piano_rpmh_sleep_policy.h | 608 ++++++++++++++++++++++++++++++++++
- 5 files changed, 1024 insertions(+), 6 deletions(-)
+ osfmk/arm64/piano_rpmh_sleep_policy.h | 637 ++++++++++++++++++++++++++++++++++
+ 5 files changed, 1119 insertions(+), 6 deletions(-)
 
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 index 8cc43b3..652c282 100644
@@ -139,7 +139,7 @@ index 885b969..d4a2710 100644
  #if HIBERNATION
  	else if (functionName &&
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 76bf51d..b066a90 100644
+index 76bf51d..32249c5 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -60,6 +60,7 @@
@@ -174,7 +174,7 @@ index 76bf51d..b066a90 100644
  	char line[160];
  	piano_rpmh_line(line, sizeof(line));
  	printf("piano-pm: APPS RSC DRV2 id %#x, solver config %#x (hardware solver %s); RPMh sleep: %s\n", rsc ? rsc[0] : 0,
-@@ -1219,6 +1226,18 @@ piano_park_signal(uint32_t mask)
+@@ -1219,6 +1226,19 @@ piano_park_signal(uint32_t mask)
  	}
  }
  
@@ -189,11 +189,12 @@ index 76bf51d..b066a90 100644
 +static uint64_t piano_ss3_asked, piano_ss3_entered, piano_ss3_denied, piano_ss3_rejected, piano_ss3_ticks;   /* the suspends' loops */
 +static uint64_t piano_sleep_last_ss3_asked;       /* the last suspend's loop: polls that chose ss3 */
 +static uint32_t piano_sleep_wdt_test;             /* piano-sleep-wdt-test=N: suspend N's loop does not ping the watchdog (a test) */
++static uint32_t piano_rpmh_wakers;                /* the last suspend's CPUs woken once more after the flush (a mask) */
 +
  /* ---- the boot CPU's loop ---- */
  
  static uint32_t
-@@ -1286,6 +1305,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+@@ -1286,6 +1306,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
  	nanoseconds_to_absolutetime((uint64_t)piano_sleep_poll_ms * NSEC_PER_MSEC, &poll_abs);
  	uint64_t pinged = start;
  	piano_sleep_last_polls = piano_sleep_last_spurious = piano_sleep_last_ipis = 0;
@@ -201,7 +202,7 @@ index 76bf51d..b066a90 100644
  	for (;;) {
  		int r = piano_wake_poll(b);
  		if (r != 0) {
-@@ -1296,13 +1316,19 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+@@ -1296,13 +1317,19 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
  			return PIANO_WAKE_TIMER;
  		}
  		if (now - pinged >= 5 * frq) {
@@ -222,7 +223,7 @@ index 76bf51d..b066a90 100644
  		(void)piano_idle_do(cdp, pc, l, param, piano_counter(), false);
  		uint32_t id = piano_take_pending(ipi);
  		if (id == PIANO_INTID_VTIMER) {
-@@ -1373,6 +1399,9 @@ piano_s2idle_cancel_window(bool fresh)
+@@ -1373,6 +1400,9 @@ piano_s2idle_cancel_window(bool fresh)
  	}
  	boolean_t istate = piano_cancel_lock_take();
  	piano_cancel_open(&piano_cancel, piano_sleep_count + 1, fresh);
@@ -232,7 +233,7 @@ index 76bf51d..b066a90 100644
  	piano_cancel_lock_drop(istate);
  }
  
-@@ -1546,6 +1575,254 @@ piano_sleep_next_take_now(void)
+@@ -1546,6 +1576,310 @@ piano_sleep_next_take_now(void)
  }
  /* ==== k27 0082 end ==== */
  
@@ -353,6 +354,7 @@ index 76bf51d..b066a90 100644
 +	memset(&piano_rpmh_disarm, 0, sizeof(piano_rpmh_disarm));
 +	piano_rpmh_last_n = n;
 +	piano_rpmh_disarm_ok = true;
++	piano_rpmh_wakers = 0;
 +	int reason = piano_rpmh_gate_now();
 +	if (reason == PIANO_FLUSH_OK) {
 +		reason = piano_rpmh_flush(&piano_drv2, &piano_rpmh_votes, piano_sleep_rpmh, &piano_rpmh_last);
@@ -364,6 +366,61 @@ index 76bf51d..b066a90 100644
 +		piano_rpmh_refusals[reason]++;
 +	}
 +	return piano_rpmh_loop_level(level, piano_sleep_rpmh, reason);
++}
++
++/* A parked CPU's count of returns from an idle state (written by that CPU; read here across CPUs, hence the volatile loads). */
++static uint64_t
++piano_idle_returns(const struct piano_idle_cpu *pc)
++{
++	uint64_t n = 0;
++	for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
++		n += *(const volatile uint64_t *)&pc->entries[l];
++	}
++	return n;
++}
++
++/* After a flush, still frozen: each other cluster's state asked again by one of its parked CPUs (piano_rpmh_cluster_wakers
++ * says why). The CPU takes the signal by hand as the freeze's own (piano_park_here), finds its cluster complete and asks. Each
++ * is given until it has left the state it was in (10 ms at most) and 500 us to ask; a boot CPU that is still too early is
++ * DENIED ss3 for one poll and asks again at the next. */
++static void
++piano_rpmh_clusters_again(uint32_t want, uint32_t boot_cluster)
++{
++	uint32_t cluster[MAX_CPUS];
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		cluster[cpu] = piano_idle[cpu].ready ? piano_idle[cpu].cluster_mask : 0;
++	}
++	const uint32_t wakers = piano_rpmh_cluster_wakers(want, boot_cluster, cluster, MAX_CPUS);
++	piano_rpmh_wakers = wakers;
++	for (int cpu = 0; cpu < MAX_CPUS && cpu < 32; cpu++) {
++		if ((wakers & (1u << cpu)) == 0 || cpu_datap(cpu) == NULL) {
++			continue;
++		}
++		const struct piano_idle_cpu *pc = &piano_idle[cpu];
++		const uint64_t before = piano_idle_returns(pc);
++		__builtin_arm_dsb(DSB_ISH);
++		(void)cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);
++		for (uint64_t until = piano_counter() + piano_quick_ticks * 1000; piano_counter() < until;) {
++			if (piano_idle_returns(pc) != before) {
++				break;
++			}
++		}
++		for (uint64_t until = piano_counter() + piano_quick_ticks * 50; piano_counter() < until;) {
++		}
++	}
++}
++
++/* The parked CPUs' cluster state so far: how often one of them was in it, and how often it was DENIED (thread context). */
++static void
++piano_park_cluster_counts(uint32_t want, uint64_t *entered, uint64_t *denied)
++{
++	*entered = *denied = 0;
++	for (int cpu = 0; cpu < MAX_CPUS && cpu < 32; cpu++) {
++		if (want & (1u << cpu)) {
++			*entered += *(const volatile uint64_t *)&piano_idle[cpu].entries[2];
++			*denied += *(const volatile uint64_t *)&piano_idle[cpu].denied[2];
++		}
++	}
 +}
 +
 +/* Right after the loop, still frozen: both sets disarmed, whatever woke the system. */
@@ -487,7 +544,7 @@ index 76bf51d..b066a90 100644
  static void
  piano_rpmh_log(const char *when, uint32_t n)
  {
-@@ -1616,6 +1893,14 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1616,6 +1950,14 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	} else if (piano_sleep_max_s) {
  		printf("piano-sleep: automatic wake after %u s (piano-sleep-max)\n", piano_sleep_max_s);
  	}
@@ -502,8 +559,12 @@ index 76bf51d..b066a90 100644
  	piano_rpmh_log("entry", n);
  
  	/* 1. park the others */
-@@ -1628,7 +1913,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1626,9 +1968,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 			want |= 1u << cpu;
+ 		}
  	}
++	uint64_t park_cl5_0 = 0, park_denied_0 = 0;   /* k27 0086: the parked CPUs' cluster state over this suspend */
++	piano_park_cluster_counts(want, &park_cl5_0, &park_denied_0);
  	piano_park_release = 0;
  	piano_park_frozen = 0;
 -	piano_park_level = level;
@@ -511,7 +572,7 @@ index 76bf51d..b066a90 100644
  	piano_park_want = want;
  	os_atomic_store(&piano_parked, 0, relaxed);
  	os_atomic_store(&piano_frozen_ack, 0, relaxed);
-@@ -1710,10 +1995,23 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1710,10 +2054,26 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	const uint64_t abs0 = mach_absolute_time();
  	const uint64_t cnt0 = piano_counter();
  
@@ -519,6 +580,9 @@ index 76bf51d..b066a90 100644
 +	int loop_level = level;
 +	if (piano_sleep_rpmh != 0) {
 +		loop_level = piano_rpmh_flush_now(n, level);
++		if (loop_level == 3) {
++			piano_rpmh_clusters_again(want, pc->cluster_mask);   /* every other cluster down before the system state is asked */
++		}
 +	}
 +	const uint64_t ss3_entries0 = pc->entries[3], ss3_denied0 = pc->denied[3], ss3_rejected0 = pc->rejected[3],
 +	    ss3_ticks0 = pc->ticks[3];
@@ -536,7 +600,7 @@ index 76bf51d..b066a90 100644
  	if (reason == PIANO_WAKE_POWER_KEY) {
  		piano_wait_power_release(&ipi);
  	}
-@@ -1769,6 +2067,24 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1769,6 +2129,28 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  		    ms % 1000, piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
  	}
  	piano_rpmh_log("wake", n);
@@ -557,11 +621,15 @@ index 76bf51d..b066a90 100644
 +			printf("piano-sleep: suspend %u: rpmh disarm: +%#x reads %#x, written %#x\n", n, piano_rpmh_disarm.bad_reg,
 +			    piano_rpmh_disarm.bad_seen, piano_rpmh_disarm.bad_want);
 +		}
++		uint64_t park_cl5 = 0, park_denied = 0;
++		piano_park_cluster_counts(want, &park_cl5, &park_denied);
++		printf("piano-sleep: suspend %u: parked CPUs %#x: cl5 entered %llu, denied %llu; CPUs %#x asked for their cluster's state "
++		    "again after the flush\n", n, want, park_cl5 - park_cl5_0, park_denied - park_denied_0, piano_rpmh_wakers);
 +	}
  	if (stuck != 0) {
  		panic("piano-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
  	}
-@@ -1849,6 +2165,9 @@ piano_sleep_format(char *buf, size_t len)
+@@ -1849,6 +2231,9 @@ piano_sleep_format(char *buf, size_t len)
  	if (n < len) {
  		n += piano_rpmh_line(buf + n, len - n);
  	}
@@ -571,7 +639,7 @@ index 76bf51d..b066a90 100644
  	if (n < len) {
  		n += (size_t)snprintf(buf + n, len - n, "\n");
  	}
-@@ -1875,6 +2194,11 @@ piano_sleep_init(void)
+@@ -1875,6 +2260,11 @@ piano_sleep_init(void)
  	PE_parse_boot_argn("piano-sleep-test-count", &piano_sleep_test_count, sizeof(piano_sleep_test_count));
  	PE_parse_boot_argn("piano-sleep-cancel", &piano_sleep_cancel_on, sizeof(piano_sleep_cancel_on));            /* k27 0064 */
  	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));
@@ -583,7 +651,7 @@ index 76bf51d..b066a90 100644
  	if (piano_sleep_poll_ms < 20) {
  		piano_sleep_poll_ms = 20;
  	} else if (piano_sleep_poll_ms > 1000) {
-@@ -1905,6 +2229,18 @@ piano_sleep_init(void)
+@@ -1905,6 +2295,18 @@ piano_sleep_init(void)
  		printf("piano-sleep: piano-sleep-cancel-test=%u: suspend %u is cancelled at its PreSleep by the kernel's test caller%s\n",
  		    piano_sleep_cancel_test, piano_sleep_cancel_test, piano_sleep_cancel_on == 1 ? "" : " (refused: piano-sleep-cancel=0)");
  	}
@@ -602,7 +670,7 @@ index 76bf51d..b066a90 100644
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_sleep_init);
  /* ==== k27 0062 end ==== */
-@@ -1996,6 +2332,19 @@ piano_sleep_max_next_set(int seconds __unused)
+@@ -1996,6 +2398,19 @@ piano_sleep_max_next_set(int seconds __unused)
  	return ENOTSUP;
  }
  
@@ -648,10 +716,10 @@ index 507d9af..95580bf 100644
   * k27 0063: the Gunyah watchdog's one owner (machine_routines.c). WHO is a PIANO_WDT_* of piano_guard_policy.h; the first holder
 diff --git a/osfmk/arm64/piano_rpmh_sleep_policy.h b/osfmk/arm64/piano_rpmh_sleep_policy.h
 new file mode 100644
-index 0000000..9b83d35
+index 0000000..2114419
 --- /dev/null
 +++ b/osfmk/arm64/piano_rpmh_sleep_policy.h
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,637 @@
 +/*
 + * piano (k27 0086): the DRV2 sleep / wake sets that osfmk/arm64/piano_pm.c writes at a suspend's freeze (piano-sleep-rpmh=1),
 + * as plain inline C over a register callback so that it is host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for
@@ -1018,6 +1086,35 @@ index 0000000..9b83d35
 +		return 3;
 +	}
 +	return level > 2 ? 2 : level;
++}
++
++/*
++ * After a flush, before the boot CPU asks for the system state: one parked CPU of every cluster the boot CPU is not in is woken
++ * once more, so that it asks for its cluster's state again. Why: in OS-initiated mode a cluster's state is granted only to the
++ * CPU that is really the last of its cluster to suspend. While the CPUs park, the one that completes its cluster by the idle
++ * mask can still be ahead of another that is on its way into its own state: it is DENIED, falls back to its CPU state, and
++ * nobody is left to ask (a parked CPU's timer is masked; Linux's idle loop simply comes round again). Woken at the freeze's
++ * end, with every other CPU of its cluster suspended for certain, it is the last and asks again. The system state wants every
++ * cluster down first, as Linux's power domains order it. WANT: the parked CPUs; BOOT_CLUSTER: the boot CPU's cluster (its state
++ * is part of ss3's own request); CLUSTER[cpu]: each CPU's cluster mask (0: not known, that CPU is skipped). Returns the CPUs.
++ */
++static inline uint32_t
++piano_rpmh_cluster_wakers(uint32_t want, uint32_t boot_cluster, const uint32_t *cluster, unsigned ncpu)
++{
++	uint32_t left = want & ~boot_cluster, wakers = 0;
++	for (unsigned cpu = 0; cpu < ncpu && cpu < 32; cpu++) {
++		const uint32_t bit = 1u << cpu;
++		if ((left & bit) == 0) {
++			continue;
++		}
++		left &= ~bit;
++		if (cluster[cpu] == 0 || (cluster[cpu] & bit) == 0) {
++			continue;
++		}
++		wakers |= bit;
++		left &= ~cluster[cpu];
++	}
++	return wakers;
 +}
 +
 +/* ---- 3. the flush ---- */
