@@ -89,7 +89,7 @@ static void hostIrqQuiesce (bool quiesce)
 static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started, uint32_t bytes, uint64_t *slept)
 {
   TestIrqPort port = { started };
-  ufsIrqWait (port, gIrq, gSlotGeom[slot].entry, seen, started, bytes, slept, unsigned (__builtin_popcount (gOutstanding)));
+  ufsIrqWait (port, gIrq, gSlotGeom[slot].entry, seen, started, bytes, slept, hostCommandsWaited ());
 }
 
 // ufs-qos: the wait hooks with CpuQos.h against a model of the kernel's latency hold and a timer in model time.
@@ -118,7 +118,7 @@ static void qosTick ()   // the timer fires when due
   if (qm.due && m.now >= qm.due) { qm.due = 0; TestQosPort port; ufsQosTimer (port, gQos); }
 }
 static void hostWaitBegin () { TestQosPort port; ufsQosBegin (port, gQos); }
-static void hostWaitEnd (uint32_t bytes, uint64_t waited, uint64_t slept) { TestQosPort port; ufsQosEnd (port, gQos); ufsIrqObserve (gIrq, bytes, waited, slept); }
+static void hostWaitEnd (uint32_t bytes, uint64_t waited, uint64_t slept) { TestQosPort port; ufsQosEnd (port, gQos); ufsIrqObserve (gIrq, bytes, waited, slept, hostCommandsWaited ()); }
 
 static bool entryAnnounces (unsigned entry)
 {
@@ -570,9 +570,9 @@ static void autoSpin ()
   // The budget itself.
   arm (0, 40);
   uint64_t expected = 0;
-  assert (ufsIrqAutoBudget (gIrq, 4096, 1, &expected) == 108 && expected == 80);          // nothing measured: 80 * 5/4 + 8
+  assert (ufsIrqAutoBudget (gIrq, 4096, 1, &expected) == 128 && expected == 80);          // nothing measured: 80 * 3/2 + 8
   gIrq.smallEwma = 40;
-  assert (ufsIrqAutoBudget (gIrq, 4096, 2, &expected) == 58 && expected == 40);
+  assert (ufsIrqAutoBudget (gIrq, 4096, 2, &expected) == 68 && expected == 40);
   gIrq.smallEwma = 200;
   assert (ufsIrqAutoBudget (gIrq, 16384, 1, &expected) == 150);                           // capped
   assert (ufsIrqAutoBudget (gIrq, 16385, 1, &expected) == 0 && ufsIrqAutoBudget (gIrq, 0, 1, &expected) == 0);
@@ -594,9 +594,35 @@ static void autoSpin ()
   arm (40, 300);
   assert (hostRead4k (0, 10, 1, buffer.data ()) == 0 && sim.blocks == 1 && sim.spins > 10);
   assert (gIrq.smallEwma > 40 && gIrq.smallEwma <= 40 + (150 - 40) / 8 + 1 && gIrq.stats.autoSleeps >= 1);
-  // A 128 KiB read sleeps at once.
+  // A 128 KiB read sleeps at once without the alone class.
   arm (40, 300);
   assert (hostRead4k (0, 200, 32, buffer.data ()) == 0 && sim.blocks == 1 && sim.spins == 0);
+  // ufs-defaults: the alone class. A 128 KiB read that is the only command waited for (a page-in) spins to 3/2 of its own service
+  // time; with two other commands waited for it sleeps; a detached (pipelined, uncollected) command does not count.
+  auto alone = [&] (uint64_t latency) {
+    arm (40, latency);
+    gIrq.autoAloneBytes = 131072; gIrq.autoAloneCapTicks = 300; gIrq.autoAloneInitTicks = 200;
+  };
+  alone (120);
+  assert (ufsIrqAutoBudget (gIrq, 131072, 1, &expected) == 300 && expected == 200);       // nothing measured: 200 * 3/2 + 8, capped
+  assert (ufsIrqAutoBudget (gIrq, 131072, 2, &expected) == 0 && ufsIrqAutoBudget (gIrq, 131073, 1, &expected) == 0);
+  assert (hostRead4k (0, 201, 32, buffer.data ()) == 0 && sim.blocks == 0 && sim.spins > 0);
+  assert (gIrq.aloneEwma >= 110 && gIrq.aloneEwma <= 125 && gIrq.smallEwma == 40);
+  {
+    alone (120);
+    uint8_t tur[6] = {};
+    uint64_t deadline[2];
+    uint32_t scsi[2];
+    for (unsigned k = 0; k < 2; ++k) assert (hostScsiIssue (ufsSlot (10 + k), 0, tur, 6, 0, 0, 200000, &deadline[k], &scsi[k]) == 0);
+    assert (hostRead4k (0, 202, 32, buffer.data ()) == 0 && sim.blocks == 1 && sim.spins == 0);   // three waited for: sleeps
+    for (unsigned k = 0; k < 2; ++k) assert (hostScsiAwait (ufsSlot (10 + k), 0, 0, 0, deadline[k], &scsi[k]) == 0);
+    alone (120);
+    assert (hostScsiIssue (ufsSlot (10), 0, tur, 6, 0, 0, 200000, &deadline[0], &scsi[0]) == 0);
+    gDetached |= ufsSlot (10).bit;                                                           // a pipelined write's command
+    assert (hostCommandsWaited () == 0 && hostRead4k (0, 203, 32, buffer.data ()) == 0 && sim.blocks == 0 && sim.spins > 0);
+    gDetached = 0;
+    assert (hostScsiAwait (ufsSlot (10), 0, 0, 0, deadline[0], &scsi[0]) == 0);
+  }
   // Three commands in flight (two TEST UNIT READYs pending on other slots): the small read sleeps (auto_deep), nothing spins.
   arm (40, 40);
   {
@@ -639,8 +665,9 @@ static void autoSpin ()
   ufsIrqFormat (gIrq, line, sizeof (line), 0, 0, 0, [] (uint64_t ticks) { return ticks; });
   assert (std::string (line).find (" auto=1 ") != std::string::npos && std::string (line).find (" small_ewma_us=40 ") != std::string::npos);
   assert (std::string (line).find (" auto_bytes=16384 auto_inflight=2 auto_lead_us=0 ") != std::string::npos);
+  assert (std::string (line).find (" auto_alone_bytes=0 alone_ewma_us=0") != std::string::npos);
   printf ("PASS: native-ufs-irq-spin=auto: a 4 KiB read spins to its measured service time (64 of 64 without a sleep), a slower one "
-          "spins to its budget then sleeps (sample clipped), 128 KiB and QD>2 sleep at once, at most %u spinners, the lead naps then "
+          "spins to its budget then sleeps (sample clipped), 128 KiB alone spins (not with others waited for; a detached command does not count), QD>2 sleeps, at most %u spinners, the lead naps then "
           "spins, polling with the mode off\n", kUfsIrqSpinners);
 }
 

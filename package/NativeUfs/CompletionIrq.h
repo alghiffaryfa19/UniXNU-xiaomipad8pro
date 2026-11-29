@@ -45,11 +45,20 @@ static constexpr uint32_t kUfsIrqMissLimit = 8;
 // then spins: the latency of the spin, the CPU of a sleep for most of the wait.
 // The first rule (spin while the measured hand-off was longer than the measured device time) never spun on the tablet: the hand-off
 // measured from the handler's announce misses the cost that matters (the interrupt's own delivery to a vCPU in WFI and the idle exit).
+// ufs-defaults (2026-11-29, from the tablet's combined12 bench): a second class, a command of at most autoAloneBytes (128 KiB) that is
+// the only one waited for (a page-in, a QD1 read or write of up to one stage), spins too, to 3/2 of its own measured service time +
+// 16 us (cap 300 us): cmp's 64-128 KiB page-ins slept in "full" (139597 sleeps) and the row went 30.0 -> 37.0 s. A split request's
+// lanes are never alone, so they keep sleeping (seqr 4M QD1 at 0.19 cores). "In flight" counts only commands somebody waits for: a
+// pipelined write's command (data-store-pipeline) sits uncollected until it is reaped and no longer counts (hostCommandsWaited).
+// The small class's budget is 3/2 of its service time + 16 us (was 5/4 + 8: randw 4K QD1 read 3.7 % under spin 200).
 static constexpr uint32_t kUfsIrqSmallBytes = 16384;
+static constexpr uint32_t kUfsIrqAloneBytes = 131072;
 static constexpr uint32_t kUfsIrqSpinners = 2;
-static constexpr uint32_t kUfsIrqAutoSpinMaxUs = 150;     // cap of the spin
-static constexpr uint32_t kUfsIrqAutoInitUs = 80;         // spin before the first sample
-static constexpr uint32_t kUfsIrqAutoMarginUs = 8;        // added to expected * 5/4
+static constexpr uint32_t kUfsIrqAutoSpinMaxUs = 150;     // cap of the small class's spin
+static constexpr uint32_t kUfsIrqAutoAloneMaxUs = 300;    // cap of the alone class's spin
+static constexpr uint32_t kUfsIrqAutoInitUs = 80;         // spin before the first sample (small)
+static constexpr uint32_t kUfsIrqAutoAloneInitUs = 200;   // ... (alone)
+static constexpr uint32_t kUfsIrqAutoMarginUs = 16;       // added to expected * 3/2
 static constexpr uint32_t kUfsIrqAutoInflight = 2;
 
 enum : uint32_t {
@@ -90,7 +99,10 @@ struct UfsIrqCore {
   uint64_t autoCapTicks;              // the spin's cap in the port's ticks (kUfsIrqAutoSpinMaxUs; set with autoSpin)
   uint64_t autoInitTicks, autoMarginTicks, autoLeadTicks;   // in ticks; lead 0: spin from the start
   uint32_t autoBytes, autoInflight;   // the small commands; the most in flight for a spin
+  uint32_t autoAloneBytes;            // ufs-defaults: the alone class (0: none)
+  uint64_t autoAloneCapTicks, autoAloneInitTicks;
   uint64_t wakeEwma, smallEwma;       // ticks: the hand-off after an announce; a small command's service time (ufsIrqObserve)
+  uint64_t aloneEwma;                 // ticks: an alone command's service time
   uint32_t spinning;                  // waits inside a spin now
 };
 
@@ -195,27 +207,44 @@ static inline void ufsIrqAverage (uint64_t &average, uint64_t sample)
 }
 
 // native-ufs-irq-spin=auto: the spin budget of one wait (0: sleep at once) and its expected service time (*expected, ticks).
+// `inflight`: the commands waited for now, this one included.
 static inline uint64_t ufsIrqAutoBudget (const UfsIrqCore &c, uint32_t bytes, uint32_t inflight, uint64_t *expected)
 {
   *expected = 0;
-  const uint32_t small = __atomic_load_n (&c.autoBytes, __ATOMIC_RELAXED);
-  if (!bytes || bytes > (small ? small : kUfsIrqSmallBytes)) return 0;
-  if (inflight > __atomic_load_n (&c.autoInflight, __ATOMIC_RELAXED)) return 0;
-  const uint64_t seen = __atomic_load_n (&c.smallEwma, __ATOMIC_RELAXED);
-  const uint64_t service = seen ? seen : c.autoInitTicks;
+  if (!bytes) return 0;
+  const uint32_t small = __atomic_load_n (&c.autoBytes, __ATOMIC_RELAXED), alone = __atomic_load_n (&c.autoAloneBytes, __ATOMIC_RELAXED);
+  uint64_t service, cap;
+  if (bytes <= (small ? small : kUfsIrqSmallBytes)) {
+    if (inflight > __atomic_load_n (&c.autoInflight, __ATOMIC_RELAXED)) return 0;
+    const uint64_t seen = __atomic_load_n (&c.smallEwma, __ATOMIC_RELAXED);
+    service = seen ? seen : c.autoInitTicks;
+    cap = c.autoCapTicks;
+  } else if (bytes <= alone && inflight <= 1) {
+    const uint64_t seen = __atomic_load_n (&c.aloneEwma, __ATOMIC_RELAXED);
+    service = seen ? seen : c.autoAloneInitTicks;
+    cap = c.autoAloneCapTicks;
+  } else {
+    return 0;
+  }
   *expected = service;
-  const uint64_t budget = service + service / 4 + c.autoMarginTicks;
-  return budget < c.autoCapTicks ? budget : c.autoCapTicks;
+  const uint64_t budget = service + service / 2 + c.autoMarginTicks;
+  return budget < cap ? budget : cap;
 }
 
-// A finished wait (any mode): a small command's service time, from the wait's start to the poll that found it complete. A wait that
-// slept on the interrupt ends late by the hand-off, so its sample is clipped to the cap: it can raise the budget only up to it.
-static inline void ufsIrqObserve (UfsIrqCore &c, uint32_t bytes, uint64_t waited, uint64_t slept)
+// A finished wait (any mode): a command's service time, from the wait's start to the poll that found it complete, for its class
+// (small; alone only when `inflight`, the commands waited for at its end with itself, is 1). A wait that slept on the interrupt
+// ends late by the hand-off, so its sample is clipped to the class's cap: it can raise the budget only up to it.
+static inline void ufsIrqObserve (UfsIrqCore &c, uint32_t bytes, uint64_t waited, uint64_t slept, uint32_t inflight = 1)
 {
-  const uint32_t small = __atomic_load_n (&c.autoBytes, __ATOMIC_RELAXED);
-  if (!bytes || bytes > (small ? small : kUfsIrqSmallBytes) || !waited) return;
-  if (slept && c.autoCapTicks && waited > c.autoCapTicks) waited = c.autoCapTicks;
-  ufsIrqAverage (c.smallEwma, waited);
+  if (!bytes || !waited) return;
+  const uint32_t small = __atomic_load_n (&c.autoBytes, __ATOMIC_RELAXED), alone = __atomic_load_n (&c.autoAloneBytes, __ATOMIC_RELAXED);
+  if (bytes <= (small ? small : kUfsIrqSmallBytes)) {
+    if (slept && c.autoCapTicks && waited > c.autoCapTicks) waited = c.autoCapTicks;
+    ufsIrqAverage (c.smallEwma, waited);
+  } else if (bytes <= alone && inflight <= 1) {
+    if (slept && c.autoAloneCapTicks && waited > c.autoAloneCapTicks) waited = c.autoAloneCapTicks;
+    ufsIrqAverage (c.aloneEwma, waited);
+  }
 }
 
 // Between two polls of the command in `entry` (`seen`: the entry's completion count read before the doorbell was polled; `started`:
@@ -324,7 +353,7 @@ static int ufsIrqFormat (const UfsIrqCore &c, char *line, size_t size, uint32_t 
                    "polls=%llu sleeps=%llu slept_us=%llu woke_irq=%llu woke_timeout=%llu misses=%llu fallbacks=%llu "
                    "wake_us=%llu wake_mean_us=%llu wake_max_us=%llu line_count=%llu line_strays=%llu "
                    "auto=%u spun_us=%llu wake_ewma_us=%llu small_ewma_us=%llu auto_spin_polls=%llu auto_sleeps=%llu auto_capped=%llu "
-                   "auto_bytes=%u auto_inflight=%u auto_lead_us=%llu auto_naps=%llu auto_deep=%llu",
+                   "auto_bytes=%u auto_inflight=%u auto_lead_us=%llu auto_naps=%llu auto_deep=%llu auto_alone_bytes=%u alone_ewma_us=%llu",
                    ufsIrqStateName (ufsIrqState (c)), ufsIrqOn (c) ? 1U : 0U, spinUs, (unsigned long long) entries,
                    (unsigned long long) ufsIrqRead (s.acks), (unsigned long long) ufsIrqRead (s.strays),
                    (unsigned long long) ufsIrqRead (s.fatal), (unsigned long long) completions,
@@ -345,5 +374,6 @@ static int ufsIrqFormat (const UfsIrqCore &c, char *line, size_t size, uint32_t 
                    (unsigned long long) ufsIrqRead (s.autoSpins), (unsigned long long) ufsIrqRead (s.autoSleeps),
                    (unsigned long long) ufsIrqRead (s.autoCapped), c.autoBytes, c.autoInflight,
                    (unsigned long long) micros (__atomic_load_n (&c.autoLeadTicks, __ATOMIC_RELAXED)),
-                   (unsigned long long) ufsIrqRead (s.autoNaps), (unsigned long long) ufsIrqRead (s.autoDeep));
+                   (unsigned long long) ufsIrqRead (s.autoNaps), (unsigned long long) ufsIrqRead (s.autoDeep), c.autoAloneBytes,
+                   (unsigned long long) micros (__atomic_load_n (&c.aloneEwma, __ATOMIC_RELAXED)));
 }
