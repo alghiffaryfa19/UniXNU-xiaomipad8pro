@@ -51,7 +51,7 @@ constexpr bool plan(uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH, Ge
 }
 
 // How many whole frames (each page aligned) fit an arena after its guard: the live path rotates the write masters over them, so
-// a frame being copied or read never blocks the next exposure (the RAW path has one 16 MiB target and loses every second frame).
+// a frame being copied or read never blocks the next exposure (the RAW path re-arms its one 16 MiB target only after the copy).
 constexpr uint32_t kPage = 4096;
 constexpr uint32_t frameSlotBytes(const Geometry &g) { return (g.frameBytes + kPage - 1) & ~(kPage - 1); }
 constexpr uint32_t frameSlots(const Geometry &g, uint64_t arenaBytes, uint64_t guardBytes)
