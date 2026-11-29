@@ -94,9 +94,22 @@ struct BatteryStrict {
     return on;
   }
 };
-constexpr uint32_t powerStateEffective(uint32_t reported, bool batteryStrict)
+// The battery guard (combined8; PianoThermal's machdep.piano_cpufreq_battery_guard, Envelope.h BatteryHeat, param4 of
+// "piano-gpu-power-state"): PianoThermal already reports no floor from warm (45 C) and kPowerLowCap from hot (48 C, left under 45 C)
+// and critical (55 C, left under 50 C) in every Energy Mode; here the hot levels also force kPowerLowCap and hold its ceiling at
+// kLowCapDefaultMhz (342 MHz) or lower, also with machdep.piano_gpu_lpm_cap 0 (off) or above 342. Normal and warm change nothing.
+enum : uint32_t { kBatteryNormal = 0, kBatteryWarm = 1, kBatteryHot = 2, kBatteryCritical = 3 };
+constexpr bool batteryHeatValid(uintptr_t heat) { return heat <= kBatteryCritical; }
+constexpr uint32_t powerStateEffective(uint32_t reported, bool batteryStrict, uint32_t batteryHeat = kBatteryNormal)
 {
-  return batteryStrict ? uint32_t(kPowerLowCap) : reported;
+  return batteryStrict || batteryHeat >= kBatteryHot ? uint32_t(kPowerLowCap) : reported;
+}
+// The ceiling of the state in force (powerCapMhz) under the battery guard.
+constexpr uint32_t batteryGuardCapMhz(uint32_t state, uint32_t capMhz, uint32_t batteryHeat)
+{
+  return state != kPowerLowCap || batteryHeat < kBatteryHot ? capMhz
+         : capMhz && capMhz < kLowCapDefaultMhz          ? capMhz
+                                                          : kLowCapDefaultMhz;
 }
 constexpr uint32_t powerFenceUs(uint32_t mhz) { return mhz ? 1500 + 6400u * 222u / mhz : 0; }
 constexpr uint32_t kFence120Us = 4000, kFence60Us = 8333, kFence60MarginUs = 1000;

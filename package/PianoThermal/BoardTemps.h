@@ -100,10 +100,12 @@ inline bool fillGpuTemps(const Snapshot &s, uint64_t nowUs, piano_gpu_temps *t)
 }
 
 // gpu/fullopp1: the virtual skin sensor's inputs and the XO thermistor (PIANO_SKIN_TEMPS_VERSION), the same freshness rule as
-// fillGpuTemps (a reading counts for two periods).
-inline bool fillSkinTemps(const Snapshot &s, uint64_t nowUs, piano_skin_temps *t, uint32_t freshPeriods = 2)
+// fillGpuTemps (a reading counts for two periods). Version 2 also carries the skin policy (skinPolicy: machdep.piano_cpufreq_skin_policy,
+// 1 the hardware safety envelope); a version-1 structure is filled without it (it ends before the field).
+inline bool fillSkinTemps(const Snapshot &s, uint64_t nowUs, piano_skin_temps *t, uint32_t freshPeriods = 2, uint32_t skinPolicy = 0)
 {
-  if (!t || t->version != PIANO_SKIN_TEMPS_VERSION) return false;
+  if (!t || (t->version != PIANO_SKIN_TEMPS_VERSION && t->version != PIANO_SKIN_TEMPS_VERSION_1)) return false;
+  if (t->version == PIANO_SKIN_TEMPS_VERSION) t->skin_policy = skinPolicy == 1 ? 1u : 0u;
   t->state = s.state; t->valid = t->disabled = 0; t->period_ms = s.periodMs; t->rounds = s.rounds;
   const int channels[PIANO_SKIN_COUNT] = {channelIndex("batt"), channelIndex("quiet"), channelIndex("charger"), channelIndex("wifi"),
                                           channelIndex("msm"), channelIndex("xo")};

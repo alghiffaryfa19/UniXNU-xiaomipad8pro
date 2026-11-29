@@ -18,7 +18,8 @@ void hookStart(IOService *svc, uint32_t level, uint32_t periodS, uint32_t delayS
 // callPlatformFunction("piano-thermal-board-temps", param1 = struct piano_board_temps *): true when filled.
 bool hookBoardTemps(void *param1);
 bool hookGpuTemps(void *param1);
-// callPlatformFunction("piano-thermal-skin-temps", param1 = struct piano_skin_temps *): true when filled (gpu/fullopp1).
-bool hookSkinTemps(void *param1);
+// callPlatformFunction("piano-thermal-skin-temps", param1 = struct piano_skin_temps *): true when filled (gpu/fullopp1); skinPolicy
+// (machdep.piano_cpufreq_skin_policy, 1 the hardware safety envelope) goes into a version-2 structure.
+bool hookSkinTemps(void *param1, uint32_t skinPolicy);
 }  // namespace pianothermal::adc
 #endif

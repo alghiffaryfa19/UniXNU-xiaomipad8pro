@@ -1217,6 +1217,7 @@ volatile uint32_t gPowerState;       // PianoThermal's last report (pianogpu::kP
 volatile uint32_t gBatteryStrictPct; // battery-strict threshold in percent (default 30, 0 off)
 volatile uint32_t gPowerBattery;     // PianoThermal's last report: 1 on battery
 volatile int32_t gPowerSoc = -1;     // and the state of charge, -1 none
+volatile uint32_t gPowerBatteryHeat; // and the battery guard's level (PianoGpuCeiling.h kBatteryNormal .. kBatteryCritical; combined8)
 pianogpu::BatteryStrict gBatteryStrict;
 volatile uint32_t gPowerApplied = ~0u, gPowerStateInForce;
 void powerPolicyApply(const char *why)
@@ -1225,19 +1226,25 @@ void powerPolicyApply(const char *why)
   const int32_t soc = __atomic_load_n(&gPowerSoc, __ATOMIC_ACQUIRE);
   const bool strict = gBatteryStrict.update(__atomic_load_n(&gPowerBattery, __ATOMIC_ACQUIRE) != 0, soc,
                                             __atomic_load_n(&gBatteryStrictPct, __ATOMIC_ACQUIRE));
-  const uint32_t state = pianogpu::powerStateEffective(reported, strict);
+  const uint32_t heat = __atomic_load_n(&gPowerBatteryHeat, __ATOMIC_ACQUIRE);
+  const uint32_t state = pianogpu::powerStateEffective(reported, strict, heat);
   const uint32_t floor = pianogpu::powerFloorMhz(state, __atomic_load_n(&gAcFloorMhz, __ATOMIC_ACQUIRE));
-  const uint32_t cap = pianogpu::powerCapMhz(state, __atomic_load_n(&gLowCapMhz, __ATOMIC_ACQUIRE));
+  // combined8: the battery guard (hot / critical) holds the Low Power ceiling at 342 MHz or lower, never off
+  const uint32_t cap = pianogpu::batteryGuardCapMhz(state, pianogpu::powerCapMhz(state, __atomic_load_n(&gLowCapMhz, __ATOMIC_ACQUIRE)),
+                                                    heat);
   if (adreno830_dcvs_set_ac_floor(floor)) return;   // before the DCVS runs: PianoThermal reports again within 10 s
   if (ceilingSet(pianogpu::kCeilingLowPower, cap * 1000u) != kIOReturnSuccess) return;
-  const uint32_t key = uint32_t(strict) << 31 | state << 28 | floor << 14 | cap;
+  const uint32_t key = uint32_t(strict) << 31 | state << 28 | (heat & 3u) << 25 | floor << 14 | cap;
   if (__atomic_exchange_n(&gPowerApplied, key, __ATOMIC_ACQ_REL) != key)
     gpuLine("power policy: state %u (%s; from %s): floor %u MHz for 80 ms after each submission, low power ceiling %u MHz (0: none; "
-            "every other ceiling still wins; machdep.piano_gpu_ac_floor, machdep.piano_gpu_lpm_cap)", state,
+            "every other ceiling still wins; machdep.piano_gpu_ac_floor, machdep.piano_gpu_lpm_cap); battery guard %s", state,
+            heat >= pianogpu::kBatteryHot ? "battery guard: the pack at 48 C or more, the Low Power ceiling at 342 MHz or lower" :
             strict ? "battery-strict: on battery under machdep.piano_gpu_battery_strict_pct" :
             state == pianogpu::kPowerFloor ? "ac-strong or battery-high" :
-            state == pianogpu::kPowerLowCap ? "low-power" : "the governor alone", why, floor, cap);
-  __atomic_store_n(&gPowerStateInForce, state | uint32_t(strict) << 8, __ATOMIC_RELEASE);
+            state == pianogpu::kPowerLowCap ? "low-power" : "the governor alone", why, floor, cap,
+            heat == pianogpu::kBatteryCritical ? "critical" : heat == pianogpu::kBatteryHot ? "hot" :
+            heat == pianogpu::kBatteryWarm ? "warm (no floor)" : "normal");
+  __atomic_store_n(&gPowerStateInForce, state | uint32_t(strict) << 8 | (heat & 3u) << 9, __ATOMIC_RELEASE);
 }
 int sysctlGpuPowerMhz(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -1665,6 +1672,7 @@ void registerGpuPaged()
 extern "C" void adreno830_note_ceiling_holder(uint32_t client);
 extern "C" void adreno830_set_skin_table(uint32_t table);
 extern "C" uint32_t adreno830_skin_table(void);
+extern "C" uint32_t adreno830_skin_table_in_force(void);
 extern "C" size_t adreno830_gpu_state(char *out, size_t size);
 namespace {
 IOLock *gCeilingLock;
@@ -1726,6 +1734,9 @@ void registerGpuSweepCeiling()
 // machdep.piano_gpu_skin_table (root, 0/1; boot default piano-gpu-skin-table, 1): 1 the docked table (one GMU level per 2 C band of
 // the virtual skin, 1050 from 35 C down to 525 from 55 C), 0 Android's normal scene (1050 from 25 C, 734 from 45 C). Only the
 // fullopp guard uses it; the die ladder, the XO rules, the guard exit and the unsafe exit are the same in both.
+// combined8: while PianoThermal's machdep.piano_cpufreq_skin_policy reads 1 (the default) the guard uses the hardware safety envelope
+// (table 2, A830R3bThermal.h: 1100 MHz under 42 C, the approach to 607 at the 45 C ceiling, 342 at 47 C) whatever this switch says;
+// with the policy 0 this switch decides as before.
 // machdep.piano_gpu_state (read only): the voted level and MHz, the cap and MHz, why (demand = the governor votes below the cap, else
 // the binding limit: lpm, thermal, top, ladder, skin25, skin45, skinband, xo, skin-unknown, hard, startup, permit, knob, boostcap), the
 // governor's level, the table, its band, the guard's step, the external slot, skin / GPU raw / filtered / XO in deci-C.
@@ -1737,7 +1748,9 @@ int sysctlGpuSkinTable(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
   if (err || !req->newptr) return err;
   if (value != 0 && value != 1) return EINVAL;
   adreno830_set_skin_table(uint32_t(value));
-  gpuLine("skin table %s (machdep.piano_gpu_skin_table %d)", value ? "docked" : "android normal", value);
+  const uint32_t inForce = adreno830_skin_table_in_force();
+  gpuLine("skin table %s (machdep.piano_gpu_skin_table %d)%s", value ? "docked" : "android normal", value,
+          (inForce & 0xffu) == 2 ? "; not in force while machdep.piano_cpufreq_skin_policy=1 (the envelope, table 2)" : "");
   return 0;
 }
 int sysctlGpuState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -2177,7 +2190,8 @@ bool PianoA830::start(IOService *provider)
     // gpu/throttle1: the docked skin table by default (owner 2026-11-24 05:45), piano-gpu-skin-table=0 keeps Android's normal scene
     adreno830_set_skin_table(bootArg("piano-gpu-skin-table", 1) == 1 ? 1u : 0u);
     registerGpuThrottle();
-    piano_a830_note("throttle: skin table %s (piano-gpu-skin-table, machdep.piano_gpu_skin_table); machdep.piano_gpu_state; "
+    piano_a830_note("throttle: skin table %s (piano-gpu-skin-table, machdep.piano_gpu_skin_table), the hardware safety envelope "
+                    "(table 2) instead while PianoThermal's machdep.piano_cpufreq_skin_policy reads 1; machdep.piano_gpu_state; "
                     "android-curve preset %s (piano-gpu-android-curve)", adreno830_skin_table() ? "docked" : "android normal",
                     pianogpu::presetActive(bootArgGetter, nullptr, gLevel) ? "on (no GPU qualification argument given)" :
                     "off (the boot arguments give the GPU knobs)");
@@ -2302,13 +2316,15 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
   // hold in ms (0 = the touch hold). From the input kexts and the CPU agent's boost policy; every ceiling still wins. Only with
   // piano-gpu-boost=1 (machdep.piano_gpu_boost switches it at run time); otherwise unsupported, so senders stop asking.
   // The power policy state from PianoThermal (param1: pianogpu::kPowerGovernor / kPowerFloor / kPowerLowCap; param2: the state of
-  // charge + 1, 0 none; param3: 1 on battery), on a change and every 10 s.
+  // charge + 1, 0 none; param3: 1 on battery; param4 (combined8): the battery guard's level, pianogpu::kBatteryNormal .. kBatteryCritical),
+  // on a change and every 10 s.
   if (functionName && functionName->isEqualTo("piano-gpu-power-state")) {
     if (!pianogpu::powerStateValid(uintptr_t(param1))) return kIOReturnBadArgument;
-    if (uintptr_t(param2) > 101 || uintptr_t(param3) > 1) return kIOReturnBadArgument;
+    if (uintptr_t(param2) > 101 || uintptr_t(param3) > 1 || !pianogpu::batteryHeatValid(uintptr_t(param4))) return kIOReturnBadArgument;
     __atomic_store_n(&gPowerState, uint32_t(uintptr_t(param1)), __ATOMIC_RELEASE);
     __atomic_store_n(&gPowerSoc, int32_t(uintptr_t(param2)) - 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gPowerBattery, uint32_t(uintptr_t(param3)), __ATOMIC_RELEASE);
+    __atomic_store_n(&gPowerBatteryHeat, uint32_t(uintptr_t(param4)), __ATOMIC_RELEASE);
     powerPolicyApply("PianoThermal");
     return kIOReturnSuccess;
   }

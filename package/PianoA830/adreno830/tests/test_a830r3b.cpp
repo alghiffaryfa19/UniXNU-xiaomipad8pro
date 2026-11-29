@@ -121,7 +121,8 @@ static void androidProfile() {
     /* no usable virtual reading: unknown, never cool -> 734 */
     driveF(3,740,nullptr);CHECK(qual.thermal().skinCap==9 && qual.thermal().cause==A830R3bThermal::CauseSkinUnknown && dcvs.level()==9);
     k=skinOf(20000);k.virtual_valid=0;driveF(3,740,&k);CHECK(qual.thermal().skinCap==9);
-    k=skinOf(20000);k.version=2;driveF(3,740,&k);CHECK(qual.thermal().skinCap==9 && !qual.reason());
+    k=skinOf(20000);k.version=PIANO_SKIN_TEMPS_VERSION+1;driveF(3,740,&k);CHECK(qual.thermal().skinCap==9 && !qual.reason());
+    k=skinOf(20000);k.version=PIANO_SKIN_TEMPS_VERSION_1;driveF(3,740,&k);CHECK(qual.thermal().skinCap==9 && !qual.reason());
     /* XO: 78 C -> 734 until below 70 C */
     k=skinOf(20000,78000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==9 && qual.thermal().cause==A830R3bThermal::CauseXo);
     k=skinOf(20000,70000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==9);
@@ -206,6 +207,86 @@ static void dockedProfile() {
     driveF(3,740,&k);CHECK(dcvs.level()==6);
     qual.thermal().skinTable=0;
     k=skinOf(20000);driveF(60,740,&k);CHECK(dcvs.level()==14);
+}
+/* combined8 (the hardware safety envelope, docs/drivers/thermal.md section 16): the hardware safety envelope, skin table 2: no cap under
+ * 42 C, the approach 42 / 43 / 44 / 44.5 C (1050 / 967 / 832 / 734), the touch-safety ceiling 45 C (607), the emergency rung 47 C (342),
+ * each rung left 1 C under its trigger; no reading 607; XO, the die ladder and the exits as in the other tables; the table follows
+ * PianoThermal's skin policy (piano_skin_temps version 2). */
+static void envelopeProfile() {
+    const piano_skin_temps cool=skinOf(20000);
+    bootFull();qual.thermal().skinTable=2;openB();
+    driveF(240,740,&cool);CHECK(qual.thermal().step==14 && dcvs.level()==14 && qual.thermal().envBand==0);
+    /* up to 41.999 C: the whole table (the docked table caps 1050 from 35 C, Android's normal scene from 25 C) */
+    piano_skin_temps k=skinOf(41999);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14 && dcvs.level()==14 && qual.thermal().cause==A830R3bThermal::CauseNone);
+    struct Row {int32_t milli;uint8_t cap;};
+    static const Row up[]={{42000,13},{42999,13},{43000,12},{43999,12},{44000,10},{44499,10},{44500,9},{44999,9},{45000,7},
+                           {46999,7},{47000,3},{60000,3}};
+    for(const Row &r:up) {
+        k=skinOf(r.milli);driveF(3,740,&k);
+        CHECK(qual.thermal().skinCap==r.cap && power.qualificationCap()==r.cap && dcvs.level()==r.cap && !qual.reason());
+        CHECK(qual.thermal().cause==A830R3bThermal::CauseSkinBand && qual.thermal().bandLevel()==r.cap);
+        CHECK(qual.thermal().activeBand()==qual.thermal().envBand);
+    }
+    /* down: each rung leaves only under its own clear point (1 C below its trigger) */
+    static const Row down[]={{45000,3},{44999,7},{44000,7},{43999,9},{43500,9},{43499,10},{43000,10},{42999,12},{42000,12},
+                             {41999,13},{41000,13},{40999,14}};
+    for(const Row &r:down) {k=skinOf(r.milli);driveF(3,740,&k);CHECK(qual.thermal().skinCap==r.cap && dcvs.level()==r.cap);}
+    /* a jump: 20 -> 46 C goes straight to the ceiling rung, back at once */
+    k=skinOf(46000);driveF(1,740,&k);CHECK(qual.thermal().skinCap==7 && qual.thermal().envBand==5);
+    k=skinOf(20000);driveF(1,740,&k);CHECK(qual.thermal().skinCap==14 && qual.thermal().envBand==0);
+    /* no usable reading: 607 at most (the ceiling rung; the other tables 734), and never a release from a lower rung */
+    driveF(3,740,nullptr);CHECK(qual.thermal().skinCap==7 && qual.thermal().cause==A830R3bThermal::CauseSkinUnknown && dcvs.level()==7);
+    k=skinOf(20000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14 && dcvs.level()==14);
+    k=skinOf(48000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==3);
+    driveF(3,740,nullptr);CHECK(qual.thermal().skinCap==3 && dcvs.level()==3);
+    k=skinOf(20000);k.virtual_valid=0;driveF(3,740,&k);CHECK(qual.thermal().skinCap==3);
+    k=skinOf(20000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14 && dcvs.level()==14);
+    /* XO 78 C: 734 at most (cause xo); a rung under it wins (cause skinband) */
+    k=skinOf(36000,78000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==9 && qual.thermal().cause==A830R3bThermal::CauseXo);
+    k=skinOf(45500,78000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==7 && qual.thermal().cause==A830R3bThermal::CauseSkinBand);
+    k=skinOf(20000,69999);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14);
+    driveF(30,740,&k);CHECK(dcvs.level()==14);
+    /* the die ladder stays on top: 95 C steps down under the whole table */
+    k=skinOf(40000);driveF(3,740,&k);CHECK(dcvs.level()==14);
+    driveF(11,950,&k);CHECK(qual.thermal().step<14 && dcvs.level()==qual.thermal().step && qual.thermal().cause==A830R3bThermal::CauseLadder);
+    driveF(80,850,&k);CHECK(dcvs.level()==14);
+    /* and on top of a rung: at 44 C (832) 95 C still steps the ladder under it */
+    k=skinOf(44000);driveF(3,740,&k);CHECK(dcvs.level()==10);
+    driveF(25,950,&k);CHECK(qual.thermal().step<10 && dcvs.level()==qual.thermal().step && qual.thermal().cause==A830R3bThermal::CauseLadder);
+    driveF(120,850,&k);CHECK(dcvs.level()==10);
+    /* the exits are unchanged: GPU raw 100 C, XO 90 C */
+    tickF(1000,&k);CHECK(qual.reason()==A830QualGpuHot && power.qualificationCap()==1);
+    bootFull();qual.thermal().skinTable=2;openB();driveF(240,740,&cool);
+    k=skinOf(20000,90000);tickF(740,&k);CHECK(qual.reason()==A830QualBoardHot && power.qualificationCap()==1);
+    /* the table follows PianoThermal's skin policy: 1 the envelope whatever the board's table, 0 the board's; a round without a
+     * reading (a failed call zeroes the structure) keeps the last policy; before any reading, a version-1 reading or another value:
+     * the board's table */
+    {
+        A830R3bThermal t;
+        t.selectTable(nullptr,1);CHECK(t.skinTable==1);t.selectTable(nullptr,0);CHECK(t.skinTable==0);
+        piano_skin_temps p=skinOf(20000);p.skin_policy=1;
+        t.selectTable(&p,1);CHECK(t.skinTable==2);t.selectTable(&p,0);CHECK(t.skinTable==2);
+        const piano_skin_temps none={};
+        t.selectTable(&none,0);CHECK(t.skinTable==2);t.selectTable(nullptr,1);CHECK(t.skinTable==2);
+        p.skin_policy=0;t.selectTable(&p,1);CHECK(t.skinTable==1);t.selectTable(&p,0);CHECK(t.skinTable==0);
+        t.selectTable(&none,1);CHECK(t.skinTable==1);
+        p.skin_policy=7;t.selectTable(&p,1);CHECK(t.skinTable==1);
+        p.skin_policy=1;p.version=PIANO_SKIN_TEMPS_VERSION_1;t.selectTable(&p,1);CHECK(t.skinTable==1);
+        p.version=PIANO_SKIN_TEMPS_VERSION;t.selectTable(&p,3);CHECK(t.skinTable==2);
+        p.skin_policy=0;t.selectTable(&p,3);CHECK(t.skinTable==0);   /* an unknown board table is Android's normal scene, as before */
+    }
+    /* switching at run time at 46 C: the envelope 607, the docked table 967, Android's normal scene 734, the envelope again */
+    bootFull();openB();driveF(240,740,&cool);
+    k=skinOf(46000);k.skin_policy=1;
+    auto drive=[&](unsigned n,uint32_t board) {for(unsigned i=0;i<n;++i){qual.thermal().selectTable(&k,board);driveF(1,740,&k);}};
+    drive(3,1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==7 && dcvs.level()==7);
+    k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinTable==1 && qual.thermal().skinCap==12 && dcvs.level()==12);
+    drive(3,0);CHECK(qual.thermal().skinTable==0 && qual.thermal().skinCap==9 && dcvs.level()==9);
+    k.skin_policy=1;drive(3,0);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==7 && dcvs.level()==7);
+    /* the envelope's rung is tracked whatever the table: a switch at 44.6 C starts from it (734), not from the bottom */
+    k=skinOf(20000);k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinCap==14 && qual.thermal().envBand==0);
+    k=skinOf(44600);k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinTable==1 && qual.thermal().skinCap==13 && qual.thermal().envBand==4);
+    k.skin_policy=1;drive(1,1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==9);
 }
 /* gpu/throttle1: which limit holds the cap (the y12c consoles' "cause=skin25" under Low Power Mode's 342 MHz) */
 static void bindNames() {
@@ -381,7 +462,7 @@ static void failuresB() {
 #define A830_R3B_ENTRY main
 #endif
 int A830_R3B_ENTRY() {
-    pureBoundaries();topLevels();androidProfile();dockedProfile();bindNames();stepsAndBoard();failuresB();residencyBudget();
+    pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();bindNames();stepsAndBoard();failuresB();residencyBudget();
     std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park (%u checks)\n",gChecks);
     return 0;
 }

@@ -566,6 +566,9 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   per 2 C band of the virtual skin: 1050 MHz from 35 C (clear < 33), 967 from 45 (< 43), 900 from 47 (< 45), 832 from 49 (< 47), 734
   from 51 (< 49), 607 from 53 (< 51), 525 from 55 (< 53); 0 = Android's normal scene (1050 from 25 C, 734 from 45 C). Both: no usable
   reading and XO >= 78 C cap 734, the die ladder (95 / 90 C), the guard exit (raw 100 C, XO 90 C) and the unsafe exit (105 C).
+  **combined8**: while PianoThermal's `machdep.piano_cpufreq_skin_policy` reads 1 (default) the guard uses table 2, the hardware
+  safety envelope (1100 MHz under 42 C, 1050 / 967 / 832 / 734 at 42 / 43 / 44 / 44.5 C, 607 at the 45 C touch ceiling, 342 at 47 C,
+  each left 1 C under; no reading 607); this switch decides only with the policy 0 ([thermal.md](thermal.md) §16).
 - **Power policy** (`PianoGpuCeiling.h`; PianoThermal reports the state through `piano-gpu-power-state`, read-only
   `machdep.piano_gpu_power_state`): **1 floor** when external power can deliver 10 W or more for 5 s (the charger's capability from PianoPower's
   `PianoCharge`: contract or VBUS x AppliedICL, not the live draw; off under 8 W; any Energy Mode but Low Power) or on battery
@@ -574,7 +577,10 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   votes as before. **2 Low Power ceiling** in Low Power on any source: `piano-gpu-lpm-cap` MHz (default 342; root
   `machdep.piano_gpu_lpm_cap`, 0 = off or 160..1100) in ceiling slot 3. **0** otherwise (Automatic on battery, any mode on a weak
   source): the governor alone. **battery-strict**: on battery under `machdep.piano_gpu_battery_strict_pct` (default 30 %,
-  0 = off; entered under it, left at +3 or on external power) the Low Power ceiling whatever the Energy Mode, and no floor. Every other ceiling (thermal, skin table, knob, slots) wins in every state. The levels come from
+  0 = off; entered under it, left at +3 or on external power) the Low Power ceiling whatever the Energy Mode, and no floor.
+  **Battery guard** (combined8; PianoThermal's `machdep.piano_cpufreq_battery_guard`, param4 of `piano-gpu-power-state`): pack 45 C
+  no floor (reported as the governor), 48 C (left under 45) and 55 C the Low Power ceiling in every Energy Mode, at 342 MHz or lower
+  even with `machdep.piano_gpu_lpm_cap` 0. Every other ceiling (thermal, skin table, knob, slots) wins in every state. The levels come from
   the compositor fence model 1.5 + 6.4 x 222 / MHz ms (7.4 ms heartbeat to flush measured at 222 MHz): 607 is the lowest level
   at 4 ms or less for 120 Hz; 342 is the lowest level that keeps a 60 /s cadence in every latch phase with 1 ms of margin
   (222 MHz: 7.9 of 8.33 ms). Log `power policy: state N (...)` on each change. Host tests: `test_a830dcvs` (`testAcFloor`),

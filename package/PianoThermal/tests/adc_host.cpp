@@ -21,6 +21,7 @@
 #include "Perf.h"
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -688,6 +689,22 @@ static void testSkinTemps()
   CHECK(fillSkinTemps(s, last + 10001ull * 1000, &t) && !(t.valid & (1u << PIANO_SKIN_BATTERY)));
   // without the battery the virtual sensor is not the stock one: invalid
   CHECK(!t.virtual_valid);
+  // combined8: version 2 carries the skin policy (machdep.piano_cpufreq_skin_policy: 1 the envelope, anything else 0); a version-1
+  // structure (the layout before the field) is still filled, its bytes after virtual_used untouched; another version is refused
+  CHECK(PIANO_SKIN_TEMPS_VERSION == 2u && offsetof(piano_skin_temps, skin_policy) == sizeof(piano_skin_temps) - sizeof(uint32_t));
+  t = {};
+  t.version = PIANO_SKIN_TEMPS_VERSION;
+  CHECK(fillSkinTemps(s, m.now, &t) && t.skin_policy == 0);                           // the default: 0
+  CHECK(fillSkinTemps(s, m.now, &t, 2, 1) && t.skin_policy == 1 && t.virtual_valid);
+  CHECK(fillSkinTemps(s, m.now, &t, 2, 0) && t.skin_policy == 0);
+  CHECK(fillSkinTemps(s, m.now, &t, 2, 7) && t.skin_policy == 0);
+  t = {};
+  t.version = PIANO_SKIN_TEMPS_VERSION_1;
+  t.skin_policy = 0xa5a5a5a5u;
+  CHECK(fillSkinTemps(s, m.now, &t, 2, 1) && t.virtual_valid && t.skin_policy == 0xa5a5a5a5u);
+  t = {};
+  t.version = PIANO_SKIN_TEMPS_VERSION + 1;
+  CHECK(!fillSkinTemps(s, m.now, &t, 2, 1) && !t.skin_policy && !t.state);
 }
 
 static void testSnapshotFaults()

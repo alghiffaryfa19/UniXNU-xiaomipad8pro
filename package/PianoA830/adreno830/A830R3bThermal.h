@@ -42,7 +42,32 @@ struct A830R3bThermal {
     static constexpr unsigned DockedBands=7;
     static constexpr SkinBand Docked[DockedBands]={{35000,33000,13},{45000,43000,12},{47000,45000,11},{49000,47000,10},
                                                   {51000,49000,9},{53000,51000,7},{55000,53000,6}};
+    /* combined8 (the hardware safety envelope, docs/drivers/thermal.md section 16): the hardware safety envelope (skinTable 2), the
+     * GPU side of PianoThermal's machdep.piano_cpufreq_skin_policy=1 (piano_skin_temps version 2, skin_policy; owner 2026-11-29 13:3x:
+     * release more than Android, keep the hardware's limits). No skin cap under 42 C (GMU 14, 1100 MHz); the approach 42 / 43 / 44 /
+     * 44.5 C -> 13 (1050) / 12 (967) / 10 (832) / 9 (734); the touch-safety ceiling 45 C -> 7 (607); the emergency rung 47 C -> 3
+     * (342); each rung left 1 C under its trigger (the CPU curve's points, Envelope.h). A skin fault caps 7 (the ceiling rung; the
+     * other tables 9). XO (78 C -> 734, 90 C exit), the die ladder (95/90 C), the guard exit (raw 100 C) and the 105 C halt are those
+     * of the other tables. The docked table keeps 967-525 MHz up to 55 C virtual, above the touch limit (IEC 62368-1 TS1 48 C). */
+    static constexpr unsigned EnvelopeBands=6;
+    static constexpr SkinBand Envelope[EnvelopeBands]={{42000,41000,13},{43000,42000,12},{44000,43000,10},{44500,43500,9},
+                                                      {45000,44000,7},{47000,45000,3}};
+    static constexpr uint8_t EnvelopeCeilingLevel=7,EnvelopeFaultLevel=7;
+    static constexpr int32_t EnvelopeCeilingMilli=45000;
     uint8_t skinTable=0,band=0;   /* band: 0 none, n = Docked[n-1] holds */
+    uint8_t envBand=0;            /* 0 none, n = Envelope[n-1] holds; tracked whatever the table (a switch starts from it) */
+    bool envelopePolicy=false;    /* PianoThermal's skin policy as last read (a round without a reading keeps it) */
+    /* The table of one round: 2 while PianoThermal's skin policy reads 1 (a version-2 reading), else the board's own
+     * (machdep.piano_gpu_skin_table: 1 docked, 0 Android's normal scene). Fullopp only (the caller passes no reading otherwise). */
+    void selectTable(const piano_skin_temps *skin,uint32_t boardTable) {
+        if(skin && skin->version==PIANO_SKIN_TEMPS_VERSION)envelopePolicy=skin->skin_policy==1;
+        skinTable=envelopePolicy?2:boardTable==1?1:0;
+    }
+    /* the band in force of the table in use and its level (14: none) */
+    uint8_t activeBand() const {return skinTable==2?envBand:band;}
+    uint8_t bandLevel() const {
+        return skinTable==2?(envBand?Envelope[envBand-1].level:14):(band?Docked[band-1].level:14);
+    }
     bool skinValid=false,skin25=false,skin45=false,xoHot=false,xoHard=false;
     int32_t skinMilli=0,xoMilli=0;
     uint8_t skinCap=14,cause=CauseNone;
@@ -68,6 +93,8 @@ struct A830R3bThermal {
             if(skinMilli>=Skin45On)skin45=true;else if(skinMilli<Skin45Off)skin45=false;
             while(band<DockedBands && skinMilli>=Docked[band].on)++band;
             while(band && skinMilli<Docked[band-1].off)--band;
+            while(envBand<EnvelopeBands && skinMilli>=Envelope[envBand].on)++envBand;
+            while(envBand && skinMilli<Envelope[envBand-1].off)--envBand;
         }
         if(xoValid) {
             xoMilli=skin->milli_c[PIANO_SKIN_XO];
@@ -75,12 +102,13 @@ struct A830R3bThermal {
             xoHard=xoMilli>=XoHard;
         }
         const uint8_t before=skinCap;
-        if(skinTable==1) {
-            skinCap=band?Docked[band-1].level:14;
+        if(skinTable>=1) {   /* the docked table or the envelope: the band's level, XO on top */
+            skinCap=bandLevel();
             if(xoHot && skinCap>Skin45Level)skinCap=Skin45Level;
         } else skinCap=skin45 || xoHot?Skin45Level:skin25?Skin25Level:14;
         if(!skinValid) {
-            if(skinCap>Skin45Level)skinCap=Skin45Level;
+            const uint8_t fault=skinTable==2?EnvelopeFaultLevel:Skin45Level;
+            if(skinCap>fault)skinCap=fault;
             if(skinCap>before)skinCap=before;
         }
         if(skinCap!=before) {++skinChanges;events|=16;}
@@ -141,8 +169,8 @@ struct A830R3bThermal {
         uint8_t cap=hard?1:boardCap?3:step;
         if(android && !hard && skinCap<cap)cap=skinCap;
         cause=hard?CauseHard:!android?(boardCap?CauseLadder:step<top?CauseLadder:CauseNone):
-              skinCap<step && skinCap<top?(!skinValid?CauseSkinUnknown:skinTable==1?(xoHot && skinCap==Skin45Level &&
-                  (!band || Docked[band-1].level>=Skin45Level)?CauseXo:CauseSkinBand):
+              skinCap<step && skinCap<top?(!skinValid?CauseSkinUnknown:skinTable>=1?(xoHot && skinCap==Skin45Level &&
+                  bandLevel()>=Skin45Level?CauseXo:CauseSkinBand):
                   skin45?CauseSkin45:xoHot?CauseXo:CauseSkin25):
               step<top?CauseLadder:CauseNone;
         __atomic_store_n(&snapshot,uint64_t(cap)|uint64_t(uint16_t(raw))<<8|

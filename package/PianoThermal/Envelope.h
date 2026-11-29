@@ -17,7 +17,7 @@
 //   45 C, the ceiling (left under 44 C): 748.8 / 1017.6 MHz, the stock daily scene's own last caps; bursts and boosts end here
 //   (latched at 45 C, cleared under 43 C, instead of the stock boost limit 48 / 45 C);
 //   47 C, the emergency rung (left under 45 C): 384 / 1017.6 MHz, the slowest levels.
-// Why 45 C (private/host-checks/20261129-skin-bands/THERMAL-ENVELOPE.md): IEC 62368-1 Table 38 gives 48 C (TS1) for a surface held in
+// Why 45 C (docs/drivers/thermal.md section 16): IEC 62368-1 Table 38 gives 48 C (TS1) for a surface held in
 // normal use for more than 1 min and less than 8 h, the same for every material (the back is an aluminium unibody: metal); our
 // virtual skin reads 0.5-1.5 C under the stock scale its weights were tuned on (the stock kernel reports the thermistors 2.4 % high,
 // and its battery input is the power supply's), plus the estimate's own error and the 5 s ADC round: 48 - 3 = 45. The emergency rung
@@ -132,6 +132,14 @@ inline PowerState batteryDemoted(PowerState s, BatteryHeat h)
   return s;
 }
 inline bool batteryHoldsBoosts(BatteryHeat h) { return h >= BatteryHeat::hot; }
+// The GPU's power state under the battery guard (docs/drivers/thermal.md section 16; PianoThermal.cpp gpuPowerStateReport, PianoA830's
+// "piano-gpu-power-state"): from the demoted state (warm and up: no floor, as the CPU's), and from hot (48 C) up the Low Power ceiling in
+// every Energy Mode (PianoA830 holds it at 342 MHz or lower and never off: PianoGpuCeiling.h batteryGuardCapMhz). Normal = Perf.h
+// gpuPowerState unchanged.
+inline GpuPowerState gpuPowerStateGuarded(PowerState s, BatteryHeat h)
+{
+  return h >= BatteryHeat::hot ? GpuPowerState::lowCap : gpuPowerState(batteryDemoted(s, h));
+}
 // The guard's cap for one cluster in MHz (0 none; the caller's capKhz admits the whole MHz): hot = the Low Power cap (lpmP / lpmE;
 // with the switch 0 the Power Saver caps saverP / saverE), critical = the slowest levels.
 inline uint32_t batteryCapMhz(unsigned cluster, BatteryHeat h, uint32_t lpmP, uint32_t lpmE, uint32_t saverP, uint32_t saverE)

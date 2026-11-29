@@ -152,8 +152,11 @@ weights to the original total weight. XO is an additional mandatory guard input.
 | --- | --- | --- |
 | 0, Android normal / mobile comparison | ≥ 25 °C → 13 (1050); ≥ 45 °C → 9 (734); below both unlatched triggers → 14 (1100) | First row clears strictly below 23 °C; second strictly below 42 °C. |
 | 1, docked, default | ≥ 35 → 13 (1050); ≥ 45 → 12 (967); ≥ 47 → 11 (900); ≥ 49 → 10 (832); ≥ 51 → 9 (734); ≥ 53 → 7 (607); ≥ 55 °C → 6 (525) | Each band clears strictly below its trigger minus 2 °C: 33, 43, 45, 47, 49, 51, 53 °C. Before the first band, cap 14. The table intentionally skips level 8 at 53 °C. |
+| 2, hardware safety envelope (combined8; while PianoThermal's `machdep.piano_cpufreq_skin_policy` reads 1, the default) | below 42 → 14 (1100); ≥ 42 → 13 (1050); ≥ 43 → 12 (967); ≥ 44 → 10 (832); ≥ 44.5 → 9 (734); **≥ 45 → 7 (607)**; ≥ 47 °C → 3 (342) | Each rung clears strictly below its trigger minus 1 °C (41, 42, 43, 43.5, 44, 45 °C), the CPU curve's points ([thermal.md](thermal.md) §16). No usable reading caps 7 (607), not 9. |
 
-Both tables keep the same die ladder, XO limits and fault rules. They are not automatically tied to AC or battery.
+All tables keep the same die ladder, XO limits and exits (table 2's fault cap is 607). Tables 0 and 1 are not automatically tied to
+AC or battery; table 2 follows PianoThermal's skin policy (`piano_skin_temps` version 2, `A830R3bThermal::selectTable` each guard
+round; a round without a reading keeps the last policy read), whatever `machdep.piano_gpu_skin_table` says.
 `PianoA830::start` defaults `piano-gpu-skin-table` to 1; `sysctlGpuSkinTable` exposes
 `machdep.piano_gpu_skin_table`. The agent and `pianopolicy::Engine` do not write that selector. Thus unplugging AC can leave
 the 967 MHz band active at 45–46.9 °C, whereas **explicitly selected** table 0 would cap at 734 MHz. Energy Mode High Power
