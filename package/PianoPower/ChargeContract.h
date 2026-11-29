@@ -256,14 +256,16 @@ static inline void piano_contract_allow_firmware_pdos(PianoChargeContract *c, in
     c->pdo_fallback = (uint8_t)(allow != 0);
     if (!allow) { c->offer_n = c->offer_misses = c->offer_canon = 0; }
 }
-static inline void piano_contract_allow_canon(PianoChargeContract *c, int allow) {
-    c->pdo_canon = (uint8_t)(allow != 0);
-    if (!allow && c->offer_canon) { c->offer_n = c->offer_misses = c->offer_canon = 0; }
-}
 static inline void piano_contract_drop_offer(PianoChargeContract *c) {
     if (c->offer_n && c->offer_withdrawals < 255) ++c->offer_withdrawals;
     c->offer_n = c->offer_misses = c->offer_canon = 0;
     if (c->valid && c->pdo_origin == PIANO_CONTRACT_PDO_FIRMWARE) c->wanted = 1;
+}
+/* piano-power-pdo-canon / machdep.piano_power_pdo_canon. Turning it off withdraws an offer it took (a fresh status then
+ * publishes without it), as a missing list does. */
+static inline void piano_contract_allow_canon(PianoChargeContract *c, int allow) {
+    c->pdo_canon = (uint8_t)(allow != 0);
+    if (!allow && c->offer_canon) piano_contract_drop_offer(c);
 }
 /* Once per finished charger-firmware cycle: ready = this cycle read the
  * source list and PD state SNK_Ready. A new or changed list replaces the
