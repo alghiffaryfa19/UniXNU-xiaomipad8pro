@@ -3157,6 +3157,64 @@ static void testRtc()
   CHECK(!r.ok && r.rtc.apid < 0);
 }
 
+// The SDAM offset cell follows the clock (PmicRtcStore.h, RtcReadout.h rtcCellToStore). The numbers of 2026-11-30: the count
+// restarted at the battery drain of 11-23 18:00, the cell reads 0, the ESP's piano-rtc-offset was measured on 11-11.
+static void testRtcStore()
+{
+  const uint32_t count = 542607u, arg = 1794397906u, real = 1795969272u;   // real: 2026-11-29 16:21:12 UTC, the 360 s report
+  piano_rtc_date d;
+  piano_rtc_civil(piano_rtc_utc(count, arg), &d);
+  CHECK(d.year == 2026 && d.month == 11 && d.day == 17);                        // what the boot started at: 12 days early
+  CHECK(real - piano_rtc_utc(count, arg) == 1028759u);                          // timed's step: adjust 1028760.26 s
+  // the step to the real time: the cell to store; the next boot (k27 0060 from the cell) 600 s on starts right
+  uint32_t cell = 0;
+  CHECK(piano_rtc_store_wanted(real, 0, count, &cell) == 1 && cell == real - count);
+  CHECK(piano_rtc_utc(count + 600u, cell) == real + 600u && piano_rtc_plausible(piano_rtc_utc(count + 600u, cell)));
+  // the stale calendar before the step (dated by the argument) is stored too: harmless, the step replaces it
+  uint32_t w = 0;
+  CHECK(piano_rtc_store_wanted(piano_rtc_utc(count, arg), 0, count, &w) == 1 && w == arg);
+  CHECK(piano_rtc_store_wanted(real, arg, count, &w) == 1 && w == cell);
+  // within 1 s of count + cell: nothing; 2 s either way (a set, or the crystals' drift): written; a clock at no date: never
+  w = 9u;
+  CHECK(piano_rtc_store_wanted(real, cell, count, &w) == 0 && w == 9u);
+  CHECK(piano_rtc_store_wanted(real + 1u, cell, count, &w) == 0);
+  CHECK(piano_rtc_store_wanted(real - 1u, cell, count, &w) == 0);
+  CHECK(piano_rtc_store_wanted(real + 2u, cell, count, &w) == 1 && w == cell + 2u);
+  CHECK(piano_rtc_store_wanted(real - 2u, cell, count, &w) == 1 && w == cell - 2u);
+  w = 9u;
+  CHECK(piano_rtc_store_wanted(0, cell, count, &w) == 0 && w == 9u);                 // the calendar before settime.sh/timed
+  CHECK(piano_rtc_store_wanted(85u, 0, 80u, &w) == 0);                               // 1970 + uptime
+  CHECK(piano_rtc_store_wanted(PIANO_RTC_UTC_MIN - 1u, cell, count, &w) == 0);
+  CHECK(piano_rtc_store_wanted(PIANO_RTC_UTC_MAX, cell, count, &w) == 0);
+  CHECK(piano_rtc_store_wanted(0x100000000ull + real, cell, count, &w) == 0);         // not truncated into a date
+  // a count ahead of UTC (an offset "below zero", modulo 2^32) round-trips
+  CHECK(piano_rtc_store_wanted(real, 0, 0xfff00000u, &w) == 1 && piano_rtc_utc(0xfff00000u, w) == real);
+  // the decision over a reading
+  RtcReading r;
+  r.ok = r.enabled = r.sdamOk = true;
+  r.sdam.apid = 586;
+  r.sdam.owner = 0;
+  r.count = count;
+  r.sdamOffset = 0;
+  RtcCellStore s = rtcCellToStore(r, real, true);
+  CHECK(s.write && s.cell == real - count && !*s.why);
+  CHECK(!rtcCellToStore(r, real, false).write && strcmp(rtcCellToStore(r, real, false).why, "piano-rtc-store=0") == 0);
+  r.sdamOffset = real - count;
+  s = rtcCellToStore(r, real + 1u, true);
+  CHECK(!s.write && !*s.why);                                                      // already right
+  r.sdam.owner = 4;
+  CHECK(!rtcCellToStore(r, real + 100u, true).write && strstr(rtcCellToStore(r, real + 100u, true).why, "EE 0"));
+  r.sdam.owner = 0;
+  r.sdamOk = false;
+  CHECK(!rtcCellToStore(r, real + 100u, true).write);                              // an unread cell is never overwritten blind
+  r.sdamOk = true;
+  r.enabled = false;
+  CHECK(!rtcCellToStore(r, real + 100u, true).write);                              // a stopped counter
+  r.enabled = true;
+  r.sdam.apid = -1;
+  CHECK(!rtcCellToStore(r, real + 100u, true).write);
+}
+
 static void testBuckQueueCancellation()
 {
   PianoMca m; piano_mca_init(&m, 1, 1);
@@ -3196,6 +3254,7 @@ static void testBuckQueueCancellation()
 int main()
 {
   testRtc();
+  testRtcStore();
   testCharger();
   testWdog();
   testChgEn();

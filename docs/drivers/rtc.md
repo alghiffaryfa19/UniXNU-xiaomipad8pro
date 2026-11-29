@@ -20,6 +20,22 @@ Status 2026-11-11: built offline and host-tested; the kernel (K27_VARIANT=native
   current kernel too. Those lines plus the Mac's arrival times give N
   (`tooling/native/rtc-offset.py`).
 
+## 0b. 2026-11-30: the count restarts when the battery drains; the SDAM cell now follows the clock
+
+The battery drained completely on 2026-11-23 18:00 and the RTC count restarted from 0 (994232 on 11-23 00:04, 15907 on 11-23 14:06
+UTC; every PianoPower `rtc:` line in the run logs since 11-12 dates count 0 at 11-11 ~11:5x before and at 11-23 09:4x UTC after).
+The ESP's fixed `piano-rtc-offset=1794397906` (measured 11-11) then started every boot 12 days early (2026-11-30: `rtc: 542607
+(2026-11-17 18:35:13 UTC, offset 1794397906 from piano-rtc-offset)`; timed's `settimeofday` stepped the clock by 1028760 s at uptime
+74 s). RTC_RW is owned by EE 4 (`RTC_RW APID 51 (owner EE 4)`), so the count cannot be set from here; the SDAM (APID 586) is EE 0's
+and its offset cell read 0. So PianoPower now keeps the cell (`keepRtcCell`, `PmicRtcStore.h`, Linux's rtc-pm8xxx rule without
+allow-set-time, read as the specification only): when the calendar is a date and differs from count + cell by 2 s or more (a clock
+set, timed's step, crystal drift), it writes cell = calendar - count under the SPMI lock and reads it back (`rtc: the clock (...) is
+not count C + the SDAM cell X: cell -> Y, reads back Y`). With the ESP built with `--rtc-offset sdam` (piano-rtc=1, no
+piano-rtc-offset), k27 0060 dates the next boot from the cell, also after a count restart once one network step has been stored. A
+drained battery clears the cell too (it read 0): that boot falls back to `droidvm-utc` until timed. `piano-rtc-store=0`: never
+written. A kernel-side store in `PESetUTCTimeOfDay` was built and discarded: it would write outside the shared SPMI lock
+(docs/spmi-lock.md, "Outside it").
+
 ## 1. Purpose and gate
 
 A wall clock that survives reboots (the login window showed 7:55 for hours). No milestone depends on it, but TLS, Keychain, file
@@ -81,6 +97,7 @@ time zone. `PESetUTCTimeOfDay` stays the platform's no-op: a time set in macOS l
 | `piano-rtc-offset=N` | absent: the SDAM cell 0x72 | the offset (UTC - count, mod 2^32), for the kernel and PianoPower's readout |
 | `piano-power=1` | 0 | PianoPower level 1, which logs the RTC lines |
 | `piano-power-period=S` | 30 | report (and RTC line) interval; 5 for the measurement |
+| `piano-rtc-store=0` | 1 | PianoPower writes the SDAM offset cell when the clock and count + cell differ by 2 s or more (§0b); 0: never |
 
 ## 7. Components
 

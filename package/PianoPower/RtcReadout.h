@@ -6,6 +6,7 @@
 #define PIANO_POWER_RTC_READOUT_H
 #include "SpmiObserver.h"
 #include "PmicRtc.h"
+#include "PmicRtcStore.h"
 
 namespace pianopower {
 
@@ -96,6 +97,25 @@ inline RtcReading readRtc(const Io &io, const Arbiter &a, bool hasArg, uint32_t 
     r.dated = piano_rtc_plausible(r.utc) != 0;
   }
   return r;
+}
+
+// The SDAM cell follows the clock (PmicRtcStore.h, docs/drivers/rtc.md §10): what PianoPower writes after a reading r with the
+// calendar at calendarSec. write = false with why empty: the cell already dates the count right (nothing to do).
+struct RtcCellStore {
+  bool write = false;
+  uint32_t cell = 0;       // the value to write
+  const char *why = "";    // why not, when not
+};
+
+inline RtcCellStore rtcCellToStore(const RtcReading &r, uint64_t calendarSec, bool enabled)
+{
+  RtcCellStore s;
+  if (!enabled) s.why = "piano-rtc-store=0";
+  else if (!r.ok || !r.enabled) s.why = "the RTC count is not read or stopped";
+  else if (r.sdam.apid < 0 || !r.sdamOk) s.why = "the SDAM cell does not read";
+  else if (r.sdam.owner != 0) s.why = "the SDAM is not owned by EE 0";
+  else s.write = piano_rtc_store_wanted(calendarSec, r.sdamOffset, r.count, &s.cell) != 0;
+  return s;
 }
 
 }  // namespace pianopower
