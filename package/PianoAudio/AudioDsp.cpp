@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio level 2: the DSP link over PianoPower's client contract (package/include/PianoAdspContract.h, docs/drivers/charging.md
 // section 9). The channel "adsp_apps" is registered (the DSP opens it: we answer; 20 receive intents of 512 bytes, the DT's
 // qcom,intents), PianoPower's health is watched through AudioDspLink.h's guard, and one question goes to the DSP's graph manager:
@@ -51,6 +51,13 @@ uint32_t nowMs()
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return uint32_t(ns / 1000000);
+}
+
+uint64_t nowUs(void *)
+{
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000u;
 }
 
 void observe(AdgObservation &o, const PianoAdspHealth &h)
@@ -183,7 +190,7 @@ uint64_t gIoDropped;
 bool gIoWarm;
 uint32_t gTickMaxUs, gSliceMaxUs;
 uint32_t gPmRequest, gPmAck, gPmSleep, gPmGeneration;
-int gPmResult, gPmFailed;
+int gPmResult, gPmFailed, gPmOwnerReady;
 
 uint32_t gMicHalReportAt, gMicHalControls;
 
@@ -217,13 +224,19 @@ void liveWake()
     IOLockUnlock(gWakeLock);
 }
 
-void liveSleep(uint32_t ms)
+void liveSleep(uint32_t ms, uint64_t from)
 {
     IOLockLock(gWakeLock);
     if (!gWake) {
         uint64_t deadline;
-        clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-        IOLockSleepDeadline(gWakeLock, &gWake, deadline, THREAD_UNINT);
+        if (from) {
+            nanoseconds_to_absolutetime(uint64_t(ms) * kMillisecondScale, &deadline);
+            deadline += from;
+        } else {
+            clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+        }
+        if (!from || deadline > mach_absolute_time())
+            IOLockSleepDeadline(gWakeLock, &gWake, deadline, THREAD_UNINT);
     }
     gWake = false;
     IOLockUnlock(gWakeLock);
@@ -265,12 +278,12 @@ uint32_t dspPlay(void *, const int16_t *stereo, uint32_t frames)
     if (wake) liveWake();
     return n;
 }
-uint32_t dspCapture(void *, int16_t *mono, uint32_t frames)
+uint32_t dspCapture(void *, int16_t *frames, uint32_t frames_count, uint32_t channels)
 {
     const bool first = !gShared->input_hal.first_delivery;
-    const uint32_t n = audio_live_capture(gShared, mono, frames);
+    const uint32_t n = audio_live_capture(gShared, frames, frames_count, channels);
     const uint32_t now = nowMs(), controls = __atomic_load_n(&gShared->input_controls, __ATOMIC_ACQUIRE);
-    if (first && n) piano_audio_log("mic HAL first: run %u host-ms %u frames %u", gShared->input_runs, now, n);
+    if (first && n) piano_audio_log("mic HAL first: run %u host-ms %u frames %u ch %u", gShared->input_runs, now, n, channels);
     if (now - gMicHalReportAt >= 1000 || controls != gMicHalControls) {
         micHalReport(controls != gMicHalControls ? "control" : "tick");
         gMicHalReportAt = now; gMicHalControls = controls;
@@ -397,7 +410,9 @@ int spkLive(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 // MIPLAY (AudioSpkProt.h): machdep.piano_audio_miplay asks for the Dolby/MiSound subgraph inside the protection plan from its next start
 // (0 off; 1 or 2 the perf mode; +4 the DAP's pregain follows the master volume; +16 x (r + 1) the rotation r); a new request also clears a
-// MIPLAY fallback of this boot. Its state is in machdep.piano_audio_spk_state ("miplay ...").
+// MIPLAY fallback of this boot. Its state is in machdep.piano_audio_spk_state ("miplay ..."). Its rotation field alone is writable by
+// user sessions through machdep.piano_audio_miplay_rot below (miplayRotControl: 0..3 only, the perf and pregain bits kept, MIPLAY never
+// turned on), which the rotation agent writes.
 struct sysctl_oid gMiplayOid;
 int miplayControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
@@ -408,6 +423,25 @@ int miplayControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
     if (value && !gLive->mip_ready) return ENOENT;   // its private file is missing or mismatched (the log says which)
     if (audio_live_miplay_select(gShared, value)) return EINVAL;
     piano_audio_log("PianoMiplayV1: request %d (taken at the next start of the protection plan)", value);
+    liveWake();
+    return 0;
+}
+// The rotation-only write for user sessions (piano-rotated's LaunchAgent runs under the logged-in user's UID, without root):
+// machdep.piano_audio_miplay_rot (CTLFLAG_ANYBODY) takes a rotation 0..3, replaces the +16 x (r + 1) field of the request in
+// force (its perf and pregain bits kept) and never turns MIPLAY on (request 0 in force: EPERM); the full MIPLAY request
+// (machdep.piano_audio_miplay above) stays root-only. Read: the rotation in force (spk_miplay_rotation: Android's 1 while the
+// field is empty), -1 while MIPLAY is off. A rotation the request in force already decodes to writes nothing.
+struct sysctl_oid gMiplayRotOid;
+int miplayRotControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    if (!gLive || !gShared) return ENXIO;
+    const int current = __atomic_load_n(&gShared->miplay, __ATOMIC_ACQUIRE);
+    int value = current > 0 ? int(spk_miplay_rotation(uint32_t(current))) : -1;
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    const int rc = audio_live_miplay_rotation_select(gShared, value);
+    if (rc) return rc;
+    piano_audio_log("PianoMiplayRotV1: rotation %d (request %d in force, at the next start of the protection plan)", value, current);
     liveWake();
     return 0;
 }
@@ -435,6 +469,14 @@ void registerSpk()
     gMiplayOid.oid_descr = "MIPLAY (Dolby) inside speaker protection from its next start: 0 off, 1/2 perf mode, +4 pregain tracked, +16(r+1) rotation r";
     gMiplayOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gMiplayOid);
+    bzero(&gMiplayRotOid, sizeof gMiplayRotOid);
+    gMiplayRotOid.oid_parent = &sysctl__machdep_children; gMiplayRotOid.oid_number = OID_AUTO;
+    gMiplayRotOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gMiplayRotOid.oid_name = "piano_audio_miplay_rot"; gMiplayRotOid.oid_handler = miplayRotControl;
+    gMiplayRotOid.oid_fmt = "I";
+    gMiplayRotOid.oid_descr = "MIPLAY's rotation only (user-writable): 0..3 from the next start; read the rotation in force (-1 off)";
+    gMiplayRotOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gMiplayRotOid);
     if (!gLive->cfg.spk_probe || gLive->cfg.level < 9) return;
     publishSpkLive();
     bzero(&gSpkLiveOid, sizeof gSpkLiveOid);
@@ -503,6 +545,91 @@ void registerAge()
     gAgeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gAgeOid);
 }
+// mic-dual1 (the gap-audio-mic study's feature 1, the Ubuntu UCM "Mic" pair; default on since mic-array1, 2026-12-02 —
+// piano-audio-mic-dual=0 is the rollback): machdep.piano_audio_mic_dual 1 = the capture ring carries VA DEC0 (DMIC0,
+// side-top) and DEC1 (DMIC2, side-bottom) as two channels and the Mic device publishes a 2-channel input stream (latched at
+// its next HAL reconnect), 0 = the mono mix in both channels. Same decimators, clocks, pins, gain and 150 Hz HPF as the mono
+// path; the tap ("Mic (noise reduced)") carries the interleaved pair for the plug-in's two-mic suppressor.
+struct sysctl_oid gMicDualOid;
+int micDualControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    if (!gLive || !gShared) return ENXIO;
+    int value = __atomic_load_n(&gShared->mic_dual, __ATOMIC_ACQUIRE);
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (audio_live_mic_dual_select(gShared, value)) return EINVAL;
+    piano_audio_log("mic-dual1: request %d (%s from the next capture period; the Mic device publishes it at its next HAL reconnect)", value,
+                    value ? "DEC0 + DEC1 stereo" : "the mono mix");
+    return 0;
+}
+void registerMicDual()
+{
+    bzero(&gMicDualOid, sizeof gMicDualOid);
+    gMicDualOid.oid_parent = &sysctl__machdep_children; gMicDualOid.oid_number = OID_AUTO;
+    gMicDualOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gMicDualOid.oid_name = "piano_audio_mic_dual"; gMicDualOid.oid_handler = micDualControl;
+    gMicDualOid.oid_fmt = "I";
+    gMicDualOid.oid_descr = "mic-dual1: 1 = 2-channel Mic (DEC0 DMIC0 + DEC1 DMIC2, default), 0 = the mono mix";
+    gMicDualOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gMicDualOid);
+}
+// mic-quad1 (piano-audio-mic-quad, default 0 = today's VA path byte for byte): machdep.piano_audio_mic_quad 1 asks for the
+// Android-parity quad capture from the NEXT Mic start (the TX macro's DEC0..3 <- DMIC0/2/4/6 on the RXTX TX0, four-channel
+// ring/tap/HAL input; the Mic device publishes it at its next HAL reconnect), 0 the VA path. machdep.piano_audio_mic_dual's
+// layout stays as it is while quad runs (the quad wins); mic-ns1's Endfire device-pp is refused for quad starts.
+struct sysctl_oid gMicQuadOid;
+int micQuadControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    if (!gLive || !gShared) return ENXIO;
+    int value = __atomic_load_n(&gShared->mic_quad, __ATOMIC_ACQUIRE);
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (audio_live_mic_quad_select(gShared, value) || pianoaudio::boardSetMicQuad(value)) return EINVAL;
+    piano_audio_log("mic-quad1: request %d (%s from the next Mic start; the Mic device publishes it at its next HAL reconnect)", value,
+                    value ? "the TX macro's quad DEC0..3 <- DMIC0/2/4/6" : "the VA path");
+    liveWake();
+    return 0;
+}
+void registerMicQuad()
+{
+    bzero(&gMicQuadOid, sizeof gMicQuadOid);
+    gMicQuadOid.oid_parent = &sysctl__machdep_children; gMicQuadOid.oid_number = OID_AUTO;
+    gMicQuadOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gMicQuadOid.oid_name = "piano_audio_mic_quad"; gMicQuadOid.oid_handler = micQuadControl;
+    gMicQuadOid.oid_fmt = "I";
+    gMicQuadOid.oid_descr = "mic-quad1: 1 = 4-channel Mic on the TX macro (DEC0..3 <- DMIC0/2/4/6) from the next Mic start, 0 = the VA path";
+    gMicQuadOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gMicQuadOid);
+}
+// mic-ns1 (AudioMicNs.h; piano-audio-mic-ns, default 0 = the capture plan as without it): machdep.piano_audio_mic_ns 1 asks for
+// the stock Endfire device-pp 0xb000003c inside the capture plan from the NEXT Mic start (0 = the direct passthrough; a new
+// request also clears a device-pp fallback of this boot). 1 while its private file is missing or mismatched: ENOENT (the log
+// says which). A device-pp error at a start never leaves the Mic dead: that start falls back to the passthrough plan.
+struct sysctl_oid gMicNsOid;
+int micNsControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    if (!gLive || !gShared) return ENXIO;
+    int value = __atomic_load_n(&gShared->mic_ns, __ATOMIC_ACQUIRE);
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value && !gLive->ns_ready) return ENOENT;   // the private file is missing or mismatched (the log says which)
+    if (audio_live_mic_ns_select(gShared, value)) return EINVAL;
+    piano_audio_log("mic-ns1: request %d (%s from the next Mic start)", value,
+                    value ? "the Endfire device-pp" : "the direct passthrough");
+    liveWake();
+    return 0;
+}
+void registerMicNs()
+{
+    bzero(&gMicNsOid, sizeof gMicNsOid);
+    gMicNsOid.oid_parent = &sysctl__machdep_children; gMicNsOid.oid_number = OID_AUTO;
+    gMicNsOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gMicNsOid.oid_name = "piano_audio_mic_ns"; gMicNsOid.oid_handler = micNsControl;
+    gMicNsOid.oid_fmt = "I";
+    gMicNsOid.oid_descr = "mic-ns1: 1 = the ADSP Endfire device-pp in the capture plan from the next Mic start, 0 = passthrough";
+    gMicNsOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gMicNsOid);
+}
 void registerGain()
 {
     bzero(&gGainOid, sizeof gGainOid);
@@ -512,6 +639,70 @@ void registerGain()
     gGainOid.oid_fmt = "I"; gGainOid.oid_descr = "Daily FS19xx request: 192, 231, or 243 (applied only under speaker protection, else 231); aud-gain231-v1";
     gGainOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gGainOid);
+}
+// vol-floor1 (AudioLive.h audio_volume_floor_select): machdep.piano_audio_vol_floor_db chooses the master volume's floor in dB
+// (-36..-72; the boot argument piano-audio-vol-floor-db carries the magnitude, default -60). The curve, the devices' published
+// dB map and the MIPLAY pregain follow at once; the Speaker's current volume is re-applied through its ramp.
+struct sysctl_oid gVolFloorOid;
+int volFloorControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = audio_volume_floor_db();
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (audio_volume_floor_select(value)) return EINVAL;
+    piano_audio_log("vol-floor1: floor %d dB (curve, published map and pregain rebuilt; the current volume re-applied)",
+                    audio_volume_floor_db());
+    piano_audio_device_reapply_volume();
+    return 0;
+}
+void registerFloor()
+{
+    bzero(&gVolFloorOid, sizeof gVolFloorOid);
+    gVolFloorOid.oid_parent = &sysctl__machdep_children; gVolFloorOid.oid_number = OID_AUTO;
+    gVolFloorOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gVolFloorOid.oid_name = "piano_audio_vol_floor_db"; gVolFloorOid.oid_handler = volFloorControl;
+    gVolFloorOid.oid_fmt = "I"; gVolFloorOid.oid_descr = "vol-floor1: master volume floor dB, -36..-72 (piano-audio-vol-floor-db; 50% stays -9 dB)";
+    gVolFloorOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gVolFloorOid);
+}
+// mic-gain1 (piano-audio-mic-gain-rt=1 only; without it neither oid exists): machdep.piano_audio_mic_gain = G (1..124 on the
+// UCM scale, 84 = 0 dB, 124 = +40 dB; 0 = the boot's piano-audio-mic-gain) for the NEXT Mic start (the VA bring-up), so one boot
+// can compare the decimators' headroom against the speakers' echo; machdep.piano_audio_mic_gain_state reads what was applied.
+struct sysctl_oid gMicGainOid, gMicGainStateOid;
+int micGainControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    if (!gLive || !gLive->cfg.mic) return ENXIO;
+    int value = int(pianoaudio::boardMicGainRequest());
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    if (value < 0 || pianoaudio::boardSetMicGain(uint32_t(value))) return EINVAL;
+    piano_audio_log("mic-gain1: request %d (from the next Mic start)", value);
+    return 0;
+}
+int micGainState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    char line[96];
+    pianoaudio::boardMicGainState(line, sizeof line);
+    return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+void registerMicGain()
+{
+    bzero(&gMicGainOid, sizeof gMicGainOid);
+    gMicGainOid.oid_parent = &sysctl__machdep_children; gMicGainOid.oid_number = OID_AUTO;
+    gMicGainOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gMicGainOid.oid_name = "piano_audio_mic_gain"; gMicGainOid.oid_handler = micGainControl;
+    gMicGainOid.oid_fmt = "I"; gMicGainOid.oid_descr = "mic-gain1: VA decimator gain for the next Mic start (1..124, 84 = 0 dB; 0 = boot)";
+    gMicGainOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gMicGainOid);
+    bzero(&gMicGainStateOid, sizeof gMicGainStateOid);
+    gMicGainStateOid.oid_parent = &sysctl__machdep_children; gMicGainStateOid.oid_number = OID_AUTO;
+    gMicGainStateOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gMicGainStateOid.oid_name = "piano_audio_mic_gain_state"; gMicGainStateOid.oid_handler = micGainState;
+    gMicGainStateOid.oid_fmt = "A"; gMicGainStateOid.oid_descr = "mic-gain1: boot, request and applied VA decimator gain";
+    gMicGainStateOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gMicGainStateOid);
 }
 // Route writes are requests only. The worker publishes applied settings and
 // the stopped boundary. The raw window's arm and copy share a user-side lock;
@@ -634,16 +825,23 @@ void liveRun(const PianoAudioLevelArgs *a)
     if (a->liveIdleMs) lc.idle_ms = a->liveIdleMs;
     lc.mic_route = a->micRoute;
     lc.mic_diag = a->micRouteDiag;
+    lc.mic_ns = int(a->micNs);   // mic-ns1: 0 keeps the capture plan the direct passthrough (AudioMicNs.h; machdep.piano_audio_mic_ns)
     lc.mic_route_apply = pianoaudio::boardSetMicRoute;
     lc.spk_prot = int(a->spk);   // 0, or the round-2 mask (AudioSpkProt.h SPK_VAR_*), checked by PianoAudio.cpp and AudioLive
     lc.age_old = int(a->ageOld);   // duplex-age1 A/B control
     lc.miplay = int(a->miplay);   // MIPLAY: 0, or AudioSpkProt.h's request (checked by PianoAudio.cpp and AudioLive)
     lc.spk_probe = int(a->spkProbe);   // spk-probe1: 0 ignores machdep.piano_audio_spk_probe, 1 takes it
     lc.duplex_hold = int(a->duplexHold);   // duplex-hold1: 0, 1 or 3 (checked by PianoAudio.cpp and AudioLive)
+    lc.async_amps = int(a->asyncAmps);
+    lc.mic_late_recovery = int(a->micLateRecovery);   // mic-late1: 0 keeps the per-boot Mic late-stop latch as it was
     static AudioLiveSpk *spkState;   // kept for the boot, as gLive
     if (!spkState) spkState = IOMallocType(AudioLiveSpk);
     if (spkState) bzero(spkState, sizeof *spkState);
     lc.spk_state = spkState;
+    static MicNsState *nsState;      // mic-ns1's state, kept for the boot (AudioLive.h MicNsState)
+    if (!nsState) nsState = IOMallocType(MicNsState);
+    if (nsState) bzero(nsState, sizeof *nsState);
+    lc.mic_ns_state = nsState;
     gLive = IOMallocType(AudioLive);
     if (!gLive || audio_live_init(gLive, &lc, &gSession, gShared)) {
         piano_audio_log("live: levels 8-10 not run: %s", gLive ? "the session did not hand the hardware over" : "no memory");
@@ -655,9 +853,11 @@ void liveRun(const PianoAudioLevelArgs *a)
     if (gLive->ledger) {bzero(gLive->ledger,sizeof(AudioLedger)); registerLedger();}
     else {piano_audio_log("sleep-contract1: ledger allocation failed; readiness gate held"); return;}
     if (lc.level >= 9) registerGain();
+    registerFloor();
     registerSpk();
     registerAge();
-    if (lc.mic) {registerMicRoute(); registerHold();}
+    if (lc.mic) {registerMicRoute(); registerHold(); registerMicDual(); registerMicNs(); registerMicQuad();}
+    if (lc.mic && a->micGainRt) {registerMicGain(); piano_audio_log("mic-gain1: machdep.piano_audio_mic_gain registered (piano-audio-mic-gain-rt=1)");}
     // The microphone tap for "Mic (noise reduced)" (AudioTap.h, MIC-NS section 8): published once the capture path can run.
     if (lc.mic && a->tap) {
         const int tap = piano_audio_tap_publish(gShared, liveWake);
@@ -666,6 +866,7 @@ void liveRun(const PianoAudioLevelArgs *a)
     } else if (lc.mic) {
         piano_audio_log("tap1: off (piano-audio-tap=0)");
     }
+    __atomic_store_n(&gPmOwnerReady, 1, __ATOMIC_RELEASE);
     piano_audio_power_ready();
     uint32_t handled=0;
     uint8_t in[AUDIO_INBOX_BYTES];
@@ -674,6 +875,8 @@ void liveRun(const PianoAudioLevelArgs *a)
     char line[300] = "", last[300] = "";
     uint32_t lastWord = ~0u, registryAt = 0;
     while (!gLive->finished) {
+        const uint64_t loopStart = mach_absolute_time();
+        const bool ampPending = gLive->splan.seq.local_pending || gLive->amp_transition.phase;
         const uint32_t now = nowMs();
         bzero(&h,sizeof h); piano_adsp_health(&h); observe(o,h);
         const uint32_t request=__atomic_load_n(&gPmRequest,__ATOMIC_ACQUIRE);
@@ -694,7 +897,11 @@ void liveRun(const PianoAudioLevelArgs *a)
                 }
             } else if (!gLive->parked || gLive->guard->state==AdgOff) gLive->sleep_failed=1;
         }
-        for (uint32_t n; (n = audio_inbox_get(&gInbox, in, sizeof in)) != 0;) audio_live_receive(gLive, in, n, now);
+        for (unsigned i = 0; i < AUDIO_INBOX_SLOTS; ++i) {
+            const uint32_t n = audio_inbox_get(&gInbox, in, sizeof in);
+            if (!n) break;
+            audio_live_receive(gLive, in, n, now);
+        }
         const uint32_t slices = gLive->status_slices;
         const bool playing = gLive->unmuted;
         const uint64_t tickStart = mach_absolute_time();
@@ -723,8 +930,12 @@ void liveRun(const PianoAudioLevelArgs *a)
             registryAt = now;
         }
         if (!d) break;
-        liveSleep(gLive->sleeping && d>5 ? 5 : d);
+        // Count amp bus work against the poll interval while a local action
+        // is pending, so it cannot add another 5 ms to capture service.
+        const bool ampWork = ampPending || gLive->splan.seq.local_pending || gLive->amp_transition.phase;
+        liveSleep(piano_audio_owner_delay(d, gLive->sleeping, gLive->parked, request != handled), ampWork ? loopStart : 0);
     }
+    __atomic_store_n(&gPmOwnerReady, 0, __ATOMIC_RELEASE);
     liveSummary(*gLive, line, sizeof line);
     piano_audio_set_property("piano-audio-live", line);
     piano_audio_log("live: %s", line);
@@ -747,13 +958,14 @@ extern "C" void piano_audio_producer_trace(uint32_t frames, uint32_t late, uint6
 
 extern "C" int piano_audio_power_request(int sleep)
 {
-    if (!gLive || __atomic_load_n(&gPmFailed,__ATOMIC_ACQUIRE)) return -1;
+    if (!__atomic_load_n(&gPmOwnerReady, __ATOMIC_ACQUIRE) || __atomic_load_n(&gPmFailed, __ATOMIC_ACQUIRE)) return -1;
     __atomic_store_n(&gPmSleep,sleep?1u:0u,__ATOMIC_RELEASE);
     const uint32_t n=__atomic_add_fetch(&gPmRequest,1u,__ATOMIC_ACQ_REL);
     liveWake();
     const uint32_t start=nowMs();
     while (nowMs()-start<8000) {
         if (__atomic_load_n(&gPmAck,__ATOMIC_ACQUIRE)==n) return __atomic_load_n(&gPmResult,__ATOMIC_ACQUIRE);
+        if (!__atomic_load_n(&gPmOwnerReady, __ATOMIC_ACQUIRE)) return -1;
         IOSleep(10);
     }
     __atomic_store_n(&gPmFailed,1,__ATOMIC_RELEASE);
@@ -763,7 +975,14 @@ extern "C" int piano_audio_power_request(int sleep)
 
 extern "C" const PianoPcmTransport *piano_pcm_dsp(void) {return gShared ? &kDsp : nullptr;}
 
-extern "C" int piano_audio_live_prepare(uint32_t volume_percent)
+extern "C" int piano_audio_input_channels(void)
+{
+    AudioLiveShared *const sh = gShared;
+    if (sh && __atomic_load_n(&sh->mic_quad, __ATOMIC_ACQUIRE)) return 4;   // mic-quad1: the TX macro's quad surface
+    return sh && __atomic_load_n(&sh->mic_dual, __ATOMIC_ACQUIRE) ? 2 : 1;
+}
+
+extern "C" int piano_audio_live_prepare(uint32_t volume_percent, int mic_dual, int mic_quad)
 {
     if (gShared) return 0;
     gWakeLock = IOLockAlloc();
@@ -778,6 +997,8 @@ extern "C" int piano_audio_live_prepare(uint32_t volume_percent)
     bzero(out, AUDIO_LIVE_RING_BYTES);
     bzero(in, AUDIO_LIVE_MIC_RING_BYTES);
     audio_live_shared_init(sh, out, in, audio_volume_q15(volume_percent > 100 ? 100 : int(volume_percent)));
+    if (!mic_dual) (void)audio_live_mic_dual_select(sh, 0);   // mic-array1's explicit rollback: piano-audio-mic-dual=0 (or the bare token)
+    if (mic_quad) (void)audio_live_mic_quad_select(sh, 1);    // mic-quad1: piano-audio-mic-quad=1 (the ring geometry follows at the Mic start)
     gShared = sh;
     return 0;
 }
@@ -801,9 +1022,10 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
     c.tone_gain = a->toneGain;
     AudioSessionOps ops = {};
     ops.clock_ms = [](void *) -> uint32_t {return nowMs();};
+    ops.clock_us = nowUs;
     ops.log = sessionLog;
     ops.send = sessionSend;
-    const pianoaudio::BoardArgs b = {a->level, a->i2cSwap, a->i2cHalfUs, a->smmu, a->micRoute, a->micGain};
+    const pianoaudio::BoardArgs b = {a->level, a->i2cSwap, a->i2cHalfUs, a->smmu, a->micRoute, a->micGain, static_cast<uint32_t>(a->micQuad)};
     pianoaudio::boardSetup(ops, b);
     audio_session_init(&gSession, &c, &ops, c.dsp ? &gLink.guard : nullptr);
     // A budget well beyond what the levels need (level 6's silence and level 7's walk are seconds; every command is answered or

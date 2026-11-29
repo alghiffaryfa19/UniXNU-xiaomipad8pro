@@ -13,6 +13,12 @@ uint8_t audio_va_gain_register(unsigned gain)
     return (uint8_t)((int)gain - 84);
 }
 
+unsigned audio_va_gain_pick(unsigned boot_gain, unsigned request)
+{
+    if (request >= 1u && request <= AUDIO_VA_GAIN_MAX) return request;
+    return boot_gain >= 1u && boot_gain <= AUDIO_VA_GAIN_MAX ? boot_gain : AUDIO_VA_GAIN_DEFAULT;
+}
+
 /* A decimator powered up: its clock, the high-pass zero gate on, the 150 Hz cut-off asked for (a change request around it), the
  * gate off again, then its gain written once more (the gain takes effect only on a running decimator). */
 static void decimator_up(const AudioVaIo *io, unsigned d, uint8_t gain)

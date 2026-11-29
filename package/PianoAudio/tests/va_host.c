@@ -139,6 +139,10 @@ static void testGainAndPins(void)
 {
     CHECK(audio_va_gain_register(124) == 0x28 && audio_va_gain_register(84) == 0x00 && audio_va_gain_register(0) == 0xac);
     CHECK(audio_va_gain_register(200) == 0x28 && audio_va_gain_register(100) == 0x10);
+    /* mic-gain1: a run-time request wins, 0 / out of range keeps the boot's gain, an unset or bad boot gain the default */
+    CHECK(audio_va_gain_pick(0, 0) == AUDIO_VA_GAIN_DEFAULT && audio_va_gain_pick(200, 0) == AUDIO_VA_GAIN_DEFAULT);
+    CHECK(audio_va_gain_pick(104, 0) == 104 && audio_va_gain_pick(104, 125) == 104 && audio_va_gain_pick(0, 96) == 96);
+    CHECK(audio_va_gain_pick(124, 84) == 84 && audio_va_gain_pick(124, 1) == 1 && audio_va_gain_pick(124, 124) == 124);
     reset_model();
     CHECK(audio_va_on(&io, 100, -1, &rb) == 0 && m.reg[VA_TX_VOL(0) / 4] == 0x10 && m.reg[VA_TX_VOL(1) / 4] == 0x10);
 }

@@ -35,6 +35,9 @@ extern "C" {
 #define AUDIO_VA_GAIN_DEFAULT 124u
 #define AUDIO_VA_GAIN_MAX 124u
 uint8_t audio_va_gain_register(unsigned gain);
+/* mic-gain1: the gain a Mic start applies. A run-time request 1..124 (machdep.piano_audio_mic_gain, only with
+ * piano-audio-mic-gain-rt=1) wins; 0 or out of range falls back to the boot's piano-audio-mic-gain (1..124), else the default. */
+unsigned audio_va_gain_pick(unsigned boot_gain, unsigned request);
 
 typedef struct {
     void *ctx;

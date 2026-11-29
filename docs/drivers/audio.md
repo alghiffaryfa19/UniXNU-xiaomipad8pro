@@ -179,6 +179,8 @@ is selectable. The Mic still receives mono with the first 100 ms silenced.
 | `piano-audio-miplay=R` | 0 | levels 8-10, inside speaker protection only: the stock Dolby/MiSound MIPLAY subgraph between the stream and the speaker graph's MFC, with its private file (section 12.1). R: 0 off; 1 perf mode 1 (Android's), 2 perf mode 2; +4 the Dolby pregain follows the master volume (else fixed 0 dB); +16 x (r + 1) the rotation r (0..3; else Android's 1). Any MIPLAY error brings the speaker back on the protection plan without it. `machdep.piano_audio_miplay` (root) changes it from the next start of the protection plan; its state is in `machdep.piano_audio_spk_state` |
 | `piano-audio-duplex-hold=0\|1\|3` | 0 | level 10, an A/B switch for the duplex stutter (section 13): 1 holds the LPASS macro and digital codec votes, 3 also the VA (TX core) mclk, in a plan of their own from before the first path (speaker or Mic) starts until both are down; the Mic's plan then skips them. `machdep.piano_audio_duplex_hold` (root) changes it, taken when both paths are down and one starts. 0: unchanged |
 | `piano-audio-mic-gain=G` | 124 | level 10: the VA decimators' gain, Ubuntu's UCM control (0..124, 84 = 0 dB, 124 = +40 dB) |
+| `piano-audio-mic-gain-rt=1` | 0 | level 10, mic-gain1 (section 16): this exact token registers `machdep.piano_audio_mic_gain` (root writes G = 1..124 for the NEXT Mic start; 0 back to `piano-audio-mic-gain`) and `machdep.piano_audio_mic_gain_state` (`boot B request R applied A (+D dB) starts N`). A running capture keeps its gain. Without the token neither oid exists |
+| `piano-audio-mic-late-recovery=1` | 0 | level 10, mic-late1 (section 16): three late Mic periods (READ_DONE over 250 ms) latch the Mic OFF for the boot however far apart they are; with this exact token, 60 s of on-time READ_DONEs inside one capture run expire the counted stops (`live: mic: cleared N late stops after 60000 ms of clean capture`). Three inside one minute still latch it OFF |
 | `piano-audio-mic-route=-1\|0\|2\|4\|6` | -1 | level 10: DEC0 DMIC and mono source. -1 selects legacy DMIC0/DMIC2 mean. 4 selects the main/top mic. |
 | `piano-audio-mic-route-diag=0\|1` | 0 | Allow a root operator to arm one bounded stereo window before the mono selection. |
 | `piano-audio-smmu=0` | 1 | skip the SMMU stream scan (global page only); level 6 then leaves the SMMU alone (stream 0x1001 must bypass already) |
@@ -1036,3 +1038,21 @@ frequency and a tone in the control window each fail with their reason. Five WAV
 tests also check the `--save` writer and the argument errors, the `--tcc` and `--record` preflight on the Mac (exit 3, no device
 opened), and the `AVAudioEngine` graph in both topologies. That graph check is built with `-DPIANO_MIC_PROBE_DRY`: it prepares the
 units but never starts IO.
+
+### 16. Long-run switches: mic-late1 and mic-gain1 (2026-11-30; host-tested, not yet on the tablet)
+
+Both are default off and change nothing without their boot argument. Analysis and gates: the private H11 analysis of 2026-11-30.
+
+- **mic-late1** (`piano-audio-mic-late-recovery=1`). The speaker's per-boot late-stop latch was relaxed by `83497f40`/`61f27b02`
+  after it was shown to turn the speaker off for good after three late periods spread over hours. The Mic kept the same latch
+  (`mic_late_stops`, `AUDIO_LIVE_LATE_STOPS`): three late capture periods in one boot, at any spacing, and the Mic (and the tap of
+  "Mic (noise reduced)") stay silent until a reboot. With the switch, each on-time READ_DONE in a running capture adds to a credit
+  (reset at every capture start and by any late completion); 6,000 periods (60 s) expire the counted stops. Host test:
+  `testMicLateRecovery` (tests/live_host.c), with READs left unanswered by the DSP model (`drop_reads_from/until`): no switch, three
+  stops at 1.5 s, 4 s and 70 s latch the Mic OFF; with it the first two expire at about 64 s and the Mic still runs at 73.5 s; with
+  it, three stops inside 30 s still latch it OFF.
+- **mic-gain1** (`piano-audio-mic-gain-rt=1`). The decimators' gain was a boot argument only. Recordings of the tablet's own
+  playback at volume 50 (vpio3, mic-ns1/2/4/4b) clip at the default +40 dB in nearly every 10 ms block, which caps any echo
+  canceller. `machdep.piano_audio_mic_gain` lets one boot compare gains: the value is taken at the next VA bring-up (`vaMic`) through
+  `audio_va_gain_pick` (tests/va_host.c), logged as `mic-gain1: VA decimators at G (+D dB) gen N (request R, boot B)`.
+

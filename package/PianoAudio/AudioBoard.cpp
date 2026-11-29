@@ -377,6 +377,9 @@ void lpiLog(const char *event)
   }
 }
 
+// mic-gain1: written by the sysctl, read at each VA bring-up (the live worker); 32-bit atomics, no lock.
+uint32_t gMicGainRequest, gMicGainApplied, gMicGainStarts;
+
 int vaMic(void *, int on)
 {
   const int route = gArgs.micRoute;
@@ -408,7 +411,12 @@ int vaMic(void *, int on)
   }
   const unsigned pinErrors = audio_va_pin_apply(&kLpiIo, gLpiPins, gLpiState, gLpiCount);
   lpiLog("claim");
-  const unsigned gain = gArgs.micGain && gArgs.micGain <= AUDIO_VA_GAIN_MAX ? gArgs.micGain : AUDIO_VA_GAIN_DEFAULT;
+  const uint32_t request = __atomic_load_n(&gMicGainRequest, __ATOMIC_ACQUIRE);
+  const unsigned gain = audio_va_gain_pick(gArgs.micGain, request);
+  __atomic_store_n(&gMicGainApplied, gain, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&gMicGainStarts, 1u, __ATOMIC_ACQ_REL);
+  if (request) piano_audio_log("mic-gain1: VA decimators at %u (%+d dB) gen %u (request %u, boot %u)", gain, int(gain) - 84,
+                               gMicRouteGeneration, request, gArgs.micGain);
   const int result = pinErrors ? -1 : audio_va_on(&kVaIo, gain, route, &rb);
   if (result) {
     if (result < -1) vaRouteLog("failed-readback", route, rb, result);
@@ -650,6 +658,22 @@ uint32_t batteryUv(void *)
 }
 
 }  // namespace
+
+int boardSetMicGain(uint32_t gain)
+{
+  if (gain > AUDIO_VA_GAIN_MAX) return -1;
+  __atomic_store_n(&gMicGainRequest, gain, __ATOMIC_RELEASE);
+  return 0;
+}
+
+uint32_t boardMicGainRequest() {return __atomic_load_n(&gMicGainRequest, __ATOMIC_ACQUIRE);}
+
+void boardMicGainState(char *line, size_t size)
+{
+  const uint32_t applied = __atomic_load_n(&gMicGainApplied, __ATOMIC_ACQUIRE);
+  snprintf(line, size, "boot %u request %u applied %u (%+d dB) starts %u", audio_va_gain_pick(gArgs.micGain, 0),
+           boardMicGainRequest(), applied, applied ? int(applied) - 84 : 0, __atomic_load_n(&gMicGainStarts, __ATOMIC_ACQUIRE));
+}
 
 void boardSetup(AudioSessionOps &ops, const BoardArgs &args)
 {

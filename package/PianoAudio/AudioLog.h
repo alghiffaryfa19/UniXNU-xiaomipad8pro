@@ -25,6 +25,8 @@ struct PianoAudioLevelArgs {
   uint32_t miplay;                    // piano-audio-miplay: MIPLAY inside the protection plan (AudioSpkProt.h spk_miplay_valid; 0 off)
   uint32_t spkProbe;                  // piano-audio-spk-probe=1: machdep.piano_audio_spk_probe may start spk-probe1 (AudioLive.h audio_live_spk_probe)
   uint32_t tap;                       // piano-audio-tap: the microphone tap for "Mic (noise reduced)" at level 10 (AudioTap.h; default 1)
+  uint32_t micLateRecovery;           // piano-audio-mic-late-recovery=1: mic-late1, old Mic late stops expire after clean capture
+  uint32_t micGainRt;                 // piano-audio-mic-gain-rt=1: mic-gain1, machdep.piano_audio_mic_gain sets the next Mic start's gain
 };
 
 // Require an explicit =1 token. The last mention of the switch wins.
