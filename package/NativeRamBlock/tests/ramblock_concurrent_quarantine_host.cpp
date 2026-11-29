@@ -83,6 +83,7 @@ void clock_interval_to_deadline(uint32_t interval, unsigned scale, uint64_t *dea
 }
 void IODelay(unsigned us) { ticks += us; }
 bool hostInterruptMode() { return false; }
+bool hostIrqIssue(uint32_t) { return false; }   // native-ufs-irq off: the polling port
 unsigned hostCompletionCount(unsigned) { return 0; }
 void hostWaitCompletion(unsigned, unsigned, uint64_t) { IODelay(2); }
 uint64_t hostPerfNow() { return 0; }

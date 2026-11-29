@@ -56,6 +56,8 @@ static UfsSlot ufsSlot (unsigned index) { return gSlotGeom[index]; }
 // Completion waits (hostWaitCompletion, supplied by the port): between two polls of a command, a port with the controller's interrupt
 // sleeps until the interrupt sees this slot complete (or a short timeout) instead of spinning. `seen` is the slot's completion count
 // read before the doorbell was polled, so a completion between that poll and the sleep is not missed.
+// UniXNU-piano: hostIrqIssue (bit) (the port's; before each doorbell): true when the entry is to carry the I bit; it forgets the
+// entry's last announce. hostInterruptMode (): the handler acknowledges UTRCS (else hostIssue does, as always).
 struct HardwareTransferPort {
   const UfsSlot &slot;
   uint64_t deadline;
@@ -137,7 +139,10 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
     words[index] = 0;
   }
   // I (bit 24): the completion sets IS.UTRCS and raises the interrupt (UFSHCI UTRD dword 0; Linux ufshcd UTP_REQ_DESC_INT_CMD).
-  words[0] = 0x10000000U | (direction << 25) | (hostInterruptMode () ? 1U << 24 : 0U);
+  // UniXNU-piano: set whenever the port has the line attached (hostIrqIssue; never without native-ufs-irq=1), also while the live
+  // switch or a sleep has the mode off (IE masks the line then), so a command in flight when the mode comes back is announced.
+  const bool announced = hostIrqIssue (slot.bit);
+  words[0] = 0x10000000U | (direction << 25) | (announced ? 1U << 24 : 0U);
   words[2] = 0x0fU;
   words[4] = static_cast<uint32_t> (ucdPhys);
   words[5] = static_cast<uint32_t> (ucdPhys >> 32);
@@ -168,8 +173,15 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
   }
   if (!hostInterruptMode ()) hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence. With interrupts the handler does.
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
-  __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
-  hostWrite (0x58, slot.bit);
+  if (announced) {
+    // The doorbell first: the handler reads gOutstanding before the doorbell register, so it never takes a bit not yet rung for a
+    // finished command (CompletionIrq.h). The waiter polls its own bit after this in any case.
+    hostWrite (0x58, slot.bit);
+    __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+  } else {
+    __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+    hostWrite (0x58, slot.bit);
+  }
   hostPerfDepth (1);
   return kIOReturnSuccess;
 }

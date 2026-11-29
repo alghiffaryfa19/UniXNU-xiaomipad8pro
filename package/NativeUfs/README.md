@@ -34,10 +34,15 @@ line on this non-coherent stream. Region A holds slots 0 to 15 (slot 0 keeps the
 original layout), region B slots 16 to 31. The last slot serves the panic path;
 a full pool hands a freed slot to its oldest waiter.
 
-Completion uses the controller interrupt (GIC SPI 265) with UTRCE and the UTRD
-interrupt bit, as Linux ufshcd. The handler wakes the waiters of the commands
-whose doorbell bits cleared. A wait polls for its first 200 microseconds, then
-sleeps. Bring-up and the panic path poll.
+Completion is polled by default (a 2 microsecond spin per waiting command).
+With `native-ufs-irq=1` it uses the controller interrupt (GIC SPI 265) with
+UTRCE, the fatal status bits and the UTRD interrupt bit, as Linux ufshcd in
+legacy doorbell mode (`CompletionIrq.h`). The handler wakes the waiters of the
+commands whose doorbell bits cleared. A wait polls for its spin budget
+(`native-ufs-irq-spin=US`, default 200), then sleeps until its entry is
+announced or a timeout of 1 to 8 ms; it always rechecks its own doorbell bit
+and status, so a lost interrupt costs time and never a command. Bring-up, the
+panic path, a system sleep's link commands and a caller that cannot block poll.
 
 Page-aligned buffers are read and written by DMA straight into their pages
 through a PRDT of up to 64 entries and 1 MiB per command; other buffers use the
@@ -72,7 +77,13 @@ ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 nativ
   (`NATIVE_UFS_SM8750=1`), the 1 MiB apps-SMMU window and the TLB sync after the stream bypass (as the SM8750 UniXNU ports).
 - Root partition `UFS_ROOT_PARTITION` = `linux_rootfs` (SHNGROOT manifest, `tooling/native/make-root-manifest.py`).
 - Development build: no `NATIVE_VERIFIED_BLOCK` (windows published read-only without owner-signed block policies).
-- `NATIVE_UFS_POLL_ONLY=1`: k27's ArmCpu has no `armcpu_spi_attach`; completion by polling.
+- Completion interrupt (opt-in, off by default): `native-ufs-irq=1` attaches SPI 265 through the kernel's `armcpu_spi_attach`
+  (`package/common/PianoIrq.h`'s `SpiLine`; this kernel has no mask call, so the source is masked with IE and a storm at the
+  distributor) and proves it with one TEST UNIT READY; refused or unproven, completion stays polled. Live: `machdep.native_ufs_irq`
+  (0/1), `machdep.native_ufs_irq_spin` (microseconds), `machdep.native_ufs_irq_stats` (interrupts, completions per interrupt,
+  sleeps and slept time, wake latency, misses). Eight lost interrupts in a row, a storm or a fatal status switch back to polling.
+  MCQ is not used (no ITS in ArmCpu, and it needs a controller re-initialisation the takeover does not do).
+  Host tests: `tests/CompletionIrq.cpp` (the model), `tests/CompletionIrqRace.cpp` (threads, also under TSan).
 - `gScratch` allocated at start (the KC has no gap for a 128 KiB `__bss`).
 - Power (`RootPower.h`, opt-in): `native-ufs-suspend=1` puts the link into Hibern8 for a system sleep and undoes everything on any
   failure; `native-ufs-ahit=MS` the controller's auto-hibernate at run time. [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §12.

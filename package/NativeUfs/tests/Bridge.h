@@ -60,10 +60,21 @@ static IOReturn recordTransport (IOReturn result, uint32_t ocs)
   gRootDiagnostic.ocs = ocs;
   return result;
 }
+#ifdef UFS_TEST_IRQ_PORT
+// tests/CompletionIrq.cpp: the port of native-ufs-irq=1 (CompletionIrq.h), defined by the test after RootCommands.h.
+static uint32_t hostCompletionCount (unsigned slot);
+static bool hostInterruptMode ();
+static bool hostIrqIssue (uint32_t bit);
+static void hostIrqQuiesce (bool quiesce);
+static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started);
+#else
 // Polling port: no completion interrupt.
 static uint32_t hostCompletionCount (unsigned) { return 0; }
 static bool hostInterruptMode () { return false; }
+static bool hostIrqIssue (uint32_t) { return false; }
+static void hostIrqQuiesce (bool) {}
 static void hostWaitCompletion (unsigned, uint32_t, uint64_t) { IODelay (2); }
+#endif
 // Map a test stage when requested. The default tests still use the slot bounce area.
 static const void *gTestDmaStage;
 static uint64_t hostDmaAddress (const void *p)

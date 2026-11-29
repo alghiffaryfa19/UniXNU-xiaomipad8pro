@@ -258,6 +258,9 @@ static bool hostSuspend (void)
   } else {
     gPower.syncUs = 0;
   }
+  // native-ufs-irq: the completion interrupt masked at its source for the sleep (IE 0; the link commands below and the wake's
+  // NOP OUT poll). Nothing without the switch.
+  hostIrqQuiesce (true);
   IOLockLock (gHost.lock);   // one UIC command at a time (native_ufs_dme_get)
   kind = UfsAbort::Link;
   step = "auto-hibernate off";
@@ -308,6 +311,7 @@ relink:
 restoreAhit:
   if (gPower.ahitSaved) hostWrite (0x18, gPower.ahitSaved);
 release:
+  hostIrqQuiesce (false);
   hostHoldSet (false);
 aborted:
   ++gPower.aborts;
@@ -335,6 +339,7 @@ static bool hostResume (void)
   }
   ++gPower.resumes;
   gPower.state = UfsPower::On;
+  hostIrqQuiesce (false);
   hostHoldSet (false);
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "
                 "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter, gPower.ahitSaved ? "on again" : "off",
