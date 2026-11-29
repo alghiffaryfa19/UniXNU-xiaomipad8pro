@@ -363,9 +363,10 @@ class PinStats {
 // ------------------------------------------------------------------------------------------------- the power states (2026-11-29)
 // The owner's policy of 2026-11-29 12:00 for the CPU (and, with the same names, the GPU), by the MEASURED power source (PianoThermal's
 // power_: not the profile's power, which is "external" in Automatic and High Power whatever the source), the charger's capability
-// (chargerCapabilityMw: what the plugged charger can deliver, not the live draw) and macOS's Energy Mode (PianoPolicy's profile):
-//   ac-strong     external power, a charger of >= 10 W held 5 s (off under 8 W; InputGate): the performance floor
-//   ac-weak       external power under that (or no fresh reading): today's policy, no floor (do not out-draw a weak source)
+// (BalanceGate: the battery's net current and state of charge, a source of >= 5 W) and macOS's Energy Mode (PianoPolicy's profile):
+//   ac-strong     external power and the battery not draining (BalanceGate, owner 13:1x; a source of >= 5 W, the state of charge
+//                 >= 80 % always): the performance floor
+//   ac-weak       external power with the battery draining under 80 % (or a source under 5 W): today's policy, no floor
 //   battery-high  battery, High Power: the floor (the user chose performance); the launch pin as on power
 //   battery-auto  battery, Automatic: today's policy; also a source not known yet (early boot), whatever the mode
 //   low-power     Energy Mode Low Power, either source: a "just usable" cap; no boost (as before: Power Saver has no boosts)
@@ -409,7 +410,7 @@ class BatteryStrict {
   bool strict_ = false;
 };
 
-// The charger's capability in mW from PianoPower's PianoCharge: a fresh PD contract (ContractValid) gives its voltage times the selected
+// The charger's capability in mW (BalanceGate's sanity minimum) from PianoPower's PianoCharge: a fresh PD contract (ContractValid) gives its voltage times the selected
 // source object's current (ContractMV x SourceMA: 5 V 3 A = 15 W, 9 V 3 A = 27 W); any charger gives VBUS x AppliedICL (the input current
 // limit the charger path was set to: SDP 5 V 0.5 A = 2.5 W, DCP 1.5 A = 7.5 W, QC 9 V 2 A = 18 W); the larger of the two (a contract
 // briefly stale does not drop a PD charger to its ICL figure). VBUS under 4 V: no charger.
@@ -421,36 +422,113 @@ inline uint32_t chargerCapabilityMw(bool contractValid, uint32_t contractMv, uin
   return w > 1000000u ? 1000000u : uint32_t(w);
 }
 
-// The charger's gate: strong after readings >= onMw for holdMs without a break, weak at once under offMw, without a
-// fresh reading or off external power; between the two thresholds the state holds (and a pending "on" restarts).
-struct InputGateConfig {
-  uint32_t onMw = 10000, offMw = 8000, holdMs = 5000;
+// The battery-balance latch (owner 2026-11-29 13:1x, the final AC rule): on external power performance is released (the floor, the
+// launch pin; the GPU floor reads the same verdict, acReleased) as long as the battery is not draining. One reading a second:
+//   - never released from a source under minSourceMw (5 W: a PC USB port, 2.5 W) or off external power (both reset the latch);
+//   - plugged into a sane source: released at once;
+//   - state of charge >= holdPct (80 %): always released, whatever the current (near full the charge current tapers to ~0 and,
+//     with the charger's input limit lowered at the hold, the battery may cover load spikes; it tops back up);
+//   - under holdPct: dropped when the mean net current over windowMs (60 s, all of it taken released and under holdPct) is under
+//     -band, band =
+//     graceMa (300 mA) from dropPct (70 %) up to holdPct, deadbandMa (100 mA) under dropPct (no extra grace); a net current at or
+//     above -deadbandMa (charging, holding, a taper at ~0 mA) is never draining;
+//   - once dropped: released again after every reading for returnMs (30 s) was at or above -deadbandMa, or at holdPct;
+//   - flapping guard: a drop within stableMs (5 min) of the release before it doubles the next return hold (up to returnMaxMs,
+//     5 min); 5 min released set it back to returnMs.
+// No current reading: the latch holds; a state of charge unknown (soc < 0) counts as under dropPct.
+struct BalanceConfig {
+  uint32_t minSourceMw = 5000;
+  int32_t deadbandMa = 100, graceMa = 300;
+  uint32_t holdPct = 80, dropPct = 70;
+  uint32_t windowMs = 60000, returnMs = 30000, returnMaxMs = 300000, stableMs = 300000;
 };
-class InputGate {
+class BalanceGate {
  public:
-  bool update(uint64_t nowMs, bool valid, uint32_t inputMw, const InputGateConfig &c)
+  bool update(uint64_t nowMs, bool external, uint32_t sourceMw, int32_t soc, bool currentValid, int32_t currentMa,
+              const BalanceConfig &c)
   {
-    if (!valid || inputMw < c.offMw) {
-      strong_ = timing_ = false;
+    if (!external || sourceMw < c.minSourceMw) {
+      *this = BalanceGate();
       return false;
     }
-    if (inputMw < c.onMw) {
-      timing_ = false;
-      return strong_;
+    if (!active_) {
+      active_ = released_ = true;
+      releasedAtMs_ = windowAtMs_ = nowMs;
+      returnHoldMs_ = c.returnMs;
     }
-    if (!timing_ || nowMs < sinceMs_) {
-      timing_ = true;
-      sinceMs_ = nowMs;
+    if (currentValid) {
+      push(nowMs, currentMa);
+      if (currentMa >= -c.deadbandMa) {
+        if (!holding_) {
+          holding_ = true;
+          holdingSinceMs_ = nowMs;
+        }
+      } else {
+        holding_ = false;
+      }
     }
-    if (nowMs - sinceMs_ >= c.holdMs) strong_ = true;
-    return strong_;
+    const bool high = soc >= 0 && uint32_t(soc) >= c.holdPct;
+    if (!released_ && (high || (holding_ && nowMs - holdingSinceMs_ >= returnHoldMs_ && nowMs - droppedAtMs_ >= returnHoldMs_))) {
+      released_ = true;
+      releasedAtMs_ = windowAtMs_ = nowMs;
+    }
+    if (high) windowAtMs_ = nowMs;   // the drain window counts only under holdPct
+    if (released_ && nowMs - releasedAtMs_ >= c.stableMs) returnHoldMs_ = c.returnMs;
+    if (released_ && !high && nowMs - windowAtMs_ >= c.windowMs) {
+      const int32_t band = soc >= 0 && uint32_t(soc) >= c.dropPct ? c.graceMa : c.deadbandMa;
+      int32_t m = 0;
+      if (mean(nowMs, c.windowMs, m) && m < -band) {
+        if (dropped_ && nowMs - releasedAtMs_ < c.stableMs)
+          returnHoldMs_ = returnHoldMs_ * 2 > c.returnMaxMs ? c.returnMaxMs : returnHoldMs_ * 2;
+        released_ = false;
+        dropped_ = true;
+        droppedAtMs_ = nowMs;
+        holding_ = false;
+      }
+    }
+    return released_;
   }
-  bool strong() const { return strong_; }
+  bool released() const { return released_; }
+  uint32_t returnHoldMs() const { return returnHoldMs_; }
+  // the mean net current over the window (telemetry); false without readings in it
+  bool mean(uint64_t nowMs, uint32_t windowMs, int32_t &out) const
+  {
+    int64_t sum = 0;
+    unsigned n = 0;
+    for (unsigned i = 0; i < count_; ++i) {
+      const Sample &x = ring_[(head_ + kRing - 1 - i) % kRing];
+      if (x.ms + windowMs < nowMs || x.ms < windowAtMs_) break;
+      sum += x.ma;
+      ++n;
+    }
+    // at least half the window's 1 s readings (a gap in the gauge readings must not decide alone)
+    if (!n || n < windowMs / 2000u) return false;
+    out = int32_t(sum / n);
+    return true;
+  }
 
  private:
-  bool strong_ = false, timing_ = false;
-  uint64_t sinceMs_ = 0;
+  static constexpr unsigned kRing = 128;
+  struct Sample {
+    uint64_t ms;
+    int32_t ma;
+  };
+  void push(uint64_t ms, int32_t ma)
+  {
+    ring_[head_] = Sample{ms, ma};
+    head_ = (head_ + 1) % kRing;
+    if (count_ < kRing) ++count_;
+  }
+  Sample ring_[kRing] = {};
+  unsigned head_ = 0, count_ = 0;
+  bool active_ = false, released_ = false, dropped_ = false, holding_ = false;
+  uint64_t releasedAtMs_ = 0, windowAtMs_ = 0, droppedAtMs_ = 0, holdingSinceMs_ = 0;
+  uint32_t returnHoldMs_ = 0;
 };
+
+// The shared verdict: performance released on external power. PianoThermal's CPU thread computes it (machdep.piano_cpufreq_state
+// power_state=); the GPU side (PianoThermal.cpp's report to PianoA830) takes this instead of a latch of its own.
+inline bool acReleased(PowerState s) { return s == PowerState::acStrong; }
 
 // The performance floor (machdep.piano_cpufreq_ac_floor: root, 0 off, else cpu6-7's floor in MHz, at most kAcFloorMaxMhz; boot
 // default piano-cpufreq-ac-floor, 1958; cpu0-5's piano-cpufreq-ac-floor0, 1555) in ac-strong with High Power (and Automatic with

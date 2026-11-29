@@ -9,7 +9,7 @@
 //     without PianoThermal's own work and without the clock measurement's window (P9, 2026-11-12).
 //   - Cluster.h: a cluster against its stock trips and against the 90 C ceiling (capped at each zone's stock trip), the near-trip
 //     test, the poll tiers (the fast-clock rule fast only when warm); Tsens.h's interrupt encoders and the suspend mask.
-//   - Perf.h's launch clamp and power states (floor, Low Power cap; 2026-11-29) against a model of cpuTick's full-table branch;
+//   - Perf.h's launch clamp and power states (floor, Low Power cap, battery balance; 2026-11-29) against a model of cpuTick's full-table branch;
 //   thermal_host         run the tests
 //   thermal_host --map   print the sensor map for tooling/k27/check-thermal-map.py
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. thermal_host.cpp -o /tmp/thermal_host && /tmp/thermal_host
@@ -1442,11 +1442,12 @@ struct Opt {
   bool appex = true;
   uint32_t busy = 1000, acFloorMhz = 0, socKhz = 0;
   bool acCode = true;          // false: the power states' floor and cap skipped (the branch before 2026-11-29)
-  // the power states (Perf.h PowerState): the measured source is external above; PianoPower's live input (from inputSwitchMs on,
-  // inputMw2), the gate's hold, Low Power (the profile's power is then battery: the Power Saver caps, no boosts), the Low Power
-  // cap, the floor in Automatic too
-  uint32_t inputMw = 12000, inputMw2 = 0, lpmCapMhz = 0;
-  uint64_t inputSwitchMs = 0, holdMs = 0;
+  // the power states (Perf.h PowerState): the measured source is external above; the battery-balance verdict (BalanceGate, unit-
+  // tested on its own minutes-long scale in testBalanceGate; from releasedSwitchMs on, released2), Low Power (the profile's power is
+  // then battery: the Power Saver caps, no boosts), the Low Power cap, the floor in Automatic too
+  bool released = true, released2 = true;
+  uint32_t lpmCapMhz = 0;
+  uint64_t releasedSwitchMs = 0;
   bool lowPower = false, autoFloor = true;   // autoFloor: piano-cpufreq-ac-floor-auto (default 1)
   // the battery's strict range (Perf.h BatteryStrict): the state of charge (constant, or socAt(ms)), the threshold
   int32_t soc = 80;
@@ -1471,9 +1472,7 @@ inline Run run(const Opt &o)
   gc.externalKhz = capKhz(o.cluster ? 4320 : 3532);
   gc.batteryKhz = capKhz(o.cluster ? 1958 : 1785);   // the Power Saver caps (piano-cpufreq-bat0/1)
   const PowerSource profilePower = o.lowPower ? PowerSource::battery : PowerSource::external;
-  InputGate gate;
   BatteryStrict strictGate;
-  const InputGateConfig igc{10000, 8000, uint32_t(o.holdMs)};
   gc.hispeedKhz = o.cluster ? 1800000 : 1500000;
   gc.stepMs = 5;
   Governor g;
@@ -1496,8 +1495,7 @@ inline Run run(const Opt &o)
     const bool clampNow = o.clamp && !o.legacy;
     const bool boostsAllowed = profilePower == PowerSource::external && skin.valid &&
                                !skinHoldsBoosts(clampNow, latch.latched(), skin.milliC, st.boostLimitMilli);
-    const uint32_t inputMw = o.inputSwitchMs && ms >= o.inputSwitchMs ? o.inputMw2 : o.inputMw;
-    const bool strong = gate.update(ms, o.external, inputMw, igc);
+    const bool strong = o.releasedSwitchMs && ms >= o.releasedSwitchMs ? o.released2 : o.released;
     const bool strict = strictGate.update(!o.external, o.socAt ? o.socAt(ms) : o.soc, o.strictPct);
     const PowerState ps = powerState(o.external, !o.external, strong, o.lowPower, o.highPower, strict);
     if (ms == kT0) r.stateAtT0 = ps;
@@ -1718,6 +1716,146 @@ static void testLaunchClamp()
   }
 }
 
+// The battery-balance latch (Perf.h BalanceGate, owner 2026-11-29 13:1x + addendum): released on external power while the battery is
+// not draining; >= 80 % always; under it dropped after a 60 s mean under -300 mA (70-80 %) / -100 mA (under 70 %); back after 30 s of
+// charging or holding, or at 80 %; never from a source under 5 W; the flapping guard. One reading a second, as PianoThermal reads.
+static bool feedAll(pianothermal::perf::BalanceGate &g, uint64_t &t, uint64_t untilMs, int32_t ma, int32_t soc, uint32_t mw = 27000,
+                    bool external = true, bool valid = true, bool *any = nullptr)
+{
+  using pianothermal::perf::BalanceConfig;
+  bool all = true;
+  for (; t <= untilMs; t += 1000) {
+    const bool r = g.update(t, external, mw, soc, valid, ma, BalanceConfig());
+    all &= r;
+    if (any) *any |= r;
+  }
+  return all;
+}
+static void testBalanceGate()
+{
+  using namespace pianothermal::perf;
+  const BalanceConfig c;
+  CHECK(c.minSourceMw == 5000 && c.deadbandMa == 100 && c.graceMa == 300 && c.holdPct == 80 && c.dropPct == 70 && c.windowMs == 60000 &&
+        c.returnMs == 30000);
+  // a source that holds the battery (charging, then the hold at ~0 mA) at 60 %: released all along
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(feedAll(g, t, 300000, 500, 60) && feedAll(g, t, 900000, 0, 60) && feedAll(g, t, 1200000, -100, 60));   // -100 = the deadband
+  }
+  // a source that lets it drain at heavy load, 60 %: released for the first 60 s, dropped at 60 s, back after 30 s of charging
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(feedAll(g, t, 59000, -800, 60) && !feedAll(g, t, 60000, -800, 60) && !g.released());
+    bool any = false;
+    feedAll(g, t, 119000, -800, 60, 27000, true, true, &any);
+    CHECK(!any && !feedAll(g, t, 149000, 200, 60) && feedAll(g, t, 150000, 200, 60));   // charging from 120 s: back at 150 s
+    CHECK(feedAll(g, t, 200000, 0, 60));
+  }
+  // just past the deadband (-101 mA, a slow drain) under 70 %: dropped after 60 s
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(feedAll(g, t, 59000, -101, 60) && !feedAll(g, t, 60000, -101, 60));
+  }
+  // a PC USB port (2.5 W): never released, also full; a 5 W source is
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    bool any = false;
+    feedAll(g, t, 600000, 0, 95, 2500, true, true, &any);
+    feedAll(g, t, 900000, 300, 50, 2500, true, true, &any);
+    CHECK(!any);
+    BalanceGate f;
+    t = 0;
+    CHECK(feedAll(f, t, 60000, 0, 50, 5000));
+  }
+  // the addendum: 95 % taper at 0 mA -> released; 85 % with -300 mA spikes (and a -1000 mA load) -> released
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(feedAll(g, t, 600000, 0, 95));
+    BalanceGate s;
+    t = 0;
+    bool all = true;
+    for (unsigned i = 0; i < 60; ++i) {   // 10 min: 5 s at -300 mA in every 10 s
+      all &= feedAll(s, t, t + 4000, -300, 85);
+      all &= feedAll(s, t, t + 4000, 50, 85);
+    }
+    CHECK(all && feedAll(s, t, t + 300000, -1000, 85));
+  }
+  // 75 % sustained -800 mA: dropped at 60 s; charging 30 s: released; at 75 % a -250 mA drain (inside the 300 mA grace) is not
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(feedAll(g, t, 59000, -800, 75) && !feedAll(g, t, 60000, -800, 75));
+    CHECK(!feedAll(g, t, 90000, 300, 75) && feedAll(g, t, 91000, 300, 75));   // charging from 61 s: 30 s -> 91 s
+    BalanceGate q;
+    t = 0;
+    CHECK(feedAll(q, t, 600000, -250, 75));
+    BalanceGate u;   // the same -250 mA under 70 %: no extra grace
+    t = 0;
+    CHECK(feedAll(u, t, 59000, -250, 65) && !feedAll(u, t, 60000, -250, 65));
+  }
+  // 65 % sustained drain: dropped right after the 60 s window
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(feedAll(g, t, 59000, -500, 65) && !feedAll(g, t, 60000, -500, 65));
+  }
+  // dropped at 75 %, the state of charge back at 80 % while still draining: released at once; the drain counts again only under 80 %
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(!feedAll(g, t, 60000, -800, 75) && feedAll(g, t, 61000, -800, 80) && feedAll(g, t, 300000, -800, 85));
+    CHECK(feedAll(g, t, 359000, -800, 79) && !feedAll(g, t, 360000, -800, 79));   // 60 s of the drain under 80 % (from 301 s)
+  }
+  // the flapping guard: a drop within 5 min of the release before it doubles the return hold (30 -> 60 -> 120 s); 5 min released
+  // sets it back to 30 s
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(!feedAll(g, t, 60000, -800, 60) && g.returnHoldMs() == 30000);
+    CHECK(!feedAll(g, t, 90000, 200, 60) && feedAll(g, t, 91000, 200, 60));          // charging from 61 s: back at 91 s
+    CHECK(feedAll(g, t, 150000, -800, 60) && !feedAll(g, t, 151000, -800, 60));      // 60 s of drain after the release
+    CHECK(g.returnHoldMs() == 60000);
+    CHECK(!feedAll(g, t, 211000, 200, 60) && feedAll(g, t, 212000, 200, 60));        // 60 s now (from 152 s)
+    CHECK(feedAll(g, t, 271000, -800, 60) && !feedAll(g, t, 272000, -800, 60) && g.returnHoldMs() == 120000);
+    CHECK(!feedAll(g, t, 392000, 200, 60) && feedAll(g, t, 393000, 200, 60));        // 120 s (from 273 s)
+    CHECK(feedAll(g, t, 692000, 200, 60) && g.returnHoldMs() == 120000 && feedAll(g, t, 693000, 200, 60) && g.returnHoldMs() == 30000);
+    // after 5 min released no doubling; a rolling 60 s mean after a long charge: the drain decides once the minute's average is
+    // under the deadband (19 s of -800 mA after +200 mA)
+    CHECK(feedAll(g, t, 711000, -800, 60) && !feedAll(g, t, 712000, -800, 60) && g.returnHoldMs() == 30000);
+  }
+  // unplugged: off and reset; plugged again: released at once; no current reading: the latch holds; soc unknown: under 70 %
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(!feedAll(g, t, 60000, -800, 60) && !feedAll(g, t, 70000, 0, 60, 27000, true, false));   // no reading: still dropped
+    CHECK(!feedAll(g, t, 71000, 0, 60, 27000, false) && feedAll(g, t, 72000, -800, 60));          // unplug, replug: released
+    CHECK(feedAll(g, t, 200000, 0, 60, 27000, true, false));                                      // no reading: still released
+    BalanceGate u;
+    t = 0;
+    CHECK(feedAll(u, t, 59000, -150, -1) && !feedAll(u, t, 60000, -150, -1));
+  }
+  // ac_hold_pct 101: never always-released (a 95 % drain drops); ac_drop_pct 0: the grace band down to 0 %
+  {
+    BalanceConfig h;
+    h.holdPct = 101;
+    BalanceGate g;
+    bool r = true;
+    for (uint64_t t = 0; t <= 60000; t += 1000) r = g.update(t, true, 27000, 95, true, -800, h);
+    CHECK(!r);
+    BalanceConfig d;
+    d.dropPct = 0;
+    BalanceGate e;
+    for (uint64_t t = 0; t <= 600000; t += 1000) r = e.update(t, true, 27000, 20, true, -250, d);
+    CHECK(r);
+  }
+  CHECK(acReleased(PowerState::acStrong) && !acReleased(PowerState::acWeak) && !acReleased(PowerState::batteryHigh));
+}
+
 // The battery's strict range (Perf.h BatteryStrict, owner 2026-11-29 12:4x): on battery under 30 % (left at 33 %) the Low Power cap
 // whatever the mode, no floor, no launch pin above the cap; at or above it the mode decides; machdep.piano_cpufreq_battery_strict_pct.
 static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms < 2200 ? 31 : 33; }
@@ -1832,16 +1970,6 @@ static void testPowerStates()
   CHECK(chargerCapabilityMw(false, 9000, 3000, 9000, 1000) == 9000);                   // a stale contract: the ICL figure only
   CHECK(chargerCapabilityMw(true, 9000, 3000, 3900, 3000) == 27000 && chargerCapabilityMw(false, 0, 0, 3900, 3000) == 0);   // no VBUS
   CHECK(chargerCapabilityMw(true, 21000, 5000, 21000, 10000) == 210000);
-  // the gate: >= 10 W for 5 s; between 8 and 10 W held; under 8 W, no reading or off power: weak at once
-  InputGate ig;
-  const InputGateConfig c;
-  CHECK(c.onMw == 10000 && c.offMw == 8000 && c.holdMs == 5000);
-  CHECK(!ig.update(1000, true, 12000, c) && !ig.update(5999, true, 12000, c) && ig.update(6000, true, 10000, c));
-  CHECK(ig.update(7000, true, 9000, c) && ig.update(8000, true, 8000, c));   // between: held
-  CHECK(!ig.update(9000, true, 7999, c) && !ig.update(9500, true, 9500, c));  // off under 8 W; between does not turn it on
-  CHECK(!ig.update(10000, true, 11000, c) && !ig.update(12000, true, 9900, c) && !ig.update(16000, true, 11000, c));   // a dip restarts
-  CHECK(!ig.update(20999, true, 11000, c) && ig.update(21000, true, 11000, c));
-  CHECK(!ig.update(21500, false, 11000, c) && !ig.update(22000, true, 11000, c));   // no fresh reading: weak, and the hold again
   // the floor: ac-strong with High Power (Automatic only with autoToo), battery-high; never ac-weak, battery-auto, low-power
   CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acStrong, true) == 1958000 && perfFloorKhz(0, 1958, 1555, PowerState::acStrong, true) == 1555000);
   CHECK(perfFloorKhz(1, 1958, 1555, PowerState::batteryHigh, true) == 1958000);
@@ -1875,21 +2003,17 @@ static void testPowerStates()
     Opt e = hp;
     e.cluster = 0;
     CHECK(run(e).at(kT0) == 1555200);
-    // ac-weak: a 9 W source never reaches 10 W -> no floor; 12 W then 9 W: held; then 7.5 W: off
+    // ac-weak (the battery-balance latch dropped): no floor; dropped at 500 ms: the floor goes; released at 500 ms: it comes
     Opt w = hp;
-    w.inputMw = 9000;
+    w.released = false;
     CHECK(run(w).stateAtT0 == PowerState::acWeak && run(w).at(kT0) == 1017600);
-    w.inputMw = 12000;
-    w.inputMw2 = 9000;
-    w.inputSwitchMs = 500;
-    CHECK(run(w).stateAtT0 == PowerState::acStrong && run(w).at(kT0) == 1958400);
-    w.inputMw2 = 7500;
-    CHECK(run(w).stateAtT0 == PowerState::acWeak && run(w).at(kT0 + 200) == 1017600);   // down after the governor's hold
-    // the 5 s hold (here 600 ms): no floor before it, the floor after
-    Opt h = hp;
-    h.holdMs = 600;
-    const auto rh = run(h);
-    CHECK(rh.at(400) == 1017600 && rh.at(700) == 1958400);
+    w.released = true;
+    w.released2 = false;
+    w.releasedSwitchMs = 500;
+    CHECK(run(w).stateAtT0 == PowerState::acWeak && run(w).at(400) == 1958400 && run(w).at(kT0 + 200) == 1017600);
+    w.released = false;
+    w.released2 = true;
+    CHECK(run(w).stateAtT0 == PowerState::acStrong && run(w).at(400) == 1017600 && run(w).at(kT0) == 1958400);
     // battery: High Power -> the floor; Automatic -> today's (the slowest when idle)
     Opt b = hp;
     b.external = false;
@@ -1908,7 +2032,7 @@ static void testPowerStates()
     a.skinMilli = 30000;
     CHECK(run(a).at(kT0) == 1017600);
     a.autoFloor = true;
-    a.inputMw = 9000;   // Automatic on a weak charger: no floor
+    a.released = false;   // Automatic with the battery draining: no floor
     CHECK(run(a).stateAtT0 == PowerState::acWeak && run(a).at(kT0) == 1017600);
   }
   // battery-high keeps the launch pin (the user chose performance), clamped under the thermal limit as on power
@@ -1986,7 +2110,7 @@ static void testPowerStates()
         a.busy = h & 1 ? 1000 : 300;
         a.highPower = v == 0 || v == 2 || v == 4;
         a.external = v <= 2;
-        a.inputMw = v == 2 ? 9000 : 12000;
+        a.released = v != 2;
         a.lowPower = v == 5;
         Opt b = a;
         b.acCode = false;
@@ -1997,6 +2121,7 @@ static void testPowerStates()
         if (!changes) CHECK(launchsim::sameTrace(run(a), run(b)));     // ac-weak, battery-auto: today's
       }
   testBatteryStrict();
+  testBalanceGate();
 }
 
 int main(int argc, char **argv)
