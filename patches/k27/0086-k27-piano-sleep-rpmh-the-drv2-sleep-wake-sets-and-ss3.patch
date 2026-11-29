@@ -18,6 +18,10 @@ piano-sleep-rpmh=1:
   checks the gate and writes both sets (the commands at the same position of sleep TCS 3-4 and wake TCS 5-6,
   every write read back, the wake set armed before the sleep set); only then its loop asks PSCI for ss3
   (0x0200c354, OS-initiated mode);
+- before that first request one parked CPU of every cluster the boot CPU is not in is woken once more and
+  asks for its cluster's state again: OS-initiated mode grants that state only to the CPU that is really the
+  last of its cluster to suspend, and a CPU that was DENIED while the others were still on their way stays in
+  its CPU state for the whole sleep otherwise (a parked CPU's timer is masked; Linux's idle loop comes round);
 - the gate: piano-sleep-state=3, CPU_SUSPEND in OS-initiated mode, piano-llcc-island-live=1 and the island
   slice reading reserved at that moment, DRV2's layout (version 3, TCS 0-6 there, the hardware solver off,
   no sleep / wake TCS in AMC mode), no ACTIVE TCS busy, no sleep / wake TCS armed by someone else
@@ -32,7 +36,8 @@ clock or bus vote. Default off: without the argument nothing here runs, the park
 machdep.piano_sleep's text up to its new last field are as before.
 
 Visibility: a suspend's entry prints a read-only pre-check of the gate (a hang in ss3 leaves no later line),
-the wake prints the flush, ss3 asked / entered / denied / rejected and the time in it; machdep.piano_sleep
+the wake prints the flush, ss3 asked / entered / denied / rejected and the time in it, and the parked CPUs'
+cl5 entries and denials with the CPUs woken once more; machdep.piano_sleep
 gains the table's size, flushes, refusals by reason, disarms and the ss3 counters (its sysctl buffer grows to
 1024 bytes); machdep.piano_rpmh_tcs (new, root, read only) dumps DRV2 (the configuration words, each TCS's
 registers and every command that is armed or has an address), the table, the last suspend's pre-check and
