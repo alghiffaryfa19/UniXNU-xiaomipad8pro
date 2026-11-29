@@ -87,6 +87,10 @@ bash "$P/tests/run-battery-health-host.sh"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/usbc_host.cpp" "$T/UsbcRelay.o" "$T/PianoMca.o" \
   -o "$T/usbc_host"
 "$T/usbc_host" || { echo "Error: PianoPower USB-C relay host tests failed" >&2; exit 1; }
+# The connector arbiter (package/include/PianoUsbcArbiter.h): epochs, PAN ownership, admission, the live switch store and its dead-man
+# timer, the lease word's USB2HOST bit, and the two-holder model over every ordering of the dock sequences.
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/arbiter_host.cpp" -o "$T/arbiter_host"
+"$T/arbiter_host" || { echo "Error: PianoPower USB-C arbiter host tests failed" >&2; exit 1; }
 # The kernel's calendar uses the same arithmetic: k27 0060 adds PmicRtc.h unchanged as osfmk/arm64/piano_rtc.h.
 for p in "$D"/patches/k27/0060-*.patch; do
   [ -f "$p" ] || continue
