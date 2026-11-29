@@ -47,6 +47,7 @@ First-input elapsed uptime is logged separately from console receipt time; optic
   V9 synchronous flags0/2 retain the original reply until frame completion, with an eight-second bound and no receive-thread wait.
   AVC keeps its256MiB/N16 policy; HEVC backs its complete guarded N10 layout rounded to2MiB, capped at768MiB.
   At1080p this uses188MiB for Main10 or148MiB for Main8, including both scratch generations and invalid guards.
+  The eight software access-unit staging buffers cost 8x1MiB per session today; `piano-video-au-4m=1` makes it 8x4MiB (32MiB per session).
   In-place format changes, protected content, other profiles/chroma, concurrent sessions and non-IDR starts remain unsupported.
 
 Levels 2-6 write registers only through `VideoBringup.h`: every (address, value) pair is logged the first time it is written,
