@@ -302,6 +302,26 @@ dest = "/Library/LaunchDaemons/com.unixnu.piano-pmset-defaults.plist"
 mode = "0644"
 
 [[unit]]
+name = "piano-keepawake"
+about = "no idle sleep while the tablet is worked on over USB (docs/userland.md section 6a): PreventUserIdleSystemSleep only on external power with the USB debug link up (PianoUsbNet's IOLinkStatus), nothing on battery or without the link; the cover, the power key and pmset sleepnow still sleep it; /private/var/piano/keepawake.force keeps the old caffeinate -dims behaviour, keepawake.display adds the display; retires the hand-installed com.unixnu.piano.keepawake job once, its plist copied to /private/var/db/piano-keepawake/legacy/"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-keepawake/piano-keepawake.c"
+build = "cc"
+inputs = ["tooling/native/piano-keepawake/KeepAwakePolicy.h", "tooling/native/piano-keepawake/LegacyJob.h"]
+arch = "arm64"
+frameworks = ["IOKit", "CoreFoundation"]
+dest = "/usr/local/libexec/piano-keepawake"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-keepawake/com.unixnu.piano-keepawake.plist"
+build = "copy"
+dest = "/Library/LaunchDaemons/com.unixnu.piano-keepawake.plist"
+mode = "0644"
+
+[[unit]]
 name = "piano-keyboard-type"
 about = "the keyboard cover, the touch screen and the USB debug keyboard known to loginwindow as ANSI (missing keys of /Library/Preferences/com.apple.keyboardtype.plist only), so a Data store without them never opens Keyboard Setup Assistant (2026-11-21)"
 default_on = true
