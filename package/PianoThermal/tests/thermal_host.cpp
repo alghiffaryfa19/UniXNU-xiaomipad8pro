@@ -701,12 +701,22 @@ static void testProfileAndSleep()
     CHECK(profilePower(p, Profile::bySource) == p);
     // The GPU's power policy state, each of the four owner states on each source, with and without the 10 W latch.
     for (bool latched : {false, true}) {
-      CHECK(gpuPowerState(p, Profile::saver, latched) == GpuPowerState::lowCap);            // Low Power: the ceiling, any source
-      CHECK(gpuPowerState(p, Profile::performance, latched) == GpuPowerState::floor);       // High Power: the floor, battery too
-      for (Profile q : {Profile::bySource, Profile::balanced})                              // Automatic
-        CHECK(gpuPowerState(p, q, latched) ==
-              (p == PowerSource::external && latched ? GpuPowerState::floor : GpuPowerState::governor));
+      CHECK(gpuPowerState(p, Profile::saver, latched) == GpuPowerState::lowCap);            // low-power: the ceiling, any source
+      for (Profile q : {Profile::bySource, Profile::balanced, Profile::performance}) {
+        const GpuPowerState want =
+            p == PowerSource::external ? (latched ? GpuPowerState::floor : GpuPowerState::governor)   // ac-strong / ac-weak
+            : p == PowerSource::battery && q == Profile::performance ? GpuPowerState::floor          // battery-high
+                                                                     : GpuPowerState::governor;      // battery-auto, unknown
+        CHECK(gpuPowerState(p, q, latched) == want);
+      }
     }
+    // The charger's capability: the contract or bus voltage x input limit, the larger; never the live draw.
+    CHECK(chargerCapabilityMw(9000, 3000, true, 9000, 3000) == 27000);
+    CHECK(chargerCapabilityMw(5000, 500, true, 20000, 3250) == 65000);       // the contract while the bus is still at 5 V
+    CHECK(chargerCapabilityMw(9000, 2000, false, 20000, 3250) == 18000);     // contract not valid: the bus only
+    CHECK(chargerCapabilityMw(5000, 1500, false, 0, 0) == 7500);             // a 7.5 W source: ac-weak
+    CHECK(chargerCapabilityMw(0, 3000, false, 0, 0) == -1 && chargerCapabilityMw(5000, 0, false, 0, 0) == -1);
+    CHECK(chargerCapabilityMw(3999, 3000, true, 3999, 3000) == -1 && chargerCapabilityMw(60000, 3000, true, 9000, 20000) == -1);
     {
       const bool ext = p == PowerSource::external;
       const uint64_t s = 1000000000ull;

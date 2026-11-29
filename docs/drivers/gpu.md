@@ -567,11 +567,12 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   from 51 (< 49), 607 from 53 (< 51), 525 from 55 (< 53); 0 = Android's normal scene (1050 from 25 C, 734 from 45 C). Both: no usable
   reading and XO >= 78 C cap 734, the die ladder (95 / 90 C), the guard exit (raw 100 C, XO 90 C) and the unsafe exit (105 C).
 - **Power policy** (`PianoGpuCeiling.h`; PianoThermal reports the state through `piano-gpu-power-state`, read-only
-  `machdep.piano_gpu_power_state`): **1 floor** when external power has delivered 10 W or more for 5 s (PianoPower's live
-  `PianoCharge` `InputMW`; off under 8 W) or Energy Mode is High Power on any source: every submission holds
+  `machdep.piano_gpu_power_state`): **1 floor** when external power can deliver 10 W or more for 5 s (the charger's capability from PianoPower's
+  `PianoCharge`: contract or VBUS x AppliedICL, not the live draw; off under 8 W; any Energy Mode but Low Power) or on battery
+  with High Power: every submission holds
   `piano-gpu-ac-floor` MHz (default 607; root `machdep.piano_gpu_ac_floor`, 0 = off or 222..1100) or more for 80 ms, an idle GPU
   votes as before. **2 Low Power ceiling** in Low Power on any source: `piano-gpu-lpm-cap` MHz (default 342; root
-  `machdep.piano_gpu_lpm_cap`, 0 = off or 160..1100) in ceiling slot 3. **0** otherwise (Automatic on battery or on a weak
+  `machdep.piano_gpu_lpm_cap`, 0 = off or 160..1100) in ceiling slot 3. **0** otherwise (Automatic on battery, any mode on a weak
   source): the governor alone. Every other ceiling (thermal, skin table, knob, slots) wins in every state. The levels come from
   the compositor fence model 1.5 + 6.4 x 222 / MHz ms (7.4 ms heartbeat to flush measured at 222 MHz): 607 is the lowest level
   at 4 ms or less for 120 Hz; 342 is the lowest level that keeps a 60 /s cadence in every latch phase with 1 ms of margin

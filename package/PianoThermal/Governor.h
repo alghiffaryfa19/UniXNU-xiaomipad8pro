@@ -51,12 +51,27 @@ inline PowerSource profilePower(PowerSource measured, Profile p)
          : p == Profile::balanced || p == Profile::performance ? PowerSource::external
                                                                 : measured;
 }
-// PianoA830's power policy state (its PianoGpuCeiling.h; owner 2026-11-29 12:00), from the measured source, the Energy Mode
-// profile and PianoPower's live input power (PianoCharge InputMW):
-//   lowCap    Low Power (Profile::saver as PianoPolicy sets it for Low Power Mode) on any source: a ceiling;
-//   floor     High Power on any source, or external power that has delivered kGpuInputOnMw for kGpuInputOnNs (InputPowerLatch;
-//             it drops as soon as the input is under kGpuInputOffMw, unknown, or the source is not external);
-//   governor  everything else (Automatic on battery, or on a source that delivers less): the GPU governor alone.
+// PianoA830's power policy state (its PianoGpuCeiling.h; owner 2026-11-29 12:00, the same five states as the CPU side), from the
+// measured source, the Energy Mode profile and the charger's CAPABILITY (chargerCapabilityMw: what the source can give, not the
+// live draw, which is only 2-8 W at the 80 % hold):
+//   low-power     Low Power (Profile::saver as PianoPolicy sets it for Low Power Mode), any source: lowCap, a ceiling;
+//   ac-strong     external power whose capability was kGpuInputOnMw or more for kGpuInputOnNs, until it is under kGpuInputOffMw,
+//                 unreadable or unplugged (InputPowerLatch), any Energy Mode but Low Power: floor;
+//   battery-high  battery with High Power: floor;
+//   ac-weak, battery-auto, and a source not known yet: governor (the GPU governor alone, as before).
+// The capability in mW from PianoPower's PianoCharge dictionary: the negotiated contract (ContractMV x ContractMA while
+// ContractValid) or the bus voltage times the input current limit in force (VBUS x AppliedICL), the larger; -1 without either.
+inline int32_t chargerCapabilityMw(uint32_t vbusMv, uint32_t appliedIclMa, bool contractValid, uint32_t contractMv, uint32_t contractMa)
+{
+  int64_t best = -1;
+  if (contractValid && contractMv >= 4000 && contractMv <= 50000 && contractMa > 0 && contractMa <= 10000)
+    best = int64_t(contractMv) * contractMa / 1000;
+  if (vbusMv >= 4000 && vbusMv <= 50000 && appliedIclMa > 0 && appliedIclMa <= 10000) {
+    const int64_t bus = int64_t(vbusMv) * appliedIclMa / 1000;
+    if (bus > best) best = bus;
+  }
+  return int32_t(best);
+}
 enum class GpuPowerState : uint8_t { governor = 0, floor = 1, lowCap = 2 };
 constexpr int32_t kGpuInputOnMw = 10000, kGpuInputOffMw = 8000;
 constexpr uint64_t kGpuInputOnNs = 5000000000ull;
@@ -84,8 +99,8 @@ struct InputPowerLatch {
 inline GpuPowerState gpuPowerState(PowerSource measured, Profile p, bool inputLatched)
 {
   if (p == Profile::saver) return GpuPowerState::lowCap;
-  if (p == Profile::performance) return GpuPowerState::floor;
-  return measured == PowerSource::external && inputLatched ? GpuPowerState::floor : GpuPowerState::governor;
+  if (measured == PowerSource::external) return inputLatched ? GpuPowerState::floor : GpuPowerState::governor;
+  return measured == PowerSource::battery && p == Profile::performance ? GpuPowerState::floor : GpuPowerState::governor;
 }
 inline const char *profileName(Profile p)
 {

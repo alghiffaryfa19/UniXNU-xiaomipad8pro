@@ -241,8 +241,9 @@ and the documented daily `piano-policy-profile=2` behavior (`lpmOnly`). An expli
 | High Power | Profile 3 / fullopp nolimits scene: top request 3532.8 / 4320 MHz below 51 °C virtual skin; from 51 °C cap 748.8 / 1017.6, clear below 50 °C | Cleared (0) | Available on either source when PianoThermal advertises profile 3; otherwise Balanced fallback. GPU guard is unchanged. |
 
 PianoThermal also reports a GPU power policy state to PianoA830 (`piano-gpu-power-state`, `Governor.h::gpuPowerState`):
-Low Power on any source selects a 342 MHz ceiling in slot 3 (`machdep.piano_gpu_lpm_cap`); High Power on any source, or
-external power delivering 10 W or more for 5 s (`InputPowerLatch`, off under 8 W), selects a 607 MHz floor held 80 ms after
+Low Power on any source selects a 342 MHz ceiling in slot 3 (`machdep.piano_gpu_lpm_cap`); battery with High Power, or
+external power with a charger capability of 10 W or more for 5 s (`chargerCapabilityMw`, `InputPowerLatch`, off under 8 W),
+selects a 607 MHz floor held 80 ms after
 each submission (`machdep.piano_gpu_ac_floor`, `A830Dcvs::wanted`); otherwise the governor alone. The floor sits under every
 ceiling: the thermal ceiling, the skin table and the ceiling slots still bind. Not yet run on the tablet.
 The actual CPU ceiling is the minimum in [Governor.h](../../package/PianoThermal/Governor.h), `ceilingFor`: allowed
