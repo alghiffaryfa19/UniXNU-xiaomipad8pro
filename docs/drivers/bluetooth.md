@@ -2,7 +2,7 @@
 
 ## Daily status (2026-11-27)
 
-Installed **v13.1y12q** reported **`BT_PREFLIGHT READY` with 32/32 checks passing** after 48 seconds. `piano-bt=5` was
+The recorded **v13.1y12q** preflight reported **`BT_PREFLIGHT READY` with 32/32 checks passing** after 48 seconds. `piano-bt=5` was
 active, `bluetoothd` was running, all four runtime hashes verified, and `IOBluetoothHCIController` published with
 `power=1` and System Profiler reporting Bluetooth On. The LE event-mask fix has been armed on the daily line since
 v13.1y12m on November 26. The November 27 check confirmed a positive patch counter and LE event-mask bits 6 and 11 set.
@@ -11,6 +11,238 @@ v13.1y12m on November 26. The November 27 check confirmed a positive patch count
 The November 20 session on installed v13.1 verified discovery and hit HCI timeout `0x08` on the LE connection. Keyboard
 and mouse pairing and reconnect await the owner's 20-minute HID session. Wi-Fi coexistence is under analysis, and
 Bluetooth audio remains open. [Owner session checklist](../tools/bt-session.md) · [Support status](../STATUS.md) · [Hardware backlog](../BACKLOG-hardware.md)
+
+## B9 clean-room host analysis
+
+The installed **v13.1y12u** ESP update carried forward the v13.1y12q Bluetooth runtime and radio settings. The daily baseline
+is `piano-bt=5`, `bt-lemask1` armed, LE-ready assist off, 3.2 Mbit/s with IBS off, and `piano-wifi-ps=0` with a 200 ms
+inactivity default. The audit used the tracked driver and runtime sources, published protocol specifications, synthetic
+fixtures, and the prior captures cited here. Pairing, RF behavior with PS enabled, and audio still need hardware evidence.
+[Installed ESP update](../results-2026-11-27.md#installed-v131y12u-esp-only-update-and-reboot-check) · [Coexistence analysis](wifi-bt-coex.md)
+
+### Shared rails, station PS, and H4
+
+| Boundary | Host evidence and diagnostic limit |
+| --- | --- |
+| PMU ownership | Both radios serialize rail bring-up and enable-pin sequencing through `PianoWcnRails.h`. Each owns one bit and controls its own enable. A timed-out put clears only the caller's bit and issues no rail writes. The added regression drops the Bluetooth vote during Wi-Fi's read-back, verifies the get leaves only the Wi-Fi owner, and checks that final release preserves preexisting power. [Shared helper](../../package/include/PianoWcnRails.h) · [Rail regression](../../package/include/tests/wcn_rails_host.cpp) |
+| `piano-wifi-ps=1` | A new station starts with PS off. After authorization, level 8 submits WMI `0x09002` inactivity parameter 3 (200 ms by default), then `0x09001` mode 1 on the same vdev. It retries a busy send next turn. A negative send logs failure and suppresses another attempt until the request or association generation changes. The sysctl reports the request and the success line confirms submission. Actual doze, RF arbitration, and impact on LE scan/connect are unknown. This path issues no rail, enable-pin, or BT command. The host regression checks both WMI encodings at exact and one-byte-short capacities. [Station setup](../../package/PianoWifi/WifiSta.h) · [PS worker](../../package/PianoWifi/PianoWifi.cpp) · [PS encoding regression](../../package/PianoWifi/tests/assoc_host.cpp) |
+| LE scan and event mask | Type0 selects standard extended scan and initiation from the advertised commands. The H4 TX patch adds bits 6 and 11 to opcode `0x2001` when bit 0 is set, even across writes. The daemon trace is upstream of the rewrite. The kernel's before/after mask and `0x2001` Command Complete status `0x00` establish the mask sent and its acceptance when both records are available. Actual length and PHY procedures still depend on the link. [Type0](../../tooling/native/piano-bluetooth/userland/Type0.c) · [H4 mask patch](../../package/PianoBluetooth/HciH4.h) |
+| UART backpressure and framing | The worker retains bytes the 8 KiB tty ring cannot take. GENI leaves a FIFO snapshot intact if the staging buffer cannot fit it, relying on hardware RTS/CTS. The decoder skips oversized packets by their declared lengths and counts stray bytes at frame boundaries. Only the latter are included in the resync count. H4 specifies a reset after loss of synchronization. [BT worker](../../package/PianoBluetooth/PianoBluetooth.cpp) · [H4 error recovery](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host-controller-interface/uart-transport-layer.html) |
+| NVM tag bounds | Setup reads the ROM/board-selected NVM into bounded scratch, checks the enclosing length, then bounds each tag header and payload to the declared Bluetooth list. It interprets address tag 2 and patches transport and sleep tags 17 and 27. The regression proves an adjacent wrapped TLV cannot complete a truncated tag header or payload. Setup fails at step 406 before sending NVM on a parsing error. The opaque contents of other tags and the firmware's RF priorities remain unknown. [NVM parser and setup](../../package/PianoBluetooth/QcaCodec.h) · [Bounds regression](../../package/PianoBluetooth/tests/bt_nvm_uart_unit_host.cpp) |
+
+### HID transport and wake hardening (2026-11-28)
+
+- During a CTS stall the old TX loop copied incoming bytes from GENI into staging and waited for TX to finish before offering them to the tty. A full staging buffer could keep RFR deasserted even after userspace freed space. TX now services RX while waiting and retains its one-second deadline. A TX timeout ends the session and clears pending bytes, since part of a frame may already be on the wire. The loopback self-test also left a 48-byte count behind after releasing its buffer, which could prepend stale staging bytes to the first H4 read. Setup now clears the count before handing over to runtime. The tty serializes TX writers, accepts available space in short writes, and checks the session again after copying from userspace. The host regression moves 1,900 synthetic mouse notifications, 100 keyboard notifications, LE advertisements and two-handle completed-packet events through a stalled CTS and wrapped tty ring. It also checks split outbound H4 and a hard CTS timeout. The GENI model assumes committed partial FIFO words and working hardware RTS/CTS. [UART and ring regression](../../package/PianoBluetooth/tests/bt_nvm_uart_unit_host.cpp)
+- Sleep and fatal transport faults fence the tty, clear its queues, and wake blocked writers and selectors. The retired descriptor's read reports `ESTALE` when wake setup completes or on the first runtime TX failure or GENI RX FIFO overrun. The matched Path A reader exits so launchd can restart it. A replacement tty must stay attached for 30 seconds before another fault can trigger an automatic relaunch. An earlier recurrence returns `EIO` and leaves controller setup available to a fresh open or power request. The UART owner discards staging and drains GENI. A new open waits for controller setup and receives the new stream from its first byte. GENI RX FIFO overruns increment `piano-bt-h4-rx-overruns` and can be distinguished from ordinary backpressure. An overrun during a TX wait cancels the command and withholds the affected RX snapshot. The actual daemon relaunch and HID reconnect require the owner session. [TTY implementation](../../package/PianoBluetooth/QbtTty.c) · [Bluetooth worker](../../package/PianoBluetooth/PianoBluetooth.cpp) · [Runtime launcher](../../tooling/native/piano-bluetooth/start-runtime.sh)
+- On a quick restart BT_EN gets its configured 100 ms low interval before rising. A GCC vote lock timeout skips the write. Teardown retains any clock bits it still owns so a later teardown can release them under the lock. A pending suspend takes over the rail release from the fault path. With opt-in WCN sleep release, either path can complete a verified WLAN park if Bluetooth holds the final vote. The Wi-Fi/BT interleaving fixture checks rail ownership in both orders, keeps a live WLAN vote powered, and covers a connected suspend with a partially delivered H4 frame. [Board sequencing](../../package/PianoBluetooth/BtBringup.h) · [Shared-rail regression](../../package/PianoBluetooth/tests/bt_nvm_uart_unit_host.cpp)
+- Firmware setup gives each expected reply one monotonic deadline across unrelated events. It matches the opcode and checks the reply shape before consuming status or return parameters. Firmware partition resources are released after an early power or UART failure as well as after setup. At runtime the H4 stream carries command and ACL credit events to `bluetoothd`, which owns HCI command timing, credit accounting, and recovery on a synchronized line. A successful HCI Reset clears any pending diagnostic LE-ready assist state. The observer's 1,024-byte ACL/ISO payload limit affects diagnostics, while the byte stream continues to the daemon. The offline link model exercises command timeout, credit recovery and synthetic bonded HID reconnect. [Setup codec](../../package/PianoBluetooth/QcaCodec.h) · [HCI link model](../../package/PianoBluetooth/tests/hci_link_model_host.cpp) · [Bluetooth HCI specification](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html)
+
+The nine host suites passed, including the ASan/UBSan C++ suites built with `-Wall -Wextra -Werror`, the firmware
+adapter, shared rails, runtime launcher, audio capture and preflight tests. The arm64e kext built with zero unresolved
+imports against the 27.3 kernel. A host-only mac17j collection linked the Bluetooth stack and its native dependencies.
+The linked `PianoBluetooth` vtable matched the 272 `IOService` slots with eight expected overrides and matching PAC fields.
+
+### Owner HID session on v13.1y12u
+
+Before the owner arrives, use the Mac capture harness over USB debug networking. Run from the checkout root. The full
+checklist covers the harness environment, optional trace preparation and restoration, and the saved same-boot console
+fallback for grading the mask. Keep the capture under the ignored `private/` directory. [Owner session checklist](../tools/bt-session.md)
+
+```bash
+CAP=tooling/native/bt-session-capture.sh
+BT_RESULTS="$PWD/private/bt-results"
+mkdir -p "$BT_RESULTS"
+PREFLIGHT=$(mktemp -d "$BT_RESULTS/preflight.XXXXXXXX")
+"$CAP" preflight "$PREFLIGHT"
+python3 tooling/native/bt-preflight-grade.py "$PREFLIGHT/preflight.txt"
+```
+
+Require `BT_PREFLIGHT READY` on the intended boot UUID and build `26C5035r`. Check `piano-bt=5` in `kern.piano_bootargs`,
+`machdep.piano_bt_boot=0`, a nonempty firmware build, `piano-bt-host-ready=Yes`, `/dev/cu.BLTH`, the `bluetooth` ADT
+service settings (encoding 1, baud 3200000), and `IOBluetoothHCIController`. Verify the four runtime hashes and read-only
+mounts, running `bluetoothd` PID, controller `power=1` and Bluetooth On in System Profiler. Require
+`machdep.piano_bt_lemask=1`, a positive patch counter and kernel mask bits 6/11 set (normally `0x101f → 0x185f`), with
+`machdep.piano_bt_lerdy=0`. Check for a growing HCI trace. If it is missing, label trace-dependent findings unknown and
+use UI and registry evidence. A failed readiness grade defers pairing.
+
+```bash
+RUN=$("$CAP" start "$BT_RESULTS")
+cp "$PREFLIGHT/preflight.txt" "$RUN/preflight.txt"
+m() { "$CAP" mark "$RUN" "$@"; }
+s() { "$CAP" sample "$RUN" "$1"; }
+s session-baseline
+```
+
+Record the initial Wi-Fi state and the PS request from the counters file. If Wi-Fi starts off, turn it on for the baseline
+and mark `m wifi-on 'initially off'`. Note the association band/channel if known.
+Use a charged known LE keyboard and the owner's Bluetooth mouse, each 20–30 cm away at a fixed position, on its Bluetooth
+pairing channel, with other hosts disconnected. Keep the installed PS request and LE controls fixed. Use one Connect click
+per attempt. Take each after sample at least six seconds after the outcome marker for the five-second registry refresh.
+
+| Time | Owner action and exact capture |
+| --- | --- |
+| 0–5 min | With Wi-Fi on and Bluetooth Settings open, run `s keyboard-on-before`, mark `m keyboard-on-pairing` at the LED and `m keyboard-on-connect` at the click if the row appears. Allow up to 60 s each for discovery and connect. If prompted, enter the code on the BT keyboard. Require Connected and `bt keyboard ok` typed in TextEdit. Run `m keyboard-on-outcome 'connected and typed'` or record the actual result, then `s keyboard-on-after`. |
+| 5–9 min | Repeat with `s mouse-on-before`, `m mouse-on-pairing`, `m mouse-on-connect` when visible, `m mouse-on-outcome` with the result, and `s mouse-on-after`. Require Connected, movement, click, and scroll. Record LE or Classic if the capture establishes the transport. |
+| 9–14 min | If either fails, use the owner's Wi-Fi Off control and keep Bluetooth on. Wait 15 s, mark `m wifi-off` after checking the UI, then run the same attempt with the `keyboard-off-*` or `mouse-off-*` labels, keyboard first. Keep distance and pairing channel fixed. Mark a reconnect separately if a bond already exists. Wi-Fi UI Off alone gives no physical rail evidence. |
+| 14–19 min | Restore initial Wi-Fi state and mark `m wifi-restored` if changed. With both paired peripherals connected and powered on, run `s reconnect-before` and `m sleep-start`, then have the owner put the system to sleep and wake it with the tablet's power button. Mark `m wake` when the capture connection is usable again. Allow 60 s for reconnect and repeat the typing, pointer, click and scroll checks. Mark `m keyboard-reconnect` and `m mouse-reconnect` with the respective outcomes, then `s reconnect-after`. Record any manual reconnect or daemon restart separately. |
+| 19–20 min | Run `m owner-end` with each device's discovery, pairing, input and wake reconnect result, then `"$CAP" finish "$RUN"`. Keep successful pairs for the owner. |
+
+Use `markers.tsv` to align `*.counters.txt`, `bluetoothd.log` and `hci.txt`. Check `status.tsv` for incomplete captures.
+Compare same-boot deltas and watch for PID changes, readiness loss or counter resets. Record LE report and RSSI buckets,
+Classic results/inquiries, H4 backpressure, resync, oversized packets, `piano-bt-h4-rx-overruns`, and console `TX-timeouts` or `H4 TX failed`.
+A backpressure delta warrants checking retained bytes and eventual progress. It can occur during normal flow control.
+Keep only aggregate counts, timings and anonymous device roles in shared results. [Capture interpretation](../tools/bt-session.md#read-the-capture)
+
+- If the device never appears, check pairing LED, inquiry/advertising reports and RSSI deltas. If the trace permits, read
+  scan interval/window and scan enable per PHY from `0x200b/0x200c` or `0x2041/0x2042`. The capture summary does not decode
+  scan parameters. A visible row with no create command after Connect directs attention to the UI or daemon.
+- For LE initiation, follow `0x200d` or extended `0x2043/0x2085` to Command Status and LE Connection Complete. Record
+  requested and negotiated interval, latency, supervision timeout, and available PHY. Separate a rejected command, absent
+  completion, nonzero completion (e.g. `0x3e`), and reason `0x08` after a successful link. On its handle follow remote
+  features, length `0x07`, PHY `0x0c`, first ATT/SMP, encryption and HID. Check the daemon's link-ready state and
+  `piano-bt-h4-lerdy-injected-*` deltas. For Classic use inquiry, connection, authentication/encryption and HID.
+  [HCI events and parameters](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html)
+
+The on/off retry is a matched observation for a failed device. If the same-boot Wi-Fi console is available, align the
+`background scan` start/end, `level 8: power save` success or failure, and WLAN down/rejoin lines with the attempt
+markers. Compare RSSI with and between background scans. The PS=1 comparison belongs in the separate RAM matrix with
+verified band, live association and WMI submission. [Wi-Fi band, PS and load matrix](wifi-bt-coex.md#2-paired-band--ps--load-matrix)
+
+### Bluetooth audio on macOS 27.3
+
+The [B9 Bluetooth audio analysis](bluetooth-audio-analysis.md) traces the build-locked stock HAL/daemon path,
+our transport and patch boundaries, and the A2DP/HFP implementation gates. Its fix-image verdict is **HOLD**.
+
+**A2DP playback.** The expected route is application PCM → CoreAudio HAL output → Apple Bluetooth audio/profile stack
+with `bluetoothd` → AVDTP signaling and encoded media over L2CAP/BR/EDR ACL → HCI ACL (H4 `0x02`) through the level-5
+`/dev/cu.BLTH` transport → WCN7860 → headset. SBC is the required interoperability codec. Record the negotiated codec
+for the actual stream. The `BTAudioHALPlugin` ↔ `bluetoothd` XPC handoff is statically established; profile admission
+and actual media on Type0 in build `26C5035r` need live evidence.
+[CoreAudio HAL](https://developer.apple.com/documentation/coreaudio/) · [A2DP specification](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/a2dp_v1-4-1_1752513648/A2DP_v1.4.1/out/en/index-en.html)
+
+**HFP duplex.** The expected route is CoreAudio input/output ↔ Apple HFP Audio Gateway with `bluetoothd` ↔ WCN7860 ↔
+hands-free headset. The service-level control and codec negotiation use RFCOMM over the BR/EDR ACL link. Voice uses a
+separate SCO/eSCO link. Enhanced synchronous setup or accept specifies input/output data paths. Values `0x00/0x00`
+select HCI, which would carry voice in both directions as H4 `0x03` through the same UART. A vendor-selected non-HCI PCM
+route would require board-level routing and an audio integration path. Which route the 27.3 stack and this firmware
+select is open. [HFP specification](https://www.bluetooth.com/specifications/specs/hands-free-profile-1-10/) ·
+[HCI synchronous connection and data packets](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html)
+
+| Check | Verdict | Evidence to close |
+| --- | --- | --- |
+| H4 ACL/SCO byte carriage | **ours-OK** | The tty and GENI worker carry the byte stream and the passive decoder understands ACL and SCO framing. The host tests cover split frames, wraps and backpressure, including SCO payloads up to the one-byte HCI length limit. Live timing and media load are still unknown. [H4 decoder](../../package/PianoBluetooth/HciH4.h) · [UART stress test](../../package/PianoBluetooth/tests/bt_nvm_uart_unit_host.cpp) |
+| Passive audio capture and conditional board PCM routing | **ours-OK** host capture, **ours-missing** board PCM route | The capture helper reports AVDTP, A2DP media and SCO cadence from timestamped HCI records. PianoBluetooth exposes aggregate H4 stats and uses FIFO-order queues. [Host capture decoder](bluetooth-audio-analysis.md#host-capture-decoder) · [BT worker](../../package/PianoBluetooth/PianoBluetooth.cpp) |
+| A2DP admission and playback on Type0 | **unknown** | After HID clears, verify the stereo output in Sound or `system_profiler SPAudioDataType`. Correlate successful SDP/AVDTP configuration and Start with ACL media and completed-packet credits, then confirm audible playback and check for gaps under matched Wi-Fi conditions. |
+| HFP setup, data path and duplex | **unknown** | Correlate the RFCOMM service-level connection and negotiated codec with synchronous setup/accept status, Synchronous Connection Complete (`0x2c`), the synchronous buffer-size/count report, and bidirectional H4 `0x03` timing/status when HCI is selected. Confirm a CoreAudio input and output, real capture and playback, and return to stereo playback when the mic closes. [Apple's Bluetooth audio mode behavior](https://support.apple.com/en-ie/102217) |
+
+#### HFP voice path (bt-hfp1, 2026-11-30, host-tested; tablet result pending)
+
+What the tablet showed on 2026-11-29 (four calls with a BlueZ hands-free test peer):
+
+- bluetoothd as Audio Gateway brings up the service-level connection, negotiates CVSD (`localCodec 1`: the 27.3 daemon
+  offers wide-band speech only through a Broadcom vendor capability read, so a type-zero controller gets narrow-band CVSD),
+  publishes the `-tsco` CoreAudio input (8 kHz, one channel), selects "Sco data source ... for HCI", and starts a send
+  thread of 60-byte HCI SCO packets every 3.75 ms.
+- It then sends the **legacy** Setup Synchronous Connection (`0x0428`: voice `0x0060`, packet types `0x02be`). It never
+  sends the enhanced variant, so the command names no data path. bt-audio1 counted `setup legacy=1..3 enhanced=0`.
+- Every call ended with Synchronous Connection Complete status `0x08` and then the ACL link's supervision timeout. The
+  peer's own trace stops after its Accept Synchronous Connection Request. Its controller (a Cypress 43438-class combo chip)
+  stops answering, which is a test-peer fault.
+
+The WCN7860 has an HCI voice path and a vendor (non-HCI) path to the SoC's audio. Linux never relies on the controller's
+default on this chip: it always sends Enhanced Setup with data paths `0x00/0x00`, and Android sends data path 1 to its audio
+DSP. Which path the controller uses for a legacy set-up has never been observed.
+
+`piano-bt-esco-hci=1` (live: `machdep.piano_bt_esco_hci`, next call) removes that unknown:
+
+- The kext sends bluetoothd's legacy set-up or accept as Enhanced Setup or Accept Synchronous Connection
+  (`0x043d`/`0x043e`). The fields are filled as follows:
+  - Same handle or address, bandwidths, latency, packet types and retransmission effort as the host's command.
+  - Air coding: CVSD, or transparent for voice settings with air mode 3.
+  - Host side: 16-bit linear PCM.
+  - Both data paths: `0x00`.
+- The controller's answer goes back to bluetoothd with the legacy opcode. Any other voice setting passes unchanged.
+- With the switch at 0 (the default) the stream is byte-for-byte unchanged.
+- Code: `HciH4.h` `H4SyncEnhancer`. Host tests: `tests/bt_host.cpp` `testEscoHci`, covering identity when off, the
+  conversion and answer mapping split at every offset, and one byte per read.
+- Observation:
+  - `piano-bt-h4-esco-hci`: converted, skipped, mapped, waiting, last status.
+  - `piano-bt-audio-sync` now also shows the set-up's latency, retransmission effort and vendor-command count. It shows
+    `paths=00/00` after a converted call.
+  - Console lines start with `bt-escohci1:`.
+
+Reading a call:
+
+| Sync complete | SCO tx | SCO rx | Meaning |
+| --- | --- | --- | --- |
+| `status=00` | > 0 | > 0, about 266/s | Voice over HCI both ways. |
+| `status=00` | > 0 | 0 | The controller routes voice off HCI. Repeat with `machdep.piano_bt_esco_hci=1`. |
+| Not `00` | any | any | Link-level failure, so look at the headset. Try `machdep.piano_bt_scotypes=0x03c8` (EV3) or `0x03c4` (HV3). |
+
+#### Coalesced rx SCO and the splitter (`piano-bt-esco-hci=1` on the Wave-2 line)
+
+With the switch on, a controller rx SCO packet whose payload is exactly twice the negotiated rx packet length is
+re-framed as two rx-len packets before anything else sees it (`HciH4.h` `H4ScoSplitter`, gated in
+`flushRx` on `qbt_bt_esco_hci == 1`): the same handle and packet-status flags, the header rebuilt per half, the
+first half first, every payload byte where it was. On 2026-11-30 the controller coalesced the negotiated 60-byte
+packets into 120 B at ~133/s while bluetoothd expects 60 B at ~266/s, and the uplink take was 96 % exact zeros
+with the splitter off. The switch is a compiled default 0 (`piano-bt-esco-hci`), so the daily line must carry it:
+it is now part of the Wave-2 qualification boot-args profile (`tooling/k273/cat-b-wave2-args.py`,
+`piano-bt-esco-hci=1`, budgets re-checked: loader line ≤ 999 B, merged < 4095 B). Whether the silent uplink is
+actually fixed stays a live check: one call on the Wave-2 image, `max-rx` 120 → 60 and ~266/s in
+`piano-bt-audio-sco`.
+
+#### Wideband speech (mSBC, `piano-bt-wbs=1` + `native_macos27.py --wbs`, opt-in; defaults are byte-identical)
+
+HFP wideband is 16 kHz mSBC over an eSCO link in the **transparent** air mode: the enhanced set-up/accept names
+air coding format transparent `0x03` (CVSD narrowband is `0x02`), input/output coding transparent, codec frame
+60 bytes, an eSCO wire rate of 8000 B/s (one 60-byte packet per 7.5 ms T2 interval), and each eSCO packet is one
+H2 frame starting with the sync byte `0x01` and one of the four sequence words `0x08/0x38/0xc8/0xf8`
+(`HciH4.h` `H4Wbs`).
+
+`piano-bt-wbs=1` (live: `machdep.piano_bt_wbs`) arms the kext's wideband lane **detection and pass-through**:
+
+- The synchronous set-up conversion is unchanged wire-wise: a legacy command whose voice setting has air mode 3
+  already converts with the transparent parameters above and carries the host's eSCO T2/T1 latency, packet types
+  and retransmission effort over; with the switch armed, the conversion is counted (`Stats::msbc`) and names its
+  air coding in the console line (`air=02` CVSD, `air=03` mSBC).
+- On the rx side the kext counts, for `piano-bt-h4-wbs`: the links the controller confirmed as mSBC or CVSD
+  (Synchronous Connection Complete `0x2c` air mode), the H2-framed 60-byte SCO rx packets, and the transparent
+  conversions. `bt-wbs1:` lines mark the first H2 frame and the runtime switch.
+- A CVSD call is untouched, byte for byte, in every filter; with the switch at 0 (the default) no counter runs
+  and the stream is exactly what it was. The `piano-bt-wbs` boot argument stays **off** the daily and Wave-2
+  lines until the live check below closes; host tests: `tests/bt_host.cpp` `testWbs`.
+
+What the kext cannot do is make the daemon *offer* wideband. bluetoothd only enables WBS through Broadcom reads:
+its model capability read ranges over the product IDs of Broadcom parts ("UWBS supported, Chipset >=
+BCM_4355C0"), and its HFP codec-mask getter requires a WBS-enable dword that only the Broadcom USB/BCSP open
+path ever stores (it lives in `__common`, so it cannot be seeded statically). The runtime patch deliberately
+makes this controller a type-zero/third-party one, so both gates would stay shut. The daemon-side arm is
+therefore a second opt-in on the image builder: `native_macos27.py --wbs` patches exactly two words of the
+locked 27.3 arm64e slice, each guarded by instruction equality before the write (and both guards checked
+before the first byte, so a mismatch refuses with the image untouched):
+
+- **host gate**, `0x1003ddb24`: `and w0, w8, #1` → `mov w0, #1`. Every path of the capability read (the two
+  Broadcom ranges, the feature-disabled branch, the out-of-range tail) merges at this word, so the read reports
+  UWBS supported whatever model the patcher installs — the HFP SLC then carries BRSF bit 7 (codec negotiation).
+- **firmware gate**, `0x1000f7ed0`: `cbz w8` → `nop`. The codec-mask getter returns the session mask
+  (negotiation bit 9 set) instead of 0 when the Broadcom-only flag is clear — `AT+BCS=2` follows and air mode
+  becomes `0x03` (mSBC).
+
+Without `--wbs` the patched daemon is byte-identical to the default build. The mSBC selection logic behind the
+two gates needs no patch: the session already advertises BRSF `0x1ff` and a codec list with the mSBC bit, and
+the HAL follows the negotiated codec over XPC on its own. The controller side itself supports the transparent
+air mode (its eSCO features list CVSD + transparent), so once the daemon offers mSBC and a call negotiates it,
+the kext lane above is already complete — `piano-bt-audio-sync` will show `air=03`, the HAL is expected to
+publish a 16 kHz `-tsco` route, and that live call closes the lane.
+
+## Fix-image gate
+
+**HOLD under OWNER-1037.** The transport changes are host-only evidence. On the installed `v13.1y12u` Bluetooth stack,
+the owner session still needs to establish pairing, typing and pointer input with Wi-Fi associated, then sleep/wake
+reconnect with input from both devices and no manual daemon restart. Record a Wi-Fi-off recovery separately and identify
+the first failing boundary in the capture. Use the result to decide whether the transport changes warrant a reversible
+RAM comparison once the hold is lifted. Audio and PS=1 qualification each need their own evidence.
 
 ## Historical Bluetooth bring-up
 
@@ -189,6 +421,7 @@ recommendation: C for input devices, A kept open for audio if the owner accepts 
 | `piano-bt-stop=N` | 0 | return after step N (201..205, 301..306, 400..412); the state of that step stays (a sleep still takes it down) |
 | `piano-bt-lemask=0` | 1 at level 5 (0 before bt/hid1, 2026-11-26) | level 5: OR LE Data Length Change (bit 6) and LE PHY Update Complete (bit 11) into the host's LE Set Event Mask (§8.5); root changes it at run time with `machdep.piano_bt_lemask` (applies to bluetoothd's next HCI start) |
 | `piano-bt-lerdy=1` | 0 | level 5: the LE link-ready assist (§8.5); `machdep.piano_bt_lerdy` at run time |
+| `piano-bt-nvm-bid=B` | 0x2e | level 4+: the board NVM `gngbtnv20.bB` when the controller reports board id 0x0000/0xffff (or the read fails); 0 loads the generic `gngbtnv20.bin` (btqca's rule, the behaviour before bt-nvm1); a missing board file falls back to `.bin` and says so. A real nonzero board id is never overridden (§8.8); `machdep.piano_bt_nvm_bid` at run time (level 5, the next climb) |
 
 ### 7. Build, kernel collection
 
@@ -243,11 +476,13 @@ IOLock and one IOLog line per event (`<Label>: wcn rails (ours 0x...): ...`).
 - **get**: rails up → each voted rail read back enabled → the client's bit, nothing sent. Else PianoWifi's level 2 rules (steps
   201..203): every rail and the two PHY LDOs read (a voted rail that cannot be read refuses, unless `blind`); the six in DT order, one
   transaction each, mode NPM + a voltage (the DT minimum, or the PMIC's own value when higher within the DT maximum; none above it) +
-  enable; 5 ms; every rail read again (none lower, none that was enabled now disabled); bit 31, the added-enable bits, the client's
-  bit. A failure adds no owner bit, clears bit 31, and withdraws the enables this attempt added when nobody owns the rails (else it
-  records them for the last owner's release).
+  enable; 5 ms; every rail read again (no voltage lower and every voted rail enabled, except unreadable rails in blind mode);
+  bit 31, the added-enable bits, the client's bit. A failure adds no owner bit, clears bit 31, and withdraws the enables this
+  attempt added when nobody owns the rails. With an owner present, it records them for the last owner's release.
 - **put**: the client's bit dropped; when no owner is left **and** the caller passes `PIANO_WCN_RELEASE`, only the enables the helper
-  added are withdrawn (enable 0; mode and voltage stay), bit 31 cleared. Without `PIANO_WCN_RELEASE` the rails stay voted.
+  added are withdrawn (enable 0; mode and voltage stay), bit 31 cleared. Both drivers verify BT_EN low under the PMU lock before
+  withdrawing enables. Failed withdrawals keep their bits for a later retry, and the next get votes again. Without
+  `PIANO_WCN_RELEASE` the rails stay voted.
 - **rules for both drivers**: rails before any enable pin; raising an enable pin and every rail change with the lock held (lowering
   one's own pin needs none); a radio never touches the other's pin (PianoBluetooth's build checks it never writes WLAN_EN); SW_CTRL is
   read by both. 50 ms after an enable before talking to that radio.
@@ -601,7 +836,7 @@ PianoBluetooth: firmware: gngbtfw20.mbn found
 PianoBluetooth: firmware: image/gngbtfw20.mbn, 232436 bytes, read in N ms (held in memory while it is sent)
 PianoBluetooth: step 405: the board id
 PianoBluetooth: step 406: the NVM, read from the firmware partition and patched
-PianoBluetooth: firmware: gngbtnv20.b.. found      (or: not on the partition, then gngbtnv20.bin found)
+PianoBluetooth: firmware: gngbtnv20.b.. found      (or: not on the partition, then gngbtnv20.bin found; this unit reports board 0000: b2e with the default piano-bt-nvm-bid, §8.8)
 PianoBluetooth: step 407: SoC logging off
 PianoBluetooth: step 408: HCI_Reset
 PianoBluetooth: step 409: the firmware's build information
@@ -675,6 +910,23 @@ LE Advertising Report, LE Extended Advertising Report, Inquiry Result with RSSI,
 `piano-bt-radio-le-rssi` and `piano-bt-radio-classic-rssi` (five counts, `a/b/c/d/e`), `piano-bt-radio-le-reports`,
 `piano-bt-radio-classic-results`, `piano-bt-radio-inquiries`; a console line at most every 30 s when the count changed:
 `bt-radio1: LE reports=N rssi>=-60/-75/-90/-100/below=a/b/c/d/e best=B; classic results=N (no rssi N) rssi=... inquiries=N`.
+
+Classic procedures (bt-classic2, 2026-11-29, host-tested; tablet result pending): the same counter set records what the controller
+answered to the two classic procedures the host starts. `piano-bt-radio-inquiry-starts`, `-inquiry-rejects` and `-inquiry-status`
+come from the Command Status of Inquiry (`0x0401`); `piano-bt-radio-pages`, `-page-rejects`, `-page-status` from the Command Status
+of Create Connection (`0x0405`); `piano-bt-radio-connected`, `-connect-fails`, `-connect-status` from ACL Connection Complete
+(status `4` is a page timeout: the peer's answer was not heard); `piano-bt-radio-connect-requests` counts incoming ACL Connection
+Requests (none while bluetoothd leaves page scan off). A status of 255 means none yet. Console line when one changed:
+`bt-classic2: inquiry commands=N rejected=N last-status=SS; pages=N rejected=N last-status=SS; ACL connected=N failed=N
+last-status=SS; connection requests=N`.
+
+`piano-bt-probe` prints the deltas of these counters over its own window: after `--scan`, `hci_inquiry_cmds`,
+`hci_inquiry_rejects`, `hci_inquiry_status`, `hci_inquiry_completes`, `hci_classic_results`; after `--classic-sdp`, `hci_pages`,
+`hci_page_status`, `hci_connected`, `hci_connect_fails`, `hci_connect_status`, `hci_connect_requests` (`hci_counters=0` on a kext
+without them). They replace two fields that carry no information on macOS 27.3: IOBluetooth never sends `deviceInquiryStarted:`
+(so `classic_started` is always 0) and reports every search the daemon ends with the constant error 1 (`classic_error=0x1`); a
+page that fails comes back as the single status `0x0a`. `classic_api_start` (the framework accepted the search) and
+`classic_daemon_stops` (the daemon ended a search) are the framework-side facts.
 No address is kept. A healthy receiver with Apple devices in the room puts most LE reports above -90 dBm; the 11-22 boot would
 have read `55/10/81/23/1570 best=-41`.
 
@@ -707,6 +959,76 @@ Run the [ASan/UBSan host test](../../package/PianoBluetooth/tests/hci_link_model
 `python3 scripts/ci/self-tests.py --only package/PianoBluetooth/tests/`.
 **Fix-image gate: HOLD.** Real keyboard and mouse pairing, HID input, and reconnect after wake still require the
 owner's hands-on session. [Owner session checklist](../tools/bt-session.md)
+
+#### 8.8 Board NVM (bt-nvm1, 2026-11-29, confirmed on the installed system)
+
+This unit's WCN7860 answers the board-id request (EDL 0x23) with 0x0000. btqca's naming rule, which PianoBluetooth followed, then
+loads the generic `gngbtnv20.bin`. That file carries Qualcomm's default RF front-end and power tables; the board's own file on the
+same `bluetooth_a` partition is `gngbtnv20.b2e` (it differs in the RF tags 36, 85 and 86, and lacks tag 267). Another port of this
+tablet reported, verified on the device, that the generic NVM leaves Bluetooth with a range of about 20 cm and that forcing board
+0x2e restores normal range. It also fits §8.6: most LE reports at or below -101 dBm, which a correctly calibrated receiver cannot
+decode. The live A/B at the end of this section confirmed it. No firmware is in this repository: the file is read from `bluetooth_a` as before.
+
+`piano-bt-nvm-bid` (default 0x2e) names the board whose NVM is loaded when the controller reports 0x0000 or 0xffff; `=0` restores
+the generic `.bin`. What the climb loaded is in the console, the registry and (level 5) a sysctl:
+
+```
+PianoBluetooth: bt-nvm1: piano-bt-nvm-bid=0x2e (board NVM when the controller reports board id 0; ...)
+PianoBluetooth: level 4: ...; board id 0000 (override 002e); NVM gngbtnv20.b2e (13291 bytes, 55 segments, 102 tags, ...)
+PianoBluetooth: bt-nvm1: NVM gngbtnv20.b2e 13291 bytes fnv1a XXXXXXXX; board 0000, override 002e (used)
+```
+
+`ioreg -l | grep piano-bt-nvm` and `sysctl machdep.piano_bt_nvm` give the last line's text: the file name, its size, an FNV-1a 32 of
+the file as read (before the transport and sleep tags are patched), the reported board id and the override with `(used)`,
+`(not used)` or `(its file is missing: the generic .bin)`. Root may write `machdep.piano_bt_nvm_bid` (0, or 1..0xfffe): the running
+controller keeps its NVM, the value is used at the ladder's next climb. Two existing paths climb again (BT_EN low, then the whole
+rampatch and NVM download): a wake from system sleep, and bluetoothd closing the serial device while attached (the worker resets
+the controller before the next open; `bt-path1: client closed; resetting the H4 controller before reopen`, then
+`levels 2..4: climb N`). So a live A/B needs no reboot: change the sysctl, then restart bluetoothd or sleep and wake.
+
+**Tablet result (2026-11-29, installed `combined4`, one boot).** The A/B used the sysctl plus a bluetoothd restart, with a Linux test
+peer advertising a GATT service, 60 s per round and `piano-wifi-ps=1`.
+- `b2e` gave 193 / 180 / 183 / 189 peer LE reports per 60 s, against 0 / 1 / 1 / 0 with `.bin`.
+- GATT read and write passed 4/4 on `b2e` and 0/4 on `.bin`.
+- The last pair ran with Wi-Fi off and gave 189 against 0, so Wi-Fi soft-off no longer deafens the receiver.
+- On `b2e` the median RSSI was -76 dBm, with every report above -100 dBm.
+- On the same boot, Classic paging connected in 5.3 s, with 18 SDP services and an SSP bond, and macOS accepted the peer's HID mouse
+  input.
+
+On installed `combined5`, the climb line read `bt-nvm1: NVM gngbtnv20.b2e ... override 002e (used)`. The peer's HID key presses (F13
+×5) and two mouse moves each reset `HIDIdleTime` (7/7).
+[November 29 results](../results-2026-11-29.md#bluetooth-board-nvm-fix-installed)
+
+#### 8.9 Unattended pairing and HID test modes (bt-probe-pair, 2026-11-29, host-tested; tablet result pending)
+
+Only `/usr/local/libexec/piano-bt-probe` holds the scoped Bluetooth grant (its `com.apple.private.tcc.allow` entitlement, honoured
+because its CDHash is in the ESP trust cache); an ad hoc client sees `authorization=0 power=0`, and the same client with the
+entitlement but no trust-cache entry is killed. So the pairing and HID steps a test peer needs are probe modes. Each acts only on the
+address given on the command line (the test peer), prints one `piano-bt-path1 MODE: key=value ...` line per stage and names any
+other device by its last two octets at most; the older modes print exactly what they printed before.
+
+| Mode | What it does | Exit 0 when |
+|---|---|---|
+| `--paired [ADDR]` | `IOBluetoothDevice pairedDevices`: class, connected, HID profile, LE/BR paired per device | listed (or ADDR is paired) |
+| `--pair ADDR SECONDS` | `IOBluetoothDevicePair`; numeric comparison / Just Works confirmed and a legacy PIN request answered `0000`, both only for ADDR; every delegate callback (and every delegate selector the framework asks for but the probe lacks) is a line with `t_ms` | paired, error 0 |
+| `--unpair ADDR` | `-[IOBluetoothDevice remove]` (private), then the paired list | no longer paired |
+| `--hid-connect ADDR SECONDS [page\|wait\|l2cap]` | `page` (default): `openConnection` with authentication and a page timeout of up to 40.96 s, then waits for the IOHIDDevice macOS's HID host creates for ADDR (IOKit matching notification; the address in any property of the device or of three ancestors); `wait`: no page, for a peer that connects itself; `l2cap`: opens PSM 0x11 and 0x13 itself and decodes the interrupt reports (keyboard report 1, mouse report 2) | an IOHIDDevice for ADDR (l2cap: the interrupt channel opened) |
+| `--hid-watch ADDR\|entry=0xID SECONDS [product=NAME]` | IOKit: opens (never seizes) the IOHIDDevices of ADDR, or the registry entry a `bt_hid_other` line named, and counts key downs (decoded, `%XX`-escaped `text=`), mouse X/Y/wheel and buttons; polls `IOHIDSystem` `HIDIdleTime` (`idle_resets`) as the known-positive. ADDR matches the forms 27.3 bluetoothd gives its `IOHIDUserDevice` (`SerialNumber` `XX:XX:XX:XX:XX:XX`, `LocationID` = the last four octets with the third's top bit cleared; `DeviceAddress`; raw bytes; one or two levels into arrays and dictionaries), in the address's order or byte-reversed (`match_key=...reversed`). When none does: the one Bluetooth IOHIDDevice whose `Product` is the device's name (IOBluetooth's cached name for ADDR, only with the Bluetooth grant; or `product=NAME`), `match_key=fallback.product`, never with two candidates (a `fallback=0 ... candidates=N` line). Every Bluetooth HID line ends with `name= serial_form= serial_tail=` (the `SerialNumber`'s shape and last two octets, never the address); the summary with `fallback= bt_hid_seen=` | any input value |
+| `--le-pair ADDR SECONDS` | `--le-pair` with CoreBluetooth's private `BDAddress` checked when it is reported (another test-service peer is skipped) | as `--le-pair` |
+
+A Bluetooth HID device without the address in the registry (already there, or appearing during the window) is printed as
+`bt_hid_other=1 ... entry=0x...`, so `--hid-watch entry=0x...` can still read it. `--hid-watch` reports `not_permitted=1` if IOHIDFamily refuses the
+keyboard to a process without Input Monitoring; since combined13 the probe carries it (the private `com.apple.private.tcc.allow` array
+with `kTCCServiceListenEvent` next to `kTCCServiceBluetoothAlways`, the pattern of the microphone and camera probes: this tool only, its
+CDHash in the ESP trust cache, no TCC database or policy change), so a paired keyboard's reports are read unattended (`HIDIdleTime` and the
+mouse answered without it).
+`tooling/native/piano-bluetooth/tests/test-probe-util.py` checks the pure helpers (`probe-util.h`: addresses, bluetoothd's HID forms,
+the Product fallback, the usage table against the test peer's keymap, the report decoder), probe.m's registry matcher on
+`IOHIDUserDevice`-shaped property sets, and that every new mode's argument errors exit before any framework call. The new probe
+is a new CDHash: it is staged by `stage.py` with the runtime (`PIANO_BT_RUNTIME`) only after an ESP whose trust cache holds it.
+
+First tablet run (installed `combined5`, 2026-11-29): `--hid-watch ADDR` matched 0 devices by address, even though the peer's key
+presses and mouse moves reached macOS (`HIDIdleTime` reset 7/7). The address match is a probe bug and still needs a fix.
 
 ### 9. Fallback
 
@@ -745,9 +1067,10 @@ fails leaves the radio off (§8, safeOff); `piano-bt-baud=115200`, `piano-bt-per
 This repository's packages are BSD-2-Clause-Patent. Linux (`hci_qca`, `btqca`, `hci_sync`, `qcom_geni_serial`, `qcom-geni-se`,
 `pwrseq-qcom-wcn`, `clk-rcg2`, `gcc-sm8750`, `pinctrl-spmi-gpio`) and QcaBluetooth's GPL core are the specification only: opcodes,
 reply layouts, file names, tag numbers, register offsets, table values and the order of steps are facts; no code, comment or table is
-copied (`package/PianoBluetooth/UPSTREAM`). UniXNU-sheng (BSD) is used for facts and design with attribution. No Apple binary is
-analysed beyond the KC's kext names, class names and Info.plist matching dictionaries, and bluetoothd's own log lines; option A would
-change that and is the owner's decision. No Qualcomm binary is reverse engineered: the rampatch and NVM
+copied (`package/PianoBluetooth/UPSTREAM`). UniXNU-sheng (BSD) is used for facts and design with attribution. The original survey
+used KC kext/class names, Info.plist matching dictionaries and bluetoothd logs. The later native runtime patches and
+[B9 audio audit](bluetooth-audio-analysis.md) additionally inspect owner-authorized external Apple images on the host;
+only source patches and analysis belong in the repository. No Qualcomm binary is reverse engineered: the rampatch and NVM
 (`LicenseRef-Proprietary-Firmware`) are data, read at run time from the tablet's own `bluetooth_a` (or a staged copy under the ignored
 `out/`), never committed; only their names and sizes are logged. The Bluetooth address is a private installation input
 read at run time from the locally built ADT. It stays out of logs and commits.

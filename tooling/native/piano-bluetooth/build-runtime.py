@@ -25,6 +25,7 @@ REPO = HERE.parents[2]
 PIN = 'effe4ec5c57cd400a5f818b21c9903fef237edbc'
 BUILD = '26C5035r'
 TARGET = 'arm64e-apple-macos27.0'
+PROBE_TCC_SERVICES = ['kTCCServiceBluetoothAlways', 'kTCCServiceListenEvent']   # the probe's private com.apple.private.tcc.allow array
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE / 'patcher'))
 native = importlib.import_module('native_macos27')
@@ -124,7 +125,7 @@ def main():
     own_entitlements = build / 'no-container.plist'
     own_entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True}))
     sign(blue, 'com.unixnu.piano.bluetooth.BlueTool', own_entitlements)
-    patched = image.vendor_routing().volatile_root_keys().h4_shutdown().capability_adapter()
+    patched = image.vendor_routing().volatile_root_keys().h4_shutdown().h4_wake_reopen().capability_adapter()
     daemon = runtime / 'bin/bluetoothd'
     daemon.write_bytes(patched.data)
     daemon.chmod(0o755)
@@ -144,13 +145,20 @@ def main():
     sign(mount, 'com.unixnu.piano.bluetooth.mount', mount_entitlements)
     probe = runtime / 'helpers/piano-bt-probe'
     compile_program('probe.m', probe, sdk=sdk,
-                    extra=['-fobjc-arc', '-fblocks', '-framework', 'Foundation', '-framework', 'IOBluetooth', '-framework', 'CoreBluetooth'])
+                    extra=['-fobjc-arc', '-fblocks', '-framework', 'Foundation', '-framework', 'IOBluetooth', '-framework', 'CoreBluetooth',
+                           '-framework', 'IOKit'])
     # This boot's explicitly authorized scan must not wait for an unattended TCC
-    # dialog. Scope the grant to this signed discovery probe and the precise
-    # service requested by CBManager, without changing a user's TCC database.
+    # dialog. Scope the grant to this signed probe and the precise services it
+    # needs, without changing a user's TCC database or any TCC policy (the same
+    # pattern as the built-in-hardware probes of the microphone and the camera;
+    # the probe's CDHash is in the ESP trust cache): kTCCServiceBluetoothAlways
+    # (CBManager's scan; the test-peer modes --pair, --hid-connect, ... use it
+    # too) and kTCCServiceListenEvent (Input Monitoring: IOHIDFamily gives the
+    # keyboard reports of a paired Bluetooth keyboard to --hid-watch only to a
+    # process that holds it, so the check can run unattended).
     probe_entitlements = build / 'probe-entitlements.plist'
     probe_entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True,
-                                                  'com.apple.private.tcc.allow': ['kTCCServiceBluetoothAlways']}))
+                                                  'com.apple.private.tcc.allow': PROBE_TCC_SERVICES}))
     sign(probe, 'com.unixnu.piano.bluetooth.probe', probe_entitlements)
     for src, dest in (('start-runtime.sh', 'scripts/piano-bluetooth-start'),
                       ('com.unixnu.piano-bluetooth-path1.plist', 'launchd/com.unixnu.piano-bluetooth-path1.plist')):
