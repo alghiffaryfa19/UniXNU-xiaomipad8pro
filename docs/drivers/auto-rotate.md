@@ -19,6 +19,14 @@ Earlier RAM runs established the stand edge and first ALS target on `sens-island
 | Raw touch → panel axes → desktop | **ours-OK (host and 90° RAM), unknown (physical corners in all four rotations)** | `TouchMatrix.h` maps input to the fixed 3200×2136 panel. An explicit `piano-touch-flip` takes priority over the build's `PIANO_TOUCH_INVERT_Y`, then calibration, then panel defaults. The native Touch Screen binds to the internal display's `IOMFBUUID` and by default sends panel coordinates. BackBoard rotates them for the displayed desktop, as observed in `touch-native2`. Agent level 3 and `piano-touch-rotate=1` are for the separate desktop-axis path, where the agent sends only the read-back angle and PianoTouch latches it at the next gesture. A new gesture between display reconfiguration and the touch property write can still begin in the previous coordinate map. Use level 2 with native panel axes so BackBoard owns the desktop transform. See [touch.md](touch.md#187-the-binding-by-itself-and-the-axes-touch-native2-2026-11-23). |
 | Keyboard cover → landscape | **ours-OK (source and host), unknown (physical attach from portrait)** | `PianoKeyboard.cpp` publishes the MCU attach bit as `piano-keyboard-attached` and notifies clients. The agent's default `piano-rotate-cover=2` returns to 0° subject to the minimum interval and holds landscape. The cover rule takes precedence over sensor lock. An in-flight WindowServer request can still show before the return to 0°. Detach applies a 1.5 s hold, then a fresh 600 ms agent settle, so a tablet held in portrait can rotate again once its edge is valid. The kernel normally stops acceleration while attached. The hall/lid input is distinct from the attach bit. A missing cover property counts as detached by default. |
 
+**Side signs, inferred from geometry (2026-11-30).** The measured stand vector is `x=+8.21 y=+0.11 z=+2.91` m/s² (SSC reports the
+reaction to gravity). X is up in the docked landscape pose, and Z is positive with the screen reclined about 19.5°, so +Z points out
+of the screen toward the viewer. SSC vectors use the right-handed Android device frame (X × Y = Z), so +Y = Z × X is the viewer's
+left. Holding +Y up therefore means the left edge is up, a 90° clockwise turn of the device. `touch-native3` measured macOS's 90°
+geometry as panel (400,1800) → desktop pixel (335,400) in 2136×3200, which puts the panel's left edge at the top. The default
+`a+y+x+z` mapping of +Y to `left` and to 90° is therefore the upright one, consistent with Ubuntu's mount matrix. The physical
+four-edge check remains the confirmation.
+
 The remote `sensors/rot1` branch contains the optional raw-vector property (`17d30be3`), manual-rotation notes (`c6651288`), and a foreground `--cover` override (`76af7f35`). Those commits are outside the baseline of this change. The existing boot controls and `TestEdge` provide the test path on this branch.
 
 ## Reference comparison
