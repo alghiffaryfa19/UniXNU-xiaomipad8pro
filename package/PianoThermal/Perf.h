@@ -235,11 +235,14 @@ struct SceneTable {
   unsigned count[2];
   int32_t boostLimitMilli;   // no burst or boost from this virtual skin temperature up (the scene's boost_limit)
   const char *name;
+  // the boost_limit's clear point ([MONITOR-BOOST_LIMIT] clr: normal 45 C, nolimits 49 C): with the launch clamp (BoostLatch below) a
+  // boost_limit reached holds the bursts and boosts until the skin is under this
+  int32_t boostClearMilli;
 };
 inline SceneTable sceneTable(Scene s)
 {
-  if (s == Scene::nolimits) return SceneTable{{kNolimits0, kNolimits1}, {1, 1}, 51000, "nolimits"};
-  return SceneTable{{kCluster0, kCluster1}, {kCluster0Steps, kCluster1Steps}, 48000, "normal"};
+  if (s == Scene::nolimits) return SceneTable{{kNolimits0, kNolimits1}, {1, 1}, 51000, "nolimits", 49000};
+  return SceneTable{{kCluster0, kCluster1}, {kCluster0Steps, kCluster1Steps}, 48000, "normal", 45000};
 }
 inline Scene sceneFor(bool highPower) { return highPower ? Scene::nolimits : Scene::normal; }
 
@@ -269,6 +272,108 @@ inline uint32_t fullCapKhz(uint32_t sceneKhz, uint32_t socKhz)
   if (!socKhz) return sceneKhz;
   if (!sceneKhz) return socKhz;
   return socKhz < sceneKhz ? socKhz : sceneKhz;
+}
+
+// ------------------------------------------------------------------------------------------------- the launch clamp (2026-11-29)
+// machdep.piano_cpufreq_launch_clamp (root, 0/1; boot default piano-cpufreq-launch-clamp, 1), the full table only. The stock
+// Android's launch hint (odm thermalbreakboostconfig.xml PerfBreak, hints 4225/4226 = perf HAL 0x1081/0x1082) pins cpu0 2784 (->
+// 2745.6) and cpu6 4089.6 MHz for the launch above the skin step, as min = max in cpufreq QoS: the kernel's 95 C step_wise lowers
+// max and the pin follows it down (min <= max) and back up; only boost_limit (48 C, cleared under 45 C; nolimits 51 / 49 C) stops
+// it. Before 2026-11-29 the full table cancelled the pin at the first step of the thermal limit (the silicon gate: the limit at its
+// top), even 4320 -> 4204.8, which does not constrain a 4089.6 pin, and the P cluster fell to the skin step (1401.6 MHz at 40 C;
+// skin-bands c5: 4089.6 for 0.4 s of a 1.5 s pane launch, then 1401.6). With the clamp the launch pin ignores the silicon gate (the
+// Governor already holds floor and ceiling under the thermal limit: Governor::ceilingFor, enforce) and the boost_limit latches with
+// Android's clear point. Bursts and the input boost keep the silicon gate; piano-cpufreq-fullopp-gate=1 keeps the pin's gate too.
+
+// Android's boost_limit monitor: set at the scene's limit (>=), cleared under its clear point (<); a reading that is not valid keeps
+// the state. One latch for both scenes: an Energy Mode change while latched is judged against the new scene's points.
+class BoostLatch {
+ public:
+  bool update(bool valid, int32_t milliC, int32_t limitMilli, int32_t clearMilli)
+  {
+    if (!valid) return latched_;
+    if (milliC >= limitMilli) latched_ = true;
+    else if (milliC < clearMilli) latched_ = false;
+    return latched_;
+  }
+  bool latched() const { return latched_; }
+  void reset() { latched_ = false; }
+
+ private:
+  bool latched_ = false;
+};
+
+// Whether the skin holds the bursts and boosts: with the clamp the latch, else the bare limit (before 2026-11-29: no clear point).
+inline bool skinHoldsBoosts(bool clamp, bool latched, int32_t skinMilli, int32_t limitMilli)
+{
+  return clamp ? latched : skinMilli >= limitMilli;
+}
+
+// The full table's boost for one cluster at one decision. gateOk: the silicon gate (the thermal limit at its top; with
+// piano-cpufreq-fullopp-gate=1 also the temperature gate). Floor in kHz, the launch's cap in MHz (the caller's capKhz; 0 none).
+// gateRefused: a boost was due and only the silicon gate refused it (machdep.piano_cpufreq_state pin_cancels= for a launch).
+struct FullBoostIn {
+  BoostKind kind;
+  bool gateOk, clamp, fullGate, socLimited, sceneAllows;
+  uint32_t launchMhz, inputMhz;
+};
+struct FullBoost {
+  uint32_t floorKhz = 0, capMhz = 0;
+  bool gateRefused = false;
+};
+inline FullBoost fullBoost(const FullBoostIn &in)
+{
+  FullBoost b;
+  if (in.kind == BoostKind::none || in.socLimited || !in.sceneAllows) return b;
+  const bool launch = in.kind == BoostKind::launch;
+  if (!in.gateOk && !(launch && in.clamp && !in.fullGate)) {
+    b.gateRefused = true;
+    return b;
+  }
+  const uint32_t mhz = launch ? in.launchMhz : in.inputMhz;
+  b.floorKhz = mhz * 1000u;
+  if (launch) b.capMhz = mhz;
+  return b;
+}
+
+// The launch pin's telemetry per cluster: ms with the pin applied and the thermal limit under the pin's level (clamped), and the
+// launch windows (one per launch event) in which the silicon gate refused or dropped the pin. tick() once per decision; each
+// interval counts by the state of the decision that began it.
+class PinStats {
+ public:
+  void tick(uint64_t nowNs, bool limited, bool refused, uint64_t eventNs)
+  {
+    if (limited_ && atNs_ && nowNs > atNs_) limitedNs_ += nowNs - atNs_;
+    atNs_ = nowNs;
+    limited_ = limited;
+    if (refused && eventNs && eventNs != refusedEvent_) {
+      refusedEvent_ = eventNs;
+      ++cancels_;
+    }
+  }
+  uint64_t limitedMs() const { return limitedNs_ / 1000000ull; }
+  uint32_t cancels() const { return cancels_; }
+
+ private:
+  bool limited_ = false;
+  uint64_t atNs_ = 0, limitedNs_ = 0, refusedEvent_ = 0;
+  uint32_t cancels_ = 0;
+};
+
+// ------------------------------------------------------------------------------------------------- the AC + High Power floor
+// (owner 2026-11-29) machdep.piano_cpufreq_ac_floor (root; 0 off, else cpu6-7's floor in MHz, at most kAcFloorMaxMhz; boot default
+// piano-cpufreq-ac-floor, 1958), cpu0-5's from piano-cpufreq-ac-floor0 (1555): only on MEASURED external power (not the profile's
+// power, which is "external" in High Power whatever the source) with Energy Mode High Power, under perf policy >= 1. The floor is the
+// level a busy load decision jumps to anyway (the hispeed levels: piano-cpufreq-hispeed1/0 1800 / 1500 MHz -> 1958.4 / 1555.2), so
+// an interaction starts there instead of climbing from the slowest level and a light load does not sink under it. It is a Governor
+// floor (setBoostFloor): never above the ceiling, so the thermal limit (95 C), the scene's skin steps (nolimits 51 C: 748.8 /
+// 1017.6), the battery-percentage limit and the power caps all stay on top; a launch pin above it wins while it lasts. Battery,
+// Automatic and Low Power: no floor. The upper bound is the stock daily scene's cpu6-7 cap below its first trigger (3072 MHz).
+constexpr uint32_t kAcFloorMaxMhz = 3072;
+inline uint32_t acFloorKhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, bool measuredExternal, bool highPower)
+{
+  if (!pMhz || !measuredExternal || !highPower) return 0;
+  return (cluster ? pMhz : eMhz) * 1000u;
 }
 
 // WALT-like demand (piano-cpufreq-walt, machdep.piano_cpufreq_walt; the stock governor is walt, its behaviour from its public
