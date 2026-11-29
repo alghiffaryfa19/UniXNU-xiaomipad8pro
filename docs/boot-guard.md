@@ -180,9 +180,14 @@ checklist called for G1, G2, G4 and G5 before deploying the guard. The installed
 
 - G1 exercised the watchdog bite with the bootloader reason and returned to ABL fastboot. G5 covers the separate case of a bite
   with the normal reason after the healthy milestone.
-- **A restart within the window lands in ABL fastboot**, including a deliberate one from macOS or the USB console's `reset` in the
-  first SECS seconds (180 s in the daily ESP builder). `fastboot reboot` goes on. Telling a deliberate restart
-  from a panic in the reboot path would need the USB console's `reset fastboot` to say its intent; not done.
+- **A restart within the window lands in ABL fastboot**: the USB console's `reset`, a panic or a bite in the first SECS seconds
+  (180 s in the daily ESP builder). `fastboot reboot` goes on. Before k27 0080 an orderly restart or power-off from macOS did
+  too (2026-11-29 04:49, a scripted `shutdown -r` at 76 s). With 0080 (`piano-boot-guard-orderly`, default 1) `reboot_kernel()`,
+  the reboot(2) path launchd takes for Restart, Shut Down, `shutdown` and `reboot`, sets the reason normal once the milestone's
+  exec was seen, unless the call is `RB_PANIC`, `piano-reset-to=bootloader` is set, or a restart has begun (0069's word, so
+  PianoDwc3's `reset fastboot` keeps bootloader). Console line: `piano-boot-guard: an orderly restart (reboot(2), howto 0x..) at
+  N ms after the exec of launchd: restart reason normal`. `piano-boot-guard-orderly=0` is the course before. Confirmed on the installed system on 2026-11-29 (`combined7`):
+  `shutdown -r now` 65 s into the boot, with the guard armed, came back to macOS directly.
 - **A boot loop after health** (a hang that comes every time after 180 s) restarts macOS over and over, as a panic loop does today;
   power + volume-down still ends it.
 - **A userland hang with a healthy kernel** (WindowServer waiting forever on a stuck driver thread while every CPU takes
@@ -200,5 +205,5 @@ checklist called for G1, G2, G4 and G5 before deploying the guard. The installed
 `patches/k27/0063-*.patch` (`osfmk/arm64/machine_routines.c`: the watchdog owner, 0056/0057 as holders, the guard;
 `osfmk/arm64/piano_guard_policy.h`; `piano_pm.c`/`piano_pm.h`: 0062 as a holder; `bsd/kern/kern_exec.c`: the milestone hook;
 `bsd/dev/arm64/sysctl.c`: `machdep.piano_boot_guard`), `tooling/k27/piano-guard/` (the policy header and its host test),
-`tooling/k27/test-piano-guard.sh`, `tooling/k27/build-guard-test-images.sh`, `tooling/persist/build-esp.py` (`--boot-guard`),
+`tooling/k27/test-piano-guard.sh`, `patches/k27/0080-*.patch` (the orderly reboot(2) path; `osfmk/arm64/piano_orderly_policy.h`, host-tested by `tooling/k27/test-piano-halt.sh`), `tooling/k27/build-guard-test-images.sh`, `tooling/persist/build-esp.py` (`--boot-guard`),
 `tooling/bootimg/build-ram-images.py` (`PIANO_RESET_AFTER=0` drops both reset arguments).
