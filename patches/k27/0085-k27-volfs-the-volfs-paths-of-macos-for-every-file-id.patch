@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 29 Nov 2026 19:00:00 +0800
+Subject: [PATCH] k27: the /.vol/<fsid>/<id> paths of macOS for every file id
+ (k27-volfs, default 1)
+
+The bcm2837 kernel config the k27 kernel is built from left CONFIG_VOLFS
+out (macOS's MASTER.arm64.MacOSX has config_volfs), so namei never
+translated a /.vol path: lstat("/.vol/<fsid>/<id>") failed with ENOENT
+for every id through every fsid, also for 2 and for plain Data volume
+ids (tablet, kernel 0083: 32 of 32 lookups ENOENT; a Mac: 24 of 24
+found, with fsgetpath of the same ids answering on both). 0083's
+group-wide course in vfs_getrealpath_with_vp() was therefore never
+compiled. Spotlight (Metadata, SpotlightIndex, CoreSpotlight),
+FileProvider, CloudDocs, CloudKit and DiskManagement build such paths.
+
+- config: config_volfs in FILESYS_BASE, as in the macOS config.
+- namei: k27-volfs=0 is the course before (no translation).
+- namei's cross check (the vnode the translated path names must be the
+  one the id named) takes the root union's directory for the OS
+  layer's directory of the same path: in the SystemOS-over-OS union a
+  directory both layers have (/System, /System/Library, ...) is one
+  directory to a lookup, while a child only the OS layer has reports
+  the OS layer's directory as its parent id. Only directories, only
+  top layer over the layer it covers (k27_volgrp_volfs_same).
+
+fsgetpath, openbyid_np and vfs_getbyid() are unchanged (they never
+used CONFIG_VOLFS). Nothing on disk changes.
+---
+ bsd/vfs/vfs_lookup.c        | 15 +++++++++++++--
+ bsd/vfs/vfs_subr.c          | 27 +++++++++++++++++++++++++++
+ config/MASTER.arm64.bcm2837 |  2 +-
+ 3 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index abd7506..0a361d5 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -110,6 +110,15 @@
+ #if CONFIG_VOLFS
+ __static_testable int vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_context_t ctx, vnode_t *volfs_vpp);
+ #define MAX_VOLFS_RESTARTS 5
++/*
++ * k27 0085 (k27-volfs, default 1): /.vol/<fsid>/<id> paths, as on a Mac. The bcm2837 config, which the k27 kernel is built from,
++ * left CONFIG_VOLFS out (macOS's MASTER.arm64.MacOSX has it), so every such path was looked up as a plain name and failed
++ * with ENOENT, for every id on every volume. k27-volfs=0 is the course before. The cross check after the lookup takes the
++ * root union's directory for the OS layer's directory of the same path (k27_volgrp_volfs_same, vfs_subr.c).
++ */
++#include <kern/startup.h>
++static TUNABLE(bool, k27_volfs, "k27-volfs", true);
++extern bool k27_volgrp_volfs_same(vnode_t found, vnode_t byid);   /* vfs_subr.c, k27 0085 */
+ #endif
+ 
+ static int              lookup_traverse_mountpoints(struct nameidata *ndp, struct componentname *cnp, vnode_t dp, int vbusyflags, vfs_context_t ctx);
+@@ -463,7 +472,8 @@ retry_copy:
+ 	 * For compatibility reasons we currently allow these paths,
+ 	 * but future versions of the OS may not support them.
+ 	 */
+-	if (ndp->ni_pathlen >= VOLFS_MIN_PATH_LEN &&
++	if (k27_volfs &&
++	    ndp->ni_pathlen >= VOLFS_MIN_PATH_LEN &&
+ 	    cnp->cn_pnbuf[0] == '/' &&
+ 	    cnp->cn_pnbuf[1] == '.' &&
+ 	    cnp->cn_pnbuf[2] == 'v' &&
+@@ -750,7 +760,8 @@ retry_copy:
+ 			}
+ 
+ 			if (volfs_vp) {
+-				if (ndp->ni_vp != volfs_vp) {
++				/* k27 0085: a directory both root union layers have is the one directory a path names */
++				if (ndp->ni_vp != volfs_vp && !k27_volgrp_volfs_same(ndp->ni_vp, volfs_vp)) {
+ 					error = ENOENT;
+ 					goto out_drop;
+ 				}
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 783e964..77edc65 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -13758,3 +13758,30 @@ k27_volgrp_vget(mount_t mp, uint64_t objid, int realfsid, vnode_t *vpp, vfs_cont
+ 	*errorp = error;
+ 	return true;
+ }
++
++/*
++ * k27 0085 (k27-volfs): namei's cross check of a /.vol/<fsid>/<id> lookup. The id named vnode byid; its path (build_path) was
++ * looked up again and named found; stock XNU fails the lookup with ENOENT unless the two are the same vnode. In the root union
++ * (the SystemOS volume over the OS volume) a directory both layers have, such as /System or /System/Library, is one directory
++ * to a path lookup (the SystemOS layer's) but has two ids: stat reports the SystemOS layer's, while a child only the OS layer
++ * has reports the OS layer's directory as its parent (ATTR_CMN_PARENTID). fsgetpath of either id gives the same path; so does
++ * /.vol with this, as on a Mac, where it is one directory with one id. Only directories (the union merges directories, a file
++ * of the lower layer shadowed by one of the upper layer is not visible), only found on the top layer and byid on the layer it
++ * covers. Independent of k27-volgrp-ids.
++ */
++bool k27_volgrp_volfs_same(vnode_t found, vnode_t byid);
++
++bool
++k27_volgrp_volfs_same(vnode_t found, vnode_t byid)
++{
++	mount_t top;
++	vnode_t covered;
++
++	if (found == NULLVP || byid == NULLVP || found == byid || found->v_type != VDIR || byid->v_type != VDIR ||
++	    rootvnode == NULLVP) {
++		return false;
++	}
++	top = rootvnode->v_mount;
++	covered = top->mnt_vnodecovered;
++	return (top->mnt_flag & MNT_UNION) && covered != NULLVP && found->v_mount == top && byid->v_mount == covered->v_mount;
++}
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 0c52cc6..34f2bdb 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -33,7 +33,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_volfs ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]
