@@ -188,6 +188,96 @@ void starvationAndLiveOpen()
   printf("3 large writers finished 900 requests against 31 small-request threads while the open count went 31/8/1/16; ");
 }
 
+// data-store-async-large's shape: the caller takes admission (range and stage) and hands the request to a worker, which serves it,
+// gives the stage back and completes it; the caller returns at once. One caller thread then has several requests in flight (what
+// XNU's read-ahead and write-behind need), ordering stays the admission's, and a fence waits for the handed-off requests.
+void handoff()
+{
+  Shared s;
+  s.adm.configure(DirectAdmission::kMaxDepth, true);
+  s.adm.setOpen(31, 4);
+  struct Job { DirectAdmission::Request request{0, 1, false}; int slot; uint64_t first; uint32_t pages; bool write; };
+  std::mutex jobsLock;
+  std::condition_variable jobsReady;
+  std::vector<Job *> jobs;
+  std::atomic<bool> stop{false};
+  std::atomic<unsigned> outstanding{0}, fenceViolations{0};
+  std::atomic<uint64_t> fences{0};
+  std::vector<std::thread> workers;
+  for (unsigned w = 0; w < 4; ++w)
+    workers.emplace_back([&] {
+      for (;;) {
+        Job *job;
+        {
+          std::unique_lock<std::mutex> hold(jobsLock);
+          jobsReady.wait(hold, [&] { return stop || !jobs.empty(); });
+          if (jobs.empty()) return;
+          job = jobs.front();
+          jobs.erase(jobs.begin());
+        }
+        std::this_thread::sleep_for(200us);   // the device
+        Shared::Env env{s};
+        env.lock();
+        for (uint64_t p = job->first; p < job->first + job->pages; ++p) { if (job->write) s.writer[p] = false; else --s.readers[p]; }
+        --s.active;
+        s.adm.give(env, unsigned(job->slot), false);
+        env.unlock();
+        delete job;
+        --outstanding;
+      }
+    });
+  std::thread fencer([&] {
+    while (!stop) {
+      Shared::Env env{s};
+      env.lock();
+      CHECK(s.adm.beginFence(env));
+      if (s.adm.inflight || s.active) ++fenceViolations;   // a handed-off request still active inside a fence
+      ++fences;
+      s.adm.endFence(env);
+      env.unlock();
+      std::this_thread::sleep_for(3ms);
+    }
+  });
+  // One caller: a sequential stream of 256 KiB requests (two stages: large), reads and writes, as read-ahead and write-behind.
+  std::mt19937 rng(11);
+  for (unsigned k = 0; k < 3000; ++k) {
+    const uint32_t pages = 64;
+    const uint64_t first = (k * pages) % (4096 - pages);
+    const bool write = rng() % 2;
+    auto *job = new Job;
+    job->request = DirectAdmission::Request(first * kBlock, uint64_t(pages) * kBlock, write);
+    job->first = first; job->pages = pages; job->write = write;
+    Shared::Env env{s};
+    env.lock();
+    const uint64_t ticket = ++s.tickets;
+    s.waiting.push_back({ticket, &job->request});
+    const int slot = s.adm.take(env, job->request);
+    for (size_t i = 0; i < s.waiting.size(); ++i) if (s.waiting[i].request == &job->request) { s.waiting.erase(s.waiting.begin() + long(i)); break; }
+    CHECK(slot >= 0);
+    for (const auto &w : s.waiting) if (w.ticket < ticket && w.request->conflicts(job->request)) ++s.orderViolations;
+    for (uint64_t p = first; p < first + pages; ++p) {
+      if (s.writer[p] || (write && s.readers[p])) ++s.rangeViolations;
+      if (write) s.writer[p] = true; else ++s.readers[p];
+    }
+    if (++s.active > s.peak) s.peak = s.active;
+    job->slot = slot;
+    s.adm.rebind(unsigned(slot), job->request);   // the job's record is the active request now, as production's LargeJob
+    env.unlock();
+    ++outstanding;
+    { std::lock_guard<std::mutex> hold(jobsLock); jobs.push_back(job); }
+    jobsReady.notify_one();
+  }
+  while (outstanding) std::this_thread::sleep_for(1ms);
+  stop = true;
+  jobsReady.notify_all();
+  for (auto &t : workers) t.join();
+  fencer.join();
+  CHECK(!s.orderViolations && !s.rangeViolations && !fenceViolations && !s.adm.inflight && fences > 0);
+  CHECK(s.peak >= 4);
+  printf("hand-off: one caller thread kept up to %u large requests in flight through 4 workers, %llu fences waited for them, "
+         "ordering kept; ", s.peak, (unsigned long long) fences.load());
+}
+
 void policy()
 {
   CHECK(directOpenStages(31, 0, 8, true) == 31);     // completions sleep on the interrupt: every stage
@@ -216,6 +306,7 @@ int main()
          "%llu without it (control, longest %llu us); ", (unsigned long long) smalls, (unsigned long long) with,
          (unsigned long long) withMaxUs, (unsigned long long) without, (unsigned long long) withoutMaxUs);
   starvationAndLiveOpen();
+  handoff();
   policy();
   return 0;
 }
