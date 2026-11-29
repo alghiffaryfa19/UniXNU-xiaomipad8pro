@@ -498,7 +498,7 @@ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Pic
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) { return walk(p, n, c, false, picture, cap); }
 inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) { return walk(p, n, c, true, picture, cap); }
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
-  if (!out || !accessUnit(p, n, c)) return 0;
+  if (!out || !accessUnit(p, n, c, nullptr, cap)) return 0;   // the staging cap is the AU bound in force
   const uint32_t prefix = prepend ? c.parameterBytes() : 0;
   if (n > cap || prefix > cap - n || prefix + n > cap) return 0;
   const uint8_t start[4] = {0, 0, 0, 1}; uint32_t at = 0;
