@@ -377,7 +377,7 @@ exec (iolog second 1) and `dyld cache mapped system-wide` (between seconds 39 an
 pieces of up to 128 KiB a second: about 1.6 ms per 128 KiB, the 40 s stretch I/O-bound. From the code (as of 4b468d6), each window
 read runs in the caller's thread (`doAsyncReadWrite` completes before it returns, so read-ahead issued "async" blocks its issuer),
 through one of four 128 KiB bounces (`ufsReadWindow` reads at most one bounce per command), one UFS command at a time per caller,
-its completion a 2 us `IODelay` spin (`NATIVE_UFS_POLL_ONLY`). Per 128 KiB the CPU cleans and invalidates the bounce (2 x 2048 cache
+its completion a 2 us `IODelay` spin (section 15: `native-ufs-irq=1` replaces it by a sleep). Per 128 KiB the CPU cleans and invalidates the bounce (2 x 2048 cache
 lines by VA), copies it into the client with `IOMemoryDescriptor::writeBytes`, whose `copypv` (flags 0x75, `cppvFsnk`) cleans and
 invalidates the sink again (this kernel is not built with coherent I/O). No upper-layer limit is published (`IOMaximum*` absent), so
 the layers above may send any size. Which of device time, link gear, cache maintenance or the serial issue dominates is not
@@ -446,3 +446,43 @@ on; a malformed answer quarantines the transport as any command does, after whic
 `package/NativeUfs/tests/RootDevice.cpp`. Analysis and measurement plan: `private/host-checks/20261125-disk-speed/ANALYSIS.md`.
 `machdep.piano_data_io` also reports the Data store's device commands since boot: `store_rd=OPS/USus store_wr=... store_sync=...
 store_max=USus` (NativeUfs's per-call time, without NativeRamBlock's gate and stage wait above it).
+
+## 15. Completion by interrupt (`native-ufs-irq=1`, 2026-11-29)
+
+Built, host-tested, linked into the KC; **not run on the tablet**. Default off: without the switch completion is the 2 us poll of
+section 13 and nothing below exists at run time.
+
+| Fact | State |
+|---|---|
+| The host's one wired line is GIC SPI 265, level high (DT `ufs@1d84000`); asserted while `IS & IE` is not zero | DT |
+| The kernel's ArmCpu exports `armcpu_spi_attach` (no mask, no detach; `../power-irq.md` section 2.1); `NATIVE_UFS_POLL_ONLY` was a stale build flag and is gone | verified (kernel symbols; the KC links) |
+| MCQ's per-queue interrupts are MSIs through the GIC ITS, which ArmCpu does not drive; MCQ also needs a controller re-initialisation the takeover does not do. Not used | analysis |
+| Delivery of SPI 265 to XNU under Gunyah | needs-boot (the start's proof says) |
+
+`native-ufs-irq=1`: when the LUN answers, NativeUfs attaches INTID 297 (`package/common/PianoIrq.h` `SpiLine`), sets IE to UTRCS
+and the fatal status bits, and proves the line with one TEST UNIT READY whose completion the handler must acknowledge within
+20 ms. Refused or unproven: IE 0 again, the line disabled at the distributor, completion polled as without the switch.
+From then on every request list entry carries the I bit. The handler (`CompletionIrq.h`, primary interrupt context) clears UTRCS
+and wakes the waiters of the commands that are outstanding with their doorbell bit clear; a fatal status masks the source and
+wakes everybody. A waiter polls for its spin budget (`native-ufs-irq-spin=US`, default 200) and then sleeps until its entry is
+announced or a timeout (half the time already waited, 1 to 8 ms); it always rechecks its own doorbell bit, status and deadline,
+so a lost interrupt costs time and never a command. Eight lost interrupts in a row, a storm (2000 entries with nothing to
+deassert in 100 ms) or a fatal status switch back to polling. A system sleep masks the source before the Hibern8 enter and
+unmasks it when the queue is released. The bring-up before the proof, the panic path and a caller that cannot block poll.
+
+Live (root): `sysctl machdep.native_ufs_irq=0|1`, `machdep.native_ufs_irq_spin=US`, and `machdep.native_ufs_irq_stats`:
+`state on spin_us entries acks strays fatal completions per_irq_x1000 hist0 hist1 hist2 hist3_4 hist5_8 hist9 polls sleeps
+slept_us woke_irq woke_timeout misses fallbacks wake_us wake_mean_us wake_max_us line_count line_strays` (`slept_us`: the time
+waiters slept, which the polling path spends spinning a core; `wake_*`: from the handler's announce to the waiter running).
+
+Console lines: `NativeUfs: irq: native-ufs-irq=1: completion by interrupt: SPI 265 (INTID 297, level) attached (...), IE 00071881,
+proven by a TEST UNIT READY ...`; or `... attach refused ...` / `... attached ... but NOT delivered ...: line disabled, completion
+stays polled`; later, at most once per cause, `NativeUfs: irq: completion interrupt OFF (lost|storm|fatal) ...`.
+
+The Data store is unchanged: a request served in its caller's thread sleeps there instead of spinning; with `data-store-queue=1`
+(`../data-store.md`) the store's workers sleep and its completion worker calls the IOStorage completion.
+
+Host tests (`package/NativeUfs/tests/run-tests.sh`): `CompletionIrq.cpp` runs the production command and power code against the
+model with deferred completions (ordering, duplicate and spurious interrupts, a storm, lost and late interrupts, the timeout
+fallback, a command that never completes, a fatal status, the proof, a system sleep); `CompletionIrqRace.cpp` runs the handler
+and the wait policy with threads (plain, ASan/UBSan, TSan) and a negative control.
