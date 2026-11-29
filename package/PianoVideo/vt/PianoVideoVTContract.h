@@ -2,25 +2,54 @@
 // Copyright (c) 2026 Leo Zhang.
 // V5a qualification contract, deliberately narrower than general AVC decoding.
 #pragma once
+#include "PianoVideoCadence.h"
 #include "PianoVideoVTWire.h"
 #include "PianoVideoNative.h"
 #include "../VideoFixture.h"
 #include "PianoVideoCodec.h"
 namespace pianovideo { namespace vtcontract {
 constexpr uint32_t kMaxAuBytes = 1u << 20;
+constexpr uint32_t kMaxAuBytesWide = 4u << 20;   // G16: piano-video-au-4m
 // Bound snapshots independently of the native AU limit. Rejected frames still
 // need completion; a dfrm error reply alone does not retire a VT frame.
 constexpr uint32_t kMaxMessageBytes = 4u << 20;
 constexpr uint32_t kMaxSurfaceBytes = 64u << 20; // bounded NV12/P010 task wiring
 constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
-// Same metadata for inventory registration and the global dcap query. Apple
-// profile/level numbers are deliberately separate from the HFI enums. The
-// experimental HEVC envelope excludes unqualified 4K cold reopen.
-inline int capabilities(vtwire::Plist &p,bool hevc) {
+constexpr unsigned kMaxSidebandSurfaces = 5;
+
+// G16 (AVC-4K.md section 1.7): piano-video-au-4m (default 0) raises the one-access-unit bound to 4 MiB. Boot-latched in
+// PianoVideo.cpp's readArgs, so a session's staging allocation and its free always agree. Defined in vt/PianoVideoVTHost.cpp.
+extern "C" volatile uint32_t piano_video_au_4m;
+inline uint32_t auCapBytes() { return piano_video_au_4m ? kMaxAuBytesWide : kMaxAuBytes; }
+
+inline bool sendScalars(const uint64_t *input, unsigned inputs, uint64_t *output, unsigned outputs)
+{
+  return input && inputs >= 1 && inputs <= 1 + kMaxSidebandSurfaces && output && outputs >= 1;
+}
+
+inline bool sidebandSurfaces(const uint64_t *slots, unsigned count, bool strictPadding,
+                             uint32_t (&ids)[kMaxSidebandSurfaces], unsigned &used)
+{
+  used = 0;
+  if (count > kMaxSidebandSurfaces || (count && !slots)) return false;
+  for (; used < count && slots[used]; ++used) {
+    if (slots[used] > UINT32_MAX) return false;
+    ids[used] = uint32_t(slots[used]);
+  }
+  if (strictPadding)
+    for (unsigned i = used; i < count; ++i)
+      if (slots[i]) return false;
+  return true;
+}
+
+// Same metadata for inventory registration and the global dcap query.
+// Apple's profile and level numbers are separate from the HFI enums.
+inline int capabilities(vtwire::Plist &p,bool hevc,bool wide = false,bool hevcL61 = false) {
   const int profileValues[]={p.integer(hevc?1:66),p.integer(hevc?2:77),hevc?-1:p.integer(100)};
   const int profiles=p.array(profileValues,hevc?2:3);
   const int keys[]={p.string("VTIsHardwareAccelerated"),p.string("VTMaxDecodeLevel"),p.string("VTMaxPlaybackLevel")};
-  const int values[]={p.boolean(true),p.integer(hevc?codec::kHevcMaxLevel:42),p.integer(hevc?codec::kHevcMaxLevel:42)};
+  const uint32_t level=hevc?codec::hevcMaxLevel(wide,hevcL61):codec::avcMaxLevel(wide);
+  const int values[]={p.boolean(true),p.integer(level),p.integer(level)};
   const int support=p.dict(keys,values,3);
   const int perKeys[]={p.string(hevc?"1":"66"),p.string(hevc?"2":"77"),hevc?-1:p.string("100")};
   const int perValues[]={support,support,support};
@@ -28,11 +57,25 @@ inline int capabilities(vtwire::Plist &p,bool hevc) {
   const int rootKeys[]={p.string("VTSupportedProfiles"),p.string("VTPerProfileSupport")};
   const int rootValues[]={profiles,per};return p.dict(rootKeys,rootValues,2);
 }
-inline int inventoryEntry(vtwire::Plist &p,bool hevc) {
+inline int inventoryEntry(vtwire::Plist &p,bool hevc,bool wide = false,bool hevcL61 = false) {
   const int type=p.string(hevc?"hvc1":"avc1");
   const int keys[]={p.string("VTCodecType"),p.string("CMClassImplementationName"),p.string("IsPreferredInternalPlugin"),p.string("VTRating"),p.string("CMClassImplementationID"),p.string("VTDecoderCapabilities")};
-  const int values[]={p.array(&type,1),p.string(hevc?"PianoVideo native bounded HEVC Main Main10":"PianoVideo native bounded AVC High"),p.boolean(false),p.integer(400),p.string(hevc?"com.unixnu.pianovideo.decoder.hevc":"com.unixnu.pianovideo.decoder.avc"),capabilities(p,hevc)};
+  const int values[]={p.array(&type,1),p.string(hevc?"PianoVideo native bounded HEVC Main Main10":"PianoVideo native bounded AVC High"),p.boolean(false),p.integer(400),p.string(hevc?"com.unixnu.pianovideo.decoder.hevc":"com.unixnu.pianovideo.decoder.avc"),capabilities(p,hevc,wide,hevcL61)};
   return p.dict(keys,values,6);
+}
+// PV JPEG: CMPhoto's hardware JPEG path in a guest (VTParavirtualizedJPEGSession: jcap when the session is created, then jdec/jenc).
+// This endpoint has no JPEG codec. A 27.3 host without one answers jcap with ,err -17506 (CMPhoto's status when its hardware JPEG
+// codec cannot be opened) and no ,jca capability dictionary; the guest's session create then fails and CMPhoto decodes in software.
+// jdec/jenc need a session only a successful jcap creates; they get the same answer. Each request is answered, never dropped.
+constexpr int kNoHardwareJpeg = -17506;
+inline bool jpegMessage(uint32_t type) {
+  return type == vtwire::cc("jcap") || type == vtwire::cc("jdec") || type == vtwire::cc("jenc");
+}
+inline uint32_t jpegReply(const vtwire::Header &h, uint8_t *out, uint32_t cap) {
+  vtwire::Writer w(out, cap);
+  w.header(h.type, vtwire::FlagReply, h.uuid, h.request);
+  w.s32(vtwire::cc(",err"), kNoHardwareJpeg);
+  return w.ok() ? w.size() : 0;
 }
 inline uint32_t completionInfo(uint32_t flags,bool image,int error) {return (flags&1)|((image&&!error)?0u:2u);}
 inline bool atoms(const uint8_t *p, uint32_t n) {
@@ -52,6 +95,7 @@ inline bool unique(const uint8_t *p, uint32_t n, uint32_t type, vtwire::Atom &re
   }
   return found;
 }
+// G16: with piano-video-au-4m a whole AU above 1 MiB already fits this 4 MiB message bound; the sample bound is what gates it.
 inline bool message(const uint8_t *p, uint32_t n) {
   if (!p || n < vtwire::HeaderBytes || n > kMaxMessageBytes || !atoms(p, n)) return false;
   const uint8_t *at = p + vtwire::HeaderBytes, *end = p + n;
@@ -85,21 +129,21 @@ struct Bits {
     return good ? ((1u << leading) - 1 + read(leading)) : 0;
   }
 };
-inline bool idr(const uint8_t *p, uint32_t n) {
-  if (!p || n < 4 || n > kMaxAuBytes - kParameterBytes - 4 || p[0] != 0x65) return false;
+inline bool idr(const uint8_t *p, uint32_t n, uint32_t cap = kMaxAuBytes) {
+  if (!p || n < 4 || n > cap - kParameterBytes - 4 || p[0] != 0x65) return false;
   Bits b{p + 1, n - 1};
   const uint32_t first = b.ue(), slice = b.ue(), pps = b.ue();
   const uint32_t frame = b.read(4), id = b.ue();
   // No P/B slices or multiple slices/pictures; one IDR starts the only AU.
   return b.good && first == 0 && (slice == 2 || slice == 7) && pps == 0 && frame == 0 && id <= 65535;
 }
-inline bool sample(const uint8_t *p, uint32_t n) {
-  return p && n >= 8 && n <= kMaxAuBytes - kParameterBytes && vtwire::be32(p) == n - 4 && idr(p + 4, n - 4);
+inline bool sample(const uint8_t *p, uint32_t n, uint32_t cap = kMaxAuBytes) {
+  return p && n >= 8 && n <= cap - kParameterBytes && vtwire::be32(p) == n - 4 && idr(p + 4, n - 4, cap);
 }
-inline bool normalizedAu(const uint8_t *p, uint32_t n) {
-  if (!p || n < kParameterBytes + 8 || n > kMaxAuBytes || memcmp(p, session::kAccessUnit, kParameterBytes)) return false;
+inline bool normalizedAu(const uint8_t *p, uint32_t n, uint32_t cap = kMaxAuBytes) {
+  if (!p || n < kParameterBytes + 8 || n > cap || memcmp(p, session::kAccessUnit, kParameterBytes)) return false;
   const uint8_t start[4] = {0, 0, 0, 1};
-  if (memcmp(p + kParameterBytes, start, 4) || !idr(p + kParameterBytes + 4, n - kParameterBytes - 4)) return false;
+  if (memcmp(p + kParameterBytes, start, 4) || !idr(p + kParameterBytes + 4, n - kParameterBytes - 4, cap)) return false;
   // Another Annex-B start code is a second slice/AU or unsupported NAL. Reject
   // forbidden raw 00 00 {00,01,02}; emulation-prevented fixture passes.
   for (uint32_t i = kParameterBytes + 5; i + 2 < n; ++i)
@@ -107,12 +151,12 @@ inline bool normalizedAu(const uint8_t *p, uint32_t n) {
   return true;
 }
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap) {
-  if (!sample(p, n) || !out || cap < n + kParameterBytes) return 0;
+  if (!sample(p, n, cap) || !out || cap < n + kParameterBytes) return 0;
   memcpy(out, session::kAccessUnit, kParameterBytes);
   vtwire::put32(out + kParameterBytes, 1);
   memcpy(out + kParameterBytes + 4, p + 4, n - 4);
   const uint32_t bytes = n + kParameterBytes;
-  return normalizedAu(out, bytes) ? bytes : 0;
+  return normalizedAu(out, bytes, cap) ? bytes : 0;
 }
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const codec::Config &cfg, bool prepend) {
   return codec::normalize(p,n,out,cap,cfg,prepend);
@@ -156,27 +200,109 @@ inline bool plistData(const uint8_t *p,uint32_t n,const uint8_t *&bytes,uint32_t
   if(length>UINT32_MAX || length!=table-at)return false;
   bytes=p+at;count=uint32_t(length);return true;
 }
-inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
+// The vp09 configuration atom's key shape in the SampleDescriptionExtensionAtoms
+// dictionary is not pinned (hvcC is idxk 112, avcC 105; vpcC has no pinned index),
+// so the vp09 walk accepts the one datv entry whose bplist payload parses as an
+// admitted vpcC. The vpcC shape check is tight (12/20 bytes, version, profile
+// 0/2 with its tied depth, limited-range 4:2:0 and a defined level), and a second
+// parseable entry is refused, so no other configuration atom can be misread.
+inline bool vp9Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming,
+                             const uint8_t *&bytes,uint32_t &count) {
+  if (!atoms(p,n)) return false;
+  const uint8_t *at=p,*end=p+n; vtwire::Atom item; bool found=false;
+  while (vtwire::next(at,end,item)) {
+    if (item.type != vtwire::cc("keyv") || !atoms(item.body,item.size)) return false;
+    const uint8_t *q=item.body,*e=q+item.size;vtwire::Atom key,value;
+    if (!vtwire::next(q,e,key) || !vtwire::next(q,e,value) || q!=e) return false;
+    if (value.type!=vtwire::cc("datv")) continue;
+    const uint8_t *raw=nullptr;uint32_t rawBytes=0;
+    vp9::Config candidate;
+    if (!plistData(value.body,value.size,raw,rawBytes) || !vp9::parseVpcC(raw,rawBytes,candidate)) continue;
+    if (found) return false;
+    found=true;bytes=raw;count=rawBytes;
+  }
+  return found && codec::parseVp9(bytes,count,incoming);
+}
+// The av01 shape of the same walk (the SampleDescriptionExtensionAtoms dictionary carries no
+// pinned av1C index either): the one datv entry whose bplist payload parses as an admitted
+// av1C (four header bytes, Main 8-bit 4:2:0, level <= 6.1). A second parseable entry is refused.
+inline bool av1Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming,
+                             const uint8_t *&bytes,uint32_t &count) {
+  if (!atoms(p,n)) return false;
+  const uint8_t *at=p,*end=p+n; vtwire::Atom item; bool found=false;
+  while (vtwire::next(at,end,item)) {
+    if (item.type != vtwire::cc("keyv") || !atoms(item.body,item.size)) return false;
+    const uint8_t *q=item.body,*e=q+item.size;vtwire::Atom key,value;
+    if (!vtwire::next(q,e,key) || !vtwire::next(q,e,value) || q!=e) return false;
+    if (value.type!=vtwire::cc("datv")) continue;
+    const uint8_t *raw=nullptr;uint32_t rawBytes=0;
+    if (!plistData(value.body,value.size,raw,rawBytes) || !codec::parseAv1(raw,rawBytes,incoming)) continue;
+    if (found) return false;
+    found=true;bytes=raw;count=rawBytes;
+  }
+  return found;
+}
+inline bool exceedsWideHevcSize(uint32_t width, uint32_t height) {
+  return width && height && !((width | height) & 1) &&
+         (width > session::kWideHevcWidth || height > session::kWideHevcHeight);
+}
+inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec::Config &incoming, bool *overEnvelope = nullptr) {
   using namespace vtwire; Atom media,codec,dimensions,extensions,dictionary,description,configuration;
   auto le32=[](const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;};
   if (!unique(fdsc.body,fdsc.size,cc("mdia"),media) || media.size!=4 || le32(media.body)!=cc("vide") ||
       !unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 || le32(codec.body)!=cfg.format() ||
-      !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 || le32(dimensions.body)!=cfg.s.width || le32(dimensions.body+4)!=cfg.s.height ||
+      !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 ||
       !unique(fdsc.body,fdsc.size,cc("extn"),extensions) || !unique(extensions.body,extensions.size,cc("dict"),dictionary))return false;
   Atom protection; bool protectedData=false;
   dictionaryEntry(dictionary.body,dictionary.size,101,"CommonEncryptionProtected",protection,&protectedData);
   dictionaryEntry(dictionary.body,dictionary.size,102,"CommonEncryptionTrackEncryptionBox",protection,&protectedData);
   dictionaryEntry(dictionary.body,dictionary.size,103,"CommonEncryptionOriginalFormat",protection,&protectedData);
-  if (protectedData || !dictionaryEntry(dictionary.body,dictionary.size,49,"SampleDescriptionExtensionAtoms",description) || description.type!=cc("dict") ||
-      !dictionaryEntry(description.body,description.size,cfg.isHevc()?112:105,cfg.isHevc()?"hvcC":"avcC",configuration) || configuration.type!=cc("datv"))return false;
-  dictionaryEntry(description.body,description.size,109,"sinf",protection,&protectedData);
-  dictionaryEntry(description.body,description.size,cfg.isHevc()?105:112,cfg.isHevc()?"avcC":"hvcC",protection,&protectedData);
-  if(protectedData)return false;
-  const uint8_t *p=nullptr;uint32_t n=0;codec::Config incoming;
-  return plistData(configuration.body,configuration.size,p,n) &&
-    (cfg.isHevc()?codec::parseHevc(p,n,incoming):codec::parseAvc(p,n,incoming)) && cfg.same(incoming);
+  if (protectedData || !dictionaryEntry(dictionary.body,dictionary.size,49,"SampleDescriptionExtensionAtoms",description) || description.type!=cc("dict"))return false;
+  const uint8_t *p=nullptr;uint32_t n=0;
+  if (cfg.isAv1()) {
+    if (!av1Configuration(description.body,description.size,incoming,p,n)) return false;
+    dictionaryEntry(description.body,description.size,109,"sinf",protection,&protectedData);
+    dictionaryEntry(description.body,description.size,105,"avcC",protection,&protectedData);
+    dictionaryEntry(description.body,description.size,112,"hvcC",protection,&protectedData);
+    dictionaryEntry(description.body,description.size,999,"vpcC",protection,&protectedData);
+    if(protectedData)return false;
+    incoming.av1.width = cfg.s.width; incoming.av1.height = cfg.s.height;
+    incoming.s.codedWidth = cfg.s.width; incoming.s.codedHeight = cfg.s.height;
+  } else if (cfg.isVp9()) {
+    if (!vp9Configuration(description.body,description.size,incoming,p,n)) return false;
+    dictionaryEntry(description.body,description.size,109,"sinf",protection,&protectedData);
+    dictionaryEntry(description.body,description.size,105,"avcC",protection,&protectedData);
+    dictionaryEntry(description.body,description.size,112,"hvcC",protection,&protectedData);
+    if(protectedData)return false;
+    incoming.vp9.width = le32(dimensions.body); incoming.vp9.height = le32(dimensions.body+4);
+    if (overEnvelope) *overEnvelope = !codec::nativeAdmitted(incoming,true);
+  } else {
+    if (!dictionaryEntry(description.body,description.size,cfg.isHevc()?112:105,cfg.isHevc()?"hvcC":"avcC",configuration) || configuration.type!=cc("datv"))return false;
+    dictionaryEntry(description.body,description.size,109,"sinf",protection,&protectedData);
+    dictionaryEntry(description.body,description.size,cfg.isHevc()?105:112,cfg.isHevc()?"avcC":"hvcC",protection,&protectedData);
+    if(protectedData)return false;
+    if (!plistData(configuration.body,configuration.size,p,n)) return false;
+    if (overEnvelope && cfg.isHevc() && exceedsWideHevcSize(le32(dimensions.body),le32(dimensions.body+4))) {
+      *overEnvelope = true;
+      return false;
+    }
+    if (!(cfg.isHevc()?codec::parseHevc(p,n,incoming):codec::parseAvc(p,n,incoming,true))) return false;
+  }
+  const auto width = le32(dimensions.body), height = le32(dimensions.body+4);
+  if (width == cfg.s.width && height == cfg.s.height && cfg.same(incoming)) return true;
+  if (overEnvelope && cfg.isHevc() && width == incoming.s.width && height == incoming.s.height) {
+    codec::Rate rate{};
+    *overEnvelope = !codec::allowed(codec::avcHevcAdmission(incoming, true, rate, cfg.hevcHighLevel));
+  }
+  return false;
+}
+__attribute__((noinline)) inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
+  codec::Config incoming;
+  return sampleFormat(fdsc,cfg,incoming);
 }
 struct InputReport {
+  FrameClock clock;
+  codec::Rate vp9Duration;
   int64_t token = 0;
   bool hasToken = false, transportReject = false;
   uint32_t flags = 0;
@@ -184,8 +310,20 @@ struct InputReport {
   uint32_t parameterType = 0, bytes = 0;
   const uint8_t *data = nullptr;
   const char *decision = "frame-parameter";
+  // IINA.md: the caller's sample table carried no size and no timing entries, so Apple's
+  // serializer sent neither ssiz nor stia (the FFmpeg/mpv shape). Reported for the host's
+  // once-per-session note; the byte-exact rules are unchanged when either atom is present.
+  bool sampleTableAbsent = false, overEnvelope = false;
 };
-inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr) {
+inline FrameClock decodeCadenceClock(const codec::Config &cfg, FrameClock media, int64_t arrivalUs) {
+  // Slow motion can retain the source's media clock while scheduling fewer
+  // decode requests per second. For paced HEVC, report the arrival cadence.
+  if (cfg.hevcHighLevel || media.source == FrameClock::None)
+    return {FrameClock::Arrival, arrivalUs, 0};
+  return media;
+}
+inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr,
+                         codec::Config *scratch = nullptr, uint32_t cap = kMaxAuBytes) {
   r = InputReport{};
   if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,vtwire::cc(",frm"),r.token))) return false;
   vtwire::Param p; vtwire::Atom sbuf,sdat;
@@ -214,32 +352,53 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
     auto le32 = [](const uint8_t *q) { uint32_t v; memcpy(&v,q,4); return v; };
     // Payloads here are memory blocks in the target serializer, unlike BE atoms
     // and PV scalar parameters (decoded 27.3 AppendNumSamples/SizeArray).
+    // Apple writes ssiz and stia only when the caller supplied sample-size and sample-timing
+    // entries (27.3 serializer, IINA.md §1); FFmpeg/mpv samples carry neither. When absent the
+    // sample size is the AU data length (already r.bytes). The optional media clock feeds the wide workload guard.
+    const bool sizesPresent = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes);
+    const bool timingPresent = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("stia"),timing);
+    r.sampleTableAbsent = !sizesPresent && !timingPresent;
     if (!unique(sbuf.body,sbuf.size,vtwire::cc("nsmp"),number) || number.size != 4 || le32(number.body) != 1 ||
-        !unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes) || sizes.size != 4 || le32(sizes.body) != r.bytes ||
-        !unique(sbuf.body,sbuf.size,vtwire::cc("stia"),timing) || timing.size != 72) return false;
+        (sizesPresent && (!unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes) || sizes.size != 4 || le32(sizes.body) != r.bytes)) ||
+        (timingPresent && (!unique(sbuf.body,sbuf.size,vtwire::cc("stia"),timing) || timing.size != 72))) return false;
     auto finiteTime = [&](const uint8_t *q, bool required) {
       const uint32_t scale = le32(q+8), flags = le32(q+12);
       if (!required && flags == 0) return true; // explicitly invalid DTS is legal
       return (flags & 1) && !(flags & ~3u) && scale && scale <= 0x7fffffffu;
     };
-    if (!finiteTime(timing.body,false) || !finiteTime(timing.body+24,true) || !finiteTime(timing.body+48,false)) return false;
-    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts) &&
+    if (timingPresent && (!finiteTime(timing.body,false) || !finiteTime(timing.body+24,true) || !finiteTime(timing.body+48,false))) return false;
+    // vpcC supplies no rate. A serialized sample may supply an exact
+    // CMTime duration even when its clock is synthetic or discontinuous.
+    if (cfg->isVp9() && timingPresent && le32(timing.body+12) == 1) {
+      int64_t ticks;
+      memcpy(&ticks,timing.body,sizeof ticks);
+      if (ticks > 0) r.vp9Duration.add(le32(timing.body+8),uint64_t(ticks),"sample-duration");
+    }
+    const bool hasOutputPts = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts);
+    if (hasOutputPts &&
         (!unique(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts) || outputPts.size != 24 || !finiteTime(outputPts.body,true))) return false;
+    if (timingPresent && !r.clock.read(timing.body+48,FrameClock::Decode))
+      r.clock.read(timing.body+24,FrameClock::Presentation);
+    if (r.clock.source == FrameClock::None && hasOutputPts)
+      r.clock.read(outputPts.body,FrameClock::OutputPresentation);
     if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("crpt"),protectedAtom) ||
         vtwire::find(sbuf.body,sbuf.size,vtwire::cc("kdcr"),protectedAtom)) return false;
     r.decision = "sample-format-change";
     vtwire::Atom fdsc;
     if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) &&
-        (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) || !sampleFormat(fdsc,*cfg)))return false;
+        (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) ||
+         !(scratch ? sampleFormat(fdsc,*cfg,*scratch,&r.overEnvelope) : sampleFormat(fdsc,*cfg))))return false;
     r.decision = "sample-not-qualified";
-    if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture)) return false;
-  } else if (!sample(r.data,r.bytes)) return false;
+    if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture,cap)) return false;
+  } else if (!sample(r.data,r.bytes,cap)) return false;
   r.decision = "accept"; return true;
 }
 struct FormatReport {
   uint32_t parameterType = 0, bytes = 0, declared = 0, codec = 0, width = 0, height = 0;
   uint32_t extensionBytes = 0, atomBytes = 0, avcBytes = 0;
-  bool terminalZero = false;
+  codec::Admission admission = codec::Admission::Envelope;
+  codec::Rate rate;
+  bool terminalZero = false, declinedEnvelope = false;
   const char *decision = "missing-fds";
 };
 // QuickTime ImageDescription extensions alone may end in a zero u32. The
@@ -258,50 +417,93 @@ inline bool imageExtensions(const uint8_t *p, uint32_t n, uint32_t &atomBytes, b
   atomBytes = n;
   return true;
 }
-inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report, codec::Config &parsed) {
+// wide: the HEVC envelope's switch; wideAvc: the AVC one (AVC-4K.md). Each is the wide boot reservation and the caller's policy.
+inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report, codec::Config &parsed,
+                         bool wide, bool wideAvc, bool hevcL61) {
   using namespace vtwire;
   FormatReport local;
   FormatReport &r = report ? *report : local;
   r.codec = d.codec; r.width = d.width; r.height = d.height; r.extensionBytes = d.extensionsSize;
   r.avcBytes = 0;
+  r.declinedEnvelope = false;
   r.decision = "extension-layout";
   if (!imageExtensions(d.extensions, d.extensionsSize, r.atomBytes, r.terminalZero)) return false;
   r.decision = "codec";
-  const bool hevc=d.codec==cc("hvc1");
-  if (d.codec != cc("avc1") && !hevc) return false;
+  const bool hevc=d.codec==cc("hvc1"), vp9=d.codec==cc("vp09"), av1=d.codec==cc("av01");
+  if (d.codec != cc("avc1") && !hevc && !vp9 && !av1) return false;
+  const bool envelope=(hevc || vp9 || av1) ? wide : wideAvc;
   r.decision = "dimensions";
-  if (!d.width || !d.height || d.width > (hevc?3840u:1920u) || d.height > (hevc?2160u:1080u) || ((d.width | d.height) & 1)) return false;
-  r.decision = hevc?"hvcC-missing-or-duplicate":"avcC-missing-or-duplicate";
+  // VP9/AV1 have no parameter sets, so their widest syntax bound is the hardware's
+  // coded area, not the envelope: the envelope itself is the decline decision below.
+  const uint32_t maxWidth=(vp9||av1)?4096u:hevc?3840u:session::kWideAvcWidth,
+    maxHeight=(vp9||av1)?2176u:hevc?2160u:session::kWideAvcHeight;
+  if (!d.width || !d.height || d.width > maxWidth || d.height > maxHeight || ((d.width | d.height) & 1)) return false;
+  r.decision = av1?"av1C-missing-or-duplicate":vp9?"vpcC-missing-or-duplicate":hevc?"hvcC-missing-or-duplicate":"avcC-missing-or-duplicate";
   Atom parameter;
-  if (!unique(d.extensions, r.atomBytes, hevc?cc("hvcC"):cc("avcC"), parameter)) return false;
+  if (!unique(d.extensions, r.atomBytes, av1?cc("av1C"):vp9?cc("vpcC"):hevc?cc("hvcC"):cc("avcC"), parameter)) return false;
   r.avcBytes = parameter.size;
-  r.decision = hevc?"hvcC-configuration":"avcC-configuration";
-  if (!(hevc?codec::parseHevc(parameter.body,parameter.size,parsed):codec::parseAvc(parameter.body,parameter.size,parsed)) ||
+  r.decision = av1?"av1C-configuration":vp9?"vpcC-configuration":hevc?"hvcC-configuration":"avcC-configuration";
+  if (av1) {
+    if (!codec::parseAv1(parameter.body,parameter.size,parsed)) return false;
+    parsed.av1.width = d.width; parsed.av1.height = d.height;
+    parsed.s.width = d.width; parsed.s.height = d.height;
+    parsed.s.codedWidth = d.width; parsed.s.codedHeight = d.height;
+    parsed.depth = parsed.av1.bitDepth;
+  } else if (vp9) {
+    if (!codec::parseVp9(parameter.body,parameter.size,parsed)) return false;
+    parsed.vp9.width = d.width; parsed.vp9.height = d.height;
+    parsed.s.width = d.width; parsed.s.height = d.height;
+    parsed.s.codedWidth = d.width; parsed.s.codedHeight = d.height;
+    parsed.depth = parsed.vp9.bitDepth;
+    parsed.s.level = parsed.vp9.hfiLevel();
+  } else if (!(hevc?codec::parseHevc(parameter.body,parameter.size,parsed):codec::parseAvc(parameter.body,parameter.size,parsed,true)) ||
       d.width != parsed.s.width || d.height != parsed.s.height) return false;
-  r.decision = "hevc-native-envelope";
-  if (!codec::nativeAdmitted(parsed)) return false;
+  // AVC is parsed to its widest syntax so that a stream outside the envelope in force is reported as such, not as bad syntax.
+  r.decision = av1?"av1-native-envelope":vp9?"vp9-native-envelope":hevc?"hevc-native-envelope":"avc-native-envelope";
+  if (!av1) {
+    r.rate = {};
+    r.admission = vp9 ? codec::vp9Admission(parsed.vp9,envelope,r.rate) : codec::avcHevcAdmission(parsed,envelope,r.rate,hevcL61);
+    switch (r.admission) {
+      case codec::Admission::Timing: r.decision = "coded-rate-unknown"; break;
+      case codec::Admission::RateLimit: r.decision = "coded-rate-high"; break;
+      case codec::Admission::Level: r.decision = "level-high"; break;
+      case codec::Admission::Workload: r.decision = "level-workload"; break;
+      default: break;
+    }
+    if (!codec::allowed(r.admission)) { r.declinedEnvelope = true; return false; }
+  } else if (!codec::nativeAdmitted(parsed,envelope)) {
+    r.declinedEnvelope = true;
+    return false;
+  }
   Atom protectedAtom;
   r.decision = "protected-or-codec-mismatch";
   if (find(d.extensions, r.atomBytes, cc("sinf"), protectedAtom) ||
-      find(d.extensions, r.atomBytes, hevc?cc("avcC"):cc("hvcC"), protectedAtom)) return false;
+      ((vp9||av1) && (find(d.extensions, r.atomBytes, cc("avcC"), protectedAtom) ||
+               find(d.extensions, r.atomBytes, cc("hvcC"), protectedAtom))) ||
+      (av1 && find(d.extensions, r.atomBytes, cc("vpcC"), protectedAtom)) ||
+      (!(vp9||av1) && find(d.extensions, r.atomBytes, hevc?cc("avcC"):cc("hvcC"), protectedAtom))) return false;
   Atom colr;
   if(find(d.extensions,r.atomBytes,cc("colr"),colr)) {
     if(!unique(d.extensions,r.atomBytes,cc("colr"),colr)||colr.size<10)return false;
     if(vtwire::be32(colr.body)==cc("nclx") && (colr.size!=11 || (colr.body[10]&0x80)))return false;
   }
+  parsed.hevcHighLevel = hevc && parsed.s.level > session::kWideHevcLevel;
   r.decision = "accept";
   return true;
 }
 // Keep the optional result's large parser record off callers that already
 // supplied storage. Kernel paths always provide their heap/session object.
-__attribute__((noinline)) inline bool formatUnstored(const vtwire::ImageDescription &d,FormatReport *report) {
-  codec::Config parsed;return formatParsed(d,report,parsed);
+__attribute__((noinline)) inline bool formatUnstored(const vtwire::ImageDescription &d,FormatReport *report,
+                                                    bool wide,bool wideAvc,bool hevcL61) {
+  codec::Config parsed;return formatParsed(d,report,parsed,wide,wideAvc,hevcL61);
 }
-inline bool format(const vtwire::ImageDescription &d, FormatReport *report = nullptr, codec::Config *config = nullptr) {
-  return config?formatParsed(d,report,*config):formatUnstored(d,report);
+inline bool format(const vtwire::ImageDescription &d, FormatReport *report = nullptr, codec::Config *config = nullptr,
+                   bool wide = false, bool wideAvc = false, bool hevcL61 = false) {
+  return config?formatParsed(d,report,*config,wide,wideAvc,hevcL61):formatUnstored(d,report,wide,wideAvc,hevcL61);
 }
 // Shared by dsta/dcan and by the real CoreMedia serializer host test.
-inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::Config *config = nullptr) {
+inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::Config *config = nullptr, bool wide = false,
+                          bool wideAvc = false, bool hevcL61 = false) {
   using namespace vtwire;
   r = FormatReport{};
   r.decision = "message-layout";
@@ -319,18 +521,24 @@ inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::
   r.codec = d.codec; r.width = d.width; r.height = d.height; r.extensionBytes = d.extensionsSize;
   r.decision = "declared-size";
   if (r.declared != p.size) return false;
-  return format(d, &r, config);
+  return format(d, &r, config, wide, wideAvc, hevcL61);
 }
 inline bool extent(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t width, uint64_t size) {
   return rows && width && stride >= width && offset <= size && width <= size-offset && rows-1 <= (size-offset-width)/stride;
 }
 inline bool layout(const native::Layout &l, uint64_t length) {
-  const bool hevc=l.codec==vtwire::cc("hvc1"), ten=l.bitdepth==10;
-  const uint32_t sampleBytes=ten?2:1, maxWidth=hevc?3840:1920, maxHeight=hevc?2160:1080;
+  const bool hevc=l.codec==vtwire::cc("hvc1"), vp9=l.codec==vtwire::cc("vp09"), av1=l.codec==vtwire::cc("av01"), ten=l.bitdepth==10;
+  // The native side only reports admitted geometries; AVC's bounds here are its widest (codec::nativeAdmitted gates them).
+  const uint32_t vp9Width=ten?codec::kVp9MaxWidth:codec::kVp9WideWidth;
+  const uint32_t vp9Height=ten?codec::kVp9MaxHeight:codec::kVp9WideHeight;
+  const uint32_t vp9CodedHeight=ten?codec::kVp9MaxCodedHeight:codec::kVp9WideCodedHeight;
+  const uint32_t sampleBytes=ten?2:1,
+    maxWidth=av1?codec::kAv1WideWidth:vp9?vp9Width:hevc?3840:session::kWideAvcWidth,
+    maxHeight=av1?codec::kAv1WideHeight:vp9?vp9Height:hevc?2160:session::kWideAvcHeight;
   const uint32_t expectedStride=((l.codedWidth*sampleBytes+(ten?255:127))&~(ten?255u:127u));
-  return (hevc||l.codec==vtwire::cc("avc1")) && (!ten||hevc) && (l.bitdepth==8||ten) &&
+  return (hevc||vp9||av1||l.codec==vtwire::cc("avc1")) && (!ten||hevc||vp9) && (l.bitdepth==8||ten) &&
     l.width >= 96 && l.height >= 96 && l.width <= maxWidth && l.height <= maxHeight && !((l.width|l.height)&1) &&
-    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= (hevc?2176u:1088u) &&
+    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= (av1?codec::kAv1WideCodedHeight:vp9?vp9CodedHeight:hevc?2176u:session::kWideAvcCodedHeight) &&
     !((l.codedWidth|l.codedHeight|l.cropLeft|l.cropTop)&1) &&
     l.cropLeft <= l.codedWidth-l.width && l.cropTop <= l.codedHeight-l.height &&
     l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
@@ -348,7 +556,8 @@ struct Surface {
 };
 inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
   const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
-  return (ten||format==vtwire::cc("420v")) && width >= 96 && height >= 96 && width <= 3840 && height <= 2160 && !((width|height)&1) &&
+  return (ten||format==vtwire::cc("420v")) && width >= 96 && height >= 96 && width <= (ten?3840u:session::kWideAvcWidth) &&
+    height <= 2160 && !((width|height)&1) &&
     s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size && s.format == format && s.planes == 2 &&
     s.plane[0].width == width && s.plane[0].height == height && s.plane[1].width == width/2 && s.plane[1].height == height/2 &&
     !s.plane[0].nonlinear && !s.plane[1].nonlinear &&

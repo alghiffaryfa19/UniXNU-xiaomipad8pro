@@ -21,6 +21,14 @@ static constexpr Vector vectors[] = {
   {1280,720,1280,736,942080,1413120,1445888,5652480,1946112,7782912,1217536,2689280},
   {1920,1088,1920,1088,2088960,3133440,3153920,12533760,4311552,17244672,1217536,4054272},
 };
+// AVC-4K.md: above 1920x1088 the layout holds kWideAvcMaxN (10) pictures in the 768 MiB aperture. Values from the pinned
+// reference's decoder size functions compiled on a host (BIN/COMV/NON_COMV/LINE, NV12 RAW, QC08C DPB; COMV at N 4 and N 10).
+static constexpr Vector wideVectors[] = {
+  {3840,2160,3840,2176,8355840,12533760,12591104,49766400,17236480,43090432,1217536,8234752},
+  {3840,2176,3840,2176,8355840,12533760,12591104,50135040,17236480,43090432,1217536,8237824},
+  {4096,2160,4096,2176,8912896,13369344,13426688,53084160,18385408,45962752,1217536,8753152},
+  {4096,2176,4096,2176,8912896,13369344,13426688,53477376,18385408,45962752,1217536,8756224},
+};
 static void verifyLayout(const Layout &l) {
   CHECK(l.bytes <= l.arenaBytes());
   uint32_t previousEnd = 0;
@@ -79,7 +87,7 @@ static void invalidTableRangeTest() {
 static void verifyArena(const Layout &l) {
   const unsigned pageCount = l.arenaBytes() / 4096;
   const unsigned tableCount = vsmmu::sessionTablePages(l.arenaBytes());
-  CHECK(tableCount == 4 + (l.hevc ? (l.bytes + 2097151) / 2097152 : 128));
+  CHECK(tableCount == 4 + (l.hevc || l.avcWide ? (l.bytes + 2097151) / 2097152 : 128));
   std::vector<uint64_t> words(tableCount * 512), pages(pageCount), uc(vsmmu::kUcPages);
   for (unsigned i = 0; i < pages.size(); ++i)
     pages[i] = kXnuDramBase + 0x100000000ull + uint64_t((i * 149u) % pageCount) * 4096;
@@ -290,13 +298,44 @@ int main() {
     CHECK(!l.hevc && l.arenaBytes() == kAvcArenaBytes);
     if (v.w == 1920) CHECK(l.bytes == 186449920); // 177.8125 MiB, including every guard
   }
+  for (const auto &v : wideVectors) {
+    Layout l;
+    CHECK(l.init(v.w, v.h));
+    CHECK(l.general && !l.hevc && l.avcWide && l.maxN() == kWideAvcMaxN && l.scratchCount() == 4 && l.used == 31);
+    CHECK(l.arenaLimit() == kArenaBytes && l.arenaBytes() >= l.bytes && l.arenaBytes() - l.bytes < 2097152 && !(l.arenaBytes() & 2097151));
+    CHECK(l.geometry.stride == v.stride && l.geometry.scanlines == v.rows);
+    CHECK(l.uvOffset() == v.uv && l.rawBytes() == v.raw && l.dpbBytes() == v.dpb);
+    CHECK(l.scratchSize(0,4) == v.bin && l.scratchSize(1,4) == v.comv4 && l.scratchSize(1,10) == v.comv16);
+    CHECK(l.scratchSize(2,4) == v.non && l.scratchSize(3,4) == v.line);
+    CHECK(l.find(Raw,9) && l.find(Dpb,9) && !l.find(Raw,10) && !l.find(Partial,0));
+    for (unsigned i = 0; i < 4; ++i) {
+      const Buffer *a = l.find(scratchType[i],0);
+      CHECK(a && a->capacity == l.scratchSize(i,10));
+    }
+    verifyLayout(l);
+    verifyArena(l);
+    // One session at a time: the widest AVC layout fits the reservation that the Main10 one sizes.
+    Layout r; const uint32_t reserved = mixedArenaLayout(r);
+    CHECK(reserved == 684u * 1024 * 1024 && l.arenaBytes() <= reserved);
+    // A PSC that adopts a smaller coded size keeps the wide aperture and cap of the mapped layout.
+    const uint32_t span = l.arenaBytes();
+    CHECK(l.geometry.configure(v.w, 2160) && l.arenaBytes() == span && l.maxN() == kWideAvcMaxN);
+  }
+  {
+    Layout l;
+    CHECK(l.init(4096, 2176) && l.bytes == 502104064u && l.arenaBytes() == 503316480u);   // N 16 would be 718274560: over 684 MiB
+    CHECK(l.init(3840, 2160) && l.bytes == 471203840u && l.arenaBytes() == 471859200u);
+    CHECK(l.init(1920, 1088) && !l.avcWide && l.maxN() == 16 && l.arenaBytes() == kAvcArenaBytes);
+    CHECK(l.init(1920, 1104) && l.avcWide && l.maxN() == kWideAvcMaxN);
+    CHECK(l.initHevc(3840, 2176, 10) && !l.avcWide && l.init() && !l.avcWide);
+  }
   Layout legacy;
   CHECK(legacy.init() && !legacy.general && legacy.used == 141 && legacy.bytes == 56623104);
   CHECK(legacy.maxN() == 64 && legacy.scratchCount() == 5 && legacy.find(Partial,1));
   CHECK(legacy.rawBytes() == 147456 && legacy.dpbBytes() == 155648 && legacy.uvOffset() == 98304);
   verifyLayout(legacy);
   verifyArena(legacy);
-  const uint32_t invalid[][2] = {{0,96},{160,0},{161,96},{160,95},{1922,1088},{1920,1090},{UINT32_MAX,UINT32_MAX}};
+  const uint32_t invalid[][2] = {{0,96},{160,0},{161,96},{160,95},{4098,2176},{4096,2178},{UINT32_MAX,UINT32_MAX}};
   for (const auto &v : invalid) {
     CHECK(!legacy.init(v[0],v[1]));
     CHECK(!legacy.general && !legacy.used && !legacy.bytes && !legacy.geometry.width);

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// Bounded progressive 8-bit 4:2:0 AVC admission, through 1920x1080 High.
-// This parser validates geometry, parameter sets and
+// Bounded progressive 8-bit 4:2:0 AVC admission, through 1920x1080 High (levels to 4.2, four references); with the wide
+// limits (AVC-4K.md) through 4096x2160 (coded 4096x2176), levels 5.0-5.2, five references. The envelope that a session may
+// use is codec::nativeAdmitted's; this parser only bounds the syntax it accepts. It validates geometry, parameter sets and
 // picture identity before any caller bytes can reach the Iris DMA buffers.
 #pragma once
 #include <stdint.h>
 #include <string.h>
 namespace pianovideo { namespace avc {
-constexpr uint32_t MaxAu = 1u << 20, MaxParameter = 256;
+constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // G16: piano-video-au-4m raises the one-AU bound to kAuWide
+constexpr uint32_t MaxAu = kAuNarrow, MaxParameter = 256;
 struct Bits {
   const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
   uint32_t read(unsigned count) {
@@ -35,14 +37,16 @@ struct Bits {
 };
 // Validate EBSP separately: forbidden start codes and invalid emulation bytes
 // cannot be hidden from the length-delimited AU walker.
-inline bool ebsp(const uint8_t *p, uint32_t n) {
+inline bool ebsp(const uint8_t *p, uint32_t n, bool allowTerminalEscape = false) {
   if (!p || n < 2 || (p[0] & 0x80)) return false;
   unsigned zeros = 0;
   for (uint32_t i = 1; i < n; ++i) {
     if (zeros >= 2) {
       if (p[i] < 3) return false;
       if (p[i] == 3) {
-        if (i + 1 == n || p[i + 1] > 3) return false;
+        // H.264 7.4.1.1 permits a terminal escape after cabac_zero_word.
+        if (i + 1 == n) return allowTerminalEscape;
+        if (p[i + 1] > 3) return false;
         zeros = 0; continue;
       }
     }
@@ -53,6 +57,8 @@ inline bool ebsp(const uint8_t *p, uint32_t n) {
 struct Sps {
   uint32_t id = 0, profile = 0, level = 0, constraints = 0, refs = 0, pocType = 0, frameBits = 0, pocBits = 0;
   uint32_t maxReorder = 0, maxDpb = 0;
+  uint32_t timeScale = 0, fixedTick = 0;
+  bool restricted = false; // VUI bitstream_restriction present: maxDpb is the stream's max_dec_frame_buffering
   uint32_t codedWidth = 0, codedHeight = 0, width = 0, height = 0;
   uint32_t left = 0, top = 0, right = 0, bottom = 0;
   uint32_t color = 0x14000003; // unspecified video signal, limited-range
@@ -75,11 +81,17 @@ inline bool hrd(Bits &b) {
   for (uint32_t i = 0; i <= count; ++i) { b.ue(); b.ue(); b.read(1); }
   b.read(5); b.read(5); b.read(5); b.read(5); return b.good;
 }
-inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
+// The syntax bounds: 1920x1080 (120x68 macroblocks), level 4.2, four references; wide: 4096x2160 (256x136), 5.2, five.
+struct Limits { uint32_t mbWidth, mbHeight, width, height, level, refs; };
+constexpr Limits kNarrow{120, 68, 1920, 1080, 42, 4}, kWide{256, 136, 4096, 2160, 52, 5};
+inline bool sps(const uint8_t *p, uint32_t n, Sps &s, const Limits &limits, bool anyBaselineConstraints = false) {
   if (n > MaxParameter || !ebsp(p, n) || (p[0] & 31) != 7) return false;
   Bits b{p + 1, n - 1}; s = Sps{};
   s.profile = b.read(8); s.constraints = b.read(8); s.level = b.read(8); s.id = b.ue();
-  if ((s.profile != 66 && s.profile != 77 && s.profile != 100) || (s.constraints & 3) || !s.level || s.level > 42 || s.id > 31) return false;
+  // anyBaselineConstraints: the encode framer accepts constraint_set0/1 (a firmware Baseline
+  // marks them); the decode envelope keeps its stricter rule.
+  if ((s.profile != 66 && s.profile != 77 && s.profile != 100) || (!anyBaselineConstraints && (s.constraints & 3)) ||
+      !s.level || s.level > limits.level || s.id > 31) return false;
   if (s.profile == 100) {
     if (b.ue() != 1 || b.ue() != 0 || b.ue() != 0 || b.read(1)) return false; // 8-bit 420, no transform bypass
     if (b.read(1)) for (unsigned i = 0; i < 8; ++i) if (b.read(1) && !scaling(b, i < 6 ? 16 : 64)) return false;
@@ -88,15 +100,15 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
   if (s.frameBits > 16 || (s.pocType != 0 && s.pocType != 2)) return false;
   if (!s.pocType) { s.pocBits = b.ue() + 4; if (s.pocBits > 16) return false; }
   s.refs = b.ue();
-  if (s.refs > 4 || b.read(1)) return false; // no frame_num gaps
+  if (s.refs > limits.refs || b.read(1)) return false; // no frame_num gaps
   const uint32_t mbw = b.ue() + 1, mbh = b.ue() + 1;
-  if (!b.good || !mbw || !mbh || mbw > 120 || mbh > 68 || !b.read(1)) return false; // progressive only
+  if (!b.good || !mbw || !mbh || mbw > limits.mbWidth || mbh > limits.mbHeight || !b.read(1)) return false; // progressive only
   s.codedWidth = mbw * 16; s.codedHeight = mbh * 16;
   b.read(1); // direct_8x8_inference_flag
   if (b.read(1)) { s.left = b.ue()*2; s.right = b.ue()*2; s.top = b.ue()*2; s.bottom = b.ue()*2; }
   if (!b.good || s.left + s.right >= s.codedWidth || s.top + s.bottom >= s.codedHeight) return false;
   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
-  if (s.width < 96 || s.height < 96 || s.width > 1920 || s.height > 1080) return false;
+  if (s.width < 96 || s.height < 96 || s.width > limits.width || s.height > limits.height) return false;
   s.maxReorder = s.pocType ? 0 : s.refs; s.maxDpb = s.refs;
   if (b.read(1)) {
     if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (!aspect || aspect > 16) return false; }
@@ -108,7 +120,12 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
       s.color=matrix|(transfer<<8)|(primaries<<16)|(uint32_t(description)<<24)|(format<<26)|(1u<<29);
     }
     if (b.read(1)) { if (b.ue() > 5 || b.ue() > 5) return false; }
-    if (b.read(1)) { uint32_t tick = b.read(32), scale = b.read(32); b.read(1); if (!tick || !scale) return false; }
+    if (b.read(1)) {
+      const uint32_t tick = b.read(32);
+      s.timeScale = b.read(32);
+      if (!tick || !s.timeScale) return false;
+      if (b.read(1)) s.fixedTick = tick;
+    }
     const bool nalHrd = b.read(1); if (nalHrd && !hrd(b)) return false;
     const bool vclHrd = b.read(1); if (vclHrd && !hrd(b)) return false;
     if (nalHrd || vclHrd) b.read(1);
@@ -116,10 +133,13 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
     if (b.read(1)) {
       b.read(1);
       if (b.ue() > 16 || b.ue() > 16 || b.ue() > 16 || b.ue() > 16) return false;
-      s.maxReorder = b.ue(); s.maxDpb = b.ue();
+      s.maxReorder = b.ue(); s.maxDpb = b.ue(); s.restricted = true;
     }
   }
   return b.end() && s.maxReorder <= 4 && s.maxDpb >= s.refs && s.maxDpb <= 8 && s.maxReorder <= s.maxDpb;
+}
+inline bool sps(const uint8_t *p, uint32_t n, Sps &s, uint32_t maxLevel = 42) {
+  Limits limits = kNarrow; limits.level = maxLevel; return sps(p, n, s, limits);
 }
 inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v) {
   if (n > MaxParameter || !ebsp(p, n) || (p[0] & 31) != 8) return false;
@@ -151,20 +171,21 @@ struct Config {
   uint32_t hfiProfile() const { return s.profile == 100 ? 4 : s.profile == 77 ? 2 : 0; }
   uint32_t hfiLevel() const {
     switch (s.level) { case 10: return 0; case 11: return (s.constraints & 0x10) ? 1 : 2; case 12: return 3; case 13: return 4;
-      case 20: return 5; case 21: return 6; case 22: return 7; case 30: return 8; case 31: return 9; case 32: return 10; case 40: return 11; case 41: return 12; case 42: return 13; default: return UINT32_MAX; }
+      case 20: return 5; case 21: return 6; case 22: return 7; case 30: return 8; case 31: return 9; case 32: return 10; case 40: return 11; case 41: return 12; case 42: return 13;
+      case 50: return 14; case 51: return 15; case 52: return 16; case 60: return 17; case 61: return 18; case 62: return 19; default: return UINT32_MAX; } // V4L2 order, as HFI_PROP_LEVEL
   }
   bool valid() const { return spsBytes && ppsBytes; }
   bool same(const Config &v) const { return valid() && v.valid() && spsBytes == v.spsBytes && ppsBytes == v.ppsBytes &&
     !memcmp(sps, v.sps, spsBytes) && !memcmp(pps, v.pps, ppsBytes); }
   uint32_t parameterBytes() const { return 8 + spsBytes + ppsBytes; }
 };
-inline bool config(const uint8_t *p, uint32_t n, Config &c) {
+inline bool config(const uint8_t *p, uint32_t n, Config &c, const Limits &limits = kNarrow) {
   c = Config{};
   if (!p || n < 11 || p[0] != 1 || p[4] != 0xff || p[5] != 0xe1) return false;
   const uint32_t ns = uint32_t(p[6]) * 256 + p[7];
   if (!ns || ns > MaxParameter || ns > n - 11 || p[8 + ns] != 1) return false;
   const uint32_t np = uint32_t(p[9 + ns]) * 256 + p[10 + ns];
-  if (!np || np > MaxParameter || n < 11 + ns + np || !sps(p + 8, ns, c.s) || !pps(p + 11 + ns, np, c.s, c.p)) return false;
+  if (!np || np > MaxParameter || n < 11 + ns + np || !sps(p + 8, ns, c.s, limits) || !pps(p + 11 + ns, np, c.s, c.p)) return false;
   const uint32_t base = 11 + ns + np;
   if (n != base && (c.s.profile != 100 || n != base + 4 || p[base] != 0xfd || p[base+1] != 0xf8 || p[base+2] != 0xf8 || p[base+3])) return false;
   if (p[1] != c.s.profile || p[2] != p[10] || p[3] != c.s.level) return false;
@@ -178,8 +199,8 @@ struct Picture {
   bool same(const Picture &p) const { return type == p.type && pps == p.pps && frame == p.frame && poc == p.poc && id == p.id &&
     deltaPoc == p.deltaPoc && idr == p.idr && reference == p.reference; }
 };
-inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v) {
-  if (!c.valid() || !ebsp(p, n)) return false;
+inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v, bool allowCabacPadding = false) {
+  if (!c.valid() || !ebsp(p, n, allowCabacPadding && c.p.entropy)) return false;
   const unsigned nal = p[0] & 31;
   if (nal != 1 && nal != 5) return false;
   Bits b{p + 1, n - 1}; v = Picture{};
@@ -190,8 +211,8 @@ inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v) {
   if (!c.s.pocType) { v.poc = b.read(c.s.pocBits); if (c.p.bottomPoc) v.deltaPoc = b.se(); }
   return b.good;
 }
-inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
-  if (!p || !c.valid() || n < 6 || n > MaxAu - c.parameterBytes()) return false;
+inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) {
+  if (!p || !c.valid() || n < 6 || n > cap - c.parameterBytes()) return false;
   uint32_t at = 0, nalCount = 0, previousMb = 0; bool have = false;
   Picture first;
   while (at != n) {
@@ -218,9 +239,9 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   return have;
 }
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
-  if (!out || !accessUnit(p, n, c)) return 0;
+  if (!out || !accessUnit(p, n, c, nullptr, cap)) return 0;   // the staging cap is the AU bound in force
   const uint32_t prefix = prepend ? c.parameterBytes() : 0;
-  if (n > cap || prefix > cap - n || prefix + n > MaxAu) return 0;
+  if (n > cap || prefix > cap - n || prefix + n > cap) return 0;
   uint32_t at = 0;
   const uint8_t start[4] = {0,0,0,1};
   if (prepend) {
@@ -234,8 +255,8 @@ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t c
   }
   return at;
 }
-inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
-  if (!p || !c.valid() || n < 6 || n > MaxAu) return false;
+inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) {
+  if (!p || !c.valid() || n < 6 || n > cap) return false;
   uint32_t at = 0, count = 0, previousMb = 0; bool have = false;
   Picture first;
   while (at != n) {

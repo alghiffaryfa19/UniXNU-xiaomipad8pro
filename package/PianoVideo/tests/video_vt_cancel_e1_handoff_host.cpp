@@ -16,6 +16,10 @@
 
 #define PIANO_VIDEO_VT_HOST_TEST
 #include "../vt/PianoVideoVTHost.cpp"
+
+// The 10-bit lane gate: the host tests run it closed (default 0).
+extern "C" volatile uint32_t piano_video_enc_10bit;
+volatile uint32_t piano_video_enc_10bit = 0;
 #undef PIANO_VIDEO_VT_HOST_TEST
 
 using namespace pianovideo;
@@ -217,12 +221,14 @@ Resident *resident = nullptr;
 
 extern "C" {
 bool piano_video_native_ready() { return true; }
+bool piano_video_native_wide_hevc() { return false; }
+bool piano_video_native_wide_avc() { return false; }
 int piano_video_native_open(uint32_t *sid) { return resident->acquire(sid); }
-int piano_video_native_prepare(uint32_t sid, const codec::Config *cfg) {
+int piano_video_native_prepare(uint32_t sid, const codec::Config *cfg,bool) {
   resident->prepareDecode(sid, *cfg);
   return 0;
 }
-int piano_video_native_submit(uint32_t sid, const uint8_t *p, uint32_t n, uint64_t token, const codec::Config *cfg) {
+int piano_video_native_submit(uint32_t sid, const uint8_t *p, uint32_t n, uint64_t token, const codec::Config *cfg, pianovideo::timing::Submission) {
   auto &r = *resident;
   std::lock_guard lock(r.mutex);
   assert(r.owner.owns(sid) && !r.cancelled && codec::normalized(p, n, *cfg));
@@ -236,7 +242,7 @@ int piano_video_native_poll(uint32_t sid, native::Frame *frame) {
   auto &r = *resident;
   std::lock_guard lock(r.mutex);
   assert(r.owner.owns(sid));
-  if (!r.pictures || r.pendingDecode.empty() || frame->memory) return 1;
+  if (!frame || frame->noOutput || !r.pictures || r.pendingDecode.empty() || frame->memory) return 1;
   --r.pictures;
   ++r.loans;
   frame->memory = new IOMemoryDescriptor;
@@ -262,7 +268,7 @@ void piano_video_native_cancel(uint32_t sid) {
   assert(resident->owner.owns(sid));
   resident->cancelled = true;
 }
-int piano_video_native_close(uint32_t sid) {
+int piano_video_native_close(uint32_t sid, bool *dmaStopped) {
   auto &r = *resident;
   std::lock_guard lock(r.mutex);
   assert(r.cancelled && !r.loans && !r.pictures && !r.owner.closing(sid, false));
@@ -270,8 +276,14 @@ int piano_video_native_close(uint32_t sid) {
   r.owner.closed(false);
   ++r.closes;
   r.cv.notify_one();
+  if(dmaStopped)*dmaStopped=true;
   return 0;
 }
+
+// K11 #32: the host model has no live IRQ line, so the wait is exactly the old one-millisecond poll.
+uint32_t piano_video_native_arm(void){return 0;}
+bool piano_video_native_wait(uint32_t,uint32_t,bool){IOSleep(1);return false;}
+void piano_video_native_wake(void){}
 }
 
 namespace {
@@ -368,7 +380,7 @@ struct Transport {
   uint64_t lastHostRequest = 0;
 
   Transport() {
-    client = static_cast<Client *>(droidvm_vthost_client_open(this, enqueue, nullptr, 1));
+    client = static_cast<Client *>(droidvm_vthost_client_open(this, enqueue, nullptr, 1, {}));
     assert(client);
   }
   ~Transport() {

@@ -3,6 +3,8 @@
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -I ../vt vt_contract_host.cpp -o /tmp/vt_contract_host && /tmp/vt_contract_host
 #include "PianoVideoVTContract.h"
 #include "HEVCFixture.h"
+#include "VTFrameFixture.h"
+using namespace vtfixture;
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -47,38 +49,6 @@ static std::vector<uint8_t> picture(const avc::Config &c,unsigned type,unsigned 
 static void appendNal(std::vector<uint8_t> &out,const std::vector<uint8_t> &nal) {
   const auto at=out.size();out.resize(at+4);vtwire::put32(out.data()+at,uint32_t(nal.size()));out.insert(out.end(),nal.begin(),nal.end());
 }
-static void appendAtom(std::vector<uint8_t> &out,uint32_t kind,const void *p,uint32_t n) {
-  const auto at=out.size();out.resize(at+8+n);vtwire::put32(out.data()+at,8+n);vtwire::put32(out.data()+at+4,kind);if(n)memcpy(out.data()+at+8,p,n);
-}
-static std::vector<uint8_t> frameRequest(const std::vector<uint8_t> &sample,uint32_t flags=1,unsigned count=1,unsigned sizeDelta=0,unsigned timingBytes=72,const std::vector<uint8_t> *format=nullptr) {
-  using namespace vtwire;
-  uint8_t uuid[16]={},head[256]={};Writer w(head,sizeof head);w.header(cc("dfrm"),FlagRequest,uuid,23);w.s64(cc(",frm"),124);w.u32(cc(",dfl"),flags);
-  std::vector<uint8_t> body;uint32_t bytes=uint32_t(sample.size())+sizeDelta;uint8_t timing[80]={};
-  uint32_t scale=90000,valid=1;memcpy(timing+24+8,&scale,4);memcpy(timing+24+12,&valid,4);
-  appendAtom(body,cc("nsmp"),&count,4);appendAtom(body,cc("ssiz"),&bytes,4);appendAtom(body,cc("stia"),timing,timingBytes);if(format)appendAtom(body,cc("fdsc"),format->data(),uint32_t(format->size()));appendAtom(body,cc("sdat"),sample.data(),uint32_t(sample.size()));
-  std::vector<uint8_t> sbuf;appendAtom(sbuf,cc("sbuf"),body.data(),uint32_t(body.size()));
-  std::vector<uint8_t> request(head,head+w.size());const auto at=request.size();request.resize(at+16+sbuf.size());
-  put32(request.data()+at,uint32_t(16+sbuf.size()));put32(request.data()+at+4,cc("para"));put32(request.data()+at+8,cc(",sbf"));put32(request.data()+at+12,cc("=sbf"));memcpy(request.data()+at+16,sbuf.data(),sbuf.size());return request;
-}
-static std::vector<uint8_t> entry(unsigned key,uint32_t type,const std::vector<uint8_t> &value) {
-  std::vector<uint8_t> body;uint8_t idx[2]={uint8_t(key),uint8_t(key>>8)};
-  appendAtom(body,vtwire::cc("idxk"),idx,2);appendAtom(body,type,value.data(),uint32_t(value.size()));
-  std::vector<uint8_t> out;appendAtom(out,vtwire::cc("keyv"),body.data(),uint32_t(body.size()));return out;
-}
-static std::vector<uint8_t> sampleFormatBody(const std::vector<uint8_t> &conf,bool protection=false,bool duplicate=false,uint32_t codecType=vtwire::cc("avc1"),uint32_t width=320,uint32_t height=240,bool stringKey=false) {
-  using namespace vtwire;uint8_t plist[1024];Plist pl;int top=pl.data(conf.data(),uint32_t(conf.size()));unsigned n=pl.write(top,plist,sizeof plist);
-  auto e=entry(codecType==cc("hvc1")?112:105,cc("datv"),{plist,plist+n});
-  if(stringKey){
-    Plist key;uint8_t name[128];const unsigned bytes=key.write(key.string(codecType==cc("hvc1")?"hvcC":"avcC"),name,sizeof name);
-    std::vector<uint8_t> body;appendAtom(body,cc("strk"),name,bytes);appendAtom(body,cc("datv"),plist,n);
-    e.clear();appendAtom(e,cc("keyv"),body.data(),uint32_t(body.size()));
-  }
-  auto descriptions=e;if(duplicate)descriptions.insert(descriptions.end(),e.begin(),e.end());
-  if(protection){auto sinf=entry(109,cc("datv"),{plist,plist+n});descriptions.insert(descriptions.end(),sinf.begin(),sinf.end());}
-  auto dict=entry(49,cc("dict"),descriptions);std::vector<uint8_t> extn;appendAtom(extn,cc("dict"),dict.data(),uint32_t(dict.size()));
-  std::vector<uint8_t> fdsc;uint32_t media=cc("vide"),codec=codecType,dims[2]={width,height};
-  appendAtom(fdsc,cc("mdia"),&media,4);appendAtom(fdsc,cc("codc"),&codec,4);appendAtom(fdsc,cc("vdim"),dims,8);appendAtom(fdsc,cc("extn"),extn.data(),uint32_t(extn.size()));return fdsc;
-}
 static void streamTests() {
   const auto s=makeSps(), p=makePps();auto conf=avcc(s,p);avc::Config c;
   CHECK(avc::config(conf.data(),uint32_t(conf.size()),c));CHECK(c.valid()&&c.pocType==0&&c.hfiProfile()==2&&c.hfiLevel()==4&&c.s.maxReorder==1&&c.s.maxDpb==2);
@@ -114,6 +84,34 @@ static void streamTests() {
     for(unsigned flags:{0u,1u,2u,3u,4u,5u,6u,8u,9u,11u,15u}) {auto request=frameRequest(sample,flags);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.flags==flags&&report.hasToken&&report.token==124);}
     for(unsigned flags:{16u,17u,0x80000001u}) {auto request=frameRequest(sample,flags);CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.transportReject);}
     for(auto request:{frameRequest(sample,1,2),frameRequest(sample,1,1,1),frameRequest(sample,1,1,0,71),frameRequest(sample,1,1,0,80)})CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!report.transportReject);
+    // IINA.md: FFmpeg/mpv sample buffers carry 0 size and 0 timing entries, so Apple's
+    // serializer sends neither ssiz nor stia. Both are optional; when absent the sample size
+    // is the AU data length and a sample without timestamps leaves the media clock unset. Either
+    // atom alone is still checked byte-exact when present, so these shapes stay accepted.
+    for(unsigned mask:{0u,1u,2u}){
+      auto request=frameRequest(sample,1,1,0,72,nullptr,mask);
+      CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.hasToken&&
+        !strcmp(report.decision,"accept")&&report.sampleTableAbsent==(mask==0u));
+    }
+    for(unsigned mask:{0u,2u,4u,6u,14u}){
+      const auto request=frameRequest(sample,1,1,0,72,nullptr,mask);
+      CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped));
+      const auto expected=(mask&8)?FrameClock::Decode:(mask&2)?FrameClock::Presentation:
+                          (mask&4)?FrameClock::OutputPresentation:FrameClock::None;
+      CHECK(report.clock.source==expected);
+      if(mask)CHECK(report.clock.epoch==7 && report.clock.us==((mask&8)?-1000000:-500000));
+    }
+    // Present-but-wrong keeps today's sample-metadata refusal: wrong ssiz length, wrong stia
+    // length and duplicate atoms, with or without the other atom.
+    for(unsigned mask:{1u,3u}){auto request=frameRequest(sample,1,1,1,72,nullptr,mask);
+      CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!strcmp(report.decision,"sample-metadata"));}
+    for(unsigned mask:{2u,3u}){auto request=frameRequest(sample,1,1,0,71,nullptr,mask);
+      CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!strcmp(report.decision,"sample-metadata"));}
+    for(unsigned mask:{1u,2u,3u}){auto request=frameRequest(sample,1,1,0,72,nullptr,mask,true);
+      CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!strcmp(report.decision,"sample-metadata"));}
+    // nsmp == 1 stays required even when both optional atoms are gone.
+    {auto request=frameRequest(sample,1,2,0,72,nullptr,0);
+     CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!strcmp(report.decision,"sample-metadata"));}
     for(unsigned i=0;i<sample.size();++i)CHECK(!avc::accessUnit(sample.data(),i,c));
   }
   // Multiple slices must retain one picture, strictly increasing MB addresses.
@@ -130,6 +128,40 @@ static void streamTests() {
   for(unsigned i=0;i<conf.size()*8;++i){auto mutated=conf;mutated[i/8]^=uint8_t(1u<<(i%8));avc::Config parsed;(void)avc::config(mutated.data(),uint32_t(mutated.size()),parsed);}
   uint8_t forbidden[]={0x61,0,0,1};CHECK(!avc::ebsp(forbidden,sizeof forbidden));forbidden[3]=3;CHECK(!avc::ebsp(forbidden,sizeof forbidden));
   uint8_t escaped[]={0x61,0,0,3,2};CHECK(avc::ebsp(escaped,sizeof escaped));escaped[4]=4;CHECK(!avc::ebsp(escaped,sizeof escaped));
+}
+static void formatScratchTests() {
+  using namespace vtwire;
+  auto exercise=[](const codec::Config &active,const std::vector<uint8_t> &sample,
+                   const std::vector<uint8_t> &matching,const std::vector<uint8_t> &changed) {
+    const auto format=[&](const std::vector<uint8_t> &parameters) {
+      return sampleFormatBody(parameters,false,false,active.format(),active.s.width,active.s.height);
+    };
+    const auto original=active;
+    codec::Config scratch;
+    for(bool matches:{true,false,true}) {
+      const auto description=format(matches?matching:changed);
+      const auto request=frameRequest(sample,1,1,0,72,&description);
+      vtcontract::InputReport report,control;
+      CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&active,&scratch)==matches);
+      CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),control,&active)==matches);
+      CHECK(!strcmp(report.decision,matches?"accept":"sample-format-change"));
+      CHECK(!strcmp(report.decision,control.decision)&&active.same(original));
+      CHECK(active.same(scratch)==matches);
+    }
+  };
+  const auto matchingAvc=avcc(makeSps(),makePps());
+  codec::Config avc;
+  CHECK(codec::parseAvc(matchingAvc.data(),uint32_t(matchingAvc.size()),avc));
+  std::vector<uint8_t> sample;
+  appendNal(sample,picture(avc.avc,2,0,0,0,true));
+  exercise(avc,sample,matchingAvc,avcc(makeSps(77,0,2,18),makePps()));
+  for(unsigned depth:{8u,10u}) {
+    hevcfixture::Fixture fixture(depth),changed(depth==8?10:8);
+    codec::Config hevc;
+    CHECK(codec::parseHevc(fixture.hvcc.data(),uint32_t(fixture.hvcc.size()),hevc));
+    sample.clear();hevcfixture::append(sample,fixture.slice());
+    exercise(hevc,sample,fixture.hvcc,changed.hvcc);
+  }
 }
 static void hevcContractTests() {
   using namespace vtwire;
@@ -173,9 +205,189 @@ static void hevcContractTests() {
       ImageDescription large;large.codec=cc("hvc1");large.width=wide.s.width;large.height=wide.s.height;
       large.extensions=ext.data();large.extensionsSize=uint32_t(ext.size());
       CHECK(!vtcontract::format(large,&report,&parsed)&&!strcmp(report.decision,"hevc-native-envelope"));
+      CHECK(!codec::nativeAdmitted(wide,true));
+      CHECK(!vtcontract::format(large,&report,&parsed,true) && !strcmp(report.decision,wide.s.level==183?"level-high":"level-workload"));
     }
+    hevcfixture::Fixture higher(depth,true,3840,2160,186);
+    codec::Config outside;
+    CHECK(!codec::parseHevc(higher.hvcc.data(),uint32_t(higher.hvcc.size()),outside) || !codec::nativeAdmitted(outside,true));
     CHECK(codec::nativeAdmitted(cfg));
   }
+}
+static std::vector<uint8_t> hevcFormatRequest(uint32_t type, const std::vector<uint8_t> &extensions,
+                                              unsigned width, unsigned height) {
+  using namespace vtwire;
+  const uint32_t imageBytes = 86 + extensions.size();
+  std::vector<uint8_t> request(HeaderBytes + 16 + imageBytes);
+  uint8_t uuid[16] = {};
+  Writer writer(request.data(), request.size());
+  writer.header(type, FlagRequest, uuid, 103);
+  auto *para = request.data() + HeaderBytes;
+  put32(para, 16 + imageBytes);
+  put32(para + 4, cc("para"));
+  put32(para + 8, cc(",fds"));
+  put32(para + 12, cc("=fds"));
+  auto *image = para + 16;
+  put32(image, imageBytes);
+  put32(image + 4, cc("hvc1"));
+  put32(image + 32, (width << 16) | height);
+  memcpy(image + 86, extensions.data(), extensions.size());
+  return request;
+}
+static void hevcLevel61Tests() {
+  using namespace vtwire;
+  using namespace hevcfixture;
+  codec::Config config;
+  vtcontract::FormatReport report;
+  unsigned rows = 0;
+  const auto check = [&](const Bytes &hvcc, unsigned width, unsigned height, bool wide, bool enabled, const char *decision) {
+    Bytes extensions;
+    appendAtom(extensions, cc("hvcC"), hvcc.data(), hvcc.size());
+    const auto request = hevcFormatRequest(cc("dsta"), extensions, width, height);
+    const bool accepted = !strcmp(decision, "accept");
+    CHECK(vtcontract::formatRequest(request.data(), request.size(), report, &config, wide, false, enabled) == accepted);
+    CHECK(!strcmp(report.decision, decision));
+    if (accepted) {
+      CHECK(report.admission == codec::Admission::Wide && codec::nativeAdmitted(config, true));
+      CHECK(config.hevcHighLevel == (config.s.level > session::kWideHevcLevel));
+    }
+    ++rows;
+  };
+  const Vui rate60{.scale=60,.ticks=1}, rate240{.scale=240,.ticks=1};
+  for (unsigned depth : {8u, 10u}) {
+    for (unsigned level : {156u, 180u, 183u}) {
+      const Fixture f(depth, true, 3840, 2160, level, 0, 2, &rate60);
+      check(f.hvcc, 3840, 2160, true, false, "level-high");
+      check(f.hvcc, 3840, 2160, true, true, "accept");
+      CHECK(config.s.level == level && config.hfiLevel() == (level == 156 ? 9u : level == 180 ? 10u : 11u));
+    }
+  }
+  for (bool enabled : {false, true})
+    check(Fixture(10,true,3840,2160,186).hvcc, 3840, 2160, true, enabled, "hvcC-configuration");
+  check(Fixture(10,true,1920,1080,183).hvcc, 1920, 1080, false, true, "hevc-native-envelope");
+  check(Fixture(10,true,4096,2160,183).hvcc, 4096, 2160, true, true, "dimensions");
+  check(Fixture(10,true,3840,2184,183,24).hvcc, 3840, 2160, true, true, "hvcC-configuration");
+  check(Fixture(10,true,3840,2176,183,16,2,&rate60).hvcc, 3840, 2160, true, true, "accept");
+  check(Fixture(10,true,3840,2160,183,0,2,&rate60,nullptr,0,false,7).hvcc,
+        3840, 2160, true, true, "level-workload");
+  check(Fixture(8,true,3840,2160,183,0,2,&rate60,nullptr,3).hvcc, 3840, 2160, true, true, "hevc-native-envelope");
+  check(Fixture(9,true,3840,2160,183).hvcc, 3840, 2160, true, true, "hvcC-configuration");
+  check(Fixture(10,true,3840,2160,183,0,2,&rate240,&rate60).hvcc,
+        3840, 2160, true, true, "coded-rate-unknown");
+  check(Fixture(10,true,3840,2160,150,0,2,&rate60).hvcc, 3840, 2160, true, true, "level-workload");
+  check(Fixture(10,true,3840,2160,153,0,2,&rate240).hvcc, 3840, 2160, true, true, "coded-rate-high");
+
+  const Fixture f(10,true,3840,2160,183,0,2,&rate240);
+  auto hvcc = f.hvcc;
+  hvcc[19] = 240;
+  hvcc[21] |= 0x40; // constantFrameRate with avgFrameRate = 240 * 256
+  check(hvcc, 3840, 2160, true, false, "coded-rate-high");
+  check(hvcc, 3840, 2160, true, true, "accept");
+  CHECK(report.rate.num == 240 && report.rate.den == 1 && report.rate.workload == 3840ull * 2160 * 60);
+  const auto description = sampleFormatBody(hvcc, false, false, cc("hvc1"), 3840, 2160);
+  Bytes sample;
+  append(sample, f.slice());
+  const auto frame = frameRequest(sample,1,1,0,72,&description,11);
+  vtcontract::InputReport input;
+  CHECK(vtcontract::inputRequest(frame.data(), frame.size(), input, &config) && input.clock.source == FrameClock::Decode);
+  CHECK(!vtcontract::inputRequest(frame.data(), frame.size(), input, &config, nullptr, sample.size()-1));
+  CHECK(vtcontract::inputRequest(frame.data(), frame.size(), input, &config));
+  // SM8750 at 240 MHz: 4K Stage 2 is VPP-limited for small AUs and
+  // VSP-limited at the largest Golden Gate AU. Both fit 79/s.
+  CHECK(HevcPacer::intervalUs(3840,2160,307307) == 7881);
+  CHECK(HevcPacer::intervalUs(3840,2176,307307) == 7940);
+  CHECK(HevcPacer::intervalUs(3840,2160,542920) == 9502);
+  CHECK(HevcPacer::intervalUs(3840,2160,4194304) == 73401);
+  unsigned sequences = 0;
+  for (unsigned requested : {79u, 240u}) {
+    Cadence cadence;
+    uint32_t measured = 0;
+    for (unsigned i = 0; i <= 192; ++i) {
+      FrameClock source = input.clock;
+      source.us += int64_t(i) * 1000000 / 240;
+      const auto stamp = vtcontract::decodeCadenceClock(config, source, int64_t(i) * 1000000 / requested);
+      CHECK(stamp.source == FrameClock::Arrival);
+      uint32_t window;
+      cadence.observe(stamp, window, config.s.maxReorder);
+      if (window) measured = window;
+    }
+    CHECK(measured >= requested * 1000 - 5 && measured <= requested * 1000 + 5);
+    ++sequences;
+  }
+  if (!failures) std::printf("VT_HEVC_L61_PASS %u admission rows, %u request cadence sequences, four pacing intervals, AU cap\n", rows, sequences);
+}
+static void hevcConfigSeiTests() {
+  using namespace vtwire;
+  using namespace hevcfixture;
+  const Bytes sei = encoderInfoSei();
+  for (bool wide : {false, true}) {
+    const unsigned width = wide ? 3840 : 1920, height = wide ? 2160 : 1080, level = wide ? 153 : 120;
+    const Vui timing{.ticks=1};
+    const Fixture f(8, true, width, height, level, 0, 2, &timing), changed(8, false, width, height, level, 0, 2, &timing);
+    Bytes fourArrays = f.hvcc;
+    ++fourArrays[22];
+    appendConfigArray(fourArrays, 0x27, sei);
+    Bytes invalid = fourArrays;
+    invalid[f.hvcc.size() + 7] = 144; // Config HDR content light level instead of encoder info.
+    const auto extensions = [](const Bytes &config) {
+      Bytes out;
+      appendAtom(out, cc("hvcC"), config.data(), config.size());
+      return out;
+    };
+    const auto start = hevcFormatRequest(cc("dsta"), extensions(fourArrays), width, height);
+    codec::Config control, active, candidate;
+    vtcontract::FormatReport format;
+    CHECK(codec::parseHevc(f.hvcc.data(), f.hvcc.size(), control));
+    if (wide) {
+      CHECK(!vtcontract::formatRequest(start.data(), start.size(), format, &active));
+      CHECK(!strcmp(format.decision, "hevc-native-envelope"));
+    }
+    CHECK(vtcontract::formatRequest(start.data(), start.size(), format, &active, wide));
+    CHECK(active.same(control) && active.parameterBytes() == control.parameterBytes());
+    // Exercise the descriptor and Config::same() predicates used by active dcan.
+    for (const auto &config : {f.hvcc, fourArrays, changed.hvcc, invalid}) {
+      const auto request = hevcFormatRequest(cc("dcan"), extensions(config), width, height);
+      const bool parsed = vtcontract::formatRequest(request.data(), request.size(), format, &candidate, wide);
+      CHECK(parsed == (config != invalid));
+      CHECK((parsed && active.same(candidate)) == (config == f.hvcc || config == fourArrays));
+    }
+    for (auto kind : {cc("sinf"), cc("avcC"), cc("colr")}) {
+      auto ext = extensions(fourArrays);
+      const uint8_t fullRange[] = {'n', 'c', 'l', 'x', 0, 1, 0, 1, 0, 1, 0x80};
+      appendAtom(ext, kind, fullRange, kind == cc("colr") ? sizeof(fullRange) : 0);
+      const auto request = hevcFormatRequest(cc("dsta"), ext, width, height);
+      CHECK(!vtcontract::formatRequest(request.data(), request.size(), format, &candidate, wide));
+      CHECK(!strcmp(format.decision, "protected-or-codec-mismatch"));
+    }
+
+    for (bool stringKey : {false, true}) {
+      const auto description = sampleFormatBody(fourArrays, false, false, cc("hvc1"), width, height, stringKey);
+      for (unsigned type : {16u, 20u, 21u}) {
+        Bytes sample;
+        append(sample, f.slice(type));
+        const auto request = frameRequest(sample, 1, 1, 0, 72, &description);
+        vtcontract::InputReport input;
+        CHECK(vtcontract::inputRequest(request.data(), request.size(), input, &control));
+        CHECK(input.picture.nalType == type && input.picture.idr == (type == 20));
+        Bytes expected(sample.size() + control.parameterBytes()), actual(expected.size());
+        CHECK(vtcontract::normalize(sample.data(), sample.size(), expected.data(), expected.size(), control, true) == expected.size());
+        CHECK(vtcontract::normalize(sample.data(), sample.size(), actual.data(), actual.size(), active, true) == actual.size());
+        codec::Picture picture;
+        CHECK(actual == expected && codec::normalized(actual.data(), actual.size(), active, &picture));
+        CHECK(picture.nalType == type && picture.idr == (type == 20));
+      }
+      Bytes sample;
+      append(sample, f.slice());
+      for (const auto &config : {changed.hvcc, invalid}) {
+        const auto bad = sampleFormatBody(config, false, false, cc("hvc1"), width, height, stringKey);
+        const auto request = frameRequest(sample, 1, 1, 0, 72, &bad);
+        vtcontract::InputReport input;
+        CHECK(!vtcontract::inputRequest(request.data(), request.size(), input, &active));
+        CHECK(!strcmp(input.decision, "sample-format-change"));
+      }
+    }
+  }
+  if (!failures) std::puts("VT_HEVC_CONFIG_SEI_PASS fds fdsc indexed/string dcan equality narrow/wide IDR-only start byte-identical");
 }
 // Independent reader for the bplist object graph emitted to Apple. Check the
 // actual nested capability dictionary and inventory, not string substrings.
@@ -196,9 +408,9 @@ struct PlistView {
   uint64_t key(uint64_t dict,const char *name)const{uint64_t size;const uint8_t *b=body(dict,13,size);for(uint64_t i=0;i<size;++i)if(string(b[i],name))return b[size+i];CHECK(false);return 0;}
   int64_t integer(uint64_t id)const{uint64_t at=offset(id);CHECK(p[at]==0x13);return int64_t(vtwire::be64(p+at+1));}
 };
-static void capabilitiesTests(){
+static void capabilitiesTests(bool wide,bool hevcL61=false){
   using namespace vtwire;uint8_t bytes[4096];Plist p;
-  const int items[]={vtcontract::inventoryEntry(p,false),vtcontract::inventoryEntry(p,true)};
+  const int items[]={vtcontract::inventoryEntry(p,false,wide,hevcL61),vtcontract::inventoryEntry(p,true,wide,hevcL61)};
   const int top=p.array(items,2);const uint32_t size=p.write(top,bytes,sizeof bytes);CHECK(size);
   PlistView view(bytes,size);uint64_t count;const auto *entries=view.body(view.top,10,count);CHECK(count==2);
   for(unsigned hevc=0;hevc<2;++hevc){
@@ -211,13 +423,15 @@ static void capabilitiesTests(){
     const auto per=view.key(cap,"VTPerProfileSupport");
     for(const char *profile:hevc?std::vector<const char *>{"1","2"}:std::vector<const char *>{"66","77","100"}){
       const auto support=view.key(per,profile);CHECK(bytes[view.offset(view.key(support,"VTIsHardwareAccelerated"))]==9);
-      CHECK(view.integer(view.key(support,"VTMaxDecodeLevel"))==(hevc?120:42));
-      CHECK(view.integer(view.key(support,"VTMaxPlaybackLevel"))==(hevc?120:42));
+      const int level=hevc?(wide?(hevcL61?183:153):120):(wide?52:42);
+      CHECK(view.integer(view.key(support,"VTMaxDecodeLevel"))==level);
+      CHECK(view.integer(view.key(support,"VTMaxPlaybackLevel"))==level);
     }
   }
 }
 int main() {
-  streamTests();hevcContractTests();capabilitiesTests();
+  streamTests();hevcContractTests();hevcConfigSeiTests();capabilitiesTests(false);capabilitiesTests(true);
+  hevcLevel61Tests();capabilitiesTests(false,true);capabilitiesTests(true,true);
   uint8_t sample[252], au[287];
   vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);
   CHECK(vtcontract::sample(sample,sizeof sample));
@@ -333,5 +547,21 @@ int main() {
   uint8_t plist[48]={};memcpy(plist,"bplist00",8);plist[8]=0x5f;plist[9]=0x1f;plist[16]=8;
   plist[22]=1;plist[23]=1;vtwire::put64(plist+24,1);vtwire::put64(plist+32,0);vtwire::put64(plist+40,16);
   char name[96];CHECK(!vtwire::plistString(plist,sizeof plist,name,sizeof name));
-  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PASS");return 0;
+  // PV JPEG (VT-JCAP.md): the 48-byte jcap request VTParavirtualizedJPEGSessionCreate sends (flags 1, the session's own UUID,
+  // no parameter) passes the layout gate and gets exactly a 27.3 host's no-hardware answer: the reply flag, the same UUID and
+  // request, ,err -17506 and no ,jca dictionary (68 bytes, the size of every status reply).
+  {
+    uint8_t jcap[vtwire::HeaderBytes]; const uint8_t session[16]={0x5e,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    vtwire::Writer jw(jcap,sizeof jcap); jw.header(vtwire::cc("jcap"),vtwire::FlagRequest,session,100); CHECK(jw.ok()&&jw.size()==48);
+    vtwire::Header jh; CHECK(vtwire::header(jcap,jw.size(),jh)&&vtcontract::message(jcap,jw.size()));
+    CHECK(vtcontract::jpegMessage(jh.type)&&vtcontract::jpegMessage(vtwire::cc("jdec"))&&vtcontract::jpegMessage(vtwire::cc("jenc")));
+    for(uint32_t other:{vtwire::cc("dcap"),vtwire::cc("decs"),vtwire::cc("dfrm"),vtwire::cc("jpeg"),vtwire::cc("meps")})CHECK(!vtcontract::jpegMessage(other));
+    uint8_t reply[128]; const uint32_t rn=vtcontract::jpegReply(jh,reply,sizeof reply); CHECK(rn==68);
+    vtwire::Header rh; CHECK(vtwire::header(reply,rn,rh)&&rh.type==vtwire::cc("jcap")&&rh.flags==vtwire::FlagReply&&rh.request==100&&!memcmp(rh.uuid,session,16));
+    int32_t err=0; CHECK(vtwire::paramS32(reply,rn,vtwire::cc(",err"),err)&&err==-17506&&err==vtcontract::kNoHardwareJpeg);
+    vtwire::Param caps; CHECK(!vtwire::param(reply,rn,vtwire::cc(",jca"),caps)&&vtcontract::message(reply,rn));
+    CHECK(!vtcontract::jpegReply(jh,reply,67)); // a reply that does not fit is refused whole, never truncated
+  }
+  formatScratchTests();
+  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PV-JPEG-no-hardware PASS; format scratch 9/9");return 0;
 }

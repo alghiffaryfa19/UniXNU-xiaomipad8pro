@@ -34,11 +34,14 @@ struct Layout {
   uint32_t bytes = 0;
   bool general = false;
   bool hevc = false;
+  // AVC above 1920x1088 (AVC-4K.md): fixed at init from the stream's coded size, so a PSC that adopts a smaller coded
+  // geometry never changes the aperture or the picture cap of a layout that is already mapped.
+  bool avcWide = false;
   AvcGeometry geometry;
   HevcGeometry hevcGeometry;
-  uint32_t arenaLimit() const { return hevc ? kArenaBytes : kAvcArenaBytes; }
+  uint32_t arenaLimit() const { return hevc || avcWide ? kArenaBytes : kAvcArenaBytes; }
   uint32_t arenaBytes() const {
-    if (!hevc) return kAvcArenaBytes;
+    if (!hevc && !avcWide) return kAvcArenaBytes;
     // Back the complete capacity layout, including both scratch generations,
     // Ncap DPB/RAW pairs and their guards. The 4K ceiling is not a minimum
     // allocation for an admitted 1080p session. L3 coverage needs 2 MiB units.
@@ -46,7 +49,7 @@ struct Layout {
     return bytes && span <= kArenaBytes ? uint32_t(span) : 0;
   }
   unsigned scratchCount() const { return hevc ? HevcGeometry::ScratchCount : general ? AvcGeometry::ScratchCount : 5; }
-  unsigned maxN() const { return hevc ? HevcGeometry::MaxN : general ? AvcGeometry::MaxN : kMaxN; }
+  unsigned maxN() const { return hevc ? HevcGeometry::MaxN : avcWide ? kWideAvcMaxN : general ? AvcGeometry::MaxN : kMaxN; }
   uint32_t scratchSize(unsigned i, unsigned n) const { return hevc ? hevcGeometry.scratchBytes(i, n) : general ? geometry.scratchBytes(i, n) : scratchBytes(i, n); }
   uint32_t rawBytes() const { return hevc ? hevcGeometry.raw : general ? geometry.raw : kRawBytes; }
   uint32_t dpbBytes() const { return hevc ? hevcGeometry.dpb : general ? geometry.dpb : kDpbBytes; }
@@ -71,7 +74,7 @@ struct Layout {
   }
   bool init()
   {
-    general = hevc = false;
+    general = hevc = avcWide = false;
     geometry = AvcGeometry{};
     hevcGeometry = HevcGeometry{};
     return populate();
@@ -79,16 +82,17 @@ struct Layout {
   bool init(uint32_t codedWidth, uint32_t codedHeight)
   {
     used = bytes = 0;
-    general = hevc = false;
+    general = hevc = avcWide = false;
     hevcGeometry = HevcGeometry{};
     if (!geometry.configure(codedWidth, codedHeight)) return false;
     general = true;
+    avcWide = AvcGeometry::wide(codedWidth, codedHeight);
     return populate();
   }
   bool initHevc(uint32_t codedWidth, uint32_t codedHeight, uint32_t depth)
   {
     used = bytes = 0;
-    general = hevc = false;
+    general = hevc = avcWide = false;
     geometry = AvcGeometry{};
     if (!hevcGeometry.configure(codedWidth, codedHeight, depth)) return false;
     general = hevc = true;

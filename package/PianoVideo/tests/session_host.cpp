@@ -482,6 +482,29 @@ static void nativeTests()
   native::State preInput; CHECK(preInput.acquire(&sid) == 0 && preInput.closing(sid) == 0);
   preInput.closed(false); CHECK(preInput.acquire(&other) == 0 && other != sid);
 }
+// AVC-4K.md: a wide AVC layout (3840x2160, 4096x2176) takes the firmware's PSC up to its cap of 10 and keeps its aperture.
+static void wideAvcGeometryTests() {
+  for (const uint32_t width : {3840u, 4096u}) for (const uint32_t coded : {2160u, 2176u}) {
+    Peer p;Layout layout;CHECK(layout.init(width,coded));SelfTest<Peer> tx(p,layout);
+    CHECK(layout.avcWide && layout.maxN()==kWideAvcMaxN);
+    const uint32_t span=layout.arenaBytes();
+    tx.streaming=true;tx.activeWidth=width;tx.activeHeight=2160;
+    tx.expectedProfile=4;tx.expectedLevel=15;
+    tx.psc.resolution=(width<<16)|coded;tx.psc.crop[0]=0;tx.psc.crop[1]=coded-2160;
+    tx.psc.returned=0x2a;tx.psc.depth=0x00080008;tx.psc.coded=1;
+    tx.psc.poc=tx.expectedPoc;tx.psc.profile=4;tx.psc.level=15;tx.psc.n=7;
+    CHECK(tx.pscSupported());
+    tx.psc.n=10;CHECK(tx.pscSupported());
+    tx.psc.n=11;CHECK(!tx.pscSupported());tx.psc.n=7;
+    tx.psc.returned|=1u<<8;CHECK(tx.pscSupported());tx.psc.level=16;CHECK(!tx.pscSupported());tx.psc.level=15;
+    tx.psc.resolution=((width+16)<<16)|coded;CHECK(!tx.pscSupported());tx.psc.resolution=(width<<16)|coded;
+    CHECK(tx.adoptPscGeometry() && layout.rawBytes()==width*2176*3/2 && layout.arenaBytes()==span && layout.maxN()==kWideAvcMaxN);
+    // The firmware may report the uncropped 2160 rows for a coded-2176 stream: same scanlines, the same buffers.
+    tx.psc.resolution=(width<<16)|2160;tx.psc.crop[1]=0;
+    CHECK(tx.pscSupported() && tx.adoptPscGeometry() && layout.rawBytes()==width*2176*3/2 && layout.arenaBytes()==span);
+    for(unsigned i=0;i<4;++i)CHECK(layout.scratchSize(i,10)<=layout.find(scratchType[i],1)->capacity);
+  }
+}
 static void generalGeometryTests() {
   Peer p;Layout layout;CHECK(layout.init(1920,1088));SelfTest<Peer> tx(p,layout);
   tx.streaming=true;tx.activeWidth=1920;tx.activeHeight=1080;
@@ -637,6 +660,7 @@ int main()
   hevcProtocolTests();
   directOutputTests();
   generalGeometryTests();
+  wideAvcGeometryTests();
   nativeTests();
   layoutTests();
   for (unsigned n : {1u, 4u, 7u, 64u})
