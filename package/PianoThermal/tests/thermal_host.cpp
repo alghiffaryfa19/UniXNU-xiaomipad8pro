@@ -1447,7 +1447,7 @@ struct Opt {
   // cap, the floor in Automatic too
   uint32_t inputMw = 12000, inputMw2 = 0, lpmCapMhz = 0;
   uint64_t inputSwitchMs = 0, holdMs = 0;
-  bool lowPower = false, autoFloor = false;
+  bool lowPower = false, autoFloor = true;   // autoFloor: piano-cpufreq-ac-floor-auto (default 1)
 };
 struct Run {
   uint32_t khz[kPolls] = {}, limitKhz[kPolls] = {};
@@ -1730,7 +1730,14 @@ static void testPowerStates()
   CHECK(!strcmp(powerStateName(PowerState::acStrong), "ac-strong") && !strcmp(powerStateName(PowerState::acWeak), "ac-weak") &&
         !strcmp(powerStateName(PowerState::batteryHigh), "battery-high") && !strcmp(powerStateName(PowerState::batteryAuto), "battery-auto") &&
         !strcmp(powerStateName(PowerState::lowPower), "low-power"));
-  // the input gate: >= 10 W for 5 s; between 8 and 10 W held; under 8 W, no reading or off power: weak at once
+  // the charger's capability: a fresh PD contract (voltage x the source object's current) or VBUS x AppliedICL, the larger
+  CHECK(chargerCapabilityMw(true, 9000, 3000, 9000, 2000) == 27000 && chargerCapabilityMw(true, 5000, 3000, 5000, 1500) == 15000);
+  CHECK(chargerCapabilityMw(false, 9000, 3000, 5000, 1500) == 7500 && chargerCapabilityMw(false, 0, 0, 5000, 500) == 2500);   // DCP, SDP
+  CHECK(chargerCapabilityMw(false, 0, 0, 9000, 2000) == 18000);                        // QC 9 V 2 A (no PD contract)
+  CHECK(chargerCapabilityMw(false, 9000, 3000, 9000, 1000) == 9000);                   // a stale contract: the ICL figure only
+  CHECK(chargerCapabilityMw(true, 9000, 3000, 3900, 3000) == 27000 && chargerCapabilityMw(false, 0, 0, 3900, 3000) == 0);   // no VBUS
+  CHECK(chargerCapabilityMw(true, 21000, 5000, 21000, 10000) == 210000);
+  // the gate: >= 10 W for 5 s; between 8 and 10 W held; under 8 W, no reading or off power: weak at once
   InputGate ig;
   const InputGateConfig c;
   CHECK(c.onMw == 10000 && c.offMw == 8000 && c.holdMs == 5000);
@@ -1794,16 +1801,20 @@ static void testPowerStates()
     CHECK(run(b).stateAtT0 == PowerState::batteryHigh && run(b).at(kT0) == 1958400);
     b.highPower = false;
     CHECK(run(b).stateAtT0 == PowerState::batteryAuto && run(b).at(kT0) == 1017600);
-    // Automatic on a strong source: today's (no floor) unless piano-cpufreq-ac-floor-auto=1 (then under the normal scene's step:
-    // at 30 C virtual skin 3072 / 2745.6, the floor shows)
+    // Automatic on a >= 10 W charger: the floor too (piano-cpufreq-ac-floor-auto=1, the default), under the normal scene's step (at
+    // 30 C virtual skin 3072 / 2745.6 the floor shows; at 40.5 C the 1401.6 step wins); -ac-floor-auto=0: today's
     Opt a = hp;
     a.highPower = false;
     a.skinMilli = 30000;
-    CHECK(run(a).stateAtT0 == PowerState::acStrong && run(a).at(kT0) == 1017600);
-    a.autoFloor = true;
-    CHECK(run(a).at(kT0) == 1958400);
-    a.skinMilli = 40500;   // the normal scene's 1401.6 step: the floor yields to the skin step
+    CHECK(run(a).stateAtT0 == PowerState::acStrong && run(a).at(kT0) == 1958400);
+    a.skinMilli = 40500;
     CHECK(run(a).at(kT0) == 1401600);
+    a.autoFloor = false;
+    a.skinMilli = 30000;
+    CHECK(run(a).at(kT0) == 1017600);
+    a.autoFloor = true;
+    a.inputMw = 9000;   // Automatic on a weak charger: no floor
+    CHECK(run(a).stateAtT0 == PowerState::acWeak && run(a).at(kT0) == 1017600);
   }
   // battery-high keeps the launch pin (the user chose performance), clamped under the thermal limit as on power
   {
@@ -1887,8 +1898,8 @@ static void testPowerStates()
         CHECK(launchsim::sameTrace(run(a), run(b)));                     // switches 0
         a.acFloorMhz = 1958;
         a.lpmCapMhz = 1958;
-        const bool changes = v == 0 || v == 4 || v == 5;                 // ac-strong + High Power, battery-high, low-power
-        if (!changes) CHECK(launchsim::sameTrace(run(a), run(b)));     // ac-weak, battery-auto, Automatic on power: today's
+        const bool changes = v == 0 || v == 1 || v == 4 || v == 5;       // ac-strong (both modes), battery-high, low-power
+        if (!changes) CHECK(launchsim::sameTrace(run(a), run(b)));     // ac-weak, battery-auto: today's
       }
 }
 

@@ -362,15 +362,15 @@ class PinStats {
 
 // ------------------------------------------------------------------------------------------------- the power states (2026-11-29)
 // The owner's policy of 2026-11-29 12:00 for the CPU (and, with the same names, the GPU), by the MEASURED power source (PianoThermal's
-// power_: not the profile's power, which is "external" in Automatic and High Power whatever the source), the live charge input
-// (PianoPower's PianoCharge InputMW = VBUS x IBUS) and macOS's Energy Mode (PianoPolicy's profile):
-//   ac-strong     external power, input >= 10 W held 5 s (off under 8 W; InputGate): High Power gets the performance floor
+// power_: not the profile's power, which is "external" in Automatic and High Power whatever the source), the charger's capability
+// (chargerCapabilityMw: what the plugged charger can deliver, not the live draw) and macOS's Energy Mode (PianoPolicy's profile):
+//   ac-strong     external power, a charger of >= 10 W held 5 s (off under 8 W; InputGate): the performance floor
 //   ac-weak       external power under that (or no fresh reading): today's policy, no floor (do not out-draw a weak source)
 //   battery-high  battery, High Power: the floor (the user chose performance); the launch pin as on power
 //   battery-auto  battery, Automatic: today's policy; also a source not known yet (early boot), whatever the mode
 //   low-power     Energy Mode Low Power, either source: a "just usable" cap; no boost (as before: Power Saver has no boosts)
-// Automatic on external power is today's policy in both ac states (piano-cpufreq-ac-floor-auto=1 gives ac-strong the floor in
-// Automatic too). Every floor is a Governor floor (never above the ceiling) and every cap a minimum: the thermal limit (95 C), the
+// ac-strong gets the floor in Automatic and High Power (owner: on a charger that can give >= 10 W, hold a frequency floor;
+// piano-cpufreq-ac-floor-auto=0 keeps it to High Power). Every floor is a Governor floor (never above the ceiling) and every cap a minimum: the thermal limit (95 C), the
 // scene's skin steps, the battery-percentage limit and the hard caps always win.
 enum class PowerState : uint8_t { acStrong = 0, acWeak = 1, batteryHigh = 2, batteryAuto = 3, lowPower = 4 };
 inline const char *powerStateName(PowerState s)
@@ -385,7 +385,19 @@ inline PowerState powerState(bool measuredExternal, bool measuredBattery, bool i
   return highPower && measuredBattery ? PowerState::batteryHigh : PowerState::batteryAuto;
 }
 
-// The live charge input's gate: strong after readings >= onMw for holdMs without a break, weak at once under offMw, without a
+// The charger's capability in mW from PianoPower's PianoCharge: a fresh PD contract (ContractValid) gives its voltage times the selected
+// source object's current (ContractMV x SourceMA: 5 V 3 A = 15 W, 9 V 3 A = 27 W); any charger gives VBUS x AppliedICL (the input current
+// limit the charger path was set to: SDP 5 V 0.5 A = 2.5 W, DCP 1.5 A = 7.5 W, QC 9 V 2 A = 18 W); the larger of the two (a contract
+// briefly stale does not drop a PD charger to its ICL figure). VBUS under 4 V: no charger.
+inline uint32_t chargerCapabilityMw(bool contractValid, uint32_t contractMv, uint32_t sourceMa, uint32_t vbusMv, uint32_t appliedIclMa)
+{
+  const uint64_t pd = contractValid ? uint64_t(contractMv) * sourceMa / 1000u : 0;
+  const uint64_t icl = vbusMv >= 4000 ? uint64_t(vbusMv) * appliedIclMa / 1000u : 0;
+  const uint64_t w = pd > icl ? pd : icl;
+  return w > 1000000u ? 1000000u : uint32_t(w);
+}
+
+// The charger's gate: strong after readings >= onMw for holdMs without a break, weak at once under offMw, without a
 // fresh reading or off external power; between the two thresholds the state holds (and a pending "on" restarts).
 struct InputGateConfig {
   uint32_t onMw = 10000, offMw = 8000, holdMs = 5000;
@@ -418,7 +430,7 @@ class InputGate {
 
 // The performance floor (machdep.piano_cpufreq_ac_floor: root, 0 off, else cpu6-7's floor in MHz, at most kAcFloorMaxMhz; boot
 // default piano-cpufreq-ac-floor, 1958; cpu0-5's piano-cpufreq-ac-floor0, 1555) in ac-strong with High Power (and Automatic with
-// autoToo) and in battery-high. The values are the hispeed levels (piano-cpufreq-hispeed1/0 1800 / 1500 MHz -> the slowest level
+// autoToo: piano-cpufreq-ac-floor-auto, default 1) and in battery-high. The values are the hispeed levels (piano-cpufreq-hispeed1/0 1800 / 1500 MHz -> the slowest level
 // at or above: 1958.4 / 1555.2), the level one busy load decision jumps to anyway: an interaction starts there instead of
 // climbing from 1017.6 / 384 MHz, a light load does not sink under it. The upper bound is the stock daily scene's cpu6-7 cap
 // below its first trigger (3072 MHz).
