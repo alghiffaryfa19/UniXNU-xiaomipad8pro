@@ -12,6 +12,8 @@
 #include <cassert>
 #include <string>
 #include <vector>
+// UniXNU-piano 2026-11-29 (ufs-ahit): RootRecover.h's link recovery compiled in, as in the kernel (it is armed only by a test).
+#define NATIVE_UFS_RECOVER 1
 #include "../RootDiagnostics.h"
 #include "../TransferPoll.h"
 using IOReturn = uint32_t;
@@ -118,6 +120,14 @@ static void hostPowerPanic (const char *text)
   if (getenv ("UFS_TEST_VERBOSE")) printf ("  panic: NativeUfs: %s\n", text);
 }
 #include "../RootPower.h"
+// RootRecover.h's port: one thread (the recovery's own commands are this thread's), no interrupt, the hold's linger noted.
+static IOLock *gRecoverLock = nullptr;
+static uint64_t gTestAhitIdleUs = 0;
+static unsigned gTestIrqRestores = 0;
+static uintptr_t hostRecoverSelf () { return 1; }
+static void hostRecoverIrq (bool restore) { if (restore) ++gTestIrqRestores; }
+static void hostRecoverAhitChanged (uint64_t idleUs) { gTestAhitIdleUs = idleUs; }
+#include "../RootRecover.h"
 
 static bool linesContain (const char *needle)
 {
@@ -144,6 +154,15 @@ static void ufs_test_reset (Callback cb, uint64_t physical)
   gHostHeld = false;
   gHoldWaits = 0;
   gPower = UfsPowerStatus {};
+  gRecover = UfsRecoverState {};
+  gRecover.mode = kRecoverOff;     // as without auto-hibernate: a test arms it
+  gSnap = UfsLinkSnapshot {};
+  gAh8Clk = 0;
+  for (unsigned i = 0; i < kSlots; ++i) { gSlotEpoch[i] = 0; gSlotTimeoutUs[i] = 0; }
+  gSlotCold = 0;
+  gLunsAnswered = 0;
+  gTestAhitIdleUs = 0;
+  gTestIrqRestores = 0;
   gPowerVeto = nullptr;
   gPowerLines.clear ();
   gPanicText.clear ();

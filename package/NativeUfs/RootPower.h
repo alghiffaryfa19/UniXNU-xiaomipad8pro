@@ -23,6 +23,15 @@
 // clocks on, and nothing here writes GCC, TCSR, the PHY or the PMIC (GccUfs.h). In Hibern8 they stay as UEFI left them
 // (docs/drivers/ufs.md §12.3 lists them).
 
+// UniXNU-piano 2026-11-29 (ufs-ahit): the link recovery (RootRecover.h, included after this file) as seen from a system sleep.
+#if defined(NATIVE_UFS_RECOVER) && NATIVE_UFS_RECOVER
+static bool hostRecoverBusy (void);
+static bool hostRecoverResumeReset (void);
+#else
+static inline bool hostRecoverBusy (void) { return false; }
+static inline bool hostRecoverResumeReset (void) { return false; }
+#endif
+
 enum class UfsPower : uint32_t { On = 0, Suspended = 1, Failed = 2 };
 // Why the last suspend was aborted (2026-11-12, docs/power.md §3.7): native-ufs-suspend-cancel=1 asks the kernel (k27 0064,
 // piano-sleep-cancel=1) to cancel the whole system sleep for the kinds a sleep must not happen in: a power child's veto (the Data
@@ -233,9 +242,9 @@ static bool hostSuspend (void)
     ++gPower.vetoes;
     why = veto;
     kind = UfsAbort::Veto;
-  } else if (!gHost.ready || gHost.poisoned || gHostPanic) {
+  } else if (!gHost.ready || gHost.poisoned || gHostPanic || hostRecoverBusy ()) {
     why = gHost.poisoned ? "the transport is quarantined (an earlier command failed)" : gHostPanic ? "a panic is in progress"
-                                                                                          : "the transport is not up";
+        : hostRecoverBusy () ? "a link recovery is in progress" : "the transport is not up";
   }
   if (why) goto aborted;
   step = "queue hold";
@@ -335,8 +344,12 @@ static bool hostResume (void)
   const unsigned number = gPower.suspends;
   const uint64_t t0 = mach_absolute_time ();
   if (!hostLinkRestore (number, "resume")) {
-    hostLinkLost (number, "resume");
-    return false;
+    // ufs-ahit: with recovery armed (mode 2), one host reset before the panic (RootRecover.h).
+    if (!hostRecoverResumeReset ()) {
+      hostLinkLost (number, "resume");
+      return false;
+    }
+    hostPowerLog ("resume %u: the link is back after a host reset (the Hibern8 exits had failed)", number);
   }
   ++gPower.resumes;
   gPower.state = UfsPower::On;

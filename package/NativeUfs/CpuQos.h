@@ -18,12 +18,21 @@
 struct UfsQos {
   uint32_t limitUs = 0;          // 0: off
   uint32_t lingerUs = 10000;
+  // UniXNU-piano 2026-11-29 (ufs-ahit): the auto-hibernate idle time when it is shorter (0 none). Past it the link is in Hibern8 and
+  // the next command pays the controller's exit (hundreds of us) whatever the CPUs do, so holding them in WFI longer buys nothing.
+  uint32_t lingerCapUs = 0;
   uint32_t waits = 0;            // waits in progress
   uint64_t lastIdle = 0;         // when the waits went to zero
   int handle = -1;
   bool armed = false;
   uint64_t holds = 0, releases = 0, heldTicks = 0, since = 0;
 };
+
+static inline uint32_t ufsQosLinger (const UfsQos &q)
+{
+  const uint32_t linger = __atomic_load_n (&q.lingerUs, __ATOMIC_RELAXED), cap = __atomic_load_n (&q.lingerCapUs, __ATOMIC_RELAXED);
+  return cap && cap < linger ? cap : linger;
+}
 
 // Under port.lock(): take the hold if it is wanted and not held.
 template <class Port>
@@ -67,7 +76,7 @@ static void ufsQosEnd (Port &port, UfsQos &q)
   if (__atomic_sub_fetch (&q.waits, 1U, __ATOMIC_SEQ_CST)) return;
   __atomic_store_n (&q.lastIdle, port.now (), __ATOMIC_SEQ_CST);
   if (__atomic_load_n (&q.handle, __ATOMIC_SEQ_CST) < 0) return;
-  if (!__atomic_exchange_n (&q.armed, true, __ATOMIC_SEQ_CST)) port.arm (port.ticks (__atomic_load_n (&q.lingerUs, __ATOMIC_RELAXED)));
+  if (!__atomic_exchange_n (&q.armed, true, __ATOMIC_SEQ_CST)) port.arm (port.ticks (ufsQosLinger (q)));
 }
 
 // The timer: release once no wait has run for `linger`; else look again when it would be due. A wait that began while the hold was
@@ -77,7 +86,7 @@ static void ufsQosTimer (Port &port, UfsQos &q)
 {
   port.lock ();
   __atomic_store_n (&q.armed, false, __ATOMIC_SEQ_CST);
-  const uint64_t now = port.now (), linger = port.ticks (q.lingerUs);
+  const uint64_t now = port.now (), linger = port.ticks (ufsQosLinger (q));
   if (__atomic_load_n (&q.handle, __ATOMIC_SEQ_CST) >= 0 && !__atomic_load_n (&q.waits, __ATOMIC_SEQ_CST)) {
     const uint64_t idle = __atomic_load_n (&q.lastIdle, __ATOMIC_SEQ_CST);
     if (now - idle >= linger) {
