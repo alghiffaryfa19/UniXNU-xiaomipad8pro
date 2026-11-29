@@ -105,6 +105,7 @@ meanings: `docs/drivers/wifi.md`.
 | `tests/wmi_host.cpp` | host tests of level 6: the copy engine's registers and rings against a model of the chip, the transport's handshake and credits, the initialisation's TLVs, the scan and its list, the hand-off to level 7, each with injected faults |
 | `tests/assoc_host.cpp`, `tests/sta_host.cpp` | host tests of level 7: its messages read back as the firmware reads them; the frames, the choice, the reorder queues, the peer map and the whole join against a firmware and access-point model (refusals, silence, a late profile, a disconnect, a stop) |
 | `tests/dp_host.cpp`, `tests/net_host.cpp` | host tests of level 8: the rings' registers, the received frames and their buffers, a frame sent and its completion against a ring model; the 802.1X port's messages, the EAPOL frames, the frame queue and the keys' order |
+| `tests/deaf_join_host.cpp` | `WifiDeafJoin.h`: the firmware-restart decision after a deaf association or a beacon miss (`piano-wifi-deaf-restart`), its 120 s gap, and the end history behind `machdep.piano_wifi_ends` |
 | `tests/rejoin_regdb_model_host.cpp` | standalone ASan/UBSan coverage of scan-first recovery and RX buffer accounting after involuntary loss, menu and wake join intent, firmware country and channel filtering, and scan/GET103 security fields |
 
 The offline rejoin suite uses synthetic firmware rules and an AP that changes channel across station generations. It models

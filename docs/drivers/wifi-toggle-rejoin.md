@@ -75,6 +75,37 @@ Use a frozen 27.3 RAM boot with volatile Data and the daily native-owner path (`
 4. Keep the same boot and capture for 305 s after the first ON, including after a missed deadline. Then issue the second `networksetup -setairportpower en0 off`, check a new physical stop serial and hold OFF for 5 s, then issue `networksetup -setairportpower en0 on`. The saved run gives no second OFF duration, so use the install gate's five seconds for that dwell. Repeat the same checks and require a new authorized generation and DHCP lease within 90 s of the second ON. The main qualification window uses airportd without a helper kickstart. If still disconnected after that window, a subsequent `launchctl kickstart -k system/com.unixnu.piano-wifi-join` and its own timeline can confirm the historical receipt skip separately.
 5. Report each ON result independently. A refused toggle, incomplete capture or missing known-positive voids the corresponding measurement. A complete window with no DHCP lease by the deadline fails. The first failing gate is the earliest missing item in the paired firmware/kernel/airportd trace. The installed one-cycle no-PS gate is the existing baseline. If the two-cycle failure reproduces, repeat the same dwell times on the frozen build in a fresh RAM session with PS left at 0 to distinguish the PS writes from the radio-cycle timing.
 
+## Deaf association after a beacon miss
+
+Saved consoles from November 18 to 25 (installed and RAM boots) show a loop that the earlier forced-loss tests never reach.
+After a beacon miss that the firmware reports on a long, healthy association, the next joins on the same firmware instance
+are deaf. The access point answers authentication and association, which arrive as WMI management frames, but the data
+path receives no entry at all: no EAPOL message 1 and no broadcast. The firmware's beacon RSSI for the new association stays
+at 0 and it reports the next beacon miss 6 to 8 s after the station comes up. Seven of eight boots with a natural beacon miss
+entered the loop, for up to 16 joins, on 2.4 GHz and 5 GHz alike. The scan before the rejoin and the scan-list expiry were in
+place and did not end it. A firmware restart does: Wi-Fi OFF/ON, the wake restart with `piano-wifi-sleepoff=2`, or the
+restart after a dead chip. `machdep.piano_wifi_link_drop=1|2` tears the station down from the host, so it never produces the
+firmware's own beacon-miss state.
+
+`piano-wifi-deaf-restart=N` and the root-only live sysctl `machdep.piano_wifi_deaf_restart` (default 0, no change) end such a
+pass so that the ladder restarts the firmware, as Wi-Fi OFF/ON would:
+
+| N | When the pass ends (`PianoWifiDeafJoinV1`) |
+| --- | --- |
+| 0 | never (the behaviour before) |
+| 1 | a join that associated, was not authorized and received no data-path entry for 2.5 s or more, ended by anything but a user stop or leave, a suspend, a shutdown or the drop test's own leave |
+| 2 | as 1, and also right after any association that a beacon miss ended (no deaf join first) |
+
+At most one such restart is taken per 120 s; inside that gap the join waits for airportd's next SET20 as before. The restart
+is the existing failure restart (first back-off 1 s). The fresh pass posts driver availability, and airportd joins again with
+a fresh SET20, as after a wake. With N=2, `machdep.piano_wifi_link_drop=2` drives the whole recovery path on demand.
+
+`machdep.piano_wifi_ends` (read-only string) keeps how the associations of this boot ended. It holds counts by kind (ours,
+deauth, disassoc, kickout, bmiss, noassoc), the deaf joins, the restarts taken and refused by the gap, the kickouts kept with
+the last kickout reason, and the last eight ends with uptime, reason, time up, data-path entries, channel, authorization,
+SET20 generation and verdict. It carries no network name or address. PianoWifi's own lines reach only the USB console on the
+installed boot. This sysctl therefore lets a natural loss be read after the fact. Host test: `tests/deaf_join_host.cpp`.
+
 ## Fix-image gate
 
 Path: `networksetup` → CoreWLAN/CoreWiFi XPC → airportd → Apple80211 GET/SET19 and optional SET22 → PianoWifi stop/restart → fresh STA vdev and scan → power/availability/cache events → airportd admission, candidate and credential → Apple80211 SET20 → station auth/association → supplicant keys → authorized link and DHCP. The separate PS path runs from the root sysctl to the authorized STA's WMI parameters and PS_MODE.
