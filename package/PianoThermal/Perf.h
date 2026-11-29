@@ -367,7 +367,7 @@ class PinStats {
 //   ac-strong     external power, input >= 10 W held 5 s (off under 8 W; InputGate): High Power gets the performance floor
 //   ac-weak       external power under that (or no fresh reading): today's policy, no floor (do not out-draw a weak source)
 //   battery-high  battery, High Power: the floor (the user chose performance); the launch pin as on power
-//   battery-auto  battery, Automatic: today's policy
+//   battery-auto  battery, Automatic: today's policy; also a source not known yet (early boot), whatever the mode
 //   low-power     Energy Mode Low Power, either source: a "just usable" cap; no boost (as before: Power Saver has no boosts)
 // Automatic on external power is today's policy in both ac states (piano-cpufreq-ac-floor-auto=1 gives ac-strong the floor in
 // Automatic too). Every floor is a Governor floor (never above the ceiling) and every cap a minimum: the thermal limit (95 C), the
@@ -378,11 +378,11 @@ inline const char *powerStateName(PowerState s)
   return s == PowerState::acStrong ? "ac-strong" : s == PowerState::acWeak ? "ac-weak" : s == PowerState::batteryHigh ? "battery-high"
          : s == PowerState::batteryAuto ? "battery-auto" : "low-power";
 }
-inline PowerState powerState(bool measuredExternal, bool inputStrong, bool lowPower, bool highPower)
+inline PowerState powerState(bool measuredExternal, bool measuredBattery, bool inputStrong, bool lowPower, bool highPower)
 {
   if (lowPower) return PowerState::lowPower;
   if (measuredExternal) return inputStrong ? PowerState::acStrong : PowerState::acWeak;
-  return highPower ? PowerState::batteryHigh : PowerState::batteryAuto;
+  return highPower && measuredBattery ? PowerState::batteryHigh : PowerState::batteryAuto;
 }
 
 // The live charge input's gate: strong after readings >= onMw for holdMs without a break, weak at once under offMw, without a

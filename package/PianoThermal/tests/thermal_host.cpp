@@ -1483,7 +1483,7 @@ inline Run run(const Opt &o)
                                !skinHoldsBoosts(clampNow, latch.latched(), skin.milliC, st.boostLimitMilli);
     const uint32_t inputMw = o.inputSwitchMs && ms >= o.inputSwitchMs ? o.inputMw2 : o.inputMw;
     const bool strong = gate.update(ms, o.external, inputMw, igc);
-    const PowerState ps = powerState(o.external, strong, o.lowPower, o.highPower);
+    const PowerState ps = powerState(o.external, !o.external, strong, o.lowPower, o.highPower);
     if (ms == kT0) r.stateAtT0 = ps;
     const uint64_t launchNs = ms >= kT0 && isAppLaunchPath(o.path, o.appex) ? kT0 * 1000000ull : 0;
     const BoostKind bk = boostsAllowed ? boostAt(nowNs, launchNs, 1500, 0, 200) : BoostKind::none;
@@ -1710,10 +1710,13 @@ static void testPowerStates()
   using namespace pianothermal::perf;
   using launchsim::Heat, launchsim::Opt, launchsim::run, launchsim::kT0;
   // the states and their names (the GPU side uses the same names)
-  CHECK(powerState(true, true, false, true) == PowerState::acStrong && powerState(true, false, false, true) == PowerState::acWeak);
-  CHECK(powerState(true, true, false, false) == PowerState::acStrong && powerState(false, true, false, true) == PowerState::batteryHigh);
-  CHECK(powerState(false, false, false, false) == PowerState::batteryAuto && powerState(false, false, true, true) == PowerState::lowPower);
-  CHECK(powerState(true, true, true, false) == PowerState::lowPower);   // Low Power wins on external power too
+  // powerState(measured external, measured battery, input strong, Low Power, High Power)
+  CHECK(powerState(true, false, true, false, true) == PowerState::acStrong && powerState(true, false, false, false, true) == PowerState::acWeak);
+  CHECK(powerState(true, false, true, false, false) == PowerState::acStrong && powerState(false, true, true, false, true) == PowerState::batteryHigh);
+  CHECK(powerState(false, true, false, false, false) == PowerState::batteryAuto && powerState(false, true, false, true, true) == PowerState::lowPower);
+  CHECK(powerState(true, false, true, true, false) == PowerState::lowPower);    // Low Power wins on external power too
+  CHECK(powerState(false, false, false, false, true) == PowerState::batteryAuto);   // source not known yet: no floor in High Power
+  CHECK(powerState(false, false, false, true, false) == PowerState::lowPower);
   CHECK(!strcmp(powerStateName(PowerState::acStrong), "ac-strong") && !strcmp(powerStateName(PowerState::acWeak), "ac-weak") &&
         !strcmp(powerStateName(PowerState::batteryHigh), "battery-high") && !strcmp(powerStateName(PowerState::batteryAuto), "battery-auto") &&
         !strcmp(powerStateName(PowerState::lowPower), "low-power"));
