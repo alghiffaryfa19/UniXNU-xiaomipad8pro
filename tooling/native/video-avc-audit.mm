@@ -16,7 +16,8 @@ static std::string digest(const std::vector<uint8_t> &b) {
   uint8_t d[32];CC_SHA256(b.data(),CC_LONG(b.size()),d);char text[65];
   for(unsigned i=0;i<32;++i)snprintf(text+2*i,3,"%02x",d[i]);return text;
 }
-static bool audit(NSString *path, bool allSamples) {
+// wide: the 4K envelopes (AVC-4K.md: HEVC 3840x2160 and AVC 4096x2160), as with the wide boot reservation.
+static bool audit(NSString *path, bool allSamples, bool wide) {
   AVURLAsset *asset=[AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:@{AVURLAssetPreferPreciseDurationAndTimingKey:@YES}];
   NSArray<AVAssetTrack *> *tracks=[asset tracksWithMediaType:AVMediaTypeVideo];if(tracks.count!=1)return false;
   NSError *error=nil;AVAssetReader *reader=[[AVAssetReader alloc] initWithAsset:asset error:&error];
@@ -37,7 +38,7 @@ static bool audit(NSString *path, bool allSamples) {
     auto *p=message.data()+w::HeaderBytes;w::put32(p,uint32_t(bytes+16));w::put32(p+4,w::cc("para"));w::put32(p+8,w::cc(",fds"));w::put32(p+12,w::cc("=fds"));
     rc=CMBlockBufferCopyDataBytes(description,0,bytes,p+16);CFRelease(description);
     c::FormatReport report;pianovideo::codec::Config incoming;
-    if(rc||!c::formatRequest(message.data(),uint32_t(message.size()),report,&incoming)){
+    if(rc||!c::formatRequest(message.data(),uint32_t(message.size()),report,&incoming,wide,wide)){
       printf("V8_AUDIT_REJECT stage=%s dimensions=%ux%u\n",report.decision,report.width,report.height);CFRelease(sample);return false;
     }
     if(!count){config=incoming;printf("%s_FORMAT active=%ux%u coded=%ux%u crop=%u,%u,%u,%u profile=%u level=%u refs=%u reorder=%u dpb=%u\n",config.isHevc()?"V9":"V8",
@@ -61,7 +62,11 @@ static bool audit(NSString *path, bool allSamples) {
 }
 int main(int argc,char **argv){
   if(argc<2)return 2;setvbuf(stdout,nullptr,_IOLBF,0);
-  const bool allSamples=!strcmp(argv[1],"--all");if(allSamples&&argc<3)return 2;
-  @autoreleasepool {for(int i=allSamples?2:1;i<argc;++i)if(!audit([NSString stringWithUTF8String:argv[i]],allSamples))return 1;}
+  bool allSamples=false,wide=false;int first=1;
+  for(;first<argc&&argv[first][0]=='-';++first){
+    if(!strcmp(argv[first],"--all"))allSamples=true;else if(!strcmp(argv[first],"--wide"))wide=true;else return 2;
+  }
+  if(first>=argc)return 2;
+  @autoreleasepool {for(int i=first;i<argc;++i)if(!audit([NSString stringWithUTF8String:argv[i]],allSamples,wide))return 1;}
   return 0;
 }

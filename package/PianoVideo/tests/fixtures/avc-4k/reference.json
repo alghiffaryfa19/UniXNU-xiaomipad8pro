@@ -1,0 +1,128 @@
+{
+  "format": 1,
+  "provenance": "Leo Zhang encodes of FFmpeg-generated testsrc2; software NV12 truth; no tablet output",
+  "clips": {
+    "high51-3840": {
+      "width": 3840,
+      "height": 2160,
+      "level": "5.1",
+      "frames": 12,
+      "fps": 30,
+      "file_bytes": 174341,
+      "file_sha256": "53939a60cdf6315baf0d8dd606a329abe269ffc035a3f7197dc2563f93f0332a",
+      "frame_bytes": 12441600,
+      "nv12_sha256": "48ca1c427294a6d0435e8f841baf54ae9e55d4a3d1127eceb5ac35ef19f3fefc",
+      "output": [
+        {
+          "pts_90k": 0,
+          "sha256": "100765ca9f7f247ffd6ae47c05cdd7ed0401864548a8a68b43b9ac89554aa02f"
+        },
+        {
+          "pts_90k": 3000,
+          "sha256": "f8418682026e14ec163ad35fcef91155f089c44b9fa7011e1e5a5ee00a15c3d4"
+        },
+        {
+          "pts_90k": 6000,
+          "sha256": "11e0c4ab08de72d90fce35d03493a98d8365cdbadb79766047f2d2b4146d31b0"
+        },
+        {
+          "pts_90k": 9000,
+          "sha256": "3a48c7db533c66320b09f7f01535a7a33273ae4f409944ff1d2a0b014da3758f"
+        },
+        {
+          "pts_90k": 12000,
+          "sha256": "c38e2daba4de63049167e46fcba26928c30fcb757af9c4a98765f4fb7f58ed5d"
+        },
+        {
+          "pts_90k": 15000,
+          "sha256": "cafda12a181bf87171e94a22eef8881d386effa682a6a36186330878de50263c"
+        },
+        {
+          "pts_90k": 18000,
+          "sha256": "9c848610984802b373c1b120d655fa8fae7bb51e265da74cda4786a85ccf6daa"
+        },
+        {
+          "pts_90k": 21000,
+          "sha256": "14f885f6339a27fb31ee85b4cbeafaa47f513b16e50c04592f5bf179a8b03e1c"
+        },
+        {
+          "pts_90k": 24000,
+          "sha256": "ce7a28b83a4cc2e77e0eec98d6b1e3ab6d8b118dd285a86a0df990badbcb677f"
+        },
+        {
+          "pts_90k": 27000,
+          "sha256": "bb8892a96376dd64b7fcac7b73cc0b88da6bfd52f21c689c86c49eb0f2d0da71"
+        },
+        {
+          "pts_90k": 30000,
+          "sha256": "b09fec3203c81998fef5ab878b139c25a41ca2f1556e3aa892a05ec59930de1e"
+        },
+        {
+          "pts_90k": 33000,
+          "sha256": "7f0cde7babcf651b38d573e747f154070e0ca7a788771f71c3dcf08a13dc6722"
+        }
+      ]
+    },
+    "high52-4096": {
+      "width": 4096,
+      "height": 2160,
+      "level": "5.2",
+      "frames": 12,
+      "fps": 30,
+      "file_bytes": 185964,
+      "file_sha256": "22e938a42908b950704b336c6e47332ca1d74e3fbcb2397d0a6324821c54e5a2",
+      "frame_bytes": 13271040,
+      "nv12_sha256": "9d871bc1493628b4370905f8be8d7fa2a614db49a6ffe5f1dd668f9b8f6e62b9",
+      "output": [
+        {
+          "pts_90k": 0,
+          "sha256": "75933bbcbfb8d811d254f27f26f49550892b499de3232640f68853ccfd629d89"
+        },
+        {
+          "pts_90k": 3000,
+          "sha256": "a8c3541fe4f8ea2634317e2962b7844e5578cbd339c2aa662bec7bf39de4ada0"
+        },
+        {
+          "pts_90k": 6000,
+          "sha256": "b0a715e658d98ee87034c66d0bb914b4598f9ef9116dd08ca2a8789f72eac841"
+        },
+        {
+          "pts_90k": 9000,
+          "sha256": "5e65d6be041f4bab72867ab166c6196ffa694aa242cce03266f6f9ee2c37cff8"
+        },
+        {
+          "pts_90k": 12000,
+          "sha256": "07fed1c3b8387dea7eebbc98685e585f5a08f249278c6248c03fc1d4abe35403"
+        },
+        {
+          "pts_90k": 15000,
+          "sha256": "95229a0ae404c1006f24ae0dd932a2466b3808d346f416b615b073d489be9012"
+        },
+        {
+          "pts_90k": 18000,
+          "sha256": "0a02a74b216177793b8088310fe022dfc5a6ab9022e07e6fd3a163bcd411df81"
+        },
+        {
+          "pts_90k": 21000,
+          "sha256": "964d4e215904640be4649804d11afc449f7c49b850b0399b3ee7a4df01bd0478"
+        },
+        {
+          "pts_90k": 24000,
+          "sha256": "552871e48b7d4d8d147743855c0ac263c800130bf14d49ceb0a7df3f0a423669"
+        },
+        {
+          "pts_90k": 27000,
+          "sha256": "727cbb601dcd66d77f141371502b5e761c70b5096dea7043f185a7bd602fdb60"
+        },
+        {
+          "pts_90k": 30000,
+          "sha256": "612dccdccdeaf0c25feee28171097d18ec9c601d71fc4f56391e2b2b67ba887d"
+        },
+        {
+          "pts_90k": 33000,
+          "sha256": "fa7f16909f80e5d5167d244d2f92bff1778f8c2d2bbbbcb065771687d7d502c0"
+        }
+      ]
+    }
+  }
+}
