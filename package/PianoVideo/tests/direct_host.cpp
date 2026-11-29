@@ -44,7 +44,7 @@ static void attributeTests()
 
 static void planTests()
 {
-  // Layouts printed by CoreVideo for these attributes (private/host-checks/20261129-aerial-decode, cvlayout.c).
+  // Layouts printed by CoreVideo (a CVPixelBufferPool with these attributes on a Mac) for the sizes below.
   HevcGeometry k4;
   CHECK(k4.configure(3840, 2160, 10) && k4.stride == 7680 && k4.scanlines == 2176 && k4.raw == 25067520);
   // 3840x2160 x420, row alignment 256, plane alignment 4096, 16 extended rows: the VPU's layout.
