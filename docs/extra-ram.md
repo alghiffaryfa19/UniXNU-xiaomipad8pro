@@ -2,13 +2,57 @@
 
 ## Status as of 2026-11-27
 
-- **Installed memory is partial.** The v13.1y12q daily line uses the 13 GiB XNU window, measured as 13310 MiB on installed
-  v13.1y12l on November 26. Region1 GPU tier and broader driver pool qualification remain open. [Support status](STATUS.md) · [Hardware backlog](BACKLOG-hardware.md)
+- **Installed memory is partial.** The **v13.1y12u** daily line uses the 13 GiB XNU window, measured as 13310 MiB on installed
+  v13.1y12l on November 26. Daily keeps `piano-extra-ram=0`, `piano-gpu-tier=0` and `piano-video-extra-ram=0`.
+  Region1 GPU tier and broader driver pool qualification remain open. [Support status](STATUS.md) · [Hardware backlog](BACKLOG-hardware.md)
 - **EFI ownership audit, RAM `m120c-120` (2026-11-26).** The audit classified 319/322 two-MiB slabs as non-runtime
-  (CMA 128/128, DXE 184/186, FD 7/8). It released 0 MiB and awaits owner verification. [November 26 memory results](results-2026-11-26.md#efi-memory-battery-and-video)
+  (638 MiB: CMA 128/128, DXE 184/186, FD 7/8). It released 0 MiB and awaits owner verification. [November 26 memory results](results-2026-11-26.md#efi-memory-battery-and-video)
 - **Mixed HEVC backing, RAM `ram16g-hevc1` (2026-11-26).** The 684 MiB arena (274 MiB from region0 and 410 MiB from XNU)
   passed its reservation self-test. All 24 decoded 4K Main10 frames matched the golden P010 hashes, 12 on first open and
   12 on resident reopen, with zero video faults. This qualifies the tested arena and workload on RAM. [November 26 HEVC results](results-2026-11-26.md#efi-memory-battery-and-video)
+
+## Fix-image gate
+
+`ram16g-tier4` uses kernel 0077 (`PIANO_K27_GPU_TIER_WC=1 PIANO_K27_ARMDT_OPTIONS=0`), PianoVideo with
+`a426ce70`, Turnip 0015 and the updated workload. Keep `data-persist=0`, `piano-extra-ram=0` and
+`piano-video-extra-ram=0`. Qualify `piano-gpu-tier=1` first, then `piano-gpu-tier=2`, with three passing
+region1 runs totaling 870 MiB. Omit Chrome installation and launch on volatile Data (`LT-B4`). Run
+`video-v6 --qualify` on standard-arena backing and require all 13 phases including `cancel-recreate`.
+[Full GPU and video pass criteria](drivers/ram-extra.md#fix-image-gate)
+
+Use `--require-tier --expect-mode N` for the live workload and `--tier-report BEFORE DURING AFTER --expect-mode N`
+for the saved telemetry. Both accept literal 1 or 2 and default to 1 when omitted. Each sample must match the
+expected mode with `state=ready`. Missing telemetry or insufficient private residency fails the tier check.
+Staged or control readback mismatches and Metal errors fail the live workload. The saved report also checks
+slab return. [Workload and report contract](drivers/ram16g-tier-crash.md#positive-tier-workload-piano-tier-workload)
+
+Build the qualification FD with `PIANO_EFI_MAP_AUDIT_FD=1 tooling/firmware/build-fd.sh` to include DarwinBoot
+0003. Use the RAM builder's `--extra-ram` to stage the 384-byte reservation handoff and add
+`piano-efi-map-audit=1` to `PIANO_EXTRA_ARGS` to stage a separate 32 KiB audit slot. Check the argument on
+the loader line, where DarwinBoot reads it before XNU appends the ADT boot-argument tail. The optional
+`piano-efi-map-audit=0` capture control stages the same blank slot. [Audit firmware patch](../firmware/patches/darwinboot-audit/0003-DarwinBoot-audit-the-successful-EFI-map.patch)
+
+Decode the saved `/chosen` property from `ioreg -p IODeviceTree -r -n chosen -d 1 -l -x -w0` and reconcile
+the descriptors and owner console on the host.
+
+```sh
+python3 tooling/adt/read-efi-map-audit.py < "$capture/chosen.txt" > "$capture/efi-map.txt" &&
+python3 tooling/adt/audit-ram16g-owners.py --run-label ram16g-tier4 \
+    --efi-map "$capture/efi-map.txt" --owners-console "$capture/em-owners-console.txt" \
+    --console "$capture/console.out"
+```
+
+The recorder now writes format 2 (`PIEFAUD2`, 472 slabs). It keeps format 1's 322 slabs in their order and adds the
+128 slabs of the UEFI static `Kernel` load area (0xa8000000..0xb8000000, EfiReservedMemoryType) and the 22 whole slabs of
+the upper DXE heap tail (0xd5200000..0xd7e00000, between hwfence and `Piano_Log`). The reader still decodes format 1
+captures. The owners audit grades a `Kernel`-area slab as observed only when one reserved, WB, non-runtime type covers
+it, and grades the tail like the lower DXE heap. Both new ranges stay on the firmware never list, so nothing is released.
+
+Require a complete successful ExitBootServices map and all slab rows (322 in format 1, 472 in format 2). The historical comparison is
+319 non-runtime / 3 runtime (638 MiB non-runtime), with runtime slabs beginning at
+`0xd3c00000`, `0xd3e00000` and `0xa7600000`. Reconcile differences against the new map and retain the
+runtime and GOP exclusions. EFI grading leaves the owner disposition at HOLD and 0 MiB released.
+[Ownership proof and retained receipts](drivers/ram16g-owners.md)
 
 ## RAM16G handoff design and original qualification plan (2026-11-26)
 
@@ -133,7 +177,7 @@ Tests:
 - `PianoVideo/tests/geometry_host.cpp` builds the arena on region0 slabs, in reverse slab order and mixed with XNU pages. It also checks
   that pages just outside the run, and the video and cdsp carve-outs, are refused.
 
-### Fix-image gate
+### Original handoff gate
 
 Path: ABL `/memory` and carve-outs → pianoPkg `MemoryMapLib` and RamManagerDxe UEFI descriptors → DarwinBoot allocates
 the XNU window and qualifies region1 GPU runs plus the region0 stage-1 allow-list → fixed-size `/chosen/piano-extra-ram`
@@ -167,7 +211,7 @@ both drivers' fallback allocation paths.
 
 ### RAM-boot read list
 
-Use one 27.3 RAM image with DarwinBoot patches 0001 and 0002, kernel 0077, both kexts, their firmware, `PIANO_EXTRA_RAM=1` and the
+Use one 27.3 RAM image with DarwinBoot patches 0001 and 0002, kernel 0077, both kexts, their firmware, `--extra-ram` and the
 volatile Data profile with its boot guard. Start from the desktop paged GPU profile with
 `piano-gpu=2 piano-gpu-mem=paged piano-gpu-user-vm=1 piano-video=6 piano-video-vt=1`. The enabled boot adds
 `piano-gpu-tier=1 piano-extra-ram=1 piano-video-extra-ram=1`. Use the same payload and adjust one argument per control boot.
