@@ -1818,15 +1818,29 @@ static void testBalanceGate()
     uint64_t t = 0;
     CHECK(!feedAll(g, t, 60000, -800, 60) && g.returnHoldMs() == 30000);
     CHECK(!feedAll(g, t, 90000, 200, 60) && feedAll(g, t, 91000, 200, 60));          // charging from 61 s: back at 91 s
-    CHECK(feedAll(g, t, 150000, -800, 60) && !feedAll(g, t, 151000, -800, 60));      // 60 s of drain after the release
+    CHECK(feedAll(g, t, 151000, -800, 60) && !feedAll(g, t, 152000, -800, 60));      // 60 s of continuous drain (from 92 s)
     CHECK(g.returnHoldMs() == 60000);
-    CHECK(!feedAll(g, t, 211000, 200, 60) && feedAll(g, t, 212000, 200, 60));        // 60 s now (from 152 s)
-    CHECK(feedAll(g, t, 271000, -800, 60) && !feedAll(g, t, 272000, -800, 60) && g.returnHoldMs() == 120000);
-    CHECK(!feedAll(g, t, 392000, 200, 60) && feedAll(g, t, 393000, 200, 60));        // 120 s (from 273 s)
-    CHECK(feedAll(g, t, 692000, 200, 60) && g.returnHoldMs() == 120000 && feedAll(g, t, 693000, 200, 60) && g.returnHoldMs() == 30000);
-    // after 5 min released no doubling; a rolling 60 s mean after a long charge: the drain decides once the minute's average is
-    // under the deadband (19 s of -800 mA after +200 mA)
-    CHECK(feedAll(g, t, 711000, -800, 60) && !feedAll(g, t, 712000, -800, 60) && g.returnHoldMs() == 30000);
+    CHECK(!feedAll(g, t, 212000, 200, 60) && feedAll(g, t, 213000, 200, 60));        // 60 s now (from 153 s)
+    CHECK(feedAll(g, t, 273000, -800, 60) && !feedAll(g, t, 274000, -800, 60) && g.returnHoldMs() == 120000);
+    CHECK(!feedAll(g, t, 394000, 200, 60) && feedAll(g, t, 395000, 200, 60));        // 120 s (from 275 s)
+    CHECK(feedAll(g, t, 694000, 200, 60) && g.returnHoldMs() == 120000 && feedAll(g, t, 695000, 200, 60) && g.returnHoldMs() == 30000);
+    // after 5 min released no doubling; a heavy drain after a long charge drops only after 60 s of continuous draining
+    CHECK(feedAll(g, t, 755000, -800, 60) && !feedAll(g, t, 756000, -800, 60) && g.returnHoldMs() == 30000);
+  }
+  // continuous, not a rolling mean: 10 min of charging, then -800 mA at 65 % -> still released at +59 s, dropped at +60 s; a drain
+  // broken by a charge / hold reading every 30 s never drops
+  {
+    BalanceGate g;
+    uint64_t t = 0;
+    CHECK(feedAll(g, t, 600000, 500, 65) && feedAll(g, t, 660000, -800, 65) && !feedAll(g, t, 661000, -800, 65));   // drain from 601 s
+    BalanceGate h;
+    t = 0;
+    bool all = true;
+    for (unsigned i = 0; i < 20; ++i) {
+      all &= feedAll(h, t, t + 28000, -1500, 65);
+      all &= feedAll(h, t, t, 0, 65);
+    }
+    CHECK(all);
   }
   // unplugged: off and reset; plugged again: released at once; no current reading: the latch holds; soc unknown: under 70 %
   {

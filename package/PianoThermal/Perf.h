@@ -428,8 +428,8 @@ inline uint32_t chargerCapabilityMw(bool contractValid, uint32_t contractMv, uin
 //   - plugged into a sane source: released at once;
 //   - state of charge >= holdPct (80 %): always released, whatever the current (near full the charge current tapers to ~0 and,
 //     with the charger's input limit lowered at the hold, the battery may cover load spikes; it tops back up);
-//   - under holdPct: dropped when the mean net current over windowMs (60 s, all of it taken released and under holdPct) is under
-//     -band, band =
+//   - under holdPct: dropped after windowMs (60 s) of CONTINUOUS draining (owner: "持续净放电 60 秒"): every reading of the last
+//     60 s under -deadbandMa (no charge / hold reading in it), all of it released and under holdPct, and their mean under -band, band =
 //     graceMa (300 mA) from dropPct (70 %) up to holdPct, deadbandMa (100 mA) under dropPct (no extra grace); a net current at or
 //     above -deadbandMa (charging, holding, a taper at ~0 mA) is never draining;
 //   - once dropped: released again after every reading for returnMs (30 s) was at or above -deadbandMa, or at holdPct;
@@ -463,8 +463,13 @@ class BalanceGate {
           holding_ = true;
           holdingSinceMs_ = nowMs;
         }
+        draining_ = false;
       } else {
         holding_ = false;
+        if (!draining_) {
+          draining_ = true;
+          drainingSinceMs_ = nowMs;
+        }
       }
     }
     const bool high = soc >= 0 && uint32_t(soc) >= c.holdPct;
@@ -474,7 +479,7 @@ class BalanceGate {
     }
     if (high) windowAtMs_ = nowMs;   // the drain window counts only under holdPct
     if (released_ && nowMs - releasedAtMs_ >= c.stableMs) returnHoldMs_ = c.returnMs;
-    if (released_ && !high && nowMs - windowAtMs_ >= c.windowMs) {
+    if (released_ && !high && draining_ && nowMs - drainingSinceMs_ >= c.windowMs && nowMs - windowAtMs_ >= c.windowMs) {
       const int32_t band = soc >= 0 && uint32_t(soc) >= c.dropPct ? c.graceMa : c.deadbandMa;
       int32_t m = 0;
       if (mean(nowMs, c.windowMs, m) && m < -band) {
@@ -521,8 +526,8 @@ class BalanceGate {
   }
   Sample ring_[kRing] = {};
   unsigned head_ = 0, count_ = 0;
-  bool active_ = false, released_ = false, dropped_ = false, holding_ = false;
-  uint64_t releasedAtMs_ = 0, windowAtMs_ = 0, droppedAtMs_ = 0, holdingSinceMs_ = 0;
+  bool active_ = false, released_ = false, dropped_ = false, holding_ = false, draining_ = false;
+  uint64_t releasedAtMs_ = 0, windowAtMs_ = 0, droppedAtMs_ = 0, holdingSinceMs_ = 0, drainingSinceMs_ = 0;
   uint32_t returnHoldMs_ = 0;
 };
 
