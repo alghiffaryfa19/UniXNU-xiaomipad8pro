@@ -48,11 +48,18 @@
 //   classq; up to one at a time here, and only after the boundary said the ring has room, so a frame the ring cannot take
 //   is never already dequeued.
 //   signalOutputThread(0): wakes the family's output thread, which calls outputStart again.
+//   startOutputThread(0) / stopOutputThread(0): the output thread is born in state Init|Halted (the family's
+//   IONetworkInterface constructor) and if_start_precheck returns early while Halted, so outputStart is never reached
+//   until the driver starts the thread (this is why the pull boots showed outstart=0: configureOutputPullModel alone
+//   does not run it). Pull-model drivers call startOutputThread when they are ready to send and stopOutputThread when
+//   they stop. Names verified against the k27 KC's exports (out/k27/kc-k27-native.nm).
 IOReturn ifaceConfigureOutputPullModel(IONetworkInterface *, UInt32, UInt32, UInt32, UInt32, UInt32)
     __asm("__ZN18IONetworkInterface24configureOutputPullModelEjjjjj");
 IOReturn ifaceDequeueOutputPackets(IONetworkInterface *, UInt32, mbuf_t *, mbuf_t *, UInt32 *, UInt64 *)
     __asm("__ZN18IONetworkInterface20dequeueOutputPacketsEjPP6__mbufS2_PjPy");
 IOReturn ifaceSignalOutputThread(IONetworkInterface *, UInt32) __asm("__ZN18IONetworkInterface18signalOutputThreadEj");
+IOReturn ifaceStartOutputThread(IONetworkInterface *, UInt32) __asm("__ZN18IONetworkInterface17startOutputThreadEj");
+IOReturn ifaceStopOutputThread(IONetworkInterface *, UInt32) __asm("__ZN18IONetworkInterface16stopOutputThreadEj");
 
 namespace {
 constexpr UInt64 kLinkSpeed = 150 * 1000000ULL;      // what a 2.4 GHz link of this chip reaches; macOS shows it, nothing more
@@ -589,10 +596,19 @@ bool PianoWifiEthernet::start(IOService *provider)
     const IOReturn rc = ifaceConfigureOutputPullModel(fInterface, pianowifi::kTxPullQueueSlots, 0, 0, 0, 0);
     gTxPull.configured = rc == kIOReturnSuccess;
     if (gTxPull.configured)
+    {
       note("the TX uses the family's pull model (piano-wifi-tx-pull=1): the driver queue is %u frames (PianoWifi's ring "
            "holds 128), outputStart pulls while the ring has room, a full ring stops it with kIOReturnNoResources until a "
            "completion's signalOutputThread; machdep.piano_wifi_tx_pull_state shows the counts",
            unsigned(pianowifi::kTxPullQueueSlots));
+      // The output thread stays Halted after attachInterface + configureOutputPullModel; until startOutputThread
+      // clears the halt, if_start_precheck returns early and outputStart is never called (the c14t pull boots: outstart=0,
+      // no DHCP, no frame out — the C14T verdict a). Start it now that the pull model is in place.
+      const IOReturn trc = ifaceStartOutputThread(fInterface, 0);
+      note(trc == kIOReturnSuccess ? "the TX output thread started (rc %#x): outputStart now runs while the ring has room"
+                                   : "the TX output thread REFUSED to start (rc %#x): outputStart will not run",
+           trc);
+    }
     else
       note("the TX pull model: the family REFUSED configureOutputPullModel (%#x): outputPacket answers the errno as before",
            rc);
@@ -654,6 +670,8 @@ void PianoWifiEthernet::stop(IOService *provider)
   fAttached = false;
   counters("at the stop");
   if (fInterface) {
+    // The pull model's output thread is halted before the interface goes away (the mirror of the start in start()).
+    if (gTxPull.active()) ifaceStopOutputThread(fInterface, 0);
     detachInterface(fInterface);
     OSSafeReleaseNULL(fInterface);
   }
