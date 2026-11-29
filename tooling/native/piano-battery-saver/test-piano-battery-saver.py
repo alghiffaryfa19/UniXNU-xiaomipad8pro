@@ -244,6 +244,20 @@ class Saver(unittest.TestCase):
         self.assertEqual(self.index.read_bytes(), AERIAL)
         self.assertEqual(self.md('/System/Volumes/Data'), 'on')
 
+    def test_apply_one_part(self):
+        self.power(AC)
+        self.assertEqual(self.run_agent('--apply', 'wallpaper').returncode, 0)
+        self.assertEqual(self.index.read_bytes(), STILL)
+        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        self.run_agent('--restore')
+        self.assertEqual(self.index.read_bytes(), AERIAL)
+        self.assertEqual(self.run_agent('--apply', 'spotlight').returncode, 0)
+        self.assertEqual(self.index.read_bytes(), AERIAL)
+        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
+        self.run_agent('--event')                      # the agent's next look on external power puts it back
+        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        self.assertEqual(self.run_agent('--apply', 'bogus').returncode, 2)
+
     def test_agent_start_puts_back_leftovers_then_applies(self):
         self.run_agent('--event')                       # an earlier run left battery applied, then the tablet rebooted on AC
         self.power(AC)

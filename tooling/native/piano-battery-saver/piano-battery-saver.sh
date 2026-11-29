@@ -23,8 +23,9 @@
 # agent (every boot, every launchd restart) first puts back whatever an earlier run left applied, so a reboot or a crash on
 # battery never leaves indexing off or the still picture in place by accident.
 # State: /private/var/db/piano-userland/battery-saver/ (state, log, wallpaper.UID.plist + .home, spotlight.volumes, deferred.pids).
-# Modes (root): no argument = the agent; --status; --restore (put everything back now); --apply (battery's actions now, whatever
-# the power source: the measurement's A/B; --restore undoes it); --event (one evaluation of the power source, no waiting).
+# Modes (root): no argument = the agent; --status; --restore (put everything back now); --apply [wallpaper|spotlight|defer]
+# (battery's actions, or one of them, now, whatever the power source and the conf: the measurement's A/B; --restore undoes it);
+# --event (one evaluation of the power source, no waiting).
 # Installed by the userland pipeline (configs/userland.toml unit piano-battery-saver) as /usr/local/libexec/piano-battery-saver
 # with /Library/LaunchDaemons/com.unixnu.piano-battery-saver.plist.
 set -u
@@ -221,9 +222,16 @@ case "${1:-}" in
     echo "== log"; tail -n "${2:-20}" "$D/log" 2>/dev/null; exit 0 ;;
   --restore) restore_all; say "restore by hand: everything put back"; exit 0 ;;
   --apply) [ -e "$D/off" ] && { echo "kill switch on: nothing applied" >&2; exit 1; }
-    apply_battery; say "apply by hand (whatever the power source; --restore undoes it)"; exit 0 ;;
+    case "${2:-}" in
+      '') apply_battery ;;
+      wallpaper) wallpaper_still; set_state battery ;;
+      spotlight) spotlight_pause; set_state battery ;;
+      defer) defer_apply; set_state battery ;;
+      *) echo 'usage: piano-battery-saver --apply [wallpaper|spotlight|defer]' >&2; exit 2 ;;
+    esac
+    say "apply by hand: ${2:-all} (whatever the power source; --restore undoes it)"; exit 0 ;;
   --event) evaluate nowait; exit 0 ;;
-  *) echo 'usage: piano-battery-saver [--status [N] | --restore | --apply | --event]' >&2; exit 2 ;;
+  *) echo 'usage: piano-battery-saver [--status [N] | --restore | --apply [wallpaper|spotlight|defer] | --event]' >&2; exit 2 ;;
 esac
 
 trap cleanup EXIT
