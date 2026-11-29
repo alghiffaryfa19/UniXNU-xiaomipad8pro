@@ -41,6 +41,7 @@ struct A830SuspendConfig {
     uint32_t wakeBoundMs=100;    /* piano-gpu-suspend-wake-ms: a wake slower than this is reported as over the bound */
     uint32_t displayWaitMs=300;  /* PreSleep: how long to wait for PianoDpu's panel sleep to finish (it runs on its own thread) */
     bool cancel=false;           /* piano-gpu-suspend-cancel=1 (UniXNU-piano, 2026-11-12): a failed entry cancels the sleep (0064) */
+    bool sleepDdr=false;         /* piano-gpu-sleep-ddr=1 (UniXNU-piano, 2026-11-29): the DDR's entries of the kernel's DRV2 sleep set */
     uint32_t failTest=0;         /* piano-gpu-suspend-fail-test=N: suspend N counts as a failed entry, the GPU untouched (a test) */
 };
 
@@ -127,6 +128,85 @@ struct A830SuspendReport {
     bool alreadyAsleep;          /* the GPU was in a full slumber already (piano-gpu-idle=2) */
 };
 
+/* ---- UniXNU-piano (2026-11-29): the DDR in the kernel's DRV2 sleep set (L2 stage 2, piano-gpu-sleep-ddr=1) --------------------
+ * private/host-checks/20261129-soc-sleep/ANALYSIS.md (main checkout) section 4 L2, stage 2; k27 0086 / 0087 (piano-sleep-rpmh=1)
+ * write what drivers register into the APPS RSC's DRV2 SLEEP / WAKE TCSes at the freeze, and the RSC plays the sleep set when the
+ * CPU subsystem powers down (ss3). PianoA830's host SH0 / MC0 / ACV votes are DRV2's only votes for the DDR (A830Suspend.h step 2
+ * above), so they are this driver's to register: asleep no bandwidth at all (valid 0, x = y = 0: Linux's sleep bucket of a
+ * keepalive BCM, which keeps x = y = 1 only in its ACTIVE and WAKE buckets, bcm-voter.c bcm_aggregate), after the wake the word
+ * PreSleep left in force (the keepalive minimum). Only at PreSleep, after the votes went down, and only with every DDR user this
+ * driver can see down: the GPU in its full slumber, the display's scan-out stopped (pianopower::displayScanout), the USB gadget
+ * disconnected (PianoDwc3's piano-usb-quiesced) and no USB host stack, the DDR vote at the keepalive minimum. Anything else: no
+ * entry, the sleep as in stage 1, one line saying why. */
+struct A830SleepBcm {uint32_t addr;uint8_t vcd;uint32_t word;};      /* a host BCM and its ACTIVE command word as held */
+struct A830SleepVote {uint32_t addr,sleep,wake;};                   /* one entry for the kernel's table */
+enum : uint32_t {A830BcmCommit=1u<<30,A830BcmValid=1u<<29,A830BcmVote=0x0fffffffu};   /* BCM_TCS_CMD: commit, valid, x [27:14], y [13:0] */
+
+/* The entries for the N (<= 3) BCMs: a BCM whose word votes nothing (not valid, x = y = 0) is left out (asleep = awake); the rest
+ * ordered by VCD (stable), the commit bit on the last entry of each VCD and on no other, in both values, as Linux's tcs_list_gen
+ * builds a set (the kernel writes the entries in registration order). Returns the count. */
+static inline uint32_t A830SleepDdrVotes(const A830SleepBcm *bcm,uint32_t n,A830SleepVote *out)
+{
+    A830SleepBcm keep[3];
+    uint32_t count=0;
+    for(uint32_t i=0;bcm && i<n && i<3;++i) {
+        if(!(bcm[i].word&(A830BcmValid|A830BcmVote)))continue;
+        uint32_t at=count++;
+        while(at>0 && keep[at-1].vcd>bcm[i].vcd) {keep[at]=keep[at-1];--at;}
+        keep[at]=bcm[i];
+    }
+    for(uint32_t i=0;i<count;++i) {
+        const uint32_t commit=i+1==count || keep[i+1].vcd!=keep[i].vcd?A830BcmCommit:0u;
+        out[i].addr=keep[i].addr;
+        out[i].sleep=commit;
+        out[i].wake=(keep[i].word&~A830BcmCommit)|commit;
+    }
+    return count;
+}
+
+/* Why the DDR's entries are (not) registered at this PreSleep. */
+enum A830SleepDdrVerdict : uint8_t {
+    A830SleepDdrOk,             /* registered */
+    A830SleepDdrOff,            /* piano-gpu-sleep-ddr is 0 (or piano-gpu-suspend is) */
+    A830SleepDdrGpu,            /* the GPU is not in its full slumber, or the suspend's votes are not down */
+    A830SleepDdrScanout,        /* the display's scan-out is not known stopped */
+    A830SleepDdrUsb,            /* the USB gadget is not disconnected (kept for a host, not answered, no PianoDwc3) */
+    A830SleepDdrUsbHost,        /* a USB host stack is configured (piano-usbhost) */
+    A830SleepDdrVote,           /* the DDR vote is not held at the keepalive minimum */
+};
+struct A830SleepDdrInputs {
+    bool enabled;               /* piano-gpu-sleep-ddr=1 with piano-gpu-suspend=1 */
+    bool gpuDown;               /* kOff's outcome A830SuspendOk and this PreSleep's votes down */
+    uint8_t scanout;            /* A830Scanout */
+    bool usbQuiesced;           /* PianoDwc3: piano-usb-quiesced true */
+    bool usbHost;               /* piano-usbhost above 0 */
+    bool ddrHeld;               /* Sm8750RpmhHeldDdr */
+    uint32_t ddrKbps;           /* the held vote */
+};
+static inline uint8_t A830SleepDdrGate(const A830SleepDdrInputs *in)
+{
+    if(!in->enabled)return A830SleepDdrOff;
+    if(!in->gpuDown)return A830SleepDdrGpu;
+    if(in->scanout!=A830ScanoutStopped)return A830SleepDdrScanout;
+    if(in->usbHost)return A830SleepDdrUsbHost;
+    if(!in->usbQuiesced)return A830SleepDdrUsb;
+    if(!in->ddrHeld || in->ddrKbps)return A830SleepDdrVote;
+    return A830SleepDdrOk;
+}
+static inline const char *A830SleepDdrName(uint8_t v)
+{
+    switch(v) {
+    case A830SleepDdrOk:return "registered";
+    case A830SleepDdrOff:return "off (piano-gpu-sleep-ddr=0)";
+    case A830SleepDdrGpu:return "the GPU is not down with its votes";
+    case A830SleepDdrScanout:return "the display's scan-out is not stopped";
+    case A830SleepDdrUsb:return "the USB gadget is not disconnected (piano-usb-quiesced not true)";
+    case A830SleepDdrUsbHost:return "a USB host stack is configured (piano-usbhost)";
+    case A830SleepDdrVote:return "the DDR vote is not at the keepalive minimum";
+    default:return "unknown";
+    }
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -137,6 +217,9 @@ int32_t adreno830_resume_votes(A830SuspendReport *report);
 int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report);
 /* The host votes as held now (for lines; vlvl and kBps), and whether a suspend's votes are down. */
 void adreno830_host_votes(uint32_t *ddrKbps,uint32_t *cxVlvl,uint32_t *mxVlvl,bool *votesDown);
+/* UniXNU-piano (2026-11-29): the host SH0 / MC0 / ACV as held now, with their VCDs (the words Sm8750RpmhHostDdrRequest gives for the
+ * held vote); 0 while the DDR vote is not held or the suspend's votes are not down. *kbps (optional) gets the held vote. */
+uint32_t adreno830_sleep_ddr_bcms(A830SleepBcm *out,uint32_t *kbps);
 #ifdef __cplusplus
 }
 #endif

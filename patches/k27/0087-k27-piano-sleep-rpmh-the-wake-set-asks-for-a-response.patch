@@ -1,0 +1,65 @@
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Subject: [PATCH] k27 0087: piano-sleep-rpmh: the wake set's commands ask for a response
+
+0086 writes every command of the DRV2 sleep and wake sets as a write without a response (MSGID 0x10008).
+Linux's rpmh-rsc, the specification for this SoC, writes a wake set's commands with the response required
+(rpmh.c send_single: "Wake sets are always complete and sleep sets are not"; the bus-vote voter's default
+tcs_wait puts the response on a wake set's commit commands as well). With an empty table, as in 0086's first
+stage, the difference is nothing. From the second stage on a driver registers bus votes whose sleep value lets
+DDR go to self-refresh; the wake set's votes must then be taken by the AOP before the RSC ends the CPU
+subsystem's wake (inferred from Linux's choice). So: sleep set 0x10008, wake set 0x10108 (CMD_MSGID_RESP_REQ).
+
+Only osfmk/arm64/piano_rpmh_sleep_policy.h changes (= UniXNU-piano tooling/k27/piano-pm/piano_rpmh_sleep_policy.h
+byte for byte after 0086 and this patch; tooling/k27/test-piano-pm.sh checks it). Without piano-sleep-rpmh nothing of it runs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ osfmk/arm64/piano_rpmh_sleep_policy.h | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/arm64/piano_rpmh_sleep_policy.h b/osfmk/arm64/piano_rpmh_sleep_policy.h
+index 2114419..9ff3260 100644
+--- a/osfmk/arm64/piano_rpmh_sleep_policy.h
++++ b/osfmk/arm64/piano_rpmh_sleep_policy.h
+@@ -1,5 +1,5 @@
+ /*
+- * piano (k27 0086): the DRV2 sleep / wake sets that osfmk/arm64/piano_pm.c writes at a suspend's freeze (piano-sleep-rpmh=1),
++ * piano (k27 0086, 0087): the DRV2 sleep / wake sets that osfmk/arm64/piano_pm.c writes at a suspend's freeze (piano-sleep-rpmh=1),
+  * as plain inline C over a register callback so that it is host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for
+  * byte, and test_piano_rpmh_sleep_policy.c). No kernel headers; the dumps use snprintf, which the includer declares (the
+  * kernel's, or <stdio.h>).
+@@ -23,6 +23,8 @@
+  * 3. The flush: both sets disarmed, each entry's command written into the sleep set and the wake set at the same position
+  *    (registration order; 16 commands a TCS, the second TCS after the first), every write read back; the wake set armed before
+  *    the sleep set, so a sleep set never exists without the set that undoes it. A write that does not read back disarms both.
++ *    The wake set's commands ask for a response, the sleep set's do not (k27 0087, PIANO_RPMH_MSGID_*). A bus vote's commit
++ *    bit is its owner's: entries of one clock domain (VCD) are registered one after the other, the last with the commit bit.
+  * 4. After the wake both sets are disarmed again: a set written for one suspend can never play at another power-down of the
+  *    CPU subsystem. A disarm that does not read back ends the flushes for the boot.
+  *
+@@ -71,7 +73,14 @@
+ #define PIANO_TCS_CMDS              16
+ #define PIANO_RSC_WINDOW            0x3000  /* what is mapped of the DRV: TCS 0..7 end at 0x2200 */
+ 
+-#define PIANO_RPMH_MSGID            0x00010008u /* a write without a response, as Linux's sleep and wake sets (length 8 | write) */
++/* k27 0087: the command words of the two sets, as Linux's rpmh-rsc writes them (length 8 | write; rpmh.c send_single: "Wake sets
++ * are always complete and sleep sets are not"; bcm-voter's default tcs_wait, AMC | WAKE, puts the response on a wake set's commit
++ * commands too). A sleep set's commands need no response. A wake set's do (inferred from Linux's choice): the RSC then ends the
++ * CPU subsystem's wake, and lets the CPUs run again, only once the AOP has taken every command of it, so nothing runs on a DDR
++ * that a sleep set's bus votes (stage 2) let go to self-refresh before the wake set's votes are in force. 0086 wrote 0x10008
++ * into both: the same as long as the sets are empty, as they were until a driver registered an entry. */
++#define PIANO_RPMH_MSGID_SLEEP      0x00010008u /* write, no response */
++#define PIANO_RPMH_MSGID_WAKE       0x00010108u /* write, response required (CMD_MSGID_RESP_REQ, bit 8) */
+ #define PIANO_RSC_SYNC_TRIES        100         /* read-backs of a write, a pause apart */
+ 
+ _Static_assert(PIANO_RSC_TCS_BASE + PIANO_TCS_DUMP_N * PIANO_RSC_TCS_STRIDE <= PIANO_RSC_WINDOW, "TCS 0..7 inside the window");
+@@ -499,7 +508,8 @@ piano_rpmh_flush(const struct piano_rsc_io *io, const struct piano_rpmh_table *t
+ 		piano_rpmh_slot(i, f->layout.ncmd, &k, &c);
+ 		for (int set = 0; ok && set < 2; set++) {
+ 			const uint32_t tcs = (set == 0 ? PIANO_TCS_SLEEP : PIANO_TCS_WAKE) + k;
+-			ok = piano_rsc_wr_sync(io, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_MSGID, c), PIANO_RPMH_MSGID, f) &&
++			ok = piano_rsc_wr_sync(io, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_MSGID, c),
++			         set == 0 ? PIANO_RPMH_MSGID_SLEEP : PIANO_RPMH_MSGID_WAKE, f) &&
+ 			    piano_rsc_wr_sync(io, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_ADDR, c), v->addr, f) &&
+ 			    piano_rsc_wr_sync(io, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_DATA, c), set == 0 ? v->sleep : v->wake, f);
+ 		}

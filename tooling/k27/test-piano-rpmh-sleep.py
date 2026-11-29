@@ -22,6 +22,8 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0086-k27-piano-sleep-rpmh-the-drv2-sleep-wake-sets-and-ss3.patch'
+# k27 0087 changes only the new header (the wake set's command words): applied after 0086, it gives the host-tested copy
+PATCHES = [PATCH] + sorted(REPO.glob('patches/k27/0087-*.patch'))
 PM, PMH, SYSCTL, ROOT = (Path('osfmk/arm64/piano_pm.c'), Path('osfmk/arm64/piano_pm.h'), Path('bsd/dev/arm64/sysctl.c'),
                          Path('iokit/Kernel/IOPMrootDomain.cpp'))
 FILES = [PM, PMH, SYSCTL, ROOT]
@@ -74,15 +76,17 @@ class RpmhSleepTests(unittest.TestCase):
             (root / f).parent.mkdir(parents=True, exist_ok=True)
             (root / f).write_bytes(data)
         apply = ['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all']
-        subprocess.run([*apply, '--check', PATCH], cwd=root, check=True)
-        subprocess.run([*apply, PATCH], cwd=root, check=True)
+        for patch in PATCHES:
+            subprocess.run([*apply, '--check', patch], cwd=root, check=True)
+            subprocess.run([*apply, patch], cwd=root, check=True)
         for f in FILES + [NEW]:
             cls.new[f] = (root / f).read_bytes()
         reverse = root / 'reverse'
         for f in FILES + [NEW]:
             (reverse / f).parent.mkdir(parents=True, exist_ok=True)
             (reverse / f).write_bytes(cls.new[f])
-        subprocess.run([*apply, '--reverse', PATCH], cwd=reverse, check=True)
+        for patch in reversed(PATCHES):
+            subprocess.run([*apply, '--reverse', patch], cwd=reverse, check=True)
         cls.round_trip = ({f: cls.base[f] for f in FILES}, {f: (reverse / f).read_bytes() for f in FILES},
                           (reverse / NEW).exists())
         cls.pm0 = code_lines(cls.base[PM].decode())

@@ -12,6 +12,7 @@
 #include "A830PowerFakes.h"
 #include "A830Suspend.h"
 #include "A830Profile.h"
+#include <cstring>
 
 static void testTargets()
 {
@@ -226,23 +227,76 @@ static void testFromSlumber()
 }
 #endif
 
+/* UniXNU-piano (2026-11-29, L2 stage 2, piano-gpu-sleep-ddr=1): the DDR's entries of the kernel's DRV2 sleep set and their gate. */
+static void testSleepDdr()
+{
+    /* The tablet's three host BCMs (console 11-29 "R3a BCM"): SH0 0x50004 VCD 1, MC0 0x50000 VCD 0, ACV 0x50068 VCD 13; PreSleep's
+     * keepalive minimum: SH0 / MC0 commit | valid | x = y = 1, ACV valid 0 (commit only). */
+    const A830SleepBcm min[3]={{0x50004,1,0x60004001u},{0x50000,0,0x60004001u},{0x50068,13,0x40000000u}};
+    A830SleepVote v[3]{};
+    CHECK(A830SleepDdrVotes(min,3,v)==2);                                       /* ACV votes nothing: left out */
+    CHECK(v[0].addr==0x50000 && v[0].sleep==0x40000000u && v[0].wake==0x60004001u);   /* VCD 0 first */
+    CHECK(v[1].addr==0x50004 && v[1].sleep==0x40000000u && v[1].wake==0x60004001u);
+    /* Level 5 held (6.67 GB/s; ACV BIT(0)): all three, each its own VCD, each committed; asleep never valid, never a vote. */
+    const A830SleepBcm l5[3]={{0x50004,1,0x600015b7u},{0x50000,0,0x600015b7u},{0x50068,13,0x60000001u}};
+    CHECK(A830SleepDdrVotes(l5,3,v)==3);
+    CHECK(v[0].addr==0x50000 && v[1].addr==0x50004 && v[2].addr==0x50068);
+    for(uint32_t i=0;i<3;++i) {
+        CHECK(v[i].sleep==A830BcmCommit && (v[i].sleep&(A830BcmValid|A830BcmVote))==0);
+        CHECK(v[i].sleep!=v[i].wake && (v[i].sleep&0x90000000u)==0 && (v[i].wake&0x90000000u)==0);   /* the kernel's BCM check */
+    }
+    CHECK(v[2].wake==0x60000001u && v[0].wake==0x600015b7u);
+    /* Two BCMs on one VCD: the commit only on the last of it, in both values (an uncommitted vote of a set would never apply). */
+    const A830SleepBcm shared[3]={{0x50004,0,0x600015b7u},{0x50000,0,0x600015b7u},{0x50068,13,0x60000001u}};
+    CHECK(A830SleepDdrVotes(shared,3,v)==3);
+    CHECK(v[0].addr==0x50004 && v[0].sleep==0 && v[0].wake==0x200015b7u);      /* registration order kept inside a VCD */
+    CHECK(v[1].addr==0x50000 && v[1].sleep==A830BcmCommit && v[1].wake==0x600015b7u);
+    CHECK(v[2].addr==0x50068 && v[2].sleep==A830BcmCommit && v[2].wake==0x60000001u);
+    /* A held word without its commit (a mid-VCD command) gets the commit when it is the last of its VCD in the set. */
+    const A830SleepBcm nocommit[2]={{0x50000,0,0x200015b7u},{0x50068,0,0x40000000u}};
+    CHECK(A830SleepDdrVotes(nocommit,2,v)==1 && v[0].sleep==A830BcmCommit && v[0].wake==0x600015b7u);
+    /* Nothing voted at all; no table; more than three asked. */
+    const A830SleepBcm none[3]={{0x50004,1,0x40000000u},{0x50000,0,0},{0x50068,13,0x40000000u}};
+    CHECK(A830SleepDdrVotes(none,3,v)==0 && A830SleepDdrVotes(nullptr,3,v)==0);
+    CHECK(A830SleepDdrVotes(l5,9,v)==3);
+
+    /* The gate, one input at a time from a passing one. */
+    A830SleepDdrInputs in{};
+    in.enabled=true;in.gpuDown=true;in.scanout=A830ScanoutStopped;in.usbQuiesced=true;in.usbHost=false;in.ddrHeld=true;in.ddrKbps=0;
+    CHECK(A830SleepDdrGate(&in)==A830SleepDdrOk);
+    A830SleepDdrInputs t=in;t.enabled=false;CHECK(A830SleepDdrGate(&t)==A830SleepDdrOff);
+    t=in;t.gpuDown=false;CHECK(A830SleepDdrGate(&t)==A830SleepDdrGpu);
+    t=in;t.scanout=A830ScanoutRunning;CHECK(A830SleepDdrGate(&t)==A830SleepDdrScanout);
+    t=in;t.scanout=A830ScanoutUnknown;CHECK(A830SleepDdrGate(&t)==A830SleepDdrScanout);   /* unknown counts as running */
+    t=in;t.usbQuiesced=false;CHECK(A830SleepDdrGate(&t)==A830SleepDdrUsb);
+    t=in;t.usbHost=true;CHECK(A830SleepDdrGate(&t)==A830SleepDdrUsbHost);
+    t=in;t.ddrHeld=false;CHECK(A830SleepDdrGate(&t)==A830SleepDdrVote);
+    t=in;t.ddrKbps=6671875;CHECK(A830SleepDdrGate(&t)==A830SleepDdrVote);   /* the display's floor held: not with this stage */
+    /* The order of the refusals: the first failing condition names it. */
+    t=in;t.gpuDown=false;t.scanout=A830ScanoutRunning;t.usbQuiesced=false;CHECK(A830SleepDdrGate(&t)==A830SleepDdrGpu);
+    t=in;t.scanout=A830ScanoutRunning;t.usbQuiesced=false;CHECK(A830SleepDdrGate(&t)==A830SleepDdrScanout);
+    for(uint8_t k=A830SleepDdrOk;k<=A830SleepDdrVote;++k)CHECK(std::strcmp(A830SleepDdrName(k),"unknown")!=0);
+    CHECK(std::strcmp(A830SleepDdrName(200),"unknown")==0);
+}
+
 int main()
 {
     resetAll();
     testTargets();
     testMachine();
+    testSleepDdr();
 #ifdef ADRENO830_MACOS
     adreno830_profile_value=A830ProfileDesign;   /* the sequences as test_a830powerstate writes them (annibale: one more oobClear) */
     testFromP0();
     testRefusals();
     testFromSlumber();
-    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the four-step machine in every order with its "
+    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the DDR's sleep-set entries and their gate, the four-step machine in every order with its "
                 "refusals and block, the power state's gate (full slumber from P0, from a CX-keeping slumber, kept from a full one; "
                 "no wake, tick or submission while shut, a waiting submission without the mutex; busy, holder, lost, unfinished "
                 "recovery and failed entry refused with nothing changed or with the recovery; resume with and without the wake) "
                 "(%u checks)\n",gChecks);
 #else
-    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the four-step machine (%u checks)\n",gChecks);
+    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the DDR's sleep-set entries and their gate, the four-step machine (%u checks)\n",gChecks);
 #endif
     return 0;
 }

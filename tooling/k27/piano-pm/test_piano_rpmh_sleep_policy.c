@@ -318,10 +318,10 @@ test_flush_votes(void)
 	CHECK(f.writes == 4 + 18 * 6 + 4 && m.writes == f.writes);
 	for (uint32_t i = 0; i < 18; i++) {
 		const uint32_t k = i / 16, c = i % 16;
-		CHECK(model_get(&m, piano_tcs_cmd_reg(PIANO_TCS_SLEEP + k, PIANO_TCS_CMD_MSGID, c)) == PIANO_RPMH_MSGID);
+		CHECK(model_get(&m, piano_tcs_cmd_reg(PIANO_TCS_SLEEP + k, PIANO_TCS_CMD_MSGID, c)) == 0x10008); /* no response */
 		CHECK(model_get(&m, piano_tcs_cmd_reg(PIANO_TCS_SLEEP + k, PIANO_TCS_CMD_ADDR, c)) == 0x50000 + 4 * (i + 1));
 		CHECK(model_get(&m, piano_tcs_cmd_reg(PIANO_TCS_SLEEP + k, PIANO_TCS_CMD_DATA, c)) == 0x1000 + i);
-		CHECK(model_get(&m, piano_tcs_cmd_reg(PIANO_TCS_WAKE + k, PIANO_TCS_CMD_MSGID, c)) == PIANO_RPMH_MSGID);
+		CHECK(model_get(&m, piano_tcs_cmd_reg(PIANO_TCS_WAKE + k, PIANO_TCS_CMD_MSGID, c)) == 0x10108); /* response required (0087) */
 		CHECK(model_get(&m, piano_tcs_cmd_reg(PIANO_TCS_WAKE + k, PIANO_TCS_CMD_ADDR, c)) == 0x50000 + 4 * (i + 1));
 		CHECK(model_get(&m, piano_tcs_cmd_reg(PIANO_TCS_WAKE + k, PIANO_TCS_CMD_DATA, c)) == 0x2000 + i);
 	}
