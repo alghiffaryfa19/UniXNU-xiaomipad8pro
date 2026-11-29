@@ -109,6 +109,11 @@ HAL_BUNDLE_FILE = re.compile(r'/Library/Audio/Plug-Ins/HAL/[A-Za-z0-9_-]+\.drive
 BT_ROOT = '/private/var/piano/bluetooth-path1'
 BT_DATA = frozenset(f'{BT_ROOT}/{name}' for name in ('bin/bluetoothd', 'bin/BlueTool',
                     'bin/PianoBluetooth.runtime', 'lib/QcaBTType0.dylib', 'runtime.sha256'))
+# piano-power-settings' settings UI (docs/policy.md section 13): the legacy preference pane (System Settings hosts it through
+# legacyLoader) and, if 27.3 does not host it, the same view as a small app. Contents/Info.plist, MacOS/<file>, Resources/<file>, and the
+# pane's _CodeSignature/<file>.
+PREFPANE_FILE = re.compile(r'/Library/PreferencePanes/[A-Za-z0-9_-]+\.prefPane/Contents/(?:Info\.plist|(?:MacOS|Resources|_CodeSignature)/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)')
+SETTINGS_APP_FILE = re.compile(r'/Applications/PianoTabletSettings\.app/Contents/(?:Info\.plist|MacOS/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)')
 CAMERA_BUNDLE_FILE = re.compile(
     r'/Applications/(?:PianoCamera|PianoCameraCapture)\.app/Contents/'
     r'(?:Library/SystemExtensions/com\.unixnu\.PianoCamera\.Extension\.systemextension/Contents/)?'
@@ -224,7 +229,8 @@ def dest_kind(dest):
     if not WORD.fullmatch(dest) or not base or base.startswith('.') or '..' in dest.split('/'):
         return None
     return DIRS.get(parent) or ('file' if GPU_BUNDLE_FILE.fullmatch(dest) or HAL_BUNDLE_FILE.fullmatch(dest) or
-                                CAMERA_BUNDLE_FILE.fullmatch(dest) or dest in BT_DATA else None)
+                                CAMERA_BUNDLE_FILE.fullmatch(dest) or PREFPANE_FILE.fullmatch(dest) or SETTINGS_APP_FILE.fullmatch(dest) or
+                                dest in BT_DATA else None)
 
 
 def check_file(f, unit, problems):
@@ -239,7 +245,8 @@ def check_file(f, unit, problems):
     if not kind:
         problems.append(f'{where}: dest must be a file directly in {", ".join(DIRS)}, or a Metal plugin bundle\'s '
                         f'({GPU_BUNDLES}/<name>.bundle/Contents/Info.plist, MacOS/<file>, Resources/<file>), or a HAL plug-in\'s '
-                        f'({HAL_PLUGINS}/<name>.driver/Contents/Info.plist, MacOS/<file>, Resources/<file>, _CodeSignature/<file>)')
+                        f'({HAL_PLUGINS}/<name>.driver/Contents/Info.plist, MacOS/<file>, Resources/<file>, _CodeSignature/<file>), or a '
+                        f'preference pane\'s (/Library/PreferencePanes/<name>.prefPane/Contents/...) or the settings app\'s')
         kind = 'file'
     owner, mode = f.get('owner', 'root:wheel'), f.get('mode', '')
     if not OWNER.fullmatch(owner):

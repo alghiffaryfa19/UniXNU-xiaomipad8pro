@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UniXNU-piano: piano-power-settings (docs/policy.md section 13): the cover and power-button choices, the plist
+     /Library/Preferences/com.unixnu.piano.plist, the display-off power key. Install as /Library/LaunchDaemons/com.unixnu.piano-power-settings.plist
+     (root:wheel 644) with the program at /usr/local/libexec/piano-power-settings: configs/userland.toml. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.unixnu.piano-power-settings</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/piano-power-settings</string>
+    <string>--run</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>MachServices</key>
+  <dict>
+    <key>com.unixnu.piano.power-settings</key><true/>
+  </dict>
+</dict>
+</plist>

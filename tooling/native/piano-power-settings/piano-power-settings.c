@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
+// piano-power-settings: the owner's three choices about the cover and the power button (docs/policy.md section 13).
+//   cover close on battery   sleep | displayOff      LidCloseOnBattery    -> machdep.piano_policy_lid_sleep_batt  (1 sleep, 0 display off)
+//   cover close on power     displayOff | sleep      LidCloseOnPower      -> machdep.piano_policy_lid_sleep_ac    (1 sleep, 0 display off)
+//   power button short press displayOff | sleep      PowerKeyShortPress   -> machdep.piano_policy_powerkey_action (1 display off, 0 sleep)
+// A root LaunchDaemon (com.unixnu.piano-power-settings: RunAtLoad, KeepAlive; Mach service com.unixnu.piano.power-settings):
+//   1. reads /Library/Preferences/com.unixnu.piano.plist at start and whenever it changes (a vnode watch; a slow retry while the file or
+//      the kernel's sysctls are absent), and writes the three sysctls PianoPolicy owns (only when they differ). A missing plist means
+//      the defaults (battery sleep, power display off, key display off); a bad value falls back to that key's default, logged.
+//   2. serves the Mach service: "get" and "set" (key, value), from a peer whose euid is root or a member of admin. The plist is written
+//      here, atomically (the UI never writes it, never touches a sysctl).
+//   3. serves the power key's display-off request: PianoPolicy bumps the property piano-policy-display-sleep-requests on its service and
+//      sends kIOMessageServicePropertyChange; on a counter above the last handled one this runs /usr/bin/pmset displaysleepnow (the root
+//      daemon of piano-policy-agent does the same for the cover) and writes machdep.piano_policy_display_sleep_served. If the display
+//      stays on, PianoPolicy sleeps the system itself 2 s after the request (a dead daemon never leaves the key doing nothing).
+// Stock calls only: CoreFoundation, IOKit, XPC, sysctlbyname, posix_spawn of pmset. Idle cost: no timer unless something is missing.
+//
+//   piano-power-settings --run            the daemon (its job's arguments)
+//   piano-power-settings --check          read only: the plist, the effective settings, the kernel's values, the counters
+//   piano-power-settings --get            the three settings, one KEY=VALUE per line
+//   piano-power-settings --set KEY VALUE  (root) write the plist and apply it now; the daemon notices the plist as well
+// Log: log show --last 1h --predicate 'process == "piano-power-settings"'
+#include "PowerSettingsModel.h"
+#include "PowerSettingsPlist.h"
+#include <IOKit/IOKitLib.h>
+#include <IOKit/IOMessage.h>
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <membership.h>
+#include <notify.h>
+#include <pwd.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <syslog.h>
+#include <xpc/xpc.h>
+
+extern char **environ;
+
+static const char *gPlist = PS_PLIST_PATH;
+static const char *gService = PS_SERVICE;
+static const char *gPmset = "/usr/bin/pmset";
+static gid_t gAdminGid = PS_ADMIN_GID;
+static unsigned gRetryMs = 60000;       // while the plist or a sysctl is missing
+static const char *gSysctlDir;          // host tests: files in place of sysctls
+static const char *gRequestsFile;       // host tests: the request counter in place of the registry property
+static int gCli;                        // the command line modes print to stdout, the daemon logs
+#ifdef PIANO_PS_HOST_TEST
+static const char *gLogFile;
+#endif
+
+static dispatch_queue_t gQ;
+static struct ps_settings gSettings;    // as last applied
+static int gHaveSettings, gKernelOk;
+static uint32_t gHandled;               // display-off requests handled (the counter's last value acted on)
+static int gBaselined;
+static dispatch_source_t gWatch, gRetry;
+static unsigned gGeneration;
+
+#ifdef PIANO_PS_HOST_TEST
+// The host tests (tests/run-power-settings-host.sh) only, never in the installed binary: scratch plist and sysctl files, a pmset
+// stand-in, an own Mach service name, a short retry, another "admin" group, and SIGUSR1 for the request counter.
+static void host_config(void)
+{
+  const char *v;
+  if ((v = getenv("PIANO_PS_PLIST"))) gPlist = v;
+  gLogFile = getenv("PIANO_PS_LOGFILE");
+  if ((v = getenv("PIANO_PS_SERVICE"))) gService = v;
+  if ((v = getenv("PIANO_PS_PMSET"))) gPmset = v;
+  if ((v = getenv("PIANO_PS_SYSCTL_DIR"))) gSysctlDir = v;
+  if ((v = getenv("PIANO_PS_REQUESTS_FILE"))) gRequestsFile = v;
+  if ((v = getenv("PIANO_PS_ADMIN_GID"))) gAdminGid = (gid_t)atoi(v);
+  if ((v = getenv("PIANO_PS_RETRY_MS")) && atoi(v) > 0) gRetryMs = (unsigned)atoi(v);
+}
+#endif
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char line[600];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  if (gCli) printf("%s\n", line);
+  else syslog(LOG_NOTICE, "%s", line);
+#ifdef PIANO_PS_HOST_TEST
+  if (gLogFile) {   // the host tests read the daemon's lines from a file
+    FILE *f = fopen(gLogFile, "a");
+    if (f) {
+      fprintf(f, "%s\n", line);
+      fclose(f);
+    }
+  }
+#endif
+}
+
+// ------------------------------------------------------------------------------------------------------------------- sysctls
+// 0, or an errno. In a host test a sysctl is a file DIR/NAME holding a number.
+static int sysctl_get(const char *name, int *value)
+{
+  if (gSysctlDir) {
+    char p[1024];
+    snprintf(p, sizeof p, "%s/%s", gSysctlDir, name);
+    FILE *f = fopen(p, "r");
+    if (!f) return ENOENT;
+    int ok = fscanf(f, "%d", value) == 1;
+    fclose(f);
+    return ok ? 0 : EINVAL;
+  }
+  size_t len = sizeof *value;
+  return sysctlbyname(name, value, &len, NULL, 0) ? errno : 0;
+}
+static int sysctl_set(const char *name, int value)
+{
+  if (gSysctlDir) {
+    char p[1024];
+    snprintf(p, sizeof p, "%s/%s", gSysctlDir, name);
+    if (access(p, F_OK)) return ENOENT;
+    FILE *f = fopen(p, "w");
+    if (!f) return errno;
+    fprintf(f, "%d\n", value);
+    return fclose(f) ? errno : 0;
+  }
+  return sysctlbyname(name, NULL, NULL, &value, sizeof value) ? errno : 0;
+}
+static int sysctl_text(const char *name, char *out, size_t size)
+{
+  out[0] = 0;
+  if (gSysctlDir) return ENOENT;
+  size_t len = size - 1;
+  if (sysctlbyname(name, out, &len, NULL, 0)) return errno;
+  out[len < size ? len : size - 1] = 0;
+  return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the settings
+static struct ps_settings load_settings(enum ps_plist_state *state, int *bad)
+{
+  CFMutableDictionaryRef d = ps_plist_read(gPlist, state);
+  struct ps_settings s = ps_plist_settings(d, bad);
+  CFRelease(d);
+  return s;
+}
+
+static void arm_retry(void);
+
+// Reads the plist and brings the three sysctls in line (only those that differ). Returns 1 when the kernel has them all.
+static int apply(const char *why)
+{
+  enum ps_plist_state state;
+  int bad;
+  const struct ps_settings s = load_settings(&state, &bad);
+  if (state == PS_PLIST_BAD) say("%s: %s is not a readable property list: the defaults apply", why, gPlist);
+  else if (bad) say("%s: %d setting(s) of %s invalid: their defaults apply", why, bad, gPlist);
+  int absent = 0, failed = 0;
+  for (int k = 0; k < PS_NKEYS; ++k) {
+    const int want = ps_sysctl_value(&s, k);
+    int cur = -1;
+    int err = sysctl_get(ps_sysctl_names[k], &cur);
+    if (err == 0 && cur == want) continue;
+    if (err == 0) err = sysctl_set(ps_sysctl_names[k], want);
+    if (err == ENOENT) {
+      ++absent;
+      continue;
+    }
+    if (err) {
+      ++failed;
+      say("%s: %s = %d failed (errno %d)", why, ps_sysctl_names[k], want, err);
+      continue;
+    }
+    say("%s: %s = %s: %s %d -> %d", why, ps_key_names[k], ps_value_names[s.v[k]], ps_sysctl_names[k], cur, want);
+  }
+  if (absent && (!gHaveSettings || gKernelOk))
+    say("%s: the kernel has no %s (PianoPolicy absent or older: piano-policy=2 and the 2026-11-29 KC); asked again in %u s", why,
+        absent == PS_NKEYS ? "PianoPolicy choices" : "choice sysctl", gRetryMs / 1000);
+  gSettings = s;
+  gHaveSettings = 1;
+  gKernelOk = !absent && !failed;
+  arm_retry();
+  return gKernelOk;
+}
+
+static void apply_soon(void)
+{
+  const unsigned gen = ++gGeneration;   // a burst of events (a write is several) is one apply
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), gQ, ^{
+    if (gen == gGeneration) apply("plist changed");
+  });
+}
+
+// A timer only while the kernel's sysctls are missing (PianoPolicy later, or an older KC). A plist that appears is noticed through
+// the change notification (--set and the Mach service post it); one already there through its vnode watch.
+static void watch_plist(void);
+static void arm_retry(void)
+{
+  if (gKernelOk) {
+    if (gRetry) {
+      dispatch_source_cancel(gRetry);
+      gRetry = NULL;
+    }
+    return;
+  }
+  if (gRetry) return;
+  gRetry = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQ);
+  dispatch_source_set_timer(gRetry, dispatch_time(DISPATCH_TIME_NOW, (int64_t)gRetryMs * NSEC_PER_MSEC), (uint64_t)gRetryMs * NSEC_PER_MSEC,
+                            (uint64_t)gRetryMs * NSEC_PER_MSEC / 10);
+  dispatch_source_set_event_handler(gRetry, ^{
+    if (!gWatch) watch_plist();
+    apply("retry");
+  });
+  // (arm_retry is called again by apply: it cancels this timer once the kernel has the sysctls)
+  dispatch_resume(gRetry);
+}
+
+// The plist's vnode: written (our own atomic write replaces the file: renamed over, deleted), then the watch is re-made.
+static void watch_plist(void)
+{
+  if (gWatch) {
+    dispatch_source_cancel(gWatch);
+    gWatch = NULL;
+  }
+  const int fd = open(gPlist, O_EVTONLY);
+  if (fd < 0) return;
+  dispatch_source_t w = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
+                                               DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME |
+                                                   DISPATCH_VNODE_EXTEND | DISPATCH_VNODE_REVOKE,
+                                               gQ);
+  dispatch_source_set_event_handler(w, ^{
+    const unsigned long flags = dispatch_source_get_data(w);
+    if (flags & (DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE)) {
+      watch_plist();   // the file was replaced: watch the new one (a retry while it is not there yet)
+      arm_retry();
+    }
+    apply_soon();
+  });
+  dispatch_source_set_cancel_handler(w, ^{ close(fd); });
+  gWatch = w;
+  dispatch_resume(w);
+}
+
+// ----------------------------------------------------------------------------------------------------- display-off requests
+__attribute__((unused)) static int console_uid(void)
+{
+  struct stat st;
+  return stat("/dev/console", &st) ? 0 : (int)st.st_uid;
+}
+
+// posix_spawn + wait (at most 8 s). Returns the exit status, or -1.
+static int spawn_wait(char *const argv[])
+{
+  pid_t pid;
+  if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ)) return -1;
+  for (int i = 0; i < 400; ++i) {
+    int status;
+    const pid_t r = waitpid(pid, &status, WNOHANG);
+    if (r == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (r < 0 && errno != EINTR) return -1;
+    usleep(20000);
+  }
+  kill(pid, SIGKILL);
+  waitpid(pid, NULL, 0);
+  return -1;
+}
+
+static int display_sleep_now(void)
+{
+  char *const argv[] = {(char *)gPmset, (char *)"displaysleepnow", NULL};
+  int rc = spawn_wait(argv);
+  if (rc == 0) return 0;
+  say("%s displaysleepnow: status %d", gPmset, rc);
+#ifndef PIANO_PS_HOST_TEST
+  // The same call in the console user's session, in case SkyLight refuses it from the system domain.
+  const int uid = console_uid();
+  if (uid > 0) {
+    char u[16];
+    snprintf(u, sizeof u, "%d", uid);
+    char *const argv2[] = {(char *)"/bin/launchctl", (char *)"asuser", u, (char *)gPmset, (char *)"displaysleepnow", NULL};
+    rc = spawn_wait(argv2);
+    say("launchctl asuser %d pmset displaysleepnow: status %d", uid, rc);
+  }
+#endif
+  return rc;
+}
+
+// The request counter: PianoPolicy's registry property (host tests: a file). 0, or an errno.
+static io_service_t gPolicyService;
+static int requests_read(uint32_t *count)
+{
+  if (gRequestsFile) {
+    FILE *f = fopen(gRequestsFile, "r");
+    unsigned v = 0;
+    const int ok = f && fscanf(f, "%u", &v) == 1;
+    if (f) fclose(f);
+    *count = v;
+    return ok ? 0 : ENOENT;
+  }
+  if (!gPolicyService) return ENOENT;
+  CFTypeRef p = IORegistryEntryCreateCFProperty(gPolicyService, CFSTR(PS_PROPERTY_REQUESTS), kCFAllocatorDefault, 0);
+  if (!p) {
+    *count = 0;   // PianoPolicy sets the property at its first request: before that it is 0
+    return 0;
+  }
+  int64_t v = 0;
+  const int ok = CFGetTypeID(p) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)p, kCFNumberSInt64Type, &v);
+  CFRelease(p);
+  *count = (uint32_t)v;
+  return ok ? 0 : EINVAL;
+}
+
+static void serve_requests(void)
+{
+  for (int round = 0; round < 4; ++round) {
+    uint32_t seen;
+    if (requests_read(&seen)) return;
+    if (!gBaselined) {   // the first reading is the baseline: a request that came before this daemon was there is not replayed
+      gBaselined = 1;
+      gHandled = seen;
+      return;
+    }
+    const enum ps_serve what = ps_requests_decide(seen, gHandled);
+    if (what == PS_SERVE_NONE) return;
+    if (what == PS_SERVE_RESET) {
+      say("display-off request counter went back (%u -> %u): PianoPolicy restarted; baseline reset", gHandled, seen);
+      gHandled = seen;
+      return;
+    }
+    gHandled = seen;
+    const int rc = display_sleep_now();
+    if (rc == 0) {
+      const int err = sysctl_set(PS_SYSCTL_SERVED, (int)seen);
+      say("display sleep requested (%u): pmset displaysleepnow rc 0%s", seen, err ? " (the served counter could not be written)" : "");
+    } else {
+      say("display sleep requested (%u): pmset displaysleepnow FAILED (rc %d): PianoPolicy sleeps the system instead", seen, rc);
+    }
+  }
+}
+
+static IONotificationPortRef gPort;
+static void policy_message(void *refcon, io_service_t service, natural_t type, void *arg)
+{
+  (void)refcon;
+  (void)service;
+  (void)arg;
+  if (type == kIOMessageServicePropertyChange) serve_requests();   // any property change of PianoPolicy: the counter read decides
+}
+
+static void policy_appeared(void *refcon, io_iterator_t it)
+{
+  (void)refcon;
+  io_service_t s;
+  while ((s = IOIteratorNext(it))) {
+    if (gPolicyService) {
+      IOObjectRelease(s);
+      continue;
+    }
+    gPolicyService = s;   // kept for the daemon's life
+    io_object_t notifier;
+    const kern_return_t kr = IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, policy_message, NULL, &notifier);
+    gBaselined = 0;
+    serve_requests();   // the baseline
+    say("watching PianoPolicy for display-off requests (interest %s, counter %u)", kr == KERN_SUCCESS ? "registered" : "FAILED", gHandled);
+    if (kr == KERN_SUCCESS) apply("PianoPolicy appeared");   // its sysctls exist from its start: the choices go in at once
+  }
+}
+
+static void start_requests(void)
+{
+#ifdef PIANO_PS_HOST_TEST
+  if (gRequestsFile) {   // SIGUSR1 stands for the kernel's message
+    signal(SIGUSR1, SIG_IGN);
+    dispatch_source_t u = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, gQ);
+    dispatch_source_set_event_handler(u, ^{ serve_requests(); });
+    dispatch_resume(u);
+    serve_requests();   // the baseline
+    return;
+  }
+#endif
+  gPort = IONotificationPortCreate(kIOMainPortDefault);
+  IONotificationPortSetDispatchQueue(gPort, gQ);
+  io_iterator_t it;
+  const kern_return_t kr =
+      IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching("PianoPolicy"), policy_appeared, NULL, &it);
+  if (kr != KERN_SUCCESS) {
+    say("no match notification for PianoPolicy (kr %#x): display-off requests are not served", kr);
+    return;
+  }
+  policy_appeared(NULL, it);   // arms the iterator (and takes PianoPolicy when it is there already)
+}
+
+// ----------------------------------------------------------------------------------------------------------------- the service
+static int is_admin(uid_t uid)
+{
+  uuid_t user, group;
+  int member = 0;
+  if (!mbr_uid_to_uuid(uid, user) && !mbr_gid_to_uuid(gAdminGid, group) && !mbr_check_membership(user, group, &member)) return member;
+  struct passwd *pw = getpwuid(uid);   // the directory service did not answer: the group list
+  if (!pw) return 0;
+  gid_t groups[64];
+  int n = 64;
+  if (getgrouplist(pw->pw_name, (int)pw->pw_gid, (int *)groups, &n) < 0) return 0;
+  for (int i = 0; i < n; ++i)
+    if (groups[i] == gAdminGid) return 1;
+  return 0;
+}
+
+static void fill_state(xpc_object_t reply)
+{
+  for (int k = 0; k < PS_NKEYS; ++k) xpc_dictionary_set_string(reply, ps_key_names[k], ps_value_names[gSettings.v[k]]);
+  xpc_dictionary_set_bool(reply, "kernel", gKernelOk);
+  uint32_t requests = 0;
+  int served = -1;
+  requests_read(&requests);
+  sysctl_get(PS_SYSCTL_SERVED, &served);
+  xpc_dictionary_set_uint64(reply, "requests", requests);
+  xpc_dictionary_set_int64(reply, "served", served);
+  char status[1536];
+  if (!sysctl_text(PS_SYSCTL_STATUS, status, sizeof status)) xpc_dictionary_set_string(reply, "policy", status);
+}
+
+static void handle(xpc_connection_t peer, xpc_object_t msg)
+{
+  if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY) return;
+  xpc_object_t reply = xpc_dictionary_create_reply(msg);
+  if (!reply) return;
+  const uid_t euid = xpc_connection_get_euid(peer);
+  enum ps_request_status st;
+  struct ps_request r = {PS_OP_NONE, -1, -1};
+  if (!ps_peer_allowed(euid, euid == 0 ? 1 : is_admin(euid))) {
+    st = PS_REQ_DENIED;
+    say("request from uid %u refused: not root or an administrator", (unsigned)euid);
+  } else {
+    st = ps_request_parse(xpc_dictionary_get_string(msg, "op"), xpc_dictionary_get_string(msg, "key"),
+                          xpc_dictionary_get_string(msg, "value"), &r);
+    if (st != PS_REQ_OK) say("request from uid %u refused: %s", (unsigned)euid, ps_status_text(st));
+  }
+  if (st == PS_REQ_OK && r.op == PS_OP_SET) {
+    enum ps_plist_state state;
+    int bad;
+    struct ps_settings s = load_settings(&state, &bad);   // the file's other values stay as they are
+    s.v[r.key] = r.value;
+    const int err = ps_plist_write(gPlist, &s);
+    if (err) {
+      xpc_dictionary_set_bool(reply, "ok", false);
+      xpc_dictionary_set_string(reply, "error", strerror(-err));
+      say("set %s=%s from uid %u: the plist could not be written (%s)", ps_key_names[r.key], ps_value_names[r.value], (unsigned)euid,
+          strerror(-err));
+      xpc_connection_send_message(peer, reply);
+      return;
+    }
+    say("set %s=%s from uid %u", ps_key_names[r.key], ps_value_names[r.value], (unsigned)euid);
+    apply("set");
+    watch_plist();   // a plist that did not exist before is watched now
+    notify_post(PS_NOTIFY_CHANGED);
+  }
+  if (st == PS_REQ_OK && r.op == PS_OP_GET && !gHaveSettings) apply("get");
+  xpc_dictionary_set_bool(reply, "ok", st == PS_REQ_OK);
+  if (st != PS_REQ_OK) xpc_dictionary_set_string(reply, "error", ps_status_text(st));
+  else fill_state(reply);
+  xpc_connection_send_message(peer, reply);
+}
+
+static void serve_xpc(void)
+{
+  xpc_connection_t listener = xpc_connection_create_mach_service(gService, gQ, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+  xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
+    if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
+    xpc_connection_set_target_queue((xpc_connection_t)peer, gQ);
+    xpc_connection_set_event_handler((xpc_connection_t)peer, ^(xpc_object_t msg) { handle((xpc_connection_t)peer, msg); });
+    xpc_connection_resume((xpc_connection_t)peer);
+  });
+  xpc_connection_resume(listener);
+}
+
+// -------------------------------------------------------------------------------------------------------------- command line
+static void print_settings(const struct ps_settings *s)
+{
+  for (int k = 0; k < PS_NKEYS; ++k) printf("%s=%s\n", ps_key_names[k], ps_value_names[s->v[k]]);
+}
+
+static int cmd_check(void)
+{
+  enum ps_plist_state state;
+  int bad;
+  const struct ps_settings s = load_settings(&state, &bad);
+  printf("plist=%s\n", state == PS_PLIST_ABSENT ? "absent (defaults)" : state == PS_PLIST_OK ? "present" : "unreadable (defaults)");
+  printf("plist_invalid_values=%d\n", bad);
+  print_settings(&s);
+  int mismatch = 0, absent = 0;
+  for (int k = 0; k < PS_NKEYS; ++k) {
+    int cur = -1;
+    const int err = sysctl_get(ps_sysctl_names[k], &cur);
+    const int want = ps_sysctl_value(&s, k);
+    if (err) printf("sysctl.%s=absent (errno %d) wants %d\n", ps_sysctl_names[k], err, want), ++absent;
+    else printf("sysctl.%s=%d wants %d%s\n", ps_sysctl_names[k], cur, want, cur == want ? "" : " MISMATCH"), mismatch += cur != want;
+  }
+  int served = -1;
+  uint32_t requests = 0;
+  const int e1 = sysctl_get(PS_SYSCTL_SERVED, &served);
+  if (!gRequestsFile) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPolicy"));
+    if (svc) {
+      gPolicyService = svc;
+      requests_read(&requests);
+    }
+    printf("pianopolicy_service=%s\n", svc ? "present" : "absent");
+  } else {
+    requests_read(&requests);
+  }
+  printf("display_sleep_requests=%u\ndisplay_sleep_served=%d\n", requests, e1 ? -1 : served);
+  char status[1536];
+  if (!sysctl_text(PS_SYSCTL_STATUS, status, sizeof status)) {
+    const char *c = strstr(status, "choices:");
+    printf("policy_status=%s", c ? c : status);
+    if (!c || c[strlen(c) - 1] != '\n') printf("\n");
+  }
+  printf("consistent=%s\n", !absent && !mismatch ? "yes" : "no");
+  return absent || mismatch ? 1 : 0;
+}
+
+static int cmd_set(const char *key, const char *value)
+{
+  if (geteuid() != 0
+#ifdef PIANO_PS_HOST_TEST
+      && !gSysctlDir
+#endif
+  ) {
+    fprintf(stderr, "--set needs root\n");
+    return 77;
+  }
+  struct ps_request r;
+  const enum ps_request_status st = ps_request_parse("set", key, value, &r);
+  if (st != PS_REQ_OK) {
+    fprintf(stderr, "%s\n", ps_status_text(st));
+    return 64;
+  }
+  enum ps_plist_state state;
+  int bad;
+  struct ps_settings s = load_settings(&state, &bad);
+  s.v[r.key] = r.value;
+  const int err = ps_plist_write(gPlist, &s);
+  if (err) {
+    fprintf(stderr, "the plist could not be written: %s\n", strerror(-err));
+    return 74;
+  }
+  apply("--set");
+  notify_post(PS_NOTIFY_CHANGED);   // the daemon watches the new plist and applies it (idempotent)
+  print_settings(&s);
+  return gKernelOk ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+#ifdef PIANO_PS_HOST_TEST
+  host_config();
+#endif
+  if (argc >= 2 && (!strcmp(argv[1], "--check") || !strcmp(argv[1], "--get") || !strcmp(argv[1], "--set"))) {
+    gCli = 1;
+    if (!strcmp(argv[1], "--check")) return cmd_check();
+    if (!strcmp(argv[1], "--get")) {
+      enum ps_plist_state state;
+      int bad;
+      const struct ps_settings s = load_settings(&state, &bad);
+      print_settings(&s);
+      return 0;
+    }
+    if (argc != 4) {
+      fprintf(stderr, "usage: piano-power-settings --set KEY VALUE (KEY: LidCloseOnBattery, LidCloseOnPower, PowerKeyShortPress; VALUE: sleep, displayOff)\n");
+      return 64;
+    }
+    return cmd_set(argv[2], argv[3]);
+  }
+  if (argc != 2 || strcmp(argv[1], "--run")) {
+    fprintf(stderr, "usage: piano-power-settings --run | --check | --get | --set KEY VALUE\n");
+    return 2;
+  }
+  openlog("piano-power-settings", LOG_PID, LOG_DAEMON);
+  signal(SIGTERM, SIG_IGN);
+  dispatch_source_t term = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+  dispatch_source_set_event_handler(term, ^{
+    say("stopped");
+    exit(0);
+  });
+  dispatch_resume(term);
+  gQ = dispatch_queue_create("com.unixnu.piano-power-settings", DISPATCH_QUEUE_SERIAL);
+  dispatch_async(gQ, ^{
+    say("start: plist %s, service %s", gPlist, gService);
+    apply("start");
+    watch_plist();
+    arm_retry();
+    start_requests();
+    serve_xpc();
+    int token;
+    const uint32_t nst = notify_register_dispatch(PS_NOTIFY_CHANGED, &token, gQ, ^(int t) {
+      (void)t;
+      say("change notification");
+      apply("change notification");
+      watch_plist();
+    });
+    if (nst != NOTIFY_STATUS_OK) say("notify_register_dispatch failed (%u)", nst);
+  });
+  dispatch_main();
+}

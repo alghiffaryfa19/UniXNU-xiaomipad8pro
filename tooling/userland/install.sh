@@ -22,7 +22,8 @@
 #   - A missing directory is made one level at a time, every level 0755 root:wheel (install -d -m 755 a/b/c sets c only; a and b took the
 #     caller's umask: the layer apply runs with 077, which left v13.1y7's PianoMicNS.driver/ at 0700 and the HAL plug-in unreadable for
 #     coreaudiod's driver service). Every directory of a plugin bundle (/Library/GPUBundles/<x>.bundle/..., /Library/Audio/Plug-Ins/HAL/
-#     <x>.driver/...: from the bundle root down to the file) is made 0755 root:wheel when it is not, also on an unchanged file;
+#     <x>.driver/..., /Library/PreferencePanes/<x>.prefPane/..., /Applications/PianoTabletSettings.app/...: from the bundle root down to the
+#     file) is made 0755 root:wheel when it is not, also on an unchanged file;
 #     --check reports such a directory.
 #   - A file this installer put in place earlier (the receipt) that the manifest no longer lists is removed, its job booted out,
 #     when it is unchanged since; anything else is left alone.
@@ -136,11 +137,11 @@ mkdirs() {
 
 # bundle_dirs DEST: the directories of DEST's plugin bundle, from DEST's parent up to the bundle root (none outside a bundle)
 bundle_dirs() {
-  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*) ;; *) return 0 ;; esac
+  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Library/PreferencePanes/*.prefPane/*|/Applications/PianoTabletSettings.app/*) ;; *) return 0 ;; esac
   bd=$(dirname "$1")
   while [ "$bd" != / ]; do
     echo "$bd"
-    case "${bd##*/}" in *.bundle|*.driver) return 0 ;; esac
+    case "${bd##*/}" in *.bundle|*.driver|*.prefPane|PianoTabletSettings.app) return 0 ;; esac
     bd=$(dirname "$bd")
   done
 }

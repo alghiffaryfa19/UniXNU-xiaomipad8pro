@@ -339,6 +339,71 @@ dest = "/Library/LaunchDaemons/com.unixnu.piano-keepawake.plist"
 mode = "0644"
 
 [[unit]]
+name = "piano-power-settings"
+about = "the cover and power-button choices (docs/policy.md section 13): cover close on battery (sleep | display off), cover close on power (display off | sleep), power button short press (display off and lock | sleep), stored in /Library/Preferences/com.unixnu.piano.plist and applied to PianoPolicy's live sysctls (machdep.piano_policy_lid_sleep_batt / _lid_sleep_ac / _powerkey_action); serves the power key's display-off request (pmset displaysleepnow, written back to machdep.piano_policy_display_sleep_served) and the Mach service com.unixnu.piano.power-settings (root or admin peers) that the settings pane writes through; without PianoPolicy's 2026-11-29 sysctls it only retries once a minute"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-power-settings/piano-power-settings.c"
+build = "cc"
+inputs = ["tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-power-settings/PowerSettingsPlist.h"]
+arch = "arm64"
+frameworks = ["IOKit", "CoreFoundation"]
+dest = "/usr/local/libexec/piano-power-settings"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-power-settings/com.unixnu.piano-power-settings.plist"
+build = "copy"
+dest = "/Library/LaunchDaemons/com.unixnu.piano-power-settings.plist"
+mode = "0644"
+
+[[unit]]
+name = "piano-tablet-settings-pane"
+about = "System Settings > Cover & Power Button: a legacy preference pane (PianoTablet.prefPane, ad hoc signed, its Mach-O in the trust cache) with the three choices of piano-power-settings; it only sends requests to that daemon's Mach service. If 27.3 does not host legacy panes, the same view is the small app of unit piano-tablet-settings-app"
+default_on = true
+
+[[unit.file]]
+sources = ["tooling/native/piano-power-settings/pane/PianoTabletPane.m", "tooling/native/piano-power-settings/pane/PianoSettingsController.m"]
+build = "cc"
+inputs = ["tooling/native/piano-power-settings/pane/PianoSettingsController.h", "tooling/native/piano-power-settings/pane/PaneModel.h",
+          "tooling/native/piano-power-settings/PowerSettingsClient.h", "tooling/native/piano-power-settings/PowerSettingsModel.h"]
+arch = "arm64"
+cflags = ["-fobjc-arc", "-bundle"]
+frameworks = ["Cocoa", "PreferencePanes"]
+dest = "/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-power-settings/pane/Info.plist"
+build = "copy"
+dest = "/Library/PreferencePanes/PianoTablet.prefPane/Contents/Info.plist"
+mode = "0644"
+
+[[unit]]
+name = "piano-tablet-settings-app"
+about = "the fallback of piano-tablet-settings-pane: the same view as an app (PianoTabletSettings.app); not staged until a tablet check shows that 27.3 System Settings does not host the pane (docs/policy.md section 13)"
+default_on = true
+status = "planned"
+
+[[unit.file]]
+sources = ["tooling/native/piano-power-settings/pane/PianoTabletApp.m", "tooling/native/piano-power-settings/pane/PianoSettingsController.m"]
+build = "cc"
+inputs = ["tooling/native/piano-power-settings/pane/PianoSettingsController.h", "tooling/native/piano-power-settings/pane/PaneModel.h",
+          "tooling/native/piano-power-settings/PowerSettingsClient.h", "tooling/native/piano-power-settings/PowerSettingsModel.h"]
+arch = "arm64"
+cflags = ["-fobjc-arc"]
+frameworks = ["Cocoa"]
+dest = "/Applications/PianoTabletSettings.app/Contents/MacOS/PianoTabletSettings"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-power-settings/pane/Info-app.plist"
+build = "copy"
+dest = "/Applications/PianoTabletSettings.app/Contents/Info.plist"
+mode = "0644"
+
+[[unit]]
 name = "piano-keyboard-type"
 about = "the keyboard cover, the touch screen and the USB debug keyboard known to loginwindow as ANSI (missing keys of /Library/Preferences/com.apple.keyboardtype.plist only), so a Data store without them never opens Keyboard Setup Assistant (2026-11-21)"
 default_on = true
