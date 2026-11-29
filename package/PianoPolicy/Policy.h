@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoPolicy's portable part: the laptop-class policy of piano (cover, keyboard, power key, power profile) as a pure state machine,
 // host-tested (tests/policy_host.cpp). PianoPolicy.cpp gathers the inputs from the other drivers' published state and carries out
 // the actions; docs/policy.md is the page (signals, the table, what each driver adds).
@@ -12,11 +12,18 @@
 // The rules (Ubuntu's, docs/ubuntu-history/device.md 2.2-2.3 and kernel.md 2.3/2.9, as behaviour):
 //   cover closed on battery          -> system sleep, only with system sleep on, the cover-open wake armed (piano-sleep-wake bit 2)
 //                                       and the cover seen open since boot; else, and on external power, lock only (no sleep)
+//                                       (2026-11-29, piano-power-settings: machdep.piano_policy_lid_sleep_batt=0 makes the battery
+//                                       close lock only too, "display off"; machdep.piano_policy_lid_sleep_ac=1 makes the AC one sleep)
 //   cover opened                     -> clamshell open and a user-active request (the display wakes; from a suspend 0062 wakes)
 //   keyboard status (gpio95) rising  -> display wake, only while the display is off, the cover open and attached, and the display
 //                                       has been off for the hold-off (1 s); never gpio97 (not an input here at all)
+//   AMD motion (PianoSensors'        -> display wake (a user-active request), only while the display is off and the cover detached;
+//   "piano-policy-motion-wake")         PianoSensors arms and rate-limits the stream behind piano-sensors-amd=1
 //   power key short press            -> display on (or not known): sleep now; display off: display wake; no system sleep, a long
 //                                       press, level 1: macOS's own power key (PianoInput's HID usage, as today)
+//                                       (2026-11-29: with machdep.piano_policy_powerkey_action=1 a press with the display on asks
+//                                       userland for a display sleep instead (Kind::displaySleep), and sleeps the system if the display
+//                                       is still on after kDisplayFallbackMs; a press with the cover closed does nothing)
 //   Low Power Mode or not on AC      -> Power Saver (PianoThermal's battery caps, the GPU ceiling); on AC without it -> Balanced
 //   piano-policy-profile=2 (2026-11-22, the owner: Low Power Mode is the ONE performance switch): Low Power Mode -> Power Saver,
 //                                       without it Balanced on battery too (PianoThermal's profile 2; no GPU ceiling)
@@ -37,7 +44,7 @@ enum class Screen : uint8_t { unknown, on, off };
 enum class Profile : uint8_t { saver, balanced, performance };
 enum class Close : uint8_t { none, sleep, lock };        // what closing the cover does (none: the cover part is off)
 enum class Thermal : int8_t { unknown = -1, normal = 0, warm = 1, passive = 2, critical = 3 };   // PianoThermal's Policy.h State
-enum class Key : uint8_t { passThrough, sleep, wakeDisplay };   // the power key's short press
+enum class Key : uint8_t { passThrough, sleep, wakeDisplay, displayOff, ignored };   // the power key's short press
 
 // k27 0062's wake sources (piano-sleep-wake).
 constexpr uint32_t kWakePowerKey = 1, kWakeLid = 2, kWakeUsb = 4, kWakeVolumeDown = 8, kWakeKeyboard = 16;
@@ -45,6 +52,8 @@ constexpr uint32_t kWakePowerKey = 1, kWakeLid = 2, kWakeUsb = 4, kWakeVolumeDow
 // IOPMrootDomain::receivePowerNotification messages (IOKit/pwr_mgt/IOPM.h, IOPMPrivate.h; PianoPolicy.cpp checks the values).
 constexpr uint32_t kSleepNow = 1u << 0, kClamshellClosed = 1u << 4, kDisableClamshell = 1u << 6, kEnableClamshell = 1u << 7,
                    kClamshellOpened = 1u << 10, kSetValue = 1u << 16, kSetAcAdaptorConnected = 1u << 18;
+// k27 0064: this demand sleep expires with the lid close, just like a battery clamshell sleep.
+constexpr uint32_t kLidSleepNow = kSleepNow | (1u << 19);
 
 // PianoThermal's profile call ("piano-thermal-profile", docs/policy.md 5.2): 0 by the power source (as today), 1 Power Saver,
 // 2 Balanced, 3 High Power (Energy Mode, docs/policy.md 12); PianoThermal publishes the highest mode it takes as
@@ -52,6 +61,8 @@ constexpr uint32_t kSleepNow = 1u << 0, kClamshellClosed = 1u << 4, kDisableClam
 constexpr uint32_t kThermalAuto = 0, kThermalSaver = 1, kThermalBalanced = 2, kThermalPerformance = 3;
 constexpr const char *kThermalProfilesKey = "piano-thermal-profiles";
 inline uint32_t thermalProfiles(int property) { return property >= 0 ? uint32_t(property) : kThermalBalanced; }
+// machdep.piano_policy_energy accepts both powerd flags in one update. The individual sysctls address the same bits.
+constexpr uint32_t kEnergyLow = 1u << 0, kEnergyHigh = 1u << 1, kEnergyMask = kEnergyLow | kEnergyHigh;
 // PianoA830's ceiling slots (docs/policy.md 5.3, package/PianoA830/board/PianoGpuCeiling.h): a PianoA830 that publishes
 // piano-gpu-ceiling-clients >= 2 keeps one slot per caller and runs the GPU at the lowest; the power profile's is client 1, so
 // PianoThermal's passive ceiling (client 0) stays in force whatever is written here: no breadcrumb read, no tick, no put-back.
@@ -65,11 +76,16 @@ constexpr const char *kDisplayMessagesKey = "piano-display-power-messages";
 inline bool displayEvents(bool marked, uint32_t messagesSeen) { return marked || messagesSeen > 0; }
 // Thresholds of the power key (PianoInput measures the press).
 constexpr uint32_t kLongPressMs = 1500;
+// A power-key display-sleep request that the display has not followed within this long becomes a system sleep (a dead
+// piano-power-settings never leaves the key doing nothing).
+constexpr uint32_t kDisplayFallbackMs = 2000;
 
 struct Config {
   bool act = false;              // piano-policy=2 (1: decisions logged, nothing sent)
   bool lid = false;              // piano-policy-lid=1: act on the cover (only once the hall polarity is verified)
   bool lidSleepAC = false;       // opted-in demand sleep on a real AC close; never falsify AC or clear powerd masks
+  bool lidSleepBattery = true;   // piano-policy-lid-sleep-batt (default 1): a battery close sleeps; 0: lock only (display off)
+  bool powerKeyDisplayOff = false;   // piano-policy-powerkey-action=1: a short press turns the display off instead of sleeping
   bool lidConflict = false;      // piano-keyboard-lid != 0: PianoKeyboard already tells IOPMrootDomain the clamshell
   bool profile = true;           // piano-policy-profile (0: no PianoThermal profile, no GPU ceiling)
   bool lpmOnly = false;          // piano-policy-profile=2: Low Power Mode is the only switch (Balanced on battery without it)
@@ -85,19 +101,30 @@ struct Config {
 
 struct Inputs {
   Lid lid = Lid::unknown;        // PianoKeyboard piano-keyboard-hall (1 open, 0 closed); unknown without the service or the hall
+  uint32_t lidOpens = 0;          // accepted Hall opens, including those followed by a close before this worker pass
   bool attached = false;         // piano-keyboard-attached
   Power power = Power::unknown;  // IOPMPowerSource ExternalConnected
   Screen screen = Screen::unknown;   // NativeGopDisplay piano-display-power (always since 2026-11-11; before: piano-backlight=2)
   bool displayEvents = false;    // the display found messages each change of it (its piano-display-power-messages, or one seen)
+  uint32_t displayChanges = 0;    // includes transitions that coalesce before a worker turn
+  bool thermalEvents = false;    // PianoThermal messaged a state change or a report (2026-12-01: no 5 s GPU tick while it does)
   bool lpm = false;              // machdep.piano_policy_lpm
   bool hpm = false;              // machdep.piano_policy_hpm (macOS High Power Mode; Energy Mode step E2)
   uint32_t thermalProfiles = kThermalBalanced;   // PianoThermal's piano-thermal-profiles: the highest profile mode it takes
   bool lidSleepArmed = true;    // explicit runtime safety gate while physical polarity awaits observation
   int lidSleepAC = -1;           // machdep.piano_policy_lid_sleep_ac (root writes 0/1): the AC opt-in now; -1: Config's (boot arg)
+  int lidSleepBattery = -1;      // machdep.piano_policy_lid_sleep_batt (0/1): a battery close sleeps (1) or only locks (0); -1: Config's
+  int powerKeyAction = -1;       // machdep.piano_policy_powerkey_action (0 sleep, 1 display off); -1: Config's
   bool sleepOn = false;          // machdep.piano_sleep begins with "on" (k27 0062 and piano-sleep=1)
   uint32_t wakeMask = 0;         // its "wake mask"
   Thermal thermal = Thermal::unknown;   // PianoThermal's piano_thermal_state (with thermalOwnsGpu, only while the slot is shared)
   uint32_t gpuClients = 0;       // PianoA830's piano-gpu-ceiling-clients (0: no PianoA830 seen yet, or one without the slots)
+
+  void setEnergyFlags(uint32_t flags)
+  {
+    lpm = (flags & kEnergyLow) != 0;
+    hpm = (flags & kEnergyHigh) != 0;
+  }
 };
 
 // What one set of inputs means (no history but whether the cover was ever seen open).
@@ -113,6 +140,15 @@ struct View {
 
 // The AC lid demand-sleep opt-in in force: the runtime switch when it was read, else the boot argument's.
 inline bool lidSleepAC(const Config &c, const Inputs &in) { return in.lidSleepAC < 0 ? c.lidSleepAC : in.lidSleepAC != 0; }
+// The same for the battery close (default: sleep, as before the setting existed) and the power key's short press.
+inline bool lidSleepBattery(const Config &c, const Inputs &in)
+{
+  return in.lidSleepBattery < 0 ? c.lidSleepBattery : in.lidSleepBattery != 0;
+}
+inline bool powerKeyDisplayOff(const Config &c, const Inputs &in)
+{
+  return in.powerKeyAction < 0 ? c.powerKeyDisplayOff : in.powerKeyAction != 0;
+}
 
 inline View view(const Config &c, const Inputs &in, bool seenOpen)
 {
@@ -127,6 +163,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
     v.close = Close::lock;
     if (in.power == Power::external && !lidSleepAC(c, in)) v.closeWhy = "on external power: lock only";
     else if (in.power == Power::unknown) v.closeWhy = "power source unknown (piano-power-ps=1 publishes it): lock only";
+    else if (in.power == Power::battery && !lidSleepBattery(c, in)) v.closeWhy = "on battery: display off only (piano-power-settings)";
     else if (!in.lidSleepArmed) v.closeWhy = "lid sleep not armed: physical observation pending";
     else if (!in.sleepOn) v.closeWhy = "no system sleep (k27 0062 with piano-sleep=1): lock only";
     else if (!(in.wakeMask & kWakeLid)) v.closeWhy = "the cover-open wake is not armed (piano-sleep-wake lacks 2): lock only";
@@ -161,10 +198,10 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
   return v;
 }
 
-enum class Kind : uint8_t { root, userActive, thermalProfile, gpuCeiling };
+enum class Kind : uint8_t { root, userActive, thermalProfile, gpuCeiling, displaySleep };
 struct Action {
   Kind kind;
-  uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: unused
+  uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive, displaySleep: unused
   const char *why;
   uint32_t client;     // gpuCeiling: PianoA830's slot (kGpuClientShared: param2 null, kGpuClientPolicy: its own)
 };
@@ -197,11 +234,12 @@ class Engine {
   Actions step(const Inputs &in, uint64_t nowMs)
   {
     Actions out;
-    if (in.lid == Lid::open) seenOpen_ = true;
-    if (in.screen != screen_) {
+    if (in.lid == Lid::open || in.lidOpens != lidOpens_) seenOpen_ = true;
+    if (in.screen != screen_ || in.displayChanges != displayChanges_) {
       if (in.screen == Screen::off) screenOffMs_ = nowMs;
-      else keyboardWoke_ = false;
+      keyboardWoke_ = false;
       screen_ = in.screen;
+      displayChanges_ = in.displayChanges;
     }
     const View v = view(c_, in, seenOpen_);
     if (pianopolicy::gpuOwnSlot(in.gpuClients)) ownSlotSeen();
@@ -212,11 +250,13 @@ class Engine {
     }
     if (v.close != Close::none) {
       // Report a reopening before anything can re-evaluate the previously closed clamshell.
-      if (lid_ == 1 && in.lid == Lid::open) {
+      if (lid_ == 1 && (in.lid == Lid::open || in.lidOpens != lidOpens_)) {
         out.add(Kind::root, kClamshellOpened, "cover open");
-        out.add(Kind::userActive, 0, "cover open");
+        if (in.lid == Lid::open) out.add(Kind::userActive, 0, "cover open");
         lid_ = 0;
+        acDemand_ = false;
       }
+      lidOpens_ = in.lidOpens;
       // Disable before reporting AC connected, and report AC disconnected before enabling sleep.
       if (in.power != Power::unknown) {
         const int ac = in.power == Power::external ? 1 : 0;
@@ -238,7 +278,7 @@ class Engine {
     // AC desktop/clamshell masks are owned by powerd. Use the explicit demand
     // request once per eligible closed epoch, after mirroring the real lid/AC.
     const bool demand = lidSleepAC(c_, in) && v.close == Close::sleep && in.power == Power::external && in.lid == Lid::closed;
-    if (demand && !acDemand_) out.add(Kind::root, kSleepNow, "AC lid demand-sleep opted in");
+    if (demand && !acDemand_) out.add(Kind::root, kLidSleepNow, "AC lid demand-sleep opted in");
     acDemand_ = demand;
     if (c_.profile) {
       const bool high = !in.lpm && in.hpm && in.thermalProfiles >= kThermalPerformance;
@@ -283,35 +323,104 @@ class Engine {
     if (r == Result::taken) gpuWritten_ = khz;
   }
 
-  // The power key's short press (PianoInput's "piano-policy-power-key"): sleep now with the display on (or not known), a display
-  // wake with it off; without system sleep, or at level 1, or for a long press, macOS's own power key (PianoInput's HID usage).
-  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why) const
+  // A short press that starts or ends with the display off requests a display wake. An already visible display takes a sleep
+  // request, or (powerKeyDisplayOff) a display-sleep request to userland that displayCheck turns into a sleep request when the
+  // display stays on. With the cover closed a short press does nothing: a Mac's key under a closed lid is ignored, and a display
+  // wake there would light the panel under the cover. Without system sleep, at level 1, or for a long press, macOS gets the HID usage.
+  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why, bool startedDark = false) const
   {
     if (!c_.act) return *why = "piano-policy=1: decisions only", Key::passThrough;
     if (!c_.powerKey) return *why = "piano-policy-powerkey=0", Key::passThrough;
     if (heldMs >= kLongPressMs) return *why = "a long press is macOS's", Key::passThrough;
     if (!in.sleepOn) return *why = "no system sleep: macOS's own power key", Key::passThrough;
-    if (in.screen == Screen::off) {
+    if (in.lid == Lid::closed) return *why = "the cover is closed: the press is ignored", Key::ignored;
+    if (startedDark || in.screen == Screen::off) {
       out.add(Kind::userActive, 0, "power key");
-      return *why = "the display is off: wake it", Key::wakeDisplay;
+      return *why = startedDark ? "the press started with the display off: request display wake" : "the display is off: wake it",
+             Key::wakeDisplay;
+    }
+    if (powerKeyDisplayOff(c_, in)) {
+      out.add(Kind::displaySleep, 0, "power key");
+      return *why = in.screen == Screen::on ? "the display is on: display off requested" : "display state unknown: display off requested",
+             Key::displayOff;
     }
     out.add(Kind::root, kSleepNow, "power key");
     return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
   }
 
+  // The shell carried out a displaySleep action (the counter property is bumped and userland told): the request is
+  // pending until the display follows. A second request while one is pending keeps the first's time.
+  void displayRequested(uint64_t nowMs, uint32_t displayChanges)
+  {
+    ++displayRequests_;
+    if (displayPending_) return;
+    displayPending_ = true;
+    displayAtMs_ = nowMs;
+    displayReqChanges_ = displayChanges;
+  }
+  // Every worker turn: a pending request ends when the display went off (or changed: its change count moved), the cover closed
+  // (the cover's rule has the display now), or fails after kDisplayFallbackMs with the display still on: a system sleep instead.
+  // Returns true when it asked for that sleep.
+  bool displayCheck(const Inputs &in, uint64_t nowMs, Actions &out)
+  {
+    if (!displayPending_) return false;
+    if (in.screen == Screen::off || in.displayChanges != displayReqChanges_ || in.lid == Lid::closed) {
+      displayPending_ = false;
+      ++displayServed_;
+      return false;
+    }
+    if (nowMs < displayAtMs_ || nowMs - displayAtMs_ < kDisplayFallbackMs) return false;
+    displayPending_ = false;
+    ++displayFellBack_;
+    out.add(Kind::root, kSleepNow, "display-off request not served: sleep instead");
+    return true;
+  }
+  // Ms until displayCheck must run again (0: nothing pending).
+  uint32_t displayDeadlineMs(uint64_t nowMs) const
+  {
+    if (!displayPending_) return 0;
+    if (nowMs < displayAtMs_) return kDisplayFallbackMs;
+    const uint64_t left = nowMs - displayAtMs_ >= kDisplayFallbackMs ? 1 : kDisplayFallbackMs - (nowMs - displayAtMs_);
+    return uint32_t(left);
+  }
+  bool displayPending() const { return displayPending_; }
+  uint32_t displayRequests() const { return displayRequests_; }
+  uint32_t displayFollowed() const { return displayServed_; }   // requests the display followed in time (the daemon's own count is the sysctl's)
+  uint32_t displayFellBack() const { return displayFellBack_; }
+
+  // Also used before PianoKeyboard unblanks the MCU and drains HID reports.
+  bool keyboardHoldoffPassed(const Inputs &in, uint64_t nowMs) const
+  {
+    return screen_ == Screen::off && in.displayChanges == displayChanges_ &&
+           nowMs >= screenOffMs_ && nowMs - screenOffMs_ >= c_.holdoffMs;
+  }
+
   // gpio95 went high (PianoKeyboard's piano-keyboard-status 0 -> 1). One display wake per display-off period.
-  bool keyboardRise(const Inputs &in, uint64_t nowMs, Actions &out, const char **why)
+  bool keyboardRise(const Inputs &in, uint64_t nowMs, Actions &out, const char **why, uint32_t statusDisplayChanges = 0)
   {
     const View v = view(c_, in, seenOpen_);
     if (!c_.keyboard) return *why = "piano-policy-kbd=0", false;
     if (in.screen != Screen::off) return *why = in.screen == Screen::on ? "the display is on" : "display state unknown", false;
+    if (statusDisplayChanges != in.displayChanges) return *why = "rise was in an earlier display state", false;
     if (in.lid != Lid::open) return *why = in.lid == Lid::closed ? "the cover is closed" : "no hall reading", false;
     if (!v.keyboardWake) return *why = "no cover attached", false;
-    if (screen_ != Screen::off || nowMs - screenOffMs_ < c_.holdoffMs) return *why = "within the hold-off after the display went off", false;
+    if (!keyboardHoldoffPassed(in, nowMs)) return *why = "within the hold-off after the display went off", false;
     if (keyboardWoke_) return *why = "a wake was already asked for", false;
     keyboardWoke_ = true;
     out.add(Kind::userActive, 0, "keyboard");
     return *why = "display off, cover open: wake the display", true;
+  }
+
+  // The ADSP's motion detector reported a moving state (PianoSensors' "piano-policy-motion-wake"; PianoSensors arms it only while
+  // awake with its own display off and cover detached, and rate-limits its calls). The rules re-checked here, on this driver's own
+  // reading of the inputs: the display off and no cover attached, else no wake.
+  bool motionWake(const Inputs &in, Actions &out, const char **why)
+  {
+    if (!c_.act) return *why = "piano-policy=1: decisions only", false;
+    if (in.screen != Screen::off) return *why = in.screen == Screen::on ? "the display is on" : "display state unknown", false;
+    if (in.attached) return *why = "the cover is attached", false;
+    out.add(Kind::userActive, 0, "motion");
+    return *why = "display off, cover detached: wake the display", true;
   }
 
   // How often the shell must look again without an event, in ms (0: no tick), and why. The display state while a keyboard wake
@@ -319,14 +428,16 @@ class Engine {
   // piano-display-power-messages and no message seen) or piano-policy-display-tick=1 asks for the old tick: the hold-off is then timed from the turn that first saw the display off, so it is between holdoffMs and holdoffMs + kTickMs.
   // With the messages the display's change is an event itself: the hold-off is timed from the change, no tick. PianoThermal's
   // state while a GPU ceiling of ours sits in the slot it shares (PianoThermal clears the slot when it leaves passive: ours is
-  // written again within kTickMs); with our own slot the GPU needs no tick.
+  // written again within kTickMs); with our own slot the GPU needs no tick — and, since 2026-12-01, PianoThermal's state-change
+  // and report messages (K11 rank 9) end this tick too: its event re-writes ours at once, kTickMs stays the fallback of a
+  // PianoThermal that sends none (an older KC).
   static constexpr uint32_t kTickMs = 5000;
   enum class Tick : uint8_t { none, displayPoll, gpuShared };
   Tick tickWhy(const Inputs &in) const
   {
     if (c_.keyboard && in.attached && in.lid == Lid::open && in.screen != Screen::unknown && (c_.displayTick || !in.displayEvents))
       return Tick::displayPoll;
-    if (c_.profile && c_.thermalOwnsGpu && !ownSlot_ && (gpuWritten_ || gpuHeld_)) return Tick::gpuShared;
+    if (c_.profile && c_.thermalOwnsGpu && !ownSlot_ && (gpuWritten_ || gpuHeld_) && !in.thermalEvents) return Tick::gpuShared;
     return Tick::none;
   }
   uint32_t tickMs(const Inputs &in) const { return tickWhy(in) == Tick::none ? 0 : kTickMs; }
@@ -363,6 +474,7 @@ class Engine {
   Config c_;
   bool acDemand_ = false;
   bool seenOpen_ = false;
+  uint32_t lidOpens_ = 0;
   int ac_ = -1, clamshell_ = -1, lid_ = -1;    // what IOPMrootDomain was told (-1 nothing yet)
   uint32_t profileSent_ = kThermalAuto;         // PianoThermal starts by the power source
   bool profileUnsupported_ = false;
@@ -370,8 +482,13 @@ class Engine {
   bool gpuHeld_ = false;
   bool ownSlot_ = false;                        // PianoA830's slot 1 is ours (kGpuClientPolicy)
   Screen screen_ = Screen::unknown;
+  uint32_t displayChanges_ = 0;
   uint64_t screenOffMs_ = 0;
   bool keyboardWoke_ = false;
+  bool displayPending_ = false;                 // a displaySleep request waits for the display (displayCheck)
+  uint64_t displayAtMs_ = 0;
+  uint32_t displayReqChanges_ = 0;
+  uint32_t displayRequests_ = 0, displayServed_ = 0, displayFellBack_ = 0;
 };
 
 // machdep.piano_sleep (k27 0062: "on; state 1, poll 100 ms, wake mask 0x13, ..."; "off; ..." without piano-sleep=1; absent before
@@ -433,6 +550,7 @@ inline SleepSource resolveSleep(int err, const char *s, uint32_t argSleep, uint3
 inline const char *lidName(Lid l) { return l == Lid::open ? "open" : l == Lid::closed ? "closed" : "unknown"; }
 inline const char *powerName(Power p) { return p == Power::external ? "external power" : p == Power::battery ? "battery" : "unknown"; }
 inline const char *screenName(Screen s) { return s == Screen::on ? "on" : s == Screen::off ? "off" : "unknown"; }
+inline const char *sleepChoiceName(bool sleep) { return sleep ? "sleep" : "display off"; }
 inline const char *closeName(Close c) { return c == Close::sleep ? "sleep" : c == Close::lock ? "lock" : "none"; }
 inline const char *profileName(Profile p)
 {
@@ -445,7 +563,8 @@ inline const char *thermalName(Thermal t)
 inline const char *rootName(uint32_t m)
 {
   switch (m) {
-    case kSleepNow: return "kIOPMSleepNow";
+    case kSleepNow:
+    case kLidSleepNow: return "kIOPMSleepNow";
     case kClamshellClosed: return "kIOPMClamshellClosed";
     case kClamshellOpened: return "kIOPMClamshellOpened";
     case kDisableClamshell: return "kIOPMDisableClamshell";

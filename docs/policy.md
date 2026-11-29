@@ -108,6 +108,7 @@ require the password immediately). `piano-backlight-lid=1` (PianoBacklight) cuts
 | cover opens (awake) | → open | any | any | – | clamshell open + user active: the display wakes |
 | cover opens (suspended) | → open | – | – | bit 2 | 0062 wakes (`piano.lid`), then as above |
 | gpio95 rises | open, attached | any | off ≥ 1 s | – | user active (display wake), once per display-off period; closed, detached, display on or unknown: ignored |
+| AMD motion (PianoSensors' `piano-policy-motion-wake`) | detached | any | off | on | user active: the display wakes (raise to wake; PianoSensors arms and rate-limits the stream behind `piano-sensors-amd=1`, one call per 3 s at most; display on or unknown, or the cover attached: ignored) |
 | gpio95 rises (suspended) | open at entry, attached | – | – | bit 16 | 0062 wakes (`piano.keyboard`); the latch is PianoKeyboard's (§5.4) |
 | gpio97 | – | – | – | – | never a wake source (PianoPolicy does not read it; 0062 never arms it) |
 | power key, short | any | any | on or unknown | on | sleep now (`kIOPMSleepNow`) |
@@ -131,7 +132,9 @@ require the password immediately). `piano-backlight-lid=1` (PianoBacklight) cuts
   display sends no messages (a NativeGopDisplay without `piano-display-power-messages` from which no message was seen yet: an older
   KC; logged once: `keyboard wake: NativeGopDisplay sends no display-power messages ...`; the hold-off is then between 1 and 6 s),
   or with `piano-policy-display-tick=1` (the old behaviour), or, with a PianoA830 that has no ceiling slots, while our GPU ceiling
-  shares PianoThermal's slot (its breadcrumb has no message). `Engine::tickWhy` names the reason; `machdep.piano_policy` ends with
+  shares PianoThermal's slot and PianoThermal sends no messages (since 2026-12-01, K11 rank 9, its state changes and reports
+  message `kIOMessageServicePropertyChange` to registered interest: the ceiling is re-written at once and the tick goes — the 5 s
+  stays the fallback of a PianoThermal from before it). `Engine::tickWhy` names the reason; `machdep.piano_policy` ends with
   `display messages N (events|polled), tick T ms`. A NativeGopDisplay with the property replaces one without it (D6's second
   instance shares the class and publishes no display power).
 - **Level 1** logs every decision as "would send"; the platform functions answer kIOReturnUnsupported (PianoInput and PianoKeyboard
@@ -144,8 +147,10 @@ require the password immediately). `piano-backlight-lid=1` (PianoBacklight) cuts
   protection ceiling and PianoPolicy's Energy Mode ceiling (§5.3).
 - **The agent** (`tooling/native/piano-policy-agent/piano-policy-agent.sh`, root): one `notifyutil -w` on
   `com.apple.system.lowpowermode`, `com.apple.system.highpowermode`, `com.apple.system.powermanagement.clamshellstate` and the
-  names of §4.1. Either Energy Mode notification refreshes both kernel flags. The flags accept 0 or 1, and Low Power wins when
-  both are set during a transition. The agent calls `pmset displaysleepnow` only when the root domain reports
+  names of §4.1. The agent takes its initial snapshot after subscribing and refreshes it on mode and source notifications.
+  Two matching reads with valid 0/1 flags are mirrored in one `machdep.piano_policy_energy` write. Low Power wins when both flags
+  are set. On a failed read or write the agent retries, then checks again on subsequent source, mode, session or tick events.
+  The agent calls `pmset displaysleepnow` only when the root domain reports
   `AppleClamshellState` Yes and `AppleClamshellCausesSleep` No. The agent is event-driven.
   Installed by the userland pipeline (`configs/userland.toml`, `docs/userland.md`): `/usr/local/libexec/piano-policy-agent` and
   the LaunchDaemon `com.unixnu.piano-policy-agent.plist`, on in the installed profile, through the Data seed's boot job (a new
@@ -198,8 +203,10 @@ wallpaper agent. Both are undone at every start of the unit, so a reboot or a cr
   (`/usr/local/share/piano/wallpaper/Index.plist`: the system's stock picture); `launchctl kickstart -k
   gui/UID/com.apple.wallpaper.agent` makes the agent read it. On external power the copy goes back, unless the user chose
   another wallpaper meanwhile (then the user's stays). A still choice is never touched.
-- **Spotlight** (`spotlight`, on). Each of `/` and `/System/Volumes/Data` whose `mdutil -s` says indexing is enabled gets
-  `mdutil -i off`; exactly those get `mdutil -i on` back. A volume found disabled stays disabled (on 2026-11-29 `/` was).
+- **Spotlight** (`spotlight`, on). The saver pauses indexing on `/System/Volumes/Data` if it was enabled and
+  restores it on external power. Old `spotlight.volumes` entries for `/` are discarded. The boot-volume
+  index serves `/System/Applications` throughout a battery session. The saver can also finish deferred
+  initialization of Data. If `/` still needs initialization, `piano-spotlight-index` handles it on its next AC run.
 - **Other daemons** (`defer`, on, list empty). A process named in `battery-saver/defer` gets `taskpolicy -b -p` (and `-B` back,
   only while that pid is still that process). The file is absent by default: dasd defers the background tasks of
   photoanalysisd, mediaanalysisd, suggestd, bird and the update checks on battery by itself (4.1); a name goes in only with a
@@ -209,8 +216,9 @@ wallpaper agent. Both are undone at every start of the unit, so a reboot or a cr
   battery's actions on any source: the measurement's A/B).
 - **State.** `/private/var/db/piano-userland/battery-saver/`: `state`, `log`, the saved wallpaper choice, `spotlight.volumes`,
   `deferred.pids`.
-- Tests: `tooling/native/piano-battery-saver/test-piano-battery-saver.py` (the real script under sh and dash on stub tools: 16
-  cases, among them no pmset/sysctl write, no launchd override, mdutil only as `-s` / `-i`).
+- Tests: `tooling/native/piano-battery-saver/test-piano-battery-saver.py` (the real script under sh and dash on stub tools: 18
+  cases, among them no pmset/sysctl write, no launchd override, mdutil only as `-s` / `-i`, and the deferred-init marker
+  finished on external power).
 - Open (tablet): whether the 27.3 wallpaper agent shows the replaced store after the kickstart, and what `mdutil -i on` re-scans.
 
 ### 5. What the other drivers must add (their owners; nothing here changes their packages)
@@ -293,13 +301,15 @@ implement the cover-open-only and keyboard-only-when-open rules.
 | `piano-policy-kbd-holdoff=MS` | 1000 | the display off at least this long before gpio95 counts (0..10000) |
 | `piano-policy-lpm=1` | 0 | Low Power Mode on from boot (`machdep.piano_policy_lpm` starts at 1; writing 0 turns it off): a test's switch, for an unattended run with the Mac's cable (external power) |
 | `piano-policy-display-tick=1` | 0 | the 5 s display tick of before 2026-11-12 while a keyboard wake could come, even with NativeGopDisplay's messages (the A/B switch) |
+| `piano-policy-lid-sleep-batt=0` | 1 | a cover close on battery only locks (display off, the AC rule): `machdep.piano_policy_lid_sleep_batt` starts at this; piano-power-settings writes it (§13) |
+| `piano-policy-powerkey-action=1` | 0 | a short press with the display on asks userland for a display sleep instead of sleeping the system: `machdep.piano_policy_powerkey_action` starts at this (§13) |
 | `piano-smc=N` | 0 | the AppleSMC stand-in (§12): 0 none; 1 published, client type 1 only (IOKit.framework, powerd: the Energy Mode path); 2 also type 0 (libSMC's users). Independent of `piano-policy` |
 | `piano-smc-mshp=0` | 1 | the stand-in answers `MSHP` "not found" too (an SMC without keys and without High Power Mode: the A/B) |
 
 Read, not owned: `piano-keyboard-lid`, `piano-gpu-dcvs-max`, `piano-gpu-maxlevel`, `piano-thermal`, `piano-thermal-gpu-mhz`; PianoA830's
 property `piano-gpu-ceiling-clients`. sysctl:
 `machdep.piano_policy` (state, decisions, counters), `machdep.piano_policy_lpm` (root, 0/1), `machdep.piano_policy_hpm` (root, 0/1,
-§12.5), `machdep.piano_smc` (the stand-in's clients, keys and counters, §12).
+§12.5), `machdep.piano_policy_lid_sleep_ac` / `_lid_sleep_batt` / `_powerkey_action` (root, 0/1) and `_display_sleep_served` (§13), `machdep.piano_smc` (the stand-in's clients, keys and counters, §12).
 
 ### 7. Idle sleep on battery: macOS's timers (pmset)
 
@@ -504,8 +514,10 @@ On 2026-11-22, the `energy-e1` run showed `powermode` for AC and battery in `pms
 extension read `MSHP` = 1. `pmset -a powermode 2/1/0` flipped the high and low power notifications, Low Power reached
 PianoThermal, and a timer sleep/wake ran with the stand-in. E2 and E3 had passed host tests at that checkpoint. The November 26
 installed policy checks are recorded above.
-- E2 (the signal): `piano-policy-agent` also waits on `com.apple.system.highpowermode` and writes `sysctl machdep.piano_policy_hpm`
-  (0/1). PianoPolicy (`Policy.h`): Low Power Mode -> Power Saver (PianoThermal 1, the GPU ceiling); else High Power Mode -> High Power
+- E2 (the signal): `piano-policy-agent` also waits on `com.apple.system.highpowermode`. `machdep.piano_policy_energy` carries the
+  pair in one snapshot, bit 0 for Low Power and bit 1 for High Power. The individual `machdep.piano_policy_lpm` and
+  `machdep.piano_policy_hpm` sysctls still address those bits, and the agent uses them on older kernels.
+  PianoPolicy (`Policy.h`): Low Power Mode -> Power Saver (PianoThermal 1, the GPU ceiling); else High Power Mode -> High Power
   (PianoThermal 3, no GPU ceiling) whatever the power source and the profile rule, sent only when PianoThermal publishes
   `piano-thermal-profiles` >= 3 (else Balanced, said in the decision line); else the rule's own choice (Automatic: with
   `piano-policy-profile=2` Balanced, with 1 by the power source). Low Power wins when both read 1 (a transient while powerd switches).
@@ -515,3 +527,82 @@ installed policy checks are recorded above.
 - Risks: heat and draw by the nature of the mode (the thermal limit is the guard); on the Mac's 5 V input High Power can draw more
   than the input gives (the pack then discharges while "on power"); the mode must survive a sleep (PianoThermal keeps its profile
   across the parked thread, PianoPolicy its inputs).
+
+## Live-first verification workflow
+
+Because the installed macOS 27.3 base is stable, fixes are verified live on the running tablet before being collected into a periodic
+release image:
+
+1. **Classify every fix first:**
+   - **Live-testable:** userland binaries, LaunchDaemons/plists, configuration and sysctl changes, isolated Turnip builds, read-only
+     diagnostics, and ZCode configuration.
+   - **Package-only:** native kext changes (the native k27.3 kernel builds with `NCONFIG_KXLD=0`, so only kexts linked into the
+     `MH_FILESET` KernelCollection load), UEFI/Tools `boot_a` updates, ADT/ESP boot arguments, and boot trust-cache additions.
+2. **Verify live-testable items as root with a recorded revert path:** apply each change through `live-apply-item.sh` (which snapshots
+   original files, permissions, and launchd state) and confirm rollback via `live-revert-item.sh` before promoting it.
+3. **Batch package-only items for periodic images:** keep the pending queue in the local tablet queue tracker, and record in each
+   periodic release image which items were live-verified prior to packaging.
+
+### 13. Cover and power-key choices (2026-11-29, piano-power-settings; host-tested, not run on the tablet)
+
+Three user choices, stored in `/Library/Preferences/com.unixnu.piano.plist` by the root daemon `piano-power-settings`
+(`tooling/native/piano-power-settings`) and applied to live sysctls.
+The kernel defaults equal the behaviour before the settings existed, so a boot without the daemon changes nothing.
+
+| Setting (plist key) | Choices (default) | Sysctl (kernel default) | Rule in `Policy.h` |
+|---|---|---|---|
+| cover close on battery (`LidCloseOnBattery`) | `sleep` (default) / `displayOff` | `machdep.piano_policy_lid_sleep_batt` 1 / 0 (1) | `view()`: battery with 0 gives `Close::lock` ("on battery: display off only"): the AC sequence (DisableClamshell, ClamshellClosed), the agent's `pmset displaysleepnow` |
+| cover close on power (`LidCloseOnPower`) | `displayOff` (default) / `sleep` | `machdep.piano_policy_lid_sleep_ac` 0 / 1 (0) | the AC opt-in of the section above; charging pauses while asleep |
+| power key short press (`PowerKeyShortPress`) | `displayOff` (default in the plist) / `sleep` | `machdep.piano_policy_powerkey_action` 1 / 0 (0) | `Engine::powerKey`: `Key::displayOff` with `Kind::displaySleep` |
+
+A display-off press bumps the property `piano-policy-display-sleep-requests` on the PianoPolicy service (with a
+`kIOMessageServicePropertyChange` named after it); piano-power-settings sees the counter rise, runs `/usr/bin/pmset displaysleepnow`
+and writes `machdep.piano_policy_display_sleep_served`. If the display is still on `kDisplayFallbackMs` (2 s) after the request
+(no daemon, a failing pmset), `Engine::displayCheck` sends `kIOPMSleepNow` and logs `display-off request not served: sleep
+instead`; a cover closing during the wait cancels it. A short press with the cover closed is consumed and does nothing (the old
+rule asked for a display wake under the cover); a long press and `piano-policy-powerkey=0` are unchanged. `machdep.piano_policy`
+ends with `choices: ...; closing the cover would: on battery ... on power ...; display-off requests N (served N, fell back N)`:
+the would-be decision per power source can be read without moving the charger (PianoPolicy never falsifies AC). Host tests:
+`tests/policy_host.cpp` `settingsClose`, `settingsPowerKey`, `settingsDisplayRequest`, `settingsSequences`.
+
+**Automatic brightness (`AutomaticBrightness`, claude/sensors-b3; host-tested, not run on the tablet).** A fourth choice in the same
+plist, `on` (default) / `off`, the "Brightness" group of the pane. It is not a PianoPolicy sysctl: the daemon compares it with
+PianoBacklight's `piano-backlight-auto-requested` and, only where they differ, sets `piano-backlight-auto` (1/0) on the PianoBacklight
+service as root (`IORegistryEntrySetCFProperties`, the property `piano-brightness-control --auto` uses). `on` against a driver in
+automatic mode (every boot's default) writes nothing, so a plist without the key, or with `on`, leaves today's behaviour untouched. The
+driver keeps a manual choice only for the boot, so `off` is written again at each daemon start; while PianoBacklight has no automatic
+mode (or is not there yet) `off` waits on the slow retry. The daemon does not watch the driver: a later `piano-brightness-control
+--auto 1` holds until the next apply. `--check` prints `backlight.piano-backlight-auto-requested=N wants M` (a `MISMATCH` counts in the
+exit status; `absent ... UNAVAILABLE` does not). Host test: `run-power-settings-host.sh` section 5 (a PianoBacklight stand-in file).
+
+**Screen lock behind a display-off power key (combined13).** With `PowerKeyShortPress=displayOff` the display goes off but only a
+locked session needs the password afterwards, which is the macOS user setting "require password immediately after sleep or screen
+saver begins": `com.apple.screensaver` `askForPassword` = 1 and `askForPasswordDelay` = 0 (seconds) in the console user's
+preferences. The daemon turns it on (the documented preferences: no TCC, SIP or profile change; run as
+`launchctl asuser UID sudo -u #UID defaults write ...`, read first, written only where they differ) at start, at every apply of the
+plist, when a user logs in after a start at the login window (a slow retry on the retry period, one `stat` of `/dev/console` per
+turn) and before the next display-off request if it was still pending. With `PowerKeyShortPress=sleep` the daemon neither reads nor
+writes the user's setting (it stays whatever the user chose). `piano-power-settings --check` prints `screen_lock_wanted`,
+`console_uid` and, when wanted, the two values (information only: not part of the exit status). Host test: `run-power-settings-host.sh`
+section 4 (a `defaults` stand-in). Not run on the tablet: whether the 27.3 lock screen honours the preference written this way is
+read with `sysadminctl -screenLock status` and a lid/power-key sleep with the display waking on the password prompt.
+
+**The pane is fat arm64e+arm64, the app is staged (combined13).** On the tablet, System Settings refused the arm64-only
+`PianoTablet.prefPane` (`legacyLoader-arm64`: `dlopen(...PianoTablet) ... incompatible architecture (have 'arm64', need 'arm64e')`).
+`configs/userland.toml` now builds the pane's Mach-O for both architectures (`arch = "arm64e+arm64"`: `stage.py` compiles each
+slice, `lipo -create`, one ad hoc `codesign` over the fat file; `trust = false`, a fat file has no single CDHash; the pane already ran
+outside the trust cache). The fallback app (same view, arm64) is no longer planned: `/Applications/PianoTabletSettings.app`, shown as
+"Piano Tablet Settings" through its bundle display name (the staging path rules allow no space in a file name). It talks to the same
+daemon, so the settings are reachable even if 27.3 refuses third-party arm64e code in the legacy loader as well.
+
+### 14. Scheduled wakes: the PM settings controller (2026-11-29, `piano-sleep-sched=1`; host-tested, not run on the tablet)
+
+On a Mac the RTC driver registers IOPMrootDomain's settings controller for the wake calendar keys and programs its alarm. PianoPolicy
+does the same for `WakeByCalendarDate` (pmset schedule wake), `MaintenanceWakeCalendarDate`, `SleepServiceWakeCalendarKey` and
+`WakeRelativeToSleep` (pmset relative wake), at level 2 only and only when the kernel answers the query of k27 0088's
+`"piano-sleep-sched"`; every setting goes to the kernel's table of scheduled wakes, whose earliest entry is the next suspend's
+timer (`docs/power.md` 3.9). `PmSchedule.h` decodes a setting (an `IOPMCalendarStruct` as UTC seconds, year 0 clears; seconds for
+the relative key) and refuses one with a field out of range (then the controller answers an error and `recordRTCAlarm` does not
+record it). Property `piano-policy-sched-settings`: the settings the kernel took. Lines `scheduled wakes: the PM settings controller
+for ... is registered`, `scheduled wake N: KEY (...) -> KIND VALUE: armed | cleared | a time already past: nothing armed`. Host test:
+`tests/sched_host.cpp` (the calendar against the host's `timegm` over 1970..2399, every refusal).

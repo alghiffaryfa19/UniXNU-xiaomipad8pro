@@ -29,6 +29,7 @@ static std::string str(const Actions &a)
       case Kind::userActive: s += "user"; break;
       case Kind::thermalProfile: s += "profile:" + std::to_string(x.value); break;
       case Kind::gpuCeiling: s += "gpu:" + std::to_string(x.value) + (x.client ? "@" + std::to_string(x.client) : ""); break;
+      case Kind::displaySleep: s += "display"; break;
     }
   }
   return s;
@@ -110,6 +111,7 @@ static void table()
                     const char *why = "";
                     const Key k = e.powerKey(in, 200, out, &why);
                     if (!in.sleepOn) CHECK(k == Key::passThrough && out.n == 0);
+                    else if (lid == Lid::closed) CHECK(k == Key::ignored && out.n == 0);   // 2026-11-29: nothing under a closed cover
                     else if (screen == Screen::off) CHECK(k == Key::wakeDisplay && str(out) == "user");
                     else CHECK(k == Key::sleep && str(out) == "root:kIOPMSleepNow");
                     Actions longPress;
@@ -913,6 +915,260 @@ static void acDemandEpochs()
   CHECK(run(e, in).empty());
 }
 
+// ------------------------------------------------------------------------------------------------------ 2026-11-29: the settings
+// piano-power-settings (docs/policy.md section 13): the cover close on battery and on power, and the power key's short press, are
+// live choices. The kernel defaults are today's behaviour (a battery close sleeps, an AC close locks, a press sleeps).
+
+// The close rule, written out once more from the table of the settings (not from view()): the oracle.
+static Close closeOracle(const Config &c, const Inputs &in, bool seenOpen)
+{
+  if (!c.lid || c.lidConflict || in.lid == Lid::unknown) return Close::none;
+  if (in.power == Power::unknown) return Close::lock;
+  const bool sleepChoice = in.power == Power::external ? (in.lidSleepAC < 0 ? c.lidSleepAC : in.lidSleepAC != 0)
+                                                       : (in.lidSleepBattery < 0 ? c.lidSleepBattery : in.lidSleepBattery != 0);
+  if (!sleepChoice) return Close::lock;
+  return in.lidSleepArmed && in.sleepOn && (in.wakeMask & kWakeLid) && seenOpen ? Close::sleep : Close::lock;
+}
+
+// Every setting x cover x power source x boot default x safety gate x system sleep x seen-open.
+static void settingsClose()
+{
+  unsigned n = 0, sleeps = 0, locks = 0;
+  for (int lidOn = 0; lidOn < 2; ++lidOn)
+    for (int conflict = 0; conflict < 2; ++conflict)
+      for (Lid lid : {Lid::unknown, Lid::open, Lid::closed})
+        for (Power power : {Power::unknown, Power::battery, Power::external})
+          for (int batt : {-1, 0, 1}) for (int ac : {-1, 0, 1})
+            for (int bootBatt = 0; bootBatt < 2; ++bootBatt) for (int bootAc = 0; bootAc < 2; ++bootAc)
+              for (int armed = 0; armed < 2; ++armed) for (int sleep = 0; sleep < 3; ++sleep) for (int seen = 0; seen < 2; ++seen) {
+                Config c = actLid();
+                c.lid = lidOn; c.lidConflict = conflict; c.lidSleepBattery = bootBatt; c.lidSleepAC = bootAc;
+                Inputs in = base();
+                in.lid = lid; in.power = power; in.lidSleepBattery = batt; in.lidSleepAC = ac; in.lidSleepArmed = armed;
+                in.sleepOn = sleep > 0; in.wakeMask = kWakePowerKey | (sleep == 2 ? kWakeLid : 0);
+                const View v = view(c, in, seen);
+                const Close want = closeOracle(c, in, seen);
+                CHECK(v.close == want);
+                CHECK(*v.closeWhy);
+                ++n; sleeps += want == Close::sleep; locks += want == Close::lock;
+              }
+  CHECK(n == 2 * 2 * 3 * 3 * 3 * 3 * 2 * 2 * 2 * 3 * 2 && sleeps > 0 && locks > 0);
+  // The defaults are today's rule: the kernel's own values change nothing against a build without the settings.
+  Config today = actLid();
+  CHECK(today.lidSleepBattery && !today.lidSleepAC && !today.powerKeyDisplayOff);
+  Inputs in = base();
+  in.lid = Lid::closed;
+  in.power = Power::battery;
+  CHECK(view(today, in, true).close == Close::sleep && std::strcmp(view(today, in, true).closeWhy, "on battery: sleep") == 0);
+  in.power = Power::external;
+  CHECK(view(today, in, true).close == Close::lock && std::strcmp(view(today, in, true).closeWhy, "on external power: lock only") == 0);
+  // The reason named for the new branch, and the order of reasons (the power source first, then the choice, then the gates).
+  in.power = Power::battery;
+  in.lidSleepBattery = 0;
+  CHECK(view(today, in, true).close == Close::lock &&
+        std::strcmp(view(today, in, true).closeWhy, "on battery: display off only (piano-power-settings)") == 0);
+  in.power = Power::unknown;
+  CHECK(std::strcmp(view(today, in, true).closeWhy, "power source unknown (piano-power-ps=1 publishes it): lock only") == 0);
+  in.power = Power::battery;
+  in.lidSleepBattery = 1; in.lidSleepArmed = false;
+  CHECK(std::strcmp(view(today, in, true).closeWhy, "lid sleep not armed: physical observation pending") == 0);
+  // The name list for the status line.
+  CHECK(std::strcmp(sleepChoiceName(true), "sleep") == 0 && std::strcmp(sleepChoiceName(false), "display off") == 0);
+}
+
+// The power key's short press: every setting x cover x display x startedDark x system sleep x hold time x boot switches.
+static void settingsPowerKey()
+{
+  unsigned n = 0;
+  for (int act = 0; act < 2; ++act) for (int powerKey = 0; powerKey < 2; ++powerKey)
+    for (int action : {-1, 0, 1}) for (int bootAction = 0; bootAction < 2; ++bootAction)
+      for (Lid lid : {Lid::unknown, Lid::open, Lid::closed}) for (Screen screen : {Screen::unknown, Screen::on, Screen::off})
+        for (int dark = 0; dark < 2; ++dark) for (int sleep = 0; sleep < 2; ++sleep)
+          for (uint32_t held : {1u, 200u, kLongPressMs - 1, kLongPressMs, 5000u}) {
+            Config c = actLid();
+            c.act = act; c.powerKey = powerKey; c.powerKeyDisplayOff = bootAction;
+            Inputs in = base();
+            in.lid = lid; in.screen = screen; in.sleepOn = sleep; in.powerKeyAction = action;
+            const bool displayOff = action < 0 ? bootAction != 0 : action != 0;
+            Engine e(c);
+            Actions out;
+            const char *why = "";
+            const Key k = e.powerKey(in, held, out, &why, dark);
+            CHECK(*why);
+            ++n;
+            if (!act || !powerKey || held >= kLongPressMs || !sleep) { CHECK(k == Key::passThrough && out.n == 0); continue; }
+            if (lid == Lid::closed) { CHECK(k == Key::ignored && out.n == 0); continue; }
+            if (dark || screen == Screen::off) { CHECK(k == Key::wakeDisplay && str(out) == "user"); continue; }
+            if (displayOff) CHECK(k == Key::displayOff && str(out) == "display");
+            else CHECK(k == Key::sleep && str(out) == "root:kIOPMSleepNow");
+          }
+  CHECK(n == 2 * 2 * 3 * 2 * 3 * 3 * 2 * 2 * 5);
+}
+
+// A display-off request: served when the display follows, a system sleep after kDisplayFallbackMs when it does not, once.
+static void settingsDisplayRequest()
+{
+  Config c = actLid(); c.profile = false; c.powerKeyDisplayOff = true;
+  Inputs in = base();
+  in.screen = Screen::on; in.displayChanges = 10;
+  {  // served: the display goes off within the window
+    Engine e(c);
+    Actions a;
+    const char *why = "";
+    CHECK(e.powerKey(in, 200, a, &why) == Key::displayOff && str(a) == "display");
+    CHECK(!e.displayPending() && e.displayDeadlineMs(1000) == 0);
+    e.displayRequested(1000, in.displayChanges);
+    CHECK(e.displayPending() && e.displayRequests() == 1);
+    CHECK(e.displayDeadlineMs(1000) == kDisplayFallbackMs && e.displayDeadlineMs(1500) == kDisplayFallbackMs - 500 &&
+          e.displayDeadlineMs(3000) == 1 && e.displayDeadlineMs(9000) == 1);
+    Actions none;
+    CHECK(!e.displayCheck(in, 1000, none) && none.n == 0 && e.displayPending());
+    Inputs off = in; off.screen = Screen::off; off.displayChanges = 11;
+    CHECK(!e.displayCheck(off, 1400, none) && none.n == 0 && !e.displayPending() && e.displayFollowed() == 1);
+    // Nothing later: the answered request does not fall back.
+    CHECK(!e.displayCheck(in, 9000, none) && none.n == 0 && e.displayFellBack() == 0);
+  }
+  {  // not served: still on one ms before the window ends, then exactly one kIOPMSleepNow
+    Engine e(c);
+    e.displayRequested(5000, in.displayChanges);
+    Actions a;
+    CHECK(!e.displayCheck(in, 5000 + kDisplayFallbackMs - 1, a) && a.n == 0 && e.displayPending());
+    CHECK(e.displayCheck(in, 5000 + kDisplayFallbackMs, a) && str(a) == "root:kIOPMSleepNow" &&
+          std::strcmp(a.a[0].why, "display-off request not served: sleep instead") == 0);
+    CHECK(!e.displayPending() && e.displayFellBack() == 1 && e.displayDeadlineMs(99999) == 0);
+    Actions b;
+    CHECK(!e.displayCheck(in, 20000, b) && b.n == 0);
+  }
+  {  // a second request while pending keeps the first's time; the count still rises
+    Engine e(c);
+    e.displayRequested(100, in.displayChanges);
+    e.displayRequested(900, in.displayChanges);
+    Actions a;
+    CHECK(e.displayRequests() == 2 && e.displayCheck(in, 100 + kDisplayFallbackMs, a) && a.n == 1);
+  }
+  {  // the cover closes during the window: the cover's rule has the display; nothing falls back
+    Engine e(c);
+    e.displayRequested(0, in.displayChanges);
+    Inputs closed = in; closed.lid = Lid::closed;
+    Actions a;
+    CHECK(!e.displayCheck(closed, kDisplayFallbackMs + 500, a) && a.n == 0 && !e.displayPending() && e.displayFellBack() == 0);
+  }
+  {  // a display change message with the display still reading on (a quick off-on) also ends the wait
+    Engine e(c);
+    e.displayRequested(0, in.displayChanges);
+    Inputs moved = in; moved.displayChanges = in.displayChanges + 2;
+    Actions a;
+    CHECK(!e.displayCheck(moved, kDisplayFallbackMs + 1, a) && a.n == 0 && !e.displayPending());
+  }
+  {  // an unknown display state is not "off": the request falls back too
+    Engine e(c);
+    Inputs unknown = in; unknown.screen = Screen::unknown;
+    e.displayRequested(0, in.displayChanges);
+    Actions a;
+    CHECK(e.displayCheck(unknown, kDisplayFallbackMs, a) && a.n == 1);
+  }
+  {  // a clock that moved back (a wake) cannot underflow the window
+    Engine e(c);
+    e.displayRequested(10000, in.displayChanges);
+    Actions a;
+    CHECK(!e.displayCheck(in, 5, a) && a.n == 0 && e.displayDeadlineMs(5) == kDisplayFallbackMs);
+  }
+  // Level 1 and powerkey=0 never produce the request.
+  Config obs = c; obs.act = false;
+  Engine e1(obs);
+  Actions a;
+  const char *why = "";
+  CHECK(e1.powerKey(in, 200, a, &why) == Key::passThrough && a.n == 0);
+  Config off = c; off.powerKey = false;
+  Engine e2(off);
+  CHECK(e2.powerKey(in, 200, a, &why) == Key::passThrough && a.n == 0 && std::strcmp(why, "piano-policy-powerkey=0") == 0);
+}
+
+// The settings across a sequence: battery display off and AC sleep together (the unplug and plug of a closed cover), the live
+// switch of the battery choice while closed, and the shell's sequence for a battery display-off close.
+static void settingsSequences()
+{
+  {  // Battery: display off. The close is the AC lock-only sequence (Disable, battery, Closed); the root domain never sleeps.
+    Config c = actLid(); c.profile = false;
+    Engine e(c);
+    Inputs in = base();
+    in.lidSleepBattery = 0;
+    in.lidSleepAC = 0;
+    CHECK(run(e, in) == "root:kIOPMDisableClamshell root:kIOPMSetACAdaptorConnected (none) root:kIOPMClamshellOpened");
+    in.lid = Lid::closed;
+    CHECK(run(e, in) == "root:kIOPMClamshellClosed");
+    CHECK(run(e, in).empty());
+    // The choice flips to sleep while closed: sleep allowed again at once (the root domain sleeps on the next evaluation).
+    in.lidSleepBattery = 1;
+    CHECK(run(e, in) == "root:kIOPMEnableClamshell");
+    in.lidSleepBattery = 0;
+    CHECK(run(e, in) == "root:kIOPMDisableClamshell");
+    // Open again: the cover wakes the display.
+    in.lid = Lid::open;
+    CHECK(run(e, in) == "root:kIOPMClamshellOpened user");
+  }
+  {  // Mixed choices with the cover closed: battery display off, power sleep (opt-in). Plug in: one demand sleep; unplug: lock only.
+    Config c = actLid(); c.profile = false;
+    Engine e(c);
+    Inputs in = base();
+    in.lidSleepBattery = 0;
+    in.lidSleepAC = 1;
+    in.power = Power::battery;
+    in.lid = Lid::open;
+    run(e, in);
+    in.lid = Lid::closed;
+    CHECK(run(e, in) == "root:kIOPMClamshellClosed");
+    in.power = Power::external;
+    CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (connected) root:kIOPMEnableClamshell root:kIOPMSleepNow");
+    CHECK(run(e, in).empty());
+    in.power = Power::battery;
+    CHECK(run(e, in) == "root:kIOPMDisableClamshell root:kIOPMSetACAdaptorConnected (none)");
+    in.power = Power::external;
+    CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (connected) root:kIOPMEnableClamshell root:kIOPMSleepNow");
+  }
+  {  // The reverse mix: battery sleep (today), power display off. Unplug with the cover closed: the root domain may sleep.
+    Config c = actLid(); c.profile = false;
+    Engine e(c);
+    Inputs in = base();
+    in.lidSleepBattery = 1;
+    in.lidSleepAC = 0;
+    in.power = Power::external;
+    in.lid = Lid::closed;
+    CHECK(run(e, in) == "root:kIOPMDisableClamshell root:kIOPMSetACAdaptorConnected (connected) root:kIOPMClamshellClosed");
+    in.power = Power::battery;
+    const std::string unplug = run(e, in);
+    CHECK(unplug.find("kIOPMEnableClamshell") == std::string::npos);   // never seen open since boot: still lock only (today's rule)
+    in.lid = Lid::open;
+    run(e, in);
+    in.lid = Lid::closed;
+    in.power = Power::external;
+    run(e, in);
+    in.power = Power::battery;
+    CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell");
+  }
+  {  // The kernel defaults against the rule before the settings existed: the same sequences, byte for byte.
+    Config c = actLid(); c.profile = false;
+    Config d = c;
+    d.lidSleepBattery = true;
+    d.powerKeyDisplayOff = false;
+    Engine a(c), b(d);
+    Inputs in = base();
+    for (Power p : {Power::battery, Power::external, Power::battery})
+      for (Lid l : {Lid::open, Lid::closed, Lid::open, Lid::closed}) {
+        in.power = p; in.lid = l;
+        CHECK(run(a, in) == run(b, in));
+      }
+    Inputs x = in;
+    x.lidSleepBattery = 1; x.lidSleepAC = 0; x.powerKeyAction = 0;   // the sysctls at their defaults equal the unread (-1) state
+    Engine f(c), g(c);
+    for (Power p : {Power::battery, Power::external, Power::battery})
+      for (Lid l : {Lid::open, Lid::closed, Lid::open, Lid::closed}) {
+        in.power = p; in.lid = l; x.power = p; x.lid = l;
+        CHECK(run(f, in) == run(g, x));
+      }
+  }
+}
+
 int main()
 {
   table();
@@ -936,6 +1192,10 @@ int main()
   observe();
   parse();
   resolve();
+  settingsClose();
+  settingsPowerKey();
+  settingsDisplayRequest();
+  settingsSequences();
   if (failures) {
     std::printf("policy_host: %d of %d checks FAILED\n", failures, checks);
     return 1;
