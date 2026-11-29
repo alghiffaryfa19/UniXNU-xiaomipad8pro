@@ -1,0 +1,613 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 29 Nov 2026 14:00:00 +0800
+Subject: [PATCH] k27: the paired boot volumes share one file id space
+ (k27-volgrp-ids, default 3)
+
+With 0081 the root reports VOL_CAP_FMT_VOL_GROUPS, CarbonCore folds the
+owner Data volume into the root volume and LaunchServices records
+/Applications/X.app. CoreServices then names every object of both
+volumes by (the one volume, file id) and resolves file references and
+bookmarks by id through the Data volume's fsid.
+
+On a Mac that works because APFS gives a volume group one id space
+(measured with vgidprobe on macOS 27): a System volume object reports
+its inode + 0x0FFFFFFF00000000 (st_ino, ATTR_CMN_FILEID, PARENTID,
+LINKID, d_ino; "/" reports 2), a Data volume object its inode, the Data
+root 0x0FFFFFFF00000002, and fsgetpath, /.vol and openbyid find an
+object of either volume through the fsid of either.
+
+Here the root is the SystemOS union over the OS volume and the owner
+Data volume is in no group; all three number their inodes from the same
+range. The id of /System/Applications/Calculator.app (3148) resolved
+through the Data fsid named an unrelated Data file, its bookmark path
+became /Users/Calculator.app, and after lsregister -f "open -a
+Calculator" found no application.
+
+Once 0079 marked the owner Data mount and while 0081 is on:
+- vnode_getattr() reports va_fileid, va_linkid and va_parentid of root
+  union objects above the base (2 stays 2) and the Data root directory
+  as base + 2, so stat, getattrlist, FSEvents and the kernel's own
+  readers agree;
+- getattrlistbulk of a root union directory takes XNU's generic course,
+  which packs each entry through vnode_getattr(); getdirentries64
+  rewrites d_ino in a kernel copy of the entries;
+- VFS_VGET() takes a reported id back for the mount it was reported for
+  (build_path's parent ids);
+- vnode_getfromid() (fsgetpath, openbyid), the /.vol lookup and
+  vfs_getbyid() resolve group-wide: above the base the root union (the
+  layer named, then the other one), 2 is "/", base + 2 the Data root
+  through the Data fsid, any other id the Data mount.
+
+The decisions are bsd/vfs/k27_volgrp_ids.h (host-tested). 0081's tunable
+loses its static so that vfs_subr.c reads it. Nothing on disk changes
+and no file system code is involved; mounts outside the pair are
+untouched. k27-volgrp-ids=0 is the course before, =1 leaves the Data
+root's id at 2; native_volgrp_ids and one console line record the first
+report.
+---
+ bsd/kern/kern_exec.c     |   2 +
+ bsd/vfs/k27_volgrp_ids.h | 131 ++++++++++++++++++++++++++++
+ bsd/vfs/kpi_vfs.c        |   9 ++
+ bsd/vfs/vfs_attrlist.c   |   9 +-
+ bsd/vfs/vfs_lookup.c     |  10 ++-
+ bsd/vfs/vfs_subr.c       | 184 +++++++++++++++++++++++++++++++++++++++
+ bsd/vfs/vfs_syscalls.c   |  65 +++++++++++++-
+ 7 files changed, 405 insertions(+), 5 deletions(-)
+ create mode 100644 bsd/vfs/k27_volgrp_ids.h
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 8e29466..641dccc 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8455,6 +8455,7 @@ native_owner_firmlinks_prepare(void)
+  * native_owner_data_systemdata: -1 not reached, 0 off, 1 set. k27-data-systemdata=0 is the course before. */
+ static TUNABLE(bool, k27_data_systemdata, "k27-data-systemdata", true);
+ volatile int native_owner_data_systemdata = -1;
++extern volatile int k27_volgrp_data_volfsid;            /* vfs_subr.c, k27 0083 */
+ 
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8515,6 +8516,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error) {
++		k27_volgrp_data_volfsid = vfs_statfs(data_mount)->f_fsid.val[0];        /* k27 0083, before the state below */
+ 		if (k27_data_systemdata) vfs_setmntsystemdata(data_mount);
+ 		native_owner_data_systemdata = k27_data_systemdata ? 1 : 0;
+ 		printf("k27: data systemdata %d, f_flags_ext 0x%x\n", native_owner_data_systemdata,
+diff --git a/bsd/vfs/k27_volgrp_ids.h b/bsd/vfs/k27_volgrp_ids.h
+new file mode 100644
+index 0000000..e1a25a5
+--- /dev/null
++++ b/bsd/vfs/k27_volgrp_ids.h
+@@ -0,0 +1,131 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * k27 0083 (k27-volgrp-ids): the file ids of the paired boot volumes, as an APFS volume group reports and resolves them.
++ * Pure decisions, no kernel types: the kernel includes this file as <vfs/k27_volgrp_ids.h>, the host test compiles the same
++ * bytes (tooling/k27/volgrp-ids/, test-k27-volgrp-ids.sh).
++ *
++ * Measured on a Mac (macOS 27, System + Data volume group, vgidprobe):
++ *   - a System volume object reports file id = its inode + 0x0FFFFFFF00000000 (st_ino, ATTR_CMN_FILEID, PARENTID, LINKID, d_ino;
++ *     OBJID = {low 32 bits, 0x0FFFFFFF}); the root directory "/" reports 2, and so does the parent of its children;
++ *   - a Data volume object reports its inode; the Data volume's root directory reports 0x0FFFFFFF00000002 (its children's
++ *     parent is 2);
++ *   - fsgetpath, /.vol and openbyid resolve every id through the fsid of either volume: an id above the base is the System
++ *     volume's, 2 is "/", any other id is the Data volume's. 0x0FFFFFFF00000002 is the Data root through the Data fsid and
++ *     ENOENT through the System fsid.
++ * So the two volumes share one id space. Here "System" is the root union (the SystemOS volume over the OS volume, whose inode
++ * ranges are disjoint) and "Data" is the owner Data mount.
++ */
++#ifndef K27_VOLGRP_IDS_H
++#define K27_VOLGRP_IDS_H
++
++#include <stdint.h>
++
++#define K27_VG_ID_BASE          0x0FFFFFFF00000000ULL
++#define K27_VG_ROOT_ID          2ULL
++
++/* k27-volgrp-ids bits */
++#define K27_VG_F_IDS            0x1u    /* root union ids above the base; by-id lookups resolve group-wide */
++#define K27_VG_F_DATAROOT       0x2u    /* the Data root directory reports base + 2 (needs K27_VG_F_IDS) */
++#define K27_VG_F_DEFAULT        (K27_VG_F_IDS | K27_VG_F_DATAROOT)
++
++/* what a mount is to the group */
++#define K27_VG_NONE             0
++#define K27_VG_SYSTEM           1       /* the root mount, or the mount its union covers */
++#define K27_VG_DATA             2       /* the MNTK_SYSTEMDATA mount */
++
++/* where a by-id lookup goes */
++#define K27_VG_TO_SAME          0       /* not ours: the caller's own course */
++#define K27_VG_TO_SYSTEM_ROOT   1       /* "/" */
++#define K27_VG_TO_SYSTEM        2       /* the root union, native id in *native */
++#define K27_VG_TO_DATA_ROOT     3       /* the Data mount's root directory */
++#define K27_VG_TO_DATA          4       /* the Data mount, native id in *native */
++#define K27_VG_TO_NOENT         5
++
++/* The id user space sees for the file system's id raw of an object on a mount of that role (vroot: the mount's root directory). */
++static inline uint64_t
++k27_vg_report(unsigned flags, int role, int vroot, uint64_t raw)
++{
++	if (!(flags & K27_VG_F_IDS)) {
++		return raw;
++	}
++	if (role == K27_VG_SYSTEM) {
++		return (raw > K27_VG_ROOT_ID && raw < K27_VG_ID_BASE) ? raw + K27_VG_ID_BASE : raw;
++	}
++	if (role == K27_VG_DATA && vroot && (flags & K27_VG_F_DATAROOT) && (raw == K27_VG_ROOT_ID || raw == 1)) {
++		return K27_VG_ID_BASE + K27_VG_ROOT_ID;         /* its own id and its parent's (1 or 2 from the file system) */
++	}
++	return raw;
++}
++
++/* The file system's id for a reported id handed back to the same mount (VFS_VGET): the inverse of k27_vg_report. */
++static inline uint64_t
++k27_vg_native(unsigned flags, int role, uint64_t id)
++{
++	if (!(flags & K27_VG_F_IDS)) {
++		return id;
++	}
++	if (role == K27_VG_SYSTEM) {
++		return id > K27_VG_ID_BASE + K27_VG_ROOT_ID ? id - K27_VG_ID_BASE : id;
++	}
++	if (role == K27_VG_DATA && (flags & K27_VG_F_DATAROOT) && id == K27_VG_ID_BASE + K27_VG_ROOT_ID) {
++		return K27_VG_ROOT_ID;
++	}
++	return id;
++}
++
++/*
++ * A by-id lookup (fsgetpath, /.vol/<fsid>/<id>, openbyid) that named a mount of that role by its fsid. realfsid is
++ * FSOPT_ISREALFSID: XNU then takes id 2 as the named mount's own root, also on a Mac.
++ */
++static inline int
++k27_vg_route(unsigned flags, int role, int realfsid, uint64_t id, uint64_t *native)
++{
++	*native = id;
++	if (!(flags & K27_VG_F_IDS) || (role != K27_VG_SYSTEM && role != K27_VG_DATA) || id < K27_VG_ROOT_ID) {
++		return K27_VG_TO_SAME;
++	}
++	if (id == K27_VG_ROOT_ID) {
++		return realfsid ? K27_VG_TO_SAME : K27_VG_TO_SYSTEM_ROOT;
++	}
++	if (id == K27_VG_ID_BASE + K27_VG_ROOT_ID) {
++		return ((flags & K27_VG_F_DATAROOT) && role == K27_VG_DATA) ? K27_VG_TO_DATA_ROOT : K27_VG_TO_NOENT;
++	}
++	if (id > K27_VG_ID_BASE) {
++		*native = id - K27_VG_ID_BASE;
++		return K27_VG_TO_SYSTEM;
++	}
++	return K27_VG_TO_DATA;
++}
++
++/*
++ * getdirentries64 of a root union directory: d_ino of every struct direntry in buf[0..len) as k27_vg_report gives it.
++ * Layout: d_ino u64 at 0, d_seekoff u64 at 8, d_reclen u16 at 16, d_namlen u16 at 18, d_type u8 at 20, d_name at 21.
++ * Stops at the first record that does not fit. Returns the number of records seen.
++ */
++static inline unsigned
++k27_vg_fix_direntries(unsigned flags, void *buf, uint64_t len)
++{
++	unsigned char *p = (unsigned char *)buf;
++	uint64_t off = 0;
++	unsigned n = 0;
++
++	while (len - off >= 21) {
++		uint64_t ino, fixed;
++		uint16_t reclen;
++
++		__builtin_memcpy(&reclen, p + off + 16, sizeof(reclen));
++		if (reclen < 21 || reclen > len - off) {
++			break;
++		}
++		__builtin_memcpy(&ino, p + off, sizeof(ino));
++		fixed = k27_vg_report(flags, K27_VG_SYSTEM, 0, ino);
++		if (fixed != ino) {
++			__builtin_memcpy(p + off, &fixed, sizeof(fixed));
++		}
++		off += reclen;
++		n++;
++	}
++	return n;
++}
++
++#endif /* K27_VOLGRP_IDS_H */
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 955a974..84556a2 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -351,6 +351,9 @@ VFS_SYNC(mount_t mp, int flags, vfs_context_t ctx)
+ 	return error;
+ }
+ 
++extern uint64_t k27_volgrp_native_id(mount_t mp, uint64_t id);         /* vfs_subr.c, k27 0083 */
++extern void k27_volgrp_report(vnode_t vp, struct vnode_attr *vap);
++
+ int
+ VFS_VGET(mount_t mp, ino64_t ino, struct vnode **vpp, vfs_context_t ctx)
+ {
+@@ -360,6 +363,9 @@ VFS_VGET(mount_t mp, ino64_t ino, struct vnode **vpp, vfs_context_t ctx)
+ 		return ENOTSUP;
+ 	}
+ 
++	/* k27 0083: an id vnode_getattr() reported for this mount (a parent id, a link id) is the file system's again */
++	ino = (ino64_t)k27_volgrp_native_id(mp, (uint64_t)ino);
++
+ 	if (ctx == NULL) {
+ 		ctx = vfs_context_current();
+ 	}
+@@ -3071,6 +3077,9 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 	 */
+ 	VATTR_RETURN(vap, va_type, vp->v_type);
+ 
++	/* k27 0083: the paired boot volumes' file ids are one id space, as an APFS volume group's (vfs_subr.c) */
++	k27_volgrp_report(vp, vap);
++
+ 	/*
+ 	 * The fsid can be obtained from the mountpoint directly.
+ 	 */
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 6580755..2f740f2 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -68,7 +68,7 @@
+  * Only this user-visible attribute changes: vfs_getattr() is untouched, so the kernel's own readers (the volfs root lookups in
+  * vfs_lookup.c and vnode_getfromid()) keep VFS_ROOT for object id 2, and nothing on disk changes. k27-root-volgroups=0 is the course
+  * before. native_root_volgroups: 0 never reported, 1 reported at least once. */
+-static TUNABLE(bool, k27_root_volgroups, "k27-root-volgroups", true);
++TUNABLE(bool, k27_root_volgroups, "k27-root-volgroups", true);         /* read by k27 0083 (vfs_subr.c) */
+ extern volatile int native_owner_data_systemdata;       /* kern_exec.c, k27 0079 */
+ volatile int native_root_volgroups = 0;
+ 
+@@ -262,6 +262,8 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
+ }
+ 
+ extern mount_t virt_union_top(mount_t mp);
++#include <vfs/k27_volgrp_ids.h>
++extern int k27_volgrp_role(mount_t mp);                 /* vfs_subr.c, k27 0083 */
+ 
+ /*
+  * Attempt to pack a string. This is a special case of a variable width attribute.
+@@ -4445,10 +4447,13 @@ unionread:
+ 	 * The VNOP helper functions depend on the filesystem providing the
+ 	 * object type, if the caller has not requested ATTR_CMN_OBJTYPE, fall
+ 	 * back to the default implementation.
++	 * k27 0083: so does a directory of the root union while its file ids are the volume group's. The native call packs the
++	 * file system's own ids; the default implementation packs each entry through vnode_getattr(), as getattrlist does.
+ 	 */
+ 	if ((al.commonattr &
+ 	    (ATTR_CMN_UUID | ATTR_CMN_GRPUUID | ATTR_CMN_EXTENDED_SECURITY)) ||
+-	    !(al.commonattr & ATTR_CMN_OBJTYPE)) {
++	    !(al.commonattr & ATTR_CMN_OBJTYPE) ||
++	    k27_volgrp_role(dvp->v_mount) == K27_VG_SYSTEM) {
+ 		error = ENOTSUP;
+ 	} else {
+ 		struct vnode_attr *va;
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index da50e08..abd7506 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -2513,6 +2513,8 @@ kdebug_lookup(struct vnode *dp __unused, struct componentname *cnp __unused)
+ }
+ #endif /* (KDEBUG_LEVEL >= KDEBUG_LEVEL_IST) */
+ 
++extern bool k27_volgrp_vget(mount_t mp, uint64_t objid, int realfsid, vnode_t *vpp, vfs_context_t ctx, int *errorp);   /* vfs_subr.c */
++
+ int
+ vfs_getbyid(fsid_t *fsid, ino64_t ino, vnode_t *vpp, vfs_context_t ctx)
+ {
+@@ -2525,7 +2527,9 @@ vfs_getbyid(fsid_t *fsid, ino64_t ino, vnode_t *vpp, vfs_context_t ctx)
+ 	}
+ 
+ 	/* Get the target vnode. */
+-	if (ino == 2) {
++	if (k27_volgrp_vget(mp, ino, 1, vpp, ctx, &error)) {
++		/* k27 0083: a paired boot volume's id, resolved group-wide; id 2 stays this mount's root as before */
++	} else if (ino == 2) {
+ 		error = VFS_ROOT(mp, vpp, ctx);
+ 	} else {
+ 		error = VFS_VGET(mp, ino, vpp, ctx);
+@@ -2594,7 +2598,9 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+ 	}
+ 
+ 	/* Get the target vnode. */
+-	if (ino == 2) {
++	if (k27_volgrp_vget(mp, ino, 0, &vp, ctx, &error)) {
++		/* k27 0083: a paired boot volume's id resolves through either volume's fsid, 2 is "/" */
++	} else if (ino == 2) {
+ 		struct vfs_attr vfsattr;
+ 		int use_vfs_root = TRUE;
+ 
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 9cec12f..783e964 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -13574,3 +13574,187 @@ virt_union_visflags(mount_t mp)
+ 	}
+ 	return flags;
+ }
++
++/*
++ * k27 0083 (k27-volgrp-ids, default 3; 0 = the course before): the paired boot volumes share one file id space, as the System
++ * and Data volumes of an APFS volume group do.
++ *
++ * With 0081 the root reports VOL_CAP_FMT_VOL_GROUPS and CarbonCore folds the owner Data volume into the root volume. CoreServices
++ * then names every object of both volumes by (the one volume, file id) and resolves file references and bookmarks by id through
++ * the Data volume's fsid. On a Mac that works because APFS gives a group one id space: a System volume object reports its inode
++ * + 0x0FFFFFFF00000000, "/" reports 2, the Data root reports 0x0FFFFFFF00000002, and a by-id lookup through either volume's fsid
++ * finds an object of either volume (measured, <vfs/k27_volgrp_ids.h>). Here the root is the SystemOS union over the OS volume
++ * and the owner Data volume is in no group: all three number their inodes from the same small range, and an id of a root file
++ * resolved through the Data fsid named an unrelated Data file (/System/Applications/Calculator.app, inode 3148, became a .tiff
++ * under /Library; its bookmark path /Users/Calculator.app).
++ *
++ * Once 0079 marked the owner Data mount and while 0081 is on:
++ *   - vnode_getattr() reports va_fileid, va_linkid and va_parentid of root union objects above the base (2 stays 2) and the Data
++ *     root directory as base + 2: stat, getattrlist, the generic getattrlistbulk, FSEvents and every other reader see one value.
++ *     getattrlistbulk of a root union directory takes the generic course (vfs_attrlist.c), getdirentries64 rewrites d_ino
++ *     (vfs_syscalls.c);
++ *   - VFS_VGET() takes such an id back for the mount it was reported for (build_path's parent ids);
++ *   - the by-id lookups (vnode_getfromid: fsgetpath, openbyid; /.vol in vfs_lookup.c) resolve group-wide: above the base the
++ *     root union (the layer named, then the other one), 2 is "/", base + 2 the Data root (through the Data fsid), anything else
++ *     the Data mount.
++ * Nothing on disk changes and no file system code is involved. Mounts outside the pair are untouched.
++ * native_volgrp_ids: 0 never applied, else the flags of the first report (one console line).
++ */
++#include <vfs/k27_volgrp_ids.h>
++
++static TUNABLE(uint32_t, k27_volgrp_ids, "k27-volgrp-ids", K27_VG_F_DEFAULT);
++extern bool k27_root_volgroups;                         /* vfs_attrlist.c, k27 0081 */
++extern volatile int native_owner_data_systemdata;       /* kern_exec.c, k27 0079 */
++volatile int k27_volgrp_data_volfsid = 0;               /* the owner Data mount's f_fsid.val[0] (kern_exec.c) */
++volatile int native_volgrp_ids = 0;
++
++unsigned k27_volgrp_ids_flags(void);
++int k27_volgrp_role(mount_t mp);
++uint64_t k27_volgrp_native_id(mount_t mp, uint64_t id);
++void k27_volgrp_report(vnode_t vp, struct vnode_attr *vap);
++bool k27_volgrp_vget(mount_t mp, uint64_t objid, int realfsid, vnode_t *vpp, vfs_context_t ctx, int *errorp);
++
++unsigned
++k27_volgrp_ids_flags(void)
++{
++	if (!(k27_volgrp_ids & K27_VG_F_IDS) || !k27_root_volgroups || native_owner_data_systemdata != 1 ||
++	    k27_volgrp_data_volfsid == 0) {
++		return 0;
++	}
++	return k27_volgrp_ids & K27_VG_F_DEFAULT;
++}
++
++/* What mp is to the pair; K27_VG_NONE for every mount while the ids are off. */
++int
++k27_volgrp_role(mount_t mp)
++{
++	mount_t top;
++	vnode_t covered;
++
++	if (mp == NULL || !k27_volgrp_ids_flags()) {
++		return K27_VG_NONE;
++	}
++	if (mp->mnt_kern_flag & MNTK_SYSTEMDATA) {
++		return mp->mnt_vfsstat.f_fsid.val[0] == k27_volgrp_data_volfsid ? K27_VG_DATA : K27_VG_NONE;
++	}
++	if (rootvnode == NULLVP) {
++		return K27_VG_NONE;
++	}
++	top = rootvnode->v_mount;
++	if (mp == top) {
++		return K27_VG_SYSTEM;
++	}
++	covered = top->mnt_vnodecovered;
++	if ((top->mnt_flag & MNT_UNION) && covered != NULLVP && mp == covered->v_mount) {
++		return K27_VG_SYSTEM;
++	}
++	return K27_VG_NONE;
++}
++
++uint64_t
++k27_volgrp_native_id(mount_t mp, uint64_t id)
++{
++	if (id < K27_VG_ID_BASE) {
++		return id;
++	}
++	return k27_vg_native(k27_volgrp_ids_flags(), k27_volgrp_role(mp), id);
++}
++
++void
++k27_volgrp_report(vnode_t vp, struct vnode_attr *vap)
++{
++	unsigned flags = k27_volgrp_ids_flags();
++	int role, vroot;
++
++	if (!flags || (role = k27_volgrp_role(vp->v_mount)) == K27_VG_NONE) {
++		return;
++	}
++	vroot = (vp->v_flag & VROOT) != 0;
++	if (role == K27_VG_DATA && !vroot) {
++		return;
++	}
++	if (VATTR_IS_SUPPORTED(vap, va_fileid)) {
++		vap->va_fileid = k27_vg_report(flags, role, vroot, vap->va_fileid);
++	}
++	if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
++		vap->va_linkid = k27_vg_report(flags, role, vroot, vap->va_linkid);
++	}
++	if (VATTR_IS_SUPPORTED(vap, va_parentid)) {
++		vap->va_parentid = k27_vg_report(flags, role, vroot, vap->va_parentid);
++	}
++	if (!native_volgrp_ids) {
++		native_volgrp_ids = (int)flags;
++		printf("k27: volgrp ids: flags 0x%x, root union ids + 0x%llx, data fsid 0x%x\n", flags,
++		    (unsigned long long)K27_VG_ID_BASE, k27_volgrp_data_volfsid);
++	}
++}
++
++/*
++ * A by-id lookup that named mp (busy, the caller's) by its fsid. false: not ours, the caller goes on as before. true: *errorp
++ * is the result and on 0 *vpp holds an iocount.
++ */
++bool
++k27_volgrp_vget(mount_t mp, uint64_t objid, int realfsid, vnode_t *vpp, vfs_context_t ctx, int *errorp)
++{
++	uint64_t native = objid;
++	mount_t target = NULL, lower, first, second;
++	vnode_t covered;
++	int error = ENOENT;
++	int role = k27_volgrp_role(mp);         /* K27_VG_NONE while the ids are off */
++	int route = k27_vg_route(k27_volgrp_ids_flags(), role, realfsid, objid, &native);
++
++	switch (route) {
++	case K27_VG_TO_SAME:
++		return false;
++	case K27_VG_TO_SYSTEM_ROOT:
++	case K27_VG_TO_SYSTEM:
++		if (rootvnode != NULLVP) {
++			target = rootvnode->v_mount;
++			if (target != mp && vfs_busy(target, LK_NOWAIT) != 0) {
++				target = NULL;
++			}
++		}
++		break;
++	case K27_VG_TO_DATA_ROOT:
++	case K27_VG_TO_DATA:
++		target = role == K27_VG_DATA ? mp : mount_lookupby_volfsid(k27_volgrp_data_volfsid, 1);
++		break;
++	default:
++		break;
++	}
++	if (target != NULL) {
++		switch (route) {
++		case K27_VG_TO_SYSTEM_ROOT:
++		case K27_VG_TO_DATA_ROOT:
++			error = VFS_ROOT(target, vpp, ctx);
++			break;
++		case K27_VG_TO_SYSTEM:
++			/*
++			 * The layer the caller named first (an exec string names its file's own mount), then the other one, as
++			 * vnode_getfromid's union course goes on to the mounted-on volume. target is the top layer.
++			 */
++			covered = target->mnt_vnodecovered;
++			lower = ((target->mnt_flag & MNT_UNION) && covered != NULLVP) ? vnode_mount(covered) : NULL;
++			first = (lower != NULL && mp == lower) ? lower : target;
++			second = first == target ? lower : target;
++			error = VFS_VGET(first, (ino64_t)native, vpp, ctx);
++			if (error == ENOENT && second != NULL) {
++				if (second == mp || second == target) {
++					error = VFS_VGET(second, (ino64_t)native, vpp, ctx);
++				} else if (vfs_busy(second, LK_NOWAIT) == 0) {
++					error = VFS_VGET(second, (ino64_t)native, vpp, ctx);
++					vfs_unbusy(second);
++				}
++			}
++			break;
++		default:        /* K27_VG_TO_DATA */
++			error = VFS_VGET(target, (ino64_t)native, vpp, ctx);
++			break;
++		}
++		if (target != mp) {
++			vfs_unbusy(target);
++		}
++	}
++	*errorp = error;
++	return true;
++}
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 42af987..868ad0a 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4335,6 +4335,8 @@ vnode_getfromfd(vfs_context_t ctx, int fd, vnode_t *vpp)
+ 	return error;
+ }
+ 
++extern bool k27_volgrp_vget(mount_t mp, uint64_t objid, int realfsid, vnode_t *vpp, vfs_context_t ctx, int *errorp);   /* vfs_subr.c */
++
+ int
+ vnode_getfromid(int volfs_id, uint64_t objid, vfs_context_t ctx, int realfsid, vnode_t *vpp)
+ {
+@@ -4347,6 +4349,15 @@ vnode_getfromid(int volfs_id, uint64_t objid, vfs_context_t ctx, int realfsid, v
+ 		return ENOTSUP;
+ 	}
+ 
++	/* k27 0083: an id of the paired boot volumes resolves through either volume's fsid */
++	if (k27_volgrp_vget(mp, objid, realfsid, &vp, ctx, &error)) {
++		vfs_unbusy(mp);
++		if (!error) {
++			*vpp = vp;
++		}
++		return error;
++	}
++
+ #if CONFIG_UNION_MOUNTS
+ unionget:
+ #endif /* CONFIG_UNION_MOUNTS */
+@@ -11237,6 +11248,54 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
+ 
+ #define GETDIRENTRIES_MAXBUFSIZE        (128 * 1024 * 1024U)
+ 
++/*
++ * k27 0083 (k27-volgrp-ids): getdirentries64 of a root union directory. The file system writes its own inode numbers into
++ * d_ino; stat and getattrlist report the volume group's ids (vnode_getattr, vfs_subr.c), and on a Mac d_ino equals st_ino.
++ * The entries are read into a kernel buffer, d_ino is rewritten (k27_vg_fix_direntries) and the buffer is moved out. At most
++ * K27_VOLGRP_READDIR_MAX bytes a call: a short read is a legal answer. Without the buffer the course before (raw d_ino).
++ */
++#include <vfs/k27_volgrp_ids.h>
++#define K27_VOLGRP_READDIR_MAX          (128 * 1024U)
++extern int k27_volgrp_role(mount_t mp);                 /* vfs_subr.c */
++extern unsigned k27_volgrp_ids_flags(void);
++
++static int
++k27_volgrp_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag, int *numdirent, vfs_context_t ctxp)
++{
++	size_t bufsize = (size_t)MIN((user_size_t)uio_resid(uio), (user_size_t)K27_VOLGRP_READDIR_MAX);
++	void *bufptr = NULL;
++	uio_t auio = NULL;
++	int error;
++
++	if (!(vp->v_mount->mnt_vtable->vfc_vfsflags & VFC_VFSREADDIR_EXTENDED) ||
++	    (vp->v_mount->mnt_kern_flag & MNTK_DENY_READDIREXT) || bufsize < sizeof(struct direntry) ||
++	    (bufptr = kalloc_data(bufsize, Z_WAITOK | Z_ZERO)) == NULL) {
++		return vnode_readdir64(vp, uio, flags, eofflag, numdirent, ctxp);
++	}
++	auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (auio == NULL) {
++		kfree_data(bufptr, bufsize);
++		return vnode_readdir64(vp, uio, flags, eofflag, numdirent, ctxp);
++	}
++	uio_addiov(auio, (uintptr_t)bufptr, bufsize);
++	auio->uio_offset = uio->uio_offset;
++
++	error = VNOP_READDIR(vp, auio, flags, eofflag, numdirent, ctxp);
++	if (error == 0) {
++		size_t bytesread = bufsize - (size_t)uio_resid(auio);
++
++		(void)k27_vg_fix_direntries(k27_volgrp_ids_flags(), bufptr, bytesread);
++		error = uiomove((caddr_t)bufptr, (int)bytesread, uio);
++		/* the directory offset is the file system's, not the byte count */
++		if (error == 0) {
++			uio->uio_offset = auio->uio_offset;
++		}
++	}
++	uio_free(auio);
++	kfree_data(bufptr, bufsize);
++	return error;
++}
++
+ /*
+  * Read a block of directory entries in a file system independent format.
+  */
+@@ -11310,7 +11369,11 @@ unionread:
+ 	uio_addiov(auio, bufp, bufsize);
+ 
+ 	if (flags & VNODE_READDIR_EXTENDED) {
+-		error = vnode_readdir64(vp, auio, flags, eofflag, &numdirent, &context);
++		if (k27_volgrp_role(vp->v_mount) == K27_VG_SYSTEM) {
++			error = k27_volgrp_readdir64(vp, auio, flags, eofflag, &numdirent, &context);
++		} else {
++			error = vnode_readdir64(vp, auio, flags, eofflag, &numdirent, &context);
++		}
+ 		fp->fp_glob->fg_offset = uio_offset(auio);
+ 	} else {
+ 		error = VNOP_READDIR(vp, auio, 0, eofflag, &numdirent, &context);
+-- 
+2.56.1
+
