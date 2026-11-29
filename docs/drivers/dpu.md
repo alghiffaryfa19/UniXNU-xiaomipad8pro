@@ -270,6 +270,37 @@ and DDR/MDP votes for 4K60 (+2 GB/s). B1b's flip machinery and SMMU windows are 
 | 120 → 60 Hz when idle (B1c) | DPU fetch 3.28 → 1.64 GB/s, a lower DDR/bus floor; panel drive halves; DSI link unchanged (fixed rate, clock lane in HS) | ~0.1–0.3 W |
 | Panel sleep + engines off on display sleep (B1e) | the remaining 3.28 GB/s fetch and the panel's drive | ~0.3–0.5 W over backlight-off alone |
 
+**4.8 Idle refresh (2026-11-29, `DpuIdle.h`, opt-in).** The panel is a video-mode LCD: it has no command mode, no self-refresh and
+no VRR, so the DPU must stream every frame. What it does have is the stock DFPS family: the 120 Hz line with the vertical front porch
+stretched (120/60/50/48/30 Hz in the stock list). The idle refresh uses that family below macOS: macOS keeps the one published
+120 Hz timing (`IOMFBDisplayRefresh`, the software VBL, flip completions), and PianoDpu alone lowers the rate while nothing changes.
+- **Rates.** Any rate of the family with a whole number of lines: vtotal = 277200 / Hz (`modes::familyMode`, 10..120 Hz, 90 excluded
+  because kModes' 90 Hz is the HFP mode). Inside the family, B2/B3 stay the same, so a switch sends no DCS command.
+- **Transaction.** It is M3's verified runtime switch (`DpuModeSwitch.h`, `Options::vfpFamily`), run by the slices worker as an
+  internal caller under the flip transaction lock: the timing words are stored in a window of INTF1 lines 200..1000, the CTL latch
+  is awaited, one target period is measured on both links, and the Night Shift PCC is replayed. Any anomaly rolls back, and the
+  mechanism turns off for the boot. After a rollback that left the rate below 120 Hz, the worker makes three more tries to get back up.
+- **Triggers down.** Bit 1: no submitted swap (NativeGopDisplay sends `PianoDpuSwap` for every swap under `piano-dpu-modes=120`) and
+  no input report for `idle_ms` (default 1100 ms, Android's idle timer). Then `idle_hz` is used, or, with `deep_ms`, 60 Hz first and
+  `idle_hz` after `deep_ms` more. Bit 0: the display is off (`PianoDpuIdleDisplay` 0, sent after the backlight goes dark), then
+  `dark_hz` (default 30). Scan-out itself keeps running. Stopping it needs the panel's own sleep (DCS 0x28/0x10, §4.5), and that path is
+  held, so the dark state is the lowest stable refresh instead.
+- **Triggers up.** The first submitted swap (bit 2: two within 250 ms, so a blinking cursor stays low). Any input report (touch,
+  keyboard cover, trackpad, buttons, through `PianoPerfInput.h`, before WindowServer's first frame for it). A mode call. The bits
+  cleared. Display on: `PianoDpuIdleDisplay` 1 is synchronous and is called before `piano-display-power` and the backlight, so the
+  backlight never lights a stretched frame. It waits for 120 Hz, at least 150 ms and longer from a dark rate below 30 Hz
+  (`idle::displayOnWaitMs`).
+- **What WindowServer sees.** Nothing changes in the published timing. The software VBL ticks at 120 Hz while frames flow and stops
+  when idle, as before. The first flip after an idle period latches at the next frame start of the low rate (≤ one long frame). The
+  up-switch holds the flip lock for window + latch at the old rate plus two 120 Hz edges: 34 ms from 60 Hz, 68 ms from 30 Hz and
+  201 ms from 10 Hz on the timed model (`tests/dpu_idle_host.cpp`). So the frames right after a stillness are late by about that much,
+  once. The flip latch timeout follows the frame (two frames + 2 ms when that is longer than `piano-dpu-latch`).
+- **Off by default.** `piano-dpu-idle-refresh=0`. The root sysctls `machdep.piano_dpu_idle_refresh` (bits),
+  `machdep.piano_dpu_idle_hz`, `machdep.piano_dpu_idle_dark_hz`, `machdep.piano_dpu_idle_ms` and `machdep.piano_dpu_idle_deep_ms`
+  change it on a running boot. `machdep.piano_dpu_idle_state` reads the rate, the target, the transitions, the last reason, the
+  up-switch times and the time at each rate. It is refused with `piano-dpu-dyn-refresh=1`, direct scanout or `piano-dpu-panel`.
+  It is armed only after NativeGopDisplay's first verified 120 Hz mode call.
+
 ## 5. IOKit family / ABI
 
 Level 1: `PianoDpu : IOService` on IOPlatformExpertDevice, registers nothing; properties `piano-dpu`, `piano-dpu-survey` (one line),
@@ -315,6 +346,8 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-refresh-db=0\|1\|2` | 1 | the DSI timing shadow: 1 SunUEFI's place (DB + 0x1ec, flush + 0x1e8), 2 downstream's (+ 0x1e8, + 0x1e4), 0 TOTAL written directly |
 | `piano-dpu-refresh-test=N` | 0 | first N round trips 120 → 60 → 120, a second at each rate; stops at an anomaly |
 | `piano-dpu-refresh-idle=MS`, `-burst=N`, `-window=MS`, `-dwell=MS` | 1000, 2, 250, 200 | the policy |
+| `piano-dpu-idle-refresh=N` | 0 | §4.8 idle refresh under `piano-dpu-modes=120`: bit 0 display off → `dark_hz`, bit 1 lit static → `idle_hz`, bit 2 burst rule; live through `machdep.piano_dpu_idle_refresh` |
+| `piano-dpu-idle-hz=HZ`, `-idle-dark-hz=HZ`, `-idle-ms=MS`, `-idle-deep-ms=MS` | 60, 30, 1100, 0 | its parameters (a 120 Hz VFP-family rate 10..120; 100..600000 ms; 0..600000 ms), live through the matching `machdep.piano_dpu_idle_*` |
 | `piano-dpu-pcc=1\|2` | 0 | B1d: 1 the PCC as found written once, then macOS's colour matrices (NativeGopDisplay logs and forwards `swap_set_color_matrix` and `set_gamma_table`); 2 also fits gamma tables (reads 0xc0c bytes) |
 | `native-gop-display-night-shift=1` | 0 | M4 location-9 matrix and brightness correction on DSPP0/1 (§4.4.1) |
 | `piano-dpu-pcc-encode=0`, `piano-dpu-pcc-negative=1` | 1, 0 | a diagonal as sent (default: linear → encoded); negative coefficients as two's complement (default: clamped) |
