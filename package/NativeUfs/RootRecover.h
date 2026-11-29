@@ -96,6 +96,9 @@ struct UfsRecoverState {
   uint32_t wbFlags = 0;               // bit k: kWbFlags[k] read 1 after the bring-up (set again after a host reset)
   // counters (relaxed)
   uint64_t h8Enter = 0, h8Exit = 0, ah8Errors = 0, uicErrors = 0, uicBroken = 0;
+  // the controller's own auto Hibern8, inferred from the cold commands (this controller never latches IS.UHES/UHXS on the auto
+  // path, AHIT-H8.md §3): one exit per cold command, the entry that preceded it counted with it.
+  uint64_t ah8EntersInferred = 0, ah8ExitsInferred = 0;
   uint64_t recoveries = 0, healed = 0, linkOk = 0, resetOk = 0, failed = 0, requeued = 0, repolled = 0, autoOff = 0, tests = 0;
   uint64_t cold = 0, coldTicks = 0, coldMaxTicks = 0, warm = 0, warmTicks = 0;
   uint64_t unsyncedWrites = 0;
@@ -235,6 +238,10 @@ static void hostRecoverCompleted (const UfsSlot &slot, uint32_t bytes, bool cold
   else if (slot.ucd[0] == 1 && slot.ucd[16] == 0x35) __atomic_store_n (&gRecover.unsyncedWrites, uint64_t (0), __ATOMIC_RELAXED);
   if (!__atomic_load_n (&gRecover.idleTicks, __ATOMIC_RELAXED)) return;
   if (!remaining) __atomic_store_n (&gRecover.idleSince, lastPoll, __ATOMIC_RELAXED);
+  // The cold command is the controller's own auto Hibern8 exit (the link entered before it: this controller runs the auto path with
+  // no UIC command and never latches IS.UHES/UHXS, AHIT-H8.md §3): count the exit and the entry that preceded it, every command
+  // counted, not just the small data ones (before the gate below). The IS-bit scan and the error rule stay as they are.
+  if (cold) { recoverBump (gRecover.ah8ExitsInferred); recoverBump (gRecover.ah8EntersInferred); }
   // The latency the exit adds: data commands of at most 16 KiB only (cold against warm of the same kind; 4 KiB reads dominate).
   if (!bytes || bytes > 16384) return;
   if (cold) {
@@ -774,7 +781,7 @@ static int hostRecoverFormat (char *line, size_t size, uint32_t tx, Micros &&mic
                    "uic_errors=%llu uic_broken=%llu ah8_count_only=%u recover=%u armed=%u snapshot=%u recoveries=%llu healed=%llu link_ok=%llu reset_ok=%llu "
                    "failed=%llu requeued=%llu repolled=%llu auto_off=%llu tests=%llu last=%s last_why=%s last_us=%llu last_is=%08x "
                    "last_hcs=%08x last_db=%08x last_tx=%x last_uec=%08x/%08x/%08x/%08x/%08x cold=%llu cold_mean_us=%llu cold_max_us=%llu "
-                   "warm=%llu warm_mean_us=%llu",
+                   "warm=%llu warm_mean_us=%llu ah8_enters_inferred=%llu ah8_exits_inferred=%llu tx_fsm=%x",
                    (unsigned long long) (ufsAhitMicros (gPower.ahitRuntime) / 1000), read32 (gHost.hc, 0x18), read32 (gHost.hc, 0xfc),
                    gAh8Clk, tx, (unsigned long long) recoverRead (r.h8Enter), (unsigned long long) recoverRead (r.h8Exit),
                    (unsigned long long) recoverRead (r.ah8Errors), (unsigned long long) recoverRead (r.uicErrors),
@@ -787,5 +794,6 @@ static int hostRecoverFormat (char *line, size_t size, uint32_t tx, Micros &&mic
                    r.lastDb, r.lastTx, r.lastUec[0], r.lastUec[1], r.lastUec[2], r.lastUec[3], r.lastUec[4], (unsigned long long) cold,
                    (unsigned long long) (cold ? micros (recoverRead (r.coldTicks)) / cold : 0),
                    (unsigned long long) micros (recoverRead (r.coldMaxTicks)), (unsigned long long) warm,
-                   (unsigned long long) (warm ? micros (recoverRead (r.warmTicks)) / warm : 0));
+                   (unsigned long long) (warm ? micros (recoverRead (r.warmTicks)) / warm : 0),
+                   (unsigned long long) recoverRead (r.ah8EntersInferred), (unsigned long long) recoverRead (r.ah8ExitsInferred), tx);
 }

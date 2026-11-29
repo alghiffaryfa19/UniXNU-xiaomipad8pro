@@ -109,8 +109,11 @@ static void transitions ()
   }
   assert (m.autoExits == 3 && gRecover.h8Enter >= 1 && gRecover.h8Exit >= 1 && gRecover.ah8Errors == 0 && gRecover.recoveries == 0);
   assert (gRecover.cold == 3);   // each first command after the gap paid the exit: counted, no spin, no service sample
+  // the auto path's own enter/exit, inferred from the cold commands (AHIT-H8.md): one exit and its entry per cold completion
+  assert (gRecover.ah8ExitsInferred == 3 && gRecover.ah8EntersInferred == 3);
   readOk ();                     // right after: warm
   assert (gRecover.cold == 3 && gRecover.warm >= 1);
+  assert (gRecover.ah8ExitsInferred == 3 && gRecover.ah8EntersInferred == 3);   // the warm completion moves nothing
   puts ("PASS: the controller's own Hibern8 enter/exit counted (UHES/UHXS with PWR_LOCAL: no error), the first command after an idle "
         "gap marked cold");
 }
@@ -309,6 +312,7 @@ static void sleepAndTest ()
   hostRecoverFormat (line, sizeof (line), 5, [] (uint64_t t) { return t; });
   if (getenv ("UFS_TEST_VERBOSE")) printf ("  %s\n", line);
   assert (strstr (line, "ahit_ms=1000 ahit=00000fe8") && strstr (line, "reset_ok=2") && strstr (line, "recover=2 armed=1 snapshot=1"));
+  assert (strstr (line, "ah8_enters_inferred=0 ah8_exits_inferred=0 tx_fsm=5"));   // the appended fields (nothing cold in this arm)
   puts ("PASS: a suspend during a recovery aborts; a wake whose exits fail gets a host reset instead of the panic; "
         "machdep.native_ufs_recover_test 1 (with the Hibern8 exit) and 2; UFS_AH8_CFG clock control kept across a reset; the state line");
 }
