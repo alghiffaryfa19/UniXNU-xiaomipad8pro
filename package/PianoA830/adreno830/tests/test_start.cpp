@@ -2301,6 +2301,52 @@ int main()
         adreno830_idle_votes_state(&st);
         CHECK(st.mode==0 && st.mask==0);
         ++idleCases;
+        /* ---- gpu-slumber (2026-11-29): mode 1's CX-keeping slumber switch (adreno830_idle_p1_set, machdep.piano_gpu_idle_p1). The boot's
+         * P1 stays Off (S10's rule and the power config are untouched); the switch takes 0 / 1 (= piano-gpu-idle-ms) / 100..60000 and
+         * refuses the rest (-1), modes 0 and 2 refuse it (-2); piano-gpu-idle-p1 at boot is in force after S10; with it on and no vote
+         * mask the idle tick runs (it reports the slumbers) but moves no vote. A830PowerState's own behaviour: test_a830idle. --- */
+        A830IdleP1State p1{};
+        adreno830_idle_p1_state(&p1);
+        CHECK(p1.mode==0 && p1.ms==0);
+        testIdle=A830IdleConfig{};testIdle.mode=1;testIdle.idleMs=1500;
+        b=board13t();b.knobs.ddr_floor=11;b.flags|=1u<<Adreno830KnobDdrFloor;
+        CHECK(run(&b)==kIOReturnSuccess && powerConfig.slumber==A830SlumberOff && lastDcvsOps.idleTick!=nullptr);
+        adreno830_idle_p1_state(&p1);
+        CHECK(p1.mode==1 && p1.ms==0 && p1.phase==A830PowerDown && !p1.entries && !p1.blocked);   /* the doubles never start() it */
+        CHECK(adreno830_idle_p1_set(2)==-1 && adreno830_idle_p1_set(99)==-1 && adreno830_idle_p1_set(60001)==-1);
+        CHECK(adreno830_idle_p1_set(1)==0);
+        adreno830_idle_p1_state(&p1);
+        CHECK(p1.ms==1500);
+        CHECK(adreno830_idle_p1_set(250)==0);
+        adreno830_idle_p1_state(&p1);
+        CHECK(p1.ms==250);
+        tick=lastDcvsOps.idleTick;
+        ddrVotes.clear();idleEvents.clear();
+        top=called("rails-top");
+        CHECK(tick(nullptr,s+5000*ms,true,s)==0 && tick(nullptr,s+600000*ms,true,s)==0);
+        CHECK(ddrVotes.empty() && !called("rails-idle") && called("rails-top")==top && idleEvents.empty());   /* no votes moved */
+        CHECK(adreno830_idle_p1_set(0)==0);
+        adreno830_idle_p1_state(&p1);
+        CHECK(p1.ms==0);
+        CHECK(tick(nullptr,s+700000*ms,true,s)==0 && idleEvents.empty());
+        ++idleCases;
+        /* piano-gpu-idle-p1 at boot (mode 1): in force from S10; modes 2 and 0 refuse the switch and carry none. */
+        testIdle=A830IdleConfig{};testIdle.mode=1;testIdle.liveSlumberMs=2000;
+        b=board13t();
+        CHECK(run(&b)==kIOReturnSuccess && powerConfig.slumber==A830SlumberOff);
+        adreno830_idle_p1_state(&p1);
+        CHECK(p1.mode==1 && p1.ms==2000);
+        testIdle=A830IdleConfig{};testIdle.mode=2;testIdle.liveSlumberMs=2000;
+        b=board13t();
+        CHECK(run(&b)==kIOReturnSuccess && adreno830_idle_p1_set(1)==-2 && adreno830_idle_p1_set(0)==-2);
+        adreno830_idle_p1_state(&p1);
+        CHECK(p1.mode==2 && p1.ms==0);
+        testIdle=A830IdleConfig{};testIdle.mode=0;testIdle.liveSlumberMs=2000;
+        b=board13t();
+        CHECK(run(&b)==kIOReturnSuccess && adreno830_idle_p1_set(1)==-2);
+        adreno830_idle_p1_state(&p1);
+        CHECK(p1.mode==0 && p1.ms==0);
+        ++idleCases;
         testIdle=A830IdleConfig{};
     }
     /* ---- UniXNU-piano: piano-gpu-suspend (A830Suspend.h) through the orchestrator: kOff's gate and full slumber (the power state's

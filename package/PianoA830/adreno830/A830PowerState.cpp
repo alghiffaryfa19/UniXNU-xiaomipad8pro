@@ -58,13 +58,15 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
 #ifdef ADRENO830_MACOS
     suspended_=false;
+    systemSleeping_=false;systemSleepAtNs_=0;   /* LEASE-FIX2: a boot starts awake */
+    liveSlumberMs_=0;
+    activeIdleVoted_=false;activeIdleRestore_=nullptr;activeIdleContext_=nullptr;
 #endif
     targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
     qualificationCheck_=nullptr;qualificationContext_=nullptr;
-    qualificationCap_=0;
-    qualificationExternal_=0;
+    qualificationLimits_=0;
     qualificationLease_=0;
-    qualificationSticky_=false;qualificationParked_=false;qualificationBlocked_=false;qualificationLow_=false;qualificationLowAtWake_=false;
+    guardLimit_=0;qualificationSticky_=false;qualificationParked_=false;qualificationBlocked_=false;qualificationLow_=false;qualificationLowAtWake_=false;
     submitLevel_=submitBus_=touchLevel_=touchBus_=0;
     initialized_=true;
     return kIOReturnSuccess;
@@ -100,7 +102,8 @@ IOReturn A830PowerState::acquire()
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano (A830Suspend.h): the suspend gate is a second word of the same protocol (suspend() stores it, then looks at the
      * count): a holder either counts before the gate shut or sees it and backs off. */
-    if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)==A830PowerActive && !__atomic_load_n(&suspended_,__ATOMIC_SEQ_CST) && !qualificationBlocked())
+    if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)==A830PowerActive && !__atomic_load_n(&suspended_,__ATOMIC_SEQ_CST) &&
+       !__atomic_load_n(&activeIdleVoted_,__ATOMIC_SEQ_CST) && !qualificationBlocked())
         return kIOReturnSuccess;
     __atomic_fetch_sub(&refs_,1u,__ATOMIC_SEQ_CST);
     /* Shut: wait for the resume without the mutex (suspend() and resume() take it), polled every millisecond. */
@@ -121,10 +124,25 @@ IOReturn A830PowerState::acquire()
     default: result=A830ReturnNotResponding;break;   /* down, recovering, lost (transitions hold the mutex) */
     }
     if(qualificationBlocked())result=A830ReturnNotResponding;
+#ifdef ADRENO830_MACOS
+    if(result==kIOReturnSuccess && __atomic_load_n(&activeIdleVoted_,__ATOMIC_SEQ_CST))
+        result=activeIdleRestore_(activeIdleContext_);
+#endif
     if(result==kIOReturnSuccess)__atomic_fetch_add(&refs_,1u,__ATOMIC_SEQ_CST);
     unlock();
     return result;
 }
+
+#ifdef ADRENO830_MACOS
+bool A830PowerState::armActiveIdleVote(uint64_t latestActivity)
+{
+    /* Publish before checking refs. An acquire either counts before this check or sees the vote and takes the mutex. */
+    const bool armed=__atomic_exchange_n(&activeIdleVoted_,true,__ATOMIC_SEQ_CST);
+    if(!suspended() && !holders() && !inFlight() && lastActivityNs()<=latestActivity)return true;
+    if(!armed)disarmActiveIdleVote();
+    return false;
+}
+#endif
 
 void A830PowerState::release()
 {
@@ -234,10 +252,20 @@ uint64_t A830PowerState::tick(uint64_t now)
     /* The screen rule (config.screenSlumber) where P1 is not configured: its mode once the display has been off and the GPU
      * quiet for screenIdleMs, counted from the later of the two. */
     uint8_t mode=config_.slumber;
+    uint64_t from=since,wait=idleNs;
 #ifdef ADRENO830_MACOS
+    /* UniXNU-piano (gpu-slumber, A830Idle.h): no P1 from the boot, the run-time switch on: the CX-keeping slumber after its own quiet
+     * time (only with every operation a power cycle needs: init checked them only for a configured P1). */
+    if(mode==A830SlumberOff) {
+        const uint32_t live=liveSlumberMs();
+        if(live && ops_.gmuStart && ops_.oobSet && ops_.oobClear && ops_.hfiSend && ops_.rsccSleep && ops_.cpStart &&
+           ops_.secureResume) {
+            mode=A830SlumberCxKeep;
+            wait=uint64_t(live)*NsPerMs;
+        }
+    }
     if(stats_.slumberBlocked)mode=A830SlumberOff;   /* UniXNU-piano: a P1 failure ended P1 for the boot */
 #endif
-    uint64_t from=since,wait=idleNs;
     const bool screen=mode==A830SlumberOff && config_.screenSlumber!=A830SlumberOff && screenOff() && !stats_.screenBlocked;
     if(screen) {
         mode=config_.screenSlumber;
@@ -311,7 +339,7 @@ void A830PowerState::fail(uint16_t step,IOReturn result,uint8_t cause)
     /* A slumber the screen rule began, or the wake from one taken while the display was off: the rule ends for the boot. */
     if(screenEntering_ || screenSlept())stats_.screenBlocked=true;
 #ifdef ADRENO830_MACOS
-    else if(config_.slumber!=A830SlumberOff)stats_.slumberBlocked=true;   /* UniXNU-piano: P1 off for the boot (A830PowerStats) */
+    else if(config_.slumber!=A830SlumberOff || liveSlumberMs())stats_.slumberBlocked=true;   /* UniXNU-piano: P1 off for the boot (A830PowerStats); also the run-time switch's */
 #endif
     /* The GPU is in an unknown state: nobody may use it until the recovery has run (or for good without one). */
     __atomic_store_n(&phase_,uint8_t(sink_?A830PowerRecovering:A830PowerLost),__ATOMIC_SEQ_CST);
@@ -399,6 +427,10 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     wr(A830PowerWinGpu,gpuReg(A8XX_GBIF_HALT),0);
     io_.barrier(io_.context);
     if(!client || !arbiter) {fail(A830SlumberStepGbif,kIOReturnTimeout,A830FaultSlumber);return kIOReturnTimeout;}
+    if(ops_.releaseLlcc) {
+        result=ops_.releaseLlcc(ops_.context);
+        if(result!=kIOReturnSuccess) {fail(A830SlumberStepGbif,result,A830FaultSlumber);return result;}
+    }
     /* S9: GMU and CX_MISC interrupts masked and cleared; the GIC lines of the domain that goes down disabled. */
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),0xffffffffu);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK),0xffffffffu);
@@ -409,6 +441,13 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     io_.barrier(io_.context);
     if(ops_.irqEnable)
         ops_.irqEnable(ops_.context,mode==A830SlumberFull?A830PowerIrqCxDomain:A830PowerIrqGpuDomain,false);
+#ifdef ADRENO830_MACOS
+    /* UniXNU-piano (gpu-slumber): record only: did the GMU's slumber leave GX off (GDSC and clock bits, the GMU CX register the
+     * recovery's force-off reads at the same point)? GX still on means the slumber saves little: the state line says so. */
+    if((rd(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GFX_PWR_CLK_STATUS))&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF)==
+       A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF)++stats_.gxOffSeen;
+    else ++stats_.gxStillOn;
+#endif
     /* S10 (full slumber): the CX power-down of 4.2.3; the host votes stay. CX may stay up if the GMU still votes it. */
     bool lostCx=false;
     if(mode==A830SlumberFull) {
@@ -433,7 +472,7 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
 
 /* ---- wake ---------------------------------------------------------------------------------------------------------- */
 
-IOReturn A830PowerState::bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t *step,uint16_t *subStep,
+IOReturn A830PowerState::bringUp(uint8_t &level,uint8_t &bus,bool powerOn,uint16_t *step,uint16_t *subStep,
                                  void (*progress)(void *,uint16_t),void *progressContext,const uint32_t *restart)
 {
     limitQualification(level,bus);
@@ -567,6 +606,7 @@ IOReturn A830PowerState::suspend(uint32_t waitUs,SuspendInfo *info)
     *info=SuspendInfo{};
     if(!initialized_)return A830ReturnNotResponding;
     __atomic_store_n(&suspended_,true,__ATOMIC_SEQ_CST);
+    suspendedAtNs_=env_.nowNs(env_.context);   /* gpu-lease-resume: the gate's shut window, for the guard's refresh */
     const uint64_t begin=env_.nowNs(env_.context);
     IOReturn result=kIOReturnBusy;
     for(;;) {
@@ -586,7 +626,12 @@ IOReturn A830PowerState::suspend(uint32_t waitUs,SuspendInfo *info)
         env_.sleepUs(env_.context,1000);
     }
     info->waitedUs=uint32_t((env_.nowNs(env_.context)-begin)/NsPerUs);
-    if(result!=kIOReturnSuccess)__atomic_store_n(&suspended_,false,__ATOMIC_SEQ_CST);
+    if(result!=kIOReturnSuccess) {
+        /* gpu-lease-resume: the gate reopens without a resume() (the entry failed; the sleep goes on without the GPU's share):
+         * the guard's gate window ends here, judged as if the GPU had slept it (the qualification idled through it). */
+        qualificationResumed(env_.nowNs(env_.context));
+        __atomic_store_n(&suspended_,false,__ATOMIC_SEQ_CST);
+    }
     return result;
 }
 
@@ -595,6 +640,9 @@ IOReturn A830PowerState::resume(bool wakeNow,uint32_t *wakeUs)
     if(wakeUs)*wakeUs=0;
     if(!suspended())return kIOReturnSuccess;
     lock();
+    /* gpu-lease-resume: before the gate opens and before any DCVS/wake/HFI path can run checkLease against the stale
+     * heartbeat: the guard republishes its liveness and extends its window by the time the gate was shut. */
+    qualificationResumed(env_.nowNs(env_.context));
     __atomic_store_n(&suspended_,false,__ATOMIC_SEQ_CST);
     IOReturn result=kIOReturnSuccess;
     if(wakeNow && phase()==A830PowerSlumber) {
@@ -621,8 +669,23 @@ void A830PowerState::publishSlumber(uint64_t now)
 IOReturn A830PowerState::beginRecovery()
 {
     __atomic_store_n(&phase_,uint8_t(A830PowerRecovering),__ATOMIC_SEQ_CST);
-    /* A holder that does not leave within drainUs is stuck behind the hang itself; the recovery goes on. */
+    /* A caller with an unfinished MMIO/table operation still owns access. */
     return drain(config_.drainUs)?kIOReturnSuccess:kIOReturnTimeout;
+}
+
+IOReturn A830PowerState::collapseCxForRecovery()
+{
+    if(!ops_.prepareCxCollapse || !ops_.cxPowerOff || !ops_.cxPowerOn)return kIOReturnUnsupported;
+    IOReturn result=ops_.prepareCxCollapse(ops_.context);
+    if(result!=kIOReturnSuccess)return result;
+    uint32_t warnings=0;
+    result=ops_.cxPowerOff(ops_.context,&warnings);
+    if(result!=kIOReturnSuccess)return result;
+    if(warnings&Sm8750GpuOffCxStillOn)return kIOReturnNotReady;
+    setCxState(false,true);
+    rsccSlept_=false;
+    __atomic_store_n(&ifpcActive_,false,__ATOMIC_RELEASE);
+    return kIOReturnSuccess;
 }
 
 void A830PowerState::endRecovery(bool ok,uint8_t level,uint8_t bus)

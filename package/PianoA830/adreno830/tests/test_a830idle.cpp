@@ -241,7 +241,123 @@ static void testSlumberBlocked()
     }
     CHECK(gPower.stats().entries==3 && gPower.stats().wakes==3 && !gPower.stats().slumberBlocked);
 }
+
+/* gpu-slumber (2026-11-29): mode 1's CX-keeping slumber as a run-time switch on a boot that configured no P1 (the daily line: P0). Off:
+ * P0 as before however long the quiet. On: the CX-keeping slumber (S1..S9, no CX power-off) after the switch's quiet time, counted from
+ * the newest activity; GX off or still on after S9 counted; a submission wakes it with the RSC wake and no CX restore (the recovery's
+ * restart); a new quiet time at once; off while asleep leaves it asleep until the next submission and then no more; a failed entry ends
+ * it for the boot; a boot-configured P1 is not changed by the switch; without the cycle operations the switch does nothing. */
+static void submitOne() {++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;}
+static void testLiveSlumber()
+{
+    A830PowerConfig power;power.touchPrewake=false;
+    resetAll();gSinkCause=0;
+    CHECK(gPower.init(power,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    gPower.setFaultSink(sink,nullptr);
+    gPower.start(2,2);
+    CHECK(gPower.liveSlumberMs()==0);
+    runPower(5000);
+    CHECK(gPower.phase()==A830PowerActive && gPower.stats().entries==0 && gOps.calls.empty() && gHw.log.empty());   /* off */
+    gPower.setLiveSlumber(1000);
+    CHECK(gPower.liveSlumberMs()==1000);
+    submitOne();
+    runPower(900);
+    CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty());   /* the quiet counts from the newest submission */
+    gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
+    runPower(200);
+    CHECK(gPower.phase()==A830PowerSlumber && gPower.cxOn() && !gPower.cxLost() && gPower.rsccSlept());
+    const std::vector<std::string> entry={"oobSet","irq:01:off","oobClear","hfi:33:ffff0002:00000002","rsccSleep","irq:27:off"};
+    CHECK(gOps.calls==entry && gOps.count("cxPowerOff")==0);
+    CHECK(gPower.stats().entries==1 && gPower.stats().gxOffSeen==1 && gPower.stats().gxStillOn==0);
+    CHECK(gHw.readAny(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS)));
+    CHECK(!gPower.accessBegin(false));   /* asleep: short readers refused */
+    /* A submission: the recovery's restart (RSC wake, no CX power-on, no SMMU/timer restore, no firmware reload). */
+    gOps.calls.clear();
+    CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive);
+    const std::vector<std::string> wake={"gmuStart","cpStart","secureResume","irq:3f:on"};
+    CHECK(gOps.calls==wake && gOps.lastArgs.rsccWake && !gOps.lastArgs.cxLost && gPower.stats().wakes==1);
+    gPower.release();
+    /* GX still on after the next entry: counted, nothing else changes. */
+    gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=0;
+    runPower(1100);
+    CHECK(gPower.phase()==A830PowerSlumber && gPower.stats().entries==2 && gPower.stats().gxStillOn==1);
+    CHECK(gPower.acquire()==kIOReturnSuccess);
+    gPower.release();
+    /* A new quiet time takes effect at the next look. */
+    gPower.setLiveSlumber(3000);
+    runPower(1100);
+    CHECK(gPower.phase()==A830PowerActive && gPower.stats().entries==2);
+    runPower(2000);
+    CHECK(gPower.phase()==A830PowerSlumber && gPower.stats().entries==3);
+    /* Off while asleep: it stays asleep (no wake for the switch), the next submission wakes it, then P0. */
+    gPower.setLiveSlumber(0);
+    runPower(3000);
+    CHECK(gPower.phase()==A830PowerSlumber && gPower.stats().wakes==2);
+    CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive && gPower.stats().wakes==3);
+    gPower.release();
+    gOps.calls.clear();
+    runPower(10000);
+    CHECK(gPower.phase()==A830PowerActive && gPower.stats().entries==3 && gOps.calls.empty() && !gPower.stats().slumberBlocked);
+    /* A failed entry under the switch: the recovery takes the GPU, P1 off for the boot although the switch stays on. */
+    gPower.setLiveSlumber(1000);
+    gOps.fail["rsccSleep"]=kIOReturnTimeout;
+    submitOne();
+    runPower(1100);
+    CHECK(gPower.phase()==A830PowerRecovering && gSinkCause==A830FaultSlumber && gPower.stats().slumberBlocked &&
+          gPower.stats().failures==1);
+    gPower.lock();CHECK(gPower.beginRecovery()==kIOReturnSuccess);gPower.endRecovery(true,1,2);gPower.unlock();
+    gOps.calls.clear();
+    runPower(5000);
+    CHECK(gPower.phase()==A830PowerActive && gPower.stats().entries==3 && gOps.calls.empty() && gPower.liveSlumberMs()==1000);
+    /* A failed wake under the switch: the same. */
+    resetAll();gSinkCause=0;
+    CHECK(gPower.init(power,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    gPower.setFaultSink(sink,nullptr);
+    gPower.start(2,2);
+    gPower.setLiveSlumber(500);
+    runPower(600);
+    CHECK(gPower.phase()==A830PowerSlumber);
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    CHECK(gPower.acquire()!=kIOReturnSuccess);
+    CHECK(gPower.phase()==A830PowerRecovering && gSinkCause==A830FaultWake && gPower.stats().slumberBlocked);
+    /* init clears the switch (a fresh boot). */
+    resetAll();
+    CHECK(gPower.init(power,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess && gPower.liveSlumberMs()==0);
+    /* A boot-configured P1 is the boot's: the switch changes neither its mode nor its quiet time. */
+    A830PowerConfig full;full.slumber=A830SlumberFull;full.idleMs=250;full.touchPrewake=false;
+    resetAll();
+    CHECK(gPower.init(full,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    gPower.setFaultSink(sink,nullptr);
+    gPower.start(2,2);
+    gPower.setLiveSlumber(5000);
+    runPower(300);
+    CHECK(gPower.phase()==A830PowerSlumber && gOps.count("cxPowerOff")==1 && !gPower.cxOn());
+    /* Without the cycle operations (a P0 boot may bind none): the switch does nothing. */
+    A830PowerOps ops=gPowerOps;ops.gmuStart=nullptr;ops.rsccSleep=nullptr;
+    resetAll();
+    CHECK(gPower.init(power,gIo,gPowerEnv,ops)==kIOReturnSuccess);
+    gPower.start(2,2);
+    gPower.setLiveSlumber(1000);
+    runPower(5000);
+    CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty() && gPower.stats().entries==0);
+}
 #endif
+
+/* gpu-slumber: the switch's values (both passes): 0 off, 1 = piano-gpu-idle-ms (clamped to 100..60000), 100..60000 itself, the rest
+ * refused (the out value untouched on a refusal). */
+static void testP1Values()
+{
+    uint32_t ms=77;
+    CHECK(A830IdleP1Ms(0,1000,&ms)==0 && ms==0);
+    CHECK(A830IdleP1Ms(1,1000,&ms)==0 && ms==1000);
+    CHECK(A830IdleP1Ms(1,50,&ms)==0 && ms==100 && A830IdleP1Ms(1,90000,&ms)==0 && ms==60000);
+    CHECK(A830IdleP1Ms(100,1000,&ms)==0 && ms==100 && A830IdleP1Ms(60000,1000,&ms)==0 && ms==60000);
+    CHECK(A830IdleP1Ms(250,1000,&ms)==0 && ms==250);
+    ms=77;
+    CHECK(A830IdleP1Ms(2,1000,&ms)==-1 && A830IdleP1Ms(99,1000,&ms)==-1 && A830IdleP1Ms(60001,1000,&ms)==-1 &&
+          A830IdleP1Ms(0xffffffffu,1000,&ms)==-1 && ms==77);
+    CHECK(A830IdleP1Ms(1,1000,nullptr)==0);
+}
 
 /* UniXNU-piano (idle-power): mode 1's run-time switch. The mask in force per mode, and what the tick does with step's answer. */
 static void testLiveVotes()
@@ -290,18 +406,21 @@ int main()
     testScanoutLevel();
     testVotes();
     testLiveVotes();
+    testP1Values();
 #ifdef ADRENO830_MACOS
     testDcvsFloor();
     testIdleHook();
     testCeiling();
     testSlumberBlocked();
+    testLiveSlumber();
     std::printf("PASS: GPU idle policy: the scanout's DDR floor (level 5 for 3200x2136 at 120 Hz), the idle votes' state machine and "
                 "its lines; DCVS without the wake boost (an isolated frame, the login screen and a light 120 Hz desktop at the floor), "
                 "the idle window and its wake, the idle tick hook, the external ceiling (one wake per change, the next tick, the lowest "
-                "level below the table, cleared by 0, before S10 in fixed mode), a failed P1 slumber or wake ends P1 for the boot "
-                "(%u checks)\n",gChecks);
+                "level below the table, cleared by 0, before S10 in fixed mode), a failed P1 slumber or wake ends P1 for the boot; "
+                "mode 1's CX-keeping slumber switch (off = P0, S1..S9 after its quiet time, GX off/on counted, the RSC-wake restart, a "
+                "new time at once, off while asleep, a failure ends it, a boot P1 unchanged) (%u checks)\n",gChecks);
 #else
-    std::printf("PASS: GPU idle policy helpers: the scanout's DDR floor, the idle votes' state machine and its lines (%u checks)\n",
+    std::printf("PASS: GPU idle policy helpers: the scanout's DDR floor, the idle votes' state machine and its lines, the slumber switch's values (%u checks)\n",
                 gChecks);
 #endif
     return 0;

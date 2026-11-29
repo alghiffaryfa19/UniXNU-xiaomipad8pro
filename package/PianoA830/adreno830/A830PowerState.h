@@ -54,6 +54,10 @@ struct A830PowerEnv {
     void (*wait)(void *context,uint64_t deadline_ns);
     void (*wake)(void *context);
     IOReturn (*startThread)(void *context,void (*body)(void *argument),void *argument);
+#ifdef ADRENO830_MACOS
+    const uint32_t *wakeGeneration=nullptr;
+    void (*waitIfUnchanged)(void *context,uint64_t deadline_ns,uint32_t generation)=nullptr;
+#endif
 };
 
 /* Arguments of A830PowerOps::gmuStart. */
@@ -108,6 +112,8 @@ struct A830PowerOps {
     void (*irqEnable)(void *context,uint32_t lines,bool enable);
     uint32_t (*lastSubmitted)(void *context);                         /* NativeAdrenoRing: last seqno written */
     uint32_t (*retired)(void *context);                               /* memptrs fence (BR completed seqno) */
+    IOReturn (*releaseLlcc)(void *context)=nullptr;                   /* after RSCC sleep and GBIF quiesce */
+    IOReturn (*prepareCxCollapse)(void *context)=nullptr;            /* recovery: hold CM3 reset and ensure GX is off */
 };
 
 enum A830PowerPhase : uint8_t {
@@ -141,6 +147,8 @@ enum A830FaultCause : uint8_t {
     A830FaultSlumber,       /* slumber entry failed after the GPU interrupts were masked */
     A830FaultWake,          /* wake from slumber failed */
     A830FaultHfi,           /* an HFI exchange of a power transition failed */
+    A830FaultClientExit,    /* a closed client still owns ring jobs */
+    A830FaultPageFault,     /* a GPU page fault identified by the running IBs */
     A830FaultCount
 };
 
@@ -189,6 +197,8 @@ struct A830PowerStats {
      * recovery takes the GPU back as for any power failure; without this the next quiet moment would try again, and three
      * recoveries in a minute lose the GPU). */
     bool slumberBlocked;
+    /* UniXNU-piano (gpu-slumber): GFX_PWR_CLK_STATUS read once after S9 of each entry (record only): GX off (both bits) or not. */
+    uint32_t gxOffSeen,gxStillOn;
 #endif
 };
 
@@ -210,6 +220,15 @@ public:
      * fails with A830ReturnNotResponding while it is lost or being recovered; release is lock-free. */
     IOReturn acquire();
     void release();
+#ifdef ADRENO830_MACOS
+    /* The DCVS installs the restore before arming an active-idle vote. The callback runs under the power mutex,
+     * before acquire adds a holder. The same mutex serializes the low vote and its restore. */
+    void bindActiveIdleRestore(IOReturn (*restore)(void *),void *context) {
+        activeIdleRestore_=restore;activeIdleContext_=context;
+    }
+    bool armActiveIdleVote(uint64_t latestActivity);
+    void disarmActiveIdleVote() {__atomic_store_n(&activeIdleVoted_,false,__ATOMIC_SEQ_CST);}
+#endif
     /* Short readers: true only while Active (P2 + gx: under OOB_GPU, so GX stays up); pair with accessEnd(same gx). */
     bool accessBegin(bool gx);
     void accessEnd(bool gx);
@@ -238,6 +257,29 @@ public:
     IOReturn suspend(uint32_t waitUs,SuspendInfo *info);
     IOReturn resume(bool wakeNow,uint32_t *wakeUs);
     bool suspended() const {return __atomic_load_n(&suspended_,__ATOMIC_SEQ_CST);}
+    /* UniXNU-piano (gpu-slumber, A830Idle.h piano-gpu-idle-p1): the CX-keeping slumber at run time, the quiet time in ms (0 off).
+     * Only where the boot configured no P1 (config.slumber Off); tick() looks at it each time; with it 0 tick is as before. Any
+     * thread; switching off never wakes a sleeping GPU (the next submission does). */
+    void setLiveSlumber(uint32_t ms) {__atomic_store_n(&liveSlumberMs_,ms,__ATOMIC_RELEASE);}
+    uint32_t liveSlumberMs() const {return __atomic_load_n(&liveSlumberMs_,__ATOMIC_ACQUIRE);}
+    /* UniXNU-piano (LEASE-FIX2): the board's system-sleep boundary, independent of the gate. PianoA830 joins the power tree
+     * whatever piano-gpu-suspend says; its setPowerState(kOff) marks the sleep here (checkLease/tickR3b judge no staleness or
+     * expiry while marked, and the capped vote's lease cannot lapse: exactly like a shut gate) and setPowerState(kOn) runs the
+     * guard's refresh (qualificationResume, the resumeAfter hook) while the marker is still set, then clears it - so no thawed
+     * DCVS/wake/HFI thread judges the sleep's time as run time. With the gate too, the gate's own refresh (resume(), the failed
+     * entry's reopen) consumes the sleep: the marker adds nothing, one refresh per sleep. Any thread. */
+    void systemSleep() {
+        __atomic_store_n(&systemSleeping_,true,__ATOMIC_SEQ_CST);
+        __atomic_store_n(&systemSleepAtNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
+    }
+    void systemWake() {
+        if(!__atomic_load_n(&systemSleeping_,__ATOMIC_SEQ_CST))return;
+        const uint64_t now=env_.nowNs(env_.context);
+        const uint64_t at=__atomic_exchange_n(&systemSleepAtNs_,0ull,__ATOMIC_ACQ_REL);
+        if(qualificationResume_)qualificationResume_(qualificationResumeContext_,now,at && now>at?now-at:0);
+        __atomic_store_n(&systemSleeping_,false,__ATOMIC_SEQ_CST);
+    }
+    bool systemSleeping() const {return __atomic_load_n(&systemSleeping_,__ATOMIC_SEQ_CST);}
 #endif
     IOReturn enterSlumber(uint8_t mode);    /* takes the mutex; S1..S10 (Full) or S1..S9 (CxKeep) */
     void setIfpc(bool enable);              /* applied by the next idle power cycle (the GMU must restart) */
@@ -248,18 +290,34 @@ public:
     void noteVoted(uint8_t level,uint8_t bus);   /* a GX_BW_PERF_VOTE was acknowledged */
     // Qualification ceiling is atomic so the independent thermal heartbeat never waits on HFI/power.
     void setQualificationCeiling(uint8_t level,uint8_t bus) {
+        if(guardLimit()==1) {level=1;bus=2;}
         if(qualificationLatched() && level>3) {level=3;bus=3;}
-        __atomic_store_n(&qualificationCap_,uint32_t(level)|uint32_t(bus)<<8,__ATOMIC_RELEASE);
+        setQualificationLimit(0,level,bus);
     }
+    // Separate ownership: clearing a policy cap must never clear a concurrent recovery latch.
+    uint8_t guardLimit() const {return __atomic_load_n(&guardLimit_,__ATOMIC_ACQUIRE);}
+    void latchGuardLimit(uint8_t level) {
+        __atomic_store_n(&guardLimit_,level,__ATOMIC_RELEASE);
+        env_.wake(env_.context);
+    }
+    void releaseGuardLimit() {__atomic_store_n(&guardLimit_,uint8_t(0),__ATOMIC_RELEASE);}
     void latchQualification() {__atomic_store_n(&qualificationSticky_,true,__ATOMIC_RELEASE);}
+    /* gpu-nolatch (the private evidence notes + the owner 12-01 directive: no sticky GPU locks, temperature
+     * throttling is the only protection kept): the latch's one soft release (the guard's tick thread only, after
+     * A830Qualification's per-reason cool-down dwell). Every latch reason is releasable now; the lease lapse's own latch
+     * below re-arms only while the guard really is stalled. */
+    void releaseQualification() {__atomic_store_n(&qualificationSticky_,false,__ATOMIC_RELEASE);}
     void holdQualificationLow(bool hold) {__atomic_store_n(&qualificationLow_,hold,__ATOMIC_RELEASE);}
-    bool qualificationLatched() const {return __atomic_load_n(&qualificationSticky_,__ATOMIC_ACQUIRE);}
-    void setQualificationExternal(uint8_t level,uint8_t bus) {__atomic_store_n(&qualificationExternal_,uint32_t(level)|uint32_t(bus)<<8,__ATOMIC_RELEASE);}
+    bool qualificationLatched() const {return guardLimit() || __atomic_load_n(&qualificationSticky_,__ATOMIC_ACQUIRE);}
+    void setQualificationExternal(uint8_t level,uint8_t bus) {setQualificationLimit(16,level,bus);}
     void qualificationGuard(void (*check)(void *,uint64_t,A830ExitContext),void *context) {qualificationCheck_=check;qualificationContext_=context;}
+    /* gpu-lease-resume (A830Qualification::resumeAfter): run at GPU resume before the gate opens and at the failed entry's gate
+     * reopen, with `now` and the time the gate was shut, so a system sleep never reads as a stalled guard. */
+    void qualificationResume(void (*refresh)(void *,uint64_t,uint64_t),void *context) {qualificationResume_=refresh;qualificationResumeContext_=context;}
     void blockQualification(bool block) {if(qualificationCheck_)__atomic_store_n(&qualificationBlocked_,block,__ATOMIC_SEQ_CST);}
     bool qualificationBlocked() const {return __atomic_load_n(&qualificationBlocked_,__ATOMIC_SEQ_CST);}
     void parkQualification() {__atomic_store_n(&qualificationParked_,true,__ATOMIC_RELEASE);}
-    uint8_t qualificationCap() const {return uint8_t(__atomic_load_n(&qualificationCap_,__ATOMIC_ACQUIRE));}
+    uint8_t qualificationCap() const {return uint8_t(__atomic_load_n(&qualificationLimits_,__ATOMIC_ACQUIRE));}
     /* gpu/throttle1: the probe starts at `from` (the qualified top; 7 before, so the LV line never showed a cap above 607 MHz). */
     uint8_t qualificationEffectiveCap(A830ExitContext source=A830ExitContext::Power,uint8_t from=7) {
         uint8_t level=from,bus=6;
@@ -270,20 +328,36 @@ public:
         if(qualificationCheck_)qualificationCheck_(qualificationContext_,env_.nowNs(env_.context),source);
     }
     void setQualificationLease(uint64_t until) {__atomic_store_n(&qualificationLease_,until,__ATOMIC_RELEASE);}
+    uint64_t qualificationLease() const {return __atomic_load_n(&qualificationLease_,__ATOMIC_ACQUIRE);}
     void limitQualification(uint8_t &level,uint8_t &bus,A830ExitContext source=A830ExitContext::Power) {
         checkQualification(source);
-        if(__atomic_load_n(&qualificationParked_,__ATOMIC_ACQUIRE) ||
+        if(guardLimit()==1 || __atomic_load_n(&qualificationParked_,__ATOMIC_ACQUIRE) ||
            __atomic_load_n(&qualificationLow_,__ATOMIC_ACQUIRE)) {level=1;bus=2;return;}
-        const uint32_t cap=__atomic_load_n(&qualificationCap_,__ATOMIC_ACQUIRE);
+        // A drop in the guard may precede a release of an external slot. Read both
+        // limits together so a vote cannot combine the old guard with the new slot.
+        const uint32_t limits=__atomic_load_n(&qualificationLimits_,__ATOMIC_ACQUIRE);
+        const uint16_t cap=uint16_t(limits),ext=uint16_t(limits>>16);
         if(qualificationLatched() && (level>3 || bus>3)) {if(level>3)level=3;if(bus>3)bus=3;}
         if((cap&255u) && level>(cap&255u)) {level=uint8_t(cap);bus=uint8_t(cap>>8);}
         if(uint8_t(cap)==1 && bus>2)bus=2;
-        const uint32_t ext=__atomic_load_n(&qualificationExternal_,__ATOMIC_ACQUIRE);
-        if(cap && (ext&255u) && level>(ext&255u)) {level=uint8_t(ext);bus=uint8_t(ext>>8);}
+        if((ext&255u) && level>(ext&255u)) {level=uint8_t(ext);bus=uint8_t(ext>>8);}
         if(cap && level>3) {
             const uint64_t until=__atomic_load_n(&qualificationLease_,__ATOMIC_ACQUIRE);
-            if(!until || (qualificationCheck_?env_.nowNs(env_.context)>until:env_.nowNs(env_.context)>=until)) {
-                __atomic_store_n(&qualificationSticky_,true,__ATOMIC_RELEASE);level=1;bus=2;
+            // gpu-lease-resume/LEASE-FIX2: while the suspend gate is shut or the board's sleep marker set the sleep's time is not
+            // run time; the lapse is judged at the wake, which republishes the lease before the gate opens / the marker clears.
+#ifdef ADRENO830_MACOS
+            const bool runTime=!(__atomic_load_n(&suspended_,__ATOMIC_SEQ_CST) ||
+                                 __atomic_load_n(&systemSleeping_,__ATOMIC_SEQ_CST));
+#else
+            const bool runTime=true;
+#endif
+            if(runTime && (!until || (qualificationCheck_?env_.nowNs(env_.context)>until:env_.nowNs(env_.context)>=until))) {
+                // The lease can expire between the check above and this final vote clamp.
+                // Let the guard name the fault. An anonymous recovery latch would wait
+                // forever for a recovery ACK that no hardware fault requested.
+                if(qualificationCheck_)checkQualification(source);
+                else latchGuardLimit(1); // legacy fast path: the next heartbeat names the stale sensor
+                level=1;bus=2;
             }
         }
     }
@@ -292,6 +366,7 @@ public:
      * returns to Active (ok) or Lost; markLost is final. */
     void pinQualificationWake() {qualificationLowAtWake_=true;} // power mutex held
     IOReturn beginRecovery();
+    IOReturn collapseCxForRecovery();
     void endRecovery(bool ok,uint8_t level,uint8_t bus);
     void markLost();
     /* Where slumber/wake failures go (A830Recovery::report). */
@@ -315,6 +390,7 @@ public:
     /* Work submitted and not yet retired (memptrs fence behind the last seqno written). */
     bool inFlight() const {return ops_.retired(ops_.context)!=ops_.lastSubmitted(ops_.context);}
     uint32_t holders() const {return __atomic_load_n(&refs_,__ATOMIC_SEQ_CST);}
+    bool registerAccessInProgress() const {return __atomic_load_n(&access_,__ATOMIC_SEQ_CST)!=0;}
     uint64_t lastActivityNs() const {return __atomic_load_n(&lastActivity_,__ATOMIC_ACQUIRE);}
     const A830PowerStats &stats() const {return stats_;}
     const A830PowerConfig &config() const {return config_;}
@@ -330,7 +406,7 @@ public:
      * Leaves the phase alone. *step is the A830WakeStep* reached (the failing one on error), *subStep the operation's
      * own step; progress (may be null) is called as each step begins. UniXNU-piano (2026-11-22): restart (optional; the recovery's
      * replay plan) is the memptrs fence S6 restarts at instead of the last submitted one. */
-    IOReturn bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t *step,uint16_t *subStep,
+    IOReturn bringUp(uint8_t &level,uint8_t &bus,bool powerOn,uint16_t *step,uint16_t *subStep,
                      void (*progress)(void *context,uint16_t step),void *progressContext,const uint32_t *restart=nullptr);
 
 private:
@@ -360,9 +436,31 @@ private:
     uint8_t targetLevel_=2,targetBus_=2,submitLevel_=0,submitBus_=0,touchLevel_=0,touchBus_=0;
     void (*qualificationCheck_)(void *,uint64_t,A830ExitContext)=nullptr;
     void *qualificationContext_=nullptr;
-    uint32_t qualificationCap_=0;
-    uint32_t qualificationExternal_=0;
+    /* gpu-lease-resume: the guard's refresh at the resume (or a failed entry's gate reopen), and when the gate shut. */
+    void (*qualificationResume_)(void *,uint64_t,uint64_t)=nullptr;
+    void *qualificationResumeContext_=nullptr;
+    uint64_t suspendedAtNs_=0;
+    /* LEASE-FIX2: the board marker's sleep entry (systemSleep); a gate refresh consumes it, the kOn systemWake then adds nothing. */
+    uint64_t systemSleepAtNs_=0;
+    void qualificationResumed(uint64_t now) {
+        const uint64_t asleep=suspendedAtNs_ && now>suspendedAtNs_?now-suspendedAtNs_:0;
+        suspendedAtNs_=0;
+        /* LEASE-FIX2: the gate's window was shut within the board marker's (set before suspendGpu ran), so its refresh covers the
+         * sleep and the marker must not extend the same sleep again at the kOn systemWake. */
+        __atomic_store_n(&systemSleepAtNs_,0ull,__ATOMIC_RELEASE);
+        if(qualificationResume_)qualificationResume_(qualificationResumeContext_,now,asleep);
+    }
+    // Guard level/bus in the low half, external level/bus in the high half.
+    uint32_t qualificationLimits_=0;
+    void setQualificationLimit(unsigned shift,uint8_t level,uint8_t bus) {
+        const uint32_t keep=~(0xffffu<<shift);
+        const uint32_t value=(uint32_t(level)|uint32_t(bus)<<8)<<shift;
+        uint32_t old=__atomic_load_n(&qualificationLimits_,__ATOMIC_RELAXED);
+        while(!__atomic_compare_exchange_n(&qualificationLimits_,&old,(old&keep)|value,true,
+                                           __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
+    }
     uint64_t qualificationLease_=0;
+    uint8_t guardLimit_=0;
     bool qualificationSticky_=false,qualificationParked_=false,qualificationBlocked_=false,qualificationLow_=false;
     bool qualificationLowAtWake_=false;
     uint8_t votedLevel_=0,votedBus_=0,slumberMode_=A830SlumberOff;
@@ -373,6 +471,11 @@ private:
     uint64_t screenOffAt_=0;
 #ifdef ADRENO830_MACOS
     bool suspended_=false;   /* UniXNU-piano: the system suspend's gate (A830Suspend.h) */
+    bool systemSleeping_=false;   /* LEASE-FIX2: the board's system-sleep marker (PianoA830 joins the tree with or without the gate) */
+    uint32_t liveSlumberMs_=0;     /* UniXNU-piano (gpu-slumber): setLiveSlumber */
+    bool activeIdleVoted_=false;   /* A below-floor idle vote is pending or has been acknowledged. */
+    IOReturn (*activeIdleRestore_)(void *)=nullptr;
+    void *activeIdleContext_=nullptr;
 #endif
 };
 
