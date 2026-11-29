@@ -6,6 +6,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 flags=(-Wall -Wextra -Werror '-fsanitize=address,undefined' -fno-sanitize-recover=all)
 
+sh "$native/tests/test-piano-usbc.sh"
 make -C "$native/gop-shot" OUT="$scratch/gop" CFLAGS="-std=c11 ${flags[*]}" test
 make -C "$native/piano-brightness-control" OUT="$scratch/brightness" CXXFLAGS="-std=c++20 ${flags[*]}" test
 

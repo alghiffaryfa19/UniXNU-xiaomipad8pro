@@ -1,0 +1,78 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# piano-usbc: the USB-C dock's live switches (machdep.piano_usbc.*, PianoPower's connector arbiter, package/include/PianoUsbcArbiter.h).
+# Run on the tablet as root (over Wi-Fi ssh while a dock holds the port):
+#   piano-usbc state                 the connector plan, the leases and every switch (one line)
+#   piano-usbc arm NAME [LEASE_S]    set a named arm (below), with the dead-man timer LEASE_S (default 120 s), and renew
+#   piano-usbc set SWITCH VALUE      one switch (-1 = back to its boot value); renews
+#   piano-usbc renew                 renew the dead-man timer
+#   piano-usbc keep [EVERY_S]        renew every EVERY_S s (default 20) until interrupted or a renew fails
+#   piano-usbc off                   every function off (host, dp, source, sinkhost, drswap); the timer stays
+#   piano-usbc reset                 every switch back to its boot value (no timer)
+#   piano-usbc arms                  list the arms
+# Without a renewal for lease_s the function switches read off and the port goes back to device mode (detach and a DFP partner do
+# that on their own). Switches: host (0 off, 1 bounded, 2 attach-scoped), host_deadline_s, strict, sinkhost, repeater, source,
+# drswap, dp (0 off, 1 AUX+EDID, 2 + training, 3 + stream), lanes (0 any, 4 C/E, 2 D/F), dio_usb, lease_s.
+# PIANO_USBC_SYSCTL overrides the sysctl command (host test: tooling/native/tests/test-piano-usbc.sh).
+set -eu
+SYSCTL=${PIANO_USBC_SYSCTL:-sysctl}
+NODE=machdep.piano_usbc
+
+set_one() {
+    $SYSCTL -w "$NODE.$1=$2" >/dev/null
+}
+
+arm_switches() {
+    # name -> "switch=value ..." (unlisted switches keep their current value; every arm names the function switches)
+    case $1 in
+        off)          echo "host=0 dp=0 source=0 sinkhost=0 drswap=0" ;;
+        a1-otg)       echo "host=1 host_deadline_s=120 strict=1 source=1 sinkhost=0 drswap=0 dp=0" ;;
+        a1-otg-rep)   echo "host=1 host_deadline_s=120 strict=1 source=1 sinkhost=0 drswap=0 dp=0 repeater=1" ;;
+        a2-dock)      echo "host=2 host_deadline_s=60 strict=1 source=0 sinkhost=1 drswap=0 dp=3 lanes=0 dio_usb=1" ;;
+        a2-dock-dio0) echo "host=2 host_deadline_s=60 strict=1 source=0 sinkhost=1 drswap=0 dp=3 lanes=0 dio_usb=0" ;;
+        a2-host-only) echo "host=2 host_deadline_s=60 strict=1 source=0 sinkhost=1 drswap=0 dp=0" ;;
+        a2-dp-only)   echo "host=0 source=0 sinkhost=0 drswap=0 dp=3 lanes=0 dio_usb=1" ;;
+        a2-dp-probe)  echo "host=0 source=0 sinkhost=0 drswap=0 dp=1 lanes=0 dio_usb=1" ;;
+        a2-dp-train)  echo "host=0 source=0 sinkhost=0 drswap=0 dp=2 lanes=0 dio_usb=1" ;;
+        a4-dp-off)    echo "dp=0" ;;
+        a4-host-off)  echo "host=0" ;;
+        a5-drswap)    echo "host=2 host_deadline_s=60 strict=1 source=0 sinkhost=1 drswap=1 dp=3 lanes=0 dio_usb=1" ;;
+        a6-pin-d)     echo "host=2 host_deadline_s=60 strict=1 source=0 sinkhost=1 drswap=0 dp=3 lanes=2 dio_usb=1" ;;
+        *) return 1 ;;
+    esac
+}
+
+arms() {
+    for a in off a1-otg a1-otg-rep a2-dock a2-dock-dio0 a2-host-only a2-dp-only a2-dp-probe a2-dp-train a4-dp-off a4-host-off \
+             a5-drswap a6-pin-d; do
+        printf '%-13s %s\n' "$a" "$(arm_switches "$a")"
+    done
+}
+
+cmd=${1:-state}
+case $cmd in
+    state) $SYSCTL -n "$NODE.state" ;;
+    arms) arms ;;
+    arm)
+        [ $# -ge 2 ] || { echo "usage: piano-usbc arm NAME [LEASE_S]" >&2; exit 2; }
+        switches=$(arm_switches "$2") || { echo "piano-usbc: unknown arm '$2' (piano-usbc arms)" >&2; exit 2; }
+        lease=${3:-120}
+        # The timer first: an arm is never live without its dead-man.
+        set_one lease_s "$lease"
+        for kv in $switches; do set_one "${kv%%=*}" "${kv#*=}"; done
+        set_one renew 1
+        echo "piano-usbc: arm $2 set (lease_s $lease): $switches"
+        $SYSCTL -n "$NODE.state" ;;
+    set)
+        [ $# -eq 3 ] || { echo "usage: piano-usbc set SWITCH VALUE" >&2; exit 2; }
+        set_one "$2" "$3"
+        set_one renew 1 ;;
+    renew) set_one renew 1 ;;
+    keep)
+        every=${2:-20}
+        while set_one renew 1; do sleep "$every"; done
+        echo "piano-usbc: renew failed" >&2; exit 1 ;;
+    off) for kv in $(arm_switches off); do set_one "${kv%%=*}" "${kv#*=}"; done ;;
+    reset) set_one reset 1 ;;
+    *) echo "usage: piano-usbc state|arms|arm NAME [LEASE_S]|set SWITCH VALUE|renew|keep [EVERY_S]|off|reset" >&2; exit 2 ;;
+esac
