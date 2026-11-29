@@ -209,7 +209,7 @@ wallpaper agent. Both are undone at every start of the unit, so a reboot or a cr
   battery's actions on any source: the measurement's A/B).
 - **State.** `/private/var/db/piano-userland/battery-saver/`: `state`, `log`, the saved wallpaper choice, `spotlight.volumes`,
   `deferred.pids`.
-- Tests: `tooling/native/piano-battery-saver/test-piano-battery-saver.py` (the real script under sh and dash on stub tools: 15
+- Tests: `tooling/native/piano-battery-saver/test-piano-battery-saver.py` (the real script under sh and dash on stub tools: 16
   cases, among them no pmset/sysctl write, no launchd override, mdutil only as `-s` / `-i`).
 - Open (tablet): whether the 27.3 wallpaper agent shows the replaced store after the kickstart, and what `mdutil -i on` re-scans.
 
