@@ -25,6 +25,18 @@ run_video_test() {
     fixture_host)
       python3 package/PianoVideo/tests/fixture_host.py
       ;;
+    hevc_mixed_verdict_host)
+      python3 package/PianoVideo/tests/hevc_mixed_verdict_host.py
+      ;;
+    irq_mmio_host|decode_controls_host|direct_fallback_host|direct_mode_host)
+      python3 "package/PianoVideo/tests/$test.py" "$build_dir"
+      ;;
+    avc_4k_files_host)
+      xcrun clang++ -std=c++17 -arch arm64 -mmacosx-version-min=15.0 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+        -fobjc-arc -I package/PianoVideo tooling/native/video-avc-audit.mm -framework Foundation -framework AVFoundation \
+        -framework CoreFoundation -framework CoreMedia -framework CoreVideo -o "$build_dir/video-avc-audit"
+      python3 package/PianoVideo/tests/avc_4k_files_host.py "$build_dir/video-avc-audit"
+      ;;
     vt_serializer_host)
       "${CXX:-c++}" -std=c++20 "${checks[@]}" -Wno-deprecated-declarations \
         package/PianoVideo/tests/vt_serializer_host.mm -framework CoreFoundation -framework CoreMedia \
@@ -36,6 +48,9 @@ run_video_test() {
         "package/PianoVideo/tests/$test.cpp" -o "$build_dir/$test"
       "$build_dir/$test"
       case $test in
+        vt_cancel_host)
+          python3 package/PianoVideo/tests/vt_pipeline_golden.py "$build_dir/$test"
+          ;;
         enc_host)
           python3 package/PianoVideo/tests/enc_stream_check.py --self-test --pattern-tool "$build_dir/enc_host"
           ;;
@@ -48,9 +63,11 @@ run_video_test() {
   esac
 }
 
-tests=(bringup_host stream_host session_host video_host geometry_host hevc_host enc_host fixture_host
-       vt_host vt_surface_host vt_sync_host vt_contract_host vt_cancel_host video_vt_cancel_e1_handoff_host)
+tests=(bringup_host stream_host session_host video_host geometry_host irq_host direct_host direct_fallback_host direct_mode_host hevc_host vp9_host av1_host enc_host enc_contract_host enc_hevc_host fixture_host
+       vt_host vt_surface_host vt_sync_host vt_contract_host vt_encode_e2_contract_host vt_encode_g2_lease_host vt_encode_host
+       vt_cancel_host video_vt_cancel_e1_handoff_host hevc_random_access_host main8_4k_contract_host avc_4k_host au_4m_host
+       hevc_mixed_verdict_host irq_mmio_host decode_controls_host)
 if [ "$(uname -s)" = Darwin ]; then
-  tests+=(vt_serializer_host)
+  tests+=(vt_serializer_host avc_4k_files_host)
 fi
 run_host_jobs "$build_dir" run_video_test "${tests[@]}"

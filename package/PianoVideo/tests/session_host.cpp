@@ -82,7 +82,7 @@ struct Peer {
   bool wrongTimestamp = false, wrongIova = false, corrupt = false, sessionError = false, readonly = false, late = false,
        systemError = false;
   bool opened = false, input = false, raw = false, resumed = false;
-  bool hevc = false;
+  bool hevc = false, everyRaw = false;   // everyRaw: an FBD for each queued RAW (direct output queues one at a time)
   uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
   HevcGeometry hg;
   std::vector<std::vector<uint32_t>> properties, subscriptions;
@@ -179,7 +179,7 @@ struct Peer {
       if (bt == 2) {
         CHECK(raw && resumed && b[5] == (hevc ? hg.raw : 147456) && b[7] == 0);
         raws.push_back(b);
-        if(hevc && raws.size()==firmwareMinimum) {
+        if(hevc && (everyRaw || raws.size()==firmwareMinimum)) {
           b[7]=(hevcPicture&0x40)?0:hg.raw;b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
           reply({packet(0x01000009,0,2,5,b),packet(0x03000162,0,2,1,{hevcPicture})});
         }
@@ -579,9 +579,63 @@ static void hevcProtocolTests() {
   const auto observed=bad.hw.log.find("V9 HEVC PSC observed port 1 returned 000005ae res 01400100 crop 00000000/00000002 depth 00080008 N 6 profile 0 level 4 tier 0");
   CHECK(observed!=std::string::npos && observed<bad.hw.log.find("V4 first-error"));
 }
+// Direct output (VideoDirect.h): nothing is queued at output START, the consumer arms exactly one RAW slot per picture,
+// the picture comes back in that slot, and a release does not requeue it.
+static void directOutputTests() {
+  auto prepare=[](Peer &p,Layout &layout,SelfTest<Peer> &tx) {
+    p.hevc=true;p.depth=10;p.firmwareMinimum=6;p.everyRaw=true;
+    CHECK(p.hg.configure(320,256,10));
+    tx.streaming=true;tx.directOutput=true;tx.activeWidth=320;tx.activeHeight=256;tx.expectedDepth=10;
+    tx.expectedProfile=2;tx.expectedLevel=4;tx.expectedTier=0;
+    tx.psc.resolution=0x01400100;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=4;tx.psc.tier=0;tx.initialPsc=tx.psc;
+    tx.sessionId=0x5635d1ec;tx.checkGolden=false;tx.accessUnit=nullptr;tx.accessUnitBytes=0;
+    (void)layout;
+    CHECK(tx.prepareInput()==0);
+    CHECK(tx.armOutput(1)==-22);   // no output port yet
+    CHECK(tx.nativeInput(0x5635d1ec,kAccessUnit,sizeof kAccessUnit,kTimestamp));
+    CHECK(tx.transaction()==0 && tx.pump()==0);
+  };
+  {
+    Peer p;Layout layout;CHECK(layout.initHevc(320,256,10));SelfTest<Peer> tx(p,layout);prepare(p,layout,tx);
+    // START reached with the references queued and no RAW: no picture can have come back.
+    CHECK(p.raw && p.dpbs==6 && p.raws.empty() && tx.rawQueued()==0 && tx.r.decoded==0 && tx.r.psc==1);
+    CHECK(tx.armOutput(3)==0 && tx.rawQueued()==1 && p.raws.size()==1);
+    CHECK(p.raws[0][1]==3 && p.raws[0][2]==layout.find(Raw,3)->iova());   // the slot's index and IOVA are the copy path's
+    CHECK(tx.pump()==0 && tx.r.decoded==1 && tx.rawQueued()==0);
+    SelfTest<Peer>::OutputFrame out;CHECK(tx.popOutput(out) && out.index==3 && out.token==kTimestamp && out.bytes==p.hg.raw);
+    CHECK(tx.releaseOutput(out.index,out.token)==0);
+    CHECK(p.raws.size()==1 && tx.rawQueued()==0 && tx.ledger.loansEmpty());   // not requeued: the next arm decides the slot
+    CHECK(tx.shutdown()==0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed);
+    CHECK(tx.armOutput(1)==-22);   // nothing after cleanup
+  }
+  {
+    // A second slot while one is queued, or a slot still lent to the consumer, is a session error, never a second owner.
+    Peer p;Layout layout;CHECK(layout.initHevc(320,256,10));SelfTest<Peer> tx(p,layout);prepare(p,layout,tx);
+    p.everyRaw=false;p.firmwareMinimum=99;   // the firmware keeps the buffer
+    CHECK(tx.armOutput(1)==0 && tx.rawQueued()==1);
+    CHECK(tx.armOutput(2)==kErrHfi && tx.r.error==kErrHfi && p.raws.size()==1);
+  }
+  {
+    Peer p;Layout layout;CHECK(layout.initHevc(320,256,10));SelfTest<Peer> tx(p,layout);prepare(p,layout,tx);
+    CHECK(tx.armOutput(2)==0 && tx.pump()==0);
+    SelfTest<Peer>::OutputFrame out;CHECK(tx.popOutput(out) && out.index==2);
+    CHECK(tx.armOutput(2)==kErrHfi);   // still held by the ledger
+  }
+  {
+    // The copy path is unchanged: without the switch every RAW of the firmware minimum is queued at START.
+    Peer p;Layout layout;CHECK(layout.initHevc(320,256,10));SelfTest<Peer> tx(p,layout);
+    p.hevc=true;p.depth=10;p.firmwareMinimum=6;CHECK(p.hg.configure(320,256,10));
+    tx.streaming=true;tx.activeWidth=320;tx.activeHeight=256;tx.expectedDepth=10;tx.expectedProfile=2;tx.expectedLevel=4;
+    tx.psc.resolution=0x01400100;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=4;tx.initialPsc=tx.psc;
+    tx.sessionId=0x5635d1ed;tx.checkGolden=false;tx.accessUnit=nullptr;tx.accessUnitBytes=0;
+    CHECK(tx.prepareInput()==0 && tx.nativeInput(0x5635d1ed,kAccessUnit,sizeof kAccessUnit,kTimestamp));
+    CHECK(tx.transaction()==0 && p.raws.size()==6 && tx.armOutput(1)==-22);
+  }
+}
 int main()
 {
   hevcProtocolTests();
+  directOutputTests();
   generalGeometryTests();
   nativeTests();
   layoutTests();

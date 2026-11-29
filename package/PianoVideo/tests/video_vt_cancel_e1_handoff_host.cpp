@@ -254,6 +254,9 @@ int piano_video_native_frame_release(uint32_t sid, native::Frame *frame) {
   *frame = {};
   return 0;
 }
+bool piano_video_native_direct(uint32_t){return false;}
+int piano_video_native_direct_plan(uint32_t,uint64_t,const uint64_t *,const uint64_t *,uint64_t *,uint64_t *){std::abort();}
+int piano_video_native_output_arm(uint32_t,uint64_t,IOMemoryDescriptor *,uint32_t){std::abort();}
 void piano_video_native_cancel(uint32_t sid) {
   std::lock_guard lock(resident->mutex);
   assert(resident->owner.owns(sid));

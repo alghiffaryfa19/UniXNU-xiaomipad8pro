@@ -11,10 +11,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdarg>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 using task_t=void *;
 using proc_t=void *;
 using IOReturn=int;
@@ -22,6 +25,7 @@ using wait_result_t=int;
 using thread_t=std::thread *;
 constexpr int kIOReturnNotFound=-1,kIOReturnNotPermitted=-2,kIOReturnNoMemory=-3;
 constexpr int kIOMapAnywhere=0,kIODirectionInOut=0,kIOExternalMethodArgumentsCurrentVersion=0,KERN_SUCCESS=0,THREAD_UNINT=0;
+constexpr int kIOMapReadOnly=1,kIODirectionOut=2;
 inline task_t kernel_task=nullptr;
 struct IOLock {std::mutex mutex;std::condition_variable cv;};
 inline IOLock *IOLockAlloc(){return new IOLock;}
@@ -36,7 +40,15 @@ inline void IOSleep(unsigned ms){if(beforeKernelSleep)beforeKernelSleep();std::t
 inline void *IOMalloc(size_t n){return std::malloc(n);}
 inline void *IOMallocZero(size_t n){return std::calloc(1,n);}
 inline void IOFree(void *p,size_t){std::free(p);}
-inline void IOLog(const char *,...){}
+// Capture off by default (every existing case sees the no-op it was written against). A case that needs to read the
+// kernel log points ioLogCapture at its own vector; only the thread that set it captures, and the worker threads do not.
+inline thread_local std::vector<std::string> *ioLogCapture=nullptr;
+inline thread_local std::vector<std::string> *workerLogCapture=nullptr;
+inline void IOLog(const char *fmt,...){
+  if(!ioLogCapture)return;
+  char line[1024];va_list ap;va_start(ap,fmt);std::vsnprintf(line,sizeof line,fmt,ap);va_end(ap);
+  ioLogCapture->emplace_back(line);
+}
 inline void clock_get_uptime(uint64_t *t){
   const uint64_t ms=testClockMs.load();
   const auto ticks=ms?std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(ms)):
@@ -53,7 +65,7 @@ inline void thread_deallocate(thread_t t){
   else t->detach();
   delete t;
 }
-inline int kernel_thread_start(void (*f)(void *,wait_result_t),void *p,thread_t *t){*t=new std::thread([=]{f(p,0);});return 0;}
+inline int kernel_thread_start(void (*f)(void *,wait_result_t),void *p,thread_t *t){auto *log=workerLogCapture;*t=new std::thread([=]{ioLogCapture=log;f(p,0);});return 0;}
 inline bool PE_parse_boot_argn(const char *,void *,size_t){return false;}
 extern "C" inline int proc_selfpid(){return 1;}
 extern "C" inline task_t proc_task(proc_t){return nullptr;}
@@ -62,8 +74,9 @@ inline proc_t proc_find(int){return nullptr;}
 inline void proc_rele(proc_t){}
 // Hashes are diagnostic only. Allow a stub digest when driving wire admission.
 inline thread_local bool stubAdmissionHash=false;
+inline thread_local unsigned admissionHashCalls=0;
 struct SHA256_CTX {};
-inline void SHA256_Init(SHA256_CTX *){assert(stubAdmissionHash);}
+inline void SHA256_Init(SHA256_CTX *){assert(stubAdmissionHash);++admissionHashCalls;}
 inline void SHA256_Update(SHA256_CTX *,const void *data,size_t bytes){assert(stubAdmissionHash&&data&&bytes);}
 inline void SHA256_Final(uint8_t *digest,SHA256_CTX *){assert(stubAdmissionHash);std::memset(digest,0,32);}
 class OSObject {
@@ -101,21 +114,81 @@ public:virtual IOReturn externalMethod(uint32_t s,IOExternalMethodArgumentsOpaqu
 };
 class IOService:public OSObject {
 public:
-  static OSDictionary *nameMatching(const char *){return nullptr;}
-  static IOService *waitForMatchingService(OSDictionary *,uint64_t){return nullptr;}
+  inline static IOService *matchingService=nullptr;
+  static OSDictionary *nameMatching(const char *){return matchingService?new OSDictionary:nullptr;}
+  static IOService *waitForMatchingService(OSDictionary *,uint64_t){
+    if(matchingService)matchingService->retain();
+    return matchingService;
+  }
   static IOService *copyMatchingService(OSDictionary *){return nullptr;}
-  IOReturn newUserClient(task_t,task_t,unsigned,void *,IOUserClient **){return -1;}
+  virtual IOReturn newUserClient(task_t,task_t,unsigned,void *,IOUserClient **){return -1;}
   OSIterator *getClientIterator(){return nullptr;}
   void setProperty(const char *,const char *){}
 };
 class IOMemoryMap:public OSObject {
-public:uintptr_t getVirtualAddress(){std::abort();}uint64_t getLength(){std::abort();}
+  uintptr_t base;
+  uint64_t length;
+public:
+  IOMemoryMap(uintptr_t b,uint64_t n):base(b),length(n){}
+  uintptr_t getVirtualAddress(){return base;}
+  uint64_t getLength(){return length;}
 };
 class IOMemoryDescriptor:public OSObject {
+  uintptr_t base=0;
+  uint64_t length=0;
 public:
-  static IOMemoryDescriptor *withAddressRange(uint64_t,uint64_t,int,task_t){std::abort();}
-  uint64_t getLength(){std::abort();}
-  int prepare(){std::abort();}
-  int complete(){std::abort();}
-  IOMemoryMap *createMappingInTask(task_t,uint64_t,int,uint64_t=0,uint64_t=0){std::abort();}
+  inline static bool (*readSource)(uint64_t,uint64_t,task_t)=nullptr;
+  inline static bool allowInOut=false;   // direct output: the destination's own memory, never read or mapped by the host model
+  inline static unsigned inOut=0;
+  static IOMemoryDescriptor *withAddressRange(uint64_t base,uint64_t bytes,int direction,task_t task){
+    if(direction==kIODirectionInOut){
+      assert(allowInOut&&base&&bytes);++inOut;
+      auto *md=new IOMemoryDescriptor;md->base=base;md->length=bytes;return md;
+    }
+    assert(direction==kIODirectionOut&&readSource);
+    if(!readSource(base,bytes,task))return nullptr;
+    auto *md=new IOMemoryDescriptor;
+    md->base=base;md->length=bytes;
+    return md;
+  }
+  uint64_t getLength()const{return length;}
+  int prepare(){assert(base);return 0;}
+  int complete(){assert(base);return 0;}
+  IOMemoryMap *createMappingInTask(task_t task,uint64_t,int flags,uint64_t=0,uint64_t=0){
+    assert(task==kernel_task&&(flags==(kIOMapAnywhere|kIOMapReadOnly)||(allowInOut&&flags==kIOMapAnywhere))&&base);
+    return new IOMemoryMap(base,length);
+  }
+};
+
+// The borrowed kernel surface exposes its backing descriptor.
+class IOSubMemoryDescriptor {
+public:
+  static IOMemoryDescriptor *withSubRange(IOMemoryDescriptor *parent,uint64_t offset,uint64_t length,int direction){
+    assert(parent&&offset==0&&length<=parent->getLength()&&direction==kIODirectionInOut);
+    parent->retain();return parent;
+  }
+};
+
+#ifndef PIANO_VIDEO_VT_ENCODER_HOST_TEST
+#include "../vt/PianoVideoNative.h"
+extern "C" {
+inline bool piano_video_native_encoder_enabled(){return false;}
+inline bool piano_video_native_encoder_hevc_enabled(){return false;}
+inline int piano_video_native_encoder_reserve(uint32_t,uint32_t *){std::abort();}
+inline int piano_video_native_encoder_prepare(uint32_t,const pianovideo::enc::Settings *,uint32_t,uint32_t){std::abort();}
+inline int piano_video_native_encoder_submit(uint32_t,const uint8_t *,uint32_t,uint64_t,bool){std::abort();}
+inline int piano_video_native_encoder_poll(uint32_t){std::abort();}
+inline int piano_video_native_encoder_take(uint32_t,uint8_t *,uint32_t,uint32_t *,uint64_t *){std::abort();}
+inline int piano_video_native_encoder_drain(uint32_t){std::abort();}
+inline int piano_video_native_encoder_drain_status(uint32_t){std::abort();}
+inline int piano_video_native_encoder_resume(uint32_t){std::abort();}
+inline int piano_video_native_encoder_close(uint32_t){std::abort();}
+}
+#endif
+
+// EL0 on the Mac cannot clean a DMA cache line. Keep the worker's actual
+// row copy and mapping; vt_surface_host independently checks publish ranges.
+struct SurfacePublisher {
+  void clean(const uint8_t *p,uint64_t bytes){assert(p&&bytes);}
+  void finish(){}
 };

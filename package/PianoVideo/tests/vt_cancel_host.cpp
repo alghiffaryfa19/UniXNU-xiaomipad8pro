@@ -31,6 +31,9 @@ int piano_video_native_frame_release(uint32_t,pianovideo::native::Frame *f){
   assert(f->memory&&native.loans==1);--native.loans;++native.releases;
   f->memory->release();*f={};return 0;
 }
+bool piano_video_native_direct(uint32_t){return false;}
+int piano_video_native_direct_plan(uint32_t,uint64_t,const uint64_t *,const uint64_t *,uint64_t *,uint64_t *){std::abort();}
+int piano_video_native_output_arm(uint32_t,uint64_t,IOMemoryDescriptor *,uint32_t){std::abort();}
 void piano_video_native_cancel(uint32_t){native.cancelled=true;}
 int piano_video_native_close(uint32_t){assert(native.cancelled&&!native.loans);++native.closes;return 0;}
 }
