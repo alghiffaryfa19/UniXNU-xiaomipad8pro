@@ -8,14 +8,16 @@
 # thread and a watchdog, and the model of the 2026-11-11 hang; about 20 s), volatile-pool (VolatilePool.h against the 2026-11-12
 # desktop session: the boot reservation, fragmented and exhausted address ranges, the backoff, bursts, unmap and the reads after
 # it; about 4 s), power (PowerHold.h: the Data disk's part of a system
-# sleep), concurrent (direct admission, page ranges, durable bitmap publication and drains), and the
-# serial command/byte transcript from 8301b9bb. Binaries go to a temporary directory.
+# sleep), concurrent (direct admission, page ranges, durable bitmap publication and drains), batch (data-store-batch-publish:
+# every power cut of cached first touches, sync and bitmap publication; about 30 s), split (data-store-split against the serial
+# loop, failures, and a timing model), pipeline (data-store-pipeline: cached writes complete with their command in flight; power cuts,
+# failures, negative controls, threads), and the serial command/byte transcript from 8301b9bb. Binaries go to a temporary directory.
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd)
 B=$(mktemp -d); trap 'rm -rf "$B"' EXIT
 fail=0
-for t in sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent; do
-  clang++ -std=c++17 -O2 -UNDEBUG -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -o "$B/$t" "$T/$t.cpp" \
+for t in sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent batch split pipeline depth dataio daily log-quiet; do
+  clang++ -std=c++17 -O2 -UNDEBUG -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -pthread -o "$B/$t" "$T/$t.cpp" \
     || { echo "FAIL $t: does not build"; fail=1; continue; }
   if out=$("$B/$t" 2>&1); then echo "$t: $out"; else echo "FAIL $t: $out"; fail=1; fi
 done

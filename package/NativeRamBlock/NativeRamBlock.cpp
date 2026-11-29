@@ -23,11 +23,19 @@
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
 #include "DirectAsync.h"
+#include "BatchPublish.h"
+#include "SplitDirect.h"
+#include "PipelineDirect.h"
+#include "DataIoLine.h"
+#include "VolatileLog.h"
+#include <PianoLogVerbose.h>
+#include "DailyDefaults.h"
 #include "VolatileDisk.h"
 #include "VolatilePool.h"
 #include <IOKit/storage/IOStorage.h>
 #include "PowerHold.h"
 #include <PianoPowerContract.h>   // UniXNU-piano: the Data disk's part of a system sleep (native-ufs-suspend=1, PowerHold.h)
+#include <IOKit/IOMessage.h>
 #include <PianoDiskIdentity.h>    // UniXNU-piano: the Data disk as an internal disk to diskutil (piano-disk-identity)
 
 extern "C" {
@@ -54,7 +62,16 @@ int native_ufs_store_read_queued(uint64_t, uint32_t, void *, bool *);
 int native_ufs_store_write_tracked(uint64_t, uint32_t, const void *, bool *);
 int native_ufs_store_write_cached_tracked(uint64_t, uint32_t, const void *, bool *);
 unsigned native_ufs_store_data_slots(void);
+// data-store-split: one store command in two halves (NativeUfs.cpp). The op is storage for NativeUfs, opaque here.
+struct native_ufs_store_op { uint64_t opaque[16]; };
+int native_ufs_store_begin(uint64_t, uint32_t, const void *, unsigned, struct native_ufs_store_op *);
+// UniXNU-piano 2026-11-29 (ufs-qos, data-store-zero-copy): the same straight in or out of a client's pages: 1 in flight, 0 no free slot,
+// 2 not lendable (use the stage), -1 refused (NativeUfs.cpp).
+int native_ufs_store_begin_pages(uint64_t, uint32_t, IOMemoryDescriptor *, uint64_t, unsigned, struct native_ufs_store_op *);
+int native_ufs_store_end(struct native_ufs_store_op *, bool *);
 void native_ufs_slot_stats(uint32_t *, uint32_t *, uint64_t *);
+// UniXNU-piano 2026-11-29 (ufs-slots): 1 while NativeUfs's completion waits sleep on its proven interrupt (native-ufs-irq=1).
+int native_ufs_irq_active(void);
 unsigned native_ufs_store_gpt_check(void);
 // NativeUfs's store window commands (count, mach ticks, the longest single call), reported in machdep.piano_data_io
 // (UniXNU-piano 2026-11-25, disk-speed lane: the device side of a Data request, without the gate/stage wait above it).
@@ -202,29 +219,126 @@ class NativeRamBlock : public IOBlockStorageDevice {
     else IOFree(chunk, bytes);
   }
   static void volatileRefillThread(void *argument, wait_result_t);
-  void volatileStatus(bool always);
+  void volatileStatus();
   void volatileReserveShown();
   uint8_t seedHash[32] = {};
   persist::Overlay overlay;
-  uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
-  static constexpr uint32_t kStagePages = 32;
+  uint8_t *overlayBits = nullptr;
+  struct Stage {
+    uint8_t *data = nullptr;
+    uint32_t pages = kDirectStagePages;
+    static Stage allocate(bool large) {
+      // At 16 KiB alignment, a 1 MiB stage backed by 16 KiB kernel pages fits
+      // the 64-entry UFS PRDT even when every kernel page is discontiguous.
+      constexpr size_t bytes = kDirectLargeStagePages * persist::kBlock;
+      if (large) {
+        if (auto *p = static_cast<uint8_t *>(IOMallocAligned(bytes, 16 * 1024))) {
+          memset(p, 0, bytes);
+          return {p, kDirectLargeStagePages};
+        }
+        return {};
+      }
+      return {static_cast<uint8_t *>(IOMallocZero(kDirectStagePages * persist::kBlock)), kDirectStagePages};
+    }
+    void release() const {
+      if (!data) return;
+      if (pages == kDirectLargeStagePages) IOFreeAligned(data, pages * persist::kBlock);
+      else IOFree(data, pages * persist::kBlock);
+    }
+  } stages[DirectAdmission::kMaxDepth];    // setup and serial I/O use stage zero; data-store-depth=N allocates N
   bool storeAttached = false;
   // UniXNU-piano: a system sleep (native-ufs-suspend=1): off syncs the store and holds new requests, on releases them (PowerHold.h).
   DataPowerHold power;
-  bool powerJoined = false, powerSeenOn = false;   // powerSeenOn: the first on came (an off before it is no system sleep)
+  bool powerJoined = false, powerSeenOn = false, powerViaUfs = false;
   uint64_t powerWaits = 0;
   // Direct mode (the store is open read-write): changed pages live in the store window only, never in RAM; reads of them go to the
   // window. A failed store write stops all further writes (a page the system was told is written must be on the medium).
   bool direct = false, directFailed = false;
-  bool concurrentArmed = false, writeBack = false;
+  bool concurrentArmed = false, writeBack = false, largeDirectIO = false;
   DirectAdmission admission;
   DirectCommitQueue commits;
   DirectWriteState writeState;
   IOLock *commitGate = nullptr;  // non-null only when the boot opted in and setup acquired a pool
-  uint8_t *stages[DirectAdmission::kDepth] = {};
   bool keepLegacyBitmap = false;  // a tracked serial write may still DMA from the live bitmap
   uint64_t bitmapPublications = 0;
   uint64_t fuaWrites = 0, cachedWrites = 0, fuaTicks = 0, cachedTicks = 0, flushes = 0, barriers = 0, forcedWrites = 0;
+  // data-store-batch-publish=1 (BatchPublish.h): first touches through the write cache, their bits published per batch after a
+  // cache sync. The snapshot page is the only buffer a bitmap write uses in this mode; it is kept if the controller may still own it.
+  DirectBatch batch;
+  uint8_t *batchSnapshot = nullptr;
+  bool batchSnapshotLive = false;
+  uint64_t batchLimitFlushes = 0;
+  // data-store-split=N (SplitDirect.h): N - 1 extra stages for the one request at a time that runs N commands in flight.
+  // UniXNU-piano 2026-11-29 (ufs-slots): data-store-split-streams=S (1..4, default 1): S requests may split at once, each with a lane
+  // set of its own (before: one, `splitBusy`). A set whose command may still own a stage is never lent again.
+  static constexpr unsigned kMaxSplitSets = 4;
+  // Each set is allocated on its own (the disk object must stay below kalloc's 16 KiB safe size).
+  struct SplitSet {
+    Stage stages[DirectSplit::kMaxLanes - 1];
+    struct native_ufs_store_op ops[DirectSplit::kMaxLanes];
+  };
+  SplitSet *splitSet[kMaxSplitSets] = {};
+  unsigned splitLanes = 0, splitSets = 0, splitLimit = 0, splitActive = 0, splitActivePeak = 0;   // splitLimit: live, 1..splitSets
+  uint32_t splitPages = 0;
+  uint32_t splitSetBusy = 0, splitSetQuarantined = 0;
+  int splitTake();
+  void splitGive(int set, bool live);
+  // ufs-qos: data-store-zero-copy=1 (live machdep.piano_data_zero_copy, default 0): a split request's runs go straight in or out of the
+  // request's own pages (no stage, no copy) when they are whole pages the stream reaches; others through their stage as before.
+  // ufs-defaults: 1 = reads only (the default when on: zero-copy writes were 11 % slower on the tablet, seqw 4M QD1 1935 -> 1721 MB/s),
+  // 2 = reads and writes.
+  uint32_t zeroCopyOn = 0;
+  uint64_t zeroCopyCommands = 0;
+  struct sysctl_oid zeroCopyOid = {};
+  bool zeroCopySysctlRegistered = false;
+  static int zeroCopySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+  // UniXNU-piano 2026-11-29 (ufs-slots): data-store-async-large=K (0..8, default 0): a request larger than one stage, admitted in the
+  // caller's thread (its range and stage taken there, so the order of requests is the admission's as before), is served by one of K
+  // worker threads and completed from it; the caller returns at once. XNU issues its read-ahead and write-behind as asynchronous I/O
+  // and its direct I/O several commands ahead; served in the caller each of those waited for the device before the next was issued.
+  // Only while a worker is free; otherwise the caller serves the request itself, as before.
+  struct LargeJob {
+    DirectAdmission::Request request{0, 1, false};
+    IOMemoryDescriptor *buffer = nullptr;
+    IOStorageCompletion completion = {};
+    uint64_t offset = 0, bytes = 0, queued = 0;
+    int slot = -1;
+    int splitSet = -1;   // ufs-qos: the lane set reserved for it at the hand-off (-1: none: it does not split)
+    LargeJob *next = nullptr;
+  };
+  static constexpr unsigned kLargeJobs = 8;
+  LargeJob largeJobs[kLargeJobs];
+  LargeJob *largeFree = nullptr, *largeHead = nullptr, *largeTail = nullptr;
+  unsigned largeWorkers = 0, largeLimit = 0, largeQueued = 0, largeServing = 0, largeServingPeak = 0;   // largeLimit: live, 0..workers
+  bool largeEnding = false;
+  uint64_t largeHanded = 0, largeInline = 0, largeQueueTicks = 0, largePublishes = 0;
+  void configureLarge(unsigned workers);
+  struct sysctl_oid largeOid = {}, splitOid = {};
+  bool largeSysctlRegistered = false, splitSysctlRegistered = false;
+  static int largeSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+  static int splitSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+  void runLarge();
+  static void largeWorker(void *, wait_result_t);
+  uint64_t splitRequests = 0, splitCommands = 0;
+  // data-store-pipeline=N (PipelineDirect.h): a cached write of one stage completes to its caller with its command in flight.
+  // The limit is live (machdep.piano_data_pipeline, 0..pipelineMax) once the boot argument is present.
+  DirectPipeline pipeline;
+  struct native_ufs_store_op *pipelineOps = nullptr;   // kMaxDepth of them, allocated when the pipeline is armed
+  unsigned pipelineMax = 0;
+  struct sysctl_oid pipelineOid = {};
+  bool pipelineSysctlRegistered = false;
+  // UniXNU-piano 2026-11-29 (ufs-slots): data-store-depth=N stages (2..31, default 8); while NativeUfs polls for completions only
+  // depthPoll of them admit (data-store-depth-poll=M, default 8: every polled command keeps a core busy); depthLive (live
+  // machdep.piano_data_depth, 0 = that automatic choice) fixes the open count; smallReserve (data-store-small-reserve=K, default 4
+  // while more than 8 stages are open, else 0) stages of the open ones take only requests of one stage.
+  unsigned depthPoll = DirectAdmission::kDepth, depthLive = 0;
+  int smallReserve = -1;
+  uint64_t openChanges = 0;
+  struct sysctl_oid depthOid = {};
+  bool depthSysctlRegistered = false;
+  // What the layers above send: Data requests by size (up to 4, 16, 64, 128, 512 KiB, 1, 4 MiB, more), reads and writes.
+  static constexpr unsigned kSizeBins = 8;
+  uint64_t sizeHist[2][kSizeBins] = {};
   using AsyncQueue = DirectAsync<IOMemoryDescriptor, IOStorageCompletion>;
   AsyncQueue *async = nullptr;
   bool asyncEnabled = false, asyncEnding = false;
@@ -242,14 +356,23 @@ class NativeRamBlock : public IOBlockStorageDevice {
     void wake() { IOLockWakeup(disk.gate, &disk.admission, false); }
     void lockCommit() { IOLockLock(disk.commitGate); }
     void unlockCommit() { IOLockUnlock(disk.commitGate); }
+    bool reap() { return disk.reapPending(*this); }   // DirectAdmission, before it would sleep (PipelineDirect.h)
   };
+  struct PipelineOps;
+  bool reapPending(DirectEnv &);
+  unsigned openNow() const;
+  void refreshOpen(DirectEnv &);
+  int pipelineWrite(DirectEnv &, DirectAdmission::Request &, unsigned, IOMemoryDescriptor *, uint64_t);
+  static int pipelineSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+  static int depthSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
   void configureDirect();
   void registerDirectSysctls();
   static int directModeSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
   static int directStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
   IOReturn serveExperiment(IOMemoryDescriptor *, uint64_t, uint64_t, bool, IOStorageCompletion *);
   struct DirectResult { IOReturn status; uint64_t actual; };
-  DirectResult executeDirect(DirectEnv &, DirectAdmission::Request &, int, IOMemoryDescriptor *, uint64_t, uint64_t);
+  DirectResult executeDirect(DirectEnv &, DirectAdmission::Request &, int, IOMemoryDescriptor *, uint64_t, uint64_t,
+                             bool publish = true, int splitPreset = -1);
   void configureAsync();
   IOReturn submitAsync(DirectEnv &, IOMemoryDescriptor *, uint64_t, uint64_t, bool, const IOStorageCompletion &);
   void runAsync(bool);
@@ -258,6 +381,8 @@ class NativeRamBlock : public IOBlockStorageDevice {
   static void completionWorker(void *, wait_result_t);
   IOReturn synchronizeDirect(IOOptionBits);
   bool flushWriteBack();
+  void publishDue(DirectEnv &env);
+  bool closeDirectWrites(DirectEnv &env);
   IOReturn experimentPower(unsigned long);
   void directWriteAccounting(uint64_t actual, bool cached) {
     __atomic_fetch_add(&native_data_persist_writes, (actual + 4095) / 4096, __ATOMIC_RELAXED);
@@ -298,7 +423,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
 public:
   // Called once, before the Data volume is mounted (native_ram_block_volume_seed): open the store window, put the pages that
   // earlier boots changed back into the sparse disk, and from then on write changed pages through. The seed identity
-  // (seedHash) is not affected. Any refusal or error leaves the disk volatile, exactly as without persistence.
+  // (seedHash) is not affected. For a pool-only boot, a refusal prevents disk publication.
   // Boot arguments (docs/data-store.md):
   //   sheng-data-reset=1|2   start the store over, whatever it holds (the old pages are dropped, not applied); 2 also asks for Setup
   //                          (BootWatchdogPolicy.c)
@@ -308,6 +433,7 @@ public:
   static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("sheng-data-reset", &v, sizeof v) && (v == 1 || v == 2); }
   static uint32_t replaceRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-store-replace", &v, sizeof v) ? v : 0; }
   static bool flattenRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-store-flatten", &v, sizeof v) && v == 1; }
+  static bool poolOnlyRequested() { uint32_t v = 0; return PE_parse_boot_argn("native-ufs-pool-only", &v, sizeof v) && v == 1; }
   //   data-store-lba=N       UniXNU-piano (2026-11-13, a second store: docs/k273-line.md): the store window must start at LBA N
   //                          (NativeUfs refuses another place) and the store must be bound to it (PersistOverlay.h kBound): a valid
   //                          store not bound to N is kept as another seed's; a new store is bound to N. 0 or absent: as before.
@@ -329,14 +455,14 @@ public:
       return;
     }
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(kFlattenPages * persist::kBlock));
-    const uint32_t runPages = buffer ? kFlattenPages : kStagePages;
+    const uint32_t runPages = buffer ? kFlattenPages : kDirectStagePages;
     const uint64_t before = overlay.present;
     uint64_t written = 0;
     IOLog("NativeRamBlock: flatten: seed %s, %llu of %llu pages present; writing the seed's other pages into the store\n",
           ours, overlay.present, overlay.pages);
     StoreOps ops;
-    int result = isBig ? overlay.flatten(ops, big, buffer ? buffer : stage, runPages, &written)
-                       : overlay.flatten(ops, sparse, buffer ? buffer : stage, runPages, &written);
+    int result = isBig ? overlay.flatten(ops, big, buffer ? buffer : stages[0].data, runPages, &written)
+                       : overlay.flatten(ops, sparse, buffer ? buffer : stages[0].data, runPages, &written);
     if (buffer) IOFree(buffer, kFlattenPages * persist::kBlock);
     native_data_persist_flattened = written;
     native_data_persist_present = overlay.present;
@@ -353,16 +479,30 @@ public:
             "this boot; data-store-flatten=1 again resumes it\n", written, ours);
     }
   }
-  void attachStore() {
-    if (!gate) return;
+  bool attachStore() {
+    if (!gate) return false;
     IOLockLock(gate);
-    if (storeAttached || !online) { IOLockUnlock(gate); return; }
+    const bool resumeOnly = poolOnlyRequested();
+    if (storeAttached || !online) {
+      const bool usable = online && (!resumeOnly || (direct && overlay.active && !directFailed));
+      IOLockUnlock(gate);
+      return usable;
+    }
     storeAttached = true;
     char ours[9], theirs[9] = "-";
     seedText(seedHash, ours);
     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
+    // Args governance 2026-12-01: data-store-lba may be absent (derived binding): the pool-only store must
+    // still be read-write and clean, and PersistOverlay.h's ResumeOnly then requires the SHNGDATA header to be
+    // bound to exactly the window native_ufs_store_open derives (an unbound or elsewhere-bound store is refused).
+    if (resumeOnly && (mode != 2 || discardRequested() || replaceRequested() || flattenRequested())) {
+      IOLog("NativeRamBlock: pool-only requires a read-write store without reset, replace or flatten\n");
+      native_data_persist_state = 4;
+      IOLockUnlock(gate);
+      return false;
+    }
     storeTrace("set-up: data-persist=%u, seed %s, %s disk", mode, ours, isBig ? "large" : sparse.pages ? "sparse" : "flat");
-    if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
+    if ((mode == 1 || mode == 2) && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
       const char *why = "";
@@ -378,19 +518,23 @@ public:
         native_data_persist_first_lba = first;
         uint64_t bb = persist::bitmapBlocks(pages);
         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
-        stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
+        stages[0] = Stage::allocate(false);
         StoreOps ops;
         if (gStoreTrace) ops.traceBitmap = bb;
         storeTrace("window open at LBA %llu; opening the store (%s, data-store-replace %#x, sheng-data-reset %d)", first,
                    mode == 1 ? "read only" : "read-write", replaceRequested(), discardRequested() ? 1 : 0);
-        const uint64_t bind = bindRequested();
-        persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(),
-                                                                   replaceRequested(), bind)
-                                                    : persist::Open::Failed;
-        if (bind)
-          IOLog("NativeRamBlock: data-store-lba=%llu: window at LBA %llu, store %s\n", bind, first,
-                overlay.boundElsewhere ? (overlay.boundLba ? "bound to another window: kept" : "not bound to a window: kept")
-                : result == persist::Open::Fresh ? "new, bound to it" : overlay.boundLba == bind ? "bound to it" : "-");
+        // The binding: an explicit data-store-lba wins; absent, the derived window itself binds the store
+        // (ResumeOnly then refuses a store whose header is not bound to exactly this window).
+        const uint64_t requested = bindRequested();
+        const uint64_t bind = requested ? requested : first;
+        const auto policy = resumeOnly ? persist::OpenPolicy::ResumeOnly : persist::OpenPolicy::Normal;
+        const auto result = overlayBits && stages[0].data
+          ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(), replaceRequested(), bind, first, policy)
+          : persist::Open::Failed;
+        IOLog("NativeRamBlock: store window at LBA %llu (data-store-lba source=%s), store %s\n", first,
+              requested ? "arg" : "derived",
+              overlay.boundElsewhere ? (overlay.boundLba ? "bound to another window: kept" : "not bound to a window: kept")
+              : result == persist::Open::Fresh ? "new, bound to it" : overlay.boundLba == bind ? "bound to it" : "-");
         storeTrace("store opened: %s (header check %d, generation %llu, present %llu)",
                    result == persist::Open::Resumed ? "resumed" : result == persist::Open::Fresh ? "fresh"
                    : result == persist::Open::Blank ? "blank" : result == persist::Open::Kept ? "kept" : "FAILED",
@@ -448,7 +592,7 @@ public:
               return true;
             }
           } load = { this };
-          if (overlay.forEachPresent(ops, load, stage, kStagePages)) {
+          if (overlay.forEachPresent(ops, load, stages[0].data, kDirectStagePages)) {
             native_data_persist_state = mode == 1 ? 6 : 2;
             native_ram_block_resident_bytes = sparse.resident;
           } else {
@@ -469,6 +613,13 @@ public:
         native_data_persist_present = overlay.present;
         native_data_persist_gpt_after = native_ufs_store_gpt_check();
       }
+    }
+    if (resumeOnly && (!direct || native_data_persist_state != 2 || native_data_persist_gpt_after != 0)) {
+      direct = overlay.active = false;
+      native_data_persist_state = 4;
+      IOLog("NativeRamBlock: pool-only refused: the matching bound SHNGDATA overlay could not be resumed\n");
+      IOLockUnlock(gate);
+      return false;
     }
     if (isBig && !direct) {
       // UniXNU-piano: a large seed without the store open read-write runs volatile (VolatileDisk.h) instead of refusing writes, its
@@ -524,6 +675,7 @@ public:
           admission.parallel ? admission.depth : 1);
     storeTrace("set-up done");
     IOLockUnlock(gate);
+    return true;
   }
 
   bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
@@ -535,6 +687,7 @@ public:
   }
   bool start(IOService *) override;
   void stop(IOService *) override;
+  void systemWillShutdown(IOOptionBits specifier) override;
   void free() override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
   void joinPower();
@@ -586,8 +739,13 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
   } else {
     storeTrace("IOBSD matched; data-persist=0: no store to open");
   }
-  ram->attachStore();
+  if (!ram->attachStore()) {
+    IOLog("NativeRamBlock: disk publication refused\n");
+    ram->release();
+    return;
+  }
   ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
+  if (NativeRamBlock::poolOnlyRequested()) native_ram_block_ready = 1;
   storeTrace("registering the disk");
   ram->registerService();
   storeTrace("disk registered");
@@ -601,6 +759,33 @@ bool NativeRamBlock::start(IOService *provider)
   // in the ADT's DRAM range, once a boot: "grep 'RAM window'" in any console log says which window a run had.
   IOLog("NativeRamBlock: RAM window 0x%lx..0x%lx (%lu MiB) in DRAM 0x%llx..0x%llx; max_mem %llu MiB\n", gPhysBase,
         gPhysBase + gPhysSize, gPhysSize >> 20, gDramBase, gDramBase + gDramSize, (unsigned long long)(max_mem >> 20));
+  // UniXNU-piano: DarwinBoot's 16 KiB walk-probe verdict rides /chosen as
+  // piano-16k-walk-probe-result (probe boots only: piano-16k-walk-probe=1/2):
+  // one ASCII line (verdict word, raw TCR before/after, TTBR0 before/after, PAR,
+  // expected pages, FST) that this start prints onto the console — the firmware
+  // windows (piano-uefi `oem log`, its DEBUG dump) carry nothing, and the USB
+  // console capture is the readout. Absent on every other boot: no line, no change.
+  if (IORegistryEntry *chosenEntry = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+    OSData *verdict = OSDynamicCast(OSData, chosenEntry->getProperty("piano-16k-walk-probe-result"));
+    if (verdict != nullptr && verdict->getLength() > 0) {
+      const char *bytes = static_cast<const char *>(verdict->getBytesNoCopy());
+      unsigned int len = static_cast<unsigned int>(verdict->getLength());
+      char line[256];
+      if (bytes[len - 1] == '\0') len--;   // the NUL travels with the value
+      if (len > sizeof(line) - 1) len = sizeof(line) - 1;
+      memcpy(line, bytes, len);
+      line[len] = '\0';
+      IOLog("16K-WALK: %s\n", line);
+    } else {
+      // A probe boot with nothing staged is itself the readout: say so instead
+      // of silence, so the console always resolves the 16K-WALK line exactly once.
+      unsigned int walkProbe = 0;
+      if (PE_parse_boot_argn("piano-16k-walk-probe", &walkProbe, sizeof walkProbe) && walkProbe != 0) {
+        IOLog("16K-WALK: no result (absent: no /chosen/piano-16k-walk-probe-result from the loader)\n");
+      }
+    }
+    chosenEntry->release();
+  }
   IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
   if (!map) return false;
   OSData *packed = OSDynamicCast(OSData, map->getProperty("PackedRAMDisk"));
@@ -657,7 +842,7 @@ bool NativeRamBlock::start(IOService *provider)
   native_ram_block_sparse=(sparse.pages||isBig)?1:0;
   native_ram_block_resident_bytes=isBig?big.resident:sparse.pages?sparse.resident:logical;
   __atomic_store_n(&online, true, __ATOMIC_RELAXED);
-  native_ram_block_ready = 1;
+  if (!poolOnlyRequested()) native_ram_block_ready = 1;
   {   // UniXNU-piano: internal, solid state, Xiaomi's (PianoDiskIdentity.h); before the publish thread registers the disk
     const char *name = (&native_ufs_store_mode && native_ufs_store_mode()) ? "UFS 4.0 Data" : "RAM Data";
     if (pianodisk::publish(this, name, "1.0")) product = name;
@@ -672,34 +857,155 @@ bool NativeRamBlock::start(IOService *provider)
   return true;
 }
 
-// Store setup precedes publication. Reuse the setup stage in slot zero; even cap one
-// can exercise the concurrent path. A failed lock allocation leaves the original path in use.
+// Store setup precedes publication. Keep the setup stage in slot zero if it cannot be enlarged.
+// The larger stage requires tracked I/O so an outstanding DMA can quarantine its allocation.
 void NativeRamBlock::configureDirect()
 {
   if (!direct) return;
-  uint32_t requested = 0, cache = 0;
+  // Args-governed compiled defaults (the installed c17.2 line): data-store-concurrent=2, data-store-write-back=1,
+  // data-store-batch-publish=1, data-store-split=8; the token leaves the boot line, an argument that is present still wins.
+  uint32_t requested = 2, cache = 1;
+  uint32_t batchRequest = 1, batchMib = 256, splitRequest = 8, queueRequest = 0;
+  PE_parse_boot_argn("data-store-batch-publish", &batchRequest, sizeof batchRequest);
+  PE_parse_boot_argn("data-store-batch-mib", &batchMib, sizeof batchMib);
+  PE_parse_boot_argn("data-store-split", &splitRequest, sizeof splitRequest);
+  PE_parse_boot_argn("data-store-queue", &queueRequest, sizeof queueRequest);
   PE_parse_boot_argn("data-store-concurrent", &requested, sizeof requested);
+  uint32_t pipeRequest = 0;
+  bool pipeArg = PE_parse_boot_argn("data-store-pipeline", &pipeRequest, sizeof pipeRequest);
+  // UniXNU-piano 2026-11-29 (ufs-slots): how many stages (requests in flight at once), and how many while completions are polled.
+  uint32_t depthWanted = DirectAdmission::kDepth, depthPollArg = DirectAdmission::kDepth, reserveArg = 0;
+  PE_parse_boot_argn("data-store-depth", &depthWanted, sizeof depthWanted);
+  if (depthWanted < 2 || depthWanted > DirectAdmission::kMaxDepth) depthWanted = DirectAdmission::kDepth;
+  if (PE_parse_boot_argn("data-store-depth-poll", &depthPollArg, sizeof depthPollArg) && depthPollArg >= 1 &&
+      depthPollArg <= DirectAdmission::kMaxDepth) depthPoll = depthPollArg;
+  if (PE_parse_boot_argn("data-store-small-reserve", &reserveArg, sizeof reserveArg))
+    smallReserve = reserveArg < DirectAdmission::kMaxDepth ? static_cast<int>(reserveArg) : -1;
   PE_parse_boot_argn("data-store-write-back", &cache, sizeof cache);
+  // combined13: the daily profile as code defaults under data-store-concurrent=2 + data-store-write-back=1 (an argument still wins).
+  const DailyDefaults daily = dailyDefaults(requested, cache, DirectAdmission::kDepth);
+  if (daily.daily) {
+    uint32_t probe = 0;
+    if (!PE_parse_boot_argn("data-store-depth", &probe, sizeof probe)) depthWanted = daily.depth;
+    if (!pipeArg) {
+      pipeArg = true;
+      pipeRequest = daily.pipeline;
+    }
+    IOLog("NativeRamBlock: daily Data profile as code defaults (no boot argument): depth %u, split streams %u, async large %u, "
+          "pipeline %u, zero copy reads %u; each argument still overrides\n", daily.depth, daily.streams, daily.asyncLarge,
+          daily.pipeline, daily.zeroCopy);
+  }
+  uint32_t large = 1;
+  PE_parse_boot_argn("data-store-large-io", &large, sizeof large);
+  const bool largeIO = large == 1;
   const bool arm = requested == 1 || requested == 2;
-  if (!arm && cache != 1) return;
+  if (!arm && cache != 1 && !largeIO) return;
   auto *lock = IOLockAlloc();
   if (!lock) return;
-  stages[0] = stage;
-  unsigned count = 1;
-  for (; arm && count < DirectAdmission::kDepth; ++count) {
-    stages[count] = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
-    if (!stages[count]) break;
+  unsigned largeStages = 0;
+  if (largeIO) {
+    const Stage expanded = Stage::allocate(true);
+    if (expanded.data) {
+      stages[0].release();
+      stages[0] = expanded;
+      ++largeStages;
+    }
   }
+  unsigned count = 1;
+  for (; arm && count < depthWanted; ++count) {
+    Stage &next = stages[count];
+    // 1 MiB stages for the first eight only (data-store-large-io): 31 of them would wire 31 MiB; the others are 128 KiB.
+    if (largeIO && count < DirectAdmission::kDepth) next = Stage::allocate(true);
+    if (next.data) ++largeStages;
+    else next = Stage::allocate(false);
+    if (!next.data) break;
+  }
+  if (largeIO) IOLog("NativeRamBlock: Data stages: %u/%u at 1024 KiB; fallback 128 KiB\n", largeStages, count);
   // Arm the live switch without parallel I/O during the initial mount and serial control.
   const bool startParallel = requested == 1;
   admission.configure(count, startParallel);
+  pipeline.room = count >= 3 ? count - 2 : 0;
   concurrentArmed = arm;
+  if (arm && count > DirectAdmission::kDepth)
+    IOLog("NativeRamBlock: Data depth: %u stages (data-store-depth); %u admit while NativeUfs polls for completions "
+          "(data-store-depth-poll), all while its completion interrupt is on; small-request reserve %d (data-store-small-reserve, -1: "
+          "4 above 8 open stages); live machdep.piano_data_depth\n", count, depthPoll < count ? depthPoll : count, smallReserve);
   writeBack = cache == 1;
-  if (writeBack) setProperty(kIOBlockStorageDeviceWriteCacheStateKey, kOSBooleanTrue);
+  largeDirectIO = largeIO;
+  // Both default off. The batch mode needs the write-back fences and has no worker-queue variant; the split needs
+  // concurrent admission (a request with its own stage) and at least one extra stage.
+  if (batchRequest == 1) {
+    const uint64_t bitmapBlocks = persist::bitmapBlocks(overlay.pages);
+    auto *dirty = writeBack && queueRequest != 1 ? static_cast<uint8_t *>(IOMallocZero(DirectBatch::dirtyBytes(bitmapBlocks))) : nullptr;
+    batchSnapshot = dirty ? static_cast<uint8_t *>(IOMallocAligned(persist::kBlock, persist::kBlock)) : nullptr;
+    if (batchSnapshot) {
+      if (batchMib < 16 || batchMib > 4096) batchMib = 256;
+      batch.configure(dirty, bitmapBlocks, batchMib * 256ULL);
+      IOLog("NativeRamBlock: Data batch publication armed: first touches cached, bits published after a cache sync, at most %u MiB pending\n",
+            batchMib);
+    } else {
+      if (dirty) IOFree(dirty, DirectBatch::dirtyBytes(bitmapBlocks));
+      IOLog("NativeRamBlock: data-store-batch-publish=1 needs data-store-write-back=1 without data-store-queue=1; not armed\n");
+    }
+  }
+  if (arm && splitRequest >= 2 && splitRequest <= DirectSplit::kMaxLanes) {
+    uint32_t streams = daily.streams;
+    PE_parse_boot_argn("data-store-split-streams", &streams, sizeof streams);
+    if (streams < 1 || streams > kMaxSplitSets) streams = 1;
+    unsigned extra = 0, sets = 0;
+    uint32_t pages = stages[0].pages;
+    for (unsigned k = 1; k < count; ++k) if (stages[k].pages < pages) pages = stages[k].pages;
+    for (; sets < streams; ++sets) {
+      unsigned got = 0;
+      if (!(splitSet[sets] = static_cast<SplitSet *>(IOMallocZero(sizeof(SplitSet))))) break;
+      for (unsigned k = 0; k < DirectSplit::kMaxLanes - 1; ++k) splitSet[sets]->stages[k] = Stage();
+      for (; got < splitRequest - 1; ++got) {
+        Stage &next = splitSet[sets]->stages[got];
+        if (largeIO && got + 1 < DirectAdmission::kDepth) next = Stage::allocate(true);   // 1 MiB lanes for the first eight only
+        if (!next.data) next = Stage::allocate(false);
+        if (!next.data) break;
+        if (next.pages < pages) pages = next.pages;
+      }
+      if (!sets) extra = got;
+      if (got < extra || !got) {   // a short set is not used (every set has the first set's lanes)
+        for (unsigned k = 0; k < got; ++k) splitSet[sets]->stages[k].release();
+        IOFree(splitSet[sets], sizeof(SplitSet));
+        splitSet[sets] = nullptr;
+        break;
+      }
+    }
+    splitLanes = extra ? extra + 1 : 0;
+    splitSets = splitLanes ? sets : 0;
+    splitLimit = splitSets;
+    uint32_t zero = daily.zeroCopy;
+    PE_parse_boot_argn("data-store-zero-copy", &zero, sizeof zero);
+    zeroCopyOn = splitLanes && (zero == 1 || zero == 2) ? zero : 0;
+    splitPages = pages;
+    IOLog("NativeRamBlock: Data split armed: up to %u commands of %u KiB in flight for one request at a time, %u such requests at once\n",
+          splitLanes, pages * 4, splitSets);
+  }
+  // Default off. The pipeline needs concurrent admission (a request with its own stage and range), the write-back fences, and
+  // two stages that never hold a pending write. data-store-pipeline=0 only registers the live switch.
+  if (pipeArg) {
+    if (arm && writeBack && queueRequest != 1 && count >= 3 &&
+        (pipelineOps = static_cast<struct native_ufs_store_op *>(IOMallocZero(sizeof(struct native_ufs_store_op) * DirectAdmission::kMaxDepth)))) {
+      pipelineMax = count - 2;
+      pipeline.limit = pipeRequest > pipelineMax ? pipelineMax : pipeRequest;
+      IOLog("NativeRamBlock: Data write pipeline: up to %u cached writes of one stage in flight past their completion (live "
+            "limit 0..%u)\n", pipeline.limit, pipelineMax);
+    } else {
+      IOLog("NativeRamBlock: data-store-pipeline needs data-store-concurrent=1|2 and data-store-write-back=1 without "
+            "data-store-queue=1; not armed\n");
+    }
+  }
+  if (arm && queueRequest != 1) {
+    uint32_t largeRequest = daily.asyncLarge;
+    PE_parse_boot_argn("data-store-async-large", &largeRequest, sizeof largeRequest);
+    if (largeRequest) configureLarge(largeRequest);
+  }
   if (directFailed) writeState.fail();  // a prepublication flatten may have failed
   __atomic_store_n(&commitGate, lock, __ATOMIC_RELEASE);
   if (arm && !startParallel) IOLog("NativeRamBlock: Data concurrency armed at depth %u; starting in single-gate mode\n", count);
-  if (writeBack) IOLog("NativeRamBlock: Data write-back enabled for already-present pages\n");
   uint32_t queue = 0;
   if (PE_parse_boot_argn("data-store-queue", &queue, sizeof queue) && queue == 1) configureAsync();
 }
@@ -730,12 +1036,12 @@ void NativeRamBlock::configureAsync()
     return true;
   };
   const unsigned slots = native_ufs_store_data_slots();
-  const unsigned maxReaders = min(slots, (admission.depth + 1) / 2);
+  const unsigned maxReaders = IOMin(slots, (admission.depth + 1) / 2);
   unsigned readers = 0, writers = 0;
   if (launch(completionWorker)) {
     while (readers < maxReaders && launch(readWorker)) ++readers;
     if (readers) {
-      const unsigned maxWriters = min(admission.depth - readers, slots > 1 ? slots - 1 : 1);
+      const unsigned maxWriters = IOMin(admission.depth - readers, slots > 1 ? slots - 1 : 1);
       while (writers < maxWriters && launch(writeWorker)) ++writers;
     }
   }
@@ -868,14 +1174,22 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
   const uint32_t flags = disk.overlay.flags;
   const unsigned depth = parallel ? disk.admission.depth : 1;
   const unsigned peak = disk.admission.peak;
-  const uint64_t waits = disk.admission.waits;
+  const uint64_t waits = disk.admission.waits, admits = disk.admission.admits, depthSum = disk.admission.depthSum;
   const uint64_t pubs = __atomic_load_n(&disk.bitmapPublications, __ATOMIC_RELAXED);
   const bool queued = parallel && disk.asyncEnabled;
-  const unsigned readers = __builtin_popcount(disk.asyncStages[0]), writers = __builtin_popcount(disk.asyncStages[1]);
+  const int readers = __builtin_popcount(disk.asyncStages[0]), writers = __builtin_popcount(disk.asyncStages[1]);
   const unsigned pending = disk.admission.queued;
+  const unsigned pipeLimit = disk.pipeline.limit, pipePending = disk.pipeline.count, pipePeak = disk.pipeline.peak;
+  const unsigned stagesAll = disk.admission.depth, openNowStat = disk.admission.open, reserveNow = disk.admission.reserve;
+  const uint64_t smallWaits = disk.admission.smallWaits, reservedTakes = disk.admission.reservedTakes, openChanges = disk.openChanges;
+  const uint64_t largeHanded = disk.largeHanded, largeInline = disk.largeInline, largeQueueTicks = disk.largeQueueTicks,
+                 largePublishes = disk.largePublishes;
+  const unsigned largePeak = disk.largeServingPeak, largeLimitNow = disk.largeLimit;
+  const uint64_t pipeIssued = disk.pipeline.issued, pipeReaped = disk.pipeline.reaped, pipeFailures = disk.pipeline.failures;
   const uint64_t accepted = disk.queueAccepted, full = disk.queueFull, queueTicks = disk.queueWaitTicks,
                  finished = disk.queueFinished, callbacks = disk.queueCallbacks, ioTicks = disk.queueIOTicks,
                  callbackTicks = disk.queueCompletionTicks;
+  const VolatileStatus vol(disk.vol.resident, disk.pool);
   env.unlock();
   uint32_t ufsSlots = 0, ufsPeak = 0;
   uint64_t ufsWaits = 0;
@@ -896,22 +1210,26 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
   const uint64_t readTicks = __atomic_load_n(&native_ufs_store_rd_ticks, __ATOMIC_RELAXED);
   const uint64_t syncTicks = __atomic_load_n(&native_ufs_store_sync_ticks, __ATOMIC_RELAXED);
   auto us = [](uint64_t ticks) { uint64_t ns = 0; absolutetime_to_nanoseconds(ticks, &ns); return ns / 1000; };
-  char line[2048];
-  snprintf(line, sizeof(line), "mode=%s depth=%u inflight_max=%u waits=%llu bitmap_publications=%llu "
-           "write_back=%u dirty=%u fua=%llu cached=%llu fua_ticks=%llu cached_ticks=%llu flushes=%llu barriers=%llu forced=%llu "
-           "queue=%u readers=%u writers=%u pending=%u accepted=%llu full=%llu finished=%llu callbacks=%llu "
-           "queue_ticks=%llu worker_ticks=%llu callback_ticks=%llu ufs_slots=%u ufs_peak=%u ufs_waits=%llu "
-           "store_rd_ticks=%llu store_sync_ticks=%llu "
-           "ram=%u qual=%u scratch=%u persist=%u state=%u lba=%llu pages=%llu bound=%llu generation=%llu flags=%u "
-           "seed=%08x store_seed=%08x errors=%llu reset_after=%u reset_fastboot=%u "
-           "store_rd=%llu/%lluus store_wr=%llu/%lluus store_sync=%llu/%lluus store_max=%lluus store_state=%u",
+  char line[PIANO_DATA_IO_LINE_MAX];
+  // Format and argument order: DataIoLine.h (store_state is the last field; Test/dataio.cpp mirrors the argument types).
+  snprintf(line, sizeof(line), PIANO_DATA_IO_FORMAT,
            parallel ? "concurrent" : direct ? "single-gate" : "volatile", depth, peak, waits, pubs,
            disk.writeBack, disk.writeState.dirty(), __atomic_load_n(&disk.fuaWrites, __ATOMIC_RELAXED),
            __atomic_load_n(&disk.cachedWrites, __ATOMIC_RELAXED), __atomic_load_n(&disk.fuaTicks, __ATOMIC_RELAXED),
            __atomic_load_n(&disk.cachedTicks, __ATOMIC_RELAXED), __atomic_load_n(&disk.flushes, __ATOMIC_RELAXED),
            __atomic_load_n(&disk.barriers, __ATOMIC_RELAXED), __atomic_load_n(&disk.forcedWrites, __ATOMIC_RELAXED),
            queued, readers, writers, pending, accepted, full, finished, callbacks, queueTicks, ioTicks, callbackTicks,
-           ufsSlots, ufsPeak, ufsWaits, readTicks, syncTicks,
+           ufsSlots, ufsPeak, ufsWaits,
+           disk.batch.armed(), disk.batch.pendingPages(), __atomic_load_n(&disk.batch.batches, __ATOMIC_RELAXED),
+           __atomic_load_n(&disk.batch.publishedBlocks, __ATOMIC_RELAXED),
+           __atomic_load_n(&disk.batch.publishedPages, __ATOMIC_RELAXED), __atomic_load_n(&disk.batchLimitFlushes, __ATOMIC_RELAXED),
+           disk.splitLanes, __atomic_load_n(&disk.splitRequests, __ATOMIC_RELAXED),
+           __atomic_load_n(&disk.splitCommands, __ATOMIC_RELAXED), admits, depthSum,
+           pipeLimit, disk.pipelineMax, pipeIssued, pipeReaped, pipePending, pipePeak, pipeFailures,
+           disk.sizeHist[0][0], disk.sizeHist[0][1], disk.sizeHist[0][2], disk.sizeHist[0][3], disk.sizeHist[0][4],
+           disk.sizeHist[0][5], disk.sizeHist[0][6], disk.sizeHist[0][7],
+           disk.sizeHist[1][0], disk.sizeHist[1][1], disk.sizeHist[1][2], disk.sizeHist[1][3], disk.sizeHist[1][4],
+           disk.sizeHist[1][5], disk.sizeHist[1][6], disk.sizeHist[1][7], readTicks, syncTicks,
            !strcmp(selector, "ram"), qual == 1, scratch, &native_ufs_store_mode ? native_ufs_store_mode() : 0,
            state, native_data_persist_first_lba,
            native_data_persist_pages, boundLba, generation, flags, persist::seedTag(disk.seedHash),
@@ -921,18 +1239,25 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
            __atomic_load_n(&native_ufs_store_wr_ops, __ATOMIC_RELAXED),
            us(__atomic_load_n(&native_ufs_store_wr_ticks, __ATOMIC_RELAXED)),
            __atomic_load_n(&native_ufs_store_sync_ops, __ATOMIC_RELAXED), us(syncTicks),
-           us(__atomic_load_n(&native_ufs_store_max_ticks, __ATOMIC_RELAXED)), state);
+           us(__atomic_load_n(&native_ufs_store_max_ticks, __ATOMIC_RELAXED)),
+           stagesAll, openNowStat, disk.depthPoll, disk.depthLive, reserveNow, smallWaits, reservedTakes, openChanges,
+           direct ? native_ufs_irq_active() : -1, __atomic_load_n(&disk.splitLimit, __ATOMIC_RELAXED), disk.splitSets,
+           __atomic_load_n(&disk.splitActivePeak, __ATOMIC_RELAXED), largeLimitNow, disk.largeWorkers, largeHanded, largeInline,
+           us(largeQueueTicks), largePeak, largePublishes, __atomic_load_n(&disk.zeroCopyOn, __ATOMIC_RELAXED),
+           __atomic_load_n(&disk.zeroCopyCommands, __ATOMIC_RELAXED),
+           vol.pages, vol.pages / 256, vol.held, vol.peak, vol.budget, vol.unmapped, vol.noSpace, vol.noMemory,
+           vol.waits, vol.failures, vol.ready, vol.reserve, vol.fallbacks, vol.exhausted, state);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
 void NativeRamBlock::registerDirectSysctls()
 {
   // Assign the handler and parent at run time for arm64e pointer authentication.
-  auto install = [this](struct sysctl_oid &oid, const char *name, int kind, const char *fmt, const char *desc,
+  auto install = [this](struct sysctl_oid &oid, const char *name, uint32_t kind, const char *fmt, const char *desc,
                         int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *)) {
     oid.oid_parent = &sysctl__machdep_children;
     oid.oid_number = OID_AUTO;
-    oid.oid_kind = kind | CTLFLAG_OID2 | CTLFLAG_LOCKED;
+    oid.oid_kind = static_cast<int>(kind | CTLFLAG_OID2 | CTLFLAG_LOCKED);
     oid.oid_arg1 = this;
     oid.oid_name = name;
     oid.oid_handler = handler;
@@ -946,6 +1271,31 @@ void NativeRamBlock::registerDirectSysctls()
             directModeSysctl);
   install(statsOid, "piano_data_io", CTLTYPE_STRING | CTLFLAG_RD, "A", "Direct Data I/O mode and counters",
           directStatsSysctl);
+  if (pipelineMax) {
+    install(pipelineOid, "piano_data_pipeline", CTLTYPE_INT | CTLFLAG_RW, "I", "Data write pipeline limit (boot opt-in required)",
+            pipelineSysctl);
+    pipelineSysctlRegistered = true;
+  }
+  if (commitGate && concurrentArmed && !asyncEnabled) {
+    install(depthOid, "piano_data_depth", CTLTYPE_INT | CTLFLAG_RW, "I", "Data stages admitting at once (0: by completion mode)",
+            depthSysctl);
+    depthSysctlRegistered = true;
+  }
+  if (largeWorkers) {
+    install(largeOid, "piano_data_async_large", CTLTYPE_INT | CTLFLAG_RW, "I", "Data async large-request workers in use",
+            largeSysctl);
+    largeSysctlRegistered = true;
+  }
+  if (splitSets > 1) {
+    install(splitOid, "piano_data_split_streams", CTLTYPE_INT | CTLFLAG_RW, "I", "Data requests that may split at once",
+            splitSysctl);
+    splitSysctlRegistered = true;
+  }
+  if (splitSets) {
+    install(zeroCopyOid, "piano_data_zero_copy", CTLTYPE_INT | CTLFLAG_RW, "I", "Data split runs straight to the client's pages",
+            zeroCopySysctl);
+    zeroCopySysctlRegistered = true;
+  }
   sysctlsRegistered = true;
 }
 
@@ -957,11 +1307,28 @@ IOReturn NativeRamBlock::doSynchronizeCache()
 bool NativeRamBlock::flushWriteBack()
 {
   struct Store {
+    NativeRamBlock &disk;
     bool sync() { return native_ufs_store_sync(); }
-  } store;
-  if (writeState.failed()) return false;
+    // One bitmap block of a batch, with FUA, from the private snapshot page (BatchPublish.h step 3).
+    bool publish(uint64_t block, const uint8_t *snapshot) {
+      bool live = false;
+      const uint64_t start = mach_absolute_time();
+      const bool ok = native_ufs_store_write_tracked(block, 1, snapshot, &live);
+      __atomic_fetch_add(&disk.fuaWrites, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&disk.fuaTicks, mach_absolute_time() - start, __ATOMIC_RELAXED);
+      if (live) disk.batchSnapshotLive = true;
+      if (ok) __atomic_fetch_add(&disk.bitmapPublications, 1, __ATOMIC_RELAXED);
+      return ok;
+    }
+  } store{*this};
+  // A failed store keeps trying to sync cached data; it never publishes (DirectWriteState::flush).
+  if (writeState.failed() && !writeState.cachedData()) return false;
   __atomic_fetch_add(&flushes, 1, __ATOMIC_RELAXED);
-  if (writeState.flush(store)) {
+  const bool ok = writeState.flush(store, [&] {
+    return batch.armed() && !batchSnapshotLive && batch.publish(overlay, store, batchSnapshot);
+  });
+  if (batch.armed()) __atomic_store_n(&native_data_persist_present, overlay.present, __ATOMIC_RELAXED);
+  if (ok) {
     __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
     return true;
   }
@@ -969,6 +1336,18 @@ bool NativeRamBlock::flushWriteBack()
   __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
   IOLog("NativeRamBlock: Data write-back cache sync failed\n");
   return false;
+}
+
+// data-store-batch-publish: the writer that takes the pending pages to the limit publishes the batch before it completes. Entered
+// with the gate and without a stage; the fence drains every admitted request, so the sync covers all the batch's data.
+void NativeRamBlock::publishDue(DirectEnv &env)
+{
+  if (!admission.beginFence(env)) return;
+  if (batch.due() && !admission.held) {
+    __atomic_fetch_add(&batchLimitFlushes, 1, __ATOMIC_RELAXED);
+    flushWriteBack();
+  }
+  admission.endFence(env);
 }
 
 IOReturn NativeRamBlock::synchronizeDirect(IOOptionBits options)
@@ -985,7 +1364,7 @@ IOReturn NativeRamBlock::synchronizeDirect(IOOptionBits options)
   }
   if (!admission.beginFence(env)) { env.unlock(); return kIOReturnNotReady; }
   if (options & kIOStorageSynchronizeOptionBarrier) __atomic_fetch_add(&barriers, 1, __ATOMIC_RELAXED);
-  const bool ok = !writeState.failed() && (!writeBack || admission.held || flushWriteBack());
+  const bool ok = writeBack ? writeState.fence(admission.held, [this] { return flushWriteBack(); }) : !writeState.failed();
   admission.endFence(env);
   env.unlock();
   return ok ? kIOReturnSuccess : kIOReturnIOError;
@@ -1000,6 +1379,8 @@ IOReturn NativeRamBlock::serveExperiment(IOMemoryDescriptor *buffer, uint64_t of
   buffer->retain();
   const bool write = buffer->getDirection() == kIODirectionOut;
   DirectAdmission::Request request(offset, bytes, write, writeBack && write && force);
+  request.small = bytes <= static_cast<uint64_t>(kDirectStagePages) * persist::kBlock;
+  refreshOpen(env);
   const int slot = admission.take(env, request);
   if (slot == DirectAdmission::kOffline) {
     env.unlock();
@@ -1007,7 +1388,49 @@ IOReturn NativeRamBlock::serveExperiment(IOMemoryDescriptor *buffer, uint64_t of
     release();
     return kIOReturnNotReady;
   }
-  const auto result = executeDirect(env, request, slot, buffer, offset, bytes);
+  DirectAdmission::Request *owner = &request;
+  // data-store-async-large: a free worker serves a request larger than one stage; the caller returns now.
+  if (slot >= 0 && largeWorkers && !request.small && !request.exclusive && !asyncEnabled) {
+    // ufs-qos: only with a lane set for it. A worker that served an unsplit 512 KiB read-ahead ran its four 128 KiB commands one
+    // after another, slower than the caller would have (the tablet's 11-29 cold-read rows: 286 us per command against 128).
+    int reserved = -1;
+    if (largeFree && largeQueued + largeServing < largeLimit && splitLanes > 1 && (reserved = splitTake()) >= 0) {
+      LargeJob &job = *largeFree;
+      largeFree = job.next;
+      job.request = request;
+      job.request.next = nullptr;
+      admission.rebind(static_cast<unsigned>(slot), job.request);
+      job.buffer = buffer;
+      job.completion = *completion;
+      job.offset = offset;
+      job.bytes = bytes;
+      job.slot = slot;
+      job.splitSet = reserved;
+      job.queued = mach_absolute_time();
+      job.next = nullptr;
+      if (largeTail) largeTail->next = &job; else largeHead = &job;
+      largeTail = &job;
+      ++largeQueued;
+      ++largeHanded;
+      IOLockWakeup(gate, &largeHead, true);
+      env.unlock();
+      return kIOReturnSuccess;   // the buffer and this disk stay retained until the worker has completed the request
+    }
+    ++largeInline;
+  }
+  if (slot >= 0 && pipeline.armed() && write && !request.exclusive && writeBack && !asyncEnabled &&
+      DirectPipeline::fits(offset, bytes, stages[slot].pages)) {
+    const int piped = pipelineWrite(env, request, static_cast<unsigned>(slot), buffer, bytes);
+    if (piped == 1) {
+      env.unlock();
+      completion->action(completion->target, completion->parameter, kIOReturnSuccess, bytes);
+      buffer->release();
+      release();
+      return kIOReturnSuccess;
+    }
+    if (piped == 2) owner = &pipeline.entry[slot].request;   // adopted, not started: the ordinary path with the pipeline's record
+  }
+  const auto result = executeDirect(env, *owner, slot, buffer, offset, bytes);
   env.unlock();
   completion->action(completion->target, completion->parameter, result.status, result.actual);
   buffer->release();
@@ -1015,11 +1438,245 @@ IOReturn NativeRamBlock::serveExperiment(IOMemoryDescriptor *buffer, uint64_t of
   return kIOReturnSuccess;
 }
 
+// data-store-pipeline (PipelineDirect.h): the store side of a pipelined write and of its collection.
+struct NativeRamBlock::PipelineOps {
+  NativeRamBlock &disk;
+  IOMemoryDescriptor *buffer = nullptr;   // submit only
+  bool broken() const { return disk.writeState.failed(); }
+  bool present(uint64_t page) const { return directPagePresent(disk.overlay, page); }
+  bool batching() const { return disk.batch.armed(); }
+  int begin(unsigned slot, uint64_t first, uint32_t pages) {
+    const uint64_t bytes = static_cast<uint64_t>(pages) * 4096;
+    if (!buffer || buffer->readBytes(0, disk.stages[slot].data, bytes) != bytes) return 0;
+    disk.writeState.markCached();   // before submission, as every cached write
+    // flag 8 (ufs-defaults): detached: nobody waits for this command until it is reaped (auto spin's "in flight" leaves it out)
+    return native_ufs_store_begin(persist::pageBlock(disk.overlay.pages, first), pages, disk.stages[slot].data, 1 | 8,
+                                  &disk.pipelineOps[slot]);
+  }
+  bool end(unsigned slot, bool *live) {
+    const bool ok = native_ufs_store_end(&disk.pipelineOps[slot], live);
+    __atomic_fetch_add(&disk.cachedWrites, 1, __ATOMIC_RELAXED);
+    return ok;
+  }
+  void note(uint64_t first, uint32_t pages) { disk.batch.note(disk.overlay, disk.writeState, first, pages); }
+  void failed() {
+    disk.writeState.fail();
+    __atomic_store_n(&native_data_persist_state, 5, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
+  }
+};
+
+// Entered and left with the gate; `request` is active on `slot`, a non-forced write of whole pages that fits the stage.
+// DirectPipeline::submit's result.
+int NativeRamBlock::pipelineWrite(DirectEnv &env, DirectAdmission::Request &request, unsigned slot, IOMemoryDescriptor *buffer,
+                                  uint64_t bytes)
+{
+  PipelineOps ops{*this, buffer};
+  const int piped = pipeline.submit(env, admission, ops, slot, request);
+  if (piped != 1) return piped;
+  directWriteAccounting(bytes, true);
+  __atomic_fetch_add(&native_ram_block_writes, 1, __ATOMIC_RELAXED);
+  // The fence of a due publication reaps this entry with every other one before its sync.
+  if (batch.armed() && batch.due()) publishDue(env);
+  return 1;
+}
+
+// With the gate (released while the command is awaited): collect the oldest pending pipelined write.
+bool NativeRamBlock::reapPending(DirectEnv &env)
+{
+  PipelineOps ops{*this};
+  return pipeline.reap(env, admission, ops);
+}
+
+// UniXNU-piano 2026-11-29 (ufs-slots): the stages that admit now. machdep.piano_data_depth fixes them; else all of them while NativeUfs's
+// completion waits sleep on its interrupt, and data-store-depth-poll of them while they poll (a polled command holds a core).
+unsigned NativeRamBlock::openNow() const
+{
+  const unsigned stagesNow = admission.depth;
+  const bool sleeps = !depthLive && stagesNow > depthPoll && native_ufs_irq_active();
+  return directOpenStages(stagesNow, depthLive, depthPoll, sleeps);
+}
+
+// With the gate: the open stages, their small-request reserve and the pipeline's room follow openNow(); waiters look again when
+// more stages open.
+void NativeRamBlock::refreshOpen(DirectEnv &env)
+{
+  if (!admission.depth) return;
+  const unsigned open = openNow();
+  const unsigned keep = directSmallReserve(open, smallReserve);
+  if (open == admission.open && (open > keep ? keep : open - 1) == admission.reserve) return;
+  const bool wider = open > admission.open;
+  admission.setOpen(open, keep);
+  pipeline.room = open >= 3 ? open - 2 : 0;
+  ++openChanges;
+  if (wider && admission.waiting) env.wake();
+}
+
+int NativeRamBlock::depthSysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req *req)
+{
+  auto &disk = *static_cast<NativeRamBlock *>(arg);
+  DirectEnv env{disk};
+  env.lock();
+  int value = static_cast<int>(disk.depthLive);
+  const unsigned stagesNow = disk.admission.depth;
+  env.unlock();
+  const int error = sysctl_handle_int(oid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || static_cast<unsigned>(value) > stagesNow) return EINVAL;
+  env.lock();
+  disk.depthLive = static_cast<unsigned>(value);
+  disk.refreshOpen(env);
+  disk.admission.peak = disk.admission.inflight;
+  env.unlock();
+  return 0;
+}
+
+// data-store-split-streams: a free lane set for one splitting request, or -1 (the request runs its runs one after another).
+int NativeRamBlock::splitTake()
+{
+  for (;;) {
+    const uint32_t busy = __atomic_load_n(&splitSetBusy, __ATOMIC_ACQUIRE);
+    const unsigned sets = __atomic_load_n(&splitLimit, __ATOMIC_RELAXED);
+    const uint32_t avail = ((1U << sets) - 1) & ~busy & ~__atomic_load_n(&splitSetQuarantined, __ATOMIC_ACQUIRE);
+    if (!avail) return -1;
+    const int set = __builtin_ctz(avail);
+    uint32_t expected = busy;
+    if (__atomic_compare_exchange_n(&splitSetBusy, &expected, busy | (1U << set), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      const unsigned active = __atomic_add_fetch(&splitActive, 1U, __ATOMIC_RELAXED);
+      unsigned peak = __atomic_load_n(&splitActivePeak, __ATOMIC_RELAXED);
+      while (active > peak && !__atomic_compare_exchange_n(&splitActivePeak, &peak, active, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+      return set;
+    }
+  }
+}
+// A command that may still own a stage: that set is never lent again (the request's own stage is quarantined by admission).
+void NativeRamBlock::splitGive(int set, bool live)
+{
+  __atomic_sub_fetch(&splitActive, 1U, __ATOMIC_RELAXED);
+  if (live) __atomic_or_fetch(&splitSetQuarantined, 1U << set, __ATOMIC_ACQ_REL);
+  __atomic_and_fetch(&splitSetBusy, ~(1U << set), __ATOMIC_ACQ_REL);
+}
+
+// data-store-async-large=K: K worker threads (at most kLargeJobs), each serving one handed-off request at a time.
+void NativeRamBlock::configureLarge(unsigned workers)
+{
+  if (workers > kLargeJobs) workers = kLargeJobs;
+  for (unsigned k = 0; k < kLargeJobs; ++k) { largeJobs[k].next = largeFree; largeFree = &largeJobs[k]; }
+  unsigned started = 0;
+  for (; started < workers; ++started) {
+    thread_t thread;
+    retain();
+    if (kernel_thread_start(largeWorker, this, &thread) != KERN_SUCCESS) { release(); break; }
+    thread_deallocate(thread);
+  }
+  largeWorkers = largeLimit = started;
+  IOLog("NativeRamBlock: Data async large requests: %u workers serve requests above %u KiB, the caller returns at once (data-store-async-large)\n",
+        started, kDirectStagePages * 4);
+}
+
+// machdep.piano_data_async_large (0..the workers started: how many may take requests; 0 = every request in its caller as before) and
+// machdep.piano_data_split_streams (1..the lane sets: how many requests may split at once), for a same-boot A/B.
+int NativeRamBlock::largeSysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req *req)
+{
+  auto &disk = *static_cast<NativeRamBlock *>(arg);
+  DirectEnv env{disk};
+  env.lock();
+  int value = static_cast<int>(disk.largeLimit);
+  env.unlock();
+  const int error = sysctl_handle_int(oid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || static_cast<unsigned>(value) > disk.largeWorkers) return EINVAL;
+  env.lock();
+  disk.largeLimit = static_cast<unsigned>(value);   // requests already handed off are served; a lower limit takes no new ones
+  disk.largeServingPeak = disk.largeServing;
+  env.unlock();
+  return 0;
+}
+int NativeRamBlock::zeroCopySysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req *req)
+{
+  auto &disk = *static_cast<NativeRamBlock *>(arg);
+  int value = static_cast<int>(__atomic_load_n(&disk.zeroCopyOn, __ATOMIC_RELAXED));
+  const int error = sysctl_handle_int(oid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 2) return EINVAL;
+  __atomic_store_n(&disk.zeroCopyOn, static_cast<uint32_t>(value), __ATOMIC_RELAXED);   // requests already splitting finish as they started
+  return 0;
+}
+int NativeRamBlock::splitSysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req *req)
+{
+  auto &disk = *static_cast<NativeRamBlock *>(arg);
+  int value = static_cast<int>(__atomic_load_n(&disk.splitLimit, __ATOMIC_RELAXED));
+  const int error = sysctl_handle_int(oid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 1 || static_cast<unsigned>(value) > disk.splitSets) return EINVAL;
+  __atomic_store_n(&disk.splitLimit, static_cast<unsigned>(value), __ATOMIC_RELAXED);   // sets in use finish as they are
+  __atomic_store_n(&disk.splitActivePeak, __atomic_load_n(&disk.splitActive, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+  return 0;
+}
+
+void NativeRamBlock::largeWorker(void *context, wait_result_t) { static_cast<NativeRamBlock *>(context)->runLarge(); }
+
+void NativeRamBlock::runLarge()
+{
+  DirectEnv env{*this};
+  env.lock();
+  for (;;) {
+    LargeJob *job = largeHead;
+    if (!job) {
+      if (largeEnding) break;
+      IOLockSleep(gate, &largeHead, THREAD_UNINT);
+      continue;
+    }
+    largeHead = job->next;
+    if (!largeHead) largeTail = nullptr;
+    --largeQueued;
+    if (++largeServing > largeServingPeak) largeServingPeak = largeServing;
+    largeQueueTicks += mach_absolute_time() - job->queued;
+    const IOStorageCompletion done = job->completion;
+    IOMemoryDescriptor *buffer = job->buffer;
+    // Entered and left with the gate; the job's request is active on its stage until executeDirect gives both back.
+    const auto result = executeDirect(env, job->request, job->slot, buffer, job->offset, job->bytes, false, job->splitSet);
+    job->next = largeFree;
+    largeFree = job;
+    --largeServing;
+    // A due batch publication, only where its fence cannot wait for a request queued for a worker: nothing queued, admission open.
+    if (batch.armed() && batch.due() && !largeHead && !admission.fenced && !admission.held) {
+      ++largePublishes;
+      publishDue(env);
+    }
+    env.unlock();
+    done.action(done.target, done.parameter, result.status, result.actual);
+    buffer->release();
+    release();   // the request's reference (serveExperiment)
+    env.lock();
+  }
+  env.unlock();
+  release();     // the worker's own
+}
+
+int NativeRamBlock::pipelineSysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req *req)
+{
+  auto &disk = *static_cast<NativeRamBlock *>(arg);
+  DirectEnv env{disk};
+  env.lock();
+  int value = static_cast<int>(disk.pipeline.limit);
+  env.unlock();
+  const int error = sysctl_handle_int(oid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || static_cast<unsigned>(value) > disk.pipelineMax) return EINVAL;
+  // Lowering the limit starts no new pending write; the ones in flight are reaped by the next request or fence as always.
+  env.lock();
+  disk.pipeline.limit = static_cast<unsigned>(value);
+  env.unlock();
+  return 0;
+}
+
 // Enter and leave with the gate. A parallel request owns its range and stage
 // while the gate is released for I/O, and gives both back before completion.
 NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, DirectAdmission::Request &request,
                                                            int slot, IOMemoryDescriptor *buffer,
-                                                           uint64_t offset, uint64_t bytes)
+                                                           uint64_t offset, uint64_t bytes, bool publish, int splitPreset)
 {
   const bool serial = slot == DirectAdmission::kSerial, write = request.write;
   if (slot >= 0) env.unlock();
@@ -1047,7 +1704,7 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
       __atomic_fetch_add(&disk.fuaWrites, 1, __ATOMIC_RELAXED);
       __atomic_fetch_add(&disk.fuaTicks, mach_absolute_time() - start, __ATOMIC_RELAXED);
       if (!ok) disk.writeState.fail();
-      if (serial && block <= persist::bitmapBlocks(disk.overlay.pages)) {
+      if (serial && !disk.largeDirectIO && block <= persist::bitmapBlocks(disk.overlay.pages)) {
         liveBitmap = liveDMA;
         if (ok) __atomic_fetch_add(&disk.bitmapPublications, 1, __ATOMIC_RELAXED);
       }
@@ -1067,28 +1724,136 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
       __atomic_store_n(&native_data_persist_present, present, __ATOMIC_RELAXED);
       __atomic_fetch_add(&disk.bitmapPublications, 1, __ATOMIC_RELAXED);
     }
+    // SplitDirect.h's halves. `ops` is the disk's, lent to the one request that splits.
+    struct native_ufs_store_op *ops = nullptr;
+    // UniXNU-piano 2026-11-29 (ufs-slots): a lane started while another of this request is in flight is a spare command (flag 4):
+    // NativeUfs starts it only while more than native-ufs-slot-reserve slots are free.
+    unsigned lanesInFlight = 0;
+    int beginRead(unsigned lane, uint64_t block, uint32_t n, void *dst) {
+      const int started = native_ufs_store_begin(block, n, dst, lanesInFlight ? 4U : 0U, &ops[lane]);
+      if (started > 0) {
+        ++lanesInFlight;
+        __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&disk.splitCommands, 1, __ATOMIC_RELAXED);
+      }
+      if (started < 0 && (writeRequest || disk.writeBack)) disk.writeState.fail();
+      return started;
+    }
+    bool endRead(unsigned lane) {
+      bool live = false;
+      if (lanesInFlight) --lanesInFlight;
+      const bool ok = native_ufs_store_end(&ops[lane], &live);
+      if (live) liveDMA = true;
+      if (!ok && (writeRequest || disk.writeBack)) disk.writeState.fail();
+      return ok;
+    }
+    // data-store-zero-copy (SplitDirect.h kDirect): the run's data straight in or out of the request's own pages at byte `at`.
+    IOMemoryDescriptor *client = nullptr;
+    int beginReadAt(unsigned lane, uint64_t block, uint32_t n, uint64_t at) {
+      const int started = native_ufs_store_begin_pages(block, n, client, at, lanesInFlight ? 4U : 0U, &ops[lane]);
+      if (started == 1) {
+        ++lanesInFlight;
+        __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&disk.splitCommands, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&disk.zeroCopyCommands, 1, __ATOMIC_RELAXED);
+      }
+      if (started < 0 && (writeRequest || disk.writeBack)) disk.writeState.fail();
+      return started;
+    }
+    int beginCachedAt(unsigned lane, uint64_t block, uint32_t n, uint64_t at) {
+      if (disk.writeState.failed()) return -1;
+      disk.writeState.markCached();
+      const int started = native_ufs_store_begin_pages(block, n, client, at, lanesInFlight ? 5U : 1U, &ops[lane]);
+      if (started == 1) {
+        ++lanesInFlight;
+        __atomic_fetch_add(&disk.splitCommands, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&disk.zeroCopyCommands, 1, __ATOMIC_RELAXED);
+      }
+      if (started < 0) disk.writeState.fail();
+      return started;
+    }
+    int beginCached(unsigned lane, uint64_t block, uint32_t n, const void *src) {
+      if (disk.writeState.failed()) return -1;
+      disk.writeState.markCached();
+      const int started = native_ufs_store_begin(block, n, src, lanesInFlight ? 5U : 1U, &ops[lane]);
+      if (started > 0) { ++lanesInFlight; __atomic_fetch_add(&disk.splitCommands, 1, __ATOMIC_RELAXED); }
+      if (started < 0) disk.writeState.fail();
+      return started;
+    }
+    bool endCached(unsigned lane) {
+      bool live = false;
+      if (lanesInFlight) --lanesInFlight;
+      const bool ok = native_ufs_store_end(&ops[lane], &live);
+      __atomic_fetch_add(&disk.cachedWrites, 1, __ATOMIC_RELAXED);
+      if (live) liveDMA = true;
+      if (!ok) disk.writeState.fail();
+      return ok;
+    }
   } store{*this, write, serial};
 
   uint64_t actual = 0;
-  bool storeError = false, cachedWrite = false;
+  bool storeError = false, cachedWrite = false, batchWrite = false;
   if (request.exclusive) {
     __atomic_fetch_add(&forcedWrites, 1, __ATOMIC_RELAXED);
     if (slot != DirectAdmission::kNoStage && writeState.dirty()) flushWriteBack();
   }
   if (slot != DirectAdmission::kNoStage && (!write || !writeState.failed()) &&
       (!serial || !(admission.quarantined & 1))) {
-    uint8_t *scratch = serial ? stage : stages[slot];
+    const Stage &scratch = stages[serial ? 0 : slot];
     CachedOverwrite<TrackedStore> cached{overlay, store};
     cachedWrite = writeBack && cached.eligible(request);
+    // Batch mode: every other write (a clear page in its range, or a forced write) is cached data plus live bits, never
+    // the bitmap. A forced write then publishes at once, below.
+    batchWrite = writeBack && batch.armed() && write && !cachedWrite;
+    BatchFirstTouch<TrackedStore> touched{overlay, batch, writeState, store};
+    // One request at a time may run several commands in flight: reads, cached overwrites and batch-mode first touches of
+    // whole pages. The write-through path (data FUA, then bitmap FUA) never splits.
+    uint8_t *lanes[DirectSplit::kMaxLanes] = {scratch.data};
+    const uint32_t lanePages = scratch.pages < splitPages ? scratch.pages : splitPages;
+    int splitIndex = -1;
+    const bool split = splitLanes > 1 && slot >= 0 && !request.exclusive && (!write || cachedWrite || batchWrite) &&
+                       !asyncEnabled && DirectSplit::worthwhile(offset, bytes, lanePages, splitLanes) &&
+                       (splitIndex = splitPreset >= 0 ? splitPreset : splitTake()) >= 0;
+    // ufs-qos: a set reserved at the hand-off that this request turned out not to use goes back.
+    if (splitPreset >= 0 && !split) splitGive(splitPreset, false);
+    if (split) {
+      for (unsigned k = 1; k < splitLanes; ++k) lanes[k] = splitSet[splitIndex]->stages[k - 1].data;
+      store.ops = splitSet[splitIndex]->ops;
+      store.client = buffer;
+      __atomic_fetch_add(&splitRequests, 1, __ATOMIC_RELAXED);
+    }
+    const uint32_t zeroCopyMode = __atomic_load_n(&zeroCopyOn, __ATOMIC_RELAXED);
+    const bool zeroCopy = split && (zeroCopyMode == 2 || (zeroCopyMode == 1 && !write));
     auto serve = [&](const auto &seed) {
+      if (zeroCopy && batchWrite)
+        return DirectSplit::run<true>(seed, overlay, store, lanes, splitLanes, lanePages, write, offset, bytes, bops, &storeError, touched);
+      if (zeroCopy)
+        return DirectSplit::run<true>(seed, overlay, store, lanes, splitLanes, lanePages, write, offset, bytes, bops, &storeError, cached);
+      if (split && batchWrite)
+        return DirectSplit::run(seed, overlay, store, lanes, splitLanes, lanePages, write, offset, bytes, bops, &storeError, touched);
+      if (split)
+        return DirectSplit::run(seed, overlay, store, lanes, splitLanes, lanePages, write, offset, bytes, bops, &storeError, cached);
       if (cachedWrite)
-        return directDiskIOWithPolicy(seed, overlay, store, scratch, kStagePages, write, offset, bytes, bops, &storeError, cached);
-      if (serial)
-        return directDiskIO(seed, overlay, store, scratch, kStagePages, write, offset, bytes, bops, &storeError);
-      ConcurrentDirect<DirectEnv, TrackedStore> path{overlay, commits, env, store, scratch};
-      return directDiskIOWithPolicy(seed, overlay, store, scratch, kStagePages, write, offset, bytes, bops, &storeError, path);
+        return directDiskIOWithPolicy(seed, overlay, store, scratch.data, scratch.pages, write, offset, bytes, bops, &storeError, cached);
+      if (batchWrite)
+        return directDiskIOWithPolicy(seed, overlay, store, scratch.data, scratch.pages, write, offset, bytes, bops, &storeError, touched);
+      if (serial && !largeDirectIO)
+        return directDiskIO(seed, overlay, store, scratch.data, scratch.pages, write, offset, bytes, bops, &storeError);
+      ConcurrentDirect<DirectEnv, TrackedStore> path{overlay, commits, env, store, scratch.data, serial};
+      return directDiskIOWithPolicy(seed, overlay, store, scratch.data, scratch.pages, write, offset, bytes, bops, &storeError, path);
     };
     actual = isBig ? serve(big) : serve(sparse);
+    if (split) {
+      // A command that may still own a stage: that set's extra stages are never lent again (the request's own stage is
+      // quarantined by admission below); with one set the split stays off for the rest of the boot.
+      splitGive(splitIndex, store.liveDMA);
+    }
+    // A forced write is durable when it completes: this request owns the whole disk, so the sync covers its data and
+    // the publication its bits.
+    if (batchWrite && request.exclusive && actual == bytes && !flushWriteBack()) {
+      actual = 0;
+      storeError = true;
+    }
   }
   if (writeBack && write && actual != bytes) {
     writeState.fail();
@@ -1098,7 +1863,7 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
     __atomic_store_n(&native_data_persist_state, 5, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
   }
-  if (write && actual) directWriteAccounting(actual, cachedWrite);
+  if (write && actual) directWriteAccounting(actual, cachedWrite || batchWrite);
   __atomic_fetch_add(write ? &native_ram_block_writes : &native_ram_block_reads, 1, __ATOMIC_RELAXED);
   const IOReturn status = actual == bytes ? kIOReturnSuccess : kIOReturnIOError;
   if (status) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
@@ -1110,8 +1875,10 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
     if (write && actual) __atomic_store_n(&native_data_persist_present, overlay.present, __ATOMIC_RELAXED);
   } else if (slot >= 0) {
     env.lock();
-    admission.give(env, slot, store.liveDMA);
+    admission.give(env, static_cast<unsigned>(slot), store.liveDMA);
   }
+  // A worker of data-store-async-large passes publish false: a fence there could wait for a request queued for that very worker.
+  if (publish && batchWrite && batch.due() && slot != DirectAdmission::kNoStage) publishDue(env);
   return {status, actual};
 }
 
@@ -1123,6 +1890,12 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
       (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut)) return kIOReturnBadArgument;
   if (!gate) return kIOReturnNotReady;
   const uint64_t bytes = count * 512;
+  {
+    static const uint64_t kEdges[kSizeBins - 1] = {4096, 16384, 65536, 131072, 524288, 1048576, 4194304};
+    unsigned bin = 0;
+    while (bin < kSizeBins - 1 && bytes > kEdges[bin]) ++bin;
+    __atomic_fetch_add(&sizeHist[buffer->getDirection() == kIODirectionOut][bin], 1, __ATOMIC_RELAXED);
+  }
   IOLockLock(gate);
   if (commitGate) {
     const bool force = attributes && (attributes->options & kIOStorageOptionForceUnitAccess);
@@ -1228,8 +2001,8 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
       store.runtimeBitmap = persist::bitmapBlocks(overlay.pages);
       store.bitmapPublications = &bitmapPublications;
       if(write && directFailed)actual=0;
-      else actual=isBig?directDiskIO(big,overlay,store,stage,kStagePages,write,block*512,bytes,bops,&storeError)
-                       :directDiskIO(sparse,overlay,store,stage,kStagePages,write,block*512,bytes,bops,&storeError);
+      else actual=isBig?directDiskIO(big,overlay,store,stages[0].data,kDirectStagePages,write,block*512,bytes,bops,&storeError)
+                       :directDiskIO(sparse,overlay,store,stages[0].data,kDirectStagePages,write,block*512,bytes,bops,&storeError);
       if(storeError){
         if(write)directFailed=true;
         native_data_persist_state=5;__atomic_fetch_add(&native_data_persist_errors,1,__ATOMIC_RELAXED);
@@ -1240,11 +2013,12 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
     }
     if(!direct && write && actual==bytes && overlay.active && !overlay.readOnly){
       StoreOps store;
+      uint8_t *scratch=stages[0].data;
       uint64_t firstPage=block*512/4096,lastPage=(block*512+bytes-1)/4096;
       for(uint64_t i=firstPage;i<=lastPage && overlay.active;){
         uint32_t n=0;
-        while(n<kStagePages && i+n<=lastPage && sparse.pages[i+n]){memcpy(stage+(uint64_t)n*persist::kBlock,sparse.pages[i+n],persist::kBlock);++n;}
-        if(!n || !overlay.writeRun(store,i,n,stage)){persistFailed();break;}
+        while(n<kDirectStagePages && i+n<=lastPage && sparse.pages[i+n]){memcpy(scratch+(uint64_t)n*persist::kBlock,sparse.pages[i+n],persist::kBlock);++n;}
+        if(!n || !overlay.writeRun(store,i,n,scratch)){persistFailed();break;}
         __atomic_fetch_add(&native_data_persist_writes,n,__ATOMIC_RELAXED);
         __atomic_fetch_add(&native_data_persist_syncs,1,__ATOMIC_RELAXED);   // one run = one durable commit
         native_data_persist_present=overlay.present;
@@ -1268,17 +2042,36 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   return kIOReturnSuccess;
 }
 
+bool NativeRamBlock::closeDirectWrites(DirectEnv &env)
+{
+  __atomic_store_n(&online, false, __ATOMIC_RELAXED);
+  admission.stop(env);
+  asyncEnding = true;
+  largeEnding = true;
+  IOLockWakeup(gate, &largeHead, false);
+  env.wake();
+  return !writeBack || writeState.finish(admission.held, [this] { return flushWriteBack(); });
+}
+
+void NativeRamBlock::systemWillShutdown(IOOptionBits specifier)
+{
+  if ((specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) && gate) {
+    DirectEnv env{*this};
+    env.lock();
+    if (writeBack && !closeDirectWrites(env))
+      IOLog("NativeRamBlock: shutdown/restart with unconfirmed Data write-back, store degraded\n");
+    env.unlock();
+  }
+  IOBlockStorageDevice::systemWillShutdown(specifier);
+}
+
 void NativeRamBlock::stop(IOService *provider)
 {
   if (gate) {
     DirectEnv env{*this};
     env.lock();
     if (commitGate) {
-      __atomic_store_n(&online, false, __ATOMIC_RELAXED);
-      admission.stop(env);
-      asyncEnding = true;
-      env.wake();
-      if (writeBack && writeState.dirty() && !admission.held && !flushWriteBack())
+      if (!closeDirectWrites(env))
         IOLog("NativeRamBlock: stopped with an unconfirmed Data write-back epoch\n");
     } else if (!storeAttached) {
       // Prevent the publish thread from setting up new admission during an early stop.
@@ -1286,7 +2079,10 @@ void NativeRamBlock::stop(IOService *provider)
     }
     env.unlock();
   }
-  if (powerJoined) { PMstop(); powerJoined = false; }
+  if (__atomic_load_n(&powerJoined, __ATOMIC_ACQUIRE)) {
+    PMstop();
+    __atomic_store_n(&powerJoined, false, __ATOMIC_RELEASE);
+  }
   if (gate) {
     IOLockLock(gate);
     __atomic_store_n(&online, false, __ATOMIC_RELAXED);
@@ -1299,6 +2095,11 @@ void NativeRamBlock::stop(IOService *provider)
   }
   if (sysctlsRegistered) {
     if (commitGate) sysctl_unregister_oid(&modeOid);
+    if (pipelineSysctlRegistered) { sysctl_unregister_oid(&pipelineOid); pipelineSysctlRegistered = false; }
+    if (depthSysctlRegistered) { sysctl_unregister_oid(&depthOid); depthSysctlRegistered = false; }
+    if (largeSysctlRegistered) { sysctl_unregister_oid(&largeOid); largeSysctlRegistered = false; }
+    if (splitSysctlRegistered) { sysctl_unregister_oid(&splitOid); splitSysctlRegistered = false; }
+    if (zeroCopySysctlRegistered) { sysctl_unregister_oid(&zeroCopyOid); zeroCopySysctlRegistered = false; }
     sysctl_unregister_oid(&statsOid);
     sysctlsRegistered = false;
   }
@@ -1319,7 +2120,7 @@ void NativeRamBlock::volatileRefillThread(void *argument, wait_result_t)
       AbsoluteTime deadline;
       clock_interval_to_deadline(10, kSecondScale, &deadline);
       IOLockSleepDeadline(self->gate, &self->pool, deadline, THREAD_UNINT);
-      self->volatileStatus(false);
+      self->volatileStatus();
     }
     void unlock() { IOLockUnlock(self->gate); }
     void lock() { IOLockLock(self->gate); }
@@ -1333,7 +2134,7 @@ void NativeRamBlock::volatileRefillThread(void *argument, wait_result_t)
       AbsoluteTime deadline;
       clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
       IOLockSleepDeadline(self->gate, &self->refillStop, deadline, THREAD_UNINT);
-      self->volatileStatus(false);
+      self->volatileStatus();
     }
   } env = { self };
   IOLockLock(self->gate);
@@ -1343,28 +2144,27 @@ void NativeRamBlock::volatileRefillThread(void *argument, wait_result_t)
 }
 
 // "NativeRamBlock: volatile: N pages, M MiB resident ..." (called with the gate held, from the refill thread only: never from I/O).
-// At most every 10 s, and only when the numbers moved; a refusal shows at once.
-void NativeRamBlock::volatileStatus(bool always)
+// Only this thread owns the last-reported counters. Sample under the disk gate and release it before consulting the sysctl.
+void NativeRamBlock::volatileStatus()
 {
-  const uint64_t refusals = pool.refusedNoSpace + pool.refusedNoMemory;
-  const uint64_t pages = vol.resident / 4096;
-  uint64_t now = mach_absolute_time(), since = 0;
+  const uint64_t now = mach_absolute_time();
+  uint64_t since = 0;
   absolutetime_to_nanoseconds(now - statusAt, &since);
-  const bool due = statusAt == 0 || since >= 10000000000ULL;                       // 10 s
-  const bool refusedNow = refusals != refusalsShown && (statusAt == 0 || since >= 1000000000ULL);   // new refusals: 1 s
-  if (!always && !refusedNow && !(due && pages != statusShown)) return;
-  statusAt = now;
-  statusShown = pages;
-  refusalsShown = refusals;
-  const uint64_t held = pool.heldBytes() >> 20, budget = pool.budgetPages / 256, peak = pool.peak / 256;
-  const uint64_t noSpace = pool.refusedNoSpace, noMemory = pool.refusedNoMemory, waits = pool.waits, failures = pool.chunkFailures;
-  const uint64_t unmapped = pool.unmapped, fallbacks = pool.fallbackChunks, exhausted = pool.exhaustedRounds;
-  const uint64_t ready = pool.available() / 256, reserve = pool.reservePages / 256;
-  IOLockUnlock(gate);   // IOLog without the disk's lock
-  IOLog("NativeRamBlock: volatile: %llu pages, %llu MiB resident (%llu MiB held in chunks, peak %llu MiB, budget %llu MiB); "
-        "%llu pages unmapped; writes refused: %llu no space, %llu no memory; %llu waits, %llu chunk failures; %llu MiB ready "
-        "(reserve %llu MiB), %llu fallback chunks, %llu rounds with nothing to be had\n",
-        pages, pages / 256, held, peak, budget, unmapped, noSpace, noMemory, waits, failures, ready, reserve, fallbacks, exhausted);
+  const uint64_t refusals = pool.refusedNoSpace + pool.refusedNoMemory;
+  const bool refused = refusals != refusalsShown;
+  const bool moved = vol.resident / 4096 != statusShown;
+  const bool first = statusAt == 0;
+  if (!refused && !volatileLogDue(true, first, since, moved, false)) return;
+  const VolatileStatus sample(vol.resident, pool);
+  IOLockUnlock(gate);
+  const bool verbose = pianolog::verboseByName();
+  if (volatileLogDue(verbose, first, since, moved, refused)) sample.print(IOLog);
+  // Advance the old ten-second cadence even when an ordinary sample only went to the sysctl.
+  if ((!verbose && refused) || volatileLogDue(true, first, since, moved, refused)) {
+    statusAt = now;
+    statusShown = sample.pages;
+    refusalsShown = refusals;
+  }
   IOLockLock(gate);
 }
 
@@ -1401,31 +2201,49 @@ IOReturn NativeRamBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 ext
   return kIOReturnSuccess;
 }
 
-// UniXNU-piano: native-ufs-suspend=1. With the store open read-write the disk joins the power tree below NativeUfs (its power parent),
-// so a system sleep takes it to off before the UFS link goes into Hibern8 and back on after the link is up. Without the argument, or
-// with Data volatile or read only (nothing of the disk is written to UFS), it takes no part, as before.
+// The writable store joins below NativeUfs when the link participates in sleep.
+// When the link stays up, write-back joins the root domain for sleep and shutdown.
 void NativeRamBlock::joinPower()
 {
-  if (!gate || powerJoined || !overlay.active || overlay.readOnly) return;
+  if (!gate || __atomic_load_n(&powerJoined, __ATOMIC_ACQUIRE) || !overlay.active || overlay.readOnly) return;
   IOService *parent = native_ufs_power_parent();
-  if (!parent) return;
-  PMinit();
-  parent->addPowerChild(this);
-  const IOReturn r = registerPowerDriver(this, pianopower::powerStates(), pianopower::kStateCount);
+  powerViaUfs = parent != nullptr;
+  if (!parent && writeBack) parent = getPMRootDomain();
+  if (!parent && !writeBack) return;
+  IOReturn r = kIOReturnNotReady;
+  if (parent) {
+    PMinit();
+    r = parent->addPowerChild(this);
+    if (r == kIOReturnSuccess) r = registerPowerDriver(this, pianopower::powerStates(), pianopower::kStateCount);
+  }
   if (r != kIOReturnSuccess) {
-    IOLog("NativeRamBlock: power: registerPowerDriver failed (%#x): the Data disk takes no part in a system sleep\n", r);
-    PMstop();
+    IOLog("NativeRamBlock: Data power registration failed (%#x); write-through only\n", r);
+    if (parent) PMstop();
+    // Anything already cached (or live but unpublished) is fenced and flushed before the store falls back to write-through:
+    // from here on a synchronize no longer flushes.
+    DirectEnv env{*this};
+    env.lock();
+    if (commitGate && admission.beginFence(env)) {
+      if (writeState.dirty()) flushWriteBack();
+      writeBack = false;
+      admission.endFence(env);
+    } else {
+      writeBack = false;
+    }
+    env.unlock();
     return;
   }
+  __atomic_store_n(&powerJoined, true, __ATOMIC_RELEASE);
   changePowerStateTo(pianopower::kOn);
-  powerJoined = true;
-  IOLog("NativeRamBlock: power: native-ufs-suspend=1: the Data disk is NativeUfs's power child (a sleep syncs its store and holds "
-        "its requests before the link goes down, and releases them once the link is back)\n");
+  if (writeBack) {
+    setProperty(kIOBlockStorageDeviceWriteCacheStateKey, kOSBooleanTrue);
+    IOLog("NativeRamBlock: Data write-back enabled for already-present pages with sleep and shutdown fences\n");
+  }
 }
 
 IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
 {
-  if (!powerJoined || !gate) return kIOPMAckImplied;
+  if (!__atomic_load_n(&powerJoined, __ATOMIC_ACQUIRE) || !gate) return kIOPMAckImplied;
   if (commitGate) return experimentPower(state);
   struct Store {
     bool sync() { return native_ufs_store_sync(); }
@@ -1470,10 +2288,17 @@ IOReturn NativeRamBlock::experimentPower(unsigned long state)
     struct Store {
       NativeRamBlock &disk;
       bool sync() {
-        if (disk.writeState.failed() || disk.admission.quarantined) return false;
-        return disk.writeBack ? disk.flushWriteBack() : native_ufs_store_sync();
+        if (disk.admission.quarantined) return false;
+        if (disk.writeBack) return disk.writeState.fence(false, [this] { return disk.flushWriteBack(); });
+        return !disk.writeState.failed() && native_ufs_store_sync();
       }
-      void veto(const char *who) { native_ufs_power_veto(who); }
+      void veto(const char *who) {
+        if (disk.powerViaUfs) native_ufs_power_veto(who);
+        else {
+          const IOReturn result = pianopower::cancelSystemSleep(who, "Data store cache sync failed");
+          IOLog("NativeRamBlock: sleep cancellation request after Data sync failure: %#x\n", result);
+        }
+      }
     } store{*this};
     // The fence stays closed across the command, while callers can sleep on the gate.
     env.unlock();
@@ -1487,7 +2312,7 @@ IOReturn NativeRamBlock::experimentPower(unsigned long state)
       IOLog("NativeRamBlock: suspend %u: Data I/O drained and store synced in %llu us (generation %llu, %llu pages present)\n",
             power.holds, ns / 1000, overlay.generation, overlay.present);
     else
-      IOLog("NativeRamBlock: suspend: Data store sync FAILED (%llu us); Data admission reopened and UFS suspend vetoed\n", ns / 1000);
+      IOLog("NativeRamBlock: suspend: Data store sync FAILED (%llu us); Data admission reopened\n", ns / 1000);
   }
 
   admission.endFence(env);
@@ -1499,9 +2324,16 @@ void NativeRamBlock::free()
 {
   if (overlayBits && !keepLegacyBitmap) IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock);
   // A stage the controller may still own stays wired until reboot, like the transport's poisoned slots.
-  if (stage && !(admission.quarantined & 1)) IOFree(stage, kStagePages * persist::kBlock);
-  for (unsigned i = 1; i < admission.depth; ++i)
-    if (!(admission.quarantined & (1U << i))) IOFree(stages[i], kStagePages * persist::kBlock);
+  for (unsigned i = 0; i < DirectAdmission::kMaxDepth; ++i)
+    if (!(admission.quarantined & (1U << i))) stages[i].release();
+  for (unsigned set = 0; set < kMaxSplitSets; ++set)
+    if (splitSet[set] && !(splitSetQuarantined & (1U << set))) {
+      for (auto &stage : splitSet[set]->stages) stage.release();
+      IOFree(splitSet[set], sizeof(SplitSet));
+    }
+  if (pipelineOps) IOFree(pipelineOps, sizeof(struct native_ufs_store_op) * DirectAdmission::kMaxDepth);
+  if (batch.dirty) IOFree(batch.dirty, DirectBatch::dirtyBytes(batch.blocks));
+  if (batchSnapshot && !batchSnapshotLive) IOFreeAligned(batchSnapshot, persist::kBlock);
   if (commitGate) IOLockFree(commitGate);
   if (async) {
     async->~AsyncQueue();
@@ -1571,8 +2403,7 @@ static int selectVolumeSeed(const char *uuid, dev_t *device, char *path, size_t 
     for (IOService *provider = media; provider && depth++ < 64; provider = provider->getProvider()) {
       NativeRamBlock *ram = OSDynamicCast(NativeRamBlock, provider);
       if (!ram) continue;
-      ram->attachStore();
-      if (!ram->seedInfo(&base,&bytes,hash)) continue;
+      if (!ram->attachStore() || !ram->seedInfo(&base,&bytes,hash)) continue;
       candidate = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
       snprintf(candidatePath, sizeof(candidatePath), "/dev/%s", name->getCStringNoCopy());
       selected = true;

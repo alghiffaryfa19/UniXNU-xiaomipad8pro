@@ -50,6 +50,8 @@ struct DirectAdmission {
           break;
         }
       }
+      // data-store-pipeline: a pending write may hold the stage or the range this request needs; collect one and look again.
+      if (reapOne(env, 0)) continue;
       if (!waited) { ++waits; waited = true; }
       env.wait();
     }
@@ -92,7 +94,7 @@ struct DirectAdmission {
     while (online && fenced) env.wait();
     if (!online) return false;
     fenced = true;
-    while (inflight || queued) env.wait();
+    while (inflight || queued) { if (!reapOne(env, 0)) env.wait(); }
     if (online) return true;
     endFence(env);
     return false;
@@ -107,12 +109,20 @@ struct DirectAdmission {
   template<class Env> void stop(Env &env) {
     online = false;
     env.wake();
-    while (inflight || waiting || queued || fenced) env.wait();
+    while (inflight || waiting || queued || fenced) { if (!reapOne(env, 0)) env.wait(); }
   }
+
+  // data-store-pipeline (PipelineDirect.h): the active request of `slot` now lives in the pipeline's own record.
+  void rebind(unsigned slot, Request &request) { active[slot] = &request; }
 
 private:
   Request *head = nullptr, *tail = nullptr;
   Request *active[kDepth] = {};
+
+  // Env::reap() when the environment has one (the gate is released while it waits for a command): true when it collected a
+  // pending write. Environments without it never have pending writes.
+  template<class Env> static auto reapOne(Env &env, int) -> decltype(env.reap()) { return env.reap(); }
+  template<class Env> static bool reapOne(Env &, long) { return false; }
 
   void append(Request &request) {
     request.next = nullptr;
