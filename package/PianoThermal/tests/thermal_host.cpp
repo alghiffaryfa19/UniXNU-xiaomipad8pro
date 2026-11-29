@@ -9,7 +9,7 @@
 //     without PianoThermal's own work and without the clock measurement's window (P9, 2026-11-12).
 //   - Cluster.h: a cluster against its stock trips and against the 90 C ceiling (capped at each zone's stock trip), the near-trip
 //     test, the poll tiers (the fast-clock rule fast only when warm); Tsens.h's interrupt encoders and the suspend mask.
-//   - Perf.h's launch clamp and AC + High Power floor (2026-11-29) against a model of the full-table branch of cpuTick;
+//   - Perf.h's launch clamp and power states (floor, Low Power cap; 2026-11-29) against a model of cpuTick's full-table branch;
 //   thermal_host         run the tests
 //   thermal_host --map   print the sensor map for tooling/k27/check-thermal-map.py
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. thermal_host.cpp -o /tmp/thermal_host && /tmp/thermal_host
@@ -1411,7 +1411,13 @@ struct Opt {
   const char *path = "/System/Applications/Calculator.app/Contents/MacOS/Calculator";
   bool appex = true;
   uint32_t busy = 1000, acFloorMhz = 0, socKhz = 0;
-  bool acCode = true;          // false: the AC floor's code path skipped (the branch before 2026-11-29)
+  bool acCode = true;          // false: the power states' floor and cap skipped (the branch before 2026-11-29)
+  // the power states (Perf.h PowerState): the measured source is external above; PianoPower's live input (from inputSwitchMs on,
+  // inputMw2), the gate's hold, Low Power (the profile's power is then battery: the Power Saver caps, no boosts), the Low Power
+  // cap, the floor in Automatic too
+  uint32_t inputMw = 12000, inputMw2 = 0, lpmCapMhz = 0;
+  uint64_t inputSwitchMs = 0, holdMs = 0;
+  bool lowPower = false, autoFloor = false;
 };
 struct Run {
   uint32_t khz[kPolls] = {}, limitKhz[kPolls] = {};
@@ -1419,6 +1425,7 @@ struct Run {
   uint64_t pinLimitedMs = 0;
   uint32_t cancels = 0;
   bool aboveLimit = false, latched = false;
+  perf::PowerState stateAtT0 = perf::PowerState::batteryAuto;
   uint32_t at(uint64_t ms) const { return ms < kEndMs ? khz[ms / kPollMs] : 0; }
   uint32_t limitAt(uint64_t ms) const { return ms < kEndMs ? limitKhz[ms / kPollMs] : 0; }
 };
@@ -1428,6 +1435,10 @@ inline Run run(const Opt &o)
   const uint32_t *t = o.cluster ? kNcc1 : kNcc0;
   GovernorConfig gc;
   gc.externalKhz = capKhz(o.cluster ? 4320 : 3532);
+  gc.batteryKhz = capKhz(o.cluster ? 1958 : 1785);   // the Power Saver caps (piano-cpufreq-bat0/1)
+  const PowerSource profilePower = o.lowPower ? PowerSource::battery : PowerSource::external;
+  InputGate gate;
+  const InputGateConfig igc{10000, 8000, uint32_t(o.holdMs)};
   gc.hispeedKhz = o.cluster ? 1800000 : 1500000;
   gc.stepMs = 5;
   Governor g;
@@ -1448,7 +1459,12 @@ inline Run run(const Opt &o)
     caps.update(o.cluster, skin);
     latch.update(skin.valid, skin.milliC, st.boostLimitMilli, st.boostClearMilli);
     const bool clampNow = o.clamp && !o.legacy;
-    const bool boostsAllowed = skin.valid && !skinHoldsBoosts(clampNow, latch.latched(), skin.milliC, st.boostLimitMilli);
+    const bool boostsAllowed = profilePower == PowerSource::external && skin.valid &&
+                               !skinHoldsBoosts(clampNow, latch.latched(), skin.milliC, st.boostLimitMilli);
+    const uint32_t inputMw = o.inputSwitchMs && ms >= o.inputSwitchMs ? o.inputMw2 : o.inputMw;
+    const bool strong = gate.update(ms, o.external, inputMw, igc);
+    const PowerState ps = powerState(o.external, strong, o.lowPower, o.highPower);
+    if (ms == kT0) r.stateAtT0 = ps;
     const uint64_t launchNs = ms >= kT0 && isAppLaunchPath(o.path, o.appex) ? kT0 * 1000000ull : 0;
     const BoostKind bk = boostsAllowed ? boostAt(nowNs, launchNs, 1500, 0, 200) : BoostKind::none;
     const bool gateOk = g.limit() >= g.count() - 1u;
@@ -1470,11 +1486,12 @@ inline Run run(const Opt &o)
     const uint32_t capNow = fullCapKhz(stepKhz ? stepKhz : capKhz(o.cluster ? 4320 : 3532), o.socKhz);
     uint32_t perfKhz = capNow;
     if (boostCap > perfKhz) perfKhz = boostCap;
-    const uint32_t acKhz = o.acCode ? acFloorKhz(o.cluster, o.acFloorMhz, 1555, o.external, o.highPower) : 0;
-    g.setBoostFloor(boostFloor > acKhz ? boostFloor : acKhz);
+    const uint32_t floorKhz = o.acCode ? perfFloorKhz(o.cluster, o.acFloorMhz, 1555, ps, o.highPower, o.autoFloor) : 0;
+    if (o.acCode) perfKhz = fullCapKhz(perfKhz, capKhz(lowPowerCapMhz(o.cluster, o.lpmCapMhz, 1555, ps)));
+    g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
     g.setDownTicks(downTicksFor(100, 20));
     g.setRuntimeCaps(false, 0, perfKhz, true);
-    const unsigned level = ms % 20 == 0 ? g.tick({o.busy, PowerSource::external}) : g.enforce(PowerSource::external);
+    const unsigned level = ms % 20 == 0 ? g.tick({o.busy, profilePower}) : g.enforce(profilePower);
     stats.tick(nowNs, boostCap && g.limit() < g.fastestAtMost(boostCap), refused, launchNs);
     r.khz[i] = g.khz(level);
     r.limitKhz[i] = g.khz(g.limit());
@@ -1665,16 +1682,42 @@ static void testLaunchClamp()
   }
 }
 
-// The AC + High Power floor (Perf.h acFloorKhz, owner 2026-11-29): only on measured external power with High Power; under every
-// ceiling (the thermal limit, the scene's skin step, the battery limit); a launch pin above it wins; 0 = the rule before.
-static void testAcFloor()
+// The power states (Perf.h PowerState, owner 2026-11-29 12:00): ac-strong (external, >= 10 W held, off under 8 W), ac-weak,
+// battery-high, battery-auto, low-power; the floor in ac-strong + High Power and battery-high; the Low Power cap; the thermal limit,
+// skin steps and battery limit on top; both switches 0 = the rules before.
+static void testPowerStates()
 {
   using namespace pianothermal::perf;
   using launchsim::Heat, launchsim::Opt, launchsim::run, launchsim::kT0;
-  CHECK(acFloorKhz(1, 1958, 1555, true, true) == 1958000 && acFloorKhz(0, 1958, 1555, true, true) == 1555000);
-  CHECK(!acFloorKhz(1, 1958, 1555, false, true) && !acFloorKhz(1, 1958, 1555, true, false) && !acFloorKhz(1, 0, 1555, true, true));
-  CHECK(!acFloorKhz(0, 0, 1555, true, true) && !acFloorKhz(0, 1958, 0, true, true) && kAcFloorMaxMhz == 3072);
-  // the proposed values are the hispeed levels: the slowest level at or above piano-cpufreq-hispeed1/0 (1800 / 1500 MHz)
+  // the states and their names (the GPU side uses the same names)
+  CHECK(powerState(true, true, false, true) == PowerState::acStrong && powerState(true, false, false, true) == PowerState::acWeak);
+  CHECK(powerState(true, true, false, false) == PowerState::acStrong && powerState(false, true, false, true) == PowerState::batteryHigh);
+  CHECK(powerState(false, false, false, false) == PowerState::batteryAuto && powerState(false, false, true, true) == PowerState::lowPower);
+  CHECK(powerState(true, true, true, false) == PowerState::lowPower);   // Low Power wins on external power too
+  CHECK(!strcmp(powerStateName(PowerState::acStrong), "ac-strong") && !strcmp(powerStateName(PowerState::acWeak), "ac-weak") &&
+        !strcmp(powerStateName(PowerState::batteryHigh), "battery-high") && !strcmp(powerStateName(PowerState::batteryAuto), "battery-auto") &&
+        !strcmp(powerStateName(PowerState::lowPower), "low-power"));
+  // the input gate: >= 10 W for 5 s; between 8 and 10 W held; under 8 W, no reading or off power: weak at once
+  InputGate ig;
+  const InputGateConfig c;
+  CHECK(c.onMw == 10000 && c.offMw == 8000 && c.holdMs == 5000);
+  CHECK(!ig.update(1000, true, 12000, c) && !ig.update(5999, true, 12000, c) && ig.update(6000, true, 10000, c));
+  CHECK(ig.update(7000, true, 9000, c) && ig.update(8000, true, 8000, c));   // between: held
+  CHECK(!ig.update(9000, true, 7999, c) && !ig.update(9500, true, 9500, c));  // off under 8 W; between does not turn it on
+  CHECK(!ig.update(10000, true, 11000, c) && !ig.update(12000, true, 9900, c) && !ig.update(16000, true, 11000, c));   // a dip restarts
+  CHECK(!ig.update(20999, true, 11000, c) && ig.update(21000, true, 11000, c));
+  CHECK(!ig.update(21500, false, 11000, c) && !ig.update(22000, true, 11000, c));   // no fresh reading: weak, and the hold again
+  // the floor: ac-strong with High Power (Automatic only with autoToo), battery-high; never ac-weak, battery-auto, low-power
+  CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acStrong, true) == 1958000 && perfFloorKhz(0, 1958, 1555, PowerState::acStrong, true) == 1555000);
+  CHECK(perfFloorKhz(1, 1958, 1555, PowerState::batteryHigh, true) == 1958000);
+  CHECK(!perfFloorKhz(1, 1958, 1555, PowerState::acStrong, false) && perfFloorKhz(1, 1958, 1555, PowerState::acStrong, false, true) == 1958000);
+  CHECK(!perfFloorKhz(1, 1958, 1555, PowerState::acWeak, true) && !perfFloorKhz(1, 1958, 1555, PowerState::batteryAuto, false) &&
+        !perfFloorKhz(1, 1958, 1555, PowerState::lowPower, true) && !perfFloorKhz(1, 0, 1555, PowerState::batteryHigh, true));
+  CHECK(kAcFloorMaxMhz == 3072);
+  // the Low Power cap: low-power only
+  CHECK(lowPowerCapMhz(1, 1958, 1555, PowerState::lowPower) == 1958 && lowPowerCapMhz(0, 1958, 1555, PowerState::lowPower) == 1555);
+  CHECK(!lowPowerCapMhz(1, 1958, 1555, PowerState::batteryAuto) && !lowPowerCapMhz(1, 0, 1555, PowerState::lowPower));
+  // the proposed values are levels of the tables: the floors the hispeed levels (1800 / 1500 MHz -> 1958.4 / 1555.2)
   {
     GovernorConfig gc;
     Governor g1, g0;
@@ -1682,42 +1725,99 @@ static void testAcFloor()
     g0.init(CpuMode::govern, gc, launchsim::kNcc0, 16, 15, 0);
     CHECK(g1.khz(g1.slowestAtLeast(1800000)) == 1958400 && g1.khz(g1.slowestAtLeast(1958000)) == 1958400);
     CHECK(g0.khz(g0.slowestAtLeast(1500000)) == 1555200 && g0.khz(g0.slowestAtLeast(1555000)) == 1555200);
+    CHECK(g1.khz(g1.fastestAtMost(capKhz(1958))) == 1958400 && g0.khz(g0.fastestAtMost(capKhz(1555))) == 1555200);
   }
-  // idle (no launch), High Power, measured external power: c1 1958.4, c0 1555.2; battery / Automatic / switch 0: the slowest
+  // the model, idle (no launch): High Power on a 12 W source = ac-strong -> c1 1958.4, c0 1555.2
   Opt hp;
   hp.highPower = true;
   hp.busy = 0;
   hp.path = nullptr;
-  hp.skinMilli = 40500;
   hp.acFloorMhz = 1958;
+  hp.lpmCapMhz = 1958;
   {
-    CHECK(run(hp).at(kT0) == 1958400);
+    const auto r = run(hp);
+    CHECK(r.stateAtT0 == PowerState::acStrong && r.at(kT0) == 1958400);
     Opt e = hp;
     e.cluster = 0;
     CHECK(run(e).at(kT0) == 1555200);
-    Opt b = hp;
-    b.external = false;   // High Power on battery: the profile's power is "external", the measured source is not
-    CHECK(run(b).at(kT0) == 1017600);
-    b.cluster = 0;
-    CHECK(run(b).at(kT0) == 384000);
-    Opt a = hp;
-    a.highPower = false;  // Automatic (normal scene)
-    CHECK(run(a).at(kT0) == 1017600);
-    Opt z = hp;
-    z.acFloorMhz = 0;
-    CHECK(run(z).at(kT0) == 1017600);
-  }
-  // under the thermal limit: the floor yields (the limit at the slowest level -> 1017.6), never above the limit
-  {
+    // ac-weak: a 9 W source never reaches 10 W -> no floor; 12 W then 9 W: held; then 7.5 W: off
+    Opt w = hp;
+    w.inputMw = 9000;
+    CHECK(run(w).stateAtT0 == PowerState::acWeak && run(w).at(kT0) == 1017600);
+    w.inputMw = 12000;
+    w.inputMw2 = 9000;
+    w.inputSwitchMs = 500;
+    CHECK(run(w).stateAtT0 == PowerState::acStrong && run(w).at(kT0) == 1958400);
+    w.inputMw2 = 7500;
+    CHECK(run(w).stateAtT0 == PowerState::acWeak && run(w).at(kT0 + 200) == 1017600);   // down after the governor's hold
+    // the 5 s hold (here 600 ms): no floor before it, the floor after
     Opt h = hp;
-    h.heat = Heat::sustained;
-    const auto r = run(h);
-    CHECK(r.at(kT0 + 600) == 1017600 && r.limitAt(kT0 + 600) == 1017600 && !r.aboveLimit);
-    h.heat = Heat::severalSteps;   // a limit above the floor: the floor holds
-    CHECK(run(h).at(kT0 + 500) == 1958400);
+    h.holdMs = 600;
+    const auto rh = run(h);
+    CHECK(rh.at(400) == 1017600 && rh.at(700) == 1958400);
+    // battery: High Power -> the floor; Automatic -> today's (the slowest when idle)
+    Opt b = hp;
+    b.external = false;
+    CHECK(run(b).stateAtT0 == PowerState::batteryHigh && run(b).at(kT0) == 1958400);
+    b.highPower = false;
+    CHECK(run(b).stateAtT0 == PowerState::batteryAuto && run(b).at(kT0) == 1017600);
+    // Automatic on a strong source: today's (no floor) unless piano-cpufreq-ac-floor-auto=1 (then under the normal scene's step:
+    // at 30 C virtual skin 3072 / 2745.6, the floor shows)
+    Opt a = hp;
+    a.highPower = false;
+    a.skinMilli = 30000;
+    CHECK(run(a).stateAtT0 == PowerState::acStrong && run(a).at(kT0) == 1017600);
+    a.autoFloor = true;
+    CHECK(run(a).at(kT0) == 1958400);
+    a.skinMilli = 40500;   // the normal scene's 1401.6 step: the floor yields to the skin step
+    CHECK(run(a).at(kT0) == 1401600);
   }
-  // under the skin step (nolimits 51 C: 748.8 / 1017.6) and the battery limit (1401.6 / 1785.6)
+  // battery-high keeps the launch pin (the user chose performance), clamped under the thermal limit as on power
   {
+    Opt b = hp;   // idle, so the pin's floor shows (High Power's cap is the 4320 top)
+    b.external = false;
+    b.path = "/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings";
+    b.heat = Heat::severalSteps;
+    const auto r = run(b);
+    CHECK(r.at(kT0 + 100) == 4089600 && r.at(kT0 + 500) == r.limitAt(kT0 + 500) && r.limitAt(kT0 + 500) < 4089600 && !r.aboveLimit);
+  }
+  // low-power (either source): the cap 1958.4 / 1555.2 under load, no launch pin above it; 0 = the Power Saver caps alone (today)
+  {
+    Opt l = hp;
+    l.lowPower = true;
+    l.highPower = false;   // Low Power's profile is Power Saver: the normal scene
+    l.busy = 1000;
+    l.path = "/System/Applications/Calculator.app/Contents/MacOS/Calculator";
+    l.skinMilli = 30000;
+    const auto r = run(l);
+    CHECK(r.stateAtT0 == PowerState::lowPower && r.at(kT0 + 100) == 1958400 && r.at(kT0 - 100) == 1958400);
+    bool above = false;
+    for (unsigned i = 0; i < launchsim::kPolls; ++i) above |= r.khz[i] > 1958400;
+    CHECK(!above);
+    Opt e = l;
+    e.cluster = 0;
+    CHECK(run(e).at(kT0 + 100) == 1555200);
+    e.lpmCapMhz = 0;
+    CHECK(run(e).at(kT0 + 100) == 1785600);   // the Power Saver cap alone (before 2026-11-29)
+    e.external = false;
+    e.lpmCapMhz = 1958;
+    CHECK(run(e).stateAtT0 == PowerState::lowPower && run(e).at(kT0 + 100) == 1555200);
+    Opt h = l;
+    h.heat = Heat::sustained;   // the thermal limit under the cap wins
+    CHECK(run(h).at(kT0 + 600) == 1017600 && !run(h).aboveLimit);
+  }
+  // the floor yields to the thermal limit, the skin step (nolimits 51 C) and the battery limit
+  {
+    Opt t = hp;
+    t.heat = Heat::sustained;
+    const auto r = run(t);
+    CHECK(r.at(kT0 + 600) == 1017600 && r.limitAt(kT0 + 600) == 1017600 && !r.aboveLimit);
+    t.heat = Heat::severalSteps;
+    CHECK(run(t).at(kT0 + 500) == 1958400);   // a limit above the floor: the floor holds
+    t = hp;
+    t.external = false;   // battery-high under the thermal limit too
+    t.heat = Heat::sustained;
+    CHECK(run(t).at(kT0 + 600) == 1017600);
     Opt s = hp;
     s.skinMilli = 51500;
     CHECK(run(s).at(kT0) == 1017600);
@@ -1728,7 +1828,7 @@ static void testAcFloor()
     CHECK(run(b).at(kT0) == 1401600);
     b.cluster = 0;
     b.socKhz = 1785600;
-    CHECK(run(b).at(kT0) == 1555200);   // a battery limit above the floor: the floor holds
+    CHECK(run(b).at(kT0) == 1555200);
   }
   // a launch pin above the floor wins in its window; the floor after it
   {
@@ -1737,20 +1837,25 @@ static void testAcFloor()
     const auto r = run(l);
     CHECK(r.at(kT0 + 100) == 4089600 && r.at(kT0 + 1700) == 1958400 && r.at(kT0 - 100) == 1958400);
   }
-  // switch 0, battery or Automatic = the branch before (the AC floor's code skipped), trace for trace
+  // both switches 0 = the branch before (the floor's and the cap's code skipped), trace for trace, in every state, heat and cluster
   for (unsigned h = 0; h < 5; ++h)
     for (unsigned c = 0; c < 2; ++c)
-      for (unsigned v = 0; v < 3; ++v) {
+      for (unsigned v = 0; v < 6; ++v) {
         Opt a;
         a.heat = Heat(h);
         a.cluster = c;
         a.busy = h & 1 ? 1000 : 300;
-        a.highPower = v != 2;
-        a.external = v != 1;
-        a.acFloorMhz = v ? 1958 : 0;
+        a.highPower = v == 0 || v == 2 || v == 4;
+        a.external = v <= 2;
+        a.inputMw = v == 2 ? 9000 : 12000;
+        a.lowPower = v == 5;
         Opt b = a;
         b.acCode = false;
-        CHECK(launchsim::sameTrace(run(a), run(b)));
+        CHECK(launchsim::sameTrace(run(a), run(b)));                     // switches 0
+        a.acFloorMhz = 1958;
+        a.lpmCapMhz = 1958;
+        const bool changes = v == 0 || v == 4 || v == 5;                 // ac-strong + High Power, battery-high, low-power
+        if (!changes) CHECK(launchsim::sameTrace(run(a), run(b)));     // ac-weak, battery-auto, Automatic on power: today's
       }
 }
 
@@ -1777,7 +1882,7 @@ int main(int argc, char **argv)
   testBoosts();
   testFullopp();
   testLaunchClamp();
-  testAcFloor();
+  testPowerStates();
   if (failures) {
     std::printf("thermal_host: %d FAILED\n", failures);
     return 1;

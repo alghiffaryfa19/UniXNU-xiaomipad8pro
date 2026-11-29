@@ -360,20 +360,86 @@ class PinStats {
   uint32_t cancels_ = 0;
 };
 
-// ------------------------------------------------------------------------------------------------- the AC + High Power floor
-// (owner 2026-11-29) machdep.piano_cpufreq_ac_floor (root; 0 off, else cpu6-7's floor in MHz, at most kAcFloorMaxMhz; boot default
-// piano-cpufreq-ac-floor, 1958), cpu0-5's from piano-cpufreq-ac-floor0 (1555): only on MEASURED external power (not the profile's
-// power, which is "external" in High Power whatever the source) with Energy Mode High Power, under perf policy >= 1. The floor is the
-// level a busy load decision jumps to anyway (the hispeed levels: piano-cpufreq-hispeed1/0 1800 / 1500 MHz -> 1958.4 / 1555.2), so
-// an interaction starts there instead of climbing from the slowest level and a light load does not sink under it. It is a Governor
-// floor (setBoostFloor): never above the ceiling, so the thermal limit (95 C), the scene's skin steps (nolimits 51 C: 748.8 /
-// 1017.6), the battery-percentage limit and the power caps all stay on top; a launch pin above it wins while it lasts. Battery,
-// Automatic and Low Power: no floor. The upper bound is the stock daily scene's cpu6-7 cap below its first trigger (3072 MHz).
-constexpr uint32_t kAcFloorMaxMhz = 3072;
-inline uint32_t acFloorKhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, bool measuredExternal, bool highPower)
+// ------------------------------------------------------------------------------------------------- the power states (2026-11-29)
+// The owner's policy of 2026-11-29 12:00 for the CPU (and, with the same names, the GPU), by the MEASURED power source (PianoThermal's
+// power_: not the profile's power, which is "external" in Automatic and High Power whatever the source), the live charge input
+// (PianoPower's PianoCharge InputMW = VBUS x IBUS) and macOS's Energy Mode (PianoPolicy's profile):
+//   ac-strong     external power, input >= 10 W held 5 s (off under 8 W; InputGate): High Power gets the performance floor
+//   ac-weak       external power under that (or no fresh reading): today's policy, no floor (do not out-draw a weak source)
+//   battery-high  battery, High Power: the floor (the user chose performance); the launch pin as on power
+//   battery-auto  battery, Automatic: today's policy
+//   low-power     Energy Mode Low Power, either source: a "just usable" cap; no boost (as before: Power Saver has no boosts)
+// Automatic on external power is today's policy in both ac states (piano-cpufreq-ac-floor-auto=1 gives ac-strong the floor in
+// Automatic too). Every floor is a Governor floor (never above the ceiling) and every cap a minimum: the thermal limit (95 C), the
+// scene's skin steps, the battery-percentage limit and the hard caps always win.
+enum class PowerState : uint8_t { acStrong = 0, acWeak = 1, batteryHigh = 2, batteryAuto = 3, lowPower = 4 };
+inline const char *powerStateName(PowerState s)
 {
-  if (!pMhz || !measuredExternal || !highPower) return 0;
-  return (cluster ? pMhz : eMhz) * 1000u;
+  return s == PowerState::acStrong ? "ac-strong" : s == PowerState::acWeak ? "ac-weak" : s == PowerState::batteryHigh ? "battery-high"
+         : s == PowerState::batteryAuto ? "battery-auto" : "low-power";
+}
+inline PowerState powerState(bool measuredExternal, bool inputStrong, bool lowPower, bool highPower)
+{
+  if (lowPower) return PowerState::lowPower;
+  if (measuredExternal) return inputStrong ? PowerState::acStrong : PowerState::acWeak;
+  return highPower ? PowerState::batteryHigh : PowerState::batteryAuto;
+}
+
+// The live charge input's gate: strong after readings >= onMw for holdMs without a break, weak at once under offMw, without a
+// fresh reading or off external power; between the two thresholds the state holds (and a pending "on" restarts).
+struct InputGateConfig {
+  uint32_t onMw = 10000, offMw = 8000, holdMs = 5000;
+};
+class InputGate {
+ public:
+  bool update(uint64_t nowMs, bool valid, uint32_t inputMw, const InputGateConfig &c)
+  {
+    if (!valid || inputMw < c.offMw) {
+      strong_ = timing_ = false;
+      return false;
+    }
+    if (inputMw < c.onMw) {
+      timing_ = false;
+      return strong_;
+    }
+    if (!timing_ || nowMs < sinceMs_) {
+      timing_ = true;
+      sinceMs_ = nowMs;
+    }
+    if (nowMs - sinceMs_ >= c.holdMs) strong_ = true;
+    return strong_;
+  }
+  bool strong() const { return strong_; }
+
+ private:
+  bool strong_ = false, timing_ = false;
+  uint64_t sinceMs_ = 0;
+};
+
+// The performance floor (machdep.piano_cpufreq_ac_floor: root, 0 off, else cpu6-7's floor in MHz, at most kAcFloorMaxMhz; boot
+// default piano-cpufreq-ac-floor, 1958; cpu0-5's piano-cpufreq-ac-floor0, 1555) in ac-strong with High Power (and Automatic with
+// autoToo) and in battery-high. The values are the hispeed levels (piano-cpufreq-hispeed1/0 1800 / 1500 MHz -> the slowest level
+// at or above: 1958.4 / 1555.2), the level one busy load decision jumps to anyway: an interaction starts there instead of
+// climbing from 1017.6 / 384 MHz, a light load does not sink under it. The upper bound is the stock daily scene's cpu6-7 cap
+// below its first trigger (3072 MHz).
+constexpr uint32_t kAcFloorMaxMhz = 3072;
+inline uint32_t perfFloorKhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, PowerState s, bool highPower, bool autoToo = false)
+{
+  if (!pMhz) return 0;
+  const bool on = s == PowerState::batteryHigh || (s == PowerState::acStrong && (highPower || autoToo));
+  return on ? (cluster ? pMhz : eMhz) * 1000u : 0;
+}
+
+// The Low Power cap (machdep.piano_cpufreq_lpm_cap: root, 0 = the Power Saver caps alone as before, else cpu6-7's cap in MHz;
+// boot default piano-cpufreq-lpm-cap, 1958; cpu0-5's piano-cpufreq-lpm-cap0, 1555), in low-power only, in MHz (the caller's capKhz
+// admits the whole MHz; 0 none), on top of the Power Saver caps (piano-cpufreq-bat0/1, 1785 / 1958). "Just usable": cpu6-7 1958.4
+// is the stock daily scene's cap at 37-39 C (Android's UI at a warm skin) and where a System Settings pane measured ~1.0 s
+// (w7: the 1958 MHz skin step); one level lower (1689.6) is -14 % clock on the main thread. cpu0-5 1555.2 is the stock daily
+// scene's cap at 41-44 C (background and system work; the UI threads run on cpu6-7). No launch pin can lift above it.
+inline uint32_t lowPowerCapMhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, PowerState s)
+{
+  if (!pMhz || s != PowerState::lowPower) return 0;
+  return cluster ? pMhz : eMhz;
 }
 
 // WALT-like demand (piano-cpufreq-walt, machdep.piano_cpufreq_walt; the stock governor is walt, its behaviour from its public
