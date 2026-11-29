@@ -12,7 +12,7 @@ flags=(-Wall -Wextra -Werror)
 if [[ ${1:-} == --sanitize ]]; then
   flags+=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
 fi
-for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_host extra_ram_host poll_backoff_host; do
+for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_host extra_ram_host poll_backoff_host dark_idle_host; do
   "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" "$P/tests/$t.cpp" -o "$T/$t"
   "$T/$t"
 done
