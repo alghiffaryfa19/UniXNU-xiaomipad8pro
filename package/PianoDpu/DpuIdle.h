@@ -15,6 +15,11 @@
 //   bit 2 (4)  a lone frame is not activity (a blinking cursor stays low): it takes kBurstFrames frames within kBurstWindowMs.
 // Back to 120 Hz: the first new frame (bit 2: a burst), any input report (touch, keyboard, trackpad, buttons), the display turned on
 // (synchronously, before the backlight), a mode call, or the bits cleared. A failed transaction turns the mechanism off for the boot.
+//
+// piano-dark-idle bit 0 (2026-11-29, include/PianoDarkIdle.h): while the display-off mode holds (setDarkIdle), the dark state runs as if
+// bit 0 were set, at the family's floor (10 Hz: kDarkIdleHz) instead of darkHz, and input while dark does not raise the rate: the display
+// coming on is the only way up while dark (NativeGopDisplay's pre-lit point raises the GPU's DDR vote first, then PianoDpu's display-on
+// call raises the rate). The user's bits and rates are untouched (the state line shows them; dark_idle=1 says the mode holds).
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -28,6 +33,7 @@ constexpr unsigned kHighHz = modes::kInheritedModeHz;   // 120: the published ra
 constexpr unsigned kBurstFrames = 2;
 constexpr uint32_t kBurstWindowMs = 250;
 constexpr uint32_t kMinIdleMs = 100, kMaxIdleMs = 600000, kMaxDeepMs = 600000;
+constexpr unsigned kDarkIdleHz = 10;          // piano-dark-idle's dark rate: the 120 Hz VFP family's floor (modes::vfpRate)
 constexpr uint32_t kDisplayOnWaitMs = 150;   // the synchronous display-on call waits at least this long for 120 Hz ...
 // ... and longer from a slow rate: the up-switch's worst case is the window and the latch at the old rate (two of its frames), two
 // edges at 120 Hz and the colour replay (one old frame): measured on the model 34 ms from 60 Hz, 68 from 30, 201 from 10.
@@ -81,6 +87,12 @@ class Controller {
 
   // A new configuration (validated by the caller). A change of bits or targets is not activity; the next decide() applies it.
   void configure(const Settings &s) { s_ = s; }
+  // piano-dark-idle bit 0: the display-off mode holds (on) or not. Not activity; the next decide() applies it.
+  void setDarkIdle(bool on) { darkIdle_ = on; }
+  bool darkIdle() const { return darkIdle_; }
+  // The bits and the dark rate in force (the user's, with the display-off mode's on top while it holds).
+  unsigned bits() const { return s_.bits | (darkIdle_ ? kBitDark : 0u); }
+  unsigned darkHz() const { return darkIdle_ ? kDarkIdleHz : s_.darkHz; }
   const Settings &settings() const { return s_; }
 
   // The macOS contract is established (the first verified mode call): before it nothing is lowered.
@@ -101,7 +113,7 @@ class Controller {
     const bool burst = count_ >= kBurstFrames && nowMs - ring_[head_] <= kBurstWindowMs;   // ring_[head_]: the oldest of the last N
     if ((s_.bits & kBitBurst) && !burst) return false;
     activity(nowMs, Reason::frame);
-    return hz_ != kHighHz && (displayOn_ || !(s_.bits & kBitDark));   // frames while dark do not raise (decide ignores them)
+    return hz_ != kHighHz && (displayOn_ || !(bits() & kBitDark));   // frames while dark do not raise (decide ignores them)
   }
   bool input(uint64_t nowMs)
   {
@@ -117,18 +129,19 @@ class Controller {
     displayOn_ = on;
     displayMs_ = nowMs;
     if (on) activity(nowMs, Reason::displayOn);
-    return on ? hz_ != kHighHz : (s_.bits & kBitDark) != 0;
+    return on ? hz_ != kHighHz : (bits() & kBitDark) != 0;
   }
   bool displayOn() const { return displayOn_; }
 
   Decision decide(uint64_t nowMs) const
   {
-    if (broken_ || !armed_ || !s_.bits) return {kHighHz, 0, Reason::off};
-    if (!displayOn_ && (s_.bits & kBitDark)) {
-      // Input while dark (a key that will wake the display) holds 120 Hz for idleMs; frames while dark do not.
-      if (lastInput_ >= displayMs_ && lastInput_ && nowMs < lastInput_ + s_.idleMs)
+    if (broken_ || !armed_ || !bits()) return {kHighHz, 0, Reason::off};
+    if (!displayOn_ && (bits() & kBitDark)) {
+      // Input while dark (a key that will wake the display) holds 120 Hz for idleMs; frames while dark do not. Not in the display-off
+      // mode: there only the display coming on raises the rate (after the GPU's DDR vote is back up).
+      if (!darkIdle_ && lastInput_ >= displayMs_ && lastInput_ && nowMs < lastInput_ + s_.idleMs)
         return {kHighHz, lastInput_ + s_.idleMs, Reason::input};
-      return {s_.darkHz, 0, Reason::dark};
+      return {darkHz(), 0, Reason::dark};
     }
     if (!(s_.bits & kBitStatic)) return {kHighHz, 0, lastWhy_ == Reason::none ? Reason::off : lastWhy_};
     const uint64_t since = lastActivity_ > armedMs_ ? lastActivity_ : armedMs_;
@@ -160,7 +173,7 @@ class Controller {
     lastWhy_ = why;
   }
   Settings s_;
-  bool armed_ = false, broken_ = false, displayOn_ = true;
+  bool armed_ = false, broken_ = false, displayOn_ = true, darkIdle_ = false;
   uint64_t armedMs_ = 0, displayMs_ = 0, lastActivity_ = 0, lastInput_ = 0;
   Reason lastWhy_ = Reason::none;
   uint64_t ring_[kBurstFrames] = {};

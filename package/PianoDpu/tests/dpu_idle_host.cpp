@@ -152,6 +152,59 @@ void darkThenOnBeforeBacklight()
   CHECK(staticOnly.display(true, 8000) && staticOnly.decide(8000).hz == 120);
 }
 
+void darkIdleMode()
+{
+  // piano-dark-idle bit 0: with the user's bits 0 the dark state runs at the family floor, input while dark does not raise, the
+  // display coming on does (before the backlight); the user's settings stay as they were.
+  Controller c;
+  c.configure(settings(0));
+  c.arm(0);
+  CHECK(c.decide(1000).hz == 120 && c.decide(1000).why == Reason::off);
+  c.setDarkIdle(true);
+  CHECK(c.darkIdle() && c.bits() == idle::kBitDark && c.darkHz() == idle::kDarkIdleHz && idle::validRate(idle::kDarkIdleHz));
+  CHECK(c.decide(1000).hz == 120);      // lit: the mode changes nothing
+  CHECK(c.display(false, 2000));        // display off: wake the worker
+  CHECK(c.decide(2000).hz == 10 && c.decide(2000).why == Reason::dark);
+  c.applied(10);
+  CHECK(!c.frame(2100) && c.decide(2100).hz == 10);
+  c.input(2200);                        // a key while dark: no raise in the mode (the display-on call raises)
+  CHECK(c.decide(2200).hz == 10);
+  CHECK(c.display(true, 3000));         // display on: raise, before the backlight
+  CHECK(c.decide(3000).hz == 120 && c.decide(3000).why == Reason::displayOn);
+  c.applied(120);
+  c.setDarkIdle(false);                 // the slot's lit report
+  CHECK(c.settings().bits == 0 && c.settings().darkHz == 30 && c.bits() == 0 && c.darkHz() == 30);
+  CHECK(c.decide(4000).hz == 120 && c.decide(4000).why == Reason::off);
+
+  // the mode on top of the user's dark bit: 10 Hz instead of 30; cleared while dark: back to the user's 30 Hz
+  Controller u;
+  u.configure(settings(1));
+  u.arm(0);
+  u.display(false, 1000);
+  CHECK(u.decide(1000).hz == 30);
+  u.setDarkIdle(true);
+  CHECK(u.decide(1100).hz == 10);
+  u.applied(10);
+  u.setDarkIdle(false);
+  CHECK(u.decide(1200).hz == 30);
+  u.input(1300);                        // the user's input rule again
+  CHECK(u.decide(1300).hz == 120);
+
+  // a failure still wins: 120 and off
+  Controller f;
+  f.configure(settings(0));
+  f.arm(0);
+  f.setDarkIdle(true);
+  f.display(false, 10);
+  f.disable();
+  CHECK(f.decide(20).hz == 120 && f.decide(20).why == Reason::off);
+  // unarmed: nothing lowered
+  Controller n;
+  n.setDarkIdle(true);
+  n.display(false, 10);
+  CHECK(n.decide(20).hz == 120);
+}
+
 void settingsMidState()
 {
   Controller c;
@@ -543,6 +596,7 @@ int main()
   burstRule();
   deepIdle();
   darkThenOnBeforeBacklight();
+  darkIdleMode();
   settingsMidState();
   rateClock();
   failureRecordAndRearm();

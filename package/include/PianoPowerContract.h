@@ -31,7 +31,11 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSBoolean.h>
+#include <IOKit/IOMessage.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <string.h>
+#include "PianoDarkIdle.h"
 
 extern "C" {
 // k27 0061/0062 (osfmk/arm64/piano_pm.c). The KC builder resolves these by name in the kernel: a kext that calls them links
@@ -158,6 +162,213 @@ cancelSystemSleep(const char *who, const char *why)
 		return kIOReturnNotReady;
 	}
 	return root->callPlatformFunction("piano-sleep-cancel", false, const_cast<char *>(who), const_cast<char *>(why), nullptr, nullptr);
+}
+
+// ---- piano-dark-idle (2026-11-29): the display-off mode every driver follows (PianoDarkIdle.h has the design and the numbers) ------
+// NativeGopDisplay (the panel's instance) owns the mode: the boot argument piano-dark-idle=MASK (default 0), the root sysctl
+// machdep.piano_dark_idle and the read-only machdep.piano_dark_idle_state, and one pianodark::Block in its own memory, handed to the
+// drivers by its platform function kDarkIdleBlockFunction. It turns its display-power message into the block's `dark` (set when the
+// display goes off, cleared at the pre-lit point before PianoDpu's up-switch and the backlight) and messages kDarkIdleKey
+// (kIOMessageServicePropertyChange, as the display-power message) whenever a driver has something to do.
+//
+// A driver keeps one DarkIdle for its slot, calls start() once (thread context, after its own setup) and, on its own thread (or in the
+// callback, for a driver whose branch is a few words), follows next():
+//     switch (dark.next()) {
+//       case pianodark::Action::enter: if (dark.enterBegin()) { <dark branch>; if (!dark.enterEnd()) { <lit branch>; dark.leaveDone(); } } break;
+//       case pianodark::Action::leave: <lit branch>; dark.leaveDone(); break;
+//       default: break;
+//     }
+// and says what it did with did(). The callback runs in the sender's context (NativeGopDisplay's gated power change, or the sysctl
+// writer): the rules of PianoDisplayFollow.h (record, wake a thread; never block, never call NativeGopDisplay). At the pre-lit point
+// NativeGopDisplay waits pianodark::kLitWaitMs at most for every leaving slot but PianoDpu's: a driver reports lit (leaveDone) only once
+// its lit state is in force. Lock-free reads from any context: active() (its bit armed and the display dark; displayDark() below).
+constexpr const char *kDarkIdleBlockFunction = "PianoDarkIdleBlock";
+constexpr const char *kDarkIdleKey = "piano-dark-idle";
+constexpr const char *kGpuScanoutFunction = "piano-gpu-scanout-raise";
+
+// The clock of the block's times (the owner's and every driver's): uptime in microseconds.
+inline uint64_t darkIdleNowUs()
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000;
+}
+
+class DarkIdle {
+public:
+	using Callback = void (*)(void *context);
+
+	// Once, thread context: follows NativeGopDisplay's panel instance (its publication, then its messages). False when nothing could
+	// be set up: active() then stays false (the driver behaves as lit, as without the mode).
+	bool
+	start(uint32_t slot, Callback callback, void *context)
+	{
+		if (notifier_ != nullptr || slot >= pianodark::kSlots) {
+			return notifier_ != nullptr;
+		}
+		slot_ = slot;
+		callback_ = callback;
+		context_ = context;
+		OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
+		if (match == nullptr) {
+			return false;
+		}
+		notifier_ = IOService::addMatchingNotification(gIOPublishNotification, match, &DarkIdle::published, this, nullptr);
+		match->release();
+		return notifier_ != nullptr;
+	}
+
+	pianodark::Block *block() const { return __atomic_load_n(&block_, __ATOMIC_ACQUIRE); }
+	bool ready() const { return block() != nullptr; }
+	uint32_t slot() const { return slot_; }
+	// This driver's bit armed and the display dark (its dark branch is wanted).
+	bool active() const
+	{
+		pianodark::Block *b = block();
+		return b != nullptr && pianodark::wanted(*b, slot_);
+	}
+	bool displayDark() const
+	{
+		pianodark::Block *b = block();
+		return b != nullptr && pianodark::load(b->dark) != 0;
+	}
+	uint32_t mask() const
+	{
+		pianodark::Block *b = block();
+		return b != nullptr ? pianodark::load(b->mask) : 0u;
+	}
+	uint32_t phase() const
+	{
+		pianodark::Block *b = block();
+		return b != nullptr ? pianodark::load(b->slots[slot_].phase) : uint32_t(pianodark::kLit);
+	}
+	pianodark::Action next() const
+	{
+		pianodark::Block *b = block();
+		return b != nullptr ? pianodark::next(*b, slot_) : pianodark::Action::none;
+	}
+	bool enterBegin()
+	{
+		pianodark::Block *b = block();
+		return b != nullptr && pianodark::enterBegin(*b, slot_);
+	}
+	bool enterEnd()
+	{
+		pianodark::Block *b = block();
+		return b != nullptr && pianodark::enterEnd(*b, slot_, darkIdleNowUs() / 1000);
+	}
+	void leaveDone()
+	{
+		if (pianodark::Block *b = block()) {
+			pianodark::leaveDone(*b, slot_, darkIdleNowUs());
+		}
+	}
+	void value(uint32_t v)
+	{
+		if (pianodark::Block *b = block()) {
+			pianodark::store(b->slots[slot_].value, v);
+		}
+	}
+	void did(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
+	{
+		pianodark::Block *b = block();
+		if (b == nullptr) {
+			return;
+		}
+		va_list ap;
+		va_start(ap, fmt);
+		pianodark::didv(*b, slot_, fmt, ap);
+		va_end(ap);
+	}
+
+	// PianoDpu, before any switch to a faster scan-out (thread context, no lock held): the GPU's host DDR vote, which may follow a dark
+	// scan-out's floor (bit 1), is raised for HZ first, synchronously (PianoA830's kGpuScanoutFunction). Success also without PianoA830
+	// (then nothing votes below the lit floor). The service is looked up once and kept.
+	static IOReturn
+	scanoutRaise(unsigned hz)
+	{
+		static IOService *gpu;
+		IOService *g = __atomic_load_n(&gpu, __ATOMIC_ACQUIRE);
+		if (g == nullptr) {
+			OSDictionary *match = IOService::serviceMatching("PianoA830");
+			IOService *found = match != nullptr ? IOService::copyMatchingService(match) : nullptr;
+			OSSafeReleaseNULL(match);
+			if (found == nullptr) {
+				return kIOReturnSuccess;
+			}
+			IOService *expected = nullptr;
+			if (!__atomic_compare_exchange_n(&gpu, &expected, found, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				found->release();
+				found = expected;
+			}
+			g = found;
+		}
+		const IOReturn r = g->callPlatformFunction(kGpuScanoutFunction, false, reinterpret_cast<void *>(uintptr_t(hz)), nullptr, nullptr,
+		    nullptr);
+		return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
+	}
+
+private:
+	static bool
+	published(void *target, void *, IOService *service, IONotifier *)
+	{
+		static_cast<DarkIdle *>(target)->adopt(service);
+		return true;
+	}
+
+	static IOReturn
+	interest(void *target, void *, UInt32 type, IOService *, void *arg, vm_size_t)
+	{
+		if (type != kIOMessageServicePropertyChange) {
+			return kIOReturnUnsupported;
+		}
+		const char *name = static_cast<const char *>(arg);
+		if (name == nullptr || strcmp(name, kDarkIdleKey) != 0) {
+			return kIOReturnSuccess;
+		}
+		DarkIdle *self = static_cast<DarkIdle *>(target);
+		if (self->block() != nullptr && self->callback_ != nullptr) {
+			self->callback_(self->context_);
+		}
+		return kIOReturnSuccess;
+	}
+
+	// The panel's instance hands out the block (D6's RAM-backed instance answers Unsupported). Interest first, then the block, then one
+	// callback so the driver looks at once (the display may be dark already).
+	void
+	adopt(IOService *service)
+	{
+		if (block() != nullptr) {
+			return;
+		}
+		pianodark::Block *b = nullptr;
+		if (service->callPlatformFunction(kDarkIdleBlockFunction, false, &b, nullptr, nullptr, nullptr) != kIOReturnSuccess ||
+		    !pianodark::valid(b)) {
+			return;
+		}
+		interest_ = service->registerInterest(gIOGeneralInterest, &DarkIdle::interest, this, nullptr);
+		if (interest_ == nullptr) {
+			return;
+		}
+		pianodark::attach(*b, slot_);
+		__atomic_store_n(&block_, b, __ATOMIC_RELEASE);
+		if (callback_ != nullptr) {
+			callback_(context_);
+		}
+	}
+
+	IONotifier *notifier_ = nullptr, *interest_ = nullptr;
+	pianodark::Block *block_ = nullptr;
+	Callback callback_ = nullptr;
+	void *context_ = nullptr;
+	uint32_t slot_ = 0;
+};
+
+// The display-off mode for this driver: its bit armed and NativeGopDisplay's display dark (from its display-power message).
+inline bool
+displayDark(const DarkIdle &d)
+{
+	return d.active();
 }
 
 // The keyboard's wake line (PianoKeyboard): before acknowledging kOff with the cover open, set TLMM gpio95 INTR_CFG to latch

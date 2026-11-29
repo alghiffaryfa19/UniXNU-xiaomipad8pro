@@ -33,9 +33,14 @@
 #define PIANO_DARK_IDLE_H
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
+#ifdef KERNEL
+#include <libkern/libkern.h>   // vsnprintf
+#else
+#include <stdio.h>
+#endif
 
 namespace pianodark {
 
