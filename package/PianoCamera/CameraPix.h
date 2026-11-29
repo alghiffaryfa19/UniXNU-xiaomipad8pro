@@ -440,24 +440,35 @@ constexpr void linearTable(uint32_t contrast, Linear &t)
 inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 // 32 rows x 64 columns of the frame (full-range BT.601, as the colour transform's defaults produce).
-inline void meter(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t w, uint32_t h, const Linear &lin, Meter &m)
+// `portrait` (the front camera, piano-camera-front-portrait): the subject is a face at arm's length. Exposure is metered on the
+// middle half of the width from 15 % to 75 % of the height alone (a head and shoulders, slightly above the centre: partial
+// metering, 30 % of the frame): its mean, its p99, its clipped share. A window or lamp behind the person then neither pulls the
+// mean up nor makes the highlight rule hold the exposure down (linear luma: a clipped background outweighs a face 16:1 in any
+// weighted mean). White balance still samples the whole frame. The front lens is fixed focus: exposure is what makes a close
+// face usable.
+inline void meter(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t w, uint32_t h, const Linear &lin, Meter &m,
+                  bool portrait = false)
 {
   m = Meter{};
   if (!y || !uv || w < 128 || h < 64) return;
   uint64_t sum = 0, weight = 0;
-  uint32_t hist[64] = {}, bright = 0;
+  uint32_t hist[64] = {}, bright = 0, counted = 0;
   for (uint32_t row = h / 32; row < h; row += h / 32)
     for (uint32_t col = w / 64; col < w; col += w / 64) {
       const uint32_t r = row & ~1u, c = col & ~1u;
       const int Y = y[size_t(r) * stride + c];
       const int U = int(uv[size_t(r / 2) * stride + c]) - 128, V = int(uv[size_t(r / 2) * stride + c + 1]) - 128;
-      const bool centre = row > h / 4 && row < 3 * h / 4 && col > w / 4 && col < 3 * w / 4;
-      const uint32_t l = lin.of[Y];
-      sum += uint64_t(l) * (centre ? 2 : 1);
-      weight += centre ? 2 : 1;
-      ++hist[l >> 4];
+      const bool centre = portrait ? row > h * 3 / 20 && row < 3 * h / 4 && col > w / 4 && col < 3 * w / 4
+                                   : row > h / 4 && row < 3 * h / 4 && col > w / 4 && col < 3 * w / 4;
+      const uint32_t l = lin.of[Y], wt = portrait ? (centre ? 1 : 0) : centre ? 2 : 1;
+      sum += uint64_t(l) * wt;
+      weight += wt;
       ++m.samples;
-      bright += Y >= 250;
+      if (!portrait || centre) {
+        ++hist[l >> 4];
+        ++counted;
+        bright += Y >= 250;
+      }
       if (Y > 24 && Y < 230) {
         const int R = Y + (1436 * V) / 1024, G = Y - (352 * U + 731 * V) / 1024, B = Y + (1815 * U) / 1024;
         if (R < 0 || R > 254 || G < 0 || G > 254 || B < 0 || B > 254) continue;
@@ -473,10 +484,11 @@ inline void meter(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t
         }
       }
     }
-  if (!m.samples) return;
+  if (!m.samples || !weight) return;
   m.linearMean = uint32_t(sum / weight);
-  m.brightPermille = bright * 1000u / m.samples;
-  const uint32_t rank = m.samples - m.samples / 100;
+  if (!counted) return;
+  m.brightPermille = bright * 1000u / counted;
+  const uint32_t rank = counted - counted / 100;
   uint32_t cumulative = 0;
   for (unsigned i = 0; i < 64; ++i) {
     if (cumulative < rank && cumulative + hist[i] >= rank) m.p99 = i * 16 + 15;

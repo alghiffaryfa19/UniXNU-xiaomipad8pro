@@ -3142,7 +3142,7 @@ static void testPixStream()
 static void testPixAf()
 {
   StreamOptions opt = pixOptions();
-  opt.af = opt.awbNeutral = true;
+  opt.af = opt.awbNeutral = opt.frontPortrait = true;
   {
     L3Rig r;
     r.ops.reserveDma();
@@ -3228,9 +3228,16 @@ static void testPixAf()
     L3Rig r;
     r.ops.reserveDma();
     r.b.scene[1] = 3;
-    r.ops.liveLimit = 40;
+    r.ops.liveLimit = 90;
     const StreamResult front = r.run(Sensor::front, opt);
     CHECK(front.ok && front.cleanOff && r.b.focusTraffic == 0 && front.afScans == 0 && r.ops.logIndex("af:") < 0);
+    // The front's portrait metering on a uniform scene settles where the plain meter does.
+    pix::Linear lin;
+    pix::linearTable(pix::kDefaultContrast, lin);
+    const unsigned luma = lin.of[r.b.pixLast[0]] * 959u / 1023u;
+    CHECK(r.ops.logIndex("pix 3a sensor=2: portrait metering") >= 0 && front.aeCount >= 5 && front.aeVerdict != AeVerdict::failed && luma >= 110 && luma <= 215);
+    if (!(front.aeCount >= 5 && luma >= 110 && luma <= 215))
+      std::printf("  front portrait: log=%ld ae=%u verdict=%u luma=%u\n", r.ops.logIndex("pix 3a sensor=2: portrait metering"), front.aeCount, unsigned(front.aeVerdict), luma);
     L3Rig off;
     off.ops.reserveDma();
     off.b.scene[0] = 20;
@@ -3238,6 +3245,7 @@ static void testPixAf()
     off.ops.liveLimit = 40;
     const StreamResult plain = off.run(Sensor::rear, pixOptions());
     CHECK(plain.ok && plain.cleanOff && off.b.focusTraffic == 0 && plain.afScans == 0 && off.ops.logIndex("af") < 0);
+    CHECK(off.ops.logIndex("pix 3a sensor=2: portrait metering") < 0);
     L3Rig raw;
     raw.ops.reserveDma();
     raw.ops.liveLimit = 6;
