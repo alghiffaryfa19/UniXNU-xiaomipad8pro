@@ -282,6 +282,17 @@ dest = "/usr/local/bin/piano-ir"
 mode = "0755"
 
 [[unit]]
+name = "piano-usbc"
+about = "the USB-C dock's live switches (docs/drivers/usb-host.md; PianoPower's connector arbiter): sudo piano-usbc state|arm NAME [LEASE_S]|set SWITCH VALUE|renew|keep|off|reset|arms drives machdep.piano_usbc.*; a command-line tool (POSIX sh), inert without the node and without the arms' boot structure"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-usbc"
+build = "copy"
+dest = "/usr/local/bin/piano-usbc"
+mode = "0755"
+
+[[unit]]
 name = "piano-camera-grab"
 about = "one capture per camera through PianoCamera's user client (docs/drivers/camera.md section 4.5): sudo piano-camera-grab [front|rear|both] writes /private/var/tmp/piano-camera-<sensor>.ppm; its job runs once at boot only with the kernel arguments piano-camera=5 piano-camera-grab=1 and prints its results and thumbnails on the console"
 default_on = true
