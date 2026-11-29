@@ -104,7 +104,7 @@ levels (9 V opt-in), charge current conservative, battery state on the console; 
   re-sends it to stop a DSP crash on dock unplug), float voltage/termination, sleep notifications.
 
 Boot arguments: `piano-power=0|1|2` (default 0: probe declines, nothing mapped), `piano-power-period=S` (30),
-`piano-power-gauge=0`, `piano-power-write=0` (level 2 without writes), `piano-power-hv=1`, `piano-power-pdo-mca=1` (with the policy: a PD sink status takes the charger firmware's source list, since this PPM offers no UCSI PDOs; [charging-buck-session.md](charging-buck-session.md)), `piano-power-b4pd=1` (attended first step: policy + fixed-PDO/PPS/QC3 requests), `piano-power-fw=DIR`,
+`piano-power-gauge=0`, `piano-power-write=0` (level 2 without writes), `piano-power-hv=1`, `piano-power-pdo-mca=1` (with the policy: a PD sink status takes the charger firmware's source list, since this PPM offers no UCSI PDOs; [charging-buck-session.md](charging-buck-session.md)), `piano-power-pdo-canon=1` (with `pdo-mca`, default off: a firmware list that is not in source object order, such as the APDO-first list seen after MiPPS, is read by its fixed objects in voltage order instead of refused, so fixed 5 V and 9 V contracts validate on it; APDO objects never decode through it, and a 9 V request that lands on another object falls back to 5 V; `tests/fastcharge_host.cpp` `firmwareListOrder`), `piano-power-b4pd=1` (attended first step: policy + fixed-PDO/PPS/QC3 requests), `piano-power-fw=DIR`,
 `piano-power-policy=1` (with `piano-power-rp=1`, `piano-power-ramp=0|1`, `piano-power-rp-max=MA`, `piano-power-write-ms=MS`,
 `piano-power-health=1`, `-health-stop=N`, `-health-resume=N`, `piano-power-kick=0|1`: charging-policy.md §8, §15, §17),
 `piano-power-wdog=0|1|2` (the charger watchdog: read only, pet, pet and clear the bite's charging stop (default); §18), and for the DSP
@@ -154,6 +154,8 @@ sha256 `ec5267bc9e40a74e…` (`com.unixnu.driver.PianoPower: linked, header at 0
 4. Later: `piano-power-hv=1` on a 9 V PD charger (`asking the PD source for its fixed 9 V PDO`, `9 V on`, limit 1600 mA).
 
 Fails safe: RAM boot; `piano-reset-after` resets; without `piano-power` nothing is mapped.
+
+MiPPS packaging: `piano-power-mipps=1` does nothing unless the kext was built with the private key file (`PIANO_POWER_MIPPS_KEYS`, or `PIANO_POWER_MIPPS=require` to make a missing file an error; a git worktree has no `private/` of its own) and the ESP carries `EFI/UniXNU/firmware/PianoPower/mipps-keys.bin` (`build-k273-esp.py --firmware-dir out/firmware`). `tooling/k27/check-mipps-packaging.sh KC ESP 'ARGS'` checks both against the boot arguments.
 
 ## 5a. Level 2 hang (2026-11-11 06:22) and the bisecting build
 

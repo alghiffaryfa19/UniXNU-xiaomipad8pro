@@ -109,6 +109,17 @@ O=$D/out/native-kexts/PianoPower
 mkdir -p "$O/gen"
 MIPPS_KEYS=${PIANO_POWER_MIPPS_KEYS:-$D/private/charging/mipps-keys.bin}
 MIPPS_SRC=()
+# PIANO_POWER_MIPPS=require (a daily build whose profile carries piano-power-mipps=1): no key file is an error, not a silent MiPPS-off
+# kext. A git worktree has no private/ of its own: point PIANO_POWER_MIPPS_KEYS at the main checkout's (11-30: the
+# installed combined11/12 kexts were built this way without it, so piano-power-mipps=1 did nothing on the installed system).
+if [ ! -f "$MIPPS_KEYS" ] && [ "${PIANO_POWER_MIPPS:-1}" != 0 ]; then
+  MAIN_KEYS=$(cd "$D" && git rev-parse --path-format=absolute --git-common-dir 2>/dev/null | sed 's#/\.git$##')/private/charging/mipps-keys.bin
+  [ -f "$MAIN_KEYS" ] && [ "$MAIN_KEYS" != "$MIPPS_KEYS" ] &&
+    echo "PianoPower: WARNING: this worktree has no MiPPS key file; the main checkout has one: PIANO_POWER_MIPPS_KEYS=$MAIN_KEYS" >&2
+  if [ "${PIANO_POWER_MIPPS:-1}" = require ]; then
+    echo "Error: PIANO_POWER_MIPPS=require and no key file at $MIPPS_KEYS (set PIANO_POWER_MIPPS_KEYS)" >&2; exit 1
+  fi
+fi
 if [ "${PIANO_POWER_MIPPS:-1}" != 0 ] && [ -f "$MIPPS_KEYS" ]; then
   rm -rf "${O:?}/mipps"; mkdir -p "$O/mipps"
   cp "$MIPPS_KEYS" "$O/mipps/mipps-keys.bin"; chmod 600 "$O/mipps/mipps-keys.bin"
