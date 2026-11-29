@@ -14,7 +14,13 @@
 //      sends kIOMessageServicePropertyChange; on a counter above the last handled one this runs /usr/bin/pmset displaysleepnow (the root
 //      daemon of piano-policy-agent does the same for the cover) and writes machdep.piano_policy_display_sleep_served. If the display
 //      stays on, PianoPolicy sleeps the system itself 2 s after the request (a dead daemon never leaves the key doing nothing).
-// Stock calls only: CoreFoundation, IOKit, XPC, sysctlbyname, posix_spawn of pmset. Idle cost: no timer unless something is missing.
+//   4. while PowerKeyShortPress is displayOff, turns on the macOS user setting "require password immediately after sleep or screen
+//      saver begins" for the console user: com.apple.screensaver askForPassword = 1 and askForPasswordDelay = 0, written with
+//      `launchctl asuser UID sudo -u #UID defaults write` (the documented preferences; no TCC, SIP or profile change), only when they
+//      differ, at start, whenever the plist is applied and, if nobody was logged in then, when a user shows up (a slow retry) or the
+//      key is pressed. With PowerKeyShortPress=sleep nothing of the user's lock setting is read or written.
+// Stock calls only: CoreFoundation, IOKit, XPC, sysctlbyname, posix_spawn of pmset, launchctl, sudo and defaults. Idle cost: no timer
+// unless something is missing.
 //
 //   piano-power-settings --run            the daemon (its job's arguments)
 //   piano-power-settings --check          read only: the plist, the effective settings, the kernel's values, the counters
@@ -50,6 +56,8 @@ static gid_t gAdminGid = PS_ADMIN_GID;
 static unsigned gRetryMs = 60000;       // while the plist or a sysctl is missing
 static const char *gSysctlDir;          // host tests: files in place of sysctls
 static const char *gRequestsFile;       // host tests: the request counter in place of the registry property
+static const char *gDefaultsStub;       // host tests: a stand-in for "defaults as the console user" (UID, then defaults' own arguments)
+static const char *gConsoleUidFile;     // host tests: the console user's uid in a file (0 = nobody)
 static int gCli;                        // the command line modes print to stdout, the daemon logs
 #ifdef PIANO_PS_HOST_TEST
 static const char *gLogFile;
@@ -60,7 +68,8 @@ static struct ps_settings gSettings;    // as last applied
 static int gHaveSettings, gKernelOk;
 static uint32_t gHandled;               // display-off requests handled (the counter's last value acted on)
 static int gBaselined;
-static dispatch_source_t gWatch, gRetry;
+static dispatch_source_t gWatch, gRetry, gLockRetry;
+static int gLockPending;                // the lock setting is wanted but not (yet) in place: no console user, or a write failed
 static unsigned gGeneration;
 
 #ifdef PIANO_PS_HOST_TEST
@@ -75,6 +84,8 @@ static void host_config(void)
   if ((v = getenv("PIANO_PS_PMSET"))) gPmset = v;
   if ((v = getenv("PIANO_PS_SYSCTL_DIR"))) gSysctlDir = v;
   if ((v = getenv("PIANO_PS_REQUESTS_FILE"))) gRequestsFile = v;
+  if ((v = getenv("PIANO_PS_DEFAULTS"))) gDefaultsStub = v;
+  if ((v = getenv("PIANO_PS_CONSOLE_UID_FILE"))) gConsoleUidFile = v;
   if ((v = getenv("PIANO_PS_ADMIN_GID"))) gAdminGid = (gid_t)atoi(v);
   if ((v = getenv("PIANO_PS_RETRY_MS")) && atoi(v) > 0) gRetryMs = (unsigned)atoi(v);
 }
@@ -150,6 +161,7 @@ static struct ps_settings load_settings(enum ps_plist_state *state, int *bad)
 }
 
 static void arm_retry(void);
+static void ensure_lock(const char *why);
 
 // Reads the plist and brings the three sysctls in line (only those that differ). Returns 1 when the kernel has them all.
 static int apply(const char *why)
@@ -184,6 +196,7 @@ static int apply(const char *why)
   gHaveSettings = 1;
   gKernelOk = !absent && !failed;
   arm_retry();
+  ensure_lock(why);
   return gKernelOk;
 }
 
@@ -246,8 +259,15 @@ static void watch_plist(void)
 }
 
 // ----------------------------------------------------------------------------------------------------- display-off requests
-__attribute__((unused)) static int console_uid(void)
+static int console_uid(void)
 {
+  if (gConsoleUidFile) {
+    FILE *f = fopen(gConsoleUidFile, "r");
+    int v = 0;
+    if (f && fscanf(f, "%d", &v) != 1) v = 0;
+    if (f) fclose(f);
+    return v;
+  }
   struct stat st;
   return stat("/dev/console", &st) ? 0 : (int)st.st_uid;
 }
@@ -267,6 +287,138 @@ static int spawn_wait(char *const argv[])
   kill(pid, SIGKILL);
   waitpid(pid, NULL, 0);
   return -1;
+}
+
+// A command's standard output (at most size-1 bytes) and exit status (at most 8 s), or -1.
+static int spawn_capture(char *const argv[], char *out, size_t size)
+{
+  int fds[2];
+  if (out && size) out[0] = 0;
+  if (pipe(fds)) return -1;
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+  posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addclose(&fa, fds[0]);
+  posix_spawn_file_actions_addclose(&fa, fds[1]);
+  pid_t pid;
+  const int err = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+  posix_spawn_file_actions_destroy(&fa);
+  close(fds[1]);
+  if (err) {
+    close(fds[0]);
+    return -1;
+  }
+  fcntl(fds[0], F_SETFL, O_NONBLOCK);
+  size_t n = 0;
+  int rc = -1;
+  for (int i = 0; i < 400; ++i) {
+    ssize_t r;
+    while (out && n + 1 < size && (r = read(fds[0], out + n, size - 1 - n)) > 0) n += (size_t)r;
+    int status;
+    const pid_t w = waitpid(pid, &status, WNOHANG);
+    if (w == pid) {
+      while (out && n + 1 < size && (r = read(fds[0], out + n, size - 1 - n)) > 0) n += (size_t)r;
+      rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+      break;
+    }
+    if (w < 0 && errno != EINTR) break;
+    usleep(20000);
+    if (i == 399) {
+      kill(pid, SIGKILL);
+      waitpid(pid, NULL, 0);
+    }
+  }
+  if (out && size) out[n < size ? n : size - 1] = 0;
+  close(fds[0]);
+  return rc;
+}
+
+// ------------------------------------------------------------------------------------------------------------------ screen lock
+// `defaults ARGS` as the console user (uid): in the user's session through launchctl asuser, then sudo to the user's uid (the daemon is
+// root). Host tests: the stand-in, called as STUB UID ARGS.
+static int user_defaults(int uid, const char *const args[], char *out, size_t size)
+{
+  char u[16], who[24];
+  snprintf(u, sizeof u, "%d", uid);
+  snprintf(who, sizeof who, "#%d", uid);
+  const char *argv[24];
+  int n = 0;
+  if (gDefaultsStub) {
+    argv[n++] = gDefaultsStub;
+    argv[n++] = u;
+  } else {
+    argv[n++] = "/bin/launchctl";
+    argv[n++] = "asuser";
+    argv[n++] = u;
+    argv[n++] = "/usr/bin/sudo";
+    argv[n++] = "-n";
+    argv[n++] = "-u";
+    argv[n++] = who;
+    argv[n++] = "/usr/bin/defaults";
+  }
+  for (int i = 0; args[i] && n < 22; ++i) argv[n++] = args[i];
+  argv[n] = NULL;
+  return spawn_capture((char *const *)argv, out, size);
+}
+static int lock_read(int uid, const char *key)
+{
+  const char *const args[] = {"read", PS_LOCK_DOMAIN, key, NULL};
+  char out[64];
+  return user_defaults(uid, args, out, sizeof out) == 0 ? ps_lock_parse(out) : -1;
+}
+static int lock_write(int uid, const char *key, int value)
+{
+  char v[16];
+  snprintf(v, sizeof v, "%d", value);
+  const char *const args[] = {"write", PS_LOCK_DOMAIN, key, "-int", v, NULL};
+  return user_defaults(uid, args, NULL, 0) == 0 ? 0 : -1;
+}
+static void lock_retry_stop(void)
+{
+  if (gLockRetry) {
+    dispatch_source_cancel(gLockRetry);
+    gLockRetry = NULL;
+  }
+}
+static void lock_retry_arm(void)
+{
+  if (gLockRetry || gCli) return;
+  gLockRetry = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQ);
+  dispatch_source_set_timer(gLockRetry, dispatch_time(DISPATCH_TIME_NOW, (int64_t)gRetryMs * NSEC_PER_MSEC),
+                            (uint64_t)gRetryMs * NSEC_PER_MSEC, (uint64_t)gRetryMs * NSEC_PER_MSEC / 10);
+  dispatch_source_set_event_handler(gLockRetry, ^{ ensure_lock("retry"); });   // a stat of /dev/console until somebody is there
+  dispatch_resume(gLockRetry);
+}
+// With PowerKeyShortPress=displayOff: the console user's askForPassword = 1 and askForPasswordDelay = 0, written only where they
+// differ. Not displayOff: nothing is read or written (the user's own choice stays). No console user yet (the login window: root owns
+// /dev/console): remembered, tried again by the slow timer and before the next display-off request.
+static void ensure_lock(const char *why)
+{
+  if (!gHaveSettings || !ps_lock_wanted(&gSettings)) {
+    gLockPending = 0;
+    lock_retry_stop();
+    return;
+  }
+  const int uid = console_uid();
+  if (uid <= 0) {
+    if (!gLockPending) say("%s: the power key turns the display off, but nobody is logged in: the screen lock setting waits for a login", why);
+    gLockPending = 1;
+    lock_retry_arm();
+    return;
+  }
+  const int ask = lock_read(uid, PS_LOCK_ASK_KEY), delay = lock_read(uid, PS_LOCK_DELAY_KEY);
+  const unsigned missing = ps_lock_missing(ask, delay);
+  int failed = 0;
+  if (missing & PS_LOCK_ASK) failed |= lock_write(uid, PS_LOCK_ASK_KEY, 1);
+  if (missing & PS_LOCK_DELAY) failed |= lock_write(uid, PS_LOCK_DELAY_KEY, 0);
+  if (missing) {
+    if (failed) say("%s: require password after display sleep for uid %d: the write FAILED (askForPassword %d, askForPasswordDelay %d)", why, uid, ask, delay);
+    else say("%s: require password immediately after display sleep for uid %d: askForPassword %d -> 1, askForPasswordDelay %d -> 0", why, uid, ask, delay);
+  }
+  gLockPending = failed ? 1 : 0;
+  if (gLockPending) lock_retry_arm();
+  else lock_retry_stop();
 }
 
 static int display_sleep_now(void)
@@ -332,6 +484,7 @@ static void serve_requests(void)
       return;
     }
     gHandled = seen;
+    if (gLockPending) ensure_lock("display-off request");   // nobody was logged in when the setting was asked for: before the display goes off
     const int rc = display_sleep_now();
     if (rc == 0) {
       const int err = sysctl_set(PS_SYSCTL_SERVED, (int)seen);
@@ -519,6 +672,13 @@ static int cmd_check(void)
     const char *c = strstr(status, "choices:");
     printf("policy_status=%s", c ? c : status);
     if (!c || c[strlen(c) - 1] != '\n') printf("\n");
+  }
+  printf("screen_lock_wanted=%s\n", ps_lock_wanted(&s) ? "yes" : "no");   // information only: not part of the exit status
+  {
+    const int uid = console_uid();
+    printf("console_uid=%d\n", uid);
+    if (ps_lock_wanted(&s) && uid > 0)
+      printf("screen_lock.%s=%d\nscreen_lock.%s=%d\n", PS_LOCK_ASK_KEY, lock_read(uid, PS_LOCK_ASK_KEY), PS_LOCK_DELAY_KEY, lock_read(uid, PS_LOCK_DELAY_KEY));
   }
   printf("consistent=%s\n", !absent && !mismatch ? "yes" : "no");
   return absent || mismatch ? 1 : 0;

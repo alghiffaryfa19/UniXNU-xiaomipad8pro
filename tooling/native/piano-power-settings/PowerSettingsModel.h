@@ -63,6 +63,32 @@ static inline int ps_sysctl_value(const struct ps_settings *s, int key)
   return key == PS_POWER_KEY ? s->v[key] == PS_DISPLAY_OFF : s->v[key] == PS_SLEEP;
 }
 
+// The screen lock behind "the power key turns the display off": the macOS user setting "require password immediately after sleep or
+// screen saver begins" is com.apple.screensaver askForPassword = 1 with askForPasswordDelay = 0 (seconds), in the console user's
+// preferences. The daemon turns it on while PowerKeyShortPress is displayOff and does not touch it otherwise.
+#define PS_LOCK_DOMAIN "com.apple.screensaver"
+#define PS_LOCK_ASK_KEY "askForPassword"
+#define PS_LOCK_DELAY_KEY "askForPasswordDelay"
+static inline int ps_lock_wanted(const struct ps_settings *s) { return s->v[PS_POWER_KEY] == PS_DISPLAY_OFF; }
+// What is still to write, from the two values read (-1 = not set or unreadable): bit 0 askForPassword, bit 1 askForPasswordDelay.
+#define PS_LOCK_ASK 1u
+#define PS_LOCK_DELAY 2u
+static inline unsigned ps_lock_missing(int ask, int delay) { return (ask != 1 ? PS_LOCK_ASK : 0u) | (delay != 0 ? PS_LOCK_DELAY : 0u); }
+// A value `defaults read` printed ("1\n", "0\n", "300.0"): the integer part, or -1.
+static inline int ps_lock_parse(const char *text)
+{
+  if (!text) return -1;
+  while (*text == ' ' || *text == '\t' || *text == '\n') ++text;
+  if (*text < '0' || *text > '9') return -1;
+  long v = 0;
+  while (*text >= '0' && *text <= '9') {
+    v = v * 10 + (*text++ - '0');
+    if (v > 1000000) v = 1000000;
+  }
+  if (*text && *text != '\n' && *text != '.' && *text != ' ') return -1;
+  return (int)v;
+}
+
 // Whether a request may be served: root, or a member of admin.
 static inline int ps_peer_allowed(uid_t euid, int is_admin) { return euid == 0 || is_admin; }
 

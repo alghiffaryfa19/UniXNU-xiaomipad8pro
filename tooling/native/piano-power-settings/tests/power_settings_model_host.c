@@ -131,6 +131,26 @@ int main(void)
   unlink(path);
   rmdir(dir);
 
+  // the screen lock behind a displayOff power key
+  {
+    struct ps_settings k = ps_defaults();
+    CHECK(ps_lock_wanted(&k));   // the daily default: the key turns the display off
+    k.v[PS_POWER_KEY] = PS_SLEEP;
+    CHECK(!ps_lock_wanted(&k));
+    k = ps_defaults();
+    k.v[PS_LID_BATTERY] = PS_DISPLAY_OFF;
+    k.v[PS_LID_POWER] = PS_SLEEP;
+    CHECK(ps_lock_wanted(&k));   // only the key decides, not the cover settings
+    CHECK(ps_lock_missing(1, 0) == 0);
+    CHECK(ps_lock_missing(-1, -1) == (PS_LOCK_ASK | PS_LOCK_DELAY));
+    CHECK(ps_lock_missing(0, 0) == PS_LOCK_ASK);
+    CHECK(ps_lock_missing(1, 300) == PS_LOCK_DELAY);
+    CHECK(ps_lock_missing(1, -1) == PS_LOCK_DELAY);
+    CHECK(ps_lock_parse("1\n") == 1 && ps_lock_parse("0\n") == 0 && ps_lock_parse("300.0\n") == 300 && ps_lock_parse(" 5") == 5);
+    CHECK(ps_lock_parse("") == -1 && ps_lock_parse(NULL) == -1 && ps_lock_parse("yes") == -1 && ps_lock_parse("1x") == -1);
+    CHECK(ps_lock_parse("99999999999999999999") == 1000000);
+  }
+
   if (failures) {
     printf("power_settings_model_host: %d of %d checks FAILED\n", failures, checks);
     return 1;
