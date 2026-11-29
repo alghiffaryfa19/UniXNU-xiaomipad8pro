@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoCamera: the register plan of the SM8750 Spectra pixel path (full CSID IPP -> full TFE 980 Bayer pipeline -> NV12 on the FD
-// write masters 7/8), as pure data and arithmetic. Nothing here touches hardware: Stream (CameraStream.h) will replay the plan
-// through its allowlist behind piano-camera-pix=1 (private/host-checks/20261129-cam-full/ANALYSIS.md, the fix-image gate).
+// write masters 7/8), as pure data and arithmetic. Nothing here touches hardware: Stream (CameraStream.h) replays the plan through
+// its allowlist behind piano-camera-pix=1, and uses the slot rotation and the output metering below.
 // Facts (register offsets, field positions, fixed-point formats) from the Ubuntu piano kernel's camss-csid-980.c and
 // camss-vfe-gen4.c (yzddmr6/linux-sm8750-piano 51d28211, GPL-2.0, read as a specification: no code or comment copied); the
-// arithmetic and the sRGB table are written here from the formats.
+// arithmetic and the sRGB table are written here from the formats. The routing, the camera matrices and the method of metering
+// exposure and white balance on the output are the Ubuntu port's piano-camerad (MIT; package/PianoCamera/UPSTREAM).
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 namespace pianocamera {
@@ -321,15 +323,175 @@ constexpr bool frameAddr(const Geometry &g, uint64_t bus, uint32_t slot, uint32_
 }
 
 // ------------------------------------------------------------------------------------------- clocks and power (CAMCC)
-// What the pixel path needs beyond level 3's lite set (camcc-sm8750.c; the TFE main clock runs from its own PLL: TFE0 PLL3,
-// TFE1 PLL4, both Taycan ELU, L 0x25 alpha 0x8777 = 720.56 MHz, even output / 2 = 360.28 MHz, the reference's lowest rate).
-struct TfeClocks {
-  uint32_t gdsc, pll, mainBranch, bayerBranch, mainFastAhb, bayerFastAhb, camnocMain, camnocBayer;
+// What the pixel path needs beyond level 3's lite set (camcc-sm8750.c, camss.c vfe_res_8750). Each TFE's main and Bayer clocks
+// share one source with its own PLL (TFE0 PLL3, TFE1 PLL4; Taycan ELU, L 0x25 alpha 0x8777 = 720.56 MHz, even output / 2 =
+// 360.28 MHz: the rate the reference picks for both sensors' binned modes, two pixels per clock). The reference also enables the
+// CAMNOC branches of all three TFEs for whichever one streams; the full CSIDs run from cam_cc_csid at 400 MHz (PLL0 main / 3).
+struct TfeFacts {
+  uint64_t csid, tfe;        // the full CSID and TFE this sensor uses (the reference's routing: rear csid0/tfe0, front csid1/tfe1)
+  uint32_t gdsc, pll, rcg;   // CAMCC offsets
+  uint32_t branch[6];        // main, bayer, main fast-AHB, bayer fast-AHB, CAMNOC RT main, CAMNOC RT bayer
 };
-constexpr TfeClocks kTfe0Clocks = {0x11004, 0x3000, 0x11030, 0x11044, 0x11060, 0x11064, 0x11040, 0x11054};
-constexpr uint32_t kTfePllL = 0x25, kTfePllAlpha = 0x8777;
-constexpr uint32_t kTfe0Rcg = 0x11018, kTfeRcgCfgPllEven = 6u << 8;   // one source for the main and Bayer branches: PLL3 even, / 1
-constexpr uint32_t kCsidBranch = 0x112d8, kCsidRxBranch = 0x10020, kCsidRcg = 0x112c0;   // csid 400 MHz: PLL0 main / 3
+constexpr TfeFacts kTfe[2] = {
+  {0x0ad27000, 0x0ac86000, 0x11004, 0x3000, 0x11018, {0x11030, 0x11044, 0x11060, 0x11064, 0x11040, 0x11054}},
+  {0x0ad2a000, 0x0ac96000, 0x11084, 0x4000, 0x11098, {0x110b0, 0x110c4, 0x110e0, 0x110e4, 0x110c0, 0x110d4}},
+};
+constexpr unsigned kTfeBranches = 6;
+constexpr uint32_t kCamnocRtTfeMain[3] = {0x11040, 0x110c0, 0x11128};   // "cpas_vfe0/1/2": all three, as the reference
+constexpr uint64_t kCsidFullBytes = 0x2b00, kTfeFullBytes = 0x10000;
+constexpr uint32_t kTfePllL = 0x25u | 0x44u << 16, kTfePllAlpha = 0x8777, kTfePllUserCtl = 0x00000400, kTfePllUserCtlU = 0x00000002;
+constexpr uint32_t kTfeRcgCfg = 1u | 6u << 8;                 // the PLL's even output (source 6), / 1
+constexpr uint32_t kCsidBranch = 0x112d8, kCsidRxBranch = 0x10020, kCsidRcg = 0x112c0;
+// The full CSID's reset and interrupt words (camss-csid-980.c; the reset registers are the lite ones').
+constexpr uint32_t kCsidRstCfg = 0xc, kCsidRstCmd = 0x10, kCsidIrqCmd = 0x14;
+constexpr uint32_t kCsidTopRstDone = 1u << 0, kCsidTopBufDone = 1u << 3;
+constexpr uint32_t kIppSof = 1u << 4, kIppEof = 1u << 3, kIppRupDone = 1u << 23, kIppFatal = 0x241c6001u, kIppNonFatal = 0x12000000u;
+constexpr uint32_t kIppMask = kIppRupDone | kIppSof | kIppEof | kIppFatal | kIppNonFatal;
+// S5KJN1 orientation (0x0101: bit 0 hflip, bit 1 vflip) -> the Bayer order it then sends (the reference's list), as an ABI order.
+constexpr uint32_t kRearBayerByFlip[4] = {1 /* GRBG */, 0 /* RGGB */, 3 /* BGGR */, 2 /* GBRG */};
+// The camera matrices the Ubuntu port runs (piano-camerad.c, MIT: "mean of the stock tuning matrices"), camera RGB -> sRGB, Q10.
+constexpr int32_t kRearCcm[9] = {1732, -667, -40, -230, 1337, -82, -93, -989, 2106};
+constexpr int32_t kFrontCcm[9] = {1649, -375, -251, -245, 1525, -255, -169, -308, 1501};
+constexpr uint32_t kDefaultContrast = 96;                     // the port's S-curve share of the tone curve, of 256
+
+// ------------------------------------------------------------------------------------------------------ frame slots
+// One address is armed at a time (IMAGE_ADDR of both write masters, then the IPP address/register update), exactly as the RAW
+// path arms its one target: that is right whether the update is a shadow register or a queue. The difference is when: at
+// BUF_DONE the next free slot is armed before the completed one is read, so the 9 ms of vertical blanking only has to cover a few
+// register writes, not a copy. A slot is free, armed (the hardware's), or held (the CPU reads it).
+class Slots {
+ public:
+  static constexpr unsigned kMax = 8, kNone = 0xff;
+  void reset(unsigned count)
+  {
+    count_ = count > kMax ? kMax : count;
+    armed_ = kNone;
+    last_ = count_ ? count_ - 1 : 0;
+    for (unsigned i = 0; i < kMax; ++i) held_[i] = false;
+  }
+  unsigned count() const { return count_; }
+  unsigned armed() const { return armed_; }
+  // The slot to arm next (round robin, never a held one), or kNone: nothing is free or one is still armed.
+  unsigned arm()
+  {
+    if (armed_ != kNone) return kNone;
+    for (unsigned k = 1; k <= count_; ++k) {
+      const unsigned slot = (last_ + k) % count_;
+      if (held_[slot]) continue;
+      armed_ = last_ = slot;
+      return slot;
+    }
+    return kNone;
+  }
+  // BUF_DONE: the armed slot now holds a frame and is held until release; kNone when nothing was armed (a frame not ours).
+  unsigned complete()
+  {
+    const unsigned slot = armed_;
+    if (slot == kNone) return kNone;
+    armed_ = kNone;
+    held_[slot] = true;
+    return slot;
+  }
+  void release(unsigned slot)
+  {
+    if (slot < count_) held_[slot] = false;
+  }
+  bool held(unsigned slot) const { return slot < count_ && held_[slot]; }
+
+ private:
+  unsigned count_ = 0, armed_ = kNone, last_ = 0;
+  bool held_[kMax] = {};
+};
+
+// --------------------------------------------------------------------------------------------- metering on the output
+// The hardware gives no statistics on this path (their modules are not documented): exposure and white balance are metered on a
+// sparse sample of the NV12 frame, as the Ubuntu port's daemon does. Integer only (kernel).
+struct Meter {
+  uint32_t samples = 0;
+  uint32_t linearMean = 0;     // mean luma, linearised to the 10-bit scale the tone curve maps from (centre weighted x2)
+  uint32_t p99 = 0;            // upper edge of the 16-code bin holding the 99th percentile of the linearised luma
+  uint32_t brightPermille = 0; // samples with Y >= 250
+  uint64_t r = 0, g = 0, b = 0;   // linear sums over mid-tone samples
+  uint32_t rgbSamples = 0;
+};
+
+// The inverse of the tone curve: 8-bit encoded value -> linear 10-bit (0..1023).
+struct Linear {
+  uint16_t of[256];
+};
+constexpr void linearTable(uint32_t contrast, Linear &t)
+{
+  unsigned seg = 0;
+  for (unsigned v = 0; v < 256; ++v) {
+    const uint32_t want = v * 1023u / 255u;
+    while (seg + 1 < kGlutEntries && tone(seg + 1, contrast) <= want) ++seg;
+    const uint32_t a = tone(seg, contrast), b = tone(seg + 1, contrast);
+    const uint32_t frac = b > a && want > a ? (want - a) * 16u / (b - a) : 0;
+    const uint32_t lin = seg * 16u + (frac > 16 ? 16 : frac);
+    t.of[v] = uint16_t(lin > 1023 ? 1023 : lin);
+  }
+}
+
+inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+// 32 rows x 64 columns of the frame (full-range BT.601, as the colour transform's defaults produce).
+inline void meter(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t w, uint32_t h, const Linear &lin, Meter &m)
+{
+  m = Meter{};
+  if (!y || !uv || w < 128 || h < 64) return;
+  uint64_t sum = 0, weight = 0;
+  uint32_t hist[64] = {}, bright = 0;
+  for (uint32_t row = h / 32; row < h; row += h / 32)
+    for (uint32_t col = w / 64; col < w; col += w / 64) {
+      const uint32_t r = row & ~1u, c = col & ~1u;
+      const int Y = y[size_t(r) * stride + c];
+      const int U = int(uv[size_t(r / 2) * stride + c]) - 128, V = int(uv[size_t(r / 2) * stride + c + 1]) - 128;
+      const bool centre = row > h / 4 && row < 3 * h / 4 && col > w / 4 && col < 3 * w / 4;
+      const uint32_t l = lin.of[Y];
+      sum += uint64_t(l) * (centre ? 2 : 1);
+      weight += centre ? 2 : 1;
+      ++hist[l >> 4];
+      ++m.samples;
+      bright += Y >= 250;
+      if (Y > 24 && Y < 230) {
+        const int R = Y + (1436 * V) / 1024, G = Y - (352 * U + 731 * V) / 1024, B = Y + (1815 * U) / 1024;
+        if (R < 0 || R > 254 || G < 0 || G > 254 || B < 0 || B > 254) continue;
+        m.r += lin.of[R];
+        m.g += lin.of[G];
+        m.b += lin.of[B];
+        ++m.rgbSamples;
+      }
+    }
+  if (!m.samples) return;
+  m.linearMean = uint32_t(sum / weight);
+  m.brightPermille = bright * 1000u / m.samples;
+  const uint32_t rank = m.samples - m.samples / 100;
+  uint32_t cumulative = 0;
+  for (unsigned i = 0; i < 64; ++i) {
+    if (cumulative < rank && cumulative + hist[i] >= rank) m.p99 = i * 16 + 15;
+    cumulative += hist[i];
+  }
+}
+
+// Grey-world white balance: move each gain 40 % of the way to the measured correction (the port's pow(ratio, 0.4), linearised and
+// bounded to +-25 % a step), within 0.5x..4x. A 2 % dead band. True when a gain changed.
+inline bool whiteBalance(const Meter &m, Controls &c)
+{
+  if (m.rgbSamples <= 200 || !m.r || !m.b || !m.g) return false;
+  bool changed = false;
+  const auto step = [&](uint64_t channel, uint32_t &gain) {
+    uint64_t ratio = m.g * 1024 / channel;                  // Q10: what the gain should be multiplied by
+    if (ratio > 1003 && ratio < 1045) return;               // within 2 %
+    ratio = ratio > 1280 ? 1280 : ratio < 800 ? 800 : ratio;
+    const int64_t next = int64_t(gain) + int64_t(gain) * (int64_t(ratio) - 1024) * 2 / (5 * 1024);
+    const uint32_t bounded = uint32_t(next < int64_t(kGainUnity / 2) ? kGainUnity / 2 : next > int64_t(4 * kGainUnity) ? 4 * kGainUnity : next);
+    changed = changed || bounded != gain;
+    gain = bounded;
+  };
+  step(m.r, c.redGain);
+  step(m.b, c.blueGain);
+  return changed;
+}
 
 }  // namespace pix
 }  // namespace pianocamera

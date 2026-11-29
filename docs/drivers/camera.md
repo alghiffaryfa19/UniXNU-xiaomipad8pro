@@ -2,9 +2,10 @@
 
 ## Daily status (2026-11-27)
 
-The **v13.1y12q** daily line carries the camera support verified on installed **v13.1y12l** on November 26. Photo Booth
-showed live front preview without a prompt and opened the effects grid. AVFoundation recorded **10 s H.264 movies**
-from both the front **OV32D40** and rear **S5KJN1** using the QuickTime High preset and software encoding.
+Installed **v13.1y12u** retains the **v13.1y12q** camera userland and daily **640×480 `420v` at 15 fps** profile. The
+November 26 checks on **v13.1y12l** showed live front preview and the effects grid in Photo Booth. AVFoundation
+recorded **10 s H.264 movies** from both the front **OV32D40** and rear **S5KJN1** using the QuickTime High preset
+and software encoding. [Installed v13.1y12u](../results-2026-11-27.md#installed-v131y12u-esp-only-update-and-reboot-check) ·
 [November 26 installed checks](../results-2026-11-26.md#install) · [Support status](../STATUS.md)
 
 Both cameras are listed, and FaceTime has Camera and Microphone access. Hands-on FaceTime self-view and saving and
@@ -60,9 +61,80 @@ a DMA write and a RAW reader in flight, independent retention of delivered frame
 A simulated TLB sync failure keeps the DMA lease and excludes both sensors. The modeled privacy LED covers the powered
 interval, including drain and unmap, and clears after clean power-down.
 
-The production boot policy and daily 640×480 `420v` at 15 fps are unchanged. **HOLD** remains for attended real-scene
-rear camera and FaceTime checks, including live client-crash teardown and any physical privacy LED behavior.
-[Host test source](../../package/PianoCamera/tests/cam_switch_privacy_host.cpp)
+### CMIO and ISP host verification
+
+The November 28 FaceTime and QuickTime audit traced both sensors from MIPI RAW10 through CSIPHY, CSID-lite0 and RDI0 to
+the TFE-lite write master. The worker checks completion, invalidates the private DMA target's cache and copies complete
+frames into a three-slot CPU ring at about 15 fps. ABI 2 leases the oldest ready slot from a read-only, per-connection
+mapping. The provider validates the descriptor and extent, runs the software ISP, then releases the RAW lease before
+handing the immutable source image to its output queue. The
+output queue copies into independent CoreVideo buffers. A client can retain a delivered sample across stop and reopen.
+[ABI 2](../../package/PianoCamera/PianoCameraABI.h) · [Provider](../../tooling/camera/extension/PianoCameraExtension.m)
+
+The provider publishes two devices with stable IDs and a host-clock source stream each. The mirrored 27.3 CoreMediaIO
+implementation starts the source on the first subscriber and stops it on the last subscriber's explicit stop or connection
+loss. On disconnect it checks each stream's subscriptions and invokes the last subscriber's stop before the provider's
+disconnect callback. The provider therefore uses CMIO's stream callbacks for app lifetime. One app leaving a shared stream
+can leave the other app capturing. Loss of the provider's IOKit connection is a separate boundary.
+[CoreMediaIO camera extension API](https://developer.apple.com/documentation/coremediaio/creating-a-camera-extension-with-core-media-i-o)
+
+```sh
+python3 scripts/ci/self-tests.py --only package/PianoCamera/
+python3 scripts/ci/self-tests.py --only tooling/camera/ --only piano-cam-apps-check
+bash tooling/camera/extension/tests/run-host.sh
+```
+
+| Area | Audit and host evidence |
+|---|---|
+| Front/rear handoff | One live session at a time: both sensors share the CSID/TFE path, the SMMU window, the DMA lease and the worker. A Start from another connection while a session runs (or its `LiveStop` callers are still leaving) ends that session the way `LiveStop` does, waits at most 4.5 s for its worker to finish the ordered stop and power-down, then starts: newest client wins, as an `AVCaptureSession` is interrupted when another client takes its device and Android's CameraService evicts an older conflicting client (`CameraLiveArbiter.h`). Chrome opens the new camera before it stops the old track, and the provider serializes every client call on one queue, so the old busy answer left the new camera dead (pad1 2026-12-01: five `abi2-start result=0xe00002d5`). The old connection's Wait and later calls answer `kIOReturnNotOpen`; the extension's reader then stops that stream through its terminal-error teardown. Busy remains for an ABI 1 capture, sleep, the unsafe latch, a second Start on one connection, a session that replaced the one waited for, and a teardown past the deadline. The completed status stays reserved until sleeping `LiveStop` calls copy it; the last one leaving wakes the waiting Start. Previously a competing start could replace the old token and status before its stop waiter reacquired the service lock. Tests cover front → rear → front, the busy path closing its connection, a late RAW lease returned before unmap, a fresh first sample after each reopen, and scripted and threaded handovers (`camera_live_handover_host.cpp`). |
+| Client loss | XNU calls `clientClose` on IOKit client death. It cancels the matching owner and wakes the waiter while the worker retains its ring through teardown. On a terminal RAW wait or release error the extension now disables delivery and uses the normal teardown to cancel the timer, drain the reader, unmap and close. The previous reader could exit while the output repeated its last frame and retained the dead connection. Deferred cleanup is scoped to the failed run. Host tests inject both errors, hold the last sample across cleanup, and reopen the source. The switch model covers both last-client loss and a surviving same-camera client. |
+| Formats and orientation | Native BGRA is 15 fps (front 816×459, rear 1020×768). Compatibility NV12 (`420v`) is 640×480 video range at 15–30 fps, with daily capture at 15 fps. The advertised formats and delivered buffers carry BT.709 primaries and an sRGB transfer function. `420v` adds the BT.709 matrix and now explicitly declares centered chroma to match its 2×2 average. Host tests check propagating attachments and format-description matching. The rear rotates 180° in pixels. The front preserves left/right, and no public device-facing property tells FaceTime how to mirror its self-view. Asymmetric RAW fixtures exercise both formats. |
+| PTS and cadence | The ABI frame carries sensor SOF ticks. The provider timestamps each software-paced output, including repeats, from one `mach_absolute_time()` reading converted to Core Media PTS and CMIO host nanoseconds. Each ready image sample has the negotiated duration and an invalid decode timestamp. The test checks monotonic PTS across handoff, a fractional rate change, repeats and agreement with a synthetic 48 kHz timeline. A ceiling-only update leaves cadence continuous if the actual duration and format stay fixed. Source stall and active duration or format changes can signal a discontinuity. Sensor readout, ISP latency and real mic offset still need an A/V check. |
+| Buffer bounds and DMA | Tests reject zero-length or short RAW, invalid geometry and map extents, wrong or duplicate leases and oversized ISP geometry. A writing or held ring slot cannot be recycled until its owner returns it. The SMMU fault model exercises an unconfirmed TLB sync with the write master off. The route faults, the DMA reservation stays busy and the front lease is refused. |
+
+[Provider regression](../../tooling/camera/extension/tests/provider_host.m) ·
+[ABI 2 ring](../../package/PianoCamera/CameraRing.h) ·
+[Kernel model](../../package/PianoCamera/tests/camera_host.cpp) ·
+[Switch and client-loss model](../../package/PianoCamera/tests/cam_switch_privacy_host.cpp) ·
+[XNU client close](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/IOUserClient.cpp) ·
+[CMIO sample clock](https://developer.apple.com/documentation/coremediaio/cmioextensionstream/send%28_%3Adiscontinuity%3Ahosttimeinnanoseconds%3A%29?language=objc) ·
+[CoreVideo chroma center](https://developer.apple.com/documentation/corevideo/kcvimagebufferchromalocation_center) ·
+[RAW10 and ISP analysis](camera-raw-isp.md)
+
+All 12 camera driver and tooling self-test entries passed on arm64 macOS 27.2.1. The native regression builds use
+`-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all`. The full provider suite passed with
+IOSurface buffers, retained `420v` samples and local movie fixtures. The movie probe accepted continuous H.264 and
+refused short, HEVC, split, incomplete and missing recordings. Both arm64e PianoCamera objects built. The import check
+against `kernel-k273-0077-opt-s0001-native.macho` found 381 kernel imports, five library imports and zero unresolved.
+The privacy scan against `main` and the doc-link check passed.
+
+The B11 host regression also checks exposure reset across front/rear starts after dark and bright saturation,
+and live re-acquisition after converged → dark → bright scene steps. The [ISP contract suite](../../package/PianoCamera/tests/run-camera-host.sh)
+checks stateless AWB limits, the p99 highlight boundary, short RAW rejection before output writes, and BT.709 video-range
+conversion against independent equations. At an on-target mean, 5–25% saturation currently returns `steps` with unchanged
+exposure. The characterization test records this exposure policy gap.
+
+## Fix-image gate
+
+**HOLD (OWNER-1037).** Host verification covers the kext and extension changes. App discovery, Photo Booth and the earlier
+AVFoundation video-only recordings cover the installed build. Stock FaceTime self-view, QuickTime save and playback, real A/V
+sync and physical teardown require a separately authorized 27.3 run with the rebuilt kext and extension. The extension's
+signature and trust-cache entry must correspond to that image.
+
+1. Open FaceTime and select **Front Camera** from **Video**. Check moving, nonblack, upright self-view with an
+   asymmetric target, then select **Rear Camera** and switch back to front. Confirm each view updates and that
+   mirroring matches the app's self-view behavior. Quit FaceTime after checking self-view. No call is needed.
+   [FaceTime camera selection](https://support.apple.com/guide/facetime/fctm26739220/mac)
+2. In QuickTime Player choose **File → New Movie Recording**. In the recording options select **High** and the
+   built-in microphone. Switch **Front Camera → Rear Camera → Front Camera** and confirm moving preview after each
+   selection. Record about ten seconds and clap in view near the beginning and end. Stop, save, reopen and play the file.
+   Check upright motion video and audible claps that coincide with the pictured claps. Repeat the recording with **Rear Camera**.
+   [QuickTime movie recording](https://support.apple.com/en-gb/guide/quicktime-player/qtp356b55534/mac)
+3. Repeat the switch with both apps attached to one sensor. Verify that quitting or force-quitting one app leaves the other
+   app's preview moving. End the last subscription during capture, verify the camera and privacy indicator turn off and
+   check for a clean worker stop, intact DMA guard and no SMMU fault. With two apps requesting different sensors, verify
+   that only one can stream at a time and that the other reopens after release. Restore the original selections.
+   [App and teardown evidence](../tools/cam-apps-check.md)
 
 ## Historical camera bring-up
 
@@ -428,7 +500,11 @@ Research of 2026-11-12 (public documentation and developer reports, sources at t
   approved by an administrator (Settings › General › Login Items & Extensions › Camera Extensions on 15+). The 26.5 and 27.2 SDKs'
   CoreMediaIO headers are identical (documented). **DAL plug-ins are dead** (deprecated in 12.3, disabled from 14.1; no app loads
   third-party ones). Apple's built-in camera stack (the ISP firmware kexts and their daemon) has no public interface.
-- **Packaging.** Host `/Applications/PianoCamera.app` (background, `LSUIElement`) with `com.apple.developer.system-extension.install`
+- **Packaging.** Host `/Applications/PianoCamera.app` (background, `LSUIElement`: its commands `activate`, `deactivate`, `properties`
+  print and exit; opened as an app, from Finder or `open -a PianoCamera`, it shows a status window with the extension's state and
+  buttons to activate it, to open the Camera Extensions settings and to open Photo Booth, since 2026-12-01: until then a launch
+  from the desktop printed to nowhere and exited, which read as an app that does not start; host check
+  `tooling/camera/extension/tests/run-app-host.sh`) with `com.apple.developer.system-extension.install`
   and an app group; the extension: Info.plist `CMIOExtension` → `CMIOExtensionMachServiceName` = `<app group>.<suffix>` (activation
   fails otherwise, reported), `NSSystemExtensionUsageDescription`, entitlements `com.apple.security.app-sandbox` (mandatory), the same
   app group, and `com.apple.security.temporary-exception.iokit-user-client-class` = `PianoCameraUserClient` to open our kext's user
@@ -507,6 +583,114 @@ system, docs/userland.md 7); the files reach Data only through the system layer 
 the approval is the one attended step; the user client of steps 1-3 needs root (the grab tool runs as root), step 4 replaces that
 with the entitlement check.
 
+#### 4.6 The Spectra pixel path (`piano-camera-pix=1`; rear verified on the installed system, front not yet run)
+
+The RAW path above bypasses the hardware ISP: lite CSID → lite TFE → RAW10 → CPU. Its kernel side publishes every second frame
+(66,667 µs pacing) and the CPU ISP needed 91.8 ms a frame on the tablet, so applications saw about 11 new frames a second. The pixel
+path uses the hardware the Ubuntu port uses on this tablet (section 3): sensor → CSIPHY → **full CSID0 (rear) / CSID1 (front), IPP
+port** → **TFE0 / TFE1**: black level and white balance, demosaic, colour transform with the camera matrix, gamma, MN scalers,
+crop/round → write masters 7 (Y) and 8 (CbCr) → NV12 1920×1080 (rear: 4080×3072 scaled to 1920×1448, the middle 1080 lines; front:
+3264×1836 scaled exactly). `CameraPix.h` holds the register plan as data (308 TFE words, 9 IPP words), the slot rotation and the
+output metering; `CameraStream.h` replays it behind the allowlist, in the reference's order:
+
+1. after level 3's clocks: the TFE's GDSC, its PLL (PLL3 / PLL4, Taycan ELU, 720.56 MHz), the TFE source at 360.28 MHz, the full
+   CSID's at 400 MHz, ten branches (the TFE's six, the CSID's two, the other two TFEs' CAMNOC branches as the reference, not waited on);
+2. HW_VERSION of the full CSID and TFE (zero refuses the stream); the SMMU window and the 16 MiB arena as on the RAW path, now cut
+   into **five NV12 slots** of 3.1 MiB before the same 256 KiB guard;
+3. the full CSID's reset; the TFE program and the first slot's addresses; the CSID's RX and IPP port (the CFA order of the sensor's
+   orientation), one address update, two register updates, IPP start; then the CSIPHY and the sensor as before (the rear with both
+   flips for its mount);
+4. per frame: BUF_DONE (CSID buf-done bit 3) → **the next free slot armed at once** (two address words, address update, register
+   update) → the completed slot invalidated, copied into a ring slot and published (`kPianoCameraNV12` in the frame's `bayer`
+   field) → every third frame exposure (the RAW path's rule on the linearised luma: sensor exposure and gain, then the TFE's
+   digital gain up to 8×) and grey-world white balance (the TFE's red/blue gains), latched by the next register update;
+5. stop: write masters, IPP, sensor, CSIPHY, CSID reset; then the branches, sources, PLL and GDSC in reverse before level 3's.
+
+The provider reads the registry property at launch. In this mode it publishes 1920×1080, 1280×720 and 640×480 as `420f` (full
+range, BT.601: what the hardware writes) at 15–30 fps; the 1080p format delivers the copied frame itself, the others a resize with
+a centre crop; at 30 fps a frame is sent as it arrives. There is no CPU ISP and no native BGRA format. It asks the kext's mode
+again at each stream start (`kPianoCameraLiveMode`) and exits to restart with the other formats when the answer changed.
+
+Not on this path yet: hardware statistics, lens shading, outputs wider than 1920. The administrator's manual focus argument
+(`piano-camera-rear-focus`) is the RAW path's; on this path the actuator is driven by `piano-camera-af=1` (4.7).
+
+#### 4.7 Continuous autofocus and neutral white balance on the pixel path (`piano-camera-af=1`; the first search ran on the tablet 2026-11-29, installed combined9: `af lock … dac=479 … samples=14 frames=42 flat=0`, parked `gt9764: stop dac=0`; continuous focus (below) built and host-tested, **not yet run on the tablet**)
+
+Rear camera only (the front is fixed focus). The lens is the GT9764BA the RAW path's manual control already drives (`Gt9764.h`:
+the stock-derived init `02 00`, `02 02`, `06 40`, `07 73`, one write `03 hi lo` per position, VAF 10 ms before VIO, a park to 0 in
+steps of 16 at stop). `CameraAf.h` adds the search: the sharpness of the centre third of the NV12 luma the hardware ISP wrote
+(horizontal gradient energy per squared mean luma), one sample per settled lens position (three frames after the write is
+acknowledged), a hill climb in sixteenths of the range from where the lens is, stop two samples past the peak, turn round once,
+a parabola and a quarter-step pass, a verification sample, then lock. Exposure and white balance are held during a search.
+
+Continuous focus (as a phone or Mac camera keeps it; `machdep.piano_camera_caf`, default 1, boot argument `piano-camera-caf=0`):
+locked, every frame gives a sample: the sharpness and the scene luminance (the centre's mean luma made linear, exposure and
+analogue and digital gain divided out, so an exposure change does not move it and a change of light does), both smoothed. A
+sample within 4 frames of an exposure or gain write, or while the exposure loop has not settled, says nothing about focus and is
+skipped (for 60 samples in a row at most). After a lock the reference settles for 30 frames. Then 6 samples in a row outside the
+entry band (sharpness below 0.7x or above 1.45x the lock, luminance outside 0.75x..1.33x) are a scene change; the change is
+judged once the new scene has been steady for 15 samples (0.5 s; at the latest after 90; in the dark, too dark to judge, however
+long it takes): back inside 0.85x..1.18x of the locked sharpness = no search (a hand through the frame, a lamp: the luminance
+becomes the reference); below 0.4x or above 2.5x, or the light halved or doubled with it = the full search; otherwise a short
+search around the lens: a step of 32 codes up, a step down when that did not rise by 5 %, then a climb in the rising direction
+until the sharpness falls by 10 % (or twice no better), the parabola through the best and its neighbours, the verification. A
+short search with no structure within its steps and well below the old lock, or still climbing after 10 samples, goes full
+(`af escalate`). Anti-hunting: a search started by a change that ends within 20 codes of the last lock widens the entry band one
+level (0.55x..1.8x, then 0.4x..2.5x; luminance 0.65x..1.54x, 0.55x..1.82x); 30 s inside the narrow band clears it, and a departure
+from the narrow band that lasts 5 s still counts (a real move during a backoff). With `machdep.piano_camera_caf=0` the lens
+focuses once at each start or request and then stays; set to 1 again, the scene is judged against the lock as after a change.
+`machdep.piano_camera_af_state` (read only) gives the current or last rear stream's state, lens code, last and locked sharpness
+and luminance, and the counts of searches (full, short, escalated), changes, recoveries and held samples. macOS has no focus
+control for a camera extension (the CMIO extension API has no focus property; AVFoundation's focus modes come from the built-in
+camera pipeline), so applications see a fixed-focus device whose picture stays sharp; the sysctl and `piano-camera-grab --focus`
+are the controls. The method and its constants are the Ubuntu port's daemon (MIT); the
+TFE's own focus statistics are not used (their module layout is not documented). The first search starts when exposure has
+settled, at frame 15 at the earliest and frame 90 at the latest. `piano-camera-grab --focus DAC` holds the lens at a code,
+`--focus scan` returns it to autofocus, `--focus status` reads the actuator's state and code.
+
+With the same argument (off with `piano-camera-awb-neutral=0`) white balance uses only the nearly grey mid-tone samples
+(|Cb| + |Cr| at most a sixth of Y) when they are at least an eighth of the frame's mid-tones, so a large coloured object no
+longer pulls the gains; otherwise the whole frame as before.
+
+The front camera has no focus actuator (fixed focus: one actuator node in the device tree, on the rear sensor; Camera2 reports
+AF mode OFF only and a minimum focus distance of 0 for the front). Its part (off with `piano-camera-front-portrait=0`) is
+exposure for a face at arm's length: it is metered on the middle half of the width from 15 % to 75 % of the height alone
+(mean and highlight figures), so a window behind the person does not darken the face.
+
+| Line | Pass |
+|---|---|
+| `af: piano-camera-af=1 awb-neutral=1: rear continuous autofocus …` | at kext start |
+| `af: continuous autofocus on sensor=1 …` | at each rear stream start; `af: off for this stream: gt9764 unavailable …` = the rails/CCI gate refused (no lens write was made) |
+| `af sample sensor=1 scan=N n=K frame=F dac=D sharp=S state=… next=…` | the first three searches, one line a sample: `sharp` rises to a peak and falls as `dac` climbs |
+| `af lock sensor=1 scan=N dac=D sharp=S best=B floor=L samples=K frames=F flat=0` | `frames` at most 66 (2.2 s); `best` well above 1.6 x `floor`; `flat=1` = no peak found (featureless scene) |
+| `af change sensor=1 n=N frame=F reason=sharpness/luminance/both/dark/enabled …` | a scene change seen (the first 40 a stream; all with `piano-camera-live-diagnostics=1`) |
+| `af recovered sensor=1 …: as sharp as at the lock, no search` | a passing disturbance or a change of light: no lens move |
+| `af relock sensor=1 scan=N kind=local/full reason=… …` | only after the scene's distance changed; none while the tablet and scene are still |
+| `af escalate sensor=1 …` | a short search that found no peak went full |
+| `af caf=0/1 sensor=1 …` | `machdep.piano_camera_caf` changed during a stream |
+| `af stopped sensor=1 state=locked scans= locks= relocks= … gt9764=2 full= local= esc= changes= recovered= held= caf= backoff=` and `gt9764: stop dac=0` | at stream stop: the lens parked |
+
+Boot checks (console, `PianoCamera:` lines of one stream per camera):
+
+| Line | Pass |
+|---|---|
+| `pix: live streams take the Spectra pixel path` | at kext start; registry `piano-camera-pix` = 1 |
+| `checkpoint step=304 … pix gdsc=… pll-mode=… tfe=… bayer=… csid=…` | GDSC bit 31 set, PLL mode bit 31 (lock) and bit 0, the three branch words without bit 31 |
+| `pix: csidN HW_VERSION … tfeN HW_VERSION …` | both non-zero (the first read of these blocks on macOS) |
+| `checkpoint step=308 … pix csid-top=` / `step=309 … wm7=00000001 … wm8=00000001 demux=00000001` / `step=310 … ipp-cfg0=802b2260 ctrl=00000001` | as written |
+| `checkpoint step=320 … event=pix-first-done … after-us=` | within 1 s; `event=pix-timeout` instead is the failure, with the status words seen |
+| `pix frame … n=1..3 slot=0,1,2 … ymid=… uv0=…` | three different slots; luma bytes not all zero, chroma near 0x80 in a neutral scene |
+| `abi2 first NV12 … 1920x1080 stride=1920 bytes=3110400` | present |
+| `pix 3a … luma=… e=… g=… dgain=… wb-r=… wb-b=…` | luma moving to about 170 of 1023; gains inside 512–4096 |
+| `checkpoint step=330 … pix … frames=N sof=N no-slot=0 unarmed=0 … ipp-err=00000000` and `abi2 pix stopped … ok=1` | frames ≈ 30 × seconds; `abi2 live stopped … clean=1 guard=0 smmu=0` |
+| `abi2 pix FAILED at step …: the RAW path for the rest of this boot` | must be absent; when present the step and the checkpoint before it are the finding, and the next stream is RAW |
+
+Provider (`log show`, subsystem `com.unixnu.PianoCamera`): `camera source mode pix=1`, `camera mode … provider_pix=1 kext_pix=1`,
+`camera output … sent= sources= repeated=` with sources within 1 of sent per second at 30 fps, `camera stream stop … pix=1 …
+kernel_drops=0 … isp_avg_ns` (now the copy, expected below 2 ms).
+
+**First light (installed `combined7`, 2026-11-29, rear camera in Photo Booth).** `camera mode sensor=1 provider_pix=1 kext_pix=1 result=0 1920x1080 stride=1920 fps=30`; every `camera output` line had `sources` equal to `sent` (30 more each second), `repeated=0 dropped=0`, over 34 s; the kernel side `frames=1050 sof=1051 no-slot=0 unarmed=0 … ipp-err=00000000`, `abi2 pix stopped … ok=1` and `abi2 live stopped … clean=1 guard=0 smmu=0`. A webcam shot showed the live rear picture. The front camera on this path has not run yet.
+
 ### 5. Dependencies
 
 L1/L2: PianoA830 (its DRV-2 and GCC lock words, the shared votes' words), PianoPower's `SpmiObserver.h`, PianoKeyboard's `CmdDb.h`,
@@ -534,6 +718,16 @@ installs on our boot), PianoTorch (the photo flash, B12, built).
 | `piano-camera-cc`, `-mclkcc`, `-blocks`, `-qup`, `-spmi`, `-smmu` | 1 | 0 leaves that part of the survey out (`-cc=0` also refuses the rear on CCI0) |
 | `piano-camera-votes` | 1 | 0: level 2 votes no CAMCC domain (§4.2 after c1); level 3 always votes |
 | `piano-camera-ae` | 1 | level 3: the exposure loop for the scene (the front always, the rear without its colour bars; §4.3 "After cplan"); 0: the drivers' default controls only |
+| `piano-camera-ae-v2` | 1 | the finite-capture exposure loop's v2 rules: the EV cut is the clipped fraction (5–25 %, rounded up), damped ±20/25 % with per-reversal step halving (§4.3 "After cplan"). Default-on (governed 2026-12-02); `piano-camera-ae-v2=0` restores the legacy cut for rollback |
+| `piano-camera-ae-mains` | 50 | Live AE uses 10 ms shutter steps from the first full period. Set 0 to disable the grid for A/B testing. Live AE still meters highlights. |
+| `piano-camera-rear-focus` | 0 | 1 enables GT9764BA initialization and administrator focus control during a rear live stream on CCI0 master 1 |
+| `piano-camera-pix` | 0 | 1: live application streams take the Spectra pixel path (section 4.6): full CSID IPP → TFE → NV12 1920×1080 at the sensor's 30 fps; the registry property `piano-camera-pix` tells the CMIO provider. 0: the RAW path, unchanged. A pixel-path start that fails before its first frame turns it off for the rest of the boot |
+| `piano-camera-af` | 0 | 1 (with `piano-camera-pix=1`): continuous contrast autofocus of the rear lens on the pixel path and, unless `piano-camera-awb-neutral=0`, white balance from near-neutral samples (section 4.7). Nothing changes on the RAW path or the front camera |
+| `piano-camera-caf` | 1 | with `piano-camera-af=1`: 0 = the rear focuses once at each start or request and then stays (no continuous focus); the initial value of `machdep.piano_camera_caf` (registered with `piano-camera-af=1`, read every frame), next to `machdep.piano_camera_af_state` (section 4.7) |
+| `piano-camera-awb-neutral` | = `piano-camera-af` | 1: on the pixel path, balance only the nearly grey samples when they are at least an eighth of the mid-tones; 0: grey-world over the whole frame (step 1's rule) |
+| `piano-camera-front-portrait` | = `piano-camera-af` | 1: on the pixel path, the front camera's exposure is metered on a head-and-shoulders region alone (partial metering); 0: the centre-weighted whole frame (step 1's rule) |
+| `piano-camera-faststart` | 0 | 1: a live stream of the front (OV32D40, software I2C) writes its init and mode tables as sequential writes: a run of up to 16 registers at consecutive addresses in one transaction (870 writes in 204 transactions instead of 870; the driver's 24-bit exposure write already relies on the sensor's address auto-increment, as Linux's `CCI_REG24(0x3500)`), never across a delay, a command register (0x0100, 0x0103, 0x3208, 0x1001) or a 256-register page; then the last eight values of the mode's longest run (0x3808-0x380f) are read back one by one. A failed run or a value that does not read back sends the three tables again in single writes (`faststart sensor=2 FALLBACK …`), and the rest of the boot writes single. Given as 0 or 1 it also registers `machdep.piano_camera_faststart` (read at each start) for an A/B on one boot. The rear on CCI0 is unchanged. Line: `faststart sensor=2 tables writes=… runs=… verified=8 fallback=0 table-us=…` |
+| `piano-camera-pix-flip` | 3 | the rear sensor's orientation register on the pixel path (bit 0 hflip, bit 1 vflip; 3 = its 180° mount); the CFA order sent to the TFE follows it. A wrong-colour or mirrored rear picture is settled with this argument, not a new build |
 | `piano-camera-ae-target` | 160 | the loop's target mean above the black level (16..800) |
 | `piano-camera-ae-steps` | 8 | the loop's samples at most (1..8) |
 | `piano-camera-mmcx-floor` | 0x140 | the MMCX floor this client declares to the shared votes (the boot display's NOM_L1; never lower than another client's) |
@@ -541,6 +735,10 @@ installs on our boot), PianoTorch (the photo flash, B12, built).
 | `piano-camera-pattern` | 1 | level 3: the rear's colour bars (0x0600 = 2); 0: the scene |
 | `piano-camera-timeout-ms` | 3000 | level 3: the stream's hard bound from stream-on (500..10000) |
 | `piano-camera-gain` | 64 | level 3: the rear's analogue gain code (32 = 1×; 32..2048) |
+
+With rear focus enabled, open the rear preview and use `sudo piano-camera-grab --focus status` to check readiness.
+Use `--focus 0` through `--focus 1023` to queue a manual DAC code, or `--focus scan` for a one-shot contrast sweep.
+Wait for `ready` and the acknowledged DAC before saving a test frame. The optical endpoints and physical timing require tablet qualification.
 
 ### 7. Kernel collection
 

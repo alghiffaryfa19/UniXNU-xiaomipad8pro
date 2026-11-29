@@ -206,6 +206,15 @@ struct Board {
       if (events[i] == what) return long(i);
     return -1;
   }
+  // The pixel path (CameraPix.h): each sensor's full CSID and TFE, the TFE's power domain, PLL and clocks. The address update is
+  // modelled as a shadow (one armed target, consumed by the next frame; a frame without one is not written).
+  bool pixGdscStuck = false, pixPllNoLock = false, pixNoBufDone = false, pixCsidResetStuck = false, pixArmed = false, pixRupPending = false;
+  uint32_t pixArmedY = 0, pixArmedC = 0, pixActiveGain[3] = {68, 68, 68};   // the gains latched by the last register update (G, B, R)
+  unsigned pixFramesWritten = 0, pixFramesDropped = 0, pixRearmed = 0;
+  uint64_t pixNextFrameAt = 0;
+  uint32_t pixTint[2] = {1024, 1024};   // the scene's red and blue relative to green (Q10) as the sensor sees it
+  std::vector<uint32_t> pixTargets;     // the Y address (>> 8) of every frame written
+  uint8_t pixLast[3] = {};              // the last frame's Y, Cb, Cr
   uint64_t memPa = 0x880000000ull, tablePa = 0x8f0000000ull;
   std::vector<uint8_t> mem;
   std::vector<uint64_t> tableMem;
@@ -281,6 +290,14 @@ struct Board {
     r[kSmmu + 0x24] = 6u << 28 | 83;   // the tablet's (PianoVideo's survey: 128 pages, 83 banks)
     r[kSmmu + 0x28] = 2u << 4 | 1u << 12;
     r[kSmmu] = 0x002d0406;             // c1's SCR0 (USFCFG set: an unmatched stream faults)
+    // The pixel path's branches and sources off, its PLLs unconfigured.
+    for (const pix::TfeFacts &t : pix::kTfe) {
+      for (uint32_t o : t.branch) r[kCamCc + o] = 0x80000000u;
+      r[kCamCc + t.rcg] = 0x80000000u;
+      r[kCamCc + t.rcg + 4] = 0;
+      for (uint32_t o = 0; o <= 0x30; o += 4) r[kCamCc + t.pll + o] = 0;
+    }
+    r[kCamCc + pix::kCamnocRtTfeMain[2]] = 0x80000000u;
     // Level 3's other CAMCC branches, PLL0 off
     for (uint32_t o : {kCcCamnocNrtAxi, kCcCamnocRtIfeLite, kCcQdssDebugXo}) r[kCamCc + o] = 0x80000000u;
     for (uint32_t o = 0; o <= 0x30; o += 4) r[kCamCc + kCcPll0 + o] = 0;
@@ -332,8 +349,30 @@ struct Board {
   {
     for (const Block &b : kBlocks)
       if (inRange(pa, b.pa, 0x1000)) return true;
+    if (pixBlock(pa) >= 0) return true;
     return inRange(pa, kCci0, kCci0Bytes) || inRange(pa, kTfeLite0, kTfeLiteBytes) || inRange(pa, csiphyBase(1), kCsiphyBytes) ||
            inRange(pa, csiphyBase(4), kCsiphyBytes);
+  }
+  // 0/1: the full CSID of TFE 0/1; 2/3: TFE 0/1 itself; -1: neither.
+  int pixBlock(uint64_t pa) const
+  {
+    for (int n = 0; n < 2; ++n) {
+      if (inRange(pa, pix::kTfe[n].csid, pix::kCsidFullBytes)) return n;
+      if (inRange(pa, pix::kTfe[n].tfe, pix::kTfeFullBytes)) return 2 + n;
+    }
+    return -1;
+  }
+  bool pixGdscOn(unsigned n) const { return v(kCamCc + pix::kTfe[n].gdsc) & kGdscPwrOn; }
+  bool pixPllRunning(unsigned n) const
+  {
+    const uint64_t p = kCamCc + pix::kTfe[n].pll;
+    return (v(p) & kPllLockDet) && (v(p) & kPllOutctrl) && (v(p + kPllOpmode) & 1u) && (v(p + kTaycanUserCtl) & kPllOutputs) == kPllOutputs;
+  }
+  bool pixWmEnabled() const
+  {
+    for (const pix::TfeFacts &t : pix::kTfe)
+      if ((v(t.tfe + pix::wm(pix::kWmFdY)) | v(t.tfe + pix::wm(pix::kWmFdC))) & pix::kWmEnable) return true;
+    return false;
   }
   // Whether an access to pa would complete on the real bus: every block's register access with its block's clocks, its power
   // domain and the votes under them held.
@@ -345,6 +384,15 @@ struct Board {
     if (inRange(pa, kMclkCc, kMclkCcBytes) && !gccClockOn(v(kGcc + kGccMclkAhb))) return "the MCLK controller without its AHB";
     const bool camAhb = gccClockOn(v(kGcc + kGccCameraAhb)) && titan() && running(kCamCc + kCcCamTopAhb);
     if (inRange(pa, kCci0, kCci0Bytes) && !(camAhb && running(kCamCc + kCcCci0))) return "CCI0 unpowered or unclocked";
+    if (const int block = pixBlock(pa); block >= 0) {
+      const pix::TfeFacts &t = pix::kTfe[block & 1];
+      if (block < 2) return camAhb && running(kCamCc + pix::kCsidBranch) ? nullptr : "a full CSID unpowered or unclocked";
+      if (!(camAhb && pixGdscOn(block & 1) && running(kCamCc + t.branch[0]) && running(kCamCc + t.branch[2])))
+        return "a TFE without its power domain, main clock or fast AHB";
+      if (pa - t.tfe >= 0x6000 && !(running(kCamCc + t.branch[1]) && running(kCamCc + t.branch[3])))
+        return "a TFE image module without the Bayer clocks";
+      return nullptr;
+    }
     for (const Block &b : kBlocks)
       if (inRange(pa, b.pa, 0x1000) && !(camAhb && running(kCamCc + b.branch))) return "a CAMSS block unpowered or unclocked";
     if (inRange(pa, kTfeLite0, kTfeLiteBytes) && !(camAhb && running(kCamCc + kCcIfeLite) && running(kCamCc + kCcIfeLiteAhb)))
@@ -366,6 +414,10 @@ struct Board {
       return 0xffffffffu;
     }
     if (inRange(pa, kTlmm, 0x200000) && (pa & 0xfff) == 4) return ioValue(pa);
+    for (const pix::TfeFacts &t : pix::kTfe) {
+      if (pa == t.csid) return 0x90800000u;   // HW_VERSION
+      if (pa == t.tfe) return 0x90800001u;
+    }
     if (pa == kCci0 + cciReadData(kCciMaster)) {
       if (readFifo.empty()) return 0;
       const uint32_t w = readFifo.front();
@@ -429,7 +481,7 @@ struct Board {
     }
     return false;
   }
-  bool wmEnabled() const { return v(kTfeLite0 + kWm0 + kWmCfg) & kWmEnable; }
+  bool wmEnabled() const { return (v(kTfeLite0 + kWm0 + kWmCfg) & kWmEnable) || pixWmEnabled(); }
   bool cameraNocUp() const
   {
     return mm1On && (v(kGcc + kGccCameraHfAxi) & kCbcrEnable) && running(kCamCc + kCcCamnocRtAxi);
@@ -509,6 +561,44 @@ struct Board {
     }
     if (inRange(pa, kCci0, kCci0Bytes)) return cciWrite(uint32_t(pa - kCci0), value);
     if (inRange(pa, kCsidLite0, kCsidLiteBytes)) return csidWrite(uint32_t(pa - kCsidLite0), value);
+    if (const int block = pixBlock(pa); block >= 0) {
+      const pix::TfeFacts &t = pix::kTfe[block & 1];
+      if (block < 2) return pixCsidWrite(unsigned(block), uint32_t(pa - t.csid), value);
+      if ((pa == t.tfe + pix::wm(pix::kWmFdY) || pa == t.tfe + pix::wm(pix::kWmFdC)) && !(value & pix::kWmEnable) && (v(pa) & pix::kWmEnable))
+        events.push_back("pix wm off");
+      r[pa] = value;
+      return;
+    }
+    for (unsigned n = 0; n < 2; ++n) {
+      const pix::TfeFacts &t = pix::kTfe[n];
+      const uint64_t p = kCamCc + t.pll, g = kCamCc + t.gdsc;
+      if (pa == p || pa == p + kPllOpmode) {
+        r[pa] = value;
+        const uint32_t mode = v(p), op = v(p + kPllOpmode);
+        const bool lock = (mode & kPllResetN) && (op & 1u) && v(p + kTaycanL) == pix::kTfePllL && v(p + kTaycanAlpha) == pix::kTfePllAlpha &&
+                          v(p + kTaycanConfigCtl) == kPll0ConfigCtl && mxcVoted && !pixPllNoLock;
+        r[p] = (mode & ~kPllLockDet) | (lock ? kPllLockDet : 0);
+        return;
+      }
+      if (pa == g) {
+        const bool wasOn = pixGdscOn(n);
+        r[pa] = value;
+        if (!(value & kGdscCollapse) && titan() && !pixGdscStuck) {
+          r[pa] |= kGdscPwrOn;
+          r[pa + 4] = kGdscCfgUpDone;
+        } else {
+          if (wasOn) {
+            events.push_back("tfe gdsc off");
+            if (pixWmEnabled()) violations.push_back("a TFE's power domain collapsed with its write masters enabled");
+            if (running(kCamCc + t.branch[0])) violations.push_back("a TFE's power domain collapsed with its main clock running");
+            for (auto it = r.begin(); it != r.end();) it = inRange(it->first, t.tfe, pix::kTfeFullBytes) ? r.erase(it) : std::next(it);
+          }
+          r[pa] &= ~kGdscPwrOn;
+          r[pa + 4] = (value & kGdscCollapse) ? kGdscCfgDownDone : 0;
+        }
+        return;
+      }
+    }
     if (pa == kCamCc + kCcPll0 || pa == kCamCc + kCcPll0 + kPllOpmode) {
       r[pa] = value;
       const uint64_t p = kCamCc + kCcPll0;
@@ -558,7 +648,10 @@ struct Board {
       const unsigned src = rcgSource(v(pa + kRcgCfg));
       bool camcc = false;   // level 3's sources only (level 2's found-on-a-PLL slow AHB keeps its old model)
       for (const L3Rcg &l : kL3Rcgs) camcc = camcc || pa == kCamCc + (l.off ? l.off : kCcCsi1TimerRcg) || pa == kCamCc + kCcCsi4TimerRcg;
+      camcc = camcc || pa == kCamCc + pix::kCsidRcg;
       uint32_t x = (value & kRcgUpdate) && camcc && src >= 1 && src <= 3 && !pll0Running() ? value : value & ~kRcgUpdate;
+      for (unsigned n = 0; n < 2; ++n)   // a TFE source switched to its PLL's even output: only with that PLL running
+        if (pa == kCamCc + pix::kTfe[n].rcg && (value & kRcgUpdate) && src == 6 && !pixPllRunning(n)) x = value;
       if ((value & kRcgRootEn) && !(inRange(pa, kMclkCc, kMclkCcBytes) && src == 0 && !mclkXo())) x &= ~kRcgRootOff;
       else x |= kRcgRootOff;
       r[pa] = x;
@@ -580,8 +673,11 @@ struct Board {
       if (pa == kGcc + o) return true;
     for (const Reg &b : kCcBranches)
       if (pa == kCamCc + b.off) return true;
-    for (uint32_t o : {kCcCamnocNrtAxi, kCcCamnocRtIfeLite, kCcQdssDebugXo})
+    for (uint32_t o : {kCcCamnocNrtAxi, kCcCamnocRtIfeLite, kCcQdssDebugXo, pix::kCamnocRtTfeMain[2]})
       if (pa == kCamCc + o) return true;
+    for (const pix::TfeFacts &t : pix::kTfe)
+      for (uint32_t o : t.branch)
+        if (pa == kCamCc + o) return true;
     for (unsigned n = 0; n < kMclkCount; ++n)
       if (pa == kMclkCc + mclkBranch(n)) return true;
     return false;
@@ -590,6 +686,8 @@ struct Board {
   {
     for (const Reg &c : kCcRcgs)
       if (pa == kCamCc + c.off) return true;
+    for (const pix::TfeFacts &t : pix::kTfe)
+      if (pa == kCamCc + t.rcg) return true;
     for (unsigned n = 0; n < kMclkCount; ++n)
       if (pa == kMclkCc + mclkRcg(n)) return true;
     return false;
@@ -603,6 +701,18 @@ struct Board {
       return v(kMclkCc + kMclkPll) & kPllLockDet;
     for (unsigned n = 0; n < kMclkCount; ++n)   // an MCLK from the XO (and the MCLK PLL's reference): GCC's camera XO (the tablet's)
       if (pa == kMclkCc + mclkBranch(n) && !mclkXo()) return false;
+    // The pixel path's: a TFE's own branches only with its power domain on and their source running (its PLL's even output).
+    for (unsigned n = 0; n < 2; ++n) {
+      const pix::TfeFacts &t = pix::kTfe[n];
+      for (unsigned i = 0; i < pix::kTfeBranches; ++i) {
+        if (pa != kCamCc + t.branch[i]) continue;
+        if (!titan() || (i < 4 && !pixGdscOn(n))) return false;
+        if (i == 2 || i == 3) return true;   // the fast AHB branches: the shared AHB source
+        const unsigned src = rcgSource(v(kCamCc + t.rcg + kRcgCfg));
+        return src == 0 || (src == 6 && pixPllRunning(n));
+      }
+    }
+    if (pa == kCamCc + pix::kCamnocRtTfeMain[2]) return titan();
     // Level 3's branches: under TITAN_TOP, and only with their source running (a PLL0 output needs PLL0).
     if (inRange(pa, kCamCc, kCamCcBytes))
       if (const uint32_t rcg = rcgOfBranch(uint32_t(pa - kCamCc))) {
@@ -616,6 +726,7 @@ struct Board {
   {
     switch (off) {
     case kCcCsiphy1: case kCcCsiphy4: case kCcIfeLiteCphyRx: case kCcCsidCsiphyRx: return kCcCphyRxRcg;
+    case kCcCsid: return kCcCsidRcg;
     case kCcCsi1Timer: return kCcCsi1TimerRcg;
     case kCcCsi4Timer: return kCcCsi4TimerRcg;
     case kCcCamnocRtAxi: case kCcCamnocNrtAxi: return kCcCamnocRtAxiRcg;
@@ -645,12 +756,146 @@ struct Board {
     for (auto it = r.begin(); it != r.end();) {
       const uint64_t pa = it->first;
       const bool camss = inRange(pa, kCsidLite0, kCsidLiteBytes) || inRange(pa, kTfeLite0, kTfeLiteBytes) ||
-                         inRange(pa, csiphyBase(1), kCsiphyBytes) || inRange(pa, csiphyBase(4), kCsiphyBytes);
+                         inRange(pa, csiphyBase(1), kCsiphyBytes) || inRange(pa, csiphyBase(4), kCsiphyBytes) || pixBlock(pa) >= 0;
       it = camss ? r.erase(it) : std::next(it);
     }
     aupFifo.clear();
     rupPending = false;
     nextFrameAt = 0;
+    pixArmed = pixRupPending = false;
+    pixNextFrameAt = 0;
+  }
+  // ------------------------------------------------------------------------------------------- the pixel path's blocks
+  void pixCsidWrite(unsigned n, uint32_t off, uint32_t value)
+  {
+    const pix::TfeFacts &t = pix::kTfe[n];
+    const uint64_t c = t.csid;
+    switch (off) {
+    case pix::kCsidRstCmd:
+      events.push_back("pix csid reset");
+      if (!pixCsidResetStuck) r[c + pix::kCsidTopStatus] |= pix::kCsidTopRstDone;
+      pixArmed = pixRupPending = false;
+      return;
+    case pix::kCsidTopClear: r[c + pix::kCsidTopStatus] &= ~value; return;
+    case pix::kCsidBufClear: r[c + pix::kCsidBufStatus] &= ~value; return;
+    case pix::kCsidRxClear: r[c + pix::kCsidRxStatus] &= ~value; return;
+    case pix::kCsidIppClear: r[c + pix::kCsidIppStatus] &= ~value; return;
+    case pix::kCsidIrqCmd: return;
+    case pix::kCsidRupAupSet:
+      if (!(value & 1u)) return;
+      if (v(c + pix::kCsidAupCmd) & pix::kCsidRupAupIpp) {   // the write masters' addresses become the next frame's
+        if (pixArmed) ++pixRearmed;
+        pixArmed = true;
+        pixArmedY = v(t.tfe + pix::wm(pix::kWmFdY) + pix::kWmImageAddr);
+        pixArmedC = v(t.tfe + pix::wm(pix::kWmFdC) + pix::kWmImageAddr);
+        r[c + pix::kCsidAupCmd] = 0;
+      }
+      if (v(c + pix::kCsidRupCmd) & pix::kCsidRupAupIpp) {
+        pixRupPending = true;
+        r[c + pix::kCsidRupCmd] = 0;
+      }
+      return;
+    case pix::kCsidIppCtrl:
+      if (!(value & 1u) && (v(c + off) & 1u)) events.push_back("ipp stop");
+      r[c + off] = value;
+      return;
+    default: r[c + off] = value; return;
+    }
+  }
+  // The stream of TFE n: its sensor on, the PHY ready, the full CSID's RX and IPP port as the plan writes them (the CFA order the
+  // sensor sends with its orientation), every clock, the TFE's modules and both write masters on, the camera NoC up.
+  bool pixStreamReady(unsigned n) const
+  {
+    const pix::TfeFacts &t = pix::kTfe[n];
+    const bool rear = n == 0;
+    const unsigned phy = rear ? 1 : 4;
+    const Slave &sl = rear ? rearSlave : frontSlave;
+    auto it = sl.reg.find(0x0100);
+    const bool sensorOn = it != sl.reg.end() && (it->second & 1) && !sensorMute && sensorReady(rear) &&
+                          (!rear || rcgSource(v(kMclkCc + mclkRcg(1) + kRcgCfg)) == 3);
+    if (!titan() || !sensorOn || !pixGdscOn(n)) return false;
+    for (uint32_t o : t.branch)
+      if (!running(kCamCc + o)) return false;
+    if (!running(kCamCc + pix::kCsidBranch) || !running(kCamCc + pix::kCsidRxBranch) || !running(kCamCc + kCcCamnocRtAxi) ||
+        !(v(kGcc + kGccCameraHfAxi) & kCbcrEnable) || !mm1On || !phyReady(phy))
+      return false;
+    const unsigned flip = rear && sl.reg.count(0x0101) ? sl.reg.at(0x0101) & 3u : 0;
+    const uint32_t bayer = rear ? pix::kRearBayerByFlip[flip] : uint32_t(kPianoCameraBGGR);
+    const uint64_t c = t.csid, f = t.tfe;
+    if (v(c + pix::kCsidRxCfg0) != csidRxCfg0(4, phy) || v(c + pix::kCsidIppCfg0) != pix::ippCfg0(true) || v(c + pix::kCsidIppCtrl) != 1 ||
+        v(c + pix::kCsidIppPixStore) != 9 || v(c + pix::kCsidIppCamifFrameCfg) != pix::kIppCfa[bayer] << 24)
+      return false;
+    for (uint32_t o : {pix::kDemuxEn, pix::kWbEn, 0x7760u, pix::kCstEn, pix::kGlutEn})
+      if (v(f + o) != 1) return false;
+    return v(f + pix::wm(pix::kWmFdY)) == pix::kWmEnable && v(f + pix::wm(pix::kWmFdC)) == pix::kWmEnable;
+  }
+  void dmaFill(uint64_t bus, uint64_t bytes, uint8_t even, uint8_t odd)
+  {
+    while (bytes) {
+      const uint64_t page = bus & ~0xfffull, n = std::min<uint64_t>(bytes, page + 4096 - bus);
+      const uint64_t pa = smmuTranslate(page);
+      if (!pa || pa < memPa || pa + 4096 > memPa + mem.size()) {
+        ++smmuFaults;
+        if (pa) violations.push_back("a write master store outside the frame buffer");
+      } else {
+        for (uint64_t i = 0; i < n; ++i) mem[pa - memPa + (bus & 0xfff) + i] = ((bus + i) & 1) ? odd : even;
+      }
+      bus += n;
+      bytes -= n;
+    }
+  }
+  static uint8_t pixEncode(uint64_t linear)   // the tone curve the plan loads (the port's contrast), 10 bits in, 8 out
+  {
+    const uint32_t l = uint32_t(std::min<uint64_t>(linear, 1023)), seg = std::min(l / 16, 63u);
+    const uint32_t a = pix::tone(seg, pix::kDefaultContrast), b = pix::tone(seg + 1, pix::kDefaultContrast);
+    return uint8_t(std::min((a + (b - a) * (l - seg * 16) / 16) / 4, 255u));
+  }
+  // One NV12 frame of a flat scene into the armed slot: the scene under the sensor's controls of the frame before, the gains the
+  // last register update latched (white balance x digital gain), the tone curve, full-range BT.601.
+  void pixProduce(unsigned n)
+  {
+    const pix::TfeFacts &t = pix::kTfe[n];
+    const uint64_t c = t.csid;
+    const bool rear = n == 0;
+    r[c + pix::kCsidIppStatus] |= pix::kIppSof;
+    r[c + pix::kCsidTopStatus] |= pix::kCsidTopIpp;
+    if (pixRupPending) {
+      r[c + pix::kCsidIppStatus] |= pix::kIppRupDone;
+      pixRupPending = false;
+      pixActiveGain[0] = v(t.tfe + pix::kWbGainG);
+      pixActiveGain[1] = v(t.tfe + pix::kWbGainB);
+      pixActiveGain[2] = v(t.tfe + pix::kWbGainR);
+    }
+    const unsigned si = rear ? 0 : 1;
+    const uint64_t eg = sceneEgSet[si] ? sceneEg[si] : controlsEg(rear);
+    sceneEg[si] = controlsEg(rear);
+    sceneEgSet[si] = 1;
+    if (!pixArmed) {
+      ++pixFramesDropped;
+      return;
+    }
+    pixArmed = false;
+    const uint32_t cfg0 = v(t.tfe + pix::wm(pix::kWmFdY) + pix::kWmImageCfg0), width = cfg0 & 0xffffu, height = cfg0 >> 16;
+    const uint32_t stride = v(t.tfe + pix::wm(pix::kWmFdY) + pix::kWmImageCfg2);
+    const uint64_t raw = sceneBlack ? 0 : scene[si] ? std::min<uint64_t>(scene[si] * eg / 1000, 959) : 236;   // above black, 10 bits
+    const uint64_t green = raw * 1023 / 959;
+    const int G = pixEncode(green * pixActiveGain[0] / 68), B = pixEncode(green * pixTint[1] / 1024 * pixActiveGain[1] / 68),
+              R = pixEncode(green * pixTint[0] / 1024 * pixActiveGain[2] / 68);
+    const int Y = (306 * R + 601 * G + 117 * B) / 1024;
+    pixLast[0] = uint8_t(Y);
+    pixLast[1] = uint8_t(std::clamp(128 + (-173 * R - 339 * G + 512 * B) / 1024, 0, 255));
+    pixLast[2] = uint8_t(std::clamp(128 + (512 * R - 429 * G - 83 * B) / 1024, 0, 255));
+    cachedPage = ~0ull;
+    (void)width;
+    dmaFill(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, pixLast[0], pixLast[0]);
+    dmaFill(uint64_t(pixArmedC) << 8, uint64_t(stride) * (height / 2), pixLast[1], pixLast[2]);
+    pixTargets.push_back(pixArmedY);
+    r[c + pix::kCsidIppStatus] |= pix::kIppEof;
+    if (!pixNoBufDone) {
+      r[c + pix::kCsidBufStatus] |= pix::kCsidBufIppFd;
+      r[c + pix::kCsidTopStatus] |= pix::kCsidTopBufDone;
+    }
+    ++pixFramesWritten;
   }
   void csidWrite(uint32_t off, uint32_t value)
   {
@@ -804,6 +1049,16 @@ struct Board {
   }
   void tick()
   {
+    const int pixStream = pixStreamReady(0) ? 0 : pixStreamReady(1) ? 1 : -1;
+    if (pixStream < 0) {
+      pixNextFrameAt = 0;
+    } else {
+      if (!pixNextFrameAt) pixNextFrameAt = now + 33333;
+      while (now >= pixNextFrameAt) {
+        pixProduce(unsigned(pixStream));
+        pixNextFrameAt += 33333;
+      }
+    }
     if (!streamReady()) {
       nextFrameAt = 0;
       return;
@@ -1094,6 +1349,20 @@ struct TestOps {
     liveSequence = seq;
     liveSOF = sof;
     ++liveFrames;
+  }
+  // The pixel path's frames: the NV12 payload as the kernel would copy it out.
+  unsigned pixFrames = 0;
+  uint64_t pixMissing = 0;
+  std::function<void(const uint8_t *, const pix::Geometry &, const StreamResult &)> pixHook;
+  void livePix(const uint8_t *frame, const pix::Geometry &g, const StreamResult &result, uint64_t seq, uint64_t sof, uint64_t missing)
+  {
+    CHECK(seq > liveSequence && sof > liveSOF);
+    liveSequence = seq;
+    liveSOF = sof;
+    pixMissing += missing;
+    ++pixFrames;
+    ++liveFrames;
+    if (pixHook) pixHook(frame, g, result);
   }
   uint64_t nowUs() { return b.now; }
   void msleep(unsigned ms) { udelay(ms * 1000); }
@@ -2757,6 +3026,189 @@ static void testStartUnwind()
 // The plan (CameraPlan.h): the names parse to their images' arguments; on one board (c1's tablet) c3rp, c2fx, c3r, c3rs and c3f run
 // one after another, each from what the one before left (the SMMU words the release keeps, PLL0's configuration), each with its
 // power-down complete, the board as found after the last.
+// ------------------------------------------------------------------------------------------------ the pixel path
+static StreamOptions pixOptions()
+{
+  StreamOptions opt;
+  opt.live = true;
+  opt.pattern = false;
+  opt.pix = true;
+  return opt;
+}
+
+// The Spectra pixel path end to end on the model: clocks and power in the reference's order, the plan's words, five slots rotated
+// with the next one armed before the completed one is read, every sensor frame published (30 a second), exposure and white
+// balance metered on the output, everything off and returned at the end.
+static void testPixStream()
+{
+  for (const Sensor which : {Sensor::rear, Sensor::front}) {
+    const bool rear = which == Sensor::rear;
+    const unsigned si = rear ? 0 : 1;
+    L3Rig r;
+    r.ops.reserveDma();
+    r.b.scene[si] = rear ? 20 : 3;
+    r.b.pixTint[0] = 1536;   // a warm scene: red 1.5x, blue 0.7x of green before white balance
+    r.b.pixTint[1] = 717;
+    r.ops.liveLimit = 150;
+    unsigned checked = 0;
+    r.ops.pixHook = [&](const uint8_t *frame, const pix::Geometry &g, const StreamResult &) {
+      CHECK(g.outW == 1920 && g.outH == 1080 && g.stride == 1920 && g.frameBytes == 3110400);
+      // The whole frame is the model's last one: first and last luma, first and last chroma pair.
+      CHECK(frame[0] == r.b.pixLast[0] && frame[g.yBytes - 1] == r.b.pixLast[0]);
+      CHECK(frame[g.yBytes] == r.b.pixLast[1] && frame[g.yBytes + 1] == r.b.pixLast[2] && frame[g.frameBytes - 1] == r.b.pixLast[2]);
+      ++checked;
+    };
+    const uint64_t before = r.b.now;
+    const auto snapshot = l3Snapshot(r.b);
+    const StreamResult res = r.run(which, pixOptions());
+    for (auto &v : r.b.violations) std::printf("  violation: %s\n", v.c_str());
+    CHECK(res.ok && res.pix && res.cleanOff && res.bufferFreed && !r.ops.dmaReserve.busy() && res.refusedStores == 0);
+    CHECK(r.b.violations.empty() && r.b.smmuFaults == 0);
+    CHECK(res.csidFullVersion == 0x90800000u && res.tfeFullVersion == 0x90800001u && res.pixSlots == 5);
+    // Every sensor frame: none dropped for want of a target, none re-armed over, none missing between publications.
+    CHECK(r.ops.pixFrames == 150 && checked == 150 && r.ops.pixMissing == 0 && r.ops.liveSkips == 0);
+    CHECK(r.b.pixFramesDropped == 0 && r.b.pixRearmed == 0 && res.pixNoSlot == 0 && res.pixUnarmed == 0);
+    CHECK(res.sof >= 150 && res.bufDone >= 150 && res.bufDone <= 151);
+    // 150 frames in 5 s of stream (plus the power sequences): 30 a second, not 15.
+    CHECK(res.streamUs >= 148 * 33333ull && res.streamUs <= 152 * 33333ull && r.b.now > before);
+    if (res.streamUs > 152 * 33333ull || res.streamUs < 148 * 33333ull) std::printf("  pix stream %llu us for %u frames\n", (unsigned long long)res.streamUs, res.bufDone);
+    // The slots rotate: each frame lands in the slot after the previous one's, all five in use.
+    CHECK(r.b.pixTargets.size() >= 150);
+    const uint32_t slot = pix::frameSlotBytes(pix::Geometry{0, 0, 0, 0, 0, 0, 1920, 1080, 1920, 2073600, 1036800, 3110400}) >> 8;
+    for (size_t i = 1; i < r.b.pixTargets.size(); ++i) {
+      const uint32_t a = (r.b.pixTargets[i - 1] - r.b.pixTargets[0] % slot) / slot, b = (r.b.pixTargets[i] - r.b.pixTargets[0] % slot) / slot;
+      CHECK(b % 5 == (a + 1) % 5);
+    }
+    CHECK(r.b.pixTargets[0] == kIovaWindowBase >> 8);
+    // Exposure settles near the target on the linear scale, white balance near the inverse of the tint.
+    CHECK(res.aeCount >= 10 && res.aeVerdict != AeVerdict::failed && res.pixUpdates >= 2);
+    CHECK(res.pixRed > 1024 * 1024 / 1536 * 90 / 100 && res.pixRed < 1024 * 1024 / 1536 * 112 / 100);
+    CHECK(res.pixBlue > 1024 * 1024 / 717 * 90 / 100 && res.pixBlue < 1024 * 1024 / 717 * 112 / 100);
+    pix::Linear lin;
+    pix::linearTable(pix::kDefaultContrast, lin);
+    const unsigned luma = lin.of[r.b.pixLast[0]] * 959u / 1023u;
+    CHECK(luma >= 110 && luma <= 215);
+    if (!(luma >= 110 && luma <= 215)) std::printf("  pix luma %u (Y %u) e=%u g=%u dgain=%u\n", luma, r.b.pixLast[0], res.exposure, res.gain, res.pixDigital);
+    // The teardown: write masters, IPP, sensor, PHY, CSID reset; the TFE's domain collapsed after its clocks; CAMCC as found
+    // (the TFE's PLL keeps its configuration words in standby, as PLL0 does).
+    CHECK(r.b.lastEvent("pix wm off") >= 0 && r.b.lastEvent("pix wm off") < r.b.lastEvent("ipp stop"));
+    CHECK(r.b.lastEvent("ipp stop") < r.b.lastEvent("phy off") && r.b.lastEvent("phy off") < r.b.lastEvent("pix csid reset"));
+    CHECK(r.b.lastEvent("pix csid reset") < r.b.lastEvent("tfe gdsc off") && r.b.lastEvent("tfe gdsc off") < r.b.lastEvent("titan off"));
+    auto after = withoutKept(l3Snapshot(r.b), res, r.plan, r.b);
+    auto was = withoutKept(snapshot, res, r.plan, r.b);
+    for (const pix::TfeFacts &t : pix::kTfe)
+      for (uint32_t o = 0; o <= 0x30; o += 4) {
+        after.erase(kCamCc + t.pll + o);
+        was.erase(kCamCc + t.pll + o);
+      }
+    CHECK(same(was, after));
+    CHECK(!r.b.pixPllRunning(si) && !r.b.pixGdscOn(si) && !r.b.pixWmEnabled());
+    CHECK(r.ops.logIndex("abi2 live") >= 0 && r.ops.logIndex("pix frame sensor=") >= 0 && r.ops.logIndex("checkpoint step=330") >= 0);
+    // The rear streams both flips (its mount) with the Bayer order that goes with them; the front has no flip.
+    if (rear) CHECK(r.b.rearSlave.reg[0x0101] == 3);
+  }
+}
+
+// pix asked for but not applicable (a bounded probe, the colour bars), or not asked for: the RAW path, word for word.
+static void testPixNotApplied()
+{
+  L3Rig r;
+  r.ops.reserveDma();
+  r.ops.liveLimit = 3;
+  StreamOptions opt = pixOptions();
+  opt.pix = false;
+  const StreamResult raw = r.run(Sensor::front, opt);
+  CHECK(raw.ok && !raw.pix && r.ops.pixFrames == 0 && r.ops.liveFrames == 3 && r.b.pixFramesWritten == 0 && r.b.violations.empty());
+  CHECK(r.b.lastEvent("tfe gdsc off") < 0 && raw.csidFullVersion == 0);
+  L3Rig probe;
+  probe.ops.reserveDma();
+  opt.pix = true;
+  opt.liveDiagnostics = true;
+  opt.liveProbeFrames = 5;
+  const StreamResult bounded = probe.run(Sensor::front, opt);
+  CHECK(bounded.ok && !bounded.pix && bounded.bufDone == 5 && probe.b.pixFramesWritten == 0 && probe.b.violations.empty());
+  // The allowlist follows: the pixel path's words are writable only on a pixel-path stream, and only this sensor's blocks.
+  PowerOptions po;
+  po.camss = po.votes = true;
+  Session<TestOps> session(r.ops, po);
+  Stream<TestOps> off(r.ops, session, StreamOptions());
+  const uint64_t tfe0 = pix::kTfe[0].tfe, tfe1 = pix::kTfe[1].tfe, csid0 = pix::kTfe[0].csid, csid1 = pix::kTfe[1].csid;
+  CHECK(!off.writable(tfe0 + pix::wm(7)) && !off.writable(csid0 + pix::kCsidIppCfg0) && !off.writable(kCamCc + pix::kTfe[0].gdsc));
+  CHECK(!off.writable(kCamCc + pix::kTfe[0].pll) && !off.writable(kCamCc + pix::kTfe[0].rcg) && !off.writable(kCamCc + pix::kCsidRcg));
+  Stream<TestOps> on(r.ops, session, pixOptions());   // a stream not yet run is the rear's
+  CHECK(on.writable(tfe0 + pix::wm(7) + 4) && on.writable(tfe0 + pix::wm(8)) && on.writable(csid0 + pix::kCsidIppCfg0));
+  CHECK(on.writable(tfe0 + pix::kWbGainR) && on.writable(tfe0 + pix::kGlutDmiData) && on.writable(tfe0 + pix::kBusCgcOverride));
+  CHECK(on.writable(kCamCc + pix::kTfe[0].gdsc) && on.writable(kCamCc + pix::kTfe[0].pll + 0x10) && on.writable(kCamCc + pix::kTfe[0].rcg + 4));
+  CHECK(on.writable(kCamCc + pix::kCsidBranch) && on.writable(kCamCc + pix::kCamnocRtTfeMain[2]));
+  CHECK(!on.writable(tfe1 + pix::wm(7)) && !on.writable(csid1 + pix::kCsidIppCfg0) && !on.writable(kCamCc + pix::kTfe[1].gdsc));
+  CHECK(!on.writable(kCamCc + pix::kTfe[1].pll) && !on.writable(tfe0 + pix::wm(6)) && !on.writable(tfe0 + pix::wm(9)));
+  CHECK(!on.writable(tfe0 + 0x2000) && !on.writable(tfe0 + pix::kWbGainR + 1) && !on.writable(csid0 + pix::kCsidFullBytes));
+  CHECK(!on.writable(pix::kTfe[0].tfe + 0x10000) && !on.writable(kBlocks[2].pa));
+}
+
+// The fallback: a pixel-path start that cannot work ends clean (everything off, the DMA lease back) with its failure, and the
+// RAW path then streams on the same hardware. The kernel turns pix off for the rest of the boot on such a failure.
+static void testPixFallback()
+{
+  struct Case {
+    const char *name;
+    void (*inject)(Board &);
+    int step;
+    StreamFailure failure;
+  };
+  const Case cases[] = {
+    {"gdsc", [](Board &b) { b.pixGdscStuck = true; }, kStepL3Clocks, StreamFailure::branch},
+    {"pll", [](Board &b) { b.pixPllNoLock = true; }, kStepL3Pll, StreamFailure::pll},
+    {"csid reset", [](Board &b) { b.pixCsidResetStuck = true; }, kStepL3CsidReset, StreamFailure::csidReset},
+    {"no frame", [](Board &b) { b.pixNoBufDone = true; }, kStepL3Stream, StreamFailure::noFrame},
+  };
+  for (const Case &k : cases) {
+    L3Rig r;
+    r.ops.reserveDma();
+    r.b.scene[0] = 20;
+    k.inject(r.b);
+    r.ops.liveLimit = 5;
+    const StreamResult failed = r.run(Sensor::rear, pixOptions());
+    const bool resetStuck = k.failure == StreamFailure::csidReset;
+    if (!(failed.failedStep == -k.step && failed.failure == k.failure)) std::printf("  pix fallback %s: step %d\n", k.name, failed.failedStep);
+    CHECK(!failed.ok && failed.pix && failed.failedStep == -k.step && failed.failure == k.failure && r.ops.pixFrames == 0);
+    // (a failure before the frame memory's step never leased it)
+    CHECK(failed.cleanOff && (failed.bufferFreed || k.step < kStepL3Memory) && !r.ops.dmaReserve.busy());
+    if (!failed.cleanOff)
+      std::printf("  pix fallback %s: clean=%u freed=%u wmStopped=%u warnings=%u why=%s\n", k.name, failed.cleanOff, failed.bufferFreed,
+                  failed.wmStopped, failed.offWarnings, failed.why ? failed.why : "-");
+    for (auto &v : r.b.violations) std::printf("  violation (%s): %s\n", k.name, v.c_str());
+    CHECK(r.b.violations.empty() && r.b.smmuFaults == 0 && !r.b.pixWmEnabled() && !r.b.pixGdscOn(0) && !r.b.pixPllRunning(0));
+    (void)resetStuck;
+    // The same rig, the fault still present, pix off: the RAW path is untouched by it.
+    r.ops.liveFrames = 0;
+    r.ops.liveSequence = r.ops.liveSOF = 0;
+    StreamOptions raw = pixOptions();
+    raw.pix = false;
+    const StreamResult again = r.run(Sensor::rear, raw);
+    CHECK(again.ok && again.cleanOff && again.bufferFreed && r.ops.liveFrames == 5 && r.ops.pixFrames == 0 && r.b.violations.empty());
+  }
+  // A cancel in the middle of a pixel-path stream, and one before its first frame: clean both times, and a restart works.
+  L3Rig r;
+  r.ops.reserveDma();
+  r.b.scene[1] = 3;
+  for (const int step : {int(kStepL3Clocks), int(kStepL3Wm), int(kStepL3Csid), int(kStepL3Phy), 0}) {
+    r.ops.cancelStep = step;
+    r.ops.liveLimit = step ? 0 : 4;
+    r.ops.liveFrames = r.ops.pixFrames = 0;
+    r.ops.liveSequence = r.ops.liveSOF = 0;
+    r.ops.steps.clear();
+    const StreamResult res = r.run(Sensor::front, pixOptions());
+    for (auto &v : r.b.violations) std::printf("  violation (cancel %d): %s\n", step, v.c_str());
+    CHECK(res.cleanOff && (res.bufferFreed || (step && step < kStepL3Memory)) && !r.ops.dmaReserve.busy() && r.b.violations.empty() &&
+          !r.b.pixWmEnabled());
+    CHECK(step ? r.ops.pixFrames == 0 : (res.ok && r.ops.pixFrames == 4));
+    if (!res.cleanOff)
+      std::printf("  pix cancel %d: clean=%u freed=%u wmStopped=%u warnings=%u step=%d why=%s\n", step, res.cleanOff, res.bufferFreed,
+                  res.wmStopped, res.offWarnings, res.failedStep, res.why ? res.why : "-");
+  }
+}
+
 static void testPlan()
 {
   const Plan p = parsePlan("c3rp,c2f,c3r,c3rs,c3f");
@@ -2816,6 +3268,13 @@ static void testPlan()
 
 int main()
 {
+  if (std::getenv("PIANO_CAMERA_HOST_PIX_ONLY")) {   // the pixel path's stream tests alone (a quick loop while working on it)
+    testPixStream();
+    testPixNotApplied();
+    testPixFallback();
+    std::printf(failures ? "camera_host (pix only): %d check(s) FAILED\n" : "camera_host (pix only): all checks passed\n", failures);
+    return failures ? 1 : 0;
+  }
   testInvalidWindow();
   testUnsafeDiagnosticStop();
   testModeLayouts();
@@ -2847,6 +3306,9 @@ int main()
   testCameraSmmuFaultModeReadback();
   testReservedLiveDma();
   testLiveDmaFence();
+  testPixStream();
+  testPixNotApplied();
+  testPixFallback();
   testPlan();
   if (failures) {
     std::printf("camera_host: %d check(s) FAILED\n", failures);

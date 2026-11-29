@@ -60,4 +60,18 @@ Specifications only (no code, comment or table copied; facts in CameraHw.h with 
       sm8750.c (MM1's nodes), gcc-sm8750.c (the HF AXI branch's halt check, the kept-on list).
   the Ubuntu device repository (yzddmr6/xiaomipad-8pro-mainline; MIT): device/camera/source.json and piano-camerad.c (the rear's vflip
     for its mounting, the modes the daemon uses, the AE/AWB constants docs/drivers/camera.md cites for level 4): behaviour.
+  the pixel path (CameraPix.h, CameraStream.h's pix methods), from the same kernel at its later commit
+  51d28211803b96101b444a762da201166cac8187 (the port's "TFE 980 pixel path" and "csid-980: feed the IPP path" changes; GPL-2.0),
+  as a specification: camss-vfe-gen4.c (9213846876cc5781fd4c39f620aca135b6e24482b43c52035ae08602c66de7be: the full TFE's bus,
+    write masters 7/8 in line mode, the image modules' offsets, field layouts and fixed-point formats, the start order),
+    camss-csid-980.c (60fe184f0966c522cd563963c8f212942d5e3179024a9e1b1cc5b91e5f79c524: the full CSID's offsets, the IPP port, the
+    split address/register update with its SET, the interrupt bits), camss-vfe.c (3329301cb83e0d8c6c897c21022db222dced40bbe80150b85b40c28da0b1e02e:
+    the stream-on order, two pixels per TFE clock), camss.c (94125ae181a1c4726fe71445622e245b6a58a010142d4629fb684f2c2e68ca06:
+    the full TFE's and CSID's clock lists and rates), camcc-sm8750.c (as above: the TFE sources, PLL3/PLL4, branches, GDSCs).
+    The register words are computed here from those formats; the sRGB table is computed from the sRGB formula.
+  the Ubuntu device repository at 245995e0b19ebeb3ab0b063c4326ff36a543c5db (MIT): device/camera/piano-camerad.c
+    (8469fde210d029a08797eb6d38d8cd3060b8c9a8f00fe17f59f86fa738855ce2; author bluseliu50, with the port's modifications): the
+    routing (rear csiphy1/csid0/tfe0, front csiphy4/csid1/tfe1), the two camera matrices and the tone-curve contrast (values
+    copied), and the method of metering exposure and grey-world white balance on a sparse sample of the NV12 output (re-written
+    in integer arithmetic for the kernel, CameraPix.h meter/whiteBalance).
 Not read and not used for anything: any Qualcomm or Xiaomi binary, any Apple binary.

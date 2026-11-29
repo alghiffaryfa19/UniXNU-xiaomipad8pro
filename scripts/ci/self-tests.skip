@@ -2,6 +2,7 @@
 # Reason classes: ARGS (a checker called by a build with its inputs, not a standalone test), SUITE (run by another test),
 # INPUT (needs build output, a local checkout or a backup a runner does not have), HEADER (its header's build line names
 # generated inputs), KNOWN-FAIL (fails on main as of the commit named; an open item, to be fixed and taken off this list).
+package/PianoSensors/tests/sensors_extra_host.cpp      # SUITE: package/PianoSensors/tests/run-host-tests.py --only extra (ASan/UBSan)
 firmware/selector/test/test-selector-bin.py            # ARGS: checks a built selector (OBJ BIN), called by firmware/selector/Makefile
 tooling/switch/test-pack-selector.py                   # ARGS: takes the selector binary built by tooling/switch/run-tests.sh
 tooling/switch/test-bootflag-sh.sh                     # SUITE: tooling/switch/run-tests.sh
@@ -14,6 +15,7 @@ package/PianoAudio/tests/audioreach_host.c             # SUITE: package/PianoAud
 package/PianoAudio/tests/control_host.c                # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/dsplink_host.c                # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/duplex_schedule_host.c        # SUITE: package/PianoAudio/tests/run-audio-host.sh
+package/PianoAudio/tests/duplex_cold_open_host.c       # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/fs19xx_host.c                 # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/gpr_host.c                    # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/level_dictionary_host.cpp     # SUITE: package/PianoAudio/tests/run-audio-host.sh
@@ -30,12 +32,47 @@ package/PianoAudio/tests/timing_host.c                 # SUITE: package/PianoAud
 package/PianoAudio/tests/va_host.c                     # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoBluetooth/tests/firmware_host.c           # SUITE: package/PianoBluetooth/tests/run-firmware-host.py prepares the host headers
 package/PianoCamera/tests/camera_host.cpp              # SUITE: package/PianoCamera/tests/run-camera-host.sh
+package/PianoCamera/tests/camera_isp_contract_host.cpp # SUITE: package/PianoCamera/tests/run-camera-host.sh
+package/PianoCamera/tests/camera_pix_host.cpp          # SUITE: package/PianoCamera/tests/run-camera-host.sh
 package/PianoDp/tests/dp_host.cpp                      # SUITE: package/PianoDp/tests/run-dp-host.sh
 package/PianoDp/tests/dp_d0_host.cpp                   # SUITE: package/PianoDp/tests/run-dp-host.sh generates the PHY header
+package/PianoDp/tests/dp_d6_handoff_host.cpp           # SUITE: package/PianoDp/tests/run-dp-host.sh generates the PHY header and links PianoPower's portable PAN code
+package/PianoDp/tests/dp_edid_aux_stress_host.cpp       # SUITE: package/PianoDp/tests/run-dp-host.sh generates the PHY header
+package/PianoDp/tests/dp_aux_combo_phy_host.cpp         # SUITE: package/PianoDp/tests/run-dp-host.sh generates the PHY header and links the register engine
+package/PianoPower/tests/battery_health_host.cpp      # SUITE: package/PianoPower/tests/run-battery-health-host.sh (CoreFoundation, ASan/UBSan)
+package/PianoPower/tests/battery_host.cpp             # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/contract_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/contract_init_host.cpp       # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/contract_link_host.cpp       # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/cp_driver_host.cpp          # SUITE: package/PianoPower/tests/run-charge-host.sh
+package/PianoPower/tests/cp_mca_host.cpp             # SUITE: package/PianoPower/tests/run-charge-host.sh
+package/PianoPower/tests/cp_session_host.cpp         # SUITE: package/PianoPower/tests/run-charge-host.sh
+package/PianoPower/tests/cp_sim_host.cpp             # SUITE: package/PianoPower/tests/run-charge-host.sh
+package/PianoPower/tests/log_quiet_host.cpp          # SUITE: package/PianoPower/tests/run-charge-host.sh
+package/PianoPower/tests/fastcharge_host.cpp         # SUITE: package/PianoPower/tests/run-charge-host.sh
+package/PianoPower/tests/glink_return_host.c         # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/observe_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/pdo_firmware_host.cpp       # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/platform_host.c             # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/policy_host.cpp              # SUITE: package/PianoPower/tests/run-charge-host.sh
+package/PianoPower/tests/pon_history_host.cpp        # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/port_events_host.cpp        # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/rsc_irq_handoff_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/rsc_irq_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/ports_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/power_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/trace_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/ubuntu_charge_host.cpp      # SUITE: package/PianoPower/tests/run-charge-host.sh
+package/PianoPower/tests/usbc_host.cpp               # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoVideo/tests/bringup_host.cpp              # SUITE: package/PianoVideo/tests/run-bringup-host.sh
+package/PianoVideo/tests/enc_hevc_host.cpp             # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/enc_host.cpp                  # SUITE: package/PianoVideo/tests/run-bringup-host.sh
+package/PianoVideo/tests/hevc_random_access_host.cpp   # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
+package/PianoVideo/tests/main8_4k_contract_host.cpp     # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/video_vt_cancel_e1_handoff_host.cpp # SUITE: package/PianoVideo/tests/run-bringup-host.sh
+package/PianoVideo/tests/vt_encode_e2_contract_host.cpp # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
+package/PianoVideo/tests/vt_encode_g2_lease_host.cpp # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
+package/PianoVideo/tests/vt_encode_host.cpp            # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/common/tests/firmware_host.c                   # SUITE: package/common/tests/run-firmware-tests.py generates the pins and volume
 package/common/tests/irq_host.cpp                      # SUITE: package/common/tests/run.sh
 package/common/tests/shared_addon_host.c               # SUITE: package/common/tests/run-firmware-tests.py generates the shared addon
@@ -46,11 +83,10 @@ package/include/tests/scm_lock_host.cpp                # SUITE: package/include/
 package/include/tests/spmi_lock_host.cpp               # SUITE: package/include/tests/run.sh
 package/include/tests/wcn_rails_host.cpp               # SUITE: package/include/tests/run.sh
 tooling/persist/test-data-store.py                     # INPUT: imports the UniXNU checkout's unixnu.bootimg (fetch-pins.py UniXNU)
-tooling/persist/test-persist.py                        # INPUT: reads the maintainer's partition-table backup
 tooling/persist/test-switch-pair.py                    # INPUT: reads the maintainer's partition-table backup
 tooling/persist/test-window-capture.py                 # INPUT: the replay reads local partition-table and boot partition fixtures
 tooling/k27/run-a830-host-tests.py                     # SUITE: scripts/ci/adreno830-host.py runs the shared suite; macOS, board, timing and stock firmware checks run locally
+tooling/k27/test-arm64-nojop-unwind.py                 # INPUT: takes a local read-only XNU tree with 0045 applied, before 0078
 package/PianoA830/adreno830/tests/test_tier_boalloc.cpp # SUITE: package/PianoA830/adreno830/tests/run-host-tests.py
 tooling/metal/turnip-a830/test-cache-fallback-host.sh   # ARGS: needs a built NativeAdrenoMetal.bundle argument (run by hand after tooling/metal/build-turnip-a830.sh)
 tooling/metal/turnip-a830/test-family-host.sh           # ARGS: needs a built NativeAdrenoMetal.bundle argument (run by hand after tooling/metal/build-turnip-a830.sh)
-package/PianoPower/tests/battery_health_host.cpp      # SUITE: package/PianoPower/tests/run-battery-health-host.sh (CoreFoundation, ASan/UBSan)

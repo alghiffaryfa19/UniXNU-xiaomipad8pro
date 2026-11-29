@@ -15,6 +15,107 @@ static const Write *find(const Write *w, unsigned n, uint32_t off, unsigned nth 
   return nullptr;
 }
 
+// The stream's own parts (CameraStream.h's pixel path uses them as they are): facts, slot rotation, metering, white balance.
+static void streamParts()
+{
+  // ---- the stream's facts: both sensors' blocks and clocks, the CFA order per orientation.
+  assert(kTfe[0].csid == 0x0ad27000 && kTfe[0].tfe == 0x0ac86000 && kTfe[1].csid == 0x0ad2a000 && kTfe[1].tfe == 0x0ac96000);
+  assert(kTfe[0].pll == 0x3000 && kTfe[1].pll == 0x4000 && kTfe[0].rcg == 0x11018 && kTfe[1].rcg == 0x11098);
+  assert(kTfe[0].branch[4] == kCamnocRtTfeMain[0] && kTfe[1].branch[4] == kCamnocRtTfeMain[1]);
+  assert((kTfePllL & 0xffff) == 0x25 && kTfeRcgCfg == 0x601);
+  // 19.2 MHz x (0x25 + 0x8777 / 65536) / 2 = 360.28 MHz, the reference's first TFE rate.
+  const uint64_t tfeHz = 19200000ull * ((0x25ull << 16) + kTfePllAlpha) >> 17;
+  assert(tfeHz > 360270000 && tfeHz < 360290000);
+  assert(kIppCfa[kRearBayerByFlip[0]] == 1 && kIppCfa[kRearBayerByFlip[3]] == 3 && kRearBayerByFlip[3] == 2);
+
+  // ---- slot rotation: one armed at a time, round robin, never a held slot, re-arm possible while the last frame is held.
+  Slots slots;
+  slots.reset(5);
+  assert(slots.count() == 5 && slots.armed() == Slots::kNone && slots.complete() == Slots::kNone);
+  assert(slots.arm() == 0 && slots.arm() == Slots::kNone && slots.armed() == 0);
+  unsigned previous = Slots::kNone;
+  for (unsigned i = 0; i < 23; ++i) {
+    const unsigned done = slots.complete();          // BUF_DONE
+    assert(done == i % 5 && slots.held(done) && slots.armed() == Slots::kNone);
+    const unsigned next = slots.arm();               // the next target at once, the completed one still held
+    assert(next == (i + 1) % 5 && next != done && !slots.held(next));
+    if (previous != Slots::kNone) assert(!slots.held(previous));
+    slots.release(done);                             // after the copy
+    previous = done;
+  }
+  // A slow reader: with every other slot held, arming skips them; with all held nothing can be armed.
+  slots.reset(3);
+  assert(slots.arm() == 0 && slots.complete() == 0 && slots.arm() == 1 && slots.complete() == 1);
+  assert(slots.arm() == 2 && slots.complete() == 2 && slots.arm() == Slots::kNone);
+  slots.release(1);
+  assert(slots.arm() == 1 && slots.complete() == 1);
+  slots.release(7);                                  // out of range: ignored
+  slots.reset(99);
+  assert(slots.count() == Slots::kMax);
+
+  // ---- the tone curve's inverse and the meter.
+  static Linear lin;
+  linearTable(0, lin);
+  assert(lin.of[0] == 0 && lin.of[255] >= 1000 && lin.of[255] <= 1023);
+  for (unsigned v = 1; v < 256; ++v) assert(lin.of[v] >= lin.of[v - 1]);
+  // 18 % grey is sRGB 118: about 184 of 1023.
+  assert(lin.of[118] >= 170 && lin.of[118] <= 200);
+  static Linear contrast;
+  linearTable(kDefaultContrast, contrast);
+  for (unsigned v = 1; v < 256; ++v) assert(contrast.of[v] >= contrast.of[v - 1]);
+  for (unsigned i = 0; i <= 64; i += 8) {             // the inverse undoes the curve the plan loads, within a segment
+    const unsigned encoded = tone(i, kDefaultContrast) * 255 / 1023, back = contrast.of[encoded];
+    assert(back + 20 >= i * 16 && back <= i * 16 + 20);
+  }
+  enum { w = 1920, h = 1080 };
+  static uint8_t y[w * h], uv[w * h / 2];
+  const auto fill = [&](uint8_t Y, uint8_t U, uint8_t V) {
+    memset(y, Y, sizeof y);
+    for (unsigned i = 0; i < sizeof uv; i += 2) {
+      uv[i] = U;
+      uv[i + 1] = V;
+    }
+  };
+  Meter m;
+  fill(118, 128, 128);
+  meter(y, uv, w, w, h, lin, m);
+  assert(m.samples > 1500 && m.linearMean == lin.of[118] && m.brightPermille == 0 && m.rgbSamples == m.samples);
+  assert(m.r == m.g && m.g == m.b && m.p99 >= lin.of[118] && m.p99 < lin.of[118] + 16u);
+  Controls c;
+  assert(!whiteBalance(m, c) && c.redGain == kGainUnity && c.blueGain == kGainUnity);   // neutral: no change
+  fill(255, 128, 128);
+  meter(y, uv, w, w, h, lin, m);
+  assert(m.brightPermille == 1000 && m.rgbSamples == 0 && !whiteBalance(m, c));          // clipped: no colour evidence
+  meter(nullptr, uv, w, w, h, lin, m);
+  assert(m.samples == 0);
+  // A warm cast (red up, blue down): the gains move the other way, bounded per step, and settle when repeated on a scene whose
+  // cast shrinks with them.
+  fill(118, 110, 150);
+  meter(y, uv, w, w, h, lin, m);
+  assert(m.r > m.g && m.b < m.g);
+  c = Controls{};
+  assert(whiteBalance(m, c) && c.redGain < kGainUnity && c.redGain >= kGainUnity * 9 / 10 && c.blueGain > kGainUnity &&
+         c.blueGain <= kGainUnity * 11 / 10);
+  double red = 1.5, blue = 0.7;                       // the scene's cast as the sensor sees it
+  c = Controls{};
+  for (unsigned i = 0; i < 60; ++i) {
+    Meter s;
+    s.rgbSamples = 1000;
+    s.g = 100000;
+    s.r = uint64_t(100000 * red * c.redGain / kGainUnity);
+    s.b = uint64_t(100000 * blue * c.blueGain / kGainUnity);
+    whiteBalance(s, c);
+  }
+  assert(c.redGain > 1024 / 1.5 * 0.97 && c.redGain < 1024 / 1.5 * 1.03 && c.blueGain > 1024 / 0.7 * 0.97 && c.blueGain < 1024 / 0.7 * 1.03);
+  Meter extreme;
+  extreme.rgbSamples = 1000;
+  extreme.g = 1000000;
+  extreme.r = extreme.b = 1;
+  c = Controls{};
+  for (unsigned i = 0; i < 200; ++i) whiteBalance(extreme, c);
+  assert(c.redGain == 4 * kGainUnity && c.blueGain == 4 * kGainUnity);                   // bounded at 4x
+}
+
 int main()
 {
   Geometry rear, front, g;
@@ -119,6 +220,7 @@ int main()
   // Y row: R 306*1732 + 601*-230 + 117*-93 = 380881 -> 372; G 306*-667 + 601*1337 + 117*-989 = 483722 -> 472;
   // B 306*-40 + 601*-82 + 117*2106 = 184880 -> 181 (each / 1024, rounded).
   assert(find(u, kUpdateWrites, 0x6d68)->val == (181u << 16 | 472u) && find(u, kUpdateWrites, 0x6d6c)->val == 372);
+  streamParts();
   puts("camera_pix_host: OK");
   return 0;
 }

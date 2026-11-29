@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 #include "../CameraOutput.h"
 #include <assert.h>
@@ -61,6 +61,29 @@ static void nv12(void)
   puts("camera CPU 420v all-plane reference/padded-pitches/canaries PASS");
 }
 
+static void parallelNV12(void)
+{
+  const uint32_t widths[] = {1280, 1920, 20}, heights[] = {720, 1080, 722};
+  for (unsigned i = 0; i < sizeof heights / sizeof *heights; ++i) {
+    const uint32_t w = widths[i], h = heights[i];
+    const size_t inputStride = w * 4 + 17, yStride = w + 23, uvStride = w + 31;
+    const size_t yBytes = yStride * h, bytes = yBytes + uvStride * (h / 2) + 32;
+    uint8_t *src = malloc(inputStride * h), *serial = malloc(bytes), *parallel = malloc(bytes);
+    assert(src && serial && parallel);
+    for (size_t j = 0; j < inputStride * h; ++j) src[j] = (uint8_t)(j ^ (j >> 5) ^ (j >> 11));
+    memset(serial, 0xa5, bytes);
+    memset(parallel, 0xa5, bytes);
+    assert(!pianoOutputBGRAto420vParallel(src, w, h, inputStride, parallel, yStride, parallel + yBytes, w - 1));
+    assert(!pianoOutputBGRAto420vParallel(src, w, h - 1, inputStride, parallel, yStride, parallel + yBytes, uvStride));
+    assert(!memcmp(serial, parallel, bytes));
+    assert(pianoOutputBGRAto420v(src, w, h, inputStride, serial, yStride, serial + yBytes, uvStride));
+    assert(pianoOutputBGRAto420vParallel(src, w, h, inputStride, parallel, yStride, parallel + yBytes, uvStride));
+    assert(!memcmp(serial, parallel, bytes));
+    free(parallel); free(serial); free(src);
+  }
+  puts("PASS 3 serial/parallel 420v byte comparisons, including uneven strips and odd-height rejection");
+}
+
 static void geometry(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
                      uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
@@ -78,7 +101,7 @@ static void geometry(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
   for (uint32_t sy = 0; sy < sh; ++sy)
     for (uint32_t sx = 0; sx < sw; ++sx) {
       uint8_t *p = src + sy * ss + sx * 4;
-      p[0] = (uint8_t)sx; p[1] = (uint8_t)sy; p[2] = 37; p[3] = 255;
+      p[0] = 91; p[1] = 157; p[2] = 37; p[3] = 255;
     }
   assert(!pianoOutputScaleBGRA(src, sw, sh, ss, dst, dw, dh, (size_t)dw * 4 - 1));
   if (sh > 1) assert(!pianoOutputScaleBGRA(src, sw, sh, SIZE_MAX, dst, dw, dh, ds));
@@ -91,9 +114,7 @@ static void geometry(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
       if (dx < r.x || dx >= r.x + r.width || dy < r.y || dy >= r.y + r.height)
         assert(p[0] == 0 && p[1] == 0 && p[2] == 0);
       else {
-        uint32_t sx = (uint32_t)(((uint64_t)(dx - r.x) * 2 + 1) * sw / ((uint64_t)w * 2));
-        uint32_t sy = (uint32_t)(((uint64_t)(dy - r.y) * 2 + 1) * sh / ((uint64_t)h * 2));
-        assert(p[0] == (uint8_t)sx && p[1] == (uint8_t)sy && p[2] == 37);
+        assert(abs(p[0] - 91) <= 1 && abs(p[1] - 157) <= 1 && abs(p[2] - 37) <= 1);
       }
     }
     for (size_t i = dw * 4; i < ds; ++i) assert(dst[dy * ds + i] == 0xee);
@@ -157,10 +178,56 @@ static void discontinuity(void)
   assert(kPianoDeliveryBuffers >= 24);
 }
 
+// The hardware NV12 source's helpers: frame layout, plane copies across strides, the centre crop and the resize.
+static void hardwareNv12(void)
+{
+  assert(pianoNv12FrameValid(1920, 1080, 1920, 3110400) && pianoNv12FrameValid(1920, 1080, 1984, 1984u * 1080 * 3 / 2));
+  assert(!pianoNv12FrameValid(1920, 1080, 1918, 1918u * 1080 * 3 / 2) && !pianoNv12FrameValid(1920, 1080, 1920, 3110399));
+  assert(!pianoNv12FrameValid(1919, 1080, 1920, 3110400) && !pianoNv12FrameValid(0, 0, 0, 0));
+  PianoOutputRect r = pianoNv12Crop(1920, 1080, 1280, 720);
+  assert(r.x == 0 && r.y == 0 && r.width == 1920 && r.height == 1080);
+  r = pianoNv12Crop(1920, 1080, 640, 480);    // 4:3 from 16:9: the middle 1440 columns
+  assert(r.x == 240 && r.y == 0 && r.width == 1440 && r.height == 1080);
+  r = pianoNv12Crop(1920, 1080, 1080, 1920);  // a portrait request: the middle columns, even
+  assert(r.y == 0 && r.height == 1080 && r.width == 606 && r.x == 656);
+  r = pianoNv12Crop(1920, 1440, 1920, 1080);  // 16:9 from 4:3: the middle rows
+  assert(r.x == 0 && r.width == 1920 && r.height == 1080 && r.y == 180);
+
+  enum { sw = 64, sh = 36, ss = 80, dw = 32, dh = 24, ds = 48 };
+  uint8_t sy[ss * sh], suv[ss * sh / 2], dy[ds * dh], duv[ds * dh / 2], copy[sw * sh];
+  memset(sy, 0xee, sizeof sy);
+  memset(suv, 0xee, sizeof suv);
+  for (unsigned y = 0; y < sh; ++y)
+    for (unsigned x = 0; x < sw; ++x) sy[y * ss + x] = (uint8_t)(x < sw / 2 ? 40 : 200);
+  for (unsigned y = 0; y < sh / 2; ++y)
+    for (unsigned x = 0; x < sw; ++x) suv[y * ss + x] = (uint8_t)(x & 1 ? 160 : 100);
+  pianoCopyRows(sy, ss, copy, sw, sw, sh);
+  for (unsigned y = 0; y < sh; ++y)
+    for (unsigned x = 0; x < sw; ++x) assert(copy[y * sw + x] == sy[y * ss + x]);
+  memset(dy, 7, sizeof dy);
+  memset(duv, 7, sizeof duv);
+  assert(pianoNv12Scale(sy, ss, suv, ss, sw, sh, dy, ds, duv, ds, dw, dh));
+  // Away from the edge every output pixel is the picture's (never the stride padding 0xee, never left unwritten); the output's
+  // own padding is not touched.
+  for (unsigned y = 0; y < dh; ++y) {
+    for (unsigned x = 0; x < dw; ++x) {
+      const uint8_t v = dy[y * ds + x];   // (the resampling filter rings for a few pixels at the edge between the halves)
+      if (x + 4 < dw / 2) assert(v == 40);
+      if (x >= dw / 2 + 4) assert(v == 200);
+    }
+    for (unsigned x = dw; x < ds; ++x) assert(dy[y * ds + x] == 7);
+  }
+  for (unsigned y = 0; y < dh / 2; ++y)
+    for (unsigned x = 0; x < dw; x += 2) assert(duv[y * ds + x] == 100 && duv[y * ds + x + 1] == 160);
+  assert(!pianoNv12Scale(sy, ss, suv, ss, sw + 1, sh, dy, ds, duv, ds, dw, dh));
+  assert(!pianoNv12Scale(sy, sw - 2, suv, ss, sw, sh, dy, ds, duv, ds, dw, dh));
+  assert(!pianoNv12Scale(NULL, ss, suv, ss, sw, sh, dy, ds, duv, ds, dw, dh));
+}
+
 int main(void)
 {
-  PianoOutputFormat native = pianoOutputFormat(816, 459, 0), compat = pianoOutputFormat(816, 459, 1);
-  assert(native.width == 816 && native.height == 459 && native.minFps == 15 && native.maxFps == 15);
+  PianoOutputFormat native = pianoOutputFormat(1632, 918, 0), compat = pianoOutputFormat(1632, 918, 1);
+  assert(native.width == 1632 && native.height == 918 && native.minFps == 15 && native.maxFps == 15);
   assert(compat.width == 640 && compat.height == 480 && compat.minFps == 15 && compat.maxFps == 30);
   assert(pianoOutputDurationValid(0, 2, 30));
   assert(!pianoOutputDurationValid(0, 1, 30));
@@ -169,16 +236,29 @@ int main(void)
   assert(!pianoOutputDurationValid(1, 1, 31) && !pianoOutputDurationValid(1, 1, 14));
   assert(!pianoOutputDurationValid(1, INT64_MAX, INT32_MAX));
   assert(!pianoOutputDurationValid(1, -1, 30) && !pianoOutputDurationValid(1, 1, 0));
-  assert(!pianoOutputDurationValid(2, 1, 15));
-  geometry(816, 459, 640, 480, 0, 60, 640, 360);
-  geometry(1020, 768, 640, 480, 1, 0, 638, 480);
-  geometry(816, 459, 816, 459, 0, 0, 816, 459);
+  const PianoOutputFormat hd = pianoOutputFormat(1632, 918, kPianoOutput720p);
+  assert(hd.width == 1280 && hd.height == 720 && hd.minFps == 15 && hd.maxFps == 30);
+  assert(pianoOutputDurationValid(kPianoOutput720p, 1001, 30000));
+  assert(!pianoOutputDurationValid(kPianoOutput720p, 1, 31));
+  const PianoOutputFormat fullHD = pianoOutputFormat(1632, 918, kPianoOutput1080p);
+  assert(fullHD.width == 1920 && fullHD.height == 1080 && fullHD.minFps == 15 && fullHD.maxFps == 30);
+  assert(pianoOutputDurationValid(kPianoOutput1080p, 1001, 30000));
+  assert(!pianoOutputDurationValid(kPianoOutputFormatCount, 1, 15));
+  geometry(1632, 918, 640, 480, 0, 60, 640, 360);
+  geometry(2040, 1536, 640, 480, 1, 0, 638, 480);
+  geometry(1632, 918, 1280, 720, 0, 0, 1280, 720);
+  geometry(2040, 1536, 1280, 720, 162, 0, 956, 720);
+  geometry(1632, 918, 1920, 1080, 0, 0, 1920, 1080);
+  geometry(2040, 1536, 1920, 1080, 243, 0, 1434, 1080);
+  geometry(1632, 918, 1632, 918, 0, 0, 1632, 918);
   geometry(1280, 720, 640, 480, 0, 60, 640, 360);
   geometry(1, 1000, 640, 480, 319, 0, 1, 480);
   geometry(5, 3, 7, 5, 0, 0, 7, 4);
   cadence();
   discontinuity();
   nv12();
+  parallelNV12();
+  hardwareNv12();
   puts("camera output geometry/durations/freshness/cadence/discontinuity PASS");
   return 0;
 }

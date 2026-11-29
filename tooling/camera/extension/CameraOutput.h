@@ -108,6 +108,50 @@ static inline int pianoOutputScaleBGRA(const uint8_t *src, uint32_t sw, uint32_t
   return 1;
 }
 
+// ---- NV12 from the hardware ISP (the kext's pixel path: PianoCameraABI.h kPianoCameraNV12). The frame is already demosaiced,
+// colour corrected and scaled; the provider only copies it into an IOSurface, or resizes it for the smaller formats.
+enum { kPianoPixWidth = 1920, kPianoPixHeight = 1080, kPianoPixFps = 30 };
+
+static inline int pianoNv12FrameValid(uint32_t width, uint32_t height, uint32_t stride, uint64_t bytes)
+{
+  return width && height && !(width & 1) && !(height & 1) && stride >= width && (uint64_t)stride * height * 3 / 2 == bytes;
+}
+
+static inline void pianoCopyRows(const uint8_t *src, size_t ss, uint8_t *dst, size_t ds, size_t rowBytes, uint32_t rows)
+{
+  if (ss == ds && ss == rowBytes) {
+    memcpy(dst, src, rowBytes * rows);
+    return;
+  }
+  for (uint32_t y = 0; y < rows; ++y) memcpy(dst + (size_t)y * ds, src + (size_t)y * ss, rowBytes);
+}
+
+// The centre of the source with the output's aspect, on even coordinates (4:2:0): the picture fills the format, no bars.
+static inline PianoOutputRect pianoNv12Crop(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
+{
+  PianoOutputRect r = {0, 0, sw, sh};
+  if (!sw || !sh || !dw || !dh) return r;
+  if ((uint64_t)sw * dh > (uint64_t)sh * dw) r.width = (uint32_t)((uint64_t)sh * dw / dh) & ~1u;
+  else r.height = (uint32_t)((uint64_t)sw * dh / dw) & ~1u;
+  r.x = ((sw - r.width) / 2) & ~1u;
+  r.y = ((sh - r.height) / 2) & ~1u;
+  return r;
+}
+
+static inline int pianoNv12Scale(const uint8_t *sy, size_t sys, const uint8_t *suv, size_t suvs, uint32_t sw, uint32_t sh,
+                                 uint8_t *dy, size_t dys, uint8_t *duv, size_t duvs, uint32_t dw, uint32_t dh)
+{
+  if (!sy || !suv || !dy || !duv || (sw & 1) || (sh & 1) || (dw & 1) || (dh & 1) || !pianoOutputRowsValid(sys, sw, sh) ||
+      !pianoOutputRowsValid(suvs, sw, sh / 2) || !pianoOutputRowsValid(dys, dw, dh) || !pianoOutputRowsValid(duvs, dw, dh / 2)) return 0;
+  const PianoOutputRect r = pianoNv12Crop(sw, sh, dw, dh);
+  if (r.width < 2 || r.height < 2) return 0;
+  const vImage_Buffer srcY = {(void *)(sy + (size_t)r.y * sys + r.x), r.height, r.width, sys}, dstY = {dy, dh, dw, dys};
+  const vImage_Buffer srcC = {(void *)(suv + (size_t)(r.y / 2) * suvs + r.x), r.height / 2, r.width / 2, suvs},
+                      dstC = {duv, dh / 2, dw / 2, duvs};
+  return vImageScale_Planar8(&srcY, &dstY, NULL, kvImageNoFlags) == kvImageNoError &&
+         vImageScale_CbCr8(&srcC, &dstC, NULL, kvImageNoFlags) == kvImageNoError;
+}
+
 // BT.709 video-range NV12. Complete both CPU planes before publishing the buffer;
 // the compatibility mode must not require a downstream GPU color conversion.
 // Each UV pair averages the same 2x2 block as the four individually written Y codes.

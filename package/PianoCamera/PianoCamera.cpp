@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera: piano's two cameras (rear Samsung S5KJN1 on CCI0, front OmniVision OV32D40 on QUP2 SE1's pins; SM8750 CAMSS) for
 // macOS 27, native at EL1. Design, the level ladder, facts, test plan: docs/drivers/camera.md. Facts and sources: CameraHw.h.
 //   piano-camera=1  a read-only survey, logged as "PianoCamera: ..." lines (CameraSurvey.h): the GCC camera branches, CAMCC's
@@ -22,10 +22,16 @@
 // Other arguments: piano-camera-sensor=1 rear | 2 front | 3 both (default 3, rear first), piano-camera-rear-bus=1 (software I2C on
 // gpio115/116 instead of CCI0), piano-camera-mclk24=1 (the rear's MCLK at 24 MHz from the MCLK PLL), piano-camera-cci-khz=100|400,
 // piano-camera-i2c-half-us=N (2..50, default 5), piano-camera-pull=1, piano-camera-blind=1, piano-camera-hold=MS (0..10000),
-// piano-camera-stop=STEP, piano-camera-cycles=N (1..20), piano-camera-delay=S; the survey's parts: piano-camera-cc=0,
+// piano-camera-stop=STEP, piano-camera-cycles=N (1..20), piano-camera-delay=S, piano-camera-faststart (level 5's live streams: the
+// front's init and mode tables in sequential writes, read back; absent is 1, =0 turns it off; level 5 registers
+// machdep.piano_camera_faststart with the effective value either way, read at each start, for an A/B on one boot);
+// piano-camera-caf=0 (with piano-camera-af=1: the rear focuses once a start or request
+// instead of keeping focus as the scene changes; machdep.piano_camera_caf switches it live, machdep.piano_camera_af_state reads the
+// autofocus state); the survey's parts: piano-camera-cc=0,
 // piano-camera-mclkcc=0, piano-camera-blocks=0, piano-camera-qup=0, piano-camera-spmi=0, piano-camera-smmu=0.
 // piano-camera-plan=NAME,NAME,... (CameraPlan.h): several test images' sequences on one boot after the survey, in that order, each
 // with its image's arguments, the next only after a complete power-down; a "plan result" line per item at the end.
+#include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -37,8 +43,12 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <PianoPowerContract.h>
 #include "CameraPower.h"
+#include "CameraLiveArbiter.h"
+#include "CameraRing.h"
 #include "CameraStream.h"
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"
@@ -47,14 +57,14 @@
 #include "PianoCameraABI.h"
 #include "SpmiObserver.h"
 
-// The Spectra pixel path's plan is data only until Stream replays it (piano-camera-pix, not wired yet). Keep its contract checked
-// in every kext build: 1080p NV12 from both daily sensor modes, and five frame slots inside today's 16 MiB DMA reserve.
+// The Spectra pixel path (piano-camera-pix=1: Stream replays CameraPix.h's plan). Its contract, checked in every kext build: 1080p
+// NV12 from both daily sensor modes, and five frame slots inside the 16 MiB DMA reserve.
 namespace {
 constexpr bool pixPlanHolds()
 {
   pianocamera::pix::Geometry rear{}, front{};
   return pianocamera::pix::plan(4080, 3072, 1920, 1080, rear) && pianocamera::pix::plan(3264, 1836, 1920, 1080, front) &&
-         rear.scaleH == 1446 && rear.cropY == 182 && front.scaleH == 1080 && rear.frameBytes == 3110400 &&
+         rear.scaleH == 1448 && rear.cropY == 184 && front.scaleH == 1080 && rear.frameBytes == 3110400 &&
          pianocamera::pix::frameSlots(rear, 16u << 20, 256u << 10) == 5;
 }
 static_assert(pixPlanHolds(), "CameraPix.h: the 1080p plan changed");
@@ -87,7 +97,13 @@ struct Args {
   uint32_t cc, mclkcc, blocks, qup, spmi, smmu;
   uint32_t votes, mmcxFloor;
   uint32_t frames, pattern, timeoutMs, gain;
-  uint32_t ae, aeTarget, aeSteps, liveDiagnostics;
+  uint32_t ae, aeV2, ae50Hz, aeTarget, aeSteps, rearFocus, liveDiagnostics, af, awbNeutral, frontPortrait;
+  uint32_t pix, pixFlip;   // the Spectra pixel path for live streams (CameraPix.h); the rear's orientation on it
+  uint32_t faststart;      // piano-camera-faststart effective value (absent is 1); level 5 registers machdep.piano_camera_faststart
+  bool faststartGiven;     // the token was on the boot line (0 or 1); it does not gate the level 5 registration
+  uint32_t caf;            // piano-camera-caf (default 1): the initial value of machdep.piano_camera_caf
+  uint32_t irqOnly;        // piano-rpmh-irq-only (PianoRpmhIrqOnly.h): the RSC completion rule, read once at start
+  uint32_t rscIrq;         // piano-rsc-irq (PianoRscIrq.h): the TCS-done wake between the polls, read once at start
 };
 Args gArgs;
 char gPlanText[160];   // piano-camera-plan as given
@@ -110,19 +126,78 @@ uint32_t gCaptures;
 // gServeLock protects leases, the worker's reference, and PM/start arbitration.
 // The DMA target is never mapped to userspace. Each connection gets different
 // memory, so a mapping retained after close cannot see a later session.
-enum LiveSlotState { slotFree, slotWriting, slotReady, slotHeld };
-LiveSlotState gSlotState[kPianoCameraSlots];
-PianoCameraLiveFrame gSlots[kPianoCameraSlots];
+LiveRing gLiveRing{};
 PianoCameraLiveStatus gLiveStatus;
+PianoCameraFocusStatus gFocusStatus = {kPianoCameraLiveVersion, kPianoCameraFocusOff, kPianoCameraFocusUnknown, kPianoCameraFocusUnknown};
 IOBufferMemoryDescriptor *gLiveMemory;
 uint64_t gLiveToken;
-bool gLiveActive, gLiveStop, gSuspended, gHardwareUnsafe;
+bool gLiveStop, gSuspended, gHardwareUnsafe;
 bool gFrontProbePassed;   // camera worker, under gSequenceLock
+bool gPixFailed;          // under gServeLock: a pixel-path start failed; RAW for the rest of this boot
+// piano-camera-faststart (CameraStream.h writeTables): the live value, read at each start (machdep.piano_camera_faststart,
+// registered at level 5 with the effective value, absent boots included), and whether a start of this boot fell back to single
+// writes (the later ones then write single
+// from the outset; writing 1 again re-arms it).
+volatile uint32_t gFaststart, gFastFellBack;
+struct sysctl_oid gFastOid;
+int faststartSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gFaststart, __ATOMIC_RELAXED));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&gFaststart, uint32_t(value), __ATOMIC_RELAXED);
+  if (value) __atomic_store_n(&gFastFellBack, 0u, __ATOMIC_RELAXED);
+  return 0;
+}
+// Continuous autofocus (CameraAf.h, piano-camera-af=1): the live switch machdep.piano_camera_caf (read every frame by the stream),
+// and the last report of the rear stream for machdep.piano_camera_af_state (under gServeLock).
+volatile uint32_t gCaf;
+struct sysctl_oid gCafOid, gAfStateOid;
+pianocamera::af::Report gAfReport;
+uint32_t gAfDac = kPianoCameraFocusUnknown, gAfFrame = 0, gAfStreams = 0;
+bool gAfActive = false;
+int cafSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gCaf, __ATOMIC_RELAXED));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&gCaf, uint32_t(value), __ATOMIC_RELAXED);
+  return 0;
+}
+int afStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  using C = pianocamera::af::Continuous;
+  if (req->newptr) return EPERM;
+  pianocamera::af::Report r;
+  uint32_t dac, frame, streams;
+  bool active;
+  IOLock *lock = gServeLock;
+  if (lock) IOLockLock(lock);
+  r = gAfReport;
+  dac = gAfDac;
+  frame = gAfFrame;
+  streams = gAfStreams;
+  active = gAfActive;
+  if (lock) IOLockUnlock(lock);
+  char line[400];
+  snprintf(line, sizeof line,
+           "caf=%u stream=%s streams=%u state=%s frame=%u dac=%d lock-dac=%d sharp=%u lock-sharp=%u luma=%u lock-luma=%u flat=%u "
+           "searches=%u full=%u local=%u escalated=%u relocks=%u locks=%u changes=%u recovered=%u exposure-held=%u backoff=%u "
+           "last-kind=%s last-reason=%s",
+           __atomic_load_n(&gCaf, __ATOMIC_RELAXED), active ? "on" : "off", streams, C::name(C::State(r.state)), frame,
+           dac <= kPianoCameraFocusMax ? int(dac) : -1, r.lockPos, r.lastSharp, r.lockSharp, r.lastLuma, r.lockLuma, r.flat, r.scans,
+           r.fulls, r.locals, r.escalations, r.relocks, r.locks, r.changes, r.recoveries, r.exposureHeld, r.backoff,
+           C::kindName(C::Kind(r.kind)), C::reasonName(C::Reason(r.reason)));
+  return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
 uint32_t gLiveSensor;
 
 void cancelLiveLocked()
 {
   gLiveStop = true;
+  gFocusStatus.queued = kPianoCameraFocusUnknown;
   IOLockWakeup(gServeLock, &gLiveStatus, false);
 }
 
@@ -144,7 +219,7 @@ uint32_t clampArg(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-camera", 0);
+  gArgs.level = bootArg("piano-camera", pianoboot::kDefaultCameraLevel);
   gArgs.sensor = clampArg(bootArg("piano-camera-sensor", 3), 1, 3);
   gArgs.rearBus = bootArg("piano-camera-rear-bus", 0) ? 1 : 0;
   gArgs.mclk24 = bootArg("piano-camera-mclk24", gArgs.level >= 3 ? 1 : 0) ? 1 : 0;   // level 3: Linux's 24 MHz by default
@@ -165,13 +240,34 @@ void readArgs()
   gArgs.votes = bootArg("piano-camera-votes", 1) ? 1 : 0;
   gArgs.mmcxFloor = clampArg(bootArg("piano-camera-mmcx-floor", kCamMmcxFloor), 0, 0x1000);
   gArgs.frames = clampArg(bootArg("piano-camera-frames", 2), 1, 8);
-  gArgs.pattern = bootArg("piano-camera-pattern", 1) ? 1 : 0;
+  gArgs.pattern = bootArg("piano-camera-pattern", 0) ? 1 : 0;   // governed default: absent is scene mode (colour bars need =1)
   gArgs.timeoutMs = clampArg(bootArg("piano-camera-timeout-ms", 3000), 500, 10000);
   gArgs.gain = clampArg(bootArg("piano-camera-gain", 64), 32, 2048);
   gArgs.ae = bootArg("piano-camera-ae", 1) ? 1 : 0;   // level 3: the exposure loop for the scene (CameraStream.h)
+  gArgs.aeV2 = bootArg("piano-camera-ae-v2", 1) != 0;   // governed default: absent takes v2 (clipped-fraction EV cut); =0 still false
+  gArgs.ae50Hz = bootArg("piano-camera-ae-mains", 50) == 50;
   gArgs.aeTarget = clampArg(bootArg("piano-camera-ae-target", 160), 16, 800);
   gArgs.aeSteps = clampArg(bootArg("piano-camera-ae-steps", 8), 1, 8);
+  gArgs.rearFocus = bootArg("piano-camera-rear-focus", 0) == 1;
   gArgs.liveDiagnostics = bootArg("piano-camera-live-diagnostics", 0) != 0;
+  gArgs.pix = bootArg("piano-camera-pix", 1) == 1;   // governed default: absent takes the pixel path; =0 still false
+  gArgs.pixFlip = clampArg(bootArg("piano-camera-pix-flip", 3), 0, 3);
+  // On the pixel path: continuous autofocus of the rear lens, and with it (unless piano-camera-awb-neutral=0) the white balance
+  // from near-neutral samples.
+  gArgs.af = bootArg("piano-camera-af", 1) == 1;   // governed default: absent is on; =0 still false
+  gArgs.awbNeutral = bootArg("piano-camera-awb-neutral", gArgs.af) == 1;
+  // The front camera has no focus actuator (fixed focus): its part of this step is exposure for a close face.
+  gArgs.frontPortrait = bootArg("piano-camera-front-portrait", gArgs.af) == 1;
+  gArgs.caf = bootArg("piano-camera-caf", 1) == 0 ? 0 : 1;
+  gArgs.irqOnly = bootArg(PIANO_RPMH_IRQ_ONLY_ARG, 1);
+  gArgs.rscIrq = bootArg(PIANO_RSC_IRQ_ARG, 1);
+  {
+    // Governed default: absent is on (the installed value); the given bit still drives the machdep registration at level 5 together
+    // with the level, so level 5 registers and prints the effective value whether or not the token was on the boot line.
+    uint32_t v = 1;
+    gArgs.faststartGiven = PE_parse_boot_argn("piano-camera-faststart", &v, sizeof v);
+    gArgs.faststart = gArgs.faststartGiven ? (v == 1 ? 1 : 0) : 1;
+  }
   // piano-camera-plan (CameraPlan.h): its level for probe and the power tree; a plan that does not parse leaves level 1 (the survey
   // and the plan's error line, nothing written).
   gPlanText[0] = 0;
@@ -439,7 +535,15 @@ void rscWr(void *, uint32_t off, uint32_t v)
   dsb();
 }
 void rscSleep(void *, unsigned ms) { IOSleep(ms); }
-const RscIo gRscIo = {nullptr, rscRd, rscWr, rscSleep};
+// K11 #7 (PianoRscIrq.h): the shared TCS-done line's wake word (SPI 5; PianoCamera wires the callbacks, the host tests
+// leave them null). rscWakeLive is the boot argument's AND the shared state: the sleeps run without the line.
+uint32_t rscWakeNow(void *) { return pianorsc::now(); }
+int rscWakeWait(void *, uint32_t seen, unsigned ms) { return pianorsc::wait(seen, ms); }
+int rscWakeLive(void *) { return gArgs.rscIrq && pianorsc::live(); }
+bool rscArm(void *, uint32_t bit) { return piano_rsc_irq_arm(bit); }
+void rscDisarm(void *) { piano_rsc_irq_disarm(); }
+void rscFinish(void *, uint32_t completed) { piano_rsc_irq_finish(completed); }
+const RscIo gRscIo = {nullptr, rscRd, rscWr, rscSleep, rscWakeNow, rscWakeWait, rscWakeLive, rscArm, rscDisarm, rscFinish};
 bool mapRsc()
 {
   if (gRscVa) return true;
@@ -454,7 +558,10 @@ bool mapRsc()
   gRscVa = uintptr_t(gRscMap->getVirtualAddress());
   const uint32_t id = rd32(gRscVa);
   gRsc.layout = pianokeyboard::rscLayout(id);
-  note("rsc: apps DRV-2 id %#x (version %u.%u), TCS block +%#x", id, (id >> 16) & 0xff, (id >> 8) & 0xff, kRscTcsBlock);
+  gRsc.irqOnly = gArgs.irqOnly;
+  gRsc.rscIrq = gArgs.rscIrq;
+  note("rsc: apps DRV-2 id %#x (version %u.%u), TCS block +%#x%s, %d completions without a wake so far", id, (id >> 16) & 0xff,
+       (id >> 8) & 0xff, kRscTcsBlock, gArgs.rscIrq ? ", tcs-done wake on" : ", piano-rsc-irq=0: the 1 ms sleeps", gRsc.guard.total);
   return true;
 }
 
@@ -505,6 +612,9 @@ int mmSend(void *, const PianoMmCmd *cmds, unsigned n)
   VrmResult res;
   const int rc = rpmhSend(gRsc, gRscIo, c, n, res);
   lockRelease(&sm8750_rpmh_drv2_owner);
+  if (res.tcs >= 0 && !res.done)   // once: what CMD_STATUS still said, now that it can no longer decide completion
+    note("rpmh: tcs %d completion timeout: irq_status %#x, cmd_status %#x %#x %#x", res.tcs, res.irq, res.status[0],
+         res.status[1], res.status[2]);
   note("rsc: shared votes: %u command(s) (%#x=%#x%s) through TCS %d %s after %u ms", n, c[0].addr, c[0].data, n > 1 ? ", ..." : "", res.tcs,
        res.done ? "completed" : rc == -16 ? "NOT sent (no idle TCS)" : "NOT completed (left in flight, not used again)", res.waited);
   return rc;
@@ -751,6 +861,9 @@ class Ops {
     VrmResult res;
     const int rc = vrmSend(gRsc, gRscIo, base, cmds, n, res);
     lockRelease(&sm8750_rpmh_drv2_owner);
+    if (res.tcs >= 0 && !res.done)   // once: what CMD_STATUS still said, now that it can no longer decide completion
+      note("rpmh: tcs %d completion timeout: irq_status %#x, cmd_status %#x %#x %#x", res.tcs, res.irq, res.status[0],
+           res.status[1], res.status[2]);
     char line[120] = {};
     size_t at = 0;
     for (unsigned i = 0; i < n && at < sizeof line - 24; ++i) {
@@ -959,11 +1072,79 @@ class Ops {
     IOLockUnlock(gServeLock);
     return cancelled;
   }
+  unsigned takeFocusRequest()
+  {
+    IOLockLock(gServeLock);
+    const uint32_t command = gFocusStatus.queued;
+    gFocusStatus.queued = kPianoCameraFocusUnknown;
+    if (command <= kPianoCameraFocusScan)
+      gFocusStatus.state = command == kPianoCameraFocusScan ? kPianoCameraFocusScanning : kPianoCameraFocusMoving;
+    IOLockUnlock(gServeLock);
+    return command;
+  }
+  bool cafEnabled() { return __atomic_load_n(&gCaf, __ATOMIC_RELAXED) != 0; }
+  void afReport(const pianocamera::af::Report &r, uint32_t dac, unsigned frame)
+  {
+    IOLockLock(gServeLock);
+    const bool active = r.state != pianocamera::af::Continuous::off;
+    if (active && !gAfActive) ++gAfStreams;
+    gAfActive = active;
+    gAfReport = r;
+    gAfDac = dac;
+    gAfFrame = frame;
+    IOLockUnlock(gServeLock);
+  }
+  void focusStatus(uint32_t state, uint32_t dac)
+  {
+    IOLockLock(gServeLock);
+    gFocusStatus.state = state;
+    gFocusStatus.dac = dac;
+    if (state == kPianoCameraFocusFailed || state == kPianoCameraFocusUnavailable) gFocusStatus.queued = kPianoCameraFocusUnknown;
+    IOLockUnlock(gServeLock);
+  }
   void livePaced(uint64_t missing)
   {
     IOLockLock(gServeLock);
     ++gLiveStatus.paced;
     gLiveStatus.dropped += missing;
+    IOLockUnlock(gServeLock);
+  }
+  // The pixel path's frame: the NV12 slot copied into a ring slot (3.1 MiB at 1080p), published as it is.
+  void livePix(const uint8_t *buf, const pix::Geometry &g, const StreamResult &r, uint64_t sequence, uint64_t sof, uint64_t missing)
+  {
+    const uint32_t bytes = g.frameBytes;
+    IOLockLock(gServeLock);
+    gLiveStatus.dropped += missing;
+    if (gLiveStop) {
+      IOLockUnlock(gServeLock);
+      return;
+    }
+    const unsigned slot = gLiveRing.reserve(bytes);
+    if (slot == kPianoCameraSlots) {
+      ++gLiveStatus.dropped;
+      IOLockUnlock(gServeLock);
+      return;
+    }
+    auto *base = static_cast<uint8_t *>(gLiveMemory->getBytesNoCopy());
+    IOLockUnlock(gServeLock);
+    memcpy(base + uint64_t(slot) * kPianoCameraSlotBytes, buf, bytes);
+    IOLockLock(gServeLock);
+    if (gLiveStop) {
+      gLiveRing.discardWrite(slot);
+    } else {
+      const bool rear = gLiveSensor == kPianoCameraRear;
+      gLiveRing.publish({kPianoCameraLiveVersion, gLiveSensor, slot, g.outW, g.outH, g.stride, kPianoCameraNV12, 0,
+                        r.exposure, r.gain, rear ? kRearExposure.gUnit : kFrontExposure.gUnit, bytes,
+                        sequence, sof, gLiveStatus.dropped});
+      gLiveStatus.state = kPianoCameraStreaming;
+      if (++gLiveStatus.produced == 1)
+        ::note("abi2 first NV12 sensor=%u seq=%llu sof=%llu %ux%u stride=%u bytes=%u", gLiveSensor, (unsigned long long)sequence,
+               (unsigned long long)sof, g.outW, g.outH, g.stride, bytes);
+      else if (gLiveStatus.produced % 900 == 0)
+        ::note("abi2 pix sensor=%u produced=%llu dropped=%llu", gLiveSensor, (unsigned long long)gLiveStatus.produced,
+               (unsigned long long)gLiveStatus.dropped);
+      IOLockWakeup(gServeLock, &gLiveStatus, false);
+    }
     IOLockUnlock(gServeLock);
   }
   void liveFrame(const uint8_t *buf, const StreamResult &r, uint64_t sequence, uint64_t sof, uint64_t missing)
@@ -975,29 +1156,26 @@ class Ops {
       IOLockUnlock(gServeLock);
       return;
     }
-    unsigned slot = 0;
-    while (slot < kPianoCameraSlots && gSlotState[slot] != slotFree) ++slot;
-    if (slot == kPianoCameraSlots || bytes > kPianoCameraSlotBytes || !bytes) {
+    const unsigned slot = gLiveRing.reserve(bytes);
+    if (slot == kPianoCameraSlots) {
       ++gLiveStatus.dropped;
       IOLockUnlock(gServeLock);
       return;
     }
     auto *base = static_cast<uint8_t *>(gLiveMemory->getBytesNoCopy());
-    gSlotState[slot] = slotWriting;
     IOLockUnlock(gServeLock);
     memcpy(base + uint64_t(slot) * kPianoCameraSlotBytes, buf, bytes);
     IOLockLock(gServeLock);
     if (gLiveStop) {
-      gSlotState[slot] = slotFree;
+      gLiveRing.discardWrite(slot);
     } else {
       const bool rear = gLiveSensor == kPianoCameraRear;
-      gSlots[slot] = {kPianoCameraLiveVersion, gLiveSensor, slot, r.width, r.height, bytes / r.height,
-                      rear ? kPianoCameraGRBG : kPianoCameraBGGR, kRawBlack,
-                      r.exposure, r.gain, rear ? kRearExposure.gUnit : kFrontExposure.gUnit, bytes,
-                      sequence, sof, gLiveStatus.dropped};
       // Unlock publishes both the metadata and completed payload. Wait acquires
       // the same lock before granting a lease.
-      gSlotState[slot] = slotReady;
+      gLiveRing.publish({kPianoCameraLiveVersion, gLiveSensor, slot, r.width, r.height, bytes / r.height,
+                        rear ? kPianoCameraGRBG : kPianoCameraBGGR, kRawBlack,
+                        r.exposure, r.gain, rear ? kRearExposure.gUnit : kFrontExposure.gUnit, bytes,
+                        sequence, sof, gLiveStatus.dropped});
       gLiveStatus.state = kPianoCameraStreaming;
       if (++gLiveStatus.produced == 1)
         ::note("abi2 first RAW sensor=%u seq=%llu sof=%llu bytes=%u", gLiveSensor, (unsigned long long)sequence,
@@ -1165,6 +1343,7 @@ IOService *PianoCamera::probe(IOService *provider, SInt32 *score)
 bool PianoCamera::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  piano_rsc_irq_start();
   note("start: piano-camera=%u sensor=%u rear-bus=%s mclk24=%u cci=%u kHz i2c-half=%u us pull=%u blind=%u hold=%u ms stop=%u cycles=%u "
        "delay=%u s; survey cc=%u mclkcc=%u blocks=%u qup=%u spmi=%u smmu=%u; votes=%u mmcx-floor=%#x ae=%u target=%u",
        gArgs.level, gArgs.sensor, gArgs.rearBus ? "gpio" : "cci", gArgs.mclk24, gArgs.cciKhz, gArgs.halfUs, gArgs.pull, gArgs.blind,
@@ -1191,6 +1370,53 @@ bool PianoCamera::start(IOService *provider)
   // Share the actual boot policy with the CMIO publisher; synthetic cameras are
   // diagnostic devices too, and must not survive piano-camera-pattern=0.
   setProperty("piano-camera-pattern", gArgs.pattern, 32);
+  setProperty("piano-camera-pix", static_cast<unsigned long long>(gArgs.pix), 32);
+  if (gArgs.pix) note("pix: live streams take the Spectra pixel path (full CSID IPP -> TFE -> NV12 1920x1080, 30 fps); flip=%u", gArgs.pixFlip);
+  if (gArgs.af || gArgs.awbNeutral || gArgs.frontPortrait)
+    note("af: piano-camera-af=%u awb-neutral=%u front-portrait=%u: %s", gArgs.af, gArgs.awbNeutral, gArgs.frontPortrait,
+         gArgs.pix ? "rear continuous autofocus, neutral-sample white balance, front portrait metering on the pixel path"
+                   : "nothing changes without piano-camera-pix=1");
+  gCaf = gArgs.caf;
+  if (gArgs.af && gArgs.level == 5) {
+    // The handlers and parents are assigned at run time (arm64e pointer authentication), as the other switches'.
+    memset(&gCafOid, 0, sizeof gCafOid);
+    gCafOid.oid_parent = &sysctl__machdep_children;
+    gCafOid.oid_number = OID_AUTO;
+    gCafOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gCafOid.oid_name = "piano_camera_caf";
+    gCafOid.oid_handler = cafSysctl;
+    gCafOid.oid_fmt = "I";
+    gCafOid.oid_descr = "PianoCamera: rear continuous autofocus (1: keep focus as the scene changes; 0: focus once a start), read every frame";
+    gCafOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gCafOid);
+    memset(&gAfStateOid, 0, sizeof gAfStateOid);
+    gAfStateOid.oid_parent = &sysctl__machdep_children;
+    gAfStateOid.oid_number = OID_AUTO;
+    gAfStateOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gAfStateOid.oid_name = "piano_camera_af_state";
+    gAfStateOid.oid_handler = afStateSysctl;
+    gAfStateOid.oid_fmt = "A";
+    gAfStateOid.oid_descr = "PianoCamera: rear autofocus state, lens code, sharpness and search counts of the current or last stream";
+    gAfStateOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gAfStateOid);
+    note("af: caf=%u (machdep.piano_camera_caf, read every frame; machdep.piano_camera_af_state)", gArgs.caf);
+  }
+  gFaststart = gArgs.faststart;
+  if (gArgs.level == 5) {   // level 5 registers and reports the effective value; a token given at another level registers nothing
+    // The handler and parent are assigned at run time (arm64e pointer authentication), as the other kexts' switches.
+    memset(&gFastOid, 0, sizeof gFastOid);
+    gFastOid.oid_parent = &sysctl__machdep_children;
+    gFastOid.oid_number = OID_AUTO;
+    gFastOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gFastOid.oid_name = "piano_camera_faststart";
+    gFastOid.oid_handler = faststartSysctl;
+    gFastOid.oid_fmt = "I";
+    gFastOid.oid_descr = "PianoCamera: the front's tables in sequential writes (1) or single writes (0), read at each start";
+    gFastOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gFastOid);
+    note("faststart: %u (machdep.piano_camera_faststart, read at each start): the front's init and mode tables in sequential writes, "
+         "the mode's longest run read back, single writes on any doubt", gArgs.faststart);
+  }
   note("cmio-apps3-device-policy-v1: pattern=%u", gArgs.pattern);
   gSequenceLock = IOLockAlloc();
   gServeLock = IOLockAlloc();
@@ -1361,6 +1587,7 @@ bool PianoCamera::sequence(char *verdict, size_t size)
     o.timeoutMs = gArgs.timeoutMs;
     o.gain = gArgs.gain;
     o.ae = gArgs.ae != 0;
+    o.aeV2 = gArgs.aeV2 != 0;
     o.aeTarget = gArgs.aeTarget;
     o.aeSteps = gArgs.aeSteps;
     o.stopAt = gArgs.stop >= 300 ? int(gArgs.stop) : 0;
@@ -1459,8 +1686,18 @@ void PianoCamera::serveLive(uint32_t sensor)
     k.o.live = true;
     k.o.pattern = false;
     k.o.ae = gArgs.ae != 0;
+    k.o.ae50Hz = gArgs.ae50Hz != 0;
+    k.o.rearFocus = gArgs.rearFocus != 0;
     k.o.aeTarget = gArgs.aeTarget;
     k.o.liveDiagnostics = gArgs.liveDiagnostics != 0;
+    IOLockLock(gServeLock);
+    k.o.pix = gArgs.pix && !gPixFailed;
+    IOLockUnlock(gServeLock);
+    k.o.pixFlip = gArgs.pixFlip;
+    k.o.af = gArgs.af != 0;
+    k.o.awbNeutral = gArgs.awbNeutral != 0;
+    k.o.frontPortrait = gArgs.frontPortrait != 0;
+    k.o.faststart = __atomic_load_n(&gFaststart, __ATOMIC_RELAXED) == 1 && !__atomic_load_n(&gFastFellBack, __ATOMIC_RELAXED);
     k.ops.survey = &k.survey;
     const Sensor which = sensor == kPianoCameraRear ? Sensor::rear : Sensor::front;
     auto run = [&](unsigned probeFrames) {
@@ -1497,15 +1734,36 @@ void PianoCamera::serveLive(uint32_t sensor)
   gLiveStatus.aeSamples = result ? result->aeCount : 0;
   gLiveStatus.state = !result || result->ok ? kPianoCameraStopped : kPianoCameraFailed;
   if (!gLiveStatus.cleanOff || gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
+  const bool fastFell = result && result->burstFallback;
+  if (fastFell) __atomic_store_n(&gFastFellBack, 1u, __ATOMIC_RELAXED);
+  // A pixel-path stream that failed without ever producing a frame: this boot goes on with the RAW path (LiveMode answers 0 from
+  // now on; the provider restarts itself to advertise the RAW formats).
+  const bool pixFell = result && result->pix && !result->ok && !gLiveStatus.produced && !gPixFailed;
+  if (pixFell) gPixFailed = true;
   note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d",
        sensor, gLiveStatus.state, gLiveStatus.cleanOff, gLiveStatus.guardFault, gLiveStatus.smmuFault,
        (unsigned long long)gLiveStatus.produced, (unsigned long long)gLiveStatus.dropped,
        (unsigned long long)gLiveStatus.paced, gLiveStatus.aeSamples, int(gLiveStatus.failedStep));
   IOBufferMemoryDescriptor *mem = gLiveMemory;
   gLiveMemory = nullptr;
-  gLiveActive = false;
+  gLiveRing.active = false;
+  gFocusStatus = {kPianoCameraLiveVersion, kPianoCameraFocusOff, kPianoCameraFocusUnknown, kPianoCameraFocusUnknown};
+  gAfActive = false;   // (machdep.piano_camera_af_state keeps the stream's last report)
   IOLockWakeup(gServeLock, &gLiveStatus, false);
   IOLockUnlock(gServeLock);
+  if (result && result->pix)
+    note("abi2 pix stopped sensor=%u ok=%u frames=%u sof=%u slots=%u no-slot=%u unarmed=%u updates=%u wb-r=%u wb-b=%u dgain=%u "
+         "ipp-err=%08x csid=%08x tfe=%08x",
+         sensor, result->ok, result->bufDone, result->sof, result->pixSlots, result->pixNoSlot, result->pixUnarmed, result->pixUpdates,
+         result->pixRed, result->pixBlue, result->pixDigital, result->pixErrFirst, result->csidFullVersion, result->tfeFullVersion);
+  if (fastFell) note("faststart: single writes for the rest of this boot (machdep.piano_camera_faststart=1 re-arms)");
+  if (pixFell) {
+    note("abi2 pix FAILED at step %d (%s): the RAW path for the rest of this boot", -int(result->failedStep),
+         result->why ? result->why : streamFailureName(result->failure));
+    unsigned long long off = 0, step = static_cast<unsigned long long>(-int(result->failedStep));
+    setProperty("piano-camera-pix", off, 32);
+    setProperty("piano-camera-pix-failed-step", step, 32);
+  }
   if (result) {
     k.stream.drop();
     k.session.drop();
@@ -1540,8 +1798,8 @@ void PianoCamera::serve()
   stage(7, "level 5: ready for captures (PianoCameraUserClient)");
   for (;;) {
     IOLockLock(gServeLock);
-    while ((!gRequestPending || gRequestDone) && !gLiveActive) IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
-    if (gLiveActive) {
+    while ((!gRequestPending || gRequestDone) && !gLiveRing.active) IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
+    if (gLiveRing.active) {
       const uint32_t sensor = gLiveSensor;
       IOLockUnlock(gServeLock);
       serveLive(sensor);
@@ -1588,6 +1846,7 @@ class PianoCameraUserClient : public IOUserClient {
 
  private:
   IOReturn liveMethod(uint32_t selector, IOExternalMethodArguments *a);
+  IOReturn focusMethod(uint32_t selector, IOExternalMethodArguments *a);
   IOReturn startLive(const PianoCameraLiveStartArgs &args);
   IOBufferMemoryDescriptor *ring_ = nullptr;
   uint64_t token_ = 0;
@@ -1630,7 +1889,7 @@ IOReturn PianoCameraUserClient::clientClose()
   if (!gServeLock) return kIOReturnNotReady;
   IOLockLock(gServeLock);
   closed_ = true;
-  if (token_ && token_ == gLiveToken && gLiveActive) cancelLiveLocked();
+  if (token_ && token_ == gLiveToken && gLiveRing.active) cancelLiveLocked();
   IOLockUnlock(gServeLock);
   if (!isInactive()) terminate();
   return kIOReturnSuccess;
@@ -1649,9 +1908,32 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
     return kIOReturnBadArgument;
   }
   IOLockLock(gServeLock);
-  if (closed_ || token_ || gRequestPending || gLiveActive || !gServing || gSuspended || gHardwareUnsafe) {
+  // Another connection's live session: newest client wins (CameraLiveArbiter.h). End it as Stop does and wait for its worker.
+  const uint64_t seen = gLiveToken;
+  const auto gate = [&] {
+    return LiveGate{closed_, token_ != 0, gRequestPending, gServing, gSuspended, gHardwareUnsafe, gLiveToken != seen};
+  };
+  if (admitLive(gate(), gLiveRing) == LiveAdmit::handover) {
+    const uint32_t from = gLiveSensor;
+    const bool running = gLiveRing.active;
+    note("abi2 handover sensor=%u from sensor=%u token=%llu running=%u stop-waiters=%u", args.sensor, from,
+         (unsigned long long)seen, running, gLiveRing.stopWaiters);
+    if (running) cancelLiveLocked();
+    const uint64_t began = mach_absolute_time();
+    uint64_t deadline;
+    clock_interval_to_deadline(kLiveHandoverMs, kMillisecondScale, &deadline);
+    const bool ready = awaitLiveIdle(gLiveRing, [&] {
+      return IOLockSleepDeadline(gServeLock, &gLiveStatus, deadline, THREAD_UNINT) != THREAD_TIMED_OUT;
+    }, gate);
+    uint64_t waitedNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - began, &waitedNs);
+    note("abi2 handover sensor=%u from sensor=%u %s waited-ms=%llu old-state=%u old-clean=%u old-frames=%llu unsafe=%u",
+         args.sensor, from, ready ? "ready" : "refused", (unsigned long long)(waitedNs / 1000000), gLiveStatus.state,
+         gLiveStatus.cleanOff, (unsigned long long)gLiveStatus.produced, gHardwareUnsafe);
+  }
+  if (closed_ || token_ || gRequestPending || gLiveRing.busy() || !gServing || gSuspended || gHardwareUnsafe) {
     note("abi2 start failed sensor=%u step=arbitration closed=%u token=%llu pending=%u active=%u serving=%u suspended=%u unsafe=%u result=%#x",
-         args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveActive, gServing, gSuspended, gHardwareUnsafe,
+         args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveRing.busy(), gServing, gSuspended, gHardwareUnsafe,
          kIOReturnBusy);
     IOLockUnlock(gServeLock);
     return kIOReturnBusy;
@@ -1674,9 +1956,9 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   // A new mapping can be read even before the first lease.
   memset(ring->getBytesNoCopy(), 0, ringBytes);
   IOLockLock(gServeLock);
-  if (closed_ || token_ || gRequestPending || gLiveActive || gSuspended || gHardwareUnsafe) {
+  if (closed_ || token_ || gRequestPending || gLiveRing.busy() || gSuspended || gHardwareUnsafe) {
     note("abi2 start failed sensor=%u step=publish-arbitration closed=%u token=%llu pending=%u active=%u suspended=%u unsafe=%u result=%#x",
-         args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveActive, gSuspended, gHardwareUnsafe, kIOReturnBusy);
+         args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveRing.busy(), gSuspended, gHardwareUnsafe, kIOReturnBusy);
     IOLockUnlock(gServeLock);
     ring->release();
     return kIOReturnBusy;
@@ -1690,9 +1972,11 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   gLiveStatus.version = kPianoCameraLiveVersion;
   gLiveStatus.sensor = args.sensor;
   gLiveStatus.state = kPianoCameraStarting;
-  for (auto &state : gSlotState) state = slotFree;
+  gFocusStatus.state = (gArgs.rearFocus || (gArgs.af && gArgs.pix)) && args.sensor == kPianoCameraRear ? kPianoCameraFocusInitializing
+                                                                                                        : kPianoCameraFocusOff;
+  gLiveRing.resetSlots();
   gLiveStop = false;
-  gLiveActive = true;
+  gLiveRing.active = true;
   note("abi2 ring ready sensor=%u bytes=%llu alignment=runtime-page token=%llu", args.sensor, (unsigned long long)ringBytes,
        (unsigned long long)token_);
   IOLockWakeup(gServeLock, &gRequestPending, false);
@@ -1734,10 +2018,13 @@ IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodAr
     cancelLiveLocked();
     uint64_t deadline;
     clock_interval_to_deadline(4000, kMillisecondScale, &deadline);
-    while (gLiveActive && token_ == gLiveToken) {
+    ++gLiveRing.stopWaiters;
+    while (gLiveRing.active) {
       if (IOLockSleepDeadline(gServeLock, &gLiveStatus, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
     }
-    rc = token_ != gLiveToken ? kIOReturnNotOpen : gLiveActive ? kIOReturnTimeout : kIOReturnSuccess;
+    // The last Stop caller leaving frees the ring: wake a Start waiting to take the pipeline over.
+    if (gLiveRing.leaveStop()) IOLockWakeup(gServeLock, &gLiveStatus, false);
+    rc = gLiveRing.active ? kIOReturnTimeout : kIOReturnSuccess;
     if (!rc) memcpy(a->structureOutput, &gLiveStatus, sizeof gLiveStatus);
     break;
   }
@@ -1748,13 +2035,9 @@ IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodAr
   case kPianoCameraLiveWait: {
     uint64_t deadline;
     clock_interval_to_deadline(250, kMillisecondScale, &deadline);
-    while (!closed_ && gLiveActive && !gLiveStop && token_ == gLiveToken) {
-      unsigned best = kPianoCameraSlots;
-      for (unsigned i = 0; i < kPianoCameraSlots; ++i)
-        if (gSlotState[i] == slotReady && (best == kPianoCameraSlots || gSlots[i].sequence < gSlots[best].sequence)) best = i;
-      if (best < kPianoCameraSlots) {
-        gSlotState[best] = slotHeld;
-        memcpy(a->structureOutput, &gSlots[best], sizeof(PianoCameraLiveFrame));
+    while (!closed_ && gLiveRing.active && !gLiveStop && token_ == gLiveToken) {
+      if (const auto *frame = gLiveRing.leaseOldest()) {
+        memcpy(a->structureOutput, frame, sizeof *frame);
         rc = kIOReturnSuccess;
         break;
       }
@@ -1767,11 +2050,7 @@ IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodAr
     break;
   }
   case kPianoCameraLiveRelease:
-    rc = kIOReturnBadArgument;
-    if (gSlotState[release.slot] == slotHeld && release.sequence == gSlots[release.slot].sequence) {
-      gSlotState[release.slot] = slotFree;
-      rc = kIOReturnSuccess;
-    }
+    rc = gLiveRing.release(release.slot, release.sequence) ? kIOReturnSuccess : kIOReturnBadArgument;
     break;
   default: rc = kIOReturnUnsupported; break;
   }
@@ -1779,6 +2058,33 @@ IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodAr
   return rc;
 }
 
+IOReturn PianoCameraUserClient::focusMethod(uint32_t selector, IOExternalMethodArguments *a)
+{
+  if (selector == kPianoCameraFocusGet) {
+    if (a->structureInputSize || !a->structureOutput || a->structureOutputSize != sizeof(PianoCameraFocusStatus))
+      return kIOReturnBadArgument;
+    IOLockLock(gServeLock);
+    const IOReturn rc = closed_ ? kIOReturnNotOpen : kIOReturnSuccess;
+    if (!rc) memcpy(a->structureOutput, &gFocusStatus, sizeof gFocusStatus);
+    IOLockUnlock(gServeLock);
+    return rc;
+  }
+  PianoCameraFocusArgs args;
+  if (!a->structureInput || a->structureInputSize != sizeof args || a->structureOutputSize) return kIOReturnBadArgument;
+  memcpy(&args, a->structureInput, sizeof args);
+  if (args.version != kPianoCameraLiveVersion || args.command > kPianoCameraFocusScan) return kIOReturnBadArgument;
+  IOLockLock(gServeLock);
+  IOReturn rc = kIOReturnNotReady;
+  if (closed_) rc = kIOReturnNotOpen;
+  else if (!gArgs.rearFocus && !(gArgs.af && gArgs.pix)) rc = kIOReturnUnsupported;
+  else if (!gLiveStop && gLiveRing.active && gLiveSensor == kPianoCameraRear &&
+           gFocusStatus.state >= kPianoCameraFocusReady && gFocusStatus.state <= kPianoCameraFocusScanning) {
+    gFocusStatus.queued = args.command;
+    rc = kIOReturnSuccess;
+  }
+  IOLockUnlock(gServeLock);
+  return rc;
+}
 
 // One capture: posted to the camera thread, waited for (at most the request's timeout); one at a time.
 static IOReturn capture(const PianoCameraCaptureArgs &args, PianoCameraFrameInfo &out)
@@ -1788,7 +2094,7 @@ static IOReturn capture(const PianoCameraCaptureArgs &args, PianoCameraFrameInfo
     IOLockUnlock(gServeLock);
     return kIOReturnNotReady;
   }
-  if (gRequestPending || gLiveActive || gSuspended || gHardwareUnsafe) {
+  if (gRequestPending || gLiveRing.active || gSuspended || gHardwareUnsafe) {
     IOLockUnlock(gServeLock);
     return kIOReturnBusy;
   }
@@ -1822,7 +2128,22 @@ IOReturn PianoCameraUserClient::externalMethod(uint32_t selector, IOExternalMeth
     return kIOReturnBadArgument;
   }
   if (selector >= kPianoCameraLiveStart && selector <= kPianoCameraLiveRelease) return liveMethod(selector, a);
+  if (selector == kPianoCameraLiveMode) {
+    if (a->structureInputSize || !a->structureOutput || a->structureOutputSize != sizeof(PianoCameraLiveMode)) return kIOReturnBadArgument;
+    PianoCameraLiveMode mode = {kPianoCameraLiveVersion, 0, 0, 0, 0, 15, 0, 0};
+    IOLockLock(gServeLock);
+    const bool closed = closed_, pixel = gArgs.pix && !gPixFailed;
+    IOLockUnlock(gServeLock);
+    if (closed) return kIOReturnNotOpen;
+    if (pixel) {
+      const StreamOptions defaults;
+      mode = {kPianoCameraLiveVersion, 1, defaults.pixWidth, defaults.pixHeight, defaults.pixWidth, 30, 1, 1};
+    }
+    memcpy(a->structureOutput, &mode, sizeof mode);
+    return kIOReturnSuccess;
+  }
   if (!admin_) return kIOReturnNotPrivileged;
+  if (selector == kPianoCameraFocusGet || selector == kPianoCameraFocusSet) return focusMethod(selector, a);
   if (!a->structureOutput || a->structureOutputSize < sizeof(PianoCameraFrameInfo)) return kIOReturnBadArgument;
   PianoCameraFrameInfo info;
   IOReturn rc = kIOReturnSuccess;
@@ -1877,7 +2198,7 @@ IOReturn PianoCamera::setPowerState(unsigned long state, IOService *)
   if (gServeLock) {
     IOLockLock(gServeLock);
     gSuspended = off;
-    if (off && gLiveActive) cancelLiveLocked();
+    if (off && gLiveRing.active) cancelLiveLocked();
     IOLockUnlock(gServeLock);
   }
   if (off && gSequenceLock) {
