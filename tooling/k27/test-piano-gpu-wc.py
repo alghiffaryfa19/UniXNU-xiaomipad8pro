@@ -21,6 +21,15 @@ RUNS = (
 )
 MODEM = (0x89E00000, 274 << 20, 0, 3)
 TAIL = (0x9EE00000, 70 << 20, 0, 2)
+# k27 0089 (when present): the region0 GPU runs of an S3 FD (stage 3) get Normal WC too.
+PATCH89 = next(iter(sorted(ROOT.glob('patches/k27/0089-*.patch'))), None)
+POOL2 = (
+    (0xA7000000, 6 << 20, 0, 1),        # fd-kernel, below the FD runtime slab
+    (0xA7800000, 264 << 20, 0, 1),      # fd-kernel: FD rest + Kernel load area
+    (0xC7400000, 192 << 20, 0, 1),      # dxe-gpu
+    (0xD5200000, 16 << 20, 0, 1),       # dxe-tail
+)
+DXE_VIDEO = (0xBDA00000, 154 << 20, 0, 3)
 
 
 def records(*runs):
@@ -79,10 +88,62 @@ def test(lib, driver):
         records(RUNS[0], (0xffffffffffc00000, SLAB * 2, 1, 1)),
         records(RUNS[0], (0xffffffffffc00000, SLAB * 2, 0, 3)),
         records(RUNS[0], (0, 0, 0, 0), RUNS[1]),
-        records(*((base + i * SLAB, SLAB, 1, 1) for i in range(9))),
+        records(*((base + i * SLAB, SLAB, 1, 1) for i in range(9 if not PATCH89 else 17))),
     ):
         assert not match(1, malformed, len(malformed or b''), WINDOW, base), malformed
         assert not driver.match(1, malformed, len(malformed or b''), WINDOW, base), malformed
+    if PATCH89:
+        test89(match, driver)
+
+
+def test89(match, driver):
+    """0089: region0 GPU runs WC-typed as region1, in agreement with PianoA830's pool 2 at stage 3."""
+    driver.match3.argtypes = driver.match.argtypes
+    driver.match3.restype = driver.match.restype
+    payload = records(*RUNS, MODEM, TAIL, *POOL2, DXE_VIDEO)
+    for mode in (0, 1, 2):
+        for base, size, _, _ in RUNS + POOL2:
+            for pa in (base, base + size - 1):
+                assert match(mode, payload, len(payload), WINDOW, pa) == (mode in (1, 2)), hex(pa)
+                assert driver.match3(mode, payload, len(payload), WINDOW, pa) == (mode in (1, 2)), hex(pa)
+            for pa in (base - 1, base + size):
+                assert not match(mode, payload, len(payload), WINDOW, pa) or any(
+                    b <= pa < b + z for b, z, _, _ in RUNS + POOL2), hex(pa)
+        for pa in (DXE_VIDEO[0], MODEM[0], TAIL[0], 0xA7600000, 0xD4E00000, 0xD7F00000):
+            assert not match(mode, payload, len(payload), WINDOW, pa), hex(pa)
+            assert not driver.match3(mode, payload, len(payload), WINDOW, pa), hex(pa)
+    # Stage 1 (the default): PianoA830 serves no region0 run; the kernel's WC typing of them is then unused.
+    assert not driver.match(1, payload, len(payload), WINDOW, POOL2[0][0])
+    # A region0 GPU record that does not fit drops region0 only, in both.
+    for bad in ((MODEM[0], SLAB, 0, 1), (0xD4C00000, 4 << 20, 0, 1), (0xD7C00000, 4 << 20, 0, 1),
+                (0xA7100000, SLAB, 0, 1), (POOL2[0][0], SLAB, 0, 3)):
+        p = records(*RUNS, POOL2[0], POOL2[2], bad)
+        for check in (match, driver.match3):
+            assert check(1, p, len(p), WINDOW, RUNS[0][0]), bad
+            assert not check(1, p, len(p), WINDOW, POOL2[2][0]), bad
+    # A bad region1 record still turns everything off.
+    p = records(*POOL2, (RUNS[0][0] + 4096, SLAB, 1, 1))
+    for check in (match, driver.match3):
+        assert not check(1, p, len(p), WINDOW, POOL2[0][0])
+    # 16 GPU runs fit (3 region1 + 13 region0 slabs); the record limit is the property's.
+    many = records(*RUNS, *((0xC7400000 + 2 * i * SLAB, SLAB, 0, 1) for i in range(13)))
+    for check in (match, driver.match3):
+        assert check(1, many, len(many), WINDOW, 0xC7400000 + 24 * SLAB) and check(1, many, len(many), WINDOW, RUNS[2][0])
+
+
+def header89(header, scratch):
+    """0077's header with 0089's hunks for it applied (patch(1) on a scratch copy)."""
+    text = PATCH89.read_text()
+    start = text.index(f'diff --git a/osfmk/arm/pmap/{HEADER} ')
+    end = text.find('\ndiff --git ', start + 1)
+    section = text[start:] if end < 0 else text[start:end + 1]
+    tree = scratch / 'tree/osfmk/arm/pmap'
+    tree.mkdir(parents=True)
+    (tree / HEADER).write_text(header)
+    subprocess.run(['patch', '-s', '-p1', '-d', str(scratch / 'tree')], input=section.encode(), check=True)
+    pmap = text[:start] + (text[end + 1:] if end >= 0 else '')
+    assert 'piano_gpu_wc_region0(piano_gpu_wc_runs, piano_gpu_wc_count)' in pmap
+    return (tree / HEADER).read_text()
 
 
 def main():
@@ -92,11 +153,19 @@ def main():
     assert 'piano_gpu_wc_contains(piano_gpu_wc_runs, piano_gpu_wc_count, pa)' in pmap
     assert 'piano_gpu_wc_mode(PE_boot_args())' in pmap
     header = ''.join(line[1:] for line in header.splitlines(keepends=True) if line.startswith('+'))
-    bounds = re.findall(r'{(0x\w+)ULL, (0x\w+)ULL}', header)
     shared = (ROOT / 'package/include/PianoExtraRam.h').read_text()
-    assert bounds == re.findall(r'{(0x\w+)ull, (0x\w+)ull, Region1, UseGpu,', shared)
     with tempfile.TemporaryDirectory(prefix='piano-gpu-wc-') as scratch:
         scratch = Path(scratch)
+        if PATCH89:
+            header = header89(header, scratch)
+            rows = re.findall(r'{(0x\w+)ULL, (0x\w+)ULL, ([01])}', header)
+            assert [(a.lower(), b.lower()) for a, b, bank in rows if bank == '1'] == \
+                re.findall(r'{(0x\w+)ull, (0x\w+)ull, Region1, UseGpu,', shared)
+            assert [(a.lower(), b.lower()) for a, b, bank in rows if bank == '0'] == \
+                re.findall(r'{(0x\w+)ull, (0x\w+)ull, Region0, UseGpu,', shared)
+        else:
+            bounds = re.findall(r'{(0x\w+)ULL, (0x\w+)ULL}', header)
+            assert bounds == re.findall(r'{(0x\w+)ull, (0x\w+)ull, Region1, UseGpu,', shared)
         (scratch / HEADER).write_text(header)
         source = scratch / 'policy.c'
         source.write_text(f'''#include "{HEADER}"
@@ -114,15 +183,23 @@ int match(unsigned mode, const uint8_t *property, size_t length, uint64_t window
         driver_source = scratch / 'driver.cpp'
         driver_source.write_text('''#include "A830GpuTier.h"
 extern "C" unsigned boot_mode(const char *args) { return a830tier::bootArgMode(args); }
-extern "C" int match(unsigned mode, const uint8_t *property, size_t length, uint64_t window, uint64_t pa)
+static int matchStage(unsigned mode, const uint8_t *property, size_t length, uint64_t window, uint64_t pa, unsigned stage)
 {
     if (!a830tier::eligible(mode, a830tier::kSlab)) return 0;
     a830tier::Run runs[a830tier::kMaxRuns];
     unsigned count;
-    if (a830tier::loadRuns(property, length, window, 0, runs, count) != a830tier::Parse::ok) return 0;
+    if (a830tier::loadRuns(property, length, window, 0, runs, count, stage) != a830tier::Parse::ok) return 0;
     for (unsigned i = 0; i < count; ++i)
         if (pa >= runs[i].base && pa - runs[i].base < runs[i].size) return 1;
     return 0;
+}
+extern "C" int match(unsigned mode, const uint8_t *property, size_t length, uint64_t window, uint64_t pa)
+{
+    return matchStage(mode, property, length, window, pa, 1);
+}
+extern "C" int match3(unsigned mode, const uint8_t *property, size_t length, uint64_t window, uint64_t pa)
+{
+    return matchStage(mode, property, length, window, pa, 3);
 }
 ''')
         driver = scratch / 'driver.so'
@@ -130,7 +207,8 @@ extern "C" int match(unsigned mode, const uint8_t *property, size_t length, uint
                         '-I', str(ROOT / 'package/PianoA830/adreno830'),
                         str(driver_source), '-o', str(driver)], check=True)
         test(ctypes.CDLL(str(library)), ctypes.CDLL(str(driver)))
-    print('PASS: XNU GPU WC policy, switches and published bounds, holes, window and malformed records')
+    print('PASS: XNU GPU WC policy, switches and published bounds, holes, window and malformed records' +
+          (' + k27 0089 region0 GPU runs (stage 3) in agreement with PianoA830 pool 2' if PATCH89 else ''))
 
 
 if __name__ == '__main__':

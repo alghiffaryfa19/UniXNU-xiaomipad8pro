@@ -1,0 +1,157 @@
+From 6f473e75382f7e13dbfab73d5a7e5cb8b9e5a887 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 29 Nov 2026 21:59:59 +0800
+Subject: [PATCH] k27 0089-k27-gpu-tier-region0-normal-write-combining
+
+Give the region0 GPU records of an S3 FD (bank 0, use 1, the stage-3 spans fd-kernel, dxe-gpu and dxe-tail of PianoExtraRam.h) the Normal WC attribute of k27 0077. A region0 GPU record that does not fit drops the region0 runs only; region1 is unchanged. Up to 16 runs. Arm only on an explicit piano-gpu-tier=1 or =2 boot, as 0077.
+---
+ osfmk/arm/pmap/pmap.c              |  2 +
+ osfmk/arm/pmap/pmap_piano_gpu_wc.h | 67 +++++++++++++++++++++++-------
+ 2 files changed, 55 insertions(+), 14 deletions(-)
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 0f5e555..d1f6353 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -11556,6 +11556,8 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ #endif
+ 	if (piano_gpu_wc_armed) {
+ 		printf("piano-gpu-tier-wc: Normal WC reserved runs %u\n", piano_gpu_wc_count);
++		printf("piano-gpu-tier-wc: region0 GPU runs %u (k27 0089)\n",
++		    piano_gpu_wc_region0(piano_gpu_wc_runs, piano_gpu_wc_count));
+ 	}
+ 
+ #if XNU_MONITOR
+diff --git a/osfmk/arm/pmap/pmap_piano_gpu_wc.h b/osfmk/arm/pmap/pmap_piano_gpu_wc.h
+index 1757154..18949b5 100644
+--- a/osfmk/arm/pmap/pmap_piano_gpu_wc.h
++++ b/osfmk/arm/pmap/pmap_piano_gpu_wc.h
+@@ -7,14 +7,25 @@
+ 
+ /* DarwinBoot 0002 publishes 16 LE {base, size, bank, use} records.
+  * Keep the bounds in sync with PianoExtraRam.h and DarwinBoot ExtraRam.h.
++ * k27 0089: the region0 GPU records of an S3 FD (bank 0, use 1: the stage-3
++ * spans fd-kernel, dxe-gpu and dxe-tail of PianoExtraRam.h) get the same
++ * Normal WC as region1. A region0 GPU record that does not fit drops the
++ * region0 runs only (as PianoA830 closes pool 2 only); region1 is unchanged.
+  */
+-#define PIANO_GPU_WC_RUNS 8
++#define PIANO_GPU_WC_RUNS 16
++#define PIANO_GPU_WC_REGION0_END 0x100000000ULL
+ 
+ struct piano_gpu_wc_run {
+ 	uint64_t base;
+ 	uint64_t end;
+ };
+ 
++struct piano_gpu_wc_span {
++	uint64_t base;
++	uint64_t end;
++	unsigned bank;
++};
++
+ /* Keep this in sync with A830GpuTier.h: only literal 1/2, last token wins. */
+ static inline unsigned
+ piano_gpu_wc_mode(const char *args)
+@@ -57,17 +68,20 @@ static inline unsigned
+ piano_gpu_wc_load(unsigned mode, const uint8_t *property, size_t length, uint64_t window_base,
+     struct piano_gpu_wc_run runs[PIANO_GPU_WC_RUNS])
+ {
+-	static const struct piano_gpu_wc_run allowed[] = {
+-		{0x880000000ULL, 0x8af6fd000ULL},
+-		{0x8b0000000ULL, 0x8b5500000ULL},
+-		{0x8b5700000ULL, 0x8b7500000ULL}
++	static const struct piano_gpu_wc_span allowed[] = {
++		{0x880000000ULL, 0x8af6fd000ULL, 1},
++		{0x8b0000000ULL, 0x8b5500000ULL, 1},
++		{0x8b5700000ULL, 0x8b7500000ULL, 1},
++		{0xa7000000ULL, 0xb8000000ULL, 0},
++		{0xc7400000ULL, 0xd4e00000ULL, 0},
++		{0xd5200000ULL, 0xd7e00000ULL, 0}
+ 	};
+ 	const uint64_t slab_mask = (1ULL << 21) - 1;
+ 	if ((mode != 1 && mode != 2) || !property || length != 16 * 24) {
+ 		return 0;
+ 	}
+ 	unsigned count = 0;
+-	int padding = 0;
++	int padding = 0, region0_bad = 0;
+ 	for (size_t i = 0; i < length; i += 24) {
+ 		const uint8_t *record = property + i;
+ 		uint64_t base = piano_gpu_wc_le(record, 8);
+@@ -84,24 +98,22 @@ piano_gpu_wc_load(unsigned mode, const uint8_t *property, size_t length, uint64_
+ 		if (padding) {
+ 			return 0;
+ 		}
+-		if (bank != 1 || use != 1) {
++		if (use != 1 || (bank != 0 && bank != 1)) {
+ 			continue;
+ 		}
+-		if (((base | size) & slab_mask) || base >= window_base ||
+-		    size > window_base - base || count == PIANO_GPU_WC_RUNS) {
+-			return 0;
+-		}
++		int bad = ((base | size) & slab_mask) || base >= window_base ||
++		    size > window_base - base || count == PIANO_GPU_WC_RUNS;
+ 		uint64_t end = base + size;
+ 		size_t range = 0;
+ 		for (; range < sizeof(allowed) / sizeof(allowed[0]); ++range) {
+-			if (base >= allowed[range].base && end <= allowed[range].end) {
++			if (allowed[range].bank == bank && base >= allowed[range].base && end <= allowed[range].end) {
+ 				break;
+ 			}
+ 		}
+ 		if (range == sizeof(allowed) / sizeof(allowed[0])) {
+-			return 0;
++			bad = 1;
+ 		}
+-		for (size_t j = 0; j < length; j += 24) {
++		for (size_t j = 0; j < length && !bad; j += 24) {
+ 			if (j == i) {
+ 				continue;
+ 			}
+@@ -109,14 +121,41 @@ piano_gpu_wc_load(unsigned mode, const uint8_t *property, size_t length, uint64_
+ 			uint64_t other_size = piano_gpu_wc_le(property + j + 8, 8);
+ 			if (other_size && other_size <= UINT64_MAX - other &&
+ 			    base < other + other_size && other < end) {
++				bad = 1;
++			}
++		}
++		if (bad) {
++			if (bank == 1) {
+ 				return 0;
+ 			}
++			region0_bad = 1;
++			continue;
+ 		}
+ 		runs[count++] = (struct piano_gpu_wc_run){.base = base, .end = end};
+ 	}
++	if (region0_bad) {
++		unsigned kept = 0;
++		for (unsigned k = 0; k < count; ++k) {
++			if (runs[k].base >= PIANO_GPU_WC_REGION0_END) {
++				runs[kept++] = runs[k];
++			}
++		}
++		count = kept;
++	}
+ 	return count;
+ }
+ 
++/* The region0 (bank 0) runs among the loaded ones, for the boot line. */
++static inline unsigned
++piano_gpu_wc_region0(const struct piano_gpu_wc_run *runs, unsigned count)
++{
++	unsigned n = 0;
++	for (unsigned i = 0; i < count; ++i) {
++		n += runs[i].base < PIANO_GPU_WC_REGION0_END;
++	}
++	return n;
++}
++
+ static inline int
+ piano_gpu_wc_contains(const struct piano_gpu_wc_run *runs, unsigned count, uint64_t pa)
+ {
+-- 
+2.56.1
+

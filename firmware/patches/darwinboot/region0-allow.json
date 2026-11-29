@@ -2,7 +2,7 @@
   "what": "RAM16G R3: the region0 (0x80000000..0x100000000, the 2 GiB DDR bank) runs a native driver may use as a pool, for DarwinBoot to reserve and publish in /chosen/piano-extra-ram (records {base u64, size u64, bank u32, use u32}, little-endian, 24 bytes each). Mirrored by package/include/PianoExtraRam.h kAllowed/kNever; package/include/tests/region0_allow_check.py keeps the two equal. Analysis: docs/extra-ram.md.",
   "slab_bytes": 2097152,
   "use_tags": {"0": "any driver pool (one owner, boot-arg piano-extra-ram-any=<use>)", "1": "GPU", "2": "DSP", "3": "video", "4": "camera", "5": "display"},
-  "darwinboot_rule": "Publish a run only when it is wholly covered by EfiConventionalMemory descriptors (then reserve it first with AllocatePages(AllocateAddress, EfiLoaderData) and publish it only on success) or EfiReservedMemoryType wholly covering it (PIL_Reserved: UEFI never allocates there; nothing to reserve). Any other overlapping type (BootServices*, Loader*, RuntimeServices*, ACPI*, MMIO): do not publish the run and print why. Print each decision with the descriptor types (the map print the RAM boot reads). Never widen a run, never publish a run of stage > piano-extra-ram-stage (default 1). The firmware currently caps publication at stage 1.",
+  "darwinboot_rule": "Publish a run only when it is wholly covered by EfiConventionalMemory descriptors (then reserve it first with AllocatePages(AllocateAddress, EfiLoaderData) and publish it only on success) or EfiReservedMemoryType wholly covering it (PIL_Reserved: UEFI never allocates there; nothing to reserve). Any other overlapping type (BootServices*, Loader*, RuntimeServices*, ACPI*, MMIO): do not publish the run and print why. Print each decision with the descriptor types (the map print the RAM boot reads). Never widen a run, never publish a run of stage > piano-extra-ram-stage (default 1). The firmware currently caps publication at stage 1. Stage 3 (rows with \"firmware\": \"S3\"): an S3 FD publishes them after a successful ExitBootServices from that boot's final map: whole 2 MiB slabs covered only by types 1/2/3/4/7 without EFI_MEMORY_RUNTIME, minus the slabs of the inherited DMA it reads from the controllers (DWC3 GEVNTADR, UFS UTRLBA/UTMRLBA); then it cleans and invalidates every published slab to PoC before DarwinEnter. The 0002 FD (rows without \"firmware\") does not know them.",
   "allow": [
     {
       "name": "modem",
@@ -33,6 +33,50 @@
       "use": 0,
       "stage": 2,
       "reason": "HLOS RAM in ABL /memory (0xe3720000..0xf8800000), Android System RAM; Android puts only reusable CMA pools here (cnss_wlan e3800000, qmc_dma, va_md, adsp_heap e7800000, linux,cma, vm_comm, qseecom_ta, qseecom, sp_region to f37fffff), plain RAM while no Android driver allocates; mainline DT: RAM. Absent from pianoPkg MemoryMapLib, so RamManagerDxe adds it as EfiConventionalMemory: UEFI may have allocated in it, hence stage 2 (DarwinBoot must reserve it by AllocateAddress and publish only on success) and only after the modem run has passed its RAM boot. Ends at trust_ui_vm@f3800000 (never)."
+    },
+    {
+      "name": "fd-kernel",
+      "base": "0xa7000000",
+      "size": "0x11000000",
+      "mib": 272,
+      "bank": 0,
+      "use": 1,
+      "stage": 3,
+      "firmware": "S3",
+      "reason": "UEFI FD 0xa7000000..0xa8000000 (EFI types 4/6 at ExitBootServices; its RuntimeServicesData slab, 0xa7600000 on every map so far, is left out per boot from the final map) + the 256 MiB 'Kernel' load area 0xa8000000..0xb8000000 (pianoPkg MemoryMapLib, one EfiReservedMemoryType descriptor, attr 0x100f, 128/128 non-runtime on 6 maps: S4-AUDIT.md). DarwinBoot has copied kernel, ADT, ramdisk, trust cache and addons into the window before ExitBootServices, so nothing references the area after it. Second GPU pool (owner 2026-11-29 21:4x)."
+    },
+    {
+      "name": "dxe-video",
+      "base": "0xbda00000",
+      "size": "0x9a00000",
+      "mib": 154,
+      "bank": 0,
+      "use": 3,
+      "stage": 3,
+      "firmware": "S3",
+      "reason": "The lowest 154 MiB of the audited DXE heap (0xbda00000..0xd4e00000, 184/186 non-runtime on 6 maps; mostly one EfiConventionalMemory descriptor at ExitBootServices): video's region0 share (modem 274 + CMA 256 + 154 = the 684 MiB 4K arena; PLAN.md O1). Published only after ExitBootServices, from that boot's final map."
+    },
+    {
+      "name": "dxe-gpu",
+      "base": "0xc7400000",
+      "size": "0xda00000",
+      "mib": 218,
+      "bank": 0,
+      "use": 1,
+      "stage": 3,
+      "firmware": "S3",
+      "reason": "The rest of the audited DXE heap: types 1/3/4/7 at ExitBootServices; the 2 RuntimeServicesCode slabs (0xd3a00000/0xd3c00000 on the installed FD, 0xd3c00000/0xd3e00000 on neutral FDs) and the DWC3 event-buffer slab (GEVNTADR, read from the controller on each boot) are left out per boot. Second GPU pool."
+    },
+    {
+      "name": "dxe-tail",
+      "base": "0xd5200000",
+      "size": "0x2c00000",
+      "mib": 44,
+      "bank": 0,
+      "use": 1,
+      "stage": 3,
+      "firmware": "S3",
+      "reason": "The upper DXE tail (S4-AUDIT.md: 18/22 non-runtime on the installed FD; 4 runtime slabs, and the UFS inherited transfer lists, read from UTRLBA/UTMRLBA on each boot, are left out per boot). Ends below Piano_Log. Second GPU pool."
     }
   ],
   "never": [
@@ -41,9 +85,10 @@
     {"name": "dsm_partition_1/2", "base": "0x84a00000", "end": "0x89d80000", "reason": "no-map in both DTs, owner unknown"},
     {"name": "subsystem carve-outs", "base": "0x9b000000", "end": "0x9ee00000", "reason": "q6_mpss_dtb, ipa, gpu_microcode (zap), spss/spu, camera x2, video (Iris firmware, PianoVideo), cvp (console mailbox / retained RAM), cdsp (PianoDspMemory.h: sensors + audio), soccp, q6 dtbs"},
     {"name": "ramoops + Display_Demura", "base": "0xa3400000", "end": "0xa7000000", "reason": "Display_Demura 0xa3500000 + 44.5 MiB (panel calibration UEFI keeps), Android ramoops 0xa3500000 + 4 MiB"},
-    {"name": "UEFI FD + Kernel", "base": "0xa7000000", "end": "0xb8000000", "reason": "UEFI FD, its stack/heaps/page tables and the 256 MiB 'Kernel' load area: free only after ExitBootServices and only if nothing runtime lives there; not until a DarwinBoot map print proves it"},
     {"name": "xbl_ramdump + adspslpi", "base": "0xb8000000", "end": "0xbd980000", "reason": "XBL dump; the ADSP firmware (PianoAdsp loads it; charging, audio and sensors share it)"},
-    {"name": "DXE_Heap + hwfence + Piano_Log", "base": "0xbd930000", "end": "0xd8000000", "reason": "UEFI DXE heap (runtime data possible), hwfence shared buffer d4e23000, Piano_Log 0xd7f00000 + 1 MiB (the native boot log)"},
+    {"name": "DXE_Heap head edge", "base": "0xbd930000", "end": "0xbda00000", "reason": "the unaligned DXE head below the first audited slab"},
+    {"name": "hwfence + UEFI descriptor 57 edge", "base": "0xd4e00000", "end": "0xd5200000", "reason": "hwfence shared buffer 0xd4e23000..0xd5100000 is outside /memory; UEFI's type-4 descriptor 57 runs over it, so the list keeps it, not the map (S4-AUDIT.md section 5)"},
+    {"name": "Piano_Log", "base": "0xd7e00000", "end": "0xd8000000", "reason": "Piano_Log 0xd7f00000 + 1 MiB (the native boot log) and the slab below it"},
     {"name": "tz_merged + undeclared hole", "base": "0xd8000000", "end": "0xe3720000", "reason": "TZ and 177 MiB of firmware memory not in /memory"},
     {"name": "trust_ui_vm", "base": "0xf3800000", "end": "0xf8800000", "reason": "Gunyah's secure VM loader assigns it to the trusted-UI VM (Android dmesg gh_secure_vm_loader); mainline no-map"},
     {"name": "oem_vm + vm-shared", "base": "0xf8800000", "end": "0xfc400000", "reason": "Gunyah OEM VM and its shared memory"},

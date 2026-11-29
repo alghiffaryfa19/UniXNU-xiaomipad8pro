@@ -4,6 +4,8 @@
 // ADT as /chosen/piano-extra-ram, an array of 24-byte little-endian records {base u64, size u64, bank u32, use u32}:
 //   bank 1 = region1 below XNU's window (0x880000000..0x8b7500000, R1: the GPU tier), bank 0 = region0, the 2 GiB bank at 0x80000000
 //   (R3: firmware/patches/darwinboot/region0-allow.json); use 0 any driver pool, 1 GPU, 2 DSP, 3 video, 4 camera, 5 display.
+//   Region0 runs of stage 3 (an S3 FD's post-ExitBootServices publication) are served only with piano-extra-ram-stage=3; below it
+//   they are refused as "stage", exactly as the never-use list refused them before.
 // An all-zero record is padding. An older FD leaves the whole property zeroed.
 // This header is the portable half (no IOKit; host tests: tests/extra_ram_host.cpp): it parses the records, checks every run against
 // the allow-list and the never-use list compiled in below (the JSON's mirror: tests/region0_allow_check.py keeps them equal) and
@@ -68,6 +70,15 @@ inline constexpr Span kAllowed[] = {
     {0x89e00000ull, 0x9b000000ull, Region0, UseVideo, 1, "modem"},
     {0x9ee00000ull, 0xa3400000ull, Region0, UseDsp, 1, "pil-tail"},
     {0xe3800000ull, 0xf3800000ull, Region0, UseAny, 2, "cma-block"},
+    // Stage 3 (S3 FD only: published after ExitBootServices from that boot's final EFI map, runtime slabs and inherited-DMA slabs
+    // left out; docs/drivers/ram-extra.md "Second GPU pool"). The 0002 FD never publishes these. "fd-kernel" = UEFI FD 0xa7000000..
+    // 0xa8000000 (its runtime slab stays out) + the 256 MiB EfiReserved "Kernel" load area; "dxe-video" = the lowest 154 MiB of the
+    // audited DXE heap (video's region0 share: modem 274 + CMA 256 + 154 = 684 MiB); "dxe-gpu" / "dxe-tail" = the rest of the heap
+    // and its upper tail (S4-AUDIT.md), the second GPU pool with "fd-kernel".
+    {0xa7000000ull, 0xb8000000ull, Region0, UseGpu, 3, "fd-kernel"},
+    {0xbda00000ull, 0xc7400000ull, Region0, UseVideo, 3, "dxe-video"},
+    {0xc7400000ull, 0xd4e00000ull, Region0, UseGpu, 3, "dxe-gpu"},
+    {0xd5200000ull, 0xd7e00000ull, Region0, UseGpu, 3, "dxe-tail"},
     {0x880000000ull, 0x8af6fd000ull, Region1, UseGpu, 1, "region1-a"},
     {0x8b0000000ull, 0x8b5500000ull, Region1, UseGpu, 1, "region1-b"},
     {0x8b5700000ull, 0x8b7500000ull, Region1, UseGpu, 1, "region1-c"},
@@ -80,9 +91,10 @@ inline constexpr Span kNever[] = {
     {0x84a00000ull, 0x89d80000ull, Region0, UseNone, 0, "dsm_partition_1/2"},
     {0x9b000000ull, 0x9ee00000ull, Region0, UseNone, 0, "subsystem carve-outs"},
     {0xa3400000ull, 0xa7000000ull, Region0, UseNone, 0, "ramoops + Display_Demura"},
-    {0xa7000000ull, 0xb8000000ull, Region0, UseNone, 0, "UEFI FD + Kernel"},
     {0xb8000000ull, 0xbd980000ull, Region0, UseNone, 0, "xbl_ramdump + adspslpi"},
-    {0xbd930000ull, 0xd8000000ull, Region0, UseNone, 0, "DXE_Heap + hwfence + Piano_Log"},
+    {0xbd930000ull, 0xbda00000ull, Region0, UseNone, 0, "DXE_Heap head edge"},
+    {0xd4e00000ull, 0xd5200000ull, Region0, UseNone, 0, "hwfence + UEFI descriptor 57 edge"},
+    {0xd7e00000ull, 0xd8000000ull, Region0, UseNone, 0, "Piano_Log"},
     {0xd8000000ull, 0xe3720000ull, Region0, UseNone, 0, "tz_merged + undeclared hole"},
     {0xf3800000ull, 0xf8800000ull, Region0, UseNone, 0, "trust_ui_vm"},
     {0xf8800000ull, 0xfc400000ull, Region0, UseNone, 0, "oem_vm + vm-shared"},

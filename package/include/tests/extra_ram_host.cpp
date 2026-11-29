@@ -142,6 +142,46 @@ int main()
     CHECK(p.load(v.data(), v.size(), c) == 0 && p.runs[0].refusal == RefWindow);
   }
 
+  // Stage 3 (the S3 FD's post-ExitBootServices class): refused as "stage" below 3, served at 3 by tag only; the fixed edges
+  // (DXE head, hwfence + descriptor 57, Piano_Log) stay never-use whatever the stage.
+  {
+    const auto v = adt({
+        {0xa7000000, 0x600000, Region0, UseGpu},              // 0 FD below its runtime slab: GPU, fd-kernel
+        {0xa7800000, 0x10800000, Region0, UseGpu},            // 1 FD rest + the Kernel load area as one record
+        {0xbda00000, 0x9a00000, Region0, UseVideo},           // 2 dxe-video
+        {0xc7400000, 0xc000000, Region0, UseGpu},             // 3 dxe-gpu below the DWC3/runtime slabs
+        {0xd5200000, 0x1000000, Region0, UseGpu},             // 4 dxe-tail first run
+        {0xd4c00000, 0x400000, Region0, UseGpu},              // 5 runs into hwfence: never
+        {0xd7c00000, 0x400000, Region0, UseGpu},              // 6 runs into Piano_Log: never
+        {0xbd800000, 0x400000, Region0, UseVideo},            // 7 the DXE head edge: never
+        {0xd3e00000, 0x200000, Region0, UseVideo},            // 8 dxe-gpu tagged video: wrong use
+    });
+    for (uint32_t stage : {1u, 2u}) {
+      Pool p;
+      CHECK(p.load(v.data(), v.size(), cfg(UseGpu, UseNone, stage)) == 0);
+      for (unsigned i = 0; i < 5; ++i) CHECK(p.runs[i].state == StateRefused && p.runs[i].refusal == RefStage);
+      CHECK(p.runs[5].refusal == RefNever && p.runs[6].refusal == RefNever && p.runs[7].refusal == RefNever);
+      CHECK(p.runs[8].refusal == RefUse);
+    }
+    Pool gpu;
+    CHECK(gpu.load(v.data(), v.size(), cfg(UseGpu, UseNone, 3)) == 4);
+    CHECK(gpu.runs[0].state == StateOurs && gpu.runs[1].state == StateOurs && gpu.runs[3].state == StateOurs &&
+          gpu.runs[4].state == StateOurs && gpu.runs[2].state == StateOtherUse);
+    CHECK(std::string(gpu.runs[1].span) == "fd-kernel" && std::string(gpu.runs[3].span) == "dxe-gpu" &&
+          std::string(gpu.runs[4].span) == "dxe-tail" && gpu.runs[1].slabs == 0x10800000 / kSlab);
+    CHECK(gpu.runs[5].refusal == RefNever && gpu.runs[8].refusal == RefUse);
+    Pool video;
+    CHECK(video.load(v.data(), v.size(), cfg(UseVideo, UseNone, 3)) == 1 && video.runs[2].state == StateOurs &&
+          std::string(video.runs[2].span) == "dxe-video" && video.runs[2].slabs == 77);
+    // The never edges cover the hwfence buffer and Piano_Log, the stage-3 spans cover the audited slabs.
+    const uint64_t edges[] = {0xbd930000, 0xd4e23000, 0xd50ff000, 0xd7f00000, 0xd7e00000};
+    for (uint64_t pa : edges) {
+      bool hit = false;
+      for (const Span &n : kNever) hit |= pa >= n.base && pa < n.end;
+      CHECK(hit);
+    }
+  }
+
   // Classification of every refusal class, and ownership by tag.
   {
     auto v = adt({

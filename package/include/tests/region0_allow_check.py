@@ -36,9 +36,29 @@ def main():
     fw0 = re.search(r"DarwinExtraRamRegion0\[\] = \{(.*?)\n\+\};", patch, re.S).group(1)
     fw1 = re.search(r"DarwinExtraRamRegion1\[\]\[2\] = \{(.*?)\n\+\};", patch, re.S).group(1)
     firmware_allow = re.findall(r'\{\{(0x[0-9a-f]+)ULL, (0x[0-9a-f]+)ULL, (\d+), (\d+)\}, (\d+), "([^"]+)"\}', fw0)
-    json_allow = [(r["base"], r["size"], str(r["bank"]), str(r["use"]), str(r["stage"]), r["name"]) for r in d["allow"]]
+    # Rows marked "firmware": "S3" are the stage-3 post-ExitBootServices class an S3 FD publishes (docs/drivers/ram-extra.md);
+    # 0002's compiled table is the rest.
+    json_allow = [(r["base"], r["size"], str(r["bank"]), str(r["use"]), str(r["stage"]), r["name"]) for r in d["allow"]
+                  if r.get("firmware", "0002") == "0002"]
     if firmware_allow != json_allow:
         errors.append("allow: JSON and DarwinBoot region0 table disagree")
+    for r in d["allow"]:
+        if r.get("firmware", "0002") not in ("0002", "S3"):
+            errors.append("%s: unknown firmware %r" % (r["name"], r.get("firmware")))
+        if r.get("firmware") == "S3" and r["stage"] != 3:
+            errors.append("%s: an S3 row must be stage 3" % r["name"])
+    # The kernel's Normal WC list (k27 0089) must name exactly the region0 GPU rows and region1's spans.
+    wc = sorted(ROOT.glob("patches/k27/0089-*.patch"))
+    if wc:
+        # The new side of the diff (added and context lines), where the table is whole.
+        text = "\n".join(l[1:] for l in wc[0].read_text().splitlines() if l[:1] in "+ " and not l.startswith("+++"))
+        m = re.search(r"allowed\[\] = \{(.*?)\n\t\};", text, re.S)
+        rows = re.findall(r"\{(0x[0-9A-Fa-f]+)ULL, (0x[0-9A-Fa-f]+)ULL, (\d)\}", m.group(1)) if m else []
+        kernel = sorted((int(a, 16), int(b, 16), int(bank)) for a, b, bank in rows)
+        want = sorted([(a, b, 0) for a, b, bank, use, *_ in table(src, "kAllowed") if bank == "Region0" and use == 1] +
+                      [(a, b, 1) for a, b, bank, use, *_ in table(src, "kAllowed") if bank == "Region1" and use == 1])
+        if kernel != want:
+            errors.append("0089: kernel WC list %s != header GPU rows %s" % ([tuple(map(hex, k)) for k in kernel], [tuple(map(hex, w)) for w in want]))
     firmware_region1 = [(int(a, 16), int(b, 16)) for a, b in re.findall(r"\{(0x[0-9a-f]+)ULL, (0x[0-9a-f]+)ULL\}", fw1)]
     if firmware_region1 != [(a, b) for a, b, bank, *_ in table(src, "kAllowed") if bank == "Region1"]:
         errors.append("allow: DarwinBoot and PianoExtraRam.h region1 bounds disagree")

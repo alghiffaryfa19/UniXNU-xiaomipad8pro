@@ -126,6 +126,187 @@ static void testFragmentation(const Run (&runs)[3], uint64_t limit) {
   CHECK(tier.release(pieces, 2) && tier.freeBytes() == 2 * kSlab);
 }
 
+/* 5. Pool 2: the region0 GPU share of an S3 FD (stage 3, bank 0, use 1; S2-S3-GPU.md): the 518 MiB layout of the installed FD's
+ * map (S4 run-1129-2107), all-or-nothing parsing next to region1, per-slab CPU test, canaries, region1-first allocation across
+ * segments, the pool switch and quarantine. */
+struct FakeSlabs {
+  std::vector<uint64_t> tested, failTest;
+  std::vector<std::pair<uint64_t, uint64_t>> words;   /* (pa, value) of every canary word written */
+  std::vector<uint64_t> corrupt;                      /* canary word PAs overwritten by a "foreign writer" */
+  static bool test(uint64_t pa, void *c) {
+    auto &f = *static_cast<FakeSlabs *>(c);
+    f.tested.push_back(pa);
+    for (auto b : f.failTest) if (b == pa) return false;
+    return true;
+  }
+  static void arm(uint64_t pa, void *c) {
+    for (uint64_t off : kCanaryOffsets) static_cast<FakeSlabs *>(c)->words.push_back({pa + off, canaryAt(pa + off)});
+  }
+  static bool check(uint64_t pa, void *c) {
+    auto &f = *static_cast<FakeSlabs *>(c);
+    for (uint64_t off : kCanaryOffsets) {
+      bool armed = false;
+      for (auto &w : f.words) armed |= w.first == pa + off && w.second == canaryAt(pa + off);
+      for (auto x : f.corrupt) if (x == pa + off) armed = false;
+      if (!armed) return false;
+    }
+    return true;
+  }
+  SlabHooks hooks() { SlabHooks h; h.test = test; h.arm = arm; h.check = check; h.ctx = this; return h; }
+};
+
+static void testPool2(const pianoxram::Run &a, const pianoxram::Run &b, const pianoxram::Run &c, const pianoxram::Run &modem,
+                      const pianoxram::Run &pil) {
+  using pianoxram::Region0; using pianoxram::UseGpu; using pianoxram::UseVideo; using pianoxram::UseAny;
+  const pianoxram::Run cma{0xe3800000ull, 256 * MiB, Region0, UseAny};
+  const pianoxram::Run fdLow{0xa7000000ull, 6 * MiB, Region0, UseGpu};            /* below the FD runtime slab 0xa7600000 */
+  const pianoxram::Run fdKernel{0xa7800000ull, 264 * MiB, Region0, UseGpu};       /* FD rest + Kernel load area, one record */
+  const pianoxram::Run dxeVideo{0xbda00000ull, 154 * MiB, Region0, UseVideo};
+  const pianoxram::Run dxe1{0xc7400000ull, 192 * MiB, Region0, UseGpu};           /* to the DWC3 event slab 0xd3400000 */
+  const pianoxram::Run dxe2{0xd3600000ull, 4 * MiB, Region0, UseGpu};             /* to the runtime slabs 0xd3a00000/0xd3c00000 */
+  const pianoxram::Run dxe3{0xd3e00000ull, 16 * MiB, Region0, UseGpu};
+  const pianoxram::Run tail1{0xd5200000ull, 16 * MiB, Region0, UseGpu};
+  const pianoxram::Run tail2{0xd6800000ull, 4 * MiB, Region0, UseGpu};
+  const pianoxram::Run tail3{0xd6e00000ull, 16 * MiB, Region0, UseGpu};
+  const pianoxram::Run pool2[] = {fdLow, fdKernel, dxe1, dxe2, dxe3, tail1, tail2, tail3};
+  constexpr uint64_t pool2MiB = 6 + 264 + 192 + 4 + 16 + 16 + 4 + 16;   /* 518 */
+  /* DarwinBoot's record order: region1, then the pre-EBS region0 runs, then the post-EBS class (16 records at most). */
+  const auto full = prop({a, b, c, modem, pil, cma, fdKernel, fdLow, dxeVideo, dxe1, dxe2, dxe3, tail1, tail2, tail3});
+  Run r[kMaxRuns]; unsigned n = 0; LoadInfo info;
+  auto load = [&](const std::vector<uint8_t> &p, uint32_t stage) {
+    return loadRuns(p.data(), p.size(), 0x8c0004000ull, 0x33fe00000ull, r, n, stage, &info);
+  };
+  for (uint32_t stage : {1u, 2u}) {
+    CHECK(load(full, stage) == Parse::ok && n == 3 && info.pool2Records == 8 && info.pool2StageSkipped == 8 && !info.pool2Kept);
+  }
+  CHECK(load(full, 3) == Parse::ok && n == 11 && info.pool2Kept == 8 && !info.pool2Refused && !info.pool2StageSkipped);
+  CHECK(r[0].base == a.base && r[1].base == b.base && r[2].base == c.base);
+  for (unsigned i = 0; i < 8; ++i) CHECK(r[3 + i].base == pool2[i].base && r[3 + i].size == pool2[i].size);
+  /* One bad region0 GPU record closes pool 2 whole; region1 stays. */
+  const pianoxram::Run intoLog{0xd7c00000ull, 4 * MiB, Region0, UseGpu};
+  CHECK(load(prop({a, b, c, fdLow, intoLog, tail1}), 3) == Parse::ok && n == 3 && info.pool2Refused == 1 &&
+        std::string(info.pool2Why) == "never-use" && !info.pool2Kept);
+  const pianoxram::Run overVideo{dxe1.base, 4 * MiB, Region0, UseVideo};
+  CHECK(load(prop({a, b, c, dxe1, overVideo}), 3) == Parse::ok && n == 3 && info.pool2Refused == 1);
+  const pianoxram::Run unaligned{0xc7500000ull, 4 * MiB, Region0, UseGpu};
+  CHECK(load(prop({a, b, c, unaligned}), 3) == Parse::ok && n == 3 && std::string(info.pool2Why) == "unaligned");
+  CHECK(load(prop({fdLow, dxe1}), 3) == Parse::ok && n == 2 && r[0].base == fdLow.base && r[1].base == dxe1.base);
+  /* A region1 refusal still rejects the whole tier, as before. */
+  CHECK(load(prop({a, {0x880200000ull, 2 * MiB, pianoxram::Region1, UseGpu}, fdLow}), 3) == Parse::rejected && n == 0);
+
+  load(full, 3);
+  const unsigned count = n;
+  const uint64_t limit = UINT64_C(1) << 36;
+  /* No hooks: pool 2 stays closed, region1 serves as before. */
+  {
+    Ctx ctx; Tier t;
+    t.init(r, count, limit, probe, &ctx, line);
+    CHECK(t.runs() == 11 && t.totalBytes() == 870 * MiB && !t.pool2TotalBytes() && !t.pool2Open());
+    CHECK(t.runPassed(0) && t.runPassed(1) && t.runPassed(2) && !t.runPassed(3) && t.runPool(3) == 2);
+    CHECK(ctx.probed.size() == 6 && ctx.lines.size() == 11);
+    CHECK(ctx.lines[3] == "gpu tier: run 3 0xa7000000+6 MiB region0 self-test FAIL slabs 3 bad 0 closed: no slab hooks");
+  }
+  /* Region0 runs out of order or before region1 are a malformed layout. */
+  {
+    Ctx ctx; Tier t; FakeSlabs fs; const SlabHooks h = fs.hooks();
+    const Run swapped[] = {{fdLow.base, fdLow.size}, {a.base, a.size}};
+    t.init(swapped, 2, limit, probe, &ctx, line, &h);
+    CHECK(!t.runs() && ctx.probed.empty() && fs.tested.empty());
+    const Run descending[] = {{a.base, a.size}, {dxe1.base, dxe1.size}, {fdLow.base, fdLow.size}};
+    t.init(descending, 3, limit, probe, &ctx, line, &h);
+    CHECK(!t.runs() && ctx.probed.empty());
+    const Run outside[] = {{0x100000000ull - kSlab, 2 * kSlab}};
+    t.init(outside, 1, limit, probe, &ctx, line, &h);
+    CHECK(!t.runs());
+  }
+  FakeSlabs fs;
+  const uint64_t badSlab = dxe1.base + 100 * MiB;
+  fs.failTest.push_back(badSlab);
+  const SlabHooks hooks = fs.hooks();
+  Ctx ctx; Tier t;
+  t.init(r, count, limit, probe, &ctx, line, &hooks);
+  CHECK(fs.tested.size() == pool2MiB / 2 && ctx.probed.size() == 22);
+  CHECK(t.totalBytes() == (870 + pool2MiB - 2) * MiB && t.pool2TotalBytes() == (pool2MiB - 2) * MiB && t.pool2Open());
+  CHECK(t.badSlabs() == 1 && t.virginSlabs() == pool2MiB / 2 - 1 && fs.words.size() == 3 * (pool2MiB / 2 - 1));
+  CHECK(t.pool2Runs() == 8 && ctx.lines[5] == "gpu tier: run 5 0xc7400000+192 MiB region0 self-test ok slabs 96 bad 1");
+  for (unsigned i = 0; i < 11; ++i) CHECK(t.runPassed(i));
+  CHECK(t.owns(fdKernel.base) && t.owns(tail3.base + tail3.size - 1) && !t.owns(dxeVideo.base) && !t.owns(0xa7600000ull));
+  /* Region1 first: the whole 870 MiB, then region0 lowest first, across segments. */
+  Span s1[3]{};
+  CHECK(t.alloc(870 * MiB, s1, 3, limit) == 3 && s1[0].pa == a.base && s1[2].pa == c.base);
+  CHECK(t.pool2FreeBytes() == t.pool2TotalBytes());
+  Span s2[4]{};
+  CHECK(t.alloc(300 * MiB, s2, 4, limit) == 3);
+  CHECK(s2[0].pa == fdLow.base && s2[0].bytes == 6 * MiB && s2[1].pa == fdKernel.base && s2[1].bytes == 264 * MiB);
+  CHECK(s2[2].pa == dxe1.base && s2[2].bytes == 30 * MiB);
+  struct Piece { uint64_t offset, physical, bytes; } pc[4]{};
+  asPieces(s2, 3, pc);
+  CHECK(pc[2].offset == 270 * MiB && pc[2].physical == dxe1.base);
+  CHECK(t.virginSlabs() == pool2MiB / 2 - 1 - 150 && t.pool2FreeBytes() == (pool2MiB - 2 - 300) * MiB);
+  /* The bad slab splits dxe1: the next request skips it. */
+  Span s3[4]{};
+  CHECK(t.alloc(72 * MiB, s3, 4, limit) == 2 && s3[0].pa == dxe1.base + 30 * MiB && s3[0].bytes == 70 * MiB &&
+        s3[1].pa == badSlab + kSlab && s3[1].bytes == 2 * MiB);
+  const Span overBad{badSlab - kSlab, 4 * MiB};
+  CHECK(!t.release(&overBad, 1));
+  CHECK(t.release(s3, 2));
+  /* The address width: below 4 GiB only region0 is reachable. */
+  CHECK(t.release(s1, 3));
+  Span low[2]{};
+  CHECK(t.alloc(2 * MiB, low, 2, UINT64_C(1) << 32) == 1 && poolOf(low[0].pa) == 2 && low[0].pa == dxe1.base + 30 * MiB);
+  CHECK(t.release(low, 1));
+  /* The switch: closed, pool 2 serves nothing new; held slabs stay and return. */
+  CHECK(t.setPool2Open(false) && !t.pool2Open());
+  CHECK(t.alloc(870 * MiB, s1, 3, limit) == 3 && t.alloc(2 * MiB, low, 2, limit) == 0);
+  CHECK(t.setPool2Open(true) && t.alloc(2 * MiB, low, 2, limit) == 1 && t.release(low, 1));
+  /* A foreign writer in a never-used slab: the scan finds it, quarantines the slab and closes pool 2 for good. */
+  const uint64_t victim = tail2.base;
+  fs.corrupt.push_back(victim + kCanaryOffsets[1]);
+  const uint64_t before = t.totalBytes();
+  CHECK(t.scanCanaries() == 1 && t.canaryHits() == 1 && !t.pool2Open() && t.scans() == 1);
+  CHECK(t.totalBytes() == before - kSlab && t.badSlabs() == 2 && !t.setPool2Open(true));
+  CHECK(t.alloc(2 * MiB, low, 2, limit) == 0);
+  CHECK(t.release(s1, 3) && t.release(s2, 3));
+  /* The same hit found at first allocation instead of a scan: the request is refused, nothing else changes. */
+  {
+    FakeSlabs f2; const SlabHooks h2 = f2.hooks(); Ctx c2; Tier u;
+    const Run two[] = {{a.base, 4 * MiB}, {fdLow.base, fdLow.size}};
+    u.init(two, 2, limit, probe, &c2, nullptr, &h2);
+    CHECK(u.totalBytes() == 10 * MiB && u.virginSlabs() == 3);
+    f2.corrupt.push_back(fdLow.base + kSlab + kCanaryOffsets[2]);
+    Span x[3]{};
+    CHECK(u.alloc(8 * MiB, x, 3, limit) == 0 && u.canaryHits() == 1 && !u.pool2Open() && u.virginSlabs() == 2);
+    CHECK(u.freeBytes() == 8 * MiB && u.totalBytes() == 8 * MiB);
+    CHECK(u.alloc(4 * MiB, x, 3, limit) == 1 && x[0].pa == a.base && u.alloc(2 * MiB, x + 1, 2, limit) == 0);
+    CHECK(u.release(x, 1) && u.freeBytes() == 8 * MiB);
+    /* A slab whose test fails at the endpoints closes only its run when no good slab is left. */
+    FakeSlabs f3; f3.failTest = {fdLow.base, fdLow.base + kSlab, fdLow.base + 2 * kSlab}; const SlabHooks h3 = f3.hooks();
+    u.init(two, 2, limit, probe, &c2, nullptr, &h3);
+    CHECK(u.runPassed(0) && !u.runPassed(1) && u.totalBytes() == 4 * MiB && !u.pool2Open() && u.badSlabs() == 3);
+  }
+  /* Churn across both pools: every slab comes back. */
+  {
+    FakeSlabs f4; const SlabHooks h4 = f4.hooks(); Ctx c4; Tier u;
+    u.init(r, count, limit, probe, &c4, nullptr, &h4);
+    const uint64_t total = u.totalBytes();
+    CHECK(total == (870 + pool2MiB) * MiB);
+    srand(11); std::vector<std::vector<Span>> held; uint64_t heldBytes = 0;
+    for (int round = 0; round < 3000; round++) {
+      if (held.empty() || (rand() % 3)) {
+        uint64_t want = (uint64_t)(1 + rand() % 96) * MiB; std::vector<Span> v(16);
+        unsigned k = u.alloc(want, v.data(), 16, limit);
+        if (k) { v.resize(k); uint64_t sum = 0; for (auto &x : v) sum += x.bytes; heldBytes += sum; held.push_back(v); }
+      } else {
+        size_t i = (size_t)rand() % held.size(); uint64_t sum = 0; for (auto &x : held[i]) sum += x.bytes;
+        CHECK(u.release(held[i].data(), (unsigned)held[i].size())); heldBytes -= sum; held.erase(held.begin() + (long)i);
+      }
+      CHECK(u.freeBytes() + heldBytes == total);
+    }
+    for (auto &v : held) CHECK(u.release(v.data(), (unsigned)v.size()));
+    CHECK(u.freeBytes() == total && u.pool2FreeBytes() == u.pool2TotalBytes() && !u.canaryHits());
+  }
+}
+
 int main() {
   /* 1 */
   using pianoxram::Region0; using pianoxram::Region1;
@@ -267,6 +448,7 @@ int main() {
   CHECK(!e.runs() && invalid.probed.empty());
   e.init(region1, 3, limit, nullptr, &invalid, line);
   CHECK(!e.runs() && invalid.lines.empty());
+  testPool2(a, b, c, modem, pil);
   if (fails) { std::fprintf(stderr, "%d of %d checks failed\n", fails, checks); return 1; }
   std::printf("PASS: gpu tier: %d checks for ADT parsing, modes 0/1/2, exact probe endpoints, failed runs, address widths, "
               "all-or-nothing slabs, reset and 2000 churn rounds\n", checks);

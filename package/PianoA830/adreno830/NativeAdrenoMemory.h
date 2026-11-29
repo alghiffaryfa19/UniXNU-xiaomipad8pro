@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NATIVE_ADRENO_MEMORY_H
 #define NATIVE_ADRENO_MEMORY_H
+#include "NativeAdrenoDisplayLease.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
 class IOBufferMemoryDescriptor;
 class IOMemoryDescriptor;
 class IOMultiMemoryDescriptor;
-namespace a830tier { enum class Parse; }
+struct NativeAdrenoTierBacking;
+namespace a830tier { enum class Parse; struct SlabHooks; }
 enum NativeAdrenoTierRequest : unsigned {
     NativeAdrenoTierLegacySmall, NativeAdrenoTierLegacyLarge, NativeAdrenoTierContiguous, NativeAdrenoTierPrivate,
     NativeAdrenoTierHostImport, NativeAdrenoTierScanoutImport, NativeAdrenoTierCpuMap,
@@ -18,6 +20,13 @@ struct NativeAdrenoTierStats {
     unsigned mode, runs, tested, passed, pass_mask;
     uint64_t free_bytes, used_bytes, refusals, allocations;
     uint64_t requests[NativeAdrenoTierRequestCount];
+    /* Pool 2 (region0, stage 3; A830GpuTier.h): its share of free/used, the ADT records seen and the slab guards. */
+    unsigned stage, pool2_runs, pool2_open, pool2_records, pool2_stage_skipped, pool2_refused;
+    const char *pool2_why;
+    uint64_t pool2_total_bytes, pool2_free_bytes;
+    unsigned bad_slabs, canary_hits, virgin_slabs, scans;
+    /* machdep.piano_gpu_tier_pool2=3: new tier allocations try pool 2's runs before region1's (the status line's order=). */
+    unsigned pool2_first;
 };
 /* UniXNU-piano (2026-11-23, GPU-PAGED P1b, private P1-GATE.md section 7): a user BO (the pageable named entry) of at least
  * NativeAdrenoWireSplitBytes is made of up to NativeAdrenoWireMaxParts named entries wired at the same time by
@@ -72,6 +81,15 @@ static inline void NativeAdrenoStoreBarrier(void)
 /* The same over whole physical pages of DRAM, through the kernel's physical aperture: data cache lines are physically tagged, so this
  * reaches lines another task's mapping left (an imported IOSurface). Apple's sys_dcache_flush is only a DSB, so user space cannot. */
 IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation);
+using NativeAdrenoPhysicalSpanMaintenance = IOReturn (*)(const NativeAdrenoPhysicalSpan *,size_t,size_t,size_t,
+    NativeAdrenoCacheOperation);
+IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *,size_t count,size_t offset,size_t bytes,
+    NativeAdrenoCacheOperation);
+/* GH7: install the piano-extra-ram records the boot published (the raw /chosen property; the board reads it once at start)
+ * so NativeAdrenoMaintainPhysicalPages can tell a published extra-RAM page from device memory: it keeps the records the
+ * validator accepts, whatever use tag each serves. Null property: nothing published, every out-of-window page classifies
+ * as device memory and is skipped as before. */
+void NativeAdrenoInstallPublishedExtraRam(const uint8_t *property,size_t bytes);
 /* NativeAdrenoMaintainOwnedPages' loop (pagani-gpu-kopt bit 3; upstream Adreno740 2c3df1e): whole pages in runs of at most run_bytes (a
  * multiple of 4096), each with the CPU pinned, its own line size and a barrier on either side, the closing one on the core that
  * issued the run completing it. Between two runs the thread may be preempted or migrate: the next run is whole on its own core.
@@ -133,21 +151,23 @@ class NativeAdrenoMemory final {
     bool read_only_=false,device_=false,live_import_=false;
     bool unmapped_=false,accounted_=false;
     NativeAdrenoMemoryFailure failure_{};
-    IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,bool);
+    IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,bool,const uint32_t *cancel=nullptr);
     void *mapping_=nullptr;
     NativeAdrenoPhysicalSpan *spans_=nullptr;
+    NativeAdrenoTierBacking *tier_backing_=nullptr;
     size_t bytes_=0,span_count_=0,span_capacity_=0;
     uint32_t device_references_=0;
     bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false,tier_=false;
     bool unzeroed_=false;   /* pool or tier pages must be zeroed before publication */
     size_t pool_offset_=0;
+    adrenodisplay::BackingLease display_lease_;
     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
     IOReturn takePooled(size_t bytes,uint64_t limit,bool contiguous);
     /* UniXNU-piano (GPU-PAGED P1b): the parts of a split user BO (null: one descriptor_ or none) and their CPU view. */
     IOBufferMemoryDescriptor **parts_=nullptr;
     uint32_t part_count_=0;
     IOMultiMemoryDescriptor *multi_=nullptr;
-    IOReturn allocateParts(size_t bytes,uint64_t limit,unsigned parts,bool wc);
+    IOReturn allocateParts(size_t bytes,uint64_t limit,unsigned parts,bool wc,const uint32_t *cancel);
     void releaseParts();
 public:
     NativeAdrenoMemory()=default;
@@ -166,8 +186,8 @@ public:
     IOReturn allocate(size_t bytes,unsigned output_bits,bool contiguous,size_t byte_budget,bool pooled=false);
     /* Only the user BO fallback opts in; kernel objects and explicit contiguous requests keep allocate().
      * Named VM object, no lifetime KVA, explicitly prepared until fences and CPU leases retire. */
-    IOReturn allocateUser(size_t bytes,unsigned bits,size_t budget,bool write_combined)
-    {return allocateBacking(bytes,bits,false,budget,false,true,write_combined);}
+    IOReturn allocateUser(size_t bytes,unsigned bits,size_t budget,bool write_combined,const uint32_t *cancel=nullptr)
+    {return allocateBacking(bytes,bits,false,budget,false,true,write_combined,cancel);}
     static void setUnmappedUser(bool enabled);
     static bool unmappedUser();
     static NativeAdrenoBackingTotals backingTotals();
@@ -191,13 +211,23 @@ public:
     IOReturn finishPooled();
     /* Configured once at board start, tested before publishing the accelerator. */
     static a830tier::Parse configureTier(unsigned mode,const uint8_t *property,size_t length,
-                                       uint64_t xnuBase,uint64_t xnuSize);
+                                       uint64_t xnuBase,uint64_t xnuSize,unsigned stage=1);
+    /* hooks: pool 2's per-slab CPU test and canaries (without them its runs stay closed). */
     static void qualifyTier(unsigned bits,bool write_combined,bool cached_coherent,
-        bool (*probe)(uint64_t,unsigned,void *),void *ctx,void (*line)(const char *,void *));
+        bool (*probe)(uint64_t,unsigned,void *),void *ctx,void (*line)(const char *,void *),
+        const a830tier::SlabHooks *hooks=nullptr);
+    /* Pool 2's switch (machdep.piano_gpu_tier_pool2): 0 close, 1 open and the region1-first order (refused after a canary hit),
+     * 2 scan the canaries now, 3 the pool-2-first order (opens pool 2; refused after a canary hit).
+     * Returns 0 / the scan's hits, or -1 when refused (no tier, no pool 2). */
+    static int tierPool2(int op);
     static NativeAdrenoTierStats tierStats();
     static void noteTierRequest(NativeAdrenoTierRequest request);
     static bool tierEligible(size_t bytes);
     IOReturn allocateTier(size_t bytes,unsigned bits);
+    /* Pin the tier spans while this BO is protected by its caller's lock. The
+     * returned reference can outlive the BO and be released from IOKit. */
+    NativeAdrenoTierBacking *retainTierBacking() const;
+    static bool releaseTierBacking(NativeAdrenoTierBacking *);
     bool tier() const {return tier_;}
     bool sharedBacking() const {return pooled_ || tier_;}
     /* One physically contiguous block taken from the VM early (while memory is not yet fragmented) and cut into BOs afterwards: a BO from it is
@@ -231,6 +261,8 @@ public:
     static IOReturn writeCombinePool();
     /* pagani-gpu-kopt (NativeAdrenoKopt.h): S0 stores the accepted bits, before anything reads them. */
     static void setKopt(uint32_t bits);
+    static void setPhysicalSpanMaintenance(NativeAdrenoPhysicalSpanMaintenance);
+    static bool physicalSpanMaintenanceEnabled();
     /* Pins bytes at address in task (a user task's own pages) instead of allocating; prepare() wires them until release().
      * There is no kernel mapping: the owner keeps its CPU mapping and does its own cache maintenance around GPU use, so
      * publishForDevice/acquireDeviceWrites have nothing to do for this object. Spans and PA bounds are checked as for allocate. */
@@ -249,11 +281,14 @@ public:
      * write-combined, so publishForDevice/acquireDeviceWrites have nothing left to do. release() restores the default attribute. */
     IOReturn makeWriteCombined();
     bool writeCombined() const {return write_combined_;}
+    bool matchesDisplayBacking(IOMemoryDescriptor *memory) const;
+    adrenodisplay::BackingLease &displayLease() {return display_lease_;}
     /* NativeAdrenoReassertWriteCombined over this object's pages; nothing for an object that is not write-combined, nor for one from the
      * BO pool: XNU set scattered BOs' pages back to the default attribute (int-160: 123847 pages), never a pool page (int-161: none in
      * 1280 submissions, while walking the pool's pages took 0.65 ms of each). The submissions' line audit still covers every object. */
     IOReturn reassertWriteCombined(uint32_t *reset) const
-    {return write_combined_ && span_count_ && !sharedBacking()?NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
+    {return write_combined_ && span_count_ && !sharedBacking() && !display_lease_.held()?
+        NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
     bool backed() const {return descriptor_ || parts_ || imported_ || sharedBacking() || device_;}
     /* UniXNU-piano (GPU-PAGED P1b): named entries the BO is made of (1 for one descriptor, 0 for other backings). */
     size_t partCount() const {return parts_?part_count_:descriptor_?1:0;}
