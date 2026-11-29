@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The DSP's UCSI owner for one client kext (PianoUsbHost's UCSI client, docs/drivers/usb-host.md H4): an extension of PianoAdspContract.h.
  * The DSP's charger firmware serves three owners on PianoPower's GLINK channel PMIC_RTR_ADSP_APPS (not on the IPC router, so a QRTR port
  * cannot reach them): the charger 0x800a (PianoPower's own), the USB Type-C connector interface (UCSI) 0x800b, and the USB-C port
@@ -73,12 +73,22 @@ void piano_usbc_status(PianoUsbcStatus *out);
  * No attach/send/reset/ACK is permitted by the consumer in that profile.
  * Copied under the relay lock; the reader checks monotonic expiry even if
  * the publishing worker stops. */
-#define PIANO_USBC_OBSERVATION_VERSION 1u
+#define PIANO_USBC_OBSERVATION_VERSION 3u
+#define PIANO_USBC_HOST_OWN_BUS_GUARD 1u
+#define PIANO_USBC_HOST_BOARD_ACKED 2u
+#define PIANO_USBC_HOST_SOURCE_LEASE 4u
+/* G3 (P7): PianoPower's charging stack is settled for a source loan: no pump session holds the source, no MiPPS
+ * authentication or cleanup is pending and no codec write is in flight — the same condition the reverse gate
+ * requires before it arms the SC8541 boost. Published only while piano-power-reverse-vbus=1. */
+#define PIANO_USBC_HOST_POWER_SETTLED 8u
 typedef struct {
     uint32_t version, owned, ready, valid, generation, seq;
     uint64_t updated_ms, expires_ms;
     uint16_t ucsi_version;
     uint8_t connector, status_bytes, status[16];
+    uint32_t source_ticket, source_retired; /* verified lease and last verified retirement */
+    uint64_t source_expires_ms;
+    uint32_t host_flags;                /* guard configured and board setup ACKed in this generation */
 } PianoUsbcObservation;
 static inline int piano_usbc_observation_fresh(const PianoUsbcObservation *s, uint64_t now_ms)
 {
@@ -88,7 +98,39 @@ static inline int piano_usbc_observation_fresh(const PianoUsbcObservation *s, ui
 }
 void piano_usbc_observation(PianoUsbcObservation *out);
 
+/* The strict USB2 host worker is the sole requester. A nonzero ticket is
+ * unique for the boot. Renew the same ticket or revoke it with expires_ms=0.
+ * The power worker alone can commit a permit or verify retirement. */
+int piano_usbc_source_request(uint32_t generation, uint32_t ticket, uint64_t expires_ms);
+static inline int piano_usbc_source_valid(const PianoUsbcObservation *s, uint32_t ticket, uint64_t now_ms)
+{
+    return ticket && s->source_ticket == ticket && (s->host_flags & PIANO_USBC_HOST_SOURCE_LEASE) &&
+           now_ms <= s->source_expires_ms &&
+           piano_usbc_observation_fresh(s, now_ms);
+}
+
+/* DP's read-only view. The epoch survives coalesced detach/re-attach and
+ * changes immediately on transport loss. A PAN belongs to the epoch seen
+ * during its delivery, and needs a committed connector sample in that epoch.
+ * This view is published only in the opt-in live DP profile. */
+typedef struct {
+    PianoUsbcObservation ucsi;
+    uint64_t epoch, pending_epoch;
+    uint64_t status_request, committed_status_request;
+} PianoUsbcDpObservation;
+void piano_usbc_dp_observation(PianoUsbcDpObservation *out);
+
 #ifdef __cplusplus
+}
+
+namespace pianodp {
+// The live provider's boot structure (PianoPower publishes the DP observation on the same one). Stage C0 of the dock plan: the
+// USB, host-loan, UOR and sleep terms of this profile were bring-up caution and are now run-time admissions: the combo-lease word
+// (USB2HOST coexists with DP4; USB3 excludes it), PianoDp's live sleep gate and the connector plan (PianoUsbcArbiter.h).
+constexpr bool dpLiveProfile(unsigned level, unsigned train, unsigned live, bool fake)
+{
+    return level > 1 && train == 1 && live == 1 && !fake;
+}
 }
 #endif
 #endif

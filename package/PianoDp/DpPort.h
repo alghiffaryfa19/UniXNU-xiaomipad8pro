@@ -96,6 +96,17 @@ inline PinInfo pinInfo(uint8_t pin)
   }
 }
 inline uint8_t dioSelect(const PinInfo &p, bool reverse) { return uint8_t(p.dioSelect | (reverse ? kDioSelSbuReverse : 0)); }
+// Pin C/E with the USB 2 pair kept on (machdep.piano_usbc.dio_usb=1, the C0 default): ENABLE DEVICE|USB|SBU, SELECT USB (| SBU
+// reverse), as for D/F. Whether the board's D+/D- pass through the DIO4485 at all is unknown (the piano DT routes HS straight to
+// DWC3); the switch carries only D+/D- and SBU, never SS lanes, so keeping it on cannot disturb DP. 0 = Linux fsa4480's DP-only route.
+inline PinInfo dioRoute(PinInfo p, bool keepUsb2)
+{
+  if (p.supported && !p.usb3 && keepUsb2) {
+    p.dioEnable = uint8_t(p.dioEnable | kDioUsb);
+    p.dioSelect = uint8_t(p.dioSelect | kDioSelUsb);
+  }
+  return p;
+}
 // The USB-only state (fsa4480_set's USB mode): ENABLE DEVICE|USB, SELECT USB.
 constexpr uint8_t kDioUsbEnable = kDioDevice | kDioUsb, kDioUsbSelect = kDioSelUsb;
 

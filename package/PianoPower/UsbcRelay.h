@@ -62,6 +62,14 @@ int piano_usbc_relay_pending(void);
 int piano_usbc_relay_attached(void);
 void piano_usbc_relay_observe(const PianoUsbcObservation *snapshot);
 
+/* The connector arbiter (package/include/PianoUsbcArbiter.h), PianoPower's side. start: register machdep.piano_usbc.* once (level 2).
+ * pan: every message the worker takes from its ring (nonzero: a port notification the plan took; it still goes to PianoMca and the port
+ * events as before). revoke: transport loss (channel down, ring overflow, a charger generation restart): both functions end. The
+ * committed owner snapshot reaches the plan through piano_usbc_relay_observe. */
+void piano_usbc_arbiter_start(void);
+int piano_usbc_arbiter_pan(const uint8_t *data, uint32_t length);
+void piano_usbc_arbiter_revoke(void);
+
 #ifdef __cplusplus
 }
 #endif
