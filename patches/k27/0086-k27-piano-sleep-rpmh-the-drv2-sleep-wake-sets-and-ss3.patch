@@ -1,0 +1,1262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 29 Nov 2026 19:30:00 +0800
+Subject: [PATCH] k27: piano-sleep-rpmh=1: the APPS RSC's DRV2 sleep / wake sets
+ written at a suspend's freeze, then ss3 (default off)
+
+0062's suspend parks every CPU in a PSCI state and never powers the application processor subsystem down,
+and nothing writes the APPS RSC's SLEEP / WAKE TCSes (DRV2's hardware solver is off), so every ACTIVE vote,
+the drivers' and the boot chain's, stays in force through any sleep: the AOP's aosd / cxsd / ddr counters
+never move. As Linux's s2idle does on this tablet (rpmh-rsc, read as the specification), with
+piano-sleep-rpmh=1:
+
+- a driver registers {address, value asleep, value after the wake} for one of its DRV2 resources during its
+  kOff or its PreSleep, for the suspend in progress only (piano_rpmh_sleep_vote, or IOPMrootDomain's
+  callPlatformFunction("piano-rpmh-sleep-vote", owner, address, asleep, after the wake)); at most 32
+  entries, each address with one owner; the table is empty again when the next sleep starts (0064's window);
+- the parked CPUs ask for their cluster's state at most; after the freeze the boot CPU, interrupts masked,
+  checks the gate and writes both sets (the commands at the same position of sleep TCS 3-4 and wake TCS 5-6,
+  every write read back, the wake set armed before the sleep set); only then its loop asks PSCI for ss3
+  (0x0200c354, OS-initiated mode);
+- the gate: piano-sleep-state=3, CPU_SUSPEND in OS-initiated mode, piano-llcc-island-live=1 and the island
+  slice reading reserved at that moment, DRV2's layout (version 3, TCS 0-6 there, the hardware solver off,
+  no sleep / wake TCS in AMC mode), no ACTIVE TCS busy, no sleep / wake TCS armed by someone else
+  (piano-sleep-rpmh=2 replaces such a set), the table fitting. Any doubt: nothing is written, the loop stays
+  at cl5, and one console line after the wake says why;
+- right after the loop, still frozen, both sets are disarmed, so a set written for one suspend never plays at
+  another power-down of the CPU subsystem. A disarm that does not read back ends the flushes for the boot.
+
+With no entry registered (no driver registers one yet) both sets are empty: ss3 is asked with every vote in
+place, which proves the system state, its timer wake and the watchdog under Gunyah without changing any rail,
+clock or bus vote. Default off: without the argument nothing here runs, the park level, the loop's level and
+machdep.piano_sleep's text up to its new last field are as before.
+
+Visibility: a suspend's entry prints a read-only pre-check of the gate (a hang in ss3 leaves no later line),
+the wake prints the flush, ss3 asked / entered / denied / rejected and the time in it; machdep.piano_sleep
+gains the table's size, flushes, refusals by reason, disarms and the ss3 counters (its sysctl buffer grows to
+1024 bytes); machdep.piano_rpmh_tcs (new, root, read only) dumps DRV2 (the configuration words, each TCS's
+registers and every command that is armed or has an address), the table, the last suspend's pre-check and
+flush, and the AOP's DDR statistics block. piano-sleep-wdt-test=N leaves suspend N's loop without watchdog
+pings (a test of whether the Gunyah watchdog counts in the suspend's state).
+
+The decisions and the register sequence are in the new osfmk/arm64/piano_rpmh_sleep_policy.h (host-tested on
+a model of DRV2's registers: UniXNU-piano tooling/k27/piano-pm, byte for byte). Written against the 27.3
+line's k27 tree through 0085 (0062 / 0064 as built on 2026-11-12).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ bsd/dev/arm64/sysctl.c                |  29 +-
+ iokit/Kernel/IOPMrootDomain.cpp       |  21 ++
+ osfmk/arm64/piano_pm.c                | 359 +++++++++++++++++++-
+ osfmk/arm64/piano_pm.h                |  13 +
+ osfmk/arm64/piano_rpmh_sleep_policy.h | 608 ++++++++++++++++++++++++++++++++++
+ 5 files changed, 1024 insertions(+), 6 deletions(-)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 8cc43b3..652c282 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -160,7 +160,7 @@ static int
+ sysctl_piano_sleep SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2, oidp)
+-	char buf[512];
++	char buf[1024];   /* k27 0086: its line grew by the DRV2 sleep / wake sets and ss3 */
+ 	size_t n = piano_sleep_format(buf, sizeof(buf));
+ 	return SYSCTL_OUT(req, buf, n + 1);
+ }
+@@ -191,6 +191,33 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_max_next,
+     0, 0, sysctl_piano_sleep_max_next, "I",
+     "piano-sleep: a one-shot timer wake (s) for the next suspend only: 0 none; root writes 10..600, or 0 to clear");
+ 
++/* piano (k27 0086): the APPS RSC's DRV2 as it is, the sleep / wake table and the last suspend's flush (root; reads only) */
++#include <sys/kauth.h>
++extern size_t piano_rpmh_tcs_format(char *buf, size_t len);
++
++static int
++sysctl_piano_rpmh_tcs SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	const size_t len = 16384;
++	char *buf = kalloc_data(len, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t n = piano_rpmh_tcs_format(buf, len);
++	int error = SYSCTL_OUT(req, buf, n + 1);
++	kfree_data(buf, len);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_rpmh_tcs,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_rpmh_tcs, "A",
++    "piano-sleep-rpmh: the APPS RSC DRV2 TCSes, the sleep / wake table, the last flush, the AOP's DDR statistics (root)");
++
+ /* piano (k27 0063): the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
+ extern size_t piano_boot_guard_format(char *buf, size_t len);
+ 
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 885b969..d4a2710 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -539,6 +539,8 @@ extern "C" void piano_sleep_system_up(void (*request_sleep)(void));
+ /* k27 0064: a driver's cancel of the suspend in progress (piano-sleep-cancel=1) */
+ extern "C" int piano_s2idle_cancel(const char *who, const char *why);
+ extern "C" void piano_s2idle_cancel_window(bool fresh);
++/* k27 0086: a driver's sleep / wake values of a DRV2 resource for the suspend in progress (piano-sleep-rpmh=1) */
++extern "C" int piano_rpmh_sleep_vote(const char *owner, uint32_t addr, uint32_t sleep_value, uint32_t wake_value);
+ 
+ /* piano-sleep-test: the timed sleep request, as a "Sleep Now" from a power controller would be */
+ static void
+@@ -10044,6 +10046,25 @@ IOPMrootDomain::callPlatformFunction(
+ 		default: return kIOReturnBusy;
+ 		}
+ 	}
++	/*
++	 * piano (k27 0086): what one of a driver's DRV2 resources shall be while asleep and after the wake, for the suspend in
++	 * progress, without linking the kernel's piano_rpmh_sleep_vote: param1 = the owner's name (a C string), param2 = the
++	 * resource's address, param3 = the value asleep, param4 = the value after the wake (32-bit values in the pointers).
++	 * Success: in the table; Unsupported: piano-sleep-rpmh=0; NotReady: no system sleep in progress; Busy: too late;
++	 * BadArgument: the address or a value; NoSpace: the table is full; ExclusiveAccess: another owner has the address.
++	 */
++	else if (functionName && functionName->isEqualTo("piano-rpmh-sleep-vote")) {
++		switch (piano_rpmh_sleep_vote((const char *) param1, (uint32_t)(uintptr_t) param2, (uint32_t)(uintptr_t) param3,
++		    (uint32_t)(uintptr_t) param4)) {
++		case 0: return kIOReturnSuccess;
++		case 1: return kIOReturnUnsupported;
++		case 2: return kIOReturnNotReady;
++		case 3: return kIOReturnBusy;
++		case 4: return kIOReturnBadArgument;
++		case 5: return kIOReturnNoSpace;
++		default: return kIOReturnExclusiveAccess;
++		}
++	}
+ #endif
+ #if HIBERNATION
+ 	else if (functionName &&
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 76bf51d..b066a90 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -60,6 +60,7 @@
+ #include <arm64/piano_pm_policy.h>
+ #include <arm64/piano_s2idle_policy.h>   /* k27 0064 */
+ #include <arm64/piano_sleep_next_policy.h>   /* k27 0082 */
++#include <arm64/piano_rpmh_sleep_policy.h>   /* k27 0086 */
+ 
+ #if defined(XNU_VM_GUEST)
+ 
+@@ -176,6 +177,7 @@ static int64_t piano_psci_version = -1, piano_psci_suspend_features = -1, piano_
+ #define PIANO_APPS_RSC_DRV2     0x16520000ULL
+ 
+ static volatile uint32_t *piano_rpmh_stats;
++static volatile uint32_t *piano_rsc;       /* k27 0086: DRV2, PIANO_RSC_WINDOW bytes, kept (0061 mapped a page for its boot line) */
+ 
+ static uint64_t
+ piano_rd64(volatile uint32_t *p)
+@@ -367,8 +369,13 @@ piano_pm_probe(void)
+ 	    piano_psci_suspend_features >= 0 && (piano_psci_suspend_features & 2) ? "extended" : "original",
+ 	    piano_psci_suspend_features >= 0 && (piano_psci_suspend_features & 1) ? ", OS-initiated mode supported" : "",
+ 	    piano_psci_system_suspend, piano_psci_set_mode, piano_psci_cpu_off, piano_psci_stat);
+-	volatile uint32_t *rsc = (volatile uint32_t *)ml_io_map(PIANO_APPS_RSC_DRV2, 0x1000);
+-	piano_rpmh_stats = (volatile uint32_t *)ml_io_map(PIANO_RPMH_STATS, 0x1000);
++	if (piano_rsc == NULL) {   /* k27 0086: the window with its eight TCSes */
++		piano_rsc = (volatile uint32_t *)ml_io_map(PIANO_APPS_RSC_DRV2, PIANO_RSC_WINDOW);
++	}
++	volatile uint32_t *rsc = piano_rsc;
++	if (piano_rpmh_stats == NULL) {
++		piano_rpmh_stats = (volatile uint32_t *)ml_io_map(PIANO_RPMH_STATS, 0x1000);
++	}
+ 	char line[160];
+ 	piano_rpmh_line(line, sizeof(line));
+ 	printf("piano-pm: APPS RSC DRV2 id %#x, solver config %#x (hardware solver %s); RPMh sleep: %s\n", rsc ? rsc[0] : 0,
+@@ -1219,6 +1226,18 @@ piano_park_signal(uint32_t mask)
+ 	}
+ }
+ 
++/* ==== k27 0086: the DRV2 sleep / wake sets (arm64/piano_rpmh_sleep_policy.h): the state; the code follows 0082's ==== */
++static uint32_t piano_sleep_rpmh;                 /* piano-sleep-rpmh: 0 off, 1 the sets written at the freeze, 2 also over a set found armed */
++static struct piano_rpmh_table piano_rpmh_votes;  /* written under piano_cancel_lock, as the window it follows */
++static struct piano_rpmh_flush piano_rpmh_pre, piano_rpmh_last, piano_rpmh_disarm;   /* the last suspend's pre-check, flush, disarm */
++static uint32_t piano_rpmh_last_n;                /* the suspend they are of (0: none yet) */
++static bool piano_rpmh_stale;                     /* a disarm after a wake did not read back: no flush any more */
++static bool piano_rpmh_disarm_ok = true;
++static uint64_t piano_rpmh_flushes, piano_rpmh_refusals[PIANO_FLUSH_REASONS], piano_rpmh_disarms;
++static uint64_t piano_ss3_asked, piano_ss3_entered, piano_ss3_denied, piano_ss3_rejected, piano_ss3_ticks;   /* the suspends' loops */
++static uint64_t piano_sleep_last_ss3_asked;       /* the last suspend's loop: polls that chose ss3 */
++static uint32_t piano_sleep_wdt_test;             /* piano-sleep-wdt-test=N: suspend N's loop does not ping the watchdog (a test) */
++
+ /* ---- the boot CPU's loop ---- */
+ 
+ static uint32_t
+@@ -1286,6 +1305,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 	nanoseconds_to_absolutetime((uint64_t)piano_sleep_poll_ms * NSEC_PER_MSEC, &poll_abs);
+ 	uint64_t pinged = start;
+ 	piano_sleep_last_polls = piano_sleep_last_spurious = piano_sleep_last_ipis = 0;
++	piano_sleep_last_ss3_asked = 0;   /* k27 0086 */
+ 	for (;;) {
+ 		int r = piano_wake_poll(b);
+ 		if (r != 0) {
+@@ -1296,13 +1316,19 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 			return PIANO_WAKE_TIMER;
+ 		}
+ 		if (now - pinged >= 5 * frq) {
+-			piano_wdt_ping();
++			/* k27 0086: piano-sleep-wdt-test=N leaves suspend N without pings: whether the watchdog bites in the suspend's state */
++			if (piano_sleep_wdt_test == 0 || piano_sleep_wdt_test != piano_sleep_count) {
++				piano_wdt_ping();
++			}
+ 			pinged = now;
+ 		}
+ 		piano_timer_in(poll);
+ 		uint32_t param = 0;
+ 		uint64_t abs = mach_absolute_time();
+ 		int l = piano_idle_pick(pc, cdp->cpu_number, level, abs, abs + poll_abs, &param);
++		if (l == 3) {
++			piano_sleep_last_ss3_asked++;   /* k27 0086 */
++		}
+ 		(void)piano_idle_do(cdp, pc, l, param, piano_counter(), false);
+ 		uint32_t id = piano_take_pending(ipi);
+ 		if (id == PIANO_INTID_VTIMER) {
+@@ -1373,6 +1399,9 @@ piano_s2idle_cancel_window(bool fresh)
+ 	}
+ 	boolean_t istate = piano_cancel_lock_take();
+ 	piano_cancel_open(&piano_cancel, piano_sleep_count + 1, fresh);
++	if (fresh) {
++		piano_rpmh_table_reset(&piano_rpmh_votes, piano_sleep_count + 1);   /* k27 0086: a new suspend's entries */
++	}
+ 	piano_cancel_lock_drop(istate);
+ }
+ 
+@@ -1546,6 +1575,254 @@ piano_sleep_next_take_now(void)
+ }
+ /* ==== k27 0082 end ==== */
+ 
++/* ==== k27 0086 begin: the DRV2 sleep / wake sets, written at the freeze (arm64/piano_rpmh_sleep_policy.h) ==== */
++/*
++ * piano-sleep-rpmh=1 (default 0: nothing here runs and 0062's suspend is as before). 0062 parks the CPUs and never writes the
++ * APPS RSC's SLEEP / WAKE TCSes, so every ACTIVE vote stays in force through a sleep. With the argument:
++ *   - drivers register {address, sleep value, wake value} for the suspend in progress (piano_rpmh_sleep_vote, or
++ *     IOPMrootDomain's "piano-rpmh-sleep-vote") during their kOff or PreSleep; the table is empty again at each new sleep;
++ *   - the parked CPUs ask for their cluster's state at most; after the freeze the boot CPU, interrupts masked, checks the gate
++ *     (piano-sleep-state=3, OS-initiated mode, piano-llcc-island-live=1 and the island reading reserved now, DRV2's layout, no
++ *     ACTIVE TCS busy, no set armed by someone else) and writes both sets; only then its loop asks for ss3;
++ *   - any doubt: nothing is written and the loop stays at cl5; one console line after the wake says why;
++ *   - right after the loop, still frozen, both sets are disarmed, so a set never plays at another power-down.
++ * piano-sleep-rpmh=2 also replaces a set found armed at the freeze (read machdep.piano_rpmh_tcs first). With no entry
++ * registered the sets are empty: ss3 is asked with every vote in place, which proves the system state, its timer wake and the
++ * watchdog without changing any rail, clock or bus vote. machdep.piano_rpmh_tcs (root, read only) shows DRV2 and the table.
++ */
++static uint32_t
++piano_rsc_rd(void *ctx __unused, uint32_t offset)
++{
++	return piano_rsc[offset >> 2];
++}
++
++static void
++piano_rsc_wr(void *ctx __unused, uint32_t offset, uint32_t value)
++{
++	piano_rsc[offset >> 2] = value;
++}
++
++/* About 1 us by the counter (piano_quick_ticks is 10 us): usable with interrupts masked. */
++static void
++piano_rsc_pause(void *ctx __unused)
++{
++	const uint64_t until = piano_counter() + piano_quick_ticks / 10 + 1;
++	while (piano_counter() < until) {
++	}
++}
++
++static const struct piano_rsc_io piano_drv2 = { NULL, piano_rsc_rd, piano_rsc_wr, piano_rsc_pause };
++
++int
++piano_rpmh_sleep_vote(const char *owner, uint32_t addr, uint32_t sleep_value, uint32_t wake_value)
++{
++	char who[PIANO_RPMH_OWNER];
++	piano_cancel_copy(who, sizeof(who), owner);
++	if (!piano_sleep_on) {
++		return PIANO_VOTE_OFF;
++	}
++	boolean_t istate = piano_cancel_lock_take();
++	const int r = piano_rpmh_vote_request(&piano_rpmh_votes, piano_sleep_rpmh != 0, piano_cancel.window, who, addr, sleep_value,
++	    wake_value);
++	const uint32_t attempt = piano_rpmh_votes.attempt, count = piano_rpmh_votes.count;
++	const uint64_t refused = piano_rpmh_votes.refused;
++	piano_cancel_lock_drop(istate);
++	if (r == PIANO_VOTE_TAKEN) {
++		printf("piano-sleep: suspend %u: rpmh sleep vote by %s: %#x asleep %#x, after the wake %#x (%u in the table)\n", attempt, who,
++		    addr, sleep_value, wake_value, count);
++	} else if (piano_cancel_refusal_logged(refused)) {
++		printf("piano-sleep: rpmh sleep vote by %s (%#x asleep %#x, after the wake %#x) refused: %s (refusal %llu)\n", who, addr,
++		    sleep_value, wake_value, r == PIANO_VOTE_OFF ? "piano-sleep-rpmh=0" : r == PIANO_VOTE_NONE ? "no system sleep in progress" :
++		    r == PIANO_VOTE_LATE ? "too late (the CPUs are frozen)" : r == PIANO_VOTE_BAD ? "not an ARC / VRM / BCM address and "
++		    "values, or asleep == after the wake" : r == PIANO_VOTE_FULL ? "the table is full" : "another owner has this address",
++		    refused);
++	}
++	return r;
++}
++
++/* What the suspend knows without the RSC's registers, now (any context: the island is two loads through the window mapped at
++ * boot; the override piano-llcc-island-ok does not count here). */
++static int
++piano_rpmh_gate_now(void)
++{
++	bool reserved = false;
++	if (piano_sleep_rpmh != 0 && piano_llcc_live && piano_llcc_trp != NULL) {
++		(void)piano_llcc_island_now();
++		reserved = os_atomic_load(&piano_llcc_live_seen, relaxed) == 1;
++	}
++	const struct piano_rpmh_gate g = {
++		.mode = piano_sleep_rpmh, .sleep_state = piano_sleep_state, .stale = piano_rpmh_stale,
++		.psci = piano_psci_suspend_features >= 0, .osi = piano_osi, .island_live = piano_llcc_live != 0, .island_now = reserved,
++		.mapped = piano_rsc != NULL,
++	};
++	return piano_rpmh_gate(&g);
++}
++
++/* A suspend's entry (thread context): the gate and the RSC's part of it, read only, so that the console says what the freeze
++ * will most likely decide while it can still print (a hang in ss3 leaves no later line). */
++static void
++piano_rpmh_precheck(uint32_t n)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	if (piano_rpmh_votes.attempt != n) {
++		piano_rpmh_table_reset(&piano_rpmh_votes, n);   /* entries of a sleep that never got here */
++	}
++	const uint32_t votes = piano_rpmh_votes.count;
++	piano_cancel_lock_drop(istate);
++	memset(&piano_rpmh_pre, 0, sizeof(piano_rpmh_pre));
++	piano_rpmh_pre.reason = piano_rpmh_gate_now();
++	if (piano_rpmh_pre.reason == PIANO_FLUSH_OK) {
++		(void)piano_rpmh_flush_check(&piano_drv2, &piano_rpmh_votes, piano_sleep_rpmh, &piano_rpmh_pre);
++		piano_rpmh_pre.votes = votes;
++	}
++	char line[240];
++	piano_rpmh_flush_describe(&piano_rpmh_pre, line, sizeof(line));
++	printf("piano-sleep: suspend %u: rpmh sets (piano-sleep-rpmh=%u): %u votes registered; pre-check: %s; %s\n", n, piano_sleep_rpmh,
++	    votes, line, piano_rpmh_pre.reason == PIANO_FLUSH_OK ?
++	    "at the freeze both sets are written and the boot CPU asks ss3 (the parked CPUs cl5 at most)" :
++	    "if the freeze finds the same: nothing written, cl5 at most");
++}
++
++/* After the freeze, on the boot CPU, interrupts masked: the gate again, the flush, and the boot CPU's level for its loop.
++ * Nothing prints here (every CPU is frozen); the result is kept for the line after the wake. */
++static int
++piano_rpmh_flush_now(uint32_t n, int level)
++{
++	memset(&piano_rpmh_last, 0, sizeof(piano_rpmh_last));
++	memset(&piano_rpmh_disarm, 0, sizeof(piano_rpmh_disarm));
++	piano_rpmh_last_n = n;
++	piano_rpmh_disarm_ok = true;
++	int reason = piano_rpmh_gate_now();
++	if (reason == PIANO_FLUSH_OK) {
++		reason = piano_rpmh_flush(&piano_drv2, &piano_rpmh_votes, piano_sleep_rpmh, &piano_rpmh_last);
++	}
++	piano_rpmh_last.reason = reason;
++	if (reason == PIANO_FLUSH_OK) {
++		piano_rpmh_flushes++;
++	} else {
++		piano_rpmh_refusals[reason]++;
++	}
++	return piano_rpmh_loop_level(level, piano_sleep_rpmh, reason);
++}
++
++/* Right after the loop, still frozen: both sets disarmed, whatever woke the system. */
++static void
++piano_rpmh_after_wake(void)
++{
++	if (!piano_rpmh_last.wrote) {
++		return;
++	}
++	piano_rpmh_disarm_ok = piano_rpmh_sets_disarm(&piano_drv2, &piano_rpmh_disarm);
++	piano_rpmh_disarms++;
++	if (!piano_rpmh_disarm_ok) {
++		piano_rpmh_stale = true;
++	}
++}
++
++/* machdep.piano_sleep's part. */
++static size_t
++piano_rpmh_sets_line(char *buf, size_t len)
++{
++	if (piano_sleep_rpmh == 0) {
++		return (size_t)snprintf(buf, len, "; rpmh sets off");
++	}
++	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	uint64_t refused = 0;
++	for (int r = 0; r < PIANO_FLUSH_REASONS; r++) {
++		refused += piano_rpmh_refusals[r];
++	}
++	size_t n = (size_t)snprintf(buf, len, "; rpmh sets on (%u): votes %u, flushes %llu, refused %llu (", piano_sleep_rpmh,
++	    piano_rpmh_votes.count, piano_rpmh_flushes, refused);
++	for (int r = 0; r < PIANO_FLUSH_REASONS && n < len; r++) {
++		if (piano_rpmh_refusals[r] != 0) {
++			n += (size_t)snprintf(buf + n, len - n, "%s %llu, ", piano_flush_name(r), piano_rpmh_refusals[r]);
++		}
++	}
++	if (n < len) {
++		n += (size_t)snprintf(buf + n, len - n, "last %s), disarms %llu%s; ss3 asked %llu, entered %llu, denied %llu, rejected %llu, "
++		    "%llu ms", piano_rpmh_last_n == 0 ? "none" : piano_flush_name(piano_rpmh_last.reason), piano_rpmh_disarms,
++		    piano_rpmh_stale ? " (ONE FAILED: no further flush)" : "", piano_ss3_asked, piano_ss3_entered, piano_ss3_denied,
++		    piano_ss3_rejected, frq ? piano_ss3_ticks * 1000 / frq : 0);
++	}
++	return n;
++}
++
++/* The AOP's DDR statistics in its message RAM (the block Linux's qcom_stats reads at +0xb8 behind the magic 0xA1157A75, read as
++ * data): {u32 name, u32 count, u64 duration} per mode; name bits 15:8 0 = a low-power mode (bits 7:0), 1 = a frequency (MHz in
++ * bits 31:16, clock plan in 4:0). The durations are as the AOP last synced them (nothing here asks it to). */
++#define PIANO_DDR_STATS         0xb8
++#define PIANO_DDR_STATS_MAGIC   0xA1157A75u
++#define PIANO_DDR_STATS_MODES   20
++
++static size_t
++piano_ddr_stats_format(char *buf, size_t len)
++{
++	if (piano_rpmh_stats == NULL) {
++		return piano_dump_used(0, snprintf(buf, len, "aop ddr stats: not mapped\n"), len);
++	}
++	volatile uint32_t *d = piano_rpmh_stats + PIANO_DDR_STATS / 4;
++	const uint32_t magic = d[0], modes = d[1];
++	if (magic != PIANO_DDR_STATS_MAGIC || modes > PIANO_DDR_STATS_MODES) {
++		return piano_dump_used(0, snprintf(buf, len, "aop ddr stats: none (magic %#x, %u modes)\n", magic, modes), len);
++	}
++	size_t n = piano_dump_used(0, snprintf(buf, len, "aop ddr stats: %u modes (durations as the AOP last synced them)\n", modes), len);
++	for (uint32_t i = 0; i < modes; i++) {
++		volatile uint32_t *rec = d + 2 + 4 * i;
++		const uint32_t name = rec[0], count = rec[1];
++		const uint64_t ticks = piano_rd64(rec + 2);
++		if (((name >> 8) & 0xff) == 0) {
++			n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "  ddr lpm %#x count %u ticks %llu\n", name & 0xff, count,
++			    ticks), len);
++		} else if (((name >> 8) & 0xff) == 1) {
++			if (count != 0 && (name >> 16) != 0) {
++				n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "  ddr freq %u MHz cp %u count %u ticks %llu\n",
++				    name >> 16, name & 0x1f, count, ticks), len);
++			}
++		} else {
++			n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "  ddr name %#x count %u ticks %llu\n", name, count,
++			    ticks), len);
++		}
++	}
++	return n;
++}
++
++/* machdep.piano_rpmh_tcs: DRV2 as it is now, the table, the last suspend's pre-check and flush, the AOP's DDR statistics.
++ * Thread context; reads only. */
++size_t
++piano_rpmh_tcs_format(char *buf, size_t len)
++{
++	if (len < 2) {
++		return 0;
++	}
++	if (piano_rsc == NULL) {   /* a boot without piano-sleep or piano-cpuidle: mapped here */
++		piano_rsc = (volatile uint32_t *)ml_io_map(PIANO_APPS_RSC_DRV2, PIANO_RSC_WINDOW);
++	}
++	if (piano_rpmh_stats == NULL) {
++		piano_rpmh_stats = (volatile uint32_t *)ml_io_map(PIANO_RPMH_STATS, 0x1000);
++	}
++	size_t n = 0;
++	if (piano_rsc == NULL) {
++		n = piano_dump_used(n, snprintf(buf, len, "drv2 not mapped\n"), len);
++	} else {
++		n = piano_rsc_dump(&piano_drv2, buf, len);
++	}
++	n += piano_rpmh_table_dump(&piano_rpmh_votes, buf + n, len - n);
++	char pre[240], last[240];
++	piano_rpmh_flush_describe(&piano_rpmh_pre, pre, sizeof(pre));
++	piano_rpmh_flush_describe(&piano_rpmh_last, last, sizeof(last));
++	if (piano_rpmh_last_n == 0) {
++		n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "sets: piano-sleep-rpmh=%u; no suspend reached its freeze yet\n",
++		    piano_sleep_rpmh), len);
++	} else {
++		n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "sets: piano-sleep-rpmh=%u; suspend %u: pre-check: %s; at the "
++		    "freeze: %s; %s\n", piano_sleep_rpmh, piano_rpmh_last_n, pre, last, !piano_rpmh_last.wrote ? "nothing was written" :
++		    piano_rpmh_disarm_ok ? "both sets disarmed after the wake" : "THE DISARM AFTER THE WAKE DID NOT READ BACK"), len);
++	}
++	n += piano_ddr_stats_format(buf + n, len - n);
++	return n < len ? n : len - 1;
++}
++/* ==== k27 0086 end ==== */
++
+ static void
+ piano_rpmh_log(const char *when, uint32_t n)
+ {
+@@ -1616,6 +1893,14 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	} else if (piano_sleep_max_s) {
+ 		printf("piano-sleep: automatic wake after %u s (piano-sleep-max)\n", piano_sleep_max_s);
+ 	}
++	if (piano_sleep_rpmh != 0) {   /* k27 0086: what the freeze will most likely decide, while the console can still say it */
++		piano_rpmh_precheck(n);
++	}
++	if (piano_sleep_wdt_test != 0 && piano_sleep_wdt_test == n) {
++		printf("piano-sleep: suspend %u: piano-sleep-wdt-test: the loop does not ping the watchdog (%s): a reset about 32 s from "
++		    "here means the watchdog counts in this suspend's state; a wake by the timer or a key first means it does not\n", n,
++		    piano_wdt_on ? "armed" : "OFF: nothing to test");
++	}
+ 	piano_rpmh_log("entry", n);
+ 
+ 	/* 1. park the others */
+@@ -1628,7 +1913,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	}
+ 	piano_park_release = 0;
+ 	piano_park_frozen = 0;
+-	piano_park_level = level;
++	piano_park_level = piano_rpmh_park_level(level, piano_sleep_rpmh);   /* k27 0086: ss3 is the boot CPU's to ask, after the flush */
+ 	piano_park_want = want;
+ 	os_atomic_store(&piano_parked, 0, relaxed);
+ 	os_atomic_store(&piano_frozen_ack, 0, relaxed);
+@@ -1710,10 +1995,23 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	const uint64_t abs0 = mach_absolute_time();
+ 	const uint64_t cnt0 = piano_counter();
+ 
++	/* k27 0086: with every other CPU frozen, the DRV2 sleep / wake sets; ss3 in the loop only when they were flushed */
++	int loop_level = level;
++	if (piano_sleep_rpmh != 0) {
++		loop_level = piano_rpmh_flush_now(n, level);
++	}
++	const uint64_t ss3_entries0 = pc->entries[3], ss3_denied0 = pc->denied[3], ss3_rejected0 = pc->rejected[3],
++	    ss3_ticks0 = pc->ticks[3];
++
+ 	/* 3. the loop */
+ 	bool ipi = false;
+-	int reason = piano_s2idle_loop(&base, cdp, pc, level, cnt0, &ipi);
++	int reason = piano_s2idle_loop(&base, cdp, pc, loop_level, cnt0, &ipi);
+ 	const uint64_t cnt1 = piano_counter();
++	if (piano_sleep_rpmh != 0) {
++		piano_rpmh_after_wake();   /* k27 0086: both sets disarmed before anything else runs */
++	}
++	const uint64_t ss3_entered = pc->entries[3] - ss3_entries0, ss3_denied = pc->denied[3] - ss3_denied0,
++	    ss3_rejected = pc->rejected[3] - ss3_rejected0, ss3_ticks = pc->ticks[3] - ss3_ticks0;
+ 	if (reason == PIANO_WAKE_POWER_KEY) {
+ 		piano_wait_power_release(&ipi);
+ 	}
+@@ -1769,6 +2067,24 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		    ms % 1000, piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
+ 	}
+ 	piano_rpmh_log("wake", n);
++	if (piano_sleep_rpmh != 0) {   /* k27 0086: the one line of this suspend's sets and of ss3 */
++		char line[240];
++		piano_rpmh_flush_describe(&piano_rpmh_last, line, sizeof(line));
++		piano_ss3_asked += piano_sleep_last_ss3_asked;
++		piano_ss3_entered += ss3_entered;
++		piano_ss3_denied += ss3_denied;
++		piano_ss3_rejected += ss3_rejected;
++		piano_ss3_ticks += ss3_ticks;
++		printf("piano-sleep: suspend %u: rpmh sets: %s%s; ss3 asked %llu, entered %llu (%llu ms in it), denied %llu, rejected %llu; "
++		    "%s\n", n, piano_rpmh_last.reason == PIANO_FLUSH_OK ? "" : "no flush, cl5 at most: ", line, piano_sleep_last_ss3_asked,
++		    ss3_entered, ss3_ticks * 1000 / frq, ss3_denied, ss3_rejected, !piano_rpmh_last.wrote ? "nothing was written" :
++		    piano_rpmh_disarm_ok ? "both sets disarmed after the wake" :
++		    "THE DISARM AFTER THE WAKE DID NOT READ BACK: no further flush this boot");
++		if (!piano_rpmh_disarm_ok) {
++			printf("piano-sleep: suspend %u: rpmh disarm: +%#x reads %#x, written %#x\n", n, piano_rpmh_disarm.bad_reg,
++			    piano_rpmh_disarm.bad_seen, piano_rpmh_disarm.bad_want);
++		}
++	}
+ 	if (stuck != 0) {
+ 		panic("piano-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
+ 	}
+@@ -1849,6 +2165,9 @@ piano_sleep_format(char *buf, size_t len)
+ 	if (n < len) {
+ 		n += piano_rpmh_line(buf + n, len - n);
+ 	}
++	if (n < len) {   /* k27 0086: the DRV2 sleep / wake sets and ss3 */
++		n += piano_rpmh_sets_line(buf + n, len - n);
++	}
+ 	if (n < len) {
+ 		n += (size_t)snprintf(buf + n, len - n, "\n");
+ 	}
+@@ -1875,6 +2194,11 @@ piano_sleep_init(void)
+ 	PE_parse_boot_argn("piano-sleep-test-count", &piano_sleep_test_count, sizeof(piano_sleep_test_count));
+ 	PE_parse_boot_argn("piano-sleep-cancel", &piano_sleep_cancel_on, sizeof(piano_sleep_cancel_on));            /* k27 0064 */
+ 	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));
++	PE_parse_boot_argn("piano-sleep-rpmh", &piano_sleep_rpmh, sizeof(piano_sleep_rpmh));                        /* k27 0086 */
++	PE_parse_boot_argn("piano-sleep-wdt-test", &piano_sleep_wdt_test, sizeof(piano_sleep_wdt_test));
++	if (piano_sleep_rpmh > 2) {
++		piano_sleep_rpmh = 0;
++	}
+ 	if (piano_sleep_poll_ms < 20) {
+ 		piano_sleep_poll_ms = 20;
+ 	} else if (piano_sleep_poll_ms > 1000) {
+@@ -1905,6 +2229,18 @@ piano_sleep_init(void)
+ 		printf("piano-sleep: piano-sleep-cancel-test=%u: suspend %u is cancelled at its PreSleep by the kernel's test caller%s\n",
+ 		    piano_sleep_cancel_test, piano_sleep_cancel_test, piano_sleep_cancel_on == 1 ? "" : " (refused: piano-sleep-cancel=0)");
+ 	}
++	if (piano_sleep_wdt_test != 0) {   /* k27 0086 */
++		printf("piano-sleep: piano-sleep-wdt-test=%u: suspend %u's loop does not ping the Gunyah watchdog (a test of its bite while "
++		    "suspended; needs piano-sleep-max above 32 s to tell)\n", piano_sleep_wdt_test, piano_sleep_wdt_test);
++	}
++	if (piano_sleep_rpmh != 0) {   /* k27 0086 */
++		printf("piano-sleep: the DRV2 sleep / wake sets are written at each suspend's freeze (piano-sleep-rpmh=%u%s): drivers "
++		    "register {address, asleep, after the wake} through IOPMrootDomain's \"piano-rpmh-sleep-vote\"; the boot CPU asks ss3 "
++		    "only after a flush, else cl5 at most; both sets are disarmed after every wake%s%s%s\n", piano_sleep_rpmh,
++		    piano_sleep_rpmh == 2 ? ": a set found armed is replaced" : "", piano_rsc ? "" : "; the DRV2 window did not map: never",
++		    piano_sleep_state >= 3 ? "" : "; piano-sleep-state is below 3: never", piano_llcc_live ? "" :
++		    "; piano-llcc-island-live is not 1: never");
++	}
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_sleep_init);
+ /* ==== k27 0062 end ==== */
+@@ -1996,6 +2332,19 @@ piano_sleep_max_next_set(int seconds __unused)
+ 	return ENOTSUP;
+ }
+ 
++/* ==== k27 0086 stubs ==== */
++int
++piano_rpmh_sleep_vote(const char *owner __unused, uint32_t addr __unused, uint32_t sleep_value __unused, uint32_t wake_value __unused)
++{
++	return 1;   /* PIANO_VOTE_OFF */
++}
++
++size_t
++piano_rpmh_tcs_format(char *buf, size_t len)
++{
++	return (size_t)snprintf(buf, len, "not built\n");
++}
++
+ /* ==== k27 0064 stubs ==== */
+ int
+ piano_s2idle_cancel(const char *who __unused, const char *why __unused)
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 507d9af..95580bf 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -66,6 +66,19 @@ bool piano_s2idle_cancel_test_due(void);
+  */
+ int piano_sleep_max_next_get(void);
+ int piano_sleep_max_next_set(int seconds);
++/*
++ * k27 0086: piano-sleep-rpmh=1, the APPS RSC's DRV2 sleep / wake sets written at a suspend's freeze
++ * (arm64/piano_rpmh_sleep_policy.h). A driver registers what one of its DRV2 resources (an ARC, VRM or BCM address of the
++ * command DB) shall be while asleep and after the wake: during its kOff or its PreSleep platform action, for the suspend in
++ * progress only, and only when its hardware is really down; thread context. Returns 0 taken, 1 off (piano-sleep-rpmh=0 or no
++ * piano-sleep), 2 no system sleep in progress, 3 too late, 4 a bad address or value (or asleep == after the wake), 5 the table
++ * is full (32 entries), 6 another owner has the address. Kexts that must not depend on this kernel ask IOPMrootDomain's
++ * callPlatformFunction("piano-rpmh-sleep-vote", false, owner, address, asleep, after the wake) instead (kIOReturnSuccess,
++ * Unsupported, NotReady, Busy, BadArgument, NoSpace, ExclusiveAccess; an older kernel answers kIOReturnUnsupported).
++ */
++int piano_rpmh_sleep_vote(const char *owner, uint32_t addr, uint32_t sleep_value, uint32_t wake_value);
++/* machdep.piano_rpmh_tcs (string, root): DRV2 as it is, the table, the last suspend's flush, the AOP's DDR statistics. */
++size_t piano_rpmh_tcs_format(char *buf, size_t len);
+ 
+ /*
+  * k27 0063: the Gunyah watchdog's one owner (machine_routines.c). WHO is a PIANO_WDT_* of piano_guard_policy.h; the first holder
+diff --git a/osfmk/arm64/piano_rpmh_sleep_policy.h b/osfmk/arm64/piano_rpmh_sleep_policy.h
+new file mode 100644
+index 0000000..9b83d35
+--- /dev/null
++++ b/osfmk/arm64/piano_rpmh_sleep_policy.h
+@@ -0,0 +1,608 @@
++/*
++ * piano (k27 0086): the DRV2 sleep / wake sets that osfmk/arm64/piano_pm.c writes at a suspend's freeze (piano-sleep-rpmh=1),
++ * as plain inline C over a register callback so that it is host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for
++ * byte, and test_piano_rpmh_sleep_policy.c). No kernel headers; the dumps use snprintf, which the includer declares (the
++ * kernel's, or <stdio.h>).
++ *
++ * Why: 0062's suspend parks the CPUs and never powers the application processor subsystem down, and nothing writes the APPS
++ * RSC's SLEEP / WAKE TCSes (DRV2's hardware solver is off), so every ACTIVE vote stays in force through any sleep: the AOP's
++ * aosd / cxsd / ddr counters never move. As Linux's s2idle on this tablet does (rpmh-rsc, read as the specification): the
++ * drivers hand in what each of their DRV2 resources shall be while asleep and after the wake; with every other CPU parked and
++ * frozen, the last CPU writes those values into the SLEEP and WAKE TCSes and only then asks PSCI for the system state (ss3,
++ * OS-initiated mode); the RSC hardware plays the sleep set when the CPU subsystem goes down and the wake set when it returns.
++ *
++ * 1. The table: at most 32 entries {address, sleep value, wake value, owner}, registered by a driver during its kOff or its
++ *    PreSleep (IOPMrootDomain's callPlatformFunction("piano-rpmh-sleep-vote", owner, address, sleep, wake)), for the suspend
++ *    in progress only: the window is 0064's (it opens when the root domain starts to take the drivers down and shuts at the
++ *    freeze), and a new window starts with an empty table, so an entry is there only when its owner said so for this sleep.
++ * 2. The gate: piano-sleep-state=3, PSCI CPU_SUSPEND in OS-initiated mode, piano-llcc-island-live=1 and the island slice
++ *    reading reserved at that moment, the DRV2 window mapped, the RSC's layout as expected (version 3, the DRV's TCS count
++ *    covering TCS 0-6, the hardware solver off, the sleep / wake TCSes not in AMC mode), no ACTIVE TCS busy, no SLEEP / WAKE
++ *    TCS found armed by someone else (piano-sleep-rpmh=2 replaces such a set), the table fitting. Any of them failing: nothing
++ *    is written, the CPUs go no deeper than the cluster state (cl5), and the reason is kept for one console line.
++ * 3. The flush: both sets disarmed, each entry's command written into the sleep set and the wake set at the same position
++ *    (registration order; 16 commands a TCS, the second TCS after the first), every write read back; the wake set armed before
++ *    the sleep set, so a sleep set never exists without the set that undoes it. A write that does not read back disarms both.
++ * 4. After the wake both sets are disarmed again: a set written for one suspend can never play at another power-down of the
++ *    CPU subsystem. A disarm that does not read back ends the flushes for the boot.
++ *
++ * The layout is this tablet's (data): the APPS RSC's DRV2 at 0x16520000 reads id 0x30800 (version 3.8) and idle ACTIVE TCSes
++ * read STATUS 1, CONTROL 0, CMD_ENABLE 0 (measured natively); TCS registers from +0xd00, 672 bytes a TCS, 24 a command; by
++ * the order of its device trees (the stock one and Linux's) TCS 0-2 are the ACTIVE ones, 3-4 SLEEP, 5-6 WAKE, and the stock
++ * one adds a fast-path TCS 7 that nothing here touches. A WAIT_FOR_CMPL left set does not make an ACTIVE TCS busy (the DSP's
++ * rail votes leave theirs).
++ */
++#ifndef PIANO_RPMH_SLEEP_POLICY_H
++#define PIANO_RPMH_SLEEP_POLICY_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include "piano_s2idle_policy.h"        /* the suspend's window (PIANO_WINDOW_*), piano_cancel_copy */
++
++/* ---- the RSC's registers: offsets from the DRV's base ---- */
++
++#define PIANO_RSC_ID                0x000   /* major version [23:16], minor [15:8] */
++#define PIANO_RSC_SOLVER_CONFIG     0x004
++#define PIANO_RSC_SOLVER_HW         (1u << 24)
++#define PIANO_RSC_PRNT_CHLD_CONFIG  0x00c   /* the TCS count of DRV n at [6n+5:6n], commands per TCS at [31:27] */
++#define PIANO_RSC_DRV_ID            2
++#define PIANO_RSC_TCS_BASE          0xd00
++#define PIANO_RSC_IRQ_ENABLE        (PIANO_RSC_TCS_BASE + 0x00)
++#define PIANO_RSC_IRQ_STATUS        (PIANO_RSC_TCS_BASE + 0x04)
++#define PIANO_RSC_TCS_STRIDE        672
++#define PIANO_RSC_CMD_STRIDE        24
++#define PIANO_TCS_WAIT              0x20    /* per TCS */
++#define PIANO_TCS_CONTROL           0x24
++#define PIANO_TCS_STATUS            0x28
++#define PIANO_TCS_CMD_ENABLE        0x2c
++#define PIANO_TCS_CMD_MSGID         0x34    /* per command */
++#define PIANO_TCS_CMD_ADDR          0x38
++#define PIANO_TCS_CMD_DATA          0x3c
++#define PIANO_TCS_CMD_STATUS        0x40
++
++#define PIANO_TCS_ACTIVE            0       /* TCS 0..2 */
++#define PIANO_TCS_ACTIVE_N          3
++#define PIANO_TCS_SLEEP             3       /* TCS 3..4 */
++#define PIANO_TCS_WAKE              5       /* TCS 5..6 */
++#define PIANO_TCS_SET_N             2
++#define PIANO_TCS_FAST              7       /* the stock device tree's fast-path TCS: read for the dump, never written */
++#define PIANO_TCS_DUMP_N            8
++#define PIANO_TCS_CMDS              16
++#define PIANO_RSC_WINDOW            0x3000  /* what is mapped of the DRV: TCS 0..7 end at 0x2200 */
++
++#define PIANO_RPMH_MSGID            0x00010008u /* a write without a response, as Linux's sleep and wake sets (length 8 | write) */
++#define PIANO_RSC_SYNC_TRIES        100         /* read-backs of a write, a pause apart */
++
++_Static_assert(PIANO_RSC_TCS_BASE + PIANO_TCS_DUMP_N * PIANO_RSC_TCS_STRIDE <= PIANO_RSC_WINDOW, "TCS 0..7 inside the window");
++_Static_assert(PIANO_TCS_CMD_STATUS + 8 + (PIANO_TCS_CMDS - 1) * PIANO_RSC_CMD_STRIDE <= PIANO_RSC_TCS_STRIDE, "16 commands a TCS");
++_Static_assert(PIANO_TCS_SLEEP == PIANO_TCS_ACTIVE + PIANO_TCS_ACTIVE_N && PIANO_TCS_WAKE == PIANO_TCS_SLEEP + PIANO_TCS_SET_N &&
++    PIANO_TCS_FAST == PIANO_TCS_WAKE + PIANO_TCS_SET_N, "the device trees' order: ACTIVE, SLEEP, WAKE, fast path");
++
++/* 32-bit register access at an offset inside the DRV's window; PAUSE (may be NULL) about 1 us between read-backs. */
++struct piano_rsc_io {
++	void *ctx;
++	uint32_t (*rd)(void *ctx, uint32_t offset);
++	void (*wr)(void *ctx, uint32_t offset, uint32_t value);
++	void (*pause)(void *ctx);
++};
++
++static inline uint32_t
++piano_tcs_reg(uint32_t tcs, uint32_t reg)
++{
++	return PIANO_RSC_TCS_BASE + PIANO_RSC_TCS_STRIDE * tcs + reg;
++}
++
++static inline uint32_t
++piano_tcs_cmd_reg(uint32_t tcs, uint32_t reg, uint32_t cmd)
++{
++	return piano_tcs_reg(tcs, reg) + PIANO_RSC_CMD_STRIDE * cmd;
++}
++
++static inline const char *
++piano_tcs_role(uint32_t tcs)
++{
++	return tcs < PIANO_TCS_SLEEP ? "active" : tcs < PIANO_TCS_WAKE ? "sleep" : tcs < PIANO_TCS_FAST ? "wake" : "fast-path";
++}
++
++/* ---- the layout ---- */
++
++struct piano_rsc_layout {
++	uint32_t id, solver, config;        /* the three words as read */
++	uint32_t major, minor, ntcs, ncmd;  /* the version, DRV2's TCS count, the commands per TCS */
++};
++
++static inline void
++piano_rsc_layout_read(const struct piano_rsc_io *io, struct piano_rsc_layout *l)
++{
++	l->id = io->rd(io->ctx, PIANO_RSC_ID);
++	l->solver = io->rd(io->ctx, PIANO_RSC_SOLVER_CONFIG);
++	l->config = io->rd(io->ctx, PIANO_RSC_PRNT_CHLD_CONFIG);
++	l->major = (l->id >> 16) & 0xff;
++	l->minor = (l->id >> 8) & 0xff;
++	l->ntcs = (l->config >> (6 * PIANO_RSC_DRV_ID)) & 0x3f;
++	l->ncmd = (l->config >> 27) & 0x1f;
++}
++
++/* The layout the offsets above and the TCS roles are for: version 3, TCS 0..6 there (7 with Linux's device tree, 8 with the
++ * stock one; more would be TCSes neither uses), 1..16 commands a TCS. */
++static inline bool
++piano_rsc_layout_ok(const struct piano_rsc_layout *l)
++{
++	return l->major == 3 && l->ntcs >= PIANO_TCS_WAKE + PIANO_TCS_SET_N && l->ntcs <= 16 && l->ncmd >= 1 &&
++	       l->ncmd <= PIANO_TCS_CMDS;
++}
++
++/* An ACTIVE TCS that is not idle: the hardware says so (STATUS is 1 when idle), it is in AMC mode or triggered (a transfer in
++ * flight, or one that timed out and was left), or it has commands armed. */
++static inline bool
++piano_tcs_busy(const struct piano_rsc_io *io, uint32_t tcs)
++{
++	return io->rd(io->ctx, piano_tcs_reg(tcs, PIANO_TCS_STATUS)) != 1 || io->rd(io->ctx, piano_tcs_reg(tcs, PIANO_TCS_CONTROL)) != 0 ||
++	       io->rd(io->ctx, piano_tcs_reg(tcs, PIANO_TCS_CMD_ENABLE)) != 0;
++}
++
++/* ---- 1. the table ---- */
++
++#define PIANO_RPMH_VOTES        32
++#define PIANO_RPMH_OWNER        16
++
++struct piano_rpmh_vote {
++	uint32_t addr, sleep, wake;
++	char     owner[PIANO_RPMH_OWNER];   /* printable, always terminated */
++};
++
++struct piano_rpmh_table {
++	uint32_t attempt;                   /* the suspend the entries are for (its number in machdep.piano_sleep) */
++	uint32_t count;
++	struct piano_rpmh_vote vote[PIANO_RPMH_VOTES];
++	uint64_t taken, refused;            /* requests this boot */
++};
++
++/* A request's answer (piano_rpmh_sleep_vote; IOPMrootDomain's "piano-rpmh-sleep-vote" maps them to IOReturns). */
++#define PIANO_VOTE_TAKEN        0   /* in the table for this suspend (new, or its owner's values replaced) */
++#define PIANO_VOTE_OFF          1   /* piano-sleep-rpmh is 0 (or no piano-sleep): nothing is kept */
++#define PIANO_VOTE_NONE         2   /* no system sleep in progress */
++#define PIANO_VOTE_LATE         3   /* the CPUs are frozen */
++#define PIANO_VOTE_BAD          4   /* not an ARC / VRM / BCM address, a value outside what its accelerator takes, or sleep == wake */
++#define PIANO_VOTE_FULL         5   /* 32 entries already */
++#define PIANO_VOTE_OWNED        6   /* another owner registered this address */
++
++/* What the RPMh accelerators take from the APPS DRV (as the drivers' ACTIVE votes are checked): an aligned address of the ARC
++ * (slave 3: a level 0..255), VRM (4: below 0x2000) or BCM (5: bits 31 and 28 clear). */
++static inline bool
++piano_rpmh_value_ok(uint32_t addr, uint32_t value)
++{
++	switch (addr >> 16) {
++	case 3:
++		return value <= 0xff;
++	case 4:
++		return value < 0x2000;
++	case 5:
++		return (value & 0x90000000u) == 0;
++	default:
++		return false;
++	}
++}
++
++static inline bool
++piano_rpmh_vote_ok(uint32_t addr, uint32_t sleep, uint32_t wake)
++{
++	return addr != 0 && (addr & 3) == 0 && sleep != wake && piano_rpmh_value_ok(addr, sleep) && piano_rpmh_value_ok(addr, wake);
++}
++
++/* A new window (IOPMrootDomain: the drivers about to go down): the table empty, for suspend ATTEMPT. */
++static inline void
++piano_rpmh_table_reset(struct piano_rpmh_table *t, uint32_t attempt)
++{
++	t->attempt = attempt;
++	t->count = 0;
++}
++
++static inline bool
++piano_rpmh_same_owner(const char *a, const char *b)
++{
++	for (size_t i = 0; i < PIANO_RPMH_OWNER; i++) {
++		if (a[i] != b[i]) {
++			return false;
++		}
++		if (a[i] == '\0') {
++			return true;
++		}
++	}
++	return true;
++}
++
++/* A driver's request. ENABLED: piano-sleep-rpmh is on; WINDOW: 0064's (PIANO_WINDOW_*). Entries keep their registration order;
++ * the owner of an address may replace its values, nobody else's. */
++static inline int
++piano_rpmh_vote_request(struct piano_rpmh_table *t, bool enabled, uint32_t window, const char *owner, uint32_t addr,
++    uint32_t sleep, uint32_t wake)
++{
++	char who[PIANO_RPMH_OWNER];
++	int r = PIANO_VOTE_TAKEN;
++	if (!enabled) {
++		r = PIANO_VOTE_OFF;
++	} else if (window != PIANO_WINDOW_OPEN) {
++		r = window == PIANO_WINDOW_SHUT ? PIANO_VOTE_LATE : PIANO_VOTE_NONE;
++	} else if (!piano_rpmh_vote_ok(addr, sleep, wake)) {
++		r = PIANO_VOTE_BAD;
++	}
++	if (r != PIANO_VOTE_TAKEN) {
++		t->refused++;
++		return r;
++	}
++	piano_cancel_copy(who, sizeof(who), owner);
++	for (uint32_t i = 0; i < t->count && i < PIANO_RPMH_VOTES; i++) {
++		if (t->vote[i].addr != addr) {
++			continue;
++		}
++		if (!piano_rpmh_same_owner(t->vote[i].owner, who)) {
++			t->refused++;
++			return PIANO_VOTE_OWNED;
++		}
++		t->vote[i].sleep = sleep;
++		t->vote[i].wake = wake;
++		t->taken++;
++		return PIANO_VOTE_TAKEN;
++	}
++	if (t->count >= PIANO_RPMH_VOTES) {
++		t->refused++;
++		return PIANO_VOTE_FULL;
++	}
++	struct piano_rpmh_vote *v = &t->vote[t->count++];
++	v->addr = addr;
++	v->sleep = sleep;
++	v->wake = wake;
++	piano_cancel_copy(v->owner, sizeof(v->owner), who);
++	t->taken++;
++	return PIANO_VOTE_TAKEN;
++}
++
++/* Entry INDEX's place in a set with NCMD commands a TCS: the set's TCS (0 the first, 1 the second) and the command in it. */
++static inline void
++piano_rpmh_slot(uint32_t index, uint32_t ncmd, uint32_t *tcs, uint32_t *cmd)
++{
++	*tcs = index / ncmd;
++	*cmd = index % ncmd;
++}
++
++/* ---- 2. the gate ---- */
++
++#define PIANO_FLUSH_OK          0   /* both sets written and armed (empty ones: disarmed) */
++#define PIANO_FLUSH_OFF         1   /* piano-sleep-rpmh is 0 */
++#define PIANO_FLUSH_STALE       2   /* a disarm after an earlier wake did not read back: no flush any more this boot */
++#define PIANO_FLUSH_STATE       3   /* piano-sleep-state is below 3 */
++#define PIANO_FLUSH_PSCI        4   /* no CPU_SUSPEND, or not in OS-initiated mode */
++#define PIANO_FLUSH_ISLAND_ARG  5   /* piano-llcc-island-live is not 1: the island is not read at the freeze */
++#define PIANO_FLUSH_ISLAND      6   /* the LLCC island slice does not read reserved now */
++#define PIANO_FLUSH_UNMAPPED    7   /* the DRV2 window did not map */
++#define PIANO_FLUSH_LAYOUT      8   /* the RSC's version or TCS counts are not the expected ones, or a sleep / wake TCS is in AMC mode */
++#define PIANO_FLUSH_SOLVER      9   /* the hardware solver is on: the sets are not the kernel's to write */
++#define PIANO_FLUSH_BUSY        10  /* an ACTIVE TCS is busy */
++#define PIANO_FLUSH_FOREIGN     11  /* a sleep / wake TCS has commands armed that this kernel did not write (mode 1) */
++#define PIANO_FLUSH_FULL        12  /* more entries than the two TCSes of a set hold */
++#define PIANO_FLUSH_WRITE       13  /* a register did not read back what was written: both sets disarmed */
++#define PIANO_FLUSH_REASONS     14
++
++static inline const char *
++piano_flush_name(int reason)
++{
++	switch (reason) {
++	case PIANO_FLUSH_OK:            return "flushed";
++	case PIANO_FLUSH_OFF:           return "off";
++	case PIANO_FLUSH_STALE:         return "stale-set";
++	case PIANO_FLUSH_STATE:         return "sleep-state";
++	case PIANO_FLUSH_PSCI:          return "psci";
++	case PIANO_FLUSH_ISLAND_ARG:    return "island-not-live";
++	case PIANO_FLUSH_ISLAND:        return "island-not-reserved";
++	case PIANO_FLUSH_UNMAPPED:      return "unmapped";
++	case PIANO_FLUSH_LAYOUT:        return "layout";
++	case PIANO_FLUSH_SOLVER:        return "solver";
++	case PIANO_FLUSH_BUSY:          return "busy-tcs";
++	case PIANO_FLUSH_FOREIGN:       return "foreign-set";
++	case PIANO_FLUSH_FULL:          return "full";
++	case PIANO_FLUSH_WRITE:         return "write";
++	default:                        return "unknown";
++	}
++}
++
++/* What the suspend knows without the RSC's registers. */
++struct piano_rpmh_gate {
++	uint32_t mode;              /* piano-sleep-rpmh: 0 off, 1 on, 2 on and a set found armed is replaced */
++	uint32_t sleep_state;       /* piano-sleep-state */
++	bool     stale;
++	bool     psci, osi;         /* CPU_SUSPEND there; OS-initiated mode in force */
++	bool     island_live;       /* piano-llcc-island-live=1 */
++	bool     island_now;        /* the slice read at this decision: reserved (the override piano-llcc-island-ok does not count) */
++	bool     mapped;
++};
++
++static inline int
++piano_rpmh_gate(const struct piano_rpmh_gate *g)
++{
++	if (g->mode == 0) {
++		return PIANO_FLUSH_OFF;
++	}
++	if (g->stale) {
++		return PIANO_FLUSH_STALE;
++	}
++	if (g->sleep_state < 3) {
++		return PIANO_FLUSH_STATE;
++	}
++	if (!g->psci || !g->osi) {
++		return PIANO_FLUSH_PSCI;
++	}
++	if (!g->island_live) {
++		return PIANO_FLUSH_ISLAND_ARG;
++	}
++	if (!g->island_now) {
++		return PIANO_FLUSH_ISLAND;
++	}
++	if (!g->mapped) {
++		return PIANO_FLUSH_UNMAPPED;
++	}
++	return PIANO_FLUSH_OK;
++}
++
++/* The levels of a suspend whose own level (0062 / 0064) is LEVEL. With the sets in the kernel's hands the parked CPUs never
++ * ask for more than their cluster's state: the system state is the boot CPU's to ask, after the flush. */
++static inline int
++piano_rpmh_park_level(int level, uint32_t mode)
++{
++	return mode != 0 && level > 2 ? 2 : level;
++}
++
++/* The boot CPU's level in the loop: ss3 only with the sets flushed; any refusal: cl5 at most. Mode 0: LEVEL, as before. */
++static inline int
++piano_rpmh_loop_level(int level, uint32_t mode, int reason)
++{
++	if (mode == 0) {
++		return level;
++	}
++	if (reason == PIANO_FLUSH_OK) {
++		return 3;
++	}
++	return level > 2 ? 2 : level;
++}
++
++/* ---- 3. the flush ---- */
++
++struct piano_rpmh_flush {
++	int      reason;                    /* PIANO_FLUSH_* */
++	struct piano_rsc_layout layout;
++	uint32_t busy;                      /* the ACTIVE TCSes that are busy (a bit per TCS) */
++	uint32_t amc;                       /* the sleep / wake TCSes whose CONTROL is not 0 */
++	uint32_t foreign;                   /* the sleep / wake TCSes found with commands armed */
++	uint32_t found[PIANO_TCS_DUMP_N];   /* their CMD_ENABLE as found */
++	uint32_t votes;                     /* the entries written into each set */
++	uint32_t writes;                    /* register writes done */
++	bool     wrote;                     /* a set was touched: both are disarmed after the wake */
++	uint32_t bad_reg, bad_seen, bad_want;   /* the write that did not read back */
++};
++
++/* Write, then read until it reads back. */
++static inline bool
++piano_rsc_wr_sync(const struct piano_rsc_io *io, uint32_t reg, uint32_t value, struct piano_rpmh_flush *f)
++{
++	uint32_t seen = 0;
++	io->wr(io->ctx, reg, value);
++	f->writes++;
++	for (int i = 0; i < PIANO_RSC_SYNC_TRIES; i++) {
++		seen = io->rd(io->ctx, reg);
++		if (seen == value) {
++			return true;
++		}
++		if (io->pause != NULL) {
++			io->pause(io->ctx);
++		}
++	}
++	f->bad_reg = reg;
++	f->bad_seen = seen;
++	f->bad_want = value;
++	return false;
++}
++
++/* The RSC's part of the gate; reads only. F starts zeroed. */
++static inline int
++piano_rpmh_flush_check(const struct piano_rsc_io *io, const struct piano_rpmh_table *t, uint32_t mode, struct piano_rpmh_flush *f)
++{
++	piano_rsc_layout_read(io, &f->layout);
++	if (!piano_rsc_layout_ok(&f->layout)) {
++		return f->reason = PIANO_FLUSH_LAYOUT;
++	}
++	if (f->layout.solver & PIANO_RSC_SOLVER_HW) {
++		return f->reason = PIANO_FLUSH_SOLVER;
++	}
++	for (uint32_t tcs = PIANO_TCS_SLEEP; tcs < PIANO_TCS_FAST; tcs++) {
++		if (io->rd(io->ctx, piano_tcs_reg(tcs, PIANO_TCS_CONTROL)) != 0) {
++			f->amc |= 1u << tcs;
++		}
++		f->found[tcs] = io->rd(io->ctx, piano_tcs_reg(tcs, PIANO_TCS_CMD_ENABLE));
++		if (f->found[tcs] != 0) {
++			f->foreign |= 1u << tcs;
++		}
++	}
++	if (f->amc != 0) {
++		return f->reason = PIANO_FLUSH_LAYOUT;
++	}
++	for (uint32_t tcs = PIANO_TCS_ACTIVE; tcs < PIANO_TCS_SLEEP; tcs++) {
++		if (piano_tcs_busy(io, tcs)) {
++			f->busy |= 1u << tcs;
++		}
++	}
++	if (f->busy != 0) {
++		return f->reason = PIANO_FLUSH_BUSY;
++	}
++	if (f->foreign != 0 && mode != 2) {
++		return f->reason = PIANO_FLUSH_FOREIGN;
++	}
++	if (t->count > PIANO_RPMH_VOTES || t->count > PIANO_TCS_SET_N * f->layout.ncmd) {
++		return f->reason = PIANO_FLUSH_FULL;
++	}
++	return f->reason = PIANO_FLUSH_OK;
++}
++
++/* Both sets disarmed (the sleep set first). False when a write did not read back (the others are still tried). */
++static inline bool
++piano_rpmh_sets_disarm(const struct piano_rsc_io *io, struct piano_rpmh_flush *f)
++{
++	bool ok = true;
++	for (uint32_t tcs = PIANO_TCS_SLEEP; tcs < PIANO_TCS_FAST; tcs++) {
++		ok = piano_rsc_wr_sync(io, piano_tcs_reg(tcs, PIANO_TCS_CMD_ENABLE), 0, f) && ok;
++	}
++	return ok;
++}
++
++/* The gate's RSC part, then the two sets from the table. Call with nothing else able to run (the freeze). F starts zeroed. */
++static inline int
++piano_rpmh_flush(const struct piano_rsc_io *io, const struct piano_rpmh_table *t, uint32_t mode, struct piano_rpmh_flush *f)
++{
++	if (piano_rpmh_flush_check(io, t, mode, f) != PIANO_FLUSH_OK) {
++		return f->reason;
++	}
++	uint32_t mask[PIANO_TCS_SET_N] = { 0, 0 };
++	f->wrote = true;
++	bool ok = piano_rpmh_sets_disarm(io, f);
++	for (uint32_t i = 0; ok && i < t->count; i++) {
++		const struct piano_rpmh_vote *v = &t->vote[i];
++		uint32_t k = 0, c = 0;
++		piano_rpmh_slot(i, f->layout.ncmd, &k, &c);
++		for (int set = 0; ok && set < 2; set++) {
++			const uint32_t tcs = (set == 0 ? PIANO_TCS_SLEEP : PIANO_TCS_WAKE) + k;
++			ok = piano_rsc_wr_sync(io, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_MSGID, c), PIANO_RPMH_MSGID, f) &&
++			    piano_rsc_wr_sync(io, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_ADDR, c), v->addr, f) &&
++			    piano_rsc_wr_sync(io, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_DATA, c), set == 0 ? v->sleep : v->wake, f);
++		}
++		mask[k] |= 1u << c;
++	}
++	/* armed last, the wake set before the sleep set */
++	for (uint32_t k = 0; ok && k < PIANO_TCS_SET_N; k++) {
++		if (mask[k] != 0) {
++			ok = piano_rsc_wr_sync(io, piano_tcs_reg(PIANO_TCS_WAKE + k, PIANO_TCS_CMD_ENABLE), mask[k], f);
++		}
++	}
++	for (uint32_t k = 0; ok && k < PIANO_TCS_SET_N; k++) {
++		if (mask[k] != 0) {
++			ok = piano_rsc_wr_sync(io, piano_tcs_reg(PIANO_TCS_SLEEP + k, PIANO_TCS_CMD_ENABLE), mask[k], f);
++		}
++	}
++	if (!ok) {
++		const uint32_t reg = f->bad_reg, seen = f->bad_seen, want = f->bad_want;
++		(void)piano_rpmh_sets_disarm(io, f);
++		f->bad_reg = reg;       /* the first failure is the one reported */
++		f->bad_seen = seen;
++		f->bad_want = want;
++		return f->reason = PIANO_FLUSH_WRITE;
++	}
++	f->votes = t->count;
++	return f->reason = PIANO_FLUSH_OK;
++}
++
++/* One line (no newline) for the console and machdep.piano_rpmh_tcs: what a flush or its pre-check found. */
++static inline size_t
++piano_rpmh_flush_describe(const struct piano_rpmh_flush *f, char *buf, size_t len)
++{
++	int n;
++	switch (f->reason) {
++	case PIANO_FLUSH_OK:
++		n = snprintf(buf, len, "%s: %u votes in sleep TCS 3-4 and wake TCS 5-6 (DRV2 %u.%u, %u TCSes, %u commands each%s%s)",
++		    piano_flush_name(f->reason), f->votes, f->layout.major, f->layout.minor, f->layout.ntcs, f->layout.ncmd,
++		    f->foreign ? "; a set found armed was replaced" : "", f->wrote ? "" : "; checked only, nothing written");
++		break;
++	case PIANO_FLUSH_LAYOUT:
++		n = snprintf(buf, len, "%s: id %#x, config %#x (%u TCSes, %u commands each), sleep / wake TCSes in AMC mode %#x",
++		    piano_flush_name(f->reason), f->layout.id, f->layout.config, f->layout.ntcs, f->layout.ncmd, f->amc);
++		break;
++	case PIANO_FLUSH_SOLVER:
++		n = snprintf(buf, len, "%s: solver config %#x (hardware solver on)", piano_flush_name(f->reason), f->layout.solver);
++		break;
++	case PIANO_FLUSH_BUSY:
++		n = snprintf(buf, len, "%s: ACTIVE TCS mask %#x", piano_flush_name(f->reason), f->busy);
++		break;
++	case PIANO_FLUSH_FOREIGN:
++		n = snprintf(buf, len, "%s: TCS mask %#x, CMD_ENABLE of TCS 3-6 %#x %#x %#x %#x", piano_flush_name(f->reason), f->foreign,
++		    f->found[3], f->found[4], f->found[5], f->found[6]);
++		break;
++	case PIANO_FLUSH_WRITE:
++		n = snprintf(buf, len, "%s: +%#x reads %#x, written %#x; both sets disarmed", piano_flush_name(f->reason), f->bad_reg,
++		    f->bad_seen, f->bad_want);
++		break;
++	default:
++		n = snprintf(buf, len, "%s", piano_flush_name(f->reason));
++		break;
++	}
++	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len > 0 ? len - 1 : 0;
++}
++
++/* ---- the read-only dumps (machdep.piano_rpmh_tcs) ---- */
++
++/* The room left after N of LEN bytes are used. */
++static inline size_t
++piano_dump_room(size_t n, size_t len)
++{
++	return n < len ? len - n : 0;
++}
++
++static inline size_t
++piano_dump_used(size_t n, int more, size_t len)
++{
++	if (more > 0) {
++		n += (size_t)more;
++	}
++	return n < len ? n : len > 0 ? len - 1 : 0;
++}
++
++/* DRV2 as it is now: the three configuration words, the interrupt words, and per TCS its registers and every command that is
++ * armed or has an address. Reads only. */
++static inline size_t
++piano_rsc_dump(const struct piano_rsc_io *io, char *buf, size_t len)
++{
++	struct piano_rsc_layout l;
++	size_t n = 0;
++	piano_rsc_layout_read(io, &l);
++	n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "drv2 id %#x (version %u.%u), solver config %#x (hardware "
++	    "solver %s), config %#x: %u TCSes, %u commands each; irq enable %#x, status %#x; layout %s\n", l.id, l.major, l.minor,
++	    l.solver, (l.solver & PIANO_RSC_SOLVER_HW) ? "on" : "off", l.config, l.ntcs, l.ncmd, io->rd(io->ctx, PIANO_RSC_IRQ_ENABLE),
++	    io->rd(io->ctx, PIANO_RSC_IRQ_STATUS), piano_rsc_layout_ok(&l) ? "ok" : "NOT the expected one"), len);
++	if (l.major != 3) {
++		return n;       /* the TCS offsets are version 3's */
++	}
++	const uint32_t ntcs = l.ntcs < PIANO_TCS_DUMP_N ? l.ntcs : PIANO_TCS_DUMP_N;
++	const uint32_t ncmd = l.ncmd < PIANO_TCS_CMDS ? l.ncmd : PIANO_TCS_CMDS;
++	for (uint32_t tcs = 0; tcs < ntcs; tcs++) {
++		const uint32_t enable = io->rd(io->ctx, piano_tcs_reg(tcs, PIANO_TCS_CMD_ENABLE));
++		n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "tcs%u %s: status %#x, control %#x, wait %#x, enable %#x%s\n",
++		    tcs, piano_tcs_role(tcs), io->rd(io->ctx, piano_tcs_reg(tcs, PIANO_TCS_STATUS)),
++		    io->rd(io->ctx, piano_tcs_reg(tcs, PIANO_TCS_CONTROL)), io->rd(io->ctx, piano_tcs_reg(tcs, PIANO_TCS_WAIT)), enable,
++		    tcs < PIANO_TCS_SLEEP ? (piano_tcs_busy(io, tcs) ? " (busy)" : " (idle)") : enable ? " (armed)" : ""), len);
++		for (uint32_t c = 0; c < ncmd; c++) {
++			const uint32_t addr = io->rd(io->ctx, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_ADDR, c));
++			if (addr == 0 && (enable & (1u << c)) == 0) {
++				continue;
++			}
++			n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "  tcs%u cmd%u%s msgid %#x addr %#x data %#x status %#x\n",
++			    tcs, c, (enable & (1u << c)) ? " armed" : "", io->rd(io->ctx, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_MSGID, c)), addr,
++			    io->rd(io->ctx, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_DATA, c)),
++			    io->rd(io->ctx, piano_tcs_cmd_reg(tcs, PIANO_TCS_CMD_STATUS, c))), len);
++		}
++	}
++	return n;
++}
++
++/* The table as registered for its suspend. */
++static inline size_t
++piano_rpmh_table_dump(const struct piano_rpmh_table *t, char *buf, size_t len)
++{
++	size_t n = 0;
++	const uint32_t count = t->count < PIANO_RPMH_VOTES ? t->count : PIANO_RPMH_VOTES;
++	n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "sleep votes: %u for suspend %u (requests this boot: %llu taken, "
++	    "%llu refused)\n", count, t->attempt, (unsigned long long)t->taken, (unsigned long long)t->refused), len);
++	for (uint32_t i = 0; i < count; i++) {
++		n = piano_dump_used(n, snprintf(buf + n, piano_dump_room(n, len), "  vote%u %.15s addr %#x sleep %#x wake %#x\n", i,
++		    t->vote[i].owner, t->vote[i].addr, t->vote[i].sleep, t->vote[i].wake), len);
++	}
++	return n;
++}
++
++#endif /* PIANO_RPMH_SLEEP_POLICY_H */
