@@ -464,7 +464,7 @@ and the fatal status bits, and proves the line with one TEST UNIT READY whose co
 20 ms. Refused or unproven: IE 0 again, the line disabled at the distributor, completion polled as without the switch.
 From then on every request list entry carries the I bit. The handler (`CompletionIrq.h`, primary interrupt context) clears UTRCS
 and wakes the waiters of the commands that are outstanding with their doorbell bit clear; a fatal status masks the source and
-wakes everybody. A waiter polls for its spin budget (`native-ufs-irq-spin=US`, default 200) and then sleeps until its entry is
+wakes everybody. A waiter polls for its spin budget (`native-ufs-irq-spin=US`, default 0 since section 16, `auto` adaptive) and then sleeps until its entry is
 announced or a timeout (half the time already waited, 1 to 8 ms); it always rechecks its own doorbell bit, status and deadline,
 so a lost interrupt costs time and never a command. Eight lost interrupts in a row, a storm (2000 entries with nothing to
 deassert in 100 ms) or a fatal status switch back to polling. A system sleep masks the source before the Hibern8 enter and
@@ -486,3 +486,35 @@ Host tests (`package/NativeUfs/tests/run-tests.sh`): `CompletionIrq.cpp` runs th
 model with deferred completions (ordering, duplicate and spurious interrupts, a storm, lost and late interrupts, the timeout
 fallback, a command that never completes, a fatal status, the proof, a system sleep); `CompletionIrqRace.cpp` runs the handler
 and the wait policy with threads (plain, ASan/UBSan, TSan) and a negative control.
+
+## 16. Thirty-one data slots without spinning (`claude/ufs-slots`, 2026-11-29)
+
+Built, host-tested, linked into the KC; **not run on the tablet**. Analysis: `private/host-checks/20261129-ufs-slots/ANALYSIS.md`.
+Every switch is off or at today's value by default except the interrupt's spin budget, which only exists with `native-ufs-irq=1`.
+
+The pool already had 31 data slots (32 with the request list on its own page, the last kept for the panic path); what held the
+commands in flight to 15 was the Data store above (8 stages plus 7 split lanes) and its synchronous completion. NativeUfs adds:
+
+| Switch | Default | What |
+|---|---|---|
+| `native-ufs-qd=1` | absent: no read | READ DESCRIPTOR of the device descriptor (`bQueueDepth`, offset 0x21) and LUN 0's unit descriptor (`bLUQueueDepth`, 0x06) at the bring-up; the data slots are capped at that depth less one when smaller than the pool. Line: `NativeUfs: queue: CAP.NUTRS 32, device bQueueDepth 64 (shared), ...; pool 31 -> data slots 31`. A refused or wrong answer leaves the pool as it is; a malformed frame quarantines as every query does |
+| `native-ufs-slots=N`, live `machdep.native_ufs_slots_limit` | the pool (31) | at most N data slots held at once; lowering retires the held slots above N when they come back, raising hands the slots let in to the oldest waiters. A write also restarts the peak |
+| `native-ufs-slot-reserve=N`, live `machdep.native_ufs_slot_reserve` | 4 | an extra command of a request that already has one in flight (a split lane) starts only while more than N slots are free; ordinary takes ignore it |
+| `native-ufs-irq-spin=US` / `auto`, live `machdep.native_ufs_irq_spin` (-1 = auto) | 0 (was 200) | the spin budget once the interrupt is proven. `auto`: only commands of at most 16 KiB, only while the measured hand-off (announce to the waiter running) is longer than their measured device time, for up to twice that time and 100 us, at most 2 spinners at once, one small wait in 16 sleeps anyway to keep measuring |
+| `native-ufs-async=N` | 0 | read workers of the root windows, now up to 31 (was 16) |
+
+No taker spins: a taker without a free slot sleeps on the pool lock until a giver hands it one, in arrival order. The busy
+retries (BUSY, TASK SET FULL) pause with `IODelay`, which XNU turns into a timed block in a thread: `ml_delay_should_spin` is false
+for every interval when the CPU registered no idle latency, and ArmCpu registers none. The same holds for the polled completion's
+2 us `IODelay`: it is a 2 us timed block per poll, a core's worth of scheduler round trips rather than a pure spin.
+
+`machdep.native_ufs_slots_stats`: `slots pool limit reserve nutrs dev_qd lu_qd busy held peak takes waits wait_us spare_refused
+inflight=1/2/3-4/5-8/9-12/13-16/17-20/21-24/25-28/29-31 cmd_waits spin_us sleep_us retries retry_us irq t_us` (the slots held after
+each take; the completion waits' polled and slept time; `t_us` for per-second rates). `machdep.native_ufs_irq_stats` adds `auto
+spun_us wake_ewma_us small_ewma_us auto_spin_polls auto_sleeps auto_capped`. NativeRamBlock reads `native_ufs_irq_active()` to open
+its deeper store depth only while completions sleep (`../data-store.md`).
+
+Host tests: `tests/SlotPool.cpp` (threads, plain/ASan/TSan: every data slot in use, sleeping takers, arrival order, the live limit,
+the reserve and its negative control, no starvation), `RootDevice.cpp` (the descriptors), `CompletionIrq.cpp` (wait accounting,
+`auto`, polling with the mode off).
+
