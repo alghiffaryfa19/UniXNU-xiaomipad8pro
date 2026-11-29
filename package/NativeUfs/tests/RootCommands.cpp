@@ -186,6 +186,22 @@ int main ()
   // native-ufs-suspend=0 and native-ufs-ahit absent (today's): nothing here ever held the queue, entered Hibern8 or set AHIT.
   assert (!gHostHeld && gHoldWaits == 0 && m.enterCommands == 0 && reg (0x18) == 0 && gPower.suspends == 0);
   puts ("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
+  // combined13: the inherited command lists are logged once per bring-up from registers only (no write, no descriptor read)
+  reset (); reg (0x00) = 0x0007001f | 0x40000000; reg (0x300) = 2; reg (0x50) = 0x89a01000; reg (0x54) = 0x2; reg (0x70) = 0x89a05000; reg (0x74) = 0x2; reg (0x60) = 1; reg (0x80) = 1;
+  hostLogInheritedLists (false);
+  assert (gPowerLines.size () == 1 && m.writes == 0);
+  assert (gPowerLines[0] == "EFI_MAP_DMA sid=0x60 phase=before-takeover mcq=0 transfer_iova=0x289a01000 transfer_slots=32 transfer_run=0x1 transfer_doorbell=0x0 "
+                            "task_iova=0x289a05000 task_slots=8 task_run=0x1 task_doorbell=0x0");
+  gPowerLines.clear ();
+  reset (); reg (0x00) = 0x40000000; reg (0x300) = 1; reg (0x50) = 0x1000;
+  hostLogInheritedLists (false);
+  assert (gPowerLines.size () == 1 && gPowerLines[0].find ("mcq=1 transfer_iova=0x1000 ") != std::string::npos);
+  gPowerLines.clear ();
+  reset (); reg (0x60) = 0; reg (0x80) = 0;
+  hostLogInheritedLists (true);
+  assert (gPowerLines.size () == 1 && gPowerLines[0] == "EFI_MAP_DMA sid=0x60 phase=legacy-transfer-list-stopped transfer_run=0x0 task_run=0x0" && m.writes == 0);
+  gPowerLines.clear ();
+  puts ("PASS: combined13 inherited UFS command lists logged from registers only (before takeover, MCQ flag, after the stop)");
   puts ("PASS: command/queue path; malformed responses, bounds, short reads, sense, quarantine, queue refusal, MCQ guard, the SM8750 "
         "link (auto-hibernate off, Hibern8 exit and its faults, aggregation off): unchanged with the hold and Hibern8 enter compiled in");
 }

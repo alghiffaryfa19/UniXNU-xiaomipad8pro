@@ -347,3 +347,25 @@ static bool hostResume (void)
                 (unsigned long long) (gHoldWaits - gPower.held), (unsigned long long) hostPowerMicros (mach_absolute_time () - t0));
   return true;
 }
+
+// UniXNU-piano (combined13; 819095b9's evidence, now at every boot and without the piano-efi-map-audit argument): where the UFS
+// command lists live. Called by hostBringUp before and after hostStopQueue: the lists the firmware left (UTRLBA/UTMRLBA = 0x50/0x54,
+// 0x70/0x74, their run-stop and doorbell words, the slot counts from CAP, MCQ on or off) so the boot log shows which bus addresses
+// belong to the firmware's UFS driver (a firmware memory region may be released only when no list or buffer is in it). Registers
+// are only read, no descriptor is followed. Nothing here depends on a boot argument.
+static void hostLogInheritedLists (bool takenOver)
+{
+  const auto hc = gHost.hc;
+  const uint32_t cap = read32 (hc, 0x00);
+  if (takenOver) {
+    hostPowerLog ("EFI_MAP_DMA sid=0x60 phase=legacy-transfer-list-stopped transfer_run=0x%x task_run=0x%x", read32 (hc, 0x60), read32 (hc, 0x80));
+    return;
+  }
+  const uint64_t transfer = (uint64_t (read32 (hc, 0x54)) << 32) | read32 (hc, 0x50);
+  const uint64_t task = (uint64_t (read32 (hc, 0x74)) << 32) | read32 (hc, 0x70);
+  const uint32_t mcq = (cap & 0x40000000U) ? read32 (hc, 0x300) & 1 : 0;
+  hostPowerLog ("EFI_MAP_DMA sid=0x60 phase=before-takeover mcq=%u transfer_iova=0x%llx transfer_slots=%u transfer_run=0x%x transfer_doorbell=0x%x "
+                "task_iova=0x%llx task_slots=%u task_run=0x%x task_doorbell=0x%x",
+                mcq, (unsigned long long) transfer, (cap & 0x1f) + 1, read32 (hc, 0x60), read32 (hc, 0x58),
+                (unsigned long long) task, ((cap >> 16) & 7) + 1, read32 (hc, 0x80), read32 (hc, 0x78));
+}
