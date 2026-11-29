@@ -44,7 +44,7 @@ void family()
     CHECK(uint64_t(modeVtotal(fm)) * hz == m::kFamilyLinesPerSecond);
   }
   for (unsigned hz : {0u, 9u, 29u, 90u, 121u, 144u, 1000u}) CHECK(!m::vfpRate(hz) && !m::familyMode(hz).hz);
-  CHECK(idle::valid(settings(7)) && !idle::valid(settings(8)) && !idle::valid(settings(3, 90)) && !idle::valid(settings(3, 60, 29)));
+  CHECK(idle::valid(settings(7)) && idle::valid(settings(15)) && !idle::valid(settings(16)) && !idle::valid(settings(3, 90)) && !idle::valid(settings(3, 60, 29)));
   CHECK(!idle::valid(settings(3, 60, 30, 99)) && idle::valid(settings(3, 60, 30, 100)) && !idle::valid(settings(3, 60, 30, 1100, 600001)));
 }
 
@@ -586,6 +586,258 @@ void latchLimit()
   CHECK(f.latchLimitUs() == 500000);
 }
 
+
+// ------------------------------------------------------------------------------------------------- bit 3: content rate
+// A model of the worker: frames at a given rate (with jitter), inputs, and a worker that decides only on a wake (a frame or an
+// input that asked for a rise, or the decision's own time) and applies the decision at once (the transaction is tested elsewhere).
+// The model does not throttle the frames at 60 Hz: a source above ~60 fps that the 60 Hz panel's completions would pace is the
+// documented limit (DPU-IDLE-IMPL.md, content-rate).
+struct Sim {
+  Controller c;
+  unsigned hz = 120;
+  unsigned transitions = 0, downs = 0, ups = 0;
+  uint64_t now = 0, nextMs = 0, lastChange = 0;
+  uint32_t rng = 12345;
+  explicit Sim(unsigned bits, unsigned idleHz = 60, uint32_t deepMs = 0)
+  {
+    c.configure(settings(bits, idleHz, 30, 1100, deepMs));
+    c.arm(0);
+    settle();
+  }
+  void settle()
+  {
+    const Controller::Decision d = c.decide(now);
+    nextMs = d.nextMs;
+    if (d.hz != hz) {
+      ++transitions;
+      d.hz < hz ? ++downs : ++ups;
+      hz = d.hz;
+      c.applied(hz);
+      lastChange = now;
+      settle();   // the worker looks again at once (idleStep returns now)
+    }
+  }
+  void wake(bool w)
+  {
+    if (w || (nextMs && now >= nextMs)) settle();
+  }
+  void frame() { wake(c.frame(now)); }
+  void input() { wake(c.input(now)); }
+  unsigned jitter(unsigned range)
+  {
+    rng = rng * 1664525u + 1013904223u;
+    return range ? (rng >> 16) % range : 0;
+  }
+  // From now to now+ms: frames at fps (0: none), each gap within +-jitterUs of the nominal period; the clock ticks per ms.
+  void run(uint64_t ms, unsigned fps, unsigned jitterUs = 0, unsigned inputEveryMs = 0)
+  {
+    const uint64_t end = now + ms;
+    uint64_t nextFrameUs = now * 1000, nextInput = inputEveryMs ? now + inputEveryMs : 0;
+    const uint64_t periodUs = fps ? 1000000 / fps : 0;
+    for (; now < end; ++now) {
+      if (nextInput && now >= nextInput) { input(); nextInput += inputEveryMs; }
+      while (fps && nextFrameUs <= now * 1000 + 999) {
+        frame();
+        nextFrameUs += uint64_t(int64_t(periodUs) + (jitterUs ? int64_t(jitter(2 * jitterUs + 1)) - int64_t(jitterUs) : 0));
+      }
+      wake(false);
+    }
+  }
+};
+
+void contentRateSteady()
+{
+  // 24 / 30 / 60 fps (60 with 2 ms of jitter) from the start: one step down to 60 Hz, no more transitions for the run.
+  for (unsigned fps : {24u, 30u, 60u}) {
+    Sim t(8);
+    t.run(12000, fps, fps == 60 ? 2000 : 0);
+    CHECK(t.hz == 60 && t.transitions == 1 && t.downs == 1 && t.ups == 0);
+    CHECK(t.lastChange >= 1100 && t.lastChange <= 2300);   // the quiet time first, then at most one window of measuring
+    CHECK(t.c.decide(t.now).why == Reason::content);
+    CHECK(t.c.contentFrames(t.now) <= 61 && t.c.contentFrames(t.now) + 3 >= fps);
+  }
+  // 90 / 120 fps (and 66 fps, just above the exit limit): 120 Hz all the time, nothing to switch.
+  for (unsigned fps : {63u, 70u, 90u, 120u}) {
+    Sim t(8);
+    t.run(12000, fps, 500);
+    CHECK(t.hz == 120 && t.transitions == 0);
+  }
+  // No frames at all (a still desktop) counts as slower than 60: 60 Hz once the input has been quiet for idleMs.
+  Sim s(8);
+  s.run(1099, 0);
+  CHECK(s.hz == 120);
+  s.run(2, 0);
+  CHECK(s.hz == 60 && s.transitions == 1);
+}
+
+void contentRateChanges()
+{
+  // The rate drops mid-run: 120 -> 30 fps. The step down comes within one window of the change, and only once.
+  Sim t(8);
+  t.run(5000, 120);
+  CHECK(t.hz == 120 && t.transitions == 0);
+  const uint64_t drop = t.now;
+  t.run(1500, 30);
+  CHECK(t.hz == 60 && t.downs == 1 && t.lastChange > drop && t.lastChange <= drop + 1000);
+  // The rate rises: 30 -> 120 fps. Back to 120 Hz once more than 65 frames fit in a window (30 old + 120x = 66: ~0.4 s), and it stays.
+  const uint64_t rise = t.now;
+  t.run(2000, 120);
+  CHECK(t.hz == 120 && t.ups == 1 && t.lastChange >= rise + 300 && t.lastChange <= rise + 600 && t.transitions == 2);
+  t.run(8000, 120);
+  CHECK(t.hz == 120 && t.transitions == 2);
+  // 60 -> 90 fps: the same, and back down at 30 after one window.
+  Sim u(8);
+  u.run(4000, 60);
+  CHECK(u.hz == 60 && u.transitions == 1);
+  u.run(3000, 90);
+  CHECK(u.hz == 120 && u.transitions == 2);
+  u.run(3000, 24);
+  CHECK(u.hz == 60 && u.transitions == 3);
+}
+
+void contentRateHysteresis()
+{
+  // At 120 Hz: 62..65 fps does not enter; once at 60 Hz (from 50 fps), the same 62..65 fps does not leave.
+  Sim a(8);
+  a.run(6000, 63, 500);
+  CHECK(a.hz == 120 && a.transitions == 0);
+  Sim b(8);
+  b.run(3000, 50);
+  CHECK(b.hz == 60 && b.transitions == 1);
+  b.run(10000, 63, 500);
+  CHECK(b.hz == 60 && b.transitions == 1);
+  b.run(3000, 70);
+  CHECK(b.hz == 120 && b.transitions == 2);
+  // A source that swings between 50 and 80 fps every 3 s: at most one switch per swing (no flapping inside one).
+  Sim w(8);
+  for (unsigned i = 0; i < 10; ++i) w.run(3000, i % 2 ? 80 : 50, 1000);
+  CHECK(w.transitions <= 10 + 1);
+  CHECK(w.hz == 60 || w.hz == 120);
+}
+
+void contentRateInput()
+{
+  Sim t(8);
+  t.run(4000, 30);
+  CHECK(t.hz == 60 && t.transitions == 1);
+  CHECK(t.c.input(t.now));                       // at 60 Hz an input report raises at once
+  t.wake(true);
+  CHECK(t.hz == 120 && t.ups == 1 && t.c.decide(t.now).why == Reason::input);
+  const uint64_t at = t.now;
+  t.run(1099, 30);                               // the video keeps playing: 120 Hz for idleMs after the input
+  CHECK(t.hz == 120);
+  t.run(2, 30);
+  CHECK(t.hz == 60 && t.downs == 2 && t.lastChange >= at + 1100 && t.lastChange <= at + 1102);
+  // A burst of input every 500 ms (typing over a video): it stays at 120 Hz, no switching.
+  Sim k(8);
+  k.run(3000, 30);
+  CHECK(k.hz == 60);
+  k.input();
+  k.run(10000, 30, 0, 500);
+  CHECK(k.hz == 120 && k.transitions == 2);
+  // Input every 1200 ms (just above idleMs): one down/up pair per interval at most.
+  Sim m(8);
+  m.run(3000, 30, 0, 1200);
+  const unsigned t0 = m.transitions;
+  m.run(12000, 30, 0, 1200);
+  CHECK(m.transitions - t0 <= 2 * 10 + 1);
+}
+
+void contentRateCombinations()
+{
+  // Bit 1 + bit 3: a video at 30 fps -> 60 Hz; the picture stops -> idleHz (30); the video restarts -> 60 Hz directly, not 120.
+  Sim t(2 | 8, 30);
+  t.run(4000, 30);
+  CHECK(t.hz == 60);
+  t.run(3000, 0);
+  CHECK(t.hz == 30 && t.c.decide(t.now).why == Reason::idle);
+  t.run(10, 30);   // the first new frame wakes the worker (at 30 Hz the decision moved)
+  CHECK(t.hz == 60 && t.c.decide(t.now).why == Reason::content);
+  CHECK(t.ups == 1 && t.downs == 2);
+  t.run(3000, 30);
+  CHECK(t.hz == 60 && t.transitions == 3);
+  // Bit 3 alone: a stopped picture stays at 60 Hz (no idleHz without bit 1).
+  Sim u(8);
+  u.run(3000, 30);
+  u.run(5000, 0);
+  CHECK(u.hz == 60 && u.transitions == 1);
+  // Bit 2 + bit 3 (burst rule): a video is a burst, lone frames after it are not.
+  Sim b(4 | 2 | 8, 30);
+  b.run(3000, 30);
+  CHECK(b.hz == 60);
+  b.run(4000, 0);
+  CHECK(b.hz == 30);
+  b.c.frame(b.now);                              // a lone frame (a cursor blink): not a burst, the rate holds
+  CHECK(b.c.decide(b.now).hz == 30);
+  // Deep idle with the content rate: static's 60 -> 10 steps and the content rate's 60 agree at 60.
+  Sim d(2 | 8, 10, 2000);
+  d.run(3000, 30);
+  CHECK(d.hz == 60);
+  d.run(5000, 0);
+  CHECK(d.hz == 10);
+  // The mechanism is off before the contract, broken, or with the bit clear.
+  Controller c;
+  c.configure(settings(8));
+  CHECK(c.decide(9000).hz == 120 && c.decide(9000).why == Reason::off);
+  c.arm(0);
+  CHECK(c.decide(9000).hz == 60 && !std::strcmp(idle::reasonName(c.decide(9000).why), "content-rate"));
+  c.disable();
+  CHECK(c.decide(9000).hz == 120);
+  c.rearm();
+  c.configure(settings(0));
+  CHECK(c.decide(9000).hz == 120);
+}
+
+void contentRateDisplay()
+{
+  // Lit only: the display coming on restarts the quiet time; display off without bit 0 does not lower to 60 by this rule.
+  Sim t(8);
+  t.run(3000, 30);
+  CHECK(t.hz == 60);
+  CHECK(t.c.display(false, t.now) == false);
+  t.wake(false);
+  CHECK(t.c.decide(t.now).hz == 120);
+  t.now += 5000;
+  CHECK(t.c.display(true, t.now));               // on: hz_ is still 60 here, so the rise is asked for at once
+  CHECK(t.c.decide(t.now).hz == 120 && t.c.decide(t.now).nextMs == t.now + 1100);
+  CHECK(t.c.decide(t.now + 1100).hz == 60);
+  // With bit 0 as well: dark rate while off, 120 on display-on, 60 after the quiet time.
+  Sim d(1 | 8);
+  d.run(3000, 30);
+  CHECK(d.hz == 60);
+  CHECK(d.c.display(false, d.now) && d.c.decide(d.now).hz == 30);
+  d.c.applied(30);
+  d.now += 2000;
+  CHECK(d.c.display(true, d.now) && d.c.decide(d.now).hz == 120);
+  d.c.applied(120);
+  CHECK(d.c.decide(d.now + 1100).hz == 60);
+}
+
+void contentRateWake()
+{
+  // At 60 Hz with a 30 fps video, a frame does not wake the worker (it would run 30 times a second for nothing) ...
+  Sim t(8);
+  t.run(4000, 30);
+  CHECK(t.hz == 60);
+  unsigned wakes = 0;
+  for (unsigned i = 0; i < 30; ++i) {
+    t.now += 33;
+    wakes += t.c.frame(t.now);
+  }
+  CHECK(wakes == 0);
+  // ... and a frame that pushes the rate above the limit does.
+  bool woke = false;
+  for (unsigned i = 0; i < 80 && !woke; ++i) {
+    t.now += 8;
+    woke = t.c.frame(t.now);
+  }
+  CHECK(woke && t.c.decide(t.now).hz == 120);
+  // The next decision time is when the 61st most recent frame ages out (a worker asleep at 120 Hz looks then).
+  Sim u(8);
+  u.run(500, 90);
+  CHECK(u.hz == 120 && u.nextMs > u.now && u.nextMs <= u.now + 1100);
+}
+
 }  // namespace
 
 int main()
@@ -607,6 +859,13 @@ int main()
   lateWakeups();
   endToEnd();
   latchLimit();
+  contentRateSteady();
+  contentRateChanges();
+  contentRateHysteresis();
+  contentRateInput();
+  contentRateCombinations();
+  contentRateDisplay();
+  contentRateWake();
   std::printf("PianoDpu idle refresh: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }

@@ -12,7 +12,11 @@
 //              panel's own sleep (DCS 0x28/0x10, M5, held), so the dark state is the lowest stable refresh instead;
 //   bit 1 (2)  lit and static: idleHz once nothing was shown and no input came for idleMs (deepMs > 0: 60 Hz first, idleHz after
 //              another deepMs);
-//   bit 2 (4)  a lone frame is not activity (a blinking cursor stays low): it takes kBurstFrames frames within kBurstWindowMs.
+//   bit 2 (4)  a lone frame is not activity (a blinking cursor stays low): it takes kBurstFrames frames within kBurstWindowMs;
+//   bit 3 (8)  content rate: lit, no input and no display-on for idleMs, and new frames arriving at no more than ~60 per second over
+//              the last kContentWindowMs (a 24/30 fps video, the lock screen's Aerial, a still desktop): kContentHz (60) instead of
+//              120. Entered at <= kContentEnterFrames frames in the window, left at > kContentExitFrames (hysteresis), at once on
+//              input or display on. It combines with bit 1 by taking the lower rate (a stopped picture still goes to idleHz).
 // Back to 120 Hz: the first new frame (bit 2: a burst), any input report (touch, keyboard, trackpad, buttons), the display turned on
 // (synchronously, before the backlight), a mode call, or the bits cleared. A failed transaction turns the mechanism off for the boot.
 //
@@ -28,10 +32,17 @@
 namespace pianodpu {
 namespace idle {
 
-constexpr unsigned kBitDark = 1u, kBitStatic = 2u, kBitBurst = 4u, kBitsAll = 7u;
+constexpr unsigned kBitDark = 1u, kBitStatic = 2u, kBitBurst = 4u, kBitContent = 8u, kBitsAll = 15u;
 constexpr unsigned kHighHz = modes::kInheritedModeHz;   // 120: the published rate, the only "active" one
 constexpr unsigned kBurstFrames = 2;
 constexpr uint32_t kBurstWindowMs = 250;
+// bit 3: the measure is the number of frames (swaps) in the last kContentWindowMs, kept as the timestamps of the last kContentRing
+// frames: "more than N frames in the window" is "the (N+1)th most recent frame is younger than the window".
+constexpr uint32_t kContentWindowMs = 1000;
+constexpr unsigned kContentEnterFrames = 60;   // <= 60 frames in the window (not at the content rate yet): go to kContentHz
+constexpr unsigned kContentExitFrames = 65;    // > 65 frames in the window (already at the content rate): back to 120 Hz
+constexpr unsigned kContentRing = kContentExitFrames + 1;
+constexpr unsigned kContentHz = modes::kBootModeHz;   // 60: a whole number of lines in the 120 Hz VFP family
 constexpr uint32_t kMinIdleMs = 100, kMaxIdleMs = 600000, kMaxDeepMs = 600000;
 constexpr unsigned kDarkIdleHz = 10;          // piano-dark-idle's dark rate: the 120 Hz VFP family's floor (modes::vfpRate)
 constexpr uint32_t kDisplayOnWaitMs = 150;   // the synchronous display-on call waits at least this long for 120 Hz ...
@@ -58,7 +69,7 @@ constexpr bool valid(const Settings &s)
   return s.bits <= kBitsAll && validRate(s.idleHz) && validRate(s.darkHz) && validIdleMs(s.idleMs) && validDeepMs(s.deepMs);
 }
 
-enum class Reason : uint8_t { none, off, idle, deep, dark, frame, input, displayOn, mode, setting };
+enum class Reason : uint8_t { none, off, idle, deep, dark, frame, input, displayOn, mode, setting, content };
 inline const char *reasonName(Reason r)
 {
   switch (r) {
@@ -71,6 +82,7 @@ inline const char *reasonName(Reason r)
     case Reason::displayOn: return "display-on";
     case Reason::mode: return "mode-call";
     case Reason::setting: return "setting";
+    case Reason::content: return "content-rate";
     case Reason::none: break;
   }
   return "none";
@@ -107,13 +119,17 @@ class Controller {
   bool frame(uint64_t nowMs)
   {
     ++frames_;
+    cring_[chead_] = nowMs;
+    chead_ = (chead_ + 1) % kContentRing;
     ring_[head_] = nowMs;
     head_ = (head_ + 1) % kBurstFrames;
     if (count_ < kBurstFrames) ++count_;
     const bool burst = count_ >= kBurstFrames && nowMs - ring_[head_] <= kBurstWindowMs;   // ring_[head_]: the oldest of the last N
     if ((s_.bits & kBitBurst) && !burst) return false;
     activity(nowMs, Reason::frame);
-    return hz_ != kHighHz && (displayOn_ || !(bits() & kBitDark));   // frames while dark do not raise (decide ignores them)
+    if (hz_ == kHighHz || (!displayOn_ && (bits() & kBitDark))) return false;   // frames while dark do not raise (decide ignores them)
+    // Bit 3: at the content rate a frame wakes the worker only when the decision moved (else it would run per frame).
+    return !(s_.bits & kBitContent) || decide(nowMs).hz != hz_;
   }
   bool input(uint64_t nowMs)
   {
@@ -143,17 +159,24 @@ class Controller {
         return {kHighHz, lastInput_ + s_.idleMs, Reason::input};
       return {darkHz(), 0, Reason::dark};
     }
-    if (!(s_.bits & kBitStatic)) return {kHighHz, 0, lastWhy_ == Reason::none ? Reason::off : lastWhy_};
-    const uint64_t since = lastActivity_ > armedMs_ ? lastActivity_ : armedMs_;
-    const Reason active = lastActivity_ >= armedMs_ ? lastWhy_ : Reason::none;
-    const uint64_t lowAt = since + s_.idleMs;
-    if (nowMs < lowAt) return {kHighHz, lowAt, active == Reason::none ? Reason::idle : active};
-    if (s_.deepMs && s_.idleHz < modes::kBootModeHz) {
-      const uint64_t deepAt = lowAt + s_.deepMs;
-      if (nowMs < deepAt) return {modes::kBootModeHz, deepAt, Reason::idle};
-      return {s_.idleHz, 0, Reason::deep};
+    const Decision st = staticDecision(nowMs);
+    if (!(s_.bits & kBitContent)) return st;
+    const Decision ct = contentDecision(nowMs);
+    Decision r = ct.hz < st.hz ? Decision{ct.hz, 0, Reason::content} : st;
+    // Decide again at the earlier of the two parts' times (a wake that changes nothing is harmless).
+    r.nextMs = !st.nextMs ? ct.nextMs : !ct.nextMs ? st.nextMs : st.nextMs < ct.nextMs ? st.nextMs : ct.nextMs;
+    return r;
+  }
+
+  // Frames (swaps) in the last kContentWindowMs, capped at kContentRing (the state line's content_frames).
+  unsigned contentFrames(uint64_t nowMs) const
+  {
+    unsigned n = 0;
+    for (unsigned k = 1; k <= kContentRing && k <= frames_; ++k) {
+      if (nowMs - cring_[(chead_ + kContentRing - k) % kContentRing] >= kContentWindowMs) break;
+      ++n;
     }
-    return {s_.idleHz, 0, Reason::idle};
+    return n;
   }
 
   // The rate the panel runs at now (after a committed or rolled-back switch).
@@ -167,6 +190,37 @@ class Controller {
   Reason lastActivityReason() const { return lastWhy_; }
 
  private:
+  // Bits 1/2 (lit, static): idleHz after idleMs without a frame or input; kHighHz while something is shown.
+  Decision staticDecision(uint64_t nowMs) const
+  {
+    if (!(s_.bits & kBitStatic)) return {kHighHz, 0, lastWhy_ == Reason::none ? Reason::off : lastWhy_};
+    const uint64_t since = lastActivity_ > armedMs_ ? lastActivity_ : armedMs_;
+    const Reason active = lastActivity_ >= armedMs_ ? lastWhy_ : Reason::none;
+    const uint64_t lowAt = since + s_.idleMs;
+    if (nowMs < lowAt) return {kHighHz, lowAt, active == Reason::none ? Reason::idle : active};
+    if (s_.deepMs && s_.idleHz < modes::kBootModeHz) {
+      const uint64_t deepAt = lowAt + s_.deepMs;
+      if (nowMs < deepAt) return {modes::kBootModeHz, deepAt, Reason::idle};
+      return {s_.idleHz, 0, Reason::deep};
+    }
+    return {s_.idleHz, 0, Reason::idle};
+  }
+  // Bit 3 (lit): kContentHz once nothing asked for 120 Hz for idleMs and the frame rate is at or below ~60 per second. Quiet since
+  // the last input, the last display-on and the arming; the measure has hysteresis (enter at <= 60 frames per window, leave at > 65).
+  Decision contentDecision(uint64_t nowMs) const
+  {
+    if (!displayOn_) return {kHighHz, 0, Reason::content};   // lit only (the dark state is bit 0's)
+    uint64_t since = armedMs_ > lastInput_ ? armedMs_ : lastInput_;
+    if (displayMs_ > since) since = displayMs_;
+    const uint64_t quietAt = since + s_.idleMs;
+    if (nowMs < quietAt) return {kHighHz, quietAt, Reason::content};
+    const unsigned limit = hz_ <= kContentHz ? kContentExitFrames : kContentEnterFrames;   // at the content rate already?
+    if (frames_ > limit) {
+      const uint64_t t = cring_[(chead_ + kContentRing - (limit + 1)) % kContentRing];   // the (limit+1)th most recent frame
+      if (nowMs - t < kContentWindowMs) return {kHighHz, t + kContentWindowMs, Reason::content};   // too fast: look when it ages out
+    }
+    return {kContentHz, 0, Reason::content};
+  }
   void activity(uint64_t nowMs, Reason why)
   {
     lastActivity_ = nowMs;
@@ -178,6 +232,8 @@ class Controller {
   Reason lastWhy_ = Reason::none;
   uint64_t ring_[kBurstFrames] = {};
   unsigned head_ = 0, count_ = 0;
+  uint64_t cring_[kContentRing] = {};   // the last kContentRing frame times (bit 3)
+  unsigned chead_ = 0;
   uint64_t frames_ = 0, inputs_ = 0;
   unsigned hz_ = kHighHz;
 };

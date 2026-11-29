@@ -285,6 +285,12 @@ stretched (120/60/50/48/30 Hz in the stock list). The idle refresh uses that fam
   `idle_hz` after `deep_ms` more. Bit 0: the display is off (`PianoDpuIdleDisplay` 0, sent after the backlight goes dark), then
   `dark_hz` (default 30). Scan-out itself keeps running. Stopping it needs the panel's own sleep (DCS 0x28/0x10, §4.5), and that path is
   held, so the dark state is the lowest stable refresh instead.
+- **Content rate (bit 3, 8).** While lit and with no input or display-on for `idle_ms`, new frames arriving at no more than 60 per
+  second (counted as swaps in the last second) run the panel at 60 Hz instead of 120: a 24/30 fps video, a slow animation, a still
+  desktop. It is entered at 60 or fewer swaps in the window and left above 65 (hysteresis), at once on input or display on. With bit 1
+  the lower of the two rates applies (a stopped picture still goes to `idle_hz`). The state line adds `content_frames` (swaps in the
+  last second) and the last reason reads `content-rate`. A source above 60 fps whose swaps the 60 Hz panel's completions pace down to
+  about 60 can stay at 60 Hz until input arrives; the tablet A/B measures it.
 - **Triggers up.** The first submitted swap (bit 2: two within 250 ms, so a blinking cursor stays low). Any input report (touch,
   keyboard cover, trackpad, buttons, through `PianoPerfInput.h`, before WindowServer's first frame for it). A mode call. The bits
   cleared. Display on: `PianoDpuIdleDisplay` 1 is synchronous and is called before `piano-display-power` and the backlight, so the
@@ -353,7 +359,7 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-refresh-db=0\|1\|2` | 1 | the DSI timing shadow: 1 SunUEFI's place (DB + 0x1ec, flush + 0x1e8), 2 downstream's (+ 0x1e8, + 0x1e4), 0 TOTAL written directly |
 | `piano-dpu-refresh-test=N` | 0 | first N round trips 120 → 60 → 120, a second at each rate; stops at an anomaly |
 | `piano-dpu-refresh-idle=MS`, `-burst=N`, `-window=MS`, `-dwell=MS` | 1000, 2, 250, 200 | the policy |
-| `piano-dpu-idle-refresh=N` | 0 | §4.8 idle refresh under `piano-dpu-modes=120`: bit 0 display off → `dark_hz`, bit 1 lit static → `idle_hz`, bit 2 burst rule; live through `machdep.piano_dpu_idle_refresh` |
+| `piano-dpu-idle-refresh=N` | 0 | §4.8 idle refresh under `piano-dpu-modes=120`: bit 0 display off → `dark_hz`, bit 1 lit static → `idle_hz`, bit 2 burst rule, bit 3 content rate (60 Hz at <= 60 swaps/s); live through `machdep.piano_dpu_idle_refresh` |
 | `piano-dpu-idle-hz=HZ`, `-idle-dark-hz=HZ`, `-idle-ms=MS`, `-idle-deep-ms=MS` | 60, 30, 1100, 0 | its parameters (a 120 Hz VFP-family rate 10..120; 100..600000 ms; 0..600000 ms), live through the matching `machdep.piano_dpu_idle_*` |
 | `piano-dpu-pcc=1\|2` | 0 | B1d: 1 the PCC as found written once, then macOS's colour matrices (NativeGopDisplay logs and forwards `swap_set_color_matrix` and `set_gamma_table`); 2 also fits gamma tables (reads 0xc0c bytes) |
 | `native-gop-display-night-shift=1` | 0 | M4 location-9 matrix and brightness correction on DSPP0/1 (§4.4.1) |
