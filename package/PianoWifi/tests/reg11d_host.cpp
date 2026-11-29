@@ -289,9 +289,15 @@ void testFormat()
   size_t n = s.format(line, sizeof line);
   assert(n == strlen(line));
   assert(strstr(line,
-                "PianoWifiReg11dV1 mode 1 service 1 up 0 down 0 scan-start 0 scan-stop 0 events 0 applied 0 refused 0") ==
-         line);
+                "PianoWifiReg11dV1 mode 1 service 1 no-service 0 up 0 down 0 scan-start 0 scan-stop 0 events 0 applied "
+                "0 refused 0") == line);
   assert(strstr(line, "invalid 0 same 0 once 0 reg-set-off 0 busy 0 failed 0 last none"));
+  // the firmware without the 11d-offload bit: the sticky no-service flag reads 1 in the state line
+  Reg11d ns;
+  ns.mode = kReg11dModeOn;
+  ns.noService = true;
+  n = ns.format(line, sizeof line);
+  assert(strstr(line, "mode 1 service 0 no-service 1 up 0"));
   // a small association: one scan, one event, one applied code, one end
   assert(s.association(true) == kReg11dActStart);
   const uint16_t sg = countryAlpha2Word('S', 'G');

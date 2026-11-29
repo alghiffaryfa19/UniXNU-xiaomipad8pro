@@ -107,6 +107,8 @@ enum Reg11dAction : uint32_t { kReg11dActNone = 0, kReg11dActStart = 1, kReg11dA
 struct Reg11d {
   uint32_t mode = kReg11dModeOff;
   bool service = false;        // the firmware advertised 11d offload (sticky: the service-ready event's bitmap)
+  bool noService = false;      // the firmware's service-ready bitmap was seen WITHOUT the 11d-offload bit: the scan can
+                               // never start this boot (sticky, logged once — no fallback, PianoWifiReg11dV1)
   bool scan = false;           // an 11d scan was started for the current association and not stopped
   bool station = false;        // the station was live on the last turn (the edge)
   bool once = false;           // a country change was attempted for this association (at most one)
@@ -246,6 +248,8 @@ struct Reg11d {
     num(mode);
     put(" service ");
     num(service ? 1u : 0u);
+    put(" no-service ");
+    num(noService ? 1u : 0u);
     put(" up ");
     num(ups);
     put(" down ");
