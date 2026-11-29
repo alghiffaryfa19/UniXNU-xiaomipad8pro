@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host test of PianoWifiEthernet's TX pull model (WifiTxPull.h, piano-wifi-tx-pull) against WifiNet.h's real 128-slot ring:
+// the pull takes one frame at a time while the ring has room and stops with kIOReturnNoResources when a send says the ring is
+// full (only that refusal stops; ENETDOWN and EMSGSIZE do not), one transmit turn that freed slots is exactly one
+// signalOutputThread, the restart drains what the stop left in the family's classq, and mode 0 never pulls — the push path
+// answers ENOBUFS on a full ring exactly as before (the loop here mirrors PianoWifiEthernet::outputStart line for line).
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. tx_pull_host.cpp -o /tmp/tx_pull_host && /tmp/tx_pull_host
+#include "WifiNet.h"
+#include "WifiTxPull.h"
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+
+using namespace pianowifi;
+static int failures;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+
+// kIOReturnNoResources, the IOKit value outputStart answers when the ring filled (the model's host test needs no IOKit).
+constexpr uint32_t kIOReturnNoResources = 0xe00002c2u;
+constexpr uint32_t kIOReturnSuccess = 0;
+
+// The family's classq and the driver's outputStart, at the model's granularity: a frame is its length, dequeueOutputPackets
+// hands one at a time, sendOutput is PianoWifiEthernet's send against the real ring.
+struct FakeFamily {
+  TxPullModel &pull;
+  NetQueue &ring;
+  std::deque<uint32_t> classq;   // frame lengths waiting for the pull
+  uint64_t signals = 0;          // the driver's signalOutputThread calls
+
+  // sendOutput: 0 the ring took it, ENOBUFS full ring, ENETDOWN no link, EMSGSIZE bad length
+  int send(bool linkUp, uint32_t length)
+  {
+    if (!linkUp) return ENETDOWN;
+    if (length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return EMSGSIZE;
+    uint8_t frame[64] = {};
+    return netQueuePut(ring, frame, length, false) ? 0 : ENOBUFS;
+  }
+
+  // PianoWifiEthernet::outputStart's loop, one frame at a time
+  uint32_t outputStart(bool linkUp)
+  {
+    ++pull.outputStartCalls;
+    bool full = false;
+    while (pull.wantFrame(full)) {
+      if (classq.empty()) break;   // dequeueOutputPackets: the classq is empty
+      const uint32_t length = classq.front();
+      classq.pop_front();
+      ++pull.dequeued;
+      if (send(linkUp, length) == kTxPullRingFull) {   // the refused frame is dropped, as outputPacket would drop it
+        ++pull.fullStops;
+        full = true;
+      }
+    }
+    return full ? kIOReturnNoResources : kIOReturnSuccess;
+  }
+
+  // PianoWifi's level8Transmit turn: at most 16 frames, every pop (sent, or dropped when the station is not ready) frees a
+  // slot; one completions callback per turn with pops — the driver signals when the model says so.
+  void transmitTurn(bool linkUp, bool txReady)
+  {
+    for (unsigned budget = 0; budget < 16; ++budget) {
+      const NetFrame *f = netQueuePeek(ring);
+      if (!f) break;
+      (void)linkUp;
+      netQueuePop(ring, txReady);
+    }
+    if (pull.completionTurn()) ++signals;
+  }
+};
+
+static void testFullStop(uint32_t mode)
+{
+  TxPullModel pull;
+  pull.configure(mode);
+  NetQueue ring;
+  FakeFamily family{pull, ring, {}, 0};
+  for (unsigned i = 0; i < 300; ++i) family.classq.push_back(60);
+  const uint32_t rc = family.outputStart(true);
+  if (mode) {
+    // the ring filled at 127 held frames; the 128th was dequeued and dropped as a full ring's refusal; the classq keeps 172
+    CHECK(rc == kIOReturnNoResources);
+    CHECK(pull.outputStartCalls == 1 && pull.dequeued == 128 && pull.fullStops == 1);
+    CHECK(netQueueCount(ring) == kNetQueueSlots - 1);
+    CHECK(family.classq.size() == 172);
+    CHECK(pull.signals == 0);
+  } else {
+    // mode 0: nothing pulled at all (the family stays push; outputPacket answers the errno per frame)
+    CHECK(rc == kIOReturnSuccess);
+    CHECK(pull.outputStartCalls == 1 && pull.dequeued == 0 && pull.fullStops == 0);
+    CHECK(family.classq.size() == 300 && netQueueCount(ring) == 0);
+  }
+}
+
+static void testPushRefusal()
+{
+  TxPullModel pull;
+  pull.configure(0);
+  CHECK(!pull.active());
+  NetQueue ring;
+  FakeFamily family{pull, ring, {}, 0};
+  for (unsigned i = 0; i < kNetQueueSlots - 1; ++i) CHECK(family.send(true, 60) == 0);   // the ring fills
+  CHECK(family.send(true, 60) == ENOBUFS);   // the push path's answer for the 128th frame (outputPacket returns 55)
+  CHECK(family.classq.empty() && netQueueCount(ring) == kNetQueueSlots - 1);
+  // a push boot's completions never signal: the model says so whatever the ring freed
+  ring.slot[ring.tail].length = 60;
+  ring.tail = (ring.tail + 1) % kNetQueueSlots;
+  CHECK(!pull.completionTurn() && pull.signals == 0 && pull.turns == 1);
+}
+
+static void testSignalAndDrain()
+{
+  TxPullModel pull;
+  pull.configure(1);
+  CHECK(pull.active());
+  NetQueue ring;
+  FakeFamily family{pull, ring, {}, 0};
+  for (unsigned i = 0; i < 300; ++i) family.classq.push_back(60);
+  CHECK(family.outputStart(true) == kIOReturnNoResources);
+  CHECK(pull.fullStops == 1);
+  // one transmit turn that freed slots: exactly one signalOutputThread, then the pull runs again and stops again
+  family.transmitTurn(true, true);
+  CHECK(family.signals == 1 && pull.signals == 1 && pull.turns == 1);
+  CHECK(family.outputStart(true) == kIOReturnNoResources);
+  CHECK(pull.fullStops == 2 && pull.dequeued == 128 + 17);
+  // the whole exchange: a signal per freed turn, each restart drains the room the turn freed, until the classq is empty
+  while (!family.classq.empty()) {
+    family.transmitTurn(true, true);
+    CHECK(family.signals == pull.signals);
+    family.outputStart(true);
+  }
+  CHECK(pull.dequeued == 300);
+  CHECK(family.signals == pull.signals && pull.signals == pull.turns);
+  const uint64_t stops = pull.fullStops;
+  CHECK(family.outputStart(true) == kIOReturnSuccess);   // the classq is empty: the pull asks, finds nothing, succeeds
+  CHECK(pull.fullStops == stops);
+  // the ring drains the same way (turns only; the classq has nothing left to pull)
+  while (netQueueCount(ring)) family.transmitTurn(true, true);
+  CHECK(netQueueCount(ring) == 0);
+  CHECK(family.outputStart(true) == kIOReturnSuccess && pull.dequeued == 300);
+}
+
+static void testNonFullRefusalsKeepPulling()
+{
+  TxPullModel pull;
+  pull.configure(1);
+  NetQueue ring;
+  FakeFamily family{pull, ring, {}, 0};
+  // a link's down and a bad length drop their frames (the same accounting as the push path) but never stop the pull
+  family.classq.push_back(13);   // EMSGSIZE (too short)
+  family.classq.push_back(60);   // ENETDOWN (no link)
+  family.classq.push_back(60);
+  CHECK(family.outputStart(false) == kIOReturnSuccess);
+  CHECK(pull.dequeued == 3 && pull.fullStops == 0 && netQueueCount(ring) == 0);
+}
+
+static void testNotConfigured()
+{
+  TxPullModel pull;
+  pull.configure(1);
+  pull.configured = false;   // the family refused configureOutputPullModel: outputPacket as before
+  CHECK(!pull.active());
+  NetQueue ring;
+  FakeFamily family{pull, ring, {}, 0};
+  for (unsigned i = 0; i < 8; ++i) family.classq.push_back(60);
+  CHECK(family.outputStart(true) == kIOReturnSuccess && pull.dequeued == 0);
+  ring.slot[ring.tail].length = 60;
+  ring.tail = (ring.tail + 1) % kNetQueueSlots;
+  CHECK(!pull.completionTurn() && family.signals == 0 && pull.turns == 1);
+}
+
+static void testFormat()
+{
+  TxPullModel pull;
+  pull.configure(1);
+  ++pull.outputStartCalls;
+  pull.dequeued = 128;
+  pull.fullStops = 1;
+  pull.signals = 3;
+  pull.turns = 12;
+  char line[192];
+  size_t n = pull.format(line, sizeof line);
+  CHECK(n == strlen(line));
+  CHECK(strstr(line, "PianoWifiTxPullV1 mode=1 pull=1") == line);
+  CHECK(strstr(line, "outstart=1 dequeued=128 fullstops=1 signals=3 turns=12"));
+  CHECK(!strchr(line, ':'));
+  pull.configure(0);
+  n = pull.format(line, sizeof line);
+  CHECK(strstr(line, "PianoWifiTxPullV1 mode=0 pull=0") == line);
+  // a short buffer: truncated, NUL-terminated, never past capacity
+  char small[24];
+  memset(small, 'x', sizeof small);
+  n = pull.format(small, sizeof small);
+  CHECK(n == sizeof small - 1 && small[sizeof small - 1] == 0 && strncmp(small, "PianoWifiTxPullV1 mode=", 23) == 0);
+  char one[1] = {'x'};
+  CHECK(pull.format(one, 1) == 0 && one[0] == 0);
+  CHECK(pull.format(nullptr, 0) == 0);
+}
+
+int main()
+{
+  testFullStop(1);
+  testFullStop(0);
+  testPushRefusal();
+  testSignalAndDrain();
+  testNonFullRefusalsKeepPulling();
+  testNotConfigured();
+  testFormat();
+  if (failures) {
+    std::printf("tx_pull_host: %d check(s) failed\n", failures);
+    return 1;
+  }
+  std::printf("tx_pull_host: all checks passed\n");
+  return 0;
+}

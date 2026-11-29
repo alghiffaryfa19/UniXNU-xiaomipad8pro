@@ -23,6 +23,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/sysctl.h>
 #include <net/kpi_interface.h>
 #include <net/if.h>   // IFF_UP, IFF_RUNNING
 #pragma clang diagnostic push
@@ -34,12 +35,54 @@
 #include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputDropped
 #pragma clang diagnostic pop
 #include "PianoWifiNet.h"
+#include "WifiTxPull.h"   // the TX pull model's contract (piano-wifi-tx-pull), shared with tests/tx_pull_host.cpp
 #include "WifiApple80211.h"   // kSheng*: the UniXNU-sheng binding bits, read where the medium is chosen (below; the class
                               // that acts on them is included at the end of this file)
+
+// The k27 family's private SPI, called directly: the shipped family exports the symbols (the SDK header hides them), and a
+// virtual re-declaration would call through a vtable slot that is not the family's. PianoUsbNet's pattern (oqStart...).
+//   configureOutputPullModel(queueSlots, options, bufPool, bufSize, startDelayTimeoutUs): the family's driver queue and the
+//   switch that makes it call outputStart instead of outputPacket (the classq's packets then give the sending socket the
+//   flow advisory).
+//   dequeueOutputPackets(maxCount, packets, nextState, &got, &bytes): takes up to maxCount packets out of the family's
+//   classq; up to one at a time here, so a frame the ring cannot take is never already dequeued.
+//   signalOutputThread(0): wakes the family's output thread, which calls outputStart again.
+IOReturn ifaceConfigureOutputPullModel(IONetworkInterface *, UInt32, UInt32, UInt32, UInt32, UInt32)
+    __asm("__ZN18IONetworkInterface24configureOutputPullModelEjjjjj");
+IOReturn ifaceDequeueOutputPackets(IONetworkInterface *, UInt32, mbuf_t *, mbuf_t *, UInt32 *, UInt64 *)
+    __asm("__ZN18IONetworkInterface20dequeueOutputPacketsEjPP6__mbufS2_PjPy");
+IOReturn ifaceSignalOutputThread(IONetworkInterface *, UInt32) __asm("__ZN18IONetworkInterface18signalOutputThreadEj");
 
 namespace {
 constexpr UInt64 kLinkSpeed = 150 * 1000000ULL;      // what a 2.4 GHz link of this chip reaches; macOS shows it, nothing more
 constexpr uint64_t kWaitNs = 2ULL * 1000 * 1000 * 1000;
+
+static_assert(pianowifi::kTxPullRingFull == ENOBUFS, "kTxPullRingFull is the full ring's answer (ENOBUFS)");
+static_assert(pianowifi::kTxPullQueueSlots >= 128, "the family's driver queue holds at least one depth of PianoWifi's ring");
+
+// The TX pull model's counters (WifiTxPull.h): file-statics so machdep.piano_wifi_tx_pull_state reads them without holding
+// on to a driver (PianoWifi.cpp's gNetSend* pattern). The family's output thread and PianoWifi's thread meet on them, so the
+// kext reaches every field with __atomic builtins; mode and configured are fixed before the attach lets callbacks in.
+// (sysctl.h's own SYSCTL_DECL(_machdep) gives sysctl__machdep_children; PianoWifi80211.h repeats it further down.)
+pianowifi::TxPullModel gTxPull;
+struct sysctl_oid gOidTxPullState;
+bool gOidTxPullUp;
+
+int sysctlTxPullState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  pianowifi::TxPullModel snapshot;
+  snapshot.mode = gTxPull.mode;
+  snapshot.configured = gTxPull.configured;
+  snapshot.outputStartCalls = __atomic_load_n(&gTxPull.outputStartCalls, __ATOMIC_RELAXED);
+  snapshot.dequeued = __atomic_load_n(&gTxPull.dequeued, __ATOMIC_RELAXED);
+  snapshot.fullStops = __atomic_load_n(&gTxPull.fullStops, __ATOMIC_RELAXED);
+  snapshot.signals = __atomic_load_n(&gTxPull.signals, __ATOMIC_RELAXED);
+  snapshot.turns = __atomic_load_n(&gTxPull.turns, __ATOMIC_RELAXED);
+  char line[192];
+  const size_t n = snapshot.format(line, sizeof line);
+  if (req->newptr) return EPERM;
+  return SYSCTL_OUT(req, line, n + 1);
+}
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
@@ -80,11 +123,16 @@ class PianoWifiEthernet : public IOEthernetController {
   int fLastRefusal = 0;
   unsigned fTxLogged = 0, fRxLogged = 0;
   void counters(const char *why);
-  uint8_t fTxBuffer[PIANO_WIFI_NET_FRAME_MAX];   // one output at a time (the family serializes outputPacket)
+  uint8_t fTxBuffer[PIANO_WIFI_NET_FRAME_MAX];   // one output at a time (the family serializes outputPacket, and its
+                                                 // output thread alone runs outputStart: never the two at once)
 
   void takeScanList(IOService *wifi);
+  // The output both models share (the push path's accounting, kept as it was): copies the frame, hands it to PianoWifi's
+  // ring, counts and consumes the packet. Returns 0 queued, or the errno (ENETDOWN, EMSGSIZE, ENOBUFS).
+  int sendOutput(mbuf_t packet);
   static void netInput(void *ctx, const uint8_t *frame, uint32_t length);
   static void netLink(void *ctx, int up, const uint8_t *mac);
+  static void netSent(void *ctx, int drained);   // the boundary's completions callback (PianoWifiNet.h v2)
 
  protected:
   // Called after the link state and selected medium are updated. The plain
@@ -135,7 +183,8 @@ class PianoWifiEthernet : public IOEthernetController {
     return kIOReturnSuccess;
   }
   UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
-  UInt32 outputPacket(mbuf_t packet, void *) override;
+  UInt32 outputPacket(mbuf_t packet, void *) override;   // the push model (piano-wifi-tx-pull=0), byte for byte as before
+  IOReturn outputStart(IONetworkInterface *interface, IOOptionBits options) override;   // the pull model (the default)
   IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
   IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
   IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
@@ -226,6 +275,9 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
                       now ? kLinkSpeed : 0);
   self->syncRunning(now, true);
   self->linkChanged(now);
+  // A link's up after the ring was cleared (netLinkSnapshot, which frees the slots without a completions turn) must
+  // restart a pull the family may still hold stopped; an idle family only runs an outputStart that finds nothing.
+  if (now && gTxPull.active() && self->fInterface) ifaceSignalOutputThread(self->fInterface, 0);
   note("the link is %s (PianoWifi's port %s)", now ? "up" : "down", now ? "is authorized" : "closed: the association ended");
   self->counters(now ? "at the link's up" : "at the link's down");
 }
@@ -245,7 +297,9 @@ void PianoWifiEthernet::syncRunning(bool authorized, bool force)
   }
 }
 
-UInt32 PianoWifiEthernet::outputPacket(mbuf_t packet, void *)
+// The output both models share: copy the frame into fTxBuffer and hand it to PianoWifi's ring, with the push path's
+// accounting unchanged (queued, dropped by reason, the first frames logged). Consumes the packet.
+int PianoWifiEthernet::sendOutput(mbuf_t packet)
 {
   const size_t length = mbuf_pkthdr_len(packet);
   int rc = EMSGSIZE;
@@ -266,11 +320,57 @@ UInt32 PianoWifiEthernet::outputPacket(mbuf_t packet, void *)
     else if (rc == EMSGSIZE) ++fTxSize;
     else ++fTxRefused;
     fLastRefusal = rc;
-    return fTxErrno ? UInt32(rc) : kIOReturnOutputDropped;
+    return rc;
   }
   ++fTxFrames;
   if ((fTxFrames & 255) == 0) counters("every 256 frames out");
-  return kIOReturnOutputSuccess;
+  return 0;
+}
+
+// The push model (piano-wifi-tx-pull=0): the family hands one packet at a time and takes outputPacket's value back as an
+// errno for the writer. Byte for byte as before (a full ring answers ENOBUFS; the family never flow-controls a push
+// interface, which is why the pull model is the default — docs/drivers/wifi.md section 5.2 B).
+UInt32 PianoWifiEthernet::outputPacket(mbuf_t packet, void *)
+{
+  const int rc = sendOutput(packet);
+  if (rc == 0) return kIOReturnOutputSuccess;
+  return fTxErrno ? UInt32(rc) : kIOReturnOutputDropped;
+}
+
+// The pull model (piano-wifi-tx-pull=1, the default): the family's output thread asks for work. Frames are pulled one at a
+// time and handed to the ring (sendOutput, the same accounting); a send that says the ring is full (ENOBUFS) ends the turn
+// with kIOReturnNoResources — the classq keeps the rest, which is the backpressure and flow advisory a push interface never
+// gives. A transmit turn that freed a ring slot calls signalOutputThread (netSent, below) and this runs again.
+IOReturn PianoWifiEthernet::outputStart(IONetworkInterface *interface, IOOptionBits)
+{
+  __atomic_add_fetch(&gTxPull.outputStartCalls, 1ull, __ATOMIC_RELAXED);
+  bool full = false;
+  while (gTxPull.wantFrame(full)) {
+    mbuf_t m = nullptr;
+    UInt32 got = 0;
+    UInt64 bytes = 0;
+    ifaceDequeueOutputPackets(interface, 1, &m, nullptr, &got, &bytes);
+    if (!got || !m) break;   // the classq is empty (or the family is not pulling right now)
+    __atomic_add_fetch(&gTxPull.dequeued, 1ull, __ATOMIC_RELAXED);
+    if (sendOutput(m) == pianowifi::kTxPullRingFull) {   // the refused frame is dropped, as outputPacket would drop it
+      __atomic_add_fetch(&gTxPull.fullStops, 1ull, __ATOMIC_RELAXED);
+      full = true;
+    }
+  }
+  return full ? kIOReturnNoResources : kIOReturnSuccess;
+}
+
+// PianoWifi's thread: a transmit turn freed at least one slot of the TX ring (once per turn, never per frame). One
+// signalOutputThread per such turn while the pull is this boot's model: a full-ring stop and its restart can never miss
+// each other, and an idle family only runs an outputStart that finds its classq empty.
+void PianoWifiEthernet::netSent(void *ctx, int drained)
+{
+  auto *self = static_cast<PianoWifiEthernet *>(ctx);
+  if (!self || !drained) return;
+  __atomic_add_fetch(&gTxPull.turns, 1ull, __ATOMIC_RELAXED);
+  if (!gTxPull.active()) return;
+  __atomic_add_fetch(&gTxPull.signals, 1ull, __ATOMIC_RELAXED);
+  if (self->fInterface) ifaceSignalOutputThread(self->fInterface, 0);
 }
 
 // piano-wifi-en0=1: the Wi-Fi interface becomes the built-in en0. PianoNullEthernet publishes en0 at boot (TimeSync takes
@@ -458,6 +558,39 @@ bool PianoWifiEthernet::start(IOService *provider)
     return false;
   }
   fInterface->setProperty(kIOBuiltin, true);
+  // The TX model, fixed at the attach (docs/drivers/wifi.md section 5.2 B): the family's pull model by default, so a full
+  // TX ring becomes classq backpressure with the flow advisory a push-model interface never gives (a bare ENOBUFS had
+  // Network.framework's QUIC retry in a tight loop, 918k log lines on the c12 boot). Mode 0 is the push model as before.
+  uint32_t txPull = 1;
+  if (!PE_parse_boot_argn("piano-wifi-tx-pull", &txPull, sizeof txPull)) txPull = 1;
+  gTxPull.configure(txPull);
+  if (!gOidTxPullUp) {
+    bzero(&gOidTxPullState, sizeof gOidTxPullState);
+    gOidTxPullState.oid_parent = &sysctl__machdep_children;
+    gOidTxPullState.oid_number = OID_AUTO;
+    gOidTxPullState.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gOidTxPullState.oid_name = "piano_wifi_tx_pull_state";
+    gOidTxPullState.oid_handler = sysctlTxPullState;
+    gOidTxPullState.oid_fmt = "A";
+    gOidTxPullState.oid_descr = "PianoWifiEthernet's TX pull model this boot: mode and the outputStart/dequeue/full-stop/signal counts";
+    gOidTxPullState.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gOidTxPullState);
+    gOidTxPullUp = true;
+  }
+  if (gTxPull.mode) {
+    const IOReturn rc = ifaceConfigureOutputPullModel(fInterface, pianowifi::kTxPullQueueSlots, 0, 0, 0, 0);
+    gTxPull.configured = rc == kIOReturnSuccess;
+    if (gTxPull.configured)
+      note("the TX uses the family's pull model (piano-wifi-tx-pull=1): the driver queue is %u frames (PianoWifi's ring "
+           "holds 128), outputStart pulls while the ring has room, a full ring stops it with kIOReturnNoResources until a "
+           "completion's signalOutputThread; machdep.piano_wifi_tx_pull_state shows the counts",
+           unsigned(pianowifi::kTxPullQueueSlots));
+    else
+      note("the TX pull model: the family REFUSED configureOutputPullModel (%#x): outputPacket answers the errno as before",
+           rc);
+  } else {
+    note("the TX uses the push model (piano-wifi-tx-pull=0): outputPacket answers ENOBUFS on a full ring, as before");
+  }
   // PianoNullEthernet keeps the primary built-in en0 (TimeSync), unless this interface takes it over (piano-wifi-en0=1).
   const bool en0Free = fTakeEn0 && takeOverEn0();
   fInterface->setProperty(kIOPrimaryInterface, en0Free);
@@ -493,6 +626,7 @@ bool PianoWifiEthernet::start(IOService *provider)
   client.ctx = this;
   client.input = &PianoWifiEthernet::netInput;
   client.link = &PianoWifiEthernet::netLink;
+  client.sent = &PianoWifiEthernet::netSent;
   const int rc = piano_wifi_net_attach(&client);
   fAttached = rc == 0;
   // Without the preassignment bit the BSD name comes later, from configd (the counters' lines carry it): getUnitNumber() is 0

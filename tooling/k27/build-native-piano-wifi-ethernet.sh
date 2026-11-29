@@ -11,19 +11,31 @@
 #                compiler for the test, default c++), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
+. "$D/tooling/k27/kext-inputs.sh" headers; K=$K27_KEXT_TREE
 P=$D/package/PianoWifi; O=$D/out/native-kexts/PianoWifiEthernet
 mkdir -p "$O/host-tests"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/apple80211_host.cpp" -o "$O/host-tests/apple80211_host"
 "$O/host-tests/apple80211_host" || { echo "Error: PianoWifiEthernet host tests failed (apple80211_host)" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/iouc_host.cpp" -o "$O/host-tests/iouc_host"
 "$O/host-tests/iouc_host" || { echo "Error: PianoWifiEthernet host tests failed (iouc_host)" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I "$P" "$P/tests/tx_pull_host.cpp" -o "$O/host-tests/tx_pull_host"
+"$O/host-tests/tx_pull_host" || { echo "Error: PianoWifiEthernet host tests failed (tx_pull_host)" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I "$P" "$P/tests/wifi_apple80211_scan_stress_host.cpp" -o "$O/host-tests/wifi_apple80211_scan_stress_host"
+"$O/host-tests/wifi_apple80211_scan_stress_host" || { echo "Error: PianoWifiEthernet host scan stress test failed" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I "$P" "$P/tests/wifi_link_quality_host.cpp" -o "$O/host-tests/wifi_link_quality_host"
+"$O/host-tests/wifi_link_quality_host"
 python3 "$D/tooling/k27/build-native-kext.py" PianoWifiEthernet "$D/package/PianoWifi/PianoWifiEthernet.cpp" \
-  "$D/tooling/k27/NativeKextGlue.cpp" -I "$K/out/x12377/inc-net-piano" --obj "${K27_OBJ:-k27-native-obj}"
+  "$D/tooling/k27/NativeKextGlue.cpp" -I "$K27_HEADER_ROOT/inc-net-piano" --obj "${K27_OBJ:-k27-native-obj}"
 # PianoWifi80211's entries run on a requesting process's kernel stack (the ioctl, airportd's: 16 KiB with the syscall's and the
-# network stack's frames above ours) and on thread calls: at most 3 KiB of our own frames each.
-for entry in filterIoctl attachTick scanDoneTick reportTick sysctlAccept; do
-  python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifiEthernet.o" "$entry" --max 3072 --brief --indirect userIn,userOut >&2
+# network stack's frames above ours) and on thread calls: at most 4 KiB of our own frames each. 3 KiB until wifi-gap A4
+# (20261130-gap-wifi-bands) widened RegulatorySnapshot::Channel with maxBwMhz (58 channels, +6 B each): the ioctl path's
+# local snapshot copies grew filterIoctl's worst chain 3056 -> 3744 (zz-c17-merge merge bisect, commit 225c6040), still
+# 12.3 KiB free above on the 16 KiB stack.
+for entry in filterIoctl attachTick scanDoneTick associationTick reportTick sysctlAccept netBatchInput netBatchFinish; do
+  python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifiEthernet.o" "$entry" --max 4096 --brief --indirect userIn,userOut >&2
 done
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \

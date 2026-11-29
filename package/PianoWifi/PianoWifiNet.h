@@ -34,15 +34,19 @@ extern "C" {
  * Sent frames: piano_wifi_net_send copies the frame into PianoWifi's queue and returns at once; the queue is drained by
  * PianoWifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
  * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
- * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends. */
-#define PIANO_WIFI_NET_VERSION 1u
+ * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends.
+ * The completions: `sent(ctx, 1)` on PianoWifi's thread at most once per transmit turn that freed at least one slot of the
+ * TX ring (never once per frame), so the client's output (PianoWifiEthernet's pull model, piano-wifi-tx-pull) can go on.
+ * `sent` may be null (it is not part of version 1's contract). */
+#define PIANO_WIFI_NET_VERSION 2u
 #define PIANO_WIFI_NET_FRAME_MAX 1600u
 
 struct piano_wifi_net_client {
   uint32_t version;                                                   /* PIANO_WIFI_NET_VERSION */
-  void *ctx;                                                          /* given back to both callbacks */
+  void *ctx;                                                          /* given back to every callback */
   void (*input)(void *ctx, const uint8_t *frame, uint32_t length);   /* a received frame */
   void (*link)(void *ctx, int up, const uint8_t *mac);               /* the link's state and the station's address (6 bytes) */
+  void (*sent)(void *ctx, int drained);                              /* optional: TX ring slots were freed (see above) */
 };
 
 /* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
