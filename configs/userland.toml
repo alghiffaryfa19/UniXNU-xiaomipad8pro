@@ -371,7 +371,7 @@ mode = "0644"
 
 [[unit]]
 name = "piano-tablet-settings-pane"
-about = "System Settings > Cover & Power Button: a legacy preference pane (PianoTablet.prefPane, ad hoc signed, its Mach-O in the trust cache) with the three choices of piano-power-settings; it only sends requests to that daemon's Mach service. If 27.3 does not host legacy panes, the same view is the small app of unit piano-tablet-settings-app"
+about = "System Settings > Cover & Power Button: a legacy preference pane (PianoTablet.prefPane, ad hoc signed, a fat arm64e+arm64 Mach-O: 27.3's legacy loader is arm64e and refused the arm64 one; not in the trust cache) with the three choices of piano-power-settings; it only sends requests to that daemon's Mach service. If 27.3 refuses third-party arm64e code there as well, the same view is the app of unit piano-tablet-settings-app"
 default_on = true
 
 [[unit.file]]
@@ -379,7 +379,8 @@ sources = ["tooling/native/piano-power-settings/pane/PianoTabletPane.m", "toolin
 build = "cc"
 inputs = ["tooling/native/piano-power-settings/pane/PianoSettingsController.h", "tooling/native/piano-power-settings/pane/PaneModel.h",
           "tooling/native/piano-power-settings/PowerSettingsClient.h", "tooling/native/piano-power-settings/PowerSettingsModel.h"]
-arch = "arm64"
+arch = "arm64e+arm64"
+trust = false
 cflags = ["-fobjc-arc", "-bundle"]
 frameworks = ["Cocoa", "PreferencePanes"]
 dest = "/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet"
@@ -393,9 +394,8 @@ mode = "0644"
 
 [[unit]]
 name = "piano-tablet-settings-app"
-about = "the fallback of piano-tablet-settings-pane: the same view as an app (PianoTabletSettings.app); not staged until a tablet check shows that 27.3 System Settings does not host the pane (docs/policy.md section 13)"
+about = "the fallback of piano-tablet-settings-pane: the same view as an app (/Applications/PianoTabletSettings.app, shown as 'Piano Tablet Settings' by its bundle display name; arm64, ad hoc), staged since combined13 because the 27.3 System Settings refused the pane's arm64 code (docs/policy.md section 13)"
 default_on = true
-status = "planned"
 
 [[unit.file]]
 sources = ["tooling/native/piano-power-settings/pane/PianoTabletApp.m", "tooling/native/piano-power-settings/pane/PianoSettingsController.m"]

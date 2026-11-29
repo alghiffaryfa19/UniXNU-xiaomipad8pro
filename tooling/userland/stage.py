@@ -233,6 +233,11 @@ def dest_kind(dest):
                                 dest in BT_DATA else None)
 
 
+# cc arch for a bundle code that must load in an arm64e host (System Settings' legacy loader) and in an arm64 one: both slices, one
+# lipo'd file, ad hoc signed over both. Never trusted (no single CDHash).
+FAT_ARCH = 'arm64e+arm64'
+
+
 def check_file(f, unit, problems):
     where = f'unit {unit["name"]}, {f.get("dest", "?")}'
     unknown = set(f) - {'source', 'sources', 'build', 'arch', 'min_os', 'cflags', 'frameworks', 'command', 'output', 'inputs',
@@ -265,8 +270,10 @@ def check_file(f, unit, problems):
             for s in sources:
                 if not (D / s).is_file():
                     problems.append(f'{where}: no source {s}')
-        if build == 'cc' and f.get('arch', 'arm64') not in ('arm64', 'arm64e'):
-            problems.append(f'{where}: arch {f.get("arch")!r} (arm64 or arm64e)')
+        if build == 'cc' and f.get('arch', 'arm64') not in ('arm64', 'arm64e', FAT_ARCH):
+            problems.append(f'{where}: arch {f.get("arch")!r} (arm64, arm64e or {FAT_ARCH})')
+        if build == 'cc' and f.get('arch') == FAT_ARCH and f.get('trust', True):
+            problems.append(f'{where}: arch {FAT_ARCH} is a fat file: trust = false (the trust cache takes a thin file\'s CDHash)')
     elif build == 'script':
         if not f.get('command') or not isinstance(f.get('command'), list) or not f.get('output') or not f.get('inputs'):
             problems.append(f'{where}: build script needs command (a list), output and inputs')
@@ -553,7 +560,26 @@ def build_file(f, build_dir):
         return out
     log = out.with_name(out.name + '.log')
     with log.open('w') as handle:
-        result = sh(command, timeout=600, cwd=D, stdout=handle, stderr=subprocess.STDOUT)
+        if f['build'] == 'cc' and f['arch'] == FAT_ARCH:
+            # one thin file per slice (the same command with -arch each), lipo, then one ad hoc signature over the fat file
+            slices = []
+            result = None
+            for arch in FAT_ARCH.split('+'):
+                part = out.with_name(f'{out.name}.{arch}')
+                slices.append(part)
+                cmd = [str(part) if i == command.index('-o') + 1 else (arch if i == command.index('-arch') + 1 else x) for i, x in enumerate(command)]
+                result = sh(cmd, timeout=600, cwd=D, stdout=handle, stderr=subprocess.STDOUT)
+                if result.returncode:
+                    break
+            if not result.returncode:
+                result = sh(['xcrun', 'lipo', '-create', *map(str, slices), '-output', str(out)], timeout=60, cwd=D, stdout=handle,
+                            stderr=subprocess.STDOUT)
+            if not result.returncode:
+                result = sh(['codesign', '--force', '--sign', '-', str(out)], timeout=60, cwd=D, stdout=handle, stderr=subprocess.STDOUT)
+            for part in slices:
+                part.unlink(missing_ok=True)
+        else:
+            result = sh(command, timeout=600, cwd=D, stdout=handle, stderr=subprocess.STDOUT)
     if result.returncode:
         tail = log.read_text().strip().splitlines()[-15:]
         raise SystemExit(f'{f["dest"]}: the build failed ({shlex.join(command)}); {rel(log)}:\n  ' + '\n  '.join(tail))
@@ -581,8 +607,10 @@ def build_all(plan, build_dir):
             cdhash = None
             if data[:4] in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'):
                 if data[:4] != b'\xcf\xfa\xed\xfe':
-                    raise SystemExit(f'{f["dest"]}: a fat Mach-O; build one architecture (the trust cache takes a thin file\'s CDHash)')
-                cdhash = soft_metal().cdhash(path).hex()
+                    if f['trust']:
+                        raise SystemExit(f'{f["dest"]}: a fat Mach-O; build one architecture (the trust cache takes a thin file\'s CDHash)')
+                else:
+                    cdhash = soft_metal().cdhash(path).hex()
             elif f['build'] in ('cc', 'script') and f['trust']:
                 raise SystemExit(f'{f["dest"]}: built, but not a Mach-O ({rel(path)})')
             if 'verified_cdhash' in f and cdhash != f['verified_cdhash']:
