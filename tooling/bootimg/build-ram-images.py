@@ -258,11 +258,16 @@ def boot_args_module():
 # k27 0066 (tooling/adt/boot_args.py): fit the loader line by moving arguments into the payload ADT's /chosen/piano-boot-args-ram.
 # PIANO_BOOT_ARGS_SPLIT=1 forces the split, and piano-long-boot-args=1 selects the layout in docs/boot-args-length.md.
 BOOT_ARGS_SET = 'ram'
+# Kernel-only keys that are not piano-* and that the ESP builder keeps in the ADT tail too (tooling/k273/build-k273-esp.py
+# split_line: the kexts read them through the merged PE boot arguments). Without them a RAM image of an installed line that
+# carries them cannot fit DarwinBoot's line (the combined10 / combined11 line: 1141 bytes).
+EXTRA_TAIL_KEYS = ('native-gop-display-night-shift', 'data-store-write-back', 'native-ufs-irq-spin', 'native-ufs-qd',
+                   'data-store-depth', 'data-store-split-streams', 'data-store-async-large')
 
 
 def boot_entry_args(ba, base, *, force=False):
     """Two loader lines sharing one ADT tail. Reserve the longer CPU suffix when sizing the prefix."""
-    base, tail = ba.fit(base, BOOT_ARGS_SET, reserve=len(' sheng-smp=1'), force=force)
+    base, tail = ba.fit(base, BOOT_ARGS_SET, reserve=len(' sheng-smp=1'), force=force, extra_tail_keys=EXTRA_TAIL_KEYS)
     one = ' '.join(base + ['cpus=1'])
     smp = ' '.join(base + ['sheng-smp=1'])
     limit = ba.line_max(base)
