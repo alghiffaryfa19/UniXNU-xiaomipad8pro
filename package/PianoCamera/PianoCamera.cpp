@@ -43,8 +43,22 @@
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"
 #include "CameraPlan.h"
+#include "CameraPix.h"
 #include "PianoCameraABI.h"
 #include "SpmiObserver.h"
+
+// The Spectra pixel path's plan is data only until Stream replays it (piano-camera-pix, not wired yet). Keep its contract checked
+// in every kext build: 1080p NV12 from both daily sensor modes, and five frame slots inside today's 16 MiB DMA reserve.
+namespace {
+constexpr bool pixPlanHolds()
+{
+  pianocamera::pix::Geometry rear{}, front{};
+  return pianocamera::pix::plan(4080, 3072, 1920, 1080, rear) && pianocamera::pix::plan(3264, 1836, 1920, 1080, front) &&
+         rear.scaleH == 1446 && rear.cropY == 182 && front.scaleH == 1080 && rear.frameBytes == 3110400 &&
+         pianocamera::pix::frameSlots(rear, 16u << 20, 256u << 10) == 5;
+}
+static_assert(pixPlanHolds(), "CameraPix.h: the 1080p plan changed");
+}  // namespace
 
 using namespace pianocamera;
 using pianopower::Window;
