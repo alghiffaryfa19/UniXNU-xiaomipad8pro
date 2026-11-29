@@ -38,8 +38,9 @@ If any active reader needs an argument in an earlier view, keep its complete tok
 | ADT tail, including past byte 1023 | Kext `piano-*` knobs such as `piano-gpu`, `piano-dpu`, `piano-wifi`, `piano-audio`, `piano-touch`, `piano-camera` and `piano-video`; audited display keys `native-gop-display-{builtin,flip-lossless,shot,night-shift}` | Their argument wrappers call the post-merge PE parser. Examples are `PianoDwc3.cpp:150–175`, `PianoA830/board/PianoA830.cpp:226–232`, `PianoBacklight.cpp:115–116`, `NativeGopDisplay.cpp:842,949,999,1090`, and `PianoDpu/DpuSlices.cpp:125` under `package/`. The four display keys have no early or fixed-width reader in this checkout. |
 | ADT tail, including past byte 1023, with 0076 and matching helpers | `piano-usb-shell`, `piano-usb-net`, `piano-rotate` and the rotation helper's variants, `piano-backlight-{native,auto}` | The kernel consumers use the merged PE parser. `pianousb-shell.c:35–39`, `piano-bootargs.sh:3–18`, `piano-rotated.m:84–87` and `piano-brightness-sync.m:75–81` read the full view. The builder checks the staged reader ABI against the KC when a helper's argument is beyond the clip. |
 
-The 27.3 ESP builder includes `native-gop-display-night-shift` and
-`data-store-write-back` in the ADT whenever it splits a line. Both are
+The 27.3 ESP builder includes `native-gop-display-night-shift`,
+`data-store-write-back` and the five UFS slot switches (`native-ufs-irq-spin`, `native-ufs-qd`, `data-store-depth`,
+`data-store-split-streams`, `data-store-async-large`) in the ADT whenever it splits a line. All are
 post-merge kext arguments. This placement keeps the installed USB helper
 arguments in the legacy view for the v13.1y12u daily and diagnostic entries.
 [Actual ESP replay](y12u-daily-combo-audit.md#exact-daily-profile-delta)

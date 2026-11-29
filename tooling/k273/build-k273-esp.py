@@ -104,6 +104,11 @@ def diag_budget(line, tail_bytes):
     return {'bytes': size, 'included': True}
 
 
+# claude/ufs-slots switches (read by the NativeUfs and NativeRamBlock kexts through the merged PE arguments, like data-store-write-back):
+# in the ADT tail, so the loader line keeps its size.
+UFS_SLOTS_KEYS = ('native-ufs-irq-spin', 'native-ufs-qd', 'data-store-depth', 'data-store-split-streams', 'data-store-async-large')
+
+
 def split_line(line, *, force=False):
     """Loader line and ADT tail. None means the line needs no ADT edit."""
     words = line.split()
@@ -114,7 +119,7 @@ def split_line(line, *, force=False):
     # Both keys are read by kexts through the merged PE boot arguments. Keep
     # the y12q USB helpers' existing words inside the legacy sysctl clip.
     kept, tail = boot_args.fit(words, 'macos', force=force or not long_layout,
-                               extra_tail_keys=('native-gop-display-night-shift', 'data-store-write-back'))
+                               extra_tail_keys=('native-gop-display-night-shift', 'data-store-write-back', *UFS_SLOTS_KEYS))
     return ' '.join(kept), tail or None
 
 
