@@ -348,7 +348,11 @@ the offset.
 
 CoreBrightness's own "Automatically adjust brightness" switch is not offered on this system. `DisplayServicesHasAmbientLightCompensation`
 is CBAutoBrightnessModuleSKL's `_available`, which needs an ALS HID service or a native AOP ALS node; neither exists here. So the
-only off switch is `piano-backlight-auto=0` (root; `piano-brightness-control --auto 0`), and a slider move no longer acts as one.
+only off switch is `piano-backlight-auto=0` (root; `piano-brightness-control --auto 0`, for the boot), and a slider move no longer acts as
+one. The persistent owner switch is the "Brightness" group of the Piano Tablet Settings pane (`AutomaticBrightness` on/off, applied by
+piano-power-settings at every start; [policy.md section 13](../policy.md#13-cover-and-power-key-choices-2026-11-29-piano-power-settings-host-tested-not-run-on-the-tablet)).
+Emulating Apple's ALS route instead (an AOP `als` node and a CBALSService) would start CoreBrightness's own curve, which needs the AOP
+node's curve data (`ALSDefaultCurves`, `ALSLPannelValues`) and would compete with this driver's calibrated curve.
 
 Witnesses: console `PianoBacklightManagedV1 ...`, `PianoBacklightSyncV1 CoreBrightness is given requested16=N (...)`,
 `PianoBacklightNativeIntentV1 a move ... (reported by piano-brightness-sync ...)`; ioreg `piano-backlight-managed`,

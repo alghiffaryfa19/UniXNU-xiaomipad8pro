@@ -11,6 +11,9 @@
 #   4. the screen lock (a defaults stand-in): with PowerKeyShortPress=displayOff the console user's askForPassword = 1 and
 #      askForPasswordDelay = 0 are written (only where they differ; not before somebody is logged in; again after a failed write;
 #      before the display-off request when nobody was there at the last apply); with PowerKeyShortPress=sleep nothing is read or written.
+#   5. automatic brightness (a PianoBacklight stand-in file for piano-backlight-auto-requested): "on" against requested 1 writes nothing;
+#      "off" is written at once, again after a "boot" (the driver back at 1), waits and retries while the driver has no automatic mode,
+#      "on" again restores it; --check and the service show it.
 set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d /tmp/pps-host-XXXXXX)
@@ -39,7 +42,7 @@ if strings "$out/piano-power-settings" | grep -E 'PIANO_PS_|pps-host'; then fail
 for s in machdep.piano_policy_lid_sleep_batt machdep.piano_policy_lid_sleep_ac machdep.piano_policy_powerkey_action \
          machdep.piano_policy_display_sleep_served piano-policy-display-sleep-requests /usr/bin/pmset com.unixnu.piano.power-settings \
          /Library/Preferences/com.unixnu.piano.plist com.apple.screensaver askForPassword askForPasswordDelay /usr/bin/defaults \
-         /bin/launchctl /usr/bin/sudo; do
+         /bin/launchctl /usr/bin/sudo PianoBacklight piano-backlight-auto piano-backlight-auto-requested AutomaticBrightness; do
   strings "$out/piano-power-settings" | grep -qxF "$s" || fail "the installed build lacks $s"
 done
 echo '  ok    warning-free, no host hooks, the sysctl, property, service and plist names are there'
@@ -88,7 +91,7 @@ start_daemon() {   # start_daemon LABEL SERVICE ADMIN_GID PMSET [RETRY_MS]
 <key>PIANO_PS_PMSET</key><string>$pmset</string><key>PIANO_PS_ADMIN_GID</key><string>$gid</string>
 <key>PIANO_PS_RETRY_MS</key><string>$retry</string><key>PIANO_PS_LOGFILE</key><string>$LOG</string>
 <key>PIANO_PS_DEFAULTS</key><string>$out/defaults-stub</string><key>PIANO_PS_CONSOLE_UID_FILE</key><string>$UIDF</string>
-</dict>
+${EXTRA_ENV:-}</dict>
 <key>StandardErrorPath</key><string>$out/$label.err</string>
 </dict></plist>
 PLIST
@@ -123,7 +126,7 @@ logged 'start: LidCloseOnBattery = sleep: machdep.piano_policy_lid_sleep_batt 9 
 echo '  ok    no plist written without a set; the stale kernel values are logged as changed'
 cli() { PIANO_PS_PLIST=$PL PIANO_PS_SYSCTL_DIR=$SC PIANO_PS_REQUESTS_FILE=$REQ PIANO_PS_LOGFILE=$LOG PIANO_PS_DEFAULTS=$out/defaults-stub PIANO_PS_CONSOLE_UID_FILE=$UIDF "$out/pps" "$@"; }
 cli --check > "$out/check1" || { cat "$out/check1"; fail '--check: not consistent'; }
-for l in 'plist=absent (defaults)' 'LidCloseOnBattery=sleep' 'LidCloseOnPower=displayOff' 'PowerKeyShortPress=displayOff' \
+for l in 'plist=absent (defaults)' 'LidCloseOnBattery=sleep' 'LidCloseOnPower=displayOff' 'PowerKeyShortPress=displayOff' 'AutomaticBrightness=on' \
          'sysctl.machdep.piano_policy_lid_sleep_batt=1 wants 1' 'sysctl.machdep.piano_policy_lid_sleep_ac=0 wants 0' \
          'sysctl.machdep.piano_policy_powerkey_action=1 wants 1' 'consistent=yes'; do
   grep -qxF "$l" "$out/check1" || { cat "$out/check1"; fail "--check: no $l"; }
@@ -139,7 +142,7 @@ echo 0 > "$SC/machdep.piano_policy_lid_sleep_ac"
 
 # the Mach service
 get=$(client get) || fail "get: $get"
-for l in ok=1 LidCloseOnBattery=sleep LidCloseOnPower=displayOff PowerKeyShortPress=displayOff kernel=1; do
+for l in ok=1 LidCloseOnBattery=sleep LidCloseOnPower=displayOff PowerKeyShortPress=displayOff AutomaticBrightness=on kernel=1; do
   printf '%s\n' "$get" | grep -qxF "$l" || { printf '%s\n' "$get"; fail "get: no $l"; }
 done
 echo '  ok    service get: the defaults, kernel 1'
@@ -157,7 +160,7 @@ client set LidCloseOnPower sleep > /dev/null || fail 'set power'
 [ "$(sc lid_sleep_ac)" = 1 ] && [ "$(sc lid_sleep_batt)" = 0 ] || fail 'set LidCloseOnPower sleep: sysctls'
 echo '  ok    service set: all three settings, each its own sysctl'
 before=$(shasum "$PL")
-for bad in 'set Nope sleep' 'set LidCloseOnPower hibernate' 'set LidCloseOnPower' 'delete LidCloseOnPower sleep'; do
+for bad in 'set Nope sleep' 'set LidCloseOnPower hibernate' 'set LidCloseOnPower' 'delete LidCloseOnPower sleep' 'set AutomaticBrightness sleep' 'set LidCloseOnPower off'; do
   # shellcheck disable=SC2086
   res=$(client $bad || true)
   printf '%s\n' "$res" | grep -qxF 'ok=0' || { printf '%s\n' "$res"; fail "refused request accepted: $bad"; }
@@ -344,5 +347,68 @@ lastw=$(grep ' write ' "$out/order.num" | tail -1 | cut -d: -f1); pm=$(grep '^[0
 [ -n "$lastw" ] && [ -n "$pm" ] && [ "$lastw" -lt "$pm" ] || { cat "$out/order.log"; fail 'the pmset call came before the lock setting was written'; }
 echo '  ok    the request path: both values written before pmset displaysleepnow ran'
 stop_daemon "$L5"
+wait_for 'the L5 daemon is gone' bash -c "! launchctl print gui/$UID_/$L5 > /dev/null 2>&1 && ! launchctl print user/$UID_/$L5 > /dev/null 2>&1"
+
+# automatic brightness ------------------------------------------------------------------------------------------------------------
+echo '5. automatic brightness (AutomaticBrightness on|off -> PianoBacklight piano-backlight-auto, only where it differs)'
+BL=$out/backlight; BLC=$BL.calls
+blcalls() { if [ -f "$BLC" ]; then wc -l < "$BLC" | tr -d ' '; else echo 0; fi; }
+rm -f "$PL"; echo 1 > "$BL"; : > "$LOG"; echo 0 > "$UIDF"
+EXTRA_ENV="<key>PIANO_PS_BACKLIGHT_FILE</key><string>$BL</string>"
+L6=com.unixnu.test.pps6.$$
+start_daemon "$L6" "$SERVICE.l6" 80 "$out/pmset"
+SERVICE=$SERVICE.l6
+wait_for 'the L6 daemon answers' client get
+sleep 0.5
+[ "$(blcalls)" = 0 ] && [ "$(cat "$BL")" = 1 ] || fail 'the default (on) against requested 1 wrote piano-backlight-auto'
+get=$(client get)
+printf '%s\n' "$get" | grep -qxF 'AutomaticBrightness=on' || { printf '%s\n' "$get"; fail 'get: AutomaticBrightness=on'; }
+echo '  ok    no plist, the driver in automatic mode: nothing written (the daily default costs no write)'
+client set AutomaticBrightness off > "$out/set6" || { cat "$out/set6"; fail 'set AutomaticBrightness off'; }
+grep -qxF 'AutomaticBrightness=off' "$out/set6" || fail 'set: the reply does not show off'
+[ "$(cat "$BL")" = 0 ] && [ "$(blcalls)" = 1 ] && grep -qxF 'piano-backlight-auto=0' "$BLC" || fail 'off: piano-backlight-auto=0 not written once'
+[ "$(/usr/libexec/PlistBuddy -c 'Print :AutomaticBrightness' "$PL")" = off ] || fail 'off: the plist value'
+logged 'set: AutomaticBrightness = off: piano-backlight-auto-requested 1 -> 0' || fail 'no change line for off'
+for k in LidCloseOnBattery LidCloseOnPower PowerKeyShortPress; do /usr/libexec/PlistBuddy -c "Print :$k" "$PL" > /dev/null || fail "the plist lost $k"; done
+echo '  ok    set off: the plist (all four keys), piano-backlight-auto=0 once, logged old -> new'
+client set LidCloseOnPower sleep > /dev/null || fail 'set'
+sleep 0.5
+[ "$(blcalls)" = 1 ] || fail 'another setting rewrote piano-backlight-auto although the driver already agreed'
+echo '  ok    other settings applied: the driver already manual, no second write'
+PIANO_PS_BACKLIGHT_FILE=$BL cli --check > "$out/check6" || { cat "$out/check6"; fail '--check (backlight agrees)'; }
+grep -qxF 'backlight.piano-backlight-auto-requested=0 wants 0' "$out/check6" || { cat "$out/check6"; fail '--check: no backlight line'; }
+echo 1 > "$BL"   # the driver's automatic mode came back (the next boot; or piano-brightness-control --auto 1)
+if PIANO_PS_BACKLIGHT_FILE=$BL cli --check > "$out/check7"; then fail '--check passed with the driver in automatic mode and the choice off'; fi
+grep -qxF 'backlight.piano-backlight-auto-requested=1 wants 0 MISMATCH' "$out/check7" || { cat "$out/check7"; fail '--check: no backlight MISMATCH'; }
+echo '  ok    --check: the driver state against the choice, a MISMATCH exits 1'
+stop_daemon "$L6"
+wait_for 'the L6 daemon is gone' bash -c "! launchctl print gui/$UID_/$L6 > /dev/null 2>&1 && ! launchctl print user/$UID_/$L6 > /dev/null 2>&1"
+: > "$LOG"
+L7=com.unixnu.test.pps7.$$
+start_daemon "$L7" "$SERVICE.l7" 80 "$out/pmset"
+SERVICE=$SERVICE.l7
+wait_for 'a new boot (driver requested 1, plist off): the daemon writes off at start' bash -c "[ \"\$(cat $BL)\" = 0 ]"
+logged 'start: AutomaticBrightness = off: piano-backlight-auto-requested 1 -> 0' || fail 'no start line for off'
+client set AutomaticBrightness on > /dev/null || fail 'set on'
+[ "$(cat "$BL")" = 1 ] && [ "$(tail -1 "$BLC")" = 'piano-backlight-auto=1' ] || fail 'on: piano-backlight-auto=1 not written'
+echo '  ok    off is brought back after a boot; on writes piano-backlight-auto=1'
+client set AutomaticBrightness off > /dev/null || fail 'set off'
+rm -f "$BL"; : > "$LOG"   # a boot whose PianoBacklight has no automatic mode (or is not there yet)
+client set LidCloseOnBattery displayOff > /dev/null || fail 'set'
+wait_for 'off without automatic mode: logged, waits' logged 'PianoBacklight has no automatic mode'
+n=$(blcalls)
+echo 1 > "$BL"
+wait_for 'the driver appears with automatic mode: the slow retry writes off' bash -c "[ \"\$(cat $BL)\" = 0 ]"
+[ "$(blcalls)" = $((n + 1)) ] || fail 'the retry wrote more than once'
+sleep 1
+[ "$(blcalls)" = $((n + 1)) ] || fail 'the retry kept writing after the driver agreed'
+echo '  ok    without automatic mode "off" waits; once the driver is there the retry writes it once and stops'
+client set AutomaticBrightness on > /dev/null || fail 'set on (restore)'
+rm -f "$BL"; n=$(blcalls)
+client set LidCloseOnBattery sleep > /dev/null || fail 'set'
+sleep 0.5
+[ "$(blcalls)" = "$n" ] && ! [ -e "$BL" ] || fail '"on" without automatic mode wrote something'
+echo '  ok    "on" without automatic mode: nothing to do, no retry, no write'
+stop_daemon "$L7"
 
 echo 'run-power-settings-host: ok'

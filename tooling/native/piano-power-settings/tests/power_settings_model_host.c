@@ -33,15 +33,34 @@ static int entries(const char *dir)
 int main(void)
 {
   // keys, values, defaults
-  CHECK(PS_NKEYS == 3 && PS_NVALUES == 2);
+  CHECK(PS_NKEYS == 4 && PS_NPOLICY == 3 && PS_NVALUES == 2 && PS_AUTO_BRIGHTNESS == PS_NPOLICY);
   CHECK(!strcmp(ps_key_names[PS_LID_BATTERY], "LidCloseOnBattery") && !strcmp(ps_key_names[PS_LID_POWER], "LidCloseOnPower") &&
-        !strcmp(ps_key_names[PS_POWER_KEY], "PowerKeyShortPress"));
+        !strcmp(ps_key_names[PS_POWER_KEY], "PowerKeyShortPress") && !strcmp(ps_key_names[PS_AUTO_BRIGHTNESS], "AutomaticBrightness"));
+  CHECK(ps_key_index("AutomaticBrightness") == PS_AUTO_BRIGHTNESS && ps_key_index("automaticbrightness") < 0);
+  // values per key: sleep | displayOff for the policy keys, on | off for AutomaticBrightness, never the other kind
+  for (int k = 0; k < PS_NPOLICY; ++k)
+    CHECK(ps_value_parse_for(k, "sleep") == PS_SLEEP && ps_value_parse_for(k, "displayOff") == PS_DISPLAY_OFF && ps_value_parse_for(k, "on") < 0 &&
+          ps_value_parse_for(k, "off") < 0 && !strcmp(ps_value_name(k, PS_SLEEP), "sleep") && !strcmp(ps_value_name(k, PS_DISPLAY_OFF), "displayOff"));
+  CHECK(ps_value_parse_for(PS_AUTO_BRIGHTNESS, "on") == PS_AUTO_ON && ps_value_parse_for(PS_AUTO_BRIGHTNESS, "off") == PS_AUTO_OFF &&
+        ps_value_parse_for(PS_AUTO_BRIGHTNESS, "sleep") < 0 && ps_value_parse_for(PS_AUTO_BRIGHTNESS, "On") < 0 &&
+        ps_value_parse_for(PS_AUTO_BRIGHTNESS, "") < 0 && ps_value_parse_for(PS_AUTO_BRIGHTNESS, NULL) < 0);
+  CHECK(ps_value_parse_for(-1, "sleep") < 0 && ps_value_parse_for(PS_NKEYS, "on") < 0);
+  CHECK(!strcmp(ps_value_name(PS_AUTO_BRIGHTNESS, PS_AUTO_ON), "on") && !strcmp(ps_value_name(PS_AUTO_BRIGHTNESS, PS_AUTO_OFF), "off") &&
+        !strcmp(ps_value_name(PS_AUTO_BRIGHTNESS, 2), "?") && !strcmp(ps_value_name(PS_NKEYS, 0), "?") && !strcmp(ps_value_name(0, -1), "?"));
   CHECK(ps_key_index("LidCloseOnBattery") == PS_LID_BATTERY && ps_key_index("PowerKeyShortPress") == PS_POWER_KEY && ps_key_index("lidclosebattery") < 0 &&
         ps_key_index("") < 0 && ps_key_index(NULL) < 0 && ps_key_index("LidCloseOnBatteryX") < 0);
   CHECK(ps_value_parse("sleep") == PS_SLEEP && ps_value_parse("displayOff") == PS_DISPLAY_OFF && ps_value_parse("Sleep") < 0 &&
         ps_value_parse("displayoff") < 0 && ps_value_parse("") < 0 && ps_value_parse(NULL) < 0 && ps_value_parse("sleep ") < 0);
   const struct ps_settings d = ps_defaults();
-  CHECK(d.v[PS_LID_BATTERY] == PS_SLEEP && d.v[PS_LID_POWER] == PS_DISPLAY_OFF && d.v[PS_POWER_KEY] == PS_DISPLAY_OFF);
+  CHECK(d.v[PS_LID_BATTERY] == PS_SLEEP && d.v[PS_LID_POWER] == PS_DISPLAY_OFF && d.v[PS_POWER_KEY] == PS_DISPLAY_OFF &&
+        d.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON);
+  // PianoBacklight: on with automatic mode requested (every boot) writes nothing; off is written, also after a boot (requested 1 again);
+  // without automatic mode only "off" waits (a retry), "on" is the driver's own default anyway
+  CHECK(ps_backlight_decide(PS_AUTO_ON, 1) == PS_BL_NONE && ps_backlight_decide(PS_AUTO_OFF, 0) == PS_BL_NONE);
+  CHECK(ps_backlight_decide(PS_AUTO_OFF, 1) == PS_BL_WRITE && ps_backlight_decide(PS_AUTO_ON, 0) == PS_BL_WRITE);
+  CHECK(ps_backlight_decide(PS_AUTO_ON, -1) == PS_BL_NONE && ps_backlight_decide(PS_AUTO_OFF, -1) == PS_BL_UNAVAILABLE);
+  CHECK(!strcmp(PS_BACKLIGHT_AUTO, "piano-backlight-auto") && !strcmp(PS_BACKLIGHT_REQUESTED, "piano-backlight-auto-requested") &&
+        !strcmp(PS_BACKLIGHT_CLASS, "PianoBacklight"));
   // the sysctls: battery and power say "sleeps" with 1, the key says "display off" with 1; the defaults 1, 0, 1
   CHECK(ps_sysctl_value(&d, PS_LID_BATTERY) == 1 && ps_sysctl_value(&d, PS_LID_POWER) == 0 && ps_sysctl_value(&d, PS_POWER_KEY) == 1);
   for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) {
@@ -64,6 +83,11 @@ int main(void)
   CHECK(ps_request_parse("set", NULL, "sleep", &r) == PS_REQ_BAD_KEY);
   CHECK(ps_request_parse("set", "LidCloseOnPower", "hibernate", &r) == PS_REQ_BAD_VALUE);
   CHECK(ps_request_parse("set", "LidCloseOnPower", NULL, &r) == PS_REQ_BAD_VALUE);
+  CHECK(ps_request_parse("set", "AutomaticBrightness", "off", &r) == PS_REQ_OK && r.key == PS_AUTO_BRIGHTNESS && r.value == PS_AUTO_OFF);
+  CHECK(ps_request_parse("set", "AutomaticBrightness", "on", &r) == PS_REQ_OK && r.value == PS_AUTO_ON);
+  CHECK(ps_request_parse("set", "AutomaticBrightness", "sleep", &r) == PS_REQ_BAD_VALUE);
+  CHECK(ps_request_parse("set", "LidCloseOnPower", "off", &r) == PS_REQ_BAD_VALUE);
+  CHECK(strstr(ps_status_text(PS_REQ_BAD_VALUE), "on or off"));
   CHECK(ps_request_parse("delete", "LidCloseOnPower", "sleep", &r) == PS_REQ_BAD_OP && r.op == PS_OP_NONE);
   CHECK(ps_request_parse(NULL, "LidCloseOnPower", "sleep", &r) == PS_REQ_BAD_OP);
   CHECK(*ps_status_text(PS_REQ_OK) == 0 && *ps_status_text(PS_REQ_DENIED) && *ps_status_text(PS_REQ_BAD_KEY) && *ps_status_text(PS_REQ_BAD_VALUE));
@@ -83,8 +107,33 @@ int main(void)
   CFMutableDictionaryRef dict = ps_plist_read(path, &st);
   CHECK(st == PS_PLIST_ABSENT && CFDictionaryGetCount(dict) == 0);
   struct ps_settings s = ps_plist_settings(dict, &bad);
-  CHECK(bad == 0 && s.v[0] == d.v[0] && s.v[1] == d.v[1] && s.v[2] == d.v[2]);
+  CHECK(bad == 0 && s.v[0] == d.v[0] && s.v[1] == d.v[1] && s.v[2] == d.v[2] && s.v[3] == PS_AUTO_ON);
   CFRelease(dict);
+  // the brightness choice: off read, a policy value for it is invalid (its default on, counted), an older plist without it is on
+  write_file(path, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>AutomaticBrightness</key><string>off</string></dict></plist>");
+  dict = ps_plist_read(path, &st);
+  s = ps_plist_settings(dict, &bad);
+  CHECK(st == PS_PLIST_OK && bad == 0 && s.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_OFF && s.v[0] == d.v[0] && s.v[2] == d.v[2]);
+  CFRelease(dict);
+  write_file(path, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>AutomaticBrightness</key><string>sleep</string>"
+                   "<key>PowerKeyShortPress</key><string>off</string></dict></plist>");
+  dict = ps_plist_read(path, &st);
+  s = ps_plist_settings(dict, &bad);
+  CHECK(st == PS_PLIST_OK && bad == 2 && s.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON && s.v[PS_POWER_KEY] == d.v[PS_POWER_KEY]);
+  CFRelease(dict);
+  {
+    struct ps_settings w4 = {{PS_SLEEP, PS_SLEEP, PS_SLEEP, PS_AUTO_OFF}};
+    CHECK(ps_plist_write(path, &w4) == 0);
+    dict = ps_plist_read(path, &st);
+    s = ps_plist_settings(dict, &bad);
+    CFStringRef k4 = ps_cf("AutomaticBrightness");
+    CFStringRef v4 = CFDictionaryGetValue(dict, k4);
+    char t4[16] = "";
+    CHECK(v4 && CFGetTypeID(v4) == CFStringGetTypeID() && CFStringGetCString(v4, t4, sizeof t4, kCFStringEncodingUTF8) && !strcmp(t4, "off"));
+    CHECK(bad == 0 && s.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_OFF && s.v[PS_POWER_KEY] == PS_SLEEP);
+    CFRelease(k4);
+    CFRelease(dict);
+  }
   write_file(path, "this is not a plist");
   dict = ps_plist_read(path, &st);
   CHECK(st == PS_PLIST_BAD && CFDictionaryGetCount(dict) == 0);

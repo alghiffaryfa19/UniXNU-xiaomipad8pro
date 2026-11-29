@@ -70,7 +70,7 @@ static NSTextField *label(NSString *text, NSFont *font, NSColor *color)
   [root addArrangedSubview:_lockScreen];
   _status = label(@"Reading the settings…", [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor);
   [root addArrangedSubview:_status];
-  root.frame = NSMakeRect(0, 0, 560, 440);
+  root.frame = NSMakeRect(0, 0, 560, 560);
   _view = root;
   return root;
 }

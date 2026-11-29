@@ -46,8 +46,8 @@ static inline CFMutableDictionaryRef ps_plist_read(const char *path, enum ps_pli
   return out;
 }
 
-// The settings in DICT: a key that is missing, not a string or not one of the two values takes its default; BAD counts those (0: all
-// three keys present and valid, also for a missing plist: it is the defaults' case, not an error).
+// The settings in DICT: a key that is missing takes its default; one that is not a string or not one of its two values also does, and
+// BAD counts those (0 also for a missing plist or missing keys: the defaults' case, not an error).
 static inline struct ps_settings ps_plist_settings(CFDictionaryRef dict, int *bad)
 {
   struct ps_settings s = ps_defaults();
@@ -60,7 +60,7 @@ static inline struct ps_settings ps_plist_settings(CFDictionaryRef dict, int *ba
     char text[32] = "";
     int value = -1;
     if (CFGetTypeID(v) == CFStringGetTypeID() && CFStringGetCString((CFStringRef)v, text, sizeof text, kCFStringEncodingUTF8))
-      value = ps_value_parse(text);
+      value = ps_value_parse_for(k, text);
     if (value < 0) ++*bad;
     else s.v[k] = value;
   }
@@ -73,7 +73,7 @@ static inline int ps_plist_write(const char *path, const struct ps_settings *set
   enum ps_plist_state state;
   CFMutableDictionaryRef dict = ps_plist_read(path, &state);
   for (int k = 0; k < PS_NKEYS; ++k) {
-    CFStringRef key = ps_cf(ps_key_names[k]), val = ps_cf(ps_value_names[settings->v[k]]);
+    CFStringRef key = ps_cf(ps_key_names[k]), val = ps_cf(ps_value_name(k, settings->v[k]));
     CFDictionarySetValue(dict, key, val);
     CFRelease(key);
     CFRelease(val);

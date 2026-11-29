@@ -20,7 +20,8 @@
 struct ps_client_result {
   int ok;                             // the daemon answered ok
   char error[200];                    // when not ok: why (the daemon's text, or the transport's)
-  char value[PS_NKEYS][16];           // the three settings as the daemon holds them ("sleep", "displayOff")
+  char value[PS_NKEYS][16];           // the four settings as the daemon holds them ("sleep", "displayOff"; "on", "off")
+  int64_t backlight;                  // PianoBacklight's piano-backlight-auto-requested (1/0), -1: no automatic mode
   int kernel;                         // the kernel had every sysctl at the last apply
   uint64_t requests;                  // display-off requests PianoPolicy made
   int64_t served;                     // and the daemon's served count (-1: no sysctl)
@@ -51,6 +52,7 @@ static inline int ps_client_call(const char *service, const char *op, const char
       snprintf(r->value[k], sizeof r->value[k], "%s", v ? v : "");
     }
     r->kernel = xpc_dictionary_get_bool(a, "kernel");
+    r->backlight = xpc_dictionary_get_value(a, "backlight") ? xpc_dictionary_get_int64(a, "backlight") : -1;
     r->requests = xpc_dictionary_get_uint64(a, "requests");
     r->served = xpc_dictionary_get_int64(a, "served");
     const char *p = xpc_dictionary_get_string(a, "policy");

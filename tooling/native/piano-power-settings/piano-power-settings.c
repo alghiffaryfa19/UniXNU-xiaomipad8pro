@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// piano-power-settings: the owner's three choices about the cover and the power button (docs/policy.md section 13).
+// piano-power-settings: the owner's three choices about the cover and the power button (docs/policy.md section 13), and automatic
+// brightness (docs/drivers/backlight.md).
 //   cover close on battery   sleep | displayOff      LidCloseOnBattery    -> machdep.piano_policy_lid_sleep_batt  (1 sleep, 0 display off)
 //   cover close on power     displayOff | sleep      LidCloseOnPower      -> machdep.piano_policy_lid_sleep_ac    (1 sleep, 0 display off)
 //   power button short press displayOff | sleep      PowerKeyShortPress   -> machdep.piano_policy_powerkey_action (1 display off, 0 sleep)
+//   automatic brightness     on | off                AutomaticBrightness  -> PianoBacklight piano-backlight-auto (1 on, 0 manual), written
+//                                                                            only when piano-backlight-auto-requested differs (so "on",
+//                                                                            the driver's own default, writes nothing); "off" is brought
+//                                                                            back after every boot (the driver keeps it for the boot)
 // A root LaunchDaemon (com.unixnu.piano-power-settings: RunAtLoad, KeepAlive; Mach service com.unixnu.piano.power-settings):
 //   1. reads /Library/Preferences/com.unixnu.piano.plist at start and whenever it changes (a vnode watch; a slow retry while the file or
-//      the kernel's sysctls are absent), and writes the three sysctls PianoPolicy owns (only when they differ). A missing plist means
+//      the kernel's sysctls are absent, or PianoBacklight while the brightness choice is off), and writes the three sysctls PianoPolicy
+//      owns and PianoBacklight's automatic mode (only when they differ). A missing plist means
 //      the defaults (battery sleep, power display off, key display off); a bad value falls back to that key's default, logged.
 //   2. serves the Mach service: "get" and "set" (key, value), from a peer whose euid is root or a member of admin. The plist is written
 //      here, atomically (the UI never writes it, never touches a sysctl).
@@ -24,7 +30,7 @@
 //
 //   piano-power-settings --run            the daemon (its job's arguments)
 //   piano-power-settings --check          read only: the plist, the effective settings, the kernel's values, the counters
-//   piano-power-settings --get            the three settings, one KEY=VALUE per line
+//   piano-power-settings --get            the four settings, one KEY=VALUE per line
 //   piano-power-settings --set KEY VALUE  (root) write the plist and apply it now; the daemon notices the plist as well
 // Log: log show --last 1h --predicate 'process == "piano-power-settings"'
 #include "PowerSettingsModel.h"
@@ -58,6 +64,8 @@ static const char *gSysctlDir;          // host tests: files in place of sysctls
 static const char *gRequestsFile;       // host tests: the request counter in place of the registry property
 static const char *gDefaultsStub;       // host tests: a stand-in for "defaults as the console user" (UID, then defaults' own arguments)
 static const char *gConsoleUidFile;     // host tests: the console user's uid in a file (0 = nobody)
+static const char *gBacklightFile;      // host tests: PianoBacklight's piano-backlight-auto-requested in a file (absent = no driver)
+static int gBacklightPending;           // the brightness choice is off and PianoBacklight (with automatic mode) is not there yet
 static int gCli;                        // the command line modes print to stdout, the daemon logs
 #ifdef PIANO_PS_HOST_TEST
 static const char *gLogFile;
@@ -86,6 +94,7 @@ static void host_config(void)
   if ((v = getenv("PIANO_PS_REQUESTS_FILE"))) gRequestsFile = v;
   if ((v = getenv("PIANO_PS_DEFAULTS"))) gDefaultsStub = v;
   if ((v = getenv("PIANO_PS_CONSOLE_UID_FILE"))) gConsoleUidFile = v;
+  if ((v = getenv("PIANO_PS_BACKLIGHT_FILE"))) gBacklightFile = v;
   if ((v = getenv("PIANO_PS_ADMIN_GID"))) gAdminGid = (gid_t)atoi(v);
   if ((v = getenv("PIANO_PS_RETRY_MS")) && atoi(v) > 0) gRetryMs = (unsigned)atoi(v);
 }
@@ -151,6 +160,92 @@ static int sysctl_text(const char *name, char *out, size_t size)
   return 0;
 }
 
+// ------------------------------------------------------------------------------------------------------------- PianoBacklight
+// piano-backlight-auto-requested: 1, 0, or -1 (no PianoBacklight, or one without automatic mode).
+static int backlight_requested(void)
+{
+  if (gBacklightFile) {
+    FILE *f = fopen(gBacklightFile, "r");
+    if (!f) return -1;
+    int v = -1;
+    const int ok = fscanf(f, "%d", &v) == 1;
+    fclose(f);
+    return ok ? v != 0 : -1;
+  }
+  const io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(PS_BACKLIGHT_CLASS));
+  if (!svc) return -1;
+  CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, PS_BACKLIGHT_REQUESTED, kCFStringEncodingUTF8);
+  CFTypeRef p = name ? IORegistryEntryCreateCFProperty(svc, name, kCFAllocatorDefault, 0) : NULL;
+  if (name) CFRelease(name);
+  IOObjectRelease(svc);
+  int r = -1;
+  if (p && CFGetTypeID(p) == CFBooleanGetTypeID()) r = CFBooleanGetValue((CFBooleanRef)p) ? 1 : 0;
+  else if (p && CFGetTypeID(p) == CFNumberGetTypeID()) {
+    int v = 0;
+    if (CFNumberGetValue((CFNumberRef)p, kCFNumberIntType, &v)) r = v != 0;
+  }
+  if (p) CFRelease(p);
+  return r;
+}
+// Sets piano-backlight-auto (ON 1/0) as an administrator; 0 or an IOReturn / errno.
+static int backlight_set(int on)
+{
+  if (gBacklightFile) {
+    FILE *f = fopen(gBacklightFile, "w");
+    if (!f) return errno;
+    fprintf(f, "%d\n", on ? 1 : 0);
+    if (fclose(f)) return errno;
+    char calls[1100];
+    snprintf(calls, sizeof calls, "%s.calls", gBacklightFile);
+    if ((f = fopen(calls, "a"))) {
+      fprintf(f, "%s=%d\n", PS_BACKLIGHT_AUTO, on ? 1 : 0);
+      fclose(f);
+    }
+    return 0;
+  }
+  const io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(PS_BACKLIGHT_CLASS));
+  if (!svc) return ENOENT;
+  const int32_t value = on ? 1 : 0;
+  CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, PS_BACKLIGHT_AUTO, kCFStringEncodingUTF8);
+  CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &value);
+  const void *keys[] = {key}, *values[] = {number};
+  CFDictionaryRef request = key && number ? CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                               &kCFTypeDictionaryValueCallBacks)
+                                          : NULL;
+  const kern_return_t kr = request ? IORegistryEntrySetCFProperties(svc, request) : KERN_RESOURCE_SHORTAGE;
+  if (request) CFRelease(request);
+  if (number) CFRelease(number);
+  if (key) CFRelease(key);
+  IOObjectRelease(svc);
+  return kr == KERN_SUCCESS ? 0 : (int)kr;
+}
+
+// Brings PianoBacklight's automatic mode in line with the AutomaticBrightness choice (nothing when it already is).
+static void backlight_apply(const char *why, const struct ps_settings *s)
+{
+  const int value = s->v[PS_AUTO_BRIGHTNESS];
+  const int requested = backlight_requested();
+  const enum ps_backlight_action a = ps_backlight_decide(value, requested);
+  const int was = gBacklightPending;
+  gBacklightPending = a == PS_BL_UNAVAILABLE;
+  if (a == PS_BL_UNAVAILABLE) {
+    if (!was)
+      say("%s: AutomaticBrightness = off, but PianoBacklight has no automatic mode (piano-backlight=2 piano-backlight-auto=1) yet; asked "
+          "again in %u s", why, gRetryMs / 1000);
+    return;
+  }
+  if (a == PS_BL_NONE) return;
+  const int err = backlight_set(value == PS_AUTO_ON);
+  if (err) {
+    gBacklightPending = 1;   // retried with the slow timer
+    say("%s: AutomaticBrightness = %s: %s = %d failed (%#x)", why, ps_value_name(PS_AUTO_BRIGHTNESS, value), PS_BACKLIGHT_AUTO,
+        value == PS_AUTO_ON, (unsigned)err);
+    return;
+  }
+  say("%s: AutomaticBrightness = %s: %s %d -> %d", why, ps_value_name(PS_AUTO_BRIGHTNESS, value), PS_BACKLIGHT_REQUESTED, requested,
+      value == PS_AUTO_ON);
+}
+
 // ---------------------------------------------------------------------------------------------------------------- the settings
 static struct ps_settings load_settings(enum ps_plist_state *state, int *bad)
 {
@@ -163,7 +258,8 @@ static struct ps_settings load_settings(enum ps_plist_state *state, int *bad)
 static void arm_retry(void);
 static void ensure_lock(const char *why);
 
-// Reads the plist and brings the three sysctls in line (only those that differ). Returns 1 when the kernel has them all.
+// Reads the plist and brings the three sysctls and PianoBacklight's automatic mode in line (only those that differ). Returns 1 when the
+// kernel has the three sysctls (the brightness choice has its own retry flag, gBacklightPending).
 static int apply(const char *why)
 {
   enum ps_plist_state state;
@@ -172,7 +268,7 @@ static int apply(const char *why)
   if (state == PS_PLIST_BAD) say("%s: %s is not a readable property list: the defaults apply", why, gPlist);
   else if (bad) say("%s: %d setting(s) of %s invalid: their defaults apply", why, bad, gPlist);
   int absent = 0, failed = 0;
-  for (int k = 0; k < PS_NKEYS; ++k) {
+  for (int k = 0; k < PS_NPOLICY; ++k) {
     const int want = ps_sysctl_value(&s, k);
     int cur = -1;
     int err = sysctl_get(ps_sysctl_names[k], &cur);
@@ -187,11 +283,12 @@ static int apply(const char *why)
       say("%s: %s = %d failed (errno %d)", why, ps_sysctl_names[k], want, err);
       continue;
     }
-    say("%s: %s = %s: %s %d -> %d", why, ps_key_names[k], ps_value_names[s.v[k]], ps_sysctl_names[k], cur, want);
+    say("%s: %s = %s: %s %d -> %d", why, ps_key_names[k], ps_value_name(k, s.v[k]), ps_sysctl_names[k], cur, want);
   }
   if (absent && (!gHaveSettings || gKernelOk))
     say("%s: the kernel has no %s (PianoPolicy absent or older: piano-policy=2 and the 2026-11-29 KC); asked again in %u s", why,
-        absent == PS_NKEYS ? "PianoPolicy choices" : "choice sysctl", gRetryMs / 1000);
+        absent == PS_NPOLICY ? "PianoPolicy choices" : "choice sysctl", gRetryMs / 1000);
+  backlight_apply(why, &s);
   gSettings = s;
   gHaveSettings = 1;
   gKernelOk = !absent && !failed;
@@ -208,12 +305,13 @@ static void apply_soon(void)
   });
 }
 
-// A timer only while the kernel's sysctls are missing (PianoPolicy later, or an older KC). A plist that appears is noticed through
+// A timer only while the kernel's sysctls are missing (PianoPolicy later, or an older KC) or the brightness choice "off" waits for
+// PianoBacklight. A plist that appears is noticed through
 // the change notification (--set and the Mach service post it); one already there through its vnode watch.
 static void watch_plist(void);
 static void arm_retry(void)
 {
-  if (gKernelOk) {
+  if (gKernelOk && !gBacklightPending) {
     if (gRetry) {
       dispatch_source_cancel(gRetry);
       gRetry = NULL;
@@ -228,7 +326,7 @@ static void arm_retry(void)
     if (!gWatch) watch_plist();
     apply("retry");
   });
-  // (arm_retry is called again by apply: it cancels this timer once the kernel has the sysctls)
+  // (arm_retry is called again by apply: it cancels this timer once the kernel has the sysctls and nothing waits for PianoBacklight)
   dispatch_resume(gRetry);
 }
 
@@ -565,8 +663,9 @@ static int is_admin(uid_t uid)
 
 static void fill_state(xpc_object_t reply)
 {
-  for (int k = 0; k < PS_NKEYS; ++k) xpc_dictionary_set_string(reply, ps_key_names[k], ps_value_names[gSettings.v[k]]);
+  for (int k = 0; k < PS_NKEYS; ++k) xpc_dictionary_set_string(reply, ps_key_names[k], ps_value_name(k, gSettings.v[k]));
   xpc_dictionary_set_bool(reply, "kernel", gKernelOk);
+  xpc_dictionary_set_int64(reply, "backlight", backlight_requested());   // piano-backlight-auto-requested, -1 without automatic mode
   uint32_t requests = 0;
   int served = -1;
   requests_read(&requests);
@@ -602,12 +701,12 @@ static void handle(xpc_connection_t peer, xpc_object_t msg)
     if (err) {
       xpc_dictionary_set_bool(reply, "ok", false);
       xpc_dictionary_set_string(reply, "error", strerror(-err));
-      say("set %s=%s from uid %u: the plist could not be written (%s)", ps_key_names[r.key], ps_value_names[r.value], (unsigned)euid,
+      say("set %s=%s from uid %u: the plist could not be written (%s)", ps_key_names[r.key], ps_value_name(r.key, r.value), (unsigned)euid,
           strerror(-err));
       xpc_connection_send_message(peer, reply);
       return;
     }
-    say("set %s=%s from uid %u", ps_key_names[r.key], ps_value_names[r.value], (unsigned)euid);
+    say("set %s=%s from uid %u", ps_key_names[r.key], ps_value_name(r.key, r.value), (unsigned)euid);
     apply("set");
     watch_plist();   // a plist that did not exist before is watched now
     notify_post(PS_NOTIFY_CHANGED);
@@ -634,7 +733,7 @@ static void serve_xpc(void)
 // -------------------------------------------------------------------------------------------------------------- command line
 static void print_settings(const struct ps_settings *s)
 {
-  for (int k = 0; k < PS_NKEYS; ++k) printf("%s=%s\n", ps_key_names[k], ps_value_names[s->v[k]]);
+  for (int k = 0; k < PS_NKEYS; ++k) printf("%s=%s\n", ps_key_names[k], ps_value_name(k, s->v[k]));
 }
 
 static int cmd_check(void)
@@ -646,12 +745,21 @@ static int cmd_check(void)
   printf("plist_invalid_values=%d\n", bad);
   print_settings(&s);
   int mismatch = 0, absent = 0;
-  for (int k = 0; k < PS_NKEYS; ++k) {
+  for (int k = 0; k < PS_NPOLICY; ++k) {
     int cur = -1;
     const int err = sysctl_get(ps_sysctl_names[k], &cur);
     const int want = ps_sysctl_value(&s, k);
     if (err) printf("sysctl.%s=absent (errno %d) wants %d\n", ps_sysctl_names[k], err, want), ++absent;
     else printf("sysctl.%s=%d wants %d%s\n", ps_sysctl_names[k], cur, want, cur == want ? "" : " MISMATCH"), mismatch += cur != want;
+  }
+  {
+    // PianoBacklight's automatic mode: a mismatch only where the driver has automatic mode (without it "off" cannot apply: UNAVAILABLE)
+    const int requested = backlight_requested();
+    const int want = s.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON;
+    const enum ps_backlight_action a = ps_backlight_decide(s.v[PS_AUTO_BRIGHTNESS], requested);
+    if (requested < 0) printf("backlight.%s=absent wants %d%s\n", PS_BACKLIGHT_REQUESTED, want, a == PS_BL_UNAVAILABLE ? " UNAVAILABLE" : "");
+    else printf("backlight.%s=%d wants %d%s\n", PS_BACKLIGHT_REQUESTED, requested, want, a == PS_BL_WRITE ? " MISMATCH" : "");
+    mismatch += a == PS_BL_WRITE;
   }
   int served = -1;
   uint32_t requests = 0;
@@ -731,7 +839,8 @@ int main(int argc, char **argv)
       return 0;
     }
     if (argc != 4) {
-      fprintf(stderr, "usage: piano-power-settings --set KEY VALUE (KEY: LidCloseOnBattery, LidCloseOnPower, PowerKeyShortPress; VALUE: sleep, displayOff)\n");
+      fprintf(stderr, "usage: piano-power-settings --set KEY VALUE (KEY: LidCloseOnBattery, LidCloseOnPower, PowerKeyShortPress; VALUE: sleep, "
+                      "displayOff | KEY: AutomaticBrightness; VALUE: on, off)\n");
       return 64;
     }
     return cmd_set(argv[2], argv[3]);

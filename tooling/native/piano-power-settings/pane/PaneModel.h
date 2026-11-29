@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// The settings pane's portable part: the three radio groups (their texts, in display order, and the daemon values they stand for), the
+// The settings pane's portable part: the four radio groups (their texts, in display order, and the daemon values they stand for), the
 // mapping from the daemon's values to the selected radio, and the status text. Plain C so tests/pane_model_host.c checks it without AppKit.
 #ifndef PIANO_PANE_MODEL_H
 #define PIANO_PANE_MODEL_H
@@ -9,7 +9,7 @@
 
 struct pane_option {
   const char *title;
-  const char *value;   // what the daemon calls it: "sleep", "displayOff"
+  const char *value;   // what the daemon calls it: "sleep", "displayOff"; "on", "off"
 };
 struct pane_group {
   int key;                  // PS_LID_BATTERY ...
@@ -31,6 +31,11 @@ static const struct pane_group pane_groups[PS_NKEYS] = {
      "Power button, short press",
      {{"Turn the display off and lock", "displayOff"}, {"Sleep", "sleep"}},
      "Hold the button for 1.5 seconds for macOS's power options. Locking follows Lock Screen settings."},
+    {PS_AUTO_BRIGHTNESS,
+     "Brightness",
+     {{"Adjust automatically with the light sensor", "on"}, {"Manual (the brightness keys and the slider only)", "off"}},
+     "In automatic mode the brightness keys and the slider make it brighter or darker than the light sensor's level. Displays "
+     "settings cannot offer macOS's own switch on this tablet."},
 };
 
 // The option of GROUP that stands for the daemon's VALUE, or -1.
@@ -61,6 +66,10 @@ static inline void pane_status(const struct ps_client_result *r, char *out, size
   }
   if (!r->kernel) {
     snprintf(out, size, "Saved. The kernel part is not available yet (PianoPolicy without the cover and power button choices); the settings apply once it is.");
+    return;
+  }
+  if (r->backlight < 0 && !strcmp(r->value[PS_AUTO_BRIGHTNESS], "off")) {
+    snprintf(out, size, "Applied, except the brightness choice: this boot has no automatic brightness (it stays manual already).");
     return;
   }
   snprintf(out, size, "Applied. Display-off requests from the power button: %llu (served %lld).", (unsigned long long)r->requests,
