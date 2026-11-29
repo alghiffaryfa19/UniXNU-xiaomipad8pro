@@ -2,29 +2,121 @@
 
 ## Daily status (2026-11-27)
 
-- **Installed v13.1y12q.** High Power is the daily default. The Android-aligned CPU and GPU frequency curves and thermal
-  limits were verified on installed v13.1y12l on November 26, with the GPU table up to 1100 MHz.
-  [Hardware backlog](../BACKLOG-hardware.md) · [November 26 install results](../results-2026-11-26.md#install)
+- **Installed v13.1y12u.** High Power is the daily default. The Android-aligned CPU and GPU frequency curves and thermal
+  limits were verified on installed v13.1y12l on November 26, with the GPU table up to 1100 MHz. The v13.1y12u install and reboot
+  verified the 80/75% charge hold and Charge Pump OFF (`CPControl=2`, no `machdep.piano_power_cp_arm`).
+  [Daily install](../results-2026-11-27.md#installed-v131y12u-esp-only-update-and-reboot-check) · [November 26 install results](../results-2026-11-26.md#install)
 - **Board temperatures.** PianoThermal supplies PianoPower with readings from **11 PMIC ADC thermistors**, including battery,
   charger and connector temperatures. All 11 channels were verified on the tablet by November 13.
   [Hardware backlog, B6](../BACKLOG-hardware.md#2-backlog-b1b15)
 - **Energy Modes.** Low Power, Automatic and High Power set via `pmset` reached the power and thermal policy on installed
-  v13.1y12l on November 26. Hands-on verification of the System Settings Energy Mode picker remains pending.
-  [Support status](../STATUS.md) · [Hardware backlog, B5](../BACKLOG-hardware.md#2-backlog-b1b15)
+  v13.1y12l on November 26. The recorded v13.1y12u 5 V check exercised High Power → Low Power → High Power. The System
+  Settings picker still needs live verification on both power sources.
+  [5 V charging and Low Power results](../results-2026-11-27.md#live-5-v-usb-c-charging-and-low-power-check) · [Hardware backlog, B5](../BACKLOG-hardware.md#2-backlog-b1b15)
 
 ## Sensor faults
 
 - A CPU cluster needs a fresh, plausible TSENS reading from every zone in its cooling map. A missing zone selects the
   cluster's slowest level. The normal recovery timer starts when the complete set reads below the release threshold.
-  Cached TSENS readings remain available for diagnostics. Critical confirmation uses fresh polls, and wake starts it again.
+  Only new TSENS polls advance the CPU ladder. Wake restarts the cooldown dwell and the critical confirmation interval.
   At `piano-thermal=2`, incomplete TSENS coverage holds the configured passive GPU ceiling even when the remaining zones
   read cool. A fault alone never triggers critical shutdown.
 - ADC sample age includes time spent suspended. The charging API and CPU skin policy retain their three-period freshness
   window, and the GPU APIs retain two periods. Only fresh, plausible, enabled channels count. Virtual skin requires all
-  inputs except when a fresh pin reading confirms the DSP owns the charger channel.
+  inputs except when a fresh GPIO readback confirms the DSP owns the charger channel. The charger conversion requires
+  matching high-impedance readbacks before and after it. ADC publishes each completed round ahead of diagnostic output.
 - With CPU skin protection enabled, a fault uses the lowest existing skin steps, 748.8 and 1017.6 MHz, across Energy Modes.
   CPU bursts and launch/input boosts require a valid skin reading. The GPU skin guard caps at 734 MHz or its previous
-  lower limit during a skin or XO fault, including a docked/mobile table change. A fresh reading is required to relax it.
+  lower limit during a skin or XO fault, including a docked/mobile table change. The full-OPP guard refreshes the ADC
+  validity masks on every guard round. A legacy macOS GPU thermal policy also holds its existing lower cap during an
+  incomplete TSENS poll.
+
+## B5 Energy Mode verification
+
+PianoPower publishes `ExternalConnected` through `IOPMPowerSource`. powerd owns the selected Energy Mode per source and posts
+`com.apple.system.lowpowermode` and `com.apple.system.highpowermode`. The policy agent checks that the two flags are stable
+across consecutive reads and commits them together through `machdep.piano_policy_energy`. PianoPolicy sends
+`piano-thermal-profile` to PianoThermal and writes GPU ceiling slot 1 in PianoA830.
+IOPMrootDomain carries system power notifications. The selected mode reaches the drivers through the agent.
+[Energy Mode plumbing](../policy.md#12-energy-mode-the-applesmc-stand-in-step-e1-2026-11-22) · [System power contract](../power.md) · [CPU and GPU ceilings](gpu-dvfs-thermal.md#energy-mode-transitions-and-the-budget-actually-enforced)
+
+The expected readback below applies on AC and battery with the daily profile rule (`piano-policy-profile=2`) and full CPU OPP table.
+
+| System Settings | `pmset` `powermode` | LPM / HPM | CPU profile and scene | GPU slot 1 |
+| --- | ---: | --- | --- | --- |
+| Low Power | 1 | 1 / 0 | 1, Power Saver with the normal skin table | 342 MHz |
+| Automatic | 0 | 0 / 0 | 2, Balanced with the normal skin table | Cleared |
+| High Power | 2 | 0 / 1 | 3, nolimits skin scene | Cleared |
+
+- The CPU host tests cover all six directed transitions on both sources at cool, warm, hot and stale skin inputs. Low Power and
+  Automatic share normal-scene hysteresis. The High Power table monitors its 51/50 °C band even while another scene is selected.
+  A latched High Power skin step blocks boosts until its clear threshold. Mode changes also preserve the separate 95/87 °C die
+  ladder. Low Power wins when both mode flags are set.
+  [Thermal host tests](../../package/PianoThermal/tests/thermal_shutdown_stress_host.cpp)
+- The GPU host tests cross both power sources with both the docked and mobile skin tables. Entering High Power preserves GPU
+  hysteresis and the lower stale-ADC cap. A 160 MHz PianoThermal slot wins over the 342 MHz Low Power slot. Clearing the passive
+  slot leaves the Low Power slot or the GPU skin guard in force, according to the selected mode.
+  [GPU host tests](../../package/PianoA830/board/tests/test_gpu_dvfs_thermal.cpp)
+- The battery mapping fixture checks source reporting on dock and undock with positive, idle and negative pack current. The mock
+  picker verifies active `pmset -g` reporting, both saved `pmset -g custom` preferences, the notification and driver readbacks,
+  thermal ceiling precedence, and preference restoration through the unattended workflow.
+  [Power source host tests](../../package/PianoPower/tests/battery_host.cpp) · [Picker host tests](../../tooling/native/piano-gui-checks/tests/test_energy_picker.py)
+
+### B5/B6 host audit (2026-11-28)
+
+- Separate flag writes and reads could expose an intermediate Energy Mode. Malformed notification values could also be
+  interpreted as Automatic, and a transient read or write failure could leave the driver stale. The agent checks the two
+  values, retries failed synchronization, and reconciles after subscribing and on source changes. The individual sysctls
+  remain available for diagnostics and older builds. PianoPolicy atomically claims the retained power-source and keyboard
+  service pointers when publication callbacks overlap. The daily setting stays High Power. The `pmset` defaults job manages
+  sleep and display timers, with powerd retaining both saved Energy Mode preferences. [Power mode contract](../policy.md#12-energy-mode-the-applesmc-stand-in-step-e1-2026-11-22)
+- The CPU driver previously reset skin hysteresis on a scene change and could use a cached cool poll to release a die step.
+  Scene histories now persist, and a firmware level readback above the effective cap triggers a corrective request. Repeated
+  SCMI refusals back off ordinary changes for one second after 20 consecutive refusals or a transport failure. A successful
+  level request clears the streak. Both clusters' ceiling requests have priority during recovery, including an unacknowledged
+  increase that could have taken effect. Boot-boost thermal steps and report-mode restoration use the current ceiling. A
+  confirmed shutdown requests both CPU minima before halting. The full table samples battery capacity when it takes effect,
+  on wake, and when the measured source changes with the Android-reference ceiling armed. Bursts can expire or close at the
+  skin threshold between load decisions. The first post-wake CPU load sample starts a new window.
+  [Thermal regression fixture](../../package/PianoThermal/tests/thermal_shutdown_stress_host.cpp)
+- GPU votes can see a switchover between the external slot and an internal guard cap. HFI and wake read both limits together,
+  and a critical park requested before DCVS startup remains in force after startup. Legacy TSENS faults and stale full-OPP
+  ADC inputs keep conservative caps. A vote timestamp that precedes a concurrently published heartbeat does not falsely expire
+  the newer heartbeat, and each guard round releases its IOKit matching dictionary. The 160 MHz passive slot beats the 342 MHz
+  Low Power slot when active, and clearing either slot preserves the other votes and the internal guard.
+  [GPU regression fixture](../../package/PianoA830/board/tests/test_gpu_dvfs_thermal.cpp)
+- The charging policy now accepts the PMIC ADC's full plausible range of −40–125 °C. Previously a valid battery sample
+  at 90 °C or higher could be discarded while a cool pack gauge still counted. The battery NTC's hot, cold, current and
+  warm-float limits require a fresh NTC release. Connector and charger holds also apply to charge-pump admission and exit. Shutdown
+  preserves charging thermal stops and caps during the 5 V handoff. The existing 80/75% hold and daily Charge Pump OFF setting
+  still apply. The buck retains its existing lower-current fallback when an
+  optional board sensor is unavailable. [Charging regression fixture](../../package/PianoPower/tests/policy_host.cpp)
+- Critical confirmation still requires at least two fresh readings spanning 1 s at or above the configured threshold.
+  An unobserved interval longer than the greater of 100 ms and twice the fast poll period restarts confirmation. The
+  critical-state GPU park and CPU minimum requests precede the optional halt. The GPU park remains latched for the boot.
+  For log-only operation, a complete fresh TSENS set below the clear point is required for state recovery.
+
+The host matrices exercised 6,750 CPU cases and 864 GPU cases with ASan, UBSan and compiler warnings treated as errors.
+The CPU fixture includes a simultaneous mode change, critical confirmation and ADC/TSENS timeout on each power source.
+The host arm64e kexts linked against the macOS 27.3 collection, with no unresolved imports or driver vtable mismatches.
+[CPU matrix](../../package/PianoThermal/tests/thermal_shutdown_stress_host.cpp) · [GPU matrix](../../package/PianoA830/board/tests/test_gpu_dvfs_thermal.cpp)
+
+### Unattended and hands-on checks
+
+1. Record `pmset -g batt`, `pmset -g`, and both saved modes from `pmset -g custom`. Confirm the daily charge hold is 80/75%
+   and Charge Pump is OFF. Keep the power source steady for each pass, including on AC when the battery is idle or discharging.
+2. For the command-line pass, use `sudo pmset -c powermode <mode>` on AC or `sudo pmset -b powermode <mode>` on battery.
+   Check the readbacks below after each change. For the unattended GUI pass, use the opt-in `gui-energy-picker` action with
+   the installed desktop and Accessibility prerequisites. It checks propagation within 15 seconds, then checks fresh readbacks
+   after restoring both saved preferences. [Unattended picker procedure](../tools/gui-checks.md#battery-energy-mode-picker)
+3. For the hands-on pass, open **System Settings → Battery**, open the picker for the active source and select **Low Power**,
+   **Automatic** and **High Power**, starting with a mode other than the current one. Verify `pmset -g` under `Currently in use`,
+   that only the active source's saved preference changes, and that both `notifyutil -g` mode states and the matching
+   `machdep.piano_policy_lpm` / `machdep.piano_policy_hpm` values match the table. Check `machdep.piano_cpufreq_state` for the
+   CPU profile and compare the written slot in `machdep.piano_policy` with the cap in `machdep.piano_gpu_state`. A lower thermal
+   cap is valid in every mode.
+4. Restore and verify the original preferences on AC and battery, quit System Settings, and repeat on the other source. Record
+   the picker result for each source. The host audit leaves the installed picker result pending.
 
 ## Historical bring-up notes
 
@@ -39,7 +131,9 @@ PMIC board thermistors (battery, charger, connectors, skin, ...) and `piano_ther
 (`piano-thermal-adc=1`, host-tested, linked; **ran on the tablet 2026-11-12**, §12.10; all 11 channels by 2026-11-13, [results-2026-11-13.md](../results-2026-11-13.md)). 2026-11-11 (host-tested, linked, not run): PianoPolicy's
 `"piano-thermal-profile"` (§5, `docs/policy.md` §5.2) and the power-tree join for system sleep (§5, `docs/power.md` §4).
 2026-11-11 (host-tested, linked, not run): the TSENS upper/lower threshold interrupts behind `piano-thermal-irq=1` (§13; default
-off; native SPI delivery under Gunyah unproven, the batched test §13.8 settles it).
+off; native SPI delivery under Gunyah unproven, the batched test §13.8 settles it). 2026-12-01 (K11 audit rank 8): the path is
+**default on** — on unless `piano-thermal-irq=0` (§13): the interrupts, a 5 s base poll at rest (`piano-thermal-irq-poll-ms`),
+every failure, missed or stormy interrupt still today's polling for the rest of the boot; `piano-thermal-irq=0` is the A/B.
 
 ### 1. Purpose and gate
 
@@ -58,7 +152,7 @@ only); SCMI = Arm DEN0056; A830 = Adreno830 `Sm8750Tsens` (13T, SM8750); K90 = t
 
 | Item | Value | Source | State |
 |---|---|---|---|
-| TSENS | four `qcom,sm8750-tsens` / `qcom,tsens-v2`: TM `0xc228000`/`0xc229000`/`0xc22a000`/`0xc22b000`, SROT `0xc222000`..`0xc225000` (0x1000 each), 15/7/16/9 sensors, IRQs "uplow" SPI 771-774 / "critical" SPI 484-487 (level high, the GIC; uplow only with `piano-thermal-irq=1`, §13; critical never) | DT | verified (`check-tsens-irq.py`) |
+| TSENS | four `qcom,sm8750-tsens` / `qcom,tsens-v2`: TM `0xc228000`/`0xc229000`/`0xc22a000`/`0xc22b000`, SROT `0xc222000`..`0xc225000` (0x1000 each), 15/7/16/9 sensors, IRQs "uplow" SPI 771-774 / "critical" SPI 484-487 (level high, the GIC; uplow when the path is live — on unless `piano-thermal-irq=0` (§13); critical never) | DT | verified (`check-tsens-irq.py`) |
 | Sensor map | tsens0: aoss0, cpu-0-{0..5}-{0,1} (1..12), cpuss-0-{0,1}; tsens1: aoss1, cpu-1-{0,1}-{0,1} (1..4), cpuss-1-{0,1}; tsens2: aoss2, gpuss0-7 (1..8), modem0-3, camera0-1, video; tsens3: aoss3, nsphvx0-2, nsphmx0-3, ddr. Cooling maps: cpu-0-* → cpu0's policy, cpu-1-* → cpu6's, gpuss* → the GPU | DT thermal-zones | verified (`check-thermal-map.py`) |
 | Stock trips | the nine CPU hotspots (cpu-0-0-0, cpu-0-2-\*, cpu-0-4-\*, cpu-1-\*) passive 105 C / 5 C (polling 10 ms while passive), the seven others cpu-0-* 118 C / 8 C; hot 120, critical 125; gpuss* passive 105, critical 125; others hot 120, critical 125; PMIC temp-alarms passive 95, hot 115 | DT, UH | verified |
 | Heating | one prime-core load: a zone 34.5 → 91 C in 0.26 s (~200 C/s); stock (4.32 GHz) holds these zones at a median 102.4 C, never above 105.5 C | UH | measured on Ubuntu |
@@ -84,7 +178,7 @@ levels above sustained = boost); `qcom-cpucp-mbox.c` for the doorbell; TuneD pro
 
 No UniXNU kext reads TSENS or drives SCMI for piano. Taken (facts, no code): A830's status decode (PianoA830 uses it for the GPU
 sensors), K90's SCMI addresses and polled transport on the same SoC, UniXNU-sheng `CpuFreqProbe.cpp`'s mode ladder and governor
-shape (SM8550 EPSS: not piano's registers). PianoThermal is new code (BSD-2-Clause-Patent), portable parts host-tested: `Tsens.h`
+shape (SM8550 EPSS: not piano's registers). PianoThermal is new code (GPL-2.0-or-later), portable parts host-tested: `Tsens.h`
 (map, decode, poll), `Policy.h` (state machine), `Cluster.h` (a cluster against its trips), `Scmi.h` (transport, perf codec),
 `Governor.h` (fixed/governor/thermal limit).
 
@@ -170,7 +264,7 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 | `piano-thermal-adc=N` | 0 | B6 (§12): 0 off (no SPMI access); 1 the eleven board thermistors on the PMIC ADC (writes: the ADC SDAM's conversion bytes); 2 the same with each round's raw codes. Implies `piano-thermal=1` |
 | `piano-thermal-adc-s` | `-log-s` (30) | the ADC round period, 5..3600 s (the first round right after the start survey, after `-delay`) |
 | `piano-thermal-sleep-mask=1` | 0 | a system sleep also masks the threshold interrupts (the suspend hooks, §5); 0: the thread is parked only |
-| `piano-thermal-irq=1` | 0 | §13: the TSENS upper/lower threshold interrupts (SPI 771-774). Needs `piano-thermal` ≥ 1 (or an argument that implies it); a system sleep then masks as with `-sleep-mask=1` |
+| `piano-thermal-irq=0` | 1 (the interrupts; 0: today's polling) | §13: the TSENS upper/lower threshold interrupts (SPI 771-774), default on since 2026-12-01 (K11 rank 8): a proof on each controller at the first poll, then the interrupts; any failure, missed or stormy interrupt: today's polling for the boot. Needs `piano-thermal` ≥ 1 (or an argument that implies it); a system sleep then masks as with `-sleep-mask=1` |
 | `piano-thermal-irq-up=<C>` / `-down=<C>` | 85 / 70 | the window of every sensor: up 50..104, down 30..up - 5 |
 | `piano-thermal-irq-poll-ms` | 5000 | the base poll at rest (1000..60000); 0: only the report's polls (`-log-s`); never the governor's tick |
 | `piano-thermal-irq-hold-ms` | 1000 | the fast tier after an upper interrupt (100..10000) |
@@ -306,7 +400,7 @@ clusters stay at the level the boot stages left (open question 1).
 
 ### 11. Licence note
 
-New code, BSD-2-Clause-Patent (`package/PianoThermal/LICENSE`). Linux (GPL) and the K90 port (APSL) were read for facts only; no code
+New code, GPL-2.0-or-later (`package/PianoThermal/LICENSE`). Linux (GPL) and the K90 port (APSL) were read for facts only; no code
 was copied. The SCMI layouts are from Arm's public specification. B6 (§12): Linux's ADC5 gen3, VADC-common, SDAM, pinctrl-spmi-gpio
 and PMIC-arbiter sources were read as the specification only; the thermistor curve is computed from the part's three published
 parameters (§12.3), and Linux's resistance table is neither copied nor stored (`check-ntc-curve.py` reads it from a Linux tree at
@@ -555,15 +649,16 @@ PianoThermal: [67s] adc: charger: pmih0108 gpio12 (the firmware's) high-Z (...):
 A pin that reads high-Z while the channel still reads ~60 °C before the DSP is up disproves the inference (then PianoPower's mark
 is what keeps the rule off it; report the pin line and the raw codes).
 
-### 13. The uplow interrupt: `piano-thermal-irq=1`
+### 13. The uplow interrupt: on unless `piano-thermal-irq=0`
 
-Status: code, 2026-11-11. `TsensIrq.h` (portable: the facts, the threshold encoders, the handler's decision, the state machine),
-`PianoThermalIrq.cpp` (the kernel side, the kext's third object) and a hook of a few lines in `PianoThermal.cpp`; host-tested
-(`uplow_host: all passed`, every scene under three models of the controller's status latch), the interrupt table checked against
-the DT at every build (`check-tsens-irq: 4 controllers: uplow/critical SPIs, level high, GIC parent match the DT`), linked into the
-native KC (kernel 0059: `com.unixnu.driver.PianoThermal: linked, ... 490 pointers`; `native kext rule: 21 native kexts linked, none
-from outside this repository`); default off; **not run on the tablet**: native SPI delivery under Gunyah is unproven, and the
-batched test (§13.8) is built to settle it at the first boot.
+Status: code, 2026-11-11; default on since 2026-12-01 (K11 audit rank 8). `TsensIrq.h` (portable: the facts, the threshold encoders,
+the handler's decision, the state machine), `PianoThermalIrq.cpp` (the kernel side, the kext's third object) and a hook of a few
+lines in `PianoThermal.cpp`; host-tested (`uplow_host: all passed`, every scene under three models of the controller's status latch),
+the interrupt table checked against the DT at every build (`check-tsens-irq: 4 controllers: uplow/critical SPIs, level high, GIC
+parent match the DT`), linked into the native KC (kernel 0059: `com.unixnu.driver.PianoThermal: linked, ... 490 pointers`; `native
+kext rule: 21 native kexts linked, none from outside this repository`); **not yet run on the tablet**: native SPI delivery under
+Gunyah is unproven, and the batched test (§13.8) is built to settle it at the first boot — until then every failure, missed or
+stormy interrupt falls back to today's polling for the rest of the boot, and `piano-thermal-irq=0` restores it from the start.
 
 #### 13.1 Purpose
 
@@ -612,9 +707,9 @@ specification only); PI = `docs/power-irq.md` §2.1.
   200 C/s the fast hold reaches the near-trip tier (95 C) within ~50 ms of the interrupt.
 - **Misses**: an armed sensor 2 C past its threshold with no interrupt is suspect: the fast tier at once (when it is a rise), 50 ms
   of grace, then a miss, and the poll changes its state itself. Three misses in a row (an interrupt in between resets the run).
-- **The fallback**, logged once: three misses in a row, more than 40 interrupts in 10 s ("stormy"), a line's storm guard, a proof
-  or an attach that fails. Every up/low interrupt masked, the thresholds and TM_INT_EN written back as found, the lines disabled at
-  the GIC (ArmCpu has no detach); today's polling for the rest of the boot; the property `UplowIrq` says `off: <why>`.
+- **The fallback** triggers on three misses in a row, more than 40 late or spurious threshold interrupts in 10 s ("stormy"), a
+  line's stray guard, or a failed proof or attach. It logs once, masks every up/low interrupt, restores the thresholds and
+  TM_INT_EN, and disables the lines at the GIC. Polling resumes for the rest of the boot and `UplowIrq` says `off: <why>`.
 - **Never written**: the critical thresholds (0x60 + 4n), the critical interrupt registers (0x14-0x1c), SROT, the PDC. The hardware's
   own protection stays as the boot stages left it.
 
@@ -622,7 +717,7 @@ specification only); PI = `docs/power-irq.md` §2.1.
 
 | Uplow state | Poll tier | Base |
 |---|---|---|
-| off (default), starting, fallen back | today's (§5) | today's (1 s, or the governor's 100 ms tick) |
+| off (`piano-thermal-irq=0`), starting, fallen back | today's (§5) | today's (1 s, or the governor's 100 ms tick) |
 | at rest | fast only for a thermally limited cluster; the warm tier and the fast-clock rule stand down | 5 s (`-poll-ms`; 0: the report period), never the governor's tick |
 | an upper interrupt (or a suspect rise) | fast (10 ms) for `-hold-ms` (1 s) | today's |
 | a sensor high, a test running, a sensor suspect, an unarmed sensor at 70 C or more | today's | today's |
@@ -632,12 +727,13 @@ the system-sleep park request (it also kicks that wait). The 30 s report and the
 
 #### 13.5 Boot arguments
 
-`piano-thermal-irq=1` (needs PianoThermal running: `piano-thermal` ≥ 1, or `piano-cpufreq` / `piano-thermal-adc`, which imply it),
-`-up` / `-down` (85 / 70 C), `-poll-ms` (5000), `-hold-ms` (1000), `-test` / `-test-s` (0 / 120): §6.
+`piano-thermal-irq=0` turns the path off for the boot (without the argument it is on: needs PianoThermal running: `piano-thermal`
+≥ 1, or `piano-cpufreq` / `piano-thermal-adc`, which imply it), `-up` / `-down` (85 / 70 C), `-poll-ms` (5000), `-hold-ms` (1000),
+`-test` / `-test-s` (0 / 120): §6.
 
 #### 13.6 System sleep and the suspend hooks
 
-With `piano-thermal-irq=1` the power-tree sleep (§5) masks as with `piano-thermal-sleep-mask=1` (the contract's rule: masked when
+With the path live (the default; `piano-thermal-irq=0` off) the power-tree sleep (§5) masks as with `piano-thermal-sleep-mask=1` (the contract's rule: masked when
 interrupts are used). While the path is live, `piano_thermal_suspend_prepare()` is the path's own: every lower interrupt masked and
 its clear pulsed, the upper ones left as the states have them (armed for every low sensor: overheating still interrupts), no lower
 interrupt unmasked until finish; a high sensor that cools meanwhile goes low by the poll, without a miss; `finish` writes the path's
@@ -666,8 +762,8 @@ it is up, attached, enabled at the GIC and delivered, and never while the thread
   three in a row → `OFF (3 missed interrupts in a row)` once, all masked, the windows and TM_INT_EN back, lines disabled, today's
   tiers, nothing more logged; the hooks then -1;
 - proofs that fail (a line never delivered; an attach refused; nothing mapped: no write at all);
-- storms: a line stuck up (the guard disables it; at the attach too), a status stuck at "upper" (spurious, re-armed, until
-  `OFF (stormy ...)`);
+- interrupt bursts: 132 accepted crossings in 7.2 s keep the path live through cooldown. A stuck line trips the stray guard
+  (including at attach), and stuck status or repeated late records trip the machine's storm guard;
 - suspend: lower masked with upper armed, a cool-down while suspended (no interrupt, no miss), an overheat while suspended (the
   upper interrupt, lower kept masked), finish, a fallback while suspended, the caller's own suspend around a start;
 - the synthetic test: PASS, a missed one, no crossing in time, the summary, the windows back, rest afterwards;
@@ -720,7 +816,7 @@ Expected in `ram-uplow-test` (numbers are examples):
 
 ```
 PianoThermal: system sleep: in the power tree (0): the thread parks while suspended, the threshold interrupts masked (piano-thermal-irq=1: the lower ones while it is live)
-PianoThermal: uplow: piano-thermal-irq=1: the TSENS upper/lower threshold interrupts (SPI 771-774, level), upper 85 C / lower 70 C on every sensor; at rest the base poll is 5000 ms (piano-thermal-irq-poll-ms), the warm tier and the fast-clock rule stand down; an upper interrupt polls every 10 ms for 1000 ms; a proof on each controller first, then the synthetic test (piano-thermal-irq-test)
+PianoThermal: uplow: the TSENS upper/lower threshold interrupts (piano-thermal-irq; SPI 771-774, level), upper 85 C / lower 70 C on every sensor; at rest the base poll is 5000 ms (piano-thermal-irq-poll-ms), the warm tier and the fast-clock rule stand down; an upper interrupt polls every 10 ms for 1000 ms; a proof on each controller first, then the synthetic test (piano-thermal-irq-test)
 PianoThermal: uplow: tsens0 cpu0: SPI 771 (INTID 803, level) attached (0): readback 0xa003 (group 1 1, enabled 1, edge 0, priority 0xa0), router 0x...
 PianoThermal: uplow: tsens0 cpu0: proof on s7 cpu-0-3-0 at 41.2 C: upper 36.2 C -> interrupt in 0 ms, lower 46.2 C -> interrupt in 0 ms (found: mask 0x..., int-en 0x...)
    ... the same for tsens1 (SPI 772), tsens2 (SPI 773), tsens3 (SPI 774)
@@ -754,8 +850,9 @@ Failure meanings:
 - `NOT attached (0x...)`: no ArmCpu slot or the INTID taken (another kext); polled.
 - `uplow: OFF (storm: SPI 77x stayed up ...)`: masking does not drop the line (its level comes from elsewhere); the GIC line is off
   and the sensors are polled.
-- `uplow: OFF (stormy: ...)` after a run of `spurious (re-armed)` lines: a status that reads violated against its reading (a stuck
-  comparator, or the window not what was written).
+- `uplow: OFF (stormy: ...)` identifies a burst of late or spurious threshold events. `spurious (re-armed)` means the status
+  conflicts with the reading. Late events conflict with the armed state and can include opposite crossings for one sensor in
+  the same poll batch.
 - `MISSED` lines, then `OFF (3 missed interrupts in a row)`: the line stopped arriving after the proof.
 - A hang or reset right after an `attached` line: a storm the guard did not stop; drop `piano-thermal-irq`.
 - A data abort at the first proof write: the TM range is read-only to this EL1 (Linux writes these registers under the same
@@ -805,7 +902,7 @@ thermal limits) and of 2026-11-22 (macOS Low Power Mode is the one performance s
   Saver. A sustained load stays on the table's cap.
 - The thermal limit (§8 item 8: 90 C ceiling, 10 ms steps) stays on top in every policy. The sensors are still read every 100 ms
   outside the fast tier when the decisions run every 20 ms.
-- A level above sustained refused by the firmware (policy 2) turns that off for the boot without counting toward the 20 refusals.
+- A level above sustained refused by the firmware (policy 2) turns that off for the boot without counting toward SCMI backoff.
 - Lines: `cpufreq: perf policy (machdep.piano_cpufreq_perf, now N): ...` at start, `[Ns] cpufreq: perf policy N (...)` per change,
   `[Ns] perf: policy N (...), tick N ms, ...; skin NN.N C (batt .. quiet .. charger .. wifi .. msm ..); c0 step i cap N MHz, perf cap
   N MHz, N bursts N ms; c1 ...` every 30 s. `machdep.piano_cpufreq_state` (read only): the mode, the tick, the skin and per cluster
@@ -843,6 +940,52 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
   (87 C: the stock 8 C hysteresis) one level per `piano-cpufreq-fullopp-rise-ms` (100; §14's policies keep `piano-cpufreq-rise-ms`,
   1000); no temperature gate on bursts and boosts beyond the thermal limit itself (`piano-cpufreq-fullopp-gate=1` keeps §14's). The
   critical cut (125 C - margin) and the protection policy stay as they are.
+- **Launch clamp** (2026-11-29, `machdep.piano_cpufreq_launch_clamp`, root 0/1, boot default `piano-cpufreq-launch-clamp`, 1; host
+  tests `thermal_host` testLaunchClamp): the launch pin (cpu0-5 2745.6, cpu6-7 4089.6 MHz, floor = cap, 1.5 s after an app or
+  app-extension exec) is held under the thermal limit instead of being cancelled at its first step: the Governor keeps floor and
+  ceiling under the 95 C limit, so cpu6-7 run at min(4089.6, the limit's level) and return to 4089.6 when the limit releases inside
+  the window, as the stock launch hint does (min <= max under the kernel's step_wise). Before, any step of the limit (even 4320 ->
+  4204.8) cancelled the pin and cpu6-7 fell to the scene's skin step for the rest of the launch (at 40-41 C virtual skin: 4089.6
+  for ~0.4 s, then 1401.6 for ~1.7 s of a System Settings pane). Bursts, the input boost and `piano-cpufreq-fullopp-gate=1` keep
+  the gate. With the switch on, bursts and boosts also follow the stock boost limit's hysteresis: none from 48 C until the virtual
+  skin is under 45 C (nolimits: 51 / 49 C; an Energy Mode change while latched is judged on the new scene's points). No skin step,
+  sensor or offset changes. 0 = the rule before.
+- **Power states** (2026-11-29; host tests `thermal_host` testPowerStates, testBalanceGate, testBatteryStrict). By the measured
+  power source (not the profile's power, which Automatic and High Power report as external on battery too), the battery's balance
+  and state of charge, and the Energy Mode: `ac-strong` (external power and the battery not draining, below), `ac-weak` (external
+  power with the battery draining, or a source under 5 W), `battery-high` (battery, High Power), `battery-auto` (battery,
+  Automatic; also a source not read yet), `low-power` (Low Power, either source), `battery-low` (battery under
+  `machdep.piano_cpufreq_battery_strict_pct`, root 0..100, 0 off, boot default `piano-cpufreq-battery-strict-pct` 30: entered under
+  30 %, left at 33 %, whatever the mode; the state of charge is the one the battery limit reads, PianoPower's `CurrentCapacity`
+  every 10 s). The GPU side uses the same names and takes `ac-strong` from this computation. At or above the strict threshold the
+  battery states follow the Energy Mode.
+  - Battery balance** (`ac-strong`): read once a second from PianoPower's `PianoCharge` (fresh within 10 s): the net battery
+    current = the valid gauges' `Pack0MA` + `Pack1MA` (sample at most 5 s old) and the source's capability (a fresh PD contract's
+    `ContractMV` x `SourceMA` or `VBUS` x `AppliedICL`, the larger). A source under 5 W (`piano-cpufreq-ac-min-mw`; a PC USB port
+    gives 2.5 W) is never released; a sane source is released at once when plugged. At or above
+    `machdep.piano_cpufreq_ac_hold_pct` (root 0..101, default 80) it is always released (near full the charge current tapers to ~0
+    and the battery may cover load spikes at the hold). Under it the release drops after 60 s of continuous draining
+    (`-ac-window-ms`, counted only under the hold point: every reading under -100 mA, `-ac-deadband-ma`, with no charge or hold
+    reading in the window) whose mean is under -300 mA (`-ac-grace-ma`) from `machdep.piano_cpufreq_ac_drop_pct` (default 70) up,
+    or under -100 mA below it; charging, holding or a taper at ~0 mA never counts as draining. Dropped, it is released again after
+    30 s (`-ac-return-ms`) of readings at or above -100 mA, or at the hold point; a drop within 5 min of the release before it
+    doubles the next return hold (up to 5 min), 5 min released resets it.
+  - **Performance floor** (`machdep.piano_cpufreq_ac_floor`, root, 0 = off or cpu6-7's floor in MHz up to 3072; boot default
+    `piano-cpufreq-ac-floor`, 1958; cpu0-5 `piano-cpufreq-ac-floor0`, 1555): in `ac-strong` (Automatic and High Power;
+    `piano-cpufreq-ac-floor-auto=0` keeps it to High Power) and in `battery-high`. The values are the hispeed levels (1958.4 / 1555.2 MHz,
+    the level one busy load decision jumps to anyway), so an interaction starts there instead of climbing from 1017.6 / 384
+    MHz. `battery-high` also keeps the launch pin, clamped as on power. Cost: idle power while the floor holds (both clusters
+    at a higher operating point while idle; DESCRIBE_LEVELS rates a busy cpu6-7 core at 116018 at 1958.4 MHz vs 44022 at
+    1017.6 MHz, a relative figure, not a watt model), paid on external power only while the battery is not draining.
+  - **Low Power cap** (`machdep.piano_cpufreq_lpm_cap`, root, 0 = the Power Saver caps alone or cpu6-7's cap in MHz, 1017..4320;
+    boot default `piano-cpufreq-lpm-cap`, 1958; cpu0-5 `piano-cpufreq-lpm-cap0`, 1555), on top of the Power Saver caps (1785.6 /
+    1958.4) in `low-power`, applied last so no pin or burst lifts above it; Low Power keeps no boosts. cpu6-7 1958.4 is the stock
+    daily scene's cap at 37-39 C, where a System Settings pane measured about 1.0 s; cpu0-5 1555.2 is its cap at 41-44 C.
+    `battery-low` takes the same cap in every mode (the Power Saver caps when the switch is 0), no floor, and no launch pin above
+    the cap.
+  - `ac-weak` and `battery-auto` keep the policy as it was. In Automatic the normal scene's skin steps stay on top of the floor. Every floor is a Governor floor (never
+    above the ceiling) and every cap a minimum, so the 95 C limit, the scene's skin steps (nolimits 51 C: 748.8 / 1017.6), the
+    battery limit and the hard caps always win.
 - **WALT-like demand** (`machdep.piano_cpufreq_walt`, boot default `piano-cpufreq-walt`, 0; perf policy >= 1): each core's window
   work = busy share x the cluster's frequency in that window, a history of 5 windows, demand = max(latest, mean); the cluster's
   demand is the max over its cores; the governor wants demand / 0.8, hispeed at >= 90 % busy, ups at once, downs held as in §14.
@@ -851,7 +994,81 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
   `machdep.piano_cpufreq_measure` (write 1) measures each core's clock (dependent adds) at the next poll (`[Ns] sweep: clock N`).
   With the full table or the sweep a LEVEL_GET per cluster every `piano-cpufreq-fw-check-ms` (1000) compares the firmware's level
   with ours (`fullopp: domain N: the firmware reports ...`).
-- Lines: `fullopp: machdep.piano_cpufreq_fullopp now N ...` at start, `[Ns] fullopp: on|off, walt on|off` per change, `[Ns] fullopp:
-  on, scene normal|nolimits, walt .., battery N % (limit level N); c0 step i cap N MHz, ceiling N MHz, sweep N MHz, fw N MHz (a/b
-  differ), demand N MHz; c1 ...` every 30 s. `machdep.piano_cpufreq_state` appends per cluster `scene_step= scene_mhz= sweep_mhz=
-  fw_mhz= fw_checks= fw_mismatch= demand_mhz=` and a last segment `| fo fullopp= walt= soc= soc_level= measures= clk_ms= clk=cpu:MHz,...`.
+- Lines: `fullopp: machdep.piano_cpufreq_fullopp now N ...` at start, `[Ns] fullopp: on|off, walt on|off` per change, `[Ns]
+  fullopp: on, scene normal|nolimits, walt .., battery N % (limit level N), launch clamp on|off, boost limit latch set|clear; c0
+  step i cap N MHz, ceiling N MHz, sweep N MHz, fw N MHz (a/b differ), demand N MHz, pin clamped N ms, N cancels; c1 ...` and
+  `[Ns] power: state S, charger N mW, battery N mA (mean N), released 0|1 (return N s), floor N / N MHz on|off, Low Power cap N /
+  N MHz on|off, battery N % (strict under N %: on|off)` every 30 s; `[Ns] fullopp: boost limit set|cleared at N C skin ...`, `[Ns]
+  fullopp: launch clamp on|off ...` and `[Ns] cpufreq: power state S (charger N mW, battery N mA, N %, MODE): floor on|off, Low
+  Power cap on|off` per change. `machdep.piano_cpufreq_state` appends per cluster `scene_step= scene_mhz= sweep_mhz= fw_mhz=
+  fw_checks= fw_mismatch= demand_mhz= pin_limited_ms= pin_cancels=` (ms the launch pin ran clamped under the thermal limit; launch
+  windows the gate refused, 0 with the clamp), a segment `| fo fullopp= walt= soc= soc_level= measures= clk_ms= clk=cpu:MHz,...
+  launch_clamp= boost_latch=` and a last segment `| power_state= charger_mw= ac_released= ac_floor= ac_floor0= ac_floor_on=
+  lpm_cap= lpm_cap0= lpm_cap_on= soc_pct= battery_strict_pct= battery_strict= battery_ma= battery_mean_ma= battery_mean_valid=
+  ac_return_ms= ac_hold_pct= ac_drop_pct=`.
+
+### 16. The hardware safety envelope: `machdep.piano_cpufreq_skin_policy`, `machdep.piano_cpufreq_battery_guard` (2026-11-29)
+
+The owner's direction of 2026-11-29 13:3x: macOS draws more power than Android, so performance may be released beyond the stock
+comfort limits as long as the hardware temperatures stay safe. `Envelope.h` (portable, host tests `envelope_host`) replaces the
+stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay as they are.
+
+- **Junction**: unchanged (the 95 C step rule with its 87 C release, the 105 / 115 C emergency rules).
+- **Skin touch safety** (`machdep.piano_cpufreq_skin_policy`, root 0/1, boot default `piano-cpufreq-skin-policy`, 1; 0 = the
+  stock comfort scenes exactly as before), on the same virtual skin, in every Energy Mode:
+
+  | virtual skin (rising; left 1 C under each trigger) | cpu0-5 | cpu6-7 | stock normal scene there (cpu0-5 / cpu6-7) |
+  |---|---:|---:|---|
+  | under 42 C | no cap (3532.8) | no cap (4320) | 2745.6 down to 1555.2 / 3072 down to 1401.6 (steps from 34-41 C) |
+  | 42 C | 2745.6 | 3072 | 1555.2 / 1401.6 |
+  | 43 C | 2400 | 2438.4 | 1555.2 / 1401.6 |
+  | 44 C | 1996.8 | 1958.4 | 1555.2 / 1017.6 |
+  | 44.5 C | 1555.2 | 1401.6 | 1555.2 / 1017.6 |
+  | **45 C ceiling** (left under 44 C) | 748.8 | 1017.6 | 1363.2 / 1017.6 |
+  | 47 C emergency (left under 45 C) | 384 | 1017.6 | 960-748.8 / 1017.6 |
+
+  The ceiling: IEC 62368-1 Table 38 gives 48 C (TS1) for a surface held in normal use for more than 1 min and less than 8 h, the
+  same for every material (the back is an aluminium unibody); our virtual skin reads 0.5-1.5 C under the stock scale its weights
+  were tuned on, plus the estimate's own error: 48 - 3 = 45 C. Bursts and the launch pin end at the ceiling (latched at 45 C,
+  cleared under 43 C, instead of the stock 48 / 45 C). A skin fault takes the ceiling rung. In High Power the curve also caps the
+  nolimits scene's free band above 42 C (that scene's own cap comes only at 51 C, above the touch limit).
+- **Battery** (`machdep.piano_cpufreq_battery_guard`, root 0/1, boot default `piano-cpufreq-battery-guard`, 1), on the warmer of
+  the ADC battery thermistor and PianoPower's `PianoCharge` `BatteryTempDeciC` (the charging policy's warmest reading: both gauges,
+  that thermistor, the firmware's 0x202a; fresh within 10 s): charge current first (PianoPower's warm band, `piano-power-warm-fcc`,
+  1000 mA from 42 C, 500 mA from 45 C; [charging-policy.md](charging-policy.md) §1), then 45 C (left under 43 C) no performance
+  release (no frequency floor: ac-strong is taken as ac-weak, battery-high as battery-auto), 48 C (left under 45 C) the Low Power
+  cap in every mode and no bursts or boosts, 55 C (left under 50 C) the slowest levels 384 / 1017.6 MHz. No reading at all is
+  never cool: the guard holds at least 45 C's step.
+- Lines: `envelope: machdep.piano_cpufreq_skin_policy now N ...` at start, `[Ns] envelope: skin policy ...` and `[Ns] envelope:
+  battery guard warm|hot|critical|normal at N C (sources)` per change, `[Ns] envelope: skin policy N, c0 rung i cap N MHz, c1 rung
+  i cap N MHz (ceiling 45 C); battery N C (sources), guard on|off LEVEL` every 30 s. `machdep.piano_cpufreq_state` ends with `| env
+  skin_policy= battery_guard= env_step0= env_cap0= env_step1= env_cap1= batt_mC= batt_valid= batt_src= batt_heat=`.
+- **GPU on K2V thermal.** Skin policy 1 selects the handheld or docked GPU envelope. The keyboard cover selects docked automatically.
+  Skin policy 0 retains the manual tables. The 45 °C pack threshold still removes the performance floor.
+  The GPU pack cap steps at 50/52/54/56/58 °C and composes with the skin cap in every Energy Mode.
+  The CPU and charging limits above retain their original thresholds. [Profile selection, GPU rungs and stock comparison](gpu-dvfs-thermal.md#docked-and-mobile-skin-bands)
+
+## Fix-image gate
+
+**HOLD (OWNER-1037).** The audit is host-only. Live System Settings propagation on AC and battery, ADC and TSENS recovery on
+the installed system, the ordered CPU/GPU/charger response, physical shutdown, and qualification of higher GPU OPPs remain open.
+
+Path: macOS 27.3's Battery settings or `pmset` selects the source-specific Energy Mode in powerd. The two Darwin notifications
+carry its active state to the policy agent, then to PianoPolicy's paired sysctl. PianoThermal applies the profile against SCMI
+power, skin and die ceilings. PianoA830 applies the independent ceiling slots and thermal guard before GPU clock/bus votes.
+PMIC ADC5 feeds CPU/GPU virtual skin and PianoPower's battery, connector and charger votes. A confirmed TSENS trip requests the
+CPU minimum and the GPU park before the optional XNU halt. The pinned Linux/Ubuntu reference supplies the TSENS and ADC register
+semantics, cooling maps and hysteresis, and the Android tables supply the scene limits.
+[27.3 powerd provenance](../../package/PianoPolicy/UPSTREAM) · [TSENS and ADC provenance](../../package/PianoThermal/UPSTREAM) · [GPU qualification](gpu-dvfs-thermal.md#fix-image-gate)
+
+Checks: ours-OK in host models for the paired flags, CPU scene and die transitions, GPU slot and guard arbitration, ADC pin
+ownership and freshness, charger thermal latches, and critical confirmation and recovery. Unknown on hardware for the live
+powerd notification timeline, management firmware ACK timing, sleep temperature continuity, and the shutdown path through PSCI.
+A failed SCMI transport remains a limit on software clock control. Hardware OPP qualification still requires per-tier
+thermal and frequency receipts.
+
+Root cause: split policy snapshots, independent GPU cap reads, unconfirmed or aged sensor evidence, and recovery paths that
+could discard an active hold. The findings and the sensor-to-actuator regressions above identify the affected boundaries.
+
+ONE change: carry conservative thermal state across Energy Mode, sensor-validity and sleep transitions, with each actuator
+applying its existing limits. Preserve the daily profile and the current GPU qualification gate.
