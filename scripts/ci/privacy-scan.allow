@@ -4,4 +4,5 @@
 * aa:bb:cc:dd:ee:ff  # documentation example
 * 02:11:22:33:44:55  # documentation example
 package/PianoWifi/tests/*_host.cpp 3[cC]:52:[aA]1:10:20:([fF][eE]|30)  # host-test fixture BSSIDs, not a real station
+tooling/native/piano-bluetooth/tests/test-probe-util.py (?i)^(aa:bb:cc:dd:ee:f[ef]|f[ef]:ee:dd:cc:bb:aa|0a:1b:2c:3d:4e:5[f]|12:34:56:78:(90:12|9a:bc))$  # synthetic fixture addresses (documentation forms, byte-reversed and neighbour), not a device
 docs/el1-native-plan.md /home/thin  # privacy-scan: ok. The VM era's squashfs roots folder name, not a person's home
