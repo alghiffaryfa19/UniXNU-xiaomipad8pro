@@ -3,6 +3,7 @@
 // others in force, an unknown client changes nothing, a repeat changes nothing, the holder on a tie is the lowest id.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. test_gpu_ceiling.cpp -o /tmp/test_gpu_ceiling && /tmp/test_gpu_ceiling
 #include <cstring>
+#include <initializer_list>
 #include "PianoGpuCeiling.h"
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +52,25 @@ int main()
   CHECK(powerFloorMhz(kPowerLowCap, 607) == 0 && powerCapMhz(kPowerLowCap, 342) == 342);
   CHECK(powerFloorMhz(kPowerFloor, 0) == 0 && powerFloorMhz(kPowerFloor, 160) == 0 && powerCapMhz(kPowerLowCap, 0) == 0 &&
         powerCapMhz(kPowerLowCap, 100) == 0 && powerFloorMhz(7, 607) == 0 && powerCapMhz(7, 342) == 0);
+  // battery-strict: on battery under 30 % the Low Power ceiling whatever the reported state; entered under 30, left at 33 or on
+  // external power; at or above it the reported state (the Energy Mode) stands; an unread charge or a threshold of 0: never.
+  {
+    BatteryStrict b;
+    CHECK(kBatteryStrictDefaultPct == 30 && batteryStrictValid(0) && batteryStrictValid(100) && !batteryStrictValid(101));
+    CHECK(!b.update(true, 100, 30) && !b.update(true, 30, 30));              // 30 % is not under 30 %
+    CHECK(b.update(true, 29, 30) && b.update(true, 30, 30) && b.update(true, 32, 30));   // entered; held through 30..32
+    CHECK(!b.update(true, 33, 30) && !b.update(true, 31, 30));               // left at 33; 31 does not re-enter
+    CHECK(b.update(true, 5, 30) && !b.update(false, 5, 30));                 // external power: off at once, whatever the charge
+    CHECK(!b.update(false, 5, 30) && b.update(true, 5, 30));                 // unplugged again under the threshold: on
+    CHECK(!b.update(true, -1, 30) && b.update(true, 10, 30) && !b.update(true, 10, 0));  // no reading, and switched off
+    CHECK(b.update(true, 10, 30) && !b.update(true, 10, 101) && !b.update(true, 101, 30));
+    CHECK(b.update(true, 49, 50) && b.update(true, 52, 50) && !b.update(true, 53, 50));  // another threshold
+    for (uint32_t reported : {uint32_t(kPowerGovernor), uint32_t(kPowerFloor), uint32_t(kPowerLowCap)}) {
+      CHECK(powerStateEffective(reported, false) == reported);               // at or above the threshold: the Energy Mode
+      const uint32_t strict = powerStateEffective(reported, true);
+      CHECK(strict == kPowerLowCap && powerFloorMhz(strict, 607) == 0 && powerCapMhz(strict, 342) == 342);   // cap, no floor
+    }
+  }
   // The fence model picks the defaults: 120 Hz floor = the lowest daily level at 4 ms or less; 60 Hz ceiling = the lowest level
   // that keeps two heartbeats in every latch phase with 1 ms of margin.
   {

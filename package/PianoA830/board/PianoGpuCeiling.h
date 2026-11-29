@@ -78,6 +78,26 @@ constexpr uint32_t powerCapMhz(uint32_t state, uint32_t capMhz)
 {
   return state == kPowerLowCap && lowCapValid(capMhz) ? capMhz : 0;
 }
+// battery-strict (owner 2026-11-29 12:4x; machdep.piano_gpu_battery_strict_pct, default 30, 0 off): on battery under that state
+// of charge the Low Power ceiling whatever the Energy Mode, and no floor; entered under the threshold, left at threshold + 3 or
+// on external power. At or above it the battery follows the Energy Mode. A charge that cannot be read does not enter or keep it.
+constexpr uint32_t kBatteryStrictDefaultPct = 30, kBatteryStrictLeavePct = 3;
+constexpr bool batteryStrictValid(uintptr_t pct) { return pct <= 100; }
+struct BatteryStrict {
+  bool on = false;
+  // soc < 0: no reading. Returns the latched state.
+  bool update(bool onBattery, int soc, uint32_t pct)
+  {
+    if (!onBattery || !pct || !batteryStrictValid(pct) || soc < 0 || soc > 100) on = false;
+    else if (uint32_t(soc) < pct) on = true;
+    else if (uint32_t(soc) >= pct + kBatteryStrictLeavePct) on = false;
+    return on;
+  }
+};
+constexpr uint32_t powerStateEffective(uint32_t reported, bool batteryStrict)
+{
+  return batteryStrict ? uint32_t(kPowerLowCap) : reported;
+}
 constexpr uint32_t powerFenceUs(uint32_t mhz) { return mhz ? 1500 + 6400u * 222u / mhz : 0; }
 constexpr uint32_t kFence120Us = 4000, kFence60Us = 8333, kFence60MarginUs = 1000;
 

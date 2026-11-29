@@ -1214,20 +1214,30 @@ IOReturn ceilingSet(uintptr_t client, uintptr_t khz);
 volatile uint32_t gAcFloorMhz;       // the floor of kPowerFloor: 0 off, 222..1100 (default 607)
 volatile uint32_t gLowCapMhz;        // the ceiling of kPowerLowCap: 0 off, 160..1100 (default 342)
 volatile uint32_t gPowerState;       // PianoThermal's last report (pianogpu::kPowerGovernor / kPowerFloor / kPowerLowCap)
-volatile uint32_t gPowerApplied = ~0u;
+volatile uint32_t gBatteryStrictPct; // battery-strict threshold in percent (default 30, 0 off)
+volatile uint32_t gPowerBattery;     // PianoThermal's last report: 1 on battery
+volatile int32_t gPowerSoc = -1;     // and the state of charge, -1 none
+pianogpu::BatteryStrict gBatteryStrict;
+volatile uint32_t gPowerApplied = ~0u, gPowerStateInForce;
 void powerPolicyApply(const char *why)
 {
-  const uint32_t state = __atomic_load_n(&gPowerState, __ATOMIC_ACQUIRE);
+  const uint32_t reported = __atomic_load_n(&gPowerState, __ATOMIC_ACQUIRE);
+  const int32_t soc = __atomic_load_n(&gPowerSoc, __ATOMIC_ACQUIRE);
+  const bool strict = gBatteryStrict.update(__atomic_load_n(&gPowerBattery, __ATOMIC_ACQUIRE) != 0, soc,
+                                            __atomic_load_n(&gBatteryStrictPct, __ATOMIC_ACQUIRE));
+  const uint32_t state = pianogpu::powerStateEffective(reported, strict);
   const uint32_t floor = pianogpu::powerFloorMhz(state, __atomic_load_n(&gAcFloorMhz, __ATOMIC_ACQUIRE));
   const uint32_t cap = pianogpu::powerCapMhz(state, __atomic_load_n(&gLowCapMhz, __ATOMIC_ACQUIRE));
   if (adreno830_dcvs_set_ac_floor(floor)) return;   // before the DCVS runs: PianoThermal reports again within 10 s
   if (ceilingSet(pianogpu::kCeilingLowPower, cap * 1000u) != kIOReturnSuccess) return;
-  const uint32_t key = state << 28 | floor << 14 | cap;
+  const uint32_t key = uint32_t(strict) << 31 | state << 28 | floor << 14 | cap;
   if (__atomic_exchange_n(&gPowerApplied, key, __ATOMIC_ACQ_REL) != key)
     gpuLine("power policy: state %u (%s; from %s): floor %u MHz for 80 ms after each submission, low power ceiling %u MHz (0: none; "
             "every other ceiling still wins; machdep.piano_gpu_ac_floor, machdep.piano_gpu_lpm_cap)", state,
-            state == pianogpu::kPowerFloor ? "external power of 10 W or more, or High Power" :
-            state == pianogpu::kPowerLowCap ? "Low Power" : "the governor alone", why, floor, cap);
+            strict ? "battery-strict: on battery under machdep.piano_gpu_battery_strict_pct" :
+            state == pianogpu::kPowerFloor ? "ac-strong or battery-high" :
+            state == pianogpu::kPowerLowCap ? "low-power" : "the governor alone", why, floor, cap);
+  __atomic_store_n(&gPowerStateInForce, state | uint32_t(strict) << 8, __ATOMIC_RELEASE);
 }
 int sysctlGpuPowerMhz(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -1235,7 +1245,8 @@ int sysctlGpuPowerMhz(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysc
   int value = int(__atomic_load_n(target, __ATOMIC_ACQUIRE));
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
-  if (value < 0 || !(arg2 ? pianogpu::lowCapValid(uintptr_t(value)) : pianogpu::acFloorValid(uintptr_t(value)))) return EINVAL;
+  if (value < 0 || !(arg2 == 2 ? pianogpu::batteryStrictValid(uintptr_t(value)) :
+                     arg2 ? pianogpu::lowCapValid(uintptr_t(value)) : pianogpu::acFloorValid(uintptr_t(value)))) return EINVAL;
   __atomic_store_n(target, uint32_t(value), __ATOMIC_RELEASE);
   powerPolicyApply("sysctl");
   return 0;
@@ -1243,22 +1254,25 @@ int sysctlGpuPowerMhz(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysc
 int sysctlGpuPowerState(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;   // PianoThermal's report decides
-  int value = int(__atomic_load_n(&gPowerState, __ATOMIC_ACQUIRE));
+  int value = int(__atomic_load_n(&gPowerStateInForce, __ATOMIC_ACQUIRE) & 0xffu);   // the state in force (battery-strict reads 2)
   return sysctl_handle_int(oidp, &value, 0, req);
 }
 void registerGpuPowerPolicy()
 {
-  static struct sysctl_oid oid[3];
-  static const char *const names[3] = {"piano_gpu_ac_floor", "piano_gpu_lpm_cap", "piano_gpu_power_state"};
-  static const char *const texts[3] = {
-    "GPU floor (MHz) with external power of 10 W or more, or High Power; held 80 ms after each submission; 0 off",
-    "GPU ceiling (MHz) in Low Power; 0 off",
-    "GPU power policy state from PianoThermal: 0 governor, 1 floor, 2 Low Power ceiling (read only)"};
-  for (unsigned i = 0; i < 3; ++i) {
+  static struct sysctl_oid oid[4];
+  static const char *const names[4] = {"piano_gpu_ac_floor", "piano_gpu_lpm_cap", "piano_gpu_battery_strict_pct",
+                                       "piano_gpu_power_state"};
+  static const char *const texts[4] = {
+    "GPU floor (MHz) in ac-strong and battery-high; held 80 ms after each submission; 0 off",
+    "GPU ceiling (MHz) in Low Power and battery-strict; 0 off",
+    "On battery under this state of charge (percent) the Low Power ceiling whatever the Energy Mode; leaves at +3; 0 off",
+    "GPU power policy state in force: 0 governor, 1 floor, 2 Low Power ceiling (read only)"};
+  volatile uint32_t *const targets[3] = {&gAcFloorMhz, &gLowCapMhz, &gBatteryStrictPct};
+  for (unsigned i = 0; i < 4; ++i) {
     oid[i].oid_parent=&sysctl__machdep_children;oid[i].oid_number=OID_AUTO;
-    oid[i].oid_kind=int(CTLTYPE_INT|(i<2?CTLFLAG_RW:CTLFLAG_RD)|CTLFLAG_LOCKED|CTLFLAG_OID2);
-    oid[i].oid_arg1=i==0?(void *)&gAcFloorMhz:i==1?(void *)&gLowCapMhz:nullptr;oid[i].oid_arg2=int(i==1);
-    oid[i].oid_name=names[i];oid[i].oid_handler=i<2?sysctlGpuPowerMhz:sysctlGpuPowerState;oid[i].oid_fmt="I";
+    oid[i].oid_kind=int(CTLTYPE_INT|(i<3?CTLFLAG_RW:CTLFLAG_RD)|CTLFLAG_LOCKED|CTLFLAG_OID2);
+    oid[i].oid_arg1=i<3?(void *)targets[i]:nullptr;oid[i].oid_arg2=int(i<3?i:0);
+    oid[i].oid_name=names[i];oid[i].oid_handler=i<3?sysctlGpuPowerMhz:sysctlGpuPowerState;oid[i].oid_fmt="I";
     oid[i].oid_descr=texts[i];oid[i].oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid[i]);
   }
 }
@@ -2134,6 +2148,11 @@ bool PianoA830::start(IOService *provider)
     }
     __atomic_store_n(&gAcFloorMhz, acFloor, __ATOMIC_RELEASE);
     __atomic_store_n(&gLowCapMhz, lowCap, __ATOMIC_RELEASE);
+    uint32_t strictPct = bootArg("piano-gpu-battery-strict-pct", pianogpu::kBatteryStrictDefaultPct);
+    if (!pianogpu::batteryStrictValid(strictPct)) strictPct = pianogpu::kBatteryStrictDefaultPct;
+    __atomic_store_n(&gBatteryStrictPct, strictPct, __ATOMIC_RELEASE);
+    piano_a830_note("power policy: battery-strict under %u %% on battery (leaves at +3): the Low Power ceiling whatever the Energy "
+                    "Mode (machdep.piano_gpu_battery_strict_pct, 0 off)", strictPct);
     registerGpuPowerPolicy();
     piano_a830_note("power policy: floor piano-gpu-ac-floor=%u MHz (external power of 10 W or more, or High Power), Low Power ceiling "
                     "piano-gpu-lpm-cap=%u MHz, else the governor alone; PianoThermal reports the state; every other ceiling wins "
@@ -2282,11 +2301,14 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
   // A boost floor (PianoGpuBoost.h; boost342 / GPU-DAILY.md): param1 0 = the input boost, 1..16 a GMU level, else MHz; param2 the
   // hold in ms (0 = the touch hold). From the input kexts and the CPU agent's boost policy; every ceiling still wins. Only with
   // piano-gpu-boost=1 (machdep.piano_gpu_boost switches it at run time); otherwise unsupported, so senders stop asking.
-  // The power policy state from PianoThermal (param1: pianogpu::kPowerGovernor / kPowerFloor / kPowerLowCap), on a change and
-  // every 10 s.
+  // The power policy state from PianoThermal (param1: pianogpu::kPowerGovernor / kPowerFloor / kPowerLowCap; param2: the state of
+  // charge + 1, 0 none; param3: 1 on battery), on a change and every 10 s.
   if (functionName && functionName->isEqualTo("piano-gpu-power-state")) {
     if (!pianogpu::powerStateValid(uintptr_t(param1))) return kIOReturnBadArgument;
+    if (uintptr_t(param2) > 101 || uintptr_t(param3) > 1) return kIOReturnBadArgument;
     __atomic_store_n(&gPowerState, uint32_t(uintptr_t(param1)), __ATOMIC_RELEASE);
+    __atomic_store_n(&gPowerSoc, int32_t(uintptr_t(param2)) - 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPowerBattery, uint32_t(uintptr_t(param3)), __ATOMIC_RELEASE);
     powerPolicyApply("PianoThermal");
     return kIOReturnSuccess;
   }

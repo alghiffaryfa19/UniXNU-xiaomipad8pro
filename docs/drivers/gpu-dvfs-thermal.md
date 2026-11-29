@@ -244,7 +244,8 @@ PianoThermal also reports a GPU power policy state to PianoA830 (`piano-gpu-powe
 Low Power on any source selects a 342 MHz ceiling in slot 3 (`machdep.piano_gpu_lpm_cap`); battery with High Power, or
 external power with a charger capability of 10 W or more for 5 s (`chargerCapabilityMw`, `InputPowerLatch`, off under 8 W),
 selects a 607 MHz floor held 80 ms after
-each submission (`machdep.piano_gpu_ac_floor`, `A830Dcvs::wanted`); otherwise the governor alone. The floor sits under every
+each submission (`machdep.piano_gpu_ac_floor`, `A830Dcvs::wanted`); otherwise the governor alone. On battery under 30 % state of charge
+(`machdep.piano_gpu_battery_strict_pct`, left at 33 %) the Low Power ceiling applies whatever the mode. The floor sits under every
 ceiling: the thermal ceiling, the skin table and the ceiling slots still bind. Not yet run on the tablet.
 The actual CPU ceiling is the minimum in [Governor.h](../../package/PianoThermal/Governor.h), `ceilingFor`: allowed
 sustained/top level, configured hard cap, effective source/profile power cap, scene/perf cap and thermal limit. For example,

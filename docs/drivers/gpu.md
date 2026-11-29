@@ -573,7 +573,8 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   `piano-gpu-ac-floor` MHz (default 607; root `machdep.piano_gpu_ac_floor`, 0 = off or 222..1100) or more for 80 ms, an idle GPU
   votes as before. **2 Low Power ceiling** in Low Power on any source: `piano-gpu-lpm-cap` MHz (default 342; root
   `machdep.piano_gpu_lpm_cap`, 0 = off or 160..1100) in ceiling slot 3. **0** otherwise (Automatic on battery, any mode on a weak
-  source): the governor alone. Every other ceiling (thermal, skin table, knob, slots) wins in every state. The levels come from
+  source): the governor alone. **battery-strict**: on battery under `machdep.piano_gpu_battery_strict_pct` (default 30 %,
+  0 = off; entered under it, left at +3 or on external power) the Low Power ceiling whatever the Energy Mode, and no floor. Every other ceiling (thermal, skin table, knob, slots) wins in every state. The levels come from
   the compositor fence model 1.5 + 6.4 x 222 / MHz ms (7.4 ms heartbeat to flush measured at 222 MHz): 607 is the lowest level
   at 4 ms or less for 120 Hz; 342 is the lowest level that keeps a 60 /s cadence in every latch phase with 1 ms of margin
   (222 MHz: 7.9 of 8.33 ms). Log `power policy: state N (...)` on each change. Host tests: `test_a830dcvs` (`testAcFloor`),
