@@ -3,9 +3,11 @@
 // comparison with the stock daily scene at 37-44 C, the battery guard, and a model of cpuTick's full-table branch (Governor, the
 // 95 C limit, the launch pin, the performance floor) that checks every poll: never above the junction limit, never above the skin
 // ceiling's caps once it holds, never above the battery guard's caps, no floor while the battery is warm.
-// Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. envelope_host.cpp -o /tmp/envelope_host && /tmp/envelope_host
+// Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../include envelope_host.cpp -o /tmp/envelope_host && /tmp/envelope_host
 #include "Envelope.h"
 #include "Governor.h"
+#include "Cluster.h"
+#include "PianoDarkIdle.h"
 #include <cstdio>
 #include <initializer_list>
 
@@ -344,6 +346,31 @@ static void testGpuPowerState()
   CHECK(gpuPowerStateGuarded(PowerState::acStrong, g.update(false, 0)) == GpuPowerState::governor);   // no reading: no floor
 }
 
+// piano-dark-idle bit 2 (include/PianoDarkIdle.h): while dark the external-power floors go (CPU and GPU) in every power state, the
+// ceilings stay (Low Power, the guard); lit, the floors as before; the tick and the firmware check while dark.
+static void testDarkIdle()
+{
+  using namespace perf;
+  for (PowerState s : {PowerState::acStrong, PowerState::batteryHigh, PowerState::acWeak, PowerState::batteryAuto, PowerState::lowPower,
+                       PowerState::batteryLow}) {
+    for (unsigned c = 0; c < 2; ++c) {
+      CHECK(perfFloorKhz(c, 1958, 1555, s, true, true, true) == 0);
+      CHECK(perfFloorKhz(c, 1958, 1555, s, true, true, false) == perfFloorKhz(c, 1958, 1555, s, true, true));
+    }
+    const GpuPowerState g = gpuPowerStateGuarded(s, BatteryHeat::normal);
+    CHECK(darkGpuPowerState(g, true) == (g == GpuPowerState::floor ? GpuPowerState::governor : g));
+    CHECK(darkGpuPowerState(g, false) == g);
+    CHECK(darkGpuPowerState(gpuPowerStateGuarded(s, BatteryHeat::hot), true) == GpuPowerState::lowCap);   // a ceiling stays
+  }
+  CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acStrong, true, true, false) == 1958000);   // lit: back
+  CHECK(pianodark::cpuTickMs(20, true, true) == pianodark::kCpuTickMs && pianodark::cpuTickMs(20, false, true) == 20);
+  CHECK(pianodark::cpuTickMs(100, true, true) == 250 && pianodark::cpuTickMs(1000, true, true) == 1000);
+  // the poll tiers keep theirs under a 250 ms base (Cluster.h pollPeriodMs takes the shorter): fast 10, clock 100, warm 250
+  CHECK(pollPeriodMs(Poll::fast, 250, 250, 10, 100) == 10 && pollPeriodMs(Poll::clock, 250, 250, 10, 100) == 100);
+  CHECK(pollPeriodMs(Poll::warm, 250, 250, 10, 100) == 250 && pollPeriodMs(Poll::base, 250, 250, 10, 100) == 250);
+  CHECK(pianodark::cpuFwCheckMs(1000, true) == pianodark::kCpuFwCheckMs && pianodark::cpuFwCheckMs(1000, false) == 1000);
+}
+
 int main()
 {
   testShape();
@@ -352,6 +379,7 @@ int main()
   testBatteryGuard();
   testModel();
   testGpuPowerState();
+  testDarkIdle();
   if (failures) {
     std::printf("envelope_host: %d of %d checks FAILED\n", failures, checks);
     return 1;

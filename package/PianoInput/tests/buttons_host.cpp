@@ -200,6 +200,18 @@ static PressRun runPress(uint32_t idleMs, uint64_t start, uint64_t length, uint8
 // of the period plus the debounce plus a fast poll is always reported (every phase), with about 1000/MS samples an idle second.
 static void testDarkPolling()
 {
+  // piano-dark-idle bit 3 (Buttons.h darkIdlePeriod): 100 ms idle while the mode holds, the user's piano-input-dark wins, a busy key 10 ms
+  CHECK(kDarkIdlePollMs == 100);
+  CHECK(darkIdlePeriod(kIdlePollMs, false, 0, true) == kDarkIdlePollMs && darkIdlePeriod(kIdlePollMs, false, 0, false) == kIdlePollMs);
+  CHECK(darkIdlePeriod(kPollMs, false, 0, true) == kPollMs && darkIdlePeriod(kIdlePollMs, true, 150, true) == 150);
+  CHECK(darkIdlePeriod(kIdlePollMs, true, 150, false) == 150 && darkIdlePeriod(kIdlePollMs, false, 150, false) == kIdlePollMs);
+  {
+    // the worst-case press seen at the dark-idle period: 100 + 32 + 10 ms (every phase)
+    for (uint64_t phase = 0; phase < kDarkIdlePollMs; phase += 7) {
+      const PressRun r = runPress(kIdlePollMs, 10000 + phase, kDarkIdlePollMs + kDebounceMs + kPollMs, kKeyPower, kDarkIdlePollMs);
+      CHECK(r.reported && r.reportedAfter <= kDarkIdlePollMs + kDebounceMs + kPollMs);
+    }
+  }
   CHECK(darkPeriod(kIdlePollMs, false, 100) == kIdlePollMs && darkPeriod(kIdlePollMs, true, 0) == kIdlePollMs);
   CHECK(darkPeriod(kPollMs, true, 100) == kPollMs && darkPeriod(kIdlePollMs, true, 100) == 100);
   CHECK(darkPeriod(kIdlePollMs, true, 20) == kIdlePollMs && darkPeriod(kIdlePollMs, true, 5000) == kIdlePollMaxMs);

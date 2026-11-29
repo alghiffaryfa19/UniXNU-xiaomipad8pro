@@ -46,6 +46,7 @@
 #include "AdspTrace.h"
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
+#include <PianoPowerContract.h>   // piano-dark-idle bit 3: the ADSP thread's slice while dark (pianopower::DarkIdle)
 extern "C" {
 void piano_a830_llcc_audit_wait(bool island3);
 void piano_a830_llcc_island4_run(bool ownsStart);
@@ -399,6 +400,37 @@ uint32_t pollHardware() {
     return bits;
 }
 
+// piano-dark-idle bit 3 (2026-11-29, include/PianoDarkIdle.h): while the display is dark the steady slice is kAdspSliceMs (200 ms) when no
+// reply is pending (replyPollSlice's 1 ms wins) and no doorbell or send came for kAdspQuietMs (an audio stream with the display off keeps
+// 20 ms). The transitions run in the callback (a word and a wake-up: the thread's wait ends at once, its next slice is the lit one), so
+// the lit report needs no thread turn. A send never waits for a slice (kEvSend wakes the thread).
+pianopower::DarkIdle gDarkAdsp;
+uint32_t gAdspDark;          // the dark branch in force
+uint64_t gAdspEventMs;       // the last doorbell or send (the thread's)
+void adspDarkChanged(void *) {
+    switch (gDarkAdsp.next()) {
+    case pianodark::Action::enter:
+        if (!gDarkAdsp.enterBegin()) break;
+        __atomic_store_n(&gAdspDark, 1u, __ATOMIC_RELEASE);
+        if (!gDarkAdsp.enterEnd()) {
+            __atomic_store_n(&gAdspDark, 0u, __ATOMIC_RELEASE);
+            gDarkAdsp.leaveDone();
+            break;
+        }
+        gDarkAdsp.did("dark: slice %u ms with no reply pending and %u ms quiet (lit %u ms)", pianodark::kAdspSliceMs,
+                      pianodark::kAdspQuietMs, kSteadySliceMs);
+        break;
+    case pianodark::Action::leave:
+        __atomic_store_n(&gAdspDark, 0u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gPending);   // the wait in progress ends: its next slice is the lit one
+        gDarkAdsp.leaveDone();
+        gDarkAdsp.did("lit: slice %u ms", kSteadySliceMs);
+        break;
+    case pianodark::Action::none: break;
+    }
+    gDarkAdsp.value(__atomic_load_n(&gAdspDark, __ATOMIC_ACQUIRE) ? pianodark::kAdspSliceMs : kSteadySliceMs);
+}
+
 // Waits for an event up to ms milliseconds, looking at the doorbells every slice; returns the event bits (0: the deadline passed).
 uint32_t waitEvents(uint32_t ms) {
     uint64_t deadline;
@@ -407,9 +439,14 @@ uint32_t waitEvents(uint32_t ms) {
         uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL) | pollHardware();
         // Observe on the existing polling cadence; do not add service/QRTR ticks or alter event deadlines.
         if (gGlinkStarted) intentSummary();
-        if (bits) return bits;
+        if (bits) {
+            gAdspEventMs = nowMs();
+            return bits;
+        }
         if (mach_absolute_time() >= deadline) return 0;
-        const uint32_t slice = gSliceMs == kSteadySliceMs ? replyPollSlice(nowMs()) : gSliceMs;
+        uint32_t slice = gSliceMs == kSteadySliceMs ? replyPollSlice(nowMs()) : gSliceMs;
+        if (gSliceMs == kSteadySliceMs)   // piano-dark-idle bit 3 (above)
+            slice = pianodark::adspSliceMs(slice, kSteadySliceMs, __atomic_load_n(&gAdspDark, __ATOMIC_ACQUIRE) != 0, nowMs(), gAdspEventMs);
         assert_wait_timeout((event_t)&gPending, THREAD_UNINT, slice < ms ? slice : ms, kMillisecondScale);
         bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
         if (bits) {clear_wait(current_thread(), THREAD_AWAKENED); return bits;}
@@ -1262,6 +1299,7 @@ void adspThread(void *, wait_result_t) {
     }
     if (!start() || !startGlink()) return;
     gSliceMs = kSteadySliceMs;
+    gDarkAdsp.start(pianodark::kSlotAdsp, adspDarkChanged, nullptr);   // piano-dark-idle bit 3 (machdep.piano_dark_idle)
     // From here on the thread only answers doorbells and client sends; while a send waits for an intent or FIFO room it looks again
     // every second.
     for (;;) {

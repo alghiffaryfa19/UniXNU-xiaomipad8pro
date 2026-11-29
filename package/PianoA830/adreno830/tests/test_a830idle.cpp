@@ -499,6 +499,60 @@ static void testLiveVotes()
     CHECK(a==A830IdleDown);
 }
 
+/* piano-dark-idle bit 1 (A830Idle.h): the display-off mode's settings in force, the DDR floor it follows and when the held vote moves,
+ * the service thread's parked deadline. */
+static void testDarkPolicy()
+{
+    CHECK(A830DarkSlumber(true,true,0)==A830DarkSlumberMs && A830DarkSlumber(true,true,5000)==A830DarkSlumberMs);
+    CHECK(A830DarkSlumber(true,false,0)==0 && A830DarkSlumber(false,true,250)==250 && A830DarkSlumber(false,true,0)==0);
+    CHECK(A830DarkVotesMask(true,0)==A830IdleVotesDdr && A830DarkVotesMask(true,1)==A830IdleVotesAll && A830DarkVotesMask(false,1)==1);
+    CHECK(A830DarkVotesMask(true,7)==A830IdleVotesAll && A830DarkVotesMask(false,0)==0);
+    const uint8_t l10=A830IdleScanoutLevel(kDdr,12,3200,2136,4,10,2000,nullptr);
+    CHECK(l10<5);   /* 10 Hz: 0.27 GB/s doubled */
+    CHECK(A830DarkDdrLevel(true,5,l10,10)==l10 && A830DarkDdrLevel(false,5,l10,10)==5);
+    CHECK(A830DarkDdrLevel(true,5,0xff,0)==5 && A830DarkDdrLevel(true,5,5,120)==5 && A830DarkDdrLevel(true,5,7,144)==5);
+    const uint32_t lit=kDdr[5],dark=kDdr[l10];
+    CHECK(A830DarkDdrMove(lit,dark,lit) && A830DarkDdrMove(dark,lit,lit));      /* down while dark, back up at lit */
+    CHECK(!A830DarkDdrMove(kDdr[11],dark,lit));   /* the DCVS's own vote (above the lit floor): never touched */
+    CHECK(!A830DarkDdrMove(lit,lit,lit) && !A830DarkDdrMove(lit,0,lit) && !A830DarkDdrMove(dark,kDdr[8],lit));
+    const uint64_t s=1000000000ull,now=10*s,next=now+s;
+    CHECK(A830DarkParkDeadline(false,true,true,now,next,0)==next);
+    CHECK(A830DarkParkDeadline(true,false,true,now,next,0)==next && A830DarkParkDeadline(true,true,false,now,next,0)==next);
+    CHECK(A830DarkParkDeadline(true,true,true,now,next,0)==now+60*s);
+    CHECK(A830DarkParkDeadline(true,true,true,now,next,now+5*s)==now+5*s);       /* an idle-votes deadline before it */
+    CHECK(A830DarkParkDeadline(true,true,true,now,next,now+500000000ull)==next);  /* never earlier than the tick's own */
+    CHECK(A830DarkParkDeadline(true,true,true,now,now+90*s,0)==now+90*s);
+}
+#ifdef ADRENO830_MACOS
+/* The DCVS service thread with the park on: its 1 s status look while lit-slumbering; parked (60 s) while dark-slumbering; a submission
+ * (the GPU awake) ends it; off again: the 1 s look. */
+static void testDarkPark()
+{
+    A830DcvsConfig config;
+    config.initialLevel=1;config.initialBus=2;config.wakeBoostKhz=0;config.idleWindowMs=250;
+    A830PowerConfig power;power.touchPrewake=false;
+    boot(config,power);
+    gPower.setLiveSlumber(A830DarkSlumberMs);
+    for(int i=0;i<100 && gPower.phase()!=A830PowerSlumber;++i)step(0,false,10000000ull);
+    CHECK(gPower.phase()==A830PowerSlumber);
+    uint64_t next=step(0,false,1000000ull);
+    CHECK(next<=gEnv.now+1000000000ull && gDcvs.darkParks()==0);
+    gDcvs.setDarkPark(true);
+    next=step(0,false,1000000ull);
+    CHECK(next>=gEnv.now+60000000000ull && gDcvs.darkParks()==1);
+    CHECK(gPower.acquire()==kIOReturnSuccess);
+    gPower.release();
+    next=step(0,true,1000000ull);
+    CHECK(gPower.phase()==A830PowerActive && next<gEnv.now+2000000000ull);
+    gDcvs.setDarkPark(false);
+    for(int i=0;i<100 && gPower.phase()!=A830PowerSlumber;++i)step(0,false,10000000ull);
+    CHECK(gPower.phase()==A830PowerSlumber);
+    next=step(0,false,1000000ull);
+    CHECK(next<=gEnv.now+1000000000ull && gDcvs.darkParks()==1);
+    gPower.setLiveSlumber(0);
+}
+#endif
+
 int main()
 {
     adreno830_profile_value=A830ProfileDesign;
@@ -509,7 +563,9 @@ int main()
     testP1Values();
     testFollowTable();
     testFollowHeld();
+    testDarkPolicy();
 #ifdef ADRENO830_MACOS
+    testDarkPark();
     testDcvsFloor();
     testIdleHook();
     testCeiling();

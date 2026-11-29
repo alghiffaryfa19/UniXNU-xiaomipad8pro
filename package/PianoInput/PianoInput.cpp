@@ -42,6 +42,7 @@
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <sys/sysctl.h>
@@ -76,6 +77,36 @@ struct Args {
 };
 Args gArgs;
 pianodisplay::Follow gDisplay;   // with piano-input-dark only
+// piano-dark-idle bit 3 (2026-11-29): the power-key poll's idle period while the display is dark (Buttons.h darkIdlePeriod: 100 ms). The
+// transitions run in the callback (a word and a wake-up of the poll thread's wait), so the lit report needs no thread turn.
+static_assert(kDarkIdlePollMs == pianodark::kPowerKeyMs, "Buttons.h and PianoDarkIdle.h agree");
+pianopower::DarkIdle gDarkIdle;
+uint32_t gInputDark;      // the dark branch in force
+uint32_t gInputKick;      // a wake-up asked since the poll thread last looked
+void inputDarkChanged(void *)
+{
+  switch (gDarkIdle.next()) {
+  case pianodark::Action::enter:
+    if (!gDarkIdle.enterBegin()) break;
+    __atomic_store_n(&gInputDark, 1u, __ATOMIC_RELEASE);
+    if (!gDarkIdle.enterEnd()) {
+      __atomic_store_n(&gInputDark, 0u, __ATOMIC_RELEASE);
+      gDarkIdle.leaveDone();
+      break;
+    }
+    gDarkIdle.did("dark: the power-key poll every %u ms while idle (lit %u ms)", kDarkIdlePollMs, gArgs.idle);
+    break;
+  case pianodark::Action::leave:
+    __atomic_store_n(&gInputDark, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gInputKick, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gInputKick);   // the sleep in progress ends: the next one is the lit period
+    gDarkIdle.leaveDone();
+    gDarkIdle.did("lit: the power-key poll every %u ms while idle", gArgs.idle);
+    break;
+  case pianodark::Action::none: break;
+  }
+  gDarkIdle.value(__atomic_load_n(&gInputDark, __ATOMIC_ACQUIRE) ? kDarkIdlePollMs : gArgs.idle);
+}
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
@@ -323,6 +354,7 @@ bool PianoInput::start(IOService *provider)
     setProperty("piano-input-stage", uint64_t(uint32_t(piano_input_stage)), 32);
     return true;   // stays attached and does nothing more
   }
+  gDarkIdle.start(pianodark::kSlotPowerKey, inputDarkChanged, nullptr);   // piano-dark-idle bit 3 (machdep.piano_dark_idle)
   if (gArgs.dark > gArgs.idle && gDisplay.start(nullptr, nullptr))
     note("piano-input-dark=%u: every %u ms while idle with the display off (NativeGopDisplay's messages)", gArgs.dark, gArgs.dark);
   stage(5, "poll thread");
@@ -511,7 +543,8 @@ void PianoInput::pollThread(void *self, wait_result_t)
       input->describe(elapsed / 1000);
       nextDescribe = nextDescribe < 60000 ? 60000 : nextDescribe + 300000;
     }
-    uint32_t period = darkPeriod(plan.next(input->fFilter, now), gArgs.dark > gArgs.idle && gDisplay.dark(), gArgs.dark);
+    const bool userDark = gArgs.dark > gArgs.idle && gDisplay.dark();
+    uint32_t period = darkIdlePeriod(plan.next(input->fFilter, now), userDark, gArgs.dark, __atomic_load_n(&gInputDark, __ATOMIC_ACQUIRE) != 0);
     if (__atomic_exchange_n(&gSimPending, 0u, __ATOMIC_ACQ_REL)) period = kPollMs;   // a simulated press armed: sample it soon
     pianoirq::WakeStats::Window w;
     if (wakes.due(now, &w)) {
@@ -520,7 +553,10 @@ void PianoInput::pollThread(void *self, wait_result_t)
       fastWakes = 0;
     }
     if (period == kPollMs) ++fastWakes;
-    IOSleep(period);
+    // the sleep (IOSleep before piano-dark-idle): a wake-up from the dark-idle callback ends it early
+    assert_wait_timeout((event_t)&gInputKick, THREAD_UNINT, period, kMillisecondScale);
+    if (__atomic_exchange_n(&gInputKick, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
+    else thread_block(THREAD_CONTINUE_NULL);
     wakes.count(pianoirq::Woke::timeout);
   }
 }

@@ -106,6 +106,15 @@ inline uint32_t darkPeriod(uint32_t period, bool dark, uint32_t darkMs)
   const uint32_t d = clampDark(darkMs);
   return d > period ? d : period;
 }
+// piano-dark-idle bit 3 (2026-11-29, include/PianoDarkIdle.h kPowerKeyMs): the idle period while the display-off mode holds, unless
+// piano-input-dark asked its own (userDark: that argument is in force and the display is dark). A key being busy keeps 10 ms either way.
+// A press is then seen when it lasts kDarkIdlePollMs + kDebounceMs + one 10 ms sample at worst (142 ms; 82 ms lit).
+constexpr uint32_t kDarkIdlePollMs = 100;
+inline uint32_t darkIdlePeriod(uint32_t period, bool userDark, uint32_t userDarkMs, bool darkIdle)
+{
+  if (userDark) return darkPeriod(period, true, userDarkMs);
+  return darkPeriod(period, darkIdle, kDarkIdlePollMs);
+}
 
 }  // namespace pianoinput
 #endif

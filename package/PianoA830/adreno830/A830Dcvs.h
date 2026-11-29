@@ -232,6 +232,11 @@ public:
     void park();                        /* a reset is coming: hold the lowest level and its bus from the next tick on */
     void setAcd(bool running);          /* ACD came up or went away (ceiling) */
 #ifdef ADRENO830_MACOS
+    /* UniXNU-piano (piano-dark-idle bit 1, A830Idle.h A830DarkParkDeadline): while on, a tick that finds the GPU slumbering with nothing
+     * pending sleeps up to A830DarkParkMs instead of its 1 s status look (a submission, a lit request or any other wake ends it). */
+    void setDarkPark(bool on) {__atomic_store_n(&darkPark_,on,__ATOMIC_RELEASE);}
+    bool darkPark() const {return __atomic_load_n(&darkPark_,__ATOMIC_ACQUIRE);}
+    uint32_t darkParks() const {return __atomic_load_n(&darkParks_,__ATOMIC_RELAXED);}
     /* UniXNU-piano: the external ceiling (adreno830_dcvs_set_ceiling) changed: apply it at the next tick, which this wakes. */
     void noteCeiling();
     uint8_t externalCeiling() const {return externalCeiling_;}
@@ -307,6 +312,10 @@ private:
     uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* gpu/fullopp1: a boost's cap and its end */
     uint32_t acFloorKhz_=0;               /* the external power + High Power floor in force, 0 none */
     uint32_t inputFloorKhz_=0;            /* the input floor in force (config, then machdep.piano_gpu_input_floor) */
+#ifdef ADRENO830_MACOS
+    bool darkPark_=false;                 /* UniXNU-piano (piano-dark-idle bit 1): park while slumbering (setDarkPark) */
+    uint32_t darkParks_=0;                /* ticks that parked */
+#endif
     uint64_t wakeUntil_=0,touchUntil_=0,lateUntil_=0,retryAt_=0;
     uint8_t lateLevel_=0;
     uint32_t lastBusyPermille_=0;
