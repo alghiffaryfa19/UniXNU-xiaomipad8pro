@@ -87,6 +87,10 @@ ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 nativ
 - `gScratch` allocated at start (the KC has no gap for a 128 KiB `__bss`).
 - Power (`RootPower.h`, opt-in): `native-ufs-suspend=1` puts the link into Hibern8 for a system sleep and undoes everything on any
   failure; `native-ufs-ahit=MS` the controller's auto-hibernate at run time. [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §12.
+- Auto-hibernate with error recovery (`RootRecover.h`, 2026-11-29; off by default): `machdep.native_ufs_ahit` (live timer, ms),
+  the auto-hibernate / UIC error rule at every poll, a link tier (Hibern8 exit) and a host reset (HCE, link start-up, power mode,
+  device init) behind a doorbell gate, the commands in flight rung again; `native-ufs-recover=N` / `machdep.native_ufs_recover`,
+  `_recover_test`, `_ah8_clk`, `_ahit_stats`. Host tests: `tests/RootRecover.cpp`. [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §12.10.
 - Read path speed (opt-in, all off by default): `native-ufs-perf=1` (per-second timing with `native-ufs-iolog`),
   `native-ufs-async=N` (read workers), `native-ufs-bounce=KiB` (up to 1 MiB per command), `native-ufs-maxio=KiB`,
   `native-ufs-nap=US`, `native-ufs-direct=1` (DMA into the client's pages), `native-ufs-fast=1`.

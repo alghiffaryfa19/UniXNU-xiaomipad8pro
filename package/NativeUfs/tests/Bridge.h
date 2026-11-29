@@ -125,6 +125,7 @@ static IOLock *gRecoverLock = nullptr;
 static uint64_t gTestAhitIdleUs = 0;
 static unsigned gTestIrqRestores = 0;
 static uintptr_t hostRecoverSelf () { return 1; }
+static bool hostRecoverCanBlock () { return true; }
 static void hostRecoverIrq (bool restore) { if (restore) ++gTestIrqRestores; }
 static void hostRecoverAhitChanged (uint64_t idleUs) { gTestAhitIdleUs = idleUs; }
 #include "../RootRecover.h"

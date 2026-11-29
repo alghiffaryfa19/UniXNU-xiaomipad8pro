@@ -5,6 +5,7 @@
 // device init, requeue; ufs-qcom's hooks around HCE and the link start-up); nothing is taken from their code. Included after
 // RootPower.h; shared with the host harness (tests/RootRecover.cpp), whose port supplies the MMIO, the clock, the locks and:
 //   uintptr_t hostRecoverSelf ()            the calling thread (one recovery runs at a time, its own commands pass the gate)
+//   bool hostRecoverCanBlock ()             the caller may sleep (a recovery sleeps; a caller that cannot fails as before)
 //   void hostRecoverIrq (bool restore)      the completion interrupt masked for a recovery, back after it (a fatal state forgiven)
 //   void hostRecoverAhitChanged (uint64_t)  the auto-hibernate idle time in us, 0 off (the CPU latency hold's linger follows it)
 //   IOLock *gRecoverLock                    the recovery's lock (its waiters sleep on it)
@@ -226,7 +227,7 @@ static bool hostRecoverCold (void)
   if (!idle || __atomic_load_n (&gOutstanding, __ATOMIC_RELAXED)) return false;
   return mach_absolute_time () - __atomic_load_n (&gRecover.idleSince, __ATOMIC_RELAXED) >= idle;
 }
-static void hostRecoverCompleted (const UfsSlot &slot, bool cold, uint64_t waited, uint64_t lastPoll, uint32_t remaining)
+static void hostRecoverCompleted (const UfsSlot &slot, uint32_t bytes, bool cold, uint64_t waited, uint64_t lastPoll, uint32_t remaining)
 {
   if (!hostRecoverArmed ()) return;
   // Non-FUA writes since the last SYNCHRONIZE CACHE (what a host reset's device init may lose): the line of a host reset says so.
@@ -234,6 +235,8 @@ static void hostRecoverCompleted (const UfsSlot &slot, bool cold, uint64_t waite
   else if (slot.ucd[0] == 1 && slot.ucd[16] == 0x35) __atomic_store_n (&gRecover.unsyncedWrites, uint64_t (0), __ATOMIC_RELAXED);
   if (!__atomic_load_n (&gRecover.idleTicks, __ATOMIC_RELAXED)) return;
   if (!remaining) __atomic_store_n (&gRecover.idleSince, lastPoll, __ATOMIC_RELAXED);
+  // The latency the exit adds: data commands of at most 16 KiB only (cold against warm of the same kind; 4 KiB reads dominate).
+  if (!bytes || bytes > 16384) return;
   if (cold) {
     recoverBump (gRecover.cold);
     recoverBump (gRecover.coldTicks, waited);
@@ -585,7 +588,7 @@ static bool hostRecoverRun (const char *reason, bool timedOut, uint32_t seen, un
 // was taken away), polled again (nothing was reset), or failed (the transport is quarantined).
 static UfsRecoverEnd hostRecoverJoin (const UfsSlot &slot, uint32_t seen, bool timedOut, uint64_t *deadline)
 {
-  if (gHostPanic || !hostRecoverArmed () || hostRecoverOwn ()) return UfsRecoverEnd::Fail;
+  if (gHostPanic || !hostRecoverArmed () || hostRecoverOwn () || !hostRecoverCanBlock ()) return UfsRecoverEnd::Fail;
   const uint32_t mine = gSlotEpoch[slot.index];
   IOLockLock (gRecoverLock);
   const uint32_t seq = gRecover.seq;
@@ -642,7 +645,7 @@ static void hostRecoverOpEnd (void)
 // A fault found before a command is built (hostIssue, hostClearUcd): recovered (or waited for), then the caller checks again.
 static bool hostRecoverFault (const UfsSlot &, const char *why)
 {
-  if (gHostPanic || !hostRecoverArmed () || hostRecoverOwn ()) return false;
+  if (gHostPanic || !hostRecoverArmed () || hostRecoverOwn () || !hostRecoverCanBlock ()) return false;
   IOLockLock (gRecoverLock);
   const uint32_t seq = gRecover.seq;
   IOLockUnlock (gRecoverLock);
