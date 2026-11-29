@@ -142,6 +142,51 @@ static void hevcCase() {
   CHECK(codec::normalize(over.data(), uint32_t(over.size()), narrow.data(), vtcontract::kMaxAuBytes, cfg, true) == 0);
 }
 
+// The kernel's native submit path, end to end: the VT host's staging walk (contract::normalize with the cap, which
+// prepends the parameter sets) feeding piano_video_native_submit's admission sequence (nativeAdmitted, then the
+// normalized walk). The c14t 4K boot ran with piano-video-au-4m=1, but the submit's walk kept the narrow default, so
+// the 1394590 B IDR that staging had accepted died at stage 70 (-22) and every later frame fell over with the session
+// dead. This is not only the parser: the same bytes the kernel submits are re-walked the way the kernel walks them.
+static void submitGate() {
+  piano_video_au_4m = 1;   // the arg on, as the c14t boots ran
+  CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytesWide);
+  {
+    const avcfixture::Stream stream(3840, 2160, 51);   // avc4k30-l51, the c14t stream's shape
+    codec::Config cfg;
+    CHECK(codec::parseAvc(stream.avcc.data(), uint32_t(stream.avcc.size()), cfg, true));   // the wide envelope parses 4K
+    const Bytes idr = stream.idr(0, 1400000);
+    const Bytes au = avcfixture::lengthPrefixed({stream.sps, stream.pps, idr});
+    CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
+    CHECK(codec::nativeAdmitted(cfg, true));   // the 4K wide admission the submit gate requires first
+    Bytes staging(vtcontract::kMaxAuBytesWide, 0xa5);
+    const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), staging.data(),
+                                            vtcontract::auCapBytes(), cfg, true);   // the staging walk, cap in force
+    CHECK(bytes == cfg.parameterBytes() + au.size());
+    codec::Picture picture;
+    CHECK(!codec::normalized(staging.data(), bytes, cfg, &picture));   // the c14t walk (narrow default): stage 70 -22
+    CHECK(codec::normalized(staging.data(), bytes, cfg, &picture, vtcontract::auCapBytes()) && picture.idr);
+  }
+  {
+    const hevcfixture::Fixture fixture(8, true, 1920, 1080, 120);
+    codec::Config cfg;
+    CHECK(codec::parseHevc(fixture.hvcc.data(), uint32_t(fixture.hvcc.size()), cfg));
+    const Bytes idr = fixture.slice(20, 2, 0, 0, 1400000);
+    Bytes au;
+    for (const auto &nal : {fixture.vps, fixture.sps, fixture.pps, idr}) hevcfixture::append(au, nal);
+    CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
+    CHECK(codec::nativeAdmitted(cfg, true));
+    Bytes staging(vtcontract::kMaxAuBytesWide, 0xa5);
+    const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), staging.data(),
+                                            vtcontract::auCapBytes(), cfg, true);
+    CHECK(bytes == cfg.parameterBytes() + au.size());
+    codec::Picture picture;
+    CHECK(!codec::normalized(staging.data(), bytes, cfg, &picture));
+    CHECK(codec::normalized(staging.data(), bytes, cfg, &picture, vtcontract::auCapBytes()) && picture.idr);
+  }
+  piano_video_au_4m = 0;
+  CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytes);
+}
+
 int main() {
   CHECK(piano_video_au_4m == 0 && vtcontract::auCapBytes() == vtcontract::kMaxAuBytes);   // the default is today's path
   piano_video_au_4m = 1;
@@ -149,6 +194,7 @@ int main() {
   piano_video_au_4m = 0;
   avcCase();
   hevcCase();
+  submitGate();
   if (failures) { std::printf("PianoVideo G16 au-4m host FAIL (%d failures)\n", failures); return 1; }
   std::printf("PianoVideo G16 au-4m host PASS (%d checks)\n", checks);
   return 0;
