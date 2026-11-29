@@ -381,6 +381,20 @@ is 1 in every native image). So a low battery gives macOS's notices but no sleep
 the console line marks a clamped value `(floor)`. The tablet itself still cuts off at the real empty point: watch the
 `battery:` line, not the menu bar, in long sessions.
 
+**Critical battery (2026-11-29, `piano-power-crit`; host-tested, not run on the tablet).** An orderly shutdown instead of the cut
+off (`CriticalBattery.h`, `tests/critical_host.cpp`; needs `piano-power-ps=1` for its readings). On battery, the raw charge at or
+below `piano-power-crit-pct` (3 %) or the lower pack's voltage at or below `piano-power-crit-mv` (3350 mV, the stock firmware's
+`qcom,shutdown-voltage`; its own cut-off is 3250 mV) for 60 s and at least three readings, the last one below, asks IOPMrootDomain
+for the shutdown (k27 0088 `"piano-critical-shutdown"`: powerd's shutdown first, the kernel's orderly halt
+`piano-power-crit-grace` = 60 s later). A reading in the band just above a limit (+2 %, +100 mV) neither counts nor resets; one
+clearly above, a missing or implausible reading, or external power resets; external power after the request cancels it while the
+kernel's halt is still in its grace. Never on external power. While a confirmation runs a CPU assertion holds the system awake, so
+the dark wake of the battery check (every `piano-power-crit-period` = 1800 s while asleep on battery, k27 0088 with
+`piano-sleep-sched=1`) does not sleep again before it decides. `piano-power-crit=0` off (default), `1` everything but the request
+(logged `WOULD ask`), `2` act. Live (root): `machdep.piano_power_crit`, `_pct` (0..20), `_mv` (0 or 3000..3700); read:
+`machdep.piano_power_crit_state`. RAM tests only, with `piano-power-crit-test=1`: `machdep.piano_power_crit_sim_pct` / `_sim_mv`
+(-1 off) replace the reading's values and `_sim_battery=1` takes external power as battery. Lines `crit: ...`.
+
 **powerd's percentage anchor (2026-11-15, CHGUI).** On one installed boot `pmset` showed 12 % for the whole boot while this node
 tracked 95 → 90 % and powerd's own charging flag, adapter fields and time estimate followed it; the next boot showed the correct
 percent. Inferred: powerd anchors the displayed percentage on what the node carried around discovery and never re-derives it, so
