@@ -187,8 +187,8 @@ static void testSleepWake()
   CHECK(on.ok && on.engines.ok && on.engines.rate.lockstep && on.engines.latchUs >= 0);
   size_t restart = before;
   while (restart < m.stores.size() && m.stores[restart].pa != ctlReg(0, kCtlSwReset)) ++restart;
-  CHECK(m.stores.size() >= restart + 12);
-  if (!on.ok || m.stores.size() < restart + 12) return;
+  CHECK(m.stores.size() >= restart + 13);
+  if (!on.ok || m.stores.size() < restart + 13) return;
   for (unsigned i = 1; i <= 2; ++i) {
     CHECK(m.stores[restart + 1 + 2 * (i - 1)].pa == intfReg(i, kIntfProgFetch));
     CHECK(m.stores[restart + 2 + 2 * (i - 1)].pa == intfReg(i, kIntfConfig));
@@ -197,10 +197,15 @@ static void testSleepWake()
   CHECK(m.stores[restart].pa == ctlReg(0, kCtlSwReset));
   CHECK(m.stores[restart + 5].pa == ctlReg(0, kCtlIntfActive) && m.stores[restart + 5].v == kIntfFlushDsi);
   CHECK(m.stores[restart + 6].pa == ctlReg(0, kCtlIntfMaster) && m.stores[restart + 6].v == kDsiIntfMaster);
-  CHECK(m.stores[restart + 7].pa == ctlReg(0, kCtlIntfFlush) && m.stores[restart + 8].pa == ctlReg(0, kCtlFlush));
-  CHECK(m.stores[restart + 9].pa == ctlReg(0, kCtlStart));
-  CHECK(m.stores[restart + 10].pa == intfReg(1, kIntfEn) && m.stores[restart + 11].pa == intfReg(2, kIntfEn));
-  CHECK(m.stores[restart + 11].ns - m.stores[restart + 10].ns < 1000 && m.desync == 0);
+  // the whole pixel path with the route (2026-11-29): DSC encoders 0+1, then INTF1+2, then pipes VIG0/VIG1, LM0/LM1 + CTL, DSC, INTF
+  CHECK(m.stores[restart + 7].pa == ctlReg(0, kCtlDscFlush) && m.stores[restart + 7].v == 0x3);
+  CHECK(m.stores[restart + 8].pa == ctlReg(0, kCtlIntfFlush) && m.stores[restart + 9].pa == ctlReg(0, kCtlFlush));
+  CHECK(m.stores[restart + 9].v == 0x804200c3u);
+  CHECK(m.stores[restart + 10].pa == ctlReg(0, kCtlStart));
+  CHECK(m.stores[restart + 11].pa == intfReg(1, kIntfEn) && m.stores[restart + 12].pa == intfReg(2, kIntfEn));
+  CHECK(m.stores[restart + 12].ns - m.stores[restart + 11].ns < 1000 && m.desync == 0);
+  CHECK(on.engines.latch.flush == 0x004200c3u && on.engines.latch.dscFlush == 0x3 && on.engines.latch.pipes == 0x3 &&
+        on.engines.latch.lms == 0x3 && on.engines.pixelUs >= 0 && m.lit());
   CHECK(m.intf[1].on && m.intf[2].on && m.intf[1].frames > f1 && m.intf[1].frames - f1 == m.intf[2].frames - f2);
   const model::Dcs *d11 = m.firstDcs(0x11, 0), *d29 = nullptr;
   for (const model::Dcs &x : m.dcs)
@@ -248,6 +253,144 @@ static void testSleepWake()
     CHECK(finishJob(busy, &done, flip.serial) && done == flip.serial);
   }
   CHECK(ok == 100 && m.desync == 0 && m.glitches == 0 && m.commandsInFrame == 0 && m.half[0].displayOn && clean(m));
+  CHECK(m.lit());   // every one of the 50 wakes latched the pixel path (each sleep's CTL reset dropped it)
+}
+
+// The M5 dark wake reproduced and repaired (private M5-WAKE.md): the stopped-engine wake's INTF-only flush leaves both mixers on their
+// black background (the model's pixel latch, dropped by CTL_SW_RESET); the full latch lights the panel, also when the hardware latches
+// the pipes / mixers / DSC only at the first frame start; a latch that never happens is a failed wake (no backlight on black).
+static model::Dpu wakeFixture()
+{
+  model::Dpu m;
+  m.blockDma = false;
+  for (unsigned i = 1; i <= 2; ++i) {
+    m.regs[intfReg(i, kIntfConfig)] = 0x80800000u;
+    m.intf[i].fetch = m.regs[intfReg(i, kIntfProgFetch)] = (2290 + i) * model::kHtotal;
+  }
+  m.sleepMs(3);
+  return m;
+}
+
+static void testWakeLatch()
+{
+  {   // the control: y12s / m5obs3 / m5ab1's flush, dark
+    model::Dpu m = wakeFixture();
+    Options legacy;
+    legacy.fullLatch = false;
+    LivePath p = readPath(m);
+    const Result off = panelOff(m, p, legacy);
+    CHECK(off.ok && off.enginesStopped && !m.lit());
+    const Result on = panelOn(m, p, legacy, off.enginesStopped, off.fetch);
+    CHECK(on.ok && on.engines.ok && on.engines.latch.flush == 0 && m.half[0].displayOn && !m.half[0].sleeping);
+    CHECK(!m.lit() && m.intf[1].on && m.intf[2].on);   // timing, DSI and an awake panel, and black pixels
+    // 36 later flips (the SSPP bits alone, as m5ab1's) do not light it
+    for (unsigned k = 0; k < 36; ++k) CHECK(m.wr(ctlReg(0, kCtlFlush), 0x3));
+    m.sleepMs(400);
+    CHECK(!m.lit());
+  }
+  {   // the change: lit, and the INTF-only off handoff stays as it was
+    model::Dpu m = wakeFixture();
+    LivePath p = readPath(m);
+    const Result off = panelOff(m, p, Options());
+    CHECK(off.ok && m.firstStore(ctlReg(0, kCtlFlush), kFlushIntf) >= 0 && m.storesTo(ctlReg(0, kCtlDscFlush)) == 0);
+    const Result on = panelOn(m, p, Options(), off.enginesStopped, off.fetch);
+    CHECK(on.ok && m.lit() && on.engines.pixelUs >= 0 && m.rd(ctlReg(0, kCtlFlush)) == 0 && clean(m));
+  }
+  {   // the pipes, mixers and DSC latch only at the first frame start: the wait after the enables covers it
+    model::Dpu m = wakeFixture();
+    m.pixelsAtFrame = true;
+    LivePath p = readPath(m);
+    const Result off = panelOff(m, p, Options());
+    const Result on = panelOn(m, p, Options(), off.enginesStopped, off.fetch);
+    CHECK(off.ok && on.ok && m.lit() && on.engines.pixelUs >= 0 && on.engines.rate.lockstep);
+  }
+  {   // never latched: a failed wake with the scan-out running (the caller keeps the backlight off and reports the fault)
+    model::Dpu m = wakeFixture();
+    m.pixelBitsStuck = true;
+    LivePath p = readPath(m);
+    const Result off = panelOff(m, p, Options());
+    const Result on = panelOn(m, p, Options(), off.enginesStopped, off.fetch);
+    CHECK(off.ok && !on.ok && on.step == 4 && !on.scanoutRestored && on.engines.pixelUs < 0 && !m.lit());
+    CHECK(std::strstr(on.why, "pixel path") != nullptr);
+  }
+  {   // the mask from the live CTL: nothing without a mixer; an unreadable word adds nothing
+    model::Dpu m = wakeFixture();
+    PixelLatch x = pixelLatch(m, 0);
+    CHECK(x.flush == 0x004200c3u && x.dscFlush == 3 && x.pipes == 3 && x.lms == 3);
+    m.regs[ctlReg(0, kCtlDscActive)] = 0;
+    x = pixelLatch(m, 0);
+    CHECK(x.flush == 0x000200c3u && x.dscFlush == 0);
+    m.regs[ctlReg(0, kCtlLayerActive)] = 0;
+    CHECK(pixelLatch(m, 0).flush == 0 && pixelLatch(m, kCtlCount).flush == 0);
+    m.regs[ctlReg(0, kCtlLayerActive)] = 1;
+    m.regs[ctlReg(0, kCtlPipeActive)] = UINT32_MAX;
+    CHECK(pixelLatch(m, 0).flush == 0);
+  }
+  // the guard: CTL_DSC_FLUSH only for the panel CTL, never zero
+  CHECK(storeAllowed(ctlReg(0, kCtlDscFlush), 3, false, 0) && !storeAllowed(ctlReg(0, kCtlDscFlush), 3) &&
+        !storeAllowed(ctlReg(0, kCtlDscFlush), 0, false, 0) && !storeAllowed(ctlReg(0, kCtlDscFlush), 0x100, false, 0));
+  CHECK(storeAllowed(dsiReg(0, kDsiRdbkCtrl), 1, false, 0) && !storeAllowed(dsiReg(0, kDsiRdbkCtrl), 1) &&
+        !storeAllowed(dsiReg(1, kDsiRdbkCtrl), 2, false, 0));
+}
+
+// The panel's own answer at the wake (observation, bit 2): asleep before 0x11, awake and on after 0x29; a read that never finishes is
+// taken back by the stopped hosts' reset and the wake goes on.
+static void testPowerRead()
+{
+  {
+    model::Dpu m = wakeFixture();
+    Options o;
+    o.powerRead = true;
+    LivePath p = readPath(m);
+    const Result off = panelOff(m, p, o);
+    const Result on = panelOn(m, p, o, off.enginesStopped, off.fetch);
+    CHECK(on.ok && m.lit() && m.reads == 2);
+    CHECK(on.power[0].attempted && on.power[0].ok && on.power[0].type == 0x21 && on.power[0].mode == 0x08);
+    CHECK(on.power[1].attempted && on.power[1].ok && on.power[1].mode == 0x9c);
+    CHECK(m.firstStore(dsiReg(0, kDsiRdbkCtrl), 1) >= 0 && m.storesTo(dsiReg(1, kDsiRdbkCtrl)) == 0 && clean(m));
+    // only DSI0 sent the reads: DSI1's FIFO and words untouched by them
+    unsigned d1 = 0;
+    for (const model::Store &st : m.stores) d1 += st.pa == dsiReg(1, kDsiTrigDma);
+    CHECK(d1 == 4);   // 0x28 0x10 0x11 0x29 only
+    // a wake without the bit reads nothing
+    const Result off2 = panelOff(m, p, Options());
+    const Result on2 = panelOn(m, p, Options(), off2.enginesStopped, off2.fetch);
+    CHECK(on2.ok && !on2.power[0].attempted && !on2.power[1].attempted && m.reads == 2);
+  }
+  {
+    model::Dpu m = wakeFixture();
+    m.readHang = true;
+    Options o;
+    o.powerRead = true;
+    LivePath p = readPath(m);
+    const Result off = panelOff(m, p, o);
+    const Result on = panelOn(m, p, o, off.enginesStopped, off.fetch);
+    CHECK(on.power[0].hung && !on.power[0].ok && on.power[1].hung);
+    CHECK(on.ok && m.lit() && m.glitches == 0 && clean(m));
+  }
+}
+
+// bit 3: the display-on command once more in video mode, in the front porch, after the restart
+static void testVideoDisplayOn()
+{
+  model::Dpu m = wakeFixture();
+  Options o;
+  o.videoDisplayOn = true;
+  LivePath p = readPath(m);
+  const Result off = panelOff(m, p, o);
+  const size_t dcsBefore = m.dcs.size();
+  const Result on = panelOn(m, p, o, off.enginesStopped, off.fetch);
+  CHECK(on.ok && on.videoDisplayOn.ok && on.videoDisplayOn.waitedBlanking && m.lit());
+  CHECK(m.dcs.size() == dcsBefore + 6 && m.dcs.back().command == 0x29 && m.commandsInFrame == 0 && clean(m));
+}
+
+// The display-off gate: the live switch, piano-dark-idle's display bit, and a rate the stop's waits cover.
+static void testSleepGate()
+{
+  CHECK(panelSleepDecline(0, 1, 120) != nullptr && panelSleepDecline(1, 0, 120) != nullptr);
+  CHECK(panelSleepDecline(1, 1, 10) != nullptr && panelSleepDecline(1, 1, 20) != nullptr);
+  CHECK(panelSleepDecline(1, 1, 120) == nullptr && panelSleepDecline(1, 1, 60) == nullptr && panelSleepDecline(1, 1, 30) == nullptr);
+  CHECK(panelSleepDecline(15, 15, 0) == nullptr && panelSleepDecline(14, 15, 120) != nullptr);
 }
 
 static void testZeroCounterReadback()
@@ -1033,6 +1176,10 @@ int main()
   testSleepReplyTimeout();
   testFailures();
   testBacklightOnlyAndSupersededWake();
+  testWakeLatch();
+  testPowerRead();
+  testVideoDisplayOn();
+  testSleepGate();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

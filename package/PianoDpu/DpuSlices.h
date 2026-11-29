@@ -13,8 +13,9 @@
 //
 // The store guard (storeAllowed) is the whole list of registers the three slices write: CTL flush words, INTF1/INTF2's timing
 // engine enable, fetch configuration, porch timing and counter enable, the DSPPs' PCC, the DSI controllers' command-DMA words,
-// video TOTAL, timing shadow words, the panel transaction's DSI host reset and local clock control, and the DPU's INTF underrun
-// status (write-one-to-clear, those two bits only). Never TLMM (so
+// video TOTAL, timing shadow words, the panel transaction's DSI host reset, local clock control and the read reply clear, the wake
+// latch's CTL_DSC_FLUSH (with a panel CTL only), and the DPU's INTF underrun status (write-one-to-clear, those two bits only). Never
+// TLMM (so
 // never the panel's reset gpio98 or the supply enables gpio117/118 that switch the KTZ8866's AVDD/AVEE), never the backlight's I2C,
 // the display clocks, the DSI PHYs, VBIF, REGDMA, the SSPPs, the LMs, the DSC or the SMMU.
 #pragma once
@@ -33,6 +34,11 @@ constexpr uint32_t kUnderrunBits = (1u << kIntrIntfUnderrun[1]) | (1u << kIntrIn
 // CTL_DSPP_n_FLUSH (bit 4 = PCC). The hardware clears a bit when its registers latched, at the next frame start in video mode.
 constexpr uint32_t kDsiIntfMaster = 1u << 1, kDsiIntfSlave = 1u << 2, kIntfFlushDsi = kDsiIntfMaster | kDsiIntfSlave;
 constexpr uint32_t kFlushIntf = 1u << 31, kFlushDspp = 1u << 29, kDsppFlushPcc = 1u << 4;
+// The rest of the pixel path's latch (msm dpu_hw_ctl.c trigger_flush_v1 and update_pending_flush_mixer / _dsc_v1, which every enable
+// commit sets): CTL_FLUSH_MASK_CTL (bit 17) with each active LM's bit (DpuHw.h kLmFlushBit), the SSPP bits of the active pipes
+// (kPipes[].flushBit) and DSC (bit 22, the encoders named in CTL_DSC_FLUSH). After a CTL_SW_RESET only a flush of these re-arms the
+// mixers' blend stages, the pipes and the DSC encoders (docs/drivers/dpu-m5-analysis.md, "2026-11-29 wake latch").
+constexpr uint32_t kFlushCtlMask = 1u << 17, kFlushDsc = 1u << 22;
 // INTF (msm dpu_hw_intf.c): INTF_STATUS bit 0 = the timing engine runs (get_status, core >= 5); INTF_CONFIG bit 31 = programmable
 // fetch on (setup_prg_fetch); INTF_FRAME_LINE_COUNT_EN = 3 turns both counters on (setup_timing_engine writes 3).
 constexpr uint32_t kIntfStatusOn = 1u, kIntfConfigProgFetch = 1u << 31, kCountersOn = 3u;
@@ -57,6 +63,9 @@ constexpr uint32_t kDsiSwReset = 0x118;   // dsi.xml RESET 0x114, with the 6G re
 constexpr uint32_t kDsiResetClocks = 0x23f | (1u << 8) | (1u << 11) | (1u << 21);
 constexpr uint32_t kDsiCmdDmaCtrl = 0x03c, kDsiDmaLength = 0x04c, kDsiAckErr = 0x068, kDsiTrigCtrl = 0x084, kDsiTrigDma = 0x090,
                    kDsiTpgCtrl = 0x15c, kDsiTpgFifo = 0x17c, kDsiDmaCtrl1 = 0x390, kDsiShadow[3] = {0x1e4, 0x1e8, 0x1ec};
+// The read path of a DCS read (msm dsi.xml RDBK 0x068 array and RDBK_DATA_CTRL 0x1d0, +4 here; dsi_host.c msm_dsi_host_cmd_rx: CLR, then
+// the read with the BTA flag, the reply in RDBK_DATA0 big-endian: data type, value, 0, ECC).
+constexpr uint32_t kDsiRdbkData0 = 0x06c, kDsiRdbkCtrl = 0x1d4;
 
 // ------------------------------------------------------------------------------------------------------------ the guard
 inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int panelCtl = -1)
@@ -68,6 +77,7 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int p
     if (pa == ctlReg(c, kCtlSwReset) || pa == ctlReg(c, kCtlStart)) return v == 1;
     if (pa == ctlReg(c, kCtlIntfActive)) return v == kIntfFlushDsi || v == kDsiIntfSlave;
     if (pa == ctlReg(c, kCtlIntfMaster)) return v == kDsiIntfMaster || v == 0;
+    if (pa == ctlReg(c, kCtlDscFlush)) return v && v <= 0xffu;   // the wake latch: the encoders CTL_DSC_ACTIVE names
   }
   for (unsigned c = 0; c < kCtlCount; ++c)
     if (pa == ctlReg(c, kCtlFlush) || pa == ctlReg(c, kCtlIntfFlush) || (pa >= ctlReg(c, kCtlDspp0Flush) && pa < ctlReg(c, kCtlDspp0Flush + 16)))
@@ -89,6 +99,7 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int p
     if (panelCtl >= 0 && unsigned(panelCtl) < kCtlCount) {
       if (pa == dsiReg(l, kDsiSwReset)) return v <= 1;
       if (pa == dsiReg(l, kDsiClkCtrl)) return true;
+      if (pa == dsiReg(l, kDsiRdbkCtrl)) return v <= 1;   // the power-mode read's reply clear
     }
     const uint32_t at[] = {kDsiCtrl, kDsiTotal, kDsiCmdDmaCtrl, kDsiDmaLength, kDsiTrigDma, kDsiIntrCtrl, kDsiTpgCtrl, kDsiTpgFifo,
                            kDsiDmaCtrl1, kDsiShadow[0], kDsiShadow[1], kDsiShadow[2]};
@@ -316,6 +327,33 @@ int32_t waitFlush(Io &io, unsigned ctl, uint32_t mask, uint32_t timeoutUs, const
     }
     poll.pause(io, 1000, true, {pa, flush});
   }
+}
+
+// The pixel path a CTL drives, as its flush word must name it after a CTL_SW_RESET (msm's enable commit): the SSPP bits of the pipes
+// CTL_PIPE_ACTIVE / CTL_FETCH_ACTIVE name, CTL_FLUSH_MASK_CTL with each LM of CTL_LAYER_ACTIVE, and DSC bit 22 with dscFlush =
+// CTL_DSC_ACTIVE's encoders. Loads only. Without an active LM nothing is added (a CTL that blends nothing has no stage to latch).
+struct PixelLatch {
+  uint32_t flush = 0;      // CTL_FLUSH bits besides INTF's
+  uint32_t dscFlush = 0;   // CTL_DSC_FLUSH
+  unsigned pipes = 0, lms = 0;
+};
+template <class Io>
+PixelLatch pixelLatch(Io &io, unsigned ctl)
+{
+  PixelLatch x;
+  if (ctl >= kCtlCount) return x;
+  const uint32_t pipeActive = io.rd(ctlReg(ctl, kCtlPipeActive)), fetchActive = io.rd(ctlReg(ctl, kCtlFetchActive));
+  const uint32_t layers = io.rd(ctlReg(ctl, kCtlLayerActive)), dsc = io.rd(ctlReg(ctl, kCtlDscActive));
+  if (pipeActive == UINT32_MAX || fetchActive == UINT32_MAX || layers == UINT32_MAX || dsc == UINT32_MAX) return x;
+  x.lms = layers & 0xffu;
+  if (!x.lms) return x;
+  x.pipes = pipeBits(pipeActive) | pipeBits(fetchActive);
+  x.flush = flipFlushMask(x.pipes) | kFlushCtlMask;
+  for (unsigned lm = 0; lm < 8; ++lm)
+    if ((x.lms >> lm) & 1u) x.flush |= 1u << kLmFlushBit[lm];
+  x.dscFlush = dsc & 0xffu;
+  if (x.dscFlush) x.flush |= kFlushDsc;
+  return x;
 }
 
 // Request both counter enables when the boot stages left them clear (INTF_FRAME_LINE_COUNT_EN = 3, as in msm).

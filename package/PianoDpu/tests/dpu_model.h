@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // A timed register model of piano's panel path for the B1c/B1d/B1e host tests (dpu_refresh_host.cpp, dpu_pcc_host.cpp,
 // dpu_panel_host.cpp): the Io of DpuSlices.h over simulated time. What it models, from the facts in DpuHw.h / DpuSlices.h:
 //   - INTF1/INTF2 timing engines: frame length and line time at a fixed pixel clock, frame and line counters, INTF_STATUS;
@@ -39,6 +39,11 @@ struct Dcs {
   bool lowPower;
   uint8_t parameter;
 };
+struct LongPacket {
+  uint64_t ns;
+  unsigned link;
+  std::vector<uint8_t> bytes;   // the payload: a DCS long write's command + parameters, or the PPS's 128 bytes
+};
 
 struct Dpu {
   // ---- configuration (set before use)
@@ -50,6 +55,8 @@ struct Dpu {
   bool engineStuck[2] = {false, false}; // EN = 0 does not stop INTF1 / INTF2
   bool engineDead[2] = {false, false};  // EN = 1 does not start it
   bool flushStuck = false;              // CTL_FLUSH never latches
+  unsigned timingFlushDelay = 0;       // skip this many master edges before the timing CTL latch
+  unsigned dsiTimingDelay[2] = {};     // skip this many local edges before each DSI timing latch
   bool modeWrites = false;              // M3's extra INTF timing registers are writable
   uint64_t dropStore = 0;               // an accepted store whose hardware read-back does not change
   uint32_t dropValue = 0;
@@ -64,12 +71,22 @@ struct Dpu {
   unsigned lateDmas = 0;               // delay this many DMA completions past a short front porch
   bool countEnableIgnored[2] = {false, false};   // COUNT_EN writes do not change the readback or live counters
   bool ctlResetStuck = false;
+  // The M5 dark wake (private M5-WAKE.md): a CTL_SW_RESET drops the latched pixel path (the mixers' blend stages, the pipes, DSC);
+  // only a flush with CTL_FLUSH_MASK_CTL, the active LMs' and pipes' bits and DSC (with CTL_DSC_FLUSH) latches it again. Until then
+  // both mixers send their black background: lit() is false although timing, DSI and the panel run.
+  bool resetClearsPixels = true;
+  bool pixelsAtFrame = false;           // the non-INTF bits latch only at a frame start (not at a stopped CTL's START)
+  bool pixelBitsStuck = false;          // the non-INTF bits never latch
+  bool readHang = false;                // a DCS read (BTA) never finishes
+  unsigned hangLongAt[2] = {0, 0};      // hang this link's DMA on its Nth long packet (0: never; the wake replay's fault injection)
+  unsigned longsSeen[2] = {0, 0};
   // ---- state
   uint64_t ns = 0;
   std::map<uint64_t, uint32_t> regs;
   std::vector<Store> stores;
   std::vector<uint64_t> refused;
   std::vector<Dcs> dcs;
+  std::vector<LongPacket> longWrites, ppsPackets;   // DCS long writes (0x39) and PPS packets (0x0A) the panel took
   std::vector<size_t> bandwidthVotes; // store log position when the request completed
   unsigned glitches = 0, midFrameTotal = 0, commandsInFrame = 0, desync = 0, irqDepth = 0;
   struct Intf {
@@ -89,7 +106,9 @@ struct Dpu {
     uint64_t dmaAt = 0;
     uint32_t intr = 0x00000002;   // the DMA done enable bit on, status clear
   } dsi[2];
-  uint32_t ctlFlush = 0, ctlIntfFlush = 0, dsppFlush[4] = {0, 0, 0, 0};
+  uint32_t ctlFlush = 0, ctlIntfFlush = 0, dsppFlush[4] = {0, 0, 0, 0}, ctlDscFlush = 0;
+  bool pixelsLatched = true;
+  unsigned maxReturn = 0, reads = 0;
   uint32_t latchedMaster = kDsiIntfMaster;
   uint64_t ctlResetDoneNs = 0;
   uint32_t pccShadow[4][13] = {}, pccActive[4][13] = {};
@@ -111,6 +130,9 @@ struct Dpu {
     regs[ctlReg(0, kCtlIntfActive)] = 0x6;
     regs[ctlReg(0, kCtlIntfMaster)] = 0x2;
     regs[ctlReg(0, kCtlLayerActive)] = 0x3;
+    regs[ctlReg(0, kCtlPipeActive)] = 0x30000;    // VIG0 + VIG1 (fetch_tbl bits 16/17), as m5ab1's snapshot
+    regs[ctlReg(0, kCtlFetchActive)] = 0x30000;
+    regs[ctlReg(0, kCtlDscActive)] = 0x3;
     for (unsigned i = 1; i <= 2; ++i) {
       regs[intfReg(i, kIntfEn)] = 1;
       regs[intfReg(i, kIntfHsyncCtl)] = kHtotal << 16 | 16;
@@ -134,9 +156,43 @@ struct Dpu {
   {
     return intf[i].on ? uint32_t((ns - intf[i].start) * kHtotal / (intf[i].htotal * kLineNs)) : 0;
   }
-  void latchCtl()
+  uint32_t pixelBits() const
+  {
+    const uint32_t lms = regs.count(ctlReg(0, kCtlLayerActive)) ? regs.at(ctlReg(0, kCtlLayerActive)) & 0xffu : 0;
+    uint32_t m = lms ? kFlushCtlMask : 0;
+    for (unsigned lm = 0; lm < 8; ++lm)
+      if ((lms >> lm) & 1u) m |= 1u << kLmFlushBit[lm];
+    const auto pipes = regs.find(ctlReg(0, kCtlPipeActive));
+    if (pipes != regs.end()) m |= flipFlushMask(pipeBits(pipes->second));
+    const auto dsc = regs.find(ctlReg(0, kCtlDscActive));
+    if (dsc != regs.end() && dsc->second) m |= kFlushDsc;
+    return m;
+  }
+  bool lit() const
+  {
+    return pixelsLatched && intf[1].on && intf[2].on && half[0].displayOn && half[1].displayOn && !half[0].sleeping && !half[1].sleeping;
+  }
+  void latchCtl(bool atStart = false)
   {
     if (!ctlFlush || flushStuck) return;
+    const uint32_t others = ctlFlush & ~kFlushIntf;
+    if (others && (pixelBitsStuck || (atStart && pixelsAtFrame))) {   // INTF's bit alone this time
+      const uint32_t keep = others, keepDsc = ctlDscFlush;
+      ctlFlush &= kFlushIntf;
+      if (ctlFlush) latchCtl(atStart);
+      ctlFlush = keep;
+      ctlDscFlush = keepDsc;
+      return;
+    }
+    const uint32_t need = pixelBits();
+    const auto dsc = regs.find(ctlReg(0, kCtlDscActive));
+    const uint32_t dscActive = dsc == regs.end() ? 0 : dsc->second & 0xffu;
+    if (need && (ctlFlush & need) == need && (!(need & kFlushDsc) || ctlDscFlush == dscActive)) pixelsLatched = true;
+    ctlDscFlush = 0;
+    if ((ctlFlush & kFlushIntf) && timingFlushDelay) {
+      --timingFlushDelay;
+      return;
+    }
     bool timingChanged = false;
     if (ctlFlush & kFlushIntf)
       for (unsigned i = 1; i <= 2; ++i)
@@ -212,7 +268,9 @@ struct Dpu {
         if (!started[i]) continue;
         intf[i].cur = intf[i].period;
         Dsi &d = dsi[i - 1];
-        if (d.armed) {
+        if (d.armed && dsiTimingDelay[i - 1]) {
+          --dsiTimingDelay[i - 1];
+        } else if (d.armed) {
           d.total = d.shadow;
           d.armed = false;
         }
@@ -239,6 +297,36 @@ struct Dpu {
   {
     Dsi &d = dsi[l];
     d.dmaPending = false;
+    // A long packet (0x39 DCS long write, 0x0A the DSC PPS): the header word's word count (little-endian bits 15:0,
+    // msm dsi_cmd_dma_add / the boot loader's descriptor), then the payload little-endian. DMA_LENGTH is the FIFO
+    // fetch amount (word-padded); the wire payload is the count the header carries. The panel halves follow the
+    // page/rate writes like the short ones; the PPS is recorded.
+    if (d.fifo.size()) {
+      const uint8_t type = uint8_t((d.fifo[0] >> 16) & 0x3fu);
+      if (type == 0x39 || type == 0x0a) {
+        const unsigned payloadBytes = d.fifo[0] & 0xffffu;
+        const unsigned words = 1 + (payloadBytes + 3) / 4;
+        LongPacket p{ns, l, {}};
+        for (unsigned index = 1; index < words && index < d.fifo.size() && p.bytes.size() < payloadBytes; ++index)
+          for (unsigned shift = 0; shift < 32 && p.bytes.size() < payloadBytes; shift += 8)
+            p.bytes.push_back(uint8_t(d.fifo[index] >> shift));
+        Half &h = half[l];
+        const bool lp = (regs[dsiReg(l, kDsiCmdDmaCtrl)] & kDmaLowPowerFact) != 0;
+        if (type == 0x39) {
+          longWrites.push_back(p);
+          dcs.push_back({ns, l, p.bytes.empty() ? uint8_t(0) : p.bytes[0], lp, p.bytes.size() > 1 ? p.bytes[1] : uint8_t(0)});
+          for (unsigned i = 0; i + 1 < p.bytes.size(); i += 2) {   // the page/rate writes are single-parameter
+            const uint8_t command = p.bytes[i], parameter = p.bytes[i + 1];
+            if (command == 0xff) { h.page = parameter; h.unlocked = false; }
+            if (command == 0xfb && parameter == 1) h.unlocked = true;
+            if (h.page == 0x10 && h.unlocked && command == 0xb2) h.b2 = parameter;
+            if (h.page == 0x10 && h.unlocked && command == 0xb3) h.b3 = parameter;
+          }
+        } else {
+          ppsPackets.push_back(p);
+        }
+      }
+    }
     const unsigned words = regs[dsiReg(l, kDsiDmaLength)] / 4;
     for (unsigned index = 0; index < words && index < d.fifo.size(); ++index) {
       const uint32_t w = d.fifo[index];
@@ -252,6 +340,12 @@ struct Dpu {
         if (command == 0x29) h.displayOn = true;
         if (command == 0x10) h.sleeping = true;
         if (command == 0x11) h.sleeping = false;
+      }
+      if (type == 0x37) maxReturn = (w & 0xffffu);
+      if (type == 0x06 && (w & (1u << 29)) && command == 0x0a && maxReturn) {   // DCS get_power_mode, answered on this link
+        ++reads;
+        const uint8_t mode = uint8_t(0x08u | (h.sleeping ? 0u : 0x90u) | (h.displayOn ? 0x04u : 0u));
+        regs[dsiReg(l, kDsiRdbkData0)] = 0x21u << 24 | uint32_t(mode) << 16 | 0x1cu;
       }
       if (type == 0x15) {
         dcs.push_back({ns, l, command, lp, parameter});
@@ -275,7 +369,18 @@ struct Dpu {
     const uint32_t ctrl = regs[dsiReg(l, kDsiCtrl)], tpg = regs[dsiReg(l, kDsiTpgCtrl)], dma = regs[dsiReg(l, kDsiCmdDmaCtrl)];
     if (!(ctrl & 1u) || !(ctrl & 4u) || tpg != 0x30006u || !(dma & (1u << 28)) || !regs[dsiReg(l, kDsiDmaLength)] || d.fifo.empty())
       return;   // not a FIFO transfer the engine takes: nothing happens
+    const uint8_t firstType = uint8_t((d.fifo[0] >> 16) & 0x3fu);
+    if ((firstType == 0x39 || firstType == 0x0a) && hangLongAt[l] && ++longsSeen[l] >= hangLongAt[l]) {
+      d.dmaPending = true;   // the fault injection: this long packet never finishes
+      d.dmaAt = UINT64_MAX;
+      return;
+    }
     if (dmaBudget[l] == 0) dmaHang[l] = true;
+    if (readHang && (d.fifo[0] & (1u << 29))) {   // the BTA never comes back
+      d.dmaPending = true;
+      d.dmaAt = UINT64_MAX;
+      return;
+    }
     if (dmaBudget[l] > 0) --dmaBudget[l];
     if (dmaHang[l] || d.videoStuck) {   // the engine took it and cannot finish without a reset
       d.dmaPending = true;
@@ -313,6 +418,7 @@ struct Dpu {
     }
     if (pa == ctlReg(0, kCtlFlush)) return ctlFlush;
     if (pa == ctlReg(0, kCtlIntfFlush)) return ctlIntfFlush;
+    if (pa == ctlReg(0, kCtlDscFlush)) return ctlDscFlush;
     if (pa == ctlReg(0, kCtlSwReset)) return ns < ctlResetDoneNs ? 1 : 0;
     for (unsigned d = 0; d < 4; ++d) {
       if (pa == ctlReg(0, kCtlDspp0Flush + 4 * d)) return dsppFlush[d];
@@ -384,6 +490,7 @@ struct Dpu {
     }
     if (pa == ctlReg(0, kCtlSwReset)) {
       if (intf[1].on || intf[2].on || ctlFlush) ++glitches;
+      if (resetClearsPixels) pixelsLatched = false;
       ctlResetDoneNs = ctlResetStuck ? UINT64_MAX : ns + 30000;
       return true;
     }
@@ -392,7 +499,7 @@ struct Dpu {
       ctlResetDoneNs = 0;
       const uint32_t active = regs[ctlReg(0, kCtlIntfActive)];
       latchedMaster = regs[ctlReg(0, kCtlIntfMaster)];
-      latchCtl();
+      latchCtl(true);
       if (active == kDsiIntfSlave && !latchedMaster && regs[intfReg(2, kIntfEn)]) {
         intf[2].on = true;
         intf[2].start = ns;
@@ -405,6 +512,10 @@ struct Dpu {
     }
     if (pa == ctlReg(0, kCtlIntfFlush)) {
       ctlIntfFlush = v;
+      return true;
+    }
+    if (pa == ctlReg(0, kCtlDscFlush)) {
+      ctlDscFlush = v;
       return true;
     }
     for (unsigned d = 0; d < 4; ++d) {
@@ -459,6 +570,7 @@ struct Dpu {
         d.intr = (d.intr & ~(v & 1u)) | (v & ~1u);
         return true;
       }
+      if (pa == dsiReg(l, kDsiRdbkCtrl) && (v & 1u)) regs[dsiReg(l, kDsiRdbkData0)] = 0;
       if (pa == dsiReg(l, kDsiTpgFifo)) {
         if (regs[dsiReg(l, kDsiTpgCtrl)] == 0x30006u) d.fifo.push_back(v);
         return true;
@@ -477,6 +589,24 @@ struct Dpu {
   }
   void delayUs(uint32_t us) { tick(uint64_t(us) * 1000); }
   void sleepMs(uint32_t ms) { tick(uint64_t(ms) * 1000000); }
+  // K11 #6: the slices' Io::waitEdge — one wait of the vsync (the next INTF1 frame start) within us. True: the model
+  // reached the edge (the frame counter moved); false: the budget ran out first (or no engine runs): the caller's spin.
+  bool waitEdge(uint32_t us)
+  {
+    if (!intf[1].on) {
+      tick(uint64_t(us) * 1000);
+      return false;
+    }
+    const uint64_t budget = ns + uint64_t(us) * 1000;
+    uint64_t edge = intf[1].start + frameNs(1);
+    while (edge <= ns) edge += frameNs(1);
+    if (edge > budget) {
+      tick(budget - ns);
+      return false;
+    }
+    advanceTo(edge);
+    return true;
+  }
   uint64_t pollDeadline(uint32_t us) const { return ns + uint64_t(us) * 1000; }
   void pollWait(uint64_t deadline, bool) { if (deadline > ns) tick(deadline - ns); }
   uint32_t modeUnderruns() { return (rd(kMdp + kTopIntrStatus) & kUnderrunBits) | irqUnderruns; }

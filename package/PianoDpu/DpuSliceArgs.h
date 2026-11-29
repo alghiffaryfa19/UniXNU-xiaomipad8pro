@@ -20,7 +20,8 @@ struct SliceArgs {
   bool pccTest = false;
   int32_t pccTestMilli[3] = {1000, 1000, 1000};
   unsigned panel = 0, panelEngines = 1, panelHs = 0, panelTest = 0;
-  bool panelTrace = false, panelVideoOnly = false;
+  bool panelTrace = false, panelVideoOnly = true;
+  unsigned panelMode = 1;   // piano-dpu-panel-mode: machdep.piano_dpu_panel's boot value (DpuSlices.cpp)
   unsigned ahbVote = 0;   // piano-dpu-ahb-vote: 1 = the gate's Linux rule for GCC's display AHB (DpuAhbVote.h)
   idle::Settings idle;    // piano-dpu-idle-refresh and its parameters (DpuIdle.h); the sysctls change them live
 
@@ -70,7 +71,10 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   const unsigned panelArg = argNumber("piano-dpu-panel", 0, 0, UINT32_MAX);
   args.panel = panelArg != 0;
   args.panelTrace = panelArg == 1;
-  args.panelVideoOnly = argNumber("piano-dpu-panel-video-only", 0, 0, UINT32_MAX) == 1;
+  // m5ab1 closed the host contention of a CMD_MODE_EN left on after the stopped-host wake: video-only is the default since 2026-11-29
+  // (=0 restores the combined mode of m5obs3).
+  args.panelVideoOnly = argNumber("piano-dpu-panel-video-only", 1, 0, UINT32_MAX) == 1;
+  args.panelMode = argNumber("piano-dpu-panel-mode", 1, 0, 15);
   args.ahbVote = argNumber("piano-dpu-ahb-vote", (args.nightShift || args.modesEnabled() || args.panel) && args.level >= 2 ? 1 : 0, 0, 2);
   args.pccEncode = argNumber("piano-dpu-pcc-encode", 1, 0, 1);
   args.pccNegative = argNumber("piano-dpu-pcc-negative", 0, 0, 1);

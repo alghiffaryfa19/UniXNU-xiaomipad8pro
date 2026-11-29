@@ -8,6 +8,9 @@
 // On: with both INTFs stopped, reset both DSI hosts to clear the old video FSM, send DCS sleep-out (0x11), 120 ms, display-on
 // (0x29), 10 ms in command mode, then restore video. Restore fetch and the bonded route, latch the shared CTL flush, then start
 // both INTFs and verify lockstep. The caller re-applies PCC and lights the backlight.
+// 2026-11-29 (fullLatch): a restart after a CTL_SW_RESET flushes the whole pixel path the CTL drives (the active pipes' SSPP bits, each
+// LM's bit with CTL_FLUSH_MASK_CTL, DSC with CTL_DSC_FLUSH) beside the INTFs, as msm's enable commit always does, and waits until it
+// latched; the INTF-only flush left both mixers on their black background after every stopped-engine wake (y12s, m5obs3, m5ab1).
 // While timing runs, DCS commands use vertical blanking (the DMA reads the
 // controller's own command FIFO, so no buffer has to be reachable by the DSI's DMA through the SMMU), on both links, one trigger each
 // (DSI0 then DSI1, back to back, as msm sends a bonded pair's commands). Per link, from msm's dsi_host.c (the video-mode transfer:
@@ -95,6 +98,11 @@ struct Options {
   bool engines = true;    // stop the timing engines (piano-dpu-panel-engines=0: DCS only)
   uint32_t displayOffMs = 20, sleepInMs = 100, sleepOutMs = 120, displayOnMs = 10;
   bool videoOnly = false; // clear CTRL.CMD_MODE_EN at the successful stopped-host wake handoff
+  // 2026-11-29 (private M5-WAKE.md): every restart after a CTL_SW_RESET latches the whole pixel path (pipes, LMs + CTL_FLUSH_MASK_CTL,
+  // DSC), as msm's enable commit does; false = the INTF-only flush of y12s..m5ab1 (the dark control, machdep.piano_dpu_panel bit 1)
+  bool fullLatch = true;
+  bool powerRead = false;      // DCS 0x0a (get power mode) on DSI0 before 0x11 and after 0x29 in the stopped command window (bit 2)
+  bool videoDisplayOn = false; // 0x29 once more in video mode after the scan-out restart (bit 3)
 };
 
 struct LinkSaved {
@@ -137,8 +145,21 @@ void restoreDcsLink(Io &io, unsigned l, const LinkSaved &k, bool clearFifo, Writ
   wr(dsiReg(l, kDsiCtrl), k.ctrl);
 }
 
+// A short packet's FIFO header word (msm dsi_cmd_dma_add: last 31, long 30, BTA 29, the data type, then the two data bytes).
+inline Packet shortPacket(uint8_t type, uint8_t data0, uint8_t data1, bool bta = false)
+{
+  Packet p;
+  p.words[0] = 0x80000000u | (bta ? 1u << 29 : 0u) | uint32_t(type) << 16 | uint32_t(data1) << 8 | data0;
+  p.words[1] = 0;
+  p.count = 2;
+  p.bytes = 4;
+  return p;
+}
+constexpr uint8_t kDsiSetMaxReturn = 0x37, kDsiDcsRead = 0x06, kDcsGetPowerMode = 0x0a, kDsiRxDcsShort1 = 0x21, kDsiRxAckErr = 0x02;
+
+// One packet through the command FIFO of the links named in `links` (bit 0 DSI0, bit 1 DSI1), triggered DSI0 then DSI1.
 template <class Io>
-Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false)
+Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, bool commandOnly, unsigned links = 3u)
 {
   Sent s;
   s.command = command;
@@ -146,11 +167,13 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
     ++s.stores;
     if (!io.wr(pa, v)) ++s.refused;
   };
-  if (!dcsAllowed(command)) {
-    s.why = "not one of the sleep commands (0x28 0x10 0x11 0x29)";
+  auto used = [links](unsigned l) { return ((links >> l) & 1u) != 0; };
+  if (!(links & 3u)) {
+    s.why = "no link named";
     return s;
   }
   for (unsigned l = 0; l < 2; ++l) {
+    if (!used(l)) continue;
     LinkSaved &k = s.before[l];
     k.ctrl = io.rd(dsiReg(l, kDsiCtrl));
     k.dma = io.rd(dsiReg(l, kDsiCmdDmaCtrl));
@@ -173,15 +196,15 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
   const uint64_t busyStart = io.nowUs();
   const uint32_t busy = kStatusDmaBusy | (commandOnly ? kStatusVideoBusy : 0);
   for (unsigned l = 0; l < 2; ++l)
-    while ((s.before[l].status = io.rd(dsiReg(l, kDsiStatus0))) & busy) {
+    while (used(l) && ((s.before[l].status = io.rd(dsiReg(l, kDsiStatus0))) & busy)) {
       if (io.nowUs() - busyStart >= kDmaBusyTimeoutUs) {
         s.why = "a DSI host stayed busy for 20 ms (nothing written)";
         return s;
       }
       io.delayUs(100);
     }
-  const Packet pk = dcsShort(command);
   for (unsigned l = 0; l < 2; ++l) {
+    if (!used(l)) continue;
     const LinkSaved &k = s.before[l];
     wr(dsiReg(l, kDsiIntrCtrl), (k.intr & kIntEnables) | kIntDmaDone);
     wr(dsiReg(l, kDsiCtrl), k.ctrl | kCtrlCommand);
@@ -196,22 +219,27 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
     return s;
   }
   // Without the hardware's block, trigger in the front porch (INTF1's lines 2242 .. vtotal - 8).
-  if (!commandOnly && (!(s.before[0].trig & kTrigBlockDmaInFrame) || !(s.before[1].trig & kTrigBlockDmaInFrame))) {
+  bool blockAll = true;
+  for (unsigned l = 0; l < 2; ++l)
+    if (used(l)) blockAll &= (s.before[l].trig & kTrigBlockDmaInFrame) != 0;
+  if (!commandOnly && !blockAll) {
     const uint32_t ht = io.rd(intfReg(1, kIntfHsyncCtl)) >> 16;
     const uint32_t vt = ht ? io.rd(intfReg(1, kIntfVsyncPeriod)) / ht : 0;
     s.waitedBlanking = true;
     if (vt <= kVActiveEnd + 16 || !waitLines(io, kVActiveEnd + 2, vt - 8, vt, kDmaDoneTimeoutUs)) {
       s.why = "INTF1's line counter never reached the front porch";
       // nothing triggered: restore below as after a finished transfer
-      s.done[0] = s.done[1] = true;
+      for (unsigned l = 0; l < 2; ++l) s.done[l] = used(l);
     }
   }
+  for (unsigned l = 0; l < 2; ++l)
+    if (!used(l)) s.done[l] = true;   // not ours this time: nothing to wait for or restore (masked out of dmaDoneMask below)
   const uint64_t t0 = io.nowUs();
   if (!*s.why) {
     s.triggerAttempted = true;
     const uintptr_t irq = commandOnly ? 0 : io.irqOff();
-    wr(dsiReg(0, kDsiTrigDma), 1);
-    wr(dsiReg(1, kDsiTrigDma), 1);
+    if (used(0)) wr(dsiReg(0, kDsiTrigDma), 1);
+    if (used(1)) wr(dsiReg(1, kDsiTrigDma), 1);
     if (!commandOnly) io.irqRestore(irq);
     for (;;) {
       for (unsigned l = 0; l < 2; ++l) {
@@ -226,20 +254,89 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
     s.doneUs = uint32_t(io.nowUs() - t0);
   }
   for (unsigned l = 0; l < 2; ++l) {
-    if (!s.done[l]) continue;   // still the engine's: not touched
+    if (!used(l) || !s.done[l]) continue;   // still the engine's: not touched
     restoreDcsLink(io, l, s.before[l], true, wr);
     s.ackAfter[l] = io.rd(dsiReg(l, kDsiAckErr));
     s.fifoAfter[l] = io.rd(dsiReg(l, kDsiFifoStatus));
     s.ackAfterMask |= 1u << l;
   }
+  if (s.triggerAttempted)
+    for (unsigned l = 0; l < 2; ++l)
+      if (!used(l)) s.done[l] = false;   // dmaDoneMask reports the links that sent
   if (*s.why) return s;
-  if (!s.done[0] || !s.done[1]) s.why = s.done[0] ? "DSI1's command DMA did not finish within 50 ms" : "DSI0's command DMA did not finish within 50 ms";
+  const bool missing0 = used(0) && !s.done[0], missing1 = used(1) && !s.done[1];
+  if (missing0 || missing1) s.why = missing0 ? "DSI0's command DMA did not finish within 50 ms" : "DSI1's command DMA did not finish within 50 ms";
   else if (s.refused) s.why = "the store guard refused a store";
   else {
     s.ok = true;
     s.why = "ok";
   }
   return s;
+}
+
+template <class Io>
+Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false)
+{
+  if (!dcsAllowed(command)) {
+    Sent s;
+    s.command = command;
+    s.why = "not one of the sleep commands (0x28 0x10 0x11 0x29)";
+    return s;
+  }
+  return sendPacket(io, dcsShort(command), command, o, commandOnly);
+}
+
+// DCS get_power_mode (0x0a) on DSI0, in the stopped command window only (observation): the maximum return size (1) first, the reply
+// registers cleared, then the read with the BTA flag; the reply is a DCS short read response (0x21) whose byte is the power mode
+// (MIPI DCS: bit 7 booster on, 4 sleep out, 3 normal mode, 2 display on; 0x9c awake and on, 0x08 asleep and off). An unfinished
+// transfer is left to the caller (it owns the stopped hosts' reset).
+struct PowerRead {
+  bool attempted = false, ok = false, hung = false;
+  const char *why = "not read";
+  uint32_t raw = 0, us = 0;
+  uint8_t type = 0, mode = 0;
+  Sent last;   // the failing transfer (its saved words), when one did not finish
+};
+template <class Io>
+PowerRead readPowerMode(Io &io, int ctl, const Options &o)
+{
+  PowerRead r;
+  r.attempted = true;
+  Sent size = sendPacket(io, shortPacket(kDsiSetMaxReturn, 1, 0), kDsiSetMaxReturn, o, true, 1u);
+  if (!size.ok) {
+    r.why = size.why;
+    r.hung = size.triggerAttempted && !size.done[0];
+    r.last = size;
+    return r;
+  }
+  if (!io.wr(dsiReg(0, kDsiRdbkCtrl), 1, ctl) || !io.wr(dsiReg(0, kDsiRdbkCtrl), 0, ctl)) {
+    r.why = "the store guard refused the reply clear";
+    return r;
+  }
+  Sent read = sendPacket(io, shortPacket(kDsiDcsRead, kDcsGetPowerMode, 0, true), kDcsGetPowerMode, o, true, 1u);
+  r.us = read.doneUs;
+  if (!read.ok) {
+    r.why = read.why;
+    r.hung = read.triggerAttempted && !read.done[0];
+    r.last = read;
+    return r;
+  }
+  r.raw = io.rd(dsiReg(0, kDsiRdbkData0));
+  r.type = uint8_t(r.raw >> 24);
+  r.mode = uint8_t(r.raw >> 16);
+  r.ok = r.type == kDsiRxDcsShort1;
+  r.why = r.ok ? "ok" : r.type == kDsiRxAckErr ? "the panel answered with an acknowledge and error report" : "no DCS short read response";
+  return r;
+}
+
+// The display-off gate (piano-dark-idle integration): the panel sleeps with the display only when machdep.piano_dpu_panel bit 0 and
+// piano-dark-idle's display bit are both on, and only from a rate whose frame fits the stop's 40 ms waits. nullptr: sleep.
+inline const char *panelSleepDecline(unsigned mode, uint32_t darkMask, unsigned hz)
+{
+  if (!(mode & 1u)) return "machdep.piano_dpu_panel bit 0 is clear";
+  if (!(darkMask & 1u)) return "piano-dark-idle bit 0 is clear (machdep.piano_dark_idle)";
+  if (hz && hz < 30) return "the scan-out is below 30 Hz (the stop waits 40 ms for a frame)";
+  return nullptr;
 }
 
 // --------------------------------------------------------------------------------------------------------- the engines
@@ -250,6 +347,8 @@ struct Engines {
   uint32_t status[2] = {0, 0};
   Rate rate;                   // after a start
   int32_t latchUs = -1;
+  PixelLatch latch;            // the pixel path flushed with the route (fullLatch): bits beyond INTF's, the DSC encoders
+  int32_t pixelUs = -1;        // after the enables: every flushed bit latched (us), -1 not waited / not latched
   unsigned stores = 0, refused = 0;
 };
 
@@ -349,18 +448,25 @@ bool resetPanelCtl(Io &io, const LivePath &p, Engines &e, Trace &trace)
   return false;
 }
 
+// The route, its INTF flush and START. latch (the wake, fullLatch): the DSC encoders' flush word first and the pixel path's bits with
+// INTF's in the same CTL_FLUSH (msm trigger_flush_v1's order). START latches INTF's bit with both engines stopped; the others may
+// wait for the first frame start (startEngines waits for them after the enables).
 template <class Io>
-int32_t submitPanelRoute(Io &io, const LivePath &p, uint32_t active, uint32_t master, Engines &e, Trace &trace)
+int32_t submitPanelRoute(Io &io, const LivePath &p, uint32_t active, uint32_t master, Engines &e, Trace &trace,
+                         const PixelLatch &latch = PixelLatch())
 {
   const unsigned ctl = unsigned(p.ctl);
   const uint64_t flush = ctlReg(ctl, kCtlFlush), intfFlush = ctlReg(ctl, kCtlIntfFlush);
+  const uint32_t word = kFlushIntf | latch.flush;
   if (!panelStore(io, p, kCtlIntfActive, active, e) || !panelStore(io, p, kCtlIntfMaster, master, e) ||
-      io.rd(ctlReg(ctl, kCtlIntfActive)) != active || io.rd(ctlReg(ctl, kCtlIntfMaster)) != master ||
-      !panelStore(io, p, kCtlIntfFlush, kIntfFlushDsi, e) || !panelStore(io, p, kCtlFlush, kFlushIntf, e) ||
-      io.rd(intfFlush) != kIntfFlushDsi || io.rd(flush) != kFlushIntf) return -1;
+      io.rd(ctlReg(ctl, kCtlIntfActive)) != active || io.rd(ctlReg(ctl, kCtlIntfMaster)) != master) return -1;
+  if (latch.dscFlush && (!panelStore(io, p, kCtlDscFlush, latch.dscFlush, e) || io.rd(ctlReg(ctl, kCtlDscFlush)) != latch.dscFlush))
+    return -1;
+  if (!panelStore(io, p, kCtlIntfFlush, kIntfFlushDsi, e) || !panelStore(io, p, kCtlFlush, word, e) ||
+      io.rd(intfFlush) != kIntfFlushDsi || io.rd(flush) != word) return -1;
   trace.sample(io);
   if (!panelStore(io, p, kCtlStart, 1, e)) return -1;
-  const int32_t latched = waitFlush(io, ctl, UINT32_MAX, kEngineStopUs, trace);
+  const int32_t latched = waitFlush(io, ctl, latch.flush ? kFlushIntf : UINT32_MAX, kEngineStopUs, trace);
   if (latched < 0 || io.rd(ctlReg(ctl, kCtlIntfActive)) != active || io.rd(ctlReg(ctl, kCtlIntfMaster)) != master) return -1;
   return latched;
 }
@@ -368,8 +474,11 @@ int32_t submitPanelRoute(Io &io, const LivePath &p, uint32_t active, uint32_t ma
 // Both on again: the CTL's INTF flush first, then INTF1 and INTF2 with nothing in between; running and in lockstep. After a failed
 // stop one engine may still run: INTF2 alone is started at INTF1's frame start (its line counter wrapping), so the halves stay in
 // phase; INTF1 alone (INTF2 running) cannot be aligned that way and is reported.
+// fullLatch: the restart flushes the whole pixel path the CTL drives (pixelLatch, read after the CTL reset), not only the INTFs, and
+// waits after the enables until every bit latched; a path that does not latch is a failed wake (no backlight on a black panel).
+constexpr uint32_t kPixelLatchUs = 60000;   // three 60 Hz frames: the first frame start latches the flush
 template <class Io>
-Engines startEngines(Io &io, const LivePath &p, const Fetch &fetch, Trace &trace, bool traceWakeHosts = false)
+Engines startEngines(Io &io, const LivePath &p, const Fetch &fetch, Trace &trace, bool traceWakeHosts = false, bool fullLatch = false)
 {
   Engines e;
   const unsigned ctl = unsigned(p.ctl);
@@ -393,17 +502,25 @@ Engines startEngines(Io &io, const LivePath &p, const Fetch &fetch, Trace &trace
     ++e.stores;
     if (!io.wr(pa, v)) ++e.refused;
   };
+  if (fullLatch) {
+    e.latch = pixelLatch(io, ctl);
+    if (!e.latch.flush) {
+      e.why = "the CTL names no mixer to latch (CTL_LAYER_ACTIVE)";
+      return e;
+    }
+  }
   if (handedOff) {
     trace.boundary(io, TraceStep::routeOn);
-    e.latchUs = submitPanelRoute(io, p, p.intfActive, p.intfMaster, e, trace);
+    e.latchUs = submitPanelRoute(io, p, p.intfActive, p.intfMaster, e, trace, e.latch);
     if (e.latchUs < 0) {
       e.why = "the bonded wake route did not flush";
       return e;
     }
     if (traceWakeHosts) trace.hostBoundary(io, TraceStep::afterRoute);
   } else {
+    if (e.latch.dscFlush) panelStore(io, p, kCtlDscFlush, e.latch.dscFlush, e);
     wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
-    wr(ctlReg(ctl, kCtlFlush), kFlushIntf);
+    wr(ctlReg(ctl, kCtlFlush), kFlushIntf | e.latch.flush);
     if (e.refused) {
       e.why = "the store guard refused the INTF wake flush";
       return e;
@@ -456,6 +573,10 @@ Engines startEngines(Io &io, const LivePath &p, const Fetch &fetch, Trace &trace
     trace.step = TraceStep::flush;
     e.latchUs = waitFlush(io, ctl, kFlushIntf, 60000, trace);
   }
+  if (on && e.latch.flush) {   // the rest of the pixel path latches at the first frame start at the latest
+    trace.step = TraceStep::pixelLatch;
+    e.pixelUs = waitFlush(io, ctl, kFlushIntf | e.latch.flush, kPixelLatchUs, trace);
+  }
   if (on) {
     trace.step = TraceStep::rate;
     e.rate = measureRate(io, 100, trace);
@@ -463,6 +584,7 @@ Engines startEngines(Io &io, const LivePath &p, const Fetch &fetch, Trace &trace
   if (e.refused) e.why = "the store guard refused a store";
   else if (!on) e.why = "a timing engine did not report running within 50 ms";
   else if (e.latchUs < 0) e.why = "the INTF wake flush did not latch";
+  else if (e.latch.flush && e.pixelUs < 0) e.why = "the pixel path (pipes, mixers, DSC) did not latch after the restart";
   else if (io.rd(intfReg(1, kIntfEn)) != 1 || io.rd(intfReg(2, kIntfEn)) != 1) e.why = "both INTF enable requests did not read back";
   else if (!e.rate.milliHz) e.why = "the frame counter did not move after the start";
   else if (!e.rate.lockstep) e.why = "INTF2 does not count INTF1's frames (the halves are out of step)";
@@ -485,6 +607,8 @@ struct Result {
   bool enginesStopped = false;
   Fetch fetch;
   Sent dcs[2];               // the two commands of the sequence
+  PowerRead power[2];        // wake with powerRead: DCS 0x0a before 0x11 and after 0x29 (observation)
+  Sent videoDisplayOn;       // wake with videoDisplayOn: 0x29 again in video mode after the restart
   uint32_t dsiBeforeReset[2] = {};
   Engines engines;
   uint64_t tUs[6] = {};      // when each step started (relative to the call)
@@ -544,7 +668,7 @@ void undoOff(Io &io, const LivePath &p, const Options &o, Result &r, bool sleepi
 {
   trace.boundary(io, TraceStep::undo);
   if (r.step >= 3) {
-    const Engines e = startEngines(io, p, r.fetch, trace);
+    const Engines e = startEngines(io, p, r.fetch, trace, false, o.fullLatch);
     r.stores += e.stores;
     r.refused += e.refused;
     if (!e.ok) return;
@@ -689,6 +813,24 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
     }
   }
 
+  // The panel's own answer (powerRead): a read that does not finish owns DSI0's FIFO; the stopped hosts' reset takes it back and the
+  // wake goes on (the read is an observation, never a gate of the wake).
+  bool readClean = true;
+  auto powerRead = [&](PowerRead &out) {
+    trace.boundary(io, TraceStep::powerRead);
+    out = readPowerMode(io, p.ctl, o);
+    if (!out.hung) return;
+    bool clean = resetDsiHosts(io, p.ctl, saved, trace);
+    if (clean) {
+      auto wr = [&](uint64_t addr, uint32_t value) { clean &= io.wr(addr, value); };
+      restoreDcsLink(io, 0, out.last.before[0], false, wr);
+      clean = clean && setDsiMode(io, saved, true);
+    }
+    readClean &= clean;
+  };
+  if (enginesStopped && o.powerRead) powerRead(r.power[0]);
+  if (!readClean) return finish("the DSI hosts did not come back after an unfinished power-mode read");
+
   r.step = 2;
   r.tUs[1] = io.nowUs() - t0;
   trace.boundary(io, TraceStep::sleepOut);
@@ -702,6 +844,7 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
     if (r.dcs[1].ok) {
       if (enginesStopped) trace.hostBoundary(io, TraceStep::after29);
       io.sleepMs(o.displayOnMs);
+      if (enginesStopped && o.powerRead) powerRead(r.power[1]);
     }
   }
   const Sent &last = r.dcs[r.step - 2];
@@ -717,16 +860,22 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
           restoreDcsLink(io, l, last.before[l], false, wr);
       }
     }
-    if (!clean || !setDsiMode(io, saved, false, last.ok && o.videoOnly))
+    if (!clean || !readClean || !setDsiMode(io, saved, false, last.ok && o.videoOnly))
       return finish("could not restore the DSI hosts after wake DCS");
     if (last.ok) trace.hostBoundary(io, TraceStep::afterMode);
-    r.engines = startEngines(io, p, fetch, trace, last.ok);
+    r.engines = startEngines(io, p, fetch, trace, last.ok, o.fullLatch);
     r.scanoutRestored = r.engines.ok;
     if (!r.engines.ok && last.ok) {
       r.step = 4;
       return finish(r.engines.why);
     }
     if (last.ok) trace.hostBoundary(io, TraceStep::afterEnable);
+    // videoDisplayOn: the display-on command once more through the video-mode transfer that lit y12o's rollback (front porch, both
+    // links); 0x29 on a panel that is already on changes nothing. Its failure is reported, the wake stands.
+    if (last.ok && r.engines.ok && o.videoDisplayOn) {
+      trace.boundary(io, TraceStep::displayOn);
+      r.videoDisplayOn = sendDcs(io, kDcsDisplayOn, o, false);
+    }
   }
   if (!last.ok) return finish(last.why);
   r.scanoutRestored = true;

@@ -86,7 +86,7 @@ void testStartup()
         const auto args = boot.slices();
         CHECK(args.level == level && args.refresh == kRefreshOff && !args.nightShift);
         CHECK(args.panel == row.panel && args.panelTrace == row.panel && args.pcc == row.pcc);
-        CHECK(!args.panelVideoOnly);
+        CHECK(args.panelVideoOnly && args.panelMode == 1);   // m5ab1 video-only and the wake latch by default (2026-11-29)
         CHECK(args.modeHz == (row.modes ? 60u : 0u) && args.modesEnabled() == row.modes);
         CHECK(args.wanted() == (row.panel || row.pcc || row.modes));
         const unsigned expectedVote = explicitVote >= 0 ? unsigned(explicitVote) : level >= 2 ? row.ahbVote : 0;
@@ -273,12 +273,21 @@ void testDailyMode()
       CHECK(result.why && !result.timingTouched);
     }
   };
-  checkDaily(BootArgs{{{"piano-dpu", 2}}}, false);
+  checkDaily(BootArgs{{{"piano-dpu", 2}}}, true);
   for (unsigned value : {0u, 1u, 2u, UINT32_MAX}) {
     checkDaily(BootArgs{{{"piano-dpu", 2}, {"piano-dpu-panel", 0}, {"piano-dpu-panel-video-only", value}}}, value == 1);
   }
   checkTiming(takeReadOnlySnapshot(io, false).state, 60, 576, 4620);
   CHECK(io.stores.size() == before && io.dcs.empty());
+}
+
+void testPanelModeArg()
+{
+  for (unsigned value : {0u, 1u, 5u, 15u, 16u, UINT32_MAX}) {
+    const BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-panel", 1}, {"piano-dpu-panel-mode", value}}};
+    CHECK(boot.slices().panelMode == (value > 15 ? 15u : value));
+  }
+  CHECK((BootArgs{{{"piano-dpu", 2}, {"piano-dpu-panel", 1}}}).slices().panelMode == 1);
 }
 
 void testPanelVideoOnlyCycles()
@@ -671,6 +680,7 @@ int main()
   testStartup();
   testSnapshotGates();
   testDailyMode();
+  testPanelModeArg();
   testPanelVideoOnlyCycles();
   testInterleavedSlices();
   testDailyCombo(120, false, false);
