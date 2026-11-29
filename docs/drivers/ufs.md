@@ -456,7 +456,7 @@ checked), UTRLCLR, fDeviceInit and unit attentions (no data command may meet one
 **Unknown until the tablet** (*needs-boot*): whether this controller sets UHES/UHXS with UPMCRS = PWR_LOCAL after its own transitions
 (if not, the heal fallback switches the rule to counting after 8 events), the Hibern8 exit cost, whether HCE alone (no GCC reset, no
 PHY re-init: NativeUfs has no PHY tables) brings the link back (the vendor `REG_UFS_DEBUG_SPARE_CFG` at 0x284c, ufs-qcom's link
-start-up mode, is outside the registers restored), and the saving. Plan, stop rules: `private/host-checks/20261129-ufs-slots/AHIT-IMPL.md`.
+start-up mode, is outside the registers restored), and the saving. Plan and stop rules: the maintainer's local notes (not in this repository).
 
 ## 13. Read path speed (the boot-time lane, 2026-11-14)
 
