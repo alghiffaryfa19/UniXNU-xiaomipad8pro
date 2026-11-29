@@ -7,7 +7,8 @@
 #include <stdint.h>
 #include <string.h>
 namespace pianovideo { namespace hevc {
-constexpr uint32_t MaxAu = 1u << 20, MaxParameter = 1024, MaxDpb = 10;
+constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // G16: piano-video-au-4m raises the one-AU bound to kAuWide
+constexpr uint32_t MaxAu = kAuNarrow, MaxParameter = 1024, MaxDpb = 10;
 struct Bits {
   const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
   uint32_t read(unsigned count) {
@@ -444,20 +445,20 @@ inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v) {
   // payload is never admitted. The firmware validates coding-tree syntax.
   return b.align() && b.byte < b.n && entryExtent < b.n - b.byte;
 }
-inline bool sei(const uint8_t *p, uint32_t n) {
+inline bool sei(const uint8_t *p, uint32_t n, uint32_t cap = MaxAu) {   // the encoder's own walk calls it with the narrow default
   Bits b{p + 2, n - 2};
   while (b.good && b.byte < b.n) {
     Bits tail = b; if (tail.end()) return true;
     uint32_t type = 0, size = 0, value;
-    do { value = b.read(8); if (type > MaxAu - value) return false; type += value; } while (b.good && value == 255);
-    do { value = b.read(8); if (size > MaxAu - value) return false; size += value; } while (b.good && value == 255);
+    do { value = b.read(8); if (type > cap - value) return false; type += value; } while (b.good && value == 255);
+    do { value = b.read(8); if (size > cap - value) return false; size += value; } while (b.good && value == 255);
     if (!b.good || size > b.n - b.byte) return false;
     for (uint32_t i = 0; i < size; ++i) b.read(8);
   }
   return false;
 }
-inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Picture *picture) {
-  if (!p || !c.valid() || n < 7 || n > MaxAu || (!annexB && n > MaxAu - c.parameterBytes())) return false;
+inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Picture *picture, uint32_t cap) {
+  if (!p || !c.valid() || n < 7 || n > cap || (!annexB && n > cap - c.parameterBytes())) return false;
   uint32_t at = 0, count = 0, previous = 0; bool have = false, terminal = false; Picture first;
   while (at != n) {
     if (n - at < 7 || ++count > (annexB ? 67u : 64u)) return false;
@@ -482,7 +483,7 @@ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Pic
     } else if (h.type == 35) {
       if (have) return false; Bits b{p + at + 2, length - 2}; if (b.read(3) > 2 || !b.end()) return false;
     } else if (h.type == 39 || h.type == 40) {
-      if ((h.type == 39 && have) || (h.type == 40 && !have) || !sei(p + at, length)) return false;
+      if ((h.type == 39 && have) || (h.type == 40 && !have) || !sei(p + at, length, cap)) return false;
     } else if (h.type == 36 || h.type == 37) {
       if (!have || length != 3 || p[at + 2] != 0x80) return false; terminal = true;
     } else if (h.type == 38) {
@@ -494,12 +495,12 @@ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Pic
   if (have && picture) *picture = first;
   return have;
 }
-inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) { return walk(p, n, c, false, picture); }
-inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) { return walk(p, n, c, true, picture); }
+inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) { return walk(p, n, c, false, picture, cap); }
+inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) { return walk(p, n, c, true, picture, cap); }
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
   if (!out || !accessUnit(p, n, c)) return 0;
   const uint32_t prefix = prepend ? c.parameterBytes() : 0;
-  if (n > cap || prefix > cap - n || prefix + n > MaxAu) return 0;
+  if (n > cap || prefix > cap - n || prefix + n > cap) return 0;
   const uint8_t start[4] = {0, 0, 0, 1}; uint32_t at = 0;
   if (prepend) {
     const uint8_t *sets[3] = {c.vps, c.sps, c.pps}; const uint32_t lengths[3] = {c.vpsBytes, c.spsBytes, c.ppsBytes};
