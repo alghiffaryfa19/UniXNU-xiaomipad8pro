@@ -78,10 +78,10 @@ static void hostIrqQuiesce (bool quiesce)
   TestIrqPort port = { 0 };
   ufsIrqApply (port, gIrq);
 }
-static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)
+static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started, uint32_t bytes, uint64_t *slept)
 {
   TestIrqPort port = { started };
-  ufsIrqWait (port, gIrq, gSlotGeom[slot].entry, seen, started);
+  ufsIrqWait (port, gIrq, gSlotGeom[slot].entry, seen, started, bytes, slept);
 }
 
 static bool entryAnnounces (unsigned entry)

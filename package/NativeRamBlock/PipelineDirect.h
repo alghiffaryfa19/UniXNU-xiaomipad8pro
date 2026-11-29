@@ -22,7 +22,7 @@
 //   - failures: a command that fails when it is reaped fails the store (the caller was already told success, as with any write
 //     a write cache has acknowledged): no further writes, no publication, every synchronize reports the failure.
 // Nothing reaps on a timer. A pending command that nobody waits for stays uncollected until the next request needs its stage or
-// its range, or the next fence: it holds one of the 8 stages and one transport slot, nothing else.
+// its range, or the next fence: it holds one of the stages and one transport slot, nothing else.
 //
 //   Env:   lock/unlock/wait/wake of the admission gate (ConcurrentDirect.h), and bool reap(): collect one pending entry
 //          (DirectAdmission calls it before it would sleep)
@@ -40,8 +40,11 @@ struct DirectPipeline {
     uint32_t pages = 0;
     bool batch = false, pending = false, collecting = false;
   };
-  Entry entry[DirectAdmission::kDepth];
+  Entry entry[DirectAdmission::kMaxDepth];
   unsigned limit = 0, count = 0, peak = 0;      // guarded by the admission gate; count: pending or being started
+  // UniXNU-piano 2026-11-29 (ufs-slots): the pending writes the open stages allow (the glue keeps it at open - 2, so two open
+  // stages never hold a pending write); the effective limit is the smaller of the two.
+  unsigned room = DirectAdmission::kMaxDepth;
   uint64_t order = 0, issued = 0, reaped = 0, failures = 0;
 
   bool armed() const { return limit != 0; }
@@ -78,9 +81,10 @@ struct DirectPipeline {
   // started: the caller serves entry[slot].request through the ordinary synchronous path.
   template<class Env, class Store>
   int submit(Env &env, DirectAdmission &admission, Store &store, unsigned slot, const DirectAdmission::Request &request) {
-    if (!limit) return 0;
-    if (count >= limit) reap(env, admission, store);
-    if (count >= limit || store.broken()) return 0;
+    const unsigned cap = limit < room ? limit : room;
+    if (!cap) return 0;
+    if (count >= cap) reap(env, admission, store);
+    if (count >= cap || store.broken()) return 0;
     bool present = true;
     for (uint64_t page = request.first; page <= request.last && present; ++page) present = store.present(page);
     // A first touch without the batch mode keeps the write-through order (data FUA, then bitmap FUA).
@@ -102,7 +106,7 @@ struct DirectPipeline {
   // false: there is none (others may be in collection: their collectors wake the gate's sleepers).
   template<class Env, class Store> bool reap(Env &env, DirectAdmission &admission, Store &store) {
     int slot = -1;
-    for (unsigned k = 0; k < DirectAdmission::kDepth; ++k)
+    for (unsigned k = 0; k < DirectAdmission::kMaxDepth; ++k)
       if (entry[k].pending && !entry[k].collecting && (slot < 0 || entry[k].order < entry[slot].order)) slot = static_cast<int>(k);
     if (slot < 0) return false;
     Entry &e = entry[slot];

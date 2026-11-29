@@ -123,10 +123,11 @@ static void hostHoldSet (bool on)
 // doorbell bit of ours outstanding). Bounded; *waitedMs the time it took.
 static bool hostDrain (uint32_t timeoutMs, uint32_t *waitedMs)
 {
-  const uint32_t all = gSlotCount > 1 ? (1U << (gSlotCount - 1)) - 1 : 1;
   for (uint32_t ms = 0;; ++ms) {
     IOLockLock (gSlotLock);
-    const bool idle = gSlotFree == all && !gSlotWaitHead && !__atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE);
+    // UniXNU-piano 2026-11-29 (ufs-slots): no pooled slot held (also one above a lowered limit: hostSlotLimitSet), rather than
+    // "every slot free", which a lowered limit never reaches.
+    const bool idle = !gSlotTaken && !gSlotWaitHead && !__atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE);
     IOLockUnlock (gSlotLock);
     if (idle) { *waitedMs = ms; return true; }
     if (ms >= timeoutMs) { *waitedMs = ms; return false; }

@@ -5,13 +5,21 @@
 
 // Adapted from RamBlock 525abe5's caller-thread servicing, stage pool, range exclusion and separate commit.
 // Env supplies the disk gate and its sleep/wakeup, plus a separate bitmap publication mutex.
+// UniXNU-piano 2026-11-29 (ufs-slots): up to kMaxDepth stages (data-store-depth=N; kDepth, 8, stays the default), of which `open`
+// admit requests now (the glue lowers it while NativeUfs polls for completions, and machdep.piano_data_depth sets it live), and the
+// top `reserve` of the open stages only take small requests (one stage at most), so a stream of large requests can never hold every
+// stage while a 4 KiB read waits. Admission stays first come, first served among the requests that can run: a waiter runs when no
+// older waiter that conflicts with it, or that has a free stage of its own class, is ahead of it. With reserve 0 that is the order
+// of before. kMaxDepth is 31: the stage masks are 32-bit and the UFS pool has 31 data slots.
 struct DirectAdmission {
   static constexpr unsigned kDepth = 8;
+  static constexpr unsigned kMaxDepth = 31;
   enum : int { kOffline = -1, kSerial = -2, kNoStage = -3 };
 
   struct Request {
     uint64_t first, last;
     bool write, exclusive;
+    bool small = false;   // fits one stage: may take a reserved stage
     Request *next = nullptr;
     Request(uint64_t offset, uint64_t length, bool out, bool force = false)
       : first(offset / persist::kBlock), last((offset + length - 1) / persist::kBlock), write(out), exclusive(force) {}
@@ -21,14 +29,43 @@ struct DirectAdmission {
   };
 
   unsigned depth = 0, inflight = 0, peak = 0, waiting = 0, quarantined = 0;
+  unsigned open = 0, reserve = 0;   // stages admitting now (<= depth); of those, the top ones kept for small requests
   unsigned queued = 0;
   uint64_t waits = 0;
+  // small requests that slept in admission (each counted once: what the reserve is there to prevent); requests served by a reserved stage
+  uint64_t smallWaits = 0, reservedTakes = 0;
+  // Requests activated in concurrent mode and the sum of the in-flight count each one saw (itself included):
+  // depthSum / admits over an interval is the mean Data depth of that workload.
+  uint64_t admits = 0, depthSum = 0;
   bool online = false, parallel = false, held = false, fenced = false;
 
   void configure(unsigned count, bool startParallel) {
     depth = count;
+    open = count;
     online = true;
     parallel = startParallel;
+  }
+  // With the gate. `n` stages admit (1..depth); a lower count leaves the requests already active on higher stages alone. The
+  // reserve is kept below the open count, so at least one stage takes large requests.
+  void setOpen(unsigned n, unsigned keep) {
+    open = n < 1 ? 1 : n > depth ? depth : n;
+    reserve = keep < open ? keep : open - 1;
+  }
+  unsigned openMask() const { return open >= 32 ? 0xffffffffU : (1U << open) - 1; }
+  // The stages a request may take: every open stage for a small one, the open stages below the reserve for the others.
+  unsigned largeMask() const {
+    const unsigned all = openMask();
+    return !reserve || open - reserve >= 32 ? all : all & ((1U << (open - reserve)) - 1);
+  }
+  unsigned reservedMask() const { return openMask() & ~largeMask(); }
+  unsigned stagesFor(const Request &request) const { return request.small ? openMask() : largeMask(); }
+  // A small request takes a free reserved stage first, so it leaves the others to the large ones.
+  int pickSlot(const Request &request) const {
+    if (request.small && reserve) {
+      const int reserved = freeSlot(reservedMask());
+      if (reserved >= 0) return reserved;
+    }
+    return freeSlot(stagesFor(request));
   }
 
   // Called with the gate. Stage waiters never hold a page range or an inflight slot.
@@ -43,16 +80,17 @@ struct DirectAdmission {
       if (!online) { slot = kOffline; break; }
       if (!fenced && !held) {
         if (!parallel) { slot = kSerial; break; }
-        if (quarantined == (1U << depth) - 1) { slot = kNoStage; break; }
-        slot = freeSlot((1U << depth) - 1);
-        if (slot >= 0 && eligible() == &request) {
-          activate(request, slot);
+        if ((quarantined & openMask()) == openMask()) { slot = kNoStage; break; }
+        slot = pickSlot(request);
+        if (slot >= 0 && mayRun(request, static_cast<unsigned>(slot))) {
+          activate(request, static_cast<unsigned>(slot));
+          if (reservedMask() & (1U << slot)) ++reservedTakes;
           break;
         }
       }
       // data-store-pipeline: a pending write may hold the stage or the range this request needs; collect one and look again.
       if (reapOne(env, 0)) continue;
-      if (!waited) { ++waits; waited = true; }
+      if (!waited) { ++waits; waited = true; if (request.small) ++smallWaits; }
       env.wait();
     }
     unlink(request);
@@ -75,7 +113,7 @@ struct DirectAdmission {
     if (slot < 0 && (stages & ~quarantined)) return kNoStage;
     request = eligible(write ? 1 : 0);
     if (!request) return kNoStage;
-    if (slot >= 0) activate(*request, slot);
+    if (slot >= 0) activate(*request, static_cast<unsigned>(slot));
     unlink(*request);
     --queued;
     env.wake();
@@ -117,7 +155,7 @@ struct DirectAdmission {
 
 private:
   Request *head = nullptr, *tail = nullptr;
-  Request *active[kDepth] = {};
+  Request *active[kMaxDepth] = {};
 
   // Env::reap() when the environment has one (the gate is released while it waits for a command): true when it collected a
   // pending write. Environments without it never have pending writes.
@@ -138,11 +176,32 @@ private:
   void activate(Request &request, unsigned slot) {
     active[slot] = &request;
     if (++inflight > peak) peak = inflight;
+    ++admits;
+    depthSum += inflight;
   }
   int freeSlot(unsigned stages) const {
     for (unsigned k = 0; k < depth; ++k)
       if (!active[k] && (stages & ~quarantined & (1U << k))) return static_cast<int>(k);
     return kNoStage;
+  }
+  // `request` (waiting, with a free stage `slot` of its class) may run now: no active request and no older waiter conflicts with it,
+  // and no older waiter that could run now could take that stage (first come, first served among the requests competing for the
+  // same stages; a small request taking a reserved stage competes with no large one). With no reserve every class has the same
+  // stages, and this is "the oldest waiter that can run", the order of before.
+  bool mayRun(const Request &request, unsigned slot) const {
+    for (auto *active : this->active)
+      if (active && request.conflicts(*active)) return false;
+    for (auto *older = head; older && older != &request; older = older->next) {
+      if (older->conflicts(request)) return false;
+      if (!(stagesFor(*older) & (1U << slot)) || freeSlot(stagesFor(*older)) < 0) continue;
+      bool blocked = false;
+      for (auto *active : this->active)
+        if (active && older->conflicts(*active)) { blocked = true; break; }
+      for (auto *first = head; !blocked && first != older; first = first->next)
+        if (older->conflicts(*first)) blocked = true;
+      if (!blocked) return false;   // an older waiter that can run now and could take this stage goes first
+    }
+    return true;
   }
   Request *eligible(int write = -1) const {
     for (auto *it = head; it; it = it->next) {
@@ -160,22 +219,73 @@ private:
   }
 };
 
+// UniXNU-piano 2026-11-29 (ufs-slots): NativeRamBlock's choice of the open stages and of the small-request reserve. `live`
+// (machdep.piano_data_depth, 0 = automatic) fixes the open count; otherwise every stage is open while NativeUfs's completion waits
+// sleep on its interrupt, and only `pollStages` while they poll (a polled command keeps a core busy, so more requests in flight than
+// cores only add spinning). The reserve is the configured one (data-store-small-reserve) or, by default, 4 while more than the old
+// 8 stages are open and none otherwise (the admission of before).
+static inline unsigned directOpenStages(unsigned stages, unsigned live, unsigned pollStages, bool completionSleeps)
+{
+  if (live) return live < stages ? live : stages;
+  if (stages <= pollStages || completionSleeps) return stages;
+  return pollStages;
+}
+static inline unsigned directSmallReserve(unsigned open, int configured)
+{
+  return configured >= 0 ? static_cast<unsigned>(configured) : open > DirectAdmission::kDepth ? 4U : 0U;
+}
+
 struct DirectWriteState {
   bool failed() const { return __atomic_load_n(&broken, __ATOMIC_ACQUIRE); }
   void fail() { __atomic_store_n(&broken, true, __ATOMIC_RELEASE); }
-  bool dirty() const { return __atomic_load_n(&cached, __ATOMIC_ACQUIRE); }
+  // Cached data, or (data-store-batch-publish) live presence bits the medium's bitmap does not hold yet.
+  bool dirty() const { return __atomic_load_n(&cached, __ATOMIC_ACQUIRE) || unpublishedBits(); }
+  bool cachedData() const { return __atomic_load_n(&cached, __ATOMIC_ACQUIRE); }
+  bool unpublishedBits() const { return __atomic_load_n(&unpublished, __ATOMIC_ACQUIRE); }
   // Mark before submission. An unsuccessful command might already have changed the cache.
   void markCached() { __atomic_store_n(&cached, true, __ATOMIC_RELEASE); }
+  // Mark before the first live bit of a batch is set (BatchPublish.h).
+  void markUnpublished() { __atomic_store_n(&unpublished, true, __ATOMIC_RELEASE); }
 
   // Called with admission closed and all earlier I/O drained.
   template<class Store> bool flush(Store &store) {
-    if (failed()) return false;
+    return flush(store, [] { return true; });
+  }
+
+  // `publish` writes the bitmap blocks of the batch. It runs only after the cache sync that covers every
+  // completed data write has succeeded, and only on a store that has never failed: after a failed write or
+  // sync the device may have dropped cached data, so a degraded store gains no presence bits. Its
+  // unpublished pages then read as the seed's after the next boot, like any write that was never synced.
+  template<class Store, class Publish> bool flush(Store &store, Publish publish) {
+    // Earlier successful overwrites may still be cached when a later I/O or
+    // sync fails. Keep trying at subsequent fences without reopening writes.
+    const bool clean = !failed();
+    if (!clean && !__atomic_load_n(&cached, __ATOMIC_ACQUIRE)) return false;
     if (!store.sync()) { fail(); return false; }
     __atomic_store_n(&cached, false, __ATOMIC_RELEASE);
+    if (!unpublishedBits()) return true;
+    if (!clean) return false;
+    if (!publish()) { fail(); return false; }
+    __atomic_store_n(&unpublished, false, __ATOMIC_RELEASE);
     return true;
   }
+
+  // A successful retry makes the data durable. The epoch still reports its
+  // failure to callers of synchronize and refuses further writes.
+  template<class Flush> bool fence(bool held, Flush flushCache) {
+    const bool synced = held ? !dirty() : flushCache();
+    return synced && !failed();
+  }
+
+  // A clean held store has already been flushed by the sleep fence. A
+  // shutdown/stop must never submit a command on its suspended parent link.
+  template<class Flush> bool finish(bool held, Flush flushCache) {
+    if (!dirty()) return true;
+    if (held) return false;
+    return flushCache() || flushCache();
+  }
 private:
-  bool broken = false, cached = false;
+  bool broken = false, cached = false, unpublished = false;
 };
 
 static inline bool directPagePresent(const persist::Overlay &overlay, uint64_t page) {
@@ -198,14 +308,29 @@ template<class Store> struct CachedOverwrite {
   bool write(uint64_t first, uint32_t count, const void *data) {
     return store.writeCached(persist::pageBlock(overlay.pages, first), count, data);
   }
+  // SplitDirect.h's two halves of one cached run (data-store-split).
+  int begin(unsigned lane, uint64_t first, uint32_t count, const void *data) {
+    return store.beginCached(lane, persist::pageBlock(overlay.pages, first), count, data);
+  }
+  // ... straight from the request's pages (data-store-zero-copy; SplitDirect.h kDirect).
+  int beginAt(unsigned lane, uint64_t first, uint32_t count, uint64_t at) {
+    return store.beginCachedAt(lane, persist::pageBlock(overlay.pages, first), count, at);
+  }
+  bool end(unsigned lane, uint64_t, uint32_t, bool) { return store.endCached(lane); }
 };
 
 struct DirectCommitQueue {
   unsigned pending = 0;   // guarded by the admission gate
 
   template<class Env, class Store>
-  bool commit(Env &env, persist::Overlay &overlay, Store &store, uint8_t *scratch, uint64_t first, uint32_t count) {
+  bool commit(Env &env, persist::Overlay &overlay, Store &store, uint8_t *scratch, uint64_t first, uint32_t count,
+              bool serial) {
     Run run{first, first + count - 1};
+    // Serial admission holds the gate and excludes parallel publishers.
+    if (serial) {
+      publish(overlay, store, scratch, &run);
+      return run.ok;
+    }
     env.lock();
     if (tail) tail->next = &run; else head = &run;
     tail = &run;
@@ -251,7 +376,7 @@ private:
       for (auto *run = runs; run; run = run->next) {
         if (run->done || run->first >= limit) continue;
         for (uint64_t page = run->first - base; page < kPagesPerBitmap && page <= run->last - base; ++page) {
-          const uint8_t mask = 1U << (page & 7);
+          const auto mask = static_cast<uint8_t>(1U << (page & 7));
           auto &byte = scratch[page >> 3];
           if (!(byte & mask)) { byte |= mask; ++gained; }
         }
@@ -281,6 +406,7 @@ template<class Env, class Store> struct ConcurrentDirect {
   Env &env;
   Store &store;
   uint8_t *scratch;
+  bool serial = false;
 
   bool has(uint64_t page) const {
     return directPagePresent(overlay, page);
@@ -288,7 +414,7 @@ template<class Env, class Store> struct ConcurrentDirect {
   bool write(uint64_t first, uint32_t count, const void *data) {
     if (!store.write(persist::pageBlock(overlay.pages, first), count, data)) return false;
     for (uint64_t page = first; page < first + count; ++page)
-      if (!has(page)) return commits.commit(env, overlay, store, scratch, first, count);
+      if (!has(page)) return commits.commit(env, overlay, store, scratch, first, count, serial);
     return true;
   }
 };

@@ -85,3 +85,49 @@ static int hostDeviceStateLine (const UfsDeviceState &s, char *line, size_t size
                        s.wbBefore[0], s.wbAfter[0], s.wbBefore[1], s.wbAfter[1], s.wbBefore[2], s.wbAfter[2], s.wbSets,
                        s.wbSets == 1 ? "" : "s", s.wbSetFailures, s.stoppedPoisoned ? "; STOPPED: transport quarantined" : "");
 }
+
+// UniXNU-piano 2026-11-29 (ufs-slots): the queue depths that bound the commands in flight, for native-ufs-qd=1. Runs once in startRoot
+// with the state reads above (slot 0, nothing else in flight). CAP.NUTRS is the request list's size (the host: 32 here); the device
+// descriptor's bQueueDepth (offset 0x21) the commands the device queues for all LUNs together, 0 meaning a queue per LUN whose depth is
+// the unit descriptor's bLUQueueDepth (offset 0x06). Android 2026-11-20 root capture of this unit: bQueueDepth 0x40 (64), hba->nutrs
+// 64 in MCQ, can_queue 63, cmd_per_lun 31 (legacy NUTRS 32 less one). The data slots: the pool (NUTRS less the reserved panic slot)
+// and, when the device's depth is known and smaller, that depth less one (the reserved command's place), never fewer than one.
+// Nothing is changed when a descriptor cannot be read: the pool stays as it is.
+struct UfsQueueDepth {
+  uint32_t nutrs = 0;
+  int device = -1, lu = -1;        // bQueueDepth, bLUQueueDepth of LUN 0; -1: not read
+  unsigned descriptorBytes = 0, unitBytes = 0;
+  unsigned pool = 0, limit = 0;
+  bool stoppedPoisoned = false;
+};
+
+static void hostQueueDepth (unsigned pool, UfsQueueDepth *q)
+{
+  *q = UfsQueueDepth {};
+  q->nutrs = (read32 (gHost.hc, 0x00) & 0x1f) + 1;
+  q->pool = q->limit = pool;
+  uint8_t d[256];
+  unsigned n = 0;
+  if (gHost.poisoned) { q->stoppedPoisoned = true; return; }
+  if (hostQueryDescriptor (0x00, 0, d, sizeof d, &n) == kIOReturnSuccess && n > 0x21) q->device = d[0x21];
+  q->descriptorBytes = n;
+  if (gHost.poisoned) { q->stoppedPoisoned = true; return; }
+  if (hostQueryDescriptor (0x02, 0, d, sizeof d, &n) == kIOReturnSuccess && n > 0x06) q->lu = d[0x06];
+  q->unitBytes = n;
+  const int depth = q->device > 0 ? q->device : q->device == 0 && q->lu > 0 ? q->lu : 0;
+  if (depth > 0) {
+    const unsigned cap = depth > 1 ? unsigned (depth - 1) : 1U;
+    if (cap < q->limit) q->limit = cap;
+  }
+}
+
+static int hostQueueDepthLine (const UfsQueueDepth &q, char *line, size_t size)
+{
+  char device[24], lu[24];
+  if (q.device >= 0) snprintf (device, sizeof device, "%d%s", q.device, q.device ? " (shared)" : " (per LUN)");
+  else snprintf (device, sizeof device, "unread");
+  if (q.lu >= 0) snprintf (lu, sizeof lu, "%d", q.lu); else snprintf (lu, sizeof lu, "unread");
+  return snprintf (line, size, "queue: CAP.NUTRS %u, device bQueueDepth %s, LUN 0 bLUQueueDepth %s (descriptors %u/%u bytes); "
+                   "pool %u -> data slots %u%s", q.nutrs, device, lu, q.descriptorBytes, q.unitBytes, q.pool, q.limit,
+                   q.stoppedPoisoned ? "; STOPPED: transport quarantined" : "");
+}

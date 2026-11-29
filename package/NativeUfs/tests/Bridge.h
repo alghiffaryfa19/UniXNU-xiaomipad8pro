@@ -66,14 +66,14 @@ static uint32_t hostCompletionCount (unsigned slot);
 static bool hostInterruptMode ();
 static bool hostIrqIssue (uint32_t bit);
 static void hostIrqQuiesce (bool quiesce);
-static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started);
+static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started, uint32_t bytes, uint64_t *slept);
 #else
 // Polling port: no completion interrupt.
 static uint32_t hostCompletionCount (unsigned) { return 0; }
 static bool hostInterruptMode () { return false; }
 static bool hostIrqIssue (uint32_t) { return false; }
 static void hostIrqQuiesce (bool) {}
-static void hostWaitCompletion (unsigned, uint32_t, uint64_t) { IODelay (2); }
+static void hostWaitCompletion (unsigned, uint32_t, uint64_t, uint32_t, uint64_t *) { IODelay (2); }
 #endif
 // Map a test stage when requested. The default tests still use the slot bounce area.
 static const void *gTestDmaStage;
