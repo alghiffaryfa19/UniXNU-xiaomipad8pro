@@ -518,3 +518,19 @@ Host tests: `tests/SlotPool.cpp` (threads, plain/ASan/TSan: every data slot in u
 the reserve and its negative control, no starvation), `RootDevice.cpp` (the descriptors), `CompletionIrq.cpp` (wait accounting,
 `auto`, polling with the mode off).
 
+## 17. The CPU latency hold, auto spin by service time, zero-copy store commands (`claude/ufs-qos`, 2026-11-29)
+
+Built, host-tested, linked into the KC; **not run on the tablet**. From the tablet's 11-29 bench (spin 0 at depth 31): most of a
+sleeping wait's cost was the CPU idle exit (`piano-cpuidle=1`'s `ret` exits in 129 us); `machdep.piano_cpuidle_level` 1 -> 0 took 4 KiB
+QD1 reads from 7765 to 11644 IOPS.
+
+| Switch | Default | What |
+|---|---|---|
+| `native-ufs-cpu-qos=US`, live `machdep.native_ufs_cpu_qos` | 44 | from the first wait until `native-ufs-cpu-qos-linger=MS` (10, live `_linger`) after the last, no CPU idle state slower than US to leave (`piano_cpuidle_latency_hold`, k27 0061; any value below 129 leaves WFI only). Only while the completion waits can sleep (the interrupt on); released at a system sleep and by 0. Compiled in when the kernel the KC links exports the hold (`tooling/k27/build-native-ufs.sh`) |
+| `native-ufs-irq-spin=auto` | - | now: a command of at most `native-ufs-irq-auto-bytes` (16384) spins up to 5/4 of its measured service time plus 8 us (cap 150 us, 80 before the first sample), only while at most `native-ufs-irq-auto-inflight` (2) commands are in flight and fewer than 2 waits spin; everything else sleeps. `native-ufs-irq-auto-lead=US` (0): nap on a precise timer until US before the expected completion, then spin. Live: `machdep.native_ufs_irq_auto_bytes`, `_auto_inflight`, `_auto_lead` |
+| `native_ufs_store_begin_pages` | - | a store command straight in or out of a client's pages (NativeRamBlock's `data-store-zero-copy`): PRDT from the descriptor's physical segments, cleaned and invalidated by physical address before (and after a read), the descriptor prepared and retained until the end, and for good when the command may still own the pages |
+
+Counters: `machdep.native_ufs_slots_stats` adds `qos qos_us qos_linger_ms qos_held qos_holds qos_releases qos_held_ms`;
+`machdep.native_ufs_irq_stats` adds `auto_bytes auto_inflight auto_lead_us auto_naps auto_deep`. Host tests: `CompletionIrq.cpp`
+(auto, the CPU hold), `LargeStore.cpp` (the zero-copy command halves).
+
