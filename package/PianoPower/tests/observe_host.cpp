@@ -66,6 +66,46 @@ int main() {
     assert(adspobserve::findItem(rd,0x4000,0,2,429).status==-7);
     const auto before=smem;adspobserve::findItem(rd,0x4000,0,2,443);assert(smem==before);
     w(0x100c,0xffffffff);assert(adspobserve::findItem(rd,0x4000,0,2,443).status==-4);
+    // Sleep statistics: the private APPS/ADSP partition (adsp 606, adsp_island 613 absent) and the global one (apss 631 awake,
+    // gpu 609 asleep now, display 610 too short); a host without a partition is named so; nothing is written.
+    {
+        std::vector<uint8_t> ss(0x5000);
+        auto srd=[&](uint32_t at){assert(!(at&3)&&uint64_t(at)+4<=ss.size());return atr32(ss.data()+at);};
+        auto sw=[&](uint32_t at,uint32_t value){put(ss.data()+at,value);};
+        auto stat=[&](uint32_t at,const char *type,uint32_t count,uint64_t entered,uint64_t left,uint64_t acc){
+            sw(at,atr32(reinterpret_cast<const uint8_t *>(type)));sw(at+4,count);sw(at+8,uint32_t(entered));sw(at+12,uint32_t(entered>>32));
+            sw(at+16,uint32_t(left));sw(at+20,uint32_t(left>>32));sw(at+24,uint32_t(acc));sw(at+28,uint32_t(acc>>32));};
+        sw(0x4000,0x434f5424);sw(0x4004,1);sw(0x4008,2);
+        sw(0x4020,0x1000);sw(0x4024,0x1000);sw(0x402c,2u<<16);sw(0x4030,8);                     // APPS (0) / ADSP (2)
+        sw(0x4050,0x2000);sw(0x4054,0x1000);sw(0x405c,0xfffeu|(0xfffeu<<16));sw(0x4060,8);      // the global partition
+        sw(0x1000,0x54525024);sw(0x1004,2u<<16);sw(0x1008,0x1000);sw(0x100c,32+16+32);sw(0x1010,0x1000);
+        sw(0x1020,(606u<<16)|0xa5a5);sw(0x1024,32);stat(0x1030,"adsp",7,1000,2000,19200ull*1500);
+        sw(0x2000,0x54525024);sw(0x2004,0xfffeu|(0xfffeu<<16));sw(0x2008,0x1000);sw(0x200c,32+3*48-16);sw(0x2010,0x1000);
+        sw(0x2020,(631u<<16)|0xa5a5);sw(0x2024,32);stat(0x2030,"apss",3,5000,6000,(1ull<<32)+19200);
+        sw(0x2050,(609u<<16)|0xa5a5);sw(0x2054,32);stat(0x2060,"gpu ",9,96000,90000,19200ull*20);
+        sw(0x2080,(610u<<16)|0xa5a5);sw(0x2084,16);
+        const auto ssBefore=ss;
+        memset(output,0,sizeof output);pianoobserve::Text sleep={output,sizeof output};
+        adspobserve::sleepStats(sleep,srd,0x5000,96000+19200*4);
+        assert(ss==ssBefore&&!sleep.truncated);s=output;
+        assert(s.find("subsys name=adsp item=606 host=private status=ok type=adsp count=7 last_entered=1000 last_exited=2000 "
+                      "accumulated=28800000 accumulated_ms=1500 asleep_now=0 asleep_for_ms=0 stable=1\n")!=std::string::npos);
+        assert(s.find("subsys name=adsp_island item=613 host=private status=absent rc=-7 bytes=0\n")!=std::string::npos);
+        assert(s.find("subsys name=cdsp item=607 host=private status=no-partition rc=-2 bytes=0\n")!=std::string::npos);
+        assert(s.find("subsys name=apss item=631 host=global status=ok type=apss count=3 last_entered=5000 last_exited=6000 "
+                      "accumulated=4294986496 accumulated_ms=223697 asleep_now=0 asleep_for_ms=0 stable=1\n")!=std::string::npos);
+        assert(s.find("subsys name=gpu item=609 host=global status=ok type=gpu. count=9 last_entered=96000 last_exited=90000 "
+                      "accumulated=384000 accumulated_ms=20 asleep_now=1 asleep_for_ms=4 stable=1\n")!=std::string::npos);
+        assert(s.find("subsys name=display item=610 host=global status=short rc=0 bytes=16\n")!=std::string::npos);
+        unsigned lines=0;for(char ch:s)lines+=ch=='\n';assert(lines==sizeof adspobserve::kSleepStats/sizeof adspobserve::kSleepStats[0]);
+        // a corrupt partition and random memory: every line still ends, nothing outside the buffer is read (the lambda asserts)
+        sw(0x100c,0xffffffff);memset(output,0,sizeof output);pianoobserve::Text bad2={output,sizeof output};
+        adspobserve::sleepStats(bad2,srd,0x5000,0);assert(std::string(output).find("name=adsp item=606 host=private status=read-error rc=-4")!=std::string::npos);
+        uint32_t r2=91;auto n2=[&](){r2^=r2<<13;r2^=r2>>17;r2^=r2<<5;return r2;};
+        for(unsigned i=0;i<300;++i){for(unsigned at=0;at<ss.size();at+=4)sw(at,n2());
+            sw(0x4000,0x434f5424);sw(0x4004,1);sw(0x4008,2);
+            char scratch[4096]={};pianoobserve::Text ft2={scratch,sizeof scratch};adspobserve::sleepStats(ft2,srd,0x5000,n2());assert(!ft2.truncated);}
+    }
     // Fuzz malformed table/packet metadata under ASan/UBSan: no out-of-range reads or unbounded traversal.
     uint32_t random=27;auto next=[&](){random^=random<<13;random^=random>>17;random^=random<<5;return random;};
     for(unsigned i=0;i<4000;++i){for(auto &b:packet)b=uint8_t(next());decode(g,packet,next()%129);}

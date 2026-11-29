@@ -89,6 +89,22 @@ void observeAdsp(pianoobserve::Text &t, int selector) {
 int sysctlObserve(struct sysctl_oid *, void *, int selector, struct sysctl_req *req) {
     return pianoobserve::readOnly(req,[selector](pianoobserve::Text &t){observeAdsp(t,selector);});
 }
+/* machdep.piano_rpmh_subsys (root, read only): the subsystems' SMEM sleep statistics; registered on every boot. */
+int sysctlSleepStats(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return pianoobserve::readOnly(req,[](pianoobserve::Text &t){
+        uint64_t now=0;
+        __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(now));
+        t.add("rpmh-subsys version=1 mapped=%u now=%llu\n",gSmemW.va!=nullptr,(unsigned long long)now);
+        if(!gSmemW.va){t.add("status=unmapped\n");return;}
+        auto read=[](uint32_t at){return rd(gSmemW,at);};
+        adspobserve::sleepStats(t,read,kSmemSize,now);
+        t.add("end truncated=%u\n",t.truncated);
+    });
+}
+void registerSleepStats() {
+    static struct sysctl_oid oid;
+    pianoobserve::registerReadOnly(oid,"piano_rpmh_subsys",0,sysctlSleepStats);
+}
 void registerObserve() {
     static struct sysctl_oid oid[4];
     static const char *const names[]={"piano_glink_fifo","piano_smem_state","piano_smem_crash","piano_glink_owner"};

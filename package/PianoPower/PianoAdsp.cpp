@@ -1412,6 +1412,7 @@ extern "C" void piano_adsp_start(void) {
     PE_parse_boot_argn("piano-sensors", &sensors, sizeof sensors);
     __atomic_store_n(&gTraceEnabled, sensors == 4, __ATOMIC_RELEASE);
     if (gTraceEnabled) registerObserve();
+    registerSleepStats();   // machdep.piano_rpmh_subsys: read only, on every boot
     if (gTraceEnabled) say("[sens-trace1] ev=armed cap=64-per-port-per-boundary doorbells=64-per-direction trigger=first-514");
     if (gKnobs.delay > 600) gKnobs.delay = 600;
     if (gKnobs.map > 2) gKnobs.map = 0;

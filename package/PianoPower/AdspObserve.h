@@ -176,4 +176,43 @@ template <class Read> void smp(Text &t, Read rd, const Item &item, unsigned id) 
     bool stable=true;for(unsigned i=0;i<5;++i)stable &= h[i]==rd(item.offset+4*i);
     t.add("smp header_stable=%u slave_found=%u\n",stable,slave);
 }
+/* machdep.piano_rpmh_subsys: the sleep statistics each subsystem publishes in SMEM (the items and hosts Linux's qcom_stats
+ * reads, as data): {u32 type, u32 count, u64 last entered, u64 last left, u64 accumulated}, times in 19.2 MHz counter ticks.
+ * The global partition holds the items of host 0 and of "any host". A subsystem asleep now (entered after it last left) has not
+ * added that stretch yet: asleep_now=1 and its length so far beside it. Reads only; findItem checks every bound first. */
+struct SleepStats {const char *name; uint16_t item, remote;};
+inline constexpr uint16_t kSleepStatsGlobal = 0xfffe;
+inline constexpr SleepStats kSleepStats[] = {
+    {"apss", 631, kSleepStatsGlobal}, {"adsp", 606, 2}, {"adsp_island", 613, 2}, {"cdsp", 607, 5}, {"modem", 605, 1},
+    {"soccp", 607, 19}, {"gpu", 609, kSleepStatsGlobal}, {"display", 610, kSleepStatsGlobal},
+};
+template <class Read> void sleepStats(Text &t, Read rd, uint32_t total, uint64_t now) {
+    for (const auto &s : kSleepStats) {
+        const bool global = s.remote == kSleepStatsGlobal;
+        const Item item = findItem(rd, total, global ? kSleepStatsGlobal : uint16_t(0), s.remote, s.item);
+        if (item.status || item.size < 32 || (item.offset & 3)) {
+            t.add("subsys name=%s item=%u host=%s status=%s rc=%d bytes=%u\n", s.name, s.item, global ? "global" : "private",
+                  item.status == -7 ? "absent" : item.status == -2 ? "no-partition" : item.status ? "read-error" : "short",
+                  item.status, item.size);
+            continue;
+        }
+        uint32_t w[8] = {}, again[8] = {};
+        bool stable = false;
+        for (unsigned attempt = 0; attempt < 3 && !stable; ++attempt) {
+            for (unsigned i = 0; i < 8; ++i) w[i] = rd(item.offset + 4 * i);
+            for (unsigned i = 0; i < 8; ++i) again[i] = rd(item.offset + 4 * i);
+            stable = true;
+            for (unsigned i = 0; i < 8; ++i) stable &= w[i] == again[i];
+        }
+        char type[5] = {};
+        for (unsigned i = 0; i < 4; ++i) {const char c = char(w[0] >> (8 * i)); type[i] = c >= 0x21 && c < 0x7f ? c : '.';}
+        const uint64_t entered = w[2] | uint64_t(w[3]) << 32, left = w[4] | uint64_t(w[5]) << 32, total_ticks = w[6] | uint64_t(w[7]) << 32;
+        const bool asleep = entered > left;
+        t.add("subsys name=%s item=%u host=%s status=ok type=%s count=%u last_entered=%llu last_exited=%llu accumulated=%llu "
+              "accumulated_ms=%llu asleep_now=%u asleep_for_ms=%llu stable=%u\n", s.name, s.item, global ? "global" : "private", type,
+              w[1], (unsigned long long)entered, (unsigned long long)left, (unsigned long long)total_ticks,
+              (unsigned long long)(total_ticks / 19200), asleep, (unsigned long long)(asleep && now > entered ? (now - entered) / 19200 : 0),
+              stable);
+    }
+}
 }
