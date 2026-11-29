@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The compositor's late frames told to the GPU governor (native-gop-display-late-boost=MHZ, machdep.native_gop_late_boost; default 0:
-// off). Analysis: private/host-checks/20261129-ws-cadence/ANALYSIS.md (not in the repository); docs/drivers/native-gop-display.md.
+// off). Analysis: docs/drivers/native-gop-display.md (the native-gop-display-late-boost row).
 //
 // At 120 Hz a swap has one period (8.33 ms) from WindowServer's heartbeat to the latch. On a light desktop the GPU governor sits at
 // its demand floor (the load of a 60 /s desktop is below its up rule), where WindowServer's frame took 7-9 ms to retire: the swap

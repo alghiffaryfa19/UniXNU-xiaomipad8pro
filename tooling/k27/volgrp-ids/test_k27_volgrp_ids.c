@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Host test of k27 0083's decisions (k27_volgrp_ids.h, the bytes the kernel includes). The expected values are the ones a Mac's
- * System + Data volume group reported to vgidprobe (private/host-checks/20261129-wechat-ls/probe/mini-vgid-reference.txt). */
+ * System + Data volume group reported to vgidprobe (the measurement k27_volgrp_ids.h records). */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -6,3 +6,53 @@
 package/PianoWifi/tests/*_host.cpp 3[cC]:52:[aA]1:10:20:([fF][eE]|30)  # host-test fixture BSSIDs, not a real station
 tooling/native/piano-bluetooth/tests/test-probe-util.py (?i)^(aa:bb:cc:dd:ee:f[ef]|f[ef]:ee:dd:cc:bb:aa|0a:1b:2c:3d:4e:5[f]|12:34:56:78:(90:12|9a:bc))$  # synthetic fixture addresses (documentation forms, byte-reversed and neighbour), not a device
 docs/el1-native-plan.md /home/thin  # privacy-scan: ok. The VM era's squashfs roots folder name, not a person's home
+firmware/patches/unixnu/0010-UniXNULib-piano-tools-suite.patch ^192\.168\.88\.2$  # fixed maintenance agent endpoint on the USB gadget link
+tooling/k273/build-k273-esp.py ^192\.168\.88\.2$  # same fixed USB gadget endpoint in the maintenance boot entry title
+patches/k27/0083-k27-volgrp-ids-paired-boot-volumes-share-one-file-id-space.patch ^/Users/Calculator\.app$  # privacy-scan: ok. The wrong bookmark path CoreServices built for /System/Applications/Calculator.app before 0083: a symptom quoted in the patch text, not a home; the patch bytes are pinned by the kernel built from them
+# The c17 release range (release 2026-12-02, S3) names the maintainer's private evidence notes by path as provenance —
+# the same practice as the 51 such refs already public on github/main; the whole-tree scan skips this class (marked * in
+# privacy-scan.py), these entries only cover what main..c17 adds so CI --diff passes. One entry per file, shape-locked.
+data/panel/README.md private/host-checks  # privacy-scan: ok. Provenance pointer to the private panel-table evidence notes (path only, no content)
+docs/drivers/dpu.md private/host-checks  # privacy-scan: ok. Provenance pointer to the private DPU evidence notes (path only)
+docs/drivers/ir.md private/host-checks  # privacy-scan: ok. Provenance pointer to the private PianoIR evidence notes (path only)
+docs/drivers/ram-extra.md private/host-checks  # privacy-scan: ok. Provenance pointer to the private RAM-window evidence notes (path only)
+docs/drivers/wifi.md private/host-checks  # privacy-scan: ok. Provenance pointer to the private Wi-Fi evidence notes (path only)
+firmware/patches/unixnu/0003-UniXNULib-piano-boot-flag-menu-actions.patch private/host-checks  # privacy-scan: ok. Patch text quoting where the implementation notes live (path only)
+firmware/selector/bootflag.h private/host-checks  # privacy-scan: ok. Comment pointing at the private boot-flag decision record (path only)
+package/PianoA830/adreno830/A830PowerState.h private/host-checks  # privacy-scan: ok. Comment pointing at the private GPU evidence notes (path only)
+package/PianoA830/adreno830/A830Qualification.h private/host-checks  # privacy-scan: ok. Comment pointing at the private qualification evidence notes (path only)
+package/PianoA830/adreno830/A830Suspend.h private/host-checks  # privacy-scan: ok. Comment pointing at the private suspend-latch evidence notes (path only)
+package/PianoA830/adreno830/tests/test_a830r3b.cpp private/host-checks  # privacy-scan: ok. Test comment pointing at the private evidence notes (path only)
+package/PianoAuto/HbmPolicy.h private/host-checks  # privacy-scan: ok. Comment pointing at the private HBM evidence notes (path only)
+package/PianoPower/ChargerFix.h private/host-checks  # privacy-scan: ok. Comment pointing at the private charger evidence notes (path only)
+patches/k27/README.md private/host-checks  # privacy-scan: ok. Provenance pointer to the private patch evidence notes (path only)
+tooling/k27/args-governed-defaults.txt private/host-checks  # privacy-scan: ok. Header pointing at the private args-governance audit (path only)
+tooling/k27/check-args-defaults.py private/host-checks  # privacy-scan: ok. Header pointing at the private args-governance audit (path only)
+tooling/native/diff-effective-config.py private/host-checks  # privacy-scan: ok. Header pointing at the private evidence notes (path only)
+tooling/native/piano-top/tests/fixtures/README.md private/host-checks  # privacy-scan: ok. Fixture provenance pointer to the private evidence notes (path only)
+# Commit messages naming the private evidence notes (merge/feature summaries): the export cherry-picks get fresh hashes, so
+# this is keyed on the message path shape, not a sha; only this class is exempt — home paths/LAN/MACs/secrets in messages
+# still fail. Tree content is fully audited by the whole-tree scan regardless.
+commit* private/host-checks  # privacy-scan: ok. Message lines naming the private evidence notes by path (path only, no content)
+tooling/repro/test-detect-unit.py private/host-checks  # privacy-scan: ok - skipUnless probe for the unit's locally saved facts (never committed)
+docs/drivers/usb-device-debug.md ^02:00:5e:00:53:[0-9a-f]{2}$  # RFC documentation MAC fixture
+tooling/native/piano-usbnet-address/test_piano_usbnet_address.py ^02:00:5e:00:53:[0-9a-f]{2}$  # RFC documentation MAC fixture
+tooling/native/test-desk-ssh.py ^02:00:5e:00:53:[0-9a-f]{2}$  # RFC documentation MAC fixture
+tooling/native/test-usb-console.py ^02:00:5e:00:53:[0-9a-f]{2}$  # RFC documentation MAC fixture
+tooling/persist/maint-session.py ^192\.168\.88\.(2|10)$  # fixed compatibility endpoint used by the maintenance image
+tooling/persist/maint-session.py ^02:00:00:88:00:0[12]$  # fixed compatibility endpoint used by the maintenance image
+tooling/persist/test-prepared-maint-image.py ^02:00:5e:00:53:[0-9a-f]{2}$  # RFC documentation MAC fixture
+tooling/linux-build/build_linux.py ^[/]home/builder$  # fixed home directory of the container build user
+patches/k27/README.md private/host-checks  # privacy-scan: ok. The series rows' why-references name the analysis that motivated a patch (0094 like 0090-0093 before it), audited host-check notes, not a maintainer private path
+tooling/metal/c179/adapter/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
+tooling/userland/spotlight-scope/fixtures/data.plist ^is[.]internal$  # Spotlight volume-attribute key in the boot store fixture
+tooling/userland/spotlight-scope/fixtures/boot.plist ^is[.]internal$  # Spotlight volume-attribute key in the boot store fixture
+tooling/userland/spotlight-scope/fixtures/boot.plist ^is\.internal$  # Spotlight's integer volume-attribute key in the byte-pinned boot store fixture
+tooling/userland/spotlight-scope/fixtures/data.plist ^is\.internal$  # the same volume-attribute key in the byte-pinned Data store fixture
+# Owner-approved USB/maintenance address class (owner 2026-12-05), extended to the contained r6c installer.
+tooling/w49-ultimate-installer/pad_install.py ^192\.168\.88\.2$  # fixed maintenance agent endpoint on the USB gadget link
+tooling/w49-ultimate-installer/pad_install.py ^10\.80\.1\.46$  # owner-approved USB debug-network pool endpoint
+tooling/w49-ultimate-installer/tests/test_pad_install.py ^192\.168\.88\.2$  # expectation for the fixed maintenance endpoint
+tooling/w49-ultimate-installer/tests/test_pad_install.py ^10\.80\.1\.46$  # expectation for the owner-approved USB pool endpoint
+tooling/w49-ultimate-installer/tests/fixtures/pad2-gui-ssh.log ^02:00:00:00:00:00$  # all-zero locally administered fixture MAC
+scripts/ci/privacy-scan.allow ^02:00:00:00:00:00$  # the literal all-zero fixture shape allowed immediately above
