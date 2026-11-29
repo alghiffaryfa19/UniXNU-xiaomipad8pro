@@ -1,0 +1,826 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 29 Nov 2026 23:00:00 +0800
+Subject: [PATCH] k27: piano-sleep-sched=1: macOS's scheduled wakes as the suspend's timer, the dark wake they ask for, and the battery's orderly shutdown
+
+The suspend-to-idle of 0062 serviced no scheduled wake: powerd's maintenance / sleep-service / auto-wake calendar and pmset's
+relative wake reach IOPMrootDomain's PM settings, which relays them only to a registered settings controller (on a Mac the RTC
+driver's), and there was none; every wake was forced full (requestUserActive). 0082's one-shot timer (10..600 s, a test) was the
+only automatic wake. This is the platform side only; macOS's own mechanisms are unchanged.
+
+- piano-sleep-sched=1 (default 0: nothing changes): a table of scheduled wakes, one slot per kind (osfmk/arm64/
+  piano_sleep_sched_policy.h, host-tested in UniXNU-piano tooling/k27/piano-pm): AutoWake, Maintenance and SleepService as
+  absolute calendar times (UTC s; a time already past is dropped, a fired one used up), WakeRelativeToSleep as seconds after the
+  next suspend's entry (used up by that suspend whatever its outcome), and the platform's battery check (every N s while asleep,
+  while set). Filled through IOPMrootDomain's callPlatformFunction("piano-sleep-sched", kind, value) by PianoPolicy's settings
+  controller and by PianoPower; no link to this kernel. At each suspend's entry the earliest armed wake becomes the loop's timer
+  when it comes strictly before 0062 / 0082's (absolute time, no 600 s cap); that wake is reason "rtc".
+- IOPMrootDomain's wake branch (0062): a scheduled wake sets the wake reason "rtc", claims it, and publishes the WakeType of the
+  setting that armed it through kPowerEventPublishWakeType, as claimSystemWakeEvent("rtc") does with _nextScheduledAlarmType on
+  a Mac: Maintenance and SleepService stay dark wakes (capabilities CPU + Network; the stock dark wake re-sleeps by itself once
+  nothing holds it), WakeRelativeToSleep is an Alarm (full unless darkwake has kDarkWakeFlagAlarmIsDark, as stock), AutoWake and
+  the battery check publish none. No requestUserActive on this path. Every other wake is 0062's full wake as before.
+- machdep.piano_sleep_sched (string): the table and its counters. machdep.piano_sleep_sched_test (root): S schedules a
+  Maintenance wake S s from now, -S a SleepService one, through setMaintenanceWakeCalendar (powerd's path for its maintenance
+  schedule), to test the controller end to end. machdep.piano_sleep counts the new reason ("rtc").
+- IOPMrootDomain's callPlatformFunction("piano-critical-shutdown", who, why, grace): once a boot, first
+  kIOPMMessageRequestSystemShutdown to the root domain's clients (powerd's own shutdown), then after GRACE s (default 60, at most
+  600) and only if none has begun (kern.willshutdown; 120 s more when it has), reboot_kernel(RB_HALT): processes signalled,
+  disks synced, volumes unmounted, power off through PSCI (0069). param1 = param2 = NULL cancels a standing request (the caller
+  back on external power): the kernel's halt stands down in its grace. PianoPower calls it at critical battery (UniXNU-piano
+  docs/drivers/charging.md).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+  bsd/dev/arm64/sysctl.c                 |  35 ++++++++++++
+  iokit/Kernel/IOPMrootDomain.cpp        | 160 +++++++++++++++++++++++++++++++++++++++++++++++++++++-
+  osfmk/arm64/piano_pm.c                 | 215 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+  osfmk/arm64/piano_pm.h                 |  14 +++++
+  osfmk/arm64/piano_sleep_sched_policy.h | 197 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+  5 files changed, 617 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 652c282..bbb0b50 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -218,6 +218,41 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_rpmh_tcs,
+     0, 0, sysctl_piano_rpmh_tcs, "A",
+     "piano-sleep-rpmh: the APPS RSC DRV2 TCSes, the sleep / wake table, the last flush, the AOP's DDR statistics (root)");
+ 
++/* piano (k27 0088): macOS's scheduled wakes for the suspend's timer (piano-sleep-sched=1; UniXNU-piano docs/power.md §3.4) */
++extern size_t piano_sleep_sched_format(char *buf, size_t len);
++extern int piano_pm_sched_test(int seconds);
++
++static int
++sysctl_piano_sleep_sched SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[512];
++	size_t n = piano_sleep_sched_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_sched,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_sleep_sched, "A",
++    "piano-sleep-sched: the scheduled wakes armed for the next suspend, and their counters");
++
++static int
++sysctl_piano_sleep_sched_test SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int new_value = 0, changed = 0;
++	int error = sysctl_io_number(req, 0, sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		error = piano_pm_sched_test(new_value);
++	}
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_sched_test,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_sleep_sched_test, "I",
++    "piano-sleep-sched: root writes S (10..86400) for a Maintenance wake S s from now, -S for a SleepService wake (a test)");
++
+ /* piano (k27 0063): the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
+ extern size_t piano_boot_guard_format(char *buf, size_t len);
+ 
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index d4a2710..c061741 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -541,6 +541,12 @@ extern "C" int piano_s2idle_cancel(const char *who, const char *why);
+ extern "C" void piano_s2idle_cancel_window(bool fresh);
+ /* k27 0086: a driver's sleep / wake values of a DRV2 resource for the suspend in progress (piano-sleep-rpmh=1) */
+ extern "C" int piano_rpmh_sleep_vote(const char *owner, uint32_t addr, uint32_t sleep_value, uint32_t wake_value);
++/* k27 0088: macOS's scheduled wakes for the suspend's timer (piano-sleep-sched=1; osfmk/arm64/piano_sleep_sched_policy.h) */
++extern "C" int piano_sleep_sched_set(uint32_t kind, uint64_t value);
++extern "C" uint32_t piano_sleep_sched_last_kind(void);
++extern "C" const char *piano_sleep_sched_kind_name(uint32_t kind);
++/* k27 0088: the battery's orderly shutdown (PianoPower, L3): the kernel's halt after a grace (bsd/kern/kern_shutdown.c) */
++extern "C" int reboot_kernel(int howto, char *message);
+ 
+ /* piano-sleep-test: the timed sleep request, as a "Sleep Now" from a power controller would be */
+ static void
+@@ -3423,7 +3429,34 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 		 * the reason in the wake reason key and claimed as the wake event. An aborted suspend (a CPU did not park) wakes so too.
+ 		 */
+ 		bool piano_wake = piano_sleep_enabled();
+-		if (piano_wake) {
++		/*
++		 * piano (k27 0088): a scheduled wake (piano-sleep-sched=1: the suspend's timer was armed by a PM setting through
++		 * PianoPolicy's settings controller, or by PianoPower's battery check). As a Mac's RTC alarm: the wake reason "rtc",
++		 * claimed as the wake event, and the WakeType of the setting that armed it published on the PM work loop as
++		 * claimSystemWakeEvent("rtc") does with _nextScheduledAlarmType (already cleared above, hence by hand): Maintenance and
++		 * SleepService keep the wake dark (CPU + Network; dark wake re-sleeps once nothing holds it), WakeRelativeToSleep is
++		 * an Alarm (full unless darkwake has kDarkWakeFlagAlarmIsDark, as stock), AutoWake has no WakeType (powerd decides).
++		 * No requestUserActive here: the stock dark wake follows.
++		 */
++		const uint32_t piano_kind = piano_wake ? piano_sleep_sched_last_kind() : 0;
++		if (piano_wake && piano_kind != 0) {
++			const char *piano_kname = piano_sleep_sched_kind_name(piano_kind);
++			setProperty(kIOPMRootDomainWakeReasonKey, "rtc");
++			setProperty("piano-wake-reason", "rtc");
++			setProperty("piano-wake-kind", piano_kname);
++			claimSystemWakeEvent(this, kIOPMWakeEventSource, "rtc", NULL);
++			/* (AutoWake: the publish handler sets no WakeType for it either; powerd's own wake handling decides) */
++			const OSSymbol *piano_type = piano_kind == 2 ? gIOPMSettingMaintenanceWakeCalendarKey.get() :
++			    piano_kind == 3 ? gIOPMSettingSleepServiceWakeCalendarKey.get() :
++			    piano_kind == 4 ? gIOPMSettingDebugWakeRelativeKey.get() : NULL;
++			if (piano_type != NULL) {
++				pmPowerStateQueue->submitPowerEvent(kPowerEventPublishWakeType, (void *) piano_type);
++			}
++			IOLog("piano-sleep: scheduled wake (%s): wake reason rtc, %s%s; no user-active request: a dark wake\n", piano_kname,
++			    piano_type ? "WakeType of " : piano_kind == 1 ? "no WakeType (AutoWake: powerd decides)" :
++			    "no WakeType (the platform's battery check)", piano_type ? piano_type->getCStringNoCopy() : "");
++			piano_sleep_system_up(&piano_request_sleep);
++		} else if (piano_wake) {
+ 			const char *piano_reason = piano_s2idle_reason_name(piano_s2idle_last_reason());
+ 			char piano_name[48];
+ 			snprintf(piano_name, sizeof(piano_name), "piano.%s", piano_reason);
+@@ -9991,6 +10024,80 @@ IOPMrootDomain::pmStatsRecordApplicationResponse(
+ #define kIOPMRegisterNVRAMTracePointHandlerKey  \
+ 	"IOPMRegisterNVRAMTracePointHandler"
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++/*
++ * piano (k27 0088): the battery's orderly shutdown (PianoPower at critical battery, UniXNU-piano docs/power.md). Once a boot:
++ * first macOS's own route, kIOPMMessageRequestSystemShutdown to the root domain's clients (powerd starts the user shutdown, as
++ * it does for a Mac whose battery is empty without hibernation); then, GRACE seconds later and only if no shutdown has begun
++ * (kern.willshutdown; once begun, 120 s more), the kernel's halt: reboot_kernel(RB_HALT) signals every process, syncs, unmounts
++ * every volume and powers off through PSCI (k27 0069). reboot_kernel answers EBUSY when a shutdown already runs. A cancel (the
++ * caller back on external power) stops the kernel's halt while it is still in its grace (powerd's shutdown, once begun, is its
++ * own); a later request starts again.
++ */
++#define PIANO_CRIT_GRACE_DEFAULT_S  60u
++#define PIANO_CRIT_GRACE_MAX_S      600u
++#define PIANO_RB_HALT               0x08    /* bsd/sys/reboot.h RB_HALT */
++static UInt32 gPianoCritActive;                     /* a request stands (until a cancel) */
++static volatile UInt32 gPianoCritGen;               /* every request and cancel: a halt thread of an older one stands down */
++static uint32_t gPianoCritGraceS = PIANO_CRIT_GRACE_DEFAULT_S;
++static char gPianoCritMessage[] = "piano: critical battery";
++
++static void
++piano_crit_halt_thread(void *arg, wait_result_t wr __unused)
++{
++	const UInt32 gen = (UInt32)(uintptr_t) arg;
++	IOSleep(gPianoCritGraceS * 1000);
++	if (gen != gPianoCritGen) {
++		IOLog("piano-crit: the request was cancelled in its grace: no halt\n");
++		return;
++	}
++	if (IOPMRootDomainGetWillShutdown()) {
++		IOLog("piano-crit: a shutdown has begun (kern.willshutdown): the kernel's own halt waits 120 s more\n");
++		IOSleep(120 * 1000);
++		if (gen != gPianoCritGen) {
++			IOLog("piano-crit: the request was cancelled: no halt of the kernel's own\n");
++			return;
++		}
++	}
++	IOLog("piano-crit: the kernel's halt now (reboot_kernel RB_HALT: processes signalled, disks synced, volumes unmounted, "
++	    "power off)\n");
++	const int r = reboot_kernel(PIANO_RB_HALT, gPianoCritMessage);
++	IOLog("piano-crit: reboot_kernel answered %d%s\n", r, r == EBUSY ? " (a shutdown already runs)" : "");
++}
++
++/*
++ * machdep.piano_sleep_sched_test (bsd/dev/arm64/sysctl.c): S > 0 schedules a Maintenance wake S seconds from now, S < 0 a
++ * SleepService wake -S seconds from now, through setMaintenanceWakeCalendar, the path powerd's maintenance schedule takes
++ * (RootDomainUserClient): it reaches the registered settings controller (PianoPolicy) and recordRTCAlarm. 0: ENOENT-free no-op.
++ */
++extern "C" int
++piano_pm_sched_test(int seconds)
++{
++	if (gRootDomain == NULL) {
++		return ENXIO;
++	}
++	if (seconds == 0) {
++		return 0;
++	}
++	const bool service = seconds < 0;
++	const uint32_t in = service ? (uint32_t)(-(int64_t)seconds) : (uint32_t)seconds;
++	if (in < 10 || in > 86400) {
++		return EINVAL;
++	}
++	clock_sec_t now = 0;
++	clock_usec_t us = 0;
++	clock_get_calendar_microtime(&now, &us);
++	IOPMCalendarStruct cal = {};
++	if (!IOPMConvertSecondsToCalendar(now + in, &cal)) {
++		return EINVAL;
++	}
++	cal.selector = service ? kPMCalendarTypeSleepService : kPMCalendarTypeMaintenance;
++	IOLog("piano-sleep: machdep.piano_sleep_sched_test: a %s wake calendar %u s from now through setMaintenanceWakeCalendar\n",
++	    service ? "SleepService" : "Maintenance", in);
++	return gRootDomain->setMaintenanceWakeCalendar(&cal) == kIOReturnSuccess ? 0 : EIO;
++}
++#endif /* defined(XNU_VM_GUEST) && defined(__arm64__) */
++
+ IOReturn
+ IOPMrootDomain::callPlatformFunction(
+ 	const OSSymbol * functionName,
+@@ -10065,6 +10172,57 @@ IOPMrootDomain::callPlatformFunction(
+ 		default: return kIOReturnExclusiveAccess;
+ 		}
+ 	}
++	/*
++	 * piano (k27 0088): a scheduled wake for the suspend's timer, without linking the kernel's piano_sleep_sched_set: param1 =
++	 * the kind (1 AutoWake, 2 Maintenance, 3 SleepService: UTC seconds; 4 WakeRelativeToSleep: seconds after the next suspend's
++	 * entry; 5 the battery check: every N seconds while asleep; 0 a query), param2 = the value (0 clears). Success: armed or
++	 * cleared (a query: piano-sleep-sched=1 is on); Unsupported: off; BadArgument: the kind or the value; NotReady: a time past.
++	 */
++	else if (functionName && functionName->isEqualTo("piano-sleep-sched")) {
++		switch (piano_sleep_sched_set((uint32_t)(uintptr_t) param1, (uint64_t)(uintptr_t) param2)) {
++		case 0: case 1: return kIOReturnSuccess;
++		case 2: return kIOReturnUnsupported;
++		case 3: return kIOReturnBadArgument;
++		default: return kIOReturnNotReady;
++		}
++	}
++	/*
++	 * piano (k27 0088): the battery's orderly shutdown: param1 = the caller's name, param2 = the reason (C strings), param3 =
++	 * the grace before the kernel's own halt in seconds (0: 60; at most 600). Success: asked; Busy: a request stands already.
++	 * param1 = param2 = NULL: cancel the standing request (Success; NotReady: none stands).
++	 */
++	else if (functionName && functionName->isEqualTo("piano-critical-shutdown")) {
++		if (param1 == NULL && param2 == NULL) {
++			if (!OSCompareAndSwap(1, 0, &gPianoCritActive)) {
++				return kIOReturnNotReady;
++			}
++			OSIncrementAtomic((volatile SInt32 *) &gPianoCritGen);
++			removeProperty("piano-critical-shutdown");
++			IOLog("piano-crit: the request is cancelled (external power): the kernel's halt stands down%s\n",
++			    IOPMRootDomainGetWillShutdown() ? "; a shutdown already begun (kern.willshutdown) is powerd's own" : "");
++			return kIOReturnSuccess;
++		}
++		const char *who = param1 ? (const char *) param1 : "?";
++		const char *why = param2 ? (const char *) param2 : "?";
++		if (!OSCompareAndSwap(0, 1, &gPianoCritActive)) {
++			IOLog("piano-crit: %s asks again (%s): a shutdown was asked already\n", who, why);
++			return kIOReturnBusy;
++		}
++		const UInt32 gen = (UInt32) OSIncrementAtomic((volatile SInt32 *) &gPianoCritGen) + 1;
++		const uint32_t grace = (uint32_t)(uintptr_t) param3;
++		gPianoCritGraceS = grace == 0 ? PIANO_CRIT_GRACE_DEFAULT_S : grace > PIANO_CRIT_GRACE_MAX_S ? PIANO_CRIT_GRACE_MAX_S : grace;
++		setProperty("piano-critical-shutdown", why);
++		IOLog("piano-crit: %s: %s: asking for an orderly shutdown (kIOPMMessageRequestSystemShutdown to powerd); the kernel's "
++		    "halt follows in %u s if none has begun\n", who, why, gPianoCritGraceS);
++		messageClients(kIOPMMessageRequestSystemShutdown);
++		thread_t t = THREAD_NULL;
++		if (kernel_thread_start(&piano_crit_halt_thread, (void *)(uintptr_t) gen, &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++		} else {
++			IOLog("piano-crit: no thread for the kernel's halt: powerd's shutdown only\n");
++		}
++		return kIOReturnSuccess;
++	}
+ #endif
+ #if HIBERNATION
+ 	else if (functionName &&
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 32249c5..ad89709 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -61,6 +61,7 @@
+ #include <arm64/piano_s2idle_policy.h>   /* k27 0064 */
+ #include <arm64/piano_sleep_next_policy.h>   /* k27 0082 */
+ #include <arm64/piano_rpmh_sleep_policy.h>   /* k27 0086 */
++#include <arm64/piano_sleep_sched_policy.h>  /* k27 0088 */
+ 
+ #if defined(XNU_VM_GUEST)
+ 
+@@ -860,7 +861,7 @@ static uint32_t piano_sleep_count, piano_sleep_aborts, piano_sleep_last_irq = 10
+ static int piano_sleep_last_reason;
+ static uint64_t piano_sleep_last_ms, piano_sleep_total_ms, piano_sleep_last_polls, piano_sleep_last_spurious,
+     piano_sleep_last_ipis;
+-static uint64_t piano_sleep_reasons[10];
++static uint64_t piano_sleep_reasons[12];
+ static uint64_t piano_slept_abs;                  /* for the calendar at wake */
+ static bool piano_slept_pending;
+ static bool piano_wdt_on;
+@@ -875,9 +876,10 @@ _Static_assert(PIANO_WAKE_POWER_KEY == PIANO_PM_WAKE_POWER_KEY && PIANO_WAKE_LID
+ 
+ static const char *const piano_wake_names[] = {
+ 	"none", "aborted", "power-key", "lid", "usb", "volume-down", "timer", "irq", "keyboard", "cancelled",
++	"rtc",   /* k27 0088: a scheduled wake (piano-sleep-sched=1) */
+ };
+-_Static_assert(sizeof(piano_wake_names) / sizeof(piano_wake_names[0]) == PIANO_WAKE_CANCELLED + 1 &&
+-    PIANO_WAKE_CANCELLED < 10, "a name and a counter (piano_sleep_reasons) per wake reason");
++_Static_assert(sizeof(piano_wake_names) / sizeof(piano_wake_names[0]) == PIANO_WAKE_SCHED + 1 &&
++    PIANO_WAKE_SCHED < 12, "a name and a counter (piano_sleep_reasons) per wake reason");
+ 
+ const char *
+ piano_s2idle_reason_name(int reason)
+@@ -1576,6 +1578,159 @@ piano_sleep_next_take_now(void)
+ }
+ /* ==== k27 0082 end ==== */
+ 
++/*
++ * ==== k27 0088: piano-sleep-sched=1, macOS's scheduled wakes (arm64/piano_sleep_sched_policy.h) ====
++ * PianoPolicy registers IOPMrootDomain's PM settings controller for the wake calendar keys and relays each setting here through
++ * IOPMrootDomain's "piano-sleep-sched" (no link to this kernel); PianoPower sets the battery check (L3). At each suspend's entry
++ * the earliest armed wake becomes the loop's timer when it comes before 0062's / 0082's; such a wake is reason "rtc" and its kind
++ * names the WakeType IOPMrootDomain publishes (Maintenance and SleepService stay dark wakes: no requestUserActive).
++ */
++static uint32_t piano_sleep_sched_on;              /* piano-sleep-sched=1 (with piano-sleep=1) */
++static struct piano_sched piano_sched;
++static SIMPLE_LOCK_DECLARE(piano_sched_lock, 0);
++static uint32_t piano_sleep_cur_sched_kind;        /* this suspend's scheduled wake when it is the loop's timer, else NONE */
++
++static boolean_t
++piano_sched_lock_take(void)
++{
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&piano_sched_lock, LCK_GRP_NULL);
++	return istate;
++}
++
++static void
++piano_sched_lock_drop(boolean_t istate)
++{
++	simple_unlock(&piano_sched_lock);
++	ml_set_interrupts_enabled(istate);
++}
++
++static uint64_t
++piano_sched_now_utc(void)
++{
++	clock_sec_t s = 0;
++	clock_usec_t us = 0;
++	clock_get_calendar_microtime(&s, &us);
++	return (uint64_t)s;
++}
++
++const char *
++piano_sleep_sched_kind_name(uint32_t kind)
++{
++	return piano_sched_kind_name(kind);
++}
++
++int
++piano_sleep_sched_set(uint32_t kind, uint64_t value)
++{
++	const uint64_t now = piano_sched_now_utc();
++	boolean_t istate = piano_sched_lock_take();
++	const uint64_t was = kind < PIANO_SCHED_KINDS ? piano_sched.at[kind] : 0;
++	const int r = piano_sched_set(&piano_sched, piano_sleep_on && piano_sleep_sched_on == 1, kind, value, now);
++	piano_sched_lock_drop(istate);
++	if (kind == PIANO_SCHED_NONE) {
++		return r;
++	}
++	switch (r) {
++	case PIANO_SCHED_ARMED:
++		if (was != value) {
++			if (piano_sched_calendar_kind(kind)) {
++				printf("piano-sleep: scheduled wake %s at %llu (UTC s, in %llu s)%s\n", piano_sched_kind_name(kind), value,
++				    value - now, was ? " replaces the one before" : "");
++			} else {
++				printf("piano-sleep: scheduled wake %s: %llu s after %s\n", piano_sched_kind_name(kind), value,
++				    kind == PIANO_SCHED_RELATIVE ? "the next suspend's entry (once)" : "each suspend's entry, while set");
++			}
++		}
++		break;
++	case PIANO_SCHED_CLEARED:
++		if (was != 0) {
++			printf("piano-sleep: scheduled wake %s cleared\n", piano_sched_kind_name(kind));
++		}
++		break;
++	case PIANO_SCHED_PAST:
++		printf("piano-sleep: scheduled wake %s at %llu is not after now (%llu): nothing armed\n", piano_sched_kind_name(kind),
++		    value, now);
++		break;
++	case PIANO_SCHED_BAD:
++		printf("piano-sleep: scheduled wake: kind %u value %llu refused (unknown kind or out of bounds)\n", kind, value);
++		break;
++	default:
++		break;
++	}
++	return r;
++}
++
++uint32_t
++piano_sleep_sched_last_kind(void)
++{
++	return piano_sleep_sched_on == 1 ? piano_sched.last_kind : PIANO_SCHED_NONE;
++}
++
++size_t
++piano_sleep_sched_format(char *buf, size_t len)
++{
++	const uint64_t now = piano_sched_now_utc();
++	boolean_t istate = piano_sched_lock_take();
++	const struct piano_sched s = piano_sched;
++	piano_sched_lock_drop(istate);
++	size_t n = (size_t)snprintf(buf, len, "%s; now %llu UTC s; armed:", piano_sleep_sched_on == 1 && piano_sleep_on ? "on" :
++	    piano_sleep_on ? "off (piano-sleep-sched=1 turns it on)" : "off (no piano-sleep)", now);
++	for (uint32_t k = 1; k < PIANO_SCHED_KINDS && n < len; k++) {
++		if (s.at[k] == 0) {
++			n += (size_t)snprintf(buf + n, len - n, " %s -", piano_sched_kind_name(k));
++		} else if (piano_sched_calendar_kind(k)) {
++			n += (size_t)snprintf(buf + n, len - n, " %s %llu (in %lld s)", piano_sched_kind_name(k), s.at[k],
++			    (long long)(s.at[k] - now));
++		} else {
++			n += (size_t)snprintf(buf + n, len - n, " %s %llu s", piano_sched_kind_name(k), s.at[k]);
++		}
++	}
++	if (n < len) {
++		n += (size_t)snprintf(buf + n, len - n, "; sets %llu, clears %llu, refused %llu, past %llu; fired:", s.sets, s.clears,
++		    s.refused, s.past);
++	}
++	for (uint32_t k = 1; k < PIANO_SCHED_KINDS && n < len; k++) {
++		n += (size_t)snprintf(buf + n, len - n, " %s %llu", piano_sched_kind_name(k), s.fired[k]);
++	}
++	if (n < len) {
++		n += (size_t)snprintf(buf + n, len - n, "; stale: autowake %llu, maintenance %llu, sleepservice %llu; last wake %s\n",
++		    s.stale[PIANO_SCHED_AUTOWAKE], s.stale[PIANO_SCHED_MAINTENANCE], s.stale[PIANO_SCHED_SLEEPSERVICE],
++		    piano_sched_kind_name(s.last_kind));
++	}
++	return n < len ? n : len - 1;
++}
++
++/* A suspend's entry: the earliest scheduled wake (0 none) and its kind; RELATIVE is used up here. */
++static uint32_t
++piano_sched_take_now(uint32_t *kind)
++{
++	*kind = PIANO_SCHED_NONE;
++	if (piano_sleep_sched_on != 1) {
++		return 0;
++	}
++	const uint64_t now = piano_sched_now_utc();
++	boolean_t istate = piano_sched_lock_take();
++	const uint32_t s = piano_sched_pick(&piano_sched, now, kind);
++	piano_sched_lock_drop(istate);
++	return s;
++}
++
++/* After the suspend (or its abort / cancel): REASON the loop's; returns the kind of a scheduled wake, else NONE. */
++static uint32_t
++piano_sched_after(int reason)
++{
++	if (piano_sleep_sched_on != 1) {
++		return PIANO_SCHED_NONE;
++	}
++	boolean_t istate = piano_sched_lock_take();
++	const uint32_t k = piano_sched_woke(&piano_sched, reason == PIANO_WAKE_TIMER, piano_sleep_cur_sched_kind != PIANO_SCHED_NONE,
++	    piano_sleep_cur_sched_kind);
++	piano_sched_lock_drop(istate);
++	return k;
++}
++/* ==== k27 0088 end ==== */
++
+ /* ==== k27 0086 begin: the DRV2 sleep / wake sets, written at the freeze (arm64/piano_rpmh_sleep_policy.h) ==== */
+ /*
+  * piano-sleep-rpmh=1 (default 0: nothing here runs and 0062's suspend is as before). 0062 parks the CPUs and never writes the
+@@ -1904,12 +2059,20 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	 * piano-sleep-max */
+ 	const uint32_t next_s = piano_sleep_next_take_now();
+ 	piano_sleep_cur_max_s = piano_sleep_limit_s(piano_sleep_max_s, next_s);
++	/* k27 0088: the earliest scheduled wake, when it comes before that timer (piano-sleep-sched=1) */
++	uint32_t sched_kind = PIANO_SCHED_NONE;
++	const uint32_t sched_s = piano_sched_take_now(&sched_kind);
++	const uint32_t timer_s = piano_sleep_cur_max_s;
++	bool sched_first = false;
++	piano_sleep_cur_max_s = piano_sched_limit(timer_s, sched_s, sched_kind, &sched_first);
++	piano_sleep_cur_sched_kind = sched_first ? sched_kind : PIANO_SCHED_NONE;
+ 	/* k27 0064: cancelled already (a driver's kOff or PreSleep): nothing is suspended, nothing armed */
+ 	char cancel_who[PIANO_CANCEL_WHO], cancel_why[PIANO_CANCEL_WHY];
+ 	if (piano_cancel_take(true, cancel_who, cancel_why)) {
+ 		piano_sleep_last_ms = 0;
+ 		piano_sleep_last_reason = PIANO_WAKE_CANCELLED;
+ 		piano_sleep_reasons[PIANO_WAKE_CANCELLED]++;
++		(void)piano_sched_after(PIANO_WAKE_CANCELLED);   /* k27 0088 */
+ 		printf("piano-sleep: suspend %u cancelled before the park by %s (%s): nothing suspended, a normal wake follows\n", n,
+ 		    cancel_who, cancel_why);
+ 		if (next_s != 0) {
+@@ -1950,6 +2113,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	} else if (piano_sleep_max_s) {
+ 		printf("piano-sleep: automatic wake after %u s (piano-sleep-max)\n", piano_sleep_max_s);
+ 	}
++	if (sched_kind != PIANO_SCHED_NONE) {   /* k27 0088 */
++		printf("piano-sleep: suspend %u: scheduled wake %s in %u s%s\n", n, piano_sched_kind_name(sched_kind), sched_s,
++		    sched_first ? ": the loop's timer (reason rtc)" : timer_s == sched_s ? ": the same time as the timer above, which keeps it" :
++		    ": after the timer above, which comes first");
++	}
+ 	if (piano_sleep_rpmh != 0) {   /* k27 0086: what the freeze will most likely decide, while the console can still say it */
+ 		piano_rpmh_precheck(n);
+ 	}
+@@ -2036,6 +2204,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		}
+ 		piano_sleep_last_reason = why;
+ 		piano_sleep_reasons[why]++;
++		(void)piano_sched_after(why);   /* k27 0088 */
+ 		piano_cancel_end();
+ 		thread_bind(prev);
+ 		thread_block(THREAD_CONTINUE_NULL);
+@@ -2069,6 +2238,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	bool ipi = false;
+ 	int reason = piano_s2idle_loop(&base, cdp, pc, loop_level, cnt0, &ipi);
+ 	const uint64_t cnt1 = piano_counter();
++	/* k27 0088: the loop's timer was a scheduled wake: reason rtc, its kind for IOPMrootDomain's WakeType */
++	const uint32_t woke_kind = piano_sched_after(reason);
++	if (woke_kind != PIANO_SCHED_NONE) {
++		reason = PIANO_WAKE_SCHED;
++	}
+ 	if (piano_sleep_rpmh != 0) {
+ 		piano_rpmh_after_wake();   /* k27 0086: both sets disarmed before anything else runs */
+ 	}
+@@ -2124,6 +2298,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	if (reason == PIANO_WAKE_IRQ) {
+ 		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious\n", n,
+ 		    ms / 1000, ms % 1000, piano_sleep_last_irq, piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
++	} else if (reason == PIANO_WAKE_SCHED) {   /* k27 0088 */
++		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by rtc (scheduled wake %s); %llu polls, %llu IPIs, %llu spurious\n",
++		    n, ms / 1000, ms % 1000, piano_sched_kind_name(woke_kind), piano_sleep_last_polls, piano_sleep_last_ipis,
++		    piano_sleep_last_spurious);
+ 	} else {
+ 		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious\n", n, ms / 1000,
+ 		    ms % 1000, piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
+@@ -2262,6 +2440,7 @@ piano_sleep_init(void)
+ 	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));
+ 	PE_parse_boot_argn("piano-sleep-rpmh", &piano_sleep_rpmh, sizeof(piano_sleep_rpmh));                        /* k27 0086 */
+ 	PE_parse_boot_argn("piano-sleep-wdt-test", &piano_sleep_wdt_test, sizeof(piano_sleep_wdt_test));
++	PE_parse_boot_argn("piano-sleep-sched", &piano_sleep_sched_on, sizeof(piano_sleep_sched_on));               /* k27 0088 */
+ 	if (piano_sleep_rpmh > 2) {
+ 		piano_sleep_rpmh = 0;
+ 	}
+@@ -2299,6 +2478,11 @@ piano_sleep_init(void)
+ 		printf("piano-sleep: piano-sleep-wdt-test=%u: suspend %u's loop does not ping the Gunyah watchdog (a test of its bite while "
+ 		    "suspended; needs piano-sleep-max above 32 s to tell)\n", piano_sleep_wdt_test, piano_sleep_wdt_test);
+ 	}
++	if (piano_sleep_sched_on == 1) {   /* k27 0088 */
++		printf("piano-sleep: scheduled wakes on (piano-sleep-sched=1): IOPMrootDomain's \"piano-sleep-sched\" takes the wake "
++		    "calendar (PianoPolicy's PM settings controller) and the battery check (PianoPower); the earliest is a suspend's timer "
++		    "(reason rtc, no 600 s cap); machdep.piano_sleep_sched\n");
++	}
+ 	if (piano_sleep_rpmh != 0) {   /* k27 0086 */
+ 		printf("piano-sleep: the DRV2 sleep / wake sets are written at each suspend's freeze (piano-sleep-rpmh=%u%s): drivers "
+ 		    "register {address, asleep, after the wake} through IOPMrootDomain's \"piano-rpmh-sleep-vote\"; the boot CPU asks ss3 "
+@@ -2385,6 +2569,31 @@ piano_sleep_system_up(void (*request_sleep)(void) __unused)
+ }
+ /* ==== k27 0062 stubs end ==== */
+ 
++/* ==== k27 0088 stubs ==== */
++int
++piano_sleep_sched_set(uint32_t kind __unused, uint64_t value __unused)
++{
++	return 2;   /* PIANO_SCHED_OFF */
++}
++
++uint32_t
++piano_sleep_sched_last_kind(void)
++{
++	return 0;
++}
++
++const char *
++piano_sleep_sched_kind_name(uint32_t kind __unused)
++{
++	return "none";
++}
++
++size_t
++piano_sleep_sched_format(char *buf, size_t len)
++{
++	return (size_t)snprintf(buf, len, "off (not native)\n");
++}
++
+ /* ==== k27 0082 stubs ==== */
+ int
+ piano_sleep_max_next_get(void)
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 95580bf..a22d1b8 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -79,6 +79,19 @@ int piano_sleep_max_next_set(int seconds);
+ int piano_rpmh_sleep_vote(const char *owner, uint32_t addr, uint32_t sleep_value, uint32_t wake_value);
+ /* machdep.piano_rpmh_tcs (string, root): DRV2 as it is, the table, the last suspend's flush, the AOP's DDR statistics. */
+ size_t piano_rpmh_tcs_format(char *buf, size_t len);
++/*
++ * k27 0088: piano-sleep-sched=1, macOS's scheduled wakes (arm64/piano_sleep_sched_policy.h). KIND is a PIANO_SCHED_* of that
++ * header (0 a query), VALUE its time (calendar kinds: UTC seconds; RELATIVE: seconds after the next suspend's entry; BATTERY:
++ * every VALUE seconds while asleep; 0 clears). Returns a PIANO_SCHED_* answer (0 armed, 1 cleared, 2 off, 3 refused, 4 a time
++ * already past). Thread context. Kexts that must not depend on this kernel ask IOPMrootDomain's callPlatformFunction(
++ * "piano-sleep-sched", false, kind, value, NULL, NULL) instead (kIOReturnSuccess armed or cleared, Unsupported off, BadArgument,
++ * NotReady past; an older kernel answers kIOReturnUnsupported). last_kind: the kind of the last wake when it was a scheduled one
++ * (reason PIANO_WAKE_SCHED), else 0. machdep.piano_sleep_sched (string): the table and its counters.
++ */
++int piano_sleep_sched_set(uint32_t kind, uint64_t value);
++uint32_t piano_sleep_sched_last_kind(void);
++const char *piano_sleep_sched_kind_name(uint32_t kind);
++size_t piano_sleep_sched_format(char *buf, size_t len);
+ 
+ /*
+  * k27 0063: the Gunyah watchdog's one owner (machine_routines.c). WHO is a PIANO_WDT_* of piano_guard_policy.h; the first holder
+@@ -117,5 +130,6 @@ __END_DECLS
+ #define PIANO_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
+ #define PIANO_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by PianoKeyboard) */
+ #define PIANO_WAKE_CANCELLED    9   /* k27 0064: a driver cancelled it (piano-sleep-cancel=1): nothing was suspended */
++#define PIANO_WAKE_SCHED        10  /* k27 0088: a scheduled wake (piano-sleep-sched=1): the loop's timer, armed by macOS's schedule */
+ 
+ #endif /* _ARM64_PIANO_PM_H_ */
+diff --git a/osfmk/arm64/piano_sleep_sched_policy.h b/osfmk/arm64/piano_sleep_sched_policy.h
+new file mode 100644
+index 0000000..cc5b5a2
+--- /dev/null
++++ b/osfmk/arm64/piano_sleep_sched_policy.h
+@@ -0,0 +1,197 @@
++/*
++ * piano (k27 0088): piano-sleep-sched=1, the scheduled wakes of macOS for the suspend-to-idle of k27 0062, as plain inline C so
++ * that it is host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for byte, and test_piano_sleep_sched_policy.c).
++ * No kernel headers.
++ *
++ * On a Mac the RTC alarm is the platform's: IOPMrootDomain relays powerd's schedule (the PM settings AutoWakeCalendarDate,
++ * MaintenanceWakeCalendarDate, SleepServiceWakeCalendarDate, WakeRelativeToSleep) to the settings controller a platform driver
++ * registered, which programs the RTC; at the wake that driver claims "rtc" and IOPMrootDomain publishes the WakeType of the
++ * setting that armed it. Here the controller is PianoPolicy's, the "RTC" is this table, read at each suspend's entry, and the
++ * alarm is 0062's own timer (the poll loop's limit). One slot per kind:
++ *   AUTOWAKE, MAINTENANCE, SLEEPSERVICE  an absolute calendar time (UTC seconds, IOPMConvertCalendarToSeconds); a time already
++ *                                        past at a suspend's entry is dropped (stale), as a Mac's RTC never fires for it; used up
++ *                                        when it fires;
++ *   RELATIVE                             seconds after the next suspend's entry (WakeRelativeToSleep): that suspend uses it up,
++ *                                        whatever its outcome, as IOPMrootDomain forgets _debugWakeSeconds at every wake;
++ *   BATTERY                              the platform's own (L3, PianoPower): every S seconds while asleep, for as long as it is
++ *                                        set (PianoPower sets it on battery, clears it on external power); never used up.
++ * The suspend's timer is the earliest of them and of 0062's / 0082's timer (piano-sleep-max, machdep.piano_sleep_max_next): when
++ * a scheduled kind is first, the wake reason is "rtc" and the kind names the WakeType IOPMrootDomain publishes; when 0062's timer
++ * is first (or equal), the wake is 0062's "timer" as before. Without piano-sleep-sched=1 nothing is armed and nothing changes.
++ */
++#ifndef PIANO_SLEEP_SCHED_POLICY_H
++#define PIANO_SLEEP_SCHED_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define PIANO_SCHED_NONE          0u     /* a query: set answers ARMED-or-OFF without changing anything */
++#define PIANO_SCHED_AUTOWAKE      1u     /* kIOPMSettingAutoWakeCalendarKey (pmset schedule wake): UTC s */
++#define PIANO_SCHED_MAINTENANCE   2u     /* kIOPMSettingMaintenanceWakeCalendarKey: UTC s */
++#define PIANO_SCHED_SLEEPSERVICE  3u     /* kIOPMSettingSleepServiceWakeCalendarKey: UTC s */
++#define PIANO_SCHED_RELATIVE      4u     /* kIOPMSettingDebugWakeRelativeKey (pmset relative wake): s after the next entry */
++#define PIANO_SCHED_BATTERY       5u     /* the platform's battery check (PianoPower, L3): every S s while asleep */
++#define PIANO_SCHED_KINDS         6u
++
++#define PIANO_SCHED_RELATIVE_MAX_S  (366u * 86400u)
++#define PIANO_SCHED_BATTERY_MIN_S   60u
++#define PIANO_SCHED_BATTERY_MAX_S   86400u
++#define PIANO_SCHED_CAL_MIN         1600000000ull   /* 2020: an earlier calendar value is not a date (or the calendar is not up) */
++#define PIANO_SCHED_LIMIT_MAX_S     0xfffffff0u     /* the loop's limit is seconds in 32 bits */
++
++/* piano_sched_set's answers (IOPMrootDomain's "piano-sleep-sched": Success, Success, Unsupported, BadArgument, NotReady) */
++#define PIANO_SCHED_ARMED         0      /* armed (a new value replaces the slot's), or a query on a boot that has it */
++#define PIANO_SCHED_CLEARED       1      /* 0 written: the slot is empty */
++#define PIANO_SCHED_OFF           2      /* no piano-sleep-sched=1 (or no piano-sleep) on this boot: nothing changed */
++#define PIANO_SCHED_BAD           3      /* an unknown kind, or a value out of the kind's bounds: nothing changed */
++#define PIANO_SCHED_PAST          4      /* a calendar time not after now: the slot is empty (as a Mac's RTC, it would never fire) */
++
++struct piano_sched {
++	uint64_t at[PIANO_SCHED_KINDS];      /* calendar kinds: UTC s; RELATIVE, BATTERY: s; 0: empty */
++	uint64_t sets, clears, refused, past;
++	uint64_t fired[PIANO_SCHED_KINDS], stale[PIANO_SCHED_KINDS];
++	uint32_t last_kind;                  /* the kind of the last suspend's wake when it was scheduled, else NONE */
++};
++
++static inline bool
++piano_sched_calendar_kind(uint32_t kind)
++{
++	return kind == PIANO_SCHED_AUTOWAKE || kind == PIANO_SCHED_MAINTENANCE || kind == PIANO_SCHED_SLEEPSERVICE;
++}
++
++static inline const char *
++piano_sched_kind_name(uint32_t kind)
++{
++	switch (kind) {
++	case PIANO_SCHED_AUTOWAKE: return "autowake";
++	case PIANO_SCHED_MAINTENANCE: return "maintenance";
++	case PIANO_SCHED_SLEEPSERVICE: return "sleepservice";
++	case PIANO_SCHED_RELATIVE: return "relative";
++	case PIANO_SCHED_BATTERY: return "battery-check";
++	default: return "none";
++	}
++}
++
++/* A controller's write: KIND, VALUE (0 clears), NOW_UTC the calendar now. ON: piano-sleep-sched=1 with piano-sleep. */
++static inline int
++piano_sched_set(struct piano_sched *s, bool on, uint32_t kind, uint64_t value, uint64_t now_utc)
++{
++	if (!on) {
++		s->refused++;
++		return PIANO_SCHED_OFF;
++	}
++	if (kind == PIANO_SCHED_NONE) {
++		return PIANO_SCHED_ARMED;
++	}
++	if (kind >= PIANO_SCHED_KINDS) {
++		s->refused++;
++		return PIANO_SCHED_BAD;
++	}
++	if (value == 0) {
++		if (s->at[kind] != 0) {
++			s->clears++;
++		}
++		s->at[kind] = 0;
++		return PIANO_SCHED_CLEARED;
++	}
++	if (piano_sched_calendar_kind(kind)) {
++		if (value < PIANO_SCHED_CAL_MIN) {
++			s->refused++;
++			return PIANO_SCHED_BAD;
++		}
++		if (value <= now_utc) {
++			s->at[kind] = 0;
++			s->past++;
++			return PIANO_SCHED_PAST;
++		}
++	} else if (kind == PIANO_SCHED_RELATIVE) {
++		if (value > PIANO_SCHED_RELATIVE_MAX_S) {
++			s->refused++;
++			return PIANO_SCHED_BAD;
++		}
++	} else if (value < PIANO_SCHED_BATTERY_MIN_S || value > PIANO_SCHED_BATTERY_MAX_S) {
++		s->refused++;
++		return PIANO_SCHED_BAD;
++	}
++	s->at[kind] = value;
++	s->sets++;
++	return PIANO_SCHED_ARMED;
++}
++
++/*
++ * A suspend's entry (NOW_UTC the calendar now; a calendar before PIANO_SCHED_CAL_MIN leaves the calendar kinds armed but unused):
++ * the seconds to the earliest scheduled wake (0: none) and its KIND. Calendar kinds already due are dropped (stale); RELATIVE is
++ * used up here whether or not it is the earliest. On equal times the order is RELATIVE, AUTOWAKE, MAINTENANCE, SLEEPSERVICE,
++ * BATTERY (a debug wake overrides as in IOPMrootDomain's recordRTCAlarm, then the user's own alarm before the dark ones).
++ */
++static inline uint32_t
++piano_sched_pick(struct piano_sched *s, uint64_t now_utc, uint32_t *kind)
++{
++	static const uint32_t order[] = {
++		PIANO_SCHED_RELATIVE, PIANO_SCHED_AUTOWAKE, PIANO_SCHED_MAINTENANCE, PIANO_SCHED_SLEEPSERVICE, PIANO_SCHED_BATTERY,
++	};
++	uint64_t best = 0;
++	uint32_t best_kind = PIANO_SCHED_NONE;
++	const bool calendar = now_utc >= PIANO_SCHED_CAL_MIN;
++	for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
++		const uint32_t k = order[i];
++		if (s->at[k] == 0) {
++			continue;
++		}
++		uint64_t in;
++		if (piano_sched_calendar_kind(k)) {
++			if (!calendar) {
++				continue;
++			}
++			if (s->at[k] <= now_utc) {
++				s->at[k] = 0;
++				s->stale[k]++;
++				continue;
++			}
++			in = s->at[k] - now_utc;
++		} else {
++			in = s->at[k];
++			if (k == PIANO_SCHED_RELATIVE) {
++				s->at[k] = 0;
++			}
++		}
++		if (in > PIANO_SCHED_LIMIT_MAX_S) {
++			in = PIANO_SCHED_LIMIT_MAX_S;
++		}
++		if (best_kind == PIANO_SCHED_NONE || in < best) {
++			best = in;
++			best_kind = k;
++		}
++	}
++	*kind = best_kind;
++	return (uint32_t)best;
++}
++
++/*
++ * This suspend's limit (s, 0 none) from 0062's / 0082's TIMER_S and the scheduled wake SCHED_S of SCHED_KIND; *FIRST: the
++ * scheduled wake comes first (strictly earlier: on a tie 0062's timer keeps its meaning).
++ */
++static inline uint32_t
++piano_sched_limit(uint32_t timer_s, uint32_t sched_s, uint32_t sched_kind, bool *first)
++{
++	*first = sched_kind != PIANO_SCHED_NONE && sched_s != 0 && (timer_s == 0 || sched_s < timer_s);
++	return *first ? sched_s : timer_s;
++}
++
++/* After the wake: WOKE_BY_LIMIT is the loop's timer; FIRST/KIND from piano_sched_limit. The calendar kinds are used up. */
++static inline uint32_t
++piano_sched_woke(struct piano_sched *s, bool woke_by_limit, bool first, uint32_t kind)
++{
++	if (!woke_by_limit || !first || kind == PIANO_SCHED_NONE || kind >= PIANO_SCHED_KINDS) {
++		s->last_kind = PIANO_SCHED_NONE;
++		return PIANO_SCHED_NONE;
++	}
++	if (piano_sched_calendar_kind(kind)) {
++		s->at[kind] = 0;
++	}
++	s->fired[kind]++;
++	s->last_kind = kind;
++	return kind;
++}
++
++#endif /* PIANO_SLEEP_SCHED_POLICY_H */
+-- 
+2.56.1
+

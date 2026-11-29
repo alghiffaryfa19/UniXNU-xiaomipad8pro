@@ -68,6 +68,10 @@ tail -1 "$T/pon-history-fixture.txt"
 "$T/cp_session_host_san"
 "$T/cp_driver_host_san"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/battery_host.cpp" -o "$T/battery_host"   # BatteryMap.h (piano-power-ps)
+# The orderly shutdown at critical battery (CriticalBattery.h, piano-power-crit): limits, confirmation, band, never on external power
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" \
+  "$P/tests/critical_host.cpp" -o "$T/critical_host"
+"$T/critical_host" || { echo "Error: PianoPower critical battery host tests failed" >&2; exit 1; }
 "$T/battery_host" || { echo "Error: PianoPower battery host tests failed" >&2; exit 1; }
 bash "$P/tests/run-battery-health-host.sh"
 # The DSP client contract (package/include/PianoAdspContract.h): the QRTR port table against the router codec, the health pieces and

@@ -15,6 +15,10 @@ P=$D/package/PianoPolicy; O=$D/out/native-kexts/PianoPolicy
 mkdir -p "$O/host-tests"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/policy_host.cpp" -o "$O/host-tests/policy_host"
 "$O/host-tests/policy_host" || { echo "Error: PianoPolicy host tests failed" >&2; exit 1; }
+# The PM settings controller for the scheduled wakes (PmSchedule.h; k27 0088 with piano-sleep-sched=1): calendar -> UTC, refusals
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" \
+  "$P/tests/sched_host.cpp" -o "$O/host-tests/sched_host"
+"$O/host-tests/sched_host" || { echo "Error: PianoPolicy scheduled-wake host tests failed" >&2; exit 1; }
 # The AppleSMC stand-in (AppleSmc.cpp, its answers in Smc.h; docs/policy.md section 12): inert without piano-smc.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/smc_host.cpp" -o "$O/host-tests/smc_host"
 "$O/host-tests/smc_host" || { echo "Error: PianoPolicy AppleSMC stand-in host tests failed" >&2; exit 1; }
