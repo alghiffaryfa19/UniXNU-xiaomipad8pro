@@ -97,6 +97,7 @@ meanings: `docs/drivers/wifi.md`.
 | `WifiDot11.h` | portable: the 802.11 frames of the join (authentication, association request with the RSN element, the answers, deauthentication), from IEEE 802.11 |
 | `WifiProfile.h` | the join profile's structure and rules, shared with `tooling/native/piano-wifi-join` |
 | `PianoWifiEthernet.cpp` | the macOS side: `en0` on the 27.3 line (built in) with the scan list, and with level 8 the station's 802.3 frames and link through PianoWifi's boundary; its own kext, gated on the resource `PianoWifiLink`, linked against PianoWifi |
+| `WifiTxPull.h` | en0's TX pull model (`piano-wifi-tx-pull`, docs §5.2 B): the contract between the family's `outputStart`/`dequeueOutputPackets`/`signalOutputThread` SPI and PianoWifi's TX ring — pull while the ring has room, `kIOReturnNoResources` on a full ring, one signal per transmit turn that freed slots, `machdep.piano_wifi_tx_pull_state`'s line |
 | `WifiHw.h` | the register facts, each with its source |
 | `SpmiObserver.h`, `SmmuStream.h`, `FatVolume.c/.h` | copies of PianoPower's and PianoDwc3's (`UPSTREAM`; those packages are not modified) |
 | `tests/wifi_host.cpp` | host tests of level 1 against register models (gates, decoders, SMMU, cmd-db, PMIC) |
@@ -106,6 +107,7 @@ meanings: `docs/drivers/wifi.md`.
 | `tests/assoc_host.cpp`, `tests/sta_host.cpp` | host tests of level 7: its messages read back as the firmware reads them; the frames, the choice, the reorder queues, the peer map and the whole join against a firmware and access-point model (refusals, silence, a late profile, a disconnect, a stop) |
 | `tests/dp_host.cpp`, `tests/net_host.cpp` | host tests of level 8: the rings' registers, the received frames and their buffers, a frame sent and its completion against a ring model; the 802.1X port's messages, the EAPOL frames, the frame queue and the keys' order |
 | `tests/deaf_join_host.cpp` | `WifiDeafJoin.h`: the firmware-restart decision after a deaf association or a beacon miss (`piano-wifi-deaf-restart`), its 120 s gap, and the end history behind `machdep.piano_wifi_ends` |
+| `tests/tx_pull_host.cpp` | `WifiTxPull.h` against the real 128-slot ring: a full ring stops the pull with `kIOReturnNoResources` and nothing more is dequeued, one transmit turn that freed slots is exactly one signal, the restart drains what the stop held back, ENETDOWN/EMSGSIZE never stop the pull, and mode 0 keeps the push path's ENOBUFS refusal |
 | `tests/rejoin_regdb_model_host.cpp` | standalone ASan/UBSan coverage of scan-first recovery and RX buffer accounting after involuntary loss, menu and wake join intent, firmware country and channel filtering, and scan/GET103 security fields |
 
 The offline rejoin suite uses synthetic firmware rules and an AP that changes channel across station generations. It models
