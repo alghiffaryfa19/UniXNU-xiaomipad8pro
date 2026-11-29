@@ -76,7 +76,8 @@ Specifications only (no code, comment or table copied; facts in CameraHw.h with 
     in integer arithmetic for the kernel, CameraPix.h meter/whiteBalance); and its contrast autofocus (af_sharpness, af_scan,
     af_feed, af_peak and their constants: the method, re-written in integer arithmetic as CameraAf.h, with the sharpness
     normalised by the squared mean luma, the climb's last step shortened to the end of the range, and a new search also when
-    the locked sharpness rises).
+    the locked sharpness rises). The continuous-focus watch over a lock (scene change from sharpness and exposure-compensated
+    luminance, steadiness, the short search, the backoff) is this repository's own; the reference relocks on sharpness alone.
   the same kernel's drivers/media/i2c/dw9768.c (its GT9764 branch; GPL-2.0), as a specification for Gt9764.h: the four init
     bytes, the 16-bit position write at 0x03, the rail order and waits, the park in steps of 16.
 Not read and not used for anything: any Qualcomm or Xiaomi binary, any Apple binary.
