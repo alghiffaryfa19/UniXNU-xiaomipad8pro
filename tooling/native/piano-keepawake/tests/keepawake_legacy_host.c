@@ -61,7 +61,7 @@ static void reset_calls(void)
   unlink(p);
 }
 
-// The job exactly as it was installed by hand on 2026-11-17 (QUEUE-tablet.md 2026-11-29 13:3x).
+// The job as it was installed by hand on 2026-11-17 (caffeinate -dims, RunAtLoad, KeepAlive).
 static const char kLegacy[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
