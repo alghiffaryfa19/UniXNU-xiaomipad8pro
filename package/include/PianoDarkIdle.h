@@ -244,7 +244,10 @@ inline bool ownerSetMask(Block &b, uint32_t mask, uint64_t nowMs)
   store(b.mask, mask);
   countBits(b, before, nowMs);
   const uint32_t moved = recall(b, old & ~mask);
-  if (moved) __atomic_add_fetch(&b.litGen, 1u, __ATOMIC_ACQ_REL);
+  if (moved) {
+    __atomic_add_fetch(&b.litGen, 1u, __ATOMIC_ACQ_REL);
+    store64(b.litAtUs, nowMs * 1000);   // the recalled slots' lit latency counts from the write
+  }
   return moved != 0 || ((mask & ~old) && load(b.dark));
 }
 
