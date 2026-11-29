@@ -334,7 +334,7 @@ Read by the kernel between polls, with no driver code, through registers the dri
 | 4 | USB-C attach change | the charger PMIC's Type-C block +0x0b bit 0 (located as PianoPower does) | any change of the attach bit |
 | 8 | volume-down | PON INT_RT_STS bit 6 | a press |
 | 16 | keyboard | TLMM gpio95 INTR_STATUS (rising edges latched by PianoKeyboard, §4) | armed only with the cover open and the latch configured and clear at entry; never gpio97 |
-| — | timer | `piano-sleep-max=S` | a test's automatic wake |
+| — | timer | `piano-sleep-max=S`, or once `machdep.piano_sleep_max_next` (k27 0082) | a test's automatic wake |
 | — | a peripheral interrupt | any SPI pending at the boot CPU (drivers with `armcpu_spi_attach` lines) | ends the suspend; its handler runs after the wake |
 
 Poll cost: a wake every `piano-sleep-poll` ms (100) for a few SPMI reads (µs). At `cl5`/`ss3` each poll also pays the state's exit
@@ -387,7 +387,8 @@ goes down, and any active vote left in place persists through sleep), the **LLCC
 - the RPMh counters are logged at every suspend entry and wake: the proof, when the votes are gone;
 - the votes are the drivers' (§4); a kernel `rpmh_flush` equivalent (sleep set 0 / wake set restore in the SLEEP/WAKE TCSes,
   refused while an active TCS is busy) is only needed for votes a driver must keep while awake, and only if DRV2's solver bit is
-  clear (probe line).
+  clear (probe line). The solver bit reads clear on this tablet (`solver config 0x4010100`) and most votes must stay while awake:
+  **k27 0086, `piano-sleep-rpmh=1`** is that equivalent (§3.8).
 
 #### 3.7 A driver's cancel of the suspend in progress (k27 0064, `piano-sleep-cancel=1`)
 
@@ -443,6 +444,116 @@ IOCPUSleepKernel exit (piano: cancelled)
 refused: `piano-sleep: WHO asks to cancel the suspend (WHY): not honoured (piano-sleep-cancel=0): the sleep goes on (refusal N)`
 (or `no system sleep in progress`, `too late (the CPUs are frozen)`; the first 16 of a boot, then every 64th). `machdep.piano_sleep`:
 `...; wakes: ... keyboard 0 cancelled 1; driver cancels on (1 cancelled, 0 refused); LLCC island ...; rpmh ...`.
+
+#### 3.8 The DRV2 sleep / wake sets (k27 0086 / 0087, `piano-sleep-rpmh=1`)
+
+Default off. Stage 1 (empty sets) ran on a RAM boot on 2026-11-29: three timer sleeps, `ss3` entered for the whole 30 s each,
+no refusal, both sets disarmed after every wake, the firmware's `apss` sleep count moving with the `ss3` entries. Why: with `piano-sleep-state=1` the CPU subsystem never powers down, and with any state
+nothing wrote the APPS RSC's SLEEP / WAKE TCSes, so every ACTIVE vote (the drivers' and the boot chain's) stayed in force through
+a sleep and the AOP's `aosd` / `cxsd` / `ddr` counters never moved. As Linux's rpmh-rsc does when the system domain goes down:
+
+1. **The table.** A driver whose hardware is really down registers what one of its DRV2 resources shall be while asleep and after
+   the wake, during its kOff or its PreSleep platform action: `piano_rpmh_sleep_vote(owner, address, asleep, awake)`, or without
+   linking the kernel `IOPMrootDomain::callPlatformFunction("piano-rpmh-sleep-vote", false, owner, address, asleep, awake)`
+   (Success; Unsupported = the argument is off; NotReady = no sleep in progress; Busy = too late; BadArgument = not an ARC / VRM /
+   BCM address, a value its accelerator does not take, or asleep == awake; NoSpace = 32 entries; ExclusiveAccess = another owner has
+   the address). The entries are for the suspend in progress only: 0064's window, and a new sleep starts with an empty table.
+2. **The gate**, after the freeze, on the boot CPU, interrupts masked: `piano-sleep-state=3`; CPU_SUSPEND in OS-initiated mode;
+   `piano-llcc-island-live=1` and the island slice reading reserved at that moment (the override `piano-llcc-island-ok` does not
+   count); DRV2 mapped and as expected (version 3, the DRV's TCS count covering TCS 0-6, hardware solver off, no sleep / wake TCS in
+   AMC mode); no ACTIVE TCS busy (STATUS not 1, CONTROL not 0 or commands armed: a transfer in flight or one that timed out and
+   was left); no sleep / wake TCS armed by someone else (`piano-sleep-rpmh=2` replaces such a set); the table fitting.
+3. **The flush.** Both sets disarmed; each entry's command at the same position of sleep TCS 3-4 and wake TCS 5-6 (registration
+   order, 16 commands a TCS; the sleep set's commands without a response, the wake set's with one (k27 0087, as Linux's rpmh-rsc:
+   the wake set is complete before the CPUs run again); every write read back; the wake set armed before the
+   sleep set. Then the boot CPU's loop asks PSCI for `ss3`; the parked CPUs ask for their cluster's state at most. Before
+   the first request one parked CPU of every other cluster is woken once more and asks for its cluster's state again: in
+   OS-initiated mode that state is granted only to the CPU that is really the last of its cluster to suspend, and one that was
+   DENIED while the CPUs parked would otherwise stay in its CPU state for the whole sleep (Linux's idle loop comes round again;
+   a parked CPU's timer is masked).
+4. **Any doubt:** nothing is written, the loop stays at `cl5`, and the wake prints the reason.
+5. **After the wake**, still frozen, both sets are disarmed: a set written for one suspend cannot play at another power-down of
+   the CPU subsystem. A disarm that does not read back ends the flushes for the boot.
+
+Stage 1 registers nothing: both sets are empty and `ss3` is asked with every vote in place (the system state, its timer wake
+and the watchdog under Gunyah, with no rail, clock or bus vote changed). The stages after it add entries owner by owner (DDR
+first, then the rails and bus votes, then XO with interrupt wakes through the PDC), each only when its hardware is down.
+
+**Stage 2, the DDR** (`piano-gpu-sleep-ddr=1`, default 0, with `piano-gpu-suspend=1`; not run on a tablet yet): PianoA830's host
+SH0 / MC0 / ACV are DRV2's only DDR votes, so at its PreSleep, after the suspend's votes went down (§4, PianoA830), it registers
+them: asleep no bandwidth (valid 0, x = y = 0, as Linux's sleep bucket of a keepalive BCM), after the wake the word in force (the
+keepalive minimum); ordered by clock domain (VCD), the commit bit on the last of each. Only when every DDR user it can see is
+down: the GPU in its full slumber, the display's scan-out stopped (`pianopower::displayScanout`), the USB gadget disconnected
+(PianoDwc3 publishes `piano-usb-quiesced` at its kOff: true only after a soft disconnect that halted the core, so
+`piano-sleep-usb=0` on the debug link) and no USB host stack (`piano-usbhost` 0), the DDR vote at the keepalive minimum. Else no
+entry and one line why. Lines: `PianoA830: gpu suspend #N: sleep set: the DDR registered: 2 of 2 entries (address asleep/awake:
+0x50000 0x40000000/0x60004001, 0x50004 ...)` or `... the DDR NOT registered: <reason> (scanout ..., USB gadget ..., piano-usbhost
+..., DDR ... kB/s)`, and the kernel's `piano-sleep: suspend N: rpmh sleep vote by PianoA830: ...` per entry. Until the display
+stops its scan-out at sleep (M5, the panel sleep, whose wake is on HOLD) the scan-out runs through every sleep and the DDR is
+never registered: that is the gate working, not a failure.
+
+Lines: at boot `piano-sleep: the DRV2 sleep / wake sets are written at each suspend's freeze (piano-sleep-rpmh=1): ...`; at a
+suspend's entry the read-only pre-check `piano-sleep: suspend N: rpmh sets (piano-sleep-rpmh=1): V votes registered; pre-check:
+flushed: ... | <reason>: ...` (printed while the console still can: a hang in `ss3` leaves no later line); after the wake
+`piano-sleep: suspend N: rpmh sets: flushed: V votes in sleep TCS 3-4 and wake TCS 5-6 (...); ss3 asked A, entered E (T ms in
+it), denied D, rejected R; both sets disarmed after the wake`, or `... rpmh sets: no flush, cl5 at most: <reason>: ...`, and
+`piano-sleep: suspend N: parked CPUs 0xfe: cl5 entered C, denied D; CPUs 0x40 asked for their cluster's state again after the
+flush`. Reasons:
+`sleep-state`, `psci`, `island-not-live`, `island-not-reserved`, `unmapped`, `layout`, `solver`, `busy-tcs`, `foreign-set`,
+`full`, `write`, `stale-set`. `machdep.piano_sleep` ends with `; rpmh sets on (1): votes V, flushes F, refused R (<reason> n, ...
+last <reason>), disarms D; ss3 asked A, entered E, denied D, rejected R, T ms` (`; rpmh sets off` without the argument).
+
+`machdep.piano_rpmh_tcs` (root, read only, on any boot of this kernel): `drv2 id ... solver config ... config ...: N TCSes, M
+commands each; irq enable ..., status ...; layout ok`, one line per TCS (`tcsN active|sleep|wake|fast-path: status, control,
+wait, enable` with `(idle)` / `(busy)` / `(armed)`), one per command that is armed or has an address, the table (`sleep votes:
+...`, `voteN owner addr sleep wake`), the last suspend's pre-check and flush (`sets: ...`), and the AOP's DDR statistics block
+(`aop ddr stats: ...`). `machdep.piano_rpmh_subsys` (PianoPower; root, read only): the sleep statistics the subsystems publish
+in SMEM (`subsys name=apss|adsp|adsp_island|cdsp|modem|soccp|gpu|display ... count=... accumulated_ms=... asleep_now=...`).
+`piano-sleep-wdt-test=N`: suspend N's loop does not ping the Gunyah watchdog (with a timer above 32 s: a reset means the watchdog
+counts in the suspend's state, a timer wake that it does not).
+
+#### 3.9 Scheduled wakes and dark wake (k27 0088, `piano-sleep-sched=1`); the orderly shutdown at critical battery
+
+Default off; host-tested, not run on a tablet yet. Why: powerd's maintenance / sleep-service / auto-wake calendar and pmset's
+relative wake reach IOPMrootDomain's PM settings, which relays them only to a registered settings controller (on a Mac the RTC
+driver's), and there was none, so nothing scheduled was ever serviced and a suspend lasted until a key, the cover or a test timer;
+and every wake was forced full (3.3). macOS's mechanisms stay as they are; this is the platform side:
+
+1. **The controller.** PianoPolicy (level 2, `piano-sleep-sched=1`, and only when the kernel answers the query) registers
+   `registerPMSettingController` for `WakeByCalendarDate`, `MaintenanceWakeCalendarDate`, `SleepServiceWakeCalendarKey` and
+   `WakeRelativeToSleep` (`package/PianoPolicy/PmSchedule.h`); each setting goes to the kernel through
+   `IOPMrootDomain::callPlatformFunction("piano-sleep-sched", false, kind, value)`: 1 AutoWake, 2 Maintenance, 3 SleepService (UTC
+   seconds), 4 WakeRelativeToSleep (seconds after the next suspend's entry), 5 the battery check (every N s while asleep: PianoPower);
+   value 0 clears, kind 0 is a query (Success: on; Unsupported: off or an older kernel; BadArgument; NotReady: a time already past).
+   A setting the kernel took answers Success, so IOPMrootDomain's `recordRTCAlarm` records it as on a Mac.
+2. **The deadline.** At each suspend's entry the earliest armed wake becomes the loop's timer when it comes strictly before 0062 /
+   0082's (absolute calendar time, no 600 s cap; `osfmk/arm64/piano_sleep_sched_policy.h`). A calendar time already past is
+   dropped, a fired one used up; WakeRelativeToSleep is used up by the next suspend whatever its outcome; the battery check stays.
+   A key or the cover first: the calendar alarm stays for the next sleep.
+3. **The wake.** That wake is reason `rtc`: IOPMrootDomain's wake branch (0062) sets the wake reason `rtc`, claims it, and publishes
+   the WakeType of the setting that armed it (`kPowerEventPublishWakeType`, as `claimSystemWakeEvent("rtc")` does on a Mac) and
+   does not call `requestUserActive`: Maintenance and SleepService stay dark wakes (capabilities CPU + Network; the stock dark wake
+   sleeps again once nothing holds it, sleep reason Maintenance / SleepServiceExit), WakeRelativeToSleep is an Alarm (a full wake
+   unless `darkwake` has `kDarkWakeFlagAlarmIsDark` 0x100, as stock), AutoWake publishes none (powerd decides), the battery check
+   none. Properties `piano-wake-reason` = `rtc`, `piano-wake-kind` = `maintenance` | `sleepservice` | `relative` | `autowake` |
+   `battery-check`. Every other wake is 0062's full wake as before.
+4. **The orderly shutdown at critical battery** (L3's fallback; `docs/drivers/charging.md` "Critical battery"): PianoPower asks
+   `callPlatformFunction("piano-critical-shutdown", false, who, why, grace)`; the kernel sends `kIOPMMessageRequestSystemShutdown`
+   (powerd's own shutdown), then after the grace (default 60 s) and only if no shutdown has begun (`kern.willshutdown`; then 120 s
+   more) `reboot_kernel(RB_HALT)`: processes signalled, disks synced, volumes unmounted, power off through PSCI (0069). (NULL, NULL)
+   cancels a standing request in its grace. Hibernation (`standby`, `hibernatemode`, `autopoweroff`) stays unsupported.
+
+Lines: at boot `piano-sleep: scheduled wakes on (piano-sleep-sched=1): ...`; per setting `piano-sleep: scheduled wake maintenance at
+T (UTC s, in S s)` (and PianoPolicy's `scheduled wake N: MaintenanceWakeCalendarDate (a calendar date (UTC)) -> maintenance T:
+armed`); at a suspend's entry `piano-sleep: suspend N: scheduled wake KIND in S s: the loop's timer (reason rtc)`; after it
+`piano-sleep: suspend N: woke after S s by rtc (scheduled wake KIND); ...` and `piano-sleep: scheduled wake (KIND): wake reason
+rtc, WakeType of MaintenanceWakeCalendarDate; no user-active request: a dark wake`. `machdep.piano_sleep_sched`: `on; now T UTC s;
+armed: autowake - maintenance T (in S s) ...; sets, clears, refused, past; fired: ...; stale: ...; last wake KIND`.
+`machdep.piano_sleep_sched_test` (root): S schedules a Maintenance wake S s from now, -S a SleepService one, through
+`setMaintenanceWakeCalendar` (powerd's path for its maintenance schedule), to test the controller end to end.
+`machdep.piano_sleep` counts the new reason (`rtc N`). Host tests: `tooling/k27/piano-pm/test_piano_sleep_sched_policy.c`
+(through `tooling/k27/test-piano-pm.sh`), `tooling/k27/test-piano-sleep-sched.py <xnu>` (the dark wake's and the re-sleep's stock
+mechanisms unchanged, no user-active request on the scheduled path), `package/PianoPolicy/tests/sched_host.cpp`.
 
 ### 4. The driver contract (`package/include/PianoPowerContract.h`)
 
@@ -501,6 +612,41 @@ without a hardware transition.
 | NativeRamBlock | with NativeUfs's, and only with the Data store open read-write (NativeUfs's power child) | off: the store synced under the disk's gate, new requests held (a failed sync vetoes NativeUfs's suspend); on: released | opt-in | `drivers/ufs.md` §12.3 |
 | PianoA830, PianoWifi, PianoAudio | not part of this change | see their pages | – | – |
 
+### 4.1 Dark idle: one display-off mode every driver follows (`piano-dark-idle`, 2026-11-29)
+
+Display sleep used to clear BL_EN and stop the VBL tick and nothing else: the panel kept scanning at 120 Hz, the GPU stayed in P0, the
+CPU floors and every poller ran as lit (measured 2026-11-29: display sleep saved 0.20 W). `piano-dark-idle=MASK` (boot, default 0) or
+`machdep.piano_dark_idle=MASK` (root, live) gives each driver whose bit is set a display-off branch; `machdep.piano_dark_idle_state`
+(read only) shows the mask, per bit armed / active / transitions / the last change, and per driver its phase, counters, lit latency and
+what it says it did. The portable part and every number are `package/include/PianoDarkIdle.h` (host test
+`package/include/tests/dark_idle_host.cpp`); a driver uses `pianopower::DarkIdle` (`PianoPowerContract.h`); NativeGopDisplay's panel
+instance owns the mode.
+
+| Bit | Driver (slot) | While dark | Lit again |
+|---|---|---|---|
+| 0 (1) display | PianoDpu (`dpu`) | its idle refresh's dark state at the 120 Hz VFP family's floor, 10 Hz (whatever `piano_dpu_idle_refresh` says; input does not raise it while dark); `piano-display-scanout` (true while an engine fetches) and `piano-display-scanout-hz` published | the display-on call raises to 120 Hz and waits for it (as before), then the slot reports lit |
+| 1 (2) GPU | PianoA830 (`gpu`) | the CX-keeping slumber after 100 ms of quiet (mode 1's `piano_gpu_idle_p1` path, where it may run), the idle votes' DDR bit on and their floor the scan-out's at its published rate (10 Hz: a lower level than the lit 120 Hz level 5), the DCVS service thread parked (60 s) while slumbering | the switch's own slumber time and mask, the DDR vote back at the lit floor, a slumbering GPU woken |
+| 2 (4) CPU | PianoThermal (`cpu`) | the external-power floors released (CPU `perfFloorKhz`, GPU `darkGpuPowerState`: governor instead of floor), the governor's tick 250 ms (the warm, clock and fast tiers keep theirs), the firmware level check every 10 s | floors and tick back in the same poll, then the report |
+| 3 (8) pollers | PianoPower ADSP thread (`adsp`), policy thread (`charger`), PianoInput (`power-key`), PianoWifi (`wifi`), PianoBluetooth (`bt`) | ADSP slice 200 ms with no reply pending and nothing moved for 1 s (an audio stream keeps 20 ms); policy floor 1 s; power-key idle poll 100 ms; Wi-Fi ASPM L1 asked and its back-off cap 20 ms; Bluetooth back-off cap 10 ms (a live link never backs off) | the lit values, the thread's wait ended at once |
+
+**Order.** Dark follows NativeGopDisplay's display-power message going off. Lit is the **pre-lit point**: in NativeGopDisplay's power
+change, before PianoDpu's display-on call (its up-switch) and before the backlight, the block's `dark` is cleared, every dark slot moved
+to "leaving" and messaged, and NativeGopDisplay waits up to 100 ms (`kLitWaitMs`) for every slot but PianoDpu's to report lit; then
+PianoDpu's display-on call (120 Hz verified), the display-power message, the backlight. So the GPU's DDR vote is back at the lit floor
+before the panel scans at 120 Hz; a PianoDpu up-switch at any other time (a setting written, a failure's recovery, a mode call) raises the
+GPU's vote itself first (`DarkIdle::scanoutRaise`, PianoA830's `piano-gpu-scanout-raise`). The pollers' branches are a word each: their
+callbacks switch them and end the thread's wait at once. A wait that ends at its bound is counted (`lit_timeouts`, the slots in
+`last_timeout_slots`, the driver's `late`); the backlight then goes on anyway.
+
+**Wake latency (worst case, added by the mode).** Touch and keyboard: none (their dark polling is their own, `piano-touch`/`piano-keyboard`,
+unchanged). Power key: a press is seen when it lasts 100 + 32 + 10 = 142 ms (82 ms lit); a shorter tap can be missed while dark. The
+display coming on: the pre-lit wait (the GPU's thread: its next look, the votes, a GMU wake; the CPU's: one poll; at most 100 ms) plus
+PianoDpu's up-switch from 10 Hz (up to ~0.2 s, as `piano_dpu_idle_dark_hz=10` before). Charger and ADSP events while dark: up to 1 s /
+200 ms later (a send or a doorbell burst brings the ADSP back to 20 ms).
+
+**What it does not do.** The panel keeps scanning (10 Hz); stopping it, the panel's sleep, bias and MDSS clocks are M5 (`drivers/dpu-m5-
+analysis.md`, HOLD). No system-sleep change (§3). Mask 0 changes nothing: no slot enters, the pre-lit point finds nothing to wait for.
+
 ### 5. Policy defaults
 
 The table records the original bring-up defaults and target settings. On the installed daily line PianoPolicy owns the lid and
@@ -533,6 +679,10 @@ Boot arguments of 0062:
 | `piano-sleep-test-count=N` | 1 | ... N times |
 | `piano-sleep-cancel=1` (0064) | 0 | a driver's cancel of the suspend in progress is honoured (§3.7); else refused and logged |
 | `piano-sleep-cancel-test=N` (0064) | 0 | the kernel's test caller asks to cancel suspend N at its PreSleep (as a driver would) |
+| `piano-sleep-rpmh=1` (0086) | 0 | the DRV2 sleep / wake sets are written at each suspend's freeze and `ss3` is asked only after that (§3.8); `=2` also replaces a set found armed; needs `piano-sleep-state=3 piano-llcc-island-live=1`, else every flush is refused and the suspend stays at `cl5` |
+| `piano-sleep-wdt-test=N` (0086) | 0 | suspend N's loop does not ping the Gunyah watchdog (a test of its bite while suspended) |
+| `piano-gpu-sleep-ddr=1` (PianoA830, with `piano-gpu-suspend=1`) | 0 | at PreSleep SH0 / MC0 / ACV go into the kernel's DRV2 sleep set (asleep no bandwidth, awake the keepalive minimum) when the GPU is down, the scan-out stopped, the USB gadget disconnected and no USB host stack (§3.8 stage 2); needs `piano-sleep-rpmh=1` |
+| `machdep.piano_sleep_max_next` (0082, sysctl, root read-write) | 0 | a one-shot timer for the next suspend only: root writes S (10..600) and the next suspend attempt wakes after S s by `timer`, in place of `piano-sleep-max` for that suspend; the attempt uses it up whatever its outcome (woken, aborted, cancelled), 0 clears it, an arm no suspend took within 600 s is dropped; out of bounds EINVAL, without `piano-sleep=1` ENOTSUP (nothing changes); the read gives the seconds armed (0 none). Unset, every suspend has `piano-sleep-max`'s timer as before and `machdep.piano_sleep` reads as before (its `max` stays the boot argument's). The installed profile (`piano-sleep-max=0`) gets unattended sleep tests with it |
 
 Lines (0062): `piano-sleep: system sleep is suspend-to-idle: CPUs down to ret while suspended (OS-initiated), wake mask 0x1 (...),
 poll 100 ms`; at boot completion `piano-sleep: the ADT's sleep-disabled is overridden (piano-sleep=1): system sleep is
@@ -549,6 +699,7 @@ piano-sleep: suspend 1: woke after 30.0xx s by timer; ~300 polls, 0 IPIs, N spur
 piano-sleep: suspend 1 wake: RPMh sleep aosd .., cxsd .., ddr ..
 IOCPUSleepKernel exit (piano: timer)
 ```
+With `sudo sysctl machdep.piano_sleep_max_next=90` (0082) before a sleep: `piano-sleep: the next suspend wakes after 90 s (machdep.piano_sleep_max_next, once; arm 1; dropped if no suspend begins within 600 s)`, and at that suspend's entry `piano-sleep: automatic wake after 90 s (machdep.piano_sleep_max_next, once: cleared; piano-sleep-max 0 s)` in place of the `(piano-sleep-max)` line (a suspend cancelled before the park: `... machdep.piano_sleep_max_next's 90 s used up by the cancelled suspend (cleared)`); `=0` before it: `... cleared (was 90 s) ...`.
 and `sysctl machdep.piano_sleep`: `on; state 1, poll 100 ms, wake mask 0x1, max 30 s; suspends 3 (aborted 0), last 30012 ms by
 timer, total 90040 ms; wakes: power-key 0 lid 0 usb 0 volume-down 0 timer 3 irq 0 keyboard 0; LLCC island ...; rpmh ...`.
 
@@ -721,7 +872,9 @@ the main checkout before a run if the queue's other images are built there.
 - The SPMI observer channel of the PON (and the Type-C block) is shared with PianoInput (PianoPower): the kernel waits for a
   command in flight before its own; during the freeze it is the only reader. A read racing PianoPower at the suspend entry can
   give one wrong value in a log line.
-- Time: an RTC alarm wake (Linux's rtcwake) is not offered: `piano-sleep-max` is the timer.
+- Time: an RTC alarm wake (Linux's rtcwake) is not offered: `piano-sleep-max` is the timer, and `machdep.piano_sleep_max_next`
+  (k27 0082) a one-shot one for the next suspend. powerd's scheduled wakes (`pmset schedule/relative wake`, DHCP renewals) are
+  still not serviced.
 - The GPU's suspend (§4): its host votes are the system's only CX/MX/DDR votes, lowered at PreSleep while drivers outside the power
   tree may still run and while UFS (its link in Hibern8 at most, its clocks on: `drivers/ufs.md` §12.2), USB and PCIe stay clocked:
   the rails' default floor is NOM_L1 for that reason, and `piano-gpu-suspend-rails=0` is safe only once those are gated. A GPU that
