@@ -2984,10 +2984,11 @@ static void testLinkThermal()
   r.temps(30, 74, 40, 40);
   r.period();
   CHECK((r.take() & PIANO_CHG_EV_CHGR_COOL) && r.d.last(PIANO_MCA_ICL) == 1600);
-  // the battery thermistor at 45 C with the packs at 29: it is noted as apart, but stays above the 48 C warm-cell derating boundary
+  // the battery thermistor at 45 C with the packs at 29: it is noted as apart; under the 48 C warm-cell derating boundary, but at
+  // the warm band's 45 C (piano-power-warm-fcc, default 1, 2026-11-29 thermal envelope): the 500 mA floor, the input limit unchanged
   r.temps(45, 33, 31, 30);
   r.period();
-  CHECK((r.take() & PIANO_CHG_EV_NTC_APART) && r.d.last(PIANO_MCA_FCC) == 900);
+  CHECK((r.take() & PIANO_CHG_EV_NTC_APART) && r.d.last(PIANO_MCA_FCC) == 500 && r.d.last(PIANO_MCA_ICL) == 1600);
   // PianoThermal gone quiet (no valid bits): the firmware's and the gauges' temperatures still count, back up one step per 30 s
   r.board.valid = 0;
   for (int i = 0; i < 14; ++i) r.period();

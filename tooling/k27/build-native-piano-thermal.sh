@@ -20,6 +20,8 @@ P=$D/package/PianoThermal; O=$D/out/native-kexts/PianoThermal
 mkdir -p "$O/host-tests"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/thermal_host.cpp" -o "$O/host-tests/thermal_host"
 "$O/host-tests/thermal_host" || { echo "Error: PianoThermal host tests failed" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/envelope_host.cpp" -o "$O/host-tests/envelope_host"
+"$O/host-tests/envelope_host" || { echo "Error: PianoThermal envelope host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/adc_host.cpp" -o "$O/host-tests/adc_host"
 "$O/host-tests/adc_host" || { echo "Error: PianoThermal ADC host tests failed" >&2; exit 1; }
 # piano-thermal-irq (TsensIrq.h, PianoThermalIrq.cpp): PianoIrq.h's guards, then the uplow interrupt against a controller model

@@ -267,6 +267,23 @@ static void testTables()
   CHECK(piano_charge_fcc_thermal(2000, 1, 60) == 500 && piano_charge_fcc_thermal(3500, 1, 49) == 3200);
   CHECK(piano_charge_fcc_thermal(500, 1, 50) == 500 && piano_charge_fcc_thermal(0, 1, 30) == 0);
   CHECK(piano_charge_fcc_thermal(2000, 1, -5) == 500);
+  // the warm band (cfg.warm_fcc, 2026-11-29 thermal envelope): at most 1000 mA from 42 C, the 500 mA floor from 45 C; never a raise
+  CHECK(piano_charge_fcc_warm(2000, 1, 1, 41) == 2000 && piano_charge_fcc_warm(2000, 1, 1, 42) == 1000);
+  CHECK(piano_charge_fcc_warm(2000, 1, 1, 44) == 1000 && piano_charge_fcc_warm(2000, 1, 1, 45) == 500);
+  CHECK(piano_charge_fcc_warm(3500, 1, 1, 50) == 500 && piano_charge_fcc_warm(800, 1, 1, 43) == 800);
+  CHECK(piano_charge_fcc_warm(2000, 0, 1, 44) == 2000 && piano_charge_fcc_warm(2000, 0, 1, 49) == 1700);   // off: as before
+  CHECK(piano_charge_fcc_warm(2000, 1, 0, 44) == 500 && piano_charge_fcc_warm(0, 1, 1, 44) == 0);
+  CHECK(piano_charge_fcc_warm(2000, 1, 1, 14) == 500);
+  for (int32_t t = -10; t <= 70; ++t)
+    for (uint32_t full : {500u, 1000u, 1500u, 2000u, 3500u}) {
+      CHECK(piano_charge_fcc_warm(full, 1, 1, t) <= piano_charge_fcc_thermal(full, 1, t));
+      CHECK(piano_charge_fcc_warm(full, 0, 1, t) == piano_charge_fcc_thermal(full, 1, t));
+    }
+  {   // the default configuration has the band on
+    PianoChargeConfig cd;
+    piano_charge_config_default(&cd);
+    CHECK(cd.warm_fcc == 1);
+  }
 
   // PDOs
   const uint32_t a[][3] = {{5000, 5000, 3000}, {9000, 9000, 2220}, {3300, 11000, 3250}};
@@ -481,6 +498,7 @@ static void testThermal()
 {
   Sim s;
   s.cfg.icl_cap_ma = 2500; s.cfg.fcc_cap_ma = 3500;
+  s.cfg.warm_fcc = 0;   // the derate above 48 C alone (the warm band, cfg.warm_fcc, below)
   s.temp(50);
   s.step();
   CHECK(s.wrote(PIANO_CHG_FCC, 1400));   // 2000 - 2 x 300
@@ -514,9 +532,49 @@ static void testThermal()
   // the warmer reading counts: the firmware 30, a pack 49
   Sim u;
   u.cfg.icl_cap_ma = 2500; u.cfg.fcc_cap_ma = 3500;
+  u.cfg.warm_fcc = 0;
   u.tbatC = 30; u.tWarmDc = 495; u.tCoolDc = 300;
   u.step();
   CHECK(u.wrote(PIANO_CHG_FCC, 1700));
+  {   // the same with the warm band on (the default): 500 mA at 49 C
+    Sim v;
+    v.cfg.icl_cap_ma = 2500; v.cfg.fcc_cap_ma = 3500;
+    v.tbatC = 30; v.tWarmDc = 495; v.tCoolDc = 300;
+    v.step();
+    CHECK(v.wrote(PIANO_CHG_FCC, 500));
+  }
+  {   // the warm band (2026-11-29 thermal envelope): 1000 mA from 42 C at once, 500 mA from 45 C, up one 300 mA step per 30 s
+      // with a degree to spare; the input limit does not follow the battery
+    Sim w;
+    w.cfg.icl_cap_ma = 2500; w.cfg.fcc_cap_ma = 3500;
+    w.temp(41);
+    w.step();
+    CHECK(w.wrote(PIANO_CHG_FCC, 2000));
+    const uint32_t icl = w.icl;
+    w.temp(42);
+    w.step();
+    CHECK(w.wrote(PIANO_CHG_FCC, 1000) && w.icl == icl);
+    w.temp(44);
+    w.step(30000);
+    CHECK(!w.wrote(PIANO_CHG_FCC));
+    w.temp(45);
+    w.step();
+    CHECK(w.wrote(PIANO_CHG_FCC, 500) && w.icl == icl);
+    w.temp(44);                          // 45 with a degree to spare: still 500
+    w.step(30000);
+    CHECK(!w.wrote(PIANO_CHG_FCC));
+    w.temp(43);                          // 44 with a degree to spare: up to 1000, one step at a time
+    w.step(30000);
+    CHECK(w.wrote(PIANO_CHG_FCC, 800));
+    w.step(30000);
+    CHECK(w.wrote(PIANO_CHG_FCC, 1000));
+    w.temp(41);                          // 42 with a degree to spare: held at 1000
+    w.step(30000);
+    CHECK(!w.wrote(PIANO_CHG_FCC));
+    w.temp(40);
+    for (int i = 0; i < 6; ++i) w.step(30000);
+    CHECK(w.fcc == 2000);
+  }
 
   // the float voltage (opt-in), read back from 0x2007
   Sim f;
@@ -1065,6 +1123,7 @@ static void testRpAndBoard()
   {
     Sim s;
     s.cfg.icl_cap_ma = 2500; s.cfg.fcc_cap_ma = 3500;
+    s.cfg.warm_fcc = 0;   // the gap's event alone (the warm band would take the current to 500 mA at 45.5 C)
     s.boardValid = PIANO_CHG_IN_NTC;
     s.ntcDc = 405;   // 40.5 degC against packs at 30: below the 48 C warm boundary
     s.step();

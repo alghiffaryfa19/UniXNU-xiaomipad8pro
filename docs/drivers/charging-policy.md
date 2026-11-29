@@ -98,6 +98,8 @@ the system). t = the warmest of the firmware's 0x202a (if −20..80 °C) and the
 |---|---:|---:|---:|---:|---:|---:|---|---:|
 | charge current | 500 | full | full − 300 | full − 600 | full − 900 | full − 1200 | −300/°C | 500 |
 
+**Warm band** (`piano-power-warm-fcc`, default 1, 2026-11-29 thermal envelope, [thermal.md](thermal.md) §16): on top of the table, the charge current at most 1000 mA from 42 °C and the 500 mA floor from 45 °C (JEITA's end of the standard charging range), before PianoThermal's battery guard takes performance away at 45 / 48 / 55 °C; the input limit does not follow it. PianoCharge publishes the warmest reading as `BatteryTempDeciC` (`BatteryTempValid`) and the switch as `WarmFcc`.
+
 Down at once; up one 300 mA step at most every 30 s, and only to the value a degree warmer would give. The firmware's own JEITA
 window (0–55 °C) stays in force.
 

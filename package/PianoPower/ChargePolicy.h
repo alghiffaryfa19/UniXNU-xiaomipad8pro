@@ -45,6 +45,10 @@ extern "C" {
 /* The properties the policy writes (the same ids as PianoMca.h; repeated so that this header stands alone). */
 #define PIANO_CHG_ENABLE 0x2003u     /* 1 byte: charging enabled (0 only from the battery-health stop, the sleep stop and the restart) */
 #define PIANO_CHG_FCC 0x2005u        /* charge current, mA (reads back 0: the acknowledgement is the only confirmation) */
+#define PIANO_CHG_ITERM 0x2006u
+#define PIANO_CHG_AICL_ENABLE 0x2012u
+#define PIANO_CHG_RERUN_AICL 0x2013u
+#define PIANO_CHG_RESTART_AICL 0x2014u
 #define PIANO_CHG_FV 0x2007u         /* float voltage: written in mV, reads 2 x mV - 3600 */
 #define PIANO_CHG_ICL 0x2008u        /* input current limit, mA (reads back the requested value, not the one in force) */
 #define PIANO_CHG_PPS 0x21017u       /* PPS APDO request: (mV / 20) << 16 | mA / 50 */
@@ -77,8 +81,11 @@ enum {
 /* The bounds (mA, mV). */
 #define PIANO_CHG_ICL_DEFAULT 100u    /* the firmware's power-on input limit; put back on detach */
 #define PIANO_CHG_FCC_DEFAULT 500u    /* the fallback charge current; put back on detach */
-#define PIANO_CHG_ICL_ABS_MAX 2500u   /* stock in_pps at 9 V: no configuration goes above */
+#define PIANO_CHG_ICL_ABS_MAX 2500u   /* stock and Ubuntu buck input ceiling at 9 V */
+#define PIANO_CHG_PD_REQUEST_MAX_MA 3000u /* PPS request ceiling, within the selected APDO */
 #define PIANO_CHG_FCC_ABS_MAX 3500u   /* stock chg_pps */
+#define PIANO_CHG_FCC_HV_MAX 3600u    /* stock MCA_FCC_MAX_MA: the 9 V FCC ceiling under cfg.hv_caps (QC3's row) */
+#define PIANO_CHG_FV_COLD 4500u       /* stock cold float: entered while every sensor reads <= 16 degC, left at 18 */
 #define PIANO_CHG_RP_ABS_MAX 3000u    /* the Type-C current's 3.0 A at 5 V: no stepped Rp limit goes above (cfg.rp_cap_ma) */
 #define PIANO_CHG_RAMP_RETRY_MS 60000u /* a failed step's ceiling expires; the ordinary held-step/VBUS/demand guards still apply */
 #define PIANO_CHG_ICL_CAP 1600u       /* the default ceilings: what PianoMca's allowlist takes today (docs §7, stage A) */
@@ -101,14 +108,16 @@ typedef struct {
     uint8_t rp;            /* trust the Type-C Rp current (piano-power-rp): a source without a PD contract that advertises 1.5 A or
                             * 3.0 A gets that as its 5 V input limit, within icl_cap_ma, instead of its class row; only while a
                             * connector temperature reads and is below 50 degC, and not after the bus sagged under such a limit */
-    uint8_t ramp;          /* with rp: the Rp limit reached in steps from the row (docs §15), within rp_cap_ma instead of icl_cap_ma;
+    uint8_t ramp;          /* with rp: firmware AICL or a stepped probe in strict mode, steps otherwise (docs §15), within rp_cap_ma;
                             * up to 1.5 A without a connector reading (BC 1.2's and the 1.5 A Rp's current, as the DCP row), above it
                             * only while a connector reads below 50 degC; a sag, a quick detach or a refusal lowers the ceiling
                             * by one step for 60 s, then the guarded steps may retry. 0: the Rp limit at once, within icl_cap_ma,
                             * and a sag ends the trust */
     uint16_t rp_cap_ma;    /* the stepped Rp limit's ceiling (0: icl_cap_ma; at most PIANO_CHG_RP_ABS_MAX); only with ramp */
-    uint8_t strict_contract; /* production buck session: current UCSI contract and safety gates required for HV;
+    uint8_t strict_contract : 1; /* production buck session: current UCSI contract and safety gates required for HV;
                              * hv=0 with rp+ramp also steps fixed5V PD up to the actual RDO current, within rp_cap_ma */
+    uint8_t source_max : 1; /* native buck policy uses source AICL and independent battery current ceilings */
+    uint8_t mipps_required : 1; /* await MiPPS outcome for buck HV; the pump requires success */
     uint8_t admin_stop;    /* explicit administrator inhibit; owner bounds its lease, never a synthetic SOC */
     uint8_t kick;          /* the charging restart (piano-power-kick, docs §17): a charger that keeps the battery at 0 mA with input to
                             * spare gets 0x2003 = 0 and then 1 (at most three times per attach, two minutes apart) */
@@ -116,9 +125,8 @@ typedef struct {
      * default (the daily 5 V path), each only ever inside the existing contract, barrier, thermal and battery-health gates: */
     uint8_t hv_order;      /* piano-power-hv-order: the source's other 9 V object when the mode's own is missing (mode 1: fixed 9 V
                             * PDO, else a PPS APDO covering 9 V; mode 2: the APDO, else the fixed PDO), as the Ubuntu port orders them */
-    uint8_t hv_caps;       /* piano-power-hv-caps: at a validated 9 V contract the stock 9 V rows instead of the stage A ceilings
-                            * (fixed PD in 1600 / charge 3000, PPS 2500 / 3500, QC3 1600 / 3500, QC2 1200 / 2600 mA; the charge current
-                            * also at most twice the input limit), always within the RDO and the source object */
+    uint8_t hv_caps;       /* piano-power-hv-caps: strict 9 V PD/PPS buck uses the source/RDO budget and battery CC/CV.
+                            * QC keeps its separate stock rows and FCC/ICL constraint. */
     uint8_t qc;            /* piano-power-qc: QC2/QC3 9 V (0x2011) in the strict session: a firmware type 5-8, a fresh UCSI status
                             * of a connected non-PD sink, the PD session's own gates and barrier; 5 V again (0x2011 = 5000) on any loss */
     uint8_t fv_hot;        /* piano-power-fv-hot: the warm-cell float voltage in the strict session: 4060 mV from 48 degC (the
@@ -126,7 +134,31 @@ typedef struct {
                             * is within 5 mV of that float (released 150 mV below) */
     uint8_t own_bus;       /* piano-power-own-bus (usb-host.md §6.4, Q17; default 0): while PIANO_CHG_IN_OWN_BUS says the bus is our
                             * own boost's (we source VBUS for a USB device), it is no source: decided as nothing attached */
+    uint8_t cp_mca, cp_full;
+    uint8_t warm_fcc;      /* piano-power-warm-fcc (2026-11-29 thermal envelope, default 1): the battery's warm band, the charge
+                            * current at most 1000 mA from 42 degC and the 500 mA floor from 45 degC (JEITA's end of the standard
+                            * range), before PianoThermal's battery guard takes performance away (45 / 48 / 55 degC); 0: as before */
+    /* charge-parity (20261130): the Ubuntu port v1.6.5's stock current tables (xiaomi_mca.c), off by default: */
+    uint8_t stock_table;   /* piano-power-stock-table: the FLOAT/unknown 5 V input row 1000 mA, the JEITA charge-current rows
+                            * 880/1768/4520/7232/full/4520 instead of the -300 mA/degC ramp (the warm band still clamps it when
+                            * on), the battery's hot >= 55 / cold < -9 charging stops (release < 53 / >= -7) without the health
+                            * mode, and the cold float 4500 mV while every sensor reads <= 16 degC (left at 18) */
+    uint8_t hv_parity;     /* piano-power-hv-parity: the non-strict fixed-9 V path asks on the first qualifying pass, without the
+                            * 15 s attach wait (xiaomi_mca.c: "re-asks the target on its next observation. There is no separate
+                            * 10/60 s cooldown"); the never-mid-authentication check, the settle window, the fallback and the
+                            * flip guards are unchanged */
+    uint8_t cp_parity;     /* piano-power-cp-parity: the pump session (ChargePumpSession.c) runs the stock gates; this config
+                            * only follows with the ladder's APDO floor (1500 mA in both modes instead of 2000 standard) */
+    uint8_t pause;         /* the charge pause (machdep.piano_power_pause, v1.6.5's charge_behaviour inhibit-charge): charging
+                            * off through the guarded 0x2003 = 0, the contract and the limits in force stay (the charger
+                            * powers the system), the pause survives replug and sleep; release resumes through the policy */
+    uint8_t awake;         /* piano-power-awake: the charging hold is attach-based like v1.6.5's wake source: any charger
+                            * except an SDP/CDP computer port holds the system awake, charging or pause irrelevant */
 } PianoChargeConfig;
+
+static inline int piano_charge_fast_buck(const PianoChargeConfig *c) {return c->strict_contract && c->cp_mca && !c->limit;}
+static inline int piano_charge_pd_buck(const PianoChargeConfig *c) {return c->strict_contract && c->hv_caps && c->hv;}
+static inline int piano_charge_source_aicl(const PianoChargeConfig *c) {return c->strict_contract && c->source_max && c->rp && c->ramp;}
 
 /* writes on, hv off, float off, limit off (80/75 kept for when it is turned on), sleep stop, the stage A ceilings, no steps, the
  * charging restart on. */
@@ -137,6 +169,15 @@ int piano_charge_config_limit(PianoChargeConfig *c, unsigned on, unsigned stop_p
 /* Atomic validated configuration; no state reset, so threshold updates keep hysteresis memory. mode: 0=5V, 1=fixed, 2=PPS. */
 int piano_charge_config_transaction(PianoChargeConfig *c, unsigned on, unsigned stop_pct, unsigned resume_pct,
                                     unsigned mode, unsigned admin_stop);
+/* The native 27.3 ShipChargeLimitData form (private evidence notes): one number, 0 = limit off, non-zero =
+ * on at the default 80/75, 50..99 = on at that stop with resume stop-5, anything else 80/75. mode carries the session's HV
+ * ordering through (the native form never changes it). Same validated transaction, atomic; -1 refused. */
+static inline int piano_charge_config_ship(PianoChargeConfig *c, unsigned raw, unsigned mode)
+{
+    unsigned stop = 80, resume = 75;
+    if (raw >= 50 && raw <= 99) {stop = raw; resume = raw - 5;}
+    return piano_charge_config_transaction(c, raw != 0, stop, resume, mode, 0);
+}
 
 /* valid bits of PianoChargeInput */
 enum {
@@ -158,6 +199,14 @@ enum {
     PIANO_CHG_IN_SKIN = 1u << 20,  /* PianoThermal's virtual skin reading */
     PIANO_CHG_IN_OWN_BUS = 1u << 21,   /* the bus is our own boost's: UCSI's fresh status says we are the provider, or (none fresh) the
                                         * PMIC's Type-C block sees a sink's Rd; never with a source's Rp (ChargeLink.h ownBus) */
+    PIANO_CHG_IN_RAW_SOC = 1u << 22, PIANO_CHG_IN_STATUS = 1u << 23, PIANO_CHG_IN_HW_AICL = 1u << 24,
+    /* piano-power-pdo-canon: the valid contract decoded against the firmware list's fixed objects in voltage
+     * order (ChargeContract.h piano_contract_firmware_canon), not against its slot positions: a fixed object's position is then its
+     * rank among the list's fixed objects (piano_charge_listed_object) */
+    PIANO_CHG_IN_PDO_CANON = 1u << 25,
+    PIANO_CHG_IN_PDO_UCSI = 1u << 26,  /* the active source list came directly from UCSI GET_PDOS */
+    PIANO_CHG_IN_PD_STANDARD = 1u << 28, /* failed MiPPS exchange cleaned up on this attach; buck only */
+    PIANO_CHG_IN_PD_AUTH = 1u << 27,   /* this attach's MiPPS exchange and charger readbacks agree */
 };
 enum {PIANO_CHG_SAFE_BOARD = 1u, PIANO_CHG_SAFE_CP_OFF = 2u, PIANO_CHG_SAFE_LPD_DRY = 4u,
       PIANO_CHG_SAFE_DTPT = 8u, PIANO_CHG_SAFE_ALL = 15u};
@@ -169,13 +218,16 @@ typedef struct {
     uint32_t generation;    /* the charger's generation (PianoMca links): a change means the firmware is on its defaults */
     uint32_t wakes;         /* system wakes so far: a change means everything is sent again */
     uint8_t sleep;          /* PIANO_CHG_WILL_SLEEP while the system goes to sleep (repeat until plan.sleep_ready) */
-    /* charge/mipps2 ladder (UBUNTU-COMPARE.md): MiPPS will run on this attach and has not finished (no 9 V before it, the Ubuntu
-     * port's order), and the validated contract's object position (0: none) */
+    /* MiPPS status for diagnostics, and the validated contract's object position (0: none). */
     uint8_t mipps_pending, contract_object;
     uint8_t cp_first;       /* charge/mipps2: the armed pump would start from this 5 V now: the buck asks no 9 V (Ubuntu: cp first) */
+    uint8_t cp_buck_owned;
+    uint16_t cp_buck_icl_ma, cp_buck_fcc_ma; /* charge pump's reduced-current request while it owns the source */
     /* the charger firmware (PianoMca's last cycle) */
     int32_t bus_mv;         /* 0x20002 / 1000 */
     int32_t ibus_ma;        /* 0x20004 / 1000 (PIANO_CHG_IN_IBUS; it reads 0 once the firmware considers charging done) */
+    uint16_t raw_soc_bp;    /* capacity-weighted dual-pack SOC (0..10000) */
+    int32_t chgr_status, hw_aicl;
     int32_t type;           /* 0x2000c */
     int32_t icl_ma;         /* 0x2008 */
     int32_t enable;         /* 0x2003 */
@@ -195,7 +247,9 @@ typedef struct {
     uint64_t gauge_ms;                  /* when that reading was taken (now_ms's clock; 0: not known, taken as now) */
     /* the charger PMIC's Type-C block (PianoPower's level 1 view): a source's Rp is seen, and the current it advertises (0 none,
      * 500 the default, 1500, 3000; ChargerPmic.h rpMilliamps) */
+    uint8_t physical_detach; /* Type-C disconnect or committed UCSI offline */
     uint8_t typec_source;
+    uint8_t fixed9_object;  /* position of the fixed 9 V PDO in the validated source list */
     uint32_t rp_ma;
     /* the board thermistors, 0.1 degC: the battery's (joins the pack temperatures), the charger's, the two connectors' */
     int32_t t_ntc_dc, t_chgr_dc, t_conn1_dc, t_conn2_dc;
@@ -205,6 +259,7 @@ typedef struct {
     uint64_t contract_notify_ms; /* first unresolved notification, monotonic; repeated notifications cannot renew it */
     uint8_t contract_notify_pending;
     uint8_t contract_observing;   /* active bounded UCSI reread after a change; never a failed or quarantined transport */
+    uint8_t pps_contract_revoked; /* mode 2 saw a revocation before this decision, even if UCSI has since resolved it */
     uint8_t contract_protocol;    /* 1=fixed, 2=PPS; decoded using the selected raw PDO */
     uint8_t rdo_object;           /* PIANO_CHG_IN_PD_UNMAPPED: the RDO's object position (1-7) */
     uint32_t safety;              /* SAFE_*: valid and safe, not absence of a driver */
@@ -212,7 +267,7 @@ typedef struct {
 } PianoChargeInput;
 
 /* the write slots */
-enum {PIANO_CHG_S_ENABLE = 0, PIANO_CHG_S_FCC, PIANO_CHG_S_ICL, PIANO_CHG_S_VOLT, PIANO_CHG_S_FV, PIANO_CHG_SLOTS};
+enum {PIANO_CHG_S_ENABLE = 0, PIANO_CHG_S_FCC, PIANO_CHG_S_ICL, PIANO_CHG_S_VOLT, PIANO_CHG_S_FV, PIANO_CHG_S_ITERM, PIANO_CHG_S_AICL, PIANO_CHG_S_AICL_RUN, PIANO_CHG_SLOTS};
 enum {PIANO_CHG_HV_OFF = 0, PIANO_CHG_HV_ASKED, PIANO_CHG_HV_ON, PIANO_CHG_HV_BLOCKED};
 
 typedef struct {
@@ -244,6 +299,10 @@ typedef struct {
     uint8_t ladder, ladder_obj, ladder_refused;
     uint32_t hv_ma;
     uint8_t pps_acked, pps_failed, pps_skin_hot;
+    uint8_t pps_buck_refused; /* after a PPS refusal, only a fresh fixed contract may raise the bus on this attach */
+    uint8_t pd_5v_high, pd_5v_sag, pd_hv_sag;
+    uint8_t hv_derate_steps;
+    uint64_t hv_derate_due_ms, hv_cool_since_ms, pd_detach_since_ms;
     /* For PPS, the initial plan time, then the plan time of the last acknowledged write. */
     uint64_t hv_asked_ms, hv_retry_ms;
     /* Preserve Battery Health */
@@ -260,8 +319,12 @@ typedef struct {
     uint8_t handover_fault;       /* refusal/timeout is not successful hardware handover */
     /* the float voltage; fv_hold: cfg.fv_hot's hold at the warm float (the higher pack within 5 mV of 4060) */
     uint8_t term_hot, fv_hold;
+    uint8_t cold_float;   /* cfg.stock_table: the cold float 4500 mV is in force (every sensor <= 16 degC, left at 18) */
+    uint8_t aicl_polls, aicl_collapsed, aicl_enabled, restart_aicl, recharge_done, cv_steps;
+    uint32_t iterm_set, aicl_floor, aicl_ran_ma, cv_fcc;
+    uint64_t aicl_watch_ms, hv_aicl_deadline_ms, cv_gauge_ms;
     /* the firmware losing a source the PMIC still sees (#18) */
-    uint8_t wedge_checks, wedge_resyncs, wedge_reported;
+    uint8_t wedge_checks, wedge_resyncs, wedge_reported, stale_withdraw;
     uint64_t wedge_since_ms;
     uint32_t events;              /* from the acknowledgements, handed to the next plan */
     /* the Type-C Rp current (cfg.rp): distrusted for the boot after a sag or two quick detaches under it */
@@ -272,15 +335,16 @@ typedef struct {
      * (0: none), its retry deadline (kept across detach, wake and generation), the last step back and the wait reasons logged */
     uint32_t ramp_ma, ramp_row_ma, ramp_ceiling_ma;
     uint64_t ramp_taken_ms, ramp_step_ms, ramp_retry_ms;
-    uint8_t ramp_decisions, ramp_back_why, ramp_waits_shown;
+    uint8_t ramp_decisions, ramp_back_why, ramp_waits_shown, ramp_fine;
     uint32_t ramp_back_from_ma;
     int32_t ramp_back_mv;
     /* the firmware's own input limit (0x2029) at this step: the highest it read and when it last rose (the steps take it as the
      * limit to use up once it has settled below the step) */
     uint32_t ramp_aicl_ma;
     uint64_t ramp_aicl_ms;
-    /* the board thermistors: the connectors' and the charger's hot holds, the battery thermistor apart from the packs */
-    uint8_t conn_hot, chgr_hot, ntc_apart;
+    /* Board thermistor holds require a fresh release from the sensor that tripped them. */
+    uint8_t conn_hot, chgr_hot, ntc_apart, ntc_hot, ntc_cold, ntc_term_hot;
+    int32_t ntc_last_c;
     /* the charging restart (cfg.kick): the stage (PIANO_CHG_KICK_*), restarts since the attach, when the last began, since when
      * (the gauge reading's time) the packs read 0 mA with everything else in place, when the resume was taken, what judged it */
     uint8_t kick_stage, kick_count, kick_result;
@@ -288,7 +352,7 @@ typedef struct {
     int32_t kick_ibat_ma;
 } PianoChargeState;
 
-#define PIANO_CHG_MAX_WRITES 6
+#define PIANO_CHG_MAX_WRITES 8
 typedef struct {uint32_t property, value; uint8_t bytes, slot;} PianoChargeWrite;
 
 /* plan events (for the owner's log) */
@@ -345,19 +409,19 @@ enum {
 };
 enum {PIANO_CHG_OFF_NONE = 0, PIANO_CHG_OFF_LIMIT, PIANO_CHG_OFF_HOT, PIANO_CHG_OFF_COLD, PIANO_CHG_OFF_SLEEP,
       PIANO_CHG_OFF_ADMIN, PIANO_CHG_OFF_STALE, PIANO_CHG_OFF_FAULT, PIANO_CHG_OFF_FIRMWARE,
-      PIANO_CHG_OFF_WARM_FV};   /* cfg.fv_hot: 48 degC or more and the higher pack at the 4060 mV warm float */
+      PIANO_CHG_OFF_WARM_FV,   /* cfg.fv_hot: 48 degC or more and the higher pack at the 4060 mV warm float */
+      PIANO_CHG_OFF_PAUSE};    /* cfg.pause: the charge pause, the charger powering the system at its contract */
 /* where the input limit came from (plan.icl_why) */
 enum {PIANO_CHG_ICL_ROW = 0, PIANO_CHG_ICL_RP, PIANO_CHG_ICL_9V, PIANO_CHG_ICL_CONN, PIANO_CHG_ICL_CHGR,
       PIANO_CHG_ICL_CONTRACT_5V};
 
-/* charge/mipps2: the charging ladder, in the Ubuntu port's order (xiaomi_mca.c v1.4.0 L5274-5282, v1.6.3 L5473-5481: MiPPS at 5 V
- * first, then the pump from 5 V, else the buck's 9 V; UBUNTU-COMPARE.md). Each stage is entered only from the confirmed one below it. */
+/* Charging ladder: a standard 5 V contract can advance directly to the buck's 9 V path. An armed pump may use 5 V for MiPPS. */
 enum {
     PIANO_CHG_LAD_NONE = 0,       /* no source */
     PIANO_CHG_LAD_5V = 1,         /* 5 V, no validated contract (class/Rp rows; an unmapped vendor object stays here) */
     PIANO_CHG_LAD_5V_CONTRACT,    /* 5 V on a validated contract whose object the latest 0x21011 list holds */
-    PIANO_CHG_LAD_MIPPS,          /* the MiPPS exchange at 5 V (pending or running): no voltage request */
-    PIANO_CHG_LAD_5V_READY,       /* 5 V, MiPPS done or not to run: the pump may start from here, else the buck asks 9 V */
+    PIANO_CHG_LAD_MIPPS,          /* an authentication exchange is running at 5 V */
+    PIANO_CHG_LAD_5V_READY,       /* 5 V ready for the pump or a buck 9 V request */
     PIANO_CHG_LAD_9V_ASKED,       /* the 9 V request is out for a listed object, not confirmed yet */
     PIANO_CHG_LAD_9V,             /* 9 V confirmed: contract on the planned object, the bus 8.0-9.6 V */
 };
@@ -370,7 +434,7 @@ unsigned piano_charge_listed_object(const PianoChargeInput *in, int pps, uint32_
 
 enum {PIANO_CHG_FALLBACK_NONE = 0, PIANO_CHG_FALLBACK_NO_CONTRACT, PIANO_CHG_FALLBACK_SAFETY,
       PIANO_CHG_FALLBACK_GAUGE, PIANO_CHG_FALLBACK_HEALTH, PIANO_CHG_FALLBACK_MODE,
-      PIANO_CHG_FALLBACK_READBACK, PIANO_CHG_FALLBACK_TIMEOUT, PIANO_CHG_FALLBACK_SOURCE};
+      PIANO_CHG_FALLBACK_READBACK, PIANO_CHG_FALLBACK_TIMEOUT, PIANO_CHG_FALLBACK_SOURCE, PIANO_CHG_FALLBACK_AUTH};
 
 typedef struct {
     uint8_t fallback;             /* PIANO_CHG_FALLBACK_*; diagnostic, not a successful transition */
@@ -405,6 +469,7 @@ typedef struct {
 } PianoChargePlan;
 
 void piano_charge_init(PianoChargeState *s);
+int piano_charge_write_slot(uint32_t property);
 int piano_charge_pps_enabled(const PianoChargeConfig *c);
 int piano_charge_pps_due(const PianoChargeState *s, uint64_t now_ms);
 int piano_charge_pps_expired(const PianoChargeState *s, uint64_t now_ms);
@@ -420,6 +485,10 @@ int piano_charge_write_allowed(const PianoChargeConfig *c, uint32_t property, ui
 int piano_charge_class(int32_t type);
 const char *piano_charge_class_name(int cls);
 uint32_t piano_charge_icl_5v(int cls, uint32_t pdo5v_ma);    /* pdo5v_ma: 0 when not known */
+/* cfg.stock_table (chgalign round 3 item 4): a PD source's 5 V row follows its 5 V PDO up to 3000 mA (xiaomi_mca.c's 5 V
+ * input ceiling), not the fixed 1500 stage-A row; cap_ma 1500 is today's behaviour byte-identical. */
+#define PIANO_CHG_ICL_5V_STOCK_MAX 3000u
+uint32_t piano_charge_icl_5v_cap(int cls, uint32_t pdo5v_ma, uint32_t cap_ma);
 /* The 5 V limit with the Type-C current trusted: a class without a PD contract (SDP, CDP, DCP, float, Type-C) whose source
  * advertises 1.5 A or 3.0 A gets min(Rp, cap) when that is above its row (USB Type-C's precedence: a PD contract, then the Type-C
  * current, then BC 1.2, then the default USB power); otherwise the row. */
@@ -433,7 +502,7 @@ uint32_t piano_charge_icl_max(const PianoChargeConfig *c);
 uint32_t piano_charge_icl_9v(int cls, uint32_t source_ma);   /* 0: no 9 V row for the class */
 uint32_t piano_charge_icl_qc3_9v(uint32_t source_ma);        /* HVDCP3 input row, capped at 1600 mA */
 /* cfg.qc: a QC type (HVDCP 5, HVDCP3 6, 3B 7, 3.5 8); its 9 V input row (QC2 1200, QC3 1600) and charge row with cfg.hv_caps (QC2
- * 2600, QC3 3500); 0 for any other type. */
+ * 2600, QC3 3600 since charge-parity); 0 for any other type. */
 int piano_charge_is_qc(int32_t type);
 uint32_t piano_charge_qc_icl_9v(int32_t type);
 uint32_t piano_charge_qc_fcc_9v(int32_t type);
@@ -442,8 +511,16 @@ enum {PIANO_CHG_PATH_NONE = 0, PIANO_CHG_PATH_USB_5V, PIANO_CHG_PATH_PD_5V, PIAN
       PIANO_CHG_PATH_QC_9V, PIANO_CHG_PATH_ASKING};
 int piano_charge_path(const PianoChargeState *s, const PianoChargePlan *p, const PianoChargeInput *in);
 const char *piano_charge_path_name(int path);
+uint64_t piano_charge_wedge_deadline(const PianoChargeInput *in, const PianoChargeState *s);
 uint32_t piano_charge_fcc_full(int cls, int hv_on);
 uint32_t piano_charge_fcc_thermal(uint32_t full, int t_valid, int32_t t_c);
+/* cfg.stock_table's charge-current rows (xiaomi_mca.c xiaomi_mca_jeita_ma, read as a specification): tbat < 3 degC -> 880 mA,
+ * < 8 -> 1768, < 13 -> 4520, < 18 -> 7232, through 48 -> full, from 48 -> 4520; without a temperature the current stands. */
+uint32_t piano_charge_fcc_jeita(uint32_t full, int t_valid, int32_t t_c);
+/* The warm band alone: at most 1000 mA from 42 degC and 500 mA from 45 degC; it never raises a current. */
+uint32_t piano_charge_fcc_band(uint32_t fcc, int t_valid, int32_t t_c);
+/* With the warm band (cfg.warm_fcc): piano_charge_fcc_thermal, then piano_charge_fcc_band; it never raises a current. */
+uint32_t piano_charge_fcc_warm(uint32_t full, int warm_band, int t_valid, int32_t t_c);
 /* The lowest current among the PDOs and APDOs whose range covers 5 V, 0 when none. */
 uint32_t piano_charge_pdo_5v_ma(const uint32_t pdo[][3], unsigned n);
 /* A fixed 9 V PDO's current (>= 100 mA), else with allow_pps the largest APDO current covering 9 V (>= 500, capped at 3000) and
@@ -482,12 +559,9 @@ typedef struct {int32_t in_mw, bat_mw, sys_mw, spare_ma; uint8_t verdict;} Piano
 void piano_charge_balance(const PianoChargeBalanceIn *in, PianoChargeBalance *out);
 const char *piano_charge_balance_name(int verdict);
 
-/* ---- direct charging (SC8541 2:1 from an authenticated original adapter's PPS APDO): the specification of the curve ----
- * The battery current (both cells) a direct-charging session may target, by the cells' voltage (the stock "normal" step table,
- * or the FFC one below 95 % with the adapter verified, 18-47 degC and the float option on), the temperature (start 15-37 degC,
- * leave from 45 degC or below 15; 4.5 A from 40 degC, held 30 s, then +0.5 A per 15 s once at or below 38 degC; 4.5 A below
- * 18 degC) and the source (2 x its APDO current, 6 A at most, within 67 W; 12 A on the battery side). 0: no session (the buck
- * charger carries on at 9 V). Nothing calls it yet: it needs a charge-pump driver and a 500 ms regulation loop (docs §3.4). */
+/* Combined battery-current envelope for the SC8541 session. It applies the selected voltage and temperature rows,
+ * the combined current cap, and twice the source current within the 67 W power limit. Zero means charging through
+ * the direct path is unavailable. See docs/drivers/charging-android-parity.md for the stock profile. */
 typedef struct {
     uint64_t now_ms;
     uint8_t t_valid, soc_valid, verified, full_charge, running;
@@ -495,10 +569,13 @@ typedef struct {
     int32_t t_cool_c, t_warm_c;
     int32_t soc_max_pct;
     int32_t cell_ma_max;                /* the larger pack current, absolute */
+    int32_t ibat_ma;                    /* combined gauge current, for taper steps */
     uint32_t apdo_ma, vbus_mv;          /* the APDO's current; the PPS voltage asked */
+    uint8_t parity;                     /* cfg.cp_parity: the stock windows (start/leave 8..55 degC instead of 15..45) */
 } PianoChargeCpInput;
 typedef struct {uint8_t profile, stage, warm_valid; uint32_t warm_ma; uint64_t warm_ms;} PianoChargeCpState;
-enum {PIANO_CHG_CP_NORMAL = 0, PIANO_CHG_CP_FFC = 1};
+enum {PIANO_CHG_CP_NORMAL = 0, PIANO_CHG_CP_FFC, PIANO_CHG_CP_COLD, PIANO_CHG_CP_COOL, PIANO_CHG_CP_WARM};
+void piano_charge_cp_select_profile(const PianoChargeCpInput *in, PianoChargeCpState *s);
 uint32_t piano_charge_cp_ibat_ma(const PianoChargeCpInput *in, PianoChargeCpState *s);
 
 #ifdef __cplusplus

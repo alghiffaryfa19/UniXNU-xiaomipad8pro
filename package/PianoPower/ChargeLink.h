@@ -32,11 +32,12 @@ namespace pianopower {
 
 struct LinkOptions {
   bool strictContract = false;     // production contract-bounded buck session
+  bool sourceMax = false;          // source-side AICL and battery-side FCC for the native policy
   bool writes = true;              // piano-power-write
   unsigned hv = 0;                 // piano-power-hv: 0, 1 fixed 9 V PDO, 2 also a PPS APDO
   bool qc3 = false;                // piano-power-b4pd: HVDCP3 9 V request (0x2011)
   bool rp = false;                 // piano-power-rp: the Type-C Rp current as the 5 V limit of a source without PD
-  bool ramp = true;                // piano-power-ramp: that limit in steps from the row (ChargePolicy cfg.ramp, docs §15)
+  bool ramp = true;                // piano-power-ramp: AICL with a stepped fallback in the native policy (docs §28)
   unsigned rpMax = 0;              // piano-power-rp-max: the stepped limit's ceiling, mA (0: the 1600 mA cap; at most 3000)
   bool health = false;             // piano-power-health: stop at stopPct, resume at resumePct
   unsigned stopPct = 80, resumePct = 75;
@@ -46,7 +47,16 @@ struct LinkOptions {
   bool hvCaps = false;             // piano-power-hv-caps: the stock 9 V rows at a validated 9 V contract (cfg.hv_caps)
   bool qc = false;                 // piano-power-qc: QC2/QC3 9 V through 0x2011 (cfg.qc)
   bool fvHot = false;              // piano-power-fv-hot: 4060 mV from 48 degC and the warm hold (cfg.fv_hot)
+  bool cpMca = false, cpFull = false;
+  bool mippsRequired = false;      // native MiPPS policy requires adapter proof before elevated PD
   bool ownBus = false;             // piano-power-own-bus: our own VBUS (a USB device on the port) is no source (cfg.own_bus)
+  bool warmFcc = true;             // piano-power-warm-fcc: the battery's warm band, 1000 mA from 42 C, 500 mA from 45 C (cfg.warm_fcc)
+  bool stockTable = false;         // piano-power-stock-table: v1.6.5's stock tables (cfg.stock_table): the FLOAT 5 V row 1000 mA,
+                                   // the JEITA FCC rows, the hot/cold stops without the health mode, the cold float 4500 mV
+  bool hvParity = false;           // piano-power-hv-parity: the non-strict fixed 9 V asks on the first qualifying pass
+                                   // (cfg.hv_parity), without the 15 s attach wait
+  bool cpParity = false;           // piano-power-cp-parity: the pump session's stock gates (cfg.cp_parity)
+  bool awake = false;              // piano-power-awake: the charging hold is attach-based (cfg.awake), any charger but SDP/CDP
 };
 
 // What the owner knows besides the codec, for one decision.
@@ -66,7 +76,11 @@ struct LinkView {
   bool willSleep = false, shutdown = false;   // a handover is asked for
   bool mippsBusy = false;                     // MiPPS runs or owes its 0x21002 = 0: no voltage step (an authentication)
   bool cpFirst = false;                       // charge/mipps2: the armed pump would start from this 5 V (no 9 V request now)
-  bool mippsPending = false;                  // charge/mipps2: MiPPS will run on this attach and has not finished (no 9 V first)
+  bool mippsFailed = false;                   // this attachment finished a failed exchange and cleared VERIFY_PROCESS
+  bool mippsPending = false;                  // MiPPS may run or has not finished (diagnostic status)
+  bool mippsCurrent = false;                  // this attachment completed the 5 V exchange and cleanup
+  bool cpBuckOwned = false;
+  uint16_t cpBuckIclMa = 0, cpBuckFccMa = 0;    // PIANO_CP_REQ_BUCK, while the opt-in pump session owns voltage
 };
 
 struct LinkReadback {
@@ -102,6 +116,46 @@ inline bool ownBus(const PianoChargeContract *c, const PortState *p, uint64_t no
   return p && p->ok && p->sinkSeen;
 }
 
+// PM publishes a single request word. Each real transition advances it; bit 0 is OFF, the rest count wakes.
+// The worker owns the handover, including its deadline and ACK, for the request it last observed.
+class SleepHandover {
+ public:
+  bool request(bool off)
+  {
+    const uint32_t current = snapshot();
+    if (off == bool(current & 1u)) return false;
+    __atomic_store_n(&requested_, current + 1u, __ATOMIC_RELEASE);
+    return true;
+  }
+  uint32_t snapshot() const { return __atomic_load_n(&requested_, __ATOMIC_ACQUIRE); }
+  bool pending() const { return snapshot() != current_; }
+  bool active() const { return (current_ & 1u) != 0; }
+  bool acked() const { return acked_; }
+  uint64_t deadline() const { return deadline_; }
+
+  bool update(uint32_t request, uint64_t now)
+  {
+    if (request == current_) return false;
+    current_ = request;
+    acked_ = false;
+    deadline_ = active() ? now + 2000 : 0;
+    return true;
+  }
+
+  bool takeAck(bool ready, uint64_t now)
+  {
+    if (!active() || acked_ || (!ready && now < deadline_) || pending()) return false;
+    acked_ = true;
+    return true;
+  }
+
+ private:
+  uint32_t requested_ = 0;    // only serialized setPowerState callbacks write this
+  uint32_t current_ = 0;
+  bool acked_ = false;
+  uint64_t deadline_ = 0;
+};
+
 // The contract's "the gauges' I2C idle" (docs/power.md 4): from the sleep handover's acknowledgement to the wake no report runs (the
 // gauges' bit-banged I2C, the Type-C block and the RTC over SPMI), so the freeze cuts none of them in the middle; the report that
 // fell due meanwhile runs right after the wake. The codec's DSP traffic is not paused (the DSP stays as it is). update() once per
@@ -114,6 +168,14 @@ struct SleepReports {
     if (q == quiet) return 0;
     quiet = q;
     return q ? 1 : -1;
+  }
+
+  bool chargerWatchRuns(bool located) const { return located && !quiet; }
+
+  uint64_t chargerWatchDeadline(bool located, uint64_t watchDue, uint64_t recoveryDue) const
+  {
+    if (!chargerWatchRuns(located)) return 0;
+    return recoveryDue && (!watchDue || recoveryDue < watchDue) ? recoveryDue : watchDue;
   }
 };
 
@@ -132,6 +194,7 @@ class ChargeLink {
   {
     piano_charge_config_default(&cfg);
     cfg.strict_contract = o.strictContract ? 1 : 0;
+    cfg.source_max = o.strictContract && o.sourceMax;
     cfg.writes = o.writes && m.policy ? 1 : 0;
     cfg.hv = uint8_t(o.hv <= 2 ? o.hv : 0);
     cfg.qc3 = o.qc3 ? 1 : 0;
@@ -144,17 +207,36 @@ class ChargeLink {
     cfg.qc = o.strictContract && o.qc ? 1 : 0;
     cfg.fv_hot = o.strictContract && o.fvHot ? 1 : 0;
     cfg.own_bus = o.ownBus ? 1 : 0;
+    cfg.warm_fcc = o.warmFcc ? 1 : 0;
+    cfg.stock_table = o.stockTable ? 1 : 0;
+    cfg.hv_parity = o.hvParity ? 1 : 0;
+    cfg.cp_parity = o.cpParity ? 1 : 0;
+    cfg.awake = o.awake ? 1 : 0;
+    cfg.cp_mca = o.strictContract && o.cpMca;
+    cfg.cp_full = cfg.cp_mca && o.cpFull;
+    cfg.mipps_required = o.strictContract && o.mippsRequired;
     healthRefused = o.health && piano_charge_config_limit(&cfg, 1, o.stopPct, o.resumePct) != 0;
     piano_charge_init(&st);
-    // 0x2003 = 0 through the codec only for battery health's stop and the charging restart's
-    piano_mca_use_external_policy(&m, cfg.strict_contract || cfg.limit || cfg.kick, ppsEnabled(),
+    // 0x2003 = 0 through the codec for battery health's stop, the charging restart's, and the charge pause's
+    piano_mca_use_external_policy(&m, cfg.strict_contract || cfg.limit || cfg.kick || cfg.pause, ppsEnabled(),
                                   cfg.qc3 || cfg.qc);
     piano_mca_allow_icl(&m, piano_charge_icl_max(&cfg));   // the codec's bound follows the policy's (1600 unless stepped higher)
     // charge/pd1: the charge current up to the stock 9 V rows (3500) and the warm float (0x2007 = 4400 / 4060) only with their options
-    piano_mca_allow_fast(&m, cfg.hv_caps, cfg.fv_hot);
+    piano_mca_allow_fast(&m, cfg.hv_caps, cfg.fv_hot || cfg.hv_caps || cfg.stock_table);
+    m.cp_mca = cfg.cp_mca;
+    m.full_buck = cfg.cp_full;
+    m.pd_mipps = cfg.mipps_required;
+    syncPpsOption(m);
   }
 
-  void syncPpsOption(PianoMca &m) const {m.pps_allowed = m.policy && ppsEnabled();}
+  void syncPpsOption(PianoMca &m) const
+  {
+    m.pps_allowed = m.policy && ppsEnabled();
+    m.fast_buck = piano_charge_fast_buck(&cfg) != 0;
+    m.pd_buck = piano_charge_pd_buck(&cfg) != 0;
+    m.source_aicl = piano_charge_source_aicl(&cfg) != 0;
+    piano_mca_allow_icl(&m, piano_charge_icl_max(&cfg));
+  }
 
   // The charger thermistor's reading was taken while charger_pd was up (at or after it came up this time).
   static bool chargerReadingCounts(const LinkView &v)
@@ -164,7 +246,8 @@ class ChargeLink {
     return age <= v.nowMs && v.nowMs - age >= v.chargerPdUpMs;
   }
 
-  static void fill(PianoChargeInput &x, const PianoMca &m, const LinkView &v, bool ownBusGuard = false)
+  static void fill(PianoChargeInput &x, const PianoMca &m, const LinkView &v, bool ownBusGuard = false,
+                   bool limitPpsRange = false)
   {
     x = PianoChargeInput();
     x.now_ms = v.nowMs;
@@ -180,8 +263,15 @@ class ChargeLink {
     if (has(McaTermVolt)) {x.valid |= PIANO_CHG_IN_FV; x.fv_raw = m.value[McaTermVolt];}
     if (has(McaVerify)) {x.valid |= PIANO_CHG_IN_VERIFY; x.verify = m.value[McaVerify];}
     if (v.mippsBusy) {x.valid |= PIANO_CHG_IN_VERIFY; x.verify = 1;}
+    if (pdAuthenticated(m, v.mippsCurrent && !v.mippsBusy)) x.valid |= PIANO_CHG_IN_PD_AUTH;
+    if (v.mippsFailed && !v.mippsBusy && has(McaVerify) && !m.value[McaVerify]) x.valid |= PIANO_CHG_IN_PD_STANDARD;
     x.mipps_pending = (v.mippsPending || v.mippsBusy) ? 1 : 0;
     x.cp_first = v.cpFirst ? 1 : 0;
+    x.cp_buck_owned = v.cpBuckOwned;
+    x.cp_buck_icl_ma = v.cpBuckIclMa;
+    if (has(McaStatus)) {x.valid |= PIANO_CHG_IN_STATUS; x.chgr_status = m.value[McaStatus];}
+    if (has(McaAiclEnable)) {x.valid |= PIANO_CHG_IN_HW_AICL; x.hw_aicl = m.value[McaAiclEnable];}
+    x.cp_buck_fcc_ma = v.cpBuckFccMa;
     if (has(McaTbat)) {x.valid |= PIANO_CHG_IN_TBAT; x.tbat_c = m.value[McaTbat];}
     if (has(McaAiclStatus)) {x.valid |= PIANO_CHG_IN_AICL; x.aicl_ma = m.value[McaAiclStatus];}
     if (has(McaPdos)) {
@@ -202,12 +292,11 @@ class ChargeLink {
     // object). 0x21011 is the firmware's own list, not the source's objects by position: cp-first2 had RDO object 7 with a 4-entry
     // list whose first slot was no 5000/5000 object, cp-first1 object 7 with 2 entries. So no position test here: any RDO object
     // 1-7 with this cycle's list read. Ubuntu's 5 V PD input (xiaomi_mca_5v_input, xiaomi_mca_pd_5v_ma) never looks at the RDO; the
-    // policy gives the class's 5 V row from a 5000/5000 entry at any slot (else 500 mA) and never a contract (no 9 V, PPS or pump).
+    // buck policy gives the class's 5 V row from a 5000/5000 entry at any slot (else 500 mA).
     if (v.contract && piano_contract_status_fresh(v.contract, v.nowMs) && v.contract->connected && v.contract->sink &&
-        v.contract->pd && !v.contract->valid && v.contract->last_error == PIANO_CONTRACT_RDO && (x.valid & PIANO_CHG_IN_PDOS) &&
-        x.pdos) {
-      const unsigned object = (v.contract->rdo >> 28) & 15u;
-      if (object >= 1 && object <= 7) {
+        v.contract->pd && !v.contract->valid && (x.valid & PIANO_CHG_IN_PDOS) && x.pdos) {
+      const unsigned object = piano_contract_unmapped_object(v.contract);
+      if (object) {
         x.valid |= PIANO_CHG_IN_PD_UNMAPPED;
         x.rdo_object = uint8_t(object);
       }
@@ -215,14 +304,15 @@ class ChargeLink {
     if (v.contract) x.contract_observing = v.contract->linked && !v.contract->quarantined &&
         v.contract->stage != PianoContractIdle &&
         (v.contract->last_error == PIANO_CONTRACT_OK || v.contract->last_error == PIANO_CONTRACT_CHANGED);
-    // Only the selected raw PDO + current RDO grant a contract. MCA triplets
-    // remain diagnostics and never authorize a new HV request.
+    // The buck's contract still requires the selected PDO and current RDO.
     if (v.contract && piano_contract_fresh(v.contract, v.nowMs)) {
       const PianoChargeContract &c = *v.contract;
       x.valid |= PIANO_CHG_IN_CONTRACT | PIANO_CHG_IN_SOURCE;
       x.contract_generation = c.generation;
       x.contract_link_generation = m.links;
       x.contract_mv = c.mv; x.contract_ma = c.ma; x.contract_protocol = c.protocol; x.contract_object = c.object;
+      if (c.pdo_origin == PIANO_CONTRACT_PDO_UCSI) x.valid |= PIANO_CHG_IN_PDO_UCSI;
+      if (c.pdo_origin == PIANO_CONTRACT_PDO_FIRMWARE && c.offer_canon) x.valid |= PIANO_CHG_IN_PDO_CANON;
       x.fixed9_ma = x.pps9_ma = 0;
       bool fixed5 = false;
       for (unsigned i = 0; i < c.pdos && i < 7; ++i) {
@@ -230,9 +320,13 @@ class ChargeLink {
         if ((raw >> 30) == 0) {
           const uint32_t mv = ((raw >> 10) & 1023) * 50, ma = (raw & 1023) * 10;
           if (mv == 5000 && ma >= 100) fixed5 = true;
-          if (mv == 9000 && ma >= 100 && ma <= 5000) x.fixed9_ma = ma;
+          if (mv == 9000 && ma > x.fixed9_ma && ma <= 5000) {
+            x.fixed9_ma = ma;
+            x.fixed9_object = uint8_t(i + 1);
+          }
         } else if ((raw >> 28) == 12) {
           const uint32_t lo = ((raw >> 8) & 255) * 100, hi = ((raw >> 17) & 255) * 100, ma = (raw & 127) * 50;
+          if (limitPpsRange && (lo < 3300 || hi > 11000)) continue;
           if (lo < hi && lo <= 9000 && hi >= 9000 && lo >= 3000 && hi <= 21000 && ma >= 500 && ma <= 5000) {
             // With firmware PDOs, check the selected slot against this cycle's list too. An older UCSI snapshot can
             // outlive a new firmware offer until the next agreeing GET_CONNECTOR_STATUS pair.
@@ -256,6 +350,19 @@ class ChargeLink {
         x.valid |= PIANO_CHG_IN_TYPE;
       }
     }
+    // Stale-PD truth fix (2026-12-02 pad1 RCA A5): the firmware's 0x2000c can keep classifying the attached plain 5 V
+    // source as a cached PD adapter (types 10/11/12) while both live observations say otherwise: UCSI freshly reports a
+    // connected sink in a non-PD operation mode and the PMIC's Type-C block sees the source's Rp. The live truth governs
+    // the effective type (as the validated contract above upgrades unknown types), so the class rows, the Type-C Rp
+    // limit and the BC1.2/AICL walk apply instead of the strict PD no-contract clamp (the 100 mA that drained the
+    // packs). Never over a validated contract and only at a 5 V bus: a raised 9 V session is not reclassified
+    // mid-flight. With Rp evidence the source is a BC1.2/Type-C charger (the DCP class carries the row and the AICL
+    // probe); without any Type-C reading, the floating class (the 5 V rows, the probe's floor).
+    if ((x.valid & PIANO_CHG_IN_TYPE) && (x.valid & PIANO_CHG_IN_NONPD) && !(x.valid & PIANO_CHG_IN_CONTRACT) &&
+        (x.type == PIANO_CHG_T_PD || x.type == PIANO_CHG_T_PPS || x.type == PIANO_CHG_T_PD_VERIFY) &&
+        (x.valid & PIANO_CHG_IN_BUS) && x.bus_mv >= 4000 && x.bus_mv < 6000)
+      x.type = v.port && v.port->ok && v.port->sourceSeen ?
+          (rpMilliamps(v.port->rpBits) == 500 ? PIANO_CHG_T_SDP : PIANO_CHG_T_DCP) : PIANO_CHG_T_FLOAT;
     if (m.board_allowed && m.board_done == 7) x.safety |= PIANO_CHG_SAFE_BOARD;
     if (v.safetyFresh && v.cpOff) x.safety |= PIANO_CHG_SAFE_CP_OFF;
     if (has(McaLpd) && m.value[McaLpd] == 0) x.safety |= PIANO_CHG_SAFE_LPD_DRY;
@@ -273,11 +380,27 @@ class ChargeLink {
       x.t_cool_dc = a.tempDeciC > b.tempDeciC ? b.tempDeciC : a.tempDeciC;
       x.ibat_ma = a.currentMa + b.currentMa;
       x.gauge_ms = v.packsMs;
+      if (a.fullMah > 0 && a.fullMah < 0xffff && b.fullMah > 0 && b.fullMah < 0xffff &&
+          a.remainingMah >= 0 && a.remainingMah <= a.fullMah && b.remainingMah >= 0 && b.remainingMah <= b.fullMah) {
+        x.valid |= PIANO_CHG_IN_RAW_SOC;
+        x.raw_soc_bp = uint16_t((a.remainingMah + b.remainingMah) * 10000 / (a.fullMah + b.fullMah));
+      }
     }
-    if (v.port && v.port->ok) {
+    if (v.port && v.port->ok && (!v.port->attached || v.port->sourceSeen || v.port->sinkSeen)) {
       x.valid |= PIANO_CHG_IN_TYPEC;
       x.typec_source = v.port->sourceSeen ? 1 : 0;
       x.rp_ma = v.port->sourceSeen ? rpMilliamps(v.port->rpBits) : 0;
+    }
+    if (v.port && v.port->ok && !v.port->attached && !v.port->sourceSeen)
+      x.physical_detach = 1;
+    else if (!(x.valid & PIANO_CHG_IN_TYPEC) && v.contract && piano_contract_status_fresh(v.contract, v.nowMs)) {
+      if (!v.contract->connected) x.physical_detach = 1;
+      else if (v.contract->sink) {
+        const unsigned mode = (v.contract->status_flags >> 16) & 7;
+        x.valid |= PIANO_CHG_IN_TYPEC;
+        x.typec_source = 1;
+        x.rp_ma = mode == 5 ? 3000 : mode == 4 ? 1500 : 500;
+      }
     }
     if (ownBusGuard && ownBus(v.contract, v.port, v.nowMs)) x.valid |= PIANO_CHG_IN_OWN_BUS;
     // PianoThermal's: each temperature only with its valid bit (missing = unknown, never cool). The charger thermistor only from a
@@ -305,12 +428,49 @@ class ChargeLink {
     }
   }
 
-  // A decision is due: a codec cycle ended since the last one, or (handing over) the first time and after each write answer.
+  // Retain physical edges across missing samples. A generic UCSI command-complete
+  // notification is not a cable change. Only committed status establishes that edge.
+  bool cableRestart(const PianoMca &m, PianoChargeContract &c, const PortState *port)
+  {
+    bool restart = ucsiReplug_;
+    ucsiReplug_ = false;
+    if (port && port->ok) {
+      const int cc = port->sourceSeen ? port->cc : port->attached && !port->sinkSeen ? cableCc_ : 0;
+      if (cableCc_ != cc) {
+        requestDecision();
+        if (cableCc_ >= 0 && cc) restart = true;
+        if (!cc) piano_contract_restart_quarantine(&c);
+        cableCc_ = cc;
+      }
+    }
+    if (piano_mca_has(&m, McaBusVoltage)) {
+      const bool online = m.value[McaBusVoltage] >= 4000000;
+      // A VBUS collapse retries observation but retains the source's sag and pump fault budgets.
+      if (online != cableVbus_) requestDecision();
+      if (cableVbus_ == 1 && !online && piano_contract_restart_quarantine(&c)) requestDecision();
+      cableVbus_ = online;
+    }
+    if (restart) {
+      ucsiSink_ = -1;
+      requestDecision();
+    }
+    return restart;
+  }
+
+  uint64_t wedgeDeadline() const {return piano_charge_wedge_deadline(&in, &st);}
+
+  // A decision is due after a codec cycle, a read loss or re-link deadline, or during handover.
   bool due(const PianoMca &m, const LinkView &v) const
   {
     if (!m.external) return false;
     if (force_ || m.cycles != lastCycles_ || v.wakes != st.wakes) return true;
     const bool handover = v.willSleep || v.shutdown;
+    if (!handover && st.attached && (in.valid & PIANO_CHG_IN_TYPEC) && in.typec_source) {
+      const bool busValid = piano_mca_has(&m, McaBusVoltage);
+      if (busValid != ((in.valid & PIANO_CHG_IN_BUS) != 0)) return true;
+      const uint64_t deadline = wedgeDeadline();
+      if (deadline && v.nowMs >= deadline) return true;
+    }
     if (!handover && v.nowMs != in.now_ms && piano_charge_pps_due(&st, v.nowMs)) return true;
     return handover && (!lastHandover_ || answers != answersAtDecision_);
   }
@@ -321,14 +481,24 @@ class ChargeLink {
     if (!m.external) return;
     const bool handover = v.willSleep || v.shutdown;
     if (!v.chargerPdUp) {
-      if (st.volt_want_prop == PIANO_CHG_PPS) cancelQueued(m);
+      if (st.volt_want_prop == PIANO_CHG_PPS || cfg.hv_caps || m.source_aicl) cancelQueued(m);
       if (!pdNoted_) {pdNoted_ = true; o.waitingPd = true;}
-      if (handover) o.handoverReady = !st.disabled && !st.pending;
+      if (handover) o.handoverReady = !st.disabled && !st.pending && !(cfg.writes && cfg.limit);
       hold = false;
       return;
     }
     pdNoted_ = false;
     if (m.links != boardLinks_) {boardLinks_ = m.links; boardNoted_ = false;}
+    // chg-events (2026-12-01): the bus-online edge decides at the read answer, not at the cycle end. The firmware's type-2
+    // "changed" notification re-reads the bus first (field 0, McaBusVoltage; PianoMca.c piano_mca_receive), so a plug/unplug is
+    // decided at that first answer (notification -> decision in 1-2 exchanges, measured 0.6-2.4 s before) instead of waiting for
+    // the ~29-exchange cycle or the 5 s fCycleDue timer; due() also handles stale VBUS with a live Rp. The online edge uses the
+    // last valid level (xiaomi_mca.c XM:5275, qcom_battmgr.c BM:2847). Before board_settled, the evidence is seen while the
+    // board is still being configured, and due() honors the request (force_) once it is.
+    if (piano_mca_has(&m, McaBusVoltage)) {
+      const int8_t online = m.value[McaBusVoltage] >= 4000000 ? 1 : 0;   // microvolts (fill() divides by 1000): ChargePolicy.c ONLINE_MV
+      if (online != online_) {requestDecision(); online_ = online;}
+    }
     if (!piano_mca_board_settled(&m)) {
       if (!boardNoted_) {boardNoted_ = true; o.waitingBoard = true;}
       if (handover) o.handoverReady = false;
@@ -344,14 +514,21 @@ class ChargeLink {
     lastHandover_ = handover;
     answersAtDecision_ = answers;
     const bool buckPps = st.volt_want_prop == PIANO_CHG_PPS;
+    const bool buckFixed = st.volt_want_prop == PIANO_CHG_PD_FIXED && st.volt_want_value == 9000;
     syncPpsOption(m);
+    m.cp_buck_owned = v.cpBuckOwned;
     const bool wasOwnBus = (in.valid & PIANO_CHG_IN_OWN_BUS) != 0;
-    fill(in, m, v, cfg.own_bus != 0);
+    fill(in, m, v, cfg.own_bus || cfg.hv_caps, cfg.hv == 2 || m.pd_buck);
+    in.pps_contract_revoked = ppsContractRevoked_;
+    ppsContractRevoked_ = false;
     if (!wasOwnBus && (in.valid & PIANO_CHG_IN_OWN_BUS)) cancelQueued(m);
     if (v.shutdown) piano_charge_shutdown(&cfg, &in, &st, &plan);
     else piano_charge_decide(&cfg, &in, &st, &plan);
     if (buckPps && (handover || st.volt_want_prop != PIANO_CHG_PPS ||
                     !(in.valid & PIANO_CHG_IN_CONTRACT))) cancelQueued(m);
+    const bool pdBuckPlan = plan.cls == PIANO_CHG_C_PD || plan.cls == PIANO_CHG_C_PD_PPS;
+    if (!v.cpBuckOwned && (m.source_aicl || (cfg.hv_caps && (handover || buckFixed || buckPps || pdBuckPlan || plan.fv_mv))) &&
+        ((buckFixed && st.volt_want_value != 9000) || unsafeBuckWrites(m))) cancelQueued(m);
     decisions++;
     o.decided = true;
     o.events = plan.events;
@@ -386,6 +563,90 @@ class ChargeLink {
 
   void requestDecision() {force_ = true;}
 
+  // Check before sending, and on every UCSI reply during mode 2 PPS. A
+  // notification and its CCI read can arrive before the next decision.
+  bool checkContract(PianoMca &m, const PianoChargeContract &c, uint64_t now)
+  {
+    const bool fresh = piano_contract_fresh(&c, now);
+    const bool lost = contractWasFresh_ && !fresh;
+    const bool changed = contractGeneration_ != c.generation;
+    const bool revokePps = mode2Pps() && (c.notify_pending || c.connector_event || c.quarantined || (c.valid && !fresh));
+    const bool newlyRevoked = revokePps && !ppsContractRevoked_;
+    contractWasFresh_ = fresh;
+    contractGeneration_ = c.generation;
+    if (newlyRevoked) ppsContractRevoked_ = true;
+    if (!lost && !changed && !newlyRevoked) return false;
+    cancelQueued(m);
+    requestDecision();
+    return true;
+  }
+
+  int receiveContract(PianoMca &m, PianoChargeContract &c, uint64_t now, const uint8_t *data, uint32_t len)
+  {
+    const bool valid = c.valid;
+    const uint32_t generation = c.generation;
+    const uint32_t seq = c.seq;
+    const int result = piano_contract_receive(&c, now, data, len);
+    if (seq != c.seq && c.status_valid) {
+      const bool sink = c.connected && c.sink;
+      if (sink && ucsiSink_ >= 0 && (!ucsiSink_ || c.stage_connect_event)) ucsiReplug_ = true;
+      ucsiSink_ = sink;
+    }
+    const bool cancelled = mode2Pps() && checkContract(m, c, now);
+    // Preserve the earlier cancellation for replies that invalidate a snapshot
+    // even when it was already stale when this worker last checked.
+    if (!cancelled && ((valid && !c.valid) || generation != c.generation || result < 0)) {
+      cancelQueued(m);
+      requestDecision();
+    }
+    if (result == 2) requestDecision();
+    return result;
+  }
+
+  bool queuedPdVoltage(const PianoMca &m) const
+  {
+    if ((!cfg.own_bus && !cfg.hv_caps) || !m.queued || m.in_flight) return false;
+    for (unsigned i = 0; i < m.queued; ++i) {
+      const uint32_t property = m.queue[i].property;
+      if (property == PIANO_MCA_PPS || property == PIANO_MCA_PD_FIXED) return true;
+    }
+    return false;
+  }
+
+  static bool pdAuthenticated(const PianoMca &m, bool exchangeCurrent)
+  {
+    return exchangeCurrent && piano_mca_has(&m, McaType) && m.value[McaType] == PIANO_CHG_T_PD_VERIFY &&
+           piano_mca_has(&m, McaPdVerified) && m.value[McaPdVerified] == 1 &&
+           piano_mca_has(&m, McaVerify) && m.value[McaVerify] == 0;
+  }
+
+  // Recheck proof after the policy's decision, since a voltage write can wait behind an MCA refresh.
+  bool checkPdAuth(PianoMca &m, bool exchangeCurrent, bool failedCurrent = false)
+  {
+    if (!cfg.mipps_required || pdAuthenticated(m, exchangeCurrent) || m.in_flight) return false;
+    for (unsigned i = 0; i < m.queued; ++i) {
+      const auto &w = m.queue[i];
+      if (failedCurrent && piano_mca_has(&m, McaVerify) && !m.value[McaVerify] &&
+          ((w.property == PIANO_MCA_PD_FIXED && w.value == 9000) ||
+           (w.property == PIANO_MCA_PPS && (w.value >> 16) == 9000 / 20 &&
+            (w.value & 0xffffu) * 50u <= PIANO_CHG_ICL_ABS_MAX))) continue;
+      if ((w.property == PIANO_MCA_PD_FIXED && w.value > 5000) || w.property == PIANO_MCA_PPS) {
+        cancelQueued(m);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // The PMIC role may change while a voltage write waits for its turn.
+  bool checkOwnBus(PianoMca &m, const PianoChargeContract *c, const PortState *p, uint64_t now)
+  {
+    if (!queuedPdVoltage(m) || !ownBus(c, p, now)) return false;
+    cancelQueued(m);
+    requestDecision();
+    return true;
+  }
+
   // A configuration/contract change revokes unsent policy writes. The single
   // already-sent transaction is still matched and its ACK reported; board
   // setup is never cancelled. No stale unsent enable/HV/up-current escapes.
@@ -397,9 +658,7 @@ class ChargeLink {
       if (prop == PIANO_MCA_CP_STATE || prop == PIANO_MCA_OTG_CFG || prop == PIANO_MCA_CID_CFG) {
         m.queue[dst++] = m.queue[i];
       } else {
-        const int slot = prop == PIANO_CHG_ENABLE ? PIANO_CHG_S_ENABLE : prop == PIANO_CHG_FCC ? PIANO_CHG_S_FCC :
-                         prop == PIANO_CHG_ICL ? PIANO_CHG_S_ICL : prop == PIANO_CHG_FV ? PIANO_CHG_S_FV :
-                         prop == PIANO_CHG_PD_FIXED || prop == PIANO_CHG_PPS ? PIANO_CHG_S_VOLT : -1;
+        const int slot = piano_charge_write_slot(prop);
         if (slot >= 0) st.pending &= uint8_t(~(1u << slot));
         // Cancellation is not a firmware refusal. An unsent stop alone
         // creates no right to lift a firmware-owned disable afterwards.
@@ -425,6 +684,8 @@ class ChargeLink {
     answers++;
     const int32_t result = m.last_property == PIANO_MCA_PPS && piano_charge_pps_expired(&st, now) ? -60 : m.last_result;
     piano_charge_ack(&st, m.last_property, m.last_value, result);
+    if (!result && now && m.last_property == PIANO_MCA_ICL && st.aicl_floor && m.last_value > st.aicl_floor)
+      st.aicl_watch_ms = now;
     if (result) return;
     if (m.last_property == PIANO_CHG_ENABLE) disableObligation_ = m.last_value == 0;
     const int slot = m.last_property == PIANO_MCA_ICL ? 0 : m.last_property == PIANO_MCA_CHARGE_ENABLE ? 1
@@ -442,10 +703,29 @@ class ChargeLink {
 
  private:
   bool ppsEnabled() const {return piano_charge_pps_enabled(&cfg);}
+  bool mode2Pps() const {return cfg.hv == 2 && st.volt_want_prop == PIANO_CHG_PPS;}
+
+  bool unsafeBuckWrites(const PianoMca &m) const
+  {
+    for (unsigned i = m.sent_write ? 1 : 0; i < m.queued; ++i) {
+      const auto &w = m.queue[i];
+      if ((w.property == PIANO_MCA_ICL && w.value > plan.icl_ma) ||
+          (w.property == PIANO_MCA_FCC && w.value > plan.fcc_ma) ||
+          (w.property == PIANO_MCA_TERM_VOLT && w.value > plan.fv_mv &&
+           (plan.fv_mv || w.value > PIANO_CHG_FV_DEFAULT)) ||
+          (w.property == PIANO_MCA_CHARGE_ENABLE && w.value == 1 && !plan.charge)) return true;
+    }
+    return false;
+  }
   struct Pending {uint32_t property = 0, value = 0, cycle = 0; bool armed = false;};
   struct Shown {uint8_t cls = 0xff, hv = 0xff, charge = 0xff, why = 0xff, hold = 0xff; uint32_t icl = 0, fcc = 0;};
   uint32_t lastCycles_ = 0, answersAtDecision_ = 0, boardLinks_ = 0;
+  uint32_t contractGeneration_ = 0;
+  bool contractWasFresh_ = false, ppsContractRevoked_ = false;
   bool force_ = false, disableObligation_ = false;
+  int8_t cableCc_ = -1, cableVbus_ = -1, ucsiSink_ = -1;
+  bool ucsiReplug_ = false;
+  int8_t online_ = -1;   // the last bus-online sample: -1 unknown, 0 below, 1 at/above the policy's 4 V attach term (ChargePolicy.c ONLINE_MV)
   bool lastHandover_ = false, pdNoted_ = false, boardNoted_ = false;
   Pending rb_[3];
   Shown shown_;
