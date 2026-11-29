@@ -2156,7 +2156,8 @@ int main()
     unsigned idleCases=0;
     {
         struct Mode {uint8_t mode;bool slumber,knob;uint8_t want;bool tick;};
-        const Mode modes[]={{0,true,false,A830SlumberOff,false},{1,true,false,A830SlumberOff,false},
+        /* tick: from mode 1 on (mode 1: for its run-time switch, piano-gpu-idle-votes; it returns at once while that is off) */
+        const Mode modes[]={{0,true,false,A830SlumberOff,false},{1,true,false,A830SlumberOff,true},
             {2,true,false,A830SlumberFull,true},{2,false,false,A830SlumberOff,true},{2,true,true,A830SlumberOff,true}};
         for(const Mode &m:modes) {
             testIdle=A830IdleConfig{};testIdle.mode=m.mode;testIdle.slumber=m.slumber;
@@ -2222,6 +2223,83 @@ int main()
         CHECK(idleEvents.size()==4 && idleEvents[3].kind==A830IdleEventFailed && idleEvents[3].result==Sm8750RpmhTimeout);
         faults.erase("Sm8750RpmhHostRailsIdle");
         CHECK(tick(nullptr,s+90000*ms,true,s+9000*ms)==0 && ddrVotes.size()==4 && idleEvents.size()==4);
+        ++idleCases;
+        /* ---- idle-power (2026-11-29): mode 1's run-time switch (adreno830_idle_votes_set, machdep.piano_gpu_idle_votes). The daily
+         * line: mode 1, piano-gpu-ddr-floor=11. Off: the tick touches nothing, however long the quiet. Rails only, DDR only, both;
+         * a submission brings them back (rails first); off under votes that are down brings them back at the next look; a change of
+         * the mask goes up and down again; the state for the status line; mode 2 and a mask above 3 refuse the switch. --- */
+        testIdle=A830IdleConfig{};testIdle.mode=1;
+        b=board13t();b.knobs.ddr_floor=11;b.flags|=1u<<Adreno830KnobDdrFloor;
+        CHECK(run(&b)==kIOReturnSuccess && ddrVotes==std::vector<uint32_t>({18597656}) && powerConfig.slumber==A830SlumberOff);
+        tick=lastDcvsOps.idleTick;
+        CHECK(tick!=nullptr);
+        ddrVotes.clear();idleEvents.clear();
+        top=called("rails-top");
+        A830IdleVotesState st{};
+        adreno830_idle_votes_state(&st);
+        CHECK(st.mode==1 && st.mask==0 && !st.down && !st.downs && st.ddrKbps==18597656);
+        CHECK(tick(nullptr,s+500*ms,true,s)==0 && tick(nullptr,s+60000*ms,true,s)==0 && tick(nullptr,s+700000*ms,true,s)==0);
+        CHECK(ddrVotes.empty() && !called("rails-idle") && called("rails-top")==top && idleEvents.empty());   /* off: as before */
+        CHECK(adreno830_idle_votes_set(4)==-1 && adreno830_idle_votes_set(A830IdleVotesRails)==0);
+        const uint64_t u=s+800000*ms;   /* the last submission from here on */
+        CHECK(tick(nullptr,u+200*ms,true,u)==u+1000*ms && !called("rails-idle"));            /* not quiet long enough yet */
+        CHECK(tick(nullptr,u+1000*ms,false,u)==0 && !called("rails-idle"));                  /* work in flight */
+        CHECK(tick(nullptr,u+1000*ms,true,u)==0 && called("rails-idle")==1 && ddrVotes.empty());   /* rails only: the DDR stays */
+        CHECK(idleEvents.size()==1 && idleEvents[0].kind==A830IdleEventDown && idleEvents[0].ddrLevel==11);
+        adreno830_idle_votes_state(&st);
+        CHECK(st.mask==1 && st.applied==1 && st.down==1 && st.downs==1 && st.ups==0 && !st.blocked);
+        CHECK(tick(nullptr,u+3000*ms,true,u)==0 && called("rails-idle")==1 && called("rails-top")==top);   /* held */
+        adreno830_idle_votes_state(&st);
+        CHECK(st.downMs==2000);
+        CHECK(tick(nullptr,u+3001*ms,true,u+3000*ms)==0 && called("rails-top")==top+1 && ddrVotes.empty());   /* a submission */
+        CHECK(idleEvents.size()==2 && idleEvents[1].kind==A830IdleEventUp);
+        adreno830_idle_votes_state(&st);
+        CHECK(!st.down && st.applied==0 && st.ups==1 && st.downMs==2001);
+        /* Both bits: the DDR to the display's floor first, then the rails; the mask changed to DDR only while down: up (rails,
+         * then DDR), a look 1 ms later, down again with the DDR alone. */
+        const uint64_t w=u+3000*ms;
+        CHECK(adreno830_idle_votes_set(A830IdleVotesAll)==0);
+        CHECK(tick(nullptr,w+1000*ms,true,w)==0 && ddrVotes==std::vector<uint32_t>({6671875}) && called("rails-idle")==2);
+        CHECK(trace[trace.size()-2]=="Sm8750RpmhHostDdr" && trace.back()=="Sm8750RpmhHostRailsIdle");
+        CHECK(adreno830_idle_votes_set(A830IdleVotesDdr)==0);
+        CHECK(tick(nullptr,w+2000*ms,true,w)==w+2001*ms && called("rails-top")==top+2 && ddrVotes.size()==2 && ddrVotes[1]==18597656);
+        CHECK(trace[trace.size()-2]=="Sm8750RpmhHostRails" && trace.back()=="Sm8750RpmhHostDdr");
+        CHECK(tick(nullptr,w+2001*ms,true,w)==0 && ddrVotes.size()==3 && ddrVotes[2]==6671875 && called("rails-idle")==2);
+        adreno830_idle_votes_state(&st);
+        CHECK(st.mask==2 && st.applied==2 && st.down==1 && st.downs==3 && st.ups==2 && st.ddrKbps==6671875);
+        /* Switched off while down: back up at the next look although nothing was submitted, and then nothing more. */
+        CHECK(adreno830_idle_votes_set(0)==0);
+        CHECK(tick(nullptr,w+5000*ms,true,w)==0 && ddrVotes.size()==4 && ddrVotes[3]==18597656 && called("rails-top")==top+3);
+        adreno830_idle_votes_state(&st);
+        CHECK(st.mask==0 && !st.down && st.ups==3 && st.ddrKbps==18597656);
+        const size_t events=idleEvents.size();
+        CHECK(tick(nullptr,w+9000*ms,true,w)==0 && tick(nullptr,w+900000*ms,true,w)==0 && ddrVotes.size()==4 &&
+              called("rails-idle")==2 && idleEvents.size()==events);
+        /* A failed vote under the switch: put back, blocked for the boot (the switch stays readable). */
+        CHECK(adreno830_idle_votes_set(A830IdleVotesAll)==0);
+        faults["Sm8750RpmhHostRailsIdle"]={kIOReturnTimeout,0,0,0};
+        CHECK(tick(nullptr,w+901000*ms,true,w)==0 && ddrVotes.size()==6 && ddrVotes[4]==6671875 && ddrVotes[5]==18597656);
+        faults.erase("Sm8750RpmhHostRailsIdle");
+        CHECK(tick(nullptr,w+905000*ms,true,w)==0 && ddrVotes.size()==6);
+        adreno830_idle_votes_state(&st);
+        CHECK(st.blocked==1 && !st.down && st.failures==1 && st.ddrKbps==18597656);
+        ++idleCases;
+        /* piano-gpu-idle-votes=N at boot (mode 1): the mask from the start; mode 2 and mode 0 refuse the switch. */
+        testIdle=A830IdleConfig{};testIdle.mode=1;testIdle.liveVotes=A830IdleVotesRails;
+        b=board13t();
+        CHECK(run(&b)==kIOReturnSuccess);
+        adreno830_idle_votes_state(&st);
+        CHECK(st.mode==1 && st.mask==A830IdleVotesRails && !st.blocked && !st.downs);
+        testIdle=A830IdleConfig{};testIdle.mode=2;testIdle.liveVotes=0;
+        b=board13t();
+        CHECK(run(&b)==kIOReturnSuccess && adreno830_idle_votes_set(0)==-1 && adreno830_idle_votes_set(3)==-1);
+        adreno830_idle_votes_state(&st);
+        CHECK(st.mode==2 && st.mask==A830IdleVotesAll);
+        testIdle=A830IdleConfig{};testIdle.mode=0;testIdle.liveVotes=3;
+        b=board13t();
+        CHECK(run(&b)==kIOReturnSuccess && adreno830_idle_votes_set(1)==-1 && lastDcvsOps.idleTick==nullptr);
+        adreno830_idle_votes_state(&st);
+        CHECK(st.mode==0 && st.mask==0);
         ++idleCases;
         testIdle=A830IdleConfig{};
     }

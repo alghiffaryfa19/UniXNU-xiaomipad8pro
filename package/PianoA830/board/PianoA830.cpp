@@ -17,7 +17,8 @@
 //    synchronously instead, from the thread that makes the access, before it (see "the synchronous trace" below).
 //  piano-gpu-delay=<s> (default 0): the survey or bring-up thread waits that long first (after the root is up, say), so a hang there
 //  does not also stop the boot.
-//  piano-gpu-hang-ms=<ms> (default 0: 2000): the time without progress the fence and recovery watchdogs call a hang (1000..60000).
+//  piano-gpu-hang-ms=<ms> (absent: 10000, the installed value; an explicit 0: 2000): the time without progress the fence and recovery
+//  watchdogs call a hang (1000..60000).
 //  The session's GPU events (NativeAdrenoPublish.cpp: failed calls, refused opens, recoveries and their snapshot, page faults, the
 //  device lost, the clients) are printed as "PianoA830: gpu ..." through the same ring, whatever piano-gpu-trace says.
 //  2026-11-11 (docs/drivers/gpu.md "System suspend", "The LLCC island", "Ceiling slots"):
@@ -26,6 +27,8 @@
 //  - piano-gpu-suspend=1 (A830Suspend.h): in the power tree once the GPU runs; kOff powers it down (the full slumber), the platform
 //    sleep action lowers its host votes, the wake action puts them back, kOn wakes it;
 //  - "piano-gpu-ceiling" with one slot per caller (PianoGpuCeiling.h), the lowest wins; piano-gpu-ceiling-clients.
+#include "../../include/PianoDriverDefaults.h"
+#include "PianoDisplayProducer.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -40,9 +43,11 @@
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 #include <PianoBoardTemps.h>
+#include <PianoLogVerbose.h>
 #include <PianoGpuAndroidPreset.h>
 #include "PianoA830.h"
 #include "PianoA830Rows.h"
+#include "PianoPstoreConsole.h"   // package/include: the SoC-fixed pstore-console mailbox (args governance 2026-12-01)
 #include "A830Idle.h"
 #include "A830Dcvs.h"
 #include "Adreno830Status.h"
@@ -63,13 +68,16 @@
 #include <sys/sysctl.h>
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
-#include <PianoSpmi.h>   // the SPMI lock's words (PianoSpmiWords), defined below
+#include "A830Emergency.h"
 #include <PianoPowerContract.h>
+#include <PianoGpuDisplayActivity.h>
 #include "A830Suspend.h"
+#include <PianoMmVotes.h>   // L2 stage 3: the MMX needs read from the words this file defines (piano_mm_need_index)
 #include "A830PowerState.h"
 #include "PianoLlccAudit.h"
 #include "PianoLlccIsland.h"
 #include "PianoGpuCeiling.h"
+#include "A830QualificationTop.h"
 #include "PianoGpuIdle.h"
 #include "PianoGpuQualificationLog.h"
 #include "PianoGpuSysctl.h"
@@ -81,36 +89,71 @@ using QualLog=pianogpu::QualificationLog<>;
 static QualLog *gQualLog;
 static IOSimpleLock *gQualLogLock;
 extern "C" bool adreno830_qualification_log_ready() {return gQualLog && gQualLogLock;}
-extern "C" void adreno830_qualification_note(const char *line) {
+extern "C" void piano_gpu_archive_status(const char *line) {
   if(adreno830_qualification_log_ready()) {
     const auto irq=IOSimpleLockLockDisableInterrupt(gQualLogLock);
     gQualLog->push(line);
     IOSimpleLockUnlockEnableInterrupt(gQualLogLock,irq);
   }
-  IOLog("PianoA830: %s\n",line); // convenience only; qualification evidence comes from the read-only export
+  else IOLog("PianoA830: %s\n",line);  // no alternate copy available
+}
+extern "C" void adreno830_qualification_note(const char *line) {
+  if(adreno830_qualification_log_ready()) piano_gpu_archive_status(line);
+  IOLog("PianoA830: %s\n",line);
+}
+extern "C" void adreno830_qualification_resume_seen() { // gpu-lease-resume: the log sysctl header's counter
+  if(adreno830_qualification_log_ready()) {
+    const auto irq=IOSimpleLockLockDisableInterrupt(gQualLogLock);
+    ++gQualLog->resumes;
+    IOSimpleLockUnlockEnableInterrupt(gQualLogLock,irq);
+  }
 }
 extern "C" void adreno830_qualification_unsafe(A830ExitOrigin origin,uint64_t protectionAt,bool safeLow,bool safeOff) {
   a830ExitTrace.terminal(origin,protectionAt,safeLow,safeOff);
-  // Native 0070 uses the SMC conduit (k27 0069). A graceful halt can wait on the very power mutex/HFI
-  // whose deadline expired. Only this unconfirmed-GX emergency bypasses filesystem and IOKit shutdown.
-  register uint64_t function __asm__("x0")=0x84000008u; // PSCI SYSTEM_OFF
-  __asm__ volatile("dsb sy; smc #0" : "+r"(function) : : "x1","x2","x3","memory");
-  function=0x84000009u; // SYSTEM_RESET if SYSTEM_OFF unexpectedly returned
-  __asm__ volatile("dsb sy; smc #0" : "+r"(function) : : "x1","x2","x3","memory");
+  auto issue = [](uint32_t function) {
+    register uint64_t x0 __asm__("x0") = function;
+    __asm__ volatile("dsb sy; smc #0" : "+r"(x0) : : "x1","x2","x3","memory");
+  };
+  if (!a830Emergency(origin,piano_halt_claim,piano_halt_stage,piano_halt_reset_site,issue)) return;
   panic("PianoA830: emergency PSCI power-off and reset returned");
 }
-extern "C" bool adreno830_qualification_board(piano_gpu_temps *out) {
-  IOService *thermal=IOService::copyMatchingService(IOService::serviceMatching("PianoThermal"));
-  if(!thermal)return false;
-  const IOReturn r=thermal->callPlatformFunction("piano-thermal-gpu-temps",false,out,nullptr,nullptr,nullptr);
-  thermal->release();return r==kIOReturnSuccess;
+// Only the qualification thread owns this retained service. Missing/unpublished attachment means handheld.
+static bool coverAttached() {
+  static IOService *keyboard;
+  static uint64_t retryNs;
+  if (keyboard && keyboard->isInactive()) OSSafeReleaseNULL(keyboard);
+  if (!keyboard) {
+    uint64_t now;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    if (now < retryNs) return false;
+    retryNs = now + 1000000000ull;
+    OSDictionary *match = IOService::serviceMatching("PianoKeyboard");
+    keyboard = match ? IOService::copyMatchingService(match) : nullptr;
+    OSSafeReleaseNULL(match);
+  }
+  OSObject *property = keyboard ? keyboard->copyProperty("piano-keyboard-attached") : nullptr;
+  OSNumber *number = OSDynamicCast(OSNumber, property);
+  const bool attached = number && number->unsigned32BitValue() == 1;
+  OSSafeReleaseNULL(property);
+  return attached;
 }
-// gpu/fullopp1: the virtual skin sensor and its inputs for the Android thermal table (PianoThermal "piano-thermal-skin-temps"; a
-// PianoThermal without it answers unsupported: the guard then treats the skin as unknown and caps at 734 MHz).
-extern "C" bool adreno830_qualification_skin(piano_skin_temps *out) {
-  IOService *thermal=IOService::copyMatchingService(IOService::serviceMatching("PianoThermal"));
+extern "C" bool adreno830_qualification_temps(piano_gpu_temps *out, piano_skin_temps *skin, bool *attached) {
+  *attached = skin && coverAttached();
+  OSDictionary *match=IOService::serviceMatching("PianoThermal");
+  if(!match)return false;
+  IOService *thermal=IOService::copyMatchingService(match);
+  match->release();
   if(!thermal)return false;
-  const IOReturn r=thermal->callPlatformFunction("piano-thermal-skin-temps",false,out,nullptr,nullptr,nullptr);
+  IOReturn r=thermal->callPlatformFunction("piano-thermal-gpu-temps",false,out,nullptr,nullptr,nullptr);
+  if(r==kIOReturnBadArgument && out->version==PIANO_GPU_TEMPS_VERSION) {
+    out->version=PIANO_GPU_TEMPS_VERSION_1;
+    r=thermal->callPlatformFunction("piano-thermal-gpu-temps",false,out,nullptr,nullptr,nullptr);
+  }
+  if (skin) {
+    skin->version = PIANO_SKIN_TEMPS_VERSION;
+    if (thermal->callPlatformFunction("piano-thermal-skin-temps",false,skin,nullptr,nullptr,nullptr)!=kIOReturnSuccess)
+      *skin = {};
+  }
   thermal->release();return r==kIOReturnSuccess;
 }
 SYSCTL_DECL(_machdep);
@@ -159,9 +202,10 @@ static int qualLogSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *req) 
   if(!req->oldptr) {req->oldidx=QualLog::capacity*(QualLog::bytes+96)+256;return 0;}
   auto irq=IOSimpleLockLockDisableInterrupt(gQualLogLock);
   const auto bounds=gQualLog->bounds();
+  const uint64_t resumes=gQualLog->resumes;
   IOSimpleLockUnlockEnableInterrupt(gQualLogLock,irq);
   char header[160];
-  int n=snprintf(header,sizeof header,"C5LOG-v1 first=%llu next=%llu rejected=%llu\n",bounds.first,bounds.next,bounds.rejected);
+  int n=snprintf(header,sizeof header,"C5LOG-v1 first=%llu next=%llu rejected=%llu resumes=%llu\n",bounds.first,bounds.next,bounds.rejected,resumes);
   size_t bytes=pianogpu::snapshotLength(n,sizeof header);
   if(!bytes)return EIO;
   int err=SYSCTL_OUT(req,header,bytes);
@@ -219,6 +263,7 @@ SYSCTL_DECL(_machdep);
 extern "C" const Adreno830Board *piano_a830_board(void);
 
 extern "C" void proc_selfname(char *, int);
+uint32_t nativeAdrenoSurfaceEnabled = 1;
 extern "C" IOReturn native_adreno_new_user_client(IOService *, task_t, void *, uint32_t, OSDictionary *, IOUserClient **, unsigned);
 extern "C" void native_adreno_note_property_read(const char *);
 extern "C" int vsnprintf(char *, size_t, const char *, va_list) __attribute__((format(printf, 3, 0)));
@@ -226,7 +271,36 @@ extern "C" int get_preemption_level(void);
 
 namespace {
 uint32_t gLevel;    // piano-gpu
-uint32_t gTrace;    // the trace hook writes lines (piano-gpu=2 and piano-gpu-trace != 0)
+bool gTraceAvailable, gTraceGiven;
+uint32_t gTraceLevel;
+int gLogVerbose = -1;
+
+int sysctlLogVerbose(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  int value = __atomic_load_n(&gLogVerbose, __ATOMIC_RELAXED);
+  const int error = sysctl_handle_int(oid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&gLogVerbose, value, __ATOMIC_RELAXED);
+  return 0;
+}
+
+void registerLogVerbose()
+{
+  static bool registered;
+  if (__atomic_exchange_n(&registered, true, __ATOMIC_ACQ_REL)) return;
+  __atomic_store_n(&gLogVerbose, pianolog::bootVerbose(), __ATOMIC_RELAXED);
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_log_verbose";
+  oid.oid_handler = sysctlLogVerbose;
+  oid.oid_fmt = "I";
+  oid.oid_descr = "Periodic bring-up logging and default GPU register trace (root writes 0 or 1)";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
 uint32_t gTraceSync;   // piano-gpu-trace=3: the trace printed synchronously (below)
 thread_t gRunThread;   // the starter thread (run below); piano-gpu-trace=3's heartbeat reports its IOLog in progress
 uint64_t gRunNoteSince;   // mach_absolute_time at which the starter entered piano_a830_note's IOLog (0: not inside one)
@@ -286,6 +360,8 @@ struct LineRing {
 LineRing gRing;
 uint32_t gLoggerPollMs;            // piano-gpu-logger-ms: 0 woken by the pushes (default), N poll every N ms (1: before 2026-11-12)
 volatile uint32_t gLoggerWaiting;  // the logger is (about to be) blocked on it: a push wakes it
+uint32_t gLoggerDisplayChanges;
+pianopower::DarkPoller gLoggerDark;
 
 uintptr_t ringLock()
 {
@@ -363,8 +439,11 @@ Canary gCanary;
 
 void canaryStart()
 {
-  uint64_t base = 0;
-  if (!PE_parse_boot_argn("pstore-console", &base, sizeof base) || !base || (base & 0xfff)) return;
+  // Args governance 2026-12-01: the mailbox is SoC-fixed (package/include/PianoPstoreConsole.h, the kernel
+  // patch 0055's compiled default); pstore-console stays as the override, =0 skips the canary.
+  uint64_t base = pianopstore::kConsoleBase;
+  const bool given = PE_parse_boot_argn("pstore-console", &base, sizeof base);
+  if (!base || (base & 0xfff)) return;
   IODeviceMemory *memory = IODeviceMemory::withRange(base, 0x1000);
   gCanary.map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
   if (memory) memory->release();
@@ -372,8 +451,8 @@ void canaryStart()
   gCanary.word = reinterpret_cast<volatile const uint32_t *>(gCanary.map->getVirtualAddress());
   gCanary.phys = base;
   gCanary.expected = *gCanary.word;
-  IOLog("PianoA830: console mailbox canary at %#llx: signature %#x (watched once a second; a change while XNU runs is an overwrite)\n",
-        base, gCanary.expected);
+  IOLog("PianoA830: console mailbox canary at %#llx source=%s: signature %#x (watched once a second; a change while XNU runs is an overwrite)\n",
+        base, given ? "arg" : "default", gCanary.expected);
 }
 
 void canaryCheck()
@@ -498,12 +577,13 @@ void heartbeat()
 }
 
 // The logger's wait between passes: woken by a push (ringPush) or at the next once-a-second look (deadline).
-void loggerWait(uint64_t deadline)
+void loggerWait(uint64_t deadline, bool dark, uint32_t seen)
 {
-  const wait_result_t w = assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gLoggerWaiting)), THREAD_UNINT, deadline);
+  const event_t event = reinterpret_cast<event_t>(const_cast<uint32_t *>(&gLoggerWaiting));
+  const wait_result_t w = dark ? assert_wait(event, THREAD_UNINT) : assert_wait_deadline(event, THREAD_UNINT, deadline);
   __atomic_store_n(&gLoggerWaiting, 1u, __ATOMIC_RELAXED);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  if (ringPending()) {
+  if (ringPending() || __atomic_load_n(&gLoggerDisplayChanges, __ATOMIC_ACQUIRE) != seen) {
     if (w == THREAD_WAITING) clear_wait(current_thread(), THREAD_AWAKENED);
   } else if (w == THREAD_WAITING) {
     thread_block(THREAD_CONTINUE_NULL);
@@ -518,6 +598,8 @@ void logger(void *, wait_result_t)
   uint64_t second = 0, lastBeat = 0, lastLook = mach_absolute_time();
   nanoseconds_to_absolutetime(1000000000ull, &second);
   for (;;) {
+    const uint32_t seen = __atomic_load_n(&gLoggerDisplayChanges, __ATOMIC_ACQUIRE);
+    const bool dark = !gTraceSync && !gLoggerPollMs && gLoggerDark.active();
     if (gTraceSync && gPrintLock) {
       // Never wait for the bring-up thread's print: if it is stuck inside IOLog, the heartbeat must still come.
       if (IOLockTryLock(gPrintLock)) {
@@ -540,7 +622,7 @@ void logger(void *, wait_result_t)
     }
     // Once a second (before 2026-11-12: every 1000th 1 ms pass): the canary and the rows held back.
     const uint64_t now = mach_absolute_time();
-    if (now - lastLook >= second) {
+    if (!dark && now - lastLook >= second) {
       lastLook = now;
       canaryCheck();
       flushHeldRows();
@@ -549,7 +631,7 @@ void logger(void *, wait_result_t)
       IOSleep(gTraceSync ? 1 : gLoggerPollMs);
       continue;
     }
-    loggerWait(lastLook + second);
+    loggerWait(lastLook + second, dark, seen);
   }
 }
 }  // namespace
@@ -646,11 +728,11 @@ extern "C" void boot_progress_gpu_event(const char *text)
   if (text) ringPush("gpu ", text, RingBytes);
 }
 // piano-gpu-hang-ms=<ms>: the time without progress (fence, ring read pointer, BR's IB1) the fence and recovery watchdogs call a hang;
-// absent or 0: their 2000 ms. Kept in 1000..60000.
+// absent: 10000 ms (args governance: the installed value is the compiled default). An explicit 0 stays their 2000 ms. Kept in 1000..60000.
 extern "C" uint32_t adreno830_board_hang_ms(void)
 {
-  const uint32_t ms = bootArg("piano-gpu-hang-ms", 0);
-  if (!ms) return 0;
+  const uint32_t ms = bootArg("piano-gpu-hang-ms", 10000);   // absent: the installed 10000 ms
+  if (!ms) return 0;   // an explicit piano-gpu-hang-ms=0: parse success with 0, the watchdogs' own 2000 ms
   return ms < 1000 ? 1000 : ms > 60000 ? 60000 : ms;
 }
 
@@ -685,13 +767,6 @@ volatile uint32_t piano_mm_votes_owner = 0;
 extern "C" volatile uint32_t piano_mm_votes[32];
 volatile uint32_t piano_mm_votes[32] = {};
 
-// The SPMI transaction lock (package/include/PianoSpmi.h, docs/spmi-lock.md): one transaction at a time on the PMIC arbiter across
-// every kext that drives it (PianoPower, PianoThermal, PianoWifi, PianoBluetooth, PianoCamera, PianoDwc3, PianoTorch, PianoInput,
-// PianoUsbHost): the owner word, the holder, the nesting and every kext's counts, kept here for the same reason as the words above.
-// PianoA830 itself never touches the arbiter.
-extern "C" PianoSpmiWords piano_spmi_words;
-PianoSpmiWords piano_spmi_words = {};
-
 namespace {
 __attribute__((format(printf, 1, 2))) void gpuLine(const char *format, ...)
 {
@@ -707,7 +782,47 @@ __attribute__((format(printf, 1, 2))) void gpuLine(const char *format, ...)
 // The display's DDR floor level as the idle policy computed it (5 on piano): the suspend keeps it while the panel still scans.
 namespace {
 uint8_t gDisplayFloorLevel = 5;
+// gpu-votes-follow (A830Idle.h A830FollowReason): the name in the console lines and machdep.piano_gpu_idle_votes_state.
+const char *followReasonName(uint32_t reason)
+{
+  switch (reason) {
+  case A830FollowOff: return "off";
+  case A830FollowDisplay: return "display";
+  case A830FollowGpu: return "gpu";
+  case A830FollowCpu: return "cpu";
+  case A830FollowCpuTop: return "cpu-top";
+  case A830FollowFailed: return "failed";
+  default: return "?";
+  }
+}
+uint32_t gScanoutW = 3200, gScanoutH = 2136;   // the scan-out's size, for the dark floor (piano-dark-idle bit 1: adreno830_board_scanout_level)
 }  // namespace
+
+// gpu-votes-follow: the busiest CPU cluster's MHz from PianoThermal ("piano-thermal-cpu-mhz", lock-free there), for the follow's CPU
+// step. The DCVS thread calls it at most every A830FollowCpuPollMs while the follow is on; the service is looked up once (again at most
+// every 5 s while it is missing) and kept: PianoThermal never goes away.
+extern "C" uint32_t adreno830_board_cpu_mhz(void)
+{
+  static IOService *thermal;
+  static const OSSymbol *symbol;
+  static uint64_t lastLookNs;
+  if (!thermal) {
+    uint64_t now = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    if (lastLookNs && now - lastLookNs < 5000000000ull) return 0;
+    lastLookNs = now;
+    if (!symbol) symbol = OSSymbol::withCStringNoCopy("piano-thermal-cpu-mhz");
+    if (!symbol) return 0;
+    OSDictionary *match = IOService::serviceMatching("PianoThermal");
+    if (!match) return 0;
+    thermal = IOService::copyMatchingService(match);   // kept (retained) for the boot
+    match->release();
+    if (!thermal) return 0;
+  }
+  uint32_t mhz = 0;
+  if (thermal->callPlatformFunction(symbol, false, &mhz, nullptr, nullptr, nullptr) != kIOReturnSuccess) return 0;
+  return mhz;
+}
 
 // The GPU's idle policy (adreno830/A830Idle.h):
 //   piano-gpu-idle=0|1|2 (default 1): 0 as before; 1 the DCVS floor (no wake boost, the idle window); 2 + the idle votes and slumber;
@@ -717,14 +832,37 @@ uint8_t gDisplayFloorLevel = 5;
 //       while idle, never above the level held;
 //   piano-gpu-idle-rails=<vlvl> (0x140, RPMh NOM_L1: the lit panel's CX through MMCX; 0 keeps them): the host CX/MX level while
 //       idle, never above the level held.
+//   piano-gpu-idle-votes=0|1|2|3 (absent: 3, the installed value; an explicit 0: no live votes; mode 1 only, the daily line's): the idle
+//       votes without mode 2's slumber and S10 drop,
+//       bit 0 the rails, bit 1 the DDR; machdep.piano_gpu_idle_votes changes it at run time (root), machdep.piano_gpu_idle_votes_state
+//       says what is held (idle-power, 2026-11-29: the host CX/MX votes at their tables' top and DDR level 11 were never lowered on
+//       the daily line, whose guarded fullopp curve refuses mode 2).
+//   piano-gpu-votes-follow=0|1 (default 0; mode 1 only): the host votes follow need while the GPU is busy (gpu-votes-follow, A830Idle.h:
+//       DDR = the display's floor, the GPU level's bus-min, the CPU step; CX/MX at piano-gpu-idle-rails up to a GX corner above it);
+//       machdep.piano_gpu_votes_follow at run time (root);
+//   piano-gpu-votes-follow-cpu=<MHz> (2400; 0 no CPU input, else 1000..5000): any CPU cluster at or above it lifts the followed DDR
+//       vote to level 8, 800 MHz above it to the top; machdep.piano_gpu_votes_follow_cpu at run time (root).
 extern "C" void adreno830_board_idle(A830IdleConfig *config)
 {
   if (!config) return;
   config->mode = uint8_t(bootArg("piano-gpu-idle", 1) > 2 ? 2 : bootArg("piano-gpu-idle", 1));
+  config->activeMin = bootArg("piano-gpu-idle-active-min", 1) == 1;
   const uint32_t ms = bootArg("piano-gpu-idle-ms", 1000);
   config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
   config->slumber = bootArg("piano-gpu-idle-slumber", 1) != 0;
   config->railVlvl = bootArg("piano-gpu-idle-rails", 0x140);
+  // args governance: absent piano-gpu-idle-votes is the installed 3 (all live votes on the daily line); an explicit 0 still
+  // means no live votes; the mode 1 gate stays.
+  const uint32_t liveVotes = bootArg("piano-gpu-idle-votes", 3);
+  config->liveVotes = config->mode == 1 && liveVotes <= A830IdleVotesAll ? uint8_t(liveVotes) : 0;
+  // gpu-slumber (2026-11-29): mode 1's CX-keeping slumber from the boot (0 off, 1 after piano-gpu-idle-ms, 100..60000 ms); a value the
+  // switch refuses is off. The strict R3b line refuses it later (adreno830 bindPower), as the run-time switch does.
+  uint32_t p1Ms = 0;
+  if (config->mode != 1 || A830IdleP1Ms(bootArg("piano-gpu-idle-p1", 1), config->idleMs, &p1Ms)) p1Ms = 0;
+  config->liveSlumberMs = p1Ms;
+  config->follow = config->mode == 1 && bootArg("piano-gpu-votes-follow", 1) == 1 ? 1 : 0;
+  const uint32_t followCpu = bootArg("piano-gpu-votes-follow-cpu", 2400);
+  config->followCpuMhz = A830FollowCpuValid(followCpu) ? followCpu : 2400;
   // The scanout: the GOP framebuffer the panel reads from DDR at ABL's 120 Hz (NativeGopDisplay copies frames into it).
   const Adreno830Board *board = piano_a830_board();
   PE_Video video = {};
@@ -734,14 +872,21 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
     height = uint32_t(video.v_height);
   }
   uint8_t floor = board && board->ddr_kbps ? A830IdleScanoutLevel(board->ddr_kbps, board->ddr_levels, width, height, 4, 120, 2000, &scanout) : 5;
+  gScanoutW = width;
+  gScanoutH = height;
   const uint32_t asked = bootArg("piano-gpu-idle-ddr", 0xff);
   if (asked != 0xff && board && asked < board->ddr_levels) floor = uint8_t(asked);
   config->ddrLevel = floor;
   gDisplayFloorLevel = floor;   // the system suspend's display floor too (A830Suspend.h)
   gpuLine("idle: piano-gpu-idle=%u (slumber %u, after %u ms); idle DDR level %u (%u MB/s; %ux%u scanout %u MB/s at 120 Hz), "
-          "rails vlvl %#x", config->mode, config->mode >= 2 && config->slumber ? 1u : 0u, config->idleMs, floor,
+          "rails vlvl %#x; idle votes at run time %u (piano-gpu-idle-votes, machdep.piano_gpu_idle_votes: bit 0 rails, bit 1 DDR; "
+          "mode 1 only)", config->mode, config->mode >= 2 && config->slumber ? 1u : 0u, config->idleMs, floor,
           board && board->ddr_kbps && floor < board->ddr_levels ? board->ddr_kbps[floor] / 1000 : 0, width, height, scanout / 1000,
-          config->railVlvl);
+          config->railVlvl, unsigned(config->liveVotes));
+  gpuLine("idle: CX-keeping slumber at run time %u ms (piano-gpu-idle-p1, machdep.piano_gpu_idle_p1: 0 off, 1 after "
+          "piano-gpu-idle-ms, 100..60000 ms; mode 1 only; GX off, CX kept)", unsigned(config->liveSlumberMs));
+  gpuLine("idle: host votes follow need %u (piano-gpu-votes-follow, machdep.piano_gpu_votes_follow; mode 1 only), CPU step at %u MHz "
+          "(piano-gpu-votes-follow-cpu, machdep.piano_gpu_votes_follow_cpu; 0 none)", unsigned(config->follow), config->followCpuMhz);
 }
 
 extern "C" void adreno830_board_idle_event(const A830IdleEvent *e)
@@ -779,9 +924,17 @@ extern "C" void adreno830_board_idle_event(const A830IdleEvent *e)
       gpuLine("idle: the boot DDR vote could not drop (rpmh %d): level %u (%u MB/s) stays", e->result, e->ddrLevel, e->ddrKbps / 1000);
     break;
   case A830IdleEventSummary:
-    gpuLine("idle last %llu s: votes down %u, up %u, down %u.%u %% of the time; slumbers %u, wakes %u, longest wake %u.%03u ms",
-            (unsigned long long)(e->ms / 1000), e->downs, e->ups, e->downPermille / 10, e->downPermille % 10, e->slumbers, e->wakes,
-            e->maxWakeUs / 1000, e->maxWakeUs % 1000);
+    gpuLine("idle last %llu s: votes down %u, up %u, down %u.%u %% of the time; slumbers %u, wakes %u, longest wake %u.%03u ms; "
+            "followed votes %u", (unsigned long long)(e->ms / 1000), e->downs, e->ups, e->downPermille / 10, e->downPermille % 10,
+            e->slumbers, e->wakes, e->maxWakeUs / 1000, e->maxWakeUs % 1000, e->follows);
+    break;
+  case A830IdleEventFollow:
+    gpuLine("votes follow (#%u): GPU level %u -> DDR level %u (%u MB/s), CX %#x MX %#x (%s)", e->count, e->us, e->ddrLevel,
+            e->ddrKbps / 1000, e->cxVlvl, e->mxVlvl, followReasonName(uint32_t(e->result)));
+    break;
+  case A830IdleEventFollowFailed:
+    gpuLine("votes follow: a host vote failed (rpmh %d, #%u): back to the top, no follow for this boot; DDR level %u CX %#x MX %#x",
+            e->result, e->count, e->ddrLevel, e->cxVlvl, e->mxVlvl);
     break;
   default:
     break;
@@ -796,9 +949,18 @@ extern "C" void boot_progress_display_status(const char *detail, uint64_t value)
 // The register trace: called before each traced access, inside the tracer's lock with interrupts off.
 extern "C" void boot_progress_trace(const char *text)
 {
-  if (gTrace && text) ringPush("t ", text, RingBytes);
+  if (boot_progress_trace_enabled() && text) ringPush("t ", text, RingBytes);
 }
-extern "C" int boot_progress_trace_enabled(void) { return gTrace ? 1 : 0; }
+bool pianolog::piano_log_verbose()
+{
+  const int value = __atomic_load_n(&gLogVerbose, __ATOMIC_RELAXED);
+  return value < 0 ? bootVerbose() : value == 1;
+}
+extern "C" bool piano_gpu_trace_available(unsigned) { return gTraceAvailable; }
+extern "C" int boot_progress_trace_enabled(void)
+{
+  return gTraceAvailable && pianolog::traceEnabled(gTraceGiven, gTraceLevel, pianolog::piano_log_verbose());
+}
 
 extern "C" void piano_a830_report(IOReturn result)
 {
@@ -1053,10 +1215,10 @@ void islandPublish(IOService *service)
 // piano-llcc-island=1 (piano-gpu=2) the programming.
 void islandStart(IOService *service, unsigned level)
 {
-  const uint32_t want = bootArg("piano-llcc-island", 0xffffffffu);
+  const uint32_t want = bootArg("piano-llcc-island", 4);
   if (bootArg("piano-llcc-audit", 0) == 1 || want == 3 || want == 4) return;
-  // Opt-in until a tablet boot has shown the reads are safe under Gunyah: without piano-llcc-island (0 = read only,
-  // 1 = read and program) the GPU boot does not touch the LLCC at all and the island stays "unknown".
+  // Mode 4 runs from the ADSP starter. The diagnostic sentinel keeps
+  // the original no-access behavior in both readers.
   if (want == 0xffffffffu) {
     piano_a830_note("llcc: ISLAND1 not read (piano-llcc-island=0 reads it, =1 programs it)");
     return;
@@ -1206,8 +1368,148 @@ void registerGpuInputFloor()
   oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
   oid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
   oid.oid_name="piano_gpu_input_floor";oid.oid_handler=sysctlGpuInputFloor;oid.oid_fmt="I";
-  oid.oid_descr="GPU DCVS input floor (MHz) held 80 ms after each submission; 0 off";
+  oid.oid_descr="GPU DCVS input floor (MHz) during a submission stream until idle; 0 off";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
+}
+
+void setGpuDisplayBound(bool enabled)
+{
+  uint64_t since = 0;
+  if (enabled) absolutetime_to_nanoseconds(mach_absolute_time(), &since);
+  adreno830_dcvs_set_display_bound(since);
+}
+
+int sysctlGpuDisplayBound(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  int value = adreno830_dcvs_display_bound();
+  const int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  setGpuDisplayBound(value == 1);
+  return 0;
+}
+
+void registerGpuDisplayBound()
+{
+  if (bootArg("a830-dcvs-display-bound", 1) == 1) setGpuDisplayBound(true);
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_gpu_dcvs_display_bound";
+  oid.oid_handler = sysctlGpuDisplayBound;
+  oid.oid_fmt = "I";
+  oid.oid_descr = "A830 DCVS light-activity and recent display activity policy (0 off, 1 on)";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
+
+int sysctlGpuGlSurfaceClient(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&nativeAdrenoSurfaceEnabled, __ATOMIC_RELAXED));
+  int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&nativeAdrenoSurfaceEnabled, uint32_t(value), __ATOMIC_RELAXED);
+  return 0;
+}
+
+void registerGlSurfaceClient()
+{
+  __atomic_store_n(&nativeAdrenoSurfaceEnabled, bootArg("piano-gpu-gl-surface-client", 1) == 1, __ATOMIC_RELAXED);
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_gpu_gl_surface_client";
+  oid.oid_handler = sysctlGpuGlSurfaceClient;
+  oid.oid_fmt = "I";
+  oid.oid_descr = "Allow new IOAccel type 0x20 GL surface connections (0/1)";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
+
+// ---- gpu-gap A/B (20261130-ui-perf/ANALYSIS.md "ONE change"): the live A/B switches of the GPU ring's inter-job dead time ----
+// machdep.piano_gpu_fence_event (root): 0 today's fence waits, 1 the waits block on the job-completion event with the 1 ms poll
+// slice as the timeout step (A830Fence::wait, the publish shell's waitFence; NativeGopDisplay's GopFence wait asks for
+// "native-adreno-fence-event-wait"). Live: read per wait. One line per change.
+int sysctlGpuFenceEvent(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
+{
+  int value=int(__atomic_load_n(&adreno830_fence_event,__ATOMIC_ACQUIRE));
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if(err || !req->newptr)return err;
+  if(value!=0 && value!=1)return EINVAL;
+  const uint32_t before=__atomic_exchange_n(&adreno830_fence_event,uint32_t(value),__ATOMIC_ACQ_REL);
+  if(before!=uint32_t(value))
+    gpuLine("fence waits %s (machdep.piano_gpu_fence_event; was %u): %s",value?"on the completion event":"polled",
+            before,value?"the wakeup ends the wait, the 1 ms poll slice stays as the timeout step":"today's slices again");
+  return 0;
+}
+// machdep.piano_gpu_ext_inflight (root): 0/1 one in-flight job per external range (today's admission control), 2 two (the newest
+// shared slot; a third submission waits its oldest fence as before). Live: read per submit. One line per change.
+int sysctlGpuExtInflight(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
+{
+  int value=int(__atomic_load_n(&adreno830_ext_inflight,__ATOMIC_ACQUIRE));
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if(err || !req->newptr)return err;
+  if(value<0 || value>2)return EINVAL;
+  const uint32_t before=__atomic_exchange_n(&adreno830_ext_inflight,uint32_t(value),__ATOMIC_ACQ_REL);
+  if(before!=uint32_t(value))
+    gpuLine("external in-flight %u (machdep.piano_gpu_ext_inflight; was %u): %s",value,before,
+            value>=2?"a second job in the newest shared slot":"one job per external range");
+  return 0;
+}
+void registerGpuGap()
+{
+  static struct sysctl_oid fenceOid,inflightOid;
+  fenceOid.oid_parent=&sysctl__machdep_children;fenceOid.oid_number=OID_AUTO;
+  fenceOid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  fenceOid.oid_name="piano_gpu_fence_event";fenceOid.oid_handler=sysctlGpuFenceEvent;fenceOid.oid_fmt="I";
+  fenceOid.oid_descr="gpu-gap A: fence waits block on the completion event, the 1 ms poll as the timeout (0 today's slices)";
+  fenceOid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&fenceOid);
+  inflightOid.oid_parent=&sysctl__machdep_children;inflightOid.oid_number=OID_AUTO;
+  inflightOid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  inflightOid.oid_name="piano_gpu_ext_inflight";inflightOid.oid_handler=sysctlGpuExtInflight;inflightOid.oid_fmt="I";
+  inflightOid.oid_descr="gpu-gap B: in-flight jobs per external range (0/1 today's admission, 2 the newest shared slot)";
+  inflightOid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&inflightOid);
+}
+
+extern "C" volatile uint64_t native_adreno_cache_stats[5];
+int sysctlGpuCacheBatch(struct sysctl_oid *oid,void *,int,struct sysctl_req *req)
+{
+  int value=NativeAdrenoMemory::physicalSpanMaintenanceEnabled();
+  const int error=sysctl_handle_int(oid,&value,0,req);
+  if(error || !req->newptr)return error;
+  if(value!=0 && value!=1)return EINVAL;
+  NativeAdrenoMemory::setPhysicalSpanMaintenance(value?NativeAdrenoMaintainPhysicalSpans:nullptr);
+  return 0;
+}
+int sysctlGpuCacheStats(struct sysctl_oid *,void *,int,struct sysctl_req *req)
+{
+  const uint64_t ticks=__atomic_load_n(&native_adreno_cache_stats[0],__ATOMIC_RELAXED);
+  const uint64_t bytes=__atomic_load_n(&native_adreno_cache_stats[1],__ATOMIC_RELAXED);
+  const uint64_t passes=__atomic_load_n(&native_adreno_cache_stats[3],__ATOMIC_RELAXED);
+  uint64_t ns=0;
+  absolutetime_to_nanoseconds(ticks,&ns);
+  char text[128];
+  const int length=snprintf(text,sizeof text,"ns %llu bytes %llu passes %llu\n",
+                            (unsigned long long)ns,(unsigned long long)bytes,(unsigned long long)passes);
+  return length>0 && size_t(length)<sizeof text?SYSCTL_OUT(req,text,size_t(length)+1):EIO;
+}
+void registerGpuCacheBatch()
+{
+  NativeAdrenoMemory::setPhysicalSpanMaintenance(NativeAdrenoMaintainPhysicalSpans);
+  static struct sysctl_oid batch,stats;
+  batch.oid_parent=&sysctl__machdep_children;batch.oid_number=OID_AUTO;
+  batch.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  batch.oid_name="piano_gpu_cache_batch";batch.oid_handler=sysctlGpuCacheBatch;batch.oid_fmt="I";
+  batch.oid_descr="Batch GPU physical cache maintenance across BO spans (0/1)";
+  batch.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&batch);
+  stats.oid_parent=&sysctl__machdep_children;stats.oid_number=OID_AUTO;
+  stats.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  stats.oid_name="piano_gpu_cache_stats";stats.oid_handler=sysctlGpuCacheStats;stats.oid_fmt="A";
+  stats.oid_descr="Cumulative GPU CPU-cache maintenance time, bytes and passes";
+  stats.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&stats);
 }
 // ---- the power policy: floor and Low Power cap (PianoGpuCeiling.h; machdep.piano_gpu_ac_floor, _lpm_cap, _power_state) -------------
 IOReturn ceilingSet(uintptr_t client, uintptr_t khz);
@@ -1229,16 +1531,13 @@ void powerPolicyApply(const char *why)
   const uint32_t heat = __atomic_load_n(&gPowerBatteryHeat, __ATOMIC_ACQUIRE);
   const uint32_t state = pianogpu::powerStateEffective(reported, strict, heat);
   const uint32_t floor = pianogpu::powerFloorMhz(state, __atomic_load_n(&gAcFloorMhz, __ATOMIC_ACQUIRE));
-  // combined8: the battery guard (hot / critical) holds the Low Power ceiling at 342 MHz or lower, never off
-  const uint32_t cap = pianogpu::batteryGuardCapMhz(state, pianogpu::powerCapMhz(state, __atomic_load_n(&gLowCapMhz, __ATOMIC_ACQUIRE)),
-                                                    heat);
+  const uint32_t cap = pianogpu::powerCapMhz(state, __atomic_load_n(&gLowCapMhz, __ATOMIC_ACQUIRE));
   if (adreno830_dcvs_set_ac_floor(floor)) return;   // before the DCVS runs: PianoThermal reports again within 10 s
   if (ceilingSet(pianogpu::kCeilingLowPower, cap * 1000u) != kIOReturnSuccess) return;
   const uint32_t key = uint32_t(strict) << 31 | state << 28 | (heat & 3u) << 25 | floor << 14 | cap;
   if (__atomic_exchange_n(&gPowerApplied, key, __ATOMIC_ACQ_REL) != key)
-    gpuLine("power policy: state %u (%s; from %s): floor %u MHz for 80 ms after each submission, low power ceiling %u MHz (0: none; "
+    gpuLine("power policy: state %u (%s; from %s): floor %u MHz during a submission stream until idle, low power ceiling %u MHz (0: none; "
             "every other ceiling still wins; machdep.piano_gpu_ac_floor, machdep.piano_gpu_lpm_cap); battery guard %s", state,
-            heat >= pianogpu::kBatteryHot ? "battery guard: the pack at 48 C or more, the Low Power ceiling at 342 MHz or lower" :
             strict ? "battery-strict: on battery under machdep.piano_gpu_battery_strict_pct" :
             state == pianogpu::kPowerFloor ? "ac-strong or battery-high" :
             state == pianogpu::kPowerLowCap ? "low-power" : "the governor alone", why, floor, cap,
@@ -1270,7 +1569,7 @@ void registerGpuPowerPolicy()
   static const char *const names[4] = {"piano_gpu_ac_floor", "piano_gpu_lpm_cap", "piano_gpu_battery_strict_pct",
                                        "piano_gpu_power_state"};
   static const char *const texts[4] = {
-    "GPU floor (MHz) in ac-strong and battery-high; held 80 ms after each submission; 0 off",
+    "GPU floor (MHz) in ac-strong and battery-high during a submission stream until idle; 0 off",
     "GPU ceiling (MHz) in Low Power and battery-strict; 0 off",
     "On battery under this state of charge (percent) the Low Power ceiling whatever the Energy Mode; leaves at +3; 0 off",
     "GPU power policy state in force: 0 governor, 1 floor, 2 Low Power ceiling (read only)"};
@@ -1282,6 +1581,152 @@ void registerGpuPowerPolicy()
     oid[i].oid_name=names[i];oid[i].oid_handler=i<3?sysctlGpuPowerMhz:sysctlGpuPowerState;oid[i].oid_fmt="I";
     oid[i].oid_descr=texts[i];oid[i].oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid[i]);
   }
+}
+// ---- the idle votes at run time (A830Idle.h; machdep.piano_gpu_idle_votes, machdep.piano_gpu_idle_votes_state) ------------------
+// idle-power (2026-11-29). Write (root): 0 off, 1 the host CX/MX votes to piano-gpu-idle-rails while the GPU is quiet, 2 the host DDR
+// vote to the display's floor, 3 both; EINVAL above 3, EBUSY outside piano-gpu-idle=1 (mode 2 has them from the start). The DCVS
+// thread acts at its next look (at most its status second later). The state line: what is held and for how long it was down.
+int sysctlGpuIdleVotes(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  A830IdleVotesState state = {};
+  adreno830_idle_votes_state(&state);
+  int value = int(state.mask);
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0 || uint32_t(value) > A830IdleVotesAll) return EINVAL;
+  if (adreno830_idle_votes_set(uint32_t(value))) return EBUSY;
+  gpuLine("idle: machdep.piano_gpu_idle_votes=%d (was %u): %s%s while the GPU is quiet %s", value, state.mask,
+          value & 1 ? "host CX/MX to the idle level" : "", value == 3 ? ", " : "", value & 2 ? "host DDR to the display's floor" :
+          value ? "" : "host votes kept (as before)");
+  return 0;
+}
+int sysctlGpuIdleVotesState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr) return EPERM;
+  A830IdleVotesState s = {};
+  adreno830_idle_votes_state(&s);
+  char text[512];
+  // gpu-votes-follow: its fields after the idle votes' (their parsers keep working); reason = the DDR choice's
+  const int n = snprintf(text, sizeof text, "mode=%u mask=%u applied=%u down=%u blocked=%u downs=%u ups=%u failures=%u down_ms=%llu "
+                         "cx_vlvl=%#x mx_vlvl=%#x ddr_kbps=%u follow=%u follow_cpu_mhz=%u follow_blocked=%u reason=%s "
+                         "gpu_level=%u need_ddr_level=%u need_rails_top=%u cpu_mhz=%u follow_votes=%u follow_failures=%u",
+                         s.mode, s.mask, s.applied, s.down, s.blocked, s.downs, s.ups,
+                         s.failures, (unsigned long long)s.downMs, s.cxVlvl, s.mxVlvl, s.ddrKbps, s.follow, s.followCpuMhz,
+                         s.followBlocked, followReasonName(s.followReason), s.followLevel, s.followDdrLevel, s.followRailsTop,
+                         s.followCpuSeenMhz, s.followVotes, s.followFailures);
+  return SYSCTL_OUT(req, text, size_t(n < 0 ? 0 : n >= int(sizeof text) ? int(sizeof text) - 1 : n) + 1);
+}
+// gpu-votes-follow (2026-11-29, private GPU-VOTES-FOLLOW.md). Write (root): 0 off (the host votes as the idle votes leave them; what the
+// follow lowered goes back to the top at the next look), 1 the host votes follow need; EINVAL above 1, EBUSY outside piano-gpu-idle=1.
+int sysctlGpuVotesFollow(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  A830IdleVotesState state = {};
+  adreno830_idle_votes_state(&state);
+  int value = int(state.follow);
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0 || value > 1) return EINVAL;
+  if (adreno830_votes_follow_set(uint32_t(value))) return EBUSY;
+  gpuLine("idle: machdep.piano_gpu_votes_follow=%d (was %u): %s%s", value, state.follow,
+          value ? "host DDR and CX/MX follow the GPU level, the display floor and the CPU step" :
+                  "host votes back to the boot's (the idle votes as set)",
+          state.followBlocked ? "; BLOCKED for this boot by an earlier failure" : "");
+  return 0;
+}
+// Write (root): 0 no CPU input, 1000..5000 MHz the CPU step's threshold (level 8; 800 MHz above it the top); EINVAL otherwise, EBUSY
+// outside piano-gpu-idle=1.
+int sysctlGpuVotesFollowCpu(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  A830IdleVotesState state = {};
+  adreno830_idle_votes_state(&state);
+  int value = int(state.followCpuMhz);
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0 || !A830FollowCpuValid(uint32_t(value))) return EINVAL;
+  if (adreno830_votes_follow_cpu_set(uint32_t(value))) return EBUSY;
+  gpuLine("idle: machdep.piano_gpu_votes_follow_cpu=%d (was %u MHz)", value, state.followCpuMhz);
+  return 0;
+}
+void registerGpuVotesFollow()
+{
+  static struct sysctl_oid oid[2];
+  oid[0].oid_parent=&sysctl__machdep_children;oid[0].oid_number=OID_AUTO;
+  oid[0].oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid[0].oid_name="piano_gpu_votes_follow";oid[0].oid_handler=sysctlGpuVotesFollow;oid[0].oid_fmt="I";
+  oid[0].oid_descr="GPU host votes follow need (piano-gpu-idle=1): 1 DDR = display floor / GPU bus-min / CPU step, CX/MX NOM_L1 up to GX > NOM_L1; 0 off";
+  oid[0].oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid[0]);
+  oid[1].oid_parent=&sysctl__machdep_children;oid[1].oid_number=OID_AUTO;
+  oid[1].oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid[1].oid_name="piano_gpu_votes_follow_cpu";oid[1].oid_handler=sysctlGpuVotesFollowCpu;oid[1].oid_fmt="I";
+  oid[1].oid_descr="GPU host votes follow: CPU cluster MHz that lifts DDR to level 8 (+800 MHz: the top); 0 no CPU input";
+  oid[1].oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid[1]);
+}
+void registerGpuIdleVotes()
+{
+  registerGpuVotesFollow();
+  static struct sysctl_oid oid[2];
+  oid[0].oid_parent=&sysctl__machdep_children;oid[0].oid_number=OID_AUTO;
+  oid[0].oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid[0].oid_name="piano_gpu_idle_votes";oid[0].oid_handler=sysctlGpuIdleVotes;oid[0].oid_fmt="I";
+  oid[0].oid_descr="GPU host votes while the GPU is quiet (piano-gpu-idle=1): bit 0 CX/MX to the idle level, bit 1 DDR to the display's floor; 0 off";
+  oid[0].oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid[0]);
+  oid[1].oid_parent=&sysctl__machdep_children;oid[1].oid_number=OID_AUTO;
+  oid[1].oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid[1].oid_name="piano_gpu_idle_votes_state";oid[1].oid_handler=sysctlGpuIdleVotesState;oid[1].oid_fmt="A";
+  oid[1].oid_descr="GPU idle votes: mask, down now, counts, time down (ms), the host CX/MX vlvl and DDR kB/s held";
+  oid[1].oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid[1]);
+}
+// ---- the CX-keeping slumber at run time (A830Idle.h; machdep.piano_gpu_idle_p1, machdep.piano_gpu_idle_p1_state) ---------------
+// gpu-slumber (2026-11-29, private GPU-SLUMBER.md). Write (root): 0 off, 1 the CX-keeping slumber after piano-gpu-idle-ms of quiet,
+// 100..60000 after that many ms; EINVAL otherwise, EBUSY outside piano-gpu-idle=1, before the GPU's power state is bound, or on the
+// strict R3b line. Reads back the quiet time in force (0 off). The state line: A830PowerState's counters since the boot.
+int sysctlGpuIdleP1(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  A830IdleP1State state = {};
+  adreno830_idle_p1_state(&state);
+  int value = int(state.ms);
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0) return EINVAL;
+  const int rc = adreno830_idle_p1_set(uint32_t(value));
+  if (rc == -1) return EINVAL;
+  if (rc) return EBUSY;
+  A830IdleP1State now = {};
+  adreno830_idle_p1_state(&now);
+  if (now.ms)
+    gpuLine("idle: machdep.piano_gpu_idle_p1=%d (was %u ms): the CX-keeping slumber after %u ms of quiet (GX off, CX kept); "
+            "so far %u entries, %u wakes, %u failures%s", value, state.ms, now.ms, now.entries, now.wakes, now.failures,
+            now.blocked ? "; BLOCKED for this boot by an earlier failure" : "");
+  else
+    gpuLine("idle: machdep.piano_gpu_idle_p1=0 (was %u ms): no slumber (P0, as before); a sleeping GPU wakes at its next submission",
+            state.ms);
+  return 0;
+}
+int sysctlGpuIdleP1State(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr) return EPERM;
+  A830IdleP1State s = {};
+  adreno830_idle_p1_state(&s);
+  char text[256];
+  const int n = snprintf(text, sizeof text, "mode=%u ms=%u phase=%u entries=%u aborts=%u failures=%u wakes=%u blocked=%u "
+                         "last_wake_us=%u max_wake_us=%u last_entry_us=%u slept_ms=%llu gx_off=%u gx_on=%u", s.mode, s.ms, s.phase,
+                         s.entries, s.aborts, s.failures, s.wakes, s.blocked, s.lastWakeUs, s.maxWakeUs, s.lastEntryUs,
+                         (unsigned long long)s.sleptMs, s.gxOff, s.gxOn);
+  return SYSCTL_OUT(req, text, size_t(n < 0 ? 0 : n >= int(sizeof text) ? int(sizeof text) - 1 : n) + 1);
+}
+void registerGpuIdleP1()
+{
+  static struct sysctl_oid oid[2];
+  oid[0].oid_parent=&sysctl__machdep_children;oid[0].oid_number=OID_AUTO;
+  oid[0].oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid[0].oid_name="piano_gpu_idle_p1";oid[0].oid_handler=sysctlGpuIdleP1;oid[0].oid_fmt="I";
+  oid[0].oid_descr="GPU CX-keeping slumber while quiet (piano-gpu-idle=1): 0 off, 1 after piano-gpu-idle-ms, 100..60000 ms";
+  oid[0].oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid[0]);
+  oid[1].oid_parent=&sysctl__machdep_children;oid[1].oid_number=OID_AUTO;
+  oid[1].oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid[1].oid_name="piano_gpu_idle_p1_state";oid[1].oid_handler=sysctlGpuIdleP1State;oid[1].oid_fmt="A";
+  oid[1].oid_descr="GPU slumber: the quiet time in force, phase, entries, aborts, failures, wakes, blocked, wake/entry us, slept ms, GX off/on after entry";
+  oid[1].oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid[1]);
 }
 // ---- the boost floor (piano-gpu-boost, machdep.piano_gpu_boost) ----------------------------------------------------------------
 volatile uint32_t gBoostEnabled;   // piano-gpu-boost=1 at start; machdep.piano_gpu_boost 0/1 at run time
@@ -1322,7 +1767,8 @@ void registerGpuBoost()
   oid.oid_descr="GPU boost floor requests (piano-gpu-boost) taken: 1, refused: 0";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
-// machdep.piano_gpu_busy (read-only, gpu-boost342c): the frame-weighted counters an A/B diffs between its marks (A830DcvsStats).
+// machdep.piano_gpu_busy (read-only, gpu-boost342c): the frame-weighted counters an A/B diffs between its marks (A830DcvsStats);
+// gpu-gap (20261130-ui-perf): its switches in force and the A/B counters since boot on a second line.
 int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
@@ -1333,7 +1779,18 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
                        (unsigned long long)(v[0]/1000),(unsigned long long)(v[1]/1000),(unsigned long long)v[2],(unsigned long long)v[3],
                        (unsigned long long)v[4],(unsigned long long)v[5]);
   if(n<=0)return EIO;
-  return SYSCTL_OUT(req,line,size_t(n)<sizeof line?size_t(n)+1:sizeof line);
+  const int error=SYSCTL_OUT(req,line,size_t(n)<sizeof line?size_t(n)+1:sizeof line);
+  if(error)return error;
+  char gap[192];
+  const int g=snprintf(gap,sizeof gap,
+      "gap: fence_event %u ext_inflight %u; since boot event_wakes %llu slice_wakes %llu wait_max_us %llu jobs_peak %u\n",
+      __atomic_load_n(&adreno830_fence_event,__ATOMIC_ACQUIRE),__atomic_load_n(&adreno830_ext_inflight,__ATOMIC_ACQUIRE),
+      (unsigned long long)__atomic_load_n(&adreno830_gap_event_wakes,__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&adreno830_gap_slice_wakes,__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&adreno830_gap_wait_max_us,__ATOMIC_RELAXED),
+      __atomic_load_n(&adreno830_gap_jobs_peak,__ATOMIC_RELAXED));
+  if(g<=0)return EIO;
+  return SYSCTL_OUT(req,gap,size_t(g)<sizeof gap?size_t(g)+1:sizeof gap);
 }
 void registerGpuBusy()
 {
@@ -1447,7 +1904,12 @@ int sysctlGpuRecovery(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   char line[pianogpu::kRecoverySnapshotBytes];
   const size_t bytes=pianogpu::recoverySnapshot(line,adreno830_recovery_replay_mode(),s,
                                               __atomic_load_n(&gFaultHolds,__ATOMIC_ACQUIRE));
-  return bytes?SYSCTL_OUT(req,line,bytes):EIO;
+  if(!bytes)return EIO;
+  char event[224];
+  native_adreno_recovery_event(event,sizeof event);
+  if(!event[0])return SYSCTL_OUT(req,line,bytes);
+  int err=SYSCTL_OUT(req,line,bytes-1); // omit the intermediate NUL
+  return err?err:SYSCTL_OUT(req,event,strlen(event)+1);
 }
 void registerGpuRecovery()
 {
@@ -1500,14 +1962,17 @@ int sysctlGpuPaged(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   return SYSCTL_OUT(req,"",1);
 }
 // ---- GPU-PAGED P1 (adreno830/NativeAdrenoVm.h paged mode; private P1-GATE.md) ----------------------------------------------------
-// piano-gpu-mem=paged (read at probe, before S3): no BO pool, tables on demand, one record per mapping; piano-gpu-mem-cap-mib and
+// piano-gpu-mem=paged (read at probe, before S3; absent defaults to paged, the installed value): no BO pool, tables on demand, one
+// record per mapping; piano-gpu-mem-cap-mib and
 // piano-gpu-mem-ws-reserve-mib (0: 7168 / 1536); piano-gpu-pt-audit=N (the tick audits every N s; 0: only on request).
 // machdep.piano_gpu_pt (read-only): the mode, then the paged VM's figures (NativeAdrenoPagedLine rows 1-3).
 // machdep.piano_gpu_pt_audit (root, write 1): the whole table tree audited now against the records (EIO when it finds a fault).
+// args governance: absent piano-gpu-mem is the installed "paged" (the compiled default); any value that is not "paged" (an explicit
+// "pool", or anything else) still selects the pool mode, as before.
 bool gpuMemPagedArg()
 {
   char value[16] = {};
-  if (!PE_parse_boot_argn("piano-gpu-mem", value, sizeof value - 1)) return false;
+  if (!PE_parse_boot_argn("piano-gpu-mem", value, sizeof value - 1)) return true;   // absent: paged, the installed value
   return !strncmp(value, "paged", sizeof value);
 }
 int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
@@ -1613,11 +2078,14 @@ int sysctlGpuTier(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
   const auto tier=NativeAdrenoMemory::tierStats();
-  char line[640];
+  char line[896];
+  /* The pool-2 fields come last (piano-tier-workload's tier_stats.c reads keys, so the older fields keep their meaning). */
   const int n=snprintf(line,sizeof line,
       "mode=%u state=%s runs=%u checked=%u pass=%u fail=%u pass-mask=%#x free-mib=%llu used-mib=%llu refusals=%llu allocs=%llu "
       "legacy-small=%llu legacy-large=%llu contiguous=%llu private-req=%llu host-import=%llu scanout-import=%llu "
-      "cpu-maps=%llu tier-import-denied=%llu tier-cpu-map-denied=%llu",
+      "cpu-maps=%llu tier-import-denied=%llu tier-cpu-map-denied=%llu "
+      "stage=%u pool2-records=%u pool2-stage-skipped=%u pool2-refused=%u%s%s pool2-runs=%u pool2-open=%u pool2-mib=%llu "
+      "pool2-free-mib=%llu bad-slabs=%u canary-slabs=%u canary-hits=%u canary-scans=%u order=%s pool2-used-mib=%llu",
       tier.mode,tier.state,tier.runs,tier.tested,tier.passed,tier.tested-tier.passed,tier.pass_mask,
       (unsigned long long)(tier.free_bytes>>20),(unsigned long long)(tier.used_bytes>>20),
       (unsigned long long)tier.refusals,(unsigned long long)tier.allocations,
@@ -1625,12 +2093,44 @@ int sysctlGpuTier(struct sysctl_oid *,void *,int,struct sysctl_req *req)
       (unsigned long long)tier.requests[NativeAdrenoTierContiguous],(unsigned long long)tier.requests[NativeAdrenoTierPrivate],
       (unsigned long long)tier.requests[NativeAdrenoTierHostImport],(unsigned long long)tier.requests[NativeAdrenoTierScanoutImport],
       (unsigned long long)tier.requests[NativeAdrenoTierCpuMap],(unsigned long long)tier.requests[NativeAdrenoTierImportDenied],
-      (unsigned long long)tier.requests[NativeAdrenoTierCpuMapDenied]);
+      (unsigned long long)tier.requests[NativeAdrenoTierCpuMapDenied],
+      tier.stage,tier.pool2_records,tier.pool2_stage_skipped,tier.pool2_refused,tier.pool2_why?" pool2-why=":"",
+      tier.pool2_why?tier.pool2_why:"",tier.pool2_runs,tier.pool2_open,(unsigned long long)(tier.pool2_total_bytes>>20),
+      (unsigned long long)(tier.pool2_free_bytes>>20),tier.bad_slabs,tier.virgin_slabs,tier.canary_hits,tier.scans,
+      tier.pool2_first?"p2":"r1",
+      (unsigned long long)((tier.pool2_total_bytes-tier.pool2_free_bytes)>>20));
   if(n<0 || size_t(n)>=sizeof line)return EIO;
   return SYSCTL_OUT(req,line,size_t(n)+1);
 }
+/* machdep.piano_gpu_tier_pool2: read 1 open / 0 closed / 3 open with the pool-2-first order / -1 none; write 0 close, 1 open
+ * (refused after a canary hit) and the region1-first order, 2 scan the canaries of never-allocated slabs now (EIO on a hit: the
+ * slab is quarantined and pool 2 closed), 3 the pool-2-first order (new tier allocations try pool 2 before region1; opens pool 2,
+ * refused after a canary hit). */
+int sysctlGpuTierPool2(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
+{
+  const auto tier=NativeAdrenoMemory::tierStats();
+  int value=tier.pool2_runs?(tier.pool2_first?(tier.pool2_open?3:0):int(tier.pool2_open)):-1;
+  const int error=sysctl_handle_int(oidp,&value,0,req);
+  if(error || !req->newptr)return error;
+  if(value<0 || value>3)return EINVAL;
+  const int r=NativeAdrenoMemory::tierPool2(value);
+  if(r<0)return EPERM;
+  if(value==1 || value==3)
+    piano_a830_note("gpu tier: allocation order %s (machdep.piano_gpu_tier_pool2=%d)",value==3?"pool2-first":"region1-first",value);
+  if(value==2 && r>0) {
+    piano_a830_note("gpu tier: region0 canary scan: %d hits, pool 2 closed",r);
+    return EIO;
+  }
+  return 0;
+}
 void registerGpuTier()
 {
+  static struct sysctl_oid pool2;
+  pool2.oid_parent=&sysctl__machdep_children;pool2.oid_number=OID_AUTO;
+  pool2.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  pool2.oid_name="piano_gpu_tier_pool2";pool2.oid_handler=sysctlGpuTierPool2;pool2.oid_fmt="I";
+  pool2.oid_descr="RAM16G S3: the region0 GPU pool: 1 open, 0 closed, -1 none; write 0/1 to close/open, 2 to scan its canaries, 3 pool 2 first";
+  pool2.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&pool2);
   static struct sysctl_oid tier;
   tier.oid_parent=&sysctl__machdep_children;tier.oid_number=OID_AUTO;
   tier.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
@@ -1640,16 +2140,25 @@ void registerGpuTier()
 }
 void configureGpuTier()
 {
-  const unsigned mode=a830tier::bootArgMode(PE_boot_args());
-  if(!mode)return;
+  /* GH7: the CPU maintenance path tells published extra-RAM pages from device memory using every published record,
+     whatever use tag serves it — installed here whether or not the tier runs, since the video and DSP records are DRAM too. */
   IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
   OSData *property=chosen?OSDynamicCast(OSData,chosen->getProperty("piano-extra-ram")):nullptr;
+  NativeAdrenoInstallPublishedExtraRam(property?static_cast<const uint8_t *>(property->getBytesNoCopy()):nullptr,
+                                       property?property->getLength():0);
+  const unsigned mode=a830tier::bootArgMode(PE_boot_args());
+  if(!mode) {if(chosen)chosen->release();return;}
   const uint64_t windowBase=gPhysBase<gDramBase?gPhysBase:gDramBase;
+  /* The shared extra-RAM stage (PianoExtraRamKernel.h reads it the same way): pool 2's region0 spans are stage 3. */
+  unsigned stage=1;
+  PE_parse_boot_argn("piano-extra-ram-stage",&stage,sizeof stage);
   NativeAdrenoMemory::configureTier(mode,property?static_cast<const uint8_t *>(property->getBytesNoCopy()):nullptr,
-                                 property?property->getLength():0,windowBase,gPhysSize);
+                                 property?property->getLength():0,windowBase,gPhysSize,stage);
   if(chosen)chosen->release();
   const auto tier=NativeAdrenoMemory::tierStats();
-  piano_a830_note("gpu tier: mode=%u state=%s runs=%u",mode,tier.mode?tier.state:"no-lock",tier.runs);
+  piano_a830_note("gpu tier: mode=%u state=%s runs=%u stage=%u region0 records=%u stage-skipped=%u refused=%u%s%s",mode,
+                  tier.mode?tier.state:"no-lock",tier.runs,stage,tier.pool2_records,tier.pool2_stage_skipped,tier.pool2_refused,
+                  tier.pool2_why?" why=":"",tier.pool2_why?tier.pool2_why:"");
 }
 
 void registerGpuPaged()
@@ -1670,10 +2179,13 @@ void registerGpuPaged()
 
 // ---- the GPU's ceiling slots (PianoGpuCeiling.h) ---------------------------------------------------------------------------------
 extern "C" void adreno830_note_ceiling_holder(uint32_t client);
+extern "C" uint32_t adreno830_skin_profile();
+extern "C" void adreno830_set_skin_profile(uint32_t mode);
 extern "C" void adreno830_set_skin_table(uint32_t table);
 extern "C" uint32_t adreno830_skin_table(void);
 extern "C" uint32_t adreno830_skin_table_in_force(void);
 extern "C" size_t adreno830_gpu_state(char *out, size_t size);
+extern "C" size_t adreno830_gpu_limits(char *out, size_t size);
 namespace {
 IOLock *gCeilingLock;
 pianogpu::CeilingSlots gCeiling;
@@ -1681,17 +2193,19 @@ uint32_t gCeilingChanges;
 
 IOReturn ceilingSet(uintptr_t client, uintptr_t khz)
 {
-  if (gCeilingLock) IOLockLock(gCeilingLock);
+  if (!gCeilingLock) return kIOReturnNotReady;
+  IOLockLock(gCeilingLock);
   bool changed = false;
-  if (!gCeiling.set(client, khz, &changed)) {
-    if (gCeilingLock) IOLockUnlock(gCeilingLock);
+  if (client == pianogpu::kCeilingPack) gCeiling.setPack(uint32_t(khz), &changed);
+  else if (!gCeiling.set(client, khz, &changed)) {
+    IOLockUnlock(gCeilingLock);
     return kIOReturnBadArgument;
   }
   const pianogpu::CeilingSlots now = gCeiling;
   if (changed) adreno830_dcvs_set_ceiling(now.effective);
   adreno830_note_ceiling_holder(now.holder());   // gpu/throttle1: the LV line's and machdep.piano_gpu_state's "lpm" / "thermal"
   const uint32_t n = changed ? ++gCeilingChanges : 0;
-  if (gCeilingLock) IOLockUnlock(gCeilingLock);
+  IOLockUnlock(gCeilingLock);
   if (changed && A830IdleLogged(n)) {
     if (now.effective)
       gpuLine("ceiling %u MHz (%s's; slots thermal %u, power profile %u, %u, %u MHz; the lowest wins; #%u)", now.effective / 1000,
@@ -1730,16 +2244,15 @@ void registerGpuSweepCeiling()
 }
 }  // namespace
 
-// ---- gpu/throttle1 (private/host-checks/20261124-gpu-throttle/TABLE.md): the skin table and the GPU state ----------------------
+// ---- gpu/throttle1 (private evidence notes): the skin table and the GPU state ----------------------
 // machdep.piano_gpu_skin_table (root, 0/1; boot default piano-gpu-skin-table, 1): 1 the docked table (one GMU level per 2 C band of
 // the virtual skin, 1050 from 35 C down to 525 from 55 C), 0 Android's normal scene (1050 from 25 C, 734 from 45 C). Only the
 // fullopp guard uses it; the die ladder, the XO rules, the guard exit and the unsafe exit are the same in both.
-// combined8: while PianoThermal's machdep.piano_cpufreq_skin_policy reads 1 (the default) the guard uses the hardware safety envelope
-// (table 2, A830R3bThermal.h: 1100 MHz under 42 C, the approach to 607 at the 45 C ceiling, 342 at 47 C) whatever this switch says;
-// with the policy 0 this switch decides as before.
+// With skin policy 1 the cover/profile selects envelope table 2 (handheld) or 3 (docked).
 // machdep.piano_gpu_state (read only): the voted level and MHz, the cap and MHz, why (demand = the governor votes below the cap, else
 // the binding limit: lpm, thermal, top, ladder, skin25, skin45, skinband, xo, skin-unknown, hard, startup, permit, knob, boostcap), the
-// governor's level, the table, its band, the guard's step, the external slot, skin / GPU raw / filtered / XO in deci-C.
+// governor's level, the table, its band, the guard's step, the external slot, skin / GPU raw / filtered / XO in deci-C,
+// and the HFI dependency-vote form and fallback count from GPU bring-up.
 namespace {
 int sysctlGpuSkinTable(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
@@ -1750,29 +2263,76 @@ int sysctlGpuSkinTable(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
   adreno830_set_skin_table(uint32_t(value));
   const uint32_t inForce = adreno830_skin_table_in_force();
   gpuLine("skin table %s (machdep.piano_gpu_skin_table %d)%s", value ? "docked" : "android normal", value,
-          (inForce & 0xffu) == 2 ? "; not in force while machdep.piano_cpufreq_skin_policy=1 (the envelope, table 2)" : "");
+          (inForce & 0xffu) >= 2 ? "; not in force while machdep.piano_cpufreq_skin_policy=1 (profile envelope)" : "");
+  return 0;
+}
+int sysctlGpuSkinProfile(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  int mode = int(adreno830_skin_profile());
+  const int err = sysctl_handle_int(oid, &mode, 0, req);
+  if (err || !req->newptr) return err;
+  if (mode < 0 || mode > 2) return EINVAL;
+  adreno830_set_skin_profile(uint32_t(mode));
   return 0;
 }
 int sysctlGpuState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  char line[320];
+  char line[512];   // gpu-thermal-latch: the state (<= 288) plus the HFI and thermal-hold tail
   const size_t n = adreno830_gpu_state(line, sizeof line);
   return SYSCTL_OUT(req, line, n + 1 <= sizeof line ? n + 1 : sizeof line);
 }
+// gpu-nolatch: machdep.piano_gpu_limits (read only): the active limit and its reason, since when (the cap episode's
+// start), the episode's peak die temperature, the next re-check (the release dwell's end, or the ladder's next up step),
+// the guard lease's end, the release dwell, the last release and the incident count.
+int sysctlGpuLimits(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr) return EPERM;
+  char line[320];
+  const size_t n = adreno830_gpu_limits(line, sizeof line);
+  return SYSCTL_OUT(req, line, n + 1 <= sizeof line ? n + 1 : sizeof line);
+}
+int sysctlGpuLegacyBoard(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  const bool write = req->newptr != 0;
+  const bool root = write && kauth_cred_issuser(kauth_cred_get());
+  return pianogpu::legacyBoardSysctl(adreno830_legacy_board_mode, write, root,
+                                   [&](int &value) { return sysctl_handle_int(oid, &value, 0, req); });
+}
+void registerGpuLegacyBoard()
+{
+  __atomic_store_n(&adreno830_legacy_board_mode, uint32_t(bootArg("piano-gpu-legacy-board", 0) != 0), __ATOMIC_RELEASE);
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_gpu_legacy_board"; oid.oid_handler = sysctlGpuLegacyBoard; oid.oid_fmt = "I";
+  oid.oid_descr = "GPU board freshness: 0 follows ADC cadence, 1 requires 5000 ms cadence (root A/B switch)";
+  oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
+}
 void registerGpuThrottle()
 {
-  static struct sysctl_oid table, state;
+  static struct sysctl_oid table, profile, state, limits;
   table.oid_parent = &sysctl__machdep_children; table.oid_number = OID_AUTO;
   table.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
   table.oid_name = "piano_gpu_skin_table"; table.oid_handler = sysctlGpuSkinTable; table.oid_fmt = "I";
   table.oid_descr = "GPU skin table of the fullopp guard: 1 docked (2 C bands), 0 Android's normal scene";
   table.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&table);
+  profile.oid_parent = &sysctl__machdep_children; profile.oid_number = OID_AUTO;
+  profile.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  profile.oid_name = "piano_gpu_skin_profile"; profile.oid_handler = sysctlGpuSkinProfile; profile.oid_fmt = "I";
+  profile.oid_descr = "GPU envelope profile: 0 automatic (keyboard cover), 1 handheld, 2 docked";
+  profile.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&profile);
   state.oid_parent = &sysctl__machdep_children; state.oid_number = OID_AUTO;
   state.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
   state.oid_name = "piano_gpu_state"; state.oid_handler = sysctlGpuState; state.oid_fmt = "A";
-  state.oid_descr = "GPU level, cap, binding limit, skin table and temperatures (the fullopp guard, once a second)";
+  state.oid_descr = "GPU level, cap, binding limit, temperatures, and boot HFI dependency votes and fallbacks";
   state.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&state);
+  limits.oid_parent = &sysctl__machdep_children; limits.oid_number = OID_AUTO;
+  limits.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  limits.oid_name = "piano_gpu_limits"; limits.oid_handler = sysctlGpuLimits; limits.oid_fmt = "A";
+  limits.oid_descr = "Active GPU limit, its reason, since when, peak temperature, next re-check (the guard, once a second)";
+  limits.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&limits);
 }
 }  // namespace
 
@@ -1786,6 +2346,12 @@ A830SuspendConfig gSuspendConfig;
 A830SuspendMachine gSuspend;
 IOService *gService;            // the PianoA830 instance
 IOService *gDpu;                // PianoDpu, looked up at kOff (retained until kOn)
+IOService *gUsb;                // PianoDwc3, looked up at kOff (retained until kOn): piano-gpu-sleep-ddr's USB check
+uint32_t gSleepSetTaken, gSleepSetRefused, gSleepSetLastVerdict = A830SleepDdrOff;   // piano-gpu-sleep-ddr's counts (published)
+IOService *gWifi;               // PianoWifi, looked up at kOff when the CX switch stands (retained until kOn): its park report
+IOService *gUfs;                // NativeUfs, looked up the same way: its Hibern8 report
+volatile uint32_t gSleepCxOn;   // piano-sleep-cx=1 at start; machdep.piano_sleep_cx 0/1 at run time (the live switch)
+uint32_t gSleepSetCxTaken, gSleepSetCxRefused, gSleepSetCxLastVerdict = A830SleepCxOff;   // the CX/MX set's counts (published)
 thread_call_t gPmCall;
 unsigned long gPmTarget;
 bool gJoined;
@@ -1801,11 +2367,15 @@ const char *scanoutName(pianopower::Scanout s)
 void suspendPublish()
 {
   if (!gService) return;
-  char text[160];
-  snprintf(text, sizeof text, "suspends %u, refused %u%s, votes down %u, vote failures %u, wakes %u (failed %u, over %u ms: %u), longest %u us",
+  char text[480];
+  snprintf(text, sizeof text, "suspends %u, refused %u%s, votes down %u, vote failures %u, wakes %u (failed %u, over %u ms: %u), longest %u us"
+           "; sleep set %s: DDR registered %u, not %u (last: %s); CX %s: registered %u, not %u (last: %s)",
            gSuspend.suspends, gSuspend.refusals, gSuspend.blocked ? " (off for this boot)" : "", gSuspend.voteDowns,
            gSuspend.voteFailures, gSuspend.wakes, gSuspend.wakeFailures, gSuspendConfig.wakeBoundMs, gSuspend.overBound,
-           gSuspend.maxWakeUs);
+           gSuspend.maxWakeUs, gSuspendConfig.sleepDdr ? "on" : "off", gSleepSetTaken, gSleepSetRefused,
+           A830SleepDdrName(uint8_t(gSleepSetLastVerdict)),
+           __atomic_load_n(&gSleepCxOn, __ATOMIC_ACQUIRE) ? "on" : "off", gSleepSetCxTaken, gSleepSetCxRefused,
+           A830SleepCxName(uint8_t(gSleepSetCxLastVerdict)));
   gService->setProperty("piano-gpu-suspend", text);
 }
 
@@ -1819,6 +2389,14 @@ void suspendGpu()
   }
   if (gDpu) gDpu->release();
   gDpu = IOService::copyMatchingService(IOService::serviceMatching("PianoDpu"));
+  if (gUsb) gUsb->release();
+  gUsb = gSuspendConfig.sleepDdr ? IOService::copyMatchingService(IOService::serviceMatching("PianoDwc3")) : nullptr;
+  // L2 stage 3: the two owners whose reports the CX gate needs, only while the live switch stands (machdep.piano_sleep_cx)
+  const bool cxOn = __atomic_load_n(&gSleepCxOn, __ATOMIC_ACQUIRE);
+  if (gWifi) gWifi->release();
+  gWifi = cxOn ? IOService::copyMatchingService(IOService::serviceMatching("PianoWifi")) : nullptr;
+  if (gUfs) gUfs->release();
+  gUfs = cxOn ? IOService::copyMatchingService(IOService::serviceMatching("NativeUfs")) : nullptr;
   A830SuspendReport r{};
   // piano-gpu-suspend-fail-test=N (a test's switch, default 0): suspend N counts as a failed entry without touching the GPU (no gate,
   // no wait, no slumber; no GPU suspend for the rest of the boot, as after a real failed entry), for the opt-in cancel's proof.
@@ -1882,13 +2460,184 @@ void suspendGpu()
   suspendPublish();
 }
 
+// One entry into the kernel's DRV2 sleep set (k27 0086 / 0087, piano-sleep-rpmh=1): the same callPlatformFunction path for the
+// DDR set and the CX/MX rail entries alike (stage 3 rides stage 2's registration code, not a fork of it).
+IOReturn sleepSetVote(uint32_t addr, uint32_t sleep, uint32_t wake)
+{
+  IOService *root = IOService::getPMRootDomain();
+  return root ? root->callPlatformFunction("piano-rpmh-sleep-vote", false, const_cast<char *>("PianoA830"),
+                                           reinterpret_cast<void *>(uintptr_t(addr)), reinterpret_cast<void *>(uintptr_t(sleep)),
+                                           reinterpret_cast<void *>(uintptr_t(wake)))
+              : kIOReturnNotReady;
+}
+
+// L2 stage 2 (piano-gpu-sleep-ddr=1; A830Suspend.h "the DDR in the kernel's DRV2 sleep set"): at PreSleep, after the votes went
+// down, the sleep set's BCMs into the kernel's sleep set (k27 0086 / 0087, piano-sleep-rpmh=1) when every DDR user this driver can
+// see is down. 2026-11-30 (L2S2P-DDR): the set is the host's SH0 / MC0 / ACV plus the AMC's standing words (CN0 and the boot
+// chain's bandwidth BCMs), each named by the cmd-db probe; a clock / XO class is left out, one line per address. One verdict line
+// per suspend either way (thread context: the logger thread may not run again before the CPUs park). true: every entry registered
+// (stage 3 rides that verdict).
+bool sleepSetDdr(pianopower::Scanout scanout, bool votesDown)
+{
+  if (!gSuspendConfig.sleepDdr) return false;
+  const unsigned n = gSuspend.suspends + gSuspend.refusals;   // kOff's number ("gpu suspend #n")
+  uint32_t usbHost = pianoboot::kDefaultUsbHostLevel;
+  PE_parse_boot_argn("piano-usbhost", &usbHost, sizeof usbHost);
+  const OSBoolean *quiesced = gUsb ? OSDynamicCast(OSBoolean, gUsb->getProperty("piano-usb-quiesced")) : nullptr;
+  A830SleepBcm bcm[A830SleepDdrMaxBcm]{};
+  uint32_t kbps = 0;
+  const uint32_t nbcm = votesDown ? adreno830_sleep_ddr_bcms(bcm, A830SleepDdrMaxBcm, &kbps) : 0;
+  // the probe (L2S2P-DDR §3): what cmd-db names the AMC's standing words, read-only, before the gate says anything
+  for (uint32_t i = A830SleepDdrHostBcm; i < nbcm; ++i) {
+    if (bcm[i].clock)
+      piano_a830_note("gpu suspend: %#x %s is not a bandwidth vote: left out", bcm[i].addr, bcm[i].name);
+    else if (!bcm[i].name[0])
+      piano_a830_note("gpu suspend: %#x: not in cmd-db: awake %#x (a standing word needs no name to be voted)", bcm[i].addr, bcm[i].word);
+    else if (bcm[i].aux8)
+      piano_a830_note("gpu suspend: %#x %s: unit %u, width %u, vcd %u: awake %#x", bcm[i].addr, bcm[i].name, bcm[i].unit,
+                      bcm[i].width, bcm[i].vcd, bcm[i].word);
+    else
+      piano_a830_note("gpu suspend: %#x %s: awake %#x", bcm[i].addr, bcm[i].name, bcm[i].word);
+  }
+  A830SleepDdrInputs in{};
+  in.enabled = true;
+  in.gpuDown = votesDown && gSuspend.last == A830SuspendOk && nbcm >= A830SleepDdrHostBcm;
+  in.scanout = uint8_t(scanout);
+  in.usbQuiesced = quiesced && quiesced->isTrue();
+  in.usbHost = usbHost != 0;
+  in.ddrHeld = nbcm >= A830SleepDdrHostBcm;
+  in.ddrKbps = kbps;
+  const uint8_t verdict = A830SleepDdrGate(&in);
+  gSleepSetLastVerdict = verdict;
+  if (verdict != A830SleepDdrOk) {
+    ++gSleepSetRefused;
+    piano_a830_note("gpu suspend #%u: sleep set: the DDR NOT registered: %s (scanout %s, USB gadget %s, piano-usbhost %u, DDR %u kB/s%s): "
+                    "the DDR keeps PreSleep's vote through the sleep", n, A830SleepDdrName(verdict), scanoutName(scanout),
+                    !gUsb ? "no PianoDwc3" : !quiesced ? "no piano-usb-quiesced" : quiesced->isTrue() ? "disconnected" : "not disconnected",
+                    usbHost, kbps, in.ddrHeld ? "" : ", not held");
+    return false;
+  }
+  A830SleepVote votes[A830SleepDdrMaxBcm]{};
+  const uint32_t count = A830SleepDdrVotes(bcm, nbcm, votes);
+  uint32_t taken = 0;
+  IOReturn last = kIOReturnSuccess;
+  char text[200];
+  size_t used = 0;
+  text[0] = '\0';
+  for (uint32_t i = 0; i < count; ++i) {
+    const IOReturn rc = sleepSetVote(votes[i].addr, votes[i].sleep, votes[i].wake);
+    if (rc == kIOReturnSuccess) ++taken;
+    else last = rc;
+    const int w = snprintf(text + used, sizeof text - used, "%s%#x %#x/%#x%s", i ? ", " : "", votes[i].addr, votes[i].sleep,
+                           votes[i].wake, rc == kIOReturnSuccess ? "" : " REFUSED");
+    if (w > 0) used = size_t(w) < sizeof text - used ? used + size_t(w) : sizeof text - 1;
+  }
+  const bool fully = taken == count && count;
+  if (fully) ++gSleepSetTaken;
+  else ++gSleepSetRefused;
+  piano_a830_note("gpu suspend #%u: sleep set: the DDR %s: %u of %u entries (address asleep/awake: %s)%s%s", n,
+                  fully ? "registered" : "NOT (fully) registered", taken, count, text,
+                  fully ? "" : "; the kernel answered ",
+                  fully ? "" : last == kIOReturnUnsupported ? "unsupported (piano-sleep-rpmh=0, or a kernel before k27 0086)"
+                  : last == kIOReturnNotReady ? "no sleep in progress" : last == kIOReturnBusy ? "too late (frozen)"
+                  : last == kIOReturnBadArgument ? "bad entry" : last == kIOReturnNoSpace ? "table full" : "another owner has the address");
+  return fully;
+}
+
+// L2 stage 3 (machdep.piano_sleep_cx=1; A830Suspend.h "the host CX/MX rails in the same DRV2 sleep set"): right after the DDR set,
+// the host's two rail entries into the same kernel table: asleep the retention corner (hlvl 0, the votes gone), awake the held
+// level, restored by the WAKE TCS as the CPU subsystem comes back — before the CPUs run and so before any owner powers up. The gate
+// is the DDR set's full registration plus the CX-collapse guards (ANALYSIS.md §2's ranked owners): the LLCC island read reserved
+// NOW (collapse resets the board when it is not: C3) and every owner of a CX/MX consumer reporting its hardware down. Any one not
+// down: the set stays exactly as stage 2 left it and one line names the blocker.
+void sleepSetCx(bool votesDown, bool ddrRegistered)
+{
+  if (!__atomic_load_n(&gSleepCxOn, __ATOMIC_ACQUIRE)) {
+    gSleepSetCxLastVerdict = A830SleepCxOff;
+    return;
+  }
+  const unsigned n = gSuspend.suspends + gSuspend.refusals;   // kOff's number ("gpu suspend #n")
+  uint32_t islandLive = 0;
+  if (!PE_parse_boot_argn("piano-llcc-island-live", &islandLive, sizeof islandLive)) islandLive = 1;
+  const OSNumber *wifiSleeps = gWifi ? OSDynamicCast(OSNumber, gWifi->getProperty("piano-wifi-sleeps")) : nullptr;
+  const OSNumber *wifiParked = gWifi ? OSDynamicCast(OSNumber, gWifi->getProperty("piano-wifi-parked-for")) : nullptr;
+  const OSBoolean *ufsHibernated = gUfs ? OSDynamicCast(OSBoolean, gUfs->getProperty("piano-ufs-hibernated")) : nullptr;
+  // the MMX needs as the shared words (defined above) hold them now: a client with any need of mxc / mmcx / MM1 keeps MX — and
+  // through the MMCX parent, CX — up; no need recorded: that client's hardware is down for this sleep
+  auto mmxDown = [](unsigned client) {
+    for (unsigned r = 0; r < PIANO_MM_RESOURCES; ++r)
+      if (piano_mm_load(&piano_mm_votes[piano_mm_need_index(r, client)])) return false;
+    return true;
+  };
+  A830SleepCxInputs in{};
+  in.enabled = true;
+  in.ddrRegistered = ddrRegistered;
+  in.islandLive = islandLive == 1;
+  in.islandReserved = piano_a830_llcc_island_ready();
+  in.mmxVideoDown = mmxDown(PIANO_MM_VIDEO);
+  in.mmxCameraDown = mmxDown(PIANO_MM_CAMERA);
+  in.mmxOtherDown = mmxDown(PIANO_MM_DISPLAY) && mmxDown(PIANO_MM_GPU);
+  in.wifiParked = wifiSleeps && wifiParked && wifiParked->unsigned32BitValue() >= wifiSleeps->unsigned32BitValue();
+  in.ufsHibernated = ufsHibernated && ufsHibernated->isTrue();
+  const uint8_t verdict = A830SleepCxGate(&in);
+  gSleepSetCxLastVerdict = verdict;
+  const char *wifiText = !gWifi ? "no PianoWifi" : !wifiSleeps || !wifiParked ? "no park report"
+                         : in.wifiParked ? "parked" : "not parked for the latest sleep";
+  if (verdict != A830SleepCxOk) {
+    ++gSleepSetCxRefused;
+    piano_a830_note("gpu suspend #%u: sleep set: the CX/MX NOT registered: %s (island live %u, island %s, MMX video %s, camera %s, "
+                    "other %s, WiFi %s, UFS %s): the rails keep PreSleep's level through the sleep", n, A830SleepCxName(verdict),
+                    islandLive, in.islandReserved ? "reserved" : "NOT reserved", in.mmxVideoDown ? "down" : "UP",
+                    in.mmxCameraDown ? "down" : "UP", in.mmxOtherDown ? "down" : "UP", wifiText,
+                    !gUfs ? "no NativeUfs" : !ufsHibernated ? "no Hibern8 report" : ufsHibernated->isTrue() ? "Hibern8" : "not Hibern8");
+    return;
+  }
+  A830SleepVote votes[2]{};
+  const uint32_t count = votesDown ? adreno830_sleep_cx_entries(votes, 2) : 0;
+  if (!count) {
+    // the gate passed but the rails give no entry: not held this suspend, or a saved level of 0 (sleep would equal wake,
+    // the kernel refuses it); the set stays as stage 2 left it
+    gSleepSetCxLastVerdict = A830SleepCxRails;
+    ++gSleepSetCxRefused;
+    piano_a830_note("gpu suspend #%u: sleep set: the CX/MX NOT registered: %s: the rails' votes are not held for this sleep "
+                    "(or a rail is already at its lowest): the rails keep PreSleep's level through the sleep", n,
+                    A830SleepCxName(A830SleepCxRails));
+    return;
+  }
+  uint32_t taken = 0;
+  IOReturn last = kIOReturnSuccess;
+  char text[120];
+  size_t used = 0;
+  text[0] = '\0';
+  for (uint32_t i = 0; i < count; ++i) {
+    const IOReturn rc = sleepSetVote(votes[i].addr, votes[i].sleep, votes[i].wake);
+    if (rc == kIOReturnSuccess) ++taken;
+    else last = rc;
+    const int w = snprintf(text + used, sizeof text - used, "%s%#x %#x/%#x%s", i ? ", " : "", votes[i].addr, votes[i].sleep,
+                           votes[i].wake, rc == kIOReturnSuccess ? "" : " REFUSED");
+    if (w > 0) used = size_t(w) < sizeof text - used ? used + size_t(w) : sizeof text - 1;
+  }
+  if (taken == count) ++gSleepSetCxTaken;
+  else ++gSleepSetCxRefused;
+  piano_a830_note("gpu suspend #%u: sleep set: the CX/MX %s: %u of %u entries (address asleep/awake: %s)%s%s", n,
+                  taken == count ? "registered" : "NOT (fully) registered", taken, count, text,
+                  taken == count ? "" : "; the kernel answered ",
+                  taken == count ? "" : last == kIOReturnUnsupported ? "unsupported (piano-sleep-rpmh=0, or a kernel before k27 0086)"
+                  : last == kIOReturnNotReady ? "no sleep in progress" : last == kIOReturnBusy ? "too late (frozen)"
+                  : last == kIOReturnBadArgument ? "bad entry (sleep equals wake)" : last == kIOReturnNoSpace ? "table full"
+                  : "another owner has the address");
+}
+
 void votesDown()
 {
   if (!gSuspend.votesDownWanted()) return;
   pianopower::Scanout scanout = pianopower::displayScanout(gDpu);
-  // PianoDpu's panel sleep runs on its own thread after the display went off: give it displayWaitMs to finish.
+  // PianoDpu's panel sleep runs on its own thread after the display went off: give it displayWaitMs to finish. Only with the panel
+  // slice there (piano-dpu-panel): since piano-dark-idle PianoDpu publishes piano-display-scanout (running) without it too, and
+  // nothing would stop that scan-out.
   uint32_t waited = 0;
-  while (gDpu && scanout == pianopower::Scanout::running && waited < gSuspendConfig.displayWaitMs) {
+  const bool panelSlice = gDpu && gDpu->getProperty("piano-dpu-panel") != nullptr;
+  while (panelSlice && scanout == pianopower::Scanout::running && waited < gSuspendConfig.displayWaitMs) {
     IOSleep(10);
     waited += 10;
     scanout = pianopower::displayScanout(gDpu);
@@ -1903,6 +2652,8 @@ void votesDown()
                     r.cxAfter ? "" : " (the rails' votes gone)");
   else
     piano_a830_note("gpu suspend: votes NOT lowered (rpmh %d, %#x): put back as they were; the GPU stays down", r.rpmh, unsigned(result));
+  const bool ddrRegistered = sleepSetDdr(scanout, result == kIOReturnSuccess);
+  sleepSetCx(result == kIOReturnSuccess, ddrRegistered);
   suspendPublish();
 }
 
@@ -1944,13 +2695,43 @@ void resumeGpu()
     gDpu->release();
     gDpu = nullptr;
   }
+  if (gUsb) {
+    gUsb->release();
+    gUsb = nullptr;
+  }
+  if (gWifi) {
+    gWifi->release();
+    gWifi = nullptr;
+  }
+  if (gUfs) {
+    gUfs->release();
+    gUfs = nullptr;
+  }
   suspendPublish();
+}
+
+// LEASE-FIX2: every system sleep crosses the board's boundary, with or without the GPU suspend gate. kOff marks the sleep in the
+// qualification guard first (checkLease/tickR3b judge no staleness or expiry, the capped vote's lease cannot lapse, while marked);
+// kOn runs the guard's refresh (resumeAfter, the recorded entry time) before the marker clears - the wake route's early checks see
+// the marker, the first check after it a fresh heartbeat. With the gate, resume()'s refresh inside resumeGpu() consumed the sleep:
+// the marker adds nothing, one refresh per sleep. Only the enabled suspend's own work runs; nothing here blocks.
+void systemSleepEnter()
+{
+  A830PowerState *power = adreno830_power_state();
+  if (power) power->systemSleep();
+  if (gSuspendConfig.enabled) suspendGpu();
+}
+
+void systemSleepExit()
+{
+  if (gSuspendConfig.enabled) resumeGpu();
+  if (adreno830_power_state()) adreno830_power_state()->systemWake();
 }
 
 void pmWork(thread_call_param_t, thread_call_param_t)
 {
-  if (gPmTarget == pianopower::kOff) suspendGpu();
-  else resumeGpu();
+  if (gPmTarget == pianopower::kOff) systemSleepEnter();
+  else systemSleepExit();
   if (gService) gService->acknowledgeSetPowerState();
 }
 
@@ -1958,7 +2739,7 @@ void suspendConfigure(unsigned level)
 {
   A830SuspendConfig &c = gSuspendConfig;
   c = A830SuspendConfig{};
-  c.enabled = level >= 2 && bootArg("piano-gpu-suspend", 0) == 1;
+  c.enabled = level >= 2 && bootArg("piano-gpu-suspend", 1) == 1;
   const uint32_t idle = bootArg("piano-gpu-suspend-idle-ms", 500);
   c.idleWaitMs = idle < 50 ? 50 : idle > 2000 ? 2000 : idle;
   c.railVlvl = bootArg("piano-gpu-suspend-rails", 0x140);
@@ -1969,28 +2750,86 @@ void suspendConfigure(unsigned level)
   c.displayWaitMs = display > 2000 ? 2000 : display;
   c.cancel = c.enabled && bootArg("piano-gpu-suspend-cancel", 0) == 1;
   c.failTest = c.enabled ? bootArg("piano-gpu-suspend-fail-test", 0) : 0;
+  c.sleepDdr = c.enabled && bootArg("piano-gpu-sleep-ddr", 0) == 1;
+  c.sleepCx = c.enabled && bootArg("piano-sleep-cx", 1) == 1;   // L2 stage 3: seeded into the live switch (machdep.piano_sleep_cx)
 }
 
-// The starter thread, once the GPU runs: into the power tree (the contract's two states), so IOPMrootDomain takes the GPU down
-// before a system sleep and up after it.
+// machdep.piano_sleep_cx (L2 stage 3): the live switch for the host CX/MX rails in the kernel's DRV2 sleep set, off unless
+// piano-sleep-cx=1 seeded it (default: today's behaviour exactly). Free to flip either way at run time; every guard the gate
+// needs still stands (the DDR set, the island read reserved now, every owner down), so a mid-boot switch-on without the
+// test tier just lands on the blocked-by line.
+int sysctlSleepCx(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gSleepCxOn, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&gSleepCxOn, uint32_t(value), __ATOMIC_RELEASE);
+  piano_a830_note("sleep set CX %s (machdep.piano_sleep_cx; %u suspends registered it, %u not)", value ? "on" : "off",
+                  gSleepSetCxTaken, gSleepSetCxRefused);
+  return 0;
+}
+void registerSleepCx()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
+  oid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid.oid_name="piano_sleep_cx";oid.oid_handler=sysctlSleepCx;oid.oid_fmt="I";
+  oid.oid_descr="the host CX/MX rails into the kernel's DRV2 sleep set at PreSleep (L2 stage 3): 1, 0 as today";
+  oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
+  __atomic_store_n(&gSleepCxOn, gSuspendConfig.sleepCx ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+// The starter thread, once the GPU runs: into the power tree (the contract's two states), so IOPMrootDomain marks every system
+// sleep here and refreshes the qualification guard at the wake (LEASE-FIX2); with piano-gpu-suspend=1 it also takes the GPU down
+// before the sleep and up after it.
 void suspendJoin()
 {
-  if (!gSuspendConfig.enabled || !gService || gJoined) return;
+  if (!gService || gJoined) return;
   for (unsigned i = 0; i < 500 && !__atomic_load_n(&gStartDone, __ATOMIC_ACQUIRE); ++i) IOSleep(10);   // start() returned
   gSuspendConfig.ddrFloorLevel = gDisplayFloorLevel;
   gPmCall = thread_call_allocate_with_options(pmWork, nullptr, THREAD_CALL_PRIORITY_KERNEL_HIGH, 0);
   gJoined = true;
   const IOReturn r = pianopower::join(gService);
-  piano_a830_note("gpu suspend: piano-gpu-suspend=1: %s the power tree (%#x): kOff waits up to %u ms for quiet, then the full slumber; "
-                  "PreSleep: DDR to the keepalive minimum (the display's floor, level %u, while it scans), CX/MX to %#x%s; PostResume "
-                  "puts them back; kOn %s (bound %u ms)", r == kIOReturnSuccess ? "joined" : "COULD NOT JOIN", unsigned(r),
-                  gSuspendConfig.idleWaitMs, gSuspendConfig.ddrFloorLevel, gSuspendConfig.railVlvl,
-                  gSuspendConfig.railVlvl ? " (at least NOM_L1 while the panel scans)" : " (the votes gone; NOM_L1 while the panel scans)",
-                  gSuspendConfig.eagerWake ? "wakes the GPU" : "opens the gate (the first submission wakes it)", gSuspendConfig.wakeBoundMs);
+  if (gSuspendConfig.enabled)
+    piano_a830_note("gpu suspend: piano-gpu-suspend=1: %s the power tree (%#x): kOff waits up to %u ms for quiet, then the full slumber; "
+                    "PreSleep: DDR to the keepalive minimum (the display's floor, level %u, while it scans), CX/MX to %#x%s; PostResume "
+                    "puts them back; kOn %s (bound %u ms)", r == kIOReturnSuccess ? "joined" : "COULD NOT JOIN", unsigned(r),
+                    gSuspendConfig.idleWaitMs, gSuspendConfig.ddrFloorLevel, gSuspendConfig.railVlvl,
+                    gSuspendConfig.railVlvl ? " (at least NOM_L1 while the panel scans)" : " (the votes gone; NOM_L1 while the panel scans)",
+                    gSuspendConfig.eagerWake ? "wakes the GPU" : "opens the gate (the first submission wakes it)", gSuspendConfig.wakeBoundMs);
+  else   // LEASE-FIX2: the daily image joins too (PianoTouch's sleep contract, docs/power.md §4): the GPU and its votes stay as they are
+    piano_a830_note("gpu power: %s the power tree (%#x; the sleep contract, LEASE-FIX2): kOff marks the system sleep in the qualification "
+                    "guard (no staleness, expiry or lease lapse while it lasts), kOn refreshes the guard before anything runs; the GPU and "
+                    "its votes stay as they are (piano-gpu-suspend off)", r == kIOReturnSuccess ? "joined" : "COULD NOT JOIN", unsigned(r));
   if (r != kIOReturnSuccess) gJoined = false;
   if (gJoined && gSuspendConfig.cancel)
     piano_a830_note("gpu suspend: piano-gpu-suspend-cancel=1: a failed slumber entry asks the kernel to cancel that sleep (k27 0064 "
                     "with piano-sleep-cancel=1; else the sleep goes on without the GPU's share)");
+  if (gJoined && gSuspendConfig.sleepDdr) {
+    piano_a830_note("gpu suspend: piano-gpu-sleep-ddr=1: at PreSleep, with the GPU down, the scan-out stopped, the USB gadget "
+                    "disconnected and no USB host stack, the sleep set's BCMs go into the kernel's DRV2 sleep set (asleep no bandwidth, "
+                    "awake the AMC word read at the flush; k27 0086 / 0087 with piano-sleep-rpmh=1)");
+    // the probe at boot (L2S2P-DDR §3): what stands in the AMC now, named — the words the sleep set will drop
+    A830SleepBcm standing[A830SleepDdrAmcBcm]{};
+    const uint32_t ns = adreno830_amc_standing(standing, A830SleepDdrAmcBcm);
+    char text[360];
+    size_t used = 0;
+    text[0] = '\0';
+    for (uint32_t i = 0; i < ns; ++i) {
+      const int w = snprintf(text + used, sizeof text - used, "%s%#x%s%s%s %#x", i ? ", " : "", standing[i].addr,
+                             standing[i].name[0] ? " " : "", standing[i].name, standing[i].clock ? " (not a bandwidth vote)" : "",
+                             standing[i].word);
+      if (w > 0) used = size_t(w) < sizeof text - used ? used + size_t(w) : sizeof text - 1;
+    }
+    piano_a830_note("gpu suspend: the AMC's standing words (%u): %s", ns, text);
+  }
+  if (gJoined && gSuspendConfig.sleepCx)
+    piano_a830_note("gpu suspend: piano-sleep-cx=1: at PreSleep, right after the DDR set, the host CX/MX rails go into the same "
+                    "kernel table (asleep the retention corner with the votes gone, awake the held level restored by the WAKE TCS "
+                    "before any owner powers up; k27 0086 / 0087 with piano-sleep-rpmh=1, no new kernel patch), gated on the DDR set "
+                    "registered, the LLCC island reading reserved now and every CX/MX owner down (machdep.piano_sleep_cx switches it "
+                    "at run time)");
   suspendPublish();
 }
 }  // namespace
@@ -2024,7 +2863,7 @@ void run(void *, wait_result_t)
     return;
   }
   piano_a830_note("piano-gpu=2: staged bring-up S1..S10, polled (piano-gpu-stop=%d, trace %u%s)", int(bootArg("piano-gpu-stop", ~0u)),
-                  gTrace, gTraceSync ? ", synchronous: piano-gpu-trace=3, a heartbeat every second" : "");
+                  unsigned(boot_progress_trace_enabled()), gTraceSync ? ", synchronous: piano-gpu-trace=3, a heartbeat every second" : "");
   if (mask) {
     runPhase(RunSurvey);
     piano_a830_survey(mask);   // piano-gpu-survey=<mask>: the read-only survey first
@@ -2036,7 +2875,7 @@ void run(void *, wait_result_t)
   runPhase(RunReport);
   piano_a830_report(result);
   piano_a830_note("bring-up %s", adreno830_running() ? "done: the GPU runs" : result == kIOReturnSuccess ? "stopped (piano-gpu-stop)" : "failed");
-  if (adreno830_running()) suspendJoin();   // piano-gpu-suspend=1: the GPU's part of a system sleep (A830Suspend.h)
+  if (adreno830_running()) suspendJoin();   // the sleep contract's two states (LEASE-FIX2); with piano-gpu-suspend=1 also the GPU's part (A830Suspend.h)
   else if (gSuspendConfig.enabled) piano_a830_note("gpu suspend: piano-gpu-suspend=1 but the GPU does not run: not in the power tree");
   // Where the GPU-side streams go, once S3 programmed the SMMU, and again once the session's Metal clients are up. Only while the GPU
   // stays on: piano-gpu-slumber would collapse CX, and an unclocked SMMU read can hang the bus.
@@ -2069,6 +2908,10 @@ void run(void *, wait_result_t)
 // native_adreno_fences() (NativeAdrenoPublish.cpp): kIOReturnSuccess with both, kIOReturnNotReady before S9 or after a device loss.
 // Lock-free, any thread context.
 extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+extern "C" bool native_adreno_display_fence(pianodisplay::Fence *);
+struct PianoDpuDirectRequest;
+extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *);
+extern "C" bool native_adreno_display_lease_current(OSObject *,const PianoDpuDirectRequest *);
 
 class PianoA830 : public IOService {
   OSDeclareDefaultStructors(PianoA830)
@@ -2085,15 +2928,19 @@ OSDefineMetaClassAndStructors(PianoA830, IOService)
 
 IOService *PianoA830::probe(IOService *provider, SInt32 *score)
 {
-  gLevel = bootArg("piano-gpu", 0);
-  NativeAdrenoMemory::setUnmappedUser(bootArg("piano-gpu-user-vm", 0) == 1);
+  registerLogVerbose();
+  gLevel = bootArg("piano-gpu", pianoboot::kDefaultGpuLevel);
+  // args governance: absent piano-gpu-user-vm is the installed 1 (unmapped-user VM); an explicit 0 still selects mapped-control.
+  NativeAdrenoMemory::setUnmappedUser(bootArg("piano-gpu-user-vm", 1) == 1);
   // GPU-PAGED P1: the VM's mode and its limits, before the bring-up thread reaches S3
   __atomic_store_n(&native_adreno_gpu_mem_paged, gpuMemPagedArg() ? 1u : 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_mem_cap_mib, bootArg("piano-gpu-mem-cap-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, bootArg("piano-gpu-mem-ws-reserve-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_pt_audit_s, bootArg("piano-gpu-pt-audit", 0), __ATOMIC_RELEASE);
   {  // GPU-PAGED P1b: the parallel wiring of large user BOs
-    uint32_t workers = bootArg("piano-gpu-wire-workers", 0);
+    // args governance: absent piano-gpu-wire-workers is the installed 3 (the clamp to NativeAdrenoWireMaxWorkers stays, an explicit
+    // 0 still wires whole, the paged-mode-only consumption stays).
+    uint32_t workers = bootArg("piano-gpu-wire-workers", 3);
     if (workers > NativeAdrenoWireMaxWorkers) workers = NativeAdrenoWireMaxWorkers;
     __atomic_store_n(&native_adreno_wire_workers, workers, __ATOMIC_RELEASE);
     uint32_t priority = bootArg("piano-gpu-wire-priority", NativeAdrenoWirePriorityDefault);
@@ -2102,6 +2949,57 @@ IOService *PianoA830::probe(IOService *provider, SInt32 *score)
   }
   if (!gLevel || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
+}
+
+// ---- piano-dark-idle bit 1 (2026-11-29; A830Idle.h "piano-dark-idle bit 1", package/include/PianoDarkIdle.h) ---------------------
+// The slot: the DCVS thread takes its transitions at each look (Adreno830Start.cpp darkTurn); the callback only wakes that thread. The
+// scan-out rate it follows is PianoDpu's slot value (published before PianoDpu raises the rate, after it lowered it).
+namespace {
+pianopower::DarkIdle gDarkIdle;
+void darkIdleChanged(void *) { adreno830_dark_kick(); }
+}  // namespace
+extern "C" uint8_t adreno830_board_dark_op(uint32_t *scanoutHz)
+{
+  pianodark::Block *b = gDarkIdle.block();
+  if (scanoutHz)
+    *scanoutHz = b && pianodark::load(b->slots[pianodark::kSlotDpu].registered) ? pianodark::load(b->slots[pianodark::kSlotDpu].value) : 0u;
+  switch (gDarkIdle.next()) {
+  case pianodark::Action::enter: return A830DarkEnter;
+  case pianodark::Action::leave: return A830DarkLeave;
+  default: return A830DarkNone;
+  }
+}
+extern "C" bool adreno830_board_dark_step(uint8_t step)
+{
+  switch (step) {
+  case A830DarkEnterBegin: return gDarkIdle.enterBegin();
+  case A830DarkEnterEnd: return gDarkIdle.enterEnd();
+  case A830DarkLeaveDone: gDarkIdle.leaveDone(); return true;
+  default: return false;
+  }
+}
+extern "C" uint8_t adreno830_board_scanout_level(uint32_t hz)
+{
+  const Adreno830Board *board = piano_a830_board();
+  if (!hz || !board || !board->ddr_kbps || !board->ddr_levels) return 0xff;
+  return A830IdleScanoutLevel(board->ddr_kbps, board->ddr_levels, gScanoutW, gScanoutH, 4, hz, 2000, nullptr);
+}
+extern "C" void adreno830_board_dark_report(const A830DarkReport *r)
+{
+  if (!r) return;
+  gDarkIdle.value(r->ddrLevel);
+  if (r->op == A830DarkEnter)
+    gDarkIdle.did("dark: slumber %s%u ms, idle votes mask %u, DDR floor level %u (scan-out %u Hz), DCVS parked while asleep",
+                  r->slumberAllowed ? "after " : "NOT allowed (", r->slumberAllowed ? r->slumberMs : 0u, r->mask, r->ddrLevel, r->scanoutHz);
+  else
+    gDarkIdle.did("lit%s: slumber %u ms (the switch's), mask %u, DDR floor level %u, DDR %u MB/s held%s", r->undone ? " (entry undone)" : "",
+                  r->slumberMs, r->mask, r->ddrLevel, r->ddrKbps / 1000, r->woke ? (r->wakeResult ? ", wake FAILED" : ", woken from slumber") : "");
+  static uint32_t lines;
+  if (++lines <= 8 || lines % 100 == 0)
+    piano_a830_note("dark idle: %s: slumber %u ms, idle votes mask %u, DDR floor level %u (scan-out %u Hz), host DDR %u MB/s%s%s",
+                    r->op == A830DarkEnter ? "display off" : "lit", r->slumberMs, r->mask, r->ddrLevel, r->scanoutHz, r->ddrKbps / 1000,
+                    r->undone ? "; entry undone (the display came back)" : "",
+                    r->woke ? (r->wakeResult ? "; the wake FAILED" : "; woken from slumber") : "");
 }
 
 // The panel's display power (NativeGopDisplay's piano-display-power, followed through its messages: package/include/PianoDisplayFollow.h),
@@ -2119,22 +3017,32 @@ void displayChanged(void *, int state)
 }
 }  // namespace
 
+extern "C" void adreno830_shutdown_watchdogs();
+
 bool PianoA830::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   static bool started;
   if (started) return true;
-  started = true;
-  // Board parsing happens later on the bring-up thread; allocate before its first qualification record, under S10's own rule
-  // (gpu/fullopp1b: the 7/607-only test here made every other top fail S10 with reason 12; A830QualificationTop.h).
-  registerQual607(piano_a830_qualification_top() != 0);
   if (gLevel > 2) {
+    started = true;
     piano_a830_note("piano-gpu=%u: unknown level (1 survey, 2 bring-up); nothing done", gLevel);
     return true;
   }
-  const uint32_t traceArg = bootArg("piano-gpu-trace", 1);
-  gTrace = gLevel >= 2 && traceArg != 0;
-  gTraceSync = gLevel >= 2 && traceArg == 3;   // the driver gets 1 (PianoA830Board.cpp)
+  gCeilingLock = IOLockAlloc();
+  if (!gCeilingLock) {
+    piano_a830_note("FAILED: no ceiling lock");
+    return false;
+  }
+  started = true;
+  piano_halt_set_gpu_shutdown(adreno830_shutdown_watchdogs);
+  // Board parsing happens later on the bring-up thread; allocate before its first qualification record, under S10's own rule
+  // (gpu/fullopp1b: the 7/607-only test here made every other top fail S10 with reason 12; A830QualificationTop.h).
+  registerQual607(piano_a830_qualification_top() != 0);
+  setProperty("piano-gpu-ceiling-clients", pianogpu::kCeilingClients, 32);   // docs/policy.md §5.3: one slot per caller
+  gTraceGiven = PE_parse_boot_argn("piano-gpu-trace", &gTraceLevel, sizeof gTraceLevel);
+  gTraceAvailable = gLevel >= 2 && (!gTraceGiven || gTraceLevel != 0);
+  gTraceSync = gLevel >= 2 && gTraceGiven && gTraceLevel == 3;   // the driver gets 1 (PianoA830Board.cpp)
   gLoggerPollMs = bootArg("piano-gpu-logger-ms", 0);
   if (gLoggerPollMs > 1000) gLoggerPollMs = 1000;
   const bool mailboxPoll = bootArg("piano-gpu-mailbox-poll", 0) == 1;
@@ -2145,6 +3053,7 @@ bool PianoA830::start(IOService *provider)
   gService = this;
   registerGpuRefusals();
   registerGpuInputFloor();
+  registerGpuDisplayBound();
   registerGpuBoost();
   {
     uint32_t acFloor = bootArg("piano-gpu-ac-floor", pianogpu::kAcFloorDefaultMhz);
@@ -2167,18 +3076,28 @@ bool PianoA830::start(IOService *provider)
     piano_a830_note("power policy: battery-strict under %u %% on battery (leaves at +3): the Low Power ceiling whatever the Energy "
                     "Mode (machdep.piano_gpu_battery_strict_pct, 0 off)", strictPct);
     registerGpuPowerPolicy();
-    piano_a830_note("power policy: floor piano-gpu-ac-floor=%u MHz (external power of 10 W or more, or High Power), Low Power ceiling "
+    registerGpuIdleVotes();
+    registerGpuIdleP1();
+    piano_a830_note("power policy: floor piano-gpu-ac-floor=%u MHz (external power while the battery is not draining, PianoThermal's ac-strong; "
+                    "or High Power on battery), Low Power ceiling "
                     "piano-gpu-lpm-cap=%u MHz, else the governor alone; PianoThermal reports the state; every other ceiling wins "
                     "(machdep.piano_gpu_ac_floor, machdep.piano_gpu_lpm_cap, machdep.piano_gpu_power_state)", acFloor, lowCap);
   }
+  registerGlSurfaceClient();
   registerGpuBusy();
+  registerGpuLegacyBoard();
+  __atomic_store_n(&adreno830_fence_event, bootArg("piano-gpu-fence-event", 1) == 1, __ATOMIC_RELEASE);
+  registerGpuGap();
+  registerGpuCacheBatch();
   // GPU-PAGED P0b: the pool bypass switch, off unless piano-gpu-pool-bypass=1 (machdep.piano_gpu_pool_bypass switches it at run time)
   __atomic_store_n(&native_adreno_pool_bypass, bootArg("piano-gpu-pool-bypass", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);
   registerGpuPaged();
   registerGpuPt();   // GPU-PAGED P1
   configureGpuTier();
   registerGpuTier();
-  gBoostArg = bootArg("piano-gpu-boost", 0) == 1 ? 1u : 0u;
+  // args governance: absent piano-gpu-boost is the installed 1 (machdep.piano_gpu_boost publishes the effective value); an
+  // explicit 0 still keeps the boost off.
+  gBoostArg = bootArg("piano-gpu-boost", 1) == 1 ? 1u : 0u;
   __atomic_store_n(&gBoostEnabled, gBoostArg, __ATOMIC_RELEASE);
   // piano_a830_note: start() runs before the line ring exists (gpu-boost342a lost these two through gpuLine).
   if (gBoostArg) piano_a830_note("boost: piano-gpu-boost=1: the input kexts and callPlatformFunction(\"piano-gpu-boost\") raise a floor "
@@ -2191,13 +3110,15 @@ bool PianoA830::start(IOService *provider)
     adreno830_set_skin_table(bootArg("piano-gpu-skin-table", 1) == 1 ? 1u : 0u);
     registerGpuThrottle();
     piano_a830_note("throttle: skin table %s (piano-gpu-skin-table, machdep.piano_gpu_skin_table), the hardware safety envelope "
-                    "(table 2) instead while PianoThermal's machdep.piano_cpufreq_skin_policy reads 1; machdep.piano_gpu_state; "
-                    "android-curve preset %s (piano-gpu-android-curve)", adreno830_skin_table() ? "docked" : "android normal",
+                    "(table 2 handheld / 3 docked) instead while PianoThermal's machdep.piano_cpufreq_skin_policy reads 1; machdep.piano_gpu_state; "
+                    "machdep.piano_gpu_limits (gpu-nolatch: the active limit, its reason, since, peak, next re-check); "
+                    "android-curve preset %s (piano-gpu-android-curve); hang watchdog %u ms (piano-gpu-hang-ms, 0: the watchdogs' "
+                    "own 2000 ms)", adreno830_skin_table() ? "docked" : "android normal",
                     pianogpu::presetActive(bootArgGetter, nullptr, gLevel) ? "on (no GPU qualification argument given)" :
-                    "off (the boot arguments give the GPU knobs)");
+                    "off (the boot arguments give the GPU knobs)", adreno830_board_hang_ms());
   }
-  if (const uint32_t floorMhz = bootArg("piano-gpu-input-floor", 0))
-    piano_a830_note("input floor: piano-gpu-input-floor=%u MHz, held 80 ms after each submission, a 50 ms busy burst to the top (machdep.piano_gpu_input_floor)", floorMhz);
+  if (const uint32_t floorMhz = bootArg("piano-gpu-input-floor", 607))
+    piano_a830_note("input floor: piano-gpu-input-floor=%u MHz, held during a submission stream until idle, a 50 ms busy burst to the top (machdep.piano_gpu_input_floor)", floorMhz);
   // 2026-11-22 (private 20261122-render/ANALYSIS.md): the recovery replays innocent clients' jobs unless piano-gpu-recovery-replay=0.
   adreno830_recovery_set_replay(bootArg("piano-gpu-recovery-replay", 1) != 0 ? 1u : 0u);
   registerGpuRecovery();
@@ -2211,9 +3132,8 @@ bool PianoA830::start(IOService *provider)
     piano_a830_note("fault test: piano-gpu-fault-test=1: machdep.piano_gpu_fault_test (root, test only) reports a hang to the recovery; "
                     "machdep.piano_gpu_fault_hold (root, a pid) stops the CP in that process's next job");
   }
-  gCeilingLock = IOLockAlloc();
-  setProperty("piano-gpu-ceiling-clients", pianogpu::kCeilingClients, 32);   // docs/policy.md §5.3: one slot per caller
   suspendConfigure(gLevel);
+  registerSleepCx();   // L2 stage 3: machdep.piano_sleep_cx, seeded from piano-sleep-cx
   if (gSuspendConfig.enabled) {
     // The platform sleep and wake actions (the host votes): installed from these properties when start() returns.
     setProperty("IOPlatformSleepAction", kActionPriority, 32);
@@ -2254,10 +3174,14 @@ bool PianoA830::start(IOService *provider)
     piano_a830_note("FAILED: no line ring or logger thread (%u KiB); the trace stays off", RingLines * RingBytes / 1024);
     if (gRing.text) IOFree(gRing.text, size_t(RingLines) * RingBytes);
     gRing.text = nullptr;
-    gTrace = 0;
+    gTraceAvailable = false;
     gTraceSync = 0;
   } else {
     thread_deallocate(thread);
+    gLoggerDark.start(pianodark::kSlotGpuLogger, [](void *) {
+      __atomic_add_fetch(&gLoggerDisplayChanges, 1u, __ATOMIC_RELEASE);
+      thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gLoggerWaiting)));
+    }, nullptr);
     piano_a830_note("line ring %u x %u bytes, logger thread running (%s)%s", RingLines, RingBytes,
                     gTraceSync ? "polling every 1 ms" : gLoggerPollMs ? "polling: piano-gpu-logger-ms" : "woken by each line, a look once a second",
                     gTraceSync ? "; piano-gpu-trace=3: each trace line printed before its access by the thread making it" : "");
@@ -2269,6 +3193,7 @@ bool PianoA830::start(IOService *provider)
   }
   thread_deallocate(thread);
   const bool following = gDisplayFollow.start(displayChanged, nullptr);
+  gDarkIdle.start(pianodark::kSlotGpu, darkIdleChanged, nullptr);   // piano-dark-idle bit 1 (machdep.piano_dark_idle)
   piano_a830_note("display power: %s; display off: the mailbox looked at every %u ms (piano-gpu-mailbox-dark-ms, 0: as lit)",
                   following ? "following NativeGopDisplay's messages" : "NOT followed (no notification)", mailboxPoll ? 0u : mailboxDarkMs);
   piano_a830_note("mailbox: %s", mailboxPoll ? "polled as before (piano-gpu-mailbox-poll=1: 1 ms for a second after a request, else 16 ms)"
@@ -2280,8 +3205,9 @@ bool PianoA830::start(IOService *provider)
   return true;
 }
 
-// The contract's two states (PianoPowerContract.h), only once the GPU runs and piano-gpu-suspend=1 (suspendJoin): the work on a
-// thread call, acknowledged when done.
+// The contract's two states (PianoPowerContract.h), once the GPU runs (suspendJoin: every image joins it, LEASE-FIX2): the work on a
+// thread call, acknowledged when done. kOff marks the system sleep in the guard before anything else; kOn refreshes the guard and
+// clears the marker after the suspend's own work.
 IOReturn PianoA830::setPowerState(unsigned long state, IOService *)
 {
   if (!gJoined) return pianopower::kAckNow;
@@ -2290,8 +3216,8 @@ IOReturn PianoA830::setPowerState(unsigned long state, IOService *)
     thread_call_enter(gPmCall);   // (one already queued takes the new target: IOPM never overlaps two changes of one driver)
     return kPmBudgetUs;
   }
-  if (state == pianopower::kOff) suspendGpu();
-  else resumeGpu();
+  if (state == pianopower::kOff) systemSleepEnter();
+  else systemSleepExit();
   return pianopower::kAckNow;
 }
 
@@ -2302,34 +3228,65 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
     adreno830_qualification_display(static_cast<const PianoGpuQualificationDisplay *>(param1));
     return kIOReturnSuccess;
   }
+  if (functionName && functionName->isEqualTo("native-adreno-display-fence"))
+    return native_adreno_display_fence(static_cast<pianodisplay::Fence *>(param1)) ? kIOReturnSuccess : kIOReturnNotReady;
+  if (functionName && functionName->isEqualTo("native-adreno-display-lease"))
+    return native_adreno_display_lease(static_cast<PianoDpuDirectRequest *>(param1)) ? kIOReturnSuccess : kIOReturnNotReady;
+  if (functionName && functionName->isEqualTo("native-adreno-display-lease-current"))
+    return native_adreno_display_lease_current(static_cast<OSObject *>(param1),nullptr) ? kIOReturnSuccess : kIOReturnNotReady;
+  // Both display wait functions accept an optional completion cause in param3.
+  if (functionName && functionName->isEqualTo("native-adreno-display-fence-watch")) {
+    if (!param1 || !param2) return kIOReturnBadArgument;
+    return native_adreno_display_fence_watch(*static_cast<const uint32_t *>(param1), *static_cast<const uint64_t *>(param2),
+                                            static_cast<pianodisplay::FenceWake *>(param3));
+  }
   if (functionName && functionName->isEqualTo("native-adreno-fences")) {
     if (!param1 || !param2) return kIOReturnBadArgument;
     return native_adreno_fences(static_cast<uint32_t *>(param1), static_cast<uint32_t *>(param2)) ? kIOReturnSuccess : kIOReturnNotReady;
+  }
+  // gpu-gap A (20261130-ui-perf/ANALYSIS.md): NativeGopDisplay's fence wait on the completion event,
+  // machdep.piano_gpu_fence_event=1 (param1 null: the once-per-wait availability probe the caller samples).
+  if (functionName && functionName->isEqualTo("native-adreno-fence-event-wait")) {
+    if (!param1) return __atomic_load_n(&adreno830_fence_event, __ATOMIC_ACQUIRE) ? kIOReturnSuccess : kIOReturnUnsupported;
+    return native_adreno_fence_event_wait(*static_cast<uint32_t *>(param1),
+                                          param2 ? *static_cast<uint64_t *>(param2) : 0, static_cast<pianodisplay::FenceWake *>(param3));
   }
   // PianoThermal's passive trip (docs/drivers/thermal.md §10.5) and the power profile (PianoPolicy, docs/policy.md §5.3): a reversible
   // DCVS ceiling, param1 = kHz (0 clears), param2 = the caller's slot (null: 0, thermal; 1 the power profile; 2..3 free). The lowest
   // non-zero slot is the ceiling (PianoGpuCeiling.h, adreno830_dcvs_set_ceiling; one set before S10 applies when the DCVS starts). A line
   // per change of the ceiling in force, the first 8 then every 10th, 100th, ...
   if (functionName && functionName->isEqualTo("piano-gpu-ceiling"))
-    return ceilingSet(uintptr_t(param2), uintptr_t(param1));
+    return uintptr_t(param2) < pianogpu::kCeilingClients ? ceilingSet(uintptr_t(param2), uintptr_t(param1)) : kIOReturnBadArgument;
   // A boost floor (PianoGpuBoost.h; boost342 / GPU-DAILY.md): param1 0 = the input boost, 1..16 a GMU level, else MHz; param2 the
   // hold in ms (0 = the touch hold). From the input kexts and the CPU agent's boost policy; every ceiling still wins. Only with
   // piano-gpu-boost=1 (machdep.piano_gpu_boost switches it at run time); otherwise unsupported, so senders stop asking.
   // The power policy state from PianoThermal (param1: pianogpu::kPowerGovernor / kPowerFloor / kPowerLowCap; param2: the state of
-  // charge + 1, 0 none; param3: 1 on battery; param4 (combined8): the battery guard's level, pianogpu::kBatteryNormal .. kBatteryCritical),
+  // charge + 1, 0 none; param3: 1 on battery; param4: pianogpu::packReport(heat, rung)),
   // on a change and every 10 s.
   if (functionName && functionName->isEqualTo("piano-gpu-power-state")) {
     if (!pianogpu::powerStateValid(uintptr_t(param1))) return kIOReturnBadArgument;
-    if (uintptr_t(param2) > 101 || uintptr_t(param3) > 1 || !pianogpu::batteryHeatValid(uintptr_t(param4))) return kIOReturnBadArgument;
+    if (uintptr_t(param2) > 101 || uintptr_t(param3) > 1 || !pianogpu::packReportValid(uintptr_t(param4))) return kIOReturnBadArgument;
+    const unsigned rung = unsigned(uintptr_t(param4) >> 2);
+    const uint32_t packKhz = rung ? Adreno830FulloppMhz[pianogpu::packLevel(rung)] * 1000u : 0;
+    const IOReturn result = ceilingSet(pianogpu::kCeilingPack, packKhz);
+    if (result != kIOReturnSuccess) return result;
     __atomic_store_n(&gPowerState, uint32_t(uintptr_t(param1)), __ATOMIC_RELEASE);
     __atomic_store_n(&gPowerSoc, int32_t(uintptr_t(param2)) - 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gPowerBattery, uint32_t(uintptr_t(param3)), __ATOMIC_RELEASE);
-    __atomic_store_n(&gPowerBatteryHeat, uint32_t(uintptr_t(param4)), __ATOMIC_RELEASE);
+    __atomic_store_n(&gPowerBatteryHeat, uint32_t(uintptr_t(param4) & 3), __ATOMIC_RELEASE);
     powerPolicyApply("PianoThermal");
     return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo("piano-gpu-boost"))
     return gpuBoost(uintptr_t(param1), uintptr_t(param2), uintptr_t(param4));
+  // piano-dark-idle (PianoPowerContract.h pianopower::DarkIdle::scanoutRaise): PianoDpu before a faster scan-out, param1 = Hz. The host
+  // DDR vote raised now when it sits below that scan-out's floor (a dark floor); thread context.
+  if (functionName && functionName->isEqualTo(pianopower::kGpuScanoutFunction))
+    return adreno830_dark_scanout_raise(uint32_t(uintptr_t(param1))) == 0 ? kIOReturnSuccess : kIOReturnIOError;
+  // PianoWifi (2026-12-03): param1 = kBps the WLAN chip's DMA needs from the DDR while its PCIe link is up, 0 at link-down. Android's
+  // cnss holds memnoc_to_ddr for the same span; here the GPU's host words are the apps DRV's only DDR votes. Thread context.
+  if (functionName && functionName->isEqualTo("piano-ddr-floor"))
+    return adreno830_pcie_ddr_floor(uint32_t(uintptr_t(param1)));
   // The LLCC island (PianoPowerContract.h pianopower::llccIslandReady): param1 = bool *, the two words read again. Any thread.
   if (functionName && functionName->isEqualTo("piano-llcc-island-ready")) {
     if (!param1) return kIOReturnBadArgument;
@@ -2337,13 +3294,14 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
     *static_cast<bool *>(param1) = piano_a830_llcc_island_ready();
     return kIOReturnSuccess;
   }
-  // The system suspend's host votes (piano-gpu-suspend=1): IOCPUSleepKernel's PreSleep and PostResume platform actions.
+  // The system suspend's host votes (piano-gpu-suspend=1; LEASE-FIX2: not on the images that joined the tree without it - the GPU
+  // stays up, its votes too): IOCPUSleepKernel's PreSleep and PostResume platform actions.
   if (functionName && functionName->isEqualTo("IOPlatformSleepAction")) {
-    if (gJoined) votesDown();
+    if (gJoined && gSuspendConfig.enabled) votesDown();
     return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo("IOPlatformWakeAction")) {
-    if (gJoined) votesUp("PostResume");
+    if (gJoined && gSuspendConfig.enabled) votesUp("PostResume");
     return kIOReturnSuccess;
   }
   return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
@@ -2369,10 +3327,23 @@ OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 bool AGXAccelerator::start(IOService *provider)
 {
   if (!IOAccelerator::start(provider)) return false;
+  // K15/K18 (CGL, the 70dd32ea re-land): the personality above also carries IOGLBundleName AppleMetalOpenGLRenderer /
+  // IOGLESBundleName AppleMetalGLRenderer (Apple's own accelerator entry carries the pair). 27.3's CGL renderer discovery
+  // (libGFXShared _gfxInitializeLibrary) reads IOGLBundleName on every IOAccelerator entry and skips the ones that lack it:
+  // without it there are zero GL renderers and CGLChoosePixelFormat returns 0 pixel formats (VLC's caopengllayer and mpv's
+  // vo=gpu stall). The named bundle is Apple's own binary (the gld* ABI), gated on our Metal device by frontend 0015's
+  // caller-scoped Apple7 answer. piano-gpu-gl=0 removes both keys again: the A/B switch for a CGL client that trips the
+  // renderer's next gate (gldCreateContext, the CGL-UNKNOWN-GPU.md watch item), reversible without a new image.
+  const bool publishGl = bootArg("piano-gpu-gl", 1) != 0;
+  if (!publishGl) {
+    removeProperty("IOGLBundleName");
+    removeProperty("IOGLESBundleName");
+  }
   // The processes an XNU sandbox-grant patch would let open the user client (inert without one; NativeAdrenoPublish.h, macOS list).
   setProperty("NativeSandboxGrantProcess", NativeAdrenoSandboxGrantList);
   registerService();
-  piano_a830_note("Metal accelerator AGXAccelerator on %s (MetalPluginName NativeAdrenoMetal)", provider->getName());
+  piano_a830_note("Metal accelerator AGXAccelerator on %s (MetalPluginName NativeAdrenoMetal%s)", provider->getName(),
+                  publishGl ? ", IOGLBundleName AppleMetalOpenGLRenderer" : ", CGL publication off (piano-gpu-gl=0)");
   return true;
 }
 

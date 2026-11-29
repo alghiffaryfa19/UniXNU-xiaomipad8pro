@@ -243,12 +243,53 @@ static void testSlumberBlocked()
 }
 #endif
 
+/* UniXNU-piano (idle-power): mode 1's run-time switch. The mask in force per mode, and what the tick does with step's answer. */
+static void testLiveVotes()
+{
+    CHECK(A830IdleVotesMask(0,3)==0 && A830IdleVotesMask(1,0)==0 && A830IdleVotesMask(1,1)==A830IdleVotesRails &&
+          A830IdleVotesMask(1,2)==A830IdleVotesDdr && A830IdleVotesMask(1,0xff)==A830IdleVotesAll);
+    CHECK(A830IdleVotesMask(2,0)==A830IdleVotesAll && A830IdleVotesMask(2,1)==A830IdleVotesAll);   /* mode 2: its own, whole */
+    bool again=true;
+    /* Off and up: step's Down is not taken, Keep stays. */
+    CHECK(A830IdleLiveAction(A830IdleDown,false,0,0,&again)==A830IdleKeep && !again);
+    CHECK(A830IdleLiveAction(A830IdleKeep,false,0,0,&again)==A830IdleKeep && !again);
+    /* On: step decides. */
+    CHECK(A830IdleLiveAction(A830IdleDown,false,3,0,&again)==A830IdleDown && !again);
+    CHECK(A830IdleLiveAction(A830IdleKeep,true,3,3,&again)==A830IdleKeep && !again);
+    CHECK(A830IdleLiveAction(A830IdleUp,true,1,1,&again)==A830IdleUp && !again);
+    /* Switched off under votes that are down: back up although step keeps, and no further look. */
+    CHECK(A830IdleLiveAction(A830IdleKeep,true,0,3,&again)==A830IdleUp && !again);
+    /* The mask changed under votes that are down: up, then at once again for the new mask. */
+    again=false;
+    CHECK(A830IdleLiveAction(A830IdleKeep,true,1,3,&again)==A830IdleUp && again);
+    again=false;
+    CHECK(A830IdleLiveAction(A830IdleUp,true,2,1,&again)==A830IdleUp && again);
+    CHECK(A830IdleLiveAction(A830IdleKeep,true,0,1,nullptr)==A830IdleUp);
+    /* The whole sequence against the state machine: on at t0+5 s of quiet -> Down at the first look; off -> Up; on again -> Down. */
+    const uint64_t Ms=1000000ull,t0=7000000000ull;
+    A830IdleVotes v;
+    uint64_t next=0;
+    uint32_t applied=0;
+    A830IdleAction a=A830IdleLiveAction(v.step(t0+5000*Ms,true,t0,1000,&next),v.down,0,applied,&again);
+    CHECK(a==A830IdleKeep && !v.down);
+    a=A830IdleLiveAction(v.step(t0+5250*Ms,true,t0,1000,&next),v.down,A830IdleVotesRails,applied,&again);
+    CHECK(a==A830IdleDown);
+    v.done(a,true,t0+5250*Ms,t0);applied=A830IdleVotesRails;
+    a=A830IdleLiveAction(v.step(t0+6000*Ms,true,t0,1000,&next),v.down,0,applied,&again);
+    CHECK(a==A830IdleUp && !again);
+    v.done(a,true,t0+6000*Ms,t0);applied=0;
+    CHECK(!v.down && v.downs==1 && v.ups==1 && !v.blocked);
+    a=A830IdleLiveAction(v.step(t0+6250*Ms,true,t0,1000,&next),v.down,A830IdleVotesAll,applied,&again);
+    CHECK(a==A830IdleDown);
+}
+
 int main()
 {
     adreno830_profile_value=A830ProfileDesign;
     resetAll();
     testScanoutLevel();
     testVotes();
+    testLiveVotes();
 #ifdef ADRENO830_MACOS
     testDcvsFloor();
     testIdleHook();
