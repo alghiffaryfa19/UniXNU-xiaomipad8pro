@@ -40,7 +40,9 @@ cur=$(sysctl -n machdep.piano_data_concurrent 2> /dev/null) || { say "absent (no
 [ "$cur" = 1 ] && { say "already 1: nothing switched"; exit 0; }
 [ "$cur" = 0 ] || { say "unexpected concurrency mode: nothing switched"; exit 0; }
 io=$(sysctl -n machdep.piano_data_io 2> /dev/null) || io=
-state=$(printf '%s\n' "$io" | sed -n 's/.* store_state=\([0-9][0-9]*\)$/\1/p')
+# store_state=N is one whole space-separated field; do not depend on where it sits in the line (the kernel keeps it last, but a field
+# appended after it on 2026-11-29 silently disabled this switch when the match was end-anchored).
+state=$(printf '%s\n' "$io" | tr ' ' '\n' | sed -n 's/^store_state=\([0-9][0-9]*\)$/\1/p' | tail -1)
 [ "$state" = 2 ] || { say "store state ${state:-unread} (not 2, resumed) after ${w} s: nothing switched"; exit 0; }
 case "$io" in
   'mode=single-gate '*) ;;

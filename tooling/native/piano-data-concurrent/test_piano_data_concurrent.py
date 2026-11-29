@@ -77,6 +77,17 @@ def run(mode='0', io='mode=single-gate depth=1 inflight_max=1 waits=0', state='2
 rc, out, st, calls, m = run()
 check(rc == 0 and m == '1' and 'switched: machdep.piano_data_concurrent=1 (store state 2, mode=concurrent depth=8)' in out, 'state 2 on the direct store: switched to 1')
 check(out.count('\n') == 1 and st.strip() == out.split('piano-data-concurrent: ', 1)[1].strip(), 'one console line, the same text in the status file')
+# The kernel appended fields after store_state on 2026-11-29 (ufs-slots): the field is matched wherever it sits.
+TAIL = ' stages=31 open=31 small_waits=0 reserved_takes=0 ufs_irq=1 split_sets=0/0 large_publishes=0'
+rc, out, st, calls, m = run(io='mode=single-gate depth=1 inflight_max=1 waits=0 store_state=2' + TAIL, state=None)
+check(rc == 0 and m == '1' and 'switched: machdep.piano_data_concurrent=1 (store state 2, mode=concurrent depth=8)' in out,
+      'store_state=2 followed by more fields: switched')
+rc, out, st, calls, m = run(io='mode=single-gate depth=1 inflight_max=1 waits=0 ram=0 state=2 store_state=5' + TAIL, state=None)
+check(m == '0' and 'sysctl -w' not in calls and 'store state 5 (not 2' in out, 'persist state=2 is not store_state; store_state=5 followed by fields: nothing switched')
+rc, out, st, calls, m = run(io='mode=single-gate depth=1 inflight_max=1 waits=0 state=2' + TAIL, state=None)
+check(m == '0' and 'sysctl -w' not in calls and 'store state unread' in out, 'no store_state field (only persist state=2): nothing switched')
+rc, out, st, calls, m = run(io='mode=single-gate depth=1 inflight_max=1 waits=0 old_store_state=2', state=None)
+check(m == '0' and 'sysctl -w' not in calls and 'store state unread' in out, 'a longer field name ending in store_state=2 does not match')
 rc, out, st, calls, m = run(mounted='4', mode_after='4')
 check(m == '1' and calls.count('sleep 2') == 4 and 'after 8 s' in out, 'late publication and mount: waited, then switched')
 rc, out, st, calls, m = run(unmount_after='1')
