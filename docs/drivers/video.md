@@ -227,7 +227,8 @@ collapsed, votes dropped; on = nothing until the next session.
 | `piano-video-enc-frames=N` | 10 | E1 frame count (2–120) |
 | `piano-video-enc-kbps=K` | 2000 | E1 variable bitrate in kbit/s (100–40000) |
 | `piano-video-mmcx-floor=VLVL` | 0x140 | the MMCX vote is never below this and never lowered under it (NOM_L1: the boot display's need, §12.1); 0 only once a native display votes its own |
-| later: `piano-video-codecs=MASK`, `piano-video-direct` | 3 (H.264, HEVC), 0 | which codecs `decs` offers (4 = VP9); decode into IOSurfaces |
+| `piano-video-codecs=MASK` | 0 | the EXTRA fourccs the VT host offers as stubs: bit0 `vp09`, bit1 `av01`. An offered fourcc's codec query (`,cod` in `dcap` and `+dec`) is answered as supported and its `dsta` is logged once (`vid-vp9: dsta request for …`) and refused with the unsupported-format status, so VideoToolbox takes its software decoder; no Iris/HFI VP9/AV1 session exists yet. `decs` still advertises only avc1 (+hvc1 non-WebKit). Who asks: `machdep.piano_video_vt_state` (`vp09-asked`, `av01-asked`) |
+| `piano-video-direct=MODE` | 0 | decode into IOSurfaces the VPU writes directly (1/2: the cache-sync policy); live `machdep.piano_video_direct` |
 | `piano-video-vt-park=MS` (live `machdep.piano_video_vt_park`) | 500 (code default since combined13; 0 = off) | a started VideoToolbox decoder idle for MS ms is parked (its worker stops, the native lease goes back) when the same client creates another decoder, instead of that decoder being refused; the ESP carries no argument for it. State: `machdep.piano_video_vt_state` |
 | `piano-video-au-4m=1` | 0 | raise the one-access-unit bound from 1 MiB to 4 MiB (G16, AVC-4K.md §1.7): the AVC/HEVC AU walk and the eight software staging buffers take the larger size; the PV message bound is already 4 MiB, so a whole AU above 1 MiB arrives in one message. Boot-latched (a session's staging and its free agree). State: `machdep.piano_video_vt_state` |
 
