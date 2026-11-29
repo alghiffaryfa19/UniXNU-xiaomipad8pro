@@ -20,6 +20,8 @@
 //                  bool stray();                     an entry with nothing to deassert; true once the line has been disabled
 //   waiter side    bool canBlock(); uint64_t spinTicks(); uint64_t micros(uint64_t ticks); void spin();
 //                  bool block(unsigned entry, uint32_t seen, uint32_t us);   true: the entry's completion count is not `seen`
+//                  void nap(unsigned entry, uint32_t seen, uint64_t ticks);   auto's lead: block on a precise timer of `ticks`
+//                                                                             (also ended by the entry's announce)
 //                  bool finished(unsigned entry);    the entry's doorbell bit is clear and its completion status is written
 #pragma once
 #include <stdint.h>
@@ -33,17 +35,22 @@ static constexpr uint32_t kUfsIrqNapMinUs = 1000, kUfsIrqNapMaxUs = 8000;
 // This many timeouts in a row that found a finished command the handler never announced, with no announced wake between them:
 // the line does not deliver. The mode goes off (IE = 0) and every wait polls as without the switch.
 static constexpr uint32_t kUfsIrqMissLimit = 8;
-// UniXNU-piano 2026-11-29 (ufs-slots): native-ufs-irq-spin=auto. A wait spins (polls between two reads of its doorbell bit) only for a
-// small command (at most kUfsIrqSmallBytes), only while the measured hand-off from the handler's announce to the waiter running
-// (wakeEwma) is longer than the measured device time of a small command (smallEwma), for up to twice that device time and never more
-// than the core's autoCapTicks, and only while fewer than kUfsIrqSpinners waits spin at once; every other wait sleeps at once. One small
-// wait in kUfsIrqSampleEvery sleeps anyway, so the hand-off keeps being measured while the policy spins. Both averages move by 1/8 of
-// each sample taken from a wait that slept and was announced (the announce's stamp: device time = stamp - wait start, hand-off =
-// running - stamp); with nothing measured yet every wait sleeps.
+// UniXNU-piano 2026-11-29 (ufs-qos, replacing ufs-slots' first rule): native-ufs-irq-spin=auto. A small command (at most
+// UfsIrqCore::autoBytes, default 16 KiB) spins (polls between two reads of its doorbell bit) up to its expected service time and then
+// sleeps; nothing else spins. Expected service time: the average (1/8 per sample) of the waits of small commands, from the wait's start
+// to the poll that found the command complete (ufsIrqObserve, every small wait), plus a quarter and a margin, at most autoCapTicks;
+// before the first sample autoInitTicks. Only while at most autoInflight commands are in flight (at QD8 the cores are better spent: the
+// tablet's 11-29 bench: sleeping 74282 IOPS at 4.1 cores against spinning 70840 at 6.3) and fewer than kUfsIrqSpinners waits spin.
+// autoLeadTicks > 0: the wait first naps on a precise timer (also ended by the interrupt) until `lead` before its expected completion,
+// then spins: the latency of the spin, the CPU of a sleep for most of the wait.
+// The first rule (spin while the measured hand-off was longer than the measured device time) never spun on the tablet: the hand-off
+// measured from the handler's announce misses the cost that matters (the interrupt's own delivery to a vCPU in WFI and the idle exit).
 static constexpr uint32_t kUfsIrqSmallBytes = 16384;
 static constexpr uint32_t kUfsIrqSpinners = 2;
-static constexpr uint32_t kUfsIrqSampleEvery = 16;
-static constexpr uint32_t kUfsIrqAutoSpinMaxUs = 100;
+static constexpr uint32_t kUfsIrqAutoSpinMaxUs = 150;     // cap of the spin
+static constexpr uint32_t kUfsIrqAutoInitUs = 80;         // spin before the first sample
+static constexpr uint32_t kUfsIrqAutoMarginUs = 8;        // added to expected * 5/4
+static constexpr uint32_t kUfsIrqAutoInflight = 2;
 
 enum : uint32_t {
   kUfsIrqNever = 0,     // not requested, or the attach or its proof was refused: nothing was changed
@@ -66,8 +73,9 @@ struct UfsIrqStats {
   uint64_t wakeTicks, wakeMaxTicks;   // from the handler's announce to the waiter running again
   // UniXNU-piano 2026-11-29 (ufs-slots)
   uint64_t spinTicks;                 // time in the spins of the waits that spun with the mode on (the budget, or auto's choice)
-  uint64_t autoSpins, autoSleeps;     // auto: polls spun by its choice / small waits it sent to sleep at once
+  uint64_t autoSpins, autoSleeps;     // auto: polls spun by its choice / small waits that slept (past the budget or not eligible)
   uint64_t autoCapped;                // auto: polls that would have spun, but kUfsIrqSpinners waits were spinning: slept instead
+  uint64_t autoNaps, autoDeep;        // auto with a lead: naps taken; small waits not spun because more than autoInflight were in flight
 };
 
 struct UfsIrqCore {
@@ -79,8 +87,10 @@ struct UfsIrqCore {
   UfsIrqStats stats;
   // UniXNU-piano 2026-11-29 (ufs-slots): native-ufs-irq-spin=auto (the averages are kept in every mode: the counters show them).
   bool autoSpin;
-  uint64_t autoCapTicks;              // kUfsIrqAutoSpinMaxUs in the port's ticks (set with autoSpin)
-  uint64_t wakeEwma, smallEwma;       // ticks
+  uint64_t autoCapTicks;              // the spin's cap in the port's ticks (kUfsIrqAutoSpinMaxUs; set with autoSpin)
+  uint64_t autoInitTicks, autoMarginTicks, autoLeadTicks;   // in ticks; lead 0: spin from the start
+  uint32_t autoBytes, autoInflight;   // the small commands; the most in flight for a spin
+  uint64_t wakeEwma, smallEwma;       // ticks: the hand-off after an announce; a small command's service time (ufsIrqObserve)
   uint32_t spinning;                  // waits inside a spin now
 };
 
@@ -184,24 +194,38 @@ static inline void ufsIrqAverage (uint64_t &average, uint64_t sample)
   __atomic_store_n (&average, next ? next : 1, __ATOMIC_RELAXED);
 }
 
-// native-ufs-irq-spin=auto: the spin budget of one wait (0: sleep at once). `started` picks the sampled waits (a hash of the wait's
-// start time, so a wait keeps its choice across its polls).
-static inline uint64_t ufsIrqAutoBudget (const UfsIrqCore &c, uint32_t bytes, uint64_t started)
+// native-ufs-irq-spin=auto: the spin budget of one wait (0: sleep at once) and its expected service time (*expected, ticks).
+static inline uint64_t ufsIrqAutoBudget (const UfsIrqCore &c, uint32_t bytes, uint32_t inflight, uint64_t *expected)
 {
-  if (!bytes || bytes > kUfsIrqSmallBytes) return 0;
-  const uint64_t wake = __atomic_load_n (&c.wakeEwma, __ATOMIC_RELAXED), small = __atomic_load_n (&c.smallEwma, __ATOMIC_RELAXED);
-  if (!wake || !small || wake <= small) return 0;
-  if (((started * 0x9E3779B97F4A7C15ULL) >> 32) % kUfsIrqSampleEvery == 0) return 0;
-  return 2 * small < c.autoCapTicks ? 2 * small : c.autoCapTicks;
+  *expected = 0;
+  const uint32_t small = __atomic_load_n (&c.autoBytes, __ATOMIC_RELAXED);
+  if (!bytes || bytes > (small ? small : kUfsIrqSmallBytes)) return 0;
+  if (inflight > __atomic_load_n (&c.autoInflight, __ATOMIC_RELAXED)) return 0;
+  const uint64_t seen = __atomic_load_n (&c.smallEwma, __ATOMIC_RELAXED);
+  const uint64_t service = seen ? seen : c.autoInitTicks;
+  *expected = service;
+  const uint64_t budget = service + service / 4 + c.autoMarginTicks;
+  return budget < c.autoCapTicks ? budget : c.autoCapTicks;
+}
+
+// A finished wait (any mode): a small command's service time, from the wait's start to the poll that found it complete. A wait that
+// slept on the interrupt ends late by the hand-off, so its sample is clipped to the cap: it can raise the budget only up to it.
+static inline void ufsIrqObserve (UfsIrqCore &c, uint32_t bytes, uint64_t waited, uint64_t slept)
+{
+  const uint32_t small = __atomic_load_n (&c.autoBytes, __ATOMIC_RELAXED);
+  if (!bytes || bytes > (small ? small : kUfsIrqSmallBytes) || !waited) return;
+  if (slept && c.autoCapTicks && waited > c.autoCapTicks) waited = c.autoCapTicks;
+  ufsIrqAverage (c.smallEwma, waited);
 }
 
 // Between two polls of the command in `entry` (`seen`: the entry's completion count read before the doorbell was polled; `started`:
 // when its wait began). Off, inside the spin budget, or a caller that cannot block: the port's spin, as without the switch.
 // UniXNU-piano 2026-11-29 (ufs-slots): `bytes` (the command's data size, 0 unknown) for native-ufs-irq-spin=auto, and *slept (when
 // given) adds the time this call slept.
+// ufs-qos: `inflight` (the commands in flight now, the waiter's included) for auto's rule.
 template <class Port>
 static void ufsIrqWait (Port &port, UfsIrqCore &c, unsigned entry, uint32_t seen, uint64_t started, uint32_t bytes = 0,
-                        uint64_t *slept = nullptr)
+                        uint64_t *slept = nullptr, uint32_t inflight = 1)
 {
   if (!ufsIrqOn (c)) { port.spin (); return; }
   const uint64_t before = port.now ();
@@ -211,7 +235,23 @@ static void ufsIrqWait (Port &port, UfsIrqCore &c, unsigned entry, uint32_t seen
     return;
   }
   const bool adaptive = __atomic_load_n (&c.autoSpin, __ATOMIC_RELAXED);
-  const uint64_t budget = adaptive ? ufsIrqAutoBudget (c, bytes, started) : port.spinTicks ();
+  uint64_t expected = 0;
+  const uint64_t budget = adaptive ? ufsIrqAutoBudget (c, bytes, inflight, &expected) : port.spinTicks ();
+  if (adaptive && budget) {
+    // The lead: nap on a precise timer until `lead` before the expected completion (the interrupt ends it too), then spin.
+    const uint64_t lead = __atomic_load_n (&c.autoLeadTicks, __ATOMIC_RELAXED);
+    if (lead && expected > lead + (before - started) + c.autoMarginTicks / 2) {
+      const uint64_t napTicks = expected - lead - (before - started);
+      ufsIrqBump (c.stats.autoNaps);
+      port.nap (entry, seen, napTicks);
+      const uint64_t after = port.now ();
+      ufsIrqBump (c.stats.sleptTicks, after - before);
+      if (slept) *slept += after - before;
+      return;
+    }
+  } else if (adaptive && bytes && bytes <= (c.autoBytes ? c.autoBytes : kUfsIrqSmallBytes) && inflight > c.autoInflight) {
+    ufsIrqBump (c.stats.autoDeep);
+  }
   if (before - started < budget) {
     if (!adaptive || __atomic_add_fetch (&c.spinning, 1U, __ATOMIC_ACQ_REL) <= kUfsIrqSpinners) {
       if (adaptive) ufsIrqBump (c.stats.autoSpins);
@@ -223,7 +263,7 @@ static void ufsIrqWait (Port &port, UfsIrqCore &c, unsigned entry, uint32_t seen
     }
     __atomic_sub_fetch (&c.spinning, 1U, __ATOMIC_ACQ_REL);
     ufsIrqBump (c.stats.autoCapped);
-  } else if (adaptive && bytes && bytes <= kUfsIrqSmallBytes && !budget) {
+  } else if (adaptive && bytes && bytes <= (c.autoBytes ? c.autoBytes : kUfsIrqSmallBytes)) {
     ufsIrqBump (c.stats.autoSleeps);
   }
   uint64_t us = port.micros (before - started) / 2;
@@ -245,7 +285,6 @@ static void ufsIrqWait (Port &port, UfsIrqCore &c, unsigned entry, uint32_t seen
       uint64_t max = ufsIrqRead (c.stats.wakeMaxTicks);
       while (late > max && !__atomic_compare_exchange_n (&c.stats.wakeMaxTicks, &max, late, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
       ufsIrqAverage (c.wakeEwma, late);
-      if (bytes && bytes <= kUfsIrqSmallBytes && stamp >= started) ufsIrqAverage (c.smallEwma, stamp - started);
     }
     return;
   }
@@ -284,7 +323,8 @@ static int ufsIrqFormat (const UfsIrqCore &c, char *line, size_t size, uint32_t 
                    "per_irq_x1000=%llu hist0=%llu hist1=%llu hist2=%llu hist3_4=%llu hist5_8=%llu hist9=%llu "
                    "polls=%llu sleeps=%llu slept_us=%llu woke_irq=%llu woke_timeout=%llu misses=%llu fallbacks=%llu "
                    "wake_us=%llu wake_mean_us=%llu wake_max_us=%llu line_count=%llu line_strays=%llu "
-                   "auto=%u spun_us=%llu wake_ewma_us=%llu small_ewma_us=%llu auto_spin_polls=%llu auto_sleeps=%llu auto_capped=%llu",
+                   "auto=%u spun_us=%llu wake_ewma_us=%llu small_ewma_us=%llu auto_spin_polls=%llu auto_sleeps=%llu auto_capped=%llu "
+                   "auto_bytes=%u auto_inflight=%u auto_lead_us=%llu auto_naps=%llu auto_deep=%llu",
                    ufsIrqStateName (ufsIrqState (c)), ufsIrqOn (c) ? 1U : 0U, spinUs, (unsigned long long) entries,
                    (unsigned long long) ufsIrqRead (s.acks), (unsigned long long) ufsIrqRead (s.strays),
                    (unsigned long long) ufsIrqRead (s.fatal), (unsigned long long) completions,
@@ -303,5 +343,7 @@ static int ufsIrqFormat (const UfsIrqCore &c, char *line, size_t size, uint32_t 
                    (unsigned long long) micros (__atomic_load_n (&c.wakeEwma, __ATOMIC_RELAXED)),
                    (unsigned long long) micros (__atomic_load_n (&c.smallEwma, __ATOMIC_RELAXED)),
                    (unsigned long long) ufsIrqRead (s.autoSpins), (unsigned long long) ufsIrqRead (s.autoSleeps),
-                   (unsigned long long) ufsIrqRead (s.autoCapped));
+                   (unsigned long long) ufsIrqRead (s.autoCapped), c.autoBytes, c.autoInflight,
+                   (unsigned long long) micros (__atomic_load_n (&c.autoLeadTicks, __ATOMIC_RELAXED)),
+                   (unsigned long long) ufsIrqRead (s.autoNaps), (unsigned long long) ufsIrqRead (s.autoDeep));
 }

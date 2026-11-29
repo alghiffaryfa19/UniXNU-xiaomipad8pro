@@ -80,6 +80,12 @@ struct Port {
     return w.waitCv.wait_for (hold, std::chrono::microseconds (uint64_t (us) * w.timeoutScale),
                               [&] { return __atomic_load_n (&w.gen[entry], __ATOMIC_ACQUIRE) != seen; });
   }
+  // auto's lead nap (ticks are ns here); ended early by the entry's announce.
+  void nap (unsigned entry, uint32_t seen, uint64_t ticks)
+  {
+    std::unique_lock<std::mutex> hold (w.waitLock);
+    w.waitCv.wait_for (hold, std::chrono::nanoseconds (ticks), [&] { return __atomic_load_n (&w.gen[entry], __ATOMIC_ACQUIRE) != seen; });
+  }
 };
 
 // The old handler order for the negative control: the doorbell register before the outstanding mask.

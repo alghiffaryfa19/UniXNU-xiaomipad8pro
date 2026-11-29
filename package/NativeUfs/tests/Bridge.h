@@ -75,6 +75,14 @@ static bool hostIrqIssue (uint32_t) { return false; }
 static void hostIrqQuiesce (bool) {}
 static void hostWaitCompletion (unsigned, uint32_t, uint64_t, uint32_t, uint64_t *) { IODelay (2); }
 #endif
+#ifdef UFS_TEST_WAIT_PORT
+// a test of the wait hooks defines them (ufs-qos: CpuQos.h, ufsIrqObserve)
+static void hostWaitBegin ();
+static void hostWaitEnd (uint32_t bytes, uint64_t waited, uint64_t slept);
+#else
+static void hostWaitBegin () {}
+static void hostWaitEnd (uint32_t, uint64_t, uint64_t) {}
+#endif
 // Map a test stage when requested. The default tests still use the slot bounce area.
 static const void *gTestDmaStage;
 static uint64_t hostDmaAddress (const void *p)

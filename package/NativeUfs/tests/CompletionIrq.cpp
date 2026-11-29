@@ -5,6 +5,7 @@
 // late, duplicated, a storm). The waiter's sleep is the model's time passing until the handler announces the entry or the timeout.
 // Single-threaded and deterministic; CompletionIrqRace.cpp runs the same handler and wait policy with real threads.
 #define UFS_TEST_IRQ_PORT 1
+#define UFS_TEST_WAIT_PORT 1
 #include "UfsModel.h"
 #include "../CompletionIrq.h"
 
@@ -21,7 +22,7 @@ struct Sim {
   bool canBlock = true;
   uint64_t fatalAt = 0;         // the controller reports a fatal status at this time
   std::function<void ()> beforeDoorbell;   // runs when the doorbell is written, before the controller sees it
-  unsigned services = 0, blocks = 0, spins = 0, strays = 0, strayLimit = 1000;
+  unsigned services = 0, blocks = 0, spins = 0, strays = 0, strayLimit = 1000, naps = 0;
   bool lineDisabled = false, inService = false;
   std::vector<unsigned> announced;          // entries in the order the handler announced them
   std::vector<uint32_t> enables;            // every IE write
@@ -50,6 +51,13 @@ struct TestIrqPort {
   bool finished (unsigned entry)
   {
     return !(reg (0x58) & (1U << entry)) && (m.device[ufsSlotUtrdOffset (entry / 2) + 8] & 0xff) != 15;
+  }
+  // auto's lead nap: the model's time passes until the entry is announced or the nap ends.
+  void nap (unsigned entry, uint32_t seen, uint64_t ticks)
+  {
+    ++sim.naps;
+    const unsigned slot = unsigned (gEntrySlot[entry]);
+    for (uint64_t waited = 0; waited < ticks && gSlotGen[slot] == seen; ++waited) IODelay (1);
   }
   bool block (unsigned entry, uint32_t seen, uint32_t us)
   {
@@ -81,8 +89,36 @@ static void hostIrqQuiesce (bool quiesce)
 static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started, uint32_t bytes, uint64_t *slept)
 {
   TestIrqPort port = { started };
-  ufsIrqWait (port, gIrq, gSlotGeom[slot].entry, seen, started, bytes, slept);
+  ufsIrqWait (port, gIrq, gSlotGeom[slot].entry, seen, started, bytes, slept, unsigned (__builtin_popcount (gOutstanding)));
 }
+
+// ufs-qos: the wait hooks with CpuQos.h against a model of the kernel's latency hold and a timer in model time.
+#include "../CpuQos.h"
+struct QosModel {
+  int held = -1;                      // the kernel's slot
+  unsigned holds = 0, releases = 0, arms = 0;
+  uint64_t due = 0;                   // the armed timer's deadline (0: none)
+  bool wanted = true;
+  std::vector<uint32_t> limits;       // every hold's limit
+};
+static QosModel qm;
+static UfsQos gQos;
+struct TestQosPort {
+  uint64_t now () { return m.now; }
+  uint64_t ticks (uint32_t us) { return us; }
+  int hold (uint32_t us) { assert (qm.held < 0); qm.limits.push_back (us); ++qm.holds; return qm.held = 3; }
+  void release (int h) { assert (h == qm.held); qm.held = -1; ++qm.releases; }
+  bool wanted () { return qm.wanted; }
+  void arm (uint64_t delay) { ++qm.arms; qm.due = m.now + delay; }
+  void lock () {}
+  void unlock () {}
+};
+static void qosTick ()   // the timer fires when due
+{
+  if (qm.due && m.now >= qm.due) { qm.due = 0; TestQosPort port; ufsQosTimer (port, gQos); }
+}
+static void hostWaitBegin () { TestQosPort port; ufsQosBegin (port, gQos); }
+static void hostWaitEnd (uint32_t bytes, uint64_t waited, uint64_t slept) { TestQosPort port; ufsQosEnd (port, gQos); ufsIrqObserve (gIrq, bytes, waited, slept); }
 
 static bool entryAnnounces (unsigned entry)
 {
@@ -150,6 +186,8 @@ static void start (bool arm, Fault fault = Fault::None)
   callback = simIo;
   sim = Sim {};
   gIrq = UfsIrqCore {};
+  gQos = UfsQos {};
+  qm = QosModel {};
   for (unsigned s = 0; s < kSlots; ++s) gSlotGen[s] = 0;
   if (arm) {
     gIrq.armed = gIrq.wanted = true;
@@ -515,65 +553,133 @@ static void waitAccounting ()
   puts ("PASS: wait accounting: polled time without the switch, slept time with it at budget 0, polled time inside a spin budget");
 }
 
-// native-ufs-irq-spin=auto (CompletionIrq.h ufsIrqAutoBudget): spin only for small commands, only while the hand-off is slower than
-// the device, at most kUfsIrqSpinners at once, one small wait in 16 sleeps to keep measuring; nothing measured: sleep.
+// native-ufs-irq-spin=auto (ufs-qos rule, CompletionIrq.h ufsIrqAutoBudget): a small command spins up to its expected service time
+// (5/4 of the measured average plus a margin, capped) and then sleeps; large commands, waits with more than autoInflight commands in
+// flight and waits past the spinner cap sleep at once; with a lead the wait naps on a precise timer first.
 static void autoSpin ()
 {
   std::vector<uint8_t> buffer (131072);
-  auto arm = [] (uint64_t wake, uint64_t small) {
+  auto arm = [] (uint64_t service, uint64_t latency) {
     start (true);
-    sim.latency = [] (unsigned) { return 300; };
+    sim.latency = [latency] (unsigned) { return latency; };
     gIrq.autoSpin = true;
-    gIrq.autoCapTicks = 1000;
-    gIrq.wakeEwma = wake;
-    gIrq.smallEwma = small;
+    gIrq.autoCapTicks = 150; gIrq.autoInitTicks = 80; gIrq.autoMarginTicks = 8;
+    gIrq.autoBytes = 16384; gIrq.autoInflight = 2;
+    gIrq.smallEwma = service;
   };
-  // The budget itself: unknown and large commands never spin; capped at 2 x the device time and at autoCapTicks; 1 in 16 sampled.
-  arm (500, 300);
-  assert (ufsIrqAutoBudget (gIrq, 0, 7) == 0 && ufsIrqAutoBudget (gIrq, 32768, 7) == 0);
-  unsigned sampled = 0;
-  uint64_t budget = 0;
-  for (uint64_t t = 1; t <= 16000; ++t) { const uint64_t b = ufsIrqAutoBudget (gIrq, 4096, t); if (!b) ++sampled; else budget = b; }
-  assert (sampled > 800 && sampled < 1200 && budget == 600);
-  gIrq.smallEwma = 700;
-  assert (ufsIrqAutoBudget (gIrq, 4096, 3) == 0 || ufsIrqAutoBudget (gIrq, 4096, 3) == 1000);
-  gIrq.wakeEwma = 0;
-  assert (ufsIrqAutoBudget (gIrq, 4096, 3) == 0);
-  // Nothing measured yet: a small read sleeps, and that sleep measures both averages (device 300, hand-off a few ticks).
-  arm (0, 0);
-  assert (hostRead4k (0, 9, 1, buffer.data ()) == 0 && sim.blocks == 1 && sim.spins == 0);
-  assert (gIrq.smallEwma >= 290 && gIrq.smallEwma <= 310 && gIrq.wakeEwma >= 1 && gIrq.wakeEwma <= 10);
-  // The hand-off faster than the device (the model's): small reads keep sleeping.
-  for (unsigned k = 0; k < 8; ++k) assert (hostRead4k (0, 9 + k, 1, buffer.data ()) == 0);
-  assert (sim.spins == 0 && sim.blocks == 9 && gIrq.stats.autoSleeps >= 9);
-  // The hand-off slower than the device: small reads spin (no sleep) unless sampled; a 128 KiB read sleeps at once.
-  unsigned spun = 0, slept = 0;
+  // The budget itself.
+  arm (0, 40);
+  uint64_t expected = 0;
+  assert (ufsIrqAutoBudget (gIrq, 4096, 1, &expected) == 108 && expected == 80);          // nothing measured: 80 * 5/4 + 8
+  gIrq.smallEwma = 40;
+  assert (ufsIrqAutoBudget (gIrq, 4096, 2, &expected) == 58 && expected == 40);
+  gIrq.smallEwma = 200;
+  assert (ufsIrqAutoBudget (gIrq, 16384, 1, &expected) == 150);                           // capped
+  assert (ufsIrqAutoBudget (gIrq, 16385, 1, &expected) == 0 && ufsIrqAutoBudget (gIrq, 0, 1, &expected) == 0);
+  assert (ufsIrqAutoBudget (gIrq, 4096, 3, &expected) == 0);                              // more than autoInflight in flight
+  // A 4 KiB read of 40 us with its service time known spins to its completion: no sleep; the sample keeps the average near 40.
+  unsigned spun = 0;
   for (unsigned k = 0; k < 64; ++k) {
-    arm (500, 300);
+    arm (40, 40);
     assert (hostRead4k (0, 40 + k, 1, buffer.data ()) == 0);
-    if (sim.blocks) ++slept; else if (sim.spins) ++spun;
+    if (!sim.blocks && sim.spins) ++spun;
+    assert (gIrq.smallEwma >= 38 && gIrq.smallEwma <= 50);
   }
-  assert (spun >= 48 && spun + slept == 64);
-  arm (500, 300);
+  assert (spun == 64);
+  // Nothing measured yet: the first read spins up to the initial budget; its sample (40) is the average from then on.
+  arm (0, 40);
+  assert (hostRead4k (0, 9, 1, buffer.data ()) == 0);
+  assert (sim.blocks == 0 && sim.spins > 0 && gIrq.smallEwma >= 30 && gIrq.smallEwma <= 50);
+  // A read slower than its budget: spins to the budget, then sleeps; its sample is clipped to the cap.
+  arm (40, 300);
+  assert (hostRead4k (0, 10, 1, buffer.data ()) == 0 && sim.blocks == 1 && sim.spins > 10);
+  assert (gIrq.smallEwma > 40 && gIrq.smallEwma <= 40 + (150 - 40) / 8 + 1 && gIrq.stats.autoSleeps >= 1);
+  // A 128 KiB read sleeps at once.
+  arm (40, 300);
   assert (hostRead4k (0, 200, 32, buffer.data ()) == 0 && sim.blocks == 1 && sim.spins == 0);
+  // Three commands in flight (two TEST UNIT READYs pending on other slots): the small read sleeps (auto_deep), nothing spins.
+  arm (40, 40);
+  {
+    uint8_t tur[6] = {};
+    uint64_t deadline[2];
+    uint32_t scsi[2];
+    for (unsigned k = 0; k < 2; ++k) assert (hostScsiIssue (ufsSlot (10 + k), 0, tur, 6, 0, 0, 200000, &deadline[k], &scsi[k]) == 0);
+    bool pooled;
+    const UfsSlot slot = hostSlotTake (&pooled);
+    uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, 77, 0, 0, 1, 0 };
+    uint32_t status = 0;
+    assert (hostScsiDir (slot, 0, cdb, 10, 2, 4096, 200000, &status) == 0 && sim.spins == 0 && sim.blocks == 1);
+    hostSlotGive (slot, pooled);
+    assert (gIrq.stats.autoDeep >= 1);
+    for (unsigned k = 0; k < 2; ++k) assert (hostScsiAwait (ufsSlot (10 + k), 0, 0, 0, deadline[k], &scsi[k]) == 0);
+  }
   // Two waits already spinning: a third sleeps instead (counted), and the spinner count is back where it was.
-  arm (500, 300);
+  arm (40, 40);
   gIrq.spinning = kUfsIrqSpinners;
   assert (hostRead4k (0, 300, 1, buffer.data ()) == 0 && sim.spins == 0 && sim.blocks == 1);
   assert (gIrq.stats.autoCapped >= 1 && gIrq.spinning == kUfsIrqSpinners);
+  // The lead: with 100 expected and a lead of 20 the wait naps once to about 80, then spins the rest: few polls, no sleep.
+  arm (100, 100);
+  gIrq.autoLeadTicks = 20;
+  assert (hostRead4k (0, 301, 1, buffer.data ()) == 0 && sim.naps == 1 && sim.blocks == 0 && sim.spins > 0 && sim.spins < 20);
+  assert (gIrq.stats.autoNaps == 1);
+  // A completion inside the nap ends it at once (the announce): no extra wait.
+  arm (100, 30);
+  gIrq.autoLeadTicks = 20;
+  const uint64_t t0 = m.now;
+  assert (hostRead4k (0, 302, 1, buffer.data ()) == 0 && sim.naps == 1 && sim.blocks == 0 && m.now - t0 < 60);
   // The mode off (lost interrupts, or never proven): every wait polls, whatever auto says.
-  arm (500, 300);
+  arm (40, 300);
   gIrq.lost = true;
   { TestIrqPort port = { 0 }; assert (!ufsIrqApply (port, gIrq)); }
-  assert (hostRead4k (0, 301, 1, buffer.data ()) == 0 && sim.blocks == 0 && sim.spins > 80 && gIrq.stats.sleeps == 0);
-  // The counters' line names the mode and the averages.
-  arm (500, 300);
+  assert (hostRead4k (0, 303, 1, buffer.data ()) == 0 && sim.blocks == 0 && sim.spins > 80 && gIrq.stats.sleeps == 0);
+  // The counters' line names the mode, the average and the knobs.
+  arm (40, 40);
   char line[1024];
   ufsIrqFormat (gIrq, line, sizeof (line), 0, 0, 0, [] (uint64_t ticks) { return ticks; });
-  assert (std::string (line).find (" auto=1 spun_us=0 wake_ewma_us=500 small_ewma_us=300 ") != std::string::npos);
-  printf ("PASS: native-ufs-irq-spin=auto: unknown or large commands sleep, the averages from the first sleep, sleep while the hand-off "
-          "is faster than the device, spin otherwise (%u of 64 small reads spun, %u sampled), at most %u spinners, polling with the "
-          "mode off\n", spun, slept, kUfsIrqSpinners);
+  assert (std::string (line).find (" auto=1 ") != std::string::npos && std::string (line).find (" small_ewma_us=40 ") != std::string::npos);
+  assert (std::string (line).find (" auto_bytes=16384 auto_inflight=2 auto_lead_us=0 ") != std::string::npos);
+  printf ("PASS: native-ufs-irq-spin=auto: a 4 KiB read spins to its measured service time (64 of 64 without a sleep), a slower one "
+          "spins to its budget then sleeps (sample clipped), 128 KiB and QD>2 sleep at once, at most %u spinners, the lead naps then "
+          "spins, polling with the mode off\n", kUfsIrqSpinners);
+}
+
+// The CPU latency hold (CpuQos.h) through the wait hooks: off by default; taken at the first wait, kept while waits come within the
+// linger, released by the timer after it, not taken while the waits cannot sleep, released at once by the switch and a sleep.
+static void cpuQos ()
+{
+  start (true);
+  sim.latency = [] (unsigned) { return 50; };
+  assert (hostNop () == 0 && qm.holds == 0);                                       // limit 0: off
+  start (true);
+  sim.latency = [] (unsigned) { return 50; };
+  gQos.limitUs = 44;
+  assert (hostNop () == 0 && qm.holds == 1 && qm.limits[0] == 44 && qm.held >= 0 && gQos.waits == 0 && qm.due);
+  for (unsigned k = 0; k < 20; ++k) { assert (hostNop () == 0); m.now += 2000; qosTick (); }   // every 2 ms: kept
+  assert (qm.holds == 1 && qm.releases == 0 && qm.held >= 0);
+  m.now += 10000; qosTick ();                                                       // 10 ms without a wait: released
+  assert (qm.releases == 1 && qm.held < 0 && !qm.due && gQos.releases == 1);
+  assert (hostNop () == 0 && qm.holds == 2);                                        // taken again by the next wait
+  // A timer that finds a wait in progress keeps the hold (the next end re-arms).
+  gQos.waits = 1; m.now += 20000; qosTick (); assert (qm.held >= 0); gQos.waits = 0;
+  // The waits cannot sleep (polling): not taken.
+  start (true);
+  sim.latency = [] (unsigned) { return 50; };
+  gQos.limitUs = 44; qm.wanted = false;
+  assert (hostNop () == 0 && qm.holds == 0);
+  // The switch: off releases at once; on again takes it at the next wait. A system sleep releases it.
+  start (true);
+  sim.latency = [] (unsigned) { return 50; };
+  gQos.limitUs = 44;
+  assert (hostNop () == 0 && qm.held >= 0);
+  { TestQosPort port; ufsQosSet (port, gQos, 0, 0); }
+  assert (qm.held < 0 && hostNop () == 0 && qm.holds == 1);
+  { TestQosPort port; ufsQosSet (port, gQos, 60, 5000); }
+  assert (hostNop () == 0 && qm.holds == 2 && qm.limits[1] == 60 && gQos.lingerUs == 5000);
+  { TestQosPort port; ufsQosQuiesce (port, gQos); }
+  assert (qm.held < 0 && qm.releases == 2);
+  puts ("PASS: CPU latency hold: off by default, taken at the first wait, kept within the linger, released 10 ms after the last wait, "
+        "not taken while waits poll, switched off and on live, released by a system sleep");
 }
 
 int main ()
@@ -589,5 +695,6 @@ int main ()
   counters ();
   waitAccounting ();
   autoSpin ();
+  cpuQos ();
   return 0;
 }

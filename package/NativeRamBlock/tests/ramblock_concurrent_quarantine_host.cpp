@@ -86,6 +86,8 @@ bool hostInterruptMode() { return false; }
 bool hostIrqIssue(uint32_t) { return false; }   // native-ufs-irq off: the polling port
 unsigned hostCompletionCount(unsigned) { return 0; }
 void hostWaitCompletion(unsigned, unsigned, uint64_t, uint32_t, uint64_t *) { IODelay(2); }
+void hostWaitBegin() {}
+void hostWaitEnd(uint32_t, uint64_t, uint64_t) {}
 uint64_t hostPerfNow() { return 0; }
 void hostPerfSpan(unsigned, uint64_t, uint64_t) {}
 void hostPerfDepth(int) {}

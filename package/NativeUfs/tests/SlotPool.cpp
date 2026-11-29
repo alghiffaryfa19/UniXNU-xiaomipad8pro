@@ -62,6 +62,8 @@ bool hostInterruptMode () { return false; }
 bool hostIrqIssue (uint32_t) { return false; }
 unsigned hostCompletionCount (unsigned) { return 0; }
 void hostWaitCompletion (unsigned, unsigned, uint64_t, uint32_t, uint64_t *) {}
+void hostWaitBegin () {}
+void hostWaitEnd (uint32_t, uint64_t, uint64_t) {}
 uint64_t hostPerfNow () { return 0; }
 void hostPerfSpan (unsigned, uint64_t, uint64_t) {}
 void hostPerfDepth (int) {}
