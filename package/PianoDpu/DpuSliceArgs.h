@@ -2,6 +2,7 @@
 // Boot options for the writing slices. The caller supplies the boot-argument readers.
 #pragma once
 #include <string.h>
+#include "DpuIdle.h"
 #include "DpuModes.h"
 #include "DpuRefresh.h"
 
@@ -21,6 +22,17 @@ struct SliceArgs {
   unsigned panel = 0, panelEngines = 1, panelHs = 0, panelTest = 0;
   bool panelTrace = false, panelVideoOnly = false;
   unsigned ahbVote = 0;   // piano-dpu-ahb-vote: 1 = the gate's Linux rule for GCC's display AHB (DpuAhbVote.h)
+  idle::Settings idle;    // piano-dpu-idle-refresh and its parameters (DpuIdle.h); the sysctls change them live
+
+  // The idle refresh can run on this boot (its sysctls are registered): the M3 120 Hz profile, no other owner of the rate.
+  const char *idleRefusal() const
+  {
+    if (!modesEnabled() || modeHz != modes::kInheritedModeHz) return "needs the M3 120 Hz profile (piano-dpu-modes=120)";
+    if (dynamicRefresh) return "macOS owns the rate (piano-dpu-dyn-refresh=1)";
+    if (directScanout) return "direct scanout owns the flip path (piano-dpu-direct-scanout)";
+    if (panel) return "panel sleep owns display off (piano-dpu-panel)";
+    return nullptr;
+  }
 
   bool modesEnabled() const { return modeHz && !refresh && refreshDb; }
   bool wanted() const { return refresh || modesEnabled() || pcc || panel || nightShift; }
@@ -90,6 +102,14 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   args.panelEngines = argNumber("piano-dpu-panel-engines", 1, 0, 1);
   args.panelHs = argNumber("piano-dpu-panel-hs", 0, 0, 1);
   args.panelTest = argNumber("piano-dpu-panel-test", 0, 0, 1000);
+  // The idle refresh: an invalid rate keeps the default (the sysctls refuse one with EINVAL).
+  args.idle.bits = argNumber("piano-dpu-idle-refresh", 0, 0, idle::kBitsAll);
+  const unsigned idleHz = argNumber("piano-dpu-idle-hz", args.idle.idleHz, 0, UINT32_MAX);
+  if (idle::validRate(idleHz)) args.idle.idleHz = idleHz;
+  const unsigned darkHz = argNumber("piano-dpu-idle-dark-hz", args.idle.darkHz, 0, UINT32_MAX);
+  if (idle::validRate(darkHz)) args.idle.darkHz = darkHz;
+  args.idle.idleMs = argNumber("piano-dpu-idle-ms", args.idle.idleMs, idle::kMinIdleMs, idle::kMaxIdleMs);
+  args.idle.deepMs = argNumber("piano-dpu-idle-deep-ms", args.idle.deepMs, 0, idle::kMaxDeepMs);
   return args;
 }
 

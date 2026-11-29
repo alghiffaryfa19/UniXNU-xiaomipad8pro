@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// PianoDpu idle refresh (2026-11-29): a driver-internal refresh downshift under the one published 120 Hz timing, portable (host
+// tests in tests/dpu_idle_host.cpp). docs/drivers/dpu.md section 4.8 is the design.
+//
+// The panel is a video-mode LCD: it must be streamed every frame, and its only low-power lever is the vertical front porch (the 120 Hz
+// line kept, the frame stretched: modes::familyMode). macOS keeps the single 120 Hz timing it was given (IOMFBDisplayRefresh, the
+// software VBL, the flip completions): PianoDpu alone stretches the VFP while nothing changes and restores 120 Hz when something does.
+// The transaction is M3's verified runtime switch (DpuModeSwitch.h, vfpFamily), as an internal caller of the slices worker.
+//
+// Bits (piano-dpu-idle-refresh=N at boot, machdep.piano_dpu_idle_refresh live):
+//   bit 0 (1)  display off (macOS display sleep, backlight off): darkHz while dark. Scan-out keeps running: stopping it needs the
+//              panel's own sleep (DCS 0x28/0x10, M5, held), so the dark state is the lowest stable refresh instead;
+//   bit 1 (2)  lit and static: idleHz once nothing was shown and no input came for idleMs (deepMs > 0: 60 Hz first, idleHz after
+//              another deepMs);
+//   bit 2 (4)  a lone frame is not activity (a blinking cursor stays low): it takes kBurstFrames frames within kBurstWindowMs.
+// Back to 120 Hz: the first new frame (bit 2: a burst), any input report (touch, keyboard, trackpad, buttons), the display turned on
+// (synchronously, before the backlight), a mode call, or the bits cleared. A failed transaction turns the mechanism off for the boot.
+#pragma once
+#include <stdint.h>
+#include "DpuModes.h"
+
+namespace pianodpu {
+namespace idle {
+
+constexpr unsigned kBitDark = 1u, kBitStatic = 2u, kBitBurst = 4u, kBitsAll = 7u;
+constexpr unsigned kHighHz = modes::kInheritedModeHz;   // 120: the published rate, the only "active" one
+constexpr unsigned kBurstFrames = 2;
+constexpr uint32_t kBurstWindowMs = 250;
+constexpr uint32_t kMinIdleMs = 100, kMaxIdleMs = 600000, kMaxDeepMs = 600000;
+constexpr uint32_t kDisplayOnWaitMs = 150;   // the synchronous display-on call waits at least this long for 120 Hz ...
+// ... and longer from a slow rate: the up-switch's worst case is the window and the latch at the old rate (two of its frames), two
+// edges at 120 Hz and the colour replay (one old frame): measured on the model 34 ms from 60 Hz, 68 from 30, 201 from 10.
+constexpr uint32_t displayOnWaitMs(unsigned hz)
+{
+  const uint32_t worst = (3u * modes::frameBudgetUs(hz ? hz : kHighHz) + 2u * modes::frameBudgetUs(kHighHz)) / 1000 + 10;
+  return worst > kDisplayOnWaitMs ? worst : kDisplayOnWaitMs;
+}
+
+struct Settings {
+  unsigned bits = 0;
+  unsigned idleHz = 60;      // the lit static target
+  unsigned darkHz = 30;      // the display-off target (stock's lowest listed rate)
+  uint32_t idleMs = 1100;    // Android's idle timer (debug.sf.set_idle_timer_ms)
+  uint32_t deepMs = 0;       // 0: idleHz at once; else 60 Hz first, idleHz after this much more stillness
+};
+constexpr bool validRate(unsigned hz) { return modes::vfpRate(hz); }
+constexpr bool validIdleMs(uint32_t ms) { return ms >= kMinIdleMs && ms <= kMaxIdleMs; }
+constexpr bool validDeepMs(uint32_t ms) { return ms <= kMaxDeepMs; }
+constexpr bool valid(const Settings &s)
+{
+  return s.bits <= kBitsAll && validRate(s.idleHz) && validRate(s.darkHz) && validIdleMs(s.idleMs) && validDeepMs(s.deepMs);
+}
+
+enum class Reason : uint8_t { none, off, idle, deep, dark, frame, input, displayOn, mode, setting };
+inline const char *reasonName(Reason r)
+{
+  switch (r) {
+    case Reason::off: return "off";
+    case Reason::idle: return "idle";
+    case Reason::deep: return "deep-idle";
+    case Reason::dark: return "display-off";
+    case Reason::frame: return "frame";
+    case Reason::input: return "input";
+    case Reason::displayOn: return "display-on";
+    case Reason::mode: return "mode-call";
+    case Reason::setting: return "setting";
+    case Reason::none: break;
+  }
+  return "none";
+}
+
+// The decision engine. Times in ms of a monotonic clock. Not thread safe: the kernel holds the slices' lock around every call.
+class Controller {
+ public:
+  struct Decision {
+    unsigned hz = kHighHz;   // the rate wanted now
+    uint64_t nextMs = 0;     // decide again then (0: only at the next event)
+    Reason why = Reason::none;
+  };
+
+  // A new configuration (validated by the caller). A change of bits or targets is not activity; the next decide() applies it.
+  void configure(const Settings &s) { s_ = s; }
+  const Settings &settings() const { return s_; }
+
+  // The macOS contract is established (the first verified mode call): before it nothing is lowered.
+  void arm(uint64_t nowMs)
+  {
+    if (!armed_) armedMs_ = nowMs;
+    armed_ = true;
+  }
+  bool armed() const { return armed_; }
+
+  // Each event returns true when the rate should rise now (the caller wakes the deciding thread).
+  bool frame(uint64_t nowMs)
+  {
+    ++frames_;
+    ring_[head_] = nowMs;
+    head_ = (head_ + 1) % kBurstFrames;
+    if (count_ < kBurstFrames) ++count_;
+    const bool burst = count_ >= kBurstFrames && nowMs - ring_[head_] <= kBurstWindowMs;   // ring_[head_]: the oldest of the last N
+    if ((s_.bits & kBitBurst) && !burst) return false;
+    activity(nowMs, Reason::frame);
+    return hz_ != kHighHz && (displayOn_ || !(s_.bits & kBitDark));   // frames while dark do not raise (decide ignores them)
+  }
+  bool input(uint64_t nowMs)
+  {
+    ++inputs_;
+    lastInput_ = nowMs;
+    activity(nowMs, Reason::input);
+    return hz_ != kHighHz;
+  }
+  // The display power (true: on). On is activity: the lit timer starts from it.
+  bool display(bool on, uint64_t nowMs)
+  {
+    if (on == displayOn_) return on && hz_ != kHighHz;
+    displayOn_ = on;
+    displayMs_ = nowMs;
+    if (on) activity(nowMs, Reason::displayOn);
+    return on ? hz_ != kHighHz : (s_.bits & kBitDark) != 0;
+  }
+  bool displayOn() const { return displayOn_; }
+
+  Decision decide(uint64_t nowMs) const
+  {
+    if (broken_ || !armed_ || !s_.bits) return {kHighHz, 0, Reason::off};
+    if (!displayOn_ && (s_.bits & kBitDark)) {
+      // Input while dark (a key that will wake the display) holds 120 Hz for idleMs; frames while dark do not.
+      if (lastInput_ >= displayMs_ && lastInput_ && nowMs < lastInput_ + s_.idleMs)
+        return {kHighHz, lastInput_ + s_.idleMs, Reason::input};
+      return {s_.darkHz, 0, Reason::dark};
+    }
+    if (!(s_.bits & kBitStatic)) return {kHighHz, 0, lastWhy_ == Reason::none ? Reason::off : lastWhy_};
+    const uint64_t since = lastActivity_ > armedMs_ ? lastActivity_ : armedMs_;
+    const Reason active = lastActivity_ >= armedMs_ ? lastWhy_ : Reason::none;
+    const uint64_t lowAt = since + s_.idleMs;
+    if (nowMs < lowAt) return {kHighHz, lowAt, active == Reason::none ? Reason::idle : active};
+    if (s_.deepMs && s_.idleHz < modes::kBootModeHz) {
+      const uint64_t deepAt = lowAt + s_.deepMs;
+      if (nowMs < deepAt) return {modes::kBootModeHz, deepAt, Reason::idle};
+      return {s_.idleHz, 0, Reason::deep};
+    }
+    return {s_.idleHz, 0, Reason::idle};
+  }
+
+  // The rate the panel runs at now (after a committed or rolled-back switch).
+  void applied(unsigned hz) { hz_ = hz; }
+  unsigned hz() const { return hz_; }
+  void disable() { broken_ = true; }
+  bool broken() const { return broken_; }
+  uint64_t frames() const { return frames_; }
+  uint64_t inputs() const { return inputs_; }
+  Reason lastActivityReason() const { return lastWhy_; }
+
+ private:
+  void activity(uint64_t nowMs, Reason why)
+  {
+    lastActivity_ = nowMs;
+    lastWhy_ = why;
+  }
+  Settings s_;
+  bool armed_ = false, broken_ = false, displayOn_ = true;
+  uint64_t armedMs_ = 0, displayMs_ = 0, lastActivity_ = 0, lastInput_ = 0;
+  Reason lastWhy_ = Reason::none;
+  uint64_t ring_[kBurstFrames] = {};
+  unsigned head_ = 0, count_ = 0;
+  uint64_t frames_ = 0, inputs_ = 0;
+  unsigned hz_ = kHighHz;
+};
+
+// Time at each rate (the state sysctl's "time at each rate"), up to kRates distinct rates plus the rest.
+class RateClock {
+ public:
+  static constexpr unsigned kRates = 8;
+  void start(unsigned hz, uint64_t nowMs)
+  {
+    hz_ = hz;
+    sinceMs_ = nowMs;
+  }
+  void change(unsigned hz, uint64_t nowMs)
+  {
+    add(hz_, nowMs - sinceMs_);
+    hz_ = hz;
+    sinceMs_ = nowMs;
+  }
+  // ms at hz including the running interval.
+  uint64_t ms(unsigned hz, uint64_t nowMs) const
+  {
+    uint64_t t = hz == hz_ ? nowMs - sinceMs_ : 0;
+    for (unsigned i = 0; i < used_; ++i)
+      if (hz_s_[i] == hz) t += ms_[i];
+    return t;
+  }
+  unsigned used() const { return used_; }
+  unsigned rateAt(unsigned i) const { return i < used_ ? hz_s_[i] : 0; }
+  uint64_t otherMs() const { return otherMs_; }
+  unsigned current() const { return hz_; }
+
+  // Every rate seen (the running one included), in first-seen order: n entries at most.
+  unsigned rates(unsigned *out, unsigned n) const
+  {
+    unsigned k = 0;
+    for (unsigned i = 0; i < used_ && k < n; ++i) out[k++] = hz_s_[i];
+    bool seen = false;
+    for (unsigned i = 0; i < used_; ++i) seen |= hz_s_[i] == hz_;
+    if (!seen && hz_ && k < n) out[k++] = hz_;
+    return k;
+  }
+
+ private:
+  void add(unsigned hz, uint64_t t)
+  {
+    if (!hz) return;
+    for (unsigned i = 0; i < used_; ++i)
+      if (hz_s_[i] == hz) {
+        ms_[i] += t;
+        return;
+      }
+    if (used_ < kRates) {
+      hz_s_[used_] = hz;
+      ms_[used_++] = t;
+    } else {
+      otherMs_ += t;
+    }
+  }
+  unsigned hz_s_[kRates] = {};
+  uint64_t ms_[kRates] = {};
+  unsigned used_ = 0, hz_ = 0;
+  uint64_t sinceMs_ = 0, otherMs_ = 0;
+};
+
+// The transaction statistics the state sysctl prints.
+struct Stats {
+  uint32_t transitions = 0, downs = 0, ups = 0, failures = 0, retries = 0;
+  uint32_t lastUs = 0, lastUpUs = 0, maxUpUs = 0, lastDownUs = 0;
+  uint32_t displayOnWaits = 0, displayOnTimeouts = 0, lastDisplayOnWaitUs = 0;
+  Reason lastReason = Reason::none;
+  const char *lastWhy = "";   // the last refusal or failure (a static string)
+};
+
+}  // namespace idle
+}  // namespace pianodpu

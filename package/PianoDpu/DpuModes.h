@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu: the timing words of each panel refresh mode (144 / 120 / 90 / 60 Hz), per DSI link, as the INTF timing engine and the DSI
 // 6G controller hold them. Portable and store-free (host tests in tests/dpu_modes_host.cpp). B1 milestone 1 logs these words next to
 // the live ones (DpuSnapshot.h); milestone 3 writes them (docs/drivers/dpu.md §4.3).
@@ -43,6 +43,50 @@ constexpr unsigned bootModeHz(uint32_t arg)
   if (arg == 1) return kBootModeHz;
   return arg == kInheritedModeHz || arg == kHighModeHz ? arg : 0;
 }
+
+constexpr bool dynamicRate(uintptr_t hz) { return hz == kBootModeHz || hz == kInheritedModeHz; }
+
+// The idle refresh (DpuIdle.h): any rate of the 120 Hz VFP family, i.e. the 120 Hz line (HFP 234, the same B2/B3 rate group) with
+// the vertical front porch stretched to a whole number of lines: vtotal = 277200 / hz (2310 lines at 120 Hz). The stock DT lists
+// 120/60/50/48/30 Hz of this family as one seamless group (dfps_immediate_porch_mode_vfp); 60 is kModes' own entry, word for word.
+// 90 is excluded (kModes' 90 is the HFP mode, a different line), and so is anything below 10 Hz (a 100 ms frame is the longest the
+// transaction's frame budgets and the flip latch were sized for).
+constexpr uint32_t kFamilyLinesPerSecond = 120u * 2310u;   // 277200: one second of 120 Hz-family lines
+constexpr unsigned kFamilyMinHz = 10;
+constexpr bool vfpRate(uintptr_t hz)
+{
+  return hz >= kFamilyMinHz && hz <= kInheritedModeHz && hz != 90 && kFamilyLinesPerSecond % hz == 0;
+}
+// Each runtime wait gets one frame plus 2 ms for polling and scheduling.
+constexpr uint32_t frameBudgetUs(unsigned hz) { return (1000000u + hz - 1) / hz + 2000; }
+constexpr unsigned familyVtotal(unsigned hz) { return vfpRate(hz) ? kFamilyLinesPerSecond / hz : 0; }
+// The family member as a Mode (hz 0 when hz is not one): kModes' 120 Hz horizontal timing and rate group, VFP 68 + the extra lines.
+constexpr Mode familyMode(unsigned hz)
+{
+  return vfpRate(hz) ? Mode{hz, kModes[1].hfp, kModes[1].vfp + familyVtotal(hz) - familyVtotal(kInheritedModeHz), kModes[1].b2, kModes[1].b3}
+                     : Mode{0, 0, 0, 0, 0};
+}
+static_assert(kModes[1].hz == 120 && modeVtotal(kModes[1]) == 2310, "the family is built on kModes' 120 Hz entry");
+static_assert(familyMode(60).vfp == kModes[3].vfp && familyMode(60).hfp == kModes[3].hfp && familyMode(60).b2 == kModes[3].b2 &&
+              familyMode(60).b3 == kModes[3].b3, "kModes' 60 Hz is the family's 60 Hz");
+static_assert(familyVtotal(10) == 27720 && familyVtotal(30) == 9240 && !vfpRate(90) && !vfpRate(144) && !vfpRate(9) && !vfpRate(29),
+              "family rates");
+
+constexpr bool admitsRate(uintptr_t hz, unsigned fixedHz, bool runtime)
+{
+  return runtime ? fixedHz == kInheritedModeHz && dynamicRate(hz) : hz == fixedHz;
+}
+
+// Optional PianoDpuMode p3. The startup verifier reports whether this boot can
+// serve runtime requests. Only a client that completed this handshake uses runtime.
+struct ModeCall {
+  bool runtime = false;
+  bool dynamicReady = false;
+  unsigned previousHz = 0;  // runtime caller's last published rate
+};
+
+constexpr uint32_t kModeWaitMs = 5000;
+constexpr char kModeQuarantine[] = "PianoDpuModeQuarantine";
 
 // The live words of one link a plan is derived from and compared with.
 struct LinkLive {

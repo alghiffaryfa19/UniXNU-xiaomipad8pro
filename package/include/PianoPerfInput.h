@@ -6,6 +6,8 @@
 // Call notify() only where the kext calls IOHIDDevice::handleReport (thread context, no spin lock held): the first call looks the
 // service up (IOService::copyMatchingService), later ones only call it. A kext without PianoThermal in the collection pays one failed
 // lookup per second at most.
+// The same event also goes to PianoDpu ("PianoDpuInput", 2026-11-29): its idle refresh (DpuIdle.h) returns the panel to 120 Hz at the
+// first input report, before WindowServer's first frame for it. Looked up the same way, independently of PianoThermal.
 #ifndef PIANO_PERF_INPUT_H
 #define PIANO_PERF_INPUT_H
 #include <IOKit/IOService.h>
@@ -27,19 +29,13 @@ class InputNotifier {
     const uint64_t now = nowNs();
     if (lastNs_ && now - lastNs_ < kMinGapNs) return;
     lastNs_ = now;
-    IOService *svc = __atomic_load_n(&svc_, __ATOMIC_ACQUIRE);
-    if (!svc) {
-      if (lookupNs_ && now - lookupNs_ < kRetryNs) return;
-      lookupNs_ = now;
-      svc = lookup();
-      if (!svc) return;
-      IOService *expected = nullptr;
-      if (!__atomic_compare_exchange_n(&svc_, &expected, svc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        svc->release();   // another thread cached it first
-        svc = expected;
-      }
+    if (IOService *dpu = cached(dpu_, dpuLookupNs_, now, "PianoDpu")) {
+      if (!dpuSym_) dpuSym_ = OSSymbol::withCStringNoCopy("PianoDpuInput");
+      if (dpuSym_ && !dpu->isInactive())
+        dpu->callPlatformFunction(dpuSym_, false, reinterpret_cast<void *>(uintptr_t(source)), nullptr, nullptr, nullptr);
     }
-    if (svc->isInactive()) return;
+    IOService *svc = cached(svc_, lookupNs_, now, "PianoThermal");
+    if (!svc || svc->isInactive()) return;
     if (!sym_) sym_ = OSSymbol::withCStringNoCopy("piano-perf-input");
     if (sym_) svc->callPlatformFunction(sym_, false, reinterpret_cast<void *>(uintptr_t(source)), nullptr, nullptr, nullptr);
     ++sent_;
@@ -53,16 +49,32 @@ class InputNotifier {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns;
   }
-  static IOService *lookup()
+  static IOService *lookup(const char *cls)
   {
-    OSDictionary *match = IOService::serviceMatching("PianoThermal");
+    OSDictionary *match = IOService::serviceMatching(cls);
     IOService *s = match ? IOService::copyMatchingService(match) : nullptr;
     OSSafeReleaseNULL(match);
     return s;   // retained, kept for the boot
   }
-  IOService *svc_ = nullptr;
-  const OSSymbol *sym_ = nullptr;
-  uint64_t lastNs_ = 0, lookupNs_ = 0;
+  // The service cached in slot, looked up at most once per kRetryNs while missing.
+  static IOService *cached(IOService *&slot, uint64_t &lookupNs, uint64_t now, const char *cls)
+  {
+    IOService *svc = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+    if (svc) return svc;
+    if (lookupNs && now - lookupNs < kRetryNs) return nullptr;
+    lookupNs = now;
+    svc = lookup(cls);
+    if (!svc) return nullptr;
+    IOService *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&slot, &expected, svc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      svc->release();   // another thread cached it first
+      svc = expected;
+    }
+    return svc;
+  }
+  IOService *svc_ = nullptr, *dpu_ = nullptr;
+  const OSSymbol *sym_ = nullptr, *dpuSym_ = nullptr;
+  uint64_t lastNs_ = 0, lookupNs_ = 0, dpuLookupNs_ = 0;
   uint32_t sent_ = 0;
 };
 

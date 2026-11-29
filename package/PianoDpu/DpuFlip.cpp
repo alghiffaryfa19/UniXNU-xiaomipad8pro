@@ -673,6 +673,11 @@ void flipInvalidateCleanEpochs()
   gFlipper.invalidateCleanEpochs();
 }
 
+void flipSetFramePeriodUs(uint32_t us)
+{
+  gFlipper.framePeriodUs = us;   // caller holds the flip transaction lock (the latch waits read it under it)
+}
+
 uint32_t flipPendingUnderruns(bool clear)
 {
   const uint32_t bits = clear ? __atomic_fetch_and(&gHw.sticky, ~flip::kUnderrunBits, __ATOMIC_ACQ_REL)
