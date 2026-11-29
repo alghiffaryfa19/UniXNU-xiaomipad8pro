@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UniXNU-piano: piano-battery-saver (docs/policy.md section 4.2): on battery the animated desktop becomes the still picture,
+     Spotlight indexing pauses and named processes go to the background band; on external power everything comes back. Install as
+     /Library/LaunchDaemons/com.unixnu.piano-battery-saver.plist (root:wheel 644) with the script at
+     /usr/local/libexec/piano-battery-saver (root:wheel 755): configs/userland.toml. Event driven (one notifyutil -w); launchd
+     starts it again when notifyutil ends. Kill switch: /private/var/db/piano-userland/battery-saver/off. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.unixnu.piano-battery-saver</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>/usr/local/libexec/piano-battery-saver</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+</dict>
+</plist>

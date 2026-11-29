@@ -181,6 +181,38 @@ agent adds a power state on top:
   `fail.tsv`, `broken.tsv`; `test-pause` (test-only entries, read only while the file exists). `piano-policy-agent --status`.
 - Tests: `tooling/native/piano-policy-agent/test-piano-policy-agent.py` (the real script under sh and dash on a stub launchd).
 
+#### 4.2 What battery turns off: piano-battery-saver (2026-11-29, built and host-tested, not run on the tablet)
+
+The owner's request of 2026-11-29: on battery, turn off background work the user does not see, and restore it on external power,
+without changing macOS's mechanisms and without touching the CPU/GPU performance mode. A unit of its own
+(`tooling/native/piano-battery-saver/piano-battery-saver.sh`, LaunchDaemon `com.unixnu.piano-battery-saver`), because two of its
+actions are outside 4.1's rules for the slim agent (which stay as they are for that agent): it uses `mdutil -i` and restarts the
+wallpaper agent. Both are undone at every start of the unit, so a reboot or a crash on battery leaves nothing off.
+- **Trigger.** `com.apple.system.powersources.source`; the source read with `pmset -g batt` ('Battery Power' / 'AC Power').
+  Battery is applied after 30 s of a stable reading and never before 120 s of uptime; external power at once. A weak source the
+  battery still drains under is 'AC Power' to macOS and to this unit.
+- **Animated desktop** (`wallpaper`, on). When the console user's store
+  (`~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`) holds an Aerial choice (provider
+  `com.apple.wallpaper.choice.aerials`, played by WallpaperAerialsExtension), the file is copied byte for byte to
+  `battery-saver/wallpaper.UID.plist` and replaced by the still choice of unit `piano-still-wallpaper`
+  (`/usr/local/share/piano/wallpaper/Index.plist`: the system's stock picture); `launchctl kickstart -k
+  gui/UID/com.apple.wallpaper.agent` makes the agent read it. On external power the copy goes back, unless the user chose
+  another wallpaper meanwhile (then the user's stays). A still choice is never touched.
+- **Spotlight** (`spotlight`, on). Each of `/` and `/System/Volumes/Data` whose `mdutil -s` says indexing is enabled gets
+  `mdutil -i off`; exactly those get `mdutil -i on` back. A volume found disabled stays disabled (on 2026-11-29 `/` was).
+- **Other daemons** (`defer`, on, list empty). A process named in `battery-saver/defer` gets `taskpolicy -b -p` (and `-B` back,
+  only while that pid is still that process). The file is absent by default: dasd defers the background tasks of
+  photoanalysisd, mediaanalysisd, suggestd, bird and the update checks on battery by itself (4.1); a name goes in only with a
+  saving measured by `idle-power.sh` (the per-step `top`).
+- **Switches.** `battery-saver/conf` lines `wallpaper=0`, `spotlight=0`, `defer=0`; the file `battery-saver/off` is the kill
+  switch (everything put back, nothing applied). `piano-battery-saver --status | --restore | --apply | --event` (`--apply` forces
+  battery's actions on any source: the measurement's A/B).
+- **State.** `/private/var/db/piano-userland/battery-saver/`: `state`, `log`, the saved wallpaper choice, `spotlight.volumes`,
+  `deferred.pids`.
+- Tests: `tooling/native/piano-battery-saver/test-piano-battery-saver.py` (the real script under sh and dash on stub tools: 15
+  cases, among them no pmset/sysctl write, no launchd override, mdutil only as `-s` / `-i`).
+- Open (tablet): whether the 27.3 wallpaper agent shows the replaced store after the kickstart, and what `mdutil -i on` re-scans.
+
 ### 5. What the other drivers must add (their owners; nothing here changes their packages)
 
 **5.1 PianoInput, the power key.** Look the policy up once by class (`IOService::copyMatchingService(IOService::serviceMatching(

@@ -217,6 +217,23 @@ dest = "/Library/LaunchAgents/com.unixnu.piano-slim-session.plist"
 mode = "0644"
 
 [[unit]]
+name = "piano-battery-saver"
+about = "on battery (macOS's own power source, debounced 30 s): the console user's animated Aerial desktop becomes the still picture of piano-still-wallpaper, Spotlight indexing pauses on the volumes where it is enabled (mdutil -i off), processes named in battery-saver/defer go to the background band; on external power all of it comes back; kill switch /private/var/db/piano-userland/battery-saver/off; never touches the CPU/GPU performance mode (docs/policy.md section 4.2)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-battery-saver/piano-battery-saver.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-battery-saver"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-battery-saver/com.unixnu.piano-battery-saver.plist"
+build = "copy"
+dest = "/Library/LaunchDaemons/com.unixnu.piano-battery-saver.plist"
+mode = "0644"
+
+[[unit]]
 name = "piano-rotated"
 about = "PianoAuto's display rotation agent (docs/drivers/sensors.md section 5a); exits at once without the kernel argument piano-rotate"
 default_on = true
