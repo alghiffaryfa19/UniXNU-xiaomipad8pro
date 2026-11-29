@@ -216,9 +216,9 @@ class PatchGuards(unittest.TestCase):
                     self.assertIsNotNone(headers, f'missing unified headers for {new}')
                     self.assertIn(headers[1], (old, '/dev/null'))
                     self.assertIn(headers[2], (new, '/dev/null'))
-        # The baseline 0001–0052 lives upstream. docs/bringup-debugging.md records the 0072 gap.
+        # The baseline 0001–0052 lives upstream. docs/bringup-debugging.md records the 0072 gap and 0084 (patches/k27-armcpu).
         self.assertGreaterEqual(max(numbers, default=0), 77)
-        self.assertEqual(numbers, [n for n in range(53, max(numbers) + 1) if n != 72])
+        self.assertEqual(numbers, [n for n in range(53, max(numbers) + 1) if n not in (72, 84)])
         result = subprocess.run(['git', 'apply', '--numstat', *map(str, patches)], cwd=ROOT,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)

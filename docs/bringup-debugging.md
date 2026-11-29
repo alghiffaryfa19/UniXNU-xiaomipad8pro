@@ -109,7 +109,8 @@ Set `K27_TREE_TOP` to match the native patch level of the input tree (default `0
 
 The 27.3 build uses xnu-12377.121.6 with the k27 baseline series 0001–0052, the native patches below, and the
 [27.3 kernel patches](../patches/k273/README.md). The [native patch index](../patches/k27/README.md) has implementation
-details. The series at this revision has no 0072 patch file.
+details. The series at this revision has no 0072 patch file, and no 0084 here: that number is the ArmCpu patch in
+`patches/k27-armcpu/` of the its-mcq line, so the next native patch was numbered 0085.
 
 | Patch | Change |
 |---|---|
