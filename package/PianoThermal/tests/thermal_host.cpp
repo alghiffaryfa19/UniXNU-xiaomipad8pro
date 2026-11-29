@@ -699,9 +699,29 @@ static void testProfileAndSleep()
   const PowerSource sources[3] = {PowerSource::unknown, PowerSource::battery, PowerSource::external};
   for (PowerSource p : sources) {
     CHECK(profilePower(p, Profile::bySource) == p);
-    // The GPU's external power + High Power floor: the measured source and High Power only.
-    for (Profile q : {Profile::bySource, Profile::saver, Profile::balanced, Profile::performance})
-      CHECK(gpuAcFloorWanted(p, q) == (p == PowerSource::external && q == Profile::performance));
+    // The GPU's power policy state, each of the four owner states on each source, with and without the 10 W latch.
+    for (bool latched : {false, true}) {
+      CHECK(gpuPowerState(p, Profile::saver, latched) == GpuPowerState::lowCap);            // Low Power: the ceiling, any source
+      CHECK(gpuPowerState(p, Profile::performance, latched) == GpuPowerState::floor);       // High Power: the floor, battery too
+      for (Profile q : {Profile::bySource, Profile::balanced})                              // Automatic
+        CHECK(gpuPowerState(p, q, latched) ==
+              (p == PowerSource::external && latched ? GpuPowerState::floor : GpuPowerState::governor));
+    }
+    {
+      const bool ext = p == PowerSource::external;
+      const uint64_t s = 1000000000ull;
+      InputPowerLatch l;
+      CHECK(!l.update(ext, 12000, 0) && !l.update(ext, 12000, 4 * s + 999999999ull));   // 10 W or more, but not yet 5 s
+      CHECK(l.update(ext, 10000, 5 * s) == ext);                                          // 5 s: on (external only)
+      CHECK(l.update(ext, 9000, 6 * s) == ext && l.update(ext, 8000, 7 * s) == ext);      // 8..10 W: a latched state stays
+      CHECK(!l.update(ext, 7999, 8 * s));                                                 // under 8 W: off at once
+      CHECK(!l.update(ext, 9500, 9 * s) && !l.update(ext, 9500, 60 * s));                 // 8..10 W never turns it on
+      CHECK(!l.update(ext, 15000, 61 * s) && !l.update(ext, 9999, 63 * s));               // a dip restarts the 5 s
+      CHECK(!l.update(ext, 15000, 64 * s) && !l.update(ext, 15000, 68 * s) && l.update(ext, 15000, 69 * s) == ext);
+      CHECK(!l.update(ext, -1, 70 * s));                                                  // no reading: off
+      CHECK(!l.update(ext, 15000, 71 * s) && l.update(ext, 15000, 76 * s) == ext);
+      CHECK(!l.update(false, 15000, 77 * s));                                             // unplugged: off whatever is read
+    }
     CHECK(profilePower(p, Profile::saver) == PowerSource::battery);
     CHECK(profilePower(p, Profile::balanced) == PowerSource::external);
     CHECK(profilePower(p, Profile::performance) == PowerSource::external);   // High Power: the external caps on battery too

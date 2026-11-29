@@ -12,13 +12,14 @@
 namespace pianogpu {
 
 constexpr unsigned kCeilingClients = 4;
-enum : unsigned { kCeilingThermal = 0, kCeilingPolicy = 1 };
+enum : unsigned { kCeilingThermal = 0, kCeilingPolicy = 1, kCeilingLowPower = 3 };
 
 inline const char *ceilingClientName(unsigned client)
 {
   switch (client) {
   case kCeilingThermal: return "thermal";
   case kCeilingPolicy: return "power profile";
+  case kCeilingLowPower: return "low power 60 Hz";
   default: return "client";
   }
 }
@@ -49,20 +50,36 @@ struct CeilingSlots {
   }
 };
 
-// The external power + High Power floor (piano-gpu-ac-floor, machdep.piano_gpu_ac_floor): 607 MHz by default. Why 607: on the
-// installed line a light desktop's compositor frame took 7.4 ms to retire at the 222 MHz demand floor (fence wait 7-9 ms), so
-// WindowServer composed every second 120 Hz heartbeat. With about 1 ms of that not scaling with frequency and 0.5 ms of the
-// display worker's 1 ms fence poll, the wait is 1.5 + 6.4 x 222 / MHz: 4.2 ms at 525, 3.8 ms at 607. 607 is the lowest level of the
-// table that gives 4 ms or less, and the first tier qualified under the thermal guard. In force only while PianoThermal reports
-// external power and High Power; the governor applies it only while the GPU works and under every ceiling.
+// The GPU's power policy (owner 2026-11-29 12:00; PianoThermal reports the state through "piano-gpu-power-state"):
+//   kPowerFloor     external power delivering 10 W or more, or Energy Mode High Power on any source: a floor
+//                   (piano-gpu-ac-floor, machdep.piano_gpu_ac_floor, default 607 MHz) held 80 ms after each submission;
+//   kPowerLowCap    Energy Mode Low Power on any source: a ceiling (piano-gpu-lpm-cap, machdep.piano_gpu_lpm_cap, default 342 MHz)
+//                   in ceiling slot kCeilingLowPower;
+//   kPowerGovernor  everything else (Automatic on battery, or on a weak source): the governor alone, as before.
+// The thermal ceiling, the skin table and the other slots win in every state: the floor is applied under the ceilings.
+// The levels come from one model of the compositor's fence wait: a light desktop's frame took 7.4 ms from WindowServer's heartbeat
+// to the flush at 222 MHz (installed line, fence wait 7-9 ms); with about 1 ms that does not scale with frequency and 0.5 ms of the
+// display worker's 1 ms fence poll: wait = 1.5 + 6.4 x 222 / MHz ms (powerFenceUs).
+//   120 Hz: the floor is the lowest table level at 4 ms or less: 525 MHz 4.2 ms, 607 MHz 3.8 ms -> 607.
+//   60 Hz:  one swap is outstanding and the latch comes up to one panel period (8.33 ms) after the flush, so two heartbeats
+//           (16.67 ms) hold in every phase only with a wait of 8.33 ms or less: 160 MHz 10.4 ms (no), 222 MHz 7.9 ms (0.4 ms of
+//           margin, measured as a rigid 60 /s only with the lightest desktop), 342 MHz 5.7 ms -> 342, the lowest level with margin.
 constexpr uint32_t kAcFloorDefaultMhz = 607, kAcFloorMinMhz = 222, kAcFloorMaxMhz = 1100;
+constexpr uint32_t kLowCapDefaultMhz = 342, kLowCapMinMhz = 160, kLowCapMaxMhz = 1100;
+enum : uint32_t { kPowerGovernor = 0, kPowerFloor = 1, kPowerLowCap = 2 };
+constexpr bool powerStateValid(uintptr_t state) { return state <= kPowerLowCap; }
 constexpr bool acFloorValid(uintptr_t mhz) { return mhz == 0 || (mhz >= kAcFloorMinMhz && mhz <= kAcFloorMaxMhz); }
-constexpr uint32_t acFloorInForce(uint32_t mhz, bool externalHighPower)
+constexpr bool lowCapValid(uintptr_t mhz) { return mhz == 0 || (mhz >= kLowCapMinMhz && mhz <= kLowCapMaxMhz); }
+constexpr uint32_t powerFloorMhz(uint32_t state, uint32_t floorMhz)
 {
-  return externalHighPower && acFloorValid(mhz) ? mhz : 0;
+  return state == kPowerFloor && acFloorValid(floorMhz) ? floorMhz : 0;
 }
-// The compositor's fence wait the comment above models, in microseconds (host test: the default is the lowest level at 4 ms or less).
-constexpr uint32_t acFloorFenceUs(uint32_t mhz) { return mhz ? 1500 + 6400u * 222u / mhz : 0; }
+constexpr uint32_t powerCapMhz(uint32_t state, uint32_t capMhz)
+{
+  return state == kPowerLowCap && lowCapValid(capMhz) ? capMhz : 0;
+}
+constexpr uint32_t powerFenceUs(uint32_t mhz) { return mhz ? 1500 + 6400u * 222u / mhz : 0; }
+constexpr uint32_t kFence120Us = 4000, kFence60Us = 8333, kFence60MarginUs = 1000;
 
 // DCVS converts a boost's MHz to kHz in a uint32_t.
 inline bool boostArgumentsFit(uintptr_t mhzOrLevel, uintptr_t holdMs, uintptr_t capMhz)

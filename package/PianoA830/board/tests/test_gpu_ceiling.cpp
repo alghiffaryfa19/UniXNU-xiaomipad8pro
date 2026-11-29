@@ -2,6 +2,7 @@
 // Host test of PianoGpuCeiling.h (docs/policy.md §5.3): one slot per caller, the lowest non-zero slot wins, clearing one leaves the
 // others in force, an unknown client changes nothing, a repeat changes nothing, the holder on a tie is the lowest id.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. test_gpu_ceiling.cpp -o /tmp/test_gpu_ceiling && /tmp/test_gpu_ceiling
+#include <cstring>
 #include "PianoGpuCeiling.h"
 #include <cstdio>
 #include <cstdlib>
@@ -41,9 +42,37 @@ int main()
   // whose modelled compositor fence wait is 4 ms or less (525 MHz is not).
   CHECK(kAcFloorDefaultMhz == 607 && acFloorValid(0) && acFloorValid(222) && acFloorValid(607) && acFloorValid(1100));
   CHECK(!acFloorValid(1) && !acFloorValid(160) && !acFloorValid(221) && !acFloorValid(1101));
-  CHECK(acFloorInForce(607, true) == 607 && acFloorInForce(607, false) == 0);
-  CHECK(acFloorInForce(0, true) == 0 && acFloorInForce(0, false) == 0 && acFloorInForce(160, true) == 0);
-  CHECK(acFloorFenceUs(222) == 7900 && acFloorFenceUs(525) > 4000 && acFloorFenceUs(607) <= 4000 && acFloorFenceUs(0) == 0);
+  CHECK(kLowCapDefaultMhz == 342 && lowCapValid(0) && lowCapValid(160) && lowCapValid(342) && lowCapValid(1100));
+  CHECK(!lowCapValid(1) && !lowCapValid(159) && !lowCapValid(1101));
+  CHECK(powerStateValid(kPowerGovernor) && powerStateValid(kPowerFloor) && powerStateValid(kPowerLowCap) && !powerStateValid(3));
+  // Each state: the governor alone (neither), the floor only, the Low Power ceiling only; a switched-off or invalid value: none.
+  CHECK(powerFloorMhz(kPowerGovernor, 607) == 0 && powerCapMhz(kPowerGovernor, 342) == 0);
+  CHECK(powerFloorMhz(kPowerFloor, 607) == 607 && powerCapMhz(kPowerFloor, 342) == 0);
+  CHECK(powerFloorMhz(kPowerLowCap, 607) == 0 && powerCapMhz(kPowerLowCap, 342) == 342);
+  CHECK(powerFloorMhz(kPowerFloor, 0) == 0 && powerFloorMhz(kPowerFloor, 160) == 0 && powerCapMhz(kPowerLowCap, 0) == 0 &&
+        powerCapMhz(kPowerLowCap, 100) == 0 && powerFloorMhz(7, 607) == 0 && powerCapMhz(7, 342) == 0);
+  // The fence model picks the defaults: 120 Hz floor = the lowest daily level at 4 ms or less; 60 Hz ceiling = the lowest level
+  // that keeps two heartbeats in every latch phase with 1 ms of margin.
+  {
+    const uint32_t table[] = {160, 222, 342, 389, 443, 525, 607, 660, 734};
+    uint32_t floor = 0, cap = 0;
+    for (uint32_t mhz : table) {
+      if (!floor && powerFenceUs(mhz) <= kFence120Us) floor = mhz;
+      if (!cap && powerFenceUs(mhz) + kFence60MarginUs <= kFence60Us) cap = mhz;
+    }
+    CHECK(floor == kAcFloorDefaultMhz && cap == kLowCapDefaultMhz);
+    CHECK(powerFenceUs(222) == 7900 && powerFenceUs(160) > kFence60Us && powerFenceUs(222) <= kFence60Us && powerFenceUs(0) == 0);
+  }
+  // The Low Power ceiling is a slot like the others: the lowest wins, the thermal one below it still binds, clearing it leaves them.
+  {
+    CeilingSlots p;
+    bool c = false;
+    CHECK(p.set(kCeilingLowPower, 342000, &c) && c && p.effective == 342000 && p.holder() == kCeilingLowPower);
+    CHECK(p.set(kCeilingThermal, 222000, &c) && c && p.effective == 222000 && p.holder() == kCeilingThermal);
+    CHECK(p.set(kCeilingLowPower, 0, &c) && !c && p.effective == 222000);
+    CHECK(p.set(kCeilingThermal, 0, &c) && c && p.effective == 0);
+    CHECK(!strcmp(ceilingClientName(kCeilingLowPower), "low power 60 Hz"));
+  }
   CHECK(boostArgumentsFit(UINT32_MAX / 1000u, UINT32_MAX, 0));
   CHECK(!boostArgumentsFit(UINT32_MAX / 1000u + 1u, 80, 0));
   CHECK(!boostArgumentsFit(342, 80, UINT32_MAX / 1000u + 1u));

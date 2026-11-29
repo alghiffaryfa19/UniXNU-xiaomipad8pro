@@ -51,11 +51,41 @@ inline PowerSource profilePower(PowerSource measured, Profile p)
          : p == Profile::balanced || p == Profile::performance ? PowerSource::external
                                                                 : measured;
 }
-// PianoA830's external power + High Power GPU floor (machdep.piano_gpu_ac_floor): the measured source, not the profile's caps
-// (High Power on battery, an unknown source, Automatic and Low Power on any source leave the GPU as it is).
-inline bool gpuAcFloorWanted(PowerSource measured, Profile p)
+// PianoA830's power policy state (its PianoGpuCeiling.h; owner 2026-11-29 12:00), from the measured source, the Energy Mode
+// profile and PianoPower's live input power (PianoCharge InputMW):
+//   lowCap    Low Power (Profile::saver as PianoPolicy sets it for Low Power Mode) on any source: a ceiling;
+//   floor     High Power on any source, or external power that has delivered kGpuInputOnMw for kGpuInputOnNs (InputPowerLatch;
+//             it drops as soon as the input is under kGpuInputOffMw, unknown, or the source is not external);
+//   governor  everything else (Automatic on battery, or on a source that delivers less): the GPU governor alone.
+enum class GpuPowerState : uint8_t { governor = 0, floor = 1, lowCap = 2 };
+constexpr int32_t kGpuInputOnMw = 10000, kGpuInputOffMw = 8000;
+constexpr uint64_t kGpuInputOnNs = 5000000000ull;
+struct InputPowerLatch {
+  bool on = false;
+  bool above = false;
+  uint64_t aboveSinceNs = 0;
+  // inputMw < 0: no reading. Returns the latched state.
+  bool update(bool external, int32_t inputMw, uint64_t nowNs)
+  {
+    if (!external || inputMw < kGpuInputOffMw) {
+      on = above = false;
+    } else if (inputMw < kGpuInputOnMw) {
+      above = false;   // between the thresholds: a latched state stays, the 5 s start over
+    } else {
+      if (!above) {
+        above = true;
+        aboveSinceNs = nowNs;
+      }
+      if (nowNs - aboveSinceNs >= kGpuInputOnNs) on = true;
+    }
+    return on;
+  }
+};
+inline GpuPowerState gpuPowerState(PowerSource measured, Profile p, bool inputLatched)
 {
-  return measured == PowerSource::external && p == Profile::performance;
+  if (p == Profile::saver) return GpuPowerState::lowCap;
+  if (p == Profile::performance) return GpuPowerState::floor;
+  return measured == PowerSource::external && inputLatched ? GpuPowerState::floor : GpuPowerState::governor;
 }
 inline const char *profileName(Profile p)
 {
