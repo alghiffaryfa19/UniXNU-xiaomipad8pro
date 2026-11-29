@@ -57,6 +57,11 @@ void piano_wifi_net_detach(void *ctx);
 /* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer
  * than PIANO_WIFI_NET_FRAME_MAX). Any thread, never blocks for long (a short lock). */
 int piano_wifi_net_send(const uint8_t *frame, uint32_t length);
+/* How many slots of the TX ring are free this instant: 0 when the ring is full, the link is down, or no client is attached
+ * (exactly the states in which piano_wifi_net_send would refuse). en0's pull model (piano-wifi-tx-pull) asks before each
+ * dequeue of the family's queue, so a frame is never taken out only to be dropped. Any thread, never blocks for long
+ * (two short locks). */
+uint32_t piano_wifi_net_tx_room(void);
 
 /* ============================================================================== 2. the 802.1X port (kernel <-> user space)
  * The socket:  int s = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);

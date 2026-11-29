@@ -45,7 +45,8 @@
 //   switch that makes it call outputStart instead of outputPacket (the classq's packets then give the sending socket the
 //   flow advisory).
 //   dequeueOutputPackets(maxCount, packets, nextState, &got, &bytes): takes up to maxCount packets out of the family's
-//   classq; up to one at a time here, so a frame the ring cannot take is never already dequeued.
+//   classq; up to one at a time here, and only after the boundary said the ring has room, so a frame the ring cannot take
+//   is never already dequeued.
 //   signalOutputThread(0): wakes the family's output thread, which calls outputStart again.
 IOReturn ifaceConfigureOutputPullModel(IONetworkInterface *, UInt32, UInt32, UInt32, UInt32, UInt32)
     __asm("__ZN18IONetworkInterface24configureOutputPullModelEjjjjj");
@@ -337,22 +338,29 @@ UInt32 PianoWifiEthernet::outputPacket(mbuf_t packet, void *)
   return fTxErrno ? UInt32(rc) : kIOReturnOutputDropped;
 }
 
-// The pull model (piano-wifi-tx-pull=1, the default): the family's output thread asks for work. Frames are pulled one at a
-// time and handed to the ring (sendOutput, the same accounting); a send that says the ring is full (ENOBUFS) ends the turn
-// with kIOReturnNoResources — the classq keeps the rest, which is the backpressure and flow advisory a push interface never
-// gives. A transmit turn that freed a ring slot calls signalOutputThread (netSent, below) and this runs again.
+// The pull model (piano-wifi-tx-pull=1, the default): the family's output thread asks for work. A frame is dequeued only
+// after the boundary said the TX ring has room (piano_wifi_net_tx_room), so nothing is ever taken out of the classq to be
+// dropped: no room (the ring full, or the link down) stops the turn with kIOReturnNoResources and the classq keeps the
+// rest — the backpressure and flow advisory a push interface never gives. A send that still says ENOBUFS (a race with the
+// ring's other writer, the 802.1X port's EAPOL) keeps the push path's accounting for that one frame: dropped and counted.
+// A transmit turn that freed a ring slot calls signalOutputThread (netSent, below) and this runs again.
 IOReturn PianoWifiEthernet::outputStart(IONetworkInterface *interface, IOOptionBits)
 {
   __atomic_add_fetch(&gTxPull.outputStartCalls, 1ull, __ATOMIC_RELAXED);
   bool full = false;
   while (gTxPull.wantFrame(full)) {
+    if (piano_wifi_net_tx_room() == 0) {   // the ring is full (or the link is down): stop before a dequeue
+      __atomic_add_fetch(&gTxPull.fullStops, 1ull, __ATOMIC_RELAXED);
+      full = true;
+      break;
+    }
     mbuf_t m = nullptr;
     UInt32 got = 0;
     UInt64 bytes = 0;
     ifaceDequeueOutputPackets(interface, 1, &m, nullptr, &got, &bytes);
     if (!got || !m) break;   // the classq is empty (or the family is not pulling right now)
     __atomic_add_fetch(&gTxPull.dequeued, 1ull, __ATOMIC_RELAXED);
-    if (sendOutput(m) == pianowifi::kTxPullRingFull) {   // the refused frame is dropped, as outputPacket would drop it
+    if (sendOutput(m) == pianowifi::kTxPullRingFull) {   // raced to a full ring: this one frame is dropped, as outputPacket would drop it
       __atomic_add_fetch(&gTxPull.fullStops, 1ull, __ATOMIC_RELAXED);
       full = true;
     }

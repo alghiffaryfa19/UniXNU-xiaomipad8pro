@@ -20,7 +20,8 @@ namespace pianowifi {
 // engages once the queue is what backs the socket.
 constexpr uint32_t kTxPullQueueSlots = 256;
 
-// What piano_wifi_net_send answers when the TX ring is full (ENOBUFS; the only refusal that stops the pull).
+// What piano_wifi_net_send answers when the TX ring is full (ENOBUFS; with the boundary's room probe, piano_wifi_net_tx_room,
+// only a race with the ring's other writer still reaches it — and that one raced frame keeps the push path's drop accounting).
 constexpr int kTxPullRingFull = 55;
 
 struct TxPullModel {
@@ -30,7 +31,8 @@ struct TxPullModel {
   bool configured = false;          // the family accepted configureOutputPullModel (only then does outputStart run)
   uint64_t outputStartCalls = 0;    // the family's calls into outputStart
   uint64_t dequeued = 0;            // frames taken from the family's classq
-  uint64_t fullStops = 0;           // outputStart stopped because the ring was full (one per send that said ENOBUFS)
+  uint64_t fullStops = 0;           // outputStart stopped because the ring was full (one per stop: the room said 0 before a
+                                    // dequeue, or a send raced to a full ring)
   uint64_t signals = 0;             // signalOutputThread calls made (at most one per transmit turn that freed a slot)
   uint64_t turns = 0;               // the completions' notifications that reached the model (with or without a signal)
 
@@ -41,8 +43,10 @@ struct TxPullModel {
   }
   bool active() const { return mode != 0 && configured; }
 
-  // The pull loop's condition: keep taking frames until a send said the ring is full. (The family calls outputStart
-  // again only after signalOutputThread — its classq holds the rest and gives the sending socket the flow advisory.)
+  // The pull loop's condition: keep taking frames while the driver has not hit the ring's fullness — `ringFull` set by the
+  // boundary's room probe (piano_wifi_net_tx_room said 0: stop before a dequeue) or by a send that raced to a full ring
+  // (ENOBUFS). (The family calls outputStart again only after signalOutputThread — its classq holds the rest and gives the
+  // sending socket the flow advisory.)
   bool wantFrame(bool ringFull) const { return active() && !ringFull; }
 
   // A transmit turn freed at least one ring slot (one call per such turn, never per frame). True when the driver must
