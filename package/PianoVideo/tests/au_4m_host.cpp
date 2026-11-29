@@ -100,6 +100,16 @@ static void avcCase() {
   CHECK(!vtcontract::message(overMessage.data(), uint32_t(overMessage.size())));   // the message itself is above 4 MiB
   CHECK(!vtcontract::inputRequest(overMessage.data(), uint32_t(overMessage.size()), report, &cfg));
   CHECK(!vtcontract::inputRequest(overMessage.data(), uint32_t(overMessage.size()), report, &cfg, nullptr, vtcontract::kMaxAuBytesWide));
+  // The no-config wire form (the sample contract) threads the same bound through sample/normalize/normalizedAu.
+  const Bytes wire = avcfixture::lengthPrefixed({stream.idr(0, 1400000)});
+  CHECK(!vtcontract::sample(wire.data(), uint32_t(wire.size())));   // today's 1 MiB sample bound
+  CHECK(vtcontract::sample(wire.data(), uint32_t(wire.size()), vtcontract::kMaxAuBytesWide));
+  CHECK(vtcontract::normalize(wire.data(), uint32_t(wire.size()), wide.data(), vtcontract::kMaxAuBytesWide) ==
+        wire.size() + vtcontract::kParameterBytes);
+  CHECK(vtcontract::normalize(wire.data(), uint32_t(wire.size()), narrow.data(), vtcontract::kMaxAuBytes) == 0);
+  const uint32_t wireBytes = uint32_t(wire.size()) + vtcontract::kParameterBytes;
+  CHECK(vtcontract::normalizedAu(wide.data(), wireBytes, vtcontract::kMaxAuBytesWide));
+  CHECK(!vtcontract::normalizedAu(wide.data(), wireBytes));   // the narrow default still refuses the same bytes
 }
 
 static void hevcCase() {
