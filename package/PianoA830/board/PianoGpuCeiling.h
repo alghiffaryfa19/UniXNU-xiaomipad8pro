@@ -49,6 +49,21 @@ struct CeilingSlots {
   }
 };
 
+// The external power + High Power floor (piano-gpu-ac-floor, machdep.piano_gpu_ac_floor): 607 MHz by default. Why 607: on the
+// installed line a light desktop's compositor frame took 7.4 ms to retire at the 222 MHz demand floor (fence wait 7-9 ms), so
+// WindowServer composed every second 120 Hz heartbeat. With about 1 ms of that not scaling with frequency and 0.5 ms of the
+// display worker's 1 ms fence poll, the wait is 1.5 + 6.4 x 222 / MHz: 4.2 ms at 525, 3.8 ms at 607. 607 is the lowest level of the
+// table that gives 4 ms or less, and the first tier qualified under the thermal guard. In force only while PianoThermal reports
+// external power and High Power; the governor applies it only while the GPU works and under every ceiling.
+constexpr uint32_t kAcFloorDefaultMhz = 607, kAcFloorMinMhz = 222, kAcFloorMaxMhz = 1100;
+constexpr bool acFloorValid(uintptr_t mhz) { return mhz == 0 || (mhz >= kAcFloorMinMhz && mhz <= kAcFloorMaxMhz); }
+constexpr uint32_t acFloorInForce(uint32_t mhz, bool externalHighPower)
+{
+  return externalHighPower && acFloorValid(mhz) ? mhz : 0;
+}
+// The compositor's fence wait the comment above models, in microseconds (host test: the default is the lowest level at 4 ms or less).
+constexpr uint32_t acFloorFenceUs(uint32_t mhz) { return mhz ? 1500 + 6400u * 222u / mhz : 0; }
+
 // DCVS converts a boost's MHz to kHz in a uint32_t.
 inline bool boostArgumentsFit(uintptr_t mhzOrLevel, uintptr_t holdMs, uintptr_t capMhz)
 {

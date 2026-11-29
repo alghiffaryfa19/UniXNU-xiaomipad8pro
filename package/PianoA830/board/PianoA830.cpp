@@ -1209,6 +1209,39 @@ void registerGpuInputFloor()
   oid.oid_descr="GPU DCVS input floor (MHz) held 80 ms after each submission; 0 off";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
+// ---- the external power + High Power floor (piano-gpu-ac-floor, machdep.piano_gpu_ac_floor; PianoGpuCeiling.h) ----------------
+volatile uint32_t gAcFloorMhz;        // the configured floor: 0 off, 222..1100 (default 607)
+volatile uint32_t gAcFloorCondition;  // PianoThermal's last report: 1 = external power and High Power
+volatile uint32_t gAcFloorApplied = ~0u;
+void acFloorApply(const char *why)
+{
+  const uint32_t mhz = pianogpu::acFloorInForce(__atomic_load_n(&gAcFloorMhz, __ATOMIC_ACQUIRE),
+                                               __atomic_load_n(&gAcFloorCondition, __ATOMIC_ACQUIRE) != 0);
+  if (adreno830_dcvs_set_ac_floor(mhz)) return;   // before the DCVS runs: PianoThermal reports again within 10 s
+  if (__atomic_exchange_n(&gAcFloorApplied, mhz, __ATOMIC_ACQ_REL) != mhz)
+    gpuLine("ac floor: %u MHz in force (%s; configured %u MHz, external power + High Power %u; while the GPU works, every "
+            "ceiling still wins; machdep.piano_gpu_ac_floor)", mhz, why, __atomic_load_n(&gAcFloorMhz, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gAcFloorCondition, __ATOMIC_ACQUIRE));
+}
+int sysctlGpuAcFloor(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gAcFloorMhz, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0 || !pianogpu::acFloorValid(uintptr_t(value))) return EINVAL;
+  __atomic_store_n(&gAcFloorMhz, uint32_t(value), __ATOMIC_RELEASE);
+  acFloorApply("sysctl");
+  return 0;
+}
+void registerGpuAcFloor()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
+  oid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid.oid_name="piano_gpu_ac_floor";oid.oid_handler=sysctlGpuAcFloor;oid.oid_fmt="I";
+  oid.oid_descr="GPU floor (MHz) on external power with High Power, while the GPU works; 0 off";
+  oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
+}
 // ---- the boost floor (piano-gpu-boost, machdep.piano_gpu_boost) ----------------------------------------------------------------
 volatile uint32_t gBoostEnabled;   // piano-gpu-boost=1 at start; machdep.piano_gpu_boost 0/1 at run time
 uint32_t gBoostArg;                // piano-gpu-boost=1 on the command line (never changes)
@@ -2066,6 +2099,18 @@ bool PianoA830::start(IOService *provider)
   registerGpuRefusals();
   registerGpuInputFloor();
   registerGpuBoost();
+  {
+    uint32_t acFloor = bootArg("piano-gpu-ac-floor", pianogpu::kAcFloorDefaultMhz);
+    if (!pianogpu::acFloorValid(acFloor)) {
+      piano_a830_note("ac floor: piano-gpu-ac-floor=%u is not 0 or %u..%u MHz: off", acFloor, pianogpu::kAcFloorMinMhz,
+                      pianogpu::kAcFloorMaxMhz);
+      acFloor = 0;
+    }
+    __atomic_store_n(&gAcFloorMhz, acFloor, __ATOMIC_RELEASE);
+    registerGpuAcFloor();
+    piano_a830_note("ac floor: piano-gpu-ac-floor=%u MHz on external power with High Power only (PianoThermal reports the state), "
+                    "while the GPU works, under every ceiling (machdep.piano_gpu_ac_floor; 0 off)", acFloor);
+  }
   registerGpuBusy();
   // GPU-PAGED P0b: the pool bypass switch, off unless piano-gpu-pool-bypass=1 (machdep.piano_gpu_pool_bypass switches it at run time)
   __atomic_store_n(&native_adreno_pool_bypass, bootArg("piano-gpu-pool-bypass", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);
@@ -2209,6 +2254,13 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
   // A boost floor (PianoGpuBoost.h; boost342 / GPU-DAILY.md): param1 0 = the input boost, 1..16 a GMU level, else MHz; param2 the
   // hold in ms (0 = the touch hold). From the input kexts and the CPU agent's boost policy; every ceiling still wins. Only with
   // piano-gpu-boost=1 (machdep.piano_gpu_boost switches it at run time); otherwise unsupported, so senders stop asking.
+  // The external power + High Power state from PianoThermal (param1 0/1), reported on a change and every 10 s.
+  if (functionName && functionName->isEqualTo("piano-gpu-ac-floor")) {
+    if (uintptr_t(param1) > 1) return kIOReturnBadArgument;
+    __atomic_store_n(&gAcFloorCondition, uint32_t(uintptr_t(param1)), __ATOMIC_RELEASE);
+    acFloorApply("PianoThermal");
+    return kIOReturnSuccess;
+  }
   if (functionName && functionName->isEqualTo("piano-gpu-boost"))
     return gpuBoost(uintptr_t(param1), uintptr_t(param2), uintptr_t(param4));
   // The LLCC island (PianoPowerContract.h pianopower::llccIslandReady): param1 = bool *, the two words read again. Any thread.

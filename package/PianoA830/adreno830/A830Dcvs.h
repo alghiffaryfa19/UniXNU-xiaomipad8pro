@@ -213,6 +213,10 @@ public:
     void noteVsync();                   /* a display TE */
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
     void setInputFloor(uint32_t khz) {__atomic_store_n(&inputFloorKhz_,khz,__ATOMIC_RELEASE);env_.wake(env_.context);}
+    /* The external power + High Power floor (machdep.piano_gpu_ac_floor; PianoA830 decides when it is in force): a level floor
+     * held inputHoldMs (80 ms) after each submission, never at idle, under every ceiling (thermal, skin, knob, slots). 0: off. */
+    void setAcFloor(uint32_t khz) {__atomic_store_n(&acFloorKhz_,khz,__ATOMIC_RELEASE);env_.wake(env_.context);}
+    uint32_t acFloor() const {return __atomic_load_n(&acFloorKhz_,__ATOMIC_ACQUIRE);}
     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (piano-gpu-boost). Requests
      * combine: the highest floor until the latest end; every ceiling (knob, thermal, guard, external slots, Low Power Mode) wins. */
     void requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz=0);
@@ -298,6 +302,7 @@ private:
     bool raisedLast_=false,idle_=false;
     uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */
     uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* gpu/fullopp1: a boost's cap and its end */
+    uint32_t acFloorKhz_=0;               /* the external power + High Power floor in force, 0 none */
     uint32_t inputFloorKhz_=0;            /* the input floor in force (config, then machdep.piano_gpu_input_floor) */
     uint64_t wakeUntil_=0,touchUntil_=0,lateUntil_=0,retryAt_=0;
     uint8_t lateLevel_=0;
@@ -329,6 +334,8 @@ extern "C" {
 void adreno830_dcvs_vsync(void);                   /* each panel TE */
 void adreno830_dcvs_late_frame(uint32_t late_us);
 int adreno830_dcvs_set_input_floor(uint32_t mhz);   /* 0 off, else 160..1100 MHz; -1 before the DCVS runs */
+int adreno830_dcvs_set_ac_floor(uint32_t mhz);      /* 0 off, else 222..1100 MHz; -1 before the DCVS runs, -2 out of range */
+uint32_t adreno830_dcvs_ac_floor(void);              /* MHz in force, 0 none */
 uint32_t adreno830_dcvs_input_floor(void);           /* MHz in force, 0 off */
 /* piano-gpu-boost (PianoGpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
  * hold, at most 5000. -1 before the DCVS runs. */

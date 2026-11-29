@@ -37,6 +37,13 @@ int main()
     CHECK(!boostArgumentsFit(342, above32, 0));
   }
   CHECK(boostArgumentsFit(342, 80, 967));
+  // The external power + High Power floor: only in that state, only a valid frequency; the default is the lowest table level
+  // whose modelled compositor fence wait is 4 ms or less (525 MHz is not).
+  CHECK(kAcFloorDefaultMhz == 607 && acFloorValid(0) && acFloorValid(222) && acFloorValid(607) && acFloorValid(1100));
+  CHECK(!acFloorValid(1) && !acFloorValid(160) && !acFloorValid(221) && !acFloorValid(1101));
+  CHECK(acFloorInForce(607, true) == 607 && acFloorInForce(607, false) == 0);
+  CHECK(acFloorInForce(0, true) == 0 && acFloorInForce(0, false) == 0 && acFloorInForce(160, true) == 0);
+  CHECK(acFloorFenceUs(222) == 7900 && acFloorFenceUs(525) > 4000 && acFloorFenceUs(607) <= 4000 && acFloorFenceUs(0) == 0);
   CHECK(boostArgumentsFit(UINT32_MAX / 1000u, UINT32_MAX, 0));
   CHECK(!boostArgumentsFit(UINT32_MAX / 1000u + 1u, 80, 0));
   CHECK(!boostArgumentsFit(342, 80, UINT32_MAX / 1000u + 1u));

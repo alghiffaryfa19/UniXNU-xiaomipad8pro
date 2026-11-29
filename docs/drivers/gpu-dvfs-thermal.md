@@ -240,6 +240,11 @@ and the documented daily `piano-policy-profile=2` behavior (`lpmOnly`). An expli
 | Automatic | Profile 2 / normal scene, skin steps and bounded onset/launch/input boosts | Cleared (0) | With profile policy 2, Balanced on battery too. Under the older source-driven policy, battery/unknown selects Saver instead. |
 | High Power | Profile 3 / fullopp nolimits scene: top request 3532.8 / 4320 MHz below 51 °C virtual skin; from 51 °C cap 748.8 / 1017.6, clear below 50 °C | Cleared (0) | Available on either source when PianoThermal advertises profile 3; otherwise Balanced fallback. GPU guard is unchanged. |
 
+On external power with High Power, PianoThermal also reports that state to PianoA830 (`piano-gpu-ac-floor` platform function,
+`Governor.h::gpuAcFloorWanted`: measured source external and profile 3), and the GPU governor then holds 607 MHz or more for
+80 ms after each submission (`machdep.piano_gpu_ac_floor`, 0 = off; `A830Dcvs::wanted`). It is a floor under every ceiling:
+the thermal ceiling, the skin table and the ceiling slots still bind, and an idle GPU is unchanged. Not yet run on the tablet.
+
 The actual CPU ceiling is the minimum in [Governor.h](../../package/PianoThermal/Governor.h), `ceilingFor`: allowed
 sustained/top level, configured hard cap, effective source/profile power cap, scene/perf cap and thermal limit. For example,
 the source defaults in `PianoThermal.cpp` are AC 3532.8/4089.6 MHz; a 4320 MHz High Power request cannot exceed a still-lower

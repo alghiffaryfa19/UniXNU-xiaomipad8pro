@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 #include "A830Dcvs.h"
+#include "A830Idle.h"
 #include "A830Profile.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
+#ifdef ADRENO830_MACOS
+#include "../../include/PianoGpuDisplayActivity.h"
+#endif
 
 extern "C" {
 /* PaganiInput's touch frame counter. A weak zero definition here keeps the archive linkable without the input driver
@@ -16,9 +20,16 @@ __attribute__((weak)) volatile uint32_t pagani_screen_state;
 
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
+// Leave one 10 ms KGSL window beyond the 400 ms gaps seen between frames.
+constexpr uint32_t FloorIdleMs=410;
 A830Dcvs *gDcvs;
+bool gParkRequested;  // The critical park may arrive before S5 or before the DCVS starts.
 #ifdef ADRENO830_MACOS
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
+constexpr uint32_t DisplayBoundBusyPermille=30,DisplayActivityMs=250;
+// Sheng's A740 floor is GPU level 6 (550 MHz, about 10.7 GB/s). Find the first A830 OPP meeting both with its nominal bus vote.
+constexpr uint32_t DisplayFloorKhz=550000,DisplayFloorDdrKbps=10687500;
+uint64_t gDisplayBoundEnabledAtNs,gDisplayActivityNs;
 #endif
 
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
@@ -53,9 +64,11 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     if(config.qualification607 && (!recovery || !adreno830_annibale()))return kIOReturnBadArgument;
     config_=config;table_=table;io_=io;env_=env;ops_=ops;power_=power;recovery_=recovery;tsens_=tsens;
     stats_={};forceVote_=false;highStreakNs_=l7StreakNs_=0;
-    annibale_=adreno830_annibale();hot_=false;stopped_=false;
+    annibale_=adreno830_annibale();hot_=false;stopped_=false;stoppedAtNs_=0;
+    parked_=false;   /* gpu-nolatch: a park is a reset transition - a fresh init holds the knob's own ceiling again
+                     * (the pinned 1/1 would otherwise survive a re-init as a permanent 160 MHz cap) */
     stats_.annibale=annibale_;
-    Sm8750ThermalInit(&thermal_);
+    Sm8750ThermalInit(&thermal_);Sm8750TsensZonesInit(&zones_);
     level_=config.initialLevel;bus_=config.initialBus;
     floor_=levelAtLeast(config.minMhz*1000u);
     sustainLevel_=config.sustainKhz?levelAtMost(config.sustainKhz):table.count;
@@ -74,17 +87,32 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     wakeUntil_=touchUntil_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;windowBusyNs_=burstBusyNs_=0;
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;
-    inputFloorKhz_=config.inputFloorKhz;boostKhz_=0;boostUntilNs_=0;
+    inputFloorKhz_=config.inputFloorKhz;acFloorKhz_=0;boostKhz_=0;boostUntilNs_=0;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
     underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=false;
 #ifdef ADRENO830_MACOS
+    displayFloor_=0;
+    for(uint8_t level=1;level<=table_.count;++level) {
+        const Adreno830Level &opp=table_.levels[level-1];
+        if(opp.khz>=DisplayFloorKhz && table_.ddrKbps[opp.bus]>=DisplayFloorDdrKbps) {
+            displayFloor_=level;
+            break;
+        }
+    }
+    lastLightNs_=0;
+    activeIdleFloor_=config.activeIdleMin && config.governor && config.qualification607 && config.qualificationR3b &&
+                     config.kgsl && floor_==2 && khz(1)==160000 && khz(2)==222000?floor_:0;
+    if(activeIdleFloor_)power_->bindActiveIdleRestore([](void *argument) {
+        return static_cast<A830Dcvs *>(argument)->restoreActiveIdle();
+    },this);
+    activeIdleQuietSince_=0;
     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
     {
         const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
         externalCeiling_=khz?levelAtMost(khz):0;
-        if(config.qualification607)power_->setQualificationExternal(externalCeiling_,busOf(externalCeiling_));
+        power_->setQualificationExternal(externalCeiling_,busOf(externalCeiling_));
     }
 #endif
     power_->setTarget(level_,bus_);
@@ -120,9 +148,20 @@ IOReturn A830Dcvs::start()
     lastWindow_=lastAccount_=residencyStart_=statusStart_=now;
     nextStatus_=now+ms(config_.statusMs);
     nextWatchdog_=now+(recovery_?ms(recovery_->config().watchdogPeriodMs):0);
-    /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7); the thread keeps it under the ceilings. */
-    if(!config_.governor)vote(now,fixedLevel(),busOf(fixedLevel()),0);
-    __atomic_store_n(&gDcvs,this,__ATOMIC_RELEASE);
+    // Handoff with the exported park: either it sees this governor or startup sees the latched request.
+    __atomic_store_n(&gDcvs,this,__ATOMIC_SEQ_CST);
+#ifdef ADRENO830_MACOS
+    if(activeIdleFloor_ && power_->phase()==A830PowerActive)activeIdleQuietSince_=now;
+    noteCeiling(false);  // Also catch a slot update between init and the published governor.
+    const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
+    externalCeiling_=khz?levelAtMost(khz):0;
+#endif
+    if(adreno830_dcvs_park_requested())park();
+    /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7), under the ceilings. */
+    if(!config_.governor || __atomic_load_n(&parked_,__ATOMIC_ACQUIRE)) {
+        const uint8_t level=fixedLevel();
+        vote(now,level,busOf(level),0);
+    }
     started_=true;
     if(!env_.startThread)return kIOReturnSuccess;   /* host tests drive serviceTick() themselves */
     const IOReturn result=env_.startThread(env_.context,threadBody,this);
@@ -134,6 +173,13 @@ void A830Dcvs::run()
 {
     for(;;) {
         const uint64_t now=env_.nowNs(env_.context);
+#ifdef ADRENO830_MACOS
+        if(activeIdleFloor_ && env_.wakeGeneration && env_.waitIfUnchanged) {
+            const uint32_t generation=__atomic_load_n(env_.wakeGeneration,__ATOMIC_SEQ_CST);
+            env_.waitIfUnchanged(env_.context,serviceTick(now),generation);
+            continue;
+        }
+#endif
         env_.wait(env_.context,serviceTick(now));
     }
 }
@@ -212,14 +258,20 @@ void A830Dcvs::noteSubmit()
     const uint64_t now=env_.nowNs(env_.context);
     __atomic_fetch_add(&submits_,1u,__ATOMIC_RELAXED);
     const uint64_t previous=__atomic_exchange_n(&lastSubmitNs_,now,__ATOMIC_ACQ_REL);
-    /* gpu-boost342c: a submission after the input hold ran out begins a burst; one inside a burst at the lowest level is a frame the
-     * floor did not cover (machdep.piano_gpu_busy). */
-    const bool burst=now-previous>=ms(config_.inputHoldMs);
+    /* Keep the 80 ms burst boundary used by machdep.piano_gpu_busy. */
+    const bool burst=now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
-    else if(__atomic_load_n(&level_,__ATOMIC_ACQUIRE)<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
-    /* First work after idle, or (input floor) the first after its hold ran out while the idle rule had not fired yet: let the thread
-     * apply the wake boost and the floor now instead of at the next window. */
-    if(__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) || (burst && __atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE)))env_.wake(env_.context);
+    else {
+#ifdef ADRENO830_MACOS
+        // A submit-side restore can already have its ACK while the service thread still caches the idle vote.
+        const uint8_t level=activeIdleFloor_?power_->votedLevel():__atomic_load_n(&level_,__ATOMIC_ACQUIRE);
+#else
+        const uint8_t level=__atomic_load_n(&level_,__ATOMIC_ACQUIRE);
+#endif
+        if(level<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
+    }
+    /* Wake the service thread on work after idle or at the start of a burst with a floor configured. */
+    if(__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) || (burst && (__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE) || __atomic_load_n(&acFloorKhz_,__ATOMIC_ACQUIRE))))env_.wake(env_.context);
 }
 
 void A830Dcvs::noteVsync()
@@ -266,18 +318,19 @@ void A830Dcvs::noteUnderruns(uint32_t total) {__atomic_store_n(&underrunTotal_,t
 
 void A830Dcvs::park()
 {
-    if(config_.qualificationR3b)power_->parkQualification();
+    power_->parkQualification();
     if(!__atomic_exchange_n(&parked_,1u,__ATOMIC_ACQ_REL))env_.wake(env_.context);
 }
 
 #ifdef ADRENO830_MACOS
-void A830Dcvs::noteCeiling() {
-    if(config_.qualification607) {
-        const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
+void A830Dcvs::noteCeiling(bool wake) {
+    uint32_t khz;
+    do {
+        khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
         const uint8_t level=khz?levelAtMost(khz):0;
-        power_->setQualificationExternal(level,busOf(level));
-    }
-    env_.wake(env_.context);
+        power_->setQualificationExternal(level,level?table_.levels[level-1].bus:0);
+    } while(khz!=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE));
+    if(wake)env_.wake(env_.context);
 }
 #endif
 
@@ -285,7 +338,7 @@ void A830Dcvs::noteCeiling() {
 
 uint64_t A830Dcvs::serviceTick(uint64_t now)
 {
-    if(!initialized_)return now+ms(1000);
+    if(!initialized_ || (recovery_ && recovery_->shutdownRequested()))return now+ms(1000);
     if(ops_.qualificationService)ops_.qualificationService(ops_.context,now);
     if(config_.qualificationR3b)sampleThermal(now);
     /* 1. A pending recovery first: nothing else may touch the GPU meanwhile. */
@@ -295,9 +348,14 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         now=env_.nowNs(env_.context);
     }
     if(recovery_ && recovery_->lost()) {
-        publishThermal(false);
-        if(now>=nextStatus_)nextStatus_=now+ms(config_.statusMs);
-        return nextStatus_;
+        /* A successful restart resets the GMU busy counter. */
+        if(recovery_->reviveTick(now))haveSample_=false;
+        if(recovery_->lost()) {
+            publishThermal(false);
+            if(now>=nextStatus_)nextStatus_=now+ms(config_.statusMs);
+            return nextStatus_;
+        }
+        now=env_.nowNs(env_.context);
     }
     /* A reset is coming (park()): the knob ceiling and the floor go to the lowest level for the rest of the boot. */
     if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling_!=1 || floor_!=1)) {
@@ -323,22 +381,29 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     /* 3. Slumber, pre-wake, IFPC switch. */
     uint64_t next=power_->tick(now);
     const bool active=power_->phase()==A830PowerActive;
+#ifdef ADRENO830_MACOS
+    if(activeIdleFloor_) {
+        if(!active || power_->holders() || power_->inFlight())activeIdleQuietSince_=0;
+        else if(!activeIdleQuietSince_)activeIdleQuietSince_=env_.nowNs(env_.context);
+    }
+#endif
     if(active) {
         /* A seqno written since the last look is a submission even without the adreno830_dcvs_submit() hook. */
         const uint32_t seqno=power_->submittedSeqno();
         if(seqno!=seenSeqno_) {
             seenSeqno_=seqno;
+#ifdef ADRENO830_MACOS
+            // If the dispatch and its retirement both fit between ticks, start counting from this observation.
+            if(activeIdleFloor_ && activeIdleQuietSince_)activeIdleQuietSince_=env_.nowNs(env_.context);
+#endif
             if(__atomic_load_n(&submits_,__ATOMIC_RELAXED)==hookedSubmits_) {
                 __atomic_fetch_add(&submits_,1u,__ATOMIC_RELAXED);
                 __atomic_store_n(&lastSubmitNs_,now,__ATOMIC_RELEASE);
             }
             hookedSubmits_=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
         }
-        /* After a wake or a recovery the GMU runs what it was started with. */
-        if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
-            account(now);
-            level_=power_->votedLevel();bus_=power_->votedBus();
-        }
+        /* After a wake, recovery, or submit-side restore, use the last acknowledged vote. */
+        syncVoted(now);
         /* 4. Window: two TEs when the display reports them, else the timer. */
         const bool teMode=!config_.kgsl && __atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE) &&
                           now-__atomic_load_n(&lastVsyncNs_,__ATOMIC_ACQUIRE)<ms(config_.teTimeoutMs);
@@ -346,7 +411,9 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
 #ifdef ADRENO830_MACOS
         /* UniXNU-piano: idle at the floor, the window stretches (A830DcvsConfig::idleWindowMs); the next submission wakes the thread
          * and its steer applies at once. */
-        const uint32_t windowMs=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
+        const bool canStretch=!activeIdleFloor_ || activeIdleDue(now);
+        const uint32_t windowMs=canStretch && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?
+                                config_.idleWindowMs:config_.windowMs;
         const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
                              :now-lastWindow_>=ms(windowMs);
 #else
@@ -358,18 +425,15 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         steer(now);
 #ifdef ADRENO830_MACOS
         /* After the window and the steer: the window may have begun the idle, a submission the steer saw ended it. */
-        const uint32_t nextMs=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
+        const uint32_t nextMs=canStretch && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?
+                              config_.idleWindowMs:config_.windowMs;
         const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:nextMs);
 #else
         const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:config_.windowMs);
 #endif
         if(windowNext<next)next=windowNext;
 #ifdef ADRENO830_MACOS
-        /* gpu-boost342c: the input hold and a boost end on time, not at the stretched idle window (up to 250 ms later). */
-        if(__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE)) {
-            const uint64_t holdEnd=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE)+ms(config_.inputHoldMs);
-            if(holdEnd>now && holdEnd<next)next=holdEnd;
-        }
+        /* Time explicit boosts independently of the stretched idle window. */
         const uint64_t boostEnd=__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE);
         if(boostEnd>now && boostEnd<next)next=boostEnd;
 #endif
@@ -401,11 +465,23 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     if(nextStatus_<next)next=nextStatus_;
 #ifdef ADRENO830_MACOS
     /* 7. UniXNU-piano: the idle votes (A830Idle.h), on this thread, which owns the host votes after S10. */
+    uint64_t idleNext=0;
     if(ops_.idleTick) {
         const A830PowerPhase phase=power_->phase();
         const bool quiet=(phase==A830PowerActive || phase==A830PowerSlumber) && !power_->inFlight() && !power_->holders();
-        const uint64_t idleNext=ops_.idleTick(ops_.context,now,quiet,__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE));
+        if(ops_.noteLevel) {
+            const uint8_t voted=power_->votedLevel();
+            ops_.noteLevel(ops_.context,phase==A830PowerActive?(level_>voted?level_:voted):uint8_t(0));
+        }
+        idleNext=ops_.idleTick(ops_.context,now,quiet,__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE));
         if(idleNext && idleNext<next)next=idleNext;
+    }
+    /* 8. UniXNU-piano (piano-dark-idle bit 1): parked while the display is dark and the GPU slumbers with nothing pending. */
+    if(darkPark()) {
+        const bool slumbered=power_->phase()==A830PowerSlumber;
+        const bool quiet=!power_->inFlight() && !power_->holders();
+        const uint64_t parked=A830DarkParkDeadline(true,slumbered,quiet,now,next,idleNext);
+        if(parked!=next) {next=parked;__atomic_fetch_add(&darkParks_,1u,__ATOMIC_RELAXED);}
     }
 #endif
     return next>now?next:now+ms(1);
@@ -502,8 +578,21 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
      * level per window at most: fewer bursts to levels the thermal loop then has to take back. */
     const uint8_t oneUp=min8(uint8_t(level_+1),table_.count);
     const bool pressure=thermalPressure();
-    if(busyPermille>=config_.upBusyPermille) {
-        const uint8_t jump=min8(uint8_t(level_+config_.upJump),table_.count);
+    uint8_t activeFloor=floor_;
+    bool displayBound=false;
+#ifdef ADRENO830_MACOS
+    const uint64_t enabledAt=__atomic_load_n(&gDisplayBoundEnabledAtNs,__ATOMIC_ACQUIRE);
+    const bool lightActive=enabledAt && busyPermille>=DisplayBoundBusyPermille;
+    if(lightActive) {
+        lastLightNs_=now;
+        activeFloor=max8(floor_,displayFloor_);
+        const uint64_t displayAt=__atomic_load_n(&gDisplayActivityNs,__ATOMIC_ACQUIRE);
+        displayBound=displayAt>=enabledAt && now>=displayAt && now-displayAt<=ms(DisplayActivityMs);
+        __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
+    }
+#endif
+    if(busyPermille>=config_.upBusyPermille || displayBound) {
+        const uint8_t jump=displayBound?table_.count:min8(uint8_t(level_+config_.upJump),table_.count);
         const uint8_t needed=levelAtLeast(uint32_t(demand*config_.upBoostPermille/1000));
         uint8_t up=max8(jump,needed);
         if(pressure && up>oneUp) {up=oneUp;++stats_.pressureSteps;}
@@ -516,7 +605,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     } else if(policy<level_ && demand>khz(policy)) {
         /* Under a boost: the governor level follows demand, so that the boost ends at the level the load needs, not at the floor. */
         policy=levelAtLeast(uint32_t(demand));down_=0;
-    } else if(policy>floor_ && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*(policy>sustainLevel_?1000u:config_.downMarginPermille)) {
+    } else if(policy>activeFloor && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*(policy>sustainLevel_?1000u:config_.downMarginPermille)) {
         /* Past the sustain level no margin: a level the load no longer needs goes as soon as the next one holds it at the target, or
          * 470 MHz of work, which 734 MHz holds at 64 %, would stay at 832 MHz after every burst (demand 627 > 0.85 x 734). */
         if(++down_>=(raisedLast_?config_.downWindowsAfterUp:config_.downWindows)) {
@@ -533,6 +622,12 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
         if(policy<table_.count) {policy=table_.count;raised=true;++stats_.burstTops;}
         burstBusyNs_=0;
     }
+#ifdef ADRENO830_MACOS
+    if(lightActive && policy<activeFloor) {
+        const uint8_t up=pressure?min8(activeFloor,oneUp):activeFloor;
+        if(up>policy) {policy=up;raised=true;}
+    }
+#endif
     if(raised) {raisedLast_=true;down_=0;}
     /* Sustain: a burst stops at sustainLevel_; beyond it, or beyond the level reached so far, one level per sustainWindows windows
      * saturated in a row. What is already reached stays for the down rule to take back. */
@@ -540,16 +635,29 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     else saturated_=0;
     uint8_t limit=max8(sustainLevel_,policy_);
     if(saturated_>=config_.sustainWindows) {limit=min8(uint8_t(limit+1),table_.count);saturated_=0;}
+#ifdef ADRENO830_MACOS
+    // The display request or active floor can exceed the sustain level. The ceiling still bounds the final vote.
+    if(lightActive)limit=max8(limit,displayBound?policy:activeFloor);
+#endif
     if(policy>limit) {policy=limit;++stats_.sustainHolds;}
-    /* Idle: 64 ms without a submission and nothing in flight -> the floor. */
+    /* Idle requires a quiet ring and no recent submission. A configured floor bridges longer frame gaps. */
     const uint64_t lastSubmit=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
-    if(!active && now-lastSubmit>=ms(config_.idleMs)) {
+    uint32_t idleMs=config_.idleMs;
+    if(lastSubmit && idleMs<FloorIdleMs &&
+       (__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE) || __atomic_load_n(&acFloorKhz_,__ATOMIC_ACQUIRE)))
+        idleMs=FloorIdleMs;
+    uint64_t lastActive=lastSubmit;
+#ifdef ADRENO830_MACOS
+    if(enabledAt && lastLightNs_>=enabledAt) {
+        if(lastLightNs_>lastActive)lastActive=lastLightNs_;
+        if(idleMs<FloorIdleMs)idleMs=FloorIdleMs;
+    }
+#endif
+    if(!active && now>=lastActive && now-lastActive>=ms(idleMs)) {
         policy=floor_;down_=saturated_=0;raisedLast_=false;burstBusyNs_=0;
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
     }
-    if(policy<floor_)policy=floor_;
-    if(policy>ceiling())policy=ceiling();
-    return policy;
+    return min8(max8(policy,floor_),ceiling());
 }
 
 void A830Dcvs::steer(uint64_t now)
@@ -564,41 +672,129 @@ void A830Dcvs::steer(uint64_t now)
             ++stats_.wakeBoosts;
         }
     }
-    const uint8_t level=wanted(now);
-    vote(now,level,busOf(level),lastBusyPermille_);
+    bool idleMin=false;
+#ifdef ADRENO830_MACOS
+    idleMin=activeIdleFloor_ && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && activeIdleDue(now);
+#endif
+    const uint8_t level=wanted(now,idleMin);
+    vote(now,level,busOf(level),lastBusyPermille_,idleMin && level<floor_ && !power_->guardLimit());
 }
 
-uint8_t A830Dcvs::wanted(uint64_t now) const
+uint8_t A830Dcvs::wanted(uint64_t now,bool idleMin) const
 {
     if(!config_.governor)return fixedLevel();
-    uint8_t level=policy_;
+    uint8_t level=idleMin?1:policy_;
     if(now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
-    const uint32_t input=__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE);
-    if(input && now-__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE)<ms(config_.inputHoldMs))level=max8(level,levelAtLeast(input));
-    level=max8(level,floor_);
-    /* The ceilings win over every boost. */
-    return level>ceiling()?ceiling():level;
+    if(!idleMin)level=max8(level,floor_);
+    if(!idleMin && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && __atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE)) {
+        const uint32_t input=__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE);
+        const uint32_t ac=__atomic_load_n(&acFloorKhz_,__ATOMIC_ACQUIRE);
+        if(input || ac)level=max8(level,levelAtLeast(input>ac?input:ac));
+    }
+    /* Clamp against one snapshot so a concurrent release cannot raise the request. */
+    return min8(level,ceiling());
 }
 
-void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille)
+void A830Dcvs::syncVoted(uint64_t now)
+{
+    if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
+        account(now);
+        level_=power_->votedLevel();bus_=power_->votedBus();
+    }
+}
+
+uint32_t A830Dcvs::voteBandwidth(uint8_t bus,uint32_t busyPermille) const
+{
+    /* KGSL no-AB mark (design), or bus alone (annibale, section 14 row 24). */
+    if(!config_.abVote)return annibale_?uint32_t(bus):bus|A830_HFI_BW_NO_AB;
+    const uint32_t ddr=bus<table_.ddrLevels?table_.ddrKbps[bus]:0;
+    return abQuantize(uint32_t(uint64_t(ddr)*A830_DDR_CHANNELS*busyPermille/1000),table_.ddrKbps[table_.ddrLevels-1])|bus;
+}
+
+void A830Dcvs::acknowledgeVote(uint8_t &level,uint8_t &bus)
+{
+    if(config_.qualificationR3b && ops_.qualificationAck)ops_.qualificationAck(ops_.context,level,bus);
+    power_->noteVoted(level,bus);
+#ifdef ADRENO830_MACOS
+    if(activeIdleFloor_ && level>=activeIdleFloor_)power_->disarmActiveIdleVote();
+#endif
+}
+
+void A830Dcvs::reportQualificationVoteFault(uint8_t level,uint8_t bus,IOReturn result)
+{
+    power_->setTarget(1,2);
+    if(ops_.qualificationFault)ops_.qualificationFault(ops_.context,level,bus,result);
+    else {recovery_->closeQualification();recovery_->report(A830FaultHfi,uint32_t(result));}
+}
+
+#ifdef ADRENO830_MACOS
+bool A830Dcvs::activeIdleDue(uint64_t now) const
+{
+    if(!activeIdleQuietSince_ || now<ms(config_.idleMs))return false;
+    const uint64_t latest=now-ms(config_.idleMs);
+    return activeIdleQuietSince_<=latest && power_->lastActivityNs()<=latest &&
+           __atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE)<=latest;
+}
+
+IOReturn A830Dcvs::restoreActiveIdle()
+{
+    if(recovery_->pending() || recovery_->lost())return A830ReturnNotResponding;
+    const uint64_t thermal=ops_.qualificationThermal?ops_.qualificationThermal(ops_.context):0;
+    uint8_t level=min8(activeIdleFloor_,(thermal&(1ull<<40))?max8(1,uint8_t(thermal)):1);
+    if(const uint32_t cap=boostCap(env_.nowNs(env_.context)))level=min8(level,levelAtMost(cap));
+    uint8_t bus=table_.levels[level-1].bus;
+    power_->limitQualification(level,bus,A830ExitContext::Dcvs);
+    if(power_->qualificationBlocked())return A830ReturnNotResponding;
+    if(power_->votedLevel()>=level) {
+        if(power_->votedLevel()>=activeIdleFloor_)power_->disarmActiveIdleVote();
+        return kIOReturnSuccess;
+    }
+    const IOReturn result=ops_.perfVote(ops_.context,level,voteBandwidth(bus,0));
+    if(result==kIOReturnSuccess) {
+        acknowledgeVote(level,bus);
+        __atomic_fetch_add(&stats_.votes,1u,__ATOMIC_RELAXED);
+        adreno830_status_add32(&adreno830_status.votes,1);
+        return power_->qualificationBlocked() || recovery_->pending()?A830ReturnNotResponding:kIOReturnSuccess;
+    }
+    __atomic_fetch_add(&stats_.voteFailures,1u,__ATOMIC_RELAXED);
+    adreno830_status_add32(&adreno830_status.vote_failures,1);
+    power_->blockQualification(true);
+    power_->latchQualification();
+    reportQualificationVoteFault(level,bus,result);
+    return A830ReturnNotResponding;
+}
+#endif
+
+void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,bool idleMin)
 {
     power_->limitQualification(level,bus,A830ExitContext::Dcvs);
     if(!level || level>table_.count)return;
-    if(stopped_)return;              /* annibale: an unacknowledged vote ended the changes (the target stays level_) */
-    power_->setTarget(level,bus);    /* sent as HFI M9 if the GMU starts before this vote goes out */
-    const bool force=config_.qualification607 && __atomic_exchange_n(&forceVote_,false,__ATOMIC_ACQ_REL);
-    if(level==level_ && bus==bus_ && !force)return;
-    if(now<retryAt_)return;
-    /* bw: the bus level under KGSL's no-AB mark 0xFFFF0000 (design), or alone (annibale, section 14 row 24); the AB vote
-     * replaces the mark when the GMU takes one. */
-    uint32_t bw=annibale_?uint32_t(bus):bus|A830_HFI_BW_NO_AB;
-    if(config_.abVote) {
-        const uint32_t ddr=bus<table_.ddrLevels?table_.ddrKbps[bus]:0;
-        bw=abQuantize(uint32_t(uint64_t(ddr)*A830_DDR_CHANNELS*busyPermille/1000),table_.ddrKbps[table_.ddrLevels-1])|bus;
+    if(stopped_) {
+        /* gpu-nolatch (the owner 12-01: no permanent GPU locks): annibale's stop is no longer for the boot. After
+         * VoteStopRetryNs the vote path tries again: a GMU that acknowledges once more resumes the changes, one that
+         * fails again re-stops for another delay (the same one-unacknowledged-vote cost the stop was introduced for). */
+        if(now-stoppedAtNs_<VoteStopRetryNs)return;
+        stopped_=false;
     }
+    /* A restart may replay or accept work before another governor tick. Keep M9 at the capped demand floor during active idle. */
+#ifdef ADRENO830_MACOS
+    if(idleMin) {const uint8_t target=min8(floor_,ceiling());power_->setTarget(target,busOf(target));}
+    else
+#else
+    (void)idleMin;
+#endif
+    power_->setTarget(level,bus);
+    const bool force=config_.qualification607 && __atomic_exchange_n(&forceVote_,false,__ATOMIC_ACQ_REL);
+#ifdef ADRENO830_MACOS
+    if(!activeIdleFloor_ && level==level_ && bus==bus_ && !force)return;
+#else
+    if(level==level_ && bus==bus_ && !force)return;
+#endif
+    if(now<retryAt_)return;
+    uint32_t bw=voteBandwidth(bus,busyPermille);
     power_->lock();
     IOReturn result=A830ReturnNotResponding;
     /* Under the mutex no power transition runs; only an Active GMU takes a vote (asleep: target recorded above). */
@@ -608,13 +804,23 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
         uint8_t boundedBus=bus;
         power_->limitQualification(level,boundedBus,A830ExitContext::Dcvs);
         if(boundedBus!=bus) {bus=boundedBus;bw=annibale_?uint32_t(bus):bus|A830_HFI_BW_NO_AB;}
+#ifdef ADRENO830_MACOS
+        if(activeIdleFloor_) {
+            syncVoted(now);
+            if(idleMin && !power_->armActiveIdleVote(now-ms(config_.idleMs))) {power_->unlock();return;}
+            if(level==level_ && bus==bus_ && !force) {
+                if(level>=activeIdleFloor_)power_->disarmActiveIdleVote();
+                power_->unlock();return;
+            }
+        }
+#endif
         if(!power_->qualificationBlocked())result=ops_.perfVote(ops_.context,level,bw);
         else {power_->unlock();return;}
     }
-    if(active && result==kIOReturnSuccess) {
-        if(config_.qualificationR3b && ops_.qualificationAck)ops_.qualificationAck(ops_.context,level,bus);
-        power_->noteVoted(level,bus);
-    }
+    if(active && result==kIOReturnSuccess)acknowledgeVote(level,bus);
+#ifdef ADRENO830_MACOS
+    if(active && activeIdleFloor_ && result!=kIOReturnSuccess)power_->blockQualification(true);
+#endif
     power_->unlock();
     if(!active)return;
     if(config_.qualification607 && result==kIOReturnSuccess && recovery_->pending()) {
@@ -624,15 +830,14 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
         lastAccount_=env_.nowNs(env_.context);return;
     }
     if(result!=kIOReturnSuccess) {
-        ++stats_.voteFailures;
+        __atomic_fetch_add(&stats_.voteFailures,1u,__ATOMIC_RELAXED);
         adreno830_status_add32(&adreno830_status.vote_failures,1);
         if(config_.qualification607) {
             const uint64_t failed=env_.nowNs(env_.context);
             account(failed);level_=0;bus_=0; // hardware frequency is UNKNOWN until strict off + a fresh M9 succeeds
             power_->latchQualification();
-            updateWakeTargets();power_->setTarget(1,2);
-            if(ops_.qualificationFault)ops_.qualificationFault(ops_.context,level,bus,result);
-            else {recovery_->closeQualification();recovery_->report(A830FaultHfi,uint32_t(result));}
+            updateWakeTargets();
+            reportQualificationVoteFault(level,bus,result);
             // HFI and power locks are both released. Do not wait for another service/status tick.
             recovery_->runPending();
             haveSample_=false;
@@ -641,9 +846,10 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
             return;
         }
         if(annibale_) {
-            /* annibale (kernel-sequences 13): a vote the GMU did not acknowledge ends the frequency changes for this boot;
-             * the GPU keeps the level it acknowledged last, and so does the next GMU start (HFI M9 of the target). */
-            stopped_=true;stats_.votesStopped=true;
+            /* annibale (kernel-sequences 13): a vote the GMU did not acknowledge ends the frequency changes (gpu-nolatch:
+             * for VoteStopRetryNs, then the path above retries); the GPU keeps the level it acknowledged last, and so does
+             * the next GMU start (HFI M9 of the target). */
+            stopped_=true;stoppedAtNs_=now;stats_.votesStopped=true;
             power_->setTarget(level_,bus_);
             return;
         }
@@ -652,7 +858,7 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     }
     account(now);
     level_=level;bus_=bus;
-    ++stats_.votes;
+    __atomic_fetch_add(&stats_.votes,1u,__ATOMIC_RELAXED);
     adreno830_status_add32(&adreno830_status.votes,1);
 }
 
@@ -671,27 +877,49 @@ void A830Dcvs::sampleThermal(uint64_t now)
     }
     Sm8750TsensSample sample;
     const int read=Sm8750TsensReadGpu(tsens_,&sample);
+    /* gpu-thermal-latch: this thread's per-zone view (Sm8750TsensZonesFilter): a zone that stops reading keeps its last value
+     * for the staleness bound, then is "no data" unless it was last seen at 60 C or more; the R3b raw exit and the rules
+     * below take the filtered sample. Without the filter one dead gpuss zone held the annibale 160 MHz hold for the boot. */
+    Sm8750TsensZonesFilter(&zones_,now,&sample,&sample);
+    stats_.faultedZones=uint8_t(zones_.excluded);stats_.missingZones=uint8_t(zones_.missing);
+    stats_.zoneEpisodes=zones_.episodes;stats_.zoneExclusions=zones_.exclusions;
     if(ops_.qualificationSample)ops_.qualificationSample(ops_.context,now,&sample);
-    Sm8750ThermalUpdate(&thermal_,read,&sample);   /* the zone (Unknown, Critical) and the last usable reading */
+    bool sensorFault=false;
+#ifdef ADRENO830_MACOS
+    sensorFault=!Sm8750TsensZonesUsable(&sample);
+    for(unsigned i=0;i<Sm8750TsensGpuSensors;++i)
+        if((sample.valid&(1u<<i)) && (sample.deci[i]<-400 || sample.deci[i]>1250))sensorFault=true;
+#endif
+    // Only a complete sample can update or release a previously hot zone.
+    // A surviving VALID hotspot can still enter the critical zone on a fault.
+    if(!sensorFault)Sm8750ThermalUpdate(&thermal_,read,&sample);
+    else if(sample.valid && sample.max_deci>=Sm8750ThermalCriticalDeci)thermal_.zone=Sm8750ThermalCritical;
     if(thermal_.ever_valid)stats_.tempDeci=thermal_.last_deci;
-    stats_.zone=uint8_t(thermal_.zone);
+    stats_.zone=sensorFault?uint8_t(Sm8750ThermalUnknown):uint8_t(thermal_.zone);
     const bool wasLimiting=thermalCeiling_<knobCeiling_;
     if(annibale_) {
         /* annibale (kernel-sequences 13, K90's processor rule applied to the GPU): hot at 70 C or without a usable reading
-         * (the zone keeps the last valid one through short VALID gaps), cool again only below 60 C; hot holds 160 MHz, down
-         * at once and back at once, as its speed rule does. */
-        if(thermal_.zone==Sm8750ThermalUnknown || thermal_.last_deci>=config_.annibaleHotDeci)hot_=true;
+         * cool again only below 60 C; hot holds 160 MHz, down at once and back at once. */
+        if(sensorFault || thermal_.zone==Sm8750ThermalUnknown || thermal_.last_deci>=config_.annibaleHotDeci)hot_=true;
         else if(thermal_.last_deci<config_.annibaleCoolDeci)hot_=false;
         stats_.thermalHot=hot_;
         thermalCeiling_=hot_?levelAtMost(config_.annibaleHotKhz):table_.count;
+    } else if(sensorFault) {
+        const bool critical=thermal_.zone==Sm8750ThermalCritical;
+        thermalCeiling_=min8(thermalCeiling_,critical?emergencyLevel_:unreadableLevel_);
+        coolSince_=0;
+        if(critical) {
+            if(!emergency_) {emergency_=true;++stats_.emergencies;}
+            recoverAt_=now+ms(config_.thermalRecoverMs);
+        }
     } else {
         thermalLoop(now);
     }
     if(!wasLimiting && thermalCeiling_<knobCeiling_)++stats_.thermalCaps;
     stats_.filteredDeci=filterValid_?filtered16_/16:0;stats_.trend=trend_;stats_.emergency=emergency_;
-    stats_.limiting=thermal_.zone!=Sm8750ThermalUnknown && thermalCeiling_<knobCeiling_;
+    stats_.limiting=!sensorFault && thermal_.zone!=Sm8750ThermalUnknown && thermalCeiling_<knobCeiling_;
     updateWakeTargets();
-    publishThermal(true);
+    publishThermal(!sensorFault);
 }
 
 void A830Dcvs::thermalLoop(uint64_t now)
@@ -845,6 +1073,23 @@ void A830Dcvs::periodic(uint64_t now)
 
 /* ---- C hooks ------------------------------------------------------------------------------------------------------ */
 
+#ifdef ADRENO830_MACOS
+extern "C" bool adreno830_dcvs_display_bound(void)
+{
+    return __atomic_load_n(&gDisplayBoundEnabledAtNs,__ATOMIC_ACQUIRE)!=0;
+}
+
+extern "C" void adreno830_dcvs_set_display_bound(uint64_t enabledAtNs)
+{
+    __atomic_store_n(&gDisplayBoundEnabledAtNs,enabledAtNs,__ATOMIC_RELEASE);
+}
+
+extern "C" void adreno830_dcvs_display_activity(uint64_t nowNs)
+{
+    __atomic_store_n(&gDisplayActivityNs,nowNs,__ATOMIC_RELEASE);
+}
+#endif
+
 extern "C" void adreno830_dcvs_vsync(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteVsync();
@@ -905,6 +1150,21 @@ extern "C" int adreno830_dcvs_busy(uint64_t out[6])
     return 0;
 }
 
+extern "C" int adreno830_dcvs_set_ac_floor(uint32_t mhz)
+{
+    if(mhz && (mhz<222 || mhz>1100))return -2;
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    if(!dcvs)return -1;
+    if(dcvs->acFloor()!=mhz*1000u)dcvs->setAcFloor(mhz*1000u);
+    return 0;
+}
+
+extern "C" uint32_t adreno830_dcvs_ac_floor(void)
+{
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    return dcvs?dcvs->acFloor()/1000u:0;
+}
+
 extern "C" uint32_t adreno830_dcvs_input_floor(void)
 {
     A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
@@ -923,7 +1183,13 @@ extern "C" void adreno830_dcvs_submit(void)
 
 extern "C" void adreno830_dcvs_park(void)
 {
-    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->park();
+    __atomic_store_n(&gParkRequested,true,__ATOMIC_SEQ_CST);
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_SEQ_CST))dcvs->park();
+}
+
+extern "C" bool adreno830_dcvs_park_requested(void)
+{
+    return __atomic_load_n(&gParkRequested,__ATOMIC_SEQ_CST);
 }
 
 #ifdef ADRENO830_MACOS

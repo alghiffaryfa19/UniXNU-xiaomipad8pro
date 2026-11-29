@@ -566,6 +566,14 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   per 2 C band of the virtual skin: 1050 MHz from 35 C (clear < 33), 967 from 45 (< 43), 900 from 47 (< 45), 832 from 49 (< 47), 734
   from 51 (< 49), 607 from 53 (< 51), 525 from 55 (< 53); 0 = Android's normal scene (1050 from 25 C, 734 from 45 C). Both: no usable
   reading and XO >= 78 C cap 734, the die ladder (95 / 90 C), the guard exit (raw 100 C, XO 90 C) and the unsafe exit (105 C).
+- **External power + High Power floor** (`piano-gpu-ac-floor`, default 607 MHz; root `machdep.piano_gpu_ac_floor`, 0 = off or
+  222..1100): while PianoThermal reports external power (the measured source) and Energy Mode High Power, every submission holds
+  the GPU at this frequency or above for 80 ms (the input floor's hold); an idle GPU votes as before. Every ceiling still wins
+  (thermal, skin table, knob, ceiling slots). On battery, with an unknown source, in Automatic or Low Power nothing changes. Why
+  607: a light desktop's compositor frame took 7.4 ms to retire at the 222 MHz demand floor, so at 120 Hz WindowServer composed
+  every second heartbeat; modelled fence wait 1.5 + 6.4 x 222 / MHz ms gives 4.2 ms at 525 and 3.8 ms at 607
+  (`PianoGpuCeiling.h`). Log `ac floor: N MHz in force (...)` on each change. Host tests: `test_a830dcvs` (`testAcFloor`),
+  `test_gpu_ceiling`, PianoThermal `thermal_host`. Not yet run on the tablet.
 - **Binding limit** (`adreno830/A830Bind.h`): the LV line ends with `bind=` (lpm, thermal, sweep, top, ladder, skin25, skin45, skinband,
   xo, skin-unknown, hard, startup, permit, knob, boostcap), `why=` (`demand` when the governor votes below the cap) and `tab=`; its
   `cap=` is `A830Dcvs::ceiling()` (it could not exceed 7 before). `machdep.piano_gpu_state` (read only, once a second): `at_us lvl mhz

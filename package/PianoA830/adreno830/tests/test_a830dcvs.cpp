@@ -1143,6 +1143,53 @@ static void testBoostRequests()
 #endif
 }
 
+/* The external power + High Power floor (machdep.piano_gpu_ac_floor; PianoA830 sets it only in that state): off is today's
+ * behaviour; on, a working GPU is at the floor's level or above; an idle GPU goes to the lowest level as before; the thermal
+ * ceiling and a ceiling slot below the floor win, and the floor returns when they lift. */
+static void testAcFloor()
+{
+    adreno830_profile_value=A830ProfileDesign;
+    boot();settle();                          /* level 1, ceiling 9 (734 MHz), 10 % busy windows */
+    CHECK(adreno830_dcvs_ac_floor()==0);
+    CHECK(adreno830_dcvs_set_ac_floor(160)==-2 && adreno830_dcvs_set_ac_floor(221)==-2 && adreno830_dcvs_set_ac_floor(1101)==-2);
+    CHECK(adreno830_dcvs_ac_floor()==0);
+    steps(20,100);
+    CHECK(gDcvs.level()==1);                  /* off: the light load stays at the governor's floor, as today */
+    CHECK(adreno830_dcvs_set_ac_floor(607)==0 && adreno830_dcvs_ac_floor()==607);
+    steps(2,100);
+    CHECK(gDcvs.level()==7);                  /* working: 607 MHz */
+    steps(200,100);
+    CHECK(gDcvs.level()==7);                  /* it neither walks up nor drops under a light load */
+    work(3,1000);
+    CHECK(gDcvs.level()>=7);                  /* demand above the floor is still followed */
+    steps(100,0,false);
+    CHECK(gDcvs.level()==1);                  /* idle: the lowest level, unchanged by the floor */
+    steps(12,100);
+    CHECK(gDcvs.level()==7);                  /* work again: back at the floor */
+    /* The thermal ceiling wins: a hot GPU takes the ceiling under the floor's level, the vote follows it down. */
+    temperature(990);
+    bool under=false;
+    for(unsigned i=0;i<1500 && !under;++i) {step(100);CHECK(gDcvs.level()<=gDcvs.ceiling());under=gDcvs.ceiling()<7;}
+    CHECK(under && gDcvs.level()<7 && adreno830_dcvs_ac_floor()==607);
+    temperature(450);
+    bool back=false;
+    for(unsigned i=0;i<4000 && !back;++i) {step(100);CHECK(gDcvs.level()<=gDcvs.ceiling());back=gDcvs.ceiling()>=7 && gDcvs.level()==7;}
+    CHECK(back);                              /* cooled: the floor again */
+#ifdef ADRENO830_MACOS
+    adreno830_dcvs_set_ceiling(342000);       /* a ceiling slot (Low Power Mode style) below the floor */
+    steps(3,100);
+    CHECK(gDcvs.level()<=3);
+    adreno830_dcvs_set_ceiling(0);
+    steps(3,100);
+    CHECK(gDcvs.level()==7);
+#endif
+    CHECK(adreno830_dcvs_set_ac_floor(0)==0);
+    steps(40,100);
+    CHECK(gDcvs.level()==1);                  /* switched off: today's level again (after the governor's down rule) */
+    boot();settle();
+    CHECK(adreno830_dcvs_ac_floor()==0);      /* a new governor starts without it */
+}
+
 /* gpu-boost342c (BOOST342.md): the input floor holds 80 ms after a submission and ends on time; the counters of
  * machdep.piano_gpu_busy (bursts, burst submissions at the lowest level, busy time at the lowest level); with the floor set, sustained
  * work of 50 ms busy at or above the 75 % target goes to the top (Android's msm-adreno-tz CEILING), lighter streams do not. */
@@ -1276,6 +1323,7 @@ int main()
     testMaxLevel();
     testInputFloor();
     testBoostRequests();
+    testAcFloor();
     testBoost342c();
     testFullOpp();
     adreno830_profile_value=A830ProfileDesign;

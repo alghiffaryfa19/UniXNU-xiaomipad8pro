@@ -698,6 +698,9 @@ static void testProfileAndSleep()
   const PowerSource sources[3] = {PowerSource::unknown, PowerSource::battery, PowerSource::external};
   for (PowerSource p : sources) {
     CHECK(profilePower(p, Profile::bySource) == p);
+    // The GPU's external power + High Power floor: the measured source and High Power only.
+    for (Profile q : {Profile::bySource, Profile::saver, Profile::balanced, Profile::performance})
+      CHECK(gpuAcFloorWanted(p, q) == (p == PowerSource::external && q == Profile::performance));
     CHECK(profilePower(p, Profile::saver) == PowerSource::battery);
     CHECK(profilePower(p, Profile::balanced) == PowerSource::external);
     CHECK(profilePower(p, Profile::performance) == PowerSource::external);   // High Power: the external caps on battery too

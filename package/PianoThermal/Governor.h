@@ -51,6 +51,12 @@ inline PowerSource profilePower(PowerSource measured, Profile p)
          : p == Profile::balanced || p == Profile::performance ? PowerSource::external
                                                                 : measured;
 }
+// PianoA830's external power + High Power GPU floor (machdep.piano_gpu_ac_floor): the measured source, not the profile's caps
+// (High Power on battery, an unknown source, Automatic and Low Power on any source leave the GPU as it is).
+inline bool gpuAcFloorWanted(PowerSource measured, Profile p)
+{
+  return measured == PowerSource::external && p == Profile::performance;
+}
 inline const char *profileName(Profile p)
 {
   return p == Profile::saver ? "Power Saver" : p == Profile::balanced ? "Balanced" : p == Profile::performance ? "High Power"
