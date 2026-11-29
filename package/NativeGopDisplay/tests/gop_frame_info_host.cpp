@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host test of GopFrameInfo.h (native-gop-display-frame-info): schema, packet, hand-off, the reported time, and a model of the
+// 27.3 consumer (IOMFBDisplay::add_timing + the heartbeat timer's phase alignment) fed by a 119.9984 Hz panel.
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include "GopFrameInfo.h"
+
+static int checks, failures;
+#define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+
+using namespace gopframeinfo;
+
+static void testSchema()
+{
+    CHECK(validMode(0) && validMode(1) && validMode(2) && !validMode(3));
+    CHECK(validPhaseUs(0) && validPhaseUs(500) && validPhaseUs(-4000) && validPhaseUs(4000) && !validPhaseUs(4001) && !validPhaseUs(-4001));
+    CHECK(enabled(1, 2, true, 120, 120, true, true, true, false) && enabled(2, 2, true, 120, 120, true, true, true, false));
+    CHECK(!enabled(0, 2, true, 120, 120, true, true, true, false));    // off
+    CHECK(!enabled(3, 2, true, 120, 120, true, true, true, false));
+    CHECK(!enabled(1, 1, true, 120, 120, true, true, true, false));    // 27.0.1 layout
+    CHECK(!enabled(1, 2, false, 120, 120, true, true, true, false));   // second display
+    CHECK(!enabled(1, 2, true, 60, 60, true, true, true, false) && !enabled(1, 2, true, 120, 60, true, true, true, false));
+    CHECK(!enabled(1, 2, true, 120, 120, false, true, true, false));   // no refresh contract
+    CHECK(!enabled(1, 2, true, 120, 120, true, false, true, false));   // copies
+    CHECK(!enabled(1, 2, true, 120, 120, true, true, false, false));   // completion before the latch
+    CHECK(!enabled(1, 2, true, 120, 120, true, true, true, true));     // dynamic 60/120
+    unsigned count = 9, flags = 9;
+    char name[64];
+    std::memset(name, 'x', sizeof name);
+    CHECK(enumerate(0, &count, name, &flags) && count == 2 && flags == 0 && !std::strcmp(name, "Presentation_time"));
+    CHECK(enumerate(1, &count, name, &flags) && !std::strcmp(name, "Presentation_delta"));
+    CHECK(!enumerate(2, &count, name, &flags) && count == 2 && name[0] == 0);
+    CHECK(!enumerate(0, nullptr, name, &flags) && !enumerate(0, &count, nullptr, &flags) && !enumerate(0, &count, name, nullptr));
+    CHECK(validMask(0) && validMask(3) && validMask(0x80000003u) && !validMask(4) && !validMask(0x40000001u));
+}
+
+static void testPacket()
+{
+    const uint64_t t = 0x0000001234567890ull, prev = t - 200000;
+    Packet p = pack(3, 77, t, prev);
+    CHECK(p.count == 6 && p.args[0] == 0x80000003u && p.args[1] == 77 && p.args[2] == 0x34567890u && p.args[3] == 0x12u &&
+          p.args[4] == 200000 && p.args[5] == 0);
+    p = pack(0x80000001u, 0, t, 0);                 // time only; swap ID 0 is a valid ID
+    CHECK(p.count == 4 && p.args[0] == 0x80000001u && p.args[1] == 0 && p.args[2] == 0x34567890u && p.args[3] == 0x12u);
+    p = pack(2, 5, t, 0);                           // delta only, first packet: 0
+    CHECK(p.count == 4 && p.args[0] == 0x80000002u && p.args[2] == 0 && p.args[3] == 0);
+    CHECK(pack(3, 5, 0, prev).count == 0);          // nothing to report
+    CHECK(pack(3, 5, prev, prev).count == 0 && pack(3, 5, prev - 1, prev).count == 0);   // a time that does not advance
+    CHECK(pack(0, 5, t, prev).count == 0 && pack(0x80000000u, 5, t, prev).count == 0 && pack(4, 5, t, prev).count == 0);
+}
+
+static void testHandoff()
+{
+    Completion c{41, 1000};
+    CHECK(c.take(40) == 0 && c.serial == 0 && c.time == 0);   // another job's time is dropped, not kept for a later swap
+    c = {41, 1000};
+    CHECK(c.take(41) == 1000 && c.take(41) == 0);             // once
+    c = {0, 1000};
+    CHECK(c.take(0) == 0);                                    // no serial waits
+    Pending p{0, 500};
+    CHECK(p.take(1) == 0 && p.take(0) == 0);                  // a mismatch consumes it
+    p = {0, 500};
+    CHECK(p.take(0) == 500 && p.take(0) == 0);                // swap ID 0
+}
+
+static void testStamp()
+{
+    const uint64_t P = 200000, L = 1000000000ull;             // 24 MHz ticks: 8.33 ms
+    CHECK(stamp(L, P, 0) == L);                               // the latch itself
+    CHECK(stamp(L, P, -2400) == L - 2400);                    // before the latch
+    CHECK(stamp(L, P, 12000) == L + 12000 - P);               // 0.5 ms after a latch: the same grid point one period back
+    CHECK(stamp(L, P, int64_t(P)) == L);                      // a whole period is the latch
+    for (int64_t phase : {int64_t(-96000), int64_t(-1), int64_t(0), int64_t(1), int64_t(12000), int64_t(96000)}) {
+        const uint64_t s = stamp(L, P, phase);
+        CHECK(s && s <= L && L - s < P + 96001);              // never in the future
+        CHECK((int64_t(s) - int64_t(L) - phase) % int64_t(P) == 0);   // on the grid latch + phase
+        CHECK(stamp(L + P, P, phase) == s + P);               // consecutive latches: consecutive times
+    }
+    CHECK(stamp(0, P, 0) == 0 && stamp(L, 0, 0) == 0 && stamp(100, P, -100) == 0 && stamp(100, P, 12000) == 0);
+    CHECK(stamp(L, P, int64_t(P) + 1) == 0);                  // more than a period ahead: refused
+}
+
+// The consumer (decoded IOMFBDisplay::add_timing): drops a time after now; n = round(delta / nominal); publishes the time; averages
+// delta / n (up to 256 samples, then exponentially) when within nominal / 16. The heartbeat timer aligns to the last time and
+// that period.
+struct Consumer {
+    double nominal, last = 0, sum = 0, period;
+    unsigned samples = 0, refused = 0;
+    explicit Consumer(double n) : nominal(n), period(n) {}
+    void add(double t, double now)
+    {
+        if (t > now) {++refused; return;}
+        if (last == 0) {last = t; return;}
+        if (last >= t) return;
+        const double n = std::round((t - last) / nominal);
+        if (n == 0) return;
+        const double per = (t - last) / n;
+        last = t;
+        if (std::fabs(per - nominal) > nominal / 16) return;
+        if (samples < 256) {sum += per; period = sum / ++samples;}
+        else {sum = sum - sum / 256 + per; period = sum / 256;}
+    }
+    double tickAfter(double t) const { return last + std::ceil((t - last) / period) * period; }
+};
+
+static void testPhaseLock()
+{
+    const double nominal = 1.0 / 120, panel = 1.0 / 119.9984, tick = 1.0 / 24e6;
+    const uint64_t P = 200000;
+    for (int phaseUs : {-1000, 0, 500, 2000}) {
+        Consumer ca(nominal);
+        const int64_t phase = int64_t(phaseUs) * 24;
+        double worst = 0, free0 = 0, freeMax = 0;
+        unsigned sent = 0;
+        uint64_t previous = 0;
+        for (unsigned k = 1; k < 120 * 700; ++k) {            // 700 s: more than one whole beat of the free-running timer
+            if (k % 2 && k % 1000 > 100) continue;            // a 60 /s stretch, with 120 /s bursts
+            const double latch = 100 + k * panel, jitter = ((k * 2654435761u) >> 20 & 0xff) * 1e-6 / 4;   // worker wake-up: 0..64 us
+            const uint64_t seen = uint64_t((latch + jitter) / tick);
+            const uint64_t s = stamp(seen, P, phase);
+            const Packet p = pack(3, k, s, previous);
+            CHECK(p.count == 6);
+            previous = s;
+            ++sent;
+            ca.add(s * tick, (seen + 240) * tick);            // delivered 10 us later
+            // the next heartbeat after this latch, against the grid latch + phase
+            const double next = ca.tickAfter(latch + 100e-6), want = latch + phaseUs * 1e-6;
+            double off = std::fmod(next - want, panel);
+            if (off > panel / 2) off -= panel;
+            if (k > 600 && std::fabs(off) > worst) worst = std::fabs(off);
+            // the free-running timer of today, same check
+            double f = std::fmod(100 + std::ceil((latch - 100) / nominal) * nominal - latch, panel);
+            if (k == 601) free0 = f;
+            if (k > 601 && std::fabs(f - free0) > freeMax) freeMax = std::fabs(f - free0);
+        }
+        CHECK(ca.refused == 0 && sent > 40000);
+        CHECK(std::fabs(1 / ca.period - 119.9984) < 0.05);    // the averaged period follows the panel (noisy by the wake-up jitter)
+        CHECK(worst < 150e-6);                                // locked: within the worker's wake-up jitter for the whole run
+        CHECK(freeMax > 7e-3);                                // today's timer sweeps (nearly) a whole period in the same time
+    }
+    // A time in the future is refused by the consumer: stamp never produces one.
+    Consumer ca(nominal);
+    ca.add(10.0, 9.999);
+    CHECK(ca.refused == 1);
+}
+
+int main()
+{
+    testSchema();
+    testPacket();
+    testHandoff();
+    testStamp();
+    testPhaseLock();
+    std::printf("gop_frame_info_host: %d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
