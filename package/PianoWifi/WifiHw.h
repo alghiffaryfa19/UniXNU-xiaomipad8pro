@@ -194,6 +194,11 @@ constexpr uint8_t kBdfHashPoly = 0x07;
 constexpr uint16_t kRootRid = 0x0000, kEndpointRid = 0x0100;
 // DBI: the type 1 header's memory window, and the PCI Express capability's link control 2 (capability + 0x30)
 constexpr uint32_t kDbiMemBaseLimit = 0x20, kExpLinkCap = 0x0c, kExpLinkCtlSta = 0x10, kExpLinkCtl2 = 0x30;
+// PCIe Device Control 2: value 0 selects the default 50 us–50 ms range, and bit 4 disables the timer.
+constexpr uint32_t kExpDevCtl2 = 0x28, kCompletionTimeoutFields = 0x1f;
+// DesignWare AMBA_ERROR_RESPONSE_DEFAULT: clear the global AXI error override so failed non-posted reads return
+// AXI OKAY with all-ones data. SLVERR or DECERR can raise a CPU abort.
+constexpr uint32_t kDbiAmbaErrorResponse = 0x8d0, kAmbaErrorOverride = 1u;
 constexpr uint32_t kCommandMemory = 1u << 1, kCommandMaster = 1u << 2;
 // iATU, unrolled: control 1 (+0, the TLP type), control 2 (+4, bit 31 enable), base (+8/+0xc), limit (+0x10), target (+0x14/+0x18),
 // upper limit (+0x20)
@@ -318,6 +323,7 @@ inline uint32_t bcmCommand(uint32_t average, uint32_t peak)
 // 20 unsupported request), correctable status at +0x10.
 constexpr uint32_t kStatusErrorBits = 0xf8000000u, kExtCapStart = 0x100, kExtCapAer = 0x0001, kAerUncorrectable = 0x04,
                    kAerCorrectable = 0x10;
+constexpr uint32_t kAerCompletionTimeout = 1u << 14;
 // The root port's type 1 windows besides the memory one (PCI-to-PCI bridge specification): I/O base/limit (the low half of +0x1c;
 // the high half is the secondary status, write-one-to-clear) with its upper 16 bits at +0x30, and the prefetchable window at +0x24
 // with its upper 32 bits at +0x28 / +0x2c. Linux's enumeration closes a window the bus does not need (base above limit: I/O 0xf0,
@@ -330,6 +336,13 @@ constexpr uint32_t kIoWindowClosed = 0x000000f0u, kPrefWindowClosed = 0x0000fff0
 // +0xc or +0x10. Command bit 10 disables INTx, as the host does when it enables MSI.
 constexpr uint32_t kMsiCtlEnable = 1u << 0, kMsiCtlMmeMask = 7u << 4, kMsiCtl64 = 1u << 7, kMsiCtlMask = 1u << 8;
 constexpr uint32_t kCommandIntxDisable = 1u << 10;
+// The first-level capability IDs the walks record: the PCI Express capability, the MSI capability and the MSI-X one
+// (WifiBringup.h's walk; WifiMsix.h's route program).
+constexpr uint8_t kCapIdPcie = 0x10, kCapIdMsi = 0x05, kCapIdMsix = 0x11;
+// The MSI-X capability (PCI): message control in the upper half of +0 (bit 15 MSI-X enable, bit 14 the function mask, 10:0 the
+// table size - 1), the table's offset and BAR index at +4 (31:3 the offset, 2:0 the BAR), the PBA's at +8. An entry is four
+// dwords (address low/high, data, vector control; control bit 0 masks the entry) and sits 8-byte aligned in the BIR's BAR.
+constexpr uint16_t kMsixCtlEnable = 1u << 15, kMsixCtlFuncMask = 1u << 14;
 // The DesignWare controller's RAS DES event counters (a vendor-specific extended capability, ID 0x000b, whose header at +4 says
 // ID 2, revision 4 on Qualcomm's controllers; Ubuntu's pcie-designware-debugfs.c is read for the facts only): the counter control
 // at +8 (27:24 group, 23:16 event, 4:2 enable: 3 this event on, 0 no change; 7 the selected counter's status) and its data at +0xc.
@@ -413,7 +426,8 @@ constexpr uint32_t kWlfwInstanceWord = kWlfwVersion | kWlfwInstance << 8;
 enum WlfwMessage : uint16_t {
   kWlfwIndRegister = 0x0020, kWlfwWlanMode = 0x0022, kWlfwWlanCfg = 0x0023, kWlfwCap = 0x0024, kWlfwBdfDownload = 0x0025,
   kWlfwWlanIni = 0x002f, kWlfwHostCap = 0x0034, kWlfwRequestMemInd = 0x0035, kWlfwRespondMem = 0x0036,
-  kWlfwFwMemReadyInd = 0x0037, kWlfwFwReadyInd = 0x0038, kWlfwM3Info = 0x003c, kWlfwQdssDownload = 0x0044,
+  kWlfwFwMemReadyInd = 0x0037, kWlfwFwReadyInd = 0x0038, kWlfwM3Info = 0x003c, kWlfwCalDoneInd = 0x003e,
+  kWlfwQdssDownload = 0x0044,
   kWlfwPhyCap = 0x0057, kWlfwAuxUcInfo = 0x005a,
 };
 // The client identifier the host announces when it registers for indications, and the largest data payload one download message
@@ -440,6 +454,10 @@ constexpr uint32_t kWlfwChunkLimit = 2u << 20;   // a single region larger than 
 constexpr uint32_t kBoardFileLimit = 256 * 1024; // this chip's board-file size cap
 constexpr uint8_t kBoardIdDefault = 0xff;        // the file identifier when the firmware reports no board identifier
 constexpr uint32_t kFirmwareModeNormal = 0, kFirmwareModeOff = 4;
+// The cold-boot calibration mode (piano-wifi-cal=1, WifiCal.h): asked for at a boot's first ready indication instead of the
+// normal mode, answered by the calibration-done indication 0x003e; the firmware is then put OFF and restarted with the host
+// capability's cal_done set and the calibration database's region given back at the same address with its contents.
+constexpr uint32_t kFirmwareModeCalibration = 7;
 constexpr const char *kHostVersionString = "WIN";   // the host version string the service expects
 constexpr uint32_t kWlfwTimeoutMs = 10000;          // the service's own request timeout
 // The firmware files level 5 reads from the same stock partition level 4 reads (never from this repository): the board file is the
@@ -610,12 +628,15 @@ constexpr uint32_t kWmiTlvLenMask = 0xffffu, kWmiTlvTagShift = 16;
 enum WmiCommand : uint32_t {
   kWmiCmdInit = 0x00001, kWmiCmdStartScan = 0x03001, kWmiCmdStopScan = 0x03002, kWmiCmdScanChanList = 0x03003,
   kWmiCmdPdevSetParam = 0x04003, kWmiCmdPdevSetHwMode = 0x0401e, kWmiCmdVdevCreate = 0x05001, kWmiCmdVdevDelete = 0x05002,
+  kWmiCmdSetCurrentCountry = 0x3a001, kWmiCmd11dScanStart = 0x3a002, kWmiCmd11dScanStop = 0x3a003,
+  kWmiCmdPdevSetMacConfig = 0x0401f,   // WMI_PDEV_SET_MAC_CONFIG_CMDID: the next PDEV command after the hardware mode
 };
 enum WmiEvent : uint32_t {
   kWmiEvtServiceReady = 0x00001, kWmiEvtReady = 0x00002, kWmiEvtServiceAvailable = 0x00003, kWmiEvtScan = 0x03001,
   kWmiEvtChanInfo = 0x04002, kWmiEvtServiceReadyExt = 0x04009, kWmiEvtPdevSetHwModeResp = 0x04010,
+  kWmiEvtPdevHwModeTransition = 0x04011, kWmiEvtPdevSetMacConfigResp = 0x04012,
   kWmiEvtServiceReadyExt2 = 0x04022, kWmiEvtVdevDeleteResp = 0x05006, kWmiEvtMgmtRx = 0x07001, kWmiEvtDebugMessage = 0x1d003,
-  kWmiEvtDiag = 0x1d011, kWmiEvtRegChanListCc = 0x3a001, kWmiEvtRegChanListCcExt = 0x3a003,
+  kWmiEvtDiag = 0x1d011, kWmiEvtRegChanListCc = 0x3a001, kWmiEvt11dNewCountry = 0x3a002, kWmiEvtRegChanListCcExt = 0x3a003,
 };
 enum WmiTag : uint32_t {
   kWmiTagArrayUint32 = 0x010, kWmiTagArrayByte = 0x011, kWmiTagArrayStruct = 0x012, kWmiTagArrayFixedStruct = 0x013,
@@ -624,7 +645,9 @@ enum WmiTag : uint32_t {
   kWmiTagHostMemoryChunk = 0x04c, kWmiTagStartScanCmd = 0x04d, kWmiTagStopScanCmd = 0x04e, kWmiTagChannel = 0x050,
   kWmiTagPdevSetParamCmd = 0x052, kWmiTagVdevCreateCmd = 0x056, kWmiTagVdevDeleteCmd = 0x057,
   kWmiTagVdevTxrxStreams = 0x19b, kWmiTagServiceReadyExtEvent = 0x1ac, kWmiTagVdevDeleteRespEvent = 0x1c2,
-  kWmiTagPdevSetHwModeCmd = 0x203, kWmiTagPdevSetHwModeResp = 0x206, kWmiTagServiceAvailableEvent = 0x22f,
+  kWmiTagPdevSetHwModeCmd = 0x203, kWmiTagPdevSetMacConfigCmd = 0x204, kWmiTagPdevSetHwModeResp = 0x206,
+  kWmiTagPdevHwModeTransitionEvent = 0x207, kWmiTagPdevSetHwModeRespVdevMacEntry = 0x208,
+  kWmiTagPdevSetMacConfigRespEvent = 0x209, kWmiTagServiceAvailableEvent = 0x22f,
   kWmiTagPdevBandToMac = 0x24b,
   kWmiTagServiceReadyExt2Event = 0x334,
 };
@@ -682,18 +705,21 @@ constexpr unsigned kScanChannelMax = kScanChannelCount24 + kScanChannelCount5;
 constexpr unsigned kScanEntriesMax = 32;          // how many networks one scan keeps (the rest are counted, not kept)
 constexpr unsigned kSsidMax = 32;                 // 802.11: a service set identifier is at most 32 bytes
 // A management frame's status word: a frame with one of these bits set is thrown away, as this firmware's own host does (a
-// frame that failed its check may carry any bytes at all, and a network's address must never come from one).
+// frame that failed its check may carry any bytes at all, and a network's address must never come from one). The MIC error
+// is one of them (wifi-sae's P1 review: a protected frame whose integrity failed is refused here, not processed — the
+// receive rule of a PMF association begins at the firmware's own word).
 constexpr uint32_t kWmiRxStatusErrCrc = 0x01, kWmiRxStatusErrDecrypt = 0x08, kWmiRxStatusErrMic = 0x10,
                    kWmiRxStatusErrKeyCacheMiss = 0x20;
-constexpr uint32_t kWmiRxStatusBad = kWmiRxStatusErrCrc | kWmiRxStatusErrDecrypt | kWmiRxStatusErrKeyCacheMiss;
+constexpr uint32_t kWmiRxStatusBad =
+    kWmiRxStatusErrCrc | kWmiRxStatusErrDecrypt | kWmiRxStatusErrKeyCacheMiss | kWmiRxStatusErrMic;
 // The signal strength of a received management frame is the signal-to-noise ratio the firmware reports plus the noise floor,
 // which is what its own host uses when it has measured none of its own.
 constexpr int32_t kNoiseFloorDbm = -95;
 // 802.11 management frames the scan delivers: the frame control's type and subtype, and where the addresses are.
 constexpr uint32_t kDot11FcTypeMask = 0x0c, kDot11FcSubtypeMask = 0xf0, kDot11FcTypeManagement = 0x00;
-constexpr uint32_t kDot11SubtypeProbeResponse = 0x50, kDot11SubtypeBeacon = 0x80;
+constexpr uint32_t kDot11SubtypeProbeRequest = 0x40, kDot11SubtypeProbeResponse = 0x50, kDot11SubtypeBeacon = 0x80;
 constexpr uint32_t kDot11HeaderBytes = 24, kDot11BeaconFixedBytes = 12;   // timestamp, interval, capability
-constexpr uint32_t kDot11ElementSsid = 0, kDot11ElementDsParams = 3;
+constexpr uint32_t kDot11ElementSsid = 0, kDot11ElementDsParams = 3, kDot11ElementCountry = 7;
 constexpr uint32_t kWmiTimeoutMs = 10000;         // the deadline of each level 6 step (the firmware's own is five seconds)
 constexpr uint32_t kScanWaitMsDefault = 12000;    // how long the scan itself may take before the level gives up on it
 
@@ -703,11 +729,24 @@ constexpr uint32_t kScanWaitMsDefault = 12000;    // how long the scan itself ma
 // regulatory event allows (WMI_SCAN_CHAN_LIST). Its virtual device is never created with an all-zero address either: a host
 // that has none of its own makes a locally administered one. Facts of the same Ubuntu tree (§3), behaviour only.
 constexpr uint32_t kWmiHwModeDbs = 1;             // the mode a single-radio chip of this family is put in
+// The firmware's MAC configuration (piano-wifi-sbs, docs/drivers/wifi.md "The MAC configuration"): the service-ready-ext event's
+// first two words are the firmware's defaults (the concurrent-scan bits and the firmware-mode bits); bit 26 of the second lets the
+// firmware enter SBS (both MACs on 5/6 GHz, the lower 5 GHz band on the MAC that shares the 2.4 GHz front end) on its own. This
+// chip's vendor configuration disables SBS and the Linux driver of this chip clears that bit after the hardware mode; behaviour
+// and layout only (ath12k wmi.h WMI_DBS_FW_MODE_CFG_ASYNC_SBS, struct ath12k_wmi_pdev_set_mac_config_cmd).
+constexpr uint32_t kWmiFwModeCfgAsyncSbs = 1u << 26;
+constexpr uint32_t kWmiMacConfigWords = 3;        // the command's structure: radio, concurrent-scan bits, firmware-mode bits
+// piano-wifi-sbs: absent sends nothing (the firmware's defaults stand, as up to 2026-11-29); 0 sends the defaults without the
+// asynchronous-SBS bit; 1 sends the defaults unchanged (the control: the command itself, nothing cleared).
+constexpr int32_t kSbsArgAbsent = -1, kSbsArgOff = 0, kSbsArgDefaults = 1;
 constexpr uint32_t kWmiPdevParamTxChainMask = 0x01, kWmiPdevParamRxChainMask = 0x02, kWmiPdevParamDynamicBw = 0x0a,
                    kWmiPdevParamPmfQos = 0x22, kWmiPdevParamArpAcOverride = 0x23, kWmiPdevParamMeshMcastEnable = 0x8f;
-// The address a virtual device takes when the firmware reports none: locally administered (bit 1 of the first byte), not a
-// group address, and piano's own three middle bytes so that two tablets on one network cannot collide by construction. The
-// unit's own address is in the persist partition and is never built into an image (docs §13.1). The last byte is 0x04:
+// The address a virtual device takes when the firmware reports none and en0 is not Wi-Fi's (piano-wifi-en0=0, a bring-up
+// mode): locally administered (bit 1 of the first byte), not a group address. It is ONE constant for every unit: two tablets
+// in this mode on one network are one station to the access point (the earlier claim here that they "cannot collide by
+// construction" was wrong, and with piano-wifi-en0=1 the same mistake took the installed tablets' data paths down in turn:
+// docs/drivers/wifi.md "The station's address is the unit's"). The installed mode takes the unit's address (PianoUnitMac.h).
+// The last byte is 0x04:
 // 0x01 is PianoNullEthernet's built-in en0, 0x02 and 0x03 the two ends of PianoDwc3's USB network. Boot 10h: with 0x01 the
 // station's interface carried en0's address, macOS never gave it a name of its own (it was never attached to the network
 // stack), and ifconfig's "en0" was PianoNullEthernet all along.
@@ -803,9 +842,18 @@ enum WmiStaTag : uint32_t {
   kWmiTagVdevInstallKeyCmd = 0x060, kWmiTagPeerCreateCmd = 0x061, kWmiTagPeerDeleteCmd = 0x062,
   kWmiTagPeerSetParamCmd = 0x064, kWmiTagPeerAssocCmd = 0x065, kWmiTagVhtRateSet = 0x066, kWmiTagStaPowersaveModeCmd = 0x06c,
   kWmiTagMgmtTxSendCmd = 0x1a6, kWmiTagMgmtTxComplEvent = 0x1a7, kWmiTagPeerAssocConfEvent = 0x1b2,
-  kWmiTagPeerDeleteRespEvent = 0x1c3, kWmiTagRegRule = 0x260, kWmiTagRegChanListCcEvent = 0x261, kWmiTagRegRuleExt = 0x3a9,
+  kWmiTagPeerDeleteRespEvent = 0x1c3, kWmiTagSetCurrentCountry = 0x25f, kWmiTagRegRule = 0x260,
+  kWmiTagRegChanListCcEvent = 0x261, kWmiTag11dScanStartCmd = 0x262, kWmiTag11dScanStopCmd = 0x263,
+  kWmiTag11dNewCountryEvent = 0x264, kWmiTagRegRuleExt = 0x3a9,
   kWmiTagRegChanListCcExtEvent = 0x3aa, kWmiTagMloPeerCreateParams = 0x3d5,
+  // wifi6-he: the HE rate set inside the peer association's first array of structures (reference wmi.h enum wmi_tlv_tag,
+  // counted 645 = 0x285 between the VHT rate set at 102 and it, no explicit assignment between; pinned by the host test's
+  // firmware model), and the MAC/PHY capabilities entry of the service-ready-ext event's arrays (0x210, same enum).
+  kWmiTagHeRateSet = 0x285, kWmiTagMacPhyCapabilities = 0x210,
 };
+// 11d offload (piano-wifi-reg-11d, WifiReg11d.h): the firmware's own country scan. The service bit is the bit's position in
+// the service-ready event's bitmap (the array of words behind it).
+constexpr uint32_t kWmiService11dOffload = 118;
 // The regulatory event (both forms begin with the same fourteen words: status, radio, country (two characters in the low half),
 // radios, country number, domain, radar region, radio bitmap, the two bands' least and largest bandwidths, the two bands' rule
 // counts); the extended form follows them with its 6 GHz words. Then one array of rules: the 2.4 GHz band's first, then the
@@ -815,7 +863,7 @@ enum WmiStaTag : uint32_t {
 constexpr uint32_t kRegEventWords = 14, kRegExtEventWords = 78;
 constexpr uint32_t kRegRuleWords = 3, kRegRuleExtWords = 4;
 constexpr uint32_t kRegRuleFlagDisabled = 1u << 0, kRegRuleFlagNoIr = 1u << 1, kRegRuleFlagRadar = 1u << 3,
-                   kRegRuleFlagNoOfdm = 1u << 6, kRegRuleFlagIndoorOnly = 1u << 9;
+                   kRegRuleFlagNoOfdm = 1u << 6, kRegRuleFlagIndoorOnly = 1u << 9, kRegRuleFlagNo20Mhz = 1u << 11;
 constexpr unsigned kRegRulesMax = 16;             // per band; a country has a handful
 // The channel list (WMI_SCAN_CHAN_LIST): the fixed structure (channel count, flags, radio), then an array of channel
 // structures, each its header and six words: frequency, the two centre frequencies, the information word, and two of
@@ -827,27 +875,70 @@ constexpr uint32_t kWmiChanInfoModeMask = 0x3f, kWmiChanInfoPassive = 1u << 7, k
                    kWmiChanInfoAllowHt = 1u << 11, kWmiChanInfoAllowVht = 1u << 12, kWmiChanInfoAllowHe = 1u << 17;
 constexpr uint32_t kWmiChanListAppend = 1u << 0;
 constexpr unsigned kWmiChanListMax = 58;          // channels per command, as this firmware's own host sends them
-// Radio modes of the channel and the peer: legacy only at this level (no HT, VHT or HE element goes out in the association).
 constexpr uint32_t kWmiModeLegacy5 = 0, kWmiModeLegacy24 = 1, kWmiModeLegacy24Cck = 2;
 // HT and VHT (level 7's piano-wifi-phy, boot 10r; 10q's legacy association capped TCP at about 24 Mbit/s, the 54 Mbit/s
 // rate's): the firmware's modes for them (its list counts on from the legacy ones), its peer flags, the rate-control
 // capabilities of a peer, the channel's HT40-above bit, and 802.11's elements and fields.
 constexpr uint32_t kWmiModeHt20 = 4, kWmiModeHt20G = 5, kWmiModeHt40 = 6, kWmiModeHt40G = 7, kWmiModeVht20 = 8,
                    kWmiModeVht40 = 9, kWmiModeVht80 = 10;
+// wifi-gap (20261130-gap-wifi-bands): VHT160's mode, 15 — read in the kernel tree's enum wmi_phy_mode (ath12k wmi.h at
+// d9d5ae10, lines 3101-3134), the same list this header's 0-10 follow: 11-13 are VHT20/40/80 on 2.4 GHz and 14 is VHT80+80, so
+// the study's inferred 11 was the 2.4 GHz VHT20, not 160. 16-23 are the HE modes (HE160 = 20) for the later HE work.
+constexpr uint32_t kWmiModeVht160 = 15;
+// wifi6-he (20261202, opt-in piano-wifi-he): the HE modes, 16-23 of the same enum (reference wmi.h lines 3118-3123, read for
+// those facts only): 16 HE20, 17 HE40, 18 HE80, 19 HE80+80 (never chosen here), 20 HE160, 21 HE20 on 2.4 GHz, 22 HE40, 23 HE80.
+constexpr uint32_t kWmiModeHe20 = 16, kWmiModeHe40 = 17, kWmiModeHe80 = 18, kWmiModeHe80p80 = 19, kWmiModeHe160 = 20,
+                   kWmiModeHe20G = 21, kWmiModeHe40G = 22, kWmiModeHe80G = 23;
 constexpr uint32_t kWmiPeerFlagHt = 0x1000, kWmiPeerFlag40 = 0x2000, kWmiPeerFlagStbc = 0x8000, kWmiPeerFlagLdpc = 0x10000,
                    kWmiPeerFlagDynMimoPs = 0x20000, kWmiPeerFlagStaticMimoPs = 0x40000, kWmiPeerFlagSpatialMux = 0x200000,
-                   kWmiPeerFlagVht = 0x02000000, kWmiPeerFlag80 = 0x04000000;
+                   kWmiPeerFlagVht = 0x02000000, kWmiPeerFlag80 = 0x04000000, kWmiPeerFlag160 = 0x40000000;
+// wifi6-he: the firmware's WMI_PEER_HE (reference wmi.h:1220, set for a HE peer in ath12k_wmi_copy_peer_flags), the flag the
+// HE join adds beside the HT and VHT ones.
+constexpr uint32_t kWmiPeerFlagHe = 0x400;
+// 20261201-wifi-160: the firmware's WMI_PEER_160MHZ (reference ath12k wmi.h:1235, set in ath12k_wmi_copy_peer_flags for
+// bw_160 at wmi.c:2167-2168) — the 160 MHz join's own flag, not the 80 MHz one re-used (WifiHtVht.h).
 constexpr uint32_t kWmiRcDs = 0x01, kWmiRcCw40 = 0x02, kWmiRcSgi = 0x04, kWmiRcHt = 0x08, kWmiRcTxStbc = 0x20,
                    kWmiRcRxStbcShift = 6, kWmiRcTs = 0x200;
 constexpr uint32_t kWmiChanInfoHt40Plus = 1u << 6;
 constexpr uint32_t kDot11ElementVhtCap = 191, kDot11ElementVhtOperation = 192;
 constexpr uint32_t kDot11HtCapBytes = 26, kDot11VhtCapBytes = 12;
+// wifi6-he: 802.11ax-2021 puts HE in element 255's extension IDs (include/linux/ieee80211.h WLAN_EID_EXT_HE_CAPABILITY = 35,
+// WLAN_EID_EXT_HE_OPERATION = 36; HE 6 GHz capability 59 stays out of this lane: 6 GHz is CN-blocked). The REA draft's "197/199"
+// numbers were the draft-era element IDs; the standard's final ones are these. A capability body: MAC capabilities 6 bytes, PHY
+// capabilities 11, the MCS-NSS set 4, then PPE thresholds when PHY capability 6's bit 7 says so (variable, at most 25).
+constexpr uint32_t kDot11ElementExtension = 255, kDot11ExtIdHeCap = 35, kDot11ExtIdHeOperation = 36;
+constexpr uint32_t kDot11HeCapMacBytes = 6, kDot11HeCapPhyBytes = 11;
+// The MCS-NSS set is variable with the width set (include/linux/ieee80211-he.h ieee80211_he_mcs_nss_size): four bytes — the
+// pair of the widths under 80 MHz — plus four when 160 is named and four more when 80+80 is. A body: MAC, PHY, that set, then
+// PPE when PHY capability 6's bit 7 says so.
+constexpr uint32_t kDot11HeMcsNssBytes = 4, kDot11HeMcsNssMaxBytes = 12;
+constexpr uint32_t kDot11HeCapMinBytes = kDot11HeCapMacBytes + kDot11HeCapPhyBytes + kDot11HeMcsNssBytes;   // 21
+constexpr uint32_t kDot11HeAdvMcsMaxBytes = 8;   // this lane's advertisement: 160 at most, never 80+80
+constexpr uint32_t kDot11HePpeMaxBytes = 25;
+constexpr uint32_t kDot11HeCapMaxBytes = kDot11HeCapMacBytes + kDot11HeCapPhyBytes + kDot11HeMcsNssMaxBytes + kDot11HePpeMaxBytes;
+// The HE operation's body up to and including the optional VHT-operation information: the six fixed bytes (the four-byte
+// parameters word and the two-byte basic MCS-NSS set) plus the three bytes of that information, which the parameters' bit
+// 14 announces (width, the centre segment, the second segment's). The co-hosted and 6 GHz informations sit behind it.
+constexpr uint32_t kDot11HeOpVhtInfoBytes = 9;
+// The channel-width set (PHY capability 0's bits 1-4, ieee80211-he.h 293-297): 0x02 40 MHz in 2.4 GHz, 0x04 40/80 in 5 GHz,
+// 0x08 160 in 5 GHz, 0x10 80+80 in 5 GHz (never advertised by this lane).
+constexpr uint8_t kDot11HeWidth40In2G = 0x02, kDot11HeWidth4080In5G = 0x04, kDot11HeWidth160In5G = 0x08,
+                  kDot11HeWidth80p80In5G = 0x10, kDot11HeWidthMask = 0x1e;
+// The HE MCS codes (2 bits per stream, ieee80211-he.h 94-97), and the PPE header's fields (ieee80211-he.h 473-477).
+constexpr uint8_t kDot11HeMcsSupport0_7 = 0, kDot11HeMcsSupport0_11 = 2, kDot11HeMcsNotSupported = 3;
+constexpr uint8_t kDot11HePpeNssMask = 0x07, kDot11HePpeRuMask = 0x78, kDot11HePpeRuShift = 3;
+constexpr uint8_t kDot11HeMacCap0TwtReq = 0x02, kDot11HeMacCap0TwtRes = 0x04;   // ieee80211-he.h 196-197
+constexpr uint8_t kDot11HePhyCap5SndDimMask = 0x07, kDot11HePhyCap6PpePresent = 0x80;   // 372, 394
 constexpr uint16_t kDot11HtCapLdpc = 0x0001, kDot11HtCap40 = 0x0002, kDot11HtCapSmPsMask = 0x000c, kDot11HtCapSmPsDisabled = 0x000c,
                    kDot11HtCapSmPsStatic = 0x0000, kDot11HtCapSmPsDynamic = 0x0004, kDot11HtCapSgi20 = 0x0020,
                    kDot11HtCapSgi40 = 0x0040, kDot11HtCapTxStbc = 0x0080, kDot11HtCapRxStbcMask = 0x0300;
 constexpr uint32_t kDot11HtCapRxStbcShift = 8;
 constexpr uint32_t kDot11VhtCapRxLdpc = 0x10, kDot11VhtCapSgi80 = 0x20, kDot11VhtCapTxStbc = 0x80, kDot11VhtCapRxStbc1 = 0x100,
                    kDot11VhtCapAmpduShift = 23, kDot11VhtCapAmpduMask = 7u << 23;
+// 20261201-wifi-160 (root cause rank 2): the supported-channel-width set is the standard's field, read from the reference
+// include/linux/ieee80211-vht.h:169-172 — value 1 is 80 MHz, value 2 (SUPP_CHAN_WIDTH_160_80PLUS80MHZ, 0x8) is 160 MHz and
+// 80+80. The old constant claimed value 1 and labelled it 160 MHz, which the access point reads as 80 MHz.
+constexpr uint32_t kDot11VhtCapWidthShift = 2, kDot11VhtCapWidth160 = 2u << kDot11VhtCapWidthShift;   // width set 2: 160 and 80+80 MHz
 // The channels level 7 may put in that list, as centre frequencies: the 2.4 GHz band's 13 and the 5 GHz band's 25 (36-64,
 // 100-144, 149-165); the regulatory event's rules decide which go out and which are passive or radar channels.
 constexpr uint32_t kAssocChannels24[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472};
@@ -891,6 +982,27 @@ constexpr uint32_t kWmiPeerParamAuthorize = 3;
 // set, the transmit side's two, and a stream/rate word; all zero for a legacy peer),
 // and four arrays of structures (HE rate sets, multi-link parameters, EHT rate sets, multi-link partners), all empty here.
 constexpr uint32_t kWmiPeerAssocWords = 61, kWmiVhtRateSetWords = 5;
+// wifi6-he: the HE words of that fixed structure (30-39) and the HE rate-set entries the first array of structures carries
+// when the peer speaks HE (else it stays empty, exactly as today). A HE rate-set entry is its header and two words: the receive
+// side's MCS map, then the transmit side's (the wire's naming: what the peer receives). The word 35 carries how many entries
+// follow (1: the 80 MHz pair, 2: 160 behind it), as the reference's own host writes (wmi.c: peer_he_mcs = peer_he_mcs_count).
+constexpr uint32_t kWmiPeerAssocHeCapInfoAt = 30, kWmiPeerAssocHeOpsAt = 31, kWmiPeerAssocHeCapPhyAt = 32,
+                   kWmiPeerAssocHeMcsAt = 35, kWmiPeerAssocHeCapInfoExtAt = 36, kWmiPeerAssocHeCapInfoInternalAt = 37,
+                   kWmiPeerAssocMinDataRateAt = 38, kWmiPeerAssocHeCaps6GhzAt = 39;
+constexpr uint32_t kWmiHeRateSetWords = 2;
+constexpr uint32_t kWmiHeRateSetsMax = 3;         // WMI_HOST_MAX_HE_RATE_SET: 80 MHz, then 160
+// wifi6-he: the service-ready-ext event's own structure (tag 0x1ac) grows past its first two words: the PPE block the
+// reference's wmi_service_ready_ext_event carries is ten words (NSS-1, the RU mask, eight per-stream thresholds), so its HE
+// words sit at 12 and 18, and the structure is 19 words whole. The MAC/PHY capabilities entry (tag 0x210) is 59 words: its HE
+// fields at the places named (0-based, after the entry's own TLV header).
+constexpr uint32_t kWmiSvcRdyExtPpetWords = 10, kWmiSvcRdyExtWords = 19;
+constexpr uint32_t kWmiSvcRdyExtHeCapAt = 12, kWmiSvcRdyExtHeCapExtAt = 18;
+constexpr uint32_t kWmiMacPhyCapsWords = 59;
+constexpr uint32_t kWmiMacPhyHeCap2gAt = 10, kWmiMacPhyHeMcs2gAt = 11, kWmiMacPhyHeCap5gAt = 18, kWmiMacPhyHeMcs5gAt = 19,
+                   kWmiMacPhyHeCapPhy2gAt = 22, kWmiMacPhyHeCapPhy5gAt = 25, kWmiMacPhyHePpet2gAt = 28,
+                   kWmiMacPhyHePpet5gAt = 38, kWmiMacPhyHeCap2gExtAt = 50, kWmiMacPhyHeCap5gExtAt = 51,
+                   kWmiMacPhyHeCapInternalAt = 52;
+constexpr uint32_t kWmiHePpetWords = 10;          // NSS-1, the RU mask, eight per-stream threshold words
 // The keys (WMI_VDEV_INSTALL_KEY): the fixed structure is 25 words after its header — the device (0), the peer's address
 // (1-2), the key's index (3), its kind (4: 0 pairwise, 1 group), the cipher (5: 0 none, 2 TKIP, 4 CCMP, 7 CMAC), the receive
 // sequence counter as 64 bits (6-7), the group one (8-9) and the transmit one (10-11), two 16-byte WAPI counters (12-19), the
@@ -917,11 +1029,12 @@ constexpr uint32_t kDot11AuthOpen = 0, kDot11AuthBodyBytes = 6, kDot11AssocRespF
 constexpr uint16_t kDot11CapEss = 0x0001, kDot11CapPrivacy = 0x0010, kDot11CapShortPreamble = 0x0020,
                    kDot11CapShortSlot = 0x0400;
 constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRsn = 48, kDot11ElementExtRates = 50;
-constexpr uint16_t kDot11ReasonLeaving = 3;
+constexpr uint16_t kDot11ReasonUnspecified = 1, kDot11ReasonLeaving = 3, kDot11ReasonInactivity = 4;
 // RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
 // capability bits 6 (management frame protection required) and 7 (capable).
 constexpr uint32_t kRsnOui = 0x000fac;
 constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnAkmPsk = 2, kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
+constexpr uint8_t kRsnMgmtCipherBipCmac128 = 6;
 constexpr uint16_t kRsnCapMfpRequired = 1u << 6, kRsnCapMfpCapable = 1u << 7;
 // How long level 7 waits, by default (piano-wifi-assoc's bits change none of them).
 constexpr uint32_t kAssocProfileWaitMs = 600000;  // for the join profile (machdep.piano_wifi_join), after level 6's scan
@@ -930,6 +1043,7 @@ constexpr uint32_t kAssocHoldMs = 30000;          // associated: how long the le
 constexpr uint32_t kAssocScanDwellMs = 300;       // the targeted scan's passive dwell on the network's channel
 constexpr uint32_t kBgScanId = 0xa020;             // level 7's background scan after a fast restart (published)
 constexpr uint32_t kAssocScanId = 0xa010;          // level 7's own scans: clear of level 6's 0xa000 and 0xa002
+constexpr uint32_t kAssocScanPassBase = 0xa100;    // station scan IDs within a firmware pass
 constexpr uint32_t kAssocFrameBuffers = 4, kAssocFrameBytes = 1024;
 
 // ---- level 7, the join as this chip's own host runs it (WifiSta.h; docs/drivers/wifi.md §13.3) ----
@@ -948,13 +1062,22 @@ constexpr uint32_t kWmiTxRxRaw = 0, kWmiTxRxNativeWifi = 1, kWmiTxRxEthernet = 2
 constexpr uint32_t kWmiCmdStaPowersaveParam = 0x09002, kWmiTagStaPowersaveParamCmd = 0x06d;
 constexpr uint32_t kWmiStaPsParamRxWakePolicy = 0, kWmiStaPsParamTxWakeThreshold = 1, kWmiStaPsParamPspollCount = 2;
 // level 8's power save (boot 10q): the time without traffic after which the station dozes (milliseconds)
-constexpr uint32_t kWmiStaPsParamInactivityTime = 3;
+constexpr uint32_t kWmiStaPsParamInactivityTime = 3, kWmiStaPsParamUapsd = 4;
 constexpr uint32_t kWmiStaPsRxWakePolicyWake = 0, kWmiStaPsTxWakeThresholdAlways = 1, kWmiStaPsPspollCountNoMax = 0;
+constexpr uint32_t kWmiVdevParamBeaconInterval = 0x03, kWmiVdevParamDtimPeriod = 0x0d, kWmiVdevParamDtimPolicy = 0x47;
+constexpr uint32_t kWmiDtimPolicyStick = 3;
 // The radio's transmit power limits (WMI_PDEV_SET_PARAM 3 and 4, 2.4 and 5 GHz), which this chip's host sends right after a
 // virtual device: the value in half-dB (7:0) and a reason (15:8). For WCN7860 that host sends its platform limit, 30 (15 dBm),
-// with the SAR reason 1 (the value the vendor host sends at every start).
+// with the SAR reason 1 (the value the vendor host sends at every start). The Ubuntu port of the same chip applies its board's
+// limit after the cold-boot calibration instead: ath12k mac.c min(txpower, 44) for WCN7860 on xiaomi,piano (its piano commit
+// 78b68e13b165, "calibrate WCN7860 on Piano before applying its board limit"; 44 half-dB = 22 dBm, "txpwr is set as 2 units per
+// dBm in FW"), sent through these same two parameters — the same WMI command, a larger value. piano-wifi-txpower-cap /
+// machdep.piano_wifi_txpower_cap_dbm (20261130-gap-wifi-bands) take a value of this range; the default stays this host's 15 dBm
+// and the per-channel regulatory powers of the channel list and the started device still win (the firmware keeps both).
 constexpr uint32_t kWmiPdevParamTxPowerLimit2g = 0x03, kWmiPdevParamTxPowerLimit5g = 0x04;
-constexpr uint32_t kWmiTxPowerLimitValue = 30u | 1u << 8;
+constexpr uint32_t kWmiTxPowerLimitReasonSar = 1;
+constexpr uint32_t kWmiTxPowerLimitValue = 30u | kWmiTxPowerLimitReasonSar << 8;
+constexpr uint32_t kWmiTxPowerCapDbmDefault = 15, kWmiTxPowerCapDbmMin = 10, kWmiTxPowerCapDbmMax = 22;
 // The peer's data set-up: WMI_PEER_SET_PARAM "default routing" = hash steering on (bit 0) and the receive ring the peer's
 // frames go to in 3:1 (the ring's number counts from 1: radio 0's ring is 1); then WMI_PEER_REORDER_QUEUE_SETUP for each
 // traffic identifier 0-16 (16 is the non-QoS one): the device, the peer's address, the identifier, the queue descriptor's bus
@@ -989,6 +1112,7 @@ constexpr uint32_t kHttT2hPeerUnmap = 0x04, kHttT2hPeerMap2 = 0x1e, kHttT2hPeerU
 constexpr uint32_t kWmiTagRoamEvent = 0x030;
 constexpr uint32_t kWmiEvtRoam = 0x0b001;
 constexpr uint32_t kWmiRoamReasonMask = 0xf, kWmiRoamReasonBeaconMiss = 2;
+constexpr uint32_t kWmiKickoutReasonInactivity = 2;
 // 802.11 element and capability facts the association request needs: the band's rates (500 kb/s units; the CCK ones 1, 2,
 // 5.5 and 11 Mb/s are 2, 4, 11 and 22), the TIM element's DTIM period, the vendor element of WPA1 (00:50:F2 type 1), spectrum
 // management (capability bit 8: the access point wants the power capability and the supported channels elements), and the
@@ -1017,9 +1141,21 @@ constexpr uint32_t kStaListenInterval = kAssocListenInterval;   // what the asso
 //   WBM idle link (host -> WBM: the link descriptors REO and the receive DMA build their lists from), 2-word entries
 constexpr uint32_t kDpTcl1R0 = kUnitTcl + 0x918, kDpTcl1R2 = kUnitTcl + 0x2000;
 constexpr uint32_t kDpWbm2Sw0R0 = kUnitWbm + 0xe08, kDpWbm2Sw0R2 = kUnitWbm + 0x30c8;
+// SW2WBM ring 0 (host writes release commands). QCC2072 selects the base;
+// its SRNG configuration inherits the WCN7850 head pointer and layout.
+constexpr uint32_t kDpSw2WbmR0 = kUnitWbm + 0x37c, kDpSw2WbmR2 = kUnitWbm + 0x3010;
 constexpr uint32_t kDpWbm2SwR0Stride = 0xe80 - 0xe08, kDpWbm2SwR2Stride = 8;
 constexpr uint32_t kDpReo2Sw1R0 = kUnitReo + 0x500, kDpReo2Sw1R2 = kUnitReo + 0x3048;
 constexpr uint32_t kDpReo2Sw0R0 = kUnitReo + 0x8c0, kDpReo2Sw0R2 = kUnitReo + 0x3088;
+// WCN7860 uses the QCC2072 REO registers and TLV32 command slots (ath12k/wifi7/hal_qcc2072.c:82-86,442-448,499-508).
+constexpr uint32_t kDpReoCmdR0 = kUnitReo + 0x2a8, kDpReoCmdR2 = kUnitReo + kReoCmdHp;
+constexpr uint32_t kDpReoStatusR0 = kUnitReo + 0xaa0, kDpReoStatusR2 = kUnitReo + kReoStatusHp;
+constexpr uint32_t kDpRingIdReoCmd = 20, kDpRingIdReoStatus = 21;
+constexpr uint32_t kDpReoCmdEntryWords = 10, kDpReoStatusEntryWords = 28;  // status has one word of padding after its TLV
+constexpr uint32_t kReoTlvTagShift = 1, kReoTlvTagMask = 0x1ff, kReoTlvLengthShift = 10;
+constexpr uint32_t kReoUpdateRxQueueTag = 339, kReoUpdateRxQueueStatusTag = 172;
+constexpr uint32_t kReoCmdNeedStatus = 1u << 16, kReoUpdateBaWindow = 1u << 18, kReoUpdateSsn = 1u << 26;
+constexpr uint32_t kReoUpdateSsnShift = 13, kReoStatusExecShift = 26, kReoStatusExecMask = 3;
 constexpr uint32_t kDpIdleLinkR0 = kUnitWbm + 0xd3c, kDpIdleLinkR2 = kUnitWbm + 0x30b8;
 constexpr uint32_t kDpRingIdReo2Sw0 = 0, kDpRingIdReo2Sw1 = 1, kDpRingIdWbm2Sw0 = 128;
 constexpr uint32_t kDpTclEntryWords = 8, kDpWbmEntryWords = 8, kDpReoEntryWords = 8, kDpIdleEntryWords = 2;
@@ -1056,7 +1192,22 @@ constexpr uint32_t kDpTclMetaVdevType = 1, kDpTclMetaVdevShift = 3, kDpTclMetaPd
 // A transmit completion on WBM2SW0 has the same first words (the buffer's address info, as no cookie conversion runs) and the
 // TQM's reason in 16:13 of info0.
 constexpr uint32_t kDpRelSrcMask = 0x7, kDpRelSrcTqm = 0, kDpRelSrcRxdma = 1, kDpRelSrcReo = 2, kDpRelSrcFw = 3;
+constexpr uint32_t kDpRelSrcSw = 4, kDpWbmPutInIdle = 0u << 3, kDpWbmMsduLink = 1u << 6;
+// The receive DMA's error codes the release summary must be read by (ath12k hal.h enum hal_reo_entr_rxdma_ecode, values only):
+// 3 the frame failed its decryption, 5 a frame arrived unencrypted for a peer that has a key. Unicast frames with these while
+// the group frames flow mean the access point holds another pairwise key for our address (2026-12-05: a second tablet with the
+// same en0 address had joined; three rounds of analysis read "errors 3:N" without the name).
+constexpr uint32_t kDpRxdmaErrDecrypt = 3, kDpRxdmaErrUnencrypted = 5;
+// One status window's verdict on the pairwise key: frames for our address fail their decryption (at least kDpKeyLostFrames:
+// the first frames after a join may come before the key is installed) while the reorder unit delivers none. A fresh four-way
+// handshake of somebody else for our address shows as a few unencrypted frames in the same window.
+constexpr uint32_t kDpKeyLostFrames = 8;
+inline bool dpKeyLost(uint32_t decryptErrors, uint32_t delivered)
+{
+  return decryptErrors >= kDpKeyLostFrames && delivered == 0;
+}
 constexpr uint32_t kDpTqmReasonShift = 13, kDpTqmReasonMask = 0xf;
+constexpr uint32_t kDpFwTxStatusShift = 13, kDpFwTxStatusMask = 0xf;   // ath12k dp_htt.h, HTT_TX_WBM_COMP_INFO0_STATUS
 // Cookie conversion (the hardware turning a cookie into a host address through tables in the chip's memory): this host does
 // not set it up, so the release and destination entries keep the address and cookie the host wrote. Its two enables are read
 // back for the log only: REO1_SW_COOKIE_CFG1 (REO + 0x70: enable 19, global enable 20) and WBM_SW_COOKIE_CONVERT_CFG (WBM +
@@ -1075,9 +1226,10 @@ constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoE
 // broadcast 2, null data 7, A-MSDU error 12, overflow 16, MSDU length error 17, MPDU length error 27, TKIP MIC 28, decryption
 // 29, FCS 31),
 // info14 (at 128: the decryption status 12:10, MSDU done 31); mpdu_start's tag at 140, its info2 at 148 (the TID 18:15), info4
-// at 176, the software peer at 186; the 802.11 header's TLV at 264.
+// at 176, the software peer at 186 and address 2 at 210; the 802.11 header's TLV at 264.
 constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kRxDescInfo11 = 80, kRxDescInfo13 = 124,
-                   kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescPeerId = 186;
+                   kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescMpduInfo4 = 176, kRxDescPeerId = 186, kRxDescAddr2 = 210;
+constexpr uint32_t kRxDescAddr2Valid = 1u << 3;
 constexpr uint32_t kRxDescMsduEndTag = 0, kRxDescMpduStartTag = 140, kRxDescPktHdr = 264;
 constexpr uint32_t kRxDescL3PadShift = 10, kRxDescL3PadMask = 0x3, kRxDescFirstMsdu = 1u << 12, kRxDescLastMsdu = 1u << 13;
 constexpr uint32_t kRxDescMsduLenMask = 0x3fff, kRxDescDecapShift = 8, kRxDescDecapMask = 0x3;
