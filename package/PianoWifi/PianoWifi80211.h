@@ -106,6 +106,8 @@ class PianoWifi80211 : public IO80211Controller {
   pianowifi::a80211::ScanCompletions fScanCompletions; // guarded by fLock
   unsigned long fOtherSeen[16] = {};
   unsigned fOtherCount = 0;
+  int fMediaPids[16] = {};   // PianoWifiMediaQueryV1: the processes whose SIOCGIFMEDIA was logged, guarded by fLock
+  unsigned fMediaPidCount = 0;
 
   static errno_t filterIoctl(void *cookie, ifnet_t, protocol_family_t, unsigned long cmd, void *arg);
   static void filterDetached(void *cookie, ifnet_t);
@@ -129,6 +131,7 @@ class PianoWifi80211 : public IO80211Controller {
   void waitAssociationOutcome();
   void scanStarted();
   void noteOtherIoctl(unsigned long cmd);
+  void noteMediaQuery();
   void report(const char *why);
   void syncAssociation(bool emit = true, bool powerSetAccepted = false);
   void noteIdentity(const char *why);
@@ -401,8 +404,11 @@ bool PianoWifi80211::start(IOService *provider)
   // The UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): what their hardware-verified macOS-27.3 en0 binding
   // does that ours does not, each its own A/B on this one front end. The medium bit was already applied where the dictionary
   // is published (PianoWifiEthernet::start read the same argument); the grant is installed during interface configuration.
-  uint32_t sheng = 0;
-  if (PE_parse_boot_argn("piano-wifi-sheng", &sheng, sizeof sheng)) fState->sheng = sheng & pianowifi::a80211::kShengAll;
+  // Without the argument the medium bit is on (kShengBootDefault, PianoWifiMediaDefaultV1: wifip2pd adopts en0 only with an
+  // 802.11 media type, and acknowledges a system sleep only through an adopted device); piano-wifi-sheng=0 is the old Ethernet.
+  uint32_t sheng = pianowifi::a80211::kShengBootDefault;
+  PE_parse_boot_argn("piano-wifi-sheng", &sheng, sizeof sheng);
+  fState->sheng = sheng & pianowifi::a80211::kShengAll;
   // The production form of ADOPTION.md P0, confirmed on the tablet (wm3b, 2026-11-14: with the override airportd created its
   // CWFApple80211 and its SystemConfiguration objects for en2; without it, "Did NOT find matching WiFi interface"): the override
   // on the controller by default, set in configureInterface before the interface registers. piano-wifi-apple80211-uc=0 is the
@@ -533,6 +539,7 @@ errno_t PianoWifi80211::filterIoctl(void *cookie, ifnet_t, protocol_family_t, un
     if (said++ < 8) note80211("%s: SIOCGIFMEDIA answered in the filter (%d): IEEE 802.11 auto (sheng 0x20)", self->fIfName, e);
     return e ? e : EJUSTRETURN;
   }
+  if (cmd == SIOCGIFMEDIA) self->noteMediaQuery();
   self->noteOtherIoctl(cmd);
   return EOPNOTSUPP;   // not ours: the protocol and the interface handle it as before
 }
@@ -936,6 +943,29 @@ void PianoWifi80211::noteOtherIoctl(unsigned long cmd)
   if (first)
     note80211("%s: ioctl %#lx (group '%c', number %lu, %lu bytes) passed on", fIfName, cmd, char((cmd >> 8) & 0xff), cmd & 0xff,
               (cmd >> 16) & 0x1fff);
+}
+
+// PianoWifiMediaQueryV1 (2026-11-30): the first SIOCGIFMEDIA of each process (16 at most), with the media type the family is
+// about to answer from the selected medium. wifip2pd's is the one that matters: it keeps en0 as a Wi-Fi device only with the
+// 802.11 type (pianowifi::a80211::wifip2pdAdopts), which its sleep acknowledgement depends on. Runs on the caller's ioctl stack.
+void PianoWifi80211::noteMediaQuery()
+{
+  using namespace pianowifi::a80211;
+  static_assert(kIfmNetMask == IFM_NMASK && kIfmEther == IFM_ETHER && kIfmIeee80211 == IFM_IEEE80211, "net/if_media.h");
+  const int pid = proc_selfpid();
+  IOLockLock(fLock);
+  bool first = fMediaPidCount < sizeof fMediaPids / sizeof fMediaPids[0];
+  for (unsigned i = 0; first && i < fMediaPidCount; ++i) first = fMediaPids[i] != pid;
+  if (first) fMediaPids[fMediaPidCount++] = pid;
+  const uint32_t sheng = fState->sheng;
+  IOLockUnlock(fLock);
+  if (!first) return;
+  char caller[32] = "?";
+  proc_selfname(caller, sizeof caller);
+  const uint32_t net = selectedMediumNet(sheng, fMedium11 != nullptr && fMedium11On);
+  note80211("%s: PianoWifiMediaQueryV1 SIOCGIFMEDIA by %s[%d]: the family answers ifm_current type %#x (%s; wifip2pd adopts "
+            "the interface: %s; sheng %#x)", fIfName, caller, pid, unsigned(net), net == kIfmIeee80211 ? "IEEE 802.11" : "Ethernet",
+            wifip2pdAdopts(net) ? "yes" : "no", unsigned(sheng));
 }
 
 uint32_t PianoWifi80211::ucMode()

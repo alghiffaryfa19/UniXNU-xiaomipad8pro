@@ -7,10 +7,14 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. apple80211_host.cpp -o /tmp/apple80211_host && /tmp/apple80211_host
 #include "WifiApple80211.h"
 #include "PianoWifiUcTransport.h"
+#include "WifiLink.h"
+#include "WifiSta.h"
 #include "WifiUserControl.h"
+#include <net/if_media.h>   // the SIOCGIFMEDIA type words wifip2pd tests (PianoWifiMediaDefaultV1)
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 using namespace pianowifi;
@@ -70,6 +74,7 @@ struct Rig {
   State st;
   std::vector<uint8_t> scratch = std::vector<uint8_t>(kScratchBytes);
   Req rq{};
+  const RegulatorySnapshot *regulatory = nullptr;
   Answer ask(bool set, int32_t type, uint32_t length, bool buffer = true)
   {
     std::memset(&rq, 0, sizeof rq);
@@ -77,7 +82,7 @@ struct Rig {
     rq.type = type;
     rq.length = length;
     rq.data = buffer ? User::kBase : 0;
-    return handle(st, kId, set, rq, io, scratch.data());
+    return handle(st, kId, set, rq, io, scratch.data(), regulatory);
   }
   uint32_t u32(uint32_t at) const
   {
@@ -285,8 +290,310 @@ static Bss network(uint8_t last, const char *name, uint32_t freq, int32_t rssi, 
   return b;
 }
 
+struct RegulatoryRule {
+  uint32_t low, high, bandwidth = 20, flags = 0;
+};
+
+static std::vector<uint8_t> regulatoryEvent(const char *country, bool extended, uint32_t lower, uint32_t upper,
+                                           std::initializer_list<RegulatoryRule> rules)
+{
+  const uint32_t ruleWords = extended ? kRegRuleExtWords : kRegRuleWords;
+  const uint32_t stride = kWmiTlvHeaderBytes + ruleWords * 4;
+  std::vector<uint8_t> message(512);
+  WmiWriter writer;
+  wmiBegin(writer, message.data(), uint32_t(message.size()), extended ? kWmiEvtRegChanListCcExt : kWmiEvtRegChanListCc);
+  auto *fixed = wmiStruct(writer, extended ? kWmiTagRegChanListCcExtEvent : kWmiTagRegChanListCcEvent,
+                          extended ? kRegExtEventWords : kRegEventWords);
+  wmiPut(fixed, 2, uint8_t(country[0]) | uint32_t(uint8_t(country[1])) << 8);
+  wmiPut(fixed, 3, 1);
+  wmiPut(fixed, 12, lower);
+  wmiPut(fixed, 13, upper);
+  if (extended) wmiPut(fixed, kRegExtEventWords - 15, uint32_t(rules.size()) - lower - upper);
+  auto *array = wmiTlv(writer, kWmiTagArrayStruct, uint32_t(rules.size()) * stride);
+  for (const auto &rule : rules) {
+    wmiPut(array, 0, ruleWords * 4 | uint32_t(extended ? kWmiTagRegRuleExt : kWmiTagRegRule) << kWmiTlvTagShift);
+    wmiPut(array, 1, rule.low | rule.high << 16);
+    wmiPut(array, 2, rule.bandwidth);
+    wmiPut(array, 3, rule.flags);
+    array += stride;
+  }
+  message.resize(wmiEnd(writer));
+  return message;
+}
+
+static void checkRegulatoryAnswers(Rig &rig, const char *country, std::initializer_list<Channel> channels)
+{
+  CHECK(rig.ask(false, kCountryCode, 3).wrote == 3);
+  CHECK(std::memcmp(rig.at(0), country, 3) == 0);
+  for (const auto request : {kSupportedChannels, kHwSupportedChannels}) {
+    const auto reply = rig.ask(false, request, sizeof(ChannelList));
+    CHECK(!reply.error && reply.wrote == 8 + sizeof(Channel) * channels.size());
+    CHECK(rig.u32(0) == 1 && rig.u32(4) == channels.size());
+    uint32_t offset = 8;
+    for (const auto &channel : channels) {
+      CHECK(rig.u32(offset) == 1);
+      CHECK(rig.u32(offset + 4) == channel.channel && rig.u32(offset + 8) == channel.flags);
+      offset += sizeof(Channel);
+    }
+  }
+  const auto reply = rig.ask(false, kChannelsInfo, kChannelsInfoBytes);
+  CHECK(!reply.error && reply.wrote == kChannelsInfoBytes);
+  CHECK(rig.u32(kChannelsInfoCountAt) == channels.size());
+  uint32_t index = 0;
+  for (const auto &channel : channels) {
+    CHECK(*rig.at(kChannelsInfoChannelAt + index) == channel.channel);
+    CHECK(rig.u32(kChannelsInfoBitmapAt + index * 4) == channel.flags);
+    CHECK(*rig.at(kChannelsInfoPassiveAt + index) == !(channel.flags & kChanActive));
+    CHECK(*rig.at(kChannelsInfoDfsAt + index) == (channel.channel == 52));
+    CHECK(*rig.at(kChannelsInfoIndoorAt + index) == (channel.channel == 36));
+    CHECK(!*rig.at(kChannelsInfo40At + index) && !*rig.at(kChannelsInfo80At + index));
+    ++index;
+  }
+  CHECK(!*rig.at(kChannelsInfoChannelAt + index));
+}
+
+static void testRegulatorySnapshot()
+{
+  Rig rig;
+  rig.user.mem.resize(kChannelsInfoBytes);
+  Link link;
+  const auto first = regulatoryEvent("DE", true, 1, 4, {{2402, 2422}, {5170, 5190, 20, kRegRuleFlagIndoorOnly | kRegRuleFlagNoIr},
+      {5250, 5270, 20, kRegRuleFlagRadar}, {5490, 5510, 20, kRegRuleFlagNo20Mhz}, {5735, 5755, 20, kRegRuleFlagDisabled},
+      {5945, 7125, 80}});
+  const auto later = regulatoryEvent("JP", false, 1, 0, {{2462, 2482}});
+  const auto empty = regulatoryEvent("GB", false, 0, 0, {});
+  const auto receive = [&](const auto &event) { linkdetail::onEvent(link, event.data(), uint32_t(event.size()), 0); };
+  const auto setCountry = [&](const char *country) {
+    const uint8_t wire[] = {1, 0, 0, 0, uint8_t(country[0]), uint8_t(country[1]), 0, 0};
+    std::memcpy(rig.user.mem.data(), wire, sizeof wire);
+    return rig.ask(true, kCountryCode, sizeof wire).error;
+  };
+
+  // The default options still use the legacy property, fixed channels and permissive WMI fallback.
+  receive(empty);
+  linkdetail::afterPre(link, kLinkRegWait, 0);
+  CHECK(link.chanList.count == kAssocChannelCount && !link.chanListFromEvent);
+  setRegulatoryCountry(rig.st.country, "DE", 2);
+  CHECK(rig.ask(false, kCountryCode, 3).wrote == 3 && std::memcmp(rig.at(0), "DE", 3) == 0);
+  CHECK(setCountry("DE") == 0 && setCountry("JP") == kErrUnsupported);
+  for (const auto request : {kSupportedChannels, kHwSupportedChannels}) {
+    CHECK(rig.ask(false, request, sizeof(ChannelList)).wrote == 8 + 12 * 22);
+    CHECK(rig.u32(4) == 22 && rig.u32(16) == (kChan20MHz | kChan2GHz | kChanActive));
+  }
+  CHECK(rig.ask(false, kChannelsInfo, kChannelsInfoBytes).wrote == kChannelsInfoBytes);
+  CHECK(rig.u32(kChannelsInfoCountAt) == 22);
+  CHECK(*rig.at(kChannelsInfoChannelAt + 21 * kLegacyChannelsInfoStride) == 165);
+  CHECK(rig.u32(kChannelsInfoBitmapAt) == (kChan20MHz | kChan2GHz | kChanActive));
+
+  renew(link);
+  static RegulatoryPublication publication;
+  link.options.regSnap = true;
+  link.options.regulatoryGeneration = publication.begin();
+  link.options.regulatoryChanged = [](uint64_t generation, const RegDomain &domain, const ChanList &list) {
+    publication.update(generation, domain, list);
+  };
+  rig.regulatory = &publication.snapshot();
+  linkdetail::afterPre(link, kLinkRegWait, 0);
+  CHECK(!link.chanList.count && !link.request.channelCount && !link.chanListFromEvent);
+  checkRegulatoryAnswers(rig, "XX", {});
+  CHECK(!rig.regulatory->valid && !rig.regulatory->changedSince(0));
+  CHECK(setCountry("DE") == kErrUnsupported && setCountry("XX") == kErrUnsupported);
+
+  receive(first);
+  const Channel active24{1, 1, kChan20MHz | kChan2GHz | kChanActive};
+  const Channel passive5{1, 36, kChan20MHz | kChan5GHz};
+  const Channel dfs5{1, 52, kChan20MHz | kChan5GHz};
+  checkRegulatoryAnswers(rig, "DE", {active24, passive5, dfs5});
+  const uint64_t notified = rig.regulatory->revision;
+  CHECK(rig.regulatory->valid && rig.regulatory->changedSince(0));
+  CHECK(kEvCountryCodeChanged == 11 && !bsdEventPayload(kEvCountryCodeChanged, {}, true).size);
+  CHECK(setCountry("DE") == 0 && setCountry("JP") == kErrUnsupported);
+  CHECK(rig.ask(true, kCountryCode, 3).error == kErrInval);
+  CHECK(link.chanList.count == 3 && link.request.channelCount == 3 && link.chanListDirty);
+  CHECK(link.request.channels[0] == 2412 && link.request.channels[1] == 5180 && link.request.channels[2] == 5260);
+
+  const auto rejectWord = [&](uint32_t word, uint32_t value) {
+    auto rejected = first;
+    wmiPut(rejected.data() + kWmiCmdHeaderBytes, word, value);
+    receive(rejected);
+  };
+  rejectWord(1, 1);                          // failed status
+  rejectWord(2, 1);                          // wrong PHY
+  rejectWord(3, 0);                          // invalid alpha2
+  rejectWord(4, 0);                          // no PHY
+  rejectWord(14, kRegRulesMax + 1);          // too many 5 GHz rules
+  rejectWord(kRegExtEventWords - 14, 2);      // missing extended rules
+  rejectWord(0, kRegEventWords * 4 | uint32_t(kWmiTagRegChanListCcExtEvent) << kWmiTlvTagShift);
+  rejectWord(kRegExtEventWords + 2, (kRegRuleExtWords * 4) | uint32_t(kWmiTagRegRule) << kWmiTlvTagShift);
+  rejectWord(kRegExtEventWords + 2, (kRegRuleWords * 4) | uint32_t(kWmiTagRegRuleExt) << kWmiTlvTagShift);
+  rejectWord(kRegExtEventWords + 3, 2422u | 2402u << 16);    // reversed range
+  auto truncated = first;
+  truncated.pop_back();
+  receive(truncated);
+  auto trailing = first;
+  trailing.push_back(0);
+  receive(trailing);
+  CHECK(link.badMessages == 12 && !rig.regulatory->changedSince(notified));
+  checkRegulatoryAnswers(rig, "DE", {active24, passive5, dfs5});
+  CHECK(setCountry("DE") == 0 && setCountry("JP") == kErrUnsupported);
+
+  receive(later);
+  checkRegulatoryAnswers(rig, "JP", {{1, 13, kChan20MHz | kChan2GHz | kChanActive}});
+  CHECK(rig.regulatory->changedSince(notified));
+  CHECK(setCountry("DE") == kErrUnsupported && setCountry("JP") == 0);
+  const uint64_t beforeSleep = rig.regulatory->revision;
+  const uint64_t beforeSleepGeneration = link.options.regulatoryGeneration;
+  publication.invalidate();   // sleepoff / radio power-down
+  checkRegulatoryAnswers(rig, "XX", {});
+  CHECK(!rig.regulatory->valid && rig.regulatory->changedSince(beforeSleep));
+  CHECK(setCountry("JP") == kErrUnsupported && setCountry("XX") == kErrUnsupported);
+  receive(later);   // a late event via the stopped transport
+  checkRegulatoryAnswers(rig, "XX", {});
+  link.options.regulatoryGeneration = publication.begin();   // new firmware after reset
+  CHECK(link.options.regulatoryGeneration != beforeSleepGeneration);
+  CHECK(!publication.update(beforeSleepGeneration, link.reg, link.chanList));
+  checkRegulatoryAnswers(rig, "XX", {});
+  receive(empty);
+  checkRegulatoryAnswers(rig, "GB", {});
+  CHECK(rig.regulatory->valid && !link.chanList.count && !link.request.channelCount);
+  CHECK(setCountry("GB") == 0 && setCountry("JP") == kErrUnsupported);
+
+  receive(regulatoryEvent("00", true, 0, 0, {{5945, 7125, 80}}));
+  checkRegulatoryAnswers(rig, "XX", {});
+  CHECK(rig.regulatory->valid && !link.chanList.count && !link.request.channelCount);
+  CHECK(setCountry("XX") == kErrUnsupported);
+  receive(regulatoryEvent("JP", true, 1, 1, {{2402, 2482}, {5170, 5835}, {5945, 7125, 80}}));
+  CHECK(link.chanList.count == kAssocChannelCount);
+  CHECK(rig.ask(false, kChannelsInfo, kChannelsInfoBytes).wrote == kChannelsInfoBytes);
+  CHECK(rig.u32(kChannelsInfoCountAt) == kAssocChannelCount);
+  CHECK(*rig.at(kChannelsInfoChannelAt + kAssocChannelCount - 1) == 165);
+  CHECK(!*rig.at(kChannelsInfoChannelAt + kAssocChannelCount));
+  const uint64_t beforeReset = rig.regulatory->revision;
+  link.options.regulatoryGeneration = publication.begin();   // reset while a nonempty domain is published
+  checkRegulatoryAnswers(rig, "XX", {});
+  CHECK(!rig.regulatory->valid && rig.regulatory->changedSince(beforeReset));
+  receive(empty);
+  Sta sta;
+  sta.env.reg = &link.reg;
+  sta.env.chanList = &link.chanList;
+  sta.env.regSnap = true;
+  StaChoice choice;
+  choice.freq = 2412;
+  WmiScanRequest scan;
+  stadetail::planScan(sta, 2, scan);
+  CHECK(!scan.channelCount && !stadetail::channelFacts(sta, choice));
+  sta.env.regSnap = false;
+  stadetail::planScan(sta, 2, scan);
+  CHECK(scan.channelCount == kScanChannelCount24 + kScanChannelCount5);
+  CHECK(stadetail::channelFacts(sta, choice));
+}
+
+// PianoWifiMediaDefaultV1 (2026-11-30): without piano-wifi-sheng the 802.11 medium is selected, and it is the type wifip2pd
+// keeps as a Wi-Fi device ((ifm_current & IFM_NMASK) == IFM_IEEE80211, its "Ignoring en0 because its not a WiFi interface"
+// otherwise). The Ethernet answer stays reachable: piano-wifi-sheng=0, machdep.piano_wifi_sheng=0, or no apple80211 front end.
+static void testMediaDefault()
+{
+  CHECK(kShengBootDefault == kShengMedium);
+  CHECK((kShengBootDefault & (kShengEvents | kShengCaps46 | kShengUcKernel | kShengGrant | kShengMediaFilter |
+                              kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState | kShengInterfaceName)) == 0);
+  CHECK(kIfmNetMask == IFM_NMASK && kIfmEther == IFM_ETHER && kIfmIeee80211 == IFM_IEEE80211);
+  CHECK(wifip2pdAdopts(IFM_IEEE80211 | IFM_AUTO));
+  CHECK(!wifip2pdAdopts(IFM_ETHER | IFM_AUTO | IFM_FDX));   // the medium of sheng mode 0: what wifip2pd ignored
+  CHECK(!wifip2pdAdopts(0));
+  CHECK(selectedMediumNet(kShengBootDefault, true) == IFM_IEEE80211);
+  CHECK(selectedMediumNet(0, true) == IFM_ETHER);                       // piano-wifi-sheng=0 / the sysctl at 0
+  CHECK(selectedMediumNet(kShengBootDefault, false) == IFM_ETHER);      // no 802.11 medium published (no apple80211 front end)
+  CHECK(selectedMediumNet(kShengAll & ~kShengMedium, true) == IFM_ETHER);   // no other bit selects it
+  // the request model keeps its own reset at 0: the boot default is the kext's, applied after reset()
+  State st;
+  reset(st);
+  CHECK(st.sheng == 0);
+}
+
+// wifi-gap (20261130-gap-wifi-bands): CHANNELS_INFO's 40MHZ/80MHZ byte arrays carry the domain's AUTO-BW merged width per
+// channel (CN's 5150-5350 merge puts the 80 byte on 36-64; the 27.3 parser has no 160 byte), and PHY_MODE's active mode
+// follows the association's PHY (11ac on VHT; 11n otherwise; 0 idle).
+static void testWifiGapWidthsAndPhy()
+{
+  RegulatorySnapshot snap;
+  snap.valid = true;
+  snap.country[0] = 'C';
+  snap.country[1] = 'N';
+  const uint16_t freqs[] = {2412, 2472, 5180, 5260, 5320, 5745, 5825};
+  const uint32_t widths[] = {60, 60, 200, 200, 200, 100, 100};
+  snap.count = sizeof freqs / sizeof freqs[0];
+  for (uint32_t i = 0; i < snap.count; ++i)
+    snap.channels[i] = {freqs[i], false, freqs[i] >= 5260 && freqs[i] <= 5320, false, widths[i]};
+  uint8_t info[kChannelsInfoBytes];
+  CHECK(fillChannelsInfo(info, sizeof info, &snap) == kChannelsInfoBytes);
+  for (uint32_t i = 0; i < snap.count; ++i) {
+    CHECK(info[kChannelsInfoChannelAt + i] == channelOfFreq(freqs[i]));
+    CHECK(info[kChannelsInfo40At + i] == (widths[i] >= 40));
+    CHECK(info[kChannelsInfo80At + i] == (widths[i] >= 80));
+    CHECK(info[kChannelsInfoDfsAt + i] == (freqs[i] >= 5260 && freqs[i] <= 5320));
+  }
+  // without a snapshot: the legacy layout stands unchanged — its stride puts channel bytes of 2432 and 2437 exactly on the
+  // 40MHZ/80MHZ offsets (5 and 6); the pre-wifi-gap snapshot path wrote its zeros there
+  CHECK(fillChannelsInfo(info, sizeof info, nullptr) == kChannelsInfoBytes);
+  CHECK(info[kChannelsInfo40At] == 5 && info[kChannelsInfo80At] == 6);
+  CHECK(info[kChannelsInfoChannelAt + 4 * kLegacyChannelsInfoStride] == 5 &&
+        info[kChannelsInfoChannelAt + 5 * kLegacyChannelsInfoStride] == 6);
+  // the active PHY mode of an association
+  Rig r;
+  CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(4) == kPhySupported && r.u32(8) == 0);
+  r.st.association.associated = true;
+  CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == kPhy11n);
+  r.st.association.vht = true;
+  CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == kPhy11ac);
+  r.st.association.associated = false;
+  r.st.association.vht = false;
+  CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == 0);
+}
+
+static void testSleepAwareScanResults()
+{
+  Rig r;
+  r.st.power = true;
+  r.st.scan.count = 4;
+  constexpr uint64_t heard = 1000000000ull;
+  r.st.nowNs = heard + kBssRetentionNs;
+  for (unsigned i = 0; i < r.st.scan.count; ++i) {
+    Bss &b = r.st.scan.bss[i];
+    b.bssid[5] = uint8_t(i + 1);
+    b.freq = 2437;
+  }
+  r.st.scan.bss[0].heardNs = heard - 1;  // expired while asleep
+  r.st.scan.bss[1].heardNs = heard;      // exactly 120 s old
+  r.st.scan.bss[2].heardNs = heard - 1;  // old but currently joined
+  r.st.association.associated = true;
+  r.st.association.bssid[5] = 3;
+
+  auto result = [&] (uint8_t last, uint32_t age, uint64_t stamp) {
+    CHECK(!r.ask(false, kScanResult, kScanResultBytes27).error);
+    CHECK(*r.at(0x1c + 5) == last && r.u32(0x84) == age);
+    uint64_t actual;
+    std::memcpy(&actual, r.at(kScanResultTimestampAt), sizeof actual);
+    CHECK(actual == stamp);
+  };
+  result(2, 120000, heard);
+  result(3, 0, r.st.nowNs);
+  result(4, 0, r.st.nowNs); // legacy snapshot without a timestamp
+  CHECK(r.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
+
+  // A second read after time has passed must not make the old record fresh again.
+  r.st.nowNs += 1000000;
+  result(3, 0, r.st.nowNs);
+  r.st.association.associated = false;
+  r.st.cursor = 0;
+  result(4, 0, r.st.nowNs);
+}
+
 int main()
 {
+  testSleepAwareScanResults();
+  testMediaDefault();
+  testWifiGapWidthsAndPhy();
+  testRegulatorySnapshot();
   testPowerAndAvailabilityEvents();
   // Replay validated SET19 -> production boot guard -> owner -> coherent GET
   // and accepted-SET event. Early OFF must not create even a pending cycle.
@@ -666,7 +973,7 @@ int main()
     r.user.mem.resize(kChannelsInfoBytes + 64, 0xa5);
     a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
     CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(kChannelsInfoCountAt) == 22);
-    CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt + 21 * kChannelsInfoStride)[0] == 165);
+    CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt + 21 * kLegacyChannelsInfoStride)[0] == 165);
     CHECK(r.u32(kChannelsInfoBitmapAt) == (kChan20MHz | kChan2GHz | kChanActive));
     CHECK(r.u32(kChannelsInfoBitmapAt + 13 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
     r.st.gaps = kGapCountryCode;
@@ -807,6 +1114,16 @@ int main()
     CHECK(r.ask(false, kAssociateResult, 0, false).error == 0 && r.rq.value == 1);
     CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(0) == 1 && r.u32(4) == 1 && r.u32(8) == 36 &&
           r.u32(12) == (kChan20MHz | kChan5GHz));
+    // 20261201-wifi-160 (rank 5): the CHANNEL answer carries the link's negotiated width, not always 20 MHz.
+    r.st.association.channelWidthMhz = 40;
+    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan40MHz | kChan5GHz));
+    r.st.association.channelWidthMhz = 80;
+    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan80MHz | kChan5GHz));
+    r.st.association.channelWidthMhz = 160;
+    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan160MHz | kChan5GHz));
+    r.st.association.channelWidthMhz = 0;   // not stated: 20 MHz, today's answer
+    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan20MHz | kChan5GHz));
+    r.st.association.channelWidthMhz = 80;
     Answer a = r.ask(false, kCurrentNetwork, kScanResultBytes27);
     CHECK(a.error == 0 && a.wrote >= offsetof(ScanResult, elements) && r.u32(8) == 36);
     ScanResult joined;
@@ -998,10 +1315,12 @@ int main()
 
   // ---- the front end's memory: three fixed allocations at its start (the state, the scratch buffer, the kind table), none per
   // request (the handler has no allocator: every answer is built in the scratch buffer). wm3's boot failed for kernel memory
-  // (decmpfs ENOMEM); this bounds what PianoWifi80211 can have taken: under 16 KiB for the whole boot, whatever airportd asks.
+  // (decmpfs ENOMEM); this bounds what PianoWifi80211 can have taken: under 17 KiB for the whole boot, whatever airportd asks.
+  // (build-c176-pad1-wave2 chore: the 754e635a HE lane's heCapWords[8] grew the association state 48 B — 16368 B at the
+  // 0ed5068b line, 16416 B here — past the 16 KiB bound; the bound follows the lane, still a fixed block, no per-request growth.)
   {
     const size_t total = sizeof(State) + kScratchBytes + sizeof(Seen);
-    CHECK(total < 16 * 1024);
+    CHECK(total < 17 * 1024);
     Rig r;
     r.st.scan.bss[0] = network(1, "a", 2412, -50, false);
     r.st.scan.count = 1;

@@ -588,6 +588,25 @@ enum : uint32_t {
 constexpr uint32_t kShengAll = kShengMedium | kShengEvents | kShengCaps46 | kShengUcKernel | kShengGrant | kShengMediaFilter |
                                 kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState | kShengInterfaceName;
 
+// The boot default of piano-wifi-sheng (2026-11-30, PianoWifiMediaDefaultV1): the 802.11 medium selected, nothing else. A real
+// Mac's Wi-Fi interface answers SIOCGIFMEDIA with an IEEE 802.11 type in ifm_current (IONetworkingFamily takes ifm_current from
+// the controller's selected medium). wifip2pd adopts an interface only when IFM_NMASK of ifm_current is IFM_IEEE80211; with the
+// Ethernet medium it logs "Ignoring en0 because its not a WiFi interface" and keeps no device, and its system-power callback
+// acknowledges kIOMessageSystemWillSleep only after every adopted device's handler has run: with none it never acknowledges,
+// and each full -> dark wake waits out the kernel's 30 s app timeout. piano-wifi-sheng=0 at boot or machdep.piano_wifi_sheng=0
+// at run time selects the Ethernet medium again (wifip2pd only re-reads the type when it starts). The model's reset() keeps 0.
+constexpr uint32_t kShengBootDefault = kShengMedium;
+static_assert((kShengBootDefault & ~kShengMedium) == 0, "the boot default carries the medium bit only");
+
+// The SIOCGIFMEDIA type words (net/if_media.h, checked against it where it is included) and wifip2pd's test of ifm_current.
+constexpr uint32_t kIfmNetMask = 0xe0, kIfmEther = 0x20, kIfmIeee80211 = 0x80;
+constexpr bool wifip2pdAdopts(uint32_t ifmCurrent) { return (ifmCurrent & kIfmNetMask) == kIfmIeee80211; }
+// The type the family answers in ifm_current: the 802.11 medium only while the apple80211 front end published it and bit 0x1 is on.
+constexpr uint32_t selectedMediumNet(uint32_t sheng, bool medium11Published)
+{
+  return (medium11Published && (sheng & kShengMedium)) ? kIfmIeee80211 : kIfmEther;
+}
+
 // piano-wifi-ifnet2-old=1 selects the pre-D.1 synchronous/preassigned path for one A/B boot.
 // The default (0, including an omitted argument) is D.1's asynchronous registration path.
 constexpr uint32_t kIfnet2Old = 1u;

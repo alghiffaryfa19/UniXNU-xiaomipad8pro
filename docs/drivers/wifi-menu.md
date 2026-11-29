@@ -646,7 +646,7 @@ en2 at boot, with no kickstart. Its checklist is §7.4's with stage 0 now meanin
 | the control on the same boot | `sudo sysctl machdep.piano_wifi_a80211_uc=0`, kickstart -k, 60 s, A, W | `Did NOT find matching WiFi interface` again (the override is what adopts) |
 | the end | console `reset fastboot` | — |
 
-## 9. wm4: the UniXNU-sheng binding bits (2026-11-15; `piano-wifi-sheng=MASK`, default 0)
+## 9. wm4: the UniXNU-sheng binding bits (2026-11-15; `piano-wifi-sheng=MASK`, default 0x1 since 2026-11-30)
 
 The 17:40 runs settled that airportd's name-less lookup **does** match en0 (`Matched cached interface name=en0` in every stage
 of wm2a/wm2b) and wdutil still prints `(null)` with every CoreWLAN scan at 0 networks: the gap is **after** the lookup — what
@@ -672,6 +672,17 @@ at offset 0x34 of SCAN_REQ (3 = the held results) is logged per scan, so one boo
 Switches: `piano-wifi-sheng=MASK` at boot, `machdep.piano_wifi_sheng` at run time (re-selects the medium, sets/removes the
 grant, clears the request-kind table so every kind is logged again). Host tests: `tests/apple80211_host.cpp` (caps bit 46,
 `shengKernelBuffer`, the scan-type reader). The boot that tries them: `private/host-checks/20261115-awdl/SHENG-MEDIA.md`.
+
+**Default 0x1 (2026-11-30, `PianoWifiMediaDefaultV1`, tablet check pending).** Without the argument the 802.11 medium is
+selected, as on a real Mac, whose Wi-Fi interface answers `SIOCGIFMEDIA` with an IEEE 802.11 type. 27.3's wifip2pd keeps an
+interface as a Wi-Fi device only when `IFM_NMASK` of `ifm_current` is `IFM_IEEE80211`. With the Ethernet medium it logged
+"Ignoring en0 because its not a WiFi interface" and kept no device. Its system-power callback acknowledges
+`kIOMessageSystemWillSleep` only after every adopted device's handler has run, so with no device it never acknowledged:
+each full -> dark wake waited out the kernel's 30 s app timeout (`PM notification timeout (pid N, wifip2pd)`), for the first
+three sleeps of each wifip2pd process (after three timeouts the kernel stops waiting for that client). `piano-wifi-sheng=0`
+at boot or `machdep.piano_wifi_sheng=0` at run time selects the Ethernet medium again; wifip2pd reads the type only when it
+starts, so a run-time switch needs `launchctl kickstart -k system/com.apple.wifip2pd`. `PianoWifiMediaQueryV1` logs the first
+`SIOCGIFMEDIA` of each process with the type the family answers. Host test: `tests/apple80211_host.cpp` (`testMediaDefault`).
 
 
 ## 10. User disconnect and radio power (2026-11-17, tablet qualification pending)
