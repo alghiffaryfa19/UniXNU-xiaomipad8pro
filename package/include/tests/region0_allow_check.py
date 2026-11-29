@@ -35,13 +35,24 @@ def main():
     patch = next(PATCH_DIR.glob("0002-*.patch")).read_text()
     fw0 = re.search(r"DarwinExtraRamRegion0\[\] = \{(.*?)\n\+\};", patch, re.S).group(1)
     fw1 = re.search(r"DarwinExtraRamRegion1\[\]\[2\] = \{(.*?)\n\+\};", patch, re.S).group(1)
-    firmware_allow = re.findall(r'\{\{(0x[0-9a-f]+)ULL, (0x[0-9a-f]+)ULL, (\d+), (\d+)\}, (\d+), "([^"]+)"\}', fw0)
-    # Rows marked "firmware": "S3" are the stage-3 post-ExitBootServices class an S3 FD publishes (docs/drivers/ram-extra.md);
-    # 0002's compiled table is the rest.
-    json_allow = [(r["base"], r["size"], str(r["bank"]), str(r["use"]), str(r["stage"]), r["name"]) for r in d["allow"]
-                  if r.get("firmware", "0002") == "0002"]
+    row = r'\{\{(0x[0-9a-f]+)ULL, (0x[0-9a-f]+)ULL, (\d+), (\d+)\}, (\d+), "([^"]+)"\}'
+    firmware_allow = re.findall(row, fw0)
+    # The compiled table as the whole series leaves it: 0002 defines it, later patches (0005: the stage-3 rows an S3 FD publishes
+    # after ExitBootServices, docs/drivers/ram-extra.md) add or remove rows. Every JSON row ("firmware": "0002" or "S3") must be in it.
+    for later in sorted(PATCH_DIR.glob("0*.patch")):
+        if later.name.startswith(("0001-", "0002-")):
+            continue
+        for line in later.read_text().splitlines():
+            if line.startswith(("+++", "---")):
+                continue
+            hit = re.search(row, line)
+            if hit and line[:1] == "+" and hit.groups() not in firmware_allow:
+                firmware_allow.append(hit.groups())
+            elif hit and line[:1] == "-" and hit.groups() in firmware_allow:
+                firmware_allow.remove(hit.groups())
+    json_allow = [(r["base"], r["size"], str(r["bank"]), str(r["use"]), str(r["stage"]), r["name"]) for r in d["allow"]]
     if firmware_allow != json_allow:
-        errors.append("allow: JSON and DarwinBoot region0 table disagree")
+        errors.append("allow: JSON %s and the DarwinBoot region0 table %s disagree" % (json_allow, firmware_allow))
     for r in d["allow"]:
         if r.get("firmware", "0002") not in ("0002", "S3"):
             errors.append("%s: unknown firmware %r" % (r["name"], r.get("firmware")))
