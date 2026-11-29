@@ -3,8 +3,8 @@
 ## Installed baseline (2026-11-27)
 
 **v13.1y12q** booted with the owner's Data store and the daily userland layer. The manifest records staged files and job
-defaults. Staging uses the `/bin/sh -c 'exec "$0" "$@"'` launcher to give Background Task Management a stable executable path.
-[Userland manifest](../configs/userland.toml) · [Background Task Management](#3a-background-task-management-why-jobs-start-through-binsh-2026-11-25) ·
+defaults. Current staging gives Aqua jobs a signed app owner.
+[Userland manifest](../configs/userland.toml) · [Background Task Management](#3a-background-items-and-first-login) ·
 [November 27 results](results-2026-11-27.md)
 
 - **Login and debug.** `piano-lw-quiet` holds `audiomxd` until login, removing the roughly 1.3-core retry loop at the login
@@ -42,14 +42,22 @@ This table describes the manifest's defaults. The installed observations above h
 | `piano-lw-quiet` | `/usr/local/libexec/piano-lw-quiet` 0755, `/Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist` 0644 | on | Stops `audiomxd` with `SIGSTOP` while logged out and continues it at login. `piano-lw-quiet=0` opts out. | none (a script) |
 | `piano-data-concurrent` | `/usr/local/libexec/piano-data-concurrent` 0755 (shell script), `/Library/LaunchDaemons/com.unixnu.piano-data-concurrent.plist` 0644 (once per load) | on | Switches a mounted, resumed Data store from single-gate mode to concurrent admission. [Concurrent mode at boot](data-store.md#concurrent-mode-at-boot-piano-data-concurrent-2026-11-26) | none (a script) |
 | `piano-policy-agent` | `/usr/local/libexec/piano-policy-agent` 0755 (the shell script), `/Library/LaunchDaemons/com.unixnu.piano-policy-agent.plist` 0644 | on | PianoPolicy (`piano-policy=N`) for the sysctl; the clamshell state for display sleep. One idle `notifyutil -w`, no polling | none (a script) |
-| `piano-rotated` | `/usr/local/libexec/piano-rotated` 0755, `/Library/LaunchAgents/com.unixnu.piano-rotated.plist` 0644 | on | `piano-rotate=N` (exits 0 without it; `KeepAlive SuccessfulExit false`) | its CDHash |
+| `piano-battery-saver` | `/usr/local/libexec/piano-battery-saver` 0755 (the shell script), `/Library/LaunchDaemons/com.unixnu.piano-battery-saver.plist` 0644 | on | macOS's power source; `piano-still-wallpaper`'s files for the still choice | On battery: still desktop instead of an Aerial, Data indexing paused if enabled, named processes deferred; all back on external power; kill switch `battery-saver/off` (`policy.md` section 4.2). Not run on the tablet yet |
+| `piano-rotated` | `/usr/local/libexec/piano-rotated` 0755, bundled Aqua job and a LoginWindow-only plist | on | `piano-rotate=N` (exits 0 without it; `KeepAlive SuccessfulExit false`) | its CDHash |
 | `piano-torch` | `/usr/local/bin/piano-torch` 0755 | installed (a command) | PianoTorch at `piano-torch=2` | its CDHash |
 | `piano-pmset-defaults` | `/usr/local/libexec/piano-pmset-defaults` 0755, `/Library/LaunchDaemons/com.unixnu.piano-pmset-defaults.plist` 0644 (one-shot) | on | sets each power source's timers once, unless the owner set them first (section 6) | none |
+| `piano-keepawake` | `/usr/local/libexec/piano-keepawake` 0755, `/Library/LaunchDaemons/com.unixnu.piano-keepawake.plist` 0644 | on | Holds `PreventUserIdleSystemSleep` only on external power with the USB debug link up; nothing on battery or without the link. Retires the hand-installed `com.unixnu.piano.keepawake` job (section 6a) | its CDHash |
+| `piano-power-settings` | `/usr/local/libexec/piano-power-settings` 0755, `/Library/LaunchDaemons/com.unixnu.piano-power-settings.plist` 0644 | on | The cover and power-button choices (`docs/policy.md` section 13): plist `/Library/Preferences/com.unixnu.piano.plist` to PianoPolicy's live sysctls, the Mach service `com.unixnu.piano.power-settings` (root or admin peers), `pmset displaysleepnow` for the power key's display-off request (section 6b) | its CDHash |
+| `piano-tablet-settings-pane` | `/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet` 0755, `.../Contents/Info.plist` 0644 | on (no job) | System Settings > Cover & Power Button, a legacy preference pane that only sends requests to `piano-power-settings` (section 6b) | the Mach-O's CDHash |
+| `piano-tablet-settings-app` | `/Applications/PianoTabletSettings.app/Contents/...` | planned | The same view as an app, the pane's fallback: staged only if a tablet check shows that 27.3 System Settings does not host the pane | - |
 | `piano-keyboard-type` | `/usr/local/libexec/piano-keyboard-type` 0755, `/Library/LaunchDaemons/com.unixnu.piano-keyboard-type.plist` 0644 (one-shot) | on | nothing: once a boot it adds the missing keys of loginwindow's `/Library/Preferences/com.apple.keyboardtype.plist` for the keyboard cover (20555), the touch screen (20564), the USB debug keyboard (20565) and 4178 (VendorID 6900, CountryCode 0) as 40 (ANSI), with `defaults`; an existing key keeps its value. Without them a fresh Data store (a RAM image, a reinstall from the seed) opened Keyboard Setup Assistant when the cover was attached (2026-11-21) | none (a script) |
 | `piano-still-wallpaper` | `/usr/local/libexec/piano-still-wallpaper` 0755 (`tooling/k27/still-wallpaper.sh`), its three files in `/usr/local/share/piano/wallpaper/` 0644 (`still.png`, `Metadata.plist`, `Index.plist`: `tooling/k27/still-wallpaper.py`), `/Library/LaunchDaemons/com.unixnu.piano-still-wallpaper.plist` 0644 (one run a boot) | on | nothing: once a boot it converts the system volume's stock `DefaultDesktop.heic` (one-colour fallback) for the login window and desktop; it writes absent choices and replaces only our earlier `UniXNU Still` or generated choices, never the user's (`drivers/gpu-userspace.md`, the test images' still wallpaper; added 2026-11-12 for the installed system, whose seed is never restaged) | none (a script and data) |
 | `piano-usbnet-address` | `/usr/local/libexec/piano-usbnet-address` 0755, `/usr/local/libexec/piano-bootargs.sh` 0644, `/Library/LaunchDaemons/com.unixnu.piano-usbnet-address.plist` 0644 | on | With `piano-usb-net`, keeps the USB network's link-local address through `configd` configuration and rechecks it for 600 s. | none (scripts) |
 | `piano-wifi` | `/usr/local/bin/piano-wifi` | planned | the CLI of `drivers/wifi.md` §13.1 (not written: `status = "planned"`, listed and skipped) | — |
-| `piano-passd-policy` | `/usr/local/libexec/piano-passd-policy` 0755, `/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist` 0644 | on, UID 501 only | disables and unloads `com.apple.passd`; restores the original effective override on removal (below) | none (shell) |
+| `piano-passd-policy` | `/usr/local/libexec/piano-passd-policy` 0755, bundled Aqua job | on, UID 501 only | disables and unloads `com.apple.passd`; restores the original effective override on removal (below) | none (shell) |
+| `piano-boot-quiet` | `/usr/local/libexec/piano-boot-quiet.sh` 0755, `/Library/LaunchDaemons/com.unixnu.piano-boot-quiet.plist` 0644 | on, system and UID 501 | applies receipt-backed boot storm policy and AC Power Nap settings. Weather and desktop widgets stay enabled. | none (shell) |
+| `piano-spotlight-index` | `/usr/local/libexec/piano-spotlight-index` 0755, `/Library/LaunchDaemons/com.unixnu.piano-spotlight-index.plist` 0644 (one-shot) | on | once a boot it clears the VM-era seed's launchd disable of the Spotlight indexers and turns the per-volume indexing flag on; battery and the battery-saver's pause respected, deferred flags recorded in `spotlight-index/init.deferred` for the next AC run (section 6c) | none (a script) |
+| `piano-desktop-ux` | `/usr/local/libexec/piano-desktop-ux` 0755, `/Library/LaunchDaemons/com.unixnu.piano-desktop-ux.plist` 0644 (one-shot) | on | once a boot it enables and loads the safe desktop-UX daemons and agents (Game Mode, gamepads, Stage Manager, Notification Center, Focus); they were never disabled by our policy, only unlaunched (section 6d) | none (a script) | |
 | `piano-brightness-sync` | `/usr/local/libexec/piano-brightness-sync` 0755, `/Library/LaunchDaemons/com.unixnu.piano-brightness-sync.plist` 0644 | on | Native automatic brightness. Reports user moves to PianoBacklight and syncs CoreBrightness to the settled automatic level. | its CDHash |
 
 The manifest also defines these units. It records each destination, owner, mode and build recipe.
@@ -61,7 +69,7 @@ The manifest also defines these units. It records each destination, owner, mode 
 | Camera | `piano-camera-default` on to choose the front camera while preserving an existing choice. `piano-camera-runtime` is an installed CDHash-check command. `piano-camera-grab` is staged by default and its boot job requires the camera and capture boot arguments. |
 | Session | `piano-login-front` and `piano-slim-session` on. `piano-login-readiness` is the installed secure-field readiness helper. |
 | Wi-Fi | `piano-wifi-controls`, `piano-wifi-supplicant`, `piano-wifi-join` and `piano-airportd-kick` on. |
-| Charging | `piano-charge-config` is an installed admin command for the saved charging thresholds and buck mode. |
+| Audio | `piano-mic-probe` is an installed command in `/usr/local/libexec` (the app-level microphone check, [drivers/audio.md](drivers/audio.md) section 15). It carries a private TCC entitlement, so it runs only from the trust cache. |
 
 Two changes to existing pieces came with this. `pianousb-shell` now exits at once (status 0) on `/dev/pianousb` when the kernel
 argument `piano-usb-shell` is missing, and its job is `KeepAlive SuccessfulExit false`. Before, it retried the open every 2 s
@@ -107,6 +115,48 @@ or an exception is a failure. A separate HID click increments the page title aft
 sample detect a stuck page without relying on a timeout scheduled on its blocked JavaScript thread. If a local file does not
 expose that API, the result is an unqualified context, requiring a trusted local HTTPS fixture before the API gate can pass.
 
+### Boot quiet policy
+
+The system job applies on load. If UID 501's GUI domain is still absent, it
+waits for the existing `piano-slim-session` Aqua notification, applies the GUI
+policy, and exits. The helper accepts `--dry-run` and `--status`. Its policy
+receipts live in `/private/var/db/piano-userland/boot-quiet/`.
+
+Two loops are in the lists that both profiles apply (2026-12-01):
+
+- `system/com.apple.fairplayd` (SYS_BROKEN). Piano has no FairPlay kernel side:
+  FairPlayIOKit is not in the KC, there is no AvpFairPlay device, no FairPlay
+  keystore and no activation. fairplayd exits at start, and launchd demands it
+  again every 10 s for a client message that is never received (360 spawns an
+  hour, each with a kernel shared-region unnest line). Once the job is disabled,
+  clients fail at once instead of waiting. FairPlay does not work before or after.
+- `gui/501/com.apple.mediaanalysisd` (GUI_BROKEN). With no ANE, its models run
+  on the GPU path (NativeAdrenoMetal on PianoA830), and the process dies by a
+  signal within seconds of every GPU session. There were 204 crash reports on
+  2026-11-29, each with a ReportCrash run. Photos analysis crashes today either
+  way. The label leaves the list when the GPU lane closes that crash; the receipt
+  then restores the user's original state.
+
+`gui/501/com.apple.siriactionsd` left GUI_BLOAT on 2026-12-01. It serves
+`com.apple.siri.VoiceShortcuts.xpc`. Without it, the Control Center Stage Manager
+control (`WindowManagerControlsExtension`) cannot serialize `StageManagerToggleIntent`
+and stops in `WidgetKit/ControlAction.swift:70` at every login. That gave 2-3 crash
+reports per login: 7 on 11-17/18 while the old seed trim had it off, then 62 from
+11-29 to 12-01 after this policy turned it off on 11-28.
+
+Taking a label out of a list undoes it on installed systems too. On `--apply` and
+`--boot`, a receipt entry that no list names any more gets its recorded original
+back (and is loaded again in a live domain), then leaves the receipt. Without a user
+domain it waits for the login pass. `--dry-run` shows it as `RETIRE`, and
+`--status` as `RETIRE pending`.
+
+To retire the policy, stage the next layer with `--off piano-boot-quiet` or
+remove the unit from the manifest. The installer unloads the job, reverts its
+recorded effective overrides and AC Power Nap value, then retires any removed
+files. A failed revert retains the helper and receipts for retry. If both user
+domains are absent during rollback, retry after UID 501 logs in. For manual
+rollback, disable and boot out the system job before invoking `--rollback`.
+
 ### Manifest fields
 
 `configs/userland.toml` (format 1; its header documents every key):
@@ -120,7 +170,9 @@ expose that API, the result is an unqualified context, requiring a trusted local
     output is named as `dest`, because the linker's ad hoc signature names the file and so enters the CDHash.
   - `script`: a command and its `output`, with the `inputs` its stamp covers. `piano-rotated` builds through
     `tooling/k27/build-piano-rotated.sh`, which runs PianoAuto's host tests first.
-  - `trust` (default true) puts a Mach-O's CDHash into the trust cache.
+  - `trust` (default true) puts a Mach-O's CDHash into the trust cache. A fat Mach-O (`arch = "arm64e+arm64"`) has no single
+    CDHash: every slice's is derived from the staged file (`macho_cdhash` per slice) and cached, so a re-sign of either slice
+    moves the cache's hash with it, never a carried pin from a previous line.
 
 `stage.py` refuses each of these, and every refusal is host-tested:
 
@@ -132,7 +184,8 @@ expose that API, the result is an unqualified context, requiring a trusted local
 - a duplicate destination, an unknown key, a missing source;
 - a job whose program the manifest does not install, or that names a `/usr/local` path the manifest does not install;
 - `Disabled` written by hand in a job file;
-- a fat Mach-O, or a build output that is not a Mach-O.
+- a build output that is not a Mach-O, or a trusted fat Mach-O whose slices are not each signed thin Mach-Os (a fat file is
+  trusted per slice, never as a whole).
 
 ## 3. Staging into the seed: `tooling/userland/stage.py`
 
@@ -152,7 +205,7 @@ What a run does:
    `Disabled = true`.
 3. **Renders** the staging directory: `install.sh`, `manifest.tsv` (one line per file: unit, kind, on, mode, owner, group,
    sha256, staged path, destination, label), `SHA256SUMS`, and `files/<unit>/<name>`.
-4. **Trust cache**: the input trust cache with one more module first, holding the CDHashes it lacks. This is
+4. **Trust cache**: the input trust cache plus the missing CDHashes. A full 40-module cache merges those hashes into the reproducible Piano release module. This is
    `stage-soft-metal.py`'s `trust_bundle`. CDHashes already present are not added again.
 5. **Seed**: `stage-soft-metal.py`'s mechanics, imported and not changed. `build-native-image.sh`'s stamp hashes that script, so
    editing it would restage the Turnip seed, which means a new identity. The steps:
@@ -203,33 +256,49 @@ mapping. The staged and final copies share APFS extents, and `userland.json` lis
 bundle preserves omitted backend files. Other userland files still use the boot installer; live layers keep the existing rollback
 behavior. The RAM image's final GPU path and trust cache must be verified together before submission.
 
-## 3a. Background Task Management: why jobs start through `/bin/sh` (2026-11-25)
+## 3a. Background items and first login
 
-macOS 13 and later keep a record of every launchd job in Background Task Management (`backgroundtaskmanagementd`, listed by
-`sudo sfltool dumpbtm`). For a legacy job (a plist in `/Library/LaunchDaemons` or `/Library/LaunchAgents`) the record holds the
-plist's sha256 and modification date and the executable's path and modification date. The executable is `Program`, or
-`ProgramArguments[0]`. A new record, or a record whose plist or executable changed ("registerLaunchItem: plist or executable is
-modified" in the daemon's log), is stored as "not notified", and `BackgroundTaskManagementAgent` then shows "Background Items Added"
-for it. Our jobs have no Team ID and are grouped under "Unknown Developer".
+Piano Monitor owns its menu-bar login item and the Aqua agents in its signed
+`Contents/Library/LaunchAgents` directory. The system first-login job consumes
+one request per account. The installer queues the factory owner and other local login
+accounts at install or boot. When that account's GUI domain is ready,
+the helper runs the bundle executable as the user. It registers the requested services
+with Service Management and opens the menu-bar app once. Completion survives reboot.
+The app's **Launch at login** toggle controls the menu-bar item independently of the agents. Apple documents the per-user registration and subsequent launches in [SMAppService.register()](https://developer.apple.com/documentation/servicemanagement/smappservice/register%28%29).
 
-Layer updates replace the programs they rebuild. Before the launcher change, this could announce each affected job again.
-`stage.py` rewrites the staged copy of each job whose program is a file of the manifest:
+The two loose jobs end in `-loginwindow`. Rotation and the cover-aware keyboard
+need their own LoginWindow instances before a user's Service Management domain exists.
+The other jobs require the user's preferences, Finder, wallpaper store, or login event.
+The root keyboard feature setup and other boot policies use their existing system daemons.
+A script job names its executable script directly when its shebang selects the required
+interpreter. The retired Core Image experiment is bundled and off by default.
 
-    ProgramArguments = /bin/sh -c 'exec "$0" "$@"' PROGRAM ARG...
+The boot and live installers also retire the checksummed loose Aqua wrappers
+from the final14 overlay before queuing Service Management registration. A
+loaded wrapper is identified by its launchd plist path so a bundled service
+with the same label can keep running. Edited wrappers remain in place and
+cause the installer check to report the conflict.
 
-The executable BTM records is `/bin/sh`, which lives on the sealed system volume. `exec` replaces
-the shell with the program, so the pid, argv (argv[0] is the program's path), exit status and KeepAlive behaviour stay the same.
-Jobs whose executable is already a system program (`/bin/sh SCRIPT`, `/usr/bin/notifyutil`) are left as they are. The pinned
-Bluetooth runtime's job file is also left alone: it is staged exactly as its build report records it.
+For an existing installation, prepare the complete replacement from its checksummed staging copy on the host:
 
-What still announces a job:
-- a job that is new to the Data store's BTM database;
-- a change to a job's plist, including this rewrite itself, once.
+```sh
+python3 tooling/userland/login-items/prepare.py INSTALLED-STAGING OUTPUT --installed-trust INSTALLED-TRUSTCACHE
+```
 
-So keep job files stable. RAM test boots start from a Data seed whose BTM database does not know our jobs, so they announce every
-job on every boot; that is a property of the seed, not of the layer. The managed alternative is the `com.apple.servicemanagement`
-payload (Managed Login Items, `LabelPrefix com.unixnu.`), but Apple's schema marks it `allowmanualinstall: false` and requires
-user-approved MDM, so it cannot be installed by hand.
+For a release carried forward as an overlay, prepare the login layer from the composed
+stage. Replacing `install.sh` alone leaves the old launch-agent rows in the manifest
+and omits the first-login job. The prepared stage drops those rows, adds the typed
+first-login and LoginWindow jobs, and uses the existing sealed Monitor bundle when
+it matches the release's resources. The output manifest keeps the installed login profile.
+
+In the transferred OUTPUT directory run `sudo sh live-apply-item.sh` or
+`sudo sh live-revert-item.sh`. Both use the install lock, verify the staging identity,
+and finish with the installer check. Keep the saved `userland.btm-before` directory.
+Revert needs the GUI domain of each account already enrolled. It restores the prior
+manifest and payloads. For the kext12 overlay it also teaches the prior installer's
+path validator to accept the four released job aliases. For a packaged update the
+stager adds the rebuilt Monitor CDHash to the existing release trust module when
+the ESP already has 40 modules.
 
 ## 4. The seed identity and the Data store (`data-store.md`)
 
@@ -306,6 +375,138 @@ settled. Its state is `/private/var/db/piano-userland/pmset-defaults`.
   events passed in RAM qualification. The physical cover and key actions remain on the attended checklist.
   [Sleep status](STATUS.md) · [RAM qualification](results-2026-11-27.md#ram-qualification)
 
+## 6a. Keep awake on the debug link (`piano-keepawake`, 2026-11-29)
+
+A root LaunchDaemon (`RunAtLoad`, restarted on failure). It holds `PreventUserIdleSystemSleep` only while both conditions hold:
+
+- **External power.** `IOPSGetProvidingPowerSourceType` answers `AC Power`. `Battery Power`, `UPS Power`, or no answer from powerd
+  counts as no external power.
+- **The USB debug link.** `PianoUsbNet`'s `IOLinkStatus` (the standard `IONetworkController` property) is valid and active.
+  `PianoUsbNet` is the provider of the Ethernet interface that `piano-usb-net=1` publishes. The link comes up when the Mac selects
+  the NCM data interface. It goes down at a disconnect, a bus reset, or when the Mac leaves the interface. A charger or a boot
+  without `piano-usb-net` counts as no link.
+
+On battery or without the link it holds nothing, so macOS's own idle sleep applies (`piano-pmset-defaults`: 5 min on battery).
+`PreventUserIdleSystemSleep` only stops idle sleep. The cover, the power key and `pmset sleepnow` still put the tablet to sleep,
+and the assertion has no effect in dark wake (IOPMLib.h). It never takes `PreventSystemSleep`, which keeps a requested sleep in
+dark wake on AC. The daemon evaluates at start, on every IOPS power-source notification and every 10 s.
+
+Two files change the rule. Neither is installed by the unit:
+
+| File | Effect |
+|---|---|
+| `/private/var/piano/keepawake.force` | the four assertions of `caffeinate -dims`, always, on battery too (the old behaviour; `pmset sleepnow` on AC then stays in dark wake) |
+| `/private/var/piano/keepawake.display` | adds `PreventUserIdleDisplaySleep` while the debug link holds, for example for a webcam-watched session |
+
+It replaces a job installed by hand on 2026-11-17 and never in the manifest:
+`/Library/LaunchDaemons/com.unixnu.piano.keepawake.plist`, running `/usr/bin/caffeinate -dims` with `RunAtLoad` and `KeepAlive`.
+After its own first evaluation, so a debug session keeps an assertion throughout, the daemon retires that job once:
+
+1. It checks that the file is that job: a regular file of at most 64 KiB whose `Label` is `com.unixnu.piano.keepawake` and whose
+   program is `/usr/bin/caffeinate`. Anything else is left alone and logged.
+2. It copies the file to `/private/var/db/piano-keepawake/legacy/com.unixnu.piano.keepawake.plist` and reads the copy back.
+3. It runs `launchctl bootout system/com.unixnu.piano.keepawake`, then checks that `launchctl print` fails. If the job is still
+   loaded, the file stays and the daemon retries every 60 s.
+4. It removes the file and adds a line to `/private/var/db/piano-keepawake/legacy.txt`.
+
+State: `/private/var/db/piano-keepawake/status` (`power=`, `usb_link=`, `mode=`, `held=`, `legacy=`), rewritten on every change.
+`piano-keepawake --check` prints the inputs, the decision, the old job's state and that file, and changes nothing. Lines go to the
+system log (`log show --predicate 'process == "piano-keepawake"'`). Host tests:
+[`tests/run-keepawake-host.sh`](../tooling/native/piano-keepawake/tests/run-keepawake-host.sh) cover the rule for every
+combination of inputs and the legacy retirement against a `launchctl` stand-in. They also run the daemon with simulated power
+and link states and real IOPM assertions, checked in `pmset -g assertions`.
+
+## 6b. Cover and power-button choices (`piano-power-settings`, 2026-11-29; host-tested, not run on the tablet)
+
+Source `tooling/native/piano-power-settings/`; the policy is `docs/policy.md` section 13.
+
+| Piece | What it does |
+|---|---|
+| `piano-power-settings --run` (root LaunchDaemon, RunAtLoad, KeepAlive, Mach service `com.unixnu.piano.power-settings`) | Reads `/Library/Preferences/com.unixnu.piano.plist` at start and when it changes (a vnode watch and the `com.unixnu.piano.power-settings.changed` notification; a once-a-minute retry only while PianoPolicy's sysctls are missing), writes `machdep.piano_policy_lid_sleep_batt`, `_lid_sleep_ac` and `_powerkey_action` when they differ, and serves PianoPolicy's display-off requests (`pmset displaysleepnow`, then `machdep.piano_policy_display_sleep_served`). A missing plist is the defaults (battery sleep, power display off, key display off); an invalid value is its key's default, logged |
+| Mach service (XPC, `get` and `set KEY VALUE`) | Peers with euid 0 or in the admin group only; unknown keys, values and operations are refused with a message; `set` writes the plist atomically (other keys kept, root:wheel 0644) and applies at once. The UI never writes the plist or a sysctl |
+| `piano-power-settings --check` / `--get` / `--set KEY VALUE` | read-only check of plist, effective settings, sysctls (exit 1 on a mismatch) and counters; the settings; set (root) |
+| `PianoTablet.prefPane` | the settings view; `--check` of the fallback `PianoTabletSettings.app` prints the daemon's answer |
+
+Host tests: `tooling/native/piano-power-settings/tests/run-power-settings-host.sh` (model and plist, the installed build, the daemon as a launchd
+job of the test user with sysctl and pmset stand-ins: defaults, hand edits, bad values, retries, the service, a refused peer, the counter,
+SIGTERM) and `pane/tests/run-pane-host.sh` (model, view against a stand-in transport, bundles, the app against a live daemon).
+
+## 6c. Spotlight indexing on by default (`piano-spotlight-index`, 2026-12-02; host-tested, not run on the tablet yet)
+
+Source `tooling/userland/piano-spotlight-index.sh`, job `com.unixnu.piano-spotlight-index` (LaunchDaemon, one run a boot).
+The VM-era seed staging (`stage-piano.sh --disable-job`, an input artifact, not this repository) put `com.apple.metadata.mds`,
+`.index` and `.scan` into the seed's launchd override database, so no indexer ever runs and `mdutil -s /` reports
+"Indexing disabled." (boot-time.md section 4; the 2026-11-29 results). This unit is the first-boot undo:
+
+1. `launchctl enable system/<label>` for the three indexer labels — this clears the seed's disable in the override database
+   (a persistent write, the same mechanism the seed used, in the opposite direction; the unit never issues a `disable`), then
+2. `launchctl bootstrap system <job file>` for one whose job file exists in `/System/Library/LaunchDaemons` and which launchd
+   has not loaded (a missing job file is skipped with a log line), then
+3. `mdutil -i on` for each of `/` and `/System/Volumes/Data` whose `mdutil -s` does not already say "Indexing enabled".
+
+The battery saver pauses indexing on Data if it was enabled and restores it on external power (section 4.2 of policy.md).
+On battery or while the saver's `spotlight.volumes` file exists, the boot unit leaves the volume flags alone.
+The indexer jobs can still start. Indexing that needs initialization is recorded in
+`/private/var/db/piano-userland/spotlight-index/init.deferred`. The saver can initialize Data on external power.
+The index unit handles an outstanding boot-volume request on its next AC run. Its kill switch is
+`/private/var/db/piano-userland/spotlight-index/off`. Use `--status` to read its state.
+Host tests in `tooling/userland/test-spotlight-index.py` cover AC initialization, idempotence, battery and pause guards,
+a retried `mdutil -i on` failure, a missing job file, a volume already indexing, `--status`, the kill switch, and the limits —
+never a disable, never `mdutil -i off`).
+
+The `piano-spotlight-scope` first-boot job locates the boot plist under
+`/private/var/db/Spotlight-V100/CopiedVolumes/<root volume UUID>/` and the Data plist under
+`/System/Volumes/Data/.Spotlight-V100/`. The boot store covers `/System/Applications`. The Data store
+covers `/Applications` and owner homes. The 04:49 device 2 capture supplies both complete test fixtures.
+Apply checks both plists against their captured layouts, including the volume roles, default configuration
+type, and UUID-keyed store with its root path and read/write policy. It appends missing absolute paths to
+each top-level `Exclusions` array. Existing privacy entries keep their order. Both original files are saved
+in one snapshot under `/private/var/piano/live-backups`. A completed snapshot ends first-boot edits,
+including after a manual revert.
+
+Both captured `ConfigurationModificationVersion` strings identify the OS build. Each
+`ConfigurationModificationDate` matches the corresponding store's `PolicyDate` for `mdutil`.
+The `mdutil(1)` manual and Apple's Search Privacy instructions give no rule for updating those keys
+on a direct edit. Apply preserves their bytes. [Apple’s Search Privacy guide](https://support.apple.com/en-ie/guide/mac-help/mchl1bb43b84/27/mac/27)
+
+For manual use, keep `live-apply-item.sh`, `live-revert-item.sh` and `piano-spotlight-plist.pl`
+together. The editor uses the system Perl and its `XML::Parser` module. Save the snapshot path on the
+last line of a successful apply. On the first live run, read both arrays immediately and again after
+the next mds rewrite, using `plutil -extract Exclusions json -o - "$plist"` as root for each file.
+The boot array should retain `/Users`, `/Applications`, `/private/var`, `/Volumes`, `/System/Volumes/Data`,
+`/private/var/ngpu` and `/private/var/piano`. Data should retain `/private/var`, `/.Spotlight-V100`
+and `/.fseventsd`. Both should still include any previously private paths.
+
+## 6d. The safe desktop-UX daemons (`piano-desktop-ux`, 2026-12-02; host-tested, not run on the tablet yet)
+
+Source `tooling/userland/piano-desktop-ux.sh`, job `com.unixnu.piano-desktop-ux` (LaunchDaemon, one run a boot). The 2026-12-02
+Apple-ecosystem audit (Gates 5/6) found that none of the five desktop-UX jobs below was ever *disabled by our policy* — the
+boot-quiet buckets do not list them, `install.sh` does not turn them off, no `k27-deny-exec` default names them — they were
+simply unlaunched on piano. The unit gives them the stock-Mac treatment, once per boot: `launchctl enable` (the override
+database) plus `launchctl bootstrap` for a job whose job file exists and which launchd has not loaded; the GUI labels are
+enabled for the account (uid 501, `PIANO_DESKTOP_UX_UID` overrides) so they load at its next login, and bootstrapped at once
+only when that GUI domain already exists. A missing job file is skipped with a log line. Each entry in the unit names its
+launchd label and its plist file separately (`label:plist-stem`), so enable/print address the label and bootstrap the exact
+plist path even where the two differ (WindowManager; the 2026-12-02 Codex pass also moved Game Mode's agent to the gui domain
+where it lives).
+
+| Label (domain) | Plist file | What it serves |
+|---|---|---|
+| `com.apple.GameController.gamecontrollerd` (system) | `com.apple.GameController.gamecontrollerd.plist` | USB/BT gamepads (`GCController`); BT pads wait for Bluetooth bring-up |
+| `com.apple.GamePolicyAgent` (gui/501) | `com.apple.GamePolicyAgent.plist` | Game Mode (a gui LaunchAgent, not a system daemon) |
+| `com.apple.WindowManager.agent` (gui/501) | `com.apple.WindowManager.plist` | Stage Manager / Spaces (the live label and the plist file name differ) |
+| `com.apple.usernoted` (gui/501) | `com.apple.usernoted.plist` | Notification Center |
+| `com.apple.chronod` (gui/501) | `com.apple.chronod.plist` | Focus modes and the widgets core (owner policy keeps it on, like weatherd) |
+
+All five are event-driven user-facing services with no idle timer of their own. The genuinely noisy, broken or useless jobs keep
+their suppression, before and after: `passd` (piano-passd-policy), `mobileactivationd` (force-enabled bootout), `siriappintentsd`,
+`suggestd`, `duetexpertd` and the rest of the boot-quiet buckets, `PerfPowerServices` and `xprotectd` (the desktop images'
+disable list and `k27-deny-exec`), `fairplayd` and `mediaanalysisd` (2026-12-01). The boot-quiet test now pins all five labels
+(and the three Spotlight indexers) in its must-keep set, so a future policy edit that plans one fails the host tests.
+Kill switch: `/private/var/db/piano-userland/desktop-ux/off`; `--status` reads without changing anything. Host tests:
+`tooling/userland/test-desktop-ux.py` (stub `launchctl`: the fresh run with and without a GUI session, idempotence, a missing job
+file, another uid, `--status`, the kill switch, and the limits — never a disable or bootout).
+
 ## 7. Live update
 
 The installed line has used both ESP-only and layer updates. An ESP-only update leaves the layer in place. Use the
@@ -344,6 +545,19 @@ plugin as one more unit, `gpu-nativeadrenometal`: every file of the bundle at `/
 root:wheel, its Mach-Os trusted. That is the system layer of `data-store.md` §9. `live.json` records the sha256 of the trust cache it
 was made against, which `build-esp.py --layer DIR` checks.
 
+**Carried addons (`--carry STAGING`, 2026-11-29).** Some installed units are not built from `configs/userland.toml`: the Metal
+plugin in its app2 layout (`gpu-nativeadrenometal`), the signed camera apps (`piano-camera-apps`), the `PianoMicNS` HAL plug-in
+(`audio-pianomicns`) the v13.1 diagnostics (`piano-v131-diagnostics`) and, without `PIANO_BT_RUNTIME`, the Bluetooth runtime
+(`piano-bluetooth-path1`). The manifest lists them as `addons`. A layer without them
+makes `install.sh --live` remove them, since they are in its receipt but not in the new manifest. The v10 daily update did that, and
+they were restored by hand. `--live` therefore refuses a manifest with `addons` unless it gets `--carry` or an explicit `--no-carry`.
+`--carry` takes a copy of the installed `/private/var/piano/userland`, checks it against its `SHA256SUMS` and copies each addon's
+manifest rows and staged files unchanged. `install.sh` then finds the same bytes in place and writes nothing. Any other installed unit
+that the plan lacks is refused unless `--drop UNIT` names it. A plan unit with an addon's name, such as `PIANO_CAMERA_PACKAGE`'s
+`piano-camera-apps`, replaces the carried rows. Carried Mach-Os keep their installed trust: their CDHashes are recorded in `live.json`
+and never added. `--carry-unit UNIT` carries one more installed unit. `--exclude UNIT` leaves a manifest unit out of the build.
+Host tests: `test-stage.py` part 7b.
+
 - `DIR/staging/`;
 - `DIR/userland-update.tar`: deterministic, root:wheel, time 0, the same bytes on every run (host-tested);
 - `DIR/apply-update.sh`;
@@ -358,15 +572,17 @@ line with the installed seed.
 
 1. checks the archive's sha256 (written into the script);
 2. unpacks it to `/private/var/piano/userland.new` and verifies `SHA256SUMS`;
-3. keeps the current directory as `userland.prev` and moves the new one into place;
+3. verifies the current staging directory, keeps it as `userland.prev` and moves the new one into place. Reapplying the same
+   verified archive keeps `userland.prev`;
 4. runs `install.sh --live` under `nohup`, detached, with its log in `/private/var/db/piano-userland/live.log`.
 
 ### 7.3 Transports
 
 - **The USB network** (`piano-usb-net=1`, `drivers/usb-device-debug.md` §14): the preferred path for files. On the Mac,
-  `python3 -m http.server 8000 --bind <the Mac's address on the link>` in `out/userland/live`. On the tablet,
+  `python3 -m http.server 8000 --bind <the Mac's address on the link>` in `out/userland/live`. After macOS has been up for two
+  minutes and `configd` has taken over the link, run on the tablet
   `curl -O http://<that address>:8000/userland-update.tar -O http://<that address>:8000/apply-update.sh`. Or scp, once Remote
-  Login is on.
+  Login is on. Retry an interrupted transfer and verify the archive SHA-256 before proceeding.
 - **The user pipe shell** (`piano-usb-shell=1`, `pianousb-shell`, `usb-console.py --port 1`): commands. Files go through it only
   as a base64 here-document in lines under the terminal's 1024-byte line limit. `usb-console.py` has no file mode yet, so this
   is still to build (section 7.6).
@@ -390,7 +606,8 @@ the installed line. The ordering still applies when the layer requires new CDHas
 3. Transport (7.3), then on the tablet run `sudo sh apply-update.sh`, then `cat /private/var/db/piano-userland/live.log`, then
    `sudo sh /private/var/piano/userland/install.sh --check`.
 4. Rollback: `cd /private/var/piano && sudo mv userland userland.bad && sudo mv userland.prev userland && sudo sh
-   userland/install.sh --live`. Files the bad update added are removed through the receipt. The first update has no
+   userland/install.sh --live`. Files the bad update added are removed through the receipt. If restoring a saved original
+   fails its SHA-256 check, the original and its receipt stay available for recovery. The first update has no
    `userland.prev`; it is undone by the empty layer instead: `python3 tooling/userland/stage.py --manifest
    configs/userland-none.toml --live out/layer-none` on the Mac, then its two files to the tablet and `sudo sh apply-update.sh` as
    in step 3. Its install.sh takes every unit out (jobs booted out, the files it installed removed when unchanged, every file it

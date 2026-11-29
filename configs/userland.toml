@@ -451,6 +451,20 @@ dest = "/usr/local/libexec/piano-login-readiness"
 mode = "0755"
 
 [[unit]]
+name = "piano-mic-probe"
+about = "the microphone through the app-level path (AVFoundation, as QuickTime Player and Voice Memos reach it), unattended over ssh: --tcc, --devices, --record SECS FILE.wav, --loopback SECS (a 1 kHz tone out while the input is tapped: level, tone vs floor, a tone-off control, latency), --analyze FILE.wav (docs/drivers/audio.md section 15); signed ad hoc with com.apple.private.tcc.allow = [kTCCServiceMicrophone], so AMFI runs it only once its CDHash is in the boot's trust cache"
+default_on = true
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-mic-probe/build.sh", "out/piano-mic-probe"]
+output = "out/piano-mic-probe/piano-mic-probe"
+inputs = ["tooling/native/piano-mic-probe/build.sh", "tooling/native/piano-mic-probe/piano-mic-probe.m",
+          "tooling/native/piano-mic-probe/mic-analysis.h", "tooling/native/piano-mic-probe/piano-mic-probe.entitlements"]
+dest = "/usr/local/libexec/piano-mic-probe"
+mode = "0755"
+
+[[unit]]
 name = "piano-wifi-join"
 about = "native Wi-Fi profile provisioning and one CoreWLAN fallback after airportd adopts the interface; fallback requires a fresh SET20"
 default_on = true

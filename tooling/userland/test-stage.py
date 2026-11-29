@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """Host tests of the userland pipeline (docs/userland.md section 8); no tablet, nothing outside a temporary directory is written
 (the repository's out/ gets the build outputs of the real units in part 7):
@@ -16,6 +16,8 @@
               owner's other keyboards and an owner's own type for one of ours kept, a non-dictionary refused and left as it was
 4. trust      add_trust: one module first with the missing CDHashes only; none when all are there (byte for byte the input)
 5. cdhash     stage-soft-metal.py's cdhash against codesign's CDHash for a fresh ad hoc (linker-signed) binary
+5b. fat       a fat Mach-O: every slice's CDHash derived from the staged bytes (macho_cdhash per slice); the emitted trust
+              cache follows a re-sign of either slice and never ships a carried (stale) pin
 6. seed       stage.py on a 64 MiB APFS image made here with hdiutil (packed as a DBRDISK1 seed): the staged files, modes and
               sha256s on the volume, the boot job's command inserted once after settime.sh and before an endless loop, a stale
               file removed, the Disabled plist, the trust cache and the record; the second run up to date (outputs byte for byte the
@@ -23,8 +25,9 @@
               install.sh run from the staged directory of the output seed (end to end)
 7. live       stage.py --live on the test manifest (the trust check against an installed trust cache that lacks a CDHash, the
               archive's determinism and its SHA256SUMS) and on configs/userland.toml itself (every real unit builds and checks)
+7b. carry    stage.py --live --carry: the installed addon units carried byte for byte (--carry-file: one replaced), the refusals (no --carry, a unit it
+              would prune, a torn staging, seed mode), idempotence, and install.sh --live on a scratch root leaving them untouched
 
-Parts 4-7 read stage-soft-metal.py, which needs the k27 tree (PIANO_K27_TREE): skipped without it.
   python3 tooling/userland/test-stage.py [--quick]      (--quick: parts 1-3 only)
 """
 import contextlib
@@ -51,7 +54,6 @@ import importlib.util  # noqa: E402
 spec = importlib.util.spec_from_file_location('stage', HERE / 'stage.py')
 stage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stage)
-from k27_tree import k27_tree  # noqa: E402
 
 failures = []
 SHELLS = [s for s in ('/bin/sh', '/bin/dash') if Path(s).exists()]
@@ -115,24 +117,71 @@ def manifest_tests(tmp):
     plan = stage.load_manifest(D / 'configs/userland.toml')
     names = {u['name']: u for u in plan['units']}
     check(set(names) >= {'pianousb-shell', 'piano-policy-agent', 'piano-rotated', 'piano-torch', 'piano-ir', 'piano-pmset-defaults',
-                         'piano-still-wallpaper', 'piano-wifi'}, 'configs/userland.toml: the expected units')
+                         'piano-still-wallpaper', 'piano-wifi', 'piano-boot-quiet', 'piano-keepawake'}, 'configs/userland.toml: the expected units')
+    scoped = dict(plan, units=[names['piano-spotlight-scope']])
+    tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
+    staged = 'files/piano-spotlight-scope/'
+    helper = 'piano-spotlight-scope'
+    job = 'com.unixnu.piano-spotlight-scope.plist'
+    check(tree[staged + helper] == ((HERE / 'spotlight-scope/live-apply-item.sh').read_bytes(), 0o755)
+          and scoped['units'][0]['on'], 'Spotlight scope: staging carries the live apply script byte for byte')
+    editor = 'piano-spotlight-plist.pl'
+    check(tree[staged + editor] == ((HERE / 'spotlight-scope' / editor).read_bytes(), 0o644),
+          'Spotlight scope: the plist editor is staged beside the transaction script')
+    check(plistlib.loads(tree[staged + job][0])['ProgramArguments'] ==
+          ['/usr/local/libexec/' + helper, '--first-boot'] and tree[staged + job][1] == 0o644,
+          'Spotlight scope: the installed job invokes the one-time entry point')
+    osk = names['piano-osk']
+    setup = '/usr/local/libexec/piano-osk-setup'
+    watcher = '/Library/LaunchAgents/com.unixnu.piano-osk-watch-loginwindow.plist'
+    ofiles = {f['dest']: f for f in osk['files']}
+    wjob = plistlib.loads((D / ofiles[watcher]['sources'][0]).read_bytes())
+    check(osk['on'] and wjob['LimitLoadToSessionType'] == 'LoginWindow' and
+          wjob['ProgramArguments'] == [setup, '--watch-session'] and
+          ofiles['/usr/local/libexec/piano-osk-pinyin']['frameworks'] == ['Carbon'],
+          'OSK stages the ordered session setup and Simplified Pinyin helper')
+    loose = {f['dest'] for u in plan['units'] for f in u['files'] if f['kind'] == 'agent'}
+    check(loose == {watcher, '/Library/LaunchAgents/com.unixnu.piano-rotated-loginwindow.plist'},
+          'only the pre-login keyboard and rotation plists remain loose')
+    first = names['piano-osk-first-boot']
+    scoped = dict(plan, units=[first])
+    tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
+    first_job = tree['files/piano-osk-first-boot/com.unixnu.piano-osk-first-boot.plist'][0]
+    check(first['on'] and plistlib.loads(first_job)['ProgramArguments'] ==
+          ['/usr/local/libexec/piano-osk-first-boot'], 'OSK stages the root login-window feature job')
+    rig = Rig(tmp / 'osk-loginwindow', '/bin/sh')
+    rig.files([('piano-osk', True, [(watcher, '0644', plistlib.dumps(wjob))])])
+    rig.root('/dev/console').unlink()
+    write(rig.tmp / 'launchd/loaded', 'gui/0\n')
+    code, log = rig.run()
+    check(code == 0 and 'gui/0/com.unixnu.piano-osk-watch-loginwindow' in rig.loaded(),
+          'first install bootstraps the watcher into an already running login window')
     wall = {f['dest']: f for f in names['piano-still-wallpaper']['files']}
     check(sorted(wall) == ['/Library/LaunchDaemons/com.unixnu.piano-still-wallpaper.plist', '/usr/local/libexec/piano-still-wallpaper',
                            '/usr/local/share/piano/wallpaper/Index.plist', '/usr/local/share/piano/wallpaper/Metadata.plist',
                            '/usr/local/share/piano/wallpaper/still.png'] and
           all(not f['trust'] and f['mode'] == '0644' for d, f in wall.items() if d.startswith('/usr/local/share/')),
           'piano-still-wallpaper: the script, its job and its three data files (0644, no CDHash)')
-    check(names['piano-wifi']['planned'] and not any(u['planned'] for n, u in names.items() if n != 'piano-wifi'),
-          'piano-wifi is the one planned unit')
+    idle = names['piano-aerial-idle-still']
+    helper = '/usr/local/libexec/piano-aerial-idle-still'
+    agent = stage.AGENT_DIR + 'com.unixnu.piano-aerial-idle-still.plist'
+    files = {f['dest']: f for f in idle['files']}
+    job = plistlib.loads((D / files[agent]['sources'][0]).read_bytes())
+    check(idle['on'] and set(files) == {helper, agent} and files[helper]['mode'] == '0755' and files[agent]['mode'] == '0644'
+          and job['RunAtLoad'] and job['LimitLoadToSessionType'] == 'Aqua'
+          and job['ProgramArguments'] == ['PianoMonitor', '--run-agent', helper, 'first-login'], 'idle still: per-user first-login default')
+    check(names['piano-wifi']['planned'] and {n for n, u in names.items() if u['planned']} == {'piano-wifi'},
+          'piano-wifi is the planned unit (the settings app, the pane\'s fallback, is staged since combined13)')
     # cikl1 (2026-11-22): the legacy CIKL policy is retired (off; its binary stays for piano-coreimage-restore's --remove)
     check(all(u['on'] for u in plan['units'] if u['name'] != 'piano-coreimage-compat') and not names['piano-coreimage-compat']['on']
           and names['piano-coreimage-restore']['on'], 'every unit is on in the installed profile but the retired piano-coreimage-compat')
     dests = [f['dest'] for u in plan['units'] for f in u['files']]
-    check(len(dests) == len(set(dests)) and all(d.rsplit('/', 1)[0] in stage.DIRS for d in dests), 'destinations unique, in the allowed directories')
+    check(len(dests) == len(set(dests)) and all(d.rsplit('/', 1)[0] in stage.DIRS or stage.dest_kind(d) for d in dests),
+          'destinations unique, in the allowed directories')
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         stage.show_plan(plan)
-    check('/Library/LaunchAgents/com.unixnu.piano-rotated.plist  root:wheel 0644  agent' in out.getvalue(), '--plan lists the agent')
+    check('/Library/LaunchAgents/com.unixnu.piano-rotated-loginwindow.plist  root:wheel 0644  agent' in out.getvalue(), '--plan lists the agent')
 
     src = write(tmp / 'm/tool.c', 'int main(void) { return 0; }\n')
     plist = write(tmp / 'm/com.test.a.plist', job_plist('com.test.a', ['/usr/local/libexec/tool']).decode())
@@ -255,6 +304,61 @@ def manifest_tests(tmp):
           '/usr/local/share/x', '/usr/local/share/piano/x', '/usr/local/share/piano/wallpaper/sub/x']
     check(all(stage.dest_kind(d) == 'file' for d in ok) and not any(stage.dest_kind(d) for d in no),
           'dest_kind: a bundle\'s Contents/Info.plist, MacOS/ and Resources/ files only; /usr/local/share/piano/wallpaper/ only')
+    pp = '/Library/PreferencePanes/PianoTablet.prefPane/Contents'
+    settings = '/Applications/PianoTabletSettings.app/Contents'
+    seal = '_CodeSignature/CodeResources'
+    pok = [f'{pp}/Info.plist', f'{pp}/MacOS/PianoTablet', f'{pp}/Resources/icon.icns', f'{pp}/{seal}',
+           f'{settings}/Info.plist', f'{settings}/MacOS/PianoTabletSettings', f'{settings}/{seal}']
+    pno = ['/Library/PreferencePanes/PianoTablet.prefPane/Info.plist', '/Library/PreferencePanes/PianoTablet.bundle/Contents/Info.plist',
+           f'{pp}/MacOS/sub/x', f'{pp}/MacOS/../../x', f'{pp}/MacOS/.hidden', f'{pp}/Other/x', '/Library/PreferencePanes/x',
+           '/Applications/PianoTabletSettings.app/Info.plist', '/Applications/Other.app/Contents/Info.plist',
+           '/Applications/PianoTabletSettings.app/Contents/Resources/x', '/Applications/PianoTabletSettings.app/Contents/MacOS/sub/x']
+    check(all(stage.dest_kind(d) == 'file' for d in pok) and not any(stage.dest_kind(d) for d in pno),
+          'dest_kind: a preference pane\'s and the settings app\'s Contents files only')
+    ra = '/Applications/PianoRemote.app/Contents'
+    rok = [f'{ra}/Info.plist', f'{ra}/MacOS/PianoRemote', f'{ra}/Resources/irlib.bin', f'{ra}/Resources/LICENCES.txt', f'{ra}/{seal}']
+    rno = ['/Applications/PianoRemote.app/Info.plist', f'{ra}/MacOS/Other', f'{ra}/MacOS/sub/x', f'{ra}/Frameworks/x',
+           '/Applications/Other.app/Contents/MacOS/PianoRemote', f'{ra}/Resources/sub/x', f'{ra}/_CodeSignature/other']
+    check(all(stage.dest_kind(d) == 'file' for d in rok) and not any(stage.dest_kind(d) for d in rno),
+          'dest_kind: the remote app\'s Info.plist, executable, Resources files and CodeResources')
+    # The real manifest carries the daemon and both signed settings bundles.
+    real = stage.load_manifest(stage.D / 'configs/userland.toml')
+    units = {u['name']: u for u in real['units']}
+    daemon, pane, app = units['piano-power-settings'], units['piano-tablet-settings-pane'], units['piano-tablet-settings-app']
+    check(daemon['on'] and not daemon['planned'] and sorted(f['dest'] for f in daemon['files']) ==
+          ['/Library/LaunchDaemons/com.unixnu.piano-power-settings.plist', '/usr/local/libexec/piano-power-settings'],
+          'the manifest: piano-power-settings is a default-on daemon, its program and its job')
+    for unit, root, name in ((pane, pp, 'PianoTablet'), (app, settings, 'PianoTabletSettings'),
+                             (units['piano-monitor-app'], '/Applications/PianoMonitor.app/Contents', 'PianoMonitor')):
+        files = {f['dest']: f for f in unit['files']}
+        exe, resource_seal = files[f'{root}/MacOS/{name}'], files[f'{root}/{seal}']
+        check(not unit['planned'] and exe['trust'] and exe['mode'] == '0755' and f'{root}/Info.plist' in files and
+              resource_seal['mode'] == '0644' and not resource_seal['trust'] and
+              exe['command'] == resource_seal['command'] and exe['inputs'] == resource_seal['inputs'],
+              f'the manifest: {name} stages the executable and the seal from the same bundle build')
+    probs = []
+    stage.check_file({'dest': f'{pp}/MacOS/PianoTablet', 'build': 'cc', 'arch': stage.FAT_ARCH, 'mode': '0755', 'source': 'configs/userland.toml'},
+                     {'name': 'u', 'planned': False}, probs)
+    check(not probs, 'a fat cc file that is trusted passes the manifest check (every slice\'s CDHash derived from the staged file)')
+    remote = units.get('piano-remote-app')
+    check(remote is not None and remote['on'] and not remote['planned'] and
+          {f['dest']: (f['mode'], f['trust'], f['build']) for f in remote['files']} ==
+          {'/Applications/PianoRemote.app/Contents/MacOS/PianoRemote': ('0755', True, 'script'),
+           '/Applications/PianoRemote.app/Contents/Info.plist': ('0644', True, 'copy'),
+           '/Applications/PianoRemote.app/Contents/Resources/irlib.bin': ('0644', False, 'script'),
+           '/Applications/PianoRemote.app/Contents/Resources/LICENCES.txt': ('0644', False, 'script'),
+           f'{ra}/{seal}': ('0644', False, 'script')},
+          'the manifest: piano-remote-app stages the trusted executable, Info.plist, resources and resource seal')
+    bundle_files = [{**good_tool, 'dest': f'{ra}/MacOS/PianoRemote'},
+                    {**good_tool, 'dest': f'{ra}/Resources/irlib.bin', 'mode': '0644'}]
+    check(refused(load, unit_toml('remote', bundle_files), match=f'missing {ra}/{seal}'),
+          'refused: a signed app with resources and no CodeResources entry')
+    check(refused(load, unit_toml('remote', bundle_files + [{**good_tool, 'dest': f'{ra}/{seal}', 'mode': '0644'}]),
+                  match='mode 0644 and trust = false'), 'refused: a resource seal marked trusted')
+    probs = []
+    stage.check_file({'dest': f'{pp}/MacOS/PianoTablet', 'build': 'cc', 'arch': stage.FAT_ARCH, 'trust': False, 'mode': '0755',
+                      'source': 'configs/userland.toml'}, {'name': 'u', 'planned': False}, probs)
+    check(not probs, 'a fat cc file with trust = false passes the manifest check')
 
 
 # ---- 2. the installer --------------------------------------------------------------------------------------------------------
@@ -265,7 +369,7 @@ L=$LAUNCHD
 touch "$L/loaded" "$L/disabled" "$L/enabled"
 echo "$*" >> "$L/calls"
 case "$1" in
-  print) grep -qxF "$2" "$L/loaded" ;;
+  print) grep -qxF "$2" "$L/loaded" || exit 113 ;;
   print-disabled) while read -r x; do case $x in "$2"/*) printf '\t"%s" => disabled\n' "${x#"$2"/}" ;; esac; done < "$L/disabled" ;;
   bootstrap) label=$(basename "$3" .plist)
     if grep -qxF "$2/$label" "$L/disabled"; then echo "Bootstrap failed: 119: Service is disabled" >&2; exit 119; fi
@@ -323,6 +427,236 @@ class Rig:
 
     def root(self, dest):
         return self.tmp / 'root' / dest.lstrip('/')
+
+
+def charge_default_tests(tmp):
+    rig = Rig(tmp, '/bin/sh')
+    dest = '/Library/Preferences/com.unixnu.piano.plist'
+    path = rig.root(dest)
+    stage.seed_charge_limit(rig.root('/'))
+    check(plistlib.loads(path.read_bytes()) == {'ChargeLimit': 'off'} and path.stat().st_mode & 0o777 == 0o644,
+          'charge default: fresh Data seed explicitly ships off')
+    old = {'ChargeLimit': 'on', 'LidCloseOnPower': 'sleep'}
+    path.write_bytes(plistlib.dumps(old, fmt=plistlib.FMT_BINARY))
+    stage.seed_charge_limit(rig.root('/'))
+    seed = path.read_bytes()
+    check(seed.startswith(b'bplist00') and plistlib.loads(seed) == {**old, 'ChargeLimit': 'off'},
+          'charge default: base seed with the old 80/75 hold keeps other keys and plist format')
+    stage.seed_charge_limit(rig.root('/'))
+    check(path.read_bytes() == seed, 'charge default: restaging off is byte-identical')
+    # Install the power-settings unit over both possible owner choices.
+    plan = stage.load_manifest(D / 'configs/userland.toml')
+    power = next(u for u in plan['units'] if u['name'] == 'piano-power-settings')
+    scoped = dict(plan, units=[power])
+    stage.sync_tree(tmp / 'stage', stage.staging_tree(scoped, stage.build_all(scoped, tmp / 'build')))
+    for choice in ('off', 'on'):
+        before = plistlib.dumps({**old, 'ChargeLimit': choice})
+        path.write_bytes(before)
+        code, _ = rig.run('--live')
+        check(code == 0 and path.read_bytes() == before, f'live install preserves existing ChargeLimit={choice}')
+
+
+def en0_wifi_service_tests(tmp):
+    name = 'piano-en0-wifi-service'
+    label = f'com.unixnu.{name}'
+    plan = stage.load_manifest(D / 'configs/userland.toml')
+    unit = next(u for u in plan['units'] if u['name'] == name)
+    scoped = dict(plan, units=[unit])
+    built = stage.build_all(scoped, tmp / 'build')
+    rig = Rig(tmp / 'install', '/bin/sh')
+    stage.sync_tree(rig.tmp / 'stage', stage.staging_tree(scoped, built))
+    code, out = rig.run('--boot')
+    check(code == 0 and rig.loaded() == {f'system/{label}'}, 'en0: boot registers exactly the root job' + (out if code else ''))
+    exe = '/usr/local/libexec/' + name
+    job = plistlib.loads(rig.root(f'/Library/LaunchDaemons/{label}.plist').read_bytes())
+    log = f'/private/var/log/{name}.log'
+    check(job['ProgramArguments'] == [exe] and job['UserName'] == 'root' and
+          job['RunAtLoad'] and not job.get('KeepAlive') and job['StandardOutPath'] == job['StandardErrorPath'] == log,
+          'en0: staged job runs once at load and both streams go to its persistent log')
+    check(len(built) == 2 and all(rig.root(f['dest']).read_bytes() == data and f['owner'] == 'root:wheel' and
+          rig.root(f['dest']).stat().st_mode & 0o777 == int(f['mode'], 8) for f, data in built),
+          'en0: installed executable and job match the staged bytes and modes')
+    code, out = rig.run('--check')
+    check(code == 0, 'en0: installer --check accepts both files' + (out if code else ''))
+
+
+def bundle_seal_tests(tmp):
+    print('2a. signed app install')
+    app = tmp / 'source/PianoRemote.app'
+    contents = app / 'Contents'
+    exe = contents / 'MacOS/PianoRemote'
+    exe.parent.mkdir(parents=True)
+    shutil.copy2(build_c(tmp / 'build', 'remote', 'int main(void) { return 0; }\n'), exe)
+    write(contents / 'Info.plist', plistlib.dumps({'CFBundleExecutable': 'PianoRemote',
+          'CFBundleIdentifier': 'com.example.piano.remote', 'CFBundlePackageType': 'APPL'}))
+    write(contents / 'Resources/irlib.bin', b'sealed resource fixture\n')
+    sh(['codesign', '--force', '--sign', '-', str(app)], timeout=60, check=True)
+    dest = '/Applications/PianoRemote.app'
+    seal = '_CodeSignature/CodeResources'
+    files = [{'source': str(contents / name), 'dest': f'{dest}/Contents/{name}',
+              'mode': '0755' if name.startswith('MacOS/') else '0644', 'trust': name.startswith('MacOS/')}
+             for name in ('MacOS/PianoRemote', 'Info.plist', 'Resources/irlib.bin', seal)]
+    manifest = write(tmp / 'userland.toml', BASE + unit_toml('remote', files))
+    plan = stage.load_manifest(manifest)
+    built = stage.build_all(plan, tmp / 'build')
+    rig = Rig(tmp / 'install', '/bin/sh')
+    stage.sync_tree(rig.tmp / 'stage', stage.staging_tree(plan, built))
+    code, output = rig.run('--boot')
+    check(code == 0, 'the signed app installs through install.sh --boot' + (f'\n{output}' if code else ''))
+    installed_seal = rig.root(f'{dest}/Contents/{seal}')
+    check(installed_seal.is_file() and installed_seal.stat().st_mode & 0o777 == 0o644 and
+          installed_seal.read_bytes() == (contents / seal).read_bytes(), 'the original CodeResources installs as 0644')
+    check([f['dest'] for f, _ in built if f['cdhash']] == [f'{dest}/Contents/MacOS/PianoRemote'],
+          'only the bundle executable has a trust CDHash')
+    command = ['codesign', '--verify', '--deep', '--strict', str(rig.root(dest))]
+    signed = sh(command, timeout=60, capture_output=True, text=True)
+    check(signed.returncode == 0, 'strict codesign verification passes on the installed app' + signed.stderr)
+    installed_seal.unlink(missing_ok=True)
+    missing = sh(command, timeout=60, capture_output=True, text=True)
+    check(missing.returncode != 0, 'strict codesign verification refuses the same app without CodeResources')
+
+
+def legacy_aqua_overlay_tests(tmp):
+    print('2a. legacy Aqua overlay retirement')
+    name = 'com.unixnu.piano-aerial-idle-still.plist'
+    dest = '/Library/LaunchAgents/' + name
+    legacy = b'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unixnu.piano-aerial-idle-still</string>
+    <key>ProgramArguments</key><array>
+        <string>/bin/sh</string>
+        <string>/usr/local/libexec/piano-aerial-idle-still</string>
+        <string>first-login</string>
+    </array>
+    <key>LimitLoadToSessionType</key><string>Aqua</string>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+'''
+    app = tmp / 'source/PianoMonitor.app'
+    files = {
+        'Contents/Info.plist': (D / 'tooling/native/piano-monitor-app/Info-app.plist').read_bytes(),
+        'Contents/PkgInfo': b'APPL????',
+        'Contents/MacOS/PianoMonitor': build_c(tmp / 'build', 'monitor', 'int main(void) { return 0; }\n').read_bytes(),
+        'Contents/Library/LaunchAgents/' + name: (D / 'tooling/native/piano-monitor-app/LaunchAgents' / name).read_bytes(),
+    }
+    for path, data in files.items():
+        write(app / path, data, 0o755 if '/MacOS/' in path else 0o644)
+    sh(['codesign', '--force', '--sign', '-', str(app)], timeout=60, check=True)
+    sh(['codesign', '--verify', '--strict', str(app)], timeout=60, check=True)
+    seal = 'Contents/_CodeSignature/CodeResources'
+    files['Contents/MacOS/PianoMonitor'] = (app / 'Contents/MacOS/PianoMonitor').read_bytes()
+    files[seal] = (app / seal).read_bytes()
+    worker = '/usr/local/libexec/piano-first-login'
+    launch_job = (HERE / 'login-items/com.unixnu.piano-first-login.plist').read_bytes()
+    label = Path(name).stem
+    old_service = 'gui/501/' + label
+    bundled_service = 'gui/0/' + label
+    for shell in SHELLS:
+        tag = Path(shell).name
+        rig = Rig(tmp / tag, shell)
+        path = rig.root(dest)
+        launchd = tmp / tag / 'launchd'
+        queue = rig.root('/private/var/db/piano-userland/login-items/pending/501')
+        shim = LAUNCHCTL.replace('  print) grep -qxF "$2" "$L/loaded" || exit 113 ;;', f'''  print)
+    grep -qxF "$2" "$L/loaded" || exit 1
+    case "$2" in
+      {old_service}) printf '\\tpath = %s\\n' '{dest}' ;;
+      {bundled_service}) printf '\\tpath = %s\\n' '{stage.AGENT_DIR + name}' ;;
+    esac ;;''').replace('  bootout) ', '  bootout) [ ! -f "$L/block" ] || exit 1; ')
+        write(tmp / tag / 'bin/launchctl', shim, 0o755)
+        rig.files([
+            ('piano-monitor-app', True, [('/Applications/PianoMonitor.app/' + p, '0755' if '/MacOS/' in p else '0644', data)
+                                         for p, data in files.items()]),
+            ('piano-first-login', True, [(worker, '0755', (HERE / 'login-items/piano-first-login.sh').read_bytes()),
+                                        ('/Library/LaunchDaemons/com.unixnu.piano-first-login.plist', '0644', launch_job)]),
+        ])
+        write(path, legacy)
+        write(launchd / 'loaded', f'{old_service}\n{bundled_service}\n')
+        (launchd / 'block').touch()
+        code, _ = rig.run('--live')
+        check(code != 0 and path.read_bytes() == legacy and old_service in rig.loaded() and not queue.exists()
+              and f'bootout {old_service}' in rig.calls,
+              f'{tag}: failed legacy bootout leaves the wrapper available for retry')
+        (launchd / 'block').unlink()
+        code, output = rig.run('--boot')
+        check(code == 0 and not path.exists() and old_service not in rig.loaded() and bundled_service in rig.loaded()
+              and queue.is_file(), f'{tag}: installer retires the unreceipted Aqua shell wrapper and queues the bundled services'
+              + (f'\n{output}' if code else ''))
+        for mode in ('--boot', '--check'):
+            code, output = rig.run(mode)
+            check(code == 0 and not any(c.startswith('bootout ') for c in rig.calls)
+                  and bundled_service in rig.loaded(), f'{tag}: {mode} leaves the app-owned service in place'
+                  + (f'\n{output}' if code else ''))
+        custom = legacy + b'\n'
+        write(path, custom)
+        code, output = rig.run('--live')
+        check(code != 0 and 'unrecognized legacy Aqua job kept' in output and path.read_bytes() == custom
+              and not any(c.startswith('bootout ') for c in rig.calls),
+              f'{tag}: an edited loose job is preserved and reported')
+        path.unlink()
+        path.symlink_to('missing.plist')
+        code, output = rig.run('--check')
+        check(code != 0 and 'legacy Aqua job still present' in output and path.is_symlink(),
+              f'{tag}: --check reports a dangling loose plist link')
+
+
+def boot_quiet_install_tests(tmp):
+    print('2a. boot quiet install and rollback')
+    unit = 'piano-boot-quiet'
+    label = 'com.unixnu.' + unit
+    helper = '/usr/local/libexec/piano-boot-quiet.sh'
+    daemon = '/Library/LaunchDaemons/' + label + '.plist'
+    helper_body = b'''#!/bin/sh
+state=$PIANO_USERLAND_ROOT/private/var/db/piano-userland/boot-quiet
+[ "$1" = --rollback ] || exit 2
+grep -qxF system/com.unixnu.piano-boot-quiet "$LAUNCHD/loaded" && exit 3
+[ ! -f "$state/fail" ] || exit 4
+rm -f "$state/receipt.tsv" "$state/powernap.orig"
+'''
+    job = plistlib.loads((HERE / Path(daemon).name).read_bytes())
+    check(job['RunAtLoad'] and job['ProgramArguments'] == ['/bin/sh', helper, '--boot'] and not job.get('KeepAlive'),
+          'boot quiet launches the packaged helper once at boot or install')
+    for shell in SHELLS:
+        tag = Path(shell).name
+        rig = Rig(tmp / tag, shell)
+        policy = rig.root('/private/var/db/piano-userland/boot-quiet/receipt.tsv')
+        on_files = [(helper, '0755', helper_body), (daemon, '0644', plistlib.dumps(job))]
+        off_files = [on_files[0], (daemon, '0644', plistlib.dumps({**job, 'Disabled': True}))]
+        rig.files([(unit, True, on_files[:1])])
+        code, _ = rig.run()
+        check(code != 0 and not rig.root(helper).exists(), f'{tag}: incomplete policy manifest is refused before file writes')
+        tree = rig.files([(unit, True, on_files)])
+        staged_helper = next(key for key in tree if key.endswith('/piano-boot-quiet.sh'))
+        (rig.tmp / 'stage' / staged_helper).write_text('torn copy')
+        code, _ = rig.run()
+        check(code != 0 and f'system/{label}' not in rig.loaded(), f'{tag}: torn boot quiet helper prevents bootstrap')
+        rig.files([(unit, True, on_files)])
+        code, _ = rig.run('--live')
+        check(code == 0 and f'system/{label}' in rig.loaded(), f'{tag}: complete boot quiet unit installs and loads')
+        write(policy, 'prior override\n')
+        rig.files([(unit, False, off_files)])
+        code, _ = rig.run('--live')
+        check(code == 0 and not policy.exists() and f'system/{label}' not in rig.loaded() and rig.root(helper).is_file(),
+              f'{tag}: off unloads the job before restoring policy and leaves both unit files')
+        rig.files([(unit, True, on_files)])
+        code, _ = rig.run()
+        check(code == 0 and f'system/{label}' in rig.loaded() and not (policy.parent / 'retiring').exists(),
+              f'{tag}: on after off clears retirement and loads the job again')
+        write(policy, 'prior override\n')
+        write(policy.parent / 'fail', '')
+        rig.files([])
+        code, _ = rig.run('--live')
+        file_receipt = rig.root('/private/var/db/piano-userland/receipt.tsv')
+        check(code != 0 and policy.exists() and (policy.parent / 'retiring').is_file()
+              and rig.root(helper).is_file() and rig.root(daemon).is_file()
+              and file_receipt.read_text().count(unit + '\t') == 2, f'{tag}: rollback failure keeps policy, both files and file receipts')
+        (policy.parent / 'fail').unlink()
+        code, _ = rig.run('--live')
+        check(code == 0 and not policy.exists() and not rig.root(helper).exists() and not rig.root(daemon).exists(),
+              f'{tag}: successful retry restores policy before removing both files')
 
 
 def installer_tests(tmp):
@@ -409,6 +743,44 @@ def installer_tests(tmp):
         check(sh([shell, str(tmp / tag / 'stage/install.sh'), '--bogus'], timeout=60, env=rig.env, capture_output=True).returncode == 2,
               f'{tag}: an unknown mode is refused')
         layer_tests(tmp, shell, tag)
+
+
+def reload_tests(tmp):
+    print('2a. release stage waits for launchd to finish removing a job')
+    label = 'com.test.reload'
+    dest = f'/Library/LaunchDaemons/{label}.plist'
+    service = f'system/{label}'
+    # The old service disappears only after launchd has been polled twice.
+    # Even then, the first bootstrap returns a transient I/O error.
+    launchctl = LAUNCHCTL.replace('  print) ', '''  print)
+    if [ -f "$L/exiting" ]; then
+      if [ -f "$L/polled" ]; then
+        grep -vxF "$2" "$L/loaded" > "$L/loaded.new"; mv "$L/loaded.new" "$L/loaded"
+        rm "$L/exiting"
+        touch "$L/busy"
+      else touch "$L/polled"; fi
+    fi
+    ''').replace('  bootout) grep -vxF "$2" "$L/loaded" > "$L/loaded.new"; mv "$L/loaded.new" "$L/loaded" ;;',
+                  '  bootout) touch "$L/exiting" ;;').replace('  bootstrap) ', '''  bootstrap)
+    if [ -f "$L/busy" ]; then
+      rm "$L/busy"; echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5
+    fi
+    ''')
+    for shell in SHELLS:
+        tag = Path(shell).name
+        rig = Rig(tmp / tag, shell)
+        write(rig.tmp / 'bin/launchctl', launchctl, 0o755)
+        write(rig.tmp / 'bin/sleep', '#!/bin/sh\nexit 0\n', 0o755)
+        for keep_alive in (True, False):
+            plist = job_plist(label, ['/usr/bin/true'], KeepAlive=keep_alive)
+            rig.files([('reload', True, [(dest, '0644', plist)])])
+            code, out = rig.run('--live')
+        bootout = f'bootout {service}'
+        following = rig.calls[rig.calls.index(bootout) + 1:] if bootout in rig.calls else []
+        check(code == 0 and f'{label}: reloaded in system' in out and service in rig.loaded() and
+              following[:2] == [f'print {service}'] * 2 and len(following) == 4 and
+              following[2] == following[3] and following[2].startswith('bootstrap system '),
+              f'{tag}: fresh stage polls for the old system service and retries a transient bootstrap failure')
 
 
 def layer_tests(tmp, shell, tag):
@@ -573,7 +945,7 @@ def link_tests(tmp):
         check(code == 0 and 'link ->' not in out and 'changed:)' in out, f'{tag}: app2: a second run changes nothing\n{out}')
         lk.unlink(); os.symlink('/elsewhere/NativeAdrenoMetal', lk)
         code, out = rig.run('--check')
-        check(code == 1 and 'link target /elsewhere/NativeAdrenoMetal' in out, f'{tag}: a tampered link: --check fails')
+        check(code == 1 and 'link target SHA-256' in out, f'{tag}: a tampered link: --check fails')
         code, out = rig.run('--boot')
         check(code == 0 and os.readlink(lk) == f'{view}/Contents/MacOS/NativeAdrenoMetal', f'{tag}: a tampered link is put right')
         lk.unlink(); lk.write_bytes(macho)
@@ -726,27 +1098,12 @@ def keyboard_tests(tmp):
 # ---- 4-7: trust cache, cdhash, seed, live ------------------------------------------------------------------------------------
 
 def btm_tests(tmp):
-    print('3a. BTM-stable launcher (docs/userland.md section 3a)')
-    dests = {'/usr/local/libexec/tool', '/usr/local/libexec/tool.sh'}
-    job = {'Label': 'x', 'ProgramArguments': ['/usr/local/libexec/tool', '--run', 'a b']}
-    check(stage.btm_stable(job, dests) and job['ProgramArguments'] == stage.BTM_LAUNCHER + ['/usr/local/libexec/tool', '--run', 'a b'],
-          'a job running our program: /bin/sh -c exec, then the program and its arguments unchanged')
-    job = {'Label': 'x', 'Program': '/usr/local/libexec/tool', 'ProgramArguments': ['tool', '-v']}
-    check(stage.btm_stable(job, dests) and 'Program' not in job and job['ProgramArguments'][3:] == ['/usr/local/libexec/tool', '-v'],
-          'Program + ProgramArguments: Program goes, the program is the exec target')
-    for argv in (['/bin/sh', '/usr/local/libexec/tool.sh'], ['/usr/bin/notifyutil', '-p', 'n'], stage.BTM_LAUNCHER + ['/usr/local/libexec/tool']):
-        job = {'Label': 'x', 'ProgramArguments': list(argv)}
-        check(not stage.btm_stable(job, dests) and job['ProgramArguments'] == argv, f'left as it is: {argv[0]} {argv[1][:20]}')
-    # The launcher really is transparent: the same pid (exec), argv[0] the program's path, arguments with spaces, the exit status.
-    prog = write(tmp / 'prog', '#!/bin/sh\necho "pid=$$ argv0=$0 n=$# a1=$1 a2=$2"\nexit 7\n', 0o755)
-    for shell in SHELLS:
-        r = sh([shell, '-c', 'echo "outer=$$"; exec "$0" "$@"', str(prog), '--run', 'a b'], capture_output=True, text=True)
-        lines = r.stdout.split()
-        outer = r.stdout.split()[0].split('=')[1] if r.stdout else '?'
-        check(r.returncode == 7 and f'pid={outer}' in lines and f'argv0={prog}' in lines and 'n=2' in lines and 'a1=--run' in lines
-              and r.stdout.rstrip().endswith('a2=a b'), f'{shell} -c exec: same pid, argv, exit 7 ({r.stdout.strip()!r})')
-    r = sh(['/bin/sh', '-c', stage.BTM_LAUNCHER[2], str(tmp / 'missing')], capture_output=True, text=True)
-    check(r.returncode in (126, 127), f'a missing program: the job exits {r.returncode} (launchd sees a failed exit, as before)')
+    script = '/usr/local/libexec/tool'
+    for shebang, expected in [(b'#!/bin/sh', True), (b'#!/bin/bash', False), (b'', False)]:
+        job = {'ProgramArguments': ['/bin/sh', script, '--run', 'a b']}
+        check(stage.name_script(job, {script: shebang}) == expected and
+              job['ProgramArguments'] == ([] if expected else ['/bin/sh']) + [script, '--run', 'a b'],
+              f'name only directly executable scripts with the same interpreter: {shebang}')
 
 
 def trust_cache(hash_lists):
@@ -784,6 +1141,14 @@ def trust_tests(tmp):
     some, added = stage.add_trust(out, [a.hex(), d.hex()])
     check(added == [d.hex()] and module_count(some) == 3, 'only what is missing is added')
 
+    base39 = trust_cache([[a]] * 39)
+    full, _ = stage.add_trust(base39, [b.hex()])
+    merged, added = stage.add_trust(full, [c.hex()])
+    check(module_count(merged) == 40 and added == [c.hex()] and merged.endswith(base39[160:])
+          and hashes_of(merged, tmp) == {a, b, c}, '40-module release merges into its own module, preserving all pinned base bytes')
+    check(refused(stage.add_trust, trust_cache([[a]] * 40), [c.hex()], match='reproducible Piano'),
+          'a full cache with an unfamiliar first module is refused')
+
 
 def build_c(tmp, name, text):
     src = write(tmp / f'{name}.c', text)
@@ -799,6 +1164,58 @@ def cdhash_tests(tmp):
     want = re.search(r'^CDHash=([0-9a-f]+)', info, re.M).group(1)
     check(stage.soft_metal().cdhash(exe).hex() == want, f'cdhash = codesign\'s CDHash ({want[:16]}), linker-signed ad hoc')
     check(stage.soft_metal().cdhash(write(tmp / 'script.sh', '#!/bin/sh\n')) is None, 'a script has no CDHash')
+
+
+def fat_cdhash_tests(tmp):
+    """5b. a fat Mach-O: EVERY slice's CDHash derived from the staged bytes (macho_cdhash per slice), and the emitted trust cache
+    follows a re-sign of either slice — a carried (stale) pin can never ship (PANE-PLATFORM-REA section 6)."""
+    print('5b. fat slice cdhash')
+    text = '#include <stdio.h>\nint main(void) { puts("hello"); return 0; }\n'
+    src = write(tmp / 'hello.c', text)
+    pane = '/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet'
+    thin = {}
+    for arch in ('arm64', 'arm64e'):
+        out = tmp / f'hello.{arch}'
+        sh(['xcrun', 'clang', '-arch', arch, '-mmacosx-version-min=14.0', '-O2', str(src), '-o', str(out)], timeout=300, check=True)
+        thin[arch] = out
+    fat = tmp / 'hello.fat'
+    sh(['xcrun', 'lipo', '-create', *[str(p) for p in thin.values()], '-output', str(fat)], timeout=60, check=True)
+    sh(['codesign', '--force', '--sign', '-', str(fat)], timeout=60, check=True)
+    data = fat.read_bytes()
+    slices = stage.fat_slices(data)
+    check([name for name, _ in slices] == ['arm64', 'arm64e'] and all(b[:4] == b'\xcf\xfa\xed\xfe' for _, b in slices),
+          'fat_slices: both slices, in the file\'s order, each a thin Mach-O')
+    hashes = stage.fat_cdhashes(pane, data)
+    check(sorted(hashes) == ['arm64', 'arm64e'], f'fat_cdhashes: every slice derived ({", ".join(sorted(hashes))})')
+    for arch in ('arm64', 'arm64e'):
+        t = tmp / f'x.{arch}'
+        sh(['xcrun', 'lipo', '-thin', arch, str(fat), '-output', str(t)], timeout=60, check=True)
+        check(stage.soft_metal().cdhash(t).hex() == hashes[arch],
+              f'the {arch} slice\'s CDHash = that thin file\'s ({hashes[arch][:16]})')
+    base = trust_cache([[bytes([0x11]) * 20]])
+    out, added = stage.add_trust(base, [*hashes.values()])
+    check(added == sorted(hashes.values(), key=bytes.fromhex) and
+          hashes_of(out, tmp) == {bytes([0x11]) * 20, *(bytes.fromhex(h) for h in hashes.values())},
+          'the emitted trust cache carries both derived slice CDHashes')
+    # the drift the c17 line shipped: the arm64 slice re-signed slice-wise (a new CD identifier), arm64e kept its old seal
+    fat2 = tmp / 'hello.resigned.fat'
+    resign, keep = tmp / 'resign.arm64', tmp / 'keep.arm64e'
+    shutil.copyfile(fat, fat2)
+    sh(['xcrun', 'lipo', '-thin', 'arm64', str(fat2), '-output', str(resign)], timeout=60, check=True)
+    sh(['xcrun', 'lipo', '-thin', 'arm64e', str(fat2), '-output', str(keep)], timeout=60, check=True)
+    sh(['codesign', '--force', '--sign', '-', '--identifier', 'PianoTablet-resigned', str(resign)], timeout=60, check=True)
+    sh(['xcrun', 'lipo', '-create', str(resign), str(keep), '-output', str(fat2)], timeout=60, check=True)
+    re_signed = stage.fat_cdhashes(pane, fat2.read_bytes())
+    check(re_signed['arm64'] != hashes['arm64'] and re_signed['arm64e'] == hashes['arm64e'],
+          'a re-sign of the arm64 slice alone moves exactly that slice\'s CDHash')
+    out2, added2 = stage.add_trust(base, [*re_signed.values()])
+    check(re_signed['arm64'] in added2 and
+          hashes_of(out2, tmp) == {bytes([0x11]) * 20, *(bytes.fromhex(h) for h in re_signed.values())},
+          'the re-signed staged file: the emitted cache carries its new arm64 CDHash')
+    check(bytes.fromhex(hashes['arm64']) not in hashes_of(out2, tmp), 'the stale arm64 pin never ships')
+    out3, added3 = stage.add_trust(out, [*re_signed.values()])
+    check(added3 == [re_signed['arm64']] and module_count(out3) == 3,
+          'a rebuild over the old bundle adds exactly the moved slice (the arm64e pin still valid)')
 
 
 @contextlib.contextmanager
@@ -1097,52 +1514,64 @@ def live_tests(tmp):
     check(code == 0 and json.loads((tmp / 'l/live2/live.json').read_text())['untrusted'] == [] and
           not (tmp / 'l/live2/kernel.macho.trustcache').exists(), 'every CDHash trusted: live only, no ESP trust cache')
     print('   (configs/userland.toml: every real unit; piano-rotated\'s build runs PianoAuto\'s host tests)')
-    code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed)
+    code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed, '--no-carry')
     check(code == 0, 'configs/userland.toml --live: every real unit builds and checks' + ('' if code == 0 else ':\n' + text[-1500:]))
     if code == 0:
         real = json.loads((tmp / 'real/live/live.json').read_text())
         machos = {f['dest']: f['cdhash'] for f in real['files'] if f['cdhash']}
         check(set(machos) == {'/usr/local/libexec/pianousb-shell', '/usr/local/libexec/piano-rotated', '/usr/local/bin/piano-torch',
                               '/usr/local/bin/piano-ir',
-                              '/usr/local/libexec/piano-wifi-join', '/usr/local/bin/piano-camera-grab',
+                              '/usr/local/libexec/piano-wifi-join', '/usr/local/libexec/piano-en0-wifi-service', '/usr/local/bin/piano-camera-grab',
                               '/usr/local/libexec/piano-wifi-supplicant', '/usr/local/bin/piano-camera-default',
-                              '/usr/local/bin/piano-camera-runtime', '/usr/local/bin/piano-charge-config',
+                              '/usr/local/bin/piano-camera-runtime', '/usr/local/bin/vtenc-probe',
                               '/usr/local/bin/piano-coreimage-compat', '/usr/local/libexec/piano-brightness-sync',
-                              '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls'},
-              'fourteen Mach-Os with CDHashes: ' + ', '.join(f'{Path(d).name} {h[:12]}' for d, h in sorted(machos.items())))
+                              '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
+                              '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-keepawake',
+                              '/usr/local/libexec/piano-power-settings',
+                              '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk-watch', '/usr/local/libexec/piano-osk-pinyin',
+                              '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor',
+                              '/Applications/PianoRemote.app/Contents/MacOS/PianoRemote',
+                              '/Applications/PianoTabletSettings.app/Contents/MacOS/PianoTabletSettings'},   # the fat pane: per-slice CDHashes (slice_cdhashes)
+              'staged Mach-Os with CDHashes: ' + ', '.join(f'{Path(d).name} {h[:12]}' for d, h in sorted(machos.items())))
+        slices = {f['dest']: f['slice_cdhashes'] for f in real['files'] if f.get('slice_cdhashes')}
+        pane_slices = slices.get('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet') or {}
+        check(sorted(pane_slices) == ['arm64', 'arm64e'] and len(set(pane_slices.values())) == 2 and
+              {bytes.fromhex(h) for h in pane_slices.values()} <=
+              hashes_of((tmp / 'real/live/kernel.macho.trustcache').read_bytes(), tmp),
+              'the fat pane: both slice CDHashes derived from the staged file, both in the emitted ESP trust cache')
         jobs = {}
         for f in real['files']:
             if f['kind'] in ('daemon', 'agent'):
                 jobs[f['dest']] = plistlib.loads((tmp / 'real/live/staging/files' / f['unit'] / Path(f['dest']).name).read_bytes())
-        ours = {f['dest'] for f in real['files']}
-        bad = [d for d, j in jobs.items() if (j.get('Program') or j['ProgramArguments'][0]) in ours]
-        wrapped = [d for d, j in jobs.items() if j['ProgramArguments'][:3] == stage.BTM_LAUNCHER]
-        check(jobs and not bad and len(wrapped) >= 10 and all(jobs[d]['ProgramArguments'][3] in ours for d in wrapped),
-              f'every staged job\'s executable is a system program, never a file of the layer ({len(wrapped)} of {len(jobs)} through '
-              f'the BTM-stable launcher; bad: {bad})')
+        bad = [d for d, j in jobs.items() if (j.get('Program') or j['ProgramArguments'][0]) in ('/bin/sh', '/bin/bash', '/usr/bin/open')]
+        check(jobs and not bad, f'no installed launch job has a shell or open identity: {bad}')
         archs = {d: sh(['lipo', '-archs', str(tmp / 'real/live/staging/files' / f['unit'] / Path(d).name)], timeout=60,
                        capture_output=True, text=True).stdout.strip() for d in machos for f in real['files'] if f['dest'] == d}
         check(set(archs.values()) == {'arm64'}, 'each one thin arm64')
-        code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed)
+        code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed, '--no-carry')
         again = json.loads((tmp / 'real/live/live.json').read_text())
         check(code == 0 and again['archive_sha256'] == real['archive_sha256'], 'the real bundle is reproducible (the build stamps hold)')
         rig = Rig(tmp / 'real/rig', SHELLS[0])
         shutil.rmtree(tmp / 'real/rig/stage')
         shutil.copytree(tmp / 'real/live/staging', tmp / 'real/rig/stage')
         code, out = rig.run()
-        want = {'system/com.unixnu.pianousb-shell', 'system/com.unixnu.piano-policy-agent', 'system/com.unixnu.piano-pmset-defaults',
-                'system/com.unixnu.piano-still-wallpaper', 'system/com.unixnu.piano-wifi-join', 'system/com.unixnu.piano-camera-grab',
+        want = {'system/com.unixnu.pianousb-shell', 'system/com.unixnu.piano-policy-agent', 'system/com.unixnu.piano-battery-saver',
+                'system/com.unixnu.piano-pmset-defaults',
+                'system/com.unixnu.piano-still-wallpaper', 'system/com.unixnu.piano-wifi-join', 'system/com.unixnu.piano-en0-wifi-service', 'system/com.unixnu.piano-camera-grab',
                 'system/com.unixnu.piano-wifi-supplicant', 'system/com.unixnu.piano-airportd-kick', 'system/com.unixnu.piano-usbnet-address', 'system/com.unixnu.piano-data-concurrent',
-                f'gui/{rig.uid}/com.unixnu.piano-rotated', f'gui/{rig.uid}/com.unixnu.piano-login-front',
-                f'gui/{rig.uid}/com.unixnu.piano-passd-policy', f'gui/{rig.uid}/com.unixnu.piano-slim-session',
-                f'gui/{rig.uid}/com.unixnu.piano-camera-default', f'gui/{rig.uid}/com.unixnu.piano-coreimage-restore',
-                'system/com.unixnu.piano-brightness-sync', 'system/com.unixnu.piano-charge-config', 'system/com.unixnu.piano-keyboard-type',
-                'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-wifi-controls'}
+                'system/com.unixnu.piano-first-login',
+                'system/com.unixnu.piano-brightness-sync', 'system/com.unixnu.piano-keyboard-type', 'system/com.unixnu.piano-osk-first-boot',
+                'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-wifi-controls', 'system/com.unixnu.piano-boot-quiet',
+                'system/com.unixnu.piano-keepawake', 'system/com.unixnu.piano-power-settings',
+                'system/com.unixnu.piano-spotlight-index', 'system/com.unixnu.piano-spotlight-scope', 'system/com.unixnu.piano-desktop-ux'}
         check(code == 0 and rig.loaded() == want and rig.root('/usr/local/bin/piano-torch').is_file() and
               rig.root('/usr/local/bin/piano-ir').is_file() and
+              rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet').is_file() and
+              rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/Info.plist').is_file() and
+              rig.root('/Library/PreferencePanes/PianoTablet.prefPane').stat().st_mode & 0o777 == 0o755 and
               rig.root('/usr/local/share/piano/wallpaper/still.png').read_bytes()[:8] == b'\x89PNG\r\n\x1a\n',
-              f'the real staging installed on a scratch root ({sorted(rig.loaded() ^ want) or "as wanted"}): fourteen daemons (the '
-              'airportd-kick of 88f4171e counted) and the six agents loaded (the slim session poster counted; the retired coreimage-compat off), piano-torch and piano-ir in /usr/local/bin, '
+              f'the real staging installed on a scratch root ({sorted(rig.loaded() ^ want) or "as wanted"}): expected jobs '
+              'loaded, piano-torch and piano-ir in /usr/local/bin, '
               'the still picture in /usr/local/share/piano/wallpaper')
         code, out = rig.run('--check')
         check(code == 0, 'and --check passes on it')
@@ -1151,7 +1580,7 @@ def live_tests(tmp):
         b = tmp / 'real/T.bundle'
         write(b / 'Contents/Info.plist', plistlib.dumps({'CFBundleExecutable': 'T'}))
         write(b / 'Contents/MacOS/T', b'#!/bin/sh\necho the layer\'s plugin\n', 0o755)   # no Mach-O: no CDHash to compute
-        code, text = stage_run('--live', tmp / 'real/live-gpu', '--installed-trust', installed, '--gpu-bundle', b)
+        code, text = stage_run('--live', tmp / 'real/live-gpu', '--installed-trust', installed, '--gpu-bundle', b, '--no-carry')
         rig = Rig(tmp / 'real/rig2', SHELLS[0])
         base = {'/Library/GPUBundles/T.bundle/Contents/Info.plist': b'<plist>the base\'s</plist>',
                 '/Library/GPUBundles/T.bundle/Contents/MacOS/T': b'the base\'s plugin'}
@@ -1172,26 +1601,149 @@ def live_tests(tmp):
               'plugin back byte for byte' + (f' (left: {left})' if left else ''))
 
 
+def carry_tests(tmp):
+    """7b. --carry (Q31, 2026-11-29): a routine live update keeps the installed addon units byte for byte (the v10-daily update
+    pruned four of them); refusals for a missing --carry, a unit it would prune, a tampered staging; the dry run on a scratch root."""
+    print('7b. live update: carried addons')
+    exe = build_c(tmp, 'diag', '#include <stdio.h>\nint main(void) { puts("diag"); return 0; }\n')
+    macho = exe.read_bytes()
+    gpu = stage.gpu_app2_layer('gpu-t', 'T', [('Contents/Info.plist', b'<plist>t</plist>\n'), ('Contents/MacOS/T', macho)])
+    hal = b'<plist>hal</plist>\n'
+
+    def row(unit, dest, data, mode='0644'):
+        return ({'unit': unit, 'dest': dest, 'name': dest.rsplit('/', 1)[1], 'kind': 'file',
+                 'staged': f'files/{unit}/{dest.rsplit("/", 1)[1]}', 'owner': 'root:wheel', 'mode': mode,
+                 'on': True, 'label': '-', 'sha256': sha(data)}, data)
+
+    addons = [*gpu, row('audio-t', '/Library/Audio/Plug-Ins/HAL/T.driver/Contents/Info.plist', hal),
+              row('diag-t', '/usr/local/libexec/piano-diag-t', macho, '0755')]
+    stale = [row('stale', '/usr/local/bin/stale', b'#!/bin/sh\necho stale\n', '0755')]
+    installed = tmp / 'installed'
+    stage.sync_tree(installed, stage.staging_tree({'staging': '/private/var/piano/userland'}, addons + stale))
+    base = test_manifest(tmp / 'm')
+    manifest = write(tmp / 'm/addons.toml', base.read_text().replace(BASE, BASE + 'addons = ["gpu-t", "audio-t", "diag-t"]\n', 1))
+    trust = write(tmp / 'installed.trustcache', trust_cache([[bytes([0x22]) * 20]]))
+    live = ('--manifest', manifest, '--installed-trust', trust)
+    code, text = stage_run(*live, '--live', tmp / 'o/a')
+    check(code != 0 and 'has addons' in text and '--carry' in text, 'a manifest with addons: --live without --carry is refused')
+    code, text = stage_run(*live, '--live', tmp / 'o/a', '--carry', installed)
+    check(code != 0 and 'would prune: stale' in text, 'an installed unit neither planned nor carried: refused (it would be pruned)')
+    code, text = stage_run(*live, '--live', tmp / 'o/a', '--carry', installed, '--drop', 'stale')
+    check(code == 0, '--carry with --drop stale' + ('' if code == 0 else ':\n' + text[-1500:]))
+    if code:
+        return
+    new = tmp / 'o/a/staging'
+    want_rows = [l for l in (installed / 'manifest.tsv').read_text().splitlines()[1:] if not l.startswith('stale\t')]
+    got_rows = (new / 'manifest.tsv').read_text().splitlines()
+    check(all(r in got_rows for r in want_rows) and not any(r.startswith('stale\t') for r in got_rows),
+          'every addon row carried as installed (unit, kind, mode, owner, sha256, staged path, dest), the dropped unit gone')
+    check(all((new / f['staged']).read_bytes() == (installed / f['staged']).read_bytes() for f, _ in addons) and
+          (new / 'files/gpu-t/links/Contents/MacOS/T').read_bytes() == f'{stage.GPU_APP_POINT}/Frameworks/T.bundle/Contents/MacOS/T'.encode(),
+          'every carried staged file byte for byte, the link target included')
+    report = json.loads((tmp / 'o/a/live.json').read_text())
+    carried = {f['dest']: f for f in report['files'] if f.get('carried')}
+    check(len(carried) == 6 and report['carry']['carried'] == ['gpu-t', 'audio-t', 'diag-t'] and report['carry']['dropped'] == ['stale']
+          and sorted(report['carry']['new_units']) == ['cli', 'helper', 'tool'], 'live.json: the carried rows and units, the drop, the new units')
+    check(sorted(report['carry']['untrusted_as_installed']) == ['/private/var/ngpu/app-library/Frameworks/T.bundle/Contents/MacOS/T',
+                                                                '/usr/local/libexec/piano-diag-t'] and
+          not any(d in report['untrusted'] for d in carried) and 'carried, CDHash not in the installed trust cache' in text,
+          'carried Mach-Os keep their installed trust (reported, never added to the ESP trust cache)')
+    first = (tmp / 'o/a/userland-update.tar').read_bytes()
+    code, text = stage_run(*live, '--live', tmp / 'o/b', '--carry', new)
+    check(code == 0 and (tmp / 'o/b/userland-update.tar').read_bytes() == first,
+          'idempotent: carried again from the staging it made, the same archive byte for byte')
+    shutil.copytree(installed, tmp / 'torn')
+    (tmp / 'torn/files/diag-t/piano-diag-t').write_bytes(b'torn')
+    code, text = stage_run(*live, '--live', tmp / 'o/c', '--carry', tmp / 'torn', '--drop', 'stale')
+    check(code != 0 and 'SHA256SUMS says' in text, 'a carried staging whose file differs from its SHA256SUMS: refused')
+    code, text = stage_run(*live, '--live', tmp / 'o/d', '--carry', installed, '--drop', 'stale', '--drop', 'diag-t')
+    check(code == 0 and 'piano-diag-t' not in (tmp / 'o/d/staging/manifest.tsv').read_text(), '--drop of an addon leaves it out on purpose')
+    code, text = stage_run(*live, '--live', tmp / 'o/e', '--no-carry')
+    check(code == 0 and 'gpu-t' not in (tmp / 'o/e/staging/manifest.tsv').read_text(), '--no-carry: the plan alone (the old behaviour, explicit)')
+    # --carry-file (S2b, 2026-11-29: Turnip 0015 into the carried Metal plugin unit at its installed app-library path, not through a
+    # live copy under the App cryptex view): the row stays, its bytes, sha256 and trust are the new file's.
+    plug = '/private/var/ngpu/app-library/Frameworks/T.bundle/Contents/MacOS/T'
+    exe2 = build_c(tmp, 'diag2', '#include <stdio.h>\nint main(void) { puts("turnip 0015"); return 0; }\n')
+    new_cd = stage.soft_metal().cdhash(exe2).hex()
+    code, text = stage_run(*live, '--live', tmp / 'o/h', '--carry', installed, '--drop', 'stale', '--carry-file', f'{plug}={exe2}')
+    check(code == 0, '--carry-file of the plugin Mach-O' + ('' if code == 0 else ':\n' + text[-1500:]))
+    if code == 0:
+        rows_h = {l.split('\t')[8]: l.split('\t') for l in (tmp / 'o/h/staging/manifest.tsv').read_text().splitlines()[1:]}
+        rows_a = {l.split('\t')[8]: l.split('\t') for l in (tmp / 'o/a/staging/manifest.tsv').read_text().splitlines()[1:]}
+        r_h, r_a = rows_h[plug], rows_a[plug]
+        check(r_h[6] == sha(exe2.read_bytes()) and r_h[:6] == r_a[:6] and r_h[7:] == r_a[7:] and
+              (tmp / 'o/h/staging' / r_h[7]).read_bytes() == exe2.read_bytes(),
+              'the replaced row keeps unit, kind, mode, owner, staged path and dest; its sha256 and staged bytes are the new file\'s')
+        check(all(rows_h[d] == rows_a[d] for d in rows_a if d != plug), 'every other carried row unchanged')
+        rep = json.loads((tmp / 'o/h/live.json').read_text())
+        check(rep['carry']['replaced_files'][0]['cdhash'] == new_cd and plug in rep['untrusted'] and
+              plug not in rep['carry']['untrusted_as_installed'] and new_cd in rep['trust']['added_cdhashes'],
+              'live.json: the replacement recorded, its CDHash added to the trust cache the ESP takes (no longer "as installed")')
+        check(bytes.fromhex(new_cd) in hashes_of((tmp / 'o/h/kernel.macho.trustcache').read_bytes(), tmp),
+              'the output trust cache holds the new CDHash')
+    for bad, why, label in (
+            ([f'/usr/local/bin/nosuch={exe2}'], 'no carried row', 'an unknown destination'),
+            ([f'/private/var/ngpu/addons/T.bundle/Contents/MacOS/T={exe2}'], 'only a carried plugin bundle file', 'a carried link'),
+            ([f'{plug}={write(tmp / "plain.txt", "text")}'], 'not both thin Mach-Os', 'text for a Mach-O'),
+            ([f'{plug}={exe2}', f'{plug}={exe2}'], 'given twice', 'the same destination twice')):
+        code, text = stage_run(*live, '--live', tmp / 'o/i', '--carry', installed, '--drop', 'stale',
+                               *[x for b in bad for x in ('--carry-file', b)])
+        check(code != 0 and why in text, f'--carry-file refused: {label}')
+    code, text = stage_run(*live, '--live', tmp / 'o/j', '--no-carry', '--carry-file', f'{plug}={exe2}')
+    check(code != 0 and 'need --carry' in text, '--carry-file without --carry: refused')
+    code, text = stage_run('--manifest', manifest, '--carry', installed, '--seed', tmp / 'none.img', '--trust', trust, '--out', tmp / 'o/s')
+    check(code != 0 and 'for a live update' in text, '--carry in seed mode: refused')
+    code, text = stage_run(*live, '--live', tmp / 'o/f', '--carry', installed, '--drop', 'stale', '--exclude', 'cli')
+    check(code == 0 and '/usr/local/bin/tool2' not in (tmp / 'o/f/staging/manifest.tsv').read_text(), '--exclude leaves a manifest unit out')
+    code, text = stage_run(*live, '--live', tmp / 'o/g', '--no-carry', '--exclude', 'nosuch')
+    check(code != 0 and 'no such manifest unit' in text, '--exclude of an unknown unit: refused')
+    # the dry run: the installed staging on a scratch root, then the update's (install.sh --live): the addons untouched
+    for shell in SHELLS:
+        tag = Path(shell).name
+        rig = Rig(tmp / f'rig-{tag}', shell)
+        shutil.rmtree(rig.tmp / 'stage')
+        shutil.copytree(installed, rig.tmp / 'stage')
+        code1, _ = rig.run('--live')
+        before = {f['dest']: (rig.root(f["dest"]).lstat().st_ino, rig.root(f["dest"]).lstat().st_mtime_ns) for f, _ in addons}
+        shutil.rmtree(rig.tmp / 'stage')
+        shutil.copytree(new, rig.tmp / 'stage')
+        code2, out = rig.run('--live')
+        after = {f['dest']: (rig.root(f["dest"]).lstat().st_ino, rig.root(f["dest"]).lstat().st_mtime_ns) for f, _ in addons}
+        touched = [d for d in before if f'{d}: installed' in out or f'{d}: removed' in out or f'{d}: link' in out]
+        check(code1 == 0 and code2 == 0 and before == after and not touched and not rig.root('/usr/local/bin/stale').exists() and
+              rig.root('/usr/local/bin/tool2').is_file(), f'{tag}: dry run: the carried addons not rewritten (same inodes), '
+              f'the plan installed, the dropped unit removed' + (f' (touched: {touched})' if touched else ''))
+        code, out = rig.run('--check')
+        check(code == 0, f'{tag}: and install.sh --check passes on the result')
+
+
 def main():
     quick = '--quick' in sys.argv
     with tempfile.TemporaryDirectory(prefix='userland-test-') as tmp:
         tmp = Path(tmp)
         manifest_tests(tmp / 'm1')
         installer_tests(tmp / 'i')
+        reload_tests(tmp / 'reload')
+        charge_default_tests(tmp / 'charge')
+        if sys.platform == 'darwin':
+            bundle_seal_tests(tmp / 'bundle-seal')
+            legacy_aqua_overlay_tests(tmp / 'legacy-aqua')
+            en0_wifi_service_tests(tmp / 'en0')
+        boot_quiet_install_tests(tmp / 'boot-quiet')
         pmset_tests(tmp / 'p')
         keyboard_tests(tmp / 'k')
         btm_tests(tmp / 'b')
         link_tests(tmp / 'l')
         if quick:
             print('(--quick: parts 4-7 skipped)')
-        elif k27_tree(required=False) is None:
-            print('SKIP 4-7: PIANO_K27_TREE is not set (stage-soft-metal.py reads packed_ramdisk from the k27 tree)')
         else:
             trust_tests(tmp / 't')
             cdhash_tests(tmp / 'c')
+            fat_cdhash_tests(tmp / 'cf')
             seed_tests(tmp / 's')
             addon_tests(tmp / 'a')
             live_tests(tmp / 'v')
+            carry_tests(tmp / 'cy')
     print(f'\n{"PASS" if not failures else "FAIL"}: {len(failures)} failure(s)')
     return 1 if failures else 0
 

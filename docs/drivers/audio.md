@@ -997,3 +997,42 @@ This was an opt-in RAM probe. The installed `v13.1y12q` check was read-only.
 The `testSpkProbe` host test in `tests/live_host.c` covers the request range, default-off and protection-off refusal,
 both amplifier modes, the deadline with a muted device offering PCM, playback takeover, a busy speaker path,
 protection failures, and sleep cancellation.
+
+### 15. App-level microphone probe: piano-mic-probe (2026-11-29; host-tested, not yet on the tablet)
+
+Daily-use item 7 needs an app to record the microphone. The driver path and the HAL already capture. Over ssh, every recorder so
+far received zeros: tccd attributes an ssh-launched process to `sshd-keygen-wrapper`, which has no microphone grant and cannot
+answer a prompt. `piano-mic-probe` (`tooling/native/piano-mic-probe`, userland unit `piano-mic-probe`,
+`/usr/local/libexec/piano-mic-probe`) uses the app-level path. It records through AVFoundation's `AVAudioRecorder` and taps
+`AVAudioEngine`'s input node, which is the route QuickTime Player and Voice Memos take through coreaudiod and its TCC check. It
+does not use the TCC database. It carries its own grant, the same way `piano-bt-probe` does: an ad hoc signature with
+`com.apple.private.tcc.allow = [kTCCServiceMicrophone]` and `com.apple.private.security.no-container`.
+
+**Why the grant holds (static analysis of the 27.3 tccd, inferred until a tablet run).** In tccd's request evaluation, an
+accessing process whose `com.apple.private.tcc.allow` array names the service gets authorization 2, reason 11 (entitled). tccd
+logs "Granting ... via entitlement 'com.apple.private.tcc.allow'" and returns. This happens before the subject and responsible
+process are consulted, and before any prompt or background-session policy. Only Accessibility, PostEvent and ListenEvent have the
+stricter paranoid policy; Microphone does not. The branch is the one that gives `piano-bt-probe` its Bluetooth authorization 3 over
+ssh. The microphone differs only in the requester. coreaudiod checks the client's audit token with `TCCAccessCheckAuditToken`, so
+the probe is the accessing process there too. AMFI kills the entitled file unless its CDHash is in the boot's trust cache. The
+stager adds it like every userland Mach-O.
+
+| Mode | What it does | Exit 0 |
+|---|---|---|
+| `--tcc` | AVFoundation's authorization (`av_authorization` 0-3) and `record_permission`. Preflight only: never requests, never prompts | authorized |
+| `--devices` | HAL devices (channels, rate, transport, defaults), the default input and output (latency, safety offset, volume, mute), AVFoundation's audio capture devices | a default input and output |
+| `--record SECS FILE.wav` | `AVAudioRecorder`, default input, 48 kHz mono 16-bit WAV, meters each second, then the file's levels and spectrum | not silent, full length |
+| `--loopback SECS` | One `AVAudioEngine` (two with `--dual`, or after a failed start): a 1 kHz tone at −36 dBFS (`--tone-dbfs`) to the default output from 1.5 s, while the input is tapped. It reports the levels, the tone bin against the local floor, a tone-off control window, and the latency from the tap's and the render block's host times. `--save FILE.wav` keeps the capture | tone ≥ 20 dB above floor, RMS > −50 dBFS, control < 10 dB |
+| `--analyze FILE.wav` | The same analysis offline (`--quiet`, `--window`, `--tone-start`, `--ramp-ms`) | as loopback |
+
+Each stage prints one `piano-mic-probe STAGE: key=value` line. The exit status is 3 when the probe is not authorized, before any
+device opens. It is 5 for digital silence (what a denied client receives) and 6 below the criteria. The −36 dBFS default is
+`piano-mic-check`'s calibrated stimulus: −18 dBFS clipped the mic.
+[Mic check](../tools/mic-check.md)
+
+Host tests: `python3 tooling/native/piano-mic-probe/tests/test-mic-analysis.py` builds the probe without the entitlement. It runs
+`--analyze` on synthetic WAVs: a tone passes, with latency within 1.5 ms. Noise, coloured noise, silence, a quiet tone, another
+frequency and a tone in the control window each fail with their reason. Five WAV layouts read alike, and broken files exit 7. The
+tests also check the `--save` writer and the argument errors, the `--tcc` and `--record` preflight on the Mac (exit 3, no device
+opened), and the `AVAudioEngine` graph in both topologies. That graph check is built with `-DPIANO_MIC_PROBE_DRY`: it prepares the
+units but never starts IO.
