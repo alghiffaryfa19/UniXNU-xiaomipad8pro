@@ -342,6 +342,42 @@ static void ownerTests() {
   CHECK(o.acquire(&b)==-16);o.closed(false);CHECK(o.phase==stream::Owner::Idle&&o.acquire(&b)==0&&b!=a);
   CHECK(o.closing(b,false)==0);o.closed(true);CHECK(o.phase==stream::Owner::Poisoned&&o.acquire(&a)==-16);
 }
+static void leaseCloseTests() {
+  // IRIS-LEASE: the close decision for a session that ended with an error. One picture-level firmware
+  // event (0x06000001/2/4, kErrHfi) on a healthy core is recoverable; every other error source (a
+  // host-side error, a watchdog, fault bits, the core's error register, an existing quarantine, a
+  // timeout or system event, an internal fail without an event type, a disagreeing error register)
+  // keeps the V9c quarantine. The two lease outcomes follow the decision.
+  constexpr int hfi=-19,timeout=-20;
+  CHECK(stream::leaseRecoverable(hfi,hfi,0x06000001,false,false,0,false,0));
+  CHECK(stream::leaseRecoverable(hfi,hfi,0x06000002,false,false,0,false,0));
+  CHECK(stream::leaseRecoverable(hfi,hfi,0x06000004,false,false,0,false,0));
+  CHECK(!stream::leaseRecoverable(hfi,hfi,0x06000002,true,false,0,false,0));
+  CHECK(!stream::leaseRecoverable(hfi,hfi,0x06000002,false,true,0,false,0));
+  CHECK(!stream::leaseRecoverable(hfi,hfi,0x06000002,false,false,2,false,0));
+  CHECK(!stream::leaseRecoverable(hfi,hfi,0x06000002,false,false,0,true,0));
+  CHECK(!stream::leaseRecoverable(hfi,hfi,0x06000002,false,false,0,false,kErrFault));
+  CHECK(!stream::leaseRecoverable(timeout,timeout,0x06000002,false,false,0,false,0));
+  CHECK(!stream::leaseRecoverable(hfi,hfi,0,false,false,0,false,0));
+  CHECK(!stream::leaseRecoverable(hfi,hfi,0x04000001,false,false,0,false,0));
+  CHECK(!stream::leaseRecoverable(hfi,timeout,0x06000002,false,false,0,false,0));
+  { // recovered: the confirmed close returns the lease to Idle and the next reserve succeeds
+    stream::Owner lease;uint32_t a=0,b=0;const int rc=hfi;
+    CHECK(lease.acquire(&a)==0&&lease.start(a));
+    CHECK(stream::leaseRecoverable(rc,rc,0x06000002,false,false,0,false,0));
+    CHECK(lease.closing(a,false)==0);
+    lease.closed(false,0);
+    CHECK(lease.phase==stream::Owner::Idle&&lease.acquire(&b)==0&&b!=a);
+  }
+  { // not recovered (watchdog, or a shutdown that did not confirm): Poisoned, as today
+    stream::Owner lease;uint32_t a=0,b=0;const int rc=hfi;
+    CHECK(lease.acquire(&a)==0&&lease.start(a));
+    CHECK(!stream::leaseRecoverable(rc,rc,0x06000002,false,true,0,false,0));
+    CHECK(lease.closing(a,false)==0);
+    lease.closed(true,rc);
+    CHECK(lease.phase==stream::Owner::Poisoned&&lease.acquire(&b)==-16&&b==0);
+  }
+}
 static void persistentTests() {
   Fixture f;f.start();f.pump();CHECK(f.tx.r.ebd==1);
   CHECK(f.peer.comvCounts==std::vector<uint32_t>({4,4})&&f.peer.comvSizes==std::vector<uint32_t>({172544,172544}));
@@ -674,7 +710,7 @@ int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTest
   finishDispositionTests();
   admissionPublication();
   profileAbiTests();
-  ledgerTests();guestTests();ownerTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();capacityTests();
+  ledgerTests();guestTests();ownerTests();leaseCloseTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();capacityTests();
   for(unsigned i=0;i<16;++i)negativeTests(i);
   staleRetiredTests();outputCleanupTests();completionExtentTest();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;

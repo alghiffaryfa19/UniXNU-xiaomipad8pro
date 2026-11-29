@@ -655,6 +655,33 @@ static void directOutputTests() {
     CHECK(tx.transaction()==0 && p.raws.size()==6 && tx.armOutput(1)==-22);
   }
 }
+// IRIS-LEASE: one picture-level firmware error (0x06000002, flags 2, port 2) mid-session on a healthy core
+// ends like a healthy session. The ordinary close (ledger.cancel + the non-failClosed shutdown) confirms
+// STOP RAW/STOP input/CLOSE with acks and rc 0, so piano_video_native_close can return the lease to Idle;
+// the decision itself refuses to recover when any core-level sign or another error source is present.
+static void leaseRecovery()
+{
+  Peer p;
+  p.corrupt = true;
+  Layout l;
+  CHECK(l.init());
+  SelfTest<Peer> s(p, l);
+  const int rc = s.run();
+  CHECK(rc == kErrHfi && s.r.error == kErrHfi && s.r.errorType == 0x06000002 && s.r.errorFlags == 2 && s.r.errorPort == 2);
+  // The close the recovery path runs: confirmed, with no leftover close error.
+  CHECK(!s.r.close && s.r.stopRaw && s.r.stopInput && s.r.closed && p.stops == 2 && p.closes == 1);
+  CHECK(!p.ops.fault && !p.ops.watchdog && !p.rep.fsr);   // the core stayed healthy through error and close
+  CHECK(stream::leaseRecoverable(s.r.error, s.r.error, s.r.errorType, false, false, 0, false, kOk));
+  CHECK(!stream::leaseRecoverable(s.r.error, s.r.error, s.r.errorType, true, false, 0, false, kOk));       // a host-side error
+  CHECK(!stream::leaseRecoverable(s.r.error, s.r.error, s.r.errorType, false, true, 0, false, kOk));       // watchdog
+  CHECK(!stream::leaseRecoverable(s.r.error, s.r.error, s.r.errorType, false, false, 2, false, kOk));      // fault bits
+  CHECK(!stream::leaseRecoverable(s.r.error, s.r.error, s.r.errorType, false, false, 0, true, kOk));       // the core's error register
+  CHECK(!stream::leaseRecoverable(s.r.error, s.r.error, s.r.errorType, false, false, 0, false, kErrFault)); // an existing quarantine
+  CHECK(!stream::leaseRecoverable(kErrHfiTimeout, s.r.error, s.r.errorType, false, false, 0, false, kOk));  // a timeout is not a picture event
+  CHECK(!stream::leaseRecoverable(kErrHfi, kErrHfi, 0, false, false, 0, false, kOk));                      // an internal fail, no event type
+  CHECK(!stream::leaseRecoverable(kErrHfi, kErrHfi, 0x04000001, false, false, 0, false, kOk));             // a session-level event
+  CHECK(!stream::leaseRecoverable(kErrHfi, kErrHfiTimeout, 0x06000002, false, false, 0, false, kOk));      // the register disagrees
+}
 int main()
 {
   hevcProtocolTests();
@@ -662,6 +689,7 @@ int main()
   generalGeometryTests();
   wideAvcGeometryTests();
   nativeTests();
+  leaseRecovery();
   layoutTests();
   for (unsigned n : {1u, 4u, 7u, 64u})
     happy(n);
