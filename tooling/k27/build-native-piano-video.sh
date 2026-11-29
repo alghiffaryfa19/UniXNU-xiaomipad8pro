@@ -58,6 +58,8 @@ python3 "$P/tests/enc_stream_check.py" --self-test --pattern-tool "$O/host-tests
 "$O/host-tests/vt_sync_host" || { echo "Error: PianoVideo VT synchronous ownership tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P/vt" "$P/tests/vt_contract_host.cpp" -o "$O/host-tests/vt_contract_host"
 "$O/host-tests/vt_contract_host" || { echo "Error: PianoVideo V5a contract tests failed" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" -I "$P/vt" "$P/tests/au_4m_host.cpp" -o "$O/host-tests/au_4m_host"
+"$O/host-tests/au_4m_host" || { echo "Error: PianoVideo G16 access-unit tests failed" >&2; exit 1; }
 xcrun clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
   "$P/tests/vt_serializer_host.mm" -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
   -o "$O/host-tests/vt_serializer_host"
