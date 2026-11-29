@@ -10,6 +10,44 @@ and HID enumeration with real peripherals remain open. [Support status](../STATU
 default and was active on the November 27 disk check. The same day's `v131y12t-qual1` RAM check passed 66/66 exact transfers
 with zero driver drops. [Installed boot](../results-2026-11-27.md#installed-boot) · [RAM qualification](../results-2026-11-27.md#ram-qualification)
 
+## Dock concurrency: the connector arbiter and live switches (stage C0, 2026-11-29; host-tested only)
+
+A USB-C dock should give USB 2 host, DisplayPort and charging at once, switched at run time on one image. PianoPower (the sole UCSI
+owner and the PAN receiver) is the connector arbiter: `package/include/PianoUsbcArbiter.h` publishes one connector plan per connector
+epoch (partner, power and data role, PAN mux/pin/orientation/HPD, per-function admitted/held, the lease word) and holds the live
+switches. The board lease word (`PianoUsbComboLease.h`) gains a USB2HOST bit: the UTMI host locks PIPE=UTMI, coexists with 4-lane DP
+(pin C/E) and 2-lane DP, and excludes a USB3 route. A failure in one holder marks only its own function held; only an epoch change (a
+committed detach, partner or power-direction change, a DSP generation change, channel loss) ends both.
+
+What changed for this driver: the strict gate admits PAN mux 1, 2 and 3 (mux 2 removes only the SS lanes); a PAN the arbiter
+committed to the current epoch admits without the 30 s receipt age; a live loan's route is generation + epoch + power direction +
+orientation (a mux change after the USB start re-plans, it does not end the loan); the loan holds the USB2HOST bit from before
+PianoDwc3's release to the device reclaim.
+
+Live root sysctls (`machdep.piano_usbc.<name>`; -1 = the boot value, i.e. today's behaviour; tool: `tooling/native/piano-usbc`):
+
+| Switch | Values | Boot value it replaces |
+|---|---|---|
+| `host` | 0 off, 1 bounded loan, 2 attach-scoped (renewed while the partner stays) | 1 when `piano-usbhost-handoff` is booted |
+| `host_deadline_s` | 1..3600 | `piano-usbhost-back` |
+| `strict` | 0/1 (forced 1 while `source` can be used) | `piano-usbhost-strict-gate` |
+| `sinkhost` | 0/1 | `piano-usbhost-sinkhost` |
+| `repeater` | 0/1, latched per loan | `piano-usbhost-repeater` |
+| `source` | 0/1 (needs `piano-power-reverse-vbus=1` at boot) | `piano-power-reverse-vbus` |
+| `drswap` | 0/1 (stored; the DR-swap broker is stage C1) | `piano-usbhost-uor` |
+| `dp` | 0 off, 1 AUX+DPCD+EDID, 2 + training, 3 + stream | 2, or 3 with `piano-dp-stream` |
+| `lanes` | 0 any, 4 C/E only, 2 D/F only (an admission policy) | 0 |
+| `dio_usb` | 0/1: DIO4485 USB pair kept on in pin C/E | 1 (Linux's current fsa4480 values) |
+| `lease_s` | 0 no timer, 1..3600: without a renewal the function switches read 0 | 0 |
+| `renew`, `reset` | write 1 | - |
+| `state` | read: the plan, the leases and every switch on one line | - |
+
+Structural parts stay boot-only: the KC (`PIANO_KEXT_PROFILE=usbhost-a2`), `piano-usbhost=4 -handoff=6 -a2=1 -smmu=2`, PianoDwc3's
+hand-off, `piano-dp=2 piano-dp-train=1 piano-dp-live=1`, the DP stream structure and the DPU display profile. The DP live/stream
+profiles no longer exclude `piano-usb=2`, a host loan, UOR or `piano-sleep=1`: on a boot with sleep, DP is admitted only while
+`pmset disablesleep 1` holds (the root domain's `SleepDisabled`). Host tests: `package/PianoPower/tests/arbiter_host.cpp`,
+`tests/b7_loan_host.cpp`, `package/PianoDp/tests/dp_sm8750_host.cpp` (`testUsb2HostBeside`).
+
 ## B7 offline role, VBUS and xHCI model
 
 **Fix-image gate HOLD.** SC8541 sourcing and discharge, live controller hand-off, and real-device enumeration still require an
