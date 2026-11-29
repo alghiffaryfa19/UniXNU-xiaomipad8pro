@@ -129,7 +129,7 @@ struct A830SuspendReport {
 };
 
 /* ---- UniXNU-piano (2026-11-29): the DDR in the kernel's DRV2 sleep set (L2 stage 2, piano-gpu-sleep-ddr=1) --------------------
- * private/host-checks/20261129-soc-sleep/ANALYSIS.md (main checkout) section 4 L2, stage 2; k27 0086 / 0087 (piano-sleep-rpmh=1)
+ * docs/power.md §3.8, stage 2; k27 0086 / 0087 (piano-sleep-rpmh=1)
  * write what drivers register into the APPS RSC's DRV2 SLEEP / WAKE TCSes at the freeze, and the RSC plays the sleep set when the
  * CPU subsystem powers down (ss3). PianoA830's host SH0 / MC0 / ACV votes are DRV2's only votes for the DDR (A830Suspend.h step 2
  * above), so they are this driver's to register: asleep no bandwidth at all (valid 0, x = y = 0: Linux's sleep bucket of a
