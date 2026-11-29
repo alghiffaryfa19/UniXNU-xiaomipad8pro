@@ -489,7 +489,7 @@ and the wait policy with threads (plain, ASan/UBSan, TSan) and a negative contro
 
 ## 16. Thirty-one data slots without spinning (`claude/ufs-slots`, 2026-11-29)
 
-Built, host-tested, linked into the KC; **not run on the tablet**. Analysis: `private/host-checks/20261129-ufs-slots/ANALYSIS.md`.
+Built, host-tested, linked into the KC; **not run on the tablet**. Analysis: the maintainer's notes for the ufs-slots change (not in this repository).
 Every switch is off or at today's value by default except the interrupt's spin budget, which only exists with `native-ufs-irq=1`.
 
 The pool already had 31 data slots (32 with the request list on its own page, the last kept for the panic path); what held the
