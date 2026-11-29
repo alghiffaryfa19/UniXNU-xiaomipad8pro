@@ -1,8 +1,14 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 87ae0c7..ecf075e 100644
+index 87ae0c7..963e266 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -6,6 +6,7 @@
+@@ -1,11 +1,12 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-#include <Uefi.h>
++#include <PiDxe.h>                     // Uefi.h + the PI DXE services (0005: gDS for the inherited-DMA pages)
+ #include <Guid/FileInfo.h>
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
  #include <Library/DebugLib.h>
  #include <Library/MemoryAllocationLib.h>
  #include <Library/UefiBootServicesTableLib.h>
