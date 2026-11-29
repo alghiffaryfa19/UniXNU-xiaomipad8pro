@@ -1448,6 +1448,10 @@ struct Opt {
   uint32_t inputMw = 12000, inputMw2 = 0, lpmCapMhz = 0;
   uint64_t inputSwitchMs = 0, holdMs = 0;
   bool lowPower = false, autoFloor = true;   // autoFloor: piano-cpufreq-ac-floor-auto (default 1)
+  // the battery's strict range (Perf.h BatteryStrict): the state of charge (constant, or socAt(ms)), the threshold
+  int32_t soc = 80;
+  int32_t (*socAt)(uint64_t ms) = nullptr;
+  uint32_t strictPct = 30;
 };
 struct Run {
   uint32_t khz[kPolls] = {}, limitKhz[kPolls] = {};
@@ -1468,6 +1472,7 @@ inline Run run(const Opt &o)
   gc.batteryKhz = capKhz(o.cluster ? 1958 : 1785);   // the Power Saver caps (piano-cpufreq-bat0/1)
   const PowerSource profilePower = o.lowPower ? PowerSource::battery : PowerSource::external;
   InputGate gate;
+  BatteryStrict strictGate;
   const InputGateConfig igc{10000, 8000, uint32_t(o.holdMs)};
   gc.hispeedKhz = o.cluster ? 1800000 : 1500000;
   gc.stepMs = 5;
@@ -1493,7 +1498,8 @@ inline Run run(const Opt &o)
                                !skinHoldsBoosts(clampNow, latch.latched(), skin.milliC, st.boostLimitMilli);
     const uint32_t inputMw = o.inputSwitchMs && ms >= o.inputSwitchMs ? o.inputMw2 : o.inputMw;
     const bool strong = gate.update(ms, o.external, inputMw, igc);
-    const PowerState ps = powerState(o.external, !o.external, strong, o.lowPower, o.highPower);
+    const bool strict = strictGate.update(!o.external, o.socAt ? o.socAt(ms) : o.soc, o.strictPct);
+    const PowerState ps = powerState(o.external, !o.external, strong, o.lowPower, o.highPower, strict);
     if (ms == kT0) r.stateAtT0 = ps;
     const uint64_t launchNs = ms >= kT0 && isAppLaunchPath(o.path, o.appex) ? kT0 * 1000000ull : 0;
     const BoostKind bk = boostsAllowed ? boostAt(nowNs, launchNs, 1500, 0, 200) : BoostKind::none;
@@ -1517,7 +1523,7 @@ inline Run run(const Opt &o)
     uint32_t perfKhz = capNow;
     if (boostCap > perfKhz) perfKhz = boostCap;
     const uint32_t floorKhz = o.acCode ? perfFloorKhz(o.cluster, o.acFloorMhz, 1555, ps, o.highPower, o.autoFloor) : 0;
-    if (o.acCode) perfKhz = fullCapKhz(perfKhz, capKhz(lowPowerCapMhz(o.cluster, o.lpmCapMhz, 1555, ps)));
+    if (o.acCode) perfKhz = fullCapKhz(perfKhz, capKhz(lowPowerCapMhz(o.cluster, o.lpmCapMhz, 1555, ps, 1958, 1785)));
     g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
     g.setDownTicks(downTicksFor(100, 20));
     g.setRuntimeCaps(false, 0, perfKhz, true);
@@ -1712,6 +1718,95 @@ static void testLaunchClamp()
   }
 }
 
+// The battery's strict range (Perf.h BatteryStrict, owner 2026-11-29 12:4x): on battery under 30 % (left at 33 %) the Low Power cap
+// whatever the mode, no floor, no launch pin above the cap; at or above it the mode decides; machdep.piano_cpufreq_battery_strict_pct.
+static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms < 2200 ? 31 : 33; }
+static void testBatteryStrict()
+{
+  using namespace pianothermal::perf;
+  using launchsim::Opt, launchsim::run, launchsim::kT0;
+  BatteryStrict b;
+  CHECK(!b.update(true, 35, 30) && !b.update(true, 30, 30));              // 30 % is not under 30
+  CHECK(b.update(true, 29, 30));                                          // entered under 30
+  CHECK(b.update(true, 30, 30) && b.update(true, 32, 30) && b.update(true, -1, 30));   // held to 32, and without a reading
+  CHECK(!b.update(true, 33, 30) && !b.update(true, 31, 30));              // left at 33; 31 after that: not strict
+  CHECK(b.update(true, 29, 30) && !b.update(false, 29, 30));              // external power: off at once
+  CHECK(!b.update(true, 31, 30) && b.update(true, 10, 30) && !b.update(true, 10, 0));   // pct 0: off
+  CHECK(b.update(true, 49, 50) && b.update(true, 52, 50) && !b.update(true, 53, 50));   // another threshold: left at +3 %
+  CHECK(powerState(false, true, false, false, true, true) == PowerState::batteryLow && powerState(false, true, false, true, false, true) ==
+        PowerState::batteryLow && powerState(true, false, true, false, true, true) == PowerState::acStrong);
+  CHECK(!strcmp(powerStateName(PowerState::batteryLow), "battery-low"));
+  CHECK(!perfFloorKhz(1, 1958, 1555, PowerState::batteryLow, true, true) && lowPowerCapMhz(1, 1958, 1555, PowerState::batteryLow) == 1958 &&
+        lowPowerCapMhz(0, 1958, 1555, PowerState::batteryLow) == 1555 && lowPowerCapMhz(0, 0, 1555, PowerState::batteryLow, 1958, 1785) == 1785);
+  // the model on battery, skin 30 C (normal scene c1 3072, c0 2745.6), the floor 1958 / 1555 and the Low Power cap 1958 / 1555
+  Opt o;
+  o.external = false;
+  o.skinMilli = 30000;
+  o.acFloorMhz = 1958;
+  o.lpmCapMhz = 1958;
+  o.path = nullptr;
+  for (unsigned mode = 0; mode < 3; ++mode) {   // High Power, Automatic, Low Power
+    Opt m = o;
+    m.highPower = mode == 0;
+    m.lowPower = mode == 2;
+    for (int32_t soc : {29, 30, 33}) {
+      m.soc = soc;
+      Opt idle = m, busy = m, e = m;
+      idle.busy = 0;
+      e.cluster = 0;
+      const auto ri = run(idle), rb = run(busy), re = run(e);
+      if (soc == 29) {   // strict whatever the mode: no floor, the cap 1958.4 / 1555.2
+        CHECK(ri.stateAtT0 == PowerState::batteryLow && ri.at(kT0) == 1017600 && rb.at(kT0) == 1958400 && re.at(kT0) == 1555200);
+      } else if (mode == 0) {   // High Power: the floor, no cap (nolimits: the 4320 top under load)
+        CHECK(ri.stateAtT0 == PowerState::batteryHigh && ri.at(kT0) == 1958400 && rb.at(kT0) == 4320000);
+      } else if (mode == 1) {   // Automatic: today's (no floor; the normal scene's 3072 / 2745.6)
+        CHECK(ri.stateAtT0 == PowerState::batteryAuto && ri.at(kT0) == 1017600 && rb.at(kT0) == 3072000 && re.at(kT0) == 2745600);
+      } else {                  // Low Power: the just-usable cap
+        CHECK(ri.stateAtT0 == PowerState::lowPower && rb.at(kT0) == 1958400 && re.at(kT0) == 1555200);
+      }
+      Opt l = m;   // a launch: never above the cap while strict (High Power and Automatic keep their pin otherwise)
+      l.busy = 0;
+      l.path = "/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings";
+      const auto rl = run(l);
+      CHECK(rl.at(kT0 + 100) == (soc == 29 || mode == 2 ? (mode == 2 ? 1017600u : 1958400u) : 4089600u));
+    }
+  }
+  // transitions in one run, High Power idle: 35 % floor -> 29 % strict -> 31 % held -> 33 % the floor again
+  {
+    Opt t = o;
+    t.highPower = true;
+    t.busy = 0;
+    t.socAt = socFall;
+    const auto r = run(t);
+    CHECK(r.at(400) == 1958400 && r.at(1000) == 1017600 && r.at(2000) == 1017600 && r.at(2400) == 1958400);
+    t.highPower = false;   // Automatic under load: 3072 -> the 1958.4 cap -> held at 31 % -> 3072 at 33 %
+    t.busy = 1000;
+    const auto a = run(t);
+    CHECK(a.at(400) == 3072000 && a.at(1000) == 1958400 && a.at(2000) == 1958400 && a.at(2400) == 3072000);
+  }
+  // external power at 20 %: not strict (ac-strong takes the floor); the threshold 0: never strict; the cap switch 0: Power Saver caps
+  {
+    Opt a = o;
+    a.external = true;
+    a.highPower = true;
+    a.busy = 0;
+    a.soc = 20;
+    CHECK(run(a).stateAtT0 == PowerState::acStrong && run(a).at(kT0) == 1958400);
+    Opt z = o;
+    z.highPower = true;
+    z.busy = 0;
+    z.soc = 10;
+    z.strictPct = 0;
+    CHECK(run(z).stateAtT0 == PowerState::batteryHigh && run(z).at(kT0) == 1958400);
+    Opt c = o;
+    c.soc = 20;
+    c.lpmCapMhz = 0;
+    CHECK(run(c).at(kT0) == 1958400);
+    c.cluster = 0;
+    CHECK(run(c).at(kT0) == 1785600);
+  }
+}
+
 // The power states (Perf.h PowerState, owner 2026-11-29 12:00): ac-strong (external, >= 10 W held, off under 8 W), ac-weak,
 // battery-high, battery-auto, low-power; the floor in ac-strong + High Power and battery-high; the Low Power cap; the thermal limit,
 // skin steps and battery limit on top; both switches 0 = the rules before.
@@ -1901,6 +1996,7 @@ static void testPowerStates()
         const bool changes = v == 0 || v == 1 || v == 4 || v == 5;       // ac-strong (both modes), battery-high, low-power
         if (!changes) CHECK(launchsim::sameTrace(run(a), run(b)));     // ac-weak, battery-auto: today's
       }
+  testBatteryStrict();
 }
 
 int main(int argc, char **argv)

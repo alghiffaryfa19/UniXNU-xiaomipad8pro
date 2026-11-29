@@ -369,21 +369,45 @@ class PinStats {
 //   battery-high  battery, High Power: the floor (the user chose performance); the launch pin as on power
 //   battery-auto  battery, Automatic: today's policy; also a source not known yet (early boot), whatever the mode
 //   low-power     Energy Mode Low Power, either source: a "just usable" cap; no boost (as before: Power Saver has no boosts)
+//   battery-low   battery under the strict threshold (owner 12:4x; BatteryStrict: entered under 30 %, left at 33 %), whatever the
+//                 mode: the Low Power cap, no floor, no launch pin above the cap. At or above it the battery states follow the mode.
 // ac-strong gets the floor in Automatic and High Power (owner: on a charger that can give >= 10 W, hold a frequency floor;
 // piano-cpufreq-ac-floor-auto=0 keeps it to High Power). Every floor is a Governor floor (never above the ceiling) and every cap a minimum: the thermal limit (95 C), the
 // scene's skin steps, the battery-percentage limit and the hard caps always win.
-enum class PowerState : uint8_t { acStrong = 0, acWeak = 1, batteryHigh = 2, batteryAuto = 3, lowPower = 4 };
+enum class PowerState : uint8_t { acStrong = 0, acWeak = 1, batteryHigh = 2, batteryAuto = 3, lowPower = 4, batteryLow = 5 };
 inline const char *powerStateName(PowerState s)
 {
   return s == PowerState::acStrong ? "ac-strong" : s == PowerState::acWeak ? "ac-weak" : s == PowerState::batteryHigh ? "battery-high"
-         : s == PowerState::batteryAuto ? "battery-auto" : "low-power";
+         : s == PowerState::batteryAuto ? "battery-auto" : s == PowerState::batteryLow ? "battery-low" : "low-power";
 }
-inline PowerState powerState(bool measuredExternal, bool measuredBattery, bool inputStrong, bool lowPower, bool highPower)
+// batteryLow: BatteryStrict's verdict (only ever true on a measured battery)
+inline PowerState powerState(bool measuredExternal, bool measuredBattery, bool inputStrong, bool lowPower, bool highPower,
+                             bool batteryLow = false)
 {
+  if (measuredBattery && batteryLow) return PowerState::batteryLow;
   if (lowPower) return PowerState::lowPower;
   if (measuredExternal) return inputStrong ? PowerState::acStrong : PowerState::acWeak;
   return highPower && measuredBattery ? PowerState::batteryHigh : PowerState::batteryAuto;
 }
+
+// The battery's strict range (machdep.piano_cpufreq_battery_strict_pct: root, 0 off, else the percentage; boot default
+// piano-cpufreq-battery-strict-pct, 30): on a measured battery, entered at a state of charge under pct, left at pct + 3 or more
+// (30 -> 33 %), between them held; off external power or with pct 0 it is off at once; no reading (soc < 0) keeps the state.
+class BatteryStrict {
+ public:
+  bool update(bool onBattery, int32_t soc, uint32_t pct)
+  {
+    if (!onBattery || !pct) return strict_ = false;
+    if (soc < 0) return strict_;
+    if (soc < int32_t(pct)) strict_ = true;
+    else if (soc >= int32_t(pct) + 3) strict_ = false;
+    return strict_;
+  }
+  bool strict() const { return strict_; }
+
+ private:
+  bool strict_ = false;
+};
 
 // The charger's capability in mW from PianoPower's PianoCharge: a fresh PD contract (ContractValid) gives its voltage times the selected
 // source object's current (ContractMV x SourceMA: 5 V 3 A = 15 W, 9 V 3 A = 27 W); any charger gives VBUS x AppliedICL (the input current
@@ -448,8 +472,11 @@ inline uint32_t perfFloorKhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, Pow
 // is the stock daily scene's cap at 37-39 C (Android's UI at a warm skin) and where a System Settings pane measured ~1.0 s
 // (w7: the 1958 MHz skin step); one level lower (1689.6) is -14 % clock on the main thread. cpu0-5 1555.2 is the stock daily
 // scene's cap at 41-44 C (background and system work; the UI threads run on cpu6-7). No launch pin can lift above it.
-inline uint32_t lowPowerCapMhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, PowerState s)
+// battery-low takes the same cap whatever the mode; with the switch 0 there it takes the Power Saver caps (saverP / saverE), which
+// Automatic and High Power do not otherwise apply (their profile's power is external).
+inline uint32_t lowPowerCapMhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, PowerState s, uint32_t saverP = 0, uint32_t saverE = 0)
 {
+  if (s == PowerState::batteryLow) return pMhz ? (cluster ? pMhz : eMhz) : (cluster ? saverP : saverE);
   if (!pMhz || s != PowerState::lowPower) return 0;
   return cluster ? pMhz : eMhz;
 }
