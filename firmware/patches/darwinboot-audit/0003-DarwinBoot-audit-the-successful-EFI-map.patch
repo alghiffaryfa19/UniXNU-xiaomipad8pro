@@ -1,0 +1,314 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 963e266..18efc7f 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -19,6 +19,7 @@
+ #include "PackedRamdisk.h"
+ #include "WindowSize.h"
+ #include "ExtraRam.h"
++#include "EfiMapAudit.h"
+ 
+ #define WINDOW_SIZE  SIZE_256MB
+ #define BLOCK_SIZE   SIZE_2MB
+@@ -277,7 +278,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+ 
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExtraOffset)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExtraOffset, UINTN *AuditOffset)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -290,6 +291,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   UINTN  PolicyCandidate;
+   UINTN  MemoryCandidate;
+   UINTN  ExtraCandidate;
++  UINTN  AuditCandidate;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -301,6 +303,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   PolicyCandidate = MAX_UINTN;
+   MemoryCandidate = MAX_UINTN;
+   ExtraCandidate = MAX_UINTN;
++  AuditCandidate = MAX_UINTN;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset);
+   Children = U32 (Data + *Offset + 4);
+@@ -346,6 +349,11 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+       if ((ExtraCandidate != MAX_UINTN) || (Length != DARWIN_EXTRA_RAM_PROP_BYTES)) { return FALSE; }
+       ExtraCandidate = *Offset;
+     }
++    if ((AuditOffset != NULL) &&
++        (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), DARWIN_EFI_AUDIT_NAME) == 0)) {
++      // A missing, malformed or duplicate diagnostic slot must not affect boot.
++      AuditCandidate = ((AuditCandidate == MAX_UINTN) && (Length == DARWIN_EFI_AUDIT_BYTES)) ? *Offset : 0;
++    }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+     *Offset = ALIGN_VALUE (*Offset, 4);
+@@ -379,9 +387,13 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+     if ((Path != 1) || (*ExtraOffset != MAX_UINTN)) { return FALSE; }
+     *ExtraOffset = ExtraCandidate;
+   }
++  if ((Path == 1) && (AuditCandidate != MAX_UINTN)) {
++    *AuditOffset = ((*AuditOffset == MAX_UINTN) && (AuditCandidate != 0) &&
++                    IsZeroBuffer (Data + AuditCandidate, DARWIN_EFI_AUDIT_BYTES)) ? AuditCandidate : 0;
++  }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExtraOffset)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExtraOffset, AuditOffset)) { return FALSE; }
+   }
+   return TRUE;
+ }
+@@ -787,6 +799,7 @@ Boot (
+   UINTN                           PolicySize;
+   UINTN                           PolicyOffset;
+   UINTN                           ExtraOffset;
++  UINTN                           AuditOffset = MAX_UINTN;
+   DARWIN_EXTRA_RUN                ExtraRuns[DARWIN_EXTRA_RAM_MAX_RUNS];
+   BOOLEAN                         ExtraAllocated[DARWIN_EXTRA_RAM_MAX_RUNS];
+   UINTN                           ExtraCount;
+@@ -876,7 +889,11 @@ Boot (
+   ExtraOffset = MAX_UINTN;
+   WindowSize = 0;
+   KeepPacked = FALSE;
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExtraOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExtraOffset,
++                DarwinEfiAuditRequested (CommandLine) ? &AuditOffset : NULL) || (Offset != TreeSize)) {
++    Status = EFI_COMPROMISED_DATA;
++    goto Fail;
++  }
+   // the placeholder must be all zero bytes (DarwinBoot fills it)
+   if (ExtraOffset != MAX_UINTN) {
+     for (ExtraIndex = 0; ExtraIndex < DARWIN_EXTRA_RAM_PROP_BYTES; ExtraIndex++) {
+@@ -1125,6 +1142,12 @@ Boot (
+                                             DARWIN_EXTRA_RAM_MAX_RUNS, NULL);
+         DarwinExtraRamEncode (ExtraRuns, (unsigned)ExtraCount, (UINT8 *)(UINTN)(TreeAddress + ExtraOffset));
+       }
++      // The successful key belongs to this buffer. Use only ordinary memory
++      // accesses in the existing ADT copy before DarwinEnter cleans the window.
++      if ((AuditOffset != MAX_UINTN) && (AuditOffset != 0)) {
++        DarwinEfiAuditRecord ((UINT8 *)(UINTN)(TreeAddress + AuditOffset), (CONST UINT8 *)Map,
++                             MapSize, Stride, Version, Key, Attempt + 1, Video[0], Video[2] * Video[4]);
++      }
+       if ((ExtraOffset != MAX_UINTN) && (ExtraStage >= 2) && (ExtraCount != 0)) {
+         DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4],
+                           TreeAddress + ExtraOffset, ExtraCount);
+diff --git a/DarwinBootPkg/Driver/EfiMapAudit.h b/DarwinBootPkg/Driver/EfiMapAudit.h
+new file mode 100644
+index 0000000..6821475
+--- /dev/null
++++ b/DarwinBootPkg/Driver/EfiMapAudit.h
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef DARWIN_EFI_MAP_AUDIT_H_
++#define DARWIN_EFI_MAP_AUDIT_H_
++
++#define DARWIN_EFI_AUDIT_NAME   "piano-efi-map-audit"
++#define DARWIN_EFI_AUDIT_BYTES  32768U
++#define DARWIN_EFI_AUDIT_HEADER 64U
++#define DARWIN_EFI_AUDIT_ROW    28U
++#define DARWIN_EFI_AUDIT_SLAB   0x200000ULL
++#define DARWIN_EFI_AUDIT_SLABS  (128U + 186U + 8U + 128U + 22U)
++
++// Complete, aligned slabs within the CMA, lower DXE, FD, UEFI "Kernel" load area and upper DXE tail
++// candidate ranges, in wire order (format 2: the first three are format 1's 322 slabs, unchanged).
++STATIC CONST UINT64 DarwinEfiAuditRanges[][2] = {
++  { 0xe3800000ULL, 0xf3800000ULL },
++  { 0xbda00000ULL, 0xd4e00000ULL },
++  { 0xa7000000ULL, 0xa8000000ULL },
++  { 0xa8000000ULL, 0xb8000000ULL },
++  { 0xd5200000ULL, 0xd7e00000ULL },
++};
++
++enum {
++  DarwinEfiAuditComplete = 1,
++  DarwinEfiAuditBadMap,
++  DarwinEfiAuditTooLarge,
++  DarwinEfiAuditBadDescriptor,
++};
++
++enum {
++  DarwinEfiAuditRuntimeType = 1 << 0,
++  DarwinEfiAuditRuntimeAttr = 1 << 1,
++  DarwinEfiAuditGap         = 1 << 2,
++  DarwinEfiAuditOverlap     = 1 << 3,
++  DarwinEfiAuditOtherType   = 1 << 4,
++  DarwinEfiAuditMissingWb   = 1 << 5,
++  DarwinEfiAuditGop         = 1 << 6,
++};
++
++STATIC inline BOOLEAN
++DarwinEfiAuditSpace (CHAR8 Ch)
++{
++  return (Ch == ' ') || ((Ch >= '\t') && (Ch <= '\r'));
++}
++
++STATIC inline BOOLEAN
++DarwinEfiAuditRequested (CONST CHAR8 *Line)
++{
++  CONST CHAR8 *Start;
++  CONST UINTN NameLength = sizeof (DARWIN_EFI_AUDIT_NAME) - 1;
++  UINTN       Length;
++  BOOLEAN     Enabled = FALSE;
++
++  while (*Line != 0) {
++    if (DarwinEfiAuditSpace (*Line)) {
++      Line++;
++      continue;
++    }
++    Start = Line;
++    while ((*Line != 0) && !DarwinEfiAuditSpace (*Line)) { Line++; }
++    Length = (UINTN)(Line - Start);
++    if ((Length >= NameLength) &&
++        ((Length == NameLength) || (Start[NameLength] == '=')) &&
++        (CompareMem (Start, DARWIN_EFI_AUDIT_NAME, NameLength) == 0)) {
++      Enabled = (Length == NameLength + 2) && (Start[NameLength + 1] == '1');
++    }
++  }
++  return Enabled;
++}
++
++STATIC inline VOID
++DarwinEfiAuditPut (UINT8 *Out, UINT64 Value, UINTN Bytes)
++{
++  while (Bytes-- != 0) {
++    *Out++ = (UINT8)Value;
++    Value >>= 8;
++  }
++}
++
++STATIC inline UINT8
++DarwinEfiAuditClassify (
++  CONST UINT8 *Map, UINTN MapSize, UINTN Stride, UINT64 Base, UINT64 GopBase, UINT64 GopBytes
++  )
++{
++  CONST UINT64          End = Base + DARWIN_EFI_AUDIT_SLAB;
++  UINT64                Covered[512 / 64] = { 0 };
++  UINTN                 Pages = 0;
++  UINT8                 Flags = 0;
++  UINTN                 Offset;
++  UINT64                First;
++  UINT64                Last;
++  UINT64                Page;
++  UINT64                Bit;
++  EFI_MEMORY_DESCRIPTOR Desc;
++
++  for (Offset = 0; Offset < MapSize; Offset += Stride) {
++    CopyMem (&Desc, Map + Offset, sizeof (Desc));
++    First = MAX (Base, Desc.PhysicalStart);
++    Last = MIN (End, Desc.PhysicalStart + Desc.NumberOfPages * EFI_PAGE_SIZE);
++    if (First >= Last) { continue; }
++    if ((Desc.Type == EfiRuntimeServicesCode) || (Desc.Type == EfiRuntimeServicesData)) {
++      Flags |= DarwinEfiAuditRuntimeType;
++    }
++    if (Desc.Attribute & EFI_MEMORY_RUNTIME) { Flags |= DarwinEfiAuditRuntimeAttr; }
++    if (Desc.Type != EfiConventionalMemory) { Flags |= DarwinEfiAuditOtherType; }
++    if (!(Desc.Attribute & EFI_MEMORY_WB)) { Flags |= DarwinEfiAuditMissingWb; }
++    for (Page = (First - Base) / EFI_PAGE_SIZE; Page < (Last - Base) / EFI_PAGE_SIZE; Page++) {
++      Bit = 1ULL << (Page % 64);
++      if (Covered[Page / 64] & Bit) {
++        Flags |= DarwinEfiAuditOverlap;
++      } else {
++        Covered[Page / 64] |= Bit;
++        Pages++;
++      }
++    }
++  }
++  if (Pages != DARWIN_EFI_AUDIT_SLAB / EFI_PAGE_SIZE) { Flags |= DarwinEfiAuditGap; }
++  if ((GopBytes != 0) && (GopBase < End) && (Base < GopBase + GopBytes)) { Flags |= DarwinEfiAuditGop; }
++  return Flags;
++}
++
++// Wire format 2 ("PIEFAUD2"), little endian. Complete captures contain every descriptor in
++// firmware order, then one flag byte per slab. Errors publish only the header.
++STATIC inline VOID
++DarwinEfiAuditRecord (
++  UINT8 *Out, CONST UINT8 *Map, UINTN MapSize, UINTN Stride, UINT32 Version, UINTN Key, UINTN Attempt,
++  UINT64 GopBase, UINT64 GopBytes
++  )
++{
++  UINTN                  Offset;
++  UINTN                  Range;
++  UINT64                 Base;
++  UINT8                  *Row = Out + DARWIN_EFI_AUDIT_HEADER;
++  EFI_MEMORY_DESCRIPTOR  Desc;
++
++  CopyMem (Out, "PIEFAUD2", 8);
++  DarwinEfiAuditPut (Out + 12, Attempt, 4);
++  DarwinEfiAuditPut (Out + 16, Key, 8);
++  DarwinEfiAuditPut (Out + 24, MapSize, 8);
++  DarwinEfiAuditPut (Out + 32, Stride, 8);
++  DarwinEfiAuditPut (Out + 40, Version, 4);
++  DarwinEfiAuditPut (Out + 48, GopBase, 8);
++  DarwinEfiAuditPut (Out + 56, GopBytes, 8);
++  if ((Version != EFI_MEMORY_DESCRIPTOR_VERSION) || (Stride < sizeof (Desc)) ||
++      (MapSize == 0) || (MapSize % Stride != 0) || (GopBytes > MAX_UINT64 - GopBase)) {
++    DarwinEfiAuditPut (Out + 8, DarwinEfiAuditBadMap, 4);
++    return;
++  }
++  if (MapSize / Stride > (DARWIN_EFI_AUDIT_BYTES - DARWIN_EFI_AUDIT_HEADER - DARWIN_EFI_AUDIT_SLABS) /
++                         DARWIN_EFI_AUDIT_ROW) {
++    DarwinEfiAuditPut (Out + 8, DarwinEfiAuditTooLarge, 4);
++    return;
++  }
++  for (Offset = 0; Offset < MapSize; Offset += Stride) {
++    CopyMem (&Desc, Map + Offset, sizeof (Desc));
++    if ((Desc.PhysicalStart & (EFI_PAGE_SIZE - 1)) || (Desc.NumberOfPages == 0) ||
++        (Desc.NumberOfPages > (MAX_UINT64 - Desc.PhysicalStart) / EFI_PAGE_SIZE)) {
++      DarwinEfiAuditPut (Out + 8, DarwinEfiAuditBadDescriptor, 4);
++      return;
++    }
++  }
++  for (Offset = 0; Offset < MapSize; Offset += Stride) {
++    CopyMem (&Desc, Map + Offset, sizeof (Desc));
++    DarwinEfiAuditPut (Row, Desc.Type, 4);
++    DarwinEfiAuditPut (Row + 4, Desc.PhysicalStart, 8);
++    DarwinEfiAuditPut (Row + 12, Desc.NumberOfPages, 8);
++    DarwinEfiAuditPut (Row + 20, Desc.Attribute, 8);
++    Row += DARWIN_EFI_AUDIT_ROW;
++  }
++  for (Range = 0; Range < sizeof (DarwinEfiAuditRanges) / sizeof (DarwinEfiAuditRanges[0]); Range++) {
++    for (Base = DarwinEfiAuditRanges[Range][0]; Base < DarwinEfiAuditRanges[Range][1];
++         Base += DARWIN_EFI_AUDIT_SLAB) {
++      *Row++ = DarwinEfiAuditClassify (Map, MapSize, Stride, Base, GopBase, GopBytes);
++    }
++  }
++  DarwinEfiAuditPut (Out + 44, DARWIN_EFI_AUDIT_SLABS, 4);
++  DarwinEfiAuditPut (Out + 8, DarwinEfiAuditComplete, 4);
++}
++#endif
+diff --git a/Test/test-extra-ram-adt.py b/Test/test-extra-ram-adt.py
+index ce6b346..2be4baf 100644
+--- a/Test/test-extra-ram-adt.py
++++ b/Test/test-extra-ram-adt.py
+@@ -18,12 +18,18 @@ typedef unsigned short CHAR16; typedef char CHAR8;
+ #define CONST const
+ #define TRUE 1
+ #define FALSE 0
++#define DARWIN_EFI_AUDIT_NAME "piano-efi-map-audit"
++#define DARWIN_EFI_AUDIT_BYTES 32768U
+ #define MAX_UINTN SIZE_MAX
+ #define ALIGN_VALUE(v,a) (((v)+((a)-1)) & ~((UINTN)(a)-1))
+ #define CompareMem(a,b,n) memcmp(a,b,n)
+ #define AsciiStrCmp(a,b) strcmp(a,b)
+ #define AsciiStrnCmp(a,b,n) strncmp(a,b,n)
+ static const void *ScanMem8(const void *p, UINTN n, UINT8 v) { return memchr(p, v, n); }
++static BOOLEAN IsZeroBuffer(const UINT8 *p, UINTN n) {
++  for (UINTN i = 0; i < n; i++) { if (p[i] != 0) { return FALSE; } }
++  return TRUE;
++}
+ static UINT32 U32(const void *p) { UINT32 v; memcpy(&v,p,4); return v; }
+ static UINT64 U64(const void *p) { UINT64 v; memcpy(&v,p,8); return v; }
+ #include "WindowSize.h"
+@@ -33,7 +39,7 @@ glue = '''
+ unsigned stage(const CHAR8 *args) { return (unsigned)ExtraRamStage(args); }
+ long long check(const UINT8 *p, UINTN n) {
+   UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN, x = MAX_UINTN; UINT64 w = 0; BOOLEAN kp = 0;
+-  if (!AdtNode(p, n, &off, 0, 3, &r, &t, &a, &pol, &w, &kp, &x) || off != n) { return -2; }
++  if (!AdtNode(p, n, &off, 0, 3, &r, &t, &a, &pol, &w, &kp, &x, NULL) || off != n) { return -2; }
+   return x == MAX_UINTN ? -1 : (long long)x;
+ }
+ '''

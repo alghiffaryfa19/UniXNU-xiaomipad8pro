@@ -58,6 +58,51 @@ def fixture(descriptors=None, overrides=None, gop=(0xfc000000, 0xfc100000)):
     return '\n'.join(lines)
 
 
+# Format 2 (S4): invented shapes of the two added ranges. KERNEL is one reserved type-0 run with WB; the
+# DXE tail mixes boot-services types with runtime pieces in three slabs and one runtime-attribute page.
+DESCRIPTORS_S4 = DESCRIPTORS + [
+    (0, 0xa8000000, 0x10000, 0x100f),
+    (4, 0xd5200000, 0x1200, 8),
+    (5, 0xd6400000, 0x10, (1 << 63) | 8),
+    (3, 0xd6410000, 0x3f0, 8),
+    (4, 0xd6800000, 0x200, 8),
+    (6, 0xd6a00000, 0x1, (1 << 63) | 8),
+    (4, 0xd6a01000, 0x1ff, 8),
+    (4, 0xd6c00000, 0x1200, 8),
+]
+
+
+def fixture2(descriptors=None, gop=(0xfc000000, 0xfc100000), mutate=None):
+    """A format-2 (472-slab) map whose slab rows are derived from the descriptors, as the recorder does."""
+    descriptors = DESCRIPTORS_S4 if descriptors is None else descriptors
+    ranges = owners.FORMATS[472]
+    slabs = sum((end - start) // owners.SLAB for start, end in ranges.values())
+    lines = [f'EFI_MAP status=complete attempt=1 key=0x2 map_bytes={48 * len(descriptors)} '
+             f'stride=48 version=1 descriptors={len(descriptors)} slabs={slabs}']
+    table = []
+    for index, (kind, base, pages, attr) in enumerate(descriptors):
+        lines.append(f'EFI_DESC index={index} type={kind} base={base:#x} pages={pages:#x} attr={attr:#018x}')
+        table.append(dict(index=index, type=kind, base=base, end=base + pages * owners.PAGE, attr=attr))
+    lines.append(f'OWNER kind=gop state=observed base={gop[0]:#x} end={gop[1]:#x}')
+    lines += ['OWNER kind=secure-world state=unknown', 'OWNER kind=vm state=unknown',
+              'OWNER kind=retained-dma state=partial']
+    keys = 'efi runtime_type runtime_attr gap overlap conventional wb gop_overlap'.split()
+    for region, (start, end) in ranges.items():
+        counts = Counter()
+        for base in range(start, end, owners.SLAB):
+            flags, _ = owners.classify(base, table, gop)
+            if mutate:
+                mutate(region, base, flags)
+            lines.append(f'SLAB range={region} base={base:#x} end={base + owners.SLAB:#x} ' +
+                         ' '.join(f'{k}={flags[k]}' for k in keys))
+            counts[flags['efi']] += 1
+            counts['gop'] += flags['gop_overlap']
+        lines.append(f'SUMMARY range={region} slabs={(end - start) // owners.SLAB} '
+                     f'non_runtime={counts["non-runtime"]} runtime={counts["runtime"]} '
+                     f'unknown={counts["unknown"]} gop_overlap={counts["gop"]}')
+    return '\n'.join(lines)
+
+
 def changed(index, **changes):
     descriptors = copy.deepcopy(DESCRIPTORS)
     fields = dict(zip(('kind', 'base', 'pages', 'attr'), descriptors[index]))
@@ -347,6 +392,66 @@ class AuditTest(unittest.TestCase):
         for row in report['classes']:
             for check in ('R-CPU', 'R-SEC', 'R-VM', 'R-DUMP'):
                 self.assertEqual(row['receipts'][check], 'unknown')
+
+    def test_format2_kernel_area_and_dxe_tail(self):
+        report = owners.audit(fixture2(), CONSOLE)
+        self.assertEqual(report['map']['slabs'], 472)
+        self.assertEqual(len(report['slabs']), 472)
+        self.assertEqual(sum(c['slabs'] for c in report['classes']), 472)
+        self.assertEqual({r['base'] for r in report['slabs']},
+                         {b for c in report['classes'] for b in range(c['base'], c['end'], owners.SLAB)})
+        self.assertEqual(report['summary']['KERNEL'], {'non-runtime': 128})
+        self.assertEqual(report['summary']['DXETAIL'], {'non-runtime': 20, 'runtime': 2})
+        rows = {r['base']: r for r in report['slabs']}
+        self.assertTrue(all(rows[b]['R-EFI'] == 'observed' and rows[b]['conventional'] == 0
+                            for b in range(0xa8000000, 0xb8000000, owners.SLAB)))
+        self.assertEqual([b for b in range(0xd5200000, 0xd7e00000, owners.SLAB) if rows[b]['R-EFI'] != 'observed'],
+                         [0xd6400000, 0xd6a00000])
+        self.assertEqual(rows[0xd6a00000]['runtime_type'], 1)
+        self.assertEqual(report['summary']['FD'], {'non-runtime': 7, 'runtime': 1})
+        self.assertEqual((report['gate'], report['released_mib']), ('HOLD', 0))
+        # The tracked never list still covers both areas: no slab may become anything but excluded/unknown.
+        self.assertTrue(all(r['disposition'] == 'excluded' for r in report['slabs']
+                            if r['range'] in owners.RANGES_S4))
+        buckets = {b['name']: b for b in report['bucket_dispositions']}
+        self.assertEqual(buckets['KERNEL']['non_runtime_mib'], 256)
+        self.assertEqual(buckets['DXETAIL']['non_runtime_ranges'],
+                         [dict(base=0xd5200000, end=0xd6400000), dict(base=0xd6600000, end=0xd6a00000),
+                          dict(base=0xd6c00000, end=0xd7e00000)])
+        text = owners.matrix(report)
+        self.assertIn('HOLD; released=0 MiB; 472 slabs', text)
+        self.assertIn('| KERNEL/abl-load | 128 | 128/0/0 |', text)
+
+    def test_format2_kernel_area_must_be_wholly_reserved(self):
+        desc = copy.deepcopy(DESCRIPTORS_S4)
+        desc[5] = (0, 0xa8000000, 0xff00, 0x100f)          # the top 1 MiB becomes boot-services data
+        desc.append((4, 0xb7f00000, 0x100, 0x100f))
+        rows = {r['base']: r for r in owners.audit(fixture2(desc), '')['slabs']}
+        self.assertEqual(rows[0xb7e00000]['efi'], 'non-runtime')
+        self.assertEqual(rows[0xb7e00000]['R-EFI'], 'excluded')
+        self.assertEqual(rows[0xb7c00000]['R-EFI'], 'observed')
+        desc = copy.deepcopy(DESCRIPTORS_S4)
+        desc[5] = (0, 0xa8000000, 0xfe00, 0x100f)          # the top 2 MiB missing: gap, never observed
+        rows = {r['base']: r for r in owners.audit(fixture2(desc), '')['slabs']}
+        self.assertEqual((rows[0xb7e00000]['efi'], rows[0xb7e00000]['gap'], rows[0xb7e00000]['R-EFI']),
+                         ('unknown', 1, 'unknown'))
+        desc = copy.deepcopy(DESCRIPTORS_S4)
+        desc[5] = (0, 0xa8000000, 0x10000, 1)              # uncached reserved run: not WB
+        rows = {r['base']: r for r in owners.audit(fixture2(desc), '')['slabs']}
+        self.assertEqual(rows[0xa8000000]['R-EFI'], 'excluded')
+
+    def test_format2_flags_must_match_descriptors(self):
+        def flip(region, base, flags):
+            if base == 0xd6400000:
+                flags.update(efi='non-runtime', runtime_type=0, runtime_attr=0)
+        with self.assertRaises(ValueError):
+            owners.audit(fixture2(mutate=flip), '')
+        text = fixture2()
+        for mutation in (text.replace('slabs=472', 'slabs=322', 1),
+                         text.replace('SUMMARY range=DXETAIL slabs=22', 'SUMMARY range=DXETAIL slabs=21'),
+                         '\n'.join(l for l in text.splitlines() if not l.startswith('SLAB range=KERNEL base=0xb7e00000'))):
+            with self.assertRaises(ValueError):
+                owners.audit(mutation, '')
 
     def test_runtime_attribute_without_runtime_type(self):
         desc = changed(1, kind=7, attr=(1 << 63) | 8)

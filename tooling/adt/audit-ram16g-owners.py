@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Offline receipts for the 322 RAM16G slabs. Never authorizes memory release.
+"""Offline receipts for the RAM16G slabs (322 in recorder format 1, 472 in format 2). Never authorizes release.
 
 Inputs are read-efi-map-audit.py's complete text and retained owner console text.
 Only whitelisted facts and public repository references are emitted; private
@@ -20,6 +20,16 @@ SLAB = 2 << 20
 RUNTIME = 1 << 63
 RANGES = {'CMA': (0xe3800000, 0xf3800000),
           'DXE': (0xbda00000, 0xd4e00000), 'FD': (0xa7000000, 0xa8000000)}
+# Recorder format 2 (S4) adds the UEFI static "Kernel" load area (EfiReservedMemoryType in pianoPkg's
+# MemoryMapLib: ABL's boot-image load region) and the whole slabs of the upper DXE heap tail between
+# hwfence (ends 0xd5100000) and Piano_Log (0xd7f00000). Format 1 captures keep the three ranges above.
+RANGES_S4 = {'KERNEL': (0xa8000000, 0xb8000000), 'DXETAIL': (0xd5200000, 0xd7e00000)}
+FORMATS = {322: RANGES, 472: {**RANGES, **RANGES_S4}}
+# EFI types an observed (non-runtime, fully covered, WB) slab may consist of, per range (CMA also needs
+# conventional, below). The KERNEL range is observed only when wholly EfiReservedMemoryType: the 0002
+# region0 rule that publishes PIL_Reserved runs.
+RANGE_TYPES = {'CMA': (1, 2, 3, 4, 7), 'DXE': (1, 2, 3, 4, 7), 'FD': (1, 2, 3, 4, 7),
+               'KERNEL': (0,), 'DXETAIL': (1, 2, 3, 4, 7)}
 # Partition the documentation's combined tail/workspace rows for exact coverage.
 CLASSES = (
     ('CMA/CNSS', 'CMA', 0xe3800000, 0xe5800000),
@@ -39,6 +49,10 @@ CLASSES = (
     ('FD/reserved', 'FD', 0xa7400000, 0xa7600000),
     ('FD/mixed-runtime', 'FD', 0xa7600000, 0xa7800000),
     ('FD/workspace', 'FD', 0xa7800000, 0xa8000000),
+    ('KERNEL/abl-load', 'KERNEL', 0xa8000000, 0xb8000000),
+    ('DXETAIL/heap', 'DXETAIL', 0xd5200000, 0xd6400000),
+    ('DXETAIL/runtime-mix', 'DXETAIL', 0xd6400000, 0xd7000000),
+    ('DXETAIL/heap-top', 'DXETAIL', 0xd7000000, 0xd7e00000),
 )
 
 # Reviewed tracked inputs, not upstream checkouts or a same-boot owner census.
@@ -176,11 +190,11 @@ def covers(base, end, spans):
     return False
 
 
-def bucket_dispositions(slabs, inventory):
+def bucket_dispositions(slabs, inventory, ranges=RANGES):
     """Keep scoped static proofs separate from the unresolved live proofs."""
     missing = sorted(name for name, row in inventory['sources'].items() if row['status'] != 'verified')
     result = []
-    for name, (base, end) in RANGES.items():
+    for name, (base, end) in ranges.items():
         group = [slabs[b] for b in range(base, end, SLAB)]
         non_runtime_ranges = []
         for row in group:
@@ -217,7 +231,9 @@ def bucket_dispositions(slabs, inventory):
                            hypervisor=dict(hlos_ipa='unknown', other_vm_ipas='unknown',
                                            parcels='unknown', secure_acl='unknown'),
                            uefi=dict(type_pages=dict(pages), page_scope='descriptor-intersections',
-                                     boot_services_reclamation='conditional-on-EBS-and-last-reference',
+                                     boot_services_reclamation=('not-boot-services: reserved type 0, never allocated by UEFI'
+                                                                if name == 'KERNEL' else
+                                                                'conditional-on-EBS-and-last-reference'),
                                      ebs_receipt='unknown', cpu_last_reference='unknown',
                                      publication=('unknown' if any(s in missing for s in
                                                   ('firmware-policy', 'publication-contract')) else
@@ -315,8 +331,8 @@ def parse_map(text):
     if not (header['version'] == 1 and 1 <= header['attempt'] <= 3 and
             header['stride'] >= 40 and header['descriptors'] > 0 and
             header['map_bytes'] == header['stride'] * header['descriptors'] and
-            header['slabs'] == 322 and header['descriptors'] == len(descriptors) and
-            64 + len(descriptors) * 28 + 322 <= 32768):
+            header['slabs'] in FORMATS and header['descriptors'] == len(descriptors) and
+            64 + len(descriptors) * 28 + header['slabs'] <= 32768):
         raise ValueError('invalid or truncated map metadata')
     if {d['index'] for d in descriptors} != set(range(len(descriptors))):
         raise ValueError('invalid descriptor indices')
@@ -325,8 +341,9 @@ def parse_map(text):
         if not (d['pages'] and d['base'] % PAGE == 0 and d['end'] < 1 << 64 and
                 d['attr'] < 1 << 64 and d['type'] < 1 << 32):
             raise ValueError('invalid descriptor extent, type or attributes')
-    expected = {b: name for name, (start, end) in RANGES.items() for b in range(start, end, SLAB)}
-    if set(rows) != set(expected) or set(summaries) != set(RANGES):
+    ranges = FORMATS[header['slabs']]
+    expected = {b: name for name, (start, end) in ranges.items() for b in range(start, end, SLAB)}
+    if set(rows) != set(expected) or set(summaries) != set(ranges):
         raise ValueError('missing or unexpected slabs/summaries')
     gop_owner = owners.get('gop', {})
     gop = (gop_owner['base'], gop_owner['end']) if gop_owner.get('state') == 'observed' else None
@@ -338,7 +355,7 @@ def parse_map(text):
             raise ValueError('slab flags disagree with descriptors/GOP')
         row['segments'] = segments
         # Non-runtime is an observation of allocation type, never an owner proof.
-        bad_type = any(s['type'] not in (1, 2, 3, 4, 7) for s in segments)
+        bad_type = any(s['type'] not in RANGE_TYPES[name] for s in segments)
         if flags['efi'] == 'runtime' or flags['gop_overlap'] or base == 0xa7600000 or bad_type:
             row['R-EFI'] = 'excluded'
         elif flags['efi'] == 'unknown' or gop is None:
@@ -347,7 +364,7 @@ def parse_map(text):
             row['R-EFI'] = 'excluded'
         else:
             row['R-EFI'] = 'observed'
-    for name in RANGES:
+    for name in ranges:
         group = [r for r in rows.values() if r['range'] == name]
         counts = Counter(r['efi'] for r in group)
         actual = dict(slabs=len(group), non_runtime=counts['non-runtime'], runtime=counts['runtime'],
@@ -461,6 +478,7 @@ def audit(map_text, owner_text, console_text='', run_label='unspecified', exclus
     if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', run_label):
         raise ValueError('invalid run label')
     header, descriptors, slabs = parse_map(map_text)
+    ranges = FORMATS[header['slabs']]
     inventory = static_inventory(source_root)
     if exclusions_text is not None:
         inventory['exclusions'].extend(supplemental_exclusions(exclusions_text))
@@ -477,6 +495,8 @@ def audit(map_text, owner_text, console_text='', run_label='unspecified', exclus
         row['open_proofs'] = list(OPEN_PROOFS)
     classes = []
     for name, region, start, end in CLASSES:
+        if region not in ranges:
+            continue
         group = [slabs[b] for b in range(start, end, SLAB)]
         efi = dict(Counter(r['R-EFI'] for r in group))
         dpu = any(o['owner'] == 'DPU' for o in observations)
@@ -495,13 +515,13 @@ def audit(map_text, owner_text, console_text='', run_label='unspecified', exclus
     return dict(schema=2, run_label=run_label, provenance='operator must verify same-boot input pairing',
                 one_change='HOLD', gate='HOLD', released_mib=0, map=header, descriptors=descriptors,
                 summary={region: dict(Counter(r['efi'] for r in slabs.values() if r['range'] == region))
-                         for region in RANGES},
-                static_inventory=inventory, bucket_dispositions=bucket_dispositions(slabs, inventory),
+                         for region in ranges},
+                static_inventory=inventory, bucket_dispositions=bucket_dispositions(slabs, inventory, ranges),
                 classes=classes, observations=observations, slabs=list(slabs.values()))
 
 
 def matrix(report):
-    lines = [f"RAM16G {report['run_label']}: HOLD; released=0 MiB; 322 slabs",
+    lines = [f"RAM16G {report['run_label']}: HOLD; released=0 MiB; {len(report['slabs'])} slabs",
              'ONE change: HOLD',
              'Observed means map fact only. Partial/unknown receipts cannot admit memory.',
              'R-DMA partial means scoped console evidence only; R-SEC/R-VM/R-CPU/R-DUMP remain unknown.',
