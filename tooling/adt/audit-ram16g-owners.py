@@ -544,6 +544,10 @@ def matrix(report):
     return '\n'.join(lines)
 
 
+def console_text(path):
+    return path.read_bytes().decode('utf-8', errors='replace')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--efi-map', required=True, type=Path)
@@ -554,8 +558,10 @@ def main():
     parser.add_argument('--json', action='store_true', help='include descriptors, per-slab joins and numeric observations')
     args = parser.parse_args()
     try:
-        report = audit(args.efi_map.read_text(), args.owners_console.read_text(),
-                       args.console.read_text() if args.console else '', args.run_label,
+        # Console captures carry stray non-UTF-8 bytes from the USB stream. Only whitelisted patterns are ever
+        # extracted from them, so undecodable bytes are replaced; the map and exclusions stay strict.
+        report = audit(args.efi_map.read_text(), console_text(args.owners_console),
+                       console_text(args.console) if args.console else '', args.run_label,
                        args.exclusions.read_text() if args.exclusions else None)
     except (OSError, UnicodeError, ValueError):
         # Never echo a private input path or unrecognized raw input on failure.

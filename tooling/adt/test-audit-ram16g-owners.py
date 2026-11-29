@@ -569,6 +569,13 @@ class AuditTest(unittest.TestCase):
             report = json.loads(completed.stdout)
             self.assertEqual(report['released_mib'], 0)
             self.assertNotIn(directory, completed.stdout)
+            # A console with stray binary bytes from the USB stream still yields its whitelisted receipts.
+            console_path.write_bytes(b'noise \x05\x02`\x01D\xb92\xff\xfe\r\n' + CONSOLE.encode())
+            completed = subprocess.run(command, capture_output=True, text=True, check=True)
+            self.assertTrue(json.loads(completed.stdout)['observations'])
+            map_path.write_bytes(b'\xff' + fixture().encode())
+            completed = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(completed.returncode, 2)
             map_path.unlink()
             completed = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(completed.returncode, 2)
