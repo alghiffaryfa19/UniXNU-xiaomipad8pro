@@ -39,6 +39,10 @@ struct Model {
   std::array<uint32_t, 64> flags {}, attrs {};
   uint64_t queryRefused = 0;
   bool flagSticky = false;
+  // UniXNU-piano 2026-11-29 (ufs-slots): READ DESCRIPTOR (opcode 1) answers descriptors[IDN] (index ignored), at most the request's
+  // LENGTH, in the data segment; descriptorEcho: the answer names another IDN in its header (a well framed wrong answer).
+  std::array<std::vector<uint8_t>, 16> descriptors {};
+  bool descriptorEcho = false;
   std::vector<std::string> queries;            // "r3:02", "r5:0e", "s6:0e" ... in order
 };
 static Model m;
@@ -161,6 +165,16 @@ static void doorbell (uint32_t value)
     else if (op == 5) putBe32 (rsp + 20, m.flags[idn]);
     else if (op == 6) { if (!m.flagSticky) m.flags[idn] = 1; putBe32 (rsp + 20, m.flags[idn]); }
     else if (op == 7) { m.flags[idn] = 0; putBe32 (rsp + 20, 0); }
+    else if (op == 1) {
+      const auto &d = m.descriptors[idn & 15];
+      const unsigned asked = (unsigned (cmd[18]) << 8) | cmd[19];
+      const unsigned n = unsigned (d.size ()) < asked ? unsigned (d.size ()) : asked;
+      if (!n) rsp[6] = 0xf5;
+      memcpy (rsp + 32, d.data (), n);
+      if (m.descriptorEcho && n > 1) rsp[33] ^= 1;
+      rsp[10] = uint8_t (n >> 8); rsp[11] = uint8_t (n);
+      rsp[18] = uint8_t (n >> 8); rsp[19] = uint8_t (n);
+    }
   }
   if (m.fault == Fault::Type) rsp[0] = 0x3f;
   if (m.fault == Fault::Tag) ++rsp[3];

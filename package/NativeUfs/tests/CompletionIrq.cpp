@@ -491,6 +491,91 @@ static void counters ()
   puts ("PASS: the counters' line (interrupts, completions per interrupt and its histogram, sleeps and slept time, wake latency)");
 }
 
+// UniXNU-piano 2026-11-29 (ufs-slots): where the waits' time goes (RootCommands.h gWaitStats): all polled without the switch, all
+// slept with it at the new default budget 0, all polled inside a spin budget.
+static void waitAccounting ()
+{
+  start (false);
+  sim.latency = [] (unsigned) { return 300; };
+  gWaitStats = UfsWaitStats {};
+  assert (hostNop () == 0);
+  assert (gWaitStats.commands == 1 && gWaitStats.sleepTicks == 0 && gWaitStats.spinTicks >= 290 && gWaitStats.spinTicks <= 400);
+  start (true);
+  sim.latency = [] (unsigned) { return 300; };
+  gWaitStats = UfsWaitStats {};
+  assert (hostNop () == 0 && sim.spins == 0 && sim.blocks == 1);          // budget 0: asleep at the first running poll
+  assert (gWaitStats.commands == 1 && gWaitStats.sleepTicks >= 290 && gWaitStats.spinTicks <= 10);
+  start (true);
+  sim.latency = [] (unsigned) { return 300; };
+  sim.spinUs = 500;
+  gWaitStats = UfsWaitStats {};
+  assert (hostNop () == 0 && sim.blocks == 0);
+  // The model's clock also moves 1 per read: the spins themselves are 2 of every 3 ticks of the wait.
+  assert (gWaitStats.sleepTicks == 0 && gWaitStats.spinTicks >= 290 && gIrq.stats.spinTicks >= 190 && gIrq.stats.spinTicks == 2ULL * sim.spins);
+  puts ("PASS: wait accounting: polled time without the switch, slept time with it at budget 0, polled time inside a spin budget");
+}
+
+// native-ufs-irq-spin=auto (CompletionIrq.h ufsIrqAutoBudget): spin only for small commands, only while the hand-off is slower than
+// the device, at most kUfsIrqSpinners at once, one small wait in 16 sleeps to keep measuring; nothing measured: sleep.
+static void autoSpin ()
+{
+  std::vector<uint8_t> buffer (131072);
+  auto arm = [] (uint64_t wake, uint64_t small) {
+    start (true);
+    sim.latency = [] (unsigned) { return 300; };
+    gIrq.autoSpin = true;
+    gIrq.autoCapTicks = 1000;
+    gIrq.wakeEwma = wake;
+    gIrq.smallEwma = small;
+  };
+  // The budget itself: unknown and large commands never spin; capped at 2 x the device time and at autoCapTicks; 1 in 16 sampled.
+  arm (500, 300);
+  assert (ufsIrqAutoBudget (gIrq, 0, 7) == 0 && ufsIrqAutoBudget (gIrq, 32768, 7) == 0);
+  unsigned sampled = 0;
+  uint64_t budget = 0;
+  for (uint64_t t = 1; t <= 16000; ++t) { const uint64_t b = ufsIrqAutoBudget (gIrq, 4096, t); if (!b) ++sampled; else budget = b; }
+  assert (sampled > 800 && sampled < 1200 && budget == 600);
+  gIrq.smallEwma = 700;
+  assert (ufsIrqAutoBudget (gIrq, 4096, 3) == 0 || ufsIrqAutoBudget (gIrq, 4096, 3) == 1000);
+  gIrq.wakeEwma = 0;
+  assert (ufsIrqAutoBudget (gIrq, 4096, 3) == 0);
+  // Nothing measured yet: a small read sleeps, and that sleep measures both averages (device 300, hand-off a few ticks).
+  arm (0, 0);
+  assert (hostRead4k (0, 9, 1, buffer.data ()) == 0 && sim.blocks == 1 && sim.spins == 0);
+  assert (gIrq.smallEwma >= 290 && gIrq.smallEwma <= 310 && gIrq.wakeEwma >= 1 && gIrq.wakeEwma <= 10);
+  // The hand-off faster than the device (the model's): small reads keep sleeping.
+  for (unsigned k = 0; k < 8; ++k) assert (hostRead4k (0, 9 + k, 1, buffer.data ()) == 0);
+  assert (sim.spins == 0 && sim.blocks == 9 && gIrq.stats.autoSleeps >= 9);
+  // The hand-off slower than the device: small reads spin (no sleep) unless sampled; a 128 KiB read sleeps at once.
+  unsigned spun = 0, slept = 0;
+  for (unsigned k = 0; k < 64; ++k) {
+    arm (500, 300);
+    assert (hostRead4k (0, 40 + k, 1, buffer.data ()) == 0);
+    if (sim.blocks) ++slept; else if (sim.spins) ++spun;
+  }
+  assert (spun >= 48 && spun + slept == 64);
+  arm (500, 300);
+  assert (hostRead4k (0, 200, 32, buffer.data ()) == 0 && sim.blocks == 1 && sim.spins == 0);
+  // Two waits already spinning: a third sleeps instead (counted), and the spinner count is back where it was.
+  arm (500, 300);
+  gIrq.spinning = kUfsIrqSpinners;
+  assert (hostRead4k (0, 300, 1, buffer.data ()) == 0 && sim.spins == 0 && sim.blocks == 1);
+  assert (gIrq.stats.autoCapped >= 1 && gIrq.spinning == kUfsIrqSpinners);
+  // The mode off (lost interrupts, or never proven): every wait polls, whatever auto says.
+  arm (500, 300);
+  gIrq.lost = true;
+  { TestIrqPort port = { 0 }; assert (!ufsIrqApply (port, gIrq)); }
+  assert (hostRead4k (0, 301, 1, buffer.data ()) == 0 && sim.blocks == 0 && sim.spins > 80 && gIrq.stats.sleeps == 0);
+  // The counters' line names the mode and the averages.
+  arm (500, 300);
+  char line[1024];
+  ufsIrqFormat (gIrq, line, sizeof (line), 0, 0, 0, [] (uint64_t ticks) { return ticks; });
+  assert (std::string (line).find (" auto=1 spun_us=0 wake_ewma_us=500 small_ewma_us=300 ") != std::string::npos);
+  printf ("PASS: native-ufs-irq-spin=auto: unknown or large commands sleep, the averages from the first sleep, sleep while the hand-off "
+          "is faster than the device, spin otherwise (%u of 64 small reads spun, %u sampled), at most %u spinners, polling with the "
+          "mode off\n", spun, slept, kUfsIrqSpinners);
+}
+
 int main ()
 {
   offIsToday ();
@@ -502,5 +587,7 @@ int main ()
   proof ();
   power ();
   counters ();
+  waitAccounting ();
+  autoSpin ();
   return 0;
 }

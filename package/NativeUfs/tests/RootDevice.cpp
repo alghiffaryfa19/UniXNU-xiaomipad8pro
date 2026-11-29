@@ -59,7 +59,47 @@ int main ()
   uint32_t v = 0;
   assert (hostQueryRead (6, 0x0e, &v) == kIOReturnBadArgument && m.queries.empty ());
   assert (hostQuery (4, 0x03, 0, &v) == kIOReturnBadArgument && m.queries.empty ());   // WRITE ATTRIBUTE is not offered
+  // 8. UniXNU-piano 2026-11-29 (ufs-slots, native-ufs-qd=1): the queue depths. This unit's answer (Android capture: bQueueDepth 0x40):
+  // the device holds more than the host's 32 entries, so the 31 data slots stay.
+  auto device = [] (uint8_t depth) { std::vector<uint8_t> d (0x59, 0); d[0] = 0x59; d[1] = 0x00; d[0x21] = depth; return d; };
+  auto unit = [] (uint8_t depth) { std::vector<uint8_t> d (0x2d, 0); d[0] = 0x2d; d[1] = 0x02; d[0x06] = depth; return d; };
+  UfsQueueDepth q;
+  char text[320];
+  reset ();
+  m.descriptors[0] = device (0x40); m.descriptors[2] = unit (0);
+  hostQueueDepth (31, &q);
+  assert (q.nutrs == 32 && q.device == 64 && q.lu == 0 && q.limit == 31 && q.descriptorBytes == 0x59 && q.unitBytes == 0x2d);
+  assert ((m.queries == std::vector<std::string> { "r1:0", "r1:2" }) && !gHost.poisoned);
+  hostQueueDepthLine (q, text, sizeof text);
+  assert (std::string (text) == "queue: CAP.NUTRS 32, device bQueueDepth 64 (shared), LUN 0 bLUQueueDepth 0 (descriptors 89/45 bytes); "
+                                "pool 31 -> data slots 31");
+  // A shallower shared queue caps the slots at its depth less one; a per-LUN queue (bQueueDepth 0) at the LUN's.
+  reset (); m.descriptors[0] = device (16); m.descriptors[2] = unit (0);
+  hostQueueDepth (31, &q); assert (q.device == 16 && q.limit == 15);
+  reset (); m.descriptors[0] = device (0); m.descriptors[2] = unit (8);
+  hostQueueDepth (31, &q); assert (q.device == 0 && q.lu == 8 && q.limit == 7);
+  reset (); m.descriptors[0] = device (1);
+  hostQueueDepth (31, &q); assert (q.limit == 1);
+  reset (); m.descriptors[0] = device (0x40);
+  hostQueueDepth (15, &q); assert (q.limit == 15);                                  // never above the pool
+  // Not answered (refused IDN, empty descriptor), or a well framed answer for another descriptor: unread, the pool as it is, the
+  // transport untouched.
+  reset (); m.queryRefused = 1ULL << 0;
+  hostQueueDepth (31, &q); assert (q.device == -1 && q.limit == 31 && !gHost.poisoned);
+  reset ();
+  hostQueueDepth (31, &q); assert (q.device == -1 && q.lu == -1 && q.limit == 31 && !gHost.poisoned);
+  reset (); m.descriptors[0] = device (16); m.descriptorEcho = true;
+  hostQueueDepth (31, &q); assert (q.device == -1 && q.limit == 31 && !gHost.poisoned);
+  hostQueueDepthLine (q, text, sizeof text);
+  assert (std::string (text).find ("device bQueueDepth unread, LUN 0 bLUQueueDepth unread") != std::string::npos);
+  uint32_t still = 0;
+  assert (hostQueryRead (3, 2, &still) == 0 && still == 0x11);
+  // A malformed frame quarantines the transport as every query does, and nothing more is asked.
+  reset (Fault::Type); m.descriptors[0] = device (16);
+  hostQueueDepth (31, &q); assert (gHost.poisoned && q.stoppedPoisoned && q.limit == 31 && m.queries.size () == 1);
   printf ("RootDevice: ufs-state reads, native-ufs-wb in Linux's order, already-on no-op, refusals, sticky flag, quarantine stop: ok\n");
+  printf ("RootDevice: native-ufs-qd: bQueueDepth 64 -> 31 data slots, 16 -> 15, per-LUN 8 -> 7, unread/refused/wrong answer keep the "
+          "pool, a malformed frame quarantines\n");
   printf ("  sample: NativeUfs: %s\n", line (s).c_str ());
   return 0;
 }

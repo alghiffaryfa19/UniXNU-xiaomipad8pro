@@ -37,8 +37,9 @@ struct Model {
   // commands in flight per slot, and the bitmap block on the medium.
   std::vector<uint32_t> medium = std::vector<uint32_t>(kPages, 0);
   std::map<uint64_t, uint32_t> cache;
-  struct Flight { bool on = false; uint64_t first = 0; uint32_t pages = 0, token = 0; } flight[DirectAdmission::kDepth];
+  struct Flight { bool on = false; uint64_t first = 0; uint32_t pages = 0, token = 0; } flight[DirectAdmission::kMaxDepth];
   std::vector<uint8_t> mediumBits = std::vector<uint8_t>(kBlock, 0);
+  bool deep = false;   // UniXNU-piano 2026-11-29 (ufs-slots): 31 stages, mostly 1-page writes, rare fences: up to 29 pending
   // The host.
   std::vector<uint8_t> live = std::vector<uint8_t>(kBlock, 0), dirty = std::vector<uint8_t>(8, 0), snapshot = std::vector<uint8_t>(kBlock, 0);
   persist::Overlay ov;
@@ -55,11 +56,15 @@ struct Model {
   std::vector<uint8_t> frozenBits;
   bool gate = false;
 
-  Model(bool batchOn, unsigned seed, unsigned limit) : batchMode(batchOn), rng(seed) {
+  Model(bool batchOn, unsigned seed, unsigned limit, unsigned stages = DirectAdmission::kDepth, unsigned reserve = 0)
+      : batchMode(batchOn), rng(seed) {
     ov.pages = kPages; ov.bitmap = live.data(); ov.active = true; ov.readOnly = false;
     if (batchOn) batch.configure(dirty.data(), 1, 0);
-    adm.configure(DirectAdmission::kDepth, true);
+    adm.configure(stages, true);
+    adm.setOpen(stages, reserve);
+    pipe.room = stages - 2;   // as NativeRamBlock's refreshOpen: two stages never hold a pending write
     pipe.limit = limit;
+    deep = stages > DirectAdmission::kDepth;
   }
   bool chance(unsigned n) { return n && rng() % n == 0; }
   uint32_t view(uint64_t page) const { auto it = cache.find(page); return it == cache.end() ? medium[page] : it->second; }
@@ -121,6 +126,7 @@ struct Model {
     Env env{*this};
     Store store{*this};
     DirectAdmission::Request request(first * kBlock, uint64_t(pages) * kBlock, true);
+    request.small = pages <= kStagePages;
     pendingToken = ++nextToken;
     env.lock();
     const int slot = adm.take(env, request);
@@ -170,6 +176,7 @@ struct Model {
   void read(uint64_t first, uint32_t pages) {
     Env env{*this};
     DirectAdmission::Request request(first * kBlock, uint64_t(pages) * kBlock, false);
+    request.small = pages <= kStagePages;
     env.lock();
     const int slot = adm.take(env, request);
     CHECK(slot >= 0);
@@ -221,7 +228,14 @@ struct Model {
       const unsigned kind = rng() % 100;
       const uint64_t first = rng() % kPages;
       auto span = [&](uint32_t most) { uint32_t n = 1 + rng() % most; return uint32_t(n > kPages - first ? kPages - first : n); };
-      if (kind < 62) write(first, span(kind < 30 ? 1 : kStagePages));
+      if (deep) {
+        if (kind < 80) write(first, 1);
+        else if (kind < 85) write(first, span(kStagePages));
+        else if (kind < 88) write(first, span(3 * kStagePages));
+        else if (kind < 99) read(first, span(4));
+        else fence();
+      }
+      else if (kind < 62) write(first, span(kind < 30 ? 1 : kStagePages));
       else if (kind < 70) write(first, span(3 * kStagePages));
       else if (kind < 92) read(first, span(2 * kStagePages));
       else fence();
@@ -255,6 +269,28 @@ void models()
         if (m.pipe.peak > peak) peak = m.pipe.peak;
         piped += m.piped; fallback += m.fallback; cuts += m.cuts; reads += m.reads; fences += m.fences;
       }
+  // UniXNU-piano 2026-11-29 (ufs-slots): data-store-depth=31 with the small-request reserve: up to 29 pending writes and their
+  // commands in flight, the same power cuts after every step.
+  unsigned deepPeak = 0;
+  for (unsigned batchOn = 0; batchOn < 2; ++batchOn)
+    for (const unsigned limit : {8U, 16U, 29U})
+      for (unsigned seed = 0; seed < 5; ++seed) {
+        Model m(batchOn, 9000 + 100 * limit + seed + 7 * batchOn, limit, DirectAdmission::kMaxDepth, 4);
+        if (seed == 1) m.failBegin = 9;
+        if (seed == 2) m.failEnd = 400;
+        if (seed == 3) m.failSync = 40;
+        m.run(4000, 4);
+        if (m.violations) fail("deep: a power cut left a bit over stale data or lost an acknowledged write");
+        if (!m.state.failed()) {
+          m.fence();
+          for (uint64_t p = 0; p < kPages; ++p) CHECK(m.medium[p] == m.acked[p] && (!m.acked[p] || (m.mediumBits[p >> 3] >> (p & 7) & 1)));
+        }
+        CHECK(m.pipe.peak <= limit && m.pipe.peak <= DirectAdmission::kMaxDepth - 2);
+        if (m.pipe.peak > deepPeak) deepPeak = m.pipe.peak;
+        piped += m.piped; cuts += m.cuts; reads += m.reads; fences += m.fences;
+      }
+  CHECK(deepPeak >= 24);
+  printf("31 stages: peak %u pending; ", deepPeak);
   // The pipeline off: nothing is ever pending.
   { Model m(true, 5, 0); m.run(3000, 2); CHECK(!m.piped && !m.violations && !m.pipe.issued); }
   // Negative controls.
