@@ -280,24 +280,29 @@ class Tier {
   }
 
   /* bytes rounded up to slabs, as up to maxSpans spans (each contiguous inside one run; region1 first, then region0, lowest
-   * first). Returns the span count, 0 when the tier cannot hold it whole (nothing taken: the caller uses XNU pages). A canary
+   * first; pool2First: region0's runs first, region1's second — RAM16G S3's "pool 2 first", the runs' order inside each pool is
+   * unchanged). Returns the span count, 0 when the tier cannot hold it whole (nothing taken: the caller uses XNU pages). A canary
    * hit on a slab about to be handed out first time quarantines it, closes pool 2 and refuses the request. */
-  unsigned alloc(uint64_t bytes, Span *out, unsigned maxSpans, uint64_t limit) {
+  unsigned alloc(uint64_t bytes, Span *out, unsigned maxSpans, uint64_t limit, bool pool2First = false) {
     if (!bytes || !out || !maxSpans || bytes > free_) { return 0; }
     const uint64_t need = slabBytes(bytes) / kSlab;
     unsigned n = 0; uint64_t got = 0;
-    for (unsigned r = 0; r < nRuns_ && got < need; r++) {
-      const Run run = runs_[r];
-      if (!ok_[r] || run.base >= limit || run.size > limit - run.base || (pool_[r] == 2 && !pool2Open_)) { continue; }
-      unsigned end = first_[r] + (unsigned)(runs_[r].size / kSlab);
-      for (unsigned k = first_[r]; k < end && got < need; ) {
-        if (isSet(k)) { k++; continue; }
-        unsigned j = k; while (j < end && !isSet(j) && got + (j - k) < need) { j++; }
-        if (n == maxSpans) { return 0; }
-        out[n].pa = runs_[r].base + (uint64_t)(k - first_[r]) * kSlab; out[n].bytes = (uint64_t)(j - k) * kSlab;
-        got += j - k; n++; k = j;
+    for (unsigned pass = 0; pass < 2 && got < need; pass++)
+      for (unsigned r = 0; r < nRuns_ && got < need; r++) {
+        /* Without pool2First pass 0 walks every run in the stored order and pass 1 none; with it pass 0 is pool 2's runs
+         * and pass 1 region1's. */
+        if (pool2First ? ((pass == 0) != (pool_[r] == 2)) : pass != 0) { continue; }
+        const Run run = runs_[r];
+        if (!ok_[r] || run.base >= limit || run.size > limit - run.base || (pool_[r] == 2 && !pool2Open_)) { continue; }
+        unsigned end = first_[r] + (unsigned)(runs_[r].size / kSlab);
+        for (unsigned k = first_[r]; k < end && got < need; ) {
+          if (isSet(k)) { k++; continue; }
+          unsigned j = k; while (j < end && !isSet(j) && got + (j - k) < need) { j++; }
+          if (n == maxSpans) { return 0; }
+          out[n].pa = runs_[r].base + (uint64_t)(k - first_[r]) * kSlab; out[n].bytes = (uint64_t)(j - k) * kSlab;
+          got += j - k; n++; k = j;
+        }
       }
-    }
     if (got < need) { return 0; }
     // Nothing is marked yet: check the canaries of first-use slabs, then take the spans.
     unsigned hits = 0;

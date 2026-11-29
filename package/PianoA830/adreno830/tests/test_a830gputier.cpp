@@ -128,7 +128,7 @@ static void testFragmentation(const Run (&runs)[3], uint64_t limit) {
 
 /* 5. Pool 2: the region0 GPU share of an S3 FD (stage 3, bank 0, use 1; S2-S3-GPU.md): the 518 MiB layout of the installed FD's
  * map (S4 run-1129-2107), all-or-nothing parsing next to region1, per-slab CPU test, canaries, region1-first allocation across
- * segments, the pool switch and quarantine. */
+ * segments, the pool-2-first order (alloc's pool2First), the pool switch and quarantine. */
 struct FakeSlabs {
   std::vector<uint64_t> tested, failTest;
   std::vector<std::pair<uint64_t, uint64_t>> words;   /* (pa, value) of every canary word written */
@@ -283,6 +283,26 @@ static void testPool2(const pianoxram::Run &a, const pianoxram::Run &b, const pi
     FakeSlabs f3; f3.failTest = {fdLow.base, fdLow.base + kSlab, fdLow.base + 2 * kSlab}; const SlabHooks h3 = f3.hooks();
     u.init(two, 2, limit, probe, &c2, nullptr, &h3);
     CHECK(u.runPassed(0) && !u.runPassed(1) && u.totalBytes() == 4 * MiB && !u.pool2Open() && u.badSlabs() == 3);
+  }
+  /* Pool 2 first (machdep.piano_gpu_tier_pool2=3, alloc's pool2First): the first allocation takes region0's lowest run, a size
+   * pool 2 holds only across segments continues into region1, a full pool 2 falls back to region1, and without the flag the
+   * order is today's (region1 first). */
+  {
+    FakeSlabs f5; const SlabHooks h5 = f5.hooks(); Ctx c5; Tier v;
+    v.init(r, count, limit, probe, &c5, nullptr, &h5);
+    Span p[9]{};
+    CHECK(v.alloc(2 * MiB, p, 9, limit, true) == 1 && p[0].pa == fdLow.base);
+    CHECK(v.release(p, 1) && v.pool2FreeBytes() == v.pool2TotalBytes());
+    CHECK(v.alloc(300 * MiB, p, 9, limit, true) == 3 && p[0].pa == fdLow.base && p[0].bytes == 6 * MiB &&
+          p[1].pa == fdKernel.base && p[1].bytes == 264 * MiB && p[2].pa == dxe1.base && p[2].bytes == 30 * MiB);
+    CHECK(v.release(p, 3));
+    const uint64_t rest = v.pool2FreeBytes();
+    CHECK(rest == pool2MiB * MiB && v.alloc(rest, p, 9, limit, true) == 8 && !v.pool2FreeBytes() &&
+          poolOf(p[0].pa) == 2 && poolOf(p[7].pa) == 2);
+    CHECK(v.alloc(2 * MiB, p + 8, 1, limit, true) == 1 && p[8].pa == a.base);   /* pool 2 full: region1 */
+    CHECK(v.release(p, 9));
+    CHECK(v.alloc(2 * MiB, p, 9, limit) == 1 && p[0].pa == a.base);             /* the default order is untouched */
+    CHECK(v.release(p, 1) && v.freeBytes() == v.totalBytes());
   }
   /* Churn across both pools: every slab comes back. */
   {

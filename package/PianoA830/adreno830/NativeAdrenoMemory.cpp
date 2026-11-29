@@ -541,6 +541,9 @@ struct GpuTier {
     a830tier::Tier slabs;
     a830tier::Run runs[a830tier::kMaxRuns];
     unsigned mode=0,active=0,count=0,stage=1;
+    /* machdep.piano_gpu_tier_pool2=3: allocateTier reads this per allocation (atomic; the sysctl writes it under the tier lock)
+     * and hands it to slabs.alloc as pool2First. */
+    unsigned pool2First=0;
     a830tier::LoadInfo info;
     uint64_t refusals=0,allocations=0;
     uint64_t requests[NativeAdrenoTierRequestCount]={};
@@ -579,6 +582,7 @@ a830tier::Parse NativeAdrenoMemory::configureTier(unsigned mode,const uint8_t *p
     TierLocked locked(tierLock);
     __atomic_store_n(&gpuTier.active,0u,__ATOMIC_RELEASE);
     gpuTier.mode=mode;
+    __atomic_store_n(&gpuTier.pool2First,0u,__ATOMIC_RELEASE);
     gpuTier.slabs=Tier();
     gpuTier.refusals=gpuTier.allocations=0;
     for(auto &count:gpuTier.requests)__atomic_store_n(&count,0ull,__ATOMIC_RELAXED);
@@ -612,7 +616,7 @@ void NativeAdrenoMemory::qualifyTier(unsigned bits,bool wc,bool cached_coherent,
 NativeAdrenoTierStats NativeAdrenoMemory::tierStats()
 {
 #ifndef ADRENO830_HOST_TEST
-    if (!__atomic_load_n(&tierLock,__ATOMIC_ACQUIRE)) return {"off",0,0,0,0,0,0,0,0,0,{},1,0,0,0,0,0,nullptr,0,0,0,0,0,0};
+    if (!__atomic_load_n(&tierLock,__ATOMIC_ACQUIRE)) return {"off",0,0,0,0,0,0,0,0,0,{},1,0,0,0,0,0,nullptr,0,0,0,0,0,0,0};
 #endif
     TierLocked locked(tierLock);
     unsigned passed=0,pass_mask=0;
@@ -628,7 +632,7 @@ NativeAdrenoTierStats NativeAdrenoMemory::tierStats()
         t.totalBytes()-free,gpuTier.refusals,gpuTier.allocations,{},
         gpuTier.stage,t.pool2Runs(),t.pool2Open(),gpuTier.info.pool2Records,gpuTier.info.pool2StageSkipped,
         gpuTier.info.pool2Refused,gpuTier.info.pool2Why,t.pool2TotalBytes(),t.pool2FreeBytes(),t.badSlabs(),t.canaryHits(),
-        t.virginSlabs(),t.scans()};
+        t.virginSlabs(),t.scans(),__atomic_load_n(&gpuTier.pool2First,__ATOMIC_RELAXED)};
     for(unsigned i=0;i<NativeAdrenoTierRequestCount;++i)
         stats.requests[i]=__atomic_load_n(&gpuTier.requests[i],__ATOMIC_RELAXED);
     return stats;
@@ -643,8 +647,16 @@ int NativeAdrenoMemory::tierPool2(int op)
     if (!__atomic_load_n(&gpuTier.active,__ATOMIC_ACQUIRE) || !gpuTier.slabs.pool2Runs()) return -1;
     switch (op) {
     case 0: return gpuTier.slabs.setPool2Open(false)?0:-1;
-    case 1: return gpuTier.slabs.setPool2Open(true)?0:-1;
+    case 1:
+        if (!gpuTier.slabs.setPool2Open(true)) return -1;
+        __atomic_store_n(&gpuTier.pool2First,0u,__ATOMIC_RELEASE);   /* 1 is today's order: region1 first */
+        return 0;
     case 2: return int(gpuTier.slabs.scanCanaries());
+    case 3:
+        /* Pool 2 first: a closed pool 2 is opened (refused after a canary hit); the order alone changes nothing else. */
+        if (!gpuTier.slabs.pool2Open() && !gpuTier.slabs.setPool2Open(true)) return -1;
+        __atomic_store_n(&gpuTier.pool2First,1u,__ATOMIC_RELEASE);
+        return 0;
     default: return -1;
     }
 }
@@ -669,7 +681,8 @@ IOReturn NativeAdrenoMemory::allocateTier(size_t bytes,unsigned bits)
         return kIOReturnBadArgument;
     a830tier::Span pieces[TierMaxSpans];
     TierLocked locked(tierLock);
-    const unsigned count=gpuTier.slabs.alloc(bytes,pieces,TierMaxSpans,UINT64_C(1)<<bits);
+    const unsigned count=gpuTier.slabs.alloc(bytes,pieces,TierMaxSpans,UINT64_C(1)<<bits,
+        __atomic_load_n(&gpuTier.pool2First,__ATOMIC_ACQUIRE)!=0);
     if (count) {
         spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,count);
         if (spans_) {
