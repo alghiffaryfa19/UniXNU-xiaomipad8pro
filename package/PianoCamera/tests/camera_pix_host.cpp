@@ -114,6 +114,52 @@ static void streamParts()
   c = Controls{};
   for (unsigned i = 0; i < 200; ++i) whiteBalance(extreme, c);
   assert(c.redGain == 4 * kGainUnity && c.blueGain == 4 * kGainUnity);                   // bounded at 4x
+
+  // ---- white balance from the near-neutral samples (piano-camera-awb-neutral): a correctly balanced scene whose left 60 % is a
+  // red object. Grey-world pulls red down and blue up; the neutral rule sees the grey part alone and changes nothing.
+  const auto split = [&](uint8_t U, uint8_t V) {
+    fill(118, 128, 128);
+    for (unsigned r = 0; r < h / 2; ++r)
+      for (unsigned x = 0; x < w * 6 / 10; x += 2) {
+        uv[r * w + x] = U;
+        uv[r * w + x + 1] = V;
+      }
+  };
+  split(108, 176);
+  meter(y, uv, w, w, h, lin, m);
+  assert(m.rgbSamples == m.samples && m.neutralSamples > m.samples * 35 / 100 && m.neutralSamples < m.samples * 45 / 100);
+  assert(m.nr == m.ng && m.ng == m.nb && m.r > m.g);
+  c = Controls{};
+  assert(whiteBalance(m, c) && c.redGain < kGainUnity);                                  // the old rule: a cast is introduced
+  c = Controls{};
+  assert(!whiteBalance(m, c, true) && c.redGain == kGainUnity && c.blueGain == kGainUnity);
+  // A real cast over the whole frame (grey reads warm, nothing qualifies as neutral): the whole frame is used, as before.
+  fill(118, 100, 160);
+  meter(y, uv, w, w, h, lin, m);
+  assert(m.neutralSamples == 0);
+  Controls a, b;
+  assert(whiteBalance(m, a) && whiteBalance(m, b, true) && a.redGain == b.redGain && a.blueGain == b.blueGain);
+  // A slight cast on the grey part beside the red object: the neutral rule corrects the grey (red down a little), not the object.
+  split(108, 176);
+  for (unsigned r = 0; r < h / 2; ++r)
+    for (unsigned x = w * 6 / 10; x < w; x += 2) {
+      uv[r * w + x] = 124;
+      uv[r * w + x + 1] = 131;
+    }
+  meter(y, uv, w, w, h, lin, m);
+  assert(m.neutralSamples > m.samples * 35 / 100 && m.nr > m.ng && m.nb < m.ng);
+  a = b = Controls{};
+  assert(whiteBalance(m, a) && whiteBalance(m, b, true) && b.redGain < kGainUnity && b.redGain > a.redGain && b.blueGain > kGainUnity);
+  // Too few neutral samples (a twentieth of the frame): the whole frame again.
+  fill(118, 108, 176);
+  for (unsigned r = 0; r < h / 2; ++r)
+    for (unsigned x = 0; x < w / 20; x += 2) {
+      uv[r * w + x] = 128;
+      uv[r * w + x + 1] = 128;
+    }
+  meter(y, uv, w, w, h, lin, m);
+  a = b = Controls{};
+  assert(m.neutralSamples * 8 < m.rgbSamples && whiteBalance(m, a) && whiteBalance(m, b, true) && a.redGain == b.redGain);
 }
 
 int main()

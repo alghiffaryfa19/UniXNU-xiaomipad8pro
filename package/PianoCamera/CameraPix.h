@@ -414,6 +414,10 @@ struct Meter {
   uint32_t brightPermille = 0; // samples with Y >= 250
   uint64_t r = 0, g = 0, b = 0;   // linear sums over mid-tone samples
   uint32_t rgbSamples = 0;
+  // The same over the mid-tone samples that are already nearly grey (|Cb| + |Cr| at most a sixth of Y): what a white or grey
+  // surface looks like once the gains are close, without the scene's coloured objects.
+  uint64_t nr = 0, ng = 0, nb = 0;
+  uint32_t neutralSamples = 0;
 };
 
 // The inverse of the tone curve: 8-bit encoded value -> linear 10-bit (0..1023).
@@ -461,6 +465,12 @@ inline void meter(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t
         m.g += lin.of[G];
         m.b += lin.of[B];
         ++m.rgbSamples;
+        if (((U < 0 ? -U : U) + (V < 0 ? -V : V)) * 6 <= Y) {
+          m.nr += lin.of[R];
+          m.ng += lin.of[G];
+          m.nb += lin.of[B];
+          ++m.neutralSamples;
+        }
       }
     }
   if (!m.samples) return;
@@ -476,12 +486,17 @@ inline void meter(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t
 
 // Grey-world white balance: move each gain 40 % of the way to the measured correction (the port's pow(ratio, 0.4), linearised and
 // bounded to +-25 % a step), within 0.5x..4x. A 2 % dead band. True when a gain changed.
-inline bool whiteBalance(const Meter &m, Controls &c)
+// `neutral` (piano-camera-awb-neutral): when at least an eighth of the mid-tone samples are nearly grey, only they are balanced
+// (a large coloured object then no longer pulls the gains); otherwise the whole frame, as before, which brings a strong cast
+// close enough for the grey samples to qualify.
+inline bool whiteBalance(const Meter &m, Controls &c, bool neutral = false)
 {
   if (m.rgbSamples <= 200 || !m.r || !m.b || !m.g) return false;
+  const bool grey = neutral && m.neutralSamples > 100 && m.neutralSamples * 8 >= m.rgbSamples && m.nr && m.ng && m.nb;
+  const uint64_t green = grey ? m.ng : m.g;
   bool changed = false;
   const auto step = [&](uint64_t channel, uint32_t &gain) {
-    uint64_t ratio = m.g * 1024 / channel;                  // Q10: what the gain should be multiplied by
+    uint64_t ratio = green * 1024 / channel;                // Q10: what the gain should be multiplied by
     if (ratio > 1003 && ratio < 1045) return;               // within 2 %
     ratio = ratio > 1280 ? 1280 : ratio < 800 ? 800 : ratio;
     const int64_t next = int64_t(gain) + int64_t(gain) * (int64_t(ratio) - 1024) * 2 / (5 * 1024);
@@ -489,8 +504,8 @@ inline bool whiteBalance(const Meter &m, Controls &c)
     changed = changed || bounded != gain;
     gain = bounded;
   };
-  step(m.r, c.redGain);
-  step(m.b, c.blueGain);
+  step(grey ? m.nr : m.r, c.redGain);
+  step(grey ? m.nb : m.b, c.blueGain);
   return changed;
 }
 

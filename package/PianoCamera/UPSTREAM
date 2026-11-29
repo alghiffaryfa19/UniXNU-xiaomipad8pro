@@ -73,5 +73,10 @@ Specifications only (no code, comment or table copied; facts in CameraHw.h with 
     (8469fde210d029a08797eb6d38d8cd3060b8c9a8f00fe17f59f86fa738855ce2; author bluseliu50, with the port's modifications): the
     routing (rear csiphy1/csid0/tfe0, front csiphy4/csid1/tfe1), the two camera matrices and the tone-curve contrast (values
     copied), and the method of metering exposure and grey-world white balance on a sparse sample of the NV12 output (re-written
-    in integer arithmetic for the kernel, CameraPix.h meter/whiteBalance).
+    in integer arithmetic for the kernel, CameraPix.h meter/whiteBalance); and its contrast autofocus (af_sharpness, af_scan,
+    af_feed, af_peak and their constants: the method, re-written in integer arithmetic as CameraAf.h, with the sharpness
+    normalised by the squared mean luma, the climb's last step shortened to the end of the range, and a new search also when
+    the locked sharpness rises).
+  the same kernel's drivers/media/i2c/dw9768.c (its GT9764 branch; GPL-2.0), as a specification for Gt9764.h: the four init
+    bytes, the 16-bit position write at 0x03, the rail order and waits, the park in steps of 16.
 Not read and not used for anything: any Qualcomm or Xiaomi binary, any Apple binary.

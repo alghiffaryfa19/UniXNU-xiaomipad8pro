@@ -215,6 +215,10 @@ struct Board {
   uint32_t pixTint[2] = {1024, 1024};   // the scene's red and blue relative to green (Q10) as the sensor sees it
   std::vector<uint32_t> pixTargets;     // the Y address (>> 8) of every frame written
   uint8_t pixLast[3] = {};              // the last frame's Y, Cb, Cr
+  // The rear lens for autofocus: with pixLensPeak >= 0 the luma carries a 4-pixel texture whose amplitude falls off with the
+  // distance of the actuator's code from it (none within 25 ms of a move: the lens is travelling).
+  int pixLensPeak = -1;
+  unsigned pixLensWidth = 90, pixLensAmp = 60, pixLastAmp = 0;
   uint64_t memPa = 0x880000000ull, tablePa = 0x8f0000000ull;
   std::vector<uint8_t> mem;
   std::vector<uint64_t> tableMem;
@@ -844,6 +848,21 @@ struct Board {
       bytes -= n;
     }
   }
+  void dmaFill4(uint64_t bus, uint64_t bytes, uint8_t high, uint8_t low)
+  {
+    while (bytes) {
+      const uint64_t page = bus & ~0xfffull, n = std::min<uint64_t>(bytes, page + 4096 - bus);
+      const uint64_t pa = smmuTranslate(page);
+      if (!pa || pa < memPa || pa + 4096 > memPa + mem.size()) {
+        ++smmuFaults;
+        if (pa) violations.push_back("a write master store outside the frame buffer");
+      } else {
+        for (uint64_t i = 0; i < n; ++i) mem[pa - memPa + (bus & 0xfff) + i] = ((bus + i) & 3) < 2 ? high : low;
+      }
+      bus += n;
+      bytes -= n;
+    }
+  }
   static uint8_t pixEncode(uint64_t linear)   // the tone curve the plan loads (the port's contrast), 10 bits in, 8 out
   {
     const uint32_t l = uint32_t(std::min<uint64_t>(linear, 1023)), seg = std::min(l / 16, 63u);
@@ -887,7 +906,15 @@ struct Board {
     pixLast[2] = uint8_t(std::clamp(128 + (512 * R - 429 * G - 83 * B) / 1024, 0, 255));
     cachedPage = ~0ull;
     (void)width;
-    dmaFill(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, pixLast[0], pixLast[0]);
+    pixLastAmp = 0;
+    if (rear && pixLensPeak >= 0 && (focusWriteAt.empty() || now - focusWriteAt.back() >= 25000)) {
+      const int64_t d = int64_t(focusDac) - pixLensPeak, w2 = int64_t(pixLensWidth) * pixLensWidth;
+      pixLastAmp = unsigned(std::min<int64_t>({int64_t(pixLensAmp) * w2 / (w2 + d * d), Y, 255 - Y}));
+    }
+    if (pixLastAmp)
+      dmaFill4(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, uint8_t(Y + pixLastAmp), uint8_t(Y - pixLastAmp));
+    else
+      dmaFill(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, pixLast[0], pixLast[0]);
     dmaFill(uint64_t(pixArmedC) << 8, uint64_t(stride) * (height / 2), pixLast[1], pixLast[2]);
     pixTargets.push_back(pixArmedY);
     r[c + pix::kCsidIppStatus] |= pix::kIppEof;
@@ -3109,6 +3136,132 @@ static void testPixStream()
   }
 }
 
+// Continuous autofocus on the pixel path (piano-camera-af): the actuator's init and rails as on the RAW path, the first search
+// after exposure has settled, a lock at the lens model's in-focus code, exposure held during the search, no lens write while the
+// scene is static, a new search when the scene's distance changes, the lens parked in steps at the end. Off: no actuator traffic.
+static void testPixAf()
+{
+  StreamOptions opt = pixOptions();
+  opt.af = opt.awbNeutral = true;
+  {
+    L3Rig r;
+    r.ops.reserveDma();
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.ops.liveLimit = 420;
+    unsigned frames = 0, lockFrame = 0, writesAtLock = 0, writesBeforeChange = 0, relockFrame = 0;
+    uint32_t eAtSearch = 0, gAtSearch = 0;
+    bool exposureMoved = false;
+    r.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &res) {
+      ++frames;
+      // (the frame is published before the search sees it: the lock's own frame still shows the search's exposure)
+      const bool locked = r.ops.logIndex("af lock sensor=1 scan=1 ") >= 0;
+      const bool searching = r.ops.logIndex("af sample sensor=1 scan=1 n=1 ") >= 0 && !locked;
+      if (searching && !eAtSearch) {
+        eAtSearch = res.exposure;
+        gAtSearch = res.gain;
+      }
+      if (searching && (res.exposure != eAtSearch || res.gain != gAtSearch)) {
+        if (!exposureMoved) std::printf("  af: exposure moved in the search at frame %u: e %u -> %u g %u -> %u\n", frames, eAtSearch, res.exposure, gAtSearch, res.gain);
+        exposureMoved = true;
+      }
+      if (!lockFrame && locked) {
+        lockFrame = frames;
+        writesAtLock = unsigned(r.b.focusWrites.size());
+      }
+      if (frames == 250) {
+        writesBeforeChange = unsigned(r.b.focusWrites.size());
+        r.b.pixLensPeak = 800;   // the scene is now in focus at another code
+      }
+      if (!relockFrame && r.ops.logIndex("af lock sensor=1 scan=2 ") >= 0) relockFrame = frames;
+    };
+    const StreamResult res = r.run(Sensor::rear, opt);
+    for (auto &v : r.b.violations) std::printf("  violation: %s\n", v.c_str());
+    CHECK(res.ok && res.pix && res.cleanOff && res.bufferFreed && r.b.violations.empty() && r.b.smmuFaults == 0);
+    CHECK(r.ops.pixFrames == 420 && res.pixNoSlot == 0 && res.pixUnarmed == 0 && r.b.pixFramesDropped == 0);
+    // The first search: not before frame 15, locked within 2.2 s of its start, within a quarter step of the model's peak.
+    CHECK(lockFrame >= 15 + 10 && lockFrame <= 15 + 12 + 66);
+    CHECK(r.ops.logIndex("af: continuous autofocus on sensor=1") >= 0 && r.ops.logIndex("af stopped sensor=1 state=locked scans=2 locks=2 relocks=1") >= 0);
+    CHECK(!exposureMoved && eAtSearch != 0);
+    // Static between the lock and the change: not one actuator write.
+    CHECK(writesAtLock > 5 && writesBeforeChange == writesAtLock);
+    // The change at frame 250: 20 frames of lost sharpness, then the second search and its lock at the new peak.
+    CHECK(relockFrame > 250 + 20 && relockFrame <= 250 + 20 + 80);
+    CHECK(res.afScans == 2 && res.afLocks == 2 && res.afRelocks == 1 && res.afDac >= 800 - 20 && res.afDac <= 800 + 20);
+    if (!(res.afDac >= 780 && res.afDac <= 820)) std::printf("  af: lock dac %u sharp %u lock frame %u relock frame %u\n", res.afDac, res.afSharp, lockFrame, relockFrame);
+    // The actuator's own sequence: the four init bytes, the first DAC 0, then moves; at the end parked to 0 in steps of at most 16.
+    const std::vector<std::vector<uint8_t>> init = {{0x02, 0}, {0x02, 2}, {0x06, 0x40}, {0x07, 0x73}, {0x03, 0, 0}};
+    CHECK(r.b.focusWrites.size() > init.size() && std::equal(init.begin(), init.end(), r.b.focusWrites.begin()));
+    CHECK(r.b.focusDac == 0);
+    unsigned last = 0, parkFrom = 0;
+    for (size_t i = r.b.focusWrites.size(); i-- > init.size();) {   // the tail that only descends is the park
+      const unsigned code = unsigned(r.b.focusWrites[i][1]) * 256 + r.b.focusWrites[i][2];
+      if (code < last) break;
+      CHECK(code - last <= 16);
+      last = code;
+      parkFrom = code;
+    }
+    CHECK(parkFrom >= 780 && parkFrom <= 820);
+    // White balance and exposure still work around the searches.
+    CHECK(res.aeCount >= 10 && res.aeVerdict != AeVerdict::failed);
+    // The administrator's control on this path: a DAC code holds the lens (no search), `scan` hands it back.
+    L3Rig m;
+    m.ops.reserveDma();
+    m.b.scene[0] = 20;
+    m.b.pixLensPeak = 420;
+    m.ops.liveLimit = 260;
+    unsigned n = 0;
+    m.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &) {
+      ++n;
+      if (n == 5) m.ops.focusRequest = 900;
+      if (n == 120) {
+        CHECK(m.b.focusDac == 900 && m.ops.logIndex("af sample") < 0);
+        m.ops.focusRequest = kPianoCameraFocusScan;
+      }
+    };
+    const StreamResult held = m.run(Sensor::rear, opt);
+    CHECK(held.ok && held.cleanOff && m.b.violations.empty() && held.afLocks == 1 && held.afDac >= 400 && held.afDac <= 440);
+    CHECK(m.ops.logIndex("af: held at the requested dac=900") >= 0 && m.ops.logIndex("af: a new search was requested") >= 0);
+  }
+  // The front camera has no actuator; af without the pixel path, and the pixel path without af: no actuator traffic at all.
+  {
+    L3Rig r;
+    r.ops.reserveDma();
+    r.b.scene[1] = 3;
+    r.ops.liveLimit = 40;
+    const StreamResult front = r.run(Sensor::front, opt);
+    CHECK(front.ok && front.cleanOff && r.b.focusTraffic == 0 && front.afScans == 0 && r.ops.logIndex("af:") < 0);
+    L3Rig off;
+    off.ops.reserveDma();
+    off.b.scene[0] = 20;
+    off.b.pixLensPeak = 420;
+    off.ops.liveLimit = 40;
+    const StreamResult plain = off.run(Sensor::rear, pixOptions());
+    CHECK(plain.ok && plain.cleanOff && off.b.focusTraffic == 0 && plain.afScans == 0 && off.ops.logIndex("af") < 0);
+    L3Rig raw;
+    raw.ops.reserveDma();
+    raw.ops.liveLimit = 6;
+    StreamOptions rawOpt;
+    rawOpt.live = rawOpt.af = true;
+    rawOpt.pattern = false;
+    const StreamResult rawRes = raw.run(Sensor::rear, rawOpt);
+    CHECK(rawRes.ok && !rawRes.pix && rawRes.cleanOff && raw.b.focusTraffic == 0);
+  }
+  // The actuator fails (no acknowledge; a move that times out): the picture continues, autofocus is off for the stream.
+  for (auto fault : {Board::FocusFault::nack, Board::FocusFault::moveTimeout}) {
+    L3Rig r;
+    r.ops.reserveDma();
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.b.focusFault = fault;
+    r.ops.liveLimit = 90;
+    const StreamResult res = r.run(Sensor::rear, opt);
+    for (auto &v : r.b.violations) std::printf("  violation (af fault): %s\n", v.c_str());
+    CHECK(res.ok && res.cleanOff && res.bufferFreed && r.ops.pixFrames == 90 && r.b.violations.empty() && r.b.smmuFaults == 0);
+    CHECK(res.afLocks == 0 && r.ops.logIndex("af: off for this stream") >= 0 && res.pixNoSlot == 0);
+  }
+}
+
 // pix asked for but not applicable (a bounded probe, the colour bars), or not asked for: the RAW path, word for word.
 static void testPixNotApplied()
 {
@@ -3270,6 +3423,7 @@ int main()
 {
   if (std::getenv("PIANO_CAMERA_HOST_PIX_ONLY")) {   // the pixel path's stream tests alone (a quick loop while working on it)
     testPixStream();
+    testPixAf();
     testPixNotApplied();
     testPixFallback();
     std::printf(failures ? "camera_host (pix only): %d check(s) FAILED\n" : "camera_host (pix only): all checks passed\n", failures);
@@ -3307,6 +3461,7 @@ int main()
   testReservedLiveDma();
   testLiveDmaFence();
   testPixStream();
+  testPixAf();
   testPixNotApplied();
   testPixFallback();
   testPlan();
