@@ -228,6 +228,7 @@ collapsed, votes dropped; on = nothing until the next session.
 | `piano-video-enc-kbps=K` | 2000 | E1 variable bitrate in kbit/s (100–40000) |
 | `piano-video-mmcx-floor=VLVL` | 0x140 | the MMCX vote is never below this and never lowered under it (NOM_L1: the boot display's need, §12.1); 0 only once a native display votes its own |
 | later: `piano-video-codecs=MASK`, `piano-video-direct` | 3 (H.264, HEVC), 0 | which codecs `decs` offers (4 = VP9); decode into IOSurfaces |
+| `piano-video-vt-park=MS` (live `machdep.piano_video_vt_park`) | 500 (code default since combined13; 0 = off) | a started VideoToolbox decoder idle for MS ms is parked (its worker stops, the native lease goes back) when the same client creates another decoder, instead of that decoder being refused; the ESP carries no argument for it. State: `machdep.piano_video_vt_state` |
 
 ### 7. Kernel collection
 
