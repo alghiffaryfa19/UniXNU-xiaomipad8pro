@@ -4,7 +4,14 @@
 //               window; the SMMU stream scan), the decoders (RCG and DFS rates, FIFO geometry, serial clock), the clock plan for
 //               115200 and 3.2 Mbit/s on both QUP generations, the UART set-up plan, FIFO word packing and the RX status decode
 //   HciH4.h     the encoder and the byte-stream decoder (split packets, IBS bytes between packets, resynchronisation, oversized);
-//               the LE event mask patcher (bluetoothd's own command order, split at every offset, look-alike ACL payload, switch)
+//               the LE event mask patcher (bluetoothd's own command order, split at every offset, look-alike ACL payload, switch);
+//               the audio counters (the tablet's buffer reply, ACL credits per link, legacy/enhanced synchronous set-up, SCO);
+//               the coalesced SCO rx splitter (bt-sco-split: 2 x rx-len -> two rx-len packets, flags copied, in order, split at
+//               every offset; rx-len and any other length unchanged; the switch off the identity)
+//               the synchronous packet-type override (piano-bt-scotypes: in place, split at every offset, look-alike ACL)
+//               the enhanced set-up filter (piano-bt-esco-hci: identity when off, conversion and answer mapping split anywhere)
+//               the wideband lane's detection (piano-bt-wbs: H2 framing facts, the wire bytes never depend on the switch,
+//               CVSD untouched, mSBC transparent preserved with the host's T2 parameters, H2-framed 120 -> 2 x 60 split)
 //   QcaCodec.h  the commands' bytes, the reply parsers, the file names, the NVM tag patcher and its bounds, the download plan, and
 //               the whole set-up sequence against a simulated controller, with faults (no answer at the new speed, a missing board
 //               NVM, no NVM at all, a hardware error during the download, a failing reset, a malformed version, a stop request)
@@ -14,6 +21,7 @@
 #include "HciH4.h"
 #include "QcaCodec.h"
 #include "QcaSim.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -715,6 +723,7 @@ static SetupIo simIo(Sim &s)
     return 0;
   };
   io.sleepMs = [](void *c, unsigned) { ++static_cast<Sim *>(c)->sleeps; };
+  io.nowUs = [](void *) -> uint64_t { return 0; };
   io.fwSize = [](void *c, const char *name, uint32_t *bytes) {
     auto &f = static_cast<Sim *>(c)->files;
     auto it = f.find(name);
@@ -730,6 +739,32 @@ static SetupIo simIo(Sim &s)
     return 0;
   };
   return io;
+}
+
+static void testSetupReplyDeadline()
+{
+  struct Clock {
+    uint64_t us = 0;
+    std::vector<unsigned> waits;
+  } clock;
+  SetupIo io;
+  io.ctx = &clock;
+  io.nowUs = [](void *c) { return static_cast<Clock *>(c)->us; };
+  io.event = [](void *c, uint8_t *ev, size_t cap, unsigned timeoutMs) {
+    auto &sim = *static_cast<Clock *>(c);
+    sim.waits.push_back(timeoutMs);
+    sim.us += (timeoutMs < 4 ? timeoutMs : 4) * 1000;
+    const uint8_t unrelated[] = {kEvCommandComplete, 4, 1, 0x01, 0x10, 0};
+    if (cap < sizeof unrelated) return -1;
+    memcpy(ev, unrelated, sizeof unrelated);
+    return int(sizeof unrelated);
+  };
+  const SetupOptions o;
+  SetupResult result;
+  detail::Setup setup{io, o, result, {}, {}};
+  CommandComplete complete;
+  CHECK(setup.waitFor(kOpReset, complete, 10) == kSetupTimeout);
+  CHECK(clock.us == 10000 && (clock.waits == std::vector<unsigned>{10, 6, 2}) && result.unmatched == 3);
 }
 
 static void testSetup()
@@ -781,6 +816,77 @@ static void testSetup()
     CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
     CHECK(r.nvmFallback && !strcmp(r.nvm, "gngbtnv20.bin") && s.periFrames == 0);
     CHECK(r.nvmInfo.hciAfter == 0x83 && r.addressIsNvmDefault && !r.addressSet);
+  }
+  // piano-bt-nvm-bid: the board NVM when the controller reports board id 0 (the piano unit does; it is board 0x2e).
+  CHECK(nvmBoardFor(0, 0x2e) == 0x2e && nvmBoardFor(0xffff, 0x2e) == 0x2e && nvmBoardFor(0x24, 0x2e) == 0x24);
+  CHECK(nvmBoardFor(0, 0) == 0 && nvmBoardFor(0, 0xffff) == 0 && nvmBoardFor(0xffff, 0) == 0);
+  CHECK(fnv1a32(nullptr, 0) == 0x811c9dc5u && fnv1a32(reinterpret_cast<const uint8_t *>("a"), 1) == 0xe40c292cu);
+  {
+    Sim s;   // board id 0 + override 0x2e: the board's file
+    stock(s);
+    s.boardId = 0;
+    SetupOptions o;
+    o.nvmBoardOverride = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk && r.boardIdRead && r.boardId == 0);
+    CHECK(!strcmp(r.nvm, "gngbtnv20.b2e") && r.nvmOverride && !r.nvmOverrideMissing && !r.nvmFallback && r.nvmBoard == 0x2e);
+    CHECK(r.nvmBoardAsked == 0x2e && r.nvmBytes == s.files["gngbtnv20.b2e"].size());
+    CHECK(r.nvmHash == fnv1a32(s.files["gngbtnv20.b2e"].data(), s.files["gngbtnv20.b2e"].size()));
+    CHECK(s.received[Sim::kNvm].size() == s.files["gngbtnv20.b2e"].size());
+  }
+  {
+    Sim s;   // board id 0xffff + override 0x2e: the same
+    stock(s);
+    s.boardId = 0xffff;
+    SetupOptions o;
+    o.nvmBoardOverride = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk && !strcmp(r.nvm, "gngbtnv20.b2e") && r.nvmOverride);
+  }
+  {
+    Sim s;   // board id 0, override 0 (piano-bt-nvm-bid=0): the generic .bin, as before
+    stock(s);
+    s.boardId = 0;
+    s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.bin"].size());
+    SetupOptions o;
+    o.nvmBoardOverride = 0;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk && !strcmp(r.nvm, "gngbtnv20.bin"));
+    CHECK(!r.nvmOverride && !r.nvmOverrideMissing && !r.nvmFallback && r.nvmBoard == 0);
+    CHECK(r.nvmBytes == s.files["gngbtnv20.bin"].size() && s.received[Sim::kNvm].size() == s.files["gngbtnv20.bin"].size());
+  }
+  {
+    Sim s;   // board id 0, override 0x2e, but no b2e on the partition: .bin, flagged
+    stock(s);
+    s.boardId = 0;
+    s.files.erase("gngbtnv20.b2e");
+    s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.bin"].size());
+    SetupOptions o;
+    o.nvmBoardOverride = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk && !strcmp(r.nvm, "gngbtnv20.bin"));
+    CHECK(r.nvmOverride && r.nvmOverrideMissing && r.nvmFallback && r.nvmBoard == 0 && r.nvmBoardAsked == 0x2e);
+  }
+  {
+    Sim s;   // a real nonzero board id: never overridden
+    stock(s);
+    s.boardId = 0x24;
+    s.files["gngbtnv20.b24"] = s.files["gngbtnv20.bin"];
+    s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.b24"].size());
+    SetupOptions o;
+    o.nvmBoardOverride = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk && r.boardId == 0x24 && !strcmp(r.nvm, "gngbtnv20.b24"));
+    CHECK(!r.nvmOverride && !r.nvmOverrideMissing && !r.nvmFallback && r.nvmBoard == 0x24);
+  }
+  {
+    Sim s;   // the board id cannot be read (0) + override: the board's file
+    stock(s);
+    s.noBoardId = true;
+    SetupOptions o;
+    o.nvmBoardOverride = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk && !r.boardIdRead && !strcmp(r.nvm, "gngbtnv20.b2e") && r.nvmOverride);
   }
   {
     Sim s;   // no NVM at all
@@ -985,6 +1091,717 @@ static void testRadioRssi()
     r.onEvent(shortRssi, sizeof shortRssi);
     CHECK(r.stats().malformed == 1);
   }
+  {
+    // bt-classic2: the controller's answers to Inquiry and Create Connection (the 11-22 trace: Inquiry status 0, 121 times).
+    RadioRssi r;
+    CHECK(r.stats().inquiryStatus == 0xff && r.stats().pageStatus == 0xff && r.stats().connectStatus == 0xff);
+    const uint8_t inquiryOk[] = {0x0f, 4, 0x00, 1, 0x01, 0x04};
+    const uint8_t inquiryBusy[] = {0x0f, 4, 0x0c, 1, 0x01, 0x04};   // Command Disallowed
+    const uint8_t pageOk[] = {0x0f, 4, 0x00, 1, 0x05, 0x04};
+    const uint8_t other[] = {0x0f, 4, 0x00, 1, 0x19, 0x04};   // Remote Name Request: not counted
+    r.onEvent(inquiryOk, sizeof inquiryOk);
+    r.onEvent(inquiryBusy, sizeof inquiryBusy);
+    r.onEvent(pageOk, sizeof pageOk);
+    r.onEvent(other, sizeof other);
+    // Connection Complete: status, handle, address, link type, encryption.
+    const uint8_t pageTimeout[] = {0x03, 11, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0};
+    const uint8_t aclUp[] = {0x03, 11, 0x00, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0x01, 0};
+    const uint8_t scoUp[] = {0x03, 11, 0x00, 0x02, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0};   // SCO: not a page result
+    const uint8_t request[] = {0x04, 10, 0, 0, 0, 0, 0, 0, 0xc0, 0x05, 0x00, 0x01};
+    r.onEvent(pageTimeout, sizeof pageTimeout);
+    r.onEvent(pageTimeout, sizeof pageTimeout);
+    r.onEvent(aclUp, sizeof aclUp);
+    r.onEvent(scoUp, sizeof scoUp);
+    r.onEvent(request, sizeof request);
+    const auto &s = r.stats();
+    CHECK(s.inquiryStarts == 2 && s.inquiryRejects == 1 && s.inquiryStatus == 0x0c);
+    CHECK(s.pages == 1 && s.pageRejects == 0 && s.pageStatus == 0x00);
+    CHECK(s.connectFails == 2 && s.connected == 1 && s.connectStatus == 0x00 && s.connectRequests == 1);
+    CHECK(s.malformed == 0 && s.inquiries == 0 && s.leReports == 0 && s.classicResults == 0);
+    const uint8_t shortComplete[] = {0x03, 3, 0x04, 0, 0};
+    r.onEvent(shortComplete, sizeof shortComplete);
+    CHECK(r.stats().malformed == 1 && r.stats().connectFails == 2);
+  }
+}
+
+// bt-audio1: the audio counters against the 11-22 controller's real init replies and a synthetic A2DP stream and eSCO call.
+static std::vector<uint8_t> hciEvent(uint8_t code, std::vector<uint8_t> p)
+{
+  p.insert(p.begin(), {code, uint8_t(p.size())});
+  return p;
+}
+static std::vector<uint8_t> hciCommand(uint16_t opcode, std::vector<uint8_t> p)
+{
+  p.insert(p.begin(), {uint8_t(opcode), uint8_t(opcode >> 8), uint8_t(p.size())});
+  return p;
+}
+static std::vector<uint8_t> hciAcl(uint16_t handle, size_t len)
+{
+  std::vector<uint8_t> p(4 + len, 0x5a);
+  p[0] = uint8_t(handle);
+  p[1] = uint8_t(0x20 | handle >> 8);
+  p[2] = uint8_t(len);
+  p[3] = uint8_t(len >> 8);
+  return p;
+}
+static std::vector<uint8_t> hciSco(uint16_t handle, uint8_t flags, uint8_t len)
+{
+  std::vector<uint8_t> p(3 + len, 0x33);
+  p[0] = uint8_t(handle);
+  p[1] = uint8_t(flags << 4 | handle >> 8);
+  p[2] = len;
+  return p;
+}
+static void testAudioStats()
+{
+  H4AudioStats a;
+  auto host = [&](uint8_t type, const std::vector<uint8_t> &p) { a.onHost(type, p.data(), p.size()); };
+  auto ctrl = [&](uint8_t type, const std::vector<uint8_t> &p) { a.onController(type, p.data(), p.size()); };
+  // The tablet's replies (owner-am2 11-22): Read Buffer Size ACL 1024 x 8, SCO 240 x 4; Write Voice Setting 0x0060.
+  ctrl(kH4Event, hciEvent(0x0e, {0x01, 0x05, 0x10, 0x00, 0x00, 0x04, 0xf0, 0x08, 0x00, 0x04, 0x00}));
+  host(kH4Command, hciCommand(0x0c26, {0x60, 0x00}));
+  CHECK(a.stats().buffers && a.stats().aclLength == 1024 && a.stats().scoLength == 240 && a.stats().aclCount == 8 &&
+        a.stats().scoCount == 4 && a.stats().voiceSetting == 0x0060 && a.changes() == 2);
+  // An LE link (handle 0x040) and a BR/EDR ACL link (0x00b; Connection Complete link type 1).
+  ctrl(kH4Event, hciEvent(0x03, {0x00, 0x0b, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00}));
+  ctrl(kH4Event, hciEvent(0x03, {0x04, 0x0c, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00}));   // a failed page: no link
+  CHECK(a.bredrLinks() == 1);
+  // An A2DP burst: 8 media packets of 856 bytes go out, all credits; then 5 come back, with 2 LE completions in the same event.
+  for (int i = 0; i < 8; ++i) host(kH4Acl, hciAcl(0x00b, 852));
+  host(kH4Acl, hciAcl(0x040, 27));
+  CHECK(a.stats().aclTx == 9 && a.stats().bredrTx == 8 && a.outstanding() == 8 && a.stats().bredrPeak == 8 &&
+        a.stats().maxAclTx == 852 && a.stats().aclTxBytes == 8 * 852 + 27);
+  ctrl(kH4Event, hciEvent(0x13, {0x02, 0x0b, 0x00, 0x05, 0x00, 0x40, 0x00, 0x02, 0x00}));
+  CHECK(a.outstanding() == 3 && a.stats().bredrDone == 5 && a.stats().otherDone == 2 && a.stats().completedEvents == 1);
+  ctrl(kH4Event, hciEvent(0x13, {0x01, 0x0b, 0x00, 0x05, 0x00}));   // more than outstanding: the rest counted apart
+  CHECK(a.outstanding() == 0 && a.stats().bredrDone == 8 && a.stats().overDone == 2);
+  ctrl(kH4Event, hciEvent(0x13, {0x02, 0x0b, 0x00, 0x05, 0x00}));   // a pair count that does not match the length
+  CHECK(a.stats().malformed == 1 && a.stats().completedEvents == 2);
+  // A controller ACL packet (AVDTP response) counts as RX.
+  ctrl(kH4Acl, hciAcl(0x00b, 14));
+  CHECK(a.stats().aclRx == 1 && a.stats().aclRxBytes == 14);
+  // HFP: the host's legacy set-up (as bluetoothd's OI command table suggests), EV3 + 2-EV3 allowed, CVSD 16-bit voice 0x0060.
+  host(kH4Command, hciCommand(0x0428, {0x0b, 0x00, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0c, 0x00, 0x60, 0x00, 0x02, 0x88, 0x03}));
+  CHECK(a.stats().setupLegacy == 1 && a.stats().packetTypes == 0x0388 && a.stats().voiceOrFormat == 0x0060);
+  host(kH4Command, hciCommand(0x0428, {0x0b, 0x00}));   // short: malformed, the last values stay
+  CHECK(a.stats().malformed == 2 && a.stats().packetTypes == 0x0388);
+  // An enhanced set-up with HCI data paths (0x00/0x00) and a vendor path (0x01) on accept.
+  std::vector<uint8_t> enh(59, 0);
+  enh[50] = 0x00;
+  enh[51] = 0x00;
+  enh[56] = 0x08;
+  host(kH4Command, hciCommand(0x043d, enh));
+  CHECK(a.stats().setupEnhanced == 1 && a.stats().inPath == 0 && a.stats().outPath == 0 && a.stats().packetTypes == 0x0008);
+  std::vector<uint8_t> acc(63, 0);
+  acc[54] = 0x01;
+  acc[55] = 0x01;
+  host(kH4Command, hciCommand(0x043e, acc));
+  CHECK(a.stats().acceptEnhanced == 1 && a.stats().inPath == 1 && a.stats().outPath == 1);
+  // A failed eSCO then a completed one (handle 0x073, eSCO, interval 12, 60/60 bytes, transparent air mode 3).
+  ctrl(kH4Event, hciEvent(0x2c, {0x1a, 0x00, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 0, 0, 0, 0, 0, 0, 0x02}));
+  ctrl(kH4Event, hciEvent(0x2c, {0x00, 0x73, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 12, 2, 60, 0, 60, 0, 0x03}));
+  CHECK(a.stats().syncFailed == 1 && a.stats().syncComplete == 1 && a.syncLinks() == 1 && a.stats().status == 0 &&
+        a.stats().linkType == 2 && a.stats().interval == 12 && a.stats().rxLength == 60 && a.stats().txLength == 60 &&
+        a.stats().airMode == 3);
+  // Voice both ways; one controller packet flagged "possibly invalid" (status 1), one "no data" (2).
+  for (int i = 0; i < 4; ++i) host(kH4Sco, hciSco(0x073, 0, 60));
+  ctrl(kH4Sco, hciSco(0x073, 0, 60));
+  ctrl(kH4Sco, hciSco(0x073, 1, 60));
+  ctrl(kH4Sco, hciSco(0x073, 2, 48));
+  CHECK(a.stats().scoTx == 4 && a.stats().scoTxBytes == 240 && a.stats().scoRx == 3 && a.stats().scoRxBytes == 168 &&
+        a.stats().scoRxFlagged == 2 && a.stats().maxScoTx == 60 && a.stats().maxScoRx == 60);
+  ctrl(kH4Event, hciEvent(0x13, {0x01, 0x73, 0x00, 0x02, 0x00}));   // synchronous flow control on: SCO completions apart
+  CHECK(a.stats().syncDone == 2 && a.stats().bredrDone == 8);
+  ctrl(kH4Event, hciEvent(0x2d, {0x00, 0x73, 0x00, 6, 2, 30, 0, 30, 0}));
+  CHECK(a.stats().syncChanged == 1 && a.stats().interval == 6 && a.stats().rxLength == 30);
+  ctrl(kH4Event, hciEvent(0x1a, {0x01}));
+  CHECK(a.stats().overflows == 1);
+  // A length byte that disagrees with the packet: ignored.
+  auto bad = hciSco(0x073, 0, 60);
+  bad[2] = 61;
+  ctrl(kH4Sco, bad);
+  CHECK(a.stats().scoRx == 3);
+  // Disconnection flushes the link's outstanding packets; a later completion for it counts as other.
+  host(kH4Acl, hciAcl(0x00b, 100));
+  CHECK(a.outstanding() == 1);
+  ctrl(kH4Event, hciEvent(0x05, {0x00, 0x0b, 0x00, 0x13}));
+  ctrl(kH4Event, hciEvent(0x05, {0x00, 0x73, 0x00, 0x13}));
+  CHECK(a.outstanding() == 0 && a.bredrLinks() == 0 && a.syncLinks() == 0);
+  ctrl(kH4Event, hciEvent(0x13, {0x01, 0x0b, 0x00, 0x01, 0x00}));
+  CHECK(a.stats().otherDone == 3);
+  // HCI Reset clears the links, not the counters; five links do not fit four slots.
+  for (uint8_t h = 1; h <= 5; ++h) ctrl(kH4Event, hciEvent(0x03, {0x00, h, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00}));
+  CHECK(a.bredrLinks() == 4 && a.stats().full == 1);
+  ctrl(kH4Event, hciEvent(0x0e, {0x01, 0x03, 0x0c, 0x00}));
+  CHECK(a.bredrLinks() == 0 && a.stats().aclTx == 10 && a.stats().syncComplete == 1);
+  // Through the real decoders, split at every offset: a host stream of command + ACL + SCO, a controller stream of events + SCO.
+  {
+    std::vector<uint8_t> tx, rx;
+    auto put = [](std::vector<uint8_t> &s, uint8_t type, const std::vector<uint8_t> &p) {
+      s.push_back(type);
+      s.insert(s.end(), p.begin(), p.end());
+    };
+    put(rx, kH4Event, hciEvent(0x03, {0x00, 0x21, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00}));
+    put(tx, kH4Command, hciCommand(0x0c26, {0x63, 0x00}));
+    put(tx, kH4Acl, hciAcl(0x021, 1021));
+    put(tx, kH4Sco, hciSco(0x022, 0, 240));
+    put(rx, kH4Sco, hciSco(0x022, 0, 240));
+    put(rx, kH4Event, hciEvent(0x13, {0x01, 0x21, 0x00, 0x01, 0x00}));
+    for (size_t cut = 0; cut <= tx.size(); cut += 97) {
+      H4AudioStats b;
+      H4Decoder dt, dr;
+      auto sinkT = [&](uint8_t type, const uint8_t *p, size_t n) { if (p) b.onHost(type, p, n); };
+      auto sinkR = [&](uint8_t type, const uint8_t *p, size_t n) { if (p) b.onController(type, p, n); };
+      dr.feed(rx.data(), 1 + rx[2] + 2, sinkR);   // the Connection Complete first
+      dt.feed(tx.data(), cut, sinkT);
+      dt.feed(tx.data() + cut, tx.size() - cut, sinkT);
+      dr.feed(rx.data() + 1 + rx[2] + 2, rx.size() - (1 + rx[2] + 2), sinkR);
+      CHECK(b.stats().voiceSetting == 0x0063 && b.stats().aclTx == 1 && b.stats().maxAclTx == 1021 && b.stats().scoTx == 1 &&
+            b.stats().scoRx == 1 && b.stats().bredrDone == 1 && b.outstanding() == 0 && b.stats().malformed == 0);
+    }
+  }
+}
+
+// piano-bt-scotypes: the host's legacy synchronous set-up as the tablet sent it (types 0x02be, voice 0x0060), overridden in place.
+static void testScoTypes()
+{
+  // H4 01 + Setup Synchronous Connection: handle 0x00b, 8000/8000 B/s, max latency 0x000d, voice 0x0060, retx 0x02, types 0x02be.
+  const std::vector<uint8_t> setup = {0x01, 0x28, 0x04, 17, 0x0b, 0x00, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0d, 0x00, 0x60, 0x00,
+                                      0x02, 0xbe, 0x02};
+  // Accept Synchronous Connection Request: address, bandwidths, latency, content format 0x0060, retx, types 0x02be.
+  const std::vector<uint8_t> accept = {0x01, 0x29, 0x04, 21, 1, 2, 3, 4, 5, 6, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0d, 0x00,
+                                       0x60, 0x00, 0x02, 0xbe, 0x02};
+  // An ACL packet whose payload looks like the command, a SCO packet, a short 0x0428 (malformed), an IBS byte between packets.
+  std::vector<uint8_t> acl = {0x02, 0x0b, 0x20, 21, 0};
+  acl.insert(acl.end(), setup.begin(), setup.end());
+  const std::vector<uint8_t> sco = {0x03, 0x73, 0x00, 4, 0xbe, 0x02, 0xbe, 0x02};
+  const std::vector<uint8_t> shortSetup = {0x01, 0x28, 0x04, 2, 0xbe, 0x02};
+  std::vector<uint8_t> stream;
+  for (const std::vector<uint8_t> *p : {static_cast<const std::vector<uint8_t> *>(&acl), &sco, &shortSetup, &setup})
+    stream.insert(stream.end(), p->begin(), p->end());
+  stream.push_back(kIbsWakeInd);
+  stream.insert(stream.end(), accept.begin(), accept.end());
+  for (uint16_t types : {uint16_t(0x03c4), uint16_t(0)}) {
+    for (size_t cut = 0; cut <= stream.size(); ++cut) {
+      H4ScoTypesPatcher p;
+      std::vector<uint8_t> s = stream;
+      std::vector<H4ScoTypesPatcher::Seen> seen;
+      auto sink = [&](const H4ScoTypesPatcher::Seen &x) { seen.push_back(x); };
+      p.patch(s.data(), cut, types, sink);
+      p.patch(s.data() + cut, s.size() - cut, types, sink);
+      CHECK(s.size() == stream.size() && seen.size() == 2 && p.stats().commands == 2 && p.stats().resyncs == 0);
+      if (seen.size() != 2) continue;
+      CHECK(seen[0].opcode == 0x0428 && seen[0].from == 0x02be && seen[1].opcode == 0x0429 && seen[1].from == 0x02be);
+      CHECK(seen[0].to == (types ? types : 0x02be) && seen[1].to == (types ? types : 0x02be));
+      CHECK(p.stats().patched == (types ? 2u : 0u));
+      size_t diff = 0;   // only the four packet-type bytes may differ
+      for (size_t i = 0; i < s.size(); ++i) diff += s[i] != stream[i];
+      CHECK(diff == (types ? 4u : 0u));
+      const size_t at = acl.size() + sco.size() + shortSetup.size();   // the real command's types, then the accept's
+      CHECK(le16(s.data() + at + 4 + 15) == (types ? types : 0x02be));
+      CHECK(le16(s.data() + at + setup.size() + 1 + 4 + 19) == (types ? types : 0x02be));
+    }
+  }
+  {   // the override is latched per command: a change after the header does not split the value
+    H4ScoTypesPatcher p;
+    std::vector<uint8_t> s = setup;
+    std::vector<H4ScoTypesPatcher::Seen> seen;
+    auto sink = [&](const H4ScoTypesPatcher::Seen &x) { seen.push_back(x); };
+    p.patch(s.data(), 4, 0x03c8, sink);
+    p.patch(s.data() + 4, s.size() - 4, 0x03c4, sink);
+    CHECK(seen.size() == 1 && seen[0].to == 0x03c8 && le16(s.data() + 4 + 15) == 0x03c8);
+  }
+  {   // through the TX decoder: bt-audio1 then records the types that went to the controller
+    H4ScoTypesPatcher p;
+    H4AudioStats a;
+    H4Decoder d;
+    std::vector<uint8_t> s = setup;
+    p.patch(s.data(), s.size(), 0x03c4, [](const H4ScoTypesPatcher::Seen &) {});
+    d.feed(s.data(), s.size(), [&](uint8_t type, const uint8_t *q, size_t n) { if (q) a.onHost(type, q, n); });
+    CHECK(a.stats().setupLegacy == 1 && a.stats().packetTypes == 0x03c4 && a.stats().voiceOrFormat == 0x0060);
+  }
+}
+
+// piano-bt-esco-hci: the host's legacy synchronous set-up sent as the enhanced command with HCI data paths, the answer mapped back.
+static void testEscoHci()
+{
+  // The tablet's set-up (handle 0x00b, 8000/8000 B/s, latency 0x000d, voice 0x0060, retx 0x02, types 0x02be) and an accept.
+  const std::vector<uint8_t> setup = {0x01, 0x28, 0x04, 17, 0x0b, 0x00, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0d, 0x00, 0x60, 0x00,
+                                      0x02, 0xbe, 0x02};
+  const std::vector<uint8_t> accept = {0x01, 0x29, 0x04, 21, 1, 2, 3, 4, 5, 6, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0a, 0x00,
+                                       0x60, 0x00, 0x01, 0x80, 0x03};
+  std::vector<uint8_t> acl = {0x02, 0x0b, 0x20, 21, 0};
+  acl.insert(acl.end(), setup.begin(), setup.end());
+  const std::vector<uint8_t> sco = {0x03, 0x0b, 0x00, 4, 0x28, 0x04, 0x11, 0x22};
+  const std::vector<uint8_t> shortSetup = {0x01, 0x28, 0x04, 2, 0xbe, 0x02};
+  const std::vector<uint8_t> reset = {0x01, 0x03, 0x0c, 0};
+  std::vector<uint8_t> stream;
+  for (const std::vector<uint8_t> *p : {static_cast<const std::vector<uint8_t> *>(&acl), &sco, &shortSetup, &reset, &setup})
+    stream.insert(stream.end(), p->begin(), p->end());
+  stream.push_back(kIbsWakeInd);
+  stream.insert(stream.end(), accept.begin(), accept.end());
+  auto run = [&](H4SyncEnhancer &e, const std::vector<uint8_t> &in, size_t cut, bool on, std::vector<H4SyncEnhancer::Seen> *seen,
+                 bool wbs = false) {
+    std::vector<uint8_t> out(H4SyncEnhancer::outCap(in.size()));
+    auto sink = [&](const H4SyncEnhancer::Seen &x) { if (seen) seen->push_back(x); };
+    size_t w = e.host(in.data(), cut, out.data(), H4SyncEnhancer::outCap(cut), on, wbs, sink);
+    w += e.host(in.data() + cut, in.size() - cut, out.data() + w, H4SyncEnhancer::outCap(in.size() - cut), on, wbs, sink);
+    out.resize(w);
+    return out;
+  };
+  // Off: byte for byte, split anywhere, nothing seen.
+  for (size_t cut = 0; cut <= stream.size(); ++cut) {
+    H4SyncEnhancer e;
+    std::vector<H4SyncEnhancer::Seen> seen;
+    CHECK(run(e, stream, cut, false, &seen) == stream && seen.empty() && e.waiting() == 0 && e.stats().resyncs == 0);
+  }
+  // On: the set-up and the accept become 0x043d / 0x043e, everything else is unchanged, split anywhere.
+  const size_t before = acl.size() + sco.size() + shortSetup.size() + reset.size();
+  for (size_t cut = 0; cut <= stream.size(); ++cut) {
+    H4SyncEnhancer e;
+    std::vector<H4SyncEnhancer::Seen> seen;
+    const std::vector<uint8_t> out = run(e, stream, cut, true, &seen);
+    CHECK(out.size() == stream.size() + 42 + 42 && seen.size() == 2 && e.stats().converted == 2 && e.waiting() == 2);
+    if (out.size() != stream.size() + 84 || seen.size() != 2) continue;
+    CHECK(seen[0].opcode == 0x0428 && seen[0].sent == 0x043d && seen[0].voice == 0x0060);
+    CHECK(seen[1].opcode == 0x0429 && seen[1].sent == 0x043e && seen[1].voice == 0x0060);
+    CHECK(seen[0].air == H4Wbs::kAirCvsd && seen[1].air == H4Wbs::kAirCvsd && e.stats().msbc == 0);   // a CVSD call
+    CHECK(std::equal(stream.begin(), stream.begin() + long(before), out.begin()));
+    const uint8_t *en = out.data() + before;
+    CHECK(en[0] == 0x01 && le16(en + 1) == 0x043d && en[3] == 59);
+    const uint8_t *q = en + 4;
+    CHECK(le16(q) == 0x000b && le32(q + 2) == 8000 && le32(q + 6) == 8000);
+    CHECK(q[10] == 0x02 && q[15] == 0x02 && le16(q + 20) == 60 && le16(q + 22) == 60);       // CVSD over the air, frame 60
+    CHECK(le32(q + 24) == 16000 && le32(q + 28) == 16000 && q[32] == 0x04 && q[37] == 0x04);  // host side: 16-bit linear PCM
+    CHECK(le16(q + 42) == 16 && le16(q + 44) == 16 && q[46] == 2 && q[47] == 2 && q[48] == 0 && q[49] == 0);
+    CHECK(q[50] == 0x00 && q[51] == 0x00 && q[52] == 16 && q[53] == 16);                       // HCI both ways
+    CHECK(le16(q + 54) == 0x000d && le16(q + 56) == 0x02be && q[58] == 0x02);
+    CHECK(out[before + 63] == kIbsWakeInd);
+    const uint8_t *ea = out.data() + before + 64;
+    CHECK(ea[0] == 0x01 && le16(ea + 1) == 0x043e && ea[3] == 63);
+    const uint8_t *r = ea + 4;
+    CHECK(r[0] == 1 && r[5] == 6 && le32(r + 6) == 8000 && le32(r + 10) == 8000 && r[14] == 0x02 && r[19] == 0x02 && r[36] == 0x04 && r[41] == 0x04);
+    CHECK(r[54] == 0x00 && r[55] == 0x00 && le16(r + 58) == 0x000a && le16(r + 60) == 0x0380 && r[62] == 0x01);
+    // bt-audio1 sees what went to the controller: the enhanced variants with paths 00/00.
+    H4AudioStats a;
+    H4Decoder d;
+    d.feed(out.data(), out.size(), [&](uint8_t type, const uint8_t *p, size_t n) { if (p) a.onHost(type, p, n); });
+    CHECK(a.stats().setupEnhanced == 1 && a.stats().acceptEnhanced == 1 && a.stats().setupLegacy == 0 && a.stats().inPath == 0 &&
+          a.stats().outPath == 0 && a.stats().malformed == 1 && a.stats().maxLatency == 0x000a && a.stats().retransmission == 0x01);
+  }
+  {   // other voice settings go out unchanged (u-law air); transparent (0x0063) becomes transparent both sides
+    std::vector<uint8_t> ulaw = setup;
+    ulaw[16] = 0x61;
+    H4SyncEnhancer e;
+    std::vector<H4SyncEnhancer::Seen> seen;
+    CHECK(run(e, ulaw, 7, true, &seen) == ulaw && seen.size() == 1 && seen[0].sent == 0x0428 && e.stats().skipped == 1 &&
+          e.waiting() == 0);
+    std::vector<uint8_t> transp = setup;
+    transp[16] = 0x63;
+    const std::vector<uint8_t> out = run(e, transp, 3, true, nullptr);
+    CHECK(out.size() == 63 && le16(out.data() + 1) == 0x043d && out[4 + 10] == 0x03 && out[4 + 32] == 0x03 && out[4 + 52] == 1 &&
+          le32(out.data() + 4 + 24) == 8000 && out[4 + 50] == 0 && e.waiting() == 1);
+  }
+  {   // the packet-type override comes first and is carried into the enhanced command
+    H4ScoTypesPatcher p;
+    H4SyncEnhancer e;
+    std::vector<uint8_t> s = setup;
+    p.patch(s.data(), s.size(), 0x03c4, [](const H4ScoTypesPatcher::Seen &) {});
+    const std::vector<uint8_t> out = run(e, s, 0, true, nullptr);
+    CHECK(out.size() == 63 && le16(out.data() + 4 + 56) == 0x03c4);
+  }
+  // Controller side, as flushRx drives it: map in place, hand over all but holdBack(), keep the rest for the next read.
+  auto rx = [](H4SyncEnhancer &e, const std::vector<uint8_t> &in, const std::vector<size_t> &cuts) {
+    std::vector<uint8_t> buf, delivered;
+    size_t observed = 0, at = 0;
+    std::vector<size_t> ends = cuts;
+    ends.push_back(in.size());
+    for (size_t end : ends) {
+      buf.insert(buf.end(), in.begin() + long(at), in.begin() + long(end));
+      at = end;
+      e.controller(buf.data(), observed, buf.size());
+      observed = buf.size();
+      const size_t held = e.holdBack();
+      CHECK(held <= 6 && held <= buf.size());
+      const size_t ready = buf.size() - held;
+      delivered.insert(delivered.end(), buf.begin(), buf.begin() + long(ready));
+      buf.erase(buf.begin(), buf.begin() + long(ready));
+      observed -= ready;
+    }
+    CHECK(buf.empty());
+    return delivered;
+  };
+  const std::vector<uint8_t> nocp = {0x04, 0x13, 0x05, 0x01, 0x0b, 0x00, 0x01, 0x00};
+  const std::vector<uint8_t> csSetup = {0x04, 0x0f, 0x04, 0x00, 0x01, 0x3d, 0x04};
+  const std::vector<uint8_t> csAccept = {0x04, 0x0f, 0x04, 0x12, 0x01, 0x3e, 0x04};
+  const std::vector<uint8_t> scoRx = {0x03, 0x0b, 0x00, 3, 0x3d, 0x04, 0x0f};
+  const std::vector<uint8_t> syncDone = {0x04, 0x2c, 17, 0x00, 0x0c, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 0x0c, 0x06, 0x3c, 0x00, 0x3c, 0x00, 0x02};
+  std::vector<uint8_t> ctl;
+  for (const std::vector<uint8_t> *p : {&nocp, &scoRx, &csSetup, &syncDone, &csAccept})
+    ctl.insert(ctl.end(), p->begin(), p->end());
+  std::vector<uint8_t> want = ctl;
+  want[nocp.size() + scoRx.size() + 5] = 0x28;
+  want[nocp.size() + scoRx.size() + csSetup.size() + syncDone.size() + 5] = 0x29;
+  auto armed = [&]() {
+    H4SyncEnhancer e;
+    std::vector<uint8_t> in = setup;
+    in.push_back(kIbsWakeInd);
+    in.insert(in.end(), accept.begin(), accept.end());
+    std::vector<uint8_t> out(H4SyncEnhancer::outCap(in.size()));
+    e.host(in.data(), in.size(), out.data(), out.size(), true, false, [](const H4SyncEnhancer::Seen &) {});
+    return e;
+  };
+  for (size_t cut = 0; cut <= ctl.size(); ++cut) {
+    H4SyncEnhancer e = armed();
+    CHECK(rx(e, ctl, {cut}) == want && e.stats().mapped == 2 && e.waiting() == 0 && e.stats().lastStatus == 0x12);
+  }
+  {   // one byte per read
+    H4SyncEnhancer e = armed();
+    std::vector<size_t> cuts;
+    for (size_t i = 1; i < ctl.size(); ++i) cuts.push_back(i);
+    CHECK(rx(e, ctl, cuts) == want && e.stats().mapped == 2);
+  }
+  {   // nothing waiting: a controller's own 0x043d answer passes unchanged, and nothing is held
+    H4SyncEnhancer e;
+    CHECK(rx(e, ctl, {6, 17}) == ctl && e.stats().mapped == 0);
+  }
+  {   // an HCI Reset's Command Complete forgets the waiting commands; a later 0x043d answer is not rewritten
+    H4SyncEnhancer e = armed();
+    std::vector<uint8_t> in = {0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00};
+    in.insert(in.end(), csSetup.begin(), csSetup.end());
+    CHECK(rx(e, in, {3}) == in && e.waiting() == 0 && e.stats().mapped == 0);
+  }
+  {   // a Command Complete for the enhanced opcode (a controller that answers that way) is mapped too, with its status
+    H4SyncEnhancer e = armed();
+    std::vector<uint8_t> in = {0x04, 0x0e, 0x04, 0x01, 0x3d, 0x04, 0x01};
+    std::vector<uint8_t> w = in;
+    w[4] = 0x28;
+    CHECK(rx(e, in, {5}) == w && e.stats().mapped == 1 && e.stats().lastStatus == 0x01 && e.waiting() == 1);
+  }
+  {   // reset() drops held state and waiting commands
+    H4SyncEnhancer e = armed();
+    e.reset();
+    CHECK(e.waiting() == 0 && e.holdBack() == 0);
+  }
+}
+
+// bt-sco-split: a controller SCO packet of exactly 2 x the negotiated rx-len is re-framed as two rx-len packets (the same handle
+// and packet-status flags, the header rebuilt per half, the first half first); rx-len itself and any other length pass unchanged
+// (a 90-byte packet counts odd); the switch off and an unknown rx-len are the identity; the split stream through the real decoder
+// drives the audio counters the way flushRx wires them (max-rx 60, flagged halves counted).
+static void testScoSplit()
+{
+  // Synchronous Connection Complete: handle 0x073, eSCO, interval 12, rx-len 60, tx-len 60, air mode 2 (the tablet's call).
+  const std::vector<uint8_t> sync = {0x04, 0x2c, 17, 0x00, 0x73, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 12, 2, 60, 0, 60, 0, 0x02};
+  // Synchronous Connection Changed: status 0, handle 0x073, interval 6, rx-len 30, tx-len 30.
+  const std::vector<uint8_t> changed = {0x04, 0x2d, 9, 0x00, 0x73, 0x00, 6, 2, 30, 0, 30, 0};
+  auto frame = [](uint8_t flags, size_t len, uint8_t first) {
+    std::vector<uint8_t> s = hciSco(0x073, flags, uint8_t(len));
+    s.insert(s.begin(), kH4Sco);
+    for (size_t i = 0; i < len; ++i) s[4 + i] = uint8_t(first + i);
+    return s;
+  };
+  H4ScoSplitter::Stats st{};
+  auto run = [&](const std::vector<uint8_t> &in, bool enabled, const std::vector<size_t> &cuts, H4ScoSplitter::Stats &st) {
+    H4ScoSplitter s;
+    std::vector<uint8_t> out;
+    size_t at = 0;
+    for (size_t i = 0; i <= cuts.size(); ++i) {   // the cuts chunk the stream; the tail is always fed
+      const size_t end = i < cuts.size() ? std::min(cuts[i], in.size()) : in.size();
+      while (at < end) {   // a feed that defers a completed packet is called again until the chunk is consumed
+        uint8_t buf[400];   // one emission is at most 4 + 255 bytes
+        const H4ScoSplitter::Fed fed = s.feed(in.data() + at, end - at, buf, sizeof buf, enabled, [](const H4ScoSplitter::Seen &) {});
+        if (!fed.in && !fed.out) break;
+        out.insert(out.end(), buf, buf + long(fed.out));
+        at += fed.in;
+      }
+    }
+    for (;;) {   // what the last chunk could not write goes out on the next call, as on the pad
+      uint8_t buf[400];
+      const H4ScoSplitter::Fed fed = s.feed(in.data() + at, 0, buf, sizeof buf, enabled, [](const H4ScoSplitter::Seen &) {});
+      if (!fed.out) break;
+      out.insert(out.end(), buf, buf + long(fed.out));
+    }
+    st = s.stats();
+    return out;
+  };
+  const std::vector<uint8_t> coalesced = frame(0, 120, 0);
+  std::vector<uint8_t> in = sync, want = sync;
+  const std::vector<uint8_t> first = frame(0, 60, 0), second = frame(0, 60, 60);
+  in.insert(in.end(), coalesced.begin(), coalesced.end());
+  want.insert(want.end(), first.begin(), first.end());
+  want.insert(want.end(), second.begin(), second.end());
+  {   // one feed, every cut, one byte per read: the same two packets in order
+    st = {};
+    CHECK(run(in, true, {in.size()}, st) == want && st.split == 1 && st.oddLen == 0);
+    for (size_t c = 1; c <= in.size(); ++c) {
+      st = {};
+      CHECK(run(in, true, {c}, st) == want && st.split == 1 && st.oddLen == 0);
+    }
+    std::vector<size_t> ones(in.size(), 1);
+    st = {};
+    CHECK(run(in, true, ones, st) == want && st.split == 1);
+  }
+  {   // the negotiated length itself passes unchanged, twice-coalesced splits twice, a 90-byte packet counts odd
+    std::vector<uint8_t> v = sync, w = sync;
+    const auto plain = frame(0, 60, 0), twice = frame(0, 120, 7), odd = frame(0, 90, 0);
+    v.insert(v.end(), plain.begin(), plain.end());
+    v.insert(v.end(), twice.begin(), twice.end());
+    v.insert(v.end(), odd.begin(), odd.end());
+    w.insert(w.end(), plain.begin(), plain.end());
+    const auto h1 = frame(0, 60, 7), h2 = frame(0, 60, 67);
+    w.insert(w.end(), h1.begin(), h1.end());
+    w.insert(w.end(), h2.begin(), h2.end());
+    w.insert(w.end(), odd.begin(), odd.end());
+    st = {};
+    CHECK(run(v, true, {40, v.size()}, st) == w && st.split == 1 && st.oddLen == 1);
+  }
+  {   // the switch off and an unknown rx-len are the identity; no counters
+    st = {};
+    CHECK(run(in, false, {7, in.size()}, st) == in && st.split == 0 && st.oddLen == 0);
+    st = {};
+    CHECK(run(coalesced, true, {30, coalesced.size()}, st) == coalesced && st.split == 0 && st.oddLen == 0);
+  }
+  {   // a buffer too small for one emission: the completed packet waits whole and goes out on a later call, in order
+    H4ScoSplitter s;
+    std::vector<uint8_t> out;
+    size_t at = 0;
+    while (at < in.size() || !s.idle()) {
+      uint8_t buf[130];   // the split emission is 128 bytes: it does not fit behind the 20-byte event, and waits
+      const H4ScoSplitter::Fed fed = s.feed(in.data() + at, in.size() - at, buf, sizeof buf, true, [](const H4ScoSplitter::Seen &) {});
+      if (!fed.in && !fed.out) break;
+      out.insert(out.end(), buf, buf + long(fed.out));
+      at += fed.in;
+    }
+    CHECK(out == want && s.stats().split == 1 && s.stats().oddLen == 0);
+  }
+  {   // the packet-status flags are copied to both halves
+    const auto flagged = frame(1, 120, 0);
+    std::vector<uint8_t> v = sync, w = sync;
+    v.insert(v.end(), flagged.begin(), flagged.end());
+    const auto f1 = frame(1, 60, 0), f2 = frame(1, 60, 60);
+    w.insert(w.end(), f1.begin(), f1.end());
+    w.insert(w.end(), f2.begin(), f2.end());
+    st = {};
+    CHECK(run(v, true, {in.size()}, st) == w && st.split == 1);
+  }
+  {   // a Synchronous Connection Changed re-targets the length: rx-len 30, a 60-byte packet becomes two 30-byte packets
+    std::vector<uint8_t> v = changed, w = changed;
+    const auto pkt = frame(0, 60, 0), h1 = frame(0, 30, 0), h2 = frame(0, 30, 30);
+    v.insert(v.end(), pkt.begin(), pkt.end());
+    w.insert(w.end(), h1.begin(), h1.end());
+    w.insert(w.end(), h2.begin(), h2.end());
+    st = {};
+    CHECK(run(v, true, {5, v.size()}, st) == w && st.split == 1);
+  }
+  {   // an IBS sleep byte before the set-up passes through; a failed Changed (status != 0) leaves the length
+    std::vector<uint8_t> v = {kIbsSleepInd}, w = {kIbsSleepInd};
+    v.insert(v.end(), sync.begin(), sync.end());
+    w.insert(w.end(), sync.begin(), sync.end());
+    v.insert(v.end(), coalesced.begin(), coalesced.end());
+    w.insert(w.end(), first.begin(), first.end());
+    w.insert(w.end(), second.begin(), second.end());
+    st = {};
+    CHECK(run(v, true, {v.size()}, st) == w && st.split == 1);
+    std::vector<uint8_t> f = changed;
+    f[3] = 0x12;   // the Changed answer with an error status: rx-len stays 60
+    std::vector<uint8_t> v2 = sync, w2 = sync;
+    v2.insert(v2.end(), f.begin(), f.end());
+    v2.insert(v2.end(), coalesced.begin(), coalesced.end());
+    w2.insert(w2.end(), f.begin(), f.end());
+    w2.insert(w2.end(), first.begin(), first.end());
+    w2.insert(w2.end(), second.begin(), second.end());
+    st = {};
+    CHECK(run(v2, true, {v2.size()}, st) == w2 && st.split == 1);
+  }
+  {   // the split stream through the real decoder: the audio counters see two 60-byte packets, flags and all
+    H4Decoder d;
+    H4AudioStats a;
+    H4ScoSplitter s;
+    std::vector<uint8_t> v = sync, buf;
+    const auto flagged = frame(1, 120, 0);
+    v.insert(v.end(), flagged.begin(), flagged.end());
+    for (size_t at = 0; at < v.size();) {
+      uint8_t tmp[400];
+      const H4ScoSplitter::Fed fed = s.feed(v.data() + at, v.size() - at, tmp, sizeof tmp, true, [](const H4ScoSplitter::Seen &) {});
+      buf.insert(buf.end(), tmp, tmp + long(fed.out));
+      at += fed.in;
+    }
+    d.feed(buf.data(), buf.size(), [&](uint8_t type, const uint8_t *p, size_t n) {
+      if (p) a.onController(type, p, n);
+    });
+    CHECK(a.stats().scoRx == 2 && a.stats().scoRxBytes == 120 && a.stats().maxScoRx == 60 && a.stats().scoRxFlagged == 2);
+  }
+}
+
+// piano-bt-wbs=1 (HciH4.h H4Wbs): the wideband lane's detection and pass-through, strictly opt-in. Checked here: the H2
+// framing facts (the four sync words), the voice-setting classification (0x0060 CVSD, air-mode-3 transparent, anything else
+// neither), the default-off byte identity, the wire equality of wbs on/off (the switch arms counting only), the CVSD call
+// untouched while wbs is on, the mSBC transparent conversion preserved with the host's eSCO T2 parameters (air coding
+// transparent 0x03 both ways, host coding transparent, frame 60, 8000 B/s, unit 1, latency/types/retx as sent), and the
+// 120 -> 2 x 60 split of H2-framed mSBC rx keeping a sync word at each half's start (flags copied, the split stream driving
+// the H2 counter the way the kext's wbsObserve does).
+static void testWbs()
+{
+  const uint8_t h2[4] = {0x08, 0x38, 0xc8, 0xf8};   // the two sequence bits alternate; all four are H2 sync words
+  for (const uint8_t w : h2) {
+    const uint8_t p[2] = {0x01, w};
+    CHECK(H4Wbs::h2Sync(p));
+  }
+  const uint8_t notH2[][2] = {{0x01, 0x00}, {0x01, 0x09}, {0x02, 0x08}, {0x38, 0x01}, {0x01, 0xc9}};
+  for (const auto &p : notH2) CHECK(!H4Wbs::h2Sync(p));
+  CHECK(H4Wbs::cvsdVoice(0x0060) && !H4Wbs::transparentVoice(0x0060));
+  CHECK(H4Wbs::transparentVoice(0x0063) && H4Wbs::transparentVoice(0x0043) && !H4Wbs::cvsdVoice(0x0063));
+  CHECK(!H4Wbs::transparentVoice(0x0061) && !H4Wbs::cvsdVoice(0x0061));   // u-law: neither
+
+  // The tablet's CVSD set-up (voice 0x0060) and the mSBC one bluetoothd would send after a future daemon-side WBS arm:
+  // voice 0x0063 (16-bit linear, transparent air), the HFP 1.8 T2 eSCO parameters (max latency 8 ms, EV3, retx 0x01).
+  const std::vector<uint8_t> cvsd = {0x01, 0x28, 0x04, 17, 0x0b, 0x00, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0d, 0x00, 0x60, 0x00,
+                                     0x02, 0xbe, 0x02};
+  std::vector<uint8_t> msbc = cvsd;
+  msbc[14] = 0x08;   // max latency 8 (T2)
+  msbc[16] = 0x63;   // voice: 16-bit linear PCM, transparent air mode
+  msbc[18] = 0x01;   // retransmission effort
+  msbc[19] = 0x08;   // packet types: EV3
+  msbc[20] = 0x00;
+  const auto convert = [](const std::vector<uint8_t> &in, bool wbs, H4SyncEnhancer::Stats &st) {
+    H4SyncEnhancer e;
+    std::vector<H4SyncEnhancer::Seen> seen;
+    std::vector<uint8_t> out(H4SyncEnhancer::outCap(in.size()));
+    const size_t w = e.host(in.data(), in.size(), out.data(), out.size(), true, wbs, [&](const H4SyncEnhancer::Seen &s) { seen.push_back(s); });
+    out.resize(w);
+    st = e.stats();
+    CHECK(seen.size() == 1);
+    return std::make_pair(out, seen.empty() ? H4SyncEnhancer::Seen{} : seen[0]);
+  };
+  {   // the default off is byte for byte; esco-hci on, wbs on or off: the same wire bytes, only the counting differs
+    H4SyncEnhancer::Stats stOff{}, stNoWbs{}, stWbs{};
+    const auto off = convert(cvsd, false, stOff);        // conversion happens (esco-hci=1); wbs only feeds the counters
+    const auto noWbs = convert(cvsd, false, stNoWbs);
+    const auto wbs = convert(cvsd, true, stWbs);
+    CHECK(off.first == noWbs.first && noWbs.first == wbs.first);
+    CHECK(stNoWbs.msbc == 0 && stWbs.msbc == 0 && stWbs.converted == 1);   // a CVSD conversion is never counted mSBC
+    CHECK(wbs.second.air == H4Wbs::kAirCvsd);
+  }
+  {   // CVSD untouched while wbs=1: the conversion bytes equal the wbs=0 ones, air CVSD, msbc stays 0
+    H4SyncEnhancer::Stats a{}, b{};
+    const auto withWbs = convert(cvsd, true, a);
+    const auto without = convert(cvsd, false, b);
+    CHECK(withWbs.first == without.first && withWbs.second.air == H4Wbs::kAirCvsd && a.msbc == 0 && b.msbc == 0);
+    const uint8_t *q = withWbs.first.data() + 4;
+    CHECK(q[10] == 0x02 && q[32] == 0x04 && q[52] == 16);   // air CVSD, host linear PCM, transport unit 16
+  }
+  {   // mSBC preserved: transparent conversion with the host's T2 latency/types/retx carried over, counted once with wbs on
+    H4SyncEnhancer::Stats noWbs{}, wbs{};
+    const auto a = convert(msbc, false, noWbs);
+    const auto b = convert(msbc, true, wbs);
+    CHECK(a.first == b.first);                              // the wire never depends on the switch
+    CHECK(noWbs.msbc == 0 && wbs.msbc == 1 && wbs.converted == 1);
+    CHECK(b.second.air == H4Wbs::kAirTransparent && b.second.voice == 0x0063 && b.second.sent == 0x043d);
+    const uint8_t *q = b.first.data() + 4;
+    CHECK(le16(q) == 0x000b && le32(q + 2) == 8000 && le32(q + 6) == 8000);
+    CHECK(q[10] == 0x03 && q[15] == 0x03);                  // air coding transparent, transmit and receive
+    CHECK(le16(q + 20) == 60 && le16(q + 22) == 60);        // codec frame 60 (one H2 frame per packet)
+    CHECK(le32(q + 24) == 8000 && le32(q + 28) == 8000);    // 8000 B/s of eSCO wire rate for the 16 kHz sample rate
+    CHECK(q[32] == 0x03 && q[37] == 0x03);                  // input/output coding transparent
+    CHECK(le16(q + 42) == 16 && le16(q + 44) == 16 && q[46] == 2 && q[47] == 2 && q[48] == 0 && q[49] == 0);
+    CHECK(q[50] == 0x00 && q[51] == 0x00 && q[52] == 1 && q[53] == 1);   // HCI both ways, transport unit 1
+    CHECK(le16(q + 54) == 0x0008 && le16(q + 56) == 0x0008 && q[58] == 0x01);   // the host's T2 eSCO parameters, as sent
+  }
+  {   // H2-framed mSBC rx: a coalesced 120-B packet splits at rx-len 60 keeping a sync word at each half's start
+    auto msbcPkt = [h2](unsigned which, uint8_t flags) {
+      std::vector<uint8_t> p = hciSco(0x073, flags, 120);
+      p.insert(p.begin(), kH4Sco);
+      p[4] = 0x01;
+      p[5] = h2[which & 3];            // first half's H2 sequence word
+      p[4 + 60] = 0x01;
+      p[5 + 60] = h2[(which + 1) & 3];   // second half's
+      for (size_t i = 6; i < 124; ++i) if (i != 4 + 60 && i != 5 + 60) p[i] = uint8_t(0x40 + i);
+      return p;
+    };
+    H4ScoSplitter::Stats st{};
+    auto run = [&](const std::vector<uint8_t> &in, const std::vector<size_t> &cuts) {
+      H4ScoSplitter s;
+      std::vector<uint8_t> out;
+      size_t at = 0;
+      std::vector<size_t> ends = cuts;
+      ends.push_back(in.size());
+      for (size_t end : ends) {
+        while (at < end) {
+          uint8_t buf[400];
+          const H4ScoSplitter::Fed fed = s.feed(in.data() + at, end - at, buf, sizeof buf, true, [](const H4ScoSplitter::Seen &) {});
+          if (!fed.in && !fed.out) break;
+          out.insert(out.end(), buf, buf + long(fed.out));
+          at += fed.in;
+        }
+      }
+      for (;;) {
+        uint8_t buf[400];
+        const H4ScoSplitter::Fed fed = s.feed(in.data() + at, 0, buf, sizeof buf, true, [](const H4ScoSplitter::Seen &) {});
+        if (!fed.out) break;
+        out.insert(out.end(), buf, buf + long(fed.out));
+      }
+      st = s.stats();
+      return out;
+    };
+    // Synchronous Connection Complete: rx-len 60, air coding transparent 0x03 (the mSBC link).
+    const std::vector<uint8_t> sync = {0x04, 0x2c, 17, 0x00, 0x73, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 12, 2, 60, 0, 60, 0, 0x03};
+    const auto half = [](const std::vector<uint8_t> &pkt, size_t off) {   // the splitter rebuilds the header with rx-len 60
+      std::vector<uint8_t> h = {kH4Sco, pkt[1], pkt[2], 60};
+      h.insert(h.end(), pkt.begin() + long(4 + off), pkt.begin() + long(4 + off + 60));
+      return h;
+    };
+    for (unsigned which = 0; which < 4; ++which) {
+      const auto pkt = msbcPkt(which, 0);
+      std::vector<uint8_t> in = sync, want = sync;
+      in.insert(in.end(), pkt.begin(), pkt.end());
+      const auto h1 = half(pkt, 0), h2half = half(pkt, 60);
+      want.insert(want.end(), h1.begin(), h1.end());
+      want.insert(want.end(), h2half.begin(), h2half.end());
+      for (const size_t cut : {size_t(8), in.size()}) {
+        st = {};
+        const std::vector<uint8_t> out = run(in, {cut});
+        CHECK(out == want && st.split == 1 && st.oddLen == 0);
+        // The halves are H2 frames: the kext's wbsObserve rule (len 60, sync word) counts both.
+        H4Decoder d;
+        unsigned h2Frames = 0, scoPackets = 0;
+        d.feed(out.data(), out.size(), [&](uint8_t type, const uint8_t *p, size_t n) {
+          if (!p) return;
+          if (type == kH4Sco) {
+            ++scoPackets;
+            if (n >= 6 && p[2] == 60 && H4Wbs::h2Sync(p + 3)) ++h2Frames;
+          }
+        });
+        CHECK(scoPackets == 2 && h2Frames == 2);
+        CHECK(out[sync.size() + 4] == 0x01 && out[sync.size() + 5] == h2[which & 3]);
+        CHECK(out[sync.size() + 64 + 4] == 0x01 && out[sync.size() + 64 + 5] == h2[(which + 1) & 3]);
+      }
+    }
+    {   // flagged halves keep the packet-status flags, as on the CVSD path
+      const auto pkt = msbcPkt(2, 1);
+      std::vector<uint8_t> in = sync, want = sync;
+      in.insert(in.end(), pkt.begin(), pkt.end());
+      const auto h1 = half(pkt, 0), h2half = half(pkt, 60);
+      want.insert(want.end(), h1.begin(), h1.end());
+      want.insert(want.end(), h2half.begin(), h2half.end());
+      st = {};
+      CHECK(run(in, {in.size()}) == want && st.split == 1);
+      CHECK(want[sync.size() + 1] == 0x73 && want[sync.size() + 2] == 0x10);   // flags in the header
+      CHECK(want[sync.size() + 65] == 0x73 && want[sync.size() + 66] == 0x10);
+    }
+    {   // a CVSD link (air 0x02) with the same shape splits the same way: the lane does not change the framing
+      std::vector<uint8_t> cvsdSync = sync;
+      cvsdSync.back() = 0x02;
+      const auto pkt = msbcPkt(0, 0);
+      std::vector<uint8_t> in = cvsdSync, want = cvsdSync;
+      in.insert(in.end(), pkt.begin(), pkt.end());
+      const auto h1 = half(pkt, 0), h2half = half(pkt, 60);
+      want.insert(want.end(), h1.begin(), h1.end());
+      want.insert(want.end(), h2half.begin(), h2half.end());
+      st = {};
+      CHECK(run(in, {5, in.size()}) == want && st.split == 1);
+    }
+  }
 }
 
 int main()
@@ -1000,8 +1817,14 @@ int main()
   testLeMask();
   testLeReady();
   testRadioRssi();
+  testAudioStats();
+  testScoTypes();
+  testEscoHci();
+  testWbs();
+  testScoSplit();
   testCodec();
   testSetup();
+  testSetupReplyDeadline();
   testRcgTable();
   if (failures) {
     std::printf("bt_host: %d failure(s)\n", failures);
