@@ -35,7 +35,7 @@ bitmap blocks that gained bits, both before the write completes.
 ### Concurrent direct I/O
 
 `data-store-concurrent=1` opts a read-write direct store into up to eight concurrent requests, each with its own
-128 KiB stage. The startup line `NativeRamBlock: Data I/O mode … depth …` reports the mode and the allocated depth.
+stage (128 KiB by default). The startup line `NativeRamBlock: Data I/O mode … depth …` reports the mode and the allocated depth.
 An omitted argument or `=0` uses the single gate. If stage allocation stops early, concurrency uses the available
 depth. A failed commit-lock allocation falls back to the single gate.
 
@@ -60,6 +60,137 @@ that waited in stage/range/fence admission, and successful bitmap publications. 
 changes. Since 2026-11-25 it also ends with the store window's device commands since boot (`store_rd=OPS/USus
 store_wr=... store_sync=... store_max=USus`, not reset with the mode). The single-gate wait counter excludes lock contention. Open, seed/window binding, read-only probes, the
 volatile fallback and flatten use the same paths and on-disk bytes in either mode.
+
+### Larger direct I/O runs
+
+`data-store-large-io=1` opts an open read-write direct store into 1 MiB stages in single-gate and concurrent modes.
+The driver allocates each stage before publication, aligned to 16 KiB, and falls back to 128 KiB per stage if allocation
+fails. The startup log reports how many large stages were allocated. NativeUfs checks every 4 KiB DMA address against
+the controller's reach and uses up to 64 PRDT entries of up to 256 KiB each. An ineligible 1 MiB mapping uses the
+existing 128 KiB subdivision and slot bounce as needed. A contiguous, fully present 4 MiB read or overwrite can use
+four data commands instead of 32. First-touch data uses FUA before bitmap FUA. In both opt-in modes, a bitmap update
+uses the request stage as its snapshot and publishes each block in memory only after that block's FUA succeeds.
+Cached overwrites still use the existing flush fences. The store operation counters count provider calls, which can split
+into several CDBs on DMA fallback. The default 128 KiB configuration remains in use unless the argument is set to `1`.
+
+### Pipelined cached writes (`data-store-pipeline=N`)
+
+Default off; not run on the tablet yet. It needs `data-store-concurrent=1|2` and `data-store-write-back=1` and is refused with
+`data-store-queue=1`. N is 0..stages minus two (6 at the default 8 stages); `data-store-pipeline=0` arms nothing and only registers the live limit
+`machdep.piano_data_pipeline`.
+
+The Data disk completes every request in its caller's thread, so writes that the layers above issue one after another (the
+buffered path XNU uses for writes below 16 KiB, write-behind pushes, small files) reach the device one command at a time. With
+the pipeline, a non-forced write of whole pages that fits one stage (128 KiB) and has no per-run durability step (a cached
+overwrite; with batch publication also a first touch) is copied into its stage, its command is started, and the request is
+completed at once. The request keeps its page range and its stage until the command is collected: by the next pipelined write
+once N are pending, by any request that needs the stage or touches the pages, and by every fence (synchronize, sleep, mode
+switch, batch publication, stop) before its cache sync. A first touch sets its live presence bits when it is collected, after
+its data command completed. A command that fails when it is collected fails the store: no further writes, no publication, and
+every synchronize reports the failure. Nothing is collected on a timer; a pending command holds one stage and one transport
+slot until then. `machdep.piano_data_io` reports `pipe pipe_max pipe_issued pipe_reaped pipe_pending pipe_peak pipe_fail`, and
+`rd_sz=`/`wr_sz=`: the Data requests by size (up to 4, 16, 64, 128, 512 KiB, 1, 4 MiB, more), reads and writes.
+Host test: `package/NativeRamBlock/Test/pipeline.cpp`.
+
+### Depth 31, the small-request reserve, split streams, asynchronous large requests (2026-11-29, `claude/ufs-slots`)
+
+Default: today's behaviour (8 stages, one split at a time, every request completed in its caller). Not run on the tablet yet.
+Analysis: the maintainer's notes for the ufs-slots change (not in this repository).
+
+- `data-store-depth=N` (2..31, default 8): N stages, so up to N requests in flight. All N admit while NativeUfs's completion waits
+  sleep on its proven interrupt (`native-ufs-irq=1`); while completions are polled (no switch, not proven, lost, storm) only
+  `data-store-depth-poll=M` (default 8) admit, as every polled command keeps a core busy. Live: `machdep.piano_data_depth` (0 =
+  that automatic choice, 1..N fixed). 1 MiB stages (`data-store-large-io=1`) only for the first eight.
+- `data-store-small-reserve=K` (default 4 while more than 8 stages are open, else 0): the top K open stages take only requests of
+  one stage (128 KiB) or less, which take them first. Admission stays first come, first served among the requests that compete
+  for the same stages; a small request on a reserved stage waits for no large one. Host test: of 6000 4 KiB reads beside 35
+  large streams none slept in admission with the reserve, all 6000 without it.
+- `data-store-split=N` now up to 31; `data-store-split-streams=S` (1..4, default 1, live `machdep.piano_data_split_streams`): S
+  requests may split at once, each with its own lane set. A lane past a request's first command is a spare command for
+  NativeUfs (`native-ufs-slot-reserve`).
+- `data-store-async-large=K` (0..8, default 0, live `machdep.piano_data_async_large`): a request larger than one stage, not
+  forced, is admitted in its caller's thread (range and stage taken there, so the order is the admission's) and then served and
+  completed by one of K workers; the caller returns at once. XNU issues read-ahead, write-behind and its direct I/O several
+  commands ahead as asynchronous I/O; completed in the caller each of them waited for the device before the next was issued. Only
+  while a worker is free, otherwise the caller serves it as before. Fences wait for the handed-off requests (they are active);
+  a worker never starts a batch publication while a request is queued for a worker. Refused with `data-store-queue=1`.
+- The pipeline's limit follows the open stages (open minus two: 29 at 31).
+- `machdep.piano_data_io` adds, before the final `store_state=N` (which stays the last field: `package/NativeRamBlock/DataIoLine.h`), `stages open depth_poll depth_live small_reserve small_waits reserved_takes open_changes ufs_irq
+  split_sets=LIVE/ALL split_peak async_large=LIVE/ALL large_handed large_inline large_queue_us large_peak large_publishes`.
+
+Host tests: `package/NativeRamBlock/Test/depth.cpp` (threads at 31 stages: ordering and range exclusion, every stage in use, the
+reserve and its control, no starvation of large requests, the open count changed live, the hand-off of one caller's stream to
+workers with fences), `pipeline.cpp` (31 stages, up to 29 pending, every power cut).
+
+### Zero-copy split runs (`data-store-zero-copy=1`, 2026-11-29, `claude/ufs-qos`)
+
+Default off; live `machdep.piano_data_zero_copy` (0 off, 1 reads only, 2 reads and writes; since ufs-defaults `=1` is reads only: zero-copy writes measured 11 % slower, seqw 4M QD1 1935 -> 1721 MB/s). A split request's runs go straight in or out of the request's own pages (no stage,
+no `readBytes`/`writeBytes` copy) when they are whole pages the UFS stream reaches; any other run uses its lane's stage as before. The
+one thread of a split request copied every 128 KiB lane, which held one request near 2.2-2.6 GB/s (the tablet's 11-29 rows: 398-605
+us per lane at 8 lanes); `cp` is one such request after another (a 64 MiB read, then a 64 MiB write). Durability is unchanged (the
+same commands, the same ends); a command that may still own the client's pages keeps them wired. With it, the asynchronous hand-off
+(`data-store-async-large`) now takes a request only with a lane set reserved for it: a worker without one ran a 512 KiB read-ahead's
+four commands one after another. Host test: `package/NativeRamBlock/Test/split.cpp` (byte-identical to the serial loop, runs not
+lendable through their stage, failures).
+
+### Batched first-touch publication (`data-store-batch-publish=1`)
+
+Default off; not qualified on the tablet yet. It needs `data-store-write-back=1` and is refused with `data-store-queue=1`.
+
+With write-back alone, a write that touches a page the store does not hold yet still uses the write-through protocol: data
+with FUA, then the bitmap block with FUA, per 128 KiB run. Filling 16 GiB of new pages on the installed system ran at
+about 0.5 GB/s for that reason, against 3 GB/s for overwrites.
+
+In batch mode such a run is written through the device cache like an overwrite, and its presence bits are set only in
+memory. Reads, later overwrites and 512-byte merges see the page at once. The bitmap on the medium gains the bits later,
+once per batch, in this order:
+
+1. admission closes and every admitted request finishes;
+2. SYNCHRONIZE CACHE for the whole LUN succeeds, so every completed data write is on the medium;
+3. each bitmap block with new bits is written with FUA from a private snapshot.
+
+No bit is set between steps 2 and 3. The store's rule therefore holds at every instant: a bit on the medium names a page
+whose data is on the medium. A power cut before step 3 completes loses some or all of the batch's bits, and those pages
+read as the seed's again. That is the contract of a write-cached disk for writes no completed synchronize covered. A
+synchronize request (`F_FULLFSYNC`, a barrier, the media sync calls) returns success only after step 3, so an
+acknowledged one keeps the data and the bits. A forced-unit-access write runs alone and performs all three steps before it
+completes.
+
+A batch is published by every fence the write-back mode already has (synchronize, sleep, the mode switch, shutdown and
+stop) and by the writer that brings the pending pages to the limit, 256 MiB by default (`data-store-batch-mib=N`, 16 to
+4096). While the mode is armed nothing else writes the bitmap at run time.
+
+After any failed write, read-for-merge, cache sync or bitmap write, the store is failed for the boot as before, and it
+never publishes again: a later successful sync cannot prove that the device kept the data of the failed one. Pages that
+were live but unpublished read as the seed's after the next boot. Synchronize reports the failure.
+
+`machdep.piano_data_io` adds `batch` (armed), `batch_pending` (live pages not yet on the medium's bitmap), `batches`,
+`batch_blocks`, `batch_pages` and `batch_limit` (publications started by the limit).
+
+### Split requests (`data-store-split=N`)
+
+Default off; not qualified on the tablet yet. N is 2 to 31 (8 before 2026-11-29) and needs `data-store-concurrent=1` or `=2`.
+
+A request is served run by run: one command, wait, copy, next command. A single 4 MiB request is 32 consecutive 128 KiB
+commands, whatever the number of free transport slots, which is why one stream reaches about 1.1 to 1.3 GB/s while eight
+streams reach 3 GB/s. `data-store-large-io=1` shortens that chain to four 1 MiB commands and leaves it serial.
+
+With the split armed, one request at a time gets N - 1 extra stages and keeps up to N commands in flight, started in
+order and collected in order. It applies to whole-page reads, cached overwrites and batch-mode first touches of more than
+one run. The write-through path never splits. An extra command takes a transport slot only when one is free; otherwise
+the request collects its oldest command first, and with nothing in flight it falls back to the serial call. Every command
+that was started is collected before the request completes. The request reports the bytes done before the first failure.
+A command that may still own a stage disables the split for the rest of the boot and quarantines the request's stage as
+before. Other concurrent requests are served as before, each with its own stage.
+
+`machdep.piano_data_io` adds `split` (commands in flight per request, 0 when off), `split_reqs` and `split_cmds`. It also
+reports `admits` and `depth_sum` for every mode: their deltas over an interval give the mean number of Data requests in
+flight.
+
+Host tests: `package/NativeRamBlock/Test/batch.cpp` recovers a snapshot of the medium at every step of every command,
+with none, all and random parts of the device cache, and includes two negative controls. `split.cpp` compares the split
+with the serial loop byte for byte and injects failures. `package/NativeUfs/tests/LargeStore.cpp` runs both over the
+transport's command code.
 
 ### Concurrent mode at boot (`piano-data-concurrent`, 2026-11-26)
 
@@ -158,15 +289,23 @@ disk from it, because every nonzero seed page is present.
 | this seed's | resumed, read only (6) | **resumed (2)** | resumed (2): replace acts only on another seed's store | fresh (3), generation + 1 |
 | self-contained, same page count, any seed | 6 | **resumed (2)**, the seed is not read | 2 | 3 |
 | **another seed's** (or another page count) | kept (7) | **kept (7): untouched, Data volatile** | fresh (3), generation + 1 | 3 |
+| bound to a different LBA, or binding required and missing or invalid | kept (7) | kept (7) | kept (7) | kept (7) |
 | blank (no `SHNGDATA`) | blank (1) | fresh (3), generation 1 | 3 | 3 |
-| damaged (version, size, CRC) | 1 | fresh (3) | 3 | 3 |
+| damaged with recognizable or requested binding | 1 | refused (4) | refused (4) | refused (4) |
+| damaged legacy header (version, size, CRC) | 1 | fresh (3) | 3 | 3 |
 
 A kept store gets no writes at all. Its bitmap is read only to count its pages, so the console line can report them.
+NativeRamBlock checks an existing binding against the actual start LBA supplied by NativeUfs, including boots without
+`data-store-lba`. NativeUfs refuses a requested LBA mismatch before it reads block 0.
 `data-store-replace=0x<8 hex>` replaces only the store whose seed starts with those digits, so an ESP that keeps the argument
-can never replace any other store. `sheng-data-reset=1|2` keeps its meaning: start over, whatever the store holds.
+can never replace any other store. `sheng-data-reset=1|2` starts over after the window passes the binding guard.
 
 States (`native_data_persist_state`): 0 off, 1 blank, 2 resumed, 3 fresh, 4 refused or failed, 5 degraded after a store I/O error
 (writes refused), 6 resumed read only (probe), 7 kept. Every state except 2, 3 and 5 runs Data **volatile**.
+
+With `data-persist=0`, the Data attachment skips the persistent window entirely, including its header, bitmap, reset and flatten.
+NativeUfs independently refuses store open, writes and sync in this mode. The host tests replay a volatile boot and an
+out-of-budget write against a byte-for-byte copy of a bound store, then reopen the same store in mode 2.
 
 Volatile mode for the 12 GiB disk is new (`VolatileDisk.h`). Before this change, a seed above 2 GiB had no write path without the
 store: its writes failed with `kIOReturnNotReady`, so `data-persist=0` or a refused store meant a Data volume that could not be
@@ -418,7 +557,7 @@ Host tests (offline, about 10 s in all):
 package/NativeRamBlock/Test/run-tests.sh [SEED.img]   # sparse, persist, direct, seeddisk, guard, volatile, volatile-stress, power (+ the seed's identity)
 python3 tooling/persist/test-data-store.py            # header reader vs the driver's encoder, installed seed, every tooling decision
 python3 tooling/persist/test-scratch-plan.py          # the M5 scratch plan: window rule, every refusal, data_store_args with the plan
-python3 tooling/persist/test-persist.py               # the install session against a fake tablet (needs out/persistent's inputs)
+python3 tooling/persist/test-persist.py               # the install session against a fake tablet with synthetic disk fixtures
 ```
 
 ## 7. Procedure (historical 2026-11-11/12 RAM test; use the current §13.8 layout and k273 images now)
@@ -664,11 +803,10 @@ change's own worktree built Mesa from scratch and linked the plugin itself, and 
 `d4ffaf27…`, `libvulkan_freedreno.dylib` `8c6958ba…`, `Info.plist` `9595a4d2…`. Its staged test seed did not (`f16615ae…` against
 main's `f6176467…`, with the same staging stamp): APFS again. Two fixes:
 - `build-turnip-a830.sh` sets the build directory up again when meson configured it for another source or build directory.
-- Its step 7, `tooling/metal/check-bundle-paths.py`, stops the build on any string in the bundle that names the checkout, a worktree,
-  or a source path climbing out of `out/turnip-a830`.
-
-It reports but accepts the one machine-dependent path: the plugin's debug map (N_OSO) names the prebuilt bridge archive in the
-k27 tree, the same from every checkout of this Mac. Dropping it (`ld -S`) would change the plugin that runs today, so it is left.
+- The current `tooling/metal/check-bundle-paths.py` checks the linked inputs before staging. It rejects checkout and input-tree
+  names, paths climbing out of `out/turnip-a830`, and home or per-user temporary paths. Plugin linking uses `ld -S` to omit the
+  archive's debug map. Rust source paths also need to be remapped when building the bridge archive.
+  [Metal bridge host audit](drivers/gpu-userspace.md#metal-bridge-host-audit)
 
 ### 9.5 Commands and tests
 
@@ -689,3 +827,39 @@ Host tests:
   `/bin/dash`: an update, the copy kept as the base's, the base's files back, a file the owner changed left alone, and no take-over
   when no copy can be made.
 - `tooling/metal/check-bundle-paths.py --self-test`.
+## Fix-image gate
+
+**2026-11-28, host audit.** The audited installed configuration is `data-store-concurrent=2 data-store-write-back=1 data-persist=2`.
+The audit preserves the v1 `SHNGDATA` encoding, bitmap layout and first-touch FUA order.
+
+- **M4 transport.** Each in-flight request owns its UTRD, tag, command buffer and DMA range through a checked completion. A
+  timeout or fatal interrupt quarantines the transport and retains potentially live DMA. A controller reset that clears
+  doorbells without posting OCS leaves the transfers unconfirmed. A bad response tag fails its command while neighbors with
+  valid completions can retire normally. The audit fixed concurrent publication of transport health and removed the one-slot
+  panic path's ability to take a slot still owned by another CPU.
+- **M5 barriers.** An earlier I/O or flush error used to block subsequent attempts to flush already acknowledged cached
+  writes. A failed epoch now retains its dirty state and refuses writes for the boot, while a later fence may retry the
+  whole-LUN flush. A successful retry clears dirty state and preserves the original error. For sleep, Data drains and flushes
+  before the parent can enter Hibern8. Wake restores the link and verifies it with NOP before admission reopens. If Data's
+  flush fails, the UFS parent leaves its link up. Write-back registers for sleep and clean shutdown even when link suspend
+  is disabled, and uses write-through if registration fails. Reboot, power-off and detach close admission before the final
+  flush and log an unconfirmed epoch if the bounded retry fails.
+- **Store selection and Startup Disk.** Alternate Data partitions come from the CRC-checked LUN 0 GPT used at root start.
+  NativeUfs rechecks that GPT before opening the store and refuses ambiguous entries. The read-only Startup Disk sysctl
+  uses only the unique EFI System Partition from that GPT, with checked READ(10) bounds and a bounded FAT walk. It rejects
+  truncated and cyclic directory or file chains and ambiguous names. Startup Disk validates the complete supported UniXNU menu in user space
+  before probing configured paths. Independent Ubuntu file discovery remains available on a valid ESP.
+
+**Host checks passed.** NativeUfs ran the eight suites in plain and ASan/UBSan builds with warnings treated as errors,
+including 6,144 operations per write mode at depth eight, malformed responses beside valid requests, timeout/fatal/reset
+recovery, flush failure and retry across sleep and shutdown, bound-store isolation, and 4,000 FAT mutations. NativeRamBlock's
+regressions passed, including a byte-identical legacy serial transcript. Startup Disk passed its Swift tests with and
+without ASan/UBSan, including 4,000 malformed TOML mutations. The arm64e NativeUfs and NativeRamBlock objects linked against
+the 27.3 Mac17J collection on the 0077 kernel with zero unresolved imports and zero incompatible storage vtable slots. [NativeUfs host runner](../package/NativeUfs/tests/run-tests.sh) · [M4/M5 driver notes](drivers/data-store-m4-m5.md)
+
+**Hardware gate pending under OWNER-1037.** The host models do not establish APFS's on-device callback ordering, cache
+durability under physical power loss, or the installed link's behavior across sleep and wake. A controller that cannot
+complete a flush cannot certify cached writes, and a clean-shutdown callback can log that failure but cannot veto power-off.
+The fix image remains unqualified until an authorized disposable-store run exercises clean restart, power-off, sleep,
+wake and cold-power recovery. The owner's store must resume with the same bound LBA, seed and generation before any
+installed qualification.
