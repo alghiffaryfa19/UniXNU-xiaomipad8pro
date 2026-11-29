@@ -1,8 +1,22 @@
 # DPU M5 panel sleep analysis
 
-The dark-wake fix-image gate is **HOLD**. [Current gate](#fix-image-gate)
+**2026-11-29: the gate is open for one change, the pixel-path latch after the CTL reset.**
+[2026-11-29 wake latch](#2026-11-29-wake-latch) supersedes the HOLD below. It is inferred, not yet confirmed on the tablet.
+The sections after it keep the earlier analyses as they were written.
 
-**The historical stop-order cause is closed; the exact dark-wake repair remains open.** Clean `v131y12u-m5obs3` reproduces dark pixels with panel `awake`, moving scanout and no serial-3 overwrite. DSI1's FIFO remains clean through completed wake-command cleanup, then faults before the first video snapshot. Both hosts report CMD engine/MDP busy, video busy and contention, with **command DMA idle** and **CMD_MDP/lane HS underflows**, not video FIFO overflow. This narrows the failure to the restart interval without identifying one causal store. `RESET +0x118` loses undefined `0x1c00` bits through the same literal writes Linux uses. [Clean serial-2 decode and remaining check](#v131y12u-m5obs3-serial-2-wake-decode)
+The dark-wake fix-image gate was **HOLD** until 2026-11-29. [Former gate](#fix-image-gate)
+
+**The stop-order cause and wake contention are closed; the optical dark-wake cause remains unknown.**
+`v131y12u-m5ab1` tests only the final `CTRL 1f7→1f3` handoff: both hosts lose command/MDP busy and
+contention, dynamic command-clock bit 12 clears, and DSI1 stays FIFO-clean. Optical wake still fails
+(`YAVG 21.37/21.50`). DSI0's underflow history already exists before wake reset; the capture cannot
+locate its first faulting store. Fast `11/29` DMA_DONEs do not establish panel receipt, and missing
+PPS/vendor replay is a reference-sequence gap whose necessity after retained-power Sleep In is
+unproved. [Current root-cause boundary and wire-time calculation](#v131y12u-m5ab1-dark-wake-root-cause-analysis)
+
+The [November 28 end-to-end audit](#end-to-end-wake-audit-2026-11-28) adds byte comparisons, the
+reference PPS payload, TE and panel/backlight separation, and the DSC/pingpong coverage limit.
+The host analysis is complete with a **HOLD** decision; **B1 M5 optical qualification remains open**.
 
 ## References and topology
 
@@ -727,11 +741,13 @@ word from a different reference. **This XML defines neither it nor a FIFO-reset 
 clean `fifoAfter` includes the pulse, so it did not immediately latch DSI1 underflow; a later effect
 on restart remains unmeasured. No TPG or DMA-length residue survives this successful wake.
 
-INTR `10001` contains CMD_DMA_DONE bit 0; the code explicitly clears stale completion before trigger.
-Both ACK masks are 3 with zero errors. These are credible **host transfer completions**, not panel ACKs
-or optical proof of `11/29` execution. Linux likewise treats DMA completion as transfer completion,
-using memory-backed DMA (`dsi_host.c:1464–1495,2400–2410`); neither pin nor trace supplies an on-wire
-latency measurement that would make 4 µs impossible or prove a false interrupt.
+INTR `10001` contains CMD_DMA_DONE bit 0; the code writes its W1C acknowledgement before trigger.
+Both ACK masks are 3 with zero errors. These are **observed host DMA_DONE indications**, not panel ACKs
+or optical proof of `11/29` execution. Linux treats DMA completion as transfer completion using
+memory-backed DMA (`dsi_host.c:1464–1495,2400–2410`), but that does not specify the FIFO extension's
+completion point. The [m5ab1 wire-time calculation](#command-timing-and-the-physical-lp-wire-time-bound)
+below qualifies the fast completion: at a 10 MHz escape clock it cannot represent the entire LP
+transaction; actual escape frequency and transition timing were not captured.
 [Native transfer and restore](../../package/PianoDpu/DpuPanel.h#L123-L241) ·
 [TPG definition](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/registers/display/dsi.xml#L330-L337)
 
@@ -810,27 +826,594 @@ were made for this analysis.
 
 Path: IOMFB power intent → NativeGopDisplay worker/backlight/touch handoff → successful bonded `panelOff`
 and retained DSI/PHY sleep → disabled-host reset → command-only `11`, 120 ms, `29`, 10 ms → saved
-CTRL `1f7` → CTL/fetch/route/INTF restart → PCC/display power/backlight. **No serial 3.**
-[Clean chronology and sampling limits](#optical-controls-and-transition-chronology)
+CTRL with CMD cleared (`1f3`, `piano-dpu-panel-video-only=1`) → CTL/fetch/route/INTF restart →
+PCC/display power/backlight. **No serial 3.** This supersedes the m5obs3 experiment proposal above.
 
-Checks: **ours-OK** for dual-engine stop/freeze, reset with EN/VIDEO/CMD disabled, both wake DMA_DONEs and
-cleanup, live paired restart, matched static DPU/host/PHY configuration, locked PLL0, active flip-source
-wallpaper evidence and sustained awake/power state. **ours-missing** for post-command/restart host-error
-validation and Linux-style CMD_MDP/FIFO/contention handling. Native restores CMD+VIDEO while Linux normally
-restores video-only; cold-path PHY resync and panel PPS/init replay are also absent, with their necessity
-for retained sleep **unknown**. The full wake-source image transfer, panel packet receipt/state and exact
-first faulting store remain **unknown**. [Exact comparison](#reset-mode-and-video-restart-versus-linux)
+Checks: **ours-OK** for the four short-command descriptor bytes, paired triggers and software delays,
+stopped-host reset, the video-only handoff, bonded CTL flush/timing restart and external backlight
+readbacks. **ours-missing** relative to Linux cold resume for panel power/reset/vendor/PWM/PPS replay,
+PHY resync, DSC/pingpong reprogramming and panel-state readback. **unknown** whether those replays
+are needed with retained power, whether the panel executed `11/29`, and whether correct nonblack
+DSC reached either decoder. Every wake step and its exact source lines are in the
+[end-to-end matrix](#ordered-wake-matrix). The byte audit and passing host models establish software
+behavior; neither establishes optical recovery.
 
-Root cause: **Clean serial-2 host restart fault localized; deterministic repair OPEN.** DSI1 stays FIFO-clean
-through `29` cleanup, then joins DSI0 in **CMD_MDP + four HS lane underflow** and recorded interleave
-contention with command/MDP and video busy. **CMD_DMA busy is clear; VIDEO FIFO overflow is clear**;
-CLK_STATUS's only bright→wake change is **dynamic command pixel clock active**. The best-supported candidate
-is unwanted command-MDP activity across the saved-mode/video restart, but existing host samples do not
-separate cleanup, mode restore, CTL/fetch submission and INTF enable, or prove CMD clear alone repairs it.
-RESET `1c00` loss and a missing extra reset/resync are not established causes.
+| Check | Status | Evidence / limit after m5ab1 |
+| --- | --- | --- |
+| Bonded roles, drain, master stop, CTL handoff, slave stop, fetch-off | **ours-OK** | Serial 1 succeeds; both INTF EN/STATUS are zero and counters freeze across 3,900,467 µs. Host health is a separate check. |
+| Reset addresses, clocks, disabled EN/VIDEO/CMD and 1 µs pulse | **ours-OK** | Matches the pin's SM8750 post-PHY-sync helper; reset/mode clears sampled DSI0 CMD/MDP busy. |
+| Clear final CMD enable for video | **ours-OK** | `after-mode=1f3/1f3`; wake STATUS `2008/2008`, no contention or CMD busy, CLK_STATUS bit 12 clear, DSI1 FIFO `1010`. The A/B closes this secondary defect only. |
+| LP request, short header, paired software triggers and stale-DONE acknowledgement stores | **ours-OK** | Per-command writes restore `CMD_DMA_CTRL=14000000`, use FIFO `30006`, length 4 and DSI0→DSI1 triggers; both DONE bits observed. |
+| TPG/raw FIFO extension after host reset, and when its DONE means wire completion | **unknown** | Pin validates TPG selector and LP bit, but not raw `17c/390/1ec` semantics or completion timing. |
+| DCS `28/10`, `11/29` order and 20/100/120/10 ms waits | **ours-OK** | Code and serial-1/2 chronology agree; this grades software sequencing only. |
+| Actual ESC0/ESC1 frequency, transient LPDT transmission and panel command execution | **unknown** | Conditional wire-time bounds below; no escape-RCG capture, wire trace or panel-state read. |
+| Defined host CLK_CTRL enables | **ours-OK** | `23f` includes escape bit 5; command entry CLK_STATUS `2343` includes escape-active bit 8. No identified missing defined clock-enable bit. |
+| BTA/ACK policy for short writes | **ours-OK** | These writes intentionally request no response, matching the stock off contract. Zero ACK_ERR is not receipt evidence. |
+| TE GPIO86 and software-triggered video-panel commands | **ours-OK** | Linux keeps `mdp_vsync` pinctrl through suspend and uses SW DMA triggering; native requires SW trigger on both links. No TE-wait prerequisite is established. Physical pin retention is **unknown**. |
+| DSI0 off-phase CMD_MDP/HS underflow onset | **unknown** | Last clean FIFO is after `10`; first faulted sample is asleep, before wake reset. Off ring has no host samples. |
+| Reject/recover CMD_MDP busy and acknowledge FIFO error history | **ours-missing** | Wake admission checks DMA busy only; reset verification checks DMA/video busy only. No FIFO_STATUS writeback or Linux error-worker equivalent. |
+| Panel vendor/DSC enable/PPS replay | **ours-missing** | Linux BOE prepare sends vendor setup, `90/91/92/9d`, `11/29`, then PPS; native permits only four short DCS commands. |
+| Page-10 DCS brightness `51 0f ff` / control-display `53 24` | **ours-missing** | Separate from PianoBacklight's I2C `04/05/08` writes. The reported full `pwm_raw=07ff` weakens a zero-PWM explanation, but does not read either DCS register or verify LCD decoding. |
+| Need for that replay after `10` without panel reset or power loss | **unknown** | Linux exercises a reset/power cycle, not this retained-power path; panel decoder state is unread. |
+| PHY resync toggle / CLK_EN_SEL release during wake | **ours-missing** | Present on Linux cold enable; native retains PHY state. |
+| Need for PHY resync or a longer reset on retained wake | **unknown** | Matching static PHY/PLL words do not measure phase; no isolated test establishes necessity. |
+| Meaning/necessity of RESET `1c00` bits 10–12 | **unknown** | Undefined by pin; both Linux reset helpers also write literal `1→0`. DSI0 faults before their loss. |
+| Fetch/route flush before paired INTF enable and stable video counters | **ours-OK** | Wake trace route flush clears before enable; wake1→wake2 advances 56 frames on both links. |
+| Linux DSC configuration/thresholds, pingpong binding/enable and DSC flush | **ours-missing** | Native retains these resources and submits an INTF flush only. Need for reprogramming is **unknown**; the 254-load snapshot reads CTL DSC masks, not full encoder RC tables or pingpong state. |
+| Retained sampled DPU/DSC/host/PHY configuration and PLL0 lock | **ours-OK** | Apart from decoded mode/reset/status differences, snapshots retain the sampled setup. This does not read the panel's DSC decoder. |
+| Sustained awake/power state, both backlights and capture provenance | **ours-OK** | 131/0 observation run, serial 2 retained, power Yes, both backlights 1502, no GPU fault/panic or WindowServer restart. |
+| Complete matching wake-source pixel capture | **unknown** | Flip source selected (8,420,625 B), transfer times out; active flips alone do not establish nonblack panel input. |
+| Optical recovery | **ours-missing** | `lit_opt=False`, YAVG `21.3668/21.4959` versus bright `116.5`. No successful optical wake has qualified this path. |
 
-ONE change: **HOLD — do not build `v131y12u-m5fix1` from an asserted root cause yet.** No minimal repair
-is proved. Next obtain the precisely bracketed, read-only host samples above; if the final-mode handoff
-is implicated, test only final CTRL CMD-bit clear (`1f7→1f3`) with every other operation fixed. Do not bundle
-reset length, `1ec`, RBUF, PPS or RESET-bit preservation into that comparison. This job changes documentation
-only. [Required disambiguation and candidate limits](#root-cause-boundary-and-exact-disambiguating-check)
+Root cause: **optical darkness remains unknown; KEEP HOLD; B1 M5 is not closed.** The final CMD-bit
+clear causally removes the measured contention/CMD-MDP restart defect while darkness persists. DSI0's surviving error flags
+cannot distinguish past underflow from a continuing wire fault; a clean DSI1 cannot certify the shared
+panel's wake/DSC state. Neither fast DMA_DONE nor missing PPS alone proves the dark-panel mechanism.
+[Evidence and remaining unknowns](#v131y12u-m5ab1-dark-wake-root-cause-analysis)
+
+ONE change: **HOLD — no next M5 image is justified by this offline evidence.** The final-CMD-clear A/B
+has already been performed; do not repeat it as the proposed optical fix. No production code, panel
+commands, tablet access, image build or push is part of this analysis. Daily `piano-dpu-panel=0` remains
+the established setting. Reset length, FIFO cleanup, PHY resync, PPS and vendor re-init are not a
+single-variable repair justified by the current capture.
+
+The completed host analysis selects documentation only. No driver fix is implemented: the Linux
+reference does not prove one opt-in change sufficient for this retained-power failure. An arm64e
+driver compile is therefore not a validation claim for this change. Existing sanitizer tests and
+their hardware-model limits are recorded in the [host verification](#host-verification-and-disposition).
+
+## v131y12u-m5ab1 dark-wake root-cause analysis
+
+**Result: secondary host contention closed; optical root cause explicitly unknown; KEEP HOLD.**
+The supplied `20261127-m5ab1/ANALYSIS.md:5–48` and November 27 `v131y12u-m5ab1` capture describe
+one final-mode A/B (`1f7→1f3`). Its **131 PASS / 0 FAIL / 0 VOID** grades the observation job;
+it does not grade optical recovery. Bright/asleep/wake1/wake2 YAVG is
+**116.5 / 10.2666 / 21.3668 / 21.4959** (`m5-yavg.txt:1–4`). Both backlights return to code
+1502 with zero errors; panel `awake` and display power Yes persist (`m5-ioreg-wake.txt:7–9,25–48`,
+same fields in `m5-ioreg-wake-end.txt`). The wake source attempt selects `source=flip`, 8,420,625 B,
+but times out without a completed image (`m5-wake-gop-1.log:1–3`, `RESULT.md:124–125`). Live flips
+and INTF counts establish activity, not a measured nonblack input at the decoder. No serial 3
+overwrites this result (`RESULT.md:137–148`).
+
+This analysis reads saved files only. Linux files were extracted with `git show 83f0f89bed14:<path>`;
+the nine host/manager/config/XML/panel/encoder/PHY files inspected also match local HEAD
+`b5100d5f2e0b`. Additional pinned `dispcc-sm8750.c`, `drm_mipi_dsi.c` and `mipi_display.h` match their
+local copies. The checkout's unrelated modifications were left untouched. Native line numbers below
+refer to the current source, including the m5ab1 video-only option. All host offsets are **physical**,
+already including the 6G +4 shift (`DpuHw.h:157–170`, `DpuSlices.h:51–59`). The 6G v2.x host register
+map and v7.2 PHY/clock quirks do not supply a different `CMD_DMA_CTRL` or trigger address.
+
+### Measured wake boundaries and the scope of the A/B result
+
+Pairs below are **DSI0 / DSI1**. Snapshot timestamps label the start of a sequence of loads;
+neither snapshots nor host rows read both links atomically. Asleep/wake snapshot CTRL, STATUS0 and
+CLK/FIFO fields are at lines **7–9 / 14–16** in each named file.
+
+| Boundary / evidence | CTRL | STATUS0 | FIFO_STATUS | CLK_STATUS |
+| --- | --- | --- | --- | --- |
+| `m5-bright2.txt`, 128666500 µs | `1f7/1f7` | `2008/8` | `00001010/00001010` | `008067c3/008067c3` |
+| `m5-asleep1.txt`, 158118377 µs | `1f7/1f7` | `2005/2000` | `99991090/11111010` | `008077c3/00006343` |
+| `m5-asleep2.txt`, 162018844 µs | `1f7/1f7` | `2005/2000` | `99991090/11111010` | `008077c3/00006343` |
+| `after-29`, row 4, 176434310 µs | `1f5/1f5` | `2000/2000` | `99991090/11111010` | `00002343/00002343` |
+| `after-mode`, row 5, 176445336 µs | `1f3/1f3` | `2000/2000` | `99991090/11111010` | `00004343/00004343` |
+| `after-route`, row 12, 176445611 µs | `1f3/1f3` | `2000/2000` | `99991090/11111010` | `00004343/00004343` |
+| `after-enable`, row 77, 176545923 µs | `1f3/1f3` | `2008/2008` | `99991090/11111010` | `008047c3/00004343` |
+| `m5-wake1.txt`, 177506205 µs | `1f3/1f3` | `2008/2008` | `88881090/00001010` | `008047c3/008047c3` |
+| `m5-wake2.txt`, 177978538 µs | `1f3/1f3` | `2008/2008` | `88881090/00001010` | `008047c3/008047c3` |
+
+The four host rows are `m5-trace-wake-end.txt:11–19,84` (also console lines
+12992/12994/13003/13118). Each has LANE_STATUS `1f1f/1f1f`: all five stop-state bits and
+ULPS_ACTIVE_NOT bits set. The later snapshots read `1f00/1f00` during video. A stop-state sample
+cannot rule out a short intervening LPDT transaction. `after-enable` is **not an immediate enable
+sample**: it follows the 100 ms rate measurement (`DpuPanel.h:459–461,729`), about 100,276 µs after
+the first running row. Its different per-link clocks and empty flags can reflect sampling phase;
+both links have active video clocks in wake1/2.
+
+Wake route rows 10→11 show ACTIVE `4→6` and CTL/INTF flush `80000000/6→0/0` before row 13
+`enable`; row 14 has both EN/STATUS `1/1`. Wake1/2 INTF frames advance **128→184** in lockstep
+(`m5-wake1.txt:5–6`, `m5-wake2.txt:5–6`). No new DSI1 FIFO error appears at any captured boundary.
+STATUS `2008` has VIDEO_MODE_ENGINE_BUSY bit 3, with defined CMD busy bits 0/1/2 and contention
+bit 31 clear; bit 13 (`2000`) is undefined by the pin. CLK_STATUS `8047c3` has dynamic CMD pixel
+clock bit 12 clear, and CMD pixel clock bit 13 also clears relative to `8077c3`. Undefined bit 23
+is not a decoded error. [STATUS/FIFO definitions](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/registers/display/dsi.xml#L109-L144) ·
+[Clock definitions](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/registers/display/dsi.xml#L301-L318)
+
+Thus final CMD enable was causal for the m5obs3 **host contention signature**, and removing it is
+insufficient for optical recovery. The inherited bright state also used `1f7` without errors, so
+this does not establish that every use of combined command/video mode is invalid. The changed
+handoff occurs after `11/29`; it cannot validate their earlier command-only transport or repair an
+off-phase fault retroactively. `RESULT.md:148`'s automated `bracket_onset=post-enable` must not be
+read as the onset of DSI0 underflow: its error bits were already present asleep and at `after-29`.
+
+### Command timing and the physical LP wire-time bound
+
+Both runs have identical wake records (`m5obs3` and `m5ab1` `m5-trace-wake-end.txt:3–6`):
+`11=5 µs`, `29=4 µs`, `porch=0`, both INTR `10001`, before-state CTRL `1f5`, STATUS `2000`,
+LANE_STATUS `1f1f`, CLK_STATUS `2343`. Off records are **1115/1134 µs** in m5obs3 and
+**1266/1268 µs** in m5ab1 (`m5-trace-off.txt:2–3`), both `porch=1`.
+
+The timer measures **trigger→both DONE bits observed**, not the entire call. `sendDcs()` fills
+both FIFOs and programs DMA first (`DpuPanel.h:183–192`), performs any porch wait next (`198–208`),
+then starts `t0` at **209**, triggers DSI0→DSI1 at **213–214**, and polls bit 0 at **216–226**.
+Only a poll that lacks completion calls `sleepMs(1)` at **224**, implemented with `IOSleep`
+(`DpuSlices.cpp:244–245`). The fast path takes no sleep; the off path's roughly 1.1–1.3 ms includes
+poll scheduling and MMIO overhead. **The porch wait is outside `doneUs`**; attributing all of the
+millisecond difference to porch waiting is incorrect. Active-video arbitration can delay the
+first completion poll; the stopped command-only path has no video/BLLP arbitration. This explains
+the software timing difference without establishing either transaction's exact wire duration.
+
+LP-11 is the idle/stop state, not a packet format. A low-power write uses LP data transmission
+on **data lane 0**; four HS lanes do not divide its serialization time by four. The short packet
+contains four wire bytes (data ID, command, zero parameter, ECC). Native's four-byte
+`80050011/80050029` is the **MSM DMA descriptor/header encoding**, not those four raw wire bytes;
+the extra zero FIFO word is padding and is excluded by DMA_LEN=4 (`DpuPanel.h:83–90`). Linux builds
+the same MSM short-command encoding in `dsi_cmd_dma_add:1375–1383`.
+
+The pin explicitly says **LP bit rate is half the escape-clock rate** (`dsi_host.c:1566–1569`).
+For escape frequency `fesc` in MHz, `Tbit=2/fesc µs`; the exact serialization contributions are
+`Tshort=32*Tbit=64/fesc µs`, and, including the usual eight-bit LPDT escape command,
+`Tescape+short=40*Tbit=80/fesc µs`. The full transaction adds LP entry/exit and controller/PHY
+turnaround time: **`Twire=80/fesc + Tentry + Texit`**, before any host scheduling overhead.
+There is no BTA term for these non-ACK-requesting writes.
+
+| Assumed escape clock | LP data rate / bit period | Four-byte short packet only | LPDT command + short packet, excluding entry/exit |
+| --- | --- | --- | --- |
+| 10 MHz | 5 Mbit/s / 200 ns | **6.400 µs** | **8.000 µs** |
+| 19.2 MHz | 9.6 Mbit/s / 104.167 ns | **3.333 µs** | **4.167 µs** |
+| 20 MHz | 10 Mbit/s / 100 ns | **3.200 µs** | **4.000 µs** |
+
+Therefore **at a genuine 10 MHz escape clock, neither 4 nor 5 µs can mean the entire packet
+reached the wire**; even the 32 packet bits exceed the reported time. The premise
+“10 MHz escape = 100 ns per LP data bit” misses the host's factor of two. Conversely a universal
+10–20 µs minimum is not established by this pin. Its SM8750 escape sources use a **19.2 MHz**
+table (`dispcc-sm8750.c:328–330,640–668`); this is reference configuration, **not a measurement of
+the inherited native clocks**. The 6G host obtains escape rate using `clk_get_rate` (`699`),
+not the older v2 divider loop (`703–740`). Native snapshots read neither ESC0 RCG `81b8` nor
+ESC1 RCG `81d0`. Host ESCCLK_ACTIVE is a Boolean, not a frequency counter. Actual entry/exit
+timings and the FIFO DONE point remain unknown, so an exact total for this run cannot be computed.
+
+`nowUs()` floors converted absolute nanoseconds to integer microseconds (`DpuSlices.cpp:108–112`):
+a reported 4 µs allows a true timer interval between 3 and 5 µs, and 5 allows 4–6 µs. Near
+19.2–20 MHz escape, the serialization bound alone therefore does not prove a false DONE. The two
+links transmit in parallel after adjacent triggers; summing their packet times would give the
+wrong paired lower bound. At 10 MHz the contradiction survives that quantization.
+[Linux LP-rate statement](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/dsi/dsi_host.c#L1547-L1569) ·
+[SM8750 escape sources](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/clk/qcom/dispcc-sm8750.c#L640-L668)
+
+No inspected source specifies that CMD_DMA_DONE fires merely on FIFO enqueue. Linux waits for it
+as the transfer completion (`dsi_host.c:1477–1495`); the native pre-trigger W1C store uses the right
+physical INTR address `110`. However, native does not sample the cleared bit before the trigger,
+capture transient lane activity, or prove where DONE occurs relative to the final LP symbol.
+Early DMA completion, wrong effective FIFO path/clock, an unexpectedly fast escape clock, or
+transmission begun before the timed trigger cannot be selected or excluded from these endpoints.
+Immediate cleanup (`TPG=0`, then the raw `1ec` pulse) makes an early-DONE interpretation material,
+but is not evidence that cleanup actually truncates a packet. Calling these records proof of
+either on-wire delivery **or** a false interrupt would exceed the capture.
+
+### Off-phase DSI0 fault: what the stop sequence proves
+
+The last clean host FIFO sample is after `10` cleanup (`m5-trace-off.txt:3`): both `00001010`.
+The first faulted sample is `m5-asleep1.txt:7–9`: DSI0 `2005/99991090/8077c3`, with RESET still
+`1c00`; DSI1 `2000/11111010/6343`. Both persist in asleep2. This brackets onset **after the last
+`10` cleanup read and before asleep1**, not at the later wake reset. There is an unsampled 100 ms
+Sleep In wait before `stop1` as well as the stop/handoff interval.
+
+| Native sequence | Exact serial-1 evidence (`m5-trace-off.txt`) | What happens |
+| --- | --- | --- |
+| `panelOff:602–621`: `10`, wait 100 ms, save fetch, stop INTF1 | Rows 111/112, lines 115–116: `dcs10-end` at 150745464, `stop1 B` at 150847492 µs | DCS FIFO is clean at cleanup; video continues during the wait. No host-health sample at `stop1`. |
+| `stopEngine:285–299` | Rows 113→118, lines 117–122 | INTF1 EN goes 0 while both effective STATUS stay 1; at 150853608 both STATUS become 0, INTF2 EN remains 1. Both counters reach frame `2df23`, line `906` (2310). |
+| `panelOff:628`, `resetPanelCtl:337–344` | Rows 119/120, lines 123–124, 150853620/150853783 µs | CTL reset follows both effective stops and 100 µs counter quiescence, while retaining pixel resources. This resets the **DPU CTL**, not either DSI host. |
+| `panelOff:632–633`, `submitPanelRoute:357–364` | Rows 121→123, lines 125–127 | ACTIVE `6→4`, MASTER `2→0` by code; INTF flush `6`, CTL flush `80000000`, CTL START=1; flushes clear. Removing INTF1 releases INTF2's pending EN=1: its STATUS becomes 1 and counter resets to 0. |
+| `panelOff:638–642`: stop INTF2 | Rows 124→132, lines 128–136 | INTF2 EN goes 0, drains its local frame and stops at 150862439 µs, frame 1/line 2310. Despite INTF1 STATUS=0, its raw count advances during handoff to frame `2df24`, line 1; effective STATUS and later frozen counters are the stop proof. |
+| `panelOff:647–650`, `programFetch:268–274` | Rows 133/134, lines 137–138 | At 150862598/150862616 µs, clear CONFIG bit 31 on both only after stops/quiescence. No DSI CTRL, FIFO_STATUS or host-reset write follows the last frame. |
+
+During **all** these DPU operations, DSI CTRL remains the inherited **`1f7`**, including CMD
+enable. DSI0 loses its pixel route while DSI1 gets a final locally timed frame. This supplies an
+asymmetric interval in which an enabled command/MDP FSM can lack a producer. The observed DSI0
+STATUS bits 0/2 and dynamic command-clock bit 12 are consistent with unwanted command-MDP activity
+during/after drain or handoff. **That is a mechanism hypothesis, not identification of a triggering
+store.** The ring's off rows read INTF/CTL only (`DpuPanelTrace.h:93–114`); there are no DSI samples
+at stop1, CTL reset, handoff, stop2 or fetch-off. In particular CTL START is not proven to trigger
+CMD_MDP: retained TRIG_CTRL `80000004` has DMA_TRIGGER=SW and MDP_TRIGGER=NONE. The asymmetry does
+not establish that Linux's master-first handoff itself is wrong.
+
+Linux's shared-video path likewise stops the master, resets the stopped CTL, removes the master
+route, flushes/STARTs, and stops the slave with resources still bound (`dpu_encoder.c:1385–1421,
+1455–1498`). Its normal host video baseline is `1f3`, whereas native retains CMD through off.
+Linux also explicitly resets a host when disabling it after INTF stop because the video engine can
+block commands (`dsi_host.c:2493–2505`). Native defers its host reset until wake. These are concrete
+differences, but neither identifies the first DSI0 fault in this capture.
+[Shared-video handoff](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c#L1385-L1421) ·
+[Linux stopped-host rationale](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/dsi/dsi_host.c#L2493-L2505)
+
+### Surviving FIFO history, reset and the actual command transport
+
+The FIFO error mask of interest is **`88880080`**: CMD_MDP underflow bit 7 and HS lane
+underflows 19/23/27/31. It is present in **both** `99991090` and `88881090`.
+Their XOR, **`11110000`**, consists only of the four HS FIFO **empty** bits 16/20/24/28; they
+clear when video fills the lanes. LP lane-0 empty bit 12 stays set. Both words also contain
+undefined bit 4 (`10`), present in clean controls too. CMD_DMA underflow bit 10, VIDEO_MDP
+underflow bit 3 and all defined overflow bits are clear. Thus `99991090→88881090` does **not**
+show a new wake underflow. A clean DSI1 changes only its empty flags, `11111010→00001010`.
+
+`resetDsiHosts:501–524` stops EN/VIDEO/CMD on both (`1f7→1f0`), forces CLK_CTRL
+`23f→200b3f`, pulses physical RESET `118` **1→1 µs→0**, checks RESET=0 and STATUS bits 1/3
+clear, then restores clocks. `setDsiMode(true):529–537` restores CMD-only **`1f5`**. The sampled
+DSI0 command/MDP busy bits clear (`2005→2000` before `11`), so the reset/mode interval does have
+an observable effect. The FIFO flags are unchanged at both commands and every host boundary.
+There is no FIFO_STATUS writeback in this transaction, and the two `dsi-reset B/P` rows contain
+no host registers; “across reset” is an endpoint comparison, not a sample immediately at deassertion.
+
+Linux separates FIFO status acknowledgement (`dsi_host.c:1654–1663`) from recovery: its error
+worker calls the **20 ms** generic `dsi_sw_reset` for CMD_MDP underflow (`1591–1599,1151–1178`).
+Native's **1 µs** reset instead matches `msm_dsi_host_reset_after_phy_sync:2614–2632`.
+Neither the XML nor that helper promises to clear all sticky FIFO latches. Unchanged flags alone
+therefore do not prove the host reset failed or that DSI0 is still actively underflowing. Native
+nonetheless lacks fault admission/recovery: `panelOn:675–679` checks DMA bit 1 only and reset
+verification `517` checks DMA/video bits 1/3, not CMD_MDP busy or FIFO errors. `sendDcs:235–241`
+does not fail on sampled ACK/FIFO flags either.
+
+RESET `1c00` bits 10–12 are undefined in the pinned XML. Both Linux reset helpers overwrite the
+word with literal 1 and 0. DSI0's error precedes their loss, and DSI1 remains FIFO-clean despite
+the same loss, so retaining `1c00` is not an established fix. Longer reset/error recovery could
+matter, but neither the flags nor these references prove that intervention would light the panel.
+[FIFO acknowledgement](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/dsi/dsi_host.c#L1650-L1664) ·
+[Native reset and validation](../../package/PianoDpu/DpuPanel.h#L499-L538)
+
+| Transfer operation | Native after reset | Pinned Linux comparison / conclusion |
+| --- | --- | --- |
+| Command descriptor and source | `dcsShort:83–90`; TPG `15c=30006`, FIFO `17c=80050011/29` then zero pad, DMA_LEN `04c=4` (`sendDcs:183–192`) | `dsi_cmd_dma_add:1375–1383` produces the same header bytes in memory. TPG bits 1/2 and selector 3 explicitly name custom DMA FIFO (`dsi.xml:71–75,330–337`). Native intentionally selects FIFO, so lack of a DMA_BASE write is not itself an error. |
+| CMD_DMA_CTRL physical `03c` | Explicit per-command write `(saved & ~c4000000) \| 10000000 \| 04000000`; here **`14000000`**, even if reset had lost the prior LP bit | Linux `dsi_ctrl_enable:898–900` also sets FROM_FRAME_BUFFER bit 28 and LOW_POWER bit 26; `dsi_set_tx_power_mode:1206–1217` toggles LP for transfers. LP configuration is **ours-OK**; it is not omitted after reset. FROM_FRAME_BUFFER alone does not distinguish memory from the TPG override. |
+| Backing buffer and trigger | FIFO mode; raw `390` bit 1 cleared (observed saved word 0); correct physical `090=1` on each link | `dsi_tx_buf_alloc_6g:1262–1286`, `dsi_dma_base_get_6g:1443–1452`, commit `2400–2410`: allocate/map GEM, program physical DMA_BASE `048`, DMA_LEN `04c`, then TRIG_DMA `090`. Linux uses memory DMA and no `17c/390/1ec` writes. |
+| Bonded command routing and completion | Trigger DSI0→DSI1, poll both INTR bit 0 (`209–226`) | Panel submits through DSI1 (`panel-novatek-nt36532.c:78–82`); manager prepares both and triggers DSI0 then DSI1 (`dsi_manager.c:543–564,569–583`); host waits for triggering host's DMA completion (`1464–1495`). Native ordering matches, transport differs. |
+| Cleanup | Acknowledge DONE, `TPG=0`, raw physical `1ec=1→1 µs→0`, restore DMA_CTRL/`390`/length/CTRL (`124–137,228–233`) | No equivalent FIFO pulse in this pin. Native imported `17c/390/1ec` from `PeripheralIO.h:165–205` of the local common-platform reference; matching that implementation establishes provenance, not post-reset video-panel validity. `1ec` remains ambiguous with the timing-DB reference in `DpuHw.h:167–170`. |
+| Host mode and clocks | CMD-only `1f5`, CLK_CTRL `23f`, pre-command CLK_STATUS `2343` | Linux enables the idle video host before panel prepare, overlays CMD for transfer and restores prior CTRL (`dsi_manager.c:323–335`, `dsi_host.c:2222–2243`). No source requires VIDEO bit 1 or VID_PCLK_ACTIVE bit 14 for LP DMA generally; CMD-mode panels use the same API. Native has escape enable bit 5 and escape-active bit 8, so a missing defined CLK_CTRL bit is not demonstrated. |
+| ACK/BTA | `80050011/29` has no request-BTA flag; ACK_ERR before/after zero on both | Linux's MSM header adds bit 5 of byte 3 for receive requests (`1382–1383`); these are short writes without a response. No mandatory BTA is missing. Zero ACK_ERR cannot certify receipt or panel execution. |
+
+The public XML does not define the FIFO data port `17c`, raw `390` bit 1 or FIFO-reset semantics
+at `1ec`. Its FROM_FRAME_BUFFER and TPG fields are consistent with native's intended LP FIFO path;
+they do not independently validate those extension addresses on this host after reset. It would
+be incorrect to “fix” bit 28 by clearing it solely because its name sounds memory-only. The
+unknown is effective transport/completion behavior, not absence of the explicit LP store.
+[Linux DMA path](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/dsi/dsi_host.c#L1347-L1396) ·
+[Linux commit addresses](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/dsi/dsi_host.c#L2400-L2410) ·
+[Native LP/FIFO setup](../../package/PianoDpu/DpuPanel.h#L183-L192)
+
+### BOE panel wake/DSC contract and the remaining causal boundary
+
+The matched variant is **P81 BOE 35-02-0b**, not the generic CSOT panel profile:
+`panel-novatek-nt36532.c:507–510,682–685,858–859` selects BOE vendor block `bc 77 07`, ESD D1=0,
+and rate order B2 then B3. P81 uses four lanes per link, RGB101010, VIDEO+LPM and dual DSI
+(`821–836`); DSC is 1.1, 10 bpc/8 bpp, two 800×24 slices per half (`461–470`).
+
+Linux prepare powers supplies and toggles panel reset before init (`145–159`); unprepare sends
+`28`, 20 ms, `10`, 100 ms then asserts reset and powers off (`169–195`). The shared BOE init
+programs vendor pages, PWM/CABC (`513–611`), DSC-related `90/91/92/9d` (`617–626`), rate
+controls (`628–649`), **`11→120 ms→29`** (`652–654`), and **then the PPS** (`664–671`). Its
+PPS uses panel-specific `first_line_bpg_offset=13` and range-0 max QP=8; the source explicitly
+warns that generic DSC defaults lose decoder tracking after a few hundred lines (`656–662`).
+
+**PPS `0x0a` is a DSI packet data type**, carrying the 128-byte DSC PPS, not a DCS short command
+to add to `dcsAllowed`. Linux constructs `.type=MIPI_DSI_PICTURE_PARAMETER_SET` with the PPS
+payload (`drm_mipi_dsi.c:720–729`); `mipi_display.h:49,89` distinguishes it from DCS
+`GET_POWER_MODE`, whose opcode happens also to be `0x0a`. Native `dcsAllowed:77` and
+`panelOn:692–705` implement only the four short sleep/display commands; there is **no** vendor,
+DSC enable or PPS replay. Matching DPU DSC registers and host VIDEO_COMPRESSION `06400b11`
+proves neither panel decoder retention nor receipt of a PPS.
+[BOE selection and P81 flags](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/panel/panel-novatek-nt36532.c#L821-L859) ·
+[P81 wake, DSC warning and PPS](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/panel/panel-novatek-nt36532.c#L617-L673) ·
+[PPS packet construction](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/drm_mipi_dsi.c#L720-L729)
+
+This establishes the **reference-sequence difference**; the replay requirement after retained
+Sleep In remains unknown. Native does not reset or power down the panel; the inspected Linux path
+does. Neither the pin nor the saved run specifies whether BOE retains its decoder/PPS/vendor settings across `10` with supplies
+held. No panel power-mode, compression-mode, PPS or error readback is present. Hence “Sleep In
+necessarily erases PPS” and “sending PPS alone repairs wake” remain **unknown**, as does a required
+HS/LP clock-lane transition. P81's flags do not set CLOCK_NON_CONTINUOUS; LP commands do not
+generally require an HS clock lane, and endpoint stop-state reads do not reveal transient traffic.
+
+The bonded panel requires matching commands on **both** links (`dsi_manager.c:535–538`); command
+and PPS submission is synchronized to both, and DSI1's PHY uses PLL0 timing. A common wake-command
+delivery failure or lost decoder configuration on both links **could** leave the complete display
+dark while DSI1's host FIFO is error-free. A real DSI0 delivery failure might affect bonded output,
+but nothing inspected establishes a shared decoder-state machine or specifies that DSI0 underflow
+alone must blank both halves. Its surviving sticky bits are not proof of a continuing master fault.
+DSI1 cleanliness rules out the former both-host contention mechanism as a sufficient optical
+explanation; it cannot certify what either half received or decoded.
+
+The remaining causal boundary is therefore explicit: **did useful nonblack DSC video reach a
+panel that had executed `11/29` and retained/reacquired the matching BOE decoder configuration?**
+Saved evidence proves software command requests, DONE indications and running timing, but supplies
+neither wire-level command/video delivery nor panel-state/decoder confirmation nor a complete
+matching wake-source image. Those missing facts prevent choosing between transport failure,
+panel wake/decoder-state loss and a remaining bonded video/PHY fault. No single-variable repair
+can be selected from the present offline evidence. **HOLD** is the outcome; the checks above
+do not authorize an observation image, a PPS replay, a new reset/resync sequence or tablet work.
+
+## End-to-end wake audit (2026-11-28)
+
+This audit reads the saved m5ab1 files and host sources only. Native citations below describe
+`6b950238` on `codex/b1-m5-panel-sleep-dcs`; driver files were left unchanged. Linux paths and
+line numbers refer to **`83f0f89bed14a0cb7d582a26e72bced0387870f4`**, selected by Ubuntu
+`v1.4.0:kernel/source.json`. `panel` abbreviates `drivers/gpu/drm/panel/panel-novatek-nt36532.c`;
+`host`, `manager`, `phy` abbreviate `drivers/gpu/drm/msm/dsi/dsi_host.c`, `dsi_manager.c`,
+`phy/dsi_phy_7nm.c`; DPU files are under `drivers/gpu/drm/msm/disp/dpu1/`.
+**ours-OK** grades the stated software operation or measured register, **ours-missing** grades an
+absent reference operation, and **unknown** grades its necessity/effect on this retained-power panel.
+
+### Byte comparison and source identity
+
+Compared `git show <pin>:<path>` bytes against both local Linux HEAD `b5100d5f2e0b` and its working
+files, without fetching or changing either reference checkout. **26 of 27 files are byte-identical**:
+panel; host/manager/config header; PHY common and 7 nm implementation; both DSI XMLs; DPU encoder,
+video encoder, CTL, INTF, DSC 1.2, pingpong and SM8750 catalog; DRM MIPI DSI, DSC helper/header,
+MIPI display constants, panel, atomic helper and bridge; SM8750 SoC DTSI, desktop DTS, DISPCC and
+the KTZ8866 backlight driver.
+The remaining board DTS differs only in ICE/UFS crypto handling; its display nodes and pinctrl
+are unchanged. Citations use the release pin to avoid the resulting later board line-number drift.
+The older `7f8d6bed` panel file named by [UPSTREAM](../../package/PianoDpu/UPSTREAM) is also
+byte-identical; that older tree does not replace the release pin for the bonded DPU stop path.
+
+Selected SHA-256 values (whole public source files, not device data):
+
+| Pinned file | SHA-256 |
+| --- | --- |
+| `panel-novatek-nt36532.c` | `0e7a9692367e70493f712d0e7237c8c4e27da7886ea4134b342fddffeeb89e08` |
+| `dsi_host.c` | `eb1b2b70d9ff11af20298792621945f2a176b2fbaea7aa9dad266af39df38efc` |
+| `dsi_manager.c` | `45dfab20d9787f339a2a99a0e9249278a9bb7660918572eaa7b31b2ac260d5c6` |
+| `dpu_encoder.c` | `c5d27d1b443bbf66422efda035567f4d8d4136da6c913f62634ec06876e638d6` |
+| `drm_dsc_helper.c` | `a4d0df3f61fff2846a94f95928e2267e76f3b2c4c6cd57d2920f7b0dc7367fef` |
+
+The native DT is an ADT-generation input describing inherited splash memory
+([piano.dts:1–7,26–32](../../dts/piano.dts#L1)); it contains no panel power or DCS resume program.
+The Linux board supplies the actual wiring: AVDD GPIO117 and AVEE GPIO118, each 5.8 V magnitude;
+reset GPIO98 active-low; ID GPIO100 high selects BOE; TE GPIO86 `mdp_vsync`; external backlight
+HWEN GPIO2. Panel VDDIO is L12B at 1.9 V; both DSI hosts use L3G at 1.2 V and PHYs L3I at 0.88 V.
+[Bias rails:248–278](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts#L248) ·
+[Panel/host/PHY wiring:1400–1544](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts#L1400) ·
+[Reset and TE pinctrl:1964–1988](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts#L1964)
+
+### Ordered wake matrix
+
+The predecessor off transaction is essential: native sends paired `28`, 20 ms, `10`, 100 ms
+**before** master stop/CTL handoff/slave stop/fetch-off
+([DpuPanel.h:562–655](../../package/PianoDpu/DpuPanel.h#L562)). Linux stops DPU first and
+unprepares the panel before host/PHY power-down (`panel:169–197`, `manager:358–411`). Native's
+guard excludes TLMM, PHY and DSC writes ([DpuSlices.h:62–98](../../package/PianoDpu/DpuSlices.h#L62));
+retaining their configuration is deliberate, but physical rail/reset retention is not measured.
+
+| Ordered step | Linux release source and behavior | Current native source and status |
+| --- | --- | --- |
+| 1. Receive power intent; hold presentation | `drm_atomic_helper.c:1720–1745` orders bridge pre-enable, encoder enable and bridge enable. | **ours-OK**: system/API AND, queued edge and copy-worker serialization. [NativeGopDisplay.cpp:1729–1778](../../package/NativeGopDisplay/NativeGopDisplay.cpp#L1729), [2844–2862](../../package/NativeGopDisplay/NativeGopDisplay.cpp#L2844). |
+| 2. Own both halves and admit wake | `manager:224–270,323–335` powers/enables both hosts before prepare; DTS declares DSI0 clock master. | **ours-OK**: worker/flip ownership, parked slave route and both saved host controls validated. [DpuSlices.cpp:880–908](../../package/PianoDpu/DpuSlices.cpp#L880), [DpuPanel.h:671–679](../../package/PianoDpu/DpuPanel.h#L671). CMD_MDP/FIFO fault admission is **ours-missing**, as detailed above. |
+| 3. Establish PHY/PLL clocks on both links | `manager:145–164,224–252` resets both PHYs before PLL work, powers hosts 0→1, resyncs both RBUFs then releases CLK_EN_SEL. `phy:551–608,772–798` locks master PLL0 and selects external clock on PHY1. | **ours-missing** for cold power-up/resync; **ours-OK** for retaining sampled mux/timing and PLL0 lock. Guard excludes PHY writes ([DpuSlices.h:62–98](../../package/PianoDpu/DpuSlices.h#L62)). Whether phase remained usable is **unknown**; PHY1 local lock=0 already occurs bright. |
+| 4. Clear stopped host FSMs | `host:2614–2633` disables CTRL bits 0–2, forces clocks, pulses host RESET 1 µs, restores clocks/CTRL; cold power-on additionally uses generic 20 ms reset at `2570–2572`. | **ours-OK** for disabled hosts, force mask, 0→1 host order and 1 µs pulse after both INTFs stop. [DpuPanel.h:499–525](../../package/PianoDpu/DpuPanel.h#L499). Sufficiency for the earlier DSI0 fault is **unknown**. |
+| 5. Enable command transport and verify lane state | `manager:323–335` enables idle video hosts; `host:2222–2243` overlays CMD for each transfer, restoring video-only afterward. `host:1220–1259` waits VIDEO_DONE if busy. | **ours-OK** for both hosts CMD-only `1f5` before either command; [DpuPanel.h:529–537](../../package/PianoDpu/DpuPanel.h#L529), [683–689](../../package/PianoDpu/DpuPanel.h#L683). Equivalent physical behavior is **unknown**. `LANE_STATUS=1f1f` samples LP11/stop and out-of-ULPS before commands; it cannot prove intervening LPDT delivery. |
+| 6. Panel rails and physical reset | `panel:103–117,145–159,452–459,843–852`: VDDIO→AVDD→AVEE, 2–3 ms per supply, then physical reset 0/10 ms→1/3→0/3→1/15. | **ours-missing** for cold prepare; **unknown** whether needed on retained wake. [DpuSlices.h:17–19,62–98](../../package/PianoDpu/DpuSlices.h#L17) excludes reset/rail writes. Host RESET does not toggle GPIO98. |
+| 7. Preserve TE pin and choose trigger | DTS `1964–1988` keeps GPIO86 pinctrl through sleep; `host:902–911` selects dedicated TE but MDP trigger NONE and DMA trigger SW. P81 is VIDEO, `panel:821–836`. | **ours-OK** for requiring DMA SW on both hosts and bypassing porch wait in the stopped command window ([DpuPanel.h:161–174,198–214](../../package/PianoDpu/DpuPanel.h#L161)). No software TE wait is missing from this reference video path. Physical mux retention is **unknown**. |
+| 8. Select vendor pages and restore panel PWM/CABC | `panel:523–618` initializes ESD, CABC, BOE vendor block, then returns to page 10. At `596–599`: `ff 10`, `fb 01`, `51 0f ff`, `53 24`. | **ours-missing**: [dcsAllowed:77](../../package/PianoDpu/DpuPanel.h#L77) permits only the four sleep/display commands. PianoBacklight does not send DCS. Need for replay and panel register contents are **unknown**. |
+| 9. Panel DSC enable and rate group | `panel:621–649`: `90 03`, 17-byte `91…`, `92 10 f0`, `9d 01`; BOE B2→B3, `91/40` for 120/60 Hz. | **ours-missing** for these writes; no native wake caller reaches them ([DpuPanel.h:692–705](../../package/PianoDpu/DpuPanel.h#L692)). Retention is **unknown**, distinct from host VIDEO_COMPRESSION readback. |
+| 10. Sleep Out on both links | `panel:652–653`: short `11`, then 120 ms. `manager:523–583` prepares both, synchronized writes enter via DSI1 and trigger DSI0→DSI1. | **ours-OK** for identical short descriptor and trigger order, then 120 ms. [DpuPanel.h:183–226](../../package/PianoDpu/DpuPanel.h#L183), [694–697](../../package/PianoDpu/DpuPanel.h#L694). Panel execution is **unknown**. |
+| 11. Display On on both links | `panel:654` sends short `29`; PPS follows, with no explicit additional post-29 sleep in this P81 init. | **ours-OK** for descriptor, order and paired completion; adds 10 ms before video restore ([DpuPanel.h:700–704](../../package/PianoDpu/DpuPanel.h#L700)). No source proves a longer wait needed. |
+| 12. PPS on both links before video timing | `panel:664–671`, `drm_mipi_dsi.c:720–729`, `manager:528–581`: 128-byte type-0a PPS is a synchronized non-read write, so the same payload goes to both hosts. | **ours-missing**: there is no native PPS packet, packer or long-packet wake path ([DpuPanel.h:77–96,149–150](../../package/PianoDpu/DpuPanel.h#L77)). Whether decoder state needs reacquisition is **unknown**. See byte audit below. |
+| 13. BTA/readback and error policy | `host:1375–1383` adds receive/BTA descriptor bit only for a read; manager `528–540` excludes reads from synchronized broadcast. Normal P81 init does not read panel state. | **ours-OK** for no BTA on these short writes. Panel-state readback is **ours-missing** ([DpuPanel.h:124–137,183–241](../../package/PianoDpu/DpuPanel.h#L124)); zero ACK_ERR and DMA_DONE do not read sleep/display/DSC/PWM state. A read on one host would not establish the other half's state. |
+| 14. Restore host video mode/configuration | `host:833–856,961–1012,1104–1124` programs VID_CFG/timing/compression on cold power-up; transfers restore video-only CTRL. | **ours-OK** for m5ab1 final `1f3` on both, static sampled VID_CFG/timing/compression match; [DpuPanel.h:529–537,720–722](../../package/PianoDpu/DpuPanel.h#L529). VID_CFG replay is **ours-missing**; transient/internal reset effects are **unknown**. There is no `VID_MODE_CTRL` name in this pin; use CTRL.VID_MODE_EN plus VID_CFG0/1. |
+| 15. Program DSC and bind/enable pingpong | `dpu_encoder.c:2088–2158,2200–2201`: configure DSC and RC thresholds, setup pingpong, bind DSC input, enable pingpong DSC, stage DSC flush before kickoff. | **ours-missing** for replay; native retains resources and the store guard cannot write DSC/pingpong ([DpuSlices.h:62–98](../../package/PianoDpu/DpuSlices.h#L62)). Need for re-kick is **unknown**. CTL DSC mask equality is incomplete encoder evidence. |
+| 16. Restore fetch/route, flush, then enable both timing engines | `dpu_encoder.c:1862–1917,2253–2271` submits shared CTL once before video post-kickoff; `dpu_encoder_phys_vid.c:668–683` enables timing. | **ours-OK** for reset stopped CTL→restore fetch→ACTIVE/MASTER 6/2→INTF flush 6 and CTL flush bit31→CTL START/latch→INTF1 then INTF2→100 ms lockstep check. [DpuPanel.h:335–365,372–461](../../package/PianoDpu/DpuPanel.h#L335). This retained-route submission includes no DSC flush. |
+| 17. Replay colour and release touch/presentation | `drm_panel.c:763–790` handles enable/backlight/followers; DRM commit owns the scanout transition. | **ours-OK** for PCC/Night Shift before synchronous reply, touch release, copy-worker completion and display-on publication. [DpuSlices.cpp:895–907,995–1023](../../package/PianoDpu/DpuSlices.cpp#L895), [NativeGopDisplay.cpp:1888–1908](../../package/NativeGopDisplay/NativeGopDisplay.cpp#L1888), [2255–2275](../../package/NativeGopDisplay/NativeGopDisplay.cpp#L2255). |
+| 18. Enable external LED drivers and verify visible pixels | `drm_panel.c:785` enables the DTS-linked backlight; `drivers/video/backlight/ktz8866.c:170–213` writes each chip's I2C brightness then BL_EN, primary then secondary. | **ours-OK** for both I2C codes/readbacks before either BL_EN and zero wake errors ([Ktz8866.h:584–645](../../package/PianoBacklight/Ktz8866.h#L584)). **unknown** for actual useful DSC/decoded pixels; **ours-missing** for optical recovery at YAVG 21.5. |
+
+[Linux host/manager](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/dsi/dsi_host.c#L833) ·
+[Linux panel](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/panel/panel-novatek-nt36532.c#L513) ·
+[Linux synchronized transfer](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/dsi/dsi_manager.c#L523) ·
+[DSC/pingpong preparation](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c#L2088) ·
+[Video post-kickoff](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c#L668)
+
+### Exact command and PPS bytes
+
+These are **MSM DMA descriptor bytes in little-endian memory order**, excluding hardware-generated
+wire ECC/CRC. At VC0, native `dcsShort` and Linux `mipi_dsi_create_packet`→`dsi_cmd_dma_add`
+produce exactly the same four bytes. Native's extra zero FIFO word is padding outside DMA_LEN=4.
+[Native:83–90](../../package/PianoDpu/DpuPanel.h#L83) ·
+[Linux packet/header:541–580](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/drm_mipi_dsi.c#L541) ·
+[Linux DMA format:1375–1391](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/dsi/dsi_host.c#L1375)
+
+| Packet | Linux descriptor bytes | Native comparison |
+| --- | --- | --- |
+| Display Off / Sleep In | `28 00 05 80` / `10 00 05 80` | **ours-OK**, byte-exact. |
+| Sleep Out / Display On | `11 00 05 80` / `29 00 05 80` | **ours-OK**, byte-exact. |
+| Page-10 brightness | `03 00 39 c0 51 0f ff ff` (last FF is alignment padding) | **ours-missing**. |
+| Page-10 control-display | `53 24 15 80` | **ours-missing**. |
+| PPS | `80 00 0a c0` + 128-byte payload, total `0x84` bytes | **ours-missing** on **both** links. |
+
+`51 5c` and `53 58` at `panel:573–575` are page-23 CABC table entries, not the page-10 brightness
+and control-display writes. Likewise page-23 `11 04` / `29 0a` are parameter writes, not the
+parameterless Sleep Out / Display On. An opcode-only search would conflate different transactions.
+PianoBacklight writes only I2C `04/05/08`, preserves LCD-bias registers and HWEN
+([Ktz8866.h:5–21,61–63](../../package/PianoBacklight/Ktz8866.h#L5)). Its PWM diagnostic reads
+KTZ registers `12/13`, not panel DCS `51/53`
+([Ktz8866.h:515–548](../../package/PianoBacklight/Ktz8866.h#L515)). Full `07ff` PWM and restored
+code 1502 are evidence against a persistent zero input duty; they do not certify LCD drive or
+DSC decoding, nor independently prove physical light output at either LED string.
+
+Linux `ktz8866_set_brightness:174–194` clears BL_EN and writes code zero for blanking, then writes
+the new code before enabling each IC. Native retains the code while blank and verifies **both** codes
+before enabling either IC; its additional readbacks avoid a one-sided unverified wake. These are
+different, intentional external LED policies, neither of which substitutes for page-10 DCS control.
+[Linux KTZ8866 update:170–213](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/video/backlight/ktz8866.c#L170)
+
+For an exact reference PPS, executed the pinned **MIT-licensed** DSC helper in an isolated host
+harness with ASan/UBSan, using the P81 config and the same operations as `host:1901–1944` then
+`panel:664–670`. Constant parameters, RC thresholds and PRE_SCR 10-bpc/8-bpp defaults are set;
+initial scale and line-buffer depth 11 are computed; BPG is overridden to 13 and range-0 max QP
+to 8; RC parameters are recomputed; the 128-byte payload is packed. No reference source or
+generated binary was added to this repository.
+
+Crucially, `host:1061–1062` sets `pic_width=mode->hdisplay=3200`, `pic_height=2136` even though
+local horizontal host timing is halved at `1042–1047`. `manager:429–431` passes the same full adjusted
+mode to both hosts; `host:2681` duplicates it without halving. Both panel DSI devices share `ctx->dsc`
+(`panel:751,790–794`). The **reference PPS therefore has width `0c80` (3200)**, not `0640`
+(1600). Slice width/chunk size are `0320` (800), slice height `0018` (24). This is a computed
+reference payload, **not a capture of firmware or panel RAM**; native has no PPS to compare against.
+[Host DSC initialization](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/msm/dsi/dsi_host.c#L1050) ·
+[Shared panel config](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/panel/panel-novatek-nt36532.c#L751) ·
+[PPS packer:99–272](https://github.com/yzddmr6/linux-sm8750-piano/blob/83f0f89bed14/drivers/gpu/drm/display/drm_dsc_helper.c#L99)
+
+```text
+offset  reference PPS bytes
+00      11 00 00 ab 30 80 08 58 0c 80 00 18 03 20 03 20
+10      02 00 02 b2 00 20 02 9f 00 0b 00 0d 04 86 02 dc
+20      18 00 10 f0 07 10 20 00 06 0f 0f 33 0e 1c 2a 38
+30      46 54 62 69 70 77 79 7b 7d 7e 02 02 22 00 2a 40
+40      2a be 3a fc 3a fa 3a f8 3b 38 3b 78 3b b6 4b f6
+50      4c 34 4c 74 5c 74 8c f4 00 00 00 00 00 00 00 00
+60      00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+70      00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+```
+
+Payload SHA-256: `7f36072f5bebd9b976a0ceb2c714e54115db0ea4440db9eb9d43f397c56c8890`.
+The PPS type is `0x0a`; a DCS **GET_POWER_MODE opcode** of `0x0a` would instead use a read request.
+Adding `0x0a` to the native short-command allowlist would produce neither packet correctly.
+DSI1's inherited/restored DMA_LEN=`0x84` is numerically compatible with a PPS descriptor's length;
+restoring that register does **not** fill its FIFO, trigger a PPS or prove prior PPS contents.
+
+### DSC/pingpong coverage and the remaining causal boundary
+
+Linux's source-side replay is more than a timing-engine restart: `dpu_encoder_dsc_pipe_cfg:2095–2111`
+programs encoder configuration/thresholds, optional pingpong setup, input binding, pingpong DSC enable
+and a pending DSC flush. `dpu_hw_pingpong.c:260–265` writes PP_DSC_MODE=1 where that callback is
+installed; `dpu_hw_dsc_1_2.c:360–374` selects the pingpong input. This happens before shared CTL
+kickoff and timing enable. Native intentionally retains this chain and its wake submits only the
+INTF flush. **No inspected source proves that retained DSC/pingpong requires a new enable pulse.**
+
+Conversely, “all DSC registers match” is too broad for m5ab1's sysctl capture: `m5-wake1.txt:4`
+contains CTL `dsc-active=3`, `dsc-flush=0`, while `:7,14` contain host compression words. The
+[snapshot loads:154–162](../../package/PianoDpu/DpuSnapshot.h#L154) read those route masks, not
+DSC RC tables, encoder internal state or pingpong registers. Even the startup survey reads only a
+subset of DSC registers ([DpuSurvey.h:225–236](../../package/PianoDpu/DpuSurvey.h#L225)). The
+comparison closes loss of the **sampled** route/configuration only; it cannot establish a byte match
+between a live source encoder and the panel's unread decoder PPS.
+
+The saved files independently reconfirm the decisive counterexample: `m5-trace-wake-end.txt:11–19,84`
+has clean DSI1 through `29`, mode restore, route flush and restarted timing; `m5-wake1/2.txt:14–16`
+retain FIFO `1010`, STATUS `2008`, CTRL `1f3`. Both frame counts move 128→184 (`:5–6`), both
+backlights report lit with zero errors (`m5-ioreg-wake-end.txt:19,22–25,53`), and YAVG remains
+21.3668/21.4959 (`m5-yavg.txt:3–4`). DSI0's error mask `88880080` is already set asleep
+(`m5-asleep1.txt:8`); `99991090→88881090` only clears HS-empty flags. Thus a clean slave FIFO,
+cleared contention and running counters are **insufficient conditions for useful panel pixels**.
+The A/B changed the final mode handoff after `11/29`; it did not test their delivery, panel PWM,
+PPS retention, or an earlier off-phase DSI0 fault.
+
+The remaining alternatives are command delivery/execution failure, panel/vendor/decoder retention
+failure, or useful-video failure across the retained source DSC/pingpong/host/PHY path (with the
+matching nonblack wake source still uncaptured). None has a source-backed necessary-and-sufficient
+single repair. Missing PWM/PPS/init is a precise difference from **cold** Linux prepare, not proof
+that Sleep In erases any of them. The confirmed software defect was returning to combined CMD/video;
+its correction did not close the optical cause. The [fix-image gate](#fix-image-gate) remains HOLD.
+
+### Host verification and disposition
+
+All **12** existing `package/PianoDpu/tests/*_host.cpp` binaries were compiled and run with C++20,
+`-O1 -g -Wall -Wextra -Werror -pthread`, ASan/UBSan, `-fno-sanitize-recover=all` and
+`-fno-omit-frame-pointer`; all passed. `test_dpu_slice_startup.py` passed. The isolated pinned DSC
+reference calculation also passed ASan/UBSan and produced the 128-byte payload above. The documented
+hex payload was compared byte-for-byte with that output. Repository doc-link validation and
+`privacy-scan.py --diff HEAD^` passed with zero errors/hits; `git diff --check` passed.
+
+These tests cover native ordering, bounds, paired commands, faults and rollback; they cannot supply
+missing silicon/panel evidence. In particular [dpu_model.h:245–278](../../package/PianoDpu/tests/dpu_model.h#L245)
+directly updates `displayOn`/`sleeping` from FIFO short descriptors and then sets DMA_DONE; it models
+neither a BOE decoder losing PPS nor analog rails, panel PWM or optical output. Passing its 50-cycle
+test cannot establish that PPS retention or physical command reception is correct.
+
+**Disposition: host analysis complete, fix-image gate HOLD, B1 M5 optical milestone open.** No
+production code, boot default or panel-command change is justified by these sources. No image was
+built, no tablet/queue operation was performed, and no push is part of this task. A future causal
+claim needs independent evidence of panel wake/decoder state or useful nonblack video delivery,
+with source encoder/decoder configuration distinguished from host FIFO health. This states the
+missing evidence; it does not prescribe or authorize a new tablet experiment.
+
+## 2026-11-29 wake latch
+
+This section reads saved runs and sources only. Linux references are to the release pin `83f0f89bed14`; native lines are on
+`claude/m5-wake`.
+
+### What the earlier audits did not use
+
+| Fact | Evidence | Consequence |
+| --- | --- | --- |
+| The TDDI touch controller loses its RAM firmware only over a real stopped-engine M5 sleep (`firmware info 0xfe/0xfe`). After the wake it downloads, calibrates (`reset state 0xa3`) and scans good frames. Every control keeps its state (`0x13/0xec`). | m5ab1 and m5obs3 `PianoTouch: display: the controller lost its state`; ram2, m5obs1 and y12o `... kept its state` | The panel IC changed state over the sleep and runs its display timing after the wake (Linux `nt36532e-thp/core.c`: TDDI scanning needs the display timing). The sleep-out command reached the panel. |
+| The dark wake is a uniform dark field on both halves under a lit backlight. Both KTZ8866 ICs are at code 1502 with full PWM input. There is no garbage and no half-image. | m5ab1 C920 stills, `m5-yavg.txt`, KTZ8866 readbacks | This is the mixers' background colour through a working DSC/DSI link, not a decoder or PPS mismatch (that shows garbage). |
+| Every wake through `CTL_SW_RESET` was dark: y12s (0/3 lit), m5obs3, m5ab1. Every restart without one was lit: the y12o rollback after a real `28/10` then `11/29`, and every backlight-only wake. | Earlier runs above | The CTL reset, not the panel command transport, separates lit from dark. |
+| After the reset the native restart flushed only `CTL_FLUSH 0x80000000` with `INTF_FLUSH 6`. The later flips flushed only the SSPP bits `0x3`. Thirty-six such flips did not light the panel. | m5ab1 wake trace route rows; `DpuFlip.h` flush mask | The pipes alone do not re-arm the path. |
+| msm's enable commit always flushes the mixers: each LM's bit with `CTL_FLUSH_MASK_CTL` (bit 17, `dpu_hw_ctl.c:248–281`), the SSPP bits, and DSC bit 22 with `CTL_DSC_FLUSH` (`trigger_flush_v1`, `:144–182`; `update_pending_flush_dsc_v1`, `:360–365`). On DPU 12 the blend stages live in the LMs (`dpu_hw_lm.c`, the `_V12` registers) and latch with the LM bits. Native's overlay plan already flushes bit 17 with the LM bits (`DpuOverlayPlan.h:120`). The bonded wake never did. | Linux pin; native source | The latch the reset dropped was never re-armed. |
+
+**Root cause (inferred, strong):** the wake restart after `CTL_SW_RESET` re-arms only the INTFs. LM0 and LM1 therefore blend no
+pipe and send their black background. DSC, both DSI links and the awake panel carry that black faithfully. The `1f3` A/B closed
+only a secondary host-contention defect. Panel reset, vendor init, PPS replay, PHY resync and the clock-lane state remain differences
+from Linux's cold path (`panel-novatek-nt36532.c` prepare: supplies, then reset `10/5/15 ms`, then init ending `11`, 120 ms, `29`,
+then PPS). They are not causal here, because the panel woke (TDDI) and y12o lit without them.
+
+### The change (`machdep.piano_dpu_panel`)
+
+The restart after the CTL reset now flushes the whole pixel path the CTL drives, from the live CTL (`pixelLatch`, `DpuSlices.h`):
+
+- the SSPP bits of `CTL_PIPE_ACTIVE`/`CTL_FETCH_ACTIVE`;
+- each `CTL_LAYER_ACTIVE` LM bit with bit 17;
+- DSC bit 22 with `CTL_DSC_FLUSH` = `CTL_DSC_ACTIVE`;
+- INTF bit 31 with `INTF_FLUSH 6`.
+
+On m5ab1's path this is `CTL_FLUSH 0x804200c3` with `CTL_DSC_FLUSH 3`. The restart then waits until every bit latched, at the
+first frame start at the latest. A path that does not latch fails the wake, so the backlight stays off on black.
+
+The root-only live switch `machdep.piano_dpu_panel` (boot value `piano-dpu-panel-mode`, default 1) has four bits:
+
+| Bit | Effect |
+| --- | --- |
+| 0 | Sleep the panel with the display, only together with `piano-dark-idle` bit 0. Otherwise the display off is backlight only, and the touch keeps scanning. |
+| 1 | Use the old INTF-only flush, the dark control. |
+| 2 | Read DCS `0x0a` (power mode) on DSI0 before `0x11` and after `0x29`. This is an observation only. |
+| 3 | Send `0x29` once more in video mode after the restart. |
+
+`machdep.piano_dpu_panel_state` reads the gate, the counts and the last latch and reads. `piano-dpu-panel-video-only` now
+defaults to 1. With the panel slice and `piano-dark-idle`, the dpu slot's dark branch is the panel sleep: 0 Hz scan-out. The GPU's
+DDR vote is raised for the scan-out rate before the restart. Host tests reproduce the dark wake with bit 1 and light it with the
+change, also when the latch waits for a frame.
+
+### Fix-image gate
+
+Path: IOMFB power hook → NativeGopDisplay (backlight blank, `PianoDpuPanelWanted`, touch park) → PianoDpu panelOff (`28`/20 ms/`10`/
+100 ms in video mode, master stop, CTL reset, slave handoff, slave stop, fetch off) → retained supplies, reset and PHY → panelOn
+(host reset, CMD-only, `11`/120 ms/`29`/10 ms, `1f3`, CTL reset, fetch, route, **pixel latch**, INTF1+2, lockstep) → PCC, display
+on, touch restart and backlight → flips → LM0/LM1 → DSC0/1 → DSI0/1 → NT36532.
+
+Checks:
+
+- **ours-OK:** the stop order, host reset, `1f3`, DCS bytes and waits, panel wake (TDDI witness), backlight, route and lockstep.
+- **ours-missing, now added:** the mixer, CTL, SSPP and DSC latch after the reset.
+- **ours-different, not causal:** the panel reset and supplies, the vendor init and PPS, PHY resync, `CLKLN_HS_FORCE_REQUEST`.
+- **unknown:** the latch semantics of `CTL_SW_RESET` on DPU 12 and `29`'s execution. Bit 2's read answers the second.
+
+Root cause: the INTF-only latch after `CTL_SW_RESET` leaves the mixers black (inferred from the facts above).
+
+ONE change: the full pixel-path latch on every restart after the CTL reset, behind `piano-dpu-panel` and the live switch.
