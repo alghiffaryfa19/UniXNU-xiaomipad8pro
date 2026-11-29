@@ -32,17 +32,18 @@ struct Geometry {
   uint32_t frameBytes;       // yBytes + cBytes
 };
 
-constexpr uint32_t evenUp(uint64_t v) { return uint32_t((v + 1) & ~uint64_t(1)); }
+// The scalers' output in multiples of 4, so the chroma scaler's (half size) stays even: the sizes the reference runs are.
+constexpr uint32_t up4(uint64_t v) { return uint32_t((v + 3) & ~uint64_t(3)); }
 
 // Scale to cover the output (never up), then crop the centre. False when the request is outside what the path is known to do.
 constexpr bool plan(uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH, Geometry &g)
 {
   if (!inW || !inH || !outW || !outH || (inW & 1) || (inH & 1) || (outW & 3) || (outH & 3)) return false;
   if (inW > kMaxInWidth || outW > kMaxOutWidth || outW > inW || outH > inH) return false;
-  uint32_t sw = outW, sh = evenUp((uint64_t(inH) * outW + inW / 2) / inW);
+  uint32_t sw = outW, sh = up4((uint64_t(inH) * outW + inW / 2) / inW);
   if (sh < outH) {   // the source is wider than the output: fit the height instead
     sh = outH;
-    sw = evenUp((uint64_t(inW) * outH + inH / 2) / inH);
+    sw = up4((uint64_t(inW) * outH + inH / 2) / inH);
   }
   if (sw < outW || sh < outH || sw > inW || sh > inH) return false;
   const uint32_t stride = outW;   // multiples of 4 only: the two planes stay 256-byte addressable for the sizes below

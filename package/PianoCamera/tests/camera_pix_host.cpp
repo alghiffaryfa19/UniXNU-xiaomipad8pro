@@ -119,19 +119,19 @@ static void streamParts()
 int main()
 {
   Geometry rear, front, g;
-  // Rear binned 4:3 -> 1080p: scale to 1920x1446 (ratio 2.125), crop 1080 lines from an even offset.
+  // Rear binned 4:3 -> 1080p: scale to 1920x1448 (2.125 x 2.1215: the scalers' sizes are multiples of 4), crop the middle 1080 lines.
   assert(plan(4080, 3072, 1920, 1080, rear));
-  assert(rear.scaleW == 1920 && rear.scaleH == 1446 && rear.cropX == 0 && rear.cropY == 182);
+  assert(rear.scaleW == 1920 && rear.scaleH == 1448 && rear.cropX == 0 && rear.cropY == 184);
   assert(rear.stride == 1920 && rear.yBytes == 2073600 && rear.cBytes == 1036800 && rear.frameBytes == 3110400);
   // Front binned 16:9 -> 1080p: exactly 1.7, no crop.
   assert(plan(3264, 1836, 1920, 1080, front));
   assert(front.scaleW == 1920 && front.scaleH == 1080 && !front.cropX && !front.cropY);
   // The sizes Ubuntu runs (4:3, 1920x1440) and 720p.
-  assert(plan(4080, 3072, 1920, 1440, g) && g.scaleH == 1446 && g.cropY == 2);
+  assert(plan(4080, 3072, 1920, 1440, g) && g.scaleH == 1448 && g.cropY == 4);
   assert(plan(3264, 2448, 1920, 1440, g) && g.scaleH == 1440 && g.cropY == 0);
   assert(plan(4080, 3072, 1280, 720, g) && g.scaleW == 1280 && g.scaleH == 964 && g.cropY == 122);
   // A source wider than the output aspect: fit the height, crop the sides.
-  assert(plan(3264, 1836, 640, 480, g) && g.scaleH == 480 && g.scaleW == 854 && g.cropX == 106);
+  assert(plan(3264, 1836, 640, 480, g) && g.scaleH == 480 && g.scaleW == 856 && g.cropX == 108);
   // Refused: wider than the proven FD output, upscaling, odd sizes, the full-resolution modes (BDS2 needed).
   assert(!plan(4080, 3072, 3840, 2160, g));
   assert(!plan(1280, 720, 1920, 1080, g));
@@ -150,7 +150,7 @@ int main()
   // Fixed-point words.
   assert(mndsStep(4080, 1920) == 0xc0440000u);          // 2.125 in Q21, range 3
   assert(mndsStep(4080, 960) == 0xc0880000u);           // chroma: 4.25
-  assert(mndsStep(3072, 1446) == (0xc0000000u | 4455360u));
+  assert(mndsStep(3072, 1448) == (0xc0000000u | 4449206u));
   assert(mndsStep(4080, 120) >> 30 == 1 && mndsStep(4080, 200) >> 30 == 2 && mndsStep(8000, 100) >> 30 == 0);
   assert(wbGain(1024, 1024) == 68 && wbGain(2048, 1024) == 136 && wbGain(1024, 8192) == 544);
   assert(wbGain(1u << 20, 1u << 20) == 0x7fff);
@@ -189,9 +189,9 @@ int main()
   assert(dmi == 192 && find(w, n, kGlutDmiSel, 2)->val == 3 && find(w, n, kGlutDmiSel, 3)->val == 0 && find(w, n, kGlutEn)->val == 1);
   // Scalers and crop.
   assert(find(w, n, kMndsY + 0x68)->val == (4079u << 16 | 3071u) && find(w, n, kMndsY + 0x6c)->val == 0xc0440000u);
-  assert(find(w, n, kMndsC + 0x6c)->val == 0xc0880000u && find(w, n, kMndsC + 0x74)->val == mndsStep(3072, 723));
-  assert(find(w, n, kCrcY + 0x68)->val == (182u << 16 | 1261u) && find(w, n, kCrcY + 0x6c)->val == 1919u);
-  assert(find(w, n, kCrcC + 0x68)->val == (91u << 16 | 630u) && find(w, n, kCrcC + 0x6c)->val == 959u);
+  assert(find(w, n, kMndsC + 0x6c)->val == 0xc0880000u && find(w, n, kMndsC + 0x74)->val == mndsStep(3072, 724) && find(w, n, kMndsY + 0x74)->val == mndsStep(3072, 1448));
+  assert(find(w, n, kCrcY + 0x68)->val == (184u << 16 | 1263u) && find(w, n, kCrcY + 0x6c)->val == 1919u);
+  assert(find(w, n, kCrcC + 0x68)->val == (92u << 16 | 631u) && find(w, n, kCrcC + 0x6c)->val == 959u);
   // Write masters 7 (Y) and 8 (C), line mode, hardware context 0; the enable is each one's last word.
   assert(find(w, n, 0x140c)->val == (1080u << 16 | 1920u) && find(w, n, 0x1408)->val == 8100 && find(w, n, 0x1400)->val == 1);
   assert(find(w, n, 0x150c)->val == (540u << 16 | 1920u) && find(w, n, 0x1508)->val == 4050 && find(w, n, 0x1518)->val == 3);
