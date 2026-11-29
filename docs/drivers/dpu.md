@@ -300,6 +300,12 @@ stretched (120/60/50/48/30 Hz in the stock list). The idle refresh uses that fam
   change it on a running boot. `machdep.piano_dpu_idle_state` reads the rate, the target, the transitions, the last reason, the
   up-switch times and the time at each rate. It is refused with `piano-dpu-dyn-refresh=1`, direct scanout or `piano-dpu-panel`.
   It is armed only after NativeGopDisplay's first verified 120 Hz mode call.
+- **Failures (2026-11-29, after the first tablet run).** The runtime cadence check measures two line-anchored positions per link
+  (frame and line counters read together inside the active lines), so it does not depend on when the polling thread wakes. The
+  runtime latch is judged by INTF1's frame counter: it must be the first edge after the stores. The last failure is kept in the
+  state sysctl (`fail_reason`, `fail_restore`, `fail_outcome`, the decision, `from->to`, the measured rate, frames and period,
+  underruns, age), with a counter per reason. A failure still turns the mechanism off. Writing the bits again re-arms it, at most
+  three times a boot, and only while presentation and M3 are healthy (EBUSY otherwise).
 
 ## 5. IOKit family / ABI
 

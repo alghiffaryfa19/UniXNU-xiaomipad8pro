@@ -17,6 +17,7 @@
 // (synchronously, before the backlight), a mode call, or the bits cleared. A failed transaction turns the mechanism off for the boot.
 #pragma once
 #include <stdint.h>
+#include <string.h>
 #include "DpuModes.h"
 
 namespace pianodpu {
@@ -146,6 +147,7 @@ class Controller {
   void applied(unsigned hz) { hz_ = hz; }
   unsigned hz() const { return hz_; }
   void disable() { broken_ = true; }
+  void rearm() { broken_ = false; }   // after a failure, on a root write of the bits (capped by the caller: kMaxRearms)
   bool broken() const { return broken_; }
   uint64_t frames() const { return frames_; }
   uint64_t inputs() const { return inputs_; }
@@ -228,13 +230,70 @@ class RateClock {
   uint64_t sinceMs_ = 0, otherMs_ = 0;
 };
 
+constexpr unsigned kMaxRearms = 3;   // re-arms by a write of the bits after a failure, per boot
+
+// How a failed attempt ended (the state sysctl's fail_outcome).
+enum class Outcome : uint8_t { none, refused, storeFree, rolledBack, unverified };
+inline const char *outcomeName(Outcome o)
+{
+  switch (o) {
+    case Outcome::refused: return "refused";
+    case Outcome::storeFree: return "store-free";
+    case Outcome::rolledBack: return "rolled-back";
+    case Outcome::unverified: return "UNVERIFIED";
+    case Outcome::none: break;
+  }
+  return "none";
+}
+
+// The last failure, kept for the boot (the kernel log ring can lose it): what failed, how it ended, and the measurement it saw.
+struct Failure {
+  const char *why = "";          // the transaction's or the refusal's reason (a static string; register names for read-backs)
+  const char *restoreWhy = "";   // the rollback's own failure, if any
+  Outcome outcome = Outcome::none;
+  Reason reason = Reason::none;  // the decision that asked for the switch
+  unsigned from = 0, to = 0;
+  uint64_t milliHz = 0;          // the cadence measured (0: none)
+  uint32_t frames[2] = {0, 0}, periodUs = 0, us = 0;
+  uint32_t underruns = 0, pendingFlush = 0;
+  uint64_t atMs = 0;
+};
+
 // The transaction statistics the state sysctl prints.
 struct Stats {
   uint32_t transitions = 0, downs = 0, ups = 0, failures = 0, retries = 0;
   uint32_t lastUs = 0, lastUpUs = 0, maxUpUs = 0, lastDownUs = 0;
   uint32_t displayOnWaits = 0, displayOnTimeouts = 0, lastDisplayOnWaitUs = 0;
+  uint32_t rearms = 0;
   Reason lastReason = Reason::none;
   const char *lastWhy = "";   // the last refusal or failure (a static string)
+  Failure fail;               // the last failure (store-free retries are not failures)
+  // A counter per distinct failure reason (refusals, rollbacks, unverified), the first kReasons of them; the rest in otherFailures.
+  static constexpr unsigned kReasons = 8;
+  struct Count {
+    const char *why;
+    uint32_t n;
+  } counts[kReasons] = {};
+  unsigned countsUsed = 0;
+  uint32_t otherFailures = 0;
+  void count(const char *why)
+  {
+    if (!why) why = "";
+    for (unsigned i = 0; i < countsUsed; ++i)
+      if (counts[i].why == why || !strcmp(counts[i].why, why)) {
+        ++counts[i].n;
+        return;
+      }
+    if (countsUsed < kReasons) counts[countsUsed++] = {why, 1};
+    else ++otherFailures;
+  }
+  void failed(const Failure &f)
+  {
+    fail = f;
+    ++failures;
+    lastWhy = f.why;
+    count(f.why);
+  }
 };
 
 }  // namespace idle

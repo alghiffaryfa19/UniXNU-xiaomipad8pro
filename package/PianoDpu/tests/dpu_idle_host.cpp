@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 using namespace pianodpu;
 using namespace pianodpu::slices;
@@ -179,6 +180,71 @@ void displayOnBound()
     if (m::vfpRate(hz)) CHECK(idle::displayOnWaitMs(hz) * 1000 >= 2 * m::frameBudgetUs(hz) + 2 * m::frameBudgetUs(120) + 1200);
 }
 
+void failureRecordAndRearm()
+{
+  idle::Stats st;
+  idle::Failure f;
+  f.why = "frame counters disagree with the target cadence";
+  f.outcome = idle::Outcome::rolledBack;
+  f.from = 120;
+  f.to = 30;
+  f.milliHz = 29210;
+  st.failed(f);
+  static const char copy[] = "frame counters disagree with the target cadence";   // another pointer, the same reason
+  f.why = copy;
+  st.failed(f);
+  f.why = "DSI TOTAL";
+  f.outcome = idle::Outcome::unverified;
+  st.failed(f);
+  CHECK(st.failures == 3 && st.countsUsed == 2 && st.counts[0].n == 2 && st.counts[1].n == 1 && st.fail.outcome == idle::Outcome::unverified);
+  CHECK(!strcmp(st.lastWhy, "DSI TOTAL") && st.fail.milliHz == 29210 && st.fail.to == 30);
+  for (unsigned k = 0; k < 10; ++k) {
+    static char names[10][8];
+    snprintf(names[k], sizeof names[k], "r%u", k);
+    f.why = names[k];
+    st.failed(f);
+  }
+  CHECK(st.countsUsed == idle::Stats::kReasons && st.otherFailures == 4);
+  CHECK(!strcmp(idle::outcomeName(idle::Outcome::rolledBack), "rolled-back"));
+
+  Controller c;   // a failure, then a re-arm (the sysctl write) resumes the policy at once
+  c.configure(settings(2, 30));
+  c.arm(0);
+  CHECK(c.decide(1100).hz == 30);
+  c.disable();
+  CHECK(c.decide(2000).hz == 120 && c.broken());
+  c.rearm();
+  CHECK(!c.broken() && c.decide(2000).hz == 30);
+}
+
+// The display-sleep transition with bits=3 (pw10-1723's step): a display-off notification while a lit idle down-switch is in
+// flight, and a display-on while a dark down-switch is in flight. The controller only records the event; the worker finishes its
+// transaction and the next decision moves on.
+void displayDuringTransaction()
+{
+  Controller c;
+  c.configure(settings(3, 30, 20));
+  c.arm(0);
+  auto d = c.decide(1100);
+  CHECK(d.hz == 30 && d.why == Reason::idle);            // the worker starts 120 -> 30 (idle) ...
+  CHECK(c.display(false, 1150));                         // ... the display goes off meanwhile: wake the worker again
+  c.applied(30);                                         // the transaction commits
+  d = c.decide(1210);
+  CHECK(d.hz == 20 && d.why == Reason::dark);            // the next decision: the dark rate
+  c.applied(20);
+  CHECK(c.display(true, 5000));                          // display on while at the dark rate: raise
+  CHECK(c.decide(5000).hz == 120 && c.decide(5000).why == Reason::displayOn);
+  // display on while a dark down-switch is still in flight: when it commits the rate is low, the next decision raises
+  Controller e;
+  e.configure(settings(3, 30, 30));
+  e.arm(0);
+  e.applied(120);
+  CHECK(e.display(false, 100) && e.decide(100).hz == 30);
+  CHECK(!e.display(true, 120));                          // at 120 still (the switch not applied yet): nothing to raise
+  e.applied(30);                                         // the dark switch commits after display-on
+  CHECK(e.decide(130).hz == 120 && e.decide(130).why == Reason::displayOn);
+}
+
 void rateClock()
 {
   idle::RateClock k;
@@ -208,7 +274,8 @@ struct RuntimeIo : model::Dpu {
   }
 };
 
-bool atRate(RuntimeIo &io, unsigned hz, unsigned fetchLines)
+template <class Io>
+bool atRate(Io &io, unsigned hz, unsigned fetchLines)
 {
   const unsigned vt = m::familyVtotal(hz);
   bool ok = vt != 0;
@@ -219,7 +286,8 @@ bool atRate(RuntimeIo &io, unsigned hz, unsigned fetchLines)
   return ok;
 }
 
-m::Result familySwitch(RuntimeIo &io, unsigned from, unsigned hz, unsigned &replays, unsigned &invalidations)
+template <class Io>
+m::Result familySwitch(Io &io, unsigned from, unsigned hz, unsigned &replays, unsigned &invalidations)
 {
   m::Options o{.fixedHz = 120, .runtime = true, .previousHz = from, .vfpFamily = true};
   return m::switchRuntime(io, hz, o, [&] { ++invalidations; }, [&] {
@@ -283,6 +351,83 @@ void familyRefusals()
   CHECK(failed.why && failed.reverted && !failed.restoreWhy && m::outcome(failed) == m::ModeOutcome::rolledBack);
   CHECK(atRate(io, 30, 67));
   CHECK(!familySwitch(io, 30, 120, replays, invalidations).why && atRate(io, 120, 67));   // the retry the worker makes
+}
+
+// pw10-1723 (2026-11-29): a 120 -> 30 Hz down-switch failed live as "frame counters disagree with the target cadence" while the
+// tablet was deeply idle. The model: every sleep wakes up to lateMs late (timer coalescing, CPU idle exit). The old edge-to-edge
+// measure is shown failing the 2 % check under it; the transaction (line-anchored positions, frame-counted latch) is not.
+struct LateIo : RuntimeIo {
+  uint32_t lateUs = 0, seed = 1;
+  unsigned sleeps = 0;
+  void sleepMs(uint32_t ms)
+  {
+    seed = seed * 1103515245u + 12345u;
+    ++sleeps;
+    RuntimeIo::sleepMs(ms);
+    if (lateUs) tick(uint64_t((seed >> 8) % lateUs) * 1000);
+  }
+};
+
+void lateWakeups()
+{
+  // The old measure: two polled bonded edges, the interval between them as the period.
+  unsigned legacyBad = 0, trials = 0;
+  for (unsigned trial = 0; trial < 60; ++trial) {
+    LateIo io;
+    io.lateUs = 6000;
+    io.seed = trial + 1;
+    unsigned replays = 0, invalidations = 0;
+    io.lateUs = 0;
+    CHECK(!familySwitch(io, 120, 30, replays, invalidations).why);
+    io.lateUs = 6000;
+    io.delayUs(trial * 997 % 33000);
+    Frames first, second;
+    const auto mode = m::plan(m::geometry(m::readTiming(io, readPath(io).link[0], 0)), m::familyMode(30));
+    if (m::waitBondedEdge(io, mode, readFrames(io), first) && m::waitBondedEdge(io, mode, first, second)) {
+      const uint64_t us = second.us - first.us;
+      ++trials;
+      if (us < 32680 || us > 34010) ++legacyBad;
+    } else {
+      ++trials;
+      ++legacyBad;   // an edge "missed" its budget
+    }
+  }
+  std::printf("late wakes (<= 6 ms): the old edge-to-edge cadence measure fails %u of %u at 30 Hz\n", legacyBad, trials);
+  CHECK(legacyBad > 0);   // the reproduction: the live failure's mechanism exists on the model
+
+  // The transaction itself: every family switch under late wake-ups up to 6 ms, both directions, many entry phases.
+  for (uint32_t late : {2000u, 4000u, 6000u}) {
+    LateIo io;
+    io.lateUs = late;
+    unsigned replays = 0, invalidations = 0, from = 120, ok = 0, total = 0;
+    const unsigned path[] = {30, 120, 60, 120, 10, 120, 20, 30, 120, 48, 120};
+    for (unsigned trip = 0; trip < 8; ++trip)
+      for (unsigned hz : path) {
+        io.delayUs((trip * 7919 + hz * 131) % 30000);
+        auto r = familySwitch(io, from, hz, replays, invalidations);
+        for (unsigned retry = 0; retry < 3 && r.why && !r.timingTouched; ++retry) {   // store-free: the worker retries in 25 ms
+          io.sleepMs(25);
+          r = familySwitch(io, from, hz, replays, invalidations);
+        }
+        ++total;
+        if (r.why) std::printf("late %u us: %u -> %u: %s (rate %llu mHz frames %u/%u)\n", late, from, hz, r.why,
+                               (unsigned long long)r.rate.milliHz, r.rate.frames[0], r.rate.frames[1]);
+        if (!r.why) {
+          ++ok;
+          from = hz;
+        } else if (m::outcome(r) == m::ModeOutcome::rolledBack) {
+          /* stays at from */
+        } else if (!r.timingTouched) {
+          /* store-free (a window missed): the worker retries */
+        } else {
+          CHECK(false);
+        }
+        CHECK(!r.why || !r.timingTouched || m::outcome(r) == m::ModeOutcome::rolledBack);
+      }
+    std::printf("late wakes <= %u us: %u of %u family switches committed\n", late, ok, total);
+    CHECK(ok == total);
+    CHECK(io.glitches == 0 && io.refused.empty());
+  }
 }
 
 // ------------------------------------------------------------------------------------------------- the worker, end to end
@@ -400,9 +545,12 @@ int main()
   darkThenOnBeforeBacklight();
   settingsMidState();
   rateClock();
+  failureRecordAndRearm();
+  displayDuringTransaction();
   displayOnBound();
   familyTransactions();
   familyRefusals();
+  lateWakeups();
   endToEnd();
   latchLimit();
   std::printf("PianoDpu idle refresh: %u checks, %u failures\n", checks, failures);
