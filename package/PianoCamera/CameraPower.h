@@ -206,6 +206,22 @@ class Session {
     if (!ok) ++r_.sensorWriteFailures;
     return ok;
   }
+  // One sequential write over the software I2C (piano-camera-faststart=1: the front's tables): the 16-bit address of the first
+  // register, then `n` (1..kSensorRunMax) 8-bit values, which the sensor stores at consecutive addresses (its register address
+  // advances per byte). Only while begin()'s bus is up, and never over CCI0 (the rear's tables have almost no runs, and its indirect
+  // data port 0x6f12 must not be written this way).
+  static constexpr unsigned kSensorRunMax = 16;
+  bool sensorWriteRun(uint16_t reg, const uint8_t *values, unsigned n)
+  {
+    if (!n || n > kSensorRunMax || !r_.idOk || viaCci()) return false;
+    uint8_t b[2 + kSensorRunMax] = {uint8_t(reg >> 8), uint8_t(reg)};
+    for (unsigned i = 0; i < n; ++i) b[2 + i] = values[i];
+    r_.i2c = bit_.write(f_->address, b, 2 + n);
+    const bool ok = r_.i2c == I2c::ok;
+    r_.sensorWrites += n;
+    if (!ok) ++r_.sensorWriteFailures;
+    return ok;
+  }
   bool sensorRead(uint16_t reg, uint8_t *out, unsigned n)
   {
     if (!n || n > 4 || !r_.idOk) return false;
