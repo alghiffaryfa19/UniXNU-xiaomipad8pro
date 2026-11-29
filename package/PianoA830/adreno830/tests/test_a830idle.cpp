@@ -8,6 +8,8 @@
  * ends P1 for the boot. The idle rails' TCS: test_sm8750_rpmh. */
 #include "A830PowerFakes.h"
 #include "A830Idle.h"
+#include "Sm8750GpuLevels.h"   /* gpu-votes-follow: the vote table per OPP of every bin */
+#include <cstdio>
 
 static void testScanoutLevel()
 {
@@ -53,14 +55,107 @@ static void testVotes()
     CHECK(logged==8+3 && A830IdleLogged(10) && !A830IdleLogged(9) && !A830IdleLogged(0));   /* 1..8, 10, 100, 1000 */
 }
 
+/* gpu-votes-follow (A830Idle.h): the followed host votes for every GPU level of every bin of the PKX110 tree, with the display's floor
+ * (level 5), the boot vote S5 left (level 11), the idle rails NOM_L1 (0x140) and no CPU input: never under what the level itself asks
+ * (its bus-min, the MX its GX corner depends on), never above the boot vote; the table is printed for the record. Then the CPU step, an
+ * asleep GPU, a lower top, kept rails. */
+static uint32_t gFollowRows;
+static void testFollowTable()
+{
+    const uint8_t floorLevel=5,top=11;const uint32_t nomL1=0x140;
+    for(unsigned b=0;b<Sm8750DtGpuBinCount;++b) {
+        const Sm8750GpuBin &bin=Sm8750DtGpuBins[b];
+        for(unsigned i=0;i<bin.count;++i) {
+            const Sm8750GpuLevel &l=bin.levels[i];
+            const A830FollowNeed n=A830FollowNeedOf(uint8_t(i+1),l.vlvl,l.bus_min,floorLevel,top,nomL1,0,2400);
+            /* no undervote: the DDR at least the level's bus-min and the display's floor; the host MX (NOM_L1 unless at the top) at
+             * least the GX corner: below or at NOM_L1 the idle rails cover it, above it the rails are the top */
+            CHECK(n.ddrLevel>=l.bus_min && n.ddrLevel>=floorLevel && n.ddrLevel<=top);
+            CHECK(n.railsTop==(l.vlvl>nomL1));
+            CHECK(n.railsTop || l.vlvl<=nomL1);
+            CHECK(n.reason==(l.bus_min>floorLevel?A830FollowGpu:A830FollowDisplay));
+            /* nothing above what is needed: the DDR exactly the higher of the two */
+            CHECK(n.ddrLevel==(l.bus_min>floorLevel?l.bus_min:floorLevel));
+            if(b==2)std::printf("  follow bin2 GMU level %2u %4u MHz GX %#5x bus-min %2u -> DDR level %2u (%5u MB/s), CX/MX %s\n",i+1,
+                                l.khz/1000,l.vlvl,l.bus_min,n.ddrLevel,kDdr[n.ddrLevel]/1000,n.railsTop?"top":"NOM_L1 0x140");
+            ++gFollowRows;
+        }
+    }
+    /* The named points of the brief, bin 2 (1100 MHz, the daily line's ceiling): 832 MHz -> NOM_L1 and level 7, not the top */
+    const Sm8750GpuLevel *l=Sm8750DtGpuBin2Levels;
+    auto need=[&](unsigned index,uint32_t cpu=0,uint32_t step=2400,uint8_t topLevel=11) {
+        return A830FollowNeedOf(uint8_t(index+1),l[index].vlvl,l[index].bus_min,5,topLevel,0x140,cpu,step);
+    };
+    CHECK(l[9].khz==832000 && need(9).ddrLevel==7 && !need(9).railsTop);
+    CHECK(l[6].khz==607000 && need(6).ddrLevel==5 && !need(6).railsTop && need(6).reason==A830FollowDisplay);
+    CHECK(l[8].khz==734000 && need(8).ddrLevel==6);
+    CHECK(l[11].khz==967000 && need(11).ddrLevel==11 && !need(11).railsTop);   /* GX 0x140 = NOM_L1: the idle rails reach it */
+    CHECK(l[12].khz==1050000 && need(12).ddrLevel==11 && need(12).railsTop);   /* GX 0x1a0: the top */
+    CHECK(l[13].khz==1100000 && need(13).railsTop);
+    /* The CPU step: below the threshold nothing; at it level 8 (above the GPU's 7); 800 MHz above it the top; 0 = no CPU input */
+    CHECK(need(9,2399).ddrLevel==7 && need(9,2399).reason==A830FollowGpu);
+    CHECK(need(9,2400).ddrLevel==8 && need(9,2400).reason==A830FollowCpu);
+    CHECK(need(1,2400).ddrLevel==8 && !need(1,2400).railsTop);
+    CHECK(need(9,3199).ddrLevel==8 && need(9,3200).ddrLevel==11 && need(9,3200).reason==A830FollowCpuTop && !need(9,3200).railsTop);
+    CHECK(need(11,2400).ddrLevel==11 && need(11,2400).reason==A830FollowGpu);   /* the GPU already asks more than the step */
+    CHECK(need(9,4000,0).ddrLevel==7);
+    /* Never above the boot vote S5 left */
+    CHECK(need(11,0,2400,9).ddrLevel==9 && need(9,3200,2400,9).ddrLevel==9 && need(9,0,2400,6).ddrLevel==6);
+    /* The GPU asleep or recovering (level 0): the display's floor, the idle rails, whatever the level's numbers say */
+    const A830FollowNeed asleep=A830FollowNeedOf(0,0x1c0,11,5,11,0x140,0,2400);
+    CHECK(asleep.ddrLevel==5 && !asleep.railsTop && asleep.reason==A830FollowDisplay);
+    /* piano-gpu-idle-rails=0 (keep the rails): always the top */
+    CHECK(A830FollowNeedOf(2,0x34,2,5,11,0,0,2400).railsTop && A830FollowNeedOf(0,0,0,5,11,0,0,2400).railsTop);
+    /* The CPU switch's values */
+    CHECK(A830FollowCpuValid(0) && A830FollowCpuValid(1000) && A830FollowCpuValid(5000) && !A830FollowCpuValid(999) &&
+          !A830FollowCpuValid(5001) && !A830FollowCpuValid(1));
+}
+/* The hold: raised at once, lowered only after the need stayed lower for the hold (to the highest need of that time), a need back at
+ * the held value cancels a pending lowering, *next names the due time. */
+static void testFollowHeld()
+{
+    constexpr uint64_t Ms=1000000,Hold=250*Ms;
+    A830FollowHeld h;
+    uint64_t next=0;
+    CHECK(h.step(0,7,Hold,&next) && h.held==7 && !next);                  /* first: at once */
+    CHECK(!h.step(10*Ms,7,Hold,&next) && !next);
+    CHECK(h.step(20*Ms,11,Hold,&next) && h.held==11);                     /* up: at once */
+    CHECK(!h.step(30*Ms,5,Hold,&next) && h.held==11 && next==30*Ms+Hold); /* down: pending */
+    next=0;
+    CHECK(!h.step(100*Ms,7,Hold,&next) && next==30*Ms+Hold);
+    next=0;
+    CHECK(!h.step(279*Ms,6,Hold,&next) && h.held==11);
+    CHECK(h.step(280*Ms,5,Hold,&next) && h.held==7);                      /* the highest need of the hold: 7, not 5 */
+    next=0;
+    CHECK(!h.step(300*Ms,5,Hold,&next) && next==300*Ms+Hold);
+    CHECK(!h.step(400*Ms,7,Hold,&next) && h.held==7 && !h.belowSince);    /* back at the held value: cancelled */
+    CHECK(!h.step(500*Ms,5,Hold,nullptr) && !h.step(749*Ms,5,Hold,nullptr) && h.step(750*Ms,5,Hold,nullptr) && h.held==5);
+    /* A raise in the middle of a pending lowering: at once, and the lowering starts over */
+    A830FollowHeld g;
+    g.step(0,8,Hold,nullptr);
+    CHECK(!g.step(10*Ms,5,Hold,nullptr) && g.step(100*Ms,10,Hold,nullptr) && g.held==10 && !g.belowSince);
+    CHECK(!g.step(200*Ms,5,Hold,nullptr) && !g.step(449*Ms,5,Hold,nullptr) && g.step(450*Ms,5,Hold,nullptr) && g.held==5);
+    /* The rails as 0/1: the top at once, NOM_L1 after the hold */
+    A830FollowHeld r;
+    CHECK(r.step(0,0,Hold,nullptr) && r.step(1*Ms,1,Hold,nullptr) && r.held==1 && !r.step(2*Ms,0,Hold,nullptr) &&
+          r.step(252*Ms,0,Hold,nullptr) && r.held==0);
+    r.reset();
+    CHECK(!r.have && r.step(300*Ms,1,Hold,nullptr) && r.held==1);
+}
+
 #ifdef ADRENO830_MACOS
 static A830PowerState gPower;
 static A830Recovery gRecovery;
 static A830Dcvs gDcvs;
 static unsigned gIdleTicks,gIdleQuiet;
 static uint64_t gIdleLast;
+static uint8_t gNotedLevel=0xff;
+static unsigned gNotes;
+static void noteLevel(void *,uint8_t level) {gNotedLevel=level;++gNotes;}
 static uint64_t idleTick(void *,uint64_t,bool quiet,uint64_t lastSubmit)
 {
+    /* gpu-votes-follow: the level is noted right before each idle tick */
+    CHECK(!gNotes || gNotedLevel!=0xff);
     ++gIdleTicks;
     gIdleQuiet+=quiet?1:0;
     gIdleLast=lastSubmit;
@@ -75,10 +170,10 @@ static void boot(A830DcvsConfig config,const A830PowerConfig &power=A830PowerCon
     CHECK(gRecovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&gPower)==kIOReturnSuccess);
     gPower.start(config.initialLevel,config.initialBus);
     A830DcvsOps ops=gDcvsOps;
-    if(hook)ops.idleTick=idleTick;
+    if(hook) {ops.idleTick=idleTick;ops.noteLevel=noteLevel;}
     CHECK(gDcvs.init(config,kTable,gIo,gPowerEnv,ops,&gPower,&gRecovery,nullptr)==kIOReturnSuccess);
     CHECK(gDcvs.start()==kIOReturnSuccess);
-    gIdleTicks=gIdleQuiet=0;gIdleLast=0;
+    gIdleTicks=gIdleQuiet=0;gIdleLast=0;gNotedLevel=0xff;gNotes=0;
 }
 
 /* One window of `busy` permille; `submit` adds a submission (and retires it at once). Returns the next deadline. */
@@ -151,6 +246,11 @@ static void testIdleHook()
     gOps.retired=gOps.lastSubmitted;
     step(0,false);
     CHECK(gIdleQuiet==quiet+1);
+    /* gpu-votes-follow: the DCVS hands the hook its level before every idle tick; a saturated load climbs and the noted level with it
+     * (the higher of the DCVS's and the acknowledged one) */
+    CHECK(gNotes==gIdleTicks && gNotedLevel==gDcvs.level());
+    for(int i=0;i<6;++i)step(950,true);
+    CHECK(gDcvs.level()>1 && gNotedLevel>=gDcvs.level() && gNotedLevel>=gPower.votedLevel() && gNotes==gIdleTicks);
 }
 
 /* The external ceiling (adreno830_dcvs_set_ceiling: PianoThermal's passive trip, later Low Power Mode): it wakes the thread once per
@@ -407,6 +507,8 @@ int main()
     testVotes();
     testLiveVotes();
     testP1Values();
+    testFollowTable();
+    testFollowHeld();
 #ifdef ADRENO830_MACOS
     testDcvsFloor();
     testIdleHook();
@@ -418,10 +520,10 @@ int main()
                 "the idle window and its wake, the idle tick hook, the external ceiling (one wake per change, the next tick, the lowest "
                 "level below the table, cleared by 0, before S10 in fixed mode), a failed P1 slumber or wake ends P1 for the boot; "
                 "mode 1's CX-keeping slumber switch (off = P0, S1..S9 after its quiet time, GX off/on counted, the RSC-wake restart, a "
-                "new time at once, off while asleep, a failure ends it, a boot P1 unchanged) (%u checks)\n",gChecks);
+                "new time at once, off while asleep, a failure ends it, a boot P1 unchanged); the followed host votes: no undervote at any of the %u levels of the 6 bins, the CPU step, the hold, the level noted before each idle tick (%u checks)\n",gFollowRows,gChecks);
 #else
-    std::printf("PASS: GPU idle policy helpers: the scanout's DDR floor, the idle votes' state machine and its lines, the slumber switch's values (%u checks)\n",
-                gChecks);
+    std::printf("PASS: GPU idle policy helpers: the scanout's DDR floor, the idle votes' state machine and its lines, the slumber switch's values, "
+                "the followed host votes (%u levels, the CPU step, the hold) (%u checks)\n",gFollowRows,gChecks);
 #endif
     return 0;
 }

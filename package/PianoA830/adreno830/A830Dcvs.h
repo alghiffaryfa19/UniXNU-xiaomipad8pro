@@ -162,6 +162,9 @@ struct A830DcvsOps {
     /* UniXNU-piano (A830Idle.h): every service tick, after the slumber step: the idle votes. quiet: the GPU up or asleep with nothing
      * in flight and no holder; lastSubmitNs: the newest submission. Returns the next time it needs a look (ns), 0 for none. May be null. */
     uint64_t (*idleTick)(void *context,uint64_t now,bool quiet,uint64_t lastSubmitNs);
+    /* UniXNU-piano (gpu-votes-follow, A830Idle.h): right before idleTick, the GMU level the GPU runs at: the higher of the DCVS's level
+     * and the one the GMU acknowledged (a change in either direction is covered until both agree); 0 while the GPU is not Active. */
+    void (*noteLevel)(void *context,uint8_t level)=nullptr;
 #endif
     void (*qualificationFault)(void *context,uint8_t requested,uint8_t bus,IOReturn error)=nullptr;
     void (*qualificationService)(void *context,uint64_t now)=nullptr;
