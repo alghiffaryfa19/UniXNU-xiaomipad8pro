@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """The piano ADT for the k27 kernel collection, made by UniXNU's own generator (scripts/unixnu/devicetree.py generate):
 hardware from dts/piano.dts (+ UniXNU-sm8750-common's sm8750.dtsi), identity from configs/k27-adt.toml instead of the
-macos-27.3 profile, the rest of board.toml as it is.
+macos-27.3 profile, the rest of board.toml as it is. The generator cannot express two of the piano nodes, added here
+(adt_deltas): the /arm-io children below, and the root /pram, the panic region XNU's check_for_panic_log reads with
+configs/k27-adt.toml's /chosen embedded-panic-log-size (0xbffe00000 + 1 MiB, the top of the DRAM run, outside every
+RAM window).
 
   make-piano-adt.py OUTPUT.adt --unique-chip-id HEX [--data] [--trust] [--addon] [--dtb-out FILE] [--psci-method smc|hvc] [--no-gop-display]
                     [--bt-address-file FILE | --no-bt-address]
@@ -46,14 +49,32 @@ from unixnu.devicetree import generate  # noqa: E402
 from unixnu.profiles import merge  # noqa: E402
 
 
+# The panic region (XNU's check_for_panic_log, pexpert/arm/pe_init.c, reads it as /pram reg beside /chosen
+# embedded-panic-log-size): the top 1 MiB of the DTS's 13 GiB DRAM run, 0xbffe00000..0xbff100000. reg is exactly
+# 2 * sizeof(uintptr_t): physical address, size, two u64s. Nothing else can reach it: XNU's RAM window ends at or
+# below 0xbffdfffff at any kernel collection block offset (0x8c0000000 + 0x1fffff + configs/k27-adt.toml's
+# owned_memory_size 0x33fc00000), DarwinBoot stages every payload inside that window (DarwinBoot.c Boot: Used must
+# fit WindowSize - BLOCK_SIZE), and every DSP, carve-out and region0 pool run lives below 4 GiB (PianoDspMemory.h's
+# 32-bit DSP addresses; firmware/patches/darwinboot/region0-allow.json). configs/k27-adt.toml's
+# embedded-panic-log-size must stay <= PRAM_SIZE and >= sizeof embedded_panic_header (225 bytes, packed,
+# osfmk/kern/debug.h). tooling/adt/test-adt-panic-pram.py audits all of this.
+PRAM_BASE, PRAM_SIZE = 0xbffe00000, 0x100000
+
+
 @contextlib.contextmanager
-def arm_io_children(extra):
-    """generate() with more /arm-io children: UniXNU's generator makes /arm-io from the DTS's unixnu,adt-name entries only, through
-    its module-level node(), which this wraps for the duration."""
+def adt_deltas(extra):
+    """generate() with the repository's generator deltas: more /arm-io children (UniXNU's generator makes /arm-io from the
+    DTS's unixnu,adt-name entries only) and the root /pram (its root-level toml whitelist is defaults/options/product/buttons),
+    through its module-level node(), which this wraps for the duration."""
     original = devicetree.node
 
     def node(name, properties=(), children=()):
-        return original(name, properties, [*children, *extra] if name == 'arm-io' else children)
+        if name == 'arm-io' and extra:
+            return original(name, properties, [*children, *extra])
+        if name == 'device-tree':
+            pram = original('pram', [('reg', struct.pack('<QQ', PRAM_BASE, PRAM_SIZE))])
+            return original(name, properties, [*children, pram])
+        return original(name, properties, children)
     devicetree.node = node
     try:
         yield
@@ -136,7 +157,7 @@ def main():
     extra.append(devicetree.node('bluetooth', [('device_type', b'bluetooth\0'),
                                               ('transport-encoding', struct.pack('<I', 1)),
                                               ('transport-speed', struct.pack('<I', 3200000))]))
-    with arm_io_children(extra):
+    with adt_deltas(extra):
         tree = generate(dtb, config, unique_chip_id=a.unique_chip_id, data=a.data, trust=a.trust, addon=a.addon)
     if a.extra_ram:
         sys.path.insert(0, str(Path(__file__).resolve().parent))

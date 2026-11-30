@@ -13,8 +13,9 @@
 "packed_data_ramdisk" = true
 # No /arm-io/data-store natively: configs/k27-adt.toml's note.
 "persistent_data" = true
-# configs/k27-adt.toml's note: 13 GiB less 2 MiB, needs an FD with firmware/patches/darwinboot/0001.
-"owned_memory_size" = "0x33fe00000"
+# configs/k27-adt.toml's note: 13 GiB less 4 MiB (the /pram panic region 0xbffe00000 + 1 MiB stays above the window at any
+# kernel collection block offset), needs an FD with firmware/patches/darwinboot/0001.
+"owned_memory_size" = "0x33fc00000"
 # The System volume of 27.3's OS image (141-22233-021.dmg, the profile's [root] os_volume_uuid), the OS window of the 27.3 root
 # image on linux_data (tooling/k273/make-root-image.sh). make-piano-adt.py --root-volume-uuid overrides it.
 "root_match_volume_uuid" = "84581E99-85BE-4957-AC53-2947E887B3E4"
@@ -46,6 +47,9 @@
 "kernel-ctrr-to-be-enabled" = 0
 "display-scale" = 2
 "display-rotation" = 0
+# The usable panic-log size (configs/k27-adt.toml's note: check_for_panic_log demands >= the 225-byte
+# embedded_panic_header and <= /pram's reg size, make-piano-adt.py's 0xbffe00000 + 0x100000).
+"embedded-panic-log-size" = 0x100000
 
 ["adt"."chosen"."bytes"]
 # configs/k27-adt.toml's note: 27's Image4 kext seeds its nonce magazine from it (no boot manifest: zeros, SHA-384 size).

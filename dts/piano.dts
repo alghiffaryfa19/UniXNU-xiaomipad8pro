@@ -14,6 +14,11 @@
     // 0xa00000000; above 0x8c0000000 there is no hole and no reserved-memory node up to 0xc00000000: 13 GiB, the size the
     // k27 VM kernel already runs with (0051/0052). The lower 0x880000000 window has firmware holes at 0x8af6fd000,
     // 0x8b5500000 and 0x8b7500000 (docs/hyp-evidence/memory-map-running-dt.txt).
+    // The run top 0xbffe00000 + 1 MiB is the panic region: make-piano-adt.py puts it in /pram and configs/k27-adt.toml's
+    // darwinboot-memory-size (13 GiB less 4 MiB) ends XNU's window below it at every kernel collection block offset. No
+    // reserved-memory node could own it, no DSP reaches above 4 GiB (PianoDspMemory.h's 32-bit DSP addresses), and the
+    // region0 pool runs (firmware/patches/darwinboot/region0-allow.json) are all below 4 GiB. DarwinBoot stages every
+    // payload inside the window (DarwinBoot.c Boot), so nothing firmware-side references the run tail either.
     memory@8c0000000 {
         device_type = "memory";
         reg = <0x8 0xc0000000 0x3 0x40000000>;

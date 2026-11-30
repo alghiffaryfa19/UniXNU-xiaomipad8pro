@@ -12,12 +12,14 @@
 # then skips its persona manager and loginwindow never launches the desktop; piano-macos-boot.py's note).
 "persistent_data" = true
 # XNU's RAM (/chosen darwinboot-memory-size: DarwinBoot allocates this window and hands XNU exactly it, boot_args
-# PhysicalBase/MemorySize). 13 GiB less 2 MiB: the hole-free run 0x8c0000000..0xc00000000 of dts/piano.dts is 13 GiB and DarwinBoot
-# starts the window at the kernel collection's offset in its 2 MiB block (0x4000), so 0x8c0004000 + 0x33fe00000 = 0xbffe04000 is
-# the largest window in it. Needs an FD with firmware/patches/darwinboot/0001 (an older DarwinBoot refuses more than 8 GiB:
+# PhysicalBase/MemorySize). 13 GiB less 4 MiB: the hole-free run 0x8c0000000..0xc00000000 of dts/piano.dts is 13 GiB and DarwinBoot
+# starts the window at the kernel collection's offset in its 2 MiB block (0x4000, so 0x8c0004000 today); the top 1 MiB of the run
+# (0xbffe00000, make-piano-adt.py's /pram, the panic region) plus the block-offset headroom stay above the window: it ends at or
+# below 0x8c0000000 + 0x1fffff + 0x33fc00000 = 0xbffdfffff at any collection alignment, and DarwinBoot stages every payload inside
+# the window (DarwinBoot.c Boot). Needs an FD with firmware/patches/darwinboot/0001 (an older DarwinBoot refuses more than 8 GiB:
 # EFI_COMPROMISED_DATA, no boot); that DarwinBoot shrinks a request it cannot place whole to the largest run, never below 8 GiB.
 # tooling/adt/make-piano-adt.py --ram-window overrides it (0x200000000 for an image with an older FD).
-"owned_memory_size" = "0x33fe00000"
+"owned_memory_size" = "0x33fc00000"
 # The OS volume of the VM's os.img (macOS 27.0.1); natively nothing provides it before the UFS work (M3), so the kernel waits
 # for root there. Kept so the same ADT works the moment a block device with this volume appears.
 "root_match_volume_uuid" = "C73696D4-CAC4-40A0-90CB-7D0463E4E3E6"
@@ -44,6 +46,10 @@
 "kernel-ctrr-to-be-enabled" = 0
 "display-scale" = 2
 "display-rotation" = 0
+# The usable panic-log size (XNU's check_for_panic_log: gPanicBase maps this many bytes of /pram, so every panic
+# leaves its FUNK + CRC record in retained DRAM). Must be >= sizeof embedded_panic_header (225 bytes, packed,
+# osfmk/kern/debug.h) and <= /pram's reg size (make-piano-adt.py: 0xbffe00000 + 0x100000, the DRAM run top).
+"embedded-panic-log-size" = 0x100000
 
 ["adt"."chosen"."bytes"]
 # 27's Image4 kext seeds its nonce magazine from it and panics without; there is no boot manifest, so zeros (SHA-384 size).
