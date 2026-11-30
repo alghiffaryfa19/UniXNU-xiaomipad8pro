@@ -224,6 +224,30 @@ int main(int argc, char **argv)
             }
         } else
             printf("note: the device reports no 4x MSAA\n");
+        // WindowServer's forward composite makes its second render target on the fly: a memoryless RGBA16Float texture of the
+        // panel's size with RenderTarget|ShaderRead usage (SkyLight MetalContext::AddMemorylessTarget, MetalContext.mm:983, the
+        // 2800x1840 iPad panel). The device must make it — arm64 macOS assumes memoryless exists on every Apple GPU and does not
+        // check — report it Memoryless, and take a pass with load/store DontCare (its contents are undefined across passes; 0014
+        // backs it as private).
+        {
+            MTLTextureDescriptor *memless = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                              width:2800 height:1840 mipmapped:NO];
+            memless.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            memless.storageMode = MTLStorageModeMemoryless;
+            id<MTLTexture> composite = [device newTextureWithDescriptor:memless];
+            CHECK(composite, "a memoryless RGBA16Float 2800x1840 RenderTarget|ShaderRead texture");
+            CHECK(composite.storageMode == MTLStorageModeMemoryless, "the memoryless composite target reports storageMode %ld",
+                  (long)composite.storageMode);
+            if (composite) {
+                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                pass.colorAttachments[0].texture = composite;
+                pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                pass.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+                cb = [queue commandBuffer];
+                [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+                finish(cb, "a composite pass into the memoryless target");
+            }
+        }
         cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> concurrent = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         CHECK(concurrent, "a concurrent compute encoder (run serially by the frontend)");
@@ -291,7 +315,7 @@ int main(int argc, char **argv)
             id<MTLTexture> largeTexture = [device newTextureWithDescriptor:large];
             CHECK(largeTexture, "an 8192x4096 texture (128 MiB) in the render server's window");
         }
-        printf("desktop: heap, 4x MSAA, concurrent compute, shared event, %u panel-sized IOSurface imports (live objects %u -> %u)%s\n",
+        printf("desktop: heap, 4x MSAA, a memoryless composite target, concurrent compute, shared event, %u panel-sized IOSurface imports (live objects %u -> %u)%s\n",
                churnImports, liveBeforeChurn, liveAfterChurn, renderServer ? ", an 8192x4096 texture" : "");
 
         // 5. The per-allocation limit: a kernel BO holds at most Query's max_bo_bytes (Adreno830 upstream: 256 MiB; piano's macOS kernel,

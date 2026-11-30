@@ -1,0 +1,104 @@
+frontend: every Memoryless texture request succeeds, backed as private, reported Memoryless
+
+WindowServer aborted in SkyLight's MetalContext::AddMemorylessTarget (MetalContext.mm:983, "Failed to add memoryless rendering
+target.", c15t crash 14:30): the device answers supportsMemorylessRenderTargets YES (inherited from _MTLDevice), SkyLight builds
+its forward composite's second render target as a memoryless RGBA16Float 2800x1840 RenderTarget|ShaderRead texture and asks the
+device for it, and nmb_texture_new returned NULL for the memoryless backing, so _target[1] was nil and the assert fired. arm64
+macOS assumes memoryless exists on every Apple GPU and often does not check (the answer stays YES), so the ONE change makes every
+memoryless request succeed instead: the texture is backed as a device-local (private) one of the same size/format/usage — Vulkan's
+device-local image with lazily-allocated memory where the driver offers a type for it, plain device-local else — the object reports
+storageMode Memoryless, and its contents stay undefined across passes (load and store actions on it behave as DontCare).
+- newTextureWithDescriptor: (the device's, SkyLight's path) and the heap's textureWithDescriptor:offset: share the nmb_texture_new
+  allocation, so both rewrite the storage bits of the ask to private before it and restore Memoryless on the described descriptor;
+  a heap's standalone fallback (the automatic heap's own-allocation retry) takes the rewritten ask too.
+- newTextureWithDescriptor:iosurface:plane: does not share that code (the surface is the storage, nmb_texture_new_on_buffer /
+  _on_surface) and is left alone: Metal refuses a memoryless texture over an IOSurface itself.
+- One line per memoryless allocation size class (the log2 of the runtime's answered allocation size, else of the texel count), first
+  time only; a nil still says why through the nil logging this file already has (0012/0013).
+- The first memoryless allocation a WindowServer composite makes is logged once ("memoryless texture fmt 115 2800x1840 (41811968
+  bytes): backed as private, reported Memoryless (size class 2^25)", the hostsim run's line: fmt 115 = SkyLight's 0x73 RGBA16Float).
+Host test (plugin_host.mm, hostsim section 4): a memoryless RGBA16Float 2800x1840 RenderTarget|ShaderRead texture is made, reports
+storageMode Memoryless, and takes a render pass with load/store DontCare, as StartComposite's does.
+---
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -1604,6 +1604,33 @@
+  }
+  return true;
+ }
++// UniXNU-piano (0014): a Memoryless texture request is honored by backing the texture as device-local (private) with the same
++// size/format/usage and reporting storageMode Memoryless on the object: arm64 macOS assumes memoryless exists on every Apple GPU
++// and often does not check (SkyLight's MetalContext::AddMemorylessTarget asserts on a nil memoryless composite render target,
++// MetalContext.mm:983), so the capability stays advertised and every memoryless request succeeds. The backing is real memory, so
++// its contents are undefined across passes, as a memoryless texture's are: load and store actions on it behave as DontCare.
++static bool asksMemoryless(const NmbTextureDescriptor &d) {
++ return ((d.options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift)==(uint64_t)MTLStorageModeMemoryless;
++}
++static void backMemorylessAsPrivate(NmbTextureDescriptor &d) {
++ d.options=(d.options&~MTLResourceStorageModeMask)|((uint64_t)MTLStorageModePrivate<<MTLResourceStorageModeShift);
++}
++static void reportMemoryless(NmbTextureDescriptor &d) {
++ d.options=(d.options&~MTLResourceStorageModeMask)|((uint64_t)MTLStorageModeMemoryless<<MTLResourceStorageModeShift);
++}
++// One line per size class (the log2 of the runtime's answered allocation size, else of the texel count), first time only.
++static std::atomic<uint64_t> gMemorylessSizeClasses;
++static void noteMemorylessBacked(const NmbTextureDescriptor &d) {
++ uint64_t answer[2]={0,0};NmbTextureDescriptor asked=d;
++ if(!nmb_device_heap_texture_size_and_align(gDevice,&asked,answer) || !answer[0])
++  answer[0]=d.width*std::max<uint64_t>(d.height,1)*std::max<uint64_t>(d.depth,1)*
++   std::max<uint64_t>(d.array_length,1)*std::max<uint64_t>(d.samples,1);
++ if(!answer[0])return;
++ const unsigned bucket=63-__builtin_clzll(answer[0]);
++ if(gMemorylessSizeClasses.fetch_or(1ull<<(bucket&63))&(1ull<<(bucket&63)))return;
++ NBLOG(@"native-metal: memoryless texture fmt %llu %llux%llu (%llu bytes): backed as private, reported Memoryless (size class 2^%u)",
++  (unsigned long long)d.format,(unsigned long long)d.width,(unsigned long long)d.height,(unsigned long long)answer[0],bucket);
++}
+ @implementation NBTexture
+ @synthesize handle=_handle;
+ - (void)allowResidencyEviction:(NBBuffer *)buffer restore:(NBSurfaceRestore)restore {
+@@ -5101,6 +5128,9 @@
+ - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(uint64_t)offset {
+  NmbTextureDescriptor descriptor;
+  if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: heap texture refused: no descriptor");return nil;}
++ // UniXNU-piano (0014): a memoryless ask from a heap is backed as private too, the placement at its offset included.
++ const bool memoryless=asksMemoryless(descriptor);
++ if(memoryless)backMemorylessAsPrivate(descriptor);
+  NmbTexture *handle=allocationWithReclaim("heap texture",[&]{return nmb_heap_new_texture(_handle,&descriptor,offset);});
+  // An automatic heap promises its textures no shared memory, only a place: one the heap cannot take is made on its own, so the caller
+  // (Core Image's intermediate images, iconservicesagent, i-33765e1ad) gets a texture instead of nil, which it dereferenced. A placement
+@@ -5118,11 +5148,15 @@
+   if(offset!=UINT64_MAX)return nil;
+   handle=allocationWithReclaim("standalone heap texture",[&]{return nmb_texture_new(gDevice,&descriptor);});
+   if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
+-  NBTexture *own=[NBTexture new];own.handle=handle;countAskedTexture(own,descriptor);nmb_texture_describe(handle,&descriptor);own.descriptor=descriptor;
++  NBTexture *own=[NBTexture new];own.handle=handle;countAskedTexture(own,descriptor);nmb_texture_describe(handle,&descriptor);
++  if(memoryless){reportMemoryless(descriptor);noteMemorylessBacked(descriptor);}
++  own.descriptor=descriptor;
+   if(isPvrtc(d.pixelFormat))own.pvrtc=(uint32_t)d.pixelFormat;
+   own.parentHeap=(id<MTLHeap>)self;return (id<MTLTexture>)own;
+  }
+- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
++ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);
++ if(memoryless){reportMemoryless(descriptor);noteMemorylessBacked(descriptor);}
++ texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
+  texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;
+ }
+@@ -5441,6 +5475,9 @@
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+  NmbTextureDescriptor descriptor;
+  if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: texture refused: no descriptor");return nil;}
++ // UniXNU-piano (0014): a memoryless ask (SkyLight's composite target, MetalContext.mm:983) is backed as private, reported Memoryless.
++ const bool memoryless=asksMemoryless(descriptor);
++ if(memoryless)backMemorylessAsPrivate(descriptor);
+  // UniXNU-piano (0003): the runtime's layout bytes of a large texture (16 Mi texels or more: 64 MiB at 4 bytes), made or refused.
+  const uint64_t texels=(uint64_t)descriptor.width*std::max<uint64_t>(descriptor.height,1)*std::max<uint64_t>(descriptor.depth,1)*
+   std::max<uint64_t>(descriptor.array_length,1)*std::max<uint64_t>(descriptor.samples,1);
+@@ -5461,6 +5498,7 @@
+   (unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.depth,(unsigned long)d.mipmapLevelCount,(unsigned long)d.arrayLength,
+   layout[0]?", layout ":"",layout[0]?nbMiB(layout[0]):@"",nbMiB(nmb_device_max_buffer_length(gDevice)),lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;countAskedTexture(texture,descriptor);nmb_texture_describe(handle,&descriptor);
++ if(memoryless){reportMemoryless(descriptor);noteMemorylessBacked(descriptor);}
+  texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
+  return (id<MTLTexture>)texture;
