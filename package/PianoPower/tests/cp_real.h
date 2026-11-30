@@ -137,6 +137,9 @@ struct RealController final : Controller {
     drv.readAdc(bus, &in.adc);
     in.faults |= drv.takeFaults();
     piano_mipps_fill_cp_in(&m, mipps_will_run ? 1 : 0, &in);
+    // chgalign B2: the worker's post-start verified re-read, modeled at this boundary as current whenever the auth is
+    // (the MCA observation's cycle timing is PianoPower's; cp_session_host tests the gate itself)
+    in.post_start_verified = in.mipps_verified;
     // the system view (fresh, or one codec cycle stale)
     PianoCpSys fresh{};
     fill_sys(s, fresh);

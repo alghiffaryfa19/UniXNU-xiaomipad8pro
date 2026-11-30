@@ -77,6 +77,7 @@ struct Bench {
         y.pps_taken_word = p.pps_word; lastReqMv = p.out.pps_mv;
         if (contractLive) {y.contract_valid = 1; y.contract_pps = 1; y.contract_mv = p.out.pps_mv; y.contract_ma = p.out.pps_ma;}
         y.vbus_mv = (int32_t)p.out.pps_mv - (busLag ? 1500 : 60);
+        if (c.mca) {y.pps_ack_ms = now; y.pps_bus_ms = now;}   // the codec answered, and the bus read after the answer
       } else {
         y.volt_pending = 1;
       }
@@ -337,6 +338,55 @@ static void chgfastStartFail() {
   CHECK(b.s.state != PIANO_CPS_LATCHED);
 }
 
+// chgalign round 3 item 2 (2026-12-01): the 6 A words go only after a post-start PD verified re-read from the firmware.
+// The session opens at the standard 5000 mA even fully verified; the first word above 5 A is a later step once the re-read
+// (post_start_verified) lands; a re-read gone 0/absent steps the word back to 5000 mA (the renewal clamps to the cap); a
+// genuine 0 above 5 A ends the session auth-lost (Ubuntu: stop above 5 A when verified != 1). Every word's current stays
+// within min(APDO, 6000, 67 W / mV).
+static void authStep() {
+  Bench b;
+  b.c.mca = 1; b.c.fast = 1;
+  b.d.ctrl2_valid = 1; b.d.stat_valid = 1;   // the mca path's live-safety reads
+  b.y.mca_entry = b.y.mca_ready = 1;
+  b.y.buck_icl_set_ma = 1600; b.y.buck_fcc_set_ma = 3000;
+  b.y.buck_readback = 1;
+  b.y.apdo_ma = 6000;
+  b.d.mipps_verified = 1; b.d.source_budget_ma = 6000;
+  b.d.post_start_verified = 0;   // no re-read after the start yet: tonight's clamped start
+  b.run();
+  CHECK(b.until(PIANO_CPS_CC, 40000));
+  for (uint32_t w : b.ppsWords) CHECK((w & 0xffffu) * 50u <= 5000u);   // nothing above the standard budget before the re-read
+  b.d.post_start_verified = 1;   // the fresh re-read answered verified = 1
+  bool six = false;
+  for (int i = 0; i < 600 && !six; i++) {
+    b.tick(100);
+    for (uint32_t w : b.ppsWords) if ((w & 0xffffu) * 50u == 6000u) six = true;
+  }
+  CHECK(six);   // the first step above 5 A came after the re-read
+  CHECK(b.s.req_ma == PIANO_CP_BUDGET_VERIFIED_MA);
+  for (uint32_t w : b.ppsWords) CHECK((w & 0xffffu) * 50u <= 6000u);   // never above min(APDO, 6000, 67 W / mV)
+  b.d.post_start_verified = 0;   // the re-read gone absent (a hiccuped read): the budget is back at the standard
+  bool back = false;
+  for (int i = 0; i < 900 && !back; i++) {
+    b.tick(100);
+    if (!b.ppsWords.empty() && (b.ppsWords.back() & 0xffffu) * 50u == 5000u && b.s.req_ma == PIANO_CP_BUDGET_STANDARD_MA) back = true;
+  }
+  CHECK(back);   // the renewal stepped the word back to 5000 mA instead of letting the 6 A word sit
+  b.d.post_start_verified = 1;
+  bool six2 = false;
+  for (int i = 0; i < 600 && !six2; i++) {
+    b.tick(100);
+    if (!b.ppsWords.empty() && (b.ppsWords.back() & 0xffffu) * 50u == 6000u) six2 = true;
+  }
+  CHECK(six2);
+  b.d.mipps_verified = 0;   // a genuine PD_VERIFIED = 0 above 5 A
+  bool lost = false;
+  for (int i = 0; i < 100 && !lost; i++) {b.tick(100); lost = b.s.exit_reason == PIANO_CPS_EXIT_AUTH_LOST;}
+  CHECK(lost);
+  CHECK(b.s.state != PIANO_CPS_CC);
+  CHECK(b.s.faults_this_attach == 0);   // auth-lost is not a fault exit
+}
+
 static void latch() {
   Bench b;
   for (int n = 0; n < 3; n++) {
@@ -431,8 +481,12 @@ static void budget() {
   // the request's current: the standard budget without MiPPS, the APDO's when below it
   Bench v; v.y.apdo_ma = 6000; v.run(); CHECK(v.until(PIANO_CPS_ENABLING, 15000));
   CHECK(!v.ppsWords.empty() && (v.ppsWords[0] & 0xffffu) * 50u == 5000u);
+  // chgalign B2: the verified budget needs the post-start re-read too; the start word always goes at 5000 mA without it
   Bench w; w.y.apdo_ma = 6000; w.d.mipps_verified = 1; w.d.source_budget_ma = 6000; w.run(); CHECK(w.until(PIANO_CPS_ENABLING, 15000));
-  CHECK(!w.ppsWords.empty() && (w.ppsWords[0] & 0xffffu) * 50u == 6000u);
+  CHECK(!w.ppsWords.empty() && (w.ppsWords[0] & 0xffffu) * 50u == 5000u);
+  Bench r; r.y.apdo_ma = 6000; r.d.mipps_verified = 1; r.d.source_budget_ma = 6000; r.d.post_start_verified = 1;
+  r.run(); CHECK(r.until(PIANO_CPS_ENABLING, 15000));
+  CHECK(!r.ppsWords.empty() && (r.ppsWords[0] & 0xffffu) * 50u == 6000u);
 }
 
 static void qc3() {
@@ -608,6 +662,7 @@ int main() {
   exits();
   startFailures();
   chgfastStartFail();
+  authStep();
   latch();
   stuck();
   guardStuck();

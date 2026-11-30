@@ -119,7 +119,11 @@ struct piano_cp_in {
     /* MiPPS (fork D, xiaomi_mca's pd_auth): the source budget the session may use for the pump */
     uint8_t  mipps_done;         /* authentication finished (verified or not) */
     uint8_t  mipps_verified;
-    uint32_t source_budget_ma;   /* 6000 when verified, 5000 otherwise (PIANO_CP_BUDGET_*); min'd with the APDO by the session */
+    /* chgalign B2: a PD_VERIFIED re-read from the firmware completed after THIS session's start (the cache the start
+     * invalidates does not count). The budget above the 5000 mA standard exists only while this and mipps_verified hold;
+     * a re-read that answers 0 (or goes absent) ends it (Ubuntu: no budget above 5 A unless the firmware says verified). */
+    uint8_t  post_start_verified;
+    uint32_t source_budget_ma;   /* 6000 when verified (and re-read after the start), 5000 otherwise (PIANO_CP_BUDGET_*); min'd with the APDO by the session */
 };
 #define PIANO_CP_BUDGET_VERIFIED_MA 6000u
 #define PIANO_CP_BUDGET_STANDARD_MA 5000u
