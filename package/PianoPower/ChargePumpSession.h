@@ -6,8 +6,8 @@
 // executes plan.out (START / STOP / SET_BUSOCP, the PPS word) and plan.qc_pulse, and reports back what was taken.
 //
 // The buck policy (ChargePolicy.c) keeps every limit of its own. While the session holds the source (plan.owns_volt) the worker
-// clears PIANO_CHG_SAFE_CP_OFF, so the strict buck session plans no voltage and holds its input and charge current at the
-// reduced-current barrier (500 mA; plan.out.buck_icl_ma / buck_fcc_ma say the same). When a session ends it first stops the pump
+// clears PIANO_CHG_SAFE_CP_OFF, so the strict buck session plans no voltage. The pump requests its buck limits through
+// plan.out.buck_icl_ma and buck_fcc_ma. When a session ends it first stops the pump
 // (STOP, then waits for CHG_EN to read clear), then hands the raised request back (plan.handback ->
 // piano_charge_cp_handback()), and the buck session takes the source to vSafe5V (or 5 V QC) through its barrier before anything
 // is raised again.
@@ -29,7 +29,7 @@ enum {PIANO_CPS_SRC_NONE = 0, PIANO_CPS_SRC_PPS = 1, PIANO_CPS_SRC_QC3B = 2, PIA
 /* the session's states */
 enum {
     PIANO_CPS_IDLE = 0,      /* not running; the gates are checked every call */
-    PIANO_CPS_BUCK_HOLD,     /* the source is ours; waiting for the buck's 500 mA barrier to be taken */
+    PIANO_CPS_BUCK_HOLD,     /* the source is ours; waiting for the buck's reduced-current barrier */
     PIANO_CPS_SET_START,     /* the start voltage asked (PPS word, or QC pulses); waiting for the contract and the bus */
     PIANO_CPS_ENABLING,      /* START asked; waiting for CHG_EN to read set */
     PIANO_CPS_OPENING,       /* +40 mV steps until the pump carries 600 mA on the bus */
@@ -44,12 +44,13 @@ enum {
 enum {
     PIANO_CPS_EXIT_NONE = 0, PIANO_CPS_EXIT_DETACH, PIANO_CPS_EXIT_SLEEP, PIANO_CPS_EXIT_DISARM, PIANO_CPS_EXIT_HEALTH,
     PIANO_CPS_EXIT_GAUGE, PIANO_CPS_EXIT_TBAT, PIANO_CPS_EXIT_CONN, PIANO_CPS_EXIT_TAPER, PIANO_CPS_EXIT_CONTRACT,
-    PIANO_CPS_EXIT_BUCK,
+    PIANO_CPS_EXIT_BUCK, PIANO_CPS_EXIT_LOAN,
     /* from here: faults (counted towards the latch) */
     PIANO_CPS_EXIT_FAULT_FIRST,
     PIANO_CPS_EXIT_PUMP_FAULT = PIANO_CPS_EXIT_FAULT_FIRST,   /* the driver reported a fault (plan.exit_faults) */
     PIANO_CPS_EXIT_TDIE, PIANO_CPS_EXIT_CELL_OCP, PIANO_CPS_EXIT_BUS_HIGH, PIANO_CPS_EXIT_WATCHDOG, PIANO_CPS_EXIT_OPEN_FAIL,
     PIANO_CPS_EXIT_ENABLE_FAIL, PIANO_CPS_EXIT_START_FAIL, PIANO_CPS_EXIT_ERRORS, PIANO_CPS_EXIT_STUCK, PIANO_CPS_EXIT_LOST,
+    PIANO_CPS_EXIT_SAFETY, PIANO_CPS_EXIT_I2C, PIANO_CPS_EXIT_AUTH_LOST, PIANO_CPS_EXIT_IBAT_HIGH,
     PIANO_CPS_EXIT_REASONS
 };
 
@@ -66,18 +67,25 @@ enum {
 
 typedef struct {
     uint8_t qc3;             /* the QC3-B / QC3.5 pump path (0x201d pulses); PPS only without it */
-    uint8_t full_charge;     /* the float option (FFC table to 4540 mV): never with the 80/75 health limit on */
+    uint8_t full_charge;     /* the normal full-charge CV at 4473 mV: never with the 80/75 health limit on */
     uint8_t latch_faults;    /* fault exits per attach before the latch (0: PIANO_CPS_LATCH_DEFAULT) */
     uint8_t soc_entry_max;   /* start only below this charge, % (0: 91, the stock gate); piano_charge_cp_sys() lowers it to the
                               * health limit's stop - 3 while that limit is on */
     uint8_t mipps;           /* the MiPPS engine runs on this boot: the session waits for drv->mipps_done (else 5 A, no wait) */
+    uint8_t mca;             /* piano-power-cp-mca=1: enable the MCA-backed lifecycle */
+    uint8_t fast;            /* MCA boot path with the battery health limit off */
+    uint8_t parity;          /* piano-power-cp-parity (20261130): the stock gates (TBAT 8..55 degC, start vbat 4550 mV,
+                              * IBAT 12400 mA, the APDO floor 1500 mA in both modes, the taper end at a measured battery
+                              * current under 3000 mA for three consecutive polls); off: this file's conservative ones */
+    uint8_t require_auth;    /* an authenticated PD adapter is required for the attended PPS session */
 } PianoCpConfig;
 
 /* the system side of one call (the buck policy, the gauges, the source); piano_charge_cp_sys() fills it from ChargePolicy */
 typedef struct {
     uint64_t now_ms;
     uint32_t attach_seq;     /* bumped per attach: a new attach clears the latch */
-    uint8_t attached, awake, sleep_pending;
+    uint32_t service_generation;
+    uint8_t attached, physical_sink, awake, sleep_pending;
     uint8_t health_hold;     /* the 80/75 battery-health stop is in force */
     uint8_t soc_entry_max;   /* 0: the config's */
     /* the source */
@@ -85,8 +93,10 @@ typedef struct {
     uint32_t apdo_min_mv, apdo_max_mv, apdo_ma;   /* PPS: the APDO the session uses */
     uint8_t contract_valid;  /* a validated contract now (ChargePolicy's strict contract) */
     uint8_t contract_pps;    /* and it is a PPS one */
+    uint8_t mca_ready, mca_entry, mca_blocked;  /* current scoped capability, 5 V admission, unresolved observation */
     uint32_t contract_mv, contract_ma;
     uint8_t mipps_cleanup_pending;   /* ChargeMipps.h: no voltage request while set */
+    uint8_t verify_idle, pd_authenticated;
     uint8_t ladder_hold;     /* charge/mipps2: the buck's ladder is not at a stage the pump may start from (piano_charge_cp_sys) */
     /* the firmware's bus reading */
     uint8_t bus_valid;
@@ -94,13 +104,21 @@ typedef struct {
     /* the buck as the firmware took it */
     uint32_t buck_icl_set_ma, buck_fcc_set_ma;
     uint8_t buck_pending;    /* an input or charge current write of the buck not answered yet */
+    uint8_t buck_ibus_valid;
+    int32_t buck_ibus_ma;
+    uint8_t buck_readback;   /* measured ICL at or below 500 mA after the buck writes */
+    uint8_t safety_stop;     /* a charging prohibition, or missing live safety evidence */
+    uint8_t source_loan;     /* G3: a reverse-VBUS source loan is admitted or live: the pump stands down cleanly
+                              * (a clean stop, never a fault strike or latch; restart only once the loan is gone) */
     /* the session's voltage requests as taken: the last PPS word acknowledged, a write in flight, QC pulses taken (net) */
     uint32_t pps_taken_word;
+    uint64_t pps_ack_ms, pps_bus_ms; /* exact ACK and the subsequent measured VBUS, on this attachment/service */
     uint8_t volt_pending;
     int32_t qc_pulses_taken;
+    uint64_t qc_ack_ms, qc_bus_ms;
     /* the gauges (both packs) */
     uint8_t gauges_valid;
-    int32_t soc_pct;         /* the higher pack's */
+    int32_t soc_pct;         /* weighted UI SOC in parity mode, otherwise the higher pack's */
     int32_t vbat_max_mv, vbat_min_mv;
     int32_t ibat_a_ma, ibat_b_ma;   /* + = charging */
     uint8_t cells_valid;            /* vbat_min_mv and the two packs' currents read from the gauges (the worker's; the glue
@@ -109,23 +127,36 @@ typedef struct {
     /* the connectors' thermistor (the warmer), 0.1 degC */
     uint8_t conn_valid;
     int32_t t_conn_dc;
+    uint8_t skin_valid;
+    int16_t t_skin_dc;
 } PianoCpSys;
 
 typedef struct {
     uint8_t state;
     uint32_t attach_seq;
     uint8_t attach_known;
-    uint8_t faults_this_attach, errors;
+    uint8_t faults_this_attach, errors, total_errors, consecutive_i2c;
     uint8_t exit_reason;
     uint32_t exit_faults;
     uint64_t state_ms, next_ms, retry_ms, awake_since_ms, request_ms, stop_ms;
     uint8_t was_awake, tries, start_tries, ocp_strikes, start_sent, busocp_set;
-    uint32_t req_mv, req_ma, req_word, busocp_ma;
+    uint8_t start_fails;             /* chgfast floor: START_FAIL exits this attach; 2 latch the pump (cleared on a new attach) */
+    uint32_t req_mv, req_ma, req_word, prev_req_word, busocp_ma;
+    uint32_t hold_icl_ma, hold_fcc_ma;   /* the buck's input row taken over at START; kept in SET_START until the word is ACKed */
     int32_t qc_pulses_want;
+    uint8_t qc_stalls, buck_step;
+    uint8_t parallel_managed;
     uint32_t ibat_target_ma, ibus_target_ma, derate_ma;
     PianoChargeCpState curve;
     uint32_t sessions;
     uint64_t contract_ok_ms;         /* the last call with a validated PPS contract (PPS sessions) */
+    uint64_t pps_sent_ms, pps_confirmed_ms;
+    uint32_t active_attach, active_service;
+    uint8_t active_src, mca_authority;
+    uint8_t taper_polls;     /* cfg.parity: consecutive CV polls with the measured battery current under the taper end */
+    uint8_t cell_zone, cell_zone_valid, cold_fv;
+    uint8_t skin_stage;
+    uint8_t connector_stops, battery_temp_stops, battery_current_stops, safety_stops;
 } PianoCpState;
 
 typedef struct {
@@ -141,6 +172,7 @@ typedef struct {
     uint32_t exit_faults;
     uint8_t sleep_ready;         /* the pump reads off and the session holds nothing */
     uint8_t latched;
+    uint8_t mca_authority;       /* a confirmed MCA-backed PPS session currently holds the source */
     uint32_t events;
 } PianoCpPlan;
 
@@ -153,7 +185,7 @@ typedef struct {
 #define PIANO_CPS_TBAT_EXIT_MIN 15        /* leave below 15 or from 45 degC */
 #define PIANO_CPS_TBAT_EXIT_MAX 45
 #define PIANO_CPS_CONN_MAX_C 50           /* the connectors: our own rule (the buck's above-1.5 A rule) */
-#define PIANO_CPS_TDIE_START_MAX 115      /* start only below the derate's release */
+#define PIANO_CPS_TDIE_START_MAX PIANO_CP_TDIE_START_MAX_C
 #define PIANO_CPS_TDIE_DERATE 120         /* from 120 degC: -200 mA a poll, down to 1000 mA */
 #define PIANO_CPS_TDIE_RELEASE 115        /* below: back a quarter as fast */
 #define PIANO_CPS_TDIE_EXIT 125           /* stock die_temp_max */
@@ -162,16 +194,38 @@ typedef struct {
 #define PIANO_CPS_IBAT_MAX_MA 12000u      /* CP-SPEC IBAT 12000 (Ubuntu 12400): the lower */
 #define PIANO_CPS_CELL_OCP_MA 7000        /* CP-SPEC cell OCP 7000, one pack, absolute */
 #define PIANO_CPS_EXIT_IBAT_MA 2500u      /* below this target the buck finishes (stock FFC iterm 2350: the earlier exit) */
+/* cfg.parity's stock gates (xiaomi_mca.c, read as a specification): */
+#define PIANO_CPS_PARITY_TBAT_START_MIN 8     /* the coolest cell's zone from 8 degC (stock: enter >= 8, exit < 8) */
+#define PIANO_CPS_PARITY_VBAT_START_MAX_MV 4550u  /* stock max_vbat */
+#define PIANO_CPS_PARITY_IBAT_MAX_MA 12400u   /* stock ibat_max */
+#define PIANO_CPS_PARITY_TAPER_IBAT_MA 3000   /* the taper end: measured battery current under this ... */
+#define PIANO_CPS_TAPER_POLLS 3               /* ... for three consecutive CV polls (stock: > 3 samples, same window) */
 #define PIANO_CPS_QC3B_IBAT_MA 5000u      /* stock qc3_ibat_max_limit */
 #define PIANO_CPS_QC35_IBAT_MA 4200u      /* stock qc3p5 */
+#define PIANO_CPS_QC3B_MAX_MV 9500u
+#define PIANO_CPS_QC35_MAX_MV 10000u
 #define PIANO_CPS_QC3B_STEP_MV 200u       /* QC3: 200 mV a pulse */
 #define PIANO_CPS_QC35_STEP_MV 20u        /* QC3.5: 20 mV a pulse */
 #define PIANO_CPS_REQ_MIN_MV 5000u
 #define PIANO_CPS_REQ_MAX_MV 11000u       /* = BUSOVP (CP-SPEC 11000): the request never reaches the trip */
+#define PIANO_CPS_APDO_HEADROOM_MV 600u
+#define PIANO_CPS_APDO_MIN_MA 2000u
+#define PIANO_CPS_MCA_APDO_MIN_MA 1500u
+#define PIANO_CPS_MCA_WAKE_SETTLE_MS 3000u
+#define PIANO_CPS_I2C_ERRORS_MAX 5u
+#define PIANO_CPS_PPS_REFRESH_MS 4000u
+#define PIANO_CPS_PPS_EXPIRE_MS 8000u
 #define PIANO_CPS_ERRORS_MAX 11u          /* Ubuntu: total errors >= 11 end the session */
 
+uint32_t piano_cp_wired_limit(unsigned level);
 void piano_cp_config_default(PianoCpConfig *c);
 void piano_cp_init(PianoCpState *s);
+/* Round 2 × VBAT + 300 mV up to the PPS voltage step. */
+static inline uint32_t piano_cp_start_mv(int32_t vbat_mv)
+{
+    if (vbat_mv <= 0 || vbat_mv > (int32_t)(PIANO_CPS_REQ_MAX_MV / 2)) return 0;
+    return (2u * (uint32_t)vbat_mv + 300u + 19u) / 20u * 20u;
+}
 /* One call (see above). Repeat while plan.sleep_ready is 0 during a sleep. */
 void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s,
                      PianoCpPlan *p);
@@ -184,7 +238,8 @@ int piano_cp_write_allowed(const PianoCpConfig *c, uint32_t property, uint32_t v
  * source (twice the bus budget), the QC rows and the die-temperature derate (0: none). */
 uint32_t piano_cp_ibat_target(const PianoCpConfig *c, const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s,
                               int running, uint32_t vbus_mv);
-/* The bus budget: min(APDO, the MiPPS budget 6000 verified / 5000), within 67 W at mv, and the stage limit 3800. */
+/* The bus budget: min(APDO, the MiPPS budget 6000 verified-and-re-read-after-the-start / 5000 standard, chgalign B2), within
+ * 67 W at mv, and the stage limit 3800. */
 uint32_t piano_cp_ibus_budget(const PianoCpSys *sys, const struct piano_cp_in *drv, uint32_t mv);
 const char *piano_cp_state_name(int state);
 const char *piano_cp_exit_name(int reason);
