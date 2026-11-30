@@ -4,7 +4,10 @@
 #pragma once
 #include <stdint.h>
 namespace pianovideo { namespace stream {
-constexpr unsigned Credits = 8, Inputs = 2, Raws = 64;
+// Credits 11: the AV1 decoder's firmware minimum (11 outputs, DPB 11 always) — decode-order
+// output on an 11-picture DPB deadlocks an 8-picture ledger. The staging allocation is per
+// accepted frame, so AVC/HEVC/VP9 only gain headroom (their sessions never fill it).
+constexpr unsigned Credits = 11, Inputs = 2, Raws = 64;
 // Reply to at most four dfrm requests ahead of their Demt acknowledgements.
 // The next request can reserve a credit but stays Admitting until its reply;
 // selector3 must return so the earlier frames' guest replies remain routable.
