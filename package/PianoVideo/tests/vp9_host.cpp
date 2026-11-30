@@ -70,19 +70,22 @@ int main() {
   CHECK(a.hfiProfile() == 0);
   { codec::Config d = a; d.vp9.levelByte = 20; CHECK(!a.same(d)); }
   { codec::Config d = a; d.vp9.chromaSubsampling = 1; CHECK(!a.same(d)); }
-  // The bounded byte-0 walk: marker 2, profile, show-existing, first sample key.
+  // The bounded byte-0 walk, in the uncompressed_header's bit order: marker(2) low(1) high(1) reserved(1)
+  // show_existing(1) frame_type(1). 0x80 key, 0x82 inter, 0x84 show-existing; the reserved bit 3 refuses.
   const codec::Config cfg = admitted(0, 21, 8, 1280, 720);
-  const uint8_t key[8] = {0x80, 1, 2, 3, 4, 5, 6, 7}, inter[8] = {0x84, 1, 2, 3, 4, 5, 6, 7};
-  const uint8_t show[8] = {0x88, 1, 2, 3, 4, 5, 6, 7};
+  const uint8_t key[8] = {0x80, 1, 2, 3, 4, 5, 6, 7}, inter[8] = {0x82, 1, 2, 3, 4, 5, 6, 7};
+  const uint8_t show[8] = {0x84, 1, 2, 3, 4, 5, 6, 7};
   codec::Picture pic;
   CHECK(codec::accessUnit(key, sizeof key, cfg, &pic) && pic.idr && !pic.showExisting && pic.reference);
   CHECK(!codec::accessUnit(key, sizeof key, cfg, &pic, 4));   // above the cap
   CHECK(!codec::accessUnit(key, 3, cfg, &pic));               // the four-byte floor
   CHECK(codec::accessUnit(inter, sizeof inter, cfg, &pic) && !pic.idr && !pic.showExisting);
   CHECK(codec::accessUnit(show, sizeof show, cfg, &pic) && pic.showExisting && !pic.idr);
+  { uint8_t bad[8] = {0x88, 0, 0, 0}; CHECK(!codec::accessUnit(bad, sizeof bad, cfg, &pic)); }   // the reserved bit
   { uint8_t bad[8] = {0xc0, 0, 0, 0}; CHECK(!codec::accessUnit(bad, sizeof bad, cfg, &pic)); }   // marker 3
   { uint8_t bad[8] = {0x40, 0, 0, 0}; CHECK(!codec::accessUnit(bad, sizeof bad, cfg, &pic)); }   // marker 1
   { uint8_t bad[8] = {0xa0, 0, 0, 0}; CHECK(!codec::accessUnit(bad, sizeof bad, cfg, &pic)); }   // profile 1 vs vpcC 0
+  { uint8_t ok6[8] = {0x86, 0, 0, 0}; CHECK(codec::accessUnit(ok6, sizeof ok6, cfg, &pic) && pic.showExisting); }   // bit 1 is payload there
   // A superframe is one sample: the first frame's header decides, the marker bytes never split.
   const uint8_t super[12] = {0x80, 9, 9, 9, 9, 9, 9, 9, 9, 0x2e, 0x00, 0x80};
   CHECK(codec::accessUnit(super, sizeof super, cfg, &pic) && pic.idr);

@@ -52,10 +52,11 @@ struct Picture {
   bool showExisting = false;             // re-shows an existing DPB picture (no new decode)
   uint32_t nalType = 0, temporalId = 0;
 };
-// The one bounded header-prefix read: frame_marker(2) profile(3) show_existing(1)
-// frame_type(1) of byte 0. The first sample must start a key frame; every later
-// sample (each VT sample one frame or one whole superframe, never split) is
-// checked for the marker and the profile only.
+// The one bounded header-prefix read of byte 0, in the uncompressed_header's bit
+// order: frame_marker(2) profile_low(1) profile_high(1) [reserved, profiles > 2
+// only] show_existing_frame(1) frame_type(1). The first sample must start a key
+// frame; every later sample (each VT sample one frame or one whole superframe,
+// never split) is checked for the marker and the profile only.
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v = nullptr, uint32_t cap = MaxAu) {
   Picture out;
   if (!p || !c.valid() || n < 4 || n > cap) return false;
@@ -63,8 +64,9 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v
   if ((b0 >> 6) != 2) return false;   // frame_marker == 2
   const uint32_t profile = ((b0 >> 4) & 1) * 2 | ((b0 >> 5) & 1);   // low at bit 5, high at bit 4
   if (profile != c.profile) return false;
-  out.showExisting = ((b0 >> 3) & 1) != 0;
-  out.idr = !out.showExisting && !((b0 >> 2) & 1);   // frame_type 0 is the key frame
+  if (b0 & 0x08) return false;                       // the reserved bit is profile-3 only
+  out.showExisting = (b0 & 0x04) != 0;
+  out.idr = !out.showExisting && !(b0 & 0x02);       // frame_type 0 is the key frame
   out.reference = !out.showExisting;                 // key and inter frames both feed the DPB
   if (v) *v = out;
   return true;
