@@ -88,10 +88,11 @@ inline uint32_t level(uint32_t value) {
 inline bool profile(Bits &b, Ptl &p) {
   const uint32_t space = b.read(2); p.tier = b.read(1); p.profile = b.read(5);
   p.compatibility = b.read(32); p.constraints = uint64_t(b.read(16)) << 32; p.constraints |= b.read(32);
-  // No interlaced source or profile extension. Main10 reserves one additional
-  // one-picture constraint bit; the final inbld flag is defined for both.
+  // No interlaced source or profile extension. Main (1) and Main-Still (3) share
+  // the Main constraint structure; Main10 (2) reserves one additional
+  // one-picture constraint bit; the final inbld flag is defined for all three.
   const uint64_t reserved = p.profile == 2 ? 0x0feffffffffeull : 0x0ffffffffffeull;
-  return b.good && !space && (p.profile == 1 || p.profile == 2) && !(p.constraints & reserved) &&
+  return b.good && !space && (p.profile == 1 || p.profile == 2 || p.profile == 3) && !(p.constraints & reserved) &&
     !(p.constraints & (1ull << 46));
 }
 inline bool ptl(Bits &b, uint32_t subLayers, Ptl &p) {
@@ -256,7 +257,7 @@ inline bool sps(const uint8_t *p, uint32_t n, const Vps &v, Sps &s) {
   if (!b.good || s.left + s.right >= s.codedWidth || s.top + s.bottom >= s.codedHeight) return false;
   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
   if (s.width < 96 || s.height < 96 || s.width > 3840 || s.height > 2160) return false;
-  s.depth = b.ue(2) + 8; if ((s.depth != 8 && s.depth != 10) || b.ue() + 8 != s.depth || (s.pt.profile == 1 && s.depth != 8)) return false;
+  s.depth = b.ue(2) + 8; if ((s.depth != 8 && s.depth != 10) || b.ue() + 8 != s.depth || (s.pt.profile != 2 && s.depth != 8)) return false;
   s.pocBits = b.ue(12) + 4;
   if (!ordering(b, s.subLayers, s.maxDpb, s.maxReorder) || s.maxDpb > v.maxDpb || s.maxReorder > v.maxReorder) return false;
   s.minCbLog2 = b.ue(3) + 3; s.ctbLog2 = s.minCbLog2 + b.ue(3);

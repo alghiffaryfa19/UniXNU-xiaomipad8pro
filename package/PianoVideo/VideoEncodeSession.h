@@ -4,11 +4,13 @@
 // The order is Linux iris_venc's (VideoEncode.h names the pin): OPEN, CODEC; streamon raw (input config, capabilities, ARP, VPSS,
 // START raw); streamon bitstream (output config, capabilities, COMV count, BIN/COMV/NON_COMV/LINE/DPB, START bitstream); queue the
 // bitstream buffers; ETB the frames across four RAW slots; DRAIN raw -> LAST; STOP bitstream, STOP raw, CLOSE.
-// The Owner is the decoder's (session::SelfTest's duck type: hw, ops, plan, mem, ids, tx, rx, dma.arena, rep, watchdog words,
+// The Owner is the decoder's (session::SelfTest's duck type: hw, ops, plan, mem, ids, tx, rx, dma, rep, watchdog words,
 // send, packetTrace, drainDebug). Nothing here frees memory: the arena belongs to the V3 owner, as for the decoder.
 #pragma once
+#include <string.h>
 #include "VideoEncode.h"
 #include "VideoOps.h"
+#include "VideoIrq.h"
 #include "VideoHfi.h"
 #include "VideoSmmu.h"
 
@@ -17,7 +19,11 @@ namespace pianovideo
 namespace enc
 {
 constexpr uint32_t Open = 0x01000003, Close = 0x01000004, Start = 0x01000005, Stop = 0x01000006, Drain = 0x01000007,
-                   Buffers = 0x01000009;
+                   Resume = 0x01000008, Buffers = 0x01000009;
+struct StreamOutput {
+  uint64_t timestamp = 0, order = 0;
+  uint32_t offset = 0, size = 0;
+};
 struct FrameRecord {
   uint32_t bytes = 0, picture = 0, offset = 0;
   uint64_t etbUs = 0, ebdUs = 0, fbdUs = 0;
@@ -51,13 +57,17 @@ public:
   uint32_t stopPending = 0, picture = 0, lastFirmwareProp = 0;
   unsigned unknownProps = 0;
   uint64_t deadline = 0;
+  bool streaming = false;
+  uint32_t commandAck = 0, ackPort = 0;
+  uint64_t outputOrder = 0;
+  StreamOutput outputs[kBitstreams];
   EncodeSelfTest(Owner &owner, session::Layout &l) : o(owner), layout(l) {}
 
   void stage(Stage s)
   {
     r.stage = s;
-    o.hw.stage(80 + int(s), "E1 encode session");
-    o.hw.note("E1 phase %u", unsigned(s));
+    o.hw.stage(80 + int(s), streaming ? "VT encode session" : "E1 encode session");
+    o.hw.note("%s phase %u", streaming ? "VT encode" : "E1", unsigned(s));
   }
   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0)
   {
@@ -73,8 +83,9 @@ public:
     if (words > hfi::kBufferWords - 16) return fail(kErrHfi);
     hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
     hfi::add(o.tx, type, flags, payload, data, words, o.ids, port);
-    o.hw.note("E1 TX stage %u header %u packet %u type %08x port %u flags %08x payload %u words %u%s%08x", r.stage, o.tx[2], o.tx[13],
-              type, port, flags, payload, words, words ? " v0 " : " - ", words ? data[0] : 0);
+    if (!streaming)
+      o.hw.note("E1 TX stage %u header %u packet %u type %08x port %u flags %08x payload %u words %u%s%08x", r.stage, o.tx[2], o.tx[13],
+                type, port, flags, payload, words, words ? " v0 " : " - ", words ? data[0] : 0);
     const int rc = o.send(o.tx[0], "E1-session");
     return rc ? fail(rc, type, flags, port) : 0;
   }
@@ -112,10 +123,14 @@ public:
   void completion(const uint32_t *p)
   {
     const uint32_t *v = p + 8;
-    if (p[0] < 32 + 4 * 11) { fail(kErrHfi, Buffers, p[2], p[4]); return; }
+    if (p[0] < 32 + 4 * 11 || (streaming && (p[0] != 96 || !(p[2] & kHfiFwSuccess)))) {
+      fail(kErrHfi, Buffers, p[2], p[4]);
+      return;
+    }
     session::Buffer *b = layout.find(v[0], v[1]);
-    o.hw.note("E1 completion type %u index %u port %u iova %08x size %u data-offset %u data-size %u timestamp %08x%08x flags %08x "
-              "picture %08x", v[0], v[1], p[4], v[2], v[5], v[6], v[7], v[9], v[8], v[10], picture);
+    if (!streaming)
+      o.hw.note("E1 completion type %u index %u port %u iova %08x size %u data-offset %u data-size %u timestamp %08x%08x flags %08x "
+                "picture %08x", v[0], v[1], p[4], v[2], v[5], v[6], v[7], v[9], v[8], v[10], picture);
     if (!b || b->port != p[4] || v[2] != b->iova() || v[3] || v[4] || v[5] > b->size || v[6] > v[5] || v[7] > v[5] - v[6]) {
       fail(kErrHfi, Buffers, p[2], p[4]);
       return;
@@ -132,12 +147,12 @@ public:
     const uint64_t now = o.hw.nowUs();
     if (b->type == BufRaw) {
       // Iris matches RAW returns by buffer index and uses the timestamp on BITSTREAM returns.
-      if (b->index >= kRaws || rawFrame[b->index] >= r.etb) {
+      if (b->index >= kRaws || (!streaming && rawFrame[b->index] >= r.etb) || (streaming && v[6])) {
         fail(kErrHfi, Buffers, p[2], p[4]);
         return;
       }
       b->queued = false;
-      frames[rawFrame[b->index]].ebdUs = now;
+      if (!streaming) frames[rawFrame[b->index]].ebdUs = now;
       ++r.ebd;
       return;
     }
@@ -156,6 +171,13 @@ public:
       if (!(v[10] & kFlagLast) && !cleanup) fail(kErrHfi, Buffers, v[10], p[4]);
       return;
     }
+    if (streaming) {
+      if (b->index >= kBitstreams || outputs[b->index].size) { fail(kErrHfi, Buffers, p[2], p[4]); return; }
+      b->queued = false;
+      outputs[b->index] = {uint64_t(v[8]) | uint64_t(v[9]) << 32, ++outputOrder, v[6], v[7]};
+      ++r.fbd;
+      return;
+    }
     const unsigned f = frameIndex(uint64_t(v[8]) | uint64_t(v[9]) << 32, set.fps);
     if (f >= r.etb || frames[f].bytes) {
       fail(kErrHfi, Buffers, p[2], p[4]);
@@ -164,8 +186,10 @@ public:
     b->queued = false;
     ++r.fbd;
     FrameRecord &rec = frames[f];
-    o.hw.barrier();
     const volatile uint8_t *data = o.dma.arena + b->off + v[6];
+    // The firmware owned this slot through FBD. No CPU writes are allowed while it is queued.
+    if (o.dma.mixedArena) o.hw.invalidateFromPoc(const_cast<const uint8_t *>(data), v[7]);
+    else o.hw.barrier();
     // Copy out first (the buffer goes back to the firmware below), then classify the copy.
     const uint32_t at = r.streamBytes;
     uint32_t kept = 0;
@@ -216,8 +240,9 @@ public:
                           : pass == 2 ? (type > 0x03000000 && type < 0x03ffffff)
                                       : (type > 0x01000000 && type < 0x01ffffff);
         if (!kind) continue;
-        o.hw.note("E1 RX pass %u stage %u packet %u type %08x port %u flags %08x bytes %u%s%08x", pass, r.stage, p[5], type, port, flags,
-                  p[0], p[0] >= 36 ? " v0 " : " - ", p[0] >= 36 ? p[8] : 0);
+        if (!streaming)
+          o.hw.note("E1 RX pass %u stage %u packet %u type %08x port %u flags %08x bytes %u%s%08x", pass, r.stage, p[5], type, port, flags,
+                    p[0], p[0] >= 36 ? " v0 " : " - ", p[0] >= 36 ? p[8] : 0);
         if (pass == 1) {
           if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) fail(kErrHfi, type, flags, port);
           else if (type == 0x06000006) {
@@ -230,6 +255,10 @@ public:
           else { ++unknownProps; lastFirmwareProp = type; }
         } else if (type == Buffers) {
           completion(p);
+        } else if (streaming && (type == Open || type == Start || type == Resume)) {
+          if (type != commandAck || port != ackPort || !(flags & kHfiFwSuccess) || (flags & kHfiFwSessionError))
+            fail(kErrHfi, type, flags, port);
+          else commandAck = 0;
         } else if (type == Drain) {
           if (!drainSent || port != PortRaw || !(flags & 1)) fail(kErrHfi, type, flags, port);
           else r.drainAck = true;
@@ -252,6 +281,7 @@ public:
     const uint32_t irq = o.ops.rd(kIris + kWrapperIntrStatus);
     ++o.watchdogSamples;
     o.watchdogSeen |= irq & (1u << 3);
+    o.watchdogSeen |= vidirq::watchdog(o.hw);   // the ISR's A2H-watchdog sticky (0 on polled Hw models)
     if (o.watchdogSeen) return deviceError = fail(kErrWatchdog);
     const vsmmu::Fault fault = vsmmu::fault(o.plan, o.ops);
     o.rep.fsr |= fault.fsr & vsmmu::kFsrFaults;
@@ -273,12 +303,18 @@ public:
   template <class Done> int wait(Done done, unsigned ms = 1000)
   {
     const uint64_t until = o.hw.nowUs() + uint64_t(ms) * 1000;
+    uint32_t wake = vidirq::gen(o.hw);   // armed before the first pump: a kick during it ends the next wait
     for (;;) {
       const int rc = pump();
       if (deviceError || (rc && !cleanup)) return rc;
       if (done()) return 0;
-      if (o.hw.nowUs() >= until) return fail(kErrHfiTimeout);
-      o.hw.sleepMs(1);
+      const uint64_t nowUs = o.hw.nowUs();
+      if (nowUs >= until) {
+        vidirq::miss(o.hw);   // the whole budget ran out: one missed interrupt; the Hw's guard may retire the line
+        return fail(kErrHfiTimeout);
+      }
+      vidirq::wait(o.hw, wake, uint32_t((until - nowUs + 999) / 1000));
+      wake = vidirq::gen(o.hw);
     }
   }
   int consumed()
@@ -309,9 +345,22 @@ public:
     return 0;
   }
   static constexpr uint32_t ComvCountValue = ComvCount;
-  int transaction()
+  int acknowledged(uint32_t type, uint32_t port, const uint32_t *data = nullptr, bool systemOpen = false)
   {
-    if (!g.width || !admitted(set)) return fail(kErrArgument);
+    if (streaming) { commandAck = type; ackPort = port; }
+    if (type == Open) openSent = true;
+    if (type == Start) (port == PortRaw ? inputStarted : outputStarted) = true;
+    const int rc = tx(type, 3, port, data ? PayloadU32 : 0, data, data ? 1 : 0, systemOpen);
+    if (rc) {
+      if (!streaming && type == Open) openSent = false;
+      if (!streaming && type == Start) (port == PortRaw ? inputStarted : outputStarted) = false;
+      return rc;
+    }
+    return streaming ? wait([this] { return commandAck == 0; }) : consumed();
+  }
+  int startSession()
+  {
+    if (!g.width || !admitted(set) || (!streaming && set.codec != CodecEncodeAvc)) return fail(kErrArgument);
     o.hw.note("E1 encode %ux%u stride %u scanlines %u uv %u raw %u bitstream %u coded %ux%u fps %u bitrate %u gop %u frames %u profile %u "
               "level %u arena %u entries %u", g.width, g.height, g.stride, g.scanlines, g.uvOffset, g.rawBytes, g.bitstreamBytes,
               g.codedWidth, g.codedHeight, set.fps, set.bitrate, set.gop, set.frames, set.profile, set.level, layout.bytes, layout.used);
@@ -319,25 +368,23 @@ public:
               g.internal.comv, g.internal.nonComv, g.internal.line, g.internal.dpb, g.internal.vpss);
     deadline = o.hw.nowUs() + 10000000;
     stage(Opening);
-    if (tx(Open, 3, PortNone, PayloadU32, &sessionId, 1, true)) return r.error;
-    openSent = true;
-    const uint32_t codec = CodecEncodeAvc;
-    if (consumed() || tx(PropCodec, 0, PortNone, PayloadEnum, &codec, 1)) return r.error;
+    const uint32_t codec = set.codec;
+    if (acknowledged(Open, PortNone, &sessionId, true) || tx(PropCodec, 0, PortNone, PayloadEnum, &codec, 1)) return r.error;
     stage(InputConfig);
-    if (props(inputConfig(g)) || props(capabilities(set))) return r.error;
+    // 420v is limited range. Set video-signal-present with full-range clear; the bounded peer
+    // makes no primaries, matrix or transfer claim unless the session is an HDR lane (a
+    // described BT.2020 PQ/HLG container).
+    const uint32_t color = streaming ? colorInfo(set.transfer, set.primaries, set.matrixCoeff) : kColorInfoUnspecified;
+    if (props(inputConfig(g, color)) || props(capabilities(set))) return r.error;
     session::Buffer *arp = layout.find(BufArp, 0);
     if (!arp) return fail(kErrNoMemory);
     if (buffer(*arp) || internals(true)) return r.error;
     stage(InputStart);
-    if (tx(Start, 3, PortRaw, 0)) return r.error;
-    inputStarted = true;
-    if (consumed()) return r.error;
+    if (acknowledged(Start, PortRaw)) return r.error;
     stage(OutputConfig);
     if (props(outputConfig(g, set)) || props(capabilities(set)) || internals(false)) return r.error;
     stage(OutputStart);
-    if (tx(Start, 3, PortBitstream, 0)) return r.error;
-    outputStarted = true;
-    if (consumed()) return r.error;
+    if (acknowledged(Start, PortBitstream)) return r.error;
     for (unsigned i = 0; i < kBitstreams; ++i) {
       session::Buffer *b = layout.find(BufBitstream, i);
       if (!b) return fail(kErrNoMemory);
@@ -345,12 +392,99 @@ public:
       ++r.ftb;
     }
     stage(Frames);
+    if (streaming) deadline = UINT64_MAX; // VT owns per-request and progress deadlines.
+    return 0;
+  }
+  int submitStream(const uint8_t *raw, uint32_t size, uint64_t timestamp, bool forceKeyFrame = false)
+  {
+    if (r.error) return r.error;
+    if (!streaming || !outputStarted || drainSent || size != g.rawBytes || !raw) return kErrArgument;
+    auto *slot = freeRaw(0);
+    if (!slot) return 1;
+    volatile uint8_t *base = o.dma.arena + slot->off;
+    // RAW slots are page aligned and NV12 capacity is a multiple of a word.
+    // Aligned stores also work on the extra-RAM write-combined mapping.
+    using Word = uint64_t __attribute__((may_alias));
+    for (uint32_t i = 0; i < size; i += sizeof(Word)) {
+      Word word;
+      memcpy(&word, raw + i, sizeof word);
+      *reinterpret_cast<volatile Word *>(base + i) = word;
+    }
+    if (o.dma.mixedArena) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), size);
+    else o.hw.barrier();
+    // Arm the request only after claiming a RAW slot. Backpressure must not
+    // change firmware state or apply this request to another frame.
+    const uint32_t sync = SyncWithoutHeader;
+    if (forceKeyFrame && tx(PropRequestSyncFrame, 0, PortRaw, PayloadEnum, &sync, 1)) return r.error;
+    const int rc = buffer(*slot, size, timestamp);
+    if (!rc) ++r.etb;
+    return rc;
+  }
+  int takeStream(uint8_t *out, uint32_t cap, uint32_t &size, uint64_t &timestamp)
+  {
+    if (r.error) return r.error;
+    unsigned index = kBitstreams;
+    for (unsigned i = 0; i < kBitstreams; ++i)
+      if (outputs[i].size && (index == kBitstreams || outputs[i].order < outputs[index].order)) index = i;
+    if (index == kBitstreams) return 1;
+    const auto ready = outputs[index];
+    auto *slot = layout.find(BufBitstream, index);
+    if (!slot || slot->queued || !out || ready.size > cap ||
+        ready.offset > slot->size || ready.size > slot->size - ready.offset) return fail(kErrHfi, Buffers);
+    const volatile uint8_t *data = o.dma.arena + slot->off + ready.offset;
+    if (o.dma.mixedArena) o.hw.invalidateFromPoc(const_cast<const uint8_t *>(data), ready.size);
+    else o.hw.barrier();
+    using Word = uint64_t __attribute__((may_alias));
+    uint32_t i = 0;
+    for (; i < ready.size && (uintptr_t(data + i) & 7); ++i) out[i] = data[i];
+    for (; ready.size - i >= sizeof(Word); i += sizeof(Word)) {
+      const Word word = *reinterpret_cast<const volatile Word *>(data + i);
+      memcpy(out + i, &word, sizeof word);
+    }
+    for (; i < ready.size; ++i) out[i] = data[i];
+    size = ready.size;
+    timestamp = ready.timestamp;
+    outputs[index] = {};
+    return r.last ? 0 : buffer(*slot);
+  }
+  int drainStream()
+  {
+    if (r.error) return r.error;
+    if (drainSent) return kErrArgument;
+    drainSent = true;
+    return tx(Drain, 7, PortRaw, 0);
+  }
+  bool streamDrained() const
+  {
+    return r.drainAck && r.last && r.etb == r.ebd;
+  }
+  int resumeStream()
+  {
+    if (!streamDrained() || r.error) return kErrHfi;
+    // Refill returned output slots once LAST and every RAW return are fenced.
+    for (unsigned i = 0; i < kBitstreams; ++i) {
+      auto *slot = layout.find(BufBitstream, i);
+      if (!slot || outputs[i].size) return fail(kErrHfi, Buffers);
+    }
+    if (acknowledged(Resume, PortRaw, &Drain) || acknowledged(Resume, PortBitstream, &Drain)) return r.error;
+    drainSent = r.drainAck = r.last = false;
+    for (unsigned i = 0; i < kBitstreams; ++i) {
+      auto &slot = *layout.find(BufBitstream, i);
+      if (!slot.queued && buffer(slot)) return r.error;
+    }
+    return 0;
+  }
+  int transaction()
+  {
+    if (startSession()) return r.error;
     for (unsigned f = 0; f < set.frames; ++f) {
       session::Buffer *raw = nullptr;
       if (wait([this, f, &raw] { return (raw = freeRaw(f % kRaws)) != nullptr; }, 2000)) return r.error;
       volatile uint8_t *base = o.dma.arena + raw->off;
       pattern(g, f, [base](uint32_t at, uint8_t v) { base[at] = v; });
-      o.hw.barrier();
+      // Publish the payload before ETB gives Iris permission to read it.
+      if (o.dma.mixedArena) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), g.rawBytes);
+      else o.hw.barrier();
       frames[f].etbUs = o.hw.nowUs();
       deadline = o.hw.nowUs() + 5000000;
       if (buffer(*raw, g.rawBytes, frameNs(f, set.fps))) return r.error;
