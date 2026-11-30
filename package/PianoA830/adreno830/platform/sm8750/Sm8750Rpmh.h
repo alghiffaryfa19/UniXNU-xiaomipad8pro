@@ -205,6 +205,19 @@ int Sm8750CmdDbBcm(const Sm8750CmdDb *db, const char *name, uint32_t *addr, uint
 /* VRM: base address, 16-byte aligned (voltage +0, enable +4, mode +8). */
 int Sm8750CmdDbVrm(const Sm8750CmdDb *db, const char *name, uint32_t *addr);
 
+/* UniXNU-piano (2026-11-30, L2 stage 2's probe): what cmd-db holds at one address, found by a scan of the snapshot
+ * (read-only; the inverse of Sm8750CmdDbFind, for the addresses of the AMC's standing words that no resource of
+ * Sm8750RpmhResources names). NotFound when no entry of that address. */
+typedef struct Sm8750CmdDbAddr {
+    char name[9];                           /* the entry's name, zero padded, always terminated */
+    uint32_t slave;                         /* the slave header's slv_id (5: a BCM) */
+    uint32_t unit;                          /* when aux8: aux le32 */
+    uint16_t width;                         /* when aux8: aux le16 */
+    uint8_t vcd;                            /* when aux8: aux byte 6 */
+    uint8_t aux8;                           /* 1 when the entry carries the 8 BCM aux bytes */
+} Sm8750CmdDbAddr;
+int Sm8750CmdDbAt(const Sm8750CmdDb *db, uint32_t addr, Sm8750CmdDbAddr *out);
+
 /* Parse every resource of Sm8750RpmhResources. SH0, MC0 and ACV need their 8-byte aux, and SH0/MC0
  * a nonzero unit and width (their votes scale by the width and divide by the unit). CN0 needs only
  * its entry: the host vote and the GMU CNOC rows are constants, and the parser of the author's
@@ -271,6 +284,13 @@ int Sm8750RpmhWriteActive(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, u
 /* Query one validated cmd-db resource's current DRV-2 vote. Only the transport
  * registers are written. *data receives CMD_RESP_DATA on success. */
 int Sm8750RpmhReadActive(const Sm8750RpmhIo *drv2, uint32_t addr, uint32_t *data, Sm8750RpmhResult *result);
+/* UniXNU-piano (2026-11-30, L2 stage 2's sleep set): the ACTIVE TCSes' standing words, read from TCS RAM under the
+ * DRV-2 lock (reads only: no command is sent, no transport register is written): every BCM address (slave 5) that
+ * TCS 0..2 carries, with the LAST word read for it, in first-seen order, keeping the addresses whose last word still
+ * votes (the valid bit or a vote stands; a commit-only or zero word is history, not a standing vote). Returns the
+ * count written to `out` (at most `max`; a further distinct address stops the walk, `result`->step = StepSelect),
+ * 0 when the lock was not taken or the version / layout is not the expected one (`result`->step says where). */
+uint32_t Sm8750RpmhAmcBcm(const Sm8750RpmhIo *drv2, Sm8750RpmhCmd *out, uint32_t max, Sm8750RpmhResult *result);
 int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, Sm8750RpmhResult *result);
 
 /* DRV-2 lock (ARCHITECTURE 4.3.4). One 32-bit word, `sm8750_rpmh_drv2_owner`, defined weak in

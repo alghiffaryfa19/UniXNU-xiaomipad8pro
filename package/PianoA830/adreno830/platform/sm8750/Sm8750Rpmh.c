@@ -170,6 +170,46 @@ int Sm8750CmdDbVrm(const Sm8750CmdDb *db, const char *name, uint32_t *addr)
     return Sm8750RpmhOk;
 }
 
+/* UniXNU-piano (2026-11-30): the by-address probe. The walk of Sm8750CmdDbFind, matched on the entry's address
+ * instead of its name: the first entry of that address answers, its name and BCM aux (when the entry carries the
+ * 8 bytes) with it. A malformed table is Corrupt, as there. */
+int Sm8750CmdDbAt(const Sm8750CmdDb *db, uint32_t addr, Sm8750CmdDbAddr *out)
+{
+    if (!db || !out || db->bytes != Sm8750CmdDbBytes)
+        return Sm8750RpmhArgument;
+    *out = (Sm8750CmdDbAddr){{0}, 0, 0, 0, 0, 0};
+    if (le32(db->snapshot + 4) != (uint32_t)Sm8750CmdDbMagic)
+        return Sm8750RpmhNotFound;
+    for (unsigned i = 0; i < Sm8750CmdDbSlaves; i++) {
+        const uint8_t *h = db->snapshot + 8 + 16 * i;
+        uint32_t id = le16(h), table = Sm8750CmdDbDataOffset + le16(h + 2);
+        uint32_t data = Sm8750CmdDbDataOffset + le16(h + 4), count = le16(h + 6);
+        if (!id)
+            break;
+        if (table > db->bytes || count > (db->bytes - table) / Sm8750CmdDbEntryBytes || data > db->bytes)
+            return Sm8750RpmhCorrupt;
+        for (uint32_t n = 0; n < count; n++) {
+            const uint8_t *e = db->snapshot + table + Sm8750CmdDbEntryBytes * n;
+            if (le32(e + 16) != addr)
+                continue;
+            for (unsigned c = 0; c < 8; c++)
+                out->name[c] = (char)e[c];
+            out->name[8] = 0;
+            out->slave = id;
+            const uint32_t aux_offset = data + le16(e + 22), aux_len = le16(e + 20);
+            if (aux_offset <= db->bytes && aux_len >= 8 && aux_len <= db->bytes - aux_offset) {
+                const uint8_t *aux = db->snapshot + aux_offset;
+                out->unit = le32(aux);
+                out->width = (uint16_t)le16(aux + 4);
+                out->vcd = aux[6];
+                out->aux8 = 1;
+            }
+            return Sm8750RpmhOk;
+        }
+    }
+    return Sm8750RpmhNotFound;
+}
+
 static int parse_arc(const Sm8750CmdDb *db, const char *name, Sm8750RpmhArc *arc)
 {
     unsigned count = 0;
@@ -593,6 +633,76 @@ int Sm8750RpmhReadActive(const Sm8750RpmhIo *drv2, uint32_t addr, uint32_t *data
         return Sm8750RpmhArgument;
     const Sm8750RpmhCmd cmd = {addr, 0};
     return run_active(drv2, &cmd, 1, 1, result, data);
+}
+
+/* UniXNU-piano (2026-11-30, L2 stage 2's sleep set): the standing words of the ACTIVE TCSes ("the AMC": what the
+ * boot chain and every finished transfer left in TCS RAM, the kernel's machdep.piano_rpmh_tcs dump of TCS 0..2).
+ * The Layout and the version / NTCS / NCMD bounds are transact's; nothing is written and the commands are not
+ * validated beyond their slave type, so a word a host vote would refuse still reads as what stands. */
+uint32_t Sm8750RpmhAmcBcm(const Sm8750RpmhIo *drv2, Sm8750RpmhCmd *out, uint32_t max, Sm8750RpmhResult *result)
+{
+    Sm8750RpmhResult local;
+    Sm8750RpmhResult *r = result ? result : &local;
+    *r = (Sm8750RpmhResult){0};
+    r->tcs = 0xffffffffu;
+    if (!drv2 || !drv2->read || !drv2->delay || !out || !max || max > Sm8750RpmhMaxCommands) {
+        r->step = Sm8750RpmhStepNone;
+        return 0;
+    }
+    r->step = Sm8750RpmhStepLock;
+    if (Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &r->lock_waits))
+        return 0;
+    Ctx c = {drv2, r};
+    r->step = Sm8750RpmhStepHardware;
+    r->hardware = rd(&c, RscId);
+    r->config = rd(&c, RscConfig);
+    const uint32_t major = (r->hardware >> 16) & 0xff, ntcs = (r->config >> (6 * RscDrvId)) & 0x3f;
+    const uint32_t ncmd = (r->config >> 27) & 0x1f;
+    uint32_t count = 0;
+    int full = 0;
+    if ((major == 2 || major == 3) && ntcs >= 3 && ntcs <= 16 && ncmd >= 3 && ncmd <= 16) {
+        const Layout l = major == 2 ? (Layout){0x10, 0x14, 0x18, 0x1c, 0x30, 20} : (Layout){0x20, 0x24, 0x28, 0x2c, 0x34, 24};
+        r->step = Sm8750RpmhStepSelect;
+        for (uint32_t slot = 0; slot < Sm8750RpmhActiveTcs && slot < ntcs && !full; slot++) {
+            const uint32_t base = Sm8750RpmhTcsBase + slot * Sm8750RpmhTcsStride;
+            r->tcs = slot;
+            for (uint32_t i = 0; i < ncmd; i++) {
+                const uint32_t addr = rd(&c, base + l.msgid + 4 + i * l.stride);
+                if (!addr || (addr >> 16) != Sm8750CmdDbSlaveBcm)
+                    continue;
+                const uint32_t word = rd(&c, base + l.msgid + 8 + i * l.stride);
+                uint32_t at = count;
+                while (at > 0 && out[at - 1].addr != addr)
+                    at--;
+                if (at) {                           /* the address's last word wins, voted or not */
+                    out[at - 1].data = word;
+                    continue;
+                }
+                if (count == max) {
+                    full = 1;                       /* a further BCM address has no slot: the walk stops */
+                    break;
+                }
+                out[count].addr = addr;
+                out[count].data = word;
+                count++;
+            }
+        }
+        /* Only the addresses whose last word still votes stand (the valid bit or a vote; a commit-only or zero word
+         * is history). First-seen order kept. */
+        for (uint32_t i = 0; i < count;) {
+            if (out[i].data & 0x2fffffffu) {
+                i++;
+                continue;
+            }
+            for (uint32_t j = i + 1; j < count; j++)
+                out[j - 1] = out[j];
+            count--;
+        }
+        r->step = full ? Sm8750RpmhStepSelect : Sm8750RpmhStepDone;
+    }
+    Sm8750RpmhDrv2Release();
+    r->status = 1;
+    return count;
 }
 
 int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, Sm8750RpmhResult *result)

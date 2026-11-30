@@ -137,29 +137,55 @@ struct A830SuspendReport {
  * PreSleep left in force (the keepalive minimum). Only at PreSleep, after the votes went down, and only with every DDR user this
  * driver can see down: the GPU in its full slumber, the display's scan-out stopped (pianopower::displayScanout), the USB gadget
  * disconnected (PianoDwc3's piano-usb-quiesced) and no USB host stack, the DDR vote at the keepalive minimum. Anything else: no
- * entry, the sleep as in stage 1, one line saying why. */
-struct A830SleepBcm {uint32_t addr;uint8_t vcd;uint32_t word;};      /* a host BCM and its ACTIVE command word as held */
+ * entry, the sleep as in stage 1, one line saying why.
+ * UniXNU-piano (2026-11-30, L2S2P-DDR): the set grows past the host's three to every standing word of DRV2's ACTIVE TCSes (the
+ * AMC, Sm8750RpmhAmcBcm) whose last word still votes — PianoA830's own CN0 and the boot chain's bandwidth BCMs, which hold the
+ * AOP's ddr managers above 0 through the sleep otherwise; asleep 0x40000000 each, awake the AMC word read at the flush (the wake
+ * restores exactly what stood). Each standing address is named and classed by the cmd-db probe (Sm8750CmdDbAt): a name that is a
+ * clock / XO manager (A830SleepDdrClockClass) is NOT a bandwidth vote and is left out of the set (stage 4's to drop). */
+enum : uint32_t {A830SleepDdrHostBcm=3,A830SleepDdrAmcBcm=16 /* Sm8750RpmhMaxCommands */,A830SleepDdrMaxBcm=A830SleepDdrHostBcm+A830SleepDdrAmcBcm};
+/* A BCM of the sleep set: the host three as held, then the AMC's standing words. `name` is the cmd-db 4-ASCII name, "" when the
+ * probe found none (a standing word needs no name to be voted); `clock` 1 marks a clock / XO class: not a bandwidth vote. */
+struct A830SleepBcm {uint32_t addr;uint8_t vcd;uint32_t word;char name[9];uint32_t unit;uint16_t width;uint8_t aux8;uint8_t clock;};
 struct A830SleepVote {uint32_t addr,sleep,wake;};                   /* one entry for the kernel's table */
 enum : uint32_t {A830BcmCommit=1u<<30,A830BcmValid=1u<<29,A830BcmVote=0x0fffffffu};   /* BCM_TCS_CMD: commit, valid, x [27:14], y [13:0] */
 
-/* The entries for the N (<= 3) BCMs: a BCM whose word votes nothing (not valid, x = y = 0) is left out (asleep = awake); the rest
- * ordered by VCD (stable), the commit bit on the last entry of each VCD and on no other, in both values, as Linux's tcs_list_gen
+/* The cmd-db names that are clock / XO managers, not bandwidth votes (SN4, the PCIe NoC's bus clock manager, votes a clock
+ * rate: PianoWifi's kNocBcm, L2S2P-DDR's STOP gate — clock managers are stage 4's, never guessed here). 1: clock class. */
+static inline uint8_t A830SleepDdrClockClass(const char *name)
+{
+    static const char *const clocks[]={"SN4"};
+    if(!name)return 0;
+    for(uint32_t i=0;i<sizeof clocks/sizeof *clocks;++i) {
+        uint32_t j=0;
+        while(name[j] && clocks[i][j] && name[j]==clocks[i][j])++j;
+        if(!name[j] && !clocks[i][j])return 1;
+    }
+    return 0;
+}
+
+/* The entries for the N (<= A830SleepDdrMaxBcm) BCMs: a BCM whose word votes nothing (not valid, x = y = 0) and one of a
+ * clock / XO class (clock 1) are left out; the rest ordered by VCD (stable; an address the probe could not name sorts last,
+ * its own 0xf0+ slot), the commit bit on the last entry of each VCD and on no other, in both values, as Linux's tcs_list_gen
  * builds a set (the kernel writes the entries in registration order). Returns the count. */
 static inline uint32_t A830SleepDdrVotes(const A830SleepBcm *bcm,uint32_t n,A830SleepVote *out)
 {
-    A830SleepBcm keep[3];
-    uint32_t count=0;
-    for(uint32_t i=0;bcm && i<n && i<3;++i) {
-        if(!(bcm[i].word&(A830BcmValid|A830BcmVote)))continue;
+    A830SleepBcm keep[A830SleepDdrMaxBcm];
+    uint32_t count=0,unnamed=0;
+    for(uint32_t i=0;bcm && i<n && i<A830SleepDdrMaxBcm;++i) {
+        if(bcm[i].clock || !(bcm[i].word&(A830BcmValid|A830BcmVote)))continue;
+        A830SleepBcm e=bcm[i];
+        if(!e.name[0])e.vcd=(uint8_t)(0xef+(++unnamed));   /* unnamed: last, each its own slot (0xf0..0xff, 16 of them) */
         uint32_t at=count++;
-        while(at>0 && keep[at-1].vcd>bcm[i].vcd) {keep[at]=keep[at-1];--at;}
-        keep[at]=bcm[i];
+        while(at>0 && keep[at-1].vcd>e.vcd) {keep[at]=keep[at-1];--at;}
+        keep[at]=e;
     }
     for(uint32_t i=0;i<count;++i) {
         const uint32_t commit=i+1==count || keep[i+1].vcd!=keep[i].vcd?A830BcmCommit:0u;
         out[i].addr=keep[i].addr;
         out[i].sleep=commit;
-        out[i].wake=(keep[i].word&~A830BcmCommit)|commit;
+        /* the kernel's BCM check refuses bits 31 and 28 set: the AMC word's other markers never reach the set */
+        out[i].wake=(keep[i].word&~(A830BcmCommit|0x90000000u))|commit;
     }
     return count;
 }
@@ -217,9 +243,15 @@ int32_t adreno830_resume_votes(A830SuspendReport *report);
 int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report);
 /* The host votes as held now (for lines; vlvl and kBps), and whether a suspend's votes are down. */
 void adreno830_host_votes(uint32_t *ddrKbps,uint32_t *cxVlvl,uint32_t *mxVlvl,bool *votesDown);
-/* UniXNU-piano (2026-11-29): the host SH0 / MC0 / ACV as held now, with their VCDs (the words Sm8750RpmhHostDdrRequest gives for the
- * held vote); 0 while the DDR vote is not held or the suspend's votes are not down. *kbps (optional) gets the held vote. */
-uint32_t adreno830_sleep_ddr_bcms(A830SleepBcm *out,uint32_t *kbps);
+/* UniXNU-piano (2026-11-30): the sleep set's BCMs as they stand at the flush, at most `max` entries of `out`: the host
+ * SH0 / MC0 / ACV first (the words Sm8750RpmhHostDdrRequest gives for the held vote), then the AMC's standing words
+ * (Sm8750RpmhAmcBcm) for every address the host three do not cover, each named and classed by the cmd-db probe
+ * (Sm8750CmdDbAt on the snapshot S0 took: the 4-ASCII name, its aux, A830SleepDdrClockClass into `clock`). 0 while the
+ * DDR vote is not held or the suspend's votes are not down (as before). *kbps (optional) gets the held vote. */
+uint32_t adreno830_sleep_ddr_bcms(A830SleepBcm *out,uint32_t max,uint32_t *kbps);
+/* UniXNU-piano (2026-11-30): the AMC's standing words alone, named and classed the same way, read now (no held check):
+ * the sleep set's extras and the boot line's survey. */
+uint32_t adreno830_amc_standing(A830SleepBcm *out,uint32_t max);
 #ifdef __cplusplus
 }
 #endif

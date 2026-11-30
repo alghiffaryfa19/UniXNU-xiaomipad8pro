@@ -232,13 +232,13 @@ static void testSleepDdr()
 {
     /* The tablet's three host BCMs (console 11-29 "R3a BCM"): SH0 0x50004 VCD 1, MC0 0x50000 VCD 0, ACV 0x50068 VCD 13; PreSleep's
      * keepalive minimum: SH0 / MC0 commit | valid | x = y = 1, ACV valid 0 (commit only). */
-    const A830SleepBcm min[3]={{0x50004,1,0x60004001u},{0x50000,0,0x60004001u},{0x50068,13,0x40000000u}};
-    A830SleepVote v[3]{};
+    const A830SleepBcm min[3]={{0x50004,1,0x60004001u,"SH0",0,0,0,0},{0x50000,0,0x60004001u,"MC0",0,0,0,0},{0x50068,13,0x40000000u,"ACV",0,0,0,0}};
+    A830SleepVote v[A830SleepDdrMaxBcm]{};
     CHECK(A830SleepDdrVotes(min,3,v)==2);                                       /* ACV votes nothing: left out */
     CHECK(v[0].addr==0x50000 && v[0].sleep==0x40000000u && v[0].wake==0x60004001u);   /* VCD 0 first */
     CHECK(v[1].addr==0x50004 && v[1].sleep==0x40000000u && v[1].wake==0x60004001u);
     /* Level 5 held (6.67 GB/s; ACV BIT(0)): all three, each its own VCD, each committed; asleep never valid, never a vote. */
-    const A830SleepBcm l5[3]={{0x50004,1,0x600015b7u},{0x50000,0,0x600015b7u},{0x50068,13,0x60000001u}};
+    const A830SleepBcm l5[3]={{0x50004,1,0x600015b7u,"SH0",0,0,0,0},{0x50000,0,0x600015b7u,"MC0",0,0,0,0},{0x50068,13,0x60000001u,"ACV",0,0,0,0}};
     CHECK(A830SleepDdrVotes(l5,3,v)==3);
     CHECK(v[0].addr==0x50000 && v[1].addr==0x50004 && v[2].addr==0x50068);
     for(uint32_t i=0;i<3;++i) {
@@ -247,18 +247,54 @@ static void testSleepDdr()
     }
     CHECK(v[2].wake==0x60000001u && v[0].wake==0x600015b7u);
     /* Two BCMs on one VCD: the commit only on the last of it, in both values (an uncommitted vote of a set would never apply). */
-    const A830SleepBcm shared[3]={{0x50004,0,0x600015b7u},{0x50000,0,0x600015b7u},{0x50068,13,0x60000001u}};
+    const A830SleepBcm shared[3]={{0x50004,0,0x600015b7u,"SH0",0,0,0,0},{0x50000,0,0x600015b7u,"MC0",0,0,0,0},{0x50068,13,0x60000001u,"ACV",0,0,0,0}};
     CHECK(A830SleepDdrVotes(shared,3,v)==3);
     CHECK(v[0].addr==0x50004 && v[0].sleep==0 && v[0].wake==0x200015b7u);      /* registration order kept inside a VCD */
     CHECK(v[1].addr==0x50000 && v[1].sleep==A830BcmCommit && v[1].wake==0x600015b7u);
     CHECK(v[2].addr==0x50068 && v[2].sleep==A830BcmCommit && v[2].wake==0x60000001u);
     /* A held word without its commit (a mid-VCD command) gets the commit when it is the last of its VCD in the set. */
-    const A830SleepBcm nocommit[2]={{0x50000,0,0x200015b7u},{0x50068,0,0x40000000u}};
+    const A830SleepBcm nocommit[2]={{0x50000,0,0x200015b7u,"MC0",0,0,0,0},{0x50068,0,0x40000000u,"ACV",0,0,0,0}};
     CHECK(A830SleepDdrVotes(nocommit,2,v)==1 && v[0].sleep==A830BcmCommit && v[0].wake==0x600015b7u);
-    /* Nothing voted at all; no table; more than three asked. */
-    const A830SleepBcm none[3]={{0x50004,1,0x40000000u},{0x50000,0,0},{0x50068,13,0x40000000u}};
+    /* Nothing voted at all; no table; more than the cap asked. */
+    const A830SleepBcm none[3]={{0x50004,1,0x40000000u,"SH0",0,0,0,0},{0x50000,0,0,"MC0",0,0,0,0},{0x50068,13,0x40000000u,"ACV",0,0,0,0}};
     CHECK(A830SleepDdrVotes(none,3,v)==0 && A830SleepDdrVotes(nullptr,3,v)==0);
-    CHECK(A830SleepDdrVotes(l5,9,v)==3);
+    /* More asked than stands: the array's zeroed rest votes nothing, so the count stays at what stands. */
+    const A830SleepBcm many[9]={l5[0],l5[1],l5[2]};
+    CHECK(A830SleepDdrVotes(many,9,v)==3);
+
+    /* L2S2P-DDR (2026-11-30): the flush's inputs (the host three, then the AMC's standing words with the probe's names
+     * and their aux VCDs; runs/run-l2s2p-11301206 post1.txt:18-41, sleep-tagged words last). ACV's last word votes nothing,
+     * so seven entries stand: asleep 0x40000000 each, awake exactly the AMC word (gate item 5's tcs5 list, VCD order;
+     * 0x50018 and 0x50028 share a VCD — the boot chain's own words carry the commit only on 0x50028's). */
+    const A830SleepBcm flush[8]={
+        {0x50004,1,0x60004001u,"SH0",4800000,64,1,0},
+        {0x50000,0,0x60004001u,"MC0",4800000,16,1,0},
+        {0x50068,13,0x40000000u,"ACV",1,1,1,0},
+        {0x50018,3,0x20004001u,"bm2",1000000,32,1,0},
+        {0x50010,2,0x60004001u,"bm1",1000000,16,1,0},
+        {0x50030,5,0x60000001u,"CN0",140000,4,1,0},
+        {0x50028,3,0x628e109fu,"bm3",1000000,16,1,0},
+        {0x50044,6,0x60004001u,"bm4",1000000,16,1,0},
+    };
+    CHECK(A830SleepDdrVotes(flush,8,v)==7);
+    CHECK(v[0].addr==0x50000 && v[0].sleep==0x40000000u && v[0].wake==0x60004001u);
+    CHECK(v[1].addr==0x50004 && v[1].sleep==0x40000000u && v[1].wake==0x60004001u);
+    CHECK(v[2].addr==0x50010 && v[2].sleep==0x40000000u && v[2].wake==0x60004001u);
+    CHECK(v[3].addr==0x50018 && v[3].sleep==0 && v[3].wake==0x20004001u);   /* mid-VCD: no commit, valid 0, x = y = 0 */
+    CHECK(v[4].addr==0x50028 && v[4].sleep==A830BcmCommit && v[4].wake==0x628e109fu);
+    CHECK(v[5].addr==0x50030 && v[5].sleep==0x40000000u && v[5].wake==0x60000001u);
+    CHECK(v[6].addr==0x50044 && v[6].sleep==0x40000000u && v[6].wake==0x60004001u);
+    for(uint32_t i=0;i<7;++i)CHECK((v[i].sleep&~A830BcmCommit)==0 && v[i].sleep!=v[i].wake);
+    /* SN4 is a clock manager, not a bandwidth vote: left out although its word stands (the STOP gate); the name match is
+     * exact, never guessed: a longer or lower-cased name is a bandwidth vote like any other. */
+    CHECK(A830SleepDdrClockClass("SN4")==1 && A830SleepDdrClockClass("MC0")==0 && A830SleepDdrClockClass("SN45")==0 &&
+          A830SleepDdrClockClass("sn4")==0 && A830SleepDdrClockClass("")==0 && A830SleepDdrClockClass(nullptr)==0);
+    const A830SleepBcm sn4[2]={{0x50020,3,0x6000075eu,"SN4",530000,8,1,1},{0x50010,2,0x60004001u,"bm1",1000000,16,1,0}};
+    CHECK(A830SleepDdrVotes(sn4,2,v)==1 && v[0].addr==0x50010 && v[0].wake==0x60004001u);
+    /* An address the probe cannot name still gets voted: it sorts last, its own slot, committed. */
+    const A830SleepBcm unnamed[2]={{0x50010,2,0x60004001u,"bm1",1000000,16,1,0},{0x50058,0,0x60004001u,"",0,0,0,0}};
+    CHECK(A830SleepDdrVotes(unnamed,2,v)==2 && v[0].addr==0x50010 && v[1].addr==0x50058);
+    CHECK(v[1].sleep==A830BcmCommit && v[1].wake==0x60004001u);
 
     /* The gate, one input at a time from a passing one. */
     A830SleepDdrInputs in{};

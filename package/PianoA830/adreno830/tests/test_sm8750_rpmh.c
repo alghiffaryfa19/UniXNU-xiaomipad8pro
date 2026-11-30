@@ -518,6 +518,30 @@ static void test_cmd_db_lookup(void)
     }
 }
 
+/* UniXNU-piano (2026-11-30, L2 stage 2's probe): Sm8750CmdDbAt answers by address what Find answers by name. */
+static void test_cmd_db_at(void)
+{
+    Sm8750CmdDbAddr at;
+    load(&Default);
+    CHECK(Sm8750CmdDbAt(&db, 0x50004, &at) == Sm8750RpmhOk);
+    CHECK(!strcmp(at.name, "MC0") && at.slave == Sm8750CmdDbSlaveBcm && at.aux8 == 1 && at.name[8] == 0);
+    CHECK(at.unit == 1000000 && at.width == 4 && at.vcd == 0);
+    CHECK(Sm8750CmdDbAt(&db, 0x50010, &at) == Sm8750RpmhOk);
+    CHECK(!strcmp(at.name, "MM0") && at.aux8 == 1 && at.unit == 1000 && at.width == 32 && at.vcd == 3);
+    CHECK(Sm8750CmdDbAt(&db, 0x60010, &at) == Sm8750RpmhOk);
+    CHECK(!strcmp(at.name, "pdc.seq") && at.slave == 6 && at.aux8 == 0 && !at.unit && !at.width && !at.vcd);
+    CHECK(Sm8750CmdDbAt(&db, 0x40800, &at) == Sm8750RpmhOk);
+    CHECK(!strcmp(at.name, "ldob4") && at.slave == Sm8750CmdDbSlaveVrm && at.aux8 == 0);
+    CHECK(Sm8750CmdDbAt(&db, 0x50008, &at) == Sm8750RpmhOk);
+    CHECK(!strcmp(at.name, "SH0") && at.vcd == Default.vcd[0]);
+    /* The entry of a slave behind the terminating slv_id 0 is never answered (as Find), and no entry of an absent
+     * address; the argument refusals. */
+    CHECK(Sm8750CmdDbAt(&db, 0x30090, &at) == Sm8750RpmhNotFound);
+    CHECK(Sm8750CmdDbAt(&db, 0x5fffc, &at) == Sm8750RpmhNotFound);
+    CHECK(Sm8750CmdDbAt(NULL, 0x50004, &at) == Sm8750RpmhArgument);
+    CHECK(Sm8750CmdDbAt(&db, 0x50004, NULL) == Sm8750RpmhArgument);
+}
+
 static void test_cmd_db_corrupt(void)
 {
     uint32_t addr;
@@ -900,6 +924,78 @@ static void test_tcs_read(unsigned major)
     CHECK(Sm8750RpmhReadActive(&io, 0x30000, &data, &r) == Sm8750RpmhTimeout);
     CHECK(data == 0x456 && r.step == Sm8750RpmhStepPoll && m->sent[1].msgid[0] == 0x108);
     CHECK(reg_of(m, tcs(0) + m->enable) == 1 && Sm8750RpmhDrv2Owner() == 0);
+    free(m);
+}
+
+/* One standing word of the model's TCS RAM (the registers the AMC holds between transfers). */
+static void amc_word(Rsc *m, unsigned major, unsigned slot, unsigned i, uint32_t addr, uint32_t data)
+{
+    const uint32_t at = tcs(slot) + (major == 2 ? 0x30 : 0x34) + i * (major == 2 ? 20u : 24u);
+    m->regs[(at + 4) / 4] = addr;
+    m->regs[(at + 8) / 4] = data;
+}
+
+/* UniXNU-piano (2026-11-30, L2 stage 2's sleep set): Sm8750RpmhAmcBcm reads the standing words of the ACTIVE TCSes.
+ * The model AMC is the real flush's TCS RAM (runs/run-l2s2p-11301206 post1.txt:18-41, the sleep-tagged word last):
+ * the host's keepalive at TCS 0 cmd0..2, the boot chain's words behind them (two per address, awake- then
+ * sleep-tagged), the already-harmless words, the ARC rails on TCS 1, SN4 and the VRM rails on TCS 2. */
+static void test_amc_bcm(unsigned major)
+{
+    Rsc *m = rsc_new(major, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhResult r;
+    static const struct {
+        unsigned slot, i;
+        uint32_t addr, data;
+    } words[] = {
+        {0, 0, 0x50004, 0x60004001u}, {0, 1, 0x50000, 0x60004001u}, {0, 2, 0x50068, 0x40000000u},
+        {0, 3, 0x50018, 0x213c44f0u}, {0, 4, 0x50010, 0x613c44f0u}, {0, 5, 0x50030, 0x60000001u},
+        {0, 6, 0x50068, 0x40000000u}, {0, 7, 0x50018, 0x20004001u}, {0, 8, 0x50010, 0x60004001u},
+        {0, 9, 0x5002c, 0}, {0, 10, 0x50028, 0x628e109fu}, {0, 11, 0x50034, 0}, {0, 12, 0x50030, 0x60000001u},
+        {0, 13, 0x50038, 0x40000000u}, {0, 14, 0x50048, 0}, {0, 15, 0x50044, 0x60004001u},
+        {1, 0, 0x30030, 0}, {1, 1, 0x30040, 0},
+        {2, 0, 0x50020, 0x6000075eu}, {2, 1, 0x40500, 0x76cu}, {2, 2, 0x40504, 0x1},
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        amc_word(m, major, words[i].slot, words[i].i, words[i].addr, words[i].data);
+    Sm8750RpmhCmd out[16];
+    /* Eight addresses stand (ACV's and 0x5002c/34/38/48's last words vote nothing; ARC and VRM are not BCMs), each
+     * with its last word: the boot chain's sleep-tagged ones for 0x50010 / 0x50018 / CN0, first-seen order. */
+    const Sm8750RpmhCmd want[8] = {
+        {0x50004, 0x60004001u}, {0x50000, 0x60004001u}, {0x50018, 0x20004001u}, {0x50010, 0x60004001u},
+        {0x50030, 0x60000001u}, {0x50028, 0x628e109fu}, {0x50044, 0x60004001u}, {0x50020, 0x6000075eu},
+    };
+    CHECK(Sm8750RpmhAmcBcm(&io, out, 16, &r) == 8);
+    for (unsigned i = 0; i < 8; i++)
+        CHECK(out[i].addr == want[i].addr && out[i].data == want[i].data);
+    CHECK(r.step == Sm8750RpmhStepDone && r.tcs < Sm8750RpmhActiveTcs && m->writes == 0 &&
+          Sm8750RpmhDrv2Owner() == 0);
+    /* A tighter max stops the walk at the fifth distinct address: the four it took keep the words read up to there
+     * (0x50018 keeps its awake-tagged one, the walk never reached its sleep-tagged cmd7), and the one that no longer
+     * votes (ACV) drops: three stand, the evidence says it did not finish. */
+    Sm8750RpmhCmd small[4];
+    CHECK(Sm8750RpmhAmcBcm(&io, small, 4, &r) == 3 && r.step == Sm8750RpmhStepSelect);
+    CHECK(small[0].addr == 0x50004 && small[1].addr == 0x50000 && small[2].addr == 0x50018);
+    CHECK(small[2].data == 0x213c44f0u);
+    free(m);
+
+    /* Refusals: an unknown layout, then the argument checks (nothing is read), then the lock held by the touch
+     * side, then an empty AMC. */
+    m = rsc_new(4, 16);
+    io = rsc_io(m);
+    CHECK(Sm8750RpmhAmcBcm(&io, out, 16, &r) == 0 && r.step == Sm8750RpmhStepHardware && Sm8750RpmhDrv2Owner() == 0);
+    free(m);
+    m = rsc_new(3, 16);
+    io = rsc_io(m);
+    const unsigned reads = m->reads;
+    CHECK(Sm8750RpmhAmcBcm(&io, NULL, 16, &r) == 0 && r.step == Sm8750RpmhStepNone);
+    CHECK(Sm8750RpmhAmcBcm(&io, out, 0, &r) == 0 && r.step == Sm8750RpmhStepNone);
+    CHECK(Sm8750RpmhAmcBcm(&io, out, Sm8750RpmhMaxCommands + 1, &r) == 0 && r.step == Sm8750RpmhStepNone);
+    CHECK(m->reads == reads && m->writes == 0);
+    CHECK(touch_try_exchange());
+    CHECK(Sm8750RpmhAmcBcm(&io, out, 16, &r) == 0 && r.step == Sm8750RpmhStepLock);
+    touch_release();
+    CHECK(Sm8750RpmhAmcBcm(&io, out, 16, &r) == 0 && r.step == Sm8750RpmhStepDone);
     free(m);
 }
 
@@ -1524,6 +1620,7 @@ int main(void)
 {
     test_cmd_db_copy();
     test_cmd_db_lookup();
+    test_cmd_db_at();
     test_cmd_db_corrupt();
     test_resources();
     test_levels();
@@ -1533,6 +1630,8 @@ int main(void)
     test_tcs_sequence(3, 0);
     test_tcs_read(2);
     test_tcs_read(3);
+    test_amc_bcm(2);
+    test_amc_bcm(3);
     test_tcs_busy();
     test_tcs_refusals();
     test_tcs_lost_write();
