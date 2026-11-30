@@ -180,5 +180,16 @@ struct A830R3bThermal {
         last=now;
     }
     void resetPeaks() {reads=0;minValid=255;maxGap=0;}
+    /* gpu-lease-resume (2026-11-30 c14-sleep-latch): a system sleep must not read as a stalled guard. Called by
+     * A830Qualification::resumeAfter at GPU resume: this clock's own timestamps that predate the suspend advance by the
+     * suspended duration, so every gap this struct measures (the tick gap, board liveness, the cooling dwell, the trend and
+     * down windows) keeps measuring run time across the sleep. Timestamps taken after the suspend (a tick in the wake race)
+     * are left where they are. */
+    void resumeAfter(uint64_t now,uint64_t asleepNs) {
+        if(!asleepNs)return;
+        const uint64_t at=now-asleepNs;
+        uint64_t *const stamps[]={&last,&freshAt,&downAt,&coolSince,&trendAt};
+        for(uint64_t *s:stamps)if(*s && *s<=at)*s+=asleepNs;   // at itself: the whole gap since it is the sleep
+    }
 };
 #endif

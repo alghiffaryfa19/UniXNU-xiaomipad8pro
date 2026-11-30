@@ -458,11 +458,70 @@ static void failuresB() {
     }
     bootB();openB();qual.fault(A830QualSensor,gEnv.now);gEnv.now+=5000000000ull;qual.tick(gEnv.now,gpu(),board(100),true);CHECK(unsafe==1);
 }
+/* gpu-lease-resume (2026-11-30 c14-sleep-latch): a system sleep must not trip the qualification's one-way latch. The 250 ms
+ * guard lease measures guard-thread liveness while the system RUNS: the GPU resume refreshes the heartbeat and the guard lease
+ * before the gate opens (so no DCVS/wake/HFI path judges them stale), the permit window extends by the suspended duration, the
+ * thermal rounds' timestamps shift, and a guard that stalls beyond the lease AFTER the wake still faults. */
+#ifdef ADRENO830_MACOS
+static void leaseAcrossSuspend() {
+    A830PowerState::SuspendInfo info{};uint32_t wakeUs=0;
+    // (1) permit open -> ticks -> suspend 30 s with no ticks -> resume -> a DCVS checkLease right after the resume: no fault, permit high
+    bootB();openB();driveB(10);
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    const uint64_t shutAt=gEnv.now;
+    CHECK(power.suspend(1000000,&info)==kIOReturnSuccess && info.alreadyAsleep==false);
+    gEnv.now+=30000000000ull;   // 30 s asleep: the guard cannot tick
+    CHECK(power.resume(false,&wakeUs)==kIOReturnSuccess);   // the gate open (piano-gpu-suspend-wake=0): the clock did not move
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    CHECK(qual.resumeRefreshes()==1 && qual.lastResumeAsleepNs()==gEnv.now-shutAt);
+    lease(nullptr,gEnv.now);   // the DCVS service's checkLease, first thing after the resume
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    uint8_t l=7,bus=6;power.limitQualification(l,bus);   // a capped vote on the republished lease cannot latch either
+    CHECK(!qual.reason() && !power.qualificationLatched() && l<=7);
+    // (2) after the resume, a stall beyond the lease still faults Sensor as before - through checkLease and through a tick
+    gEnv.now+=251000000;
+    qual.checkLease(gEnv.now);
+    CHECK(qual.reason()==A830QualSensor && !qual.high() && power.qualificationLatched());
+    bootB();openB();driveB(10);
+    CHECK(power.suspend(1000000,&info)==kIOReturnSuccess);
+    gEnv.now+=30000000000ull;
+    CHECK(power.resume(true,&wakeUs)==kIOReturnSuccess);
+    gEnv.now+=251000000;tickB();
+    CHECK(qual.reason()==A830QualSensor && !qual.high() && power.qualificationLatched());
+    // (3) after the resume an invalid sensor faults at once
+    bootB();openB();driveB(10);
+    CHECK(power.suspend(1000000,&info)==kIOReturnSuccess);
+    gEnv.now+=30000000000ull;
+    CHECK(power.resume(true,&wakeUs)==kIOReturnSuccess);
+    CHECK(!qual.reason());
+    auto bad=gpu();bad.valid=254;
+    qual.tick(gEnv.now+100000000,bad,board(4),true);   // within the lease of the refreshed heartbeat: the invalid sensor exits
+    CHECK(qual.reason()==A830QualSensor && !qual.high() && power.qualificationLatched());
+    // (4) a 625 s residency window: suspend time does not count toward expiry, run time does
+    bootB(true);openB();
+    const uint64_t opened=qual.openedAt();
+    driveB(3000);   // 300 s of run time under the open permit
+    CHECK(qual.high() && !qual.reason());
+    const uint64_t shut2=gEnv.now;
+    CHECK(power.suspend(1000000,&info)==kIOReturnSuccess);
+    gEnv.now+=1800000000000ull;   // 30 min asleep: without the refresh this alone would fault the window
+    CHECK(power.resume(false,&wakeUs)==kIOReturnSuccess);   // gate open, the clock did not move: exact arithmetic below
+    CHECK(qual.high() && !qual.reason());
+    CHECK(qual.openedAt()==opened+(gEnv.now-shut2));   // the window extended by exactly the gate's shut duration
+    CHECK(qual.resumeRefreshes()==1);
+    driveB(10);CHECK(qual.high() && !qual.reason());   // only ~300 s of RUN time used of the 625 s
+    while(gEnv.now-qual.openedAt()<625000000000ull)driveB();
+    CHECK(qual.reason()==A830QualExpired && !qual.high() && power.qualificationLatched());   // run time expires it as before
+}
+#endif   /* ADRENO830_MACOS */
 #ifndef A830_R3B_ENTRY
 #define A830_R3B_ENTRY main
 #endif
 int A830_R3B_ENTRY() {
     pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();bindNames();stepsAndBoard();failuresB();residencyBudget();
-    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park (%u checks)\n",gChecks);
+#ifdef ADRENO830_MACOS
+    leaseAcrossSuspend();
+#endif
+    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park, lease across suspend (%u checks)\n",gChecks);
     return 0;
 }

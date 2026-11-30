@@ -15,6 +15,7 @@ template<unsigned Capacity=8192,unsigned Bytes=960> struct QualificationLog {
     struct Record {uint16_t length;char text[Bytes];};
     Record records[Capacity]={};
     uint64_t next=0,rejected=0;
+    uint64_t resumes=0;   /* gpu-lease-resume: GPU resumes the qualification's guard lease was refreshed after */
     Bounds bounds() const {return {next>Capacity?next-Capacity:0,next,rejected};}
     bool push(const char *text) {
         const size_t length=strnlen(text,Bytes);

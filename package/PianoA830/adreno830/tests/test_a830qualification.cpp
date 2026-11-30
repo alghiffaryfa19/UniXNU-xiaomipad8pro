@@ -137,6 +137,20 @@ int main() {
     piano_gpu_temps b={};b.version=1;CHECK(fillGpuTemps(s,10001000,&b) && b.valid==3);
     CHECK(fillGpuTemps(s,10002000,&b) && !b.valid);
     s.state=3;CHECK(fillGpuTemps(s,1000,&b) && !b.valid);
+#ifdef ADRENO830_MACOS
+    // gpu-lease-resume: the same resume refresh guards the non-R3b qualification's 2.5 s lease across a system sleep.
+    boot();openPermit();
+    A830PowerState::SuspendInfo sinfo{};
+    CHECK(power.suspend(1000000,&sinfo)==kIOReturnSuccess);
+    gEnv.now+=30000000000ull;
+    uint32_t wakeUs2=0;
+    CHECK(power.resume(false,&wakeUs2)==kIOReturnSuccess);
+    qual.checkLease(gEnv.now);
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    gEnv.now+=2500000001ull;
+    qual.checkLease(gEnv.now);
+    CHECK(qual.reason()==A830QualSensor && !qual.high() && power.qualificationLatched());
+#endif
     std::printf("PASS: C5 qualification: two fresh rounds, partial/invalid/hot/expired guards, independent deadline, actual gate closure, strict recovery refusal/escalation, low M9, sticky wake/thermal/external/park and mutable160 (%u checks)\n",gChecks);
     return 0;
 }
