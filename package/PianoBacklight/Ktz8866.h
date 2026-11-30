@@ -32,6 +32,7 @@
 #include <stdarg.h>
 #include "../PianoAuto/AmbientBacklight.h"
 #include "../PianoAuto/AndroidBrightness.h"
+#include "../PianoAuto/HbmPolicy.h"
 #ifdef KERNEL
 #include <libkern/libkern.h>
 #else
@@ -190,6 +191,7 @@ struct Config {
   bool readFlags = false;      // piano-backlight-flags=1: the survey reads FLAG (0x0f), which clears its latched faults
   bool autoAllowed = false;    // piano-backlight-auto=1: ambient targets taken (automatic brightness)
   bool android = false;        // use the bounded SDR range if both ICs support the reference mapping
+  bool hbm = false;            // piano-brightness-hbm=1: the HBM tier above the SDR ceiling (auto path, stock entry rules)
   unsigned errorLimit = 8;     // consecutive failed attempts before brightness control stops
 };
 
@@ -250,6 +252,19 @@ class Controller {
         if (cfg_.floor < PA_SDR_MIN_CODE) cfg_.floor = PA_SDR_MIN_CODE;
       }
     }
+    if (cfg_.hbm) {
+      const char *why = !cfg_.autoAllowed ? "piano-backlight-auto=1 is not set (the tier engages only from the automatic path)"
+                      : ceiling_ != PA_SDR_MAX_CODE ? "the Android SDR scale is not live"
+                      : nullptr;
+      if (why) note("HBM tier: not armed (%s)", why);
+      else {
+        hbm_.configure(true);
+        note("HBM tier: armed, codes %u..%u above the 600-nit SDR ceiling (linear 600..800 nits, uncalibrated: the stock codes "
+             "above DBV 2047 are not captured); entry %u lux, exit below %u, hold %u s, rest %u s, guard 40.0 C; the automatic path only",
+             PA_HBM_MIN_CODE + 1, PA_HBM_MAX_CODE, PA_HBM_ENTER_LUX, PA_HBM_EXIT_LUX, unsigned(PA_HBM_HOLD_MS / 1000),
+             unsigned(PA_HBM_REST_MS / 1000));
+      }
+    }
     steps_.build(cfg_.floor, exponential_, ceiling_);
     ambient_.configure(cfg_.autoAllowed, cfg_.floor, exponential_, int(steps_.count()) - 1, ceiling_);
     code_ = p.foundCode;
@@ -289,7 +304,10 @@ class Controller {
     if (!on && !armed_) return;
     if (on) armed_ = true;
     displayOn_ = on;
-    if (!on) ambient_.invalidate();
+    if (!on) {
+      hbmClose();
+      ambient_.invalidate();
+    }
     apply();
   }
   // A system sleep (docs/power.md 4; setPowerState off / on): asleep -> BL_EN cleared on both ICs whatever the display says (the
@@ -298,7 +316,10 @@ class Controller {
   {
     if (asleep == asleep_) return;
     asleep_ = asleep;
-    if (asleep) ambient_.invalidate();
+    if (asleep) {
+      hbmClose();
+      ambient_.invalidate();
+    }
     else if (pwmFull_) pwmWakePending_ = true;
     note("system %s: %s", asleep ? "sleep" : "wake",
          asleep ? "the backlight off on both ICs (BL_EN cleared, the code kept; HWEN untouched)"
@@ -311,7 +332,10 @@ class Controller {
   {
     if (state == lid_) return;
     lid_ = state;
-    if (cfg_.lidWatch && state == 0) ambient_.invalidate();
+    if (cfg_.lidWatch && state == 0) {
+      hbmClose();
+      ambient_.invalidate();
+    }
     note("lid %s%s", state == 0 ? "closed" : state == 1 ? "open" : "unknown", cfg_.lidWatch ? "" : " (not acted on: piano-backlight-lid=0)");
     if (cfg_.lidWatch) apply();
   }
@@ -355,6 +379,7 @@ class Controller {
     if (!control_ || next < cfg_.floor || next > ceiling_) return;
     if (ambient_.automatic()) note("automatic brightness: off, a level was set by %s (piano-backlight-auto=1 as a property: on again)", source);
     ambient_.manual();
+    hbmClose();
     code_ = next;
     apply();
   }
@@ -406,12 +431,18 @@ class Controller {
   {
     if (!control_ || !cfg_.autoAllowed) return false;
     const bool was = ambient_.automatic();
-    if (permille < 0) ambient_.invalidate(true);   // stream/ADSP fault, never a user request to disable auto
-    if (permille >= 0 && !wantLit()) return false;
+    if (permille < 0) {
+      hbmClose();
+      ambient_.invalidate(true);   // stream/ADSP fault, never a user request to disable auto
+      if (was && !ambient_.automatic()) note("automatic brightness: off (%s left it): the code stays %u", source, code_);
+      return true;
+    }
+    if (!wantLit()) return false;
     if (!ambient_.target(permille, lux)) {
       if (was && !ambient_.automatic()) note("automatic brightness: off (%s left it): the code stays %u", source, code_);
       return true;
     }
+    hbmTarget(lux);   // a taken target only: the gate's entries come from the automatic path alone
     const uint16_t next = ambient_.code();
     if (!was)
       note("automatic brightness: on (%s): %u lux, target %d permille, offset %d, trim %d: code %u -> %u (%u %%)", source, lux, permille,
@@ -444,6 +475,7 @@ class Controller {
     if (!control_ || !cfg_.autoAllowed) return false;
     const bool now = ambient_.setAutomatic(on);
     note("automatic brightness: %s by %s%s", on ? "on" : "off", source, on && !now ? " (from the next target)" : "");
+    if (!on) hbmClose();
     if (now) {
       code_ = ambient_.code();
       apply();
@@ -451,9 +483,27 @@ class Controller {
     return true;
   }
   const pianoauto::Ambient &ambientState() const { return ambient_; }
-  void invalidateAmbient(bool fault) { ambient_.invalidate(fault); }
+  void invalidateAmbient(bool fault)
+  {
+    hbmClose();
+    ambient_.invalidate(fault);
+  }
   bool autoActive() const { return ambient_.automatic() && control_ && wantLit() && !pending(); }
   bool autoFault() const { return ambient_.faulted() || !control_; }
+  // The HBM tier (piano-brightness-hbm=1): state and counters for the kext's publication, and the guard's input
+  // (the hottest published temperature in milli-C; valid: a reading exists). thermal() re-evaluates the hold's
+  // exits and a resting re-entry with the last target's lux; entries happen on targets of the automatic path only.
+  bool hbmArmed() const { return hbm_.enabled(); }
+  bool hbmOpen() const { return hbm_.open(); }
+  const pianoauto::HbmGate &hbmGate() const { return hbm_; }
+  void thermal(int32_t maxMilliC, bool valid)
+  {
+    if (!hbm_.enabled()) return;
+    hbmHotValid_ = valid;
+    hbmHot_ = valid && maxMilliC >= PA_HBM_MAX_MILLIC;
+    const bool was = hbm_.open();
+    if (hbm_.thermal(maxMilliC, valid, ics_.nowMs()) != was) hbmTransition(!was, hbm_.lux());
+  }
 
   bool controlling() const { return control_; }
   bool wantLit() const { return displayOn_ && !asleep_ && !(cfg_.lidWatch && lid_ == 0); }
@@ -475,6 +525,47 @@ class Controller {
   uint32_t writes() const { return writes_; }
 
  private:
+  // The code a write may take now: the SDR ceiling, or the tier's top while the gate is open (the manual and
+  // step sources are clamped to the SDR ceiling regardless: the slider's top stays the SDR ceiling).
+  uint16_t writeCeiling() const { return hbm_.open() ? PA_HBM_MAX_CODE : ceiling_; }
+  // The automatic target's gate update: an entry, a lux exit or the hold's timeout. The tier moves ambient_'s
+  // ceiling; the lit automatic code is brought to it at once.
+  void hbmTarget(uint32_t lux)
+  {
+    if (!hbm_.enabled()) return;
+    const bool was = hbm_.open();
+    if (hbm_.target(lux, hbmHotValid_, hbmHot_, ics_.nowMs()) != was) hbmTransition(!was, lux);
+  }
+  // A gate transition: ambient_'s ceiling, the code re-clamped to it, one line, one apply.
+  void hbmTransition(bool open, uint32_t lux)
+  {
+    const uint16_t before = code_;
+    ambient_.setCeiling(open ? PA_HBM_MAX_CODE : ceiling_);
+    const uint16_t next = ambient_.automatic() && ambient_.valid() ? ambient_.code() : before;
+    if (open)
+      note("HBM: entered at %u lux (>= %u): code %u -> %u (%u millinits; codes %u..%u, linear 600..800 nits, uncalibrated); "
+           "entries %u, exits lux %u, timeout %u, thermal %u, auto %u", lux, PA_HBM_ENTER_LUX, before, next, pa_hbm_millinits(next),
+           PA_HBM_MIN_CODE + 1, PA_HBM_MAX_CODE, hbm_.entries(), hbm_.exits(pianoauto::HbmGate::Exit::lux),
+           hbm_.exits(pianoauto::HbmGate::Exit::timeout), hbm_.exits(pianoauto::HbmGate::Exit::thermal), hbm_.exits(pianoauto::HbmGate::Exit::autoPath));
+    else
+      note("HBM: exited (%s): code %u -> %u; entries %u, exits lux %u, timeout %u, thermal %u, auto %u",
+           pianoauto::HbmGate::exitName(hbm_.lastExit()), before, next, hbm_.entries(), hbm_.exits(pianoauto::HbmGate::Exit::lux),
+           hbm_.exits(pianoauto::HbmGate::Exit::timeout), hbm_.exits(pianoauto::HbmGate::Exit::thermal), hbm_.exits(pianoauto::HbmGate::Exit::autoPath));
+    if (next != before) {
+      code_ = next;
+      quiet_ = true;
+      apply();
+      quiet_ = false;
+    }
+  }
+  // The gate's remaining exits (the automatic path left, the display went dark, the system sleeps, the lid closes).
+  void hbmClose()
+  {
+    if (!hbm_.enabled()) return;
+    const bool was = hbm_.open();
+    hbm_.close();
+    if (was) hbmTransition(false, 0);
+  }
   uint16_t levelCode(uint32_t percent) const
   {
     const uint16_t code = codeForPercent(percent, cfg_.floor);
@@ -555,8 +646,8 @@ class Controller {
   // The code into one IC: LSB, MSB (which makes it take effect), both read back.
   bool writeCode(unsigned i, uint16_t code)
   {
-    if (code < cfg_.floor || code > ceiling_) {
-      note("refused: code %u outside %u..%u", code, cfg_.floor, ceiling_);
+    if (code < cfg_.floor || code > writeCeiling()) {
+      note("refused: code %u outside %u..%u", code, cfg_.floor, writeCeiling());
       return false;
     }
     const uint8_t lsb = uint8_t(code & 7), msb = uint8_t(code >> 3);
@@ -632,7 +723,7 @@ class Controller {
     if (!setCode(0, code_) || !setCode(1, code_)) {
       if (wasLit) {
         // Keep a working panel at its last common level. An unverified write may have reached the chip.
-        if (matchedCode_ >= cfg_.floor && matchedCode_ <= ceiling_) {
+        if (matchedCode_ >= cfg_.floor && matchedCode_ <= writeCeiling()) {
           for (unsigned i = 0; i < kIcs; ++i) setCode(i, matchedCode_);
         } else {
           blank();
@@ -665,7 +756,7 @@ class Controller {
       failedAttempts_ = 0;
     } else if (++failedAttempts_ >= cfg_.errorLimit) {
       // A bus that has gone silent cannot be verified. Preserve the last common code on the reachable half.
-      if (want && !(bothLit() && matchedCode_ <= ceiling_)) blank();
+      if (want && !(bothLit() && matchedCode_ <= writeCeiling())) blank();
       control_ = false;
       note("control: OFF after %u failed attempts in a row: %s", failedAttempts_,
            bothDark() ? "both ICs blanked" : bothLit() && codesMatch(matchedCode_) ? "both ICs at the last verified code"
@@ -751,6 +842,8 @@ class Controller {
     summary_ = Summary{};
   }
   pianoauto::Ambient ambient_;
+  pianoauto::HbmGate hbm_;
+  bool hbmHotValid_ = false, hbmHot_ = false;   // the guard's newest input (PianoBacklight's slow poll)
   struct {
     uint64_t seq = 0;
     uint32_t session = 0, lux = 0;

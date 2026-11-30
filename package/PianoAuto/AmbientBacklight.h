@@ -177,6 +177,10 @@ class Ambient {
   bool requested() const { return allowed_ && !userManual_; }
   bool valid() const { return have_; }
   bool faulted() const { return fault_; }
+  uint16_t ceiling() const { return ceiling_; }
+  // The HBM gate (piano-brightness-hbm) moves the ceiling between the SDR ceiling and the tier's top while a
+  // session is live; the next target and code() take the moved ceiling at once (Ktz8866.h re-clamps the code).
+  void setCeiling(uint16_t ceiling) { ceiling_ = clampCode(ceiling, floor_); }
   // Session invalidation preserves the owner's request and offset. A stream/guard fault cannot be cleared by auto=1.
   void invalidate(bool fault = false)
   {

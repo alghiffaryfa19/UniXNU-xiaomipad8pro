@@ -8,6 +8,8 @@ enum {
     PA_SDR_MIN_DBV = 8, PA_SDR_MAX_DBV = 2047,
     PA_SDR_MIN_CODE = 178, PA_SDR_MAX_CODE = 1952,
     PA_SDR_MAX_FIXED = 600 << 16,
+    /* The HBM tier (piano-brightness-hbm=1, 2026-11-30 gap-brightness study A): the codes above the SDR ceiling. */
+    PA_HBM_MIN_CODE = 1952, PA_HBM_MAX_CODE = 2047,
 };
 /* CRC-32 of the observed (DBV, code) pairs serialized as little-endian uint16_t. */
 #define PA_SDR_MAP_CRC 0x9673290eu
@@ -178,6 +180,43 @@ static inline uint32_t pa_sdr_fixed_for_code(uint16_t code)
 static inline uint32_t pa_sdr_millinits(uint32_t nits_fixed)
 {
     return (uint32_t)(((uint64_t)nits_fixed * 1000 + 32768) >> 16);
+}
+
+/* The HBM tier's stock entry rules as data (the study's A4: displayconfig display_id_4630946916234099603.xml's
+ * HBM block minimumLux 10000; the odm panel XML's hbm block hbmExitThreshold 5000, hbmKeepOnMaxTime 1800 s,
+ * hbmRestTime 600 s; displayconfig timeMinSecs 60 as the shortest hold). Stock's skin-temperature limit is not
+ * published; the brief's 40 C is taken. The stock KTZ codes above DBV 2047 were never captured (study A6): the
+ * tier's nits are the linear interpolation between (1952, 600 nits) and (2047, 800 nits), and the log says so. */
+enum {
+    PA_HBM_ENTER_LUX = 10000, PA_HBM_EXIT_LUX = 5000,
+    PA_HBM_HOLD_MS = 1800 * 1000, PA_HBM_REST_MS = 600 * 1000,
+    PA_HBM_MIN_HOLD_MS = 60 * 1000,  /* no lux or timeout exit earlier than this */
+    PA_HBM_MAX_MILLIC = 40000,       /* the thermal guard: 40.000 C */
+};
+#define PA_HBM_MAX_FIXED (800u << 16)   /* the tier's top (the displayconfig's 1.0 is 782.4 nits) */
+
+static inline uint32_t pa_hbm_fixed_for_code(uint16_t code)
+{
+    if (code <= PA_SDR_MAX_CODE) return PA_SDR_MAX_FIXED;
+    if (code >= PA_HBM_MAX_CODE) return PA_HBM_MAX_FIXED;
+    return PA_SDR_MAX_FIXED +
+           (uint32_t)(((uint64_t)(PA_HBM_MAX_FIXED - PA_SDR_MAX_FIXED) * (code - PA_SDR_MAX_CODE) +
+                       (PA_HBM_MAX_CODE - PA_SDR_MAX_CODE) / 2) / (PA_HBM_MAX_CODE - PA_SDR_MAX_CODE));
+}
+
+static inline uint16_t pa_hbm_code_for_fixed(uint32_t nits_fixed)
+{
+    if (nits_fixed <= PA_SDR_MAX_FIXED) return PA_SDR_MAX_CODE;
+    if (nits_fixed >= PA_HBM_MAX_FIXED) return PA_HBM_MAX_CODE;
+    const uint32_t span = PA_HBM_MAX_FIXED - PA_SDR_MAX_FIXED;
+    return (uint16_t)(PA_SDR_MAX_CODE +
+                      ((uint64_t)(nits_fixed - PA_SDR_MAX_FIXED) * (PA_HBM_MAX_CODE - PA_SDR_MAX_CODE) +
+                       span / 2) / span);
+}
+
+static inline uint32_t pa_hbm_millinits(uint16_t code)
+{
+    return pa_sdr_millinits(pa_hbm_fixed_for_code(code));
 }
 
 /* Round the advertised floor up to whole millinits. The native API reads it

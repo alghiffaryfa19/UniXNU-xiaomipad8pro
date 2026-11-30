@@ -1394,6 +1394,195 @@ static void testPwmRefusal()
   checkWhitelist(unavailable, fallback.floor());
 }
 
+// piano-brightness-hbm=1 and piano-brightness-floor (2026-11-30, the gap-brightness study's ONE changes A and C's arg
+// form): the tier's nits mapping, the gate's entry/exit by lux, hold time and temperature, the controller's ceiling and
+// write bounds, the slider's unchanged SDR top, and the floor argument's schema (178 = stock's 2-nit lowest lit code).
+static void testHbm()
+{
+  using pianoauto::HbmGate;
+  using pianoauto::HbmConfig;
+  // The tier's nits: strictly increasing 1953..2047, the linear 600..800 round trip, the SDR side untouched.
+  CHECK(pa_hbm_millinits(PA_HBM_MIN_CODE) == 600000 && pa_hbm_millinits(PA_HBM_MAX_CODE) == 800000);
+  uint32_t prior = 0;
+  for (uint16_t code = uint16_t(PA_HBM_MIN_CODE + 1); code < PA_HBM_MAX_CODE; ++code) {
+    const uint32_t milli = pa_hbm_millinits(code);
+    CHECK(milli > prior && milli > 600000 && milli < 800000);
+    CHECK(pa_hbm_code_for_fixed(pa_hbm_fixed_for_code(code)) == code);
+    CHECK(pa_hbm_code_for_fixed((uint64_t(milli) * 65536 + 500) / 1000) == code);
+    prior = milli;
+  }
+  CHECK(pa_hbm_fixed_for_code(PA_SDR_MAX_CODE) == 600u << 16 && pa_hbm_fixed_for_code(PA_HBM_MAX_CODE) == 800u << 16);
+  CHECK(pa_hbm_code_for_fixed(600u << 16) == PA_SDR_MAX_CODE && pa_hbm_code_for_fixed(800u << 16) == PA_HBM_MAX_CODE);
+  CHECK(pa_hbm_code_for_fixed((600u << 16) - 1) == PA_SDR_MAX_CODE);
+
+  // The gate: fake time, entry by lux with a working guard, the 60 s minimum hold, hysteresis, the 1800 s hold,
+  // the 600 s rest and a re-entry, the thermal guard, a lost reading, the auto path left.
+  {
+    HbmGate g;
+    g.configure(true, HbmConfig{});
+    HbmGate off;
+    off.configure(false);
+    CHECK(!off.target(20000, true, false, 1000) && !off.open());
+    CHECK(!g.target(12000, false, false, 1000) && !g.open());      // no guard reading: no entry (conservative)
+    CHECK(!g.target(12000, true, true, 1500) && !g.open());        // 45 C: blocked
+    CHECK(g.target(12000, true, false, 2000) && g.open());         // 28 C: entered
+    CHECK(g.entries() == 1);
+    CHECK(g.target(8000, true, false, 3000) && g.open());          // between exit 5000 and enter 10000: kept
+    CHECK(g.target(4999, true, false, 30000) && g.open());         // inside the 60 s minimum hold: the dip is kept
+    CHECK(!g.target(4999, true, false, 62000));                    // past the minimum: the lux exit
+    CHECK(!g.open() && g.lastExit() == HbmGate::Exit::lux && g.exits(HbmGate::Exit::lux) == 1);
+    CHECK(!g.target(6000, true, false, 62000) && !g.open());       // between exit and enter: stays closed
+    CHECK(g.target(12000, true, false, 63000) && g.entries() == 2);
+    CHECK(!g.thermal(28000, true, 63000 + PA_HBM_HOLD_MS));        // the hold's timeout (the poll re-evaluates)
+    CHECK(!g.open() && g.lastExit() == HbmGate::Exit::timeout && g.exits(HbmGate::Exit::timeout) == 1);
+    CHECK(!g.target(12000, true, false, 63000 + PA_HBM_HOLD_MS + 1000) && !g.open());   // still resting
+    CHECK(!g.thermal(28000, true, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS - 2000) && !g.open());
+    CHECK(!g.target(8000, true, false, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS - 1000) && !g.open());  // a dimmer target: kept
+    CHECK(!g.thermal(28000, true, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS) && !g.open());              // rest over, 8000 lux: no re-entry
+    CHECK(g.target(12000, true, false, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS + 500) && g.entries() == 3);  // bright: in
+    CHECK(!g.thermal(40000, true, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS + 1000));     // the guard: 40 C exits
+    CHECK(!g.open() && g.lastExit() == HbmGate::Exit::thermal && g.exits(HbmGate::Exit::thermal) == 1);
+    CHECK(!g.target(12000, true, true, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS + 2000) && !g.open());   // hot: blocked
+    CHECK(g.target(12000, true, false, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS + 3000) && g.entries() == 4);
+    CHECK(!g.thermal(0, false, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS + 4000) && !g.open());           // reading lost
+    CHECK(g.lastExit() == HbmGate::Exit::thermal);
+    CHECK(g.target(12000, true, false, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS + 5000) && g.open());
+    g.close();                                                     // the automatic path left
+    CHECK(!g.open() && g.lastExit() == HbmGate::Exit::autoPath && g.exits(HbmGate::Exit::autoPath) == 1);
+    CHECK(g.exits(HbmGate::Exit::lux) == 1 && g.exits(HbmGate::Exit::timeout) == 1);
+    CHECK(!g.thermal(28000, true, 63000 + PA_HBM_HOLD_MS + PA_HBM_REST_MS + 6000) && !g.open());        // no session
+    HbmGate tuned;
+    tuned.configure(true, HbmConfig{30000, 20000, 100000, 50000, 10000, 45000});   // the owner's stock-strict variant
+    CHECK(tuned.target(30000, true, false, 0) && tuned.open());
+    CHECK(tuned.target(20000, true, false, 9000) && tuned.open());
+    CHECK(!tuned.target(19999, true, false, 20000) && tuned.exits(HbmGate::Exit::lux) == 1);
+  }
+
+  // The controller, args off: bright light keeps the SDR ceiling and the log silent (the map byte-identical).
+  {
+    Model m = qualifiedPwmPair();
+    Controller c(m);
+    Config cfg = config(0);
+    cfg.android = cfg.autoAllowed = true;
+    c.configure(cfg);
+    CHECK(c.survey() && c.start() && c.ceiling() == PA_SDR_MAX_CODE && !c.hbmArmed());
+    c.display(true, 1, 1);
+    c.thermal(28000, true);                                        // a no-op when the tier is not armed
+    CHECK(c.ambient(1000, 20000, "PianoSensors") && c.autoActive());
+    CHECK(c.code() == PA_SDR_MAX_CODE && m.code(0) == PA_SDR_MAX_CODE && !m.logged("HBM:"));
+    CHECK(c.hbmGate().entries() == 0);
+    checkWhitelist(m, c.floor());
+  }
+
+  // The controller, the tier on: entry at 20000 lux to code 2047 = 800000 millinits; exits by lux, hold and guard;
+  // the slider's top and a percent level stay at the SDR ceiling.
+  {
+    Model m = qualifiedPwmPair();
+    Controller c(m);
+    Config cfg = config(0);
+    cfg.android = cfg.autoAllowed = true;
+    cfg.hbm = true;
+    c.configure(cfg);
+    CHECK(c.survey() && c.start() && c.hbmArmed() && !c.hbmOpen());
+    CHECK(m.logged("HBM tier: armed, codes 1953..2047 above the 600-nit SDR ceiling"));
+    c.display(true, 1, 1);
+    CHECK(c.ambient(1000, 20000, "PianoSensors"));                 // no guard reading yet: no entry
+    CHECK(c.code() == PA_SDR_MAX_CODE && !c.hbmOpen() && !m.logged("HBM: entered"));
+    c.thermal(28000, true);                                        // the poll alone does not enter
+    CHECK(!c.hbmOpen());
+    CHECK(c.ambient(1000, 20000, "PianoSensors") && c.hbmOpen());
+    CHECK(c.code() == PA_HBM_MAX_CODE && m.code(0) == PA_HBM_MAX_CODE && m.code(1) == PA_HBM_MAX_CODE);
+    CHECK(m.logged("HBM: entered at 20000 lux (>= 10000): code 1952 -> 2047 (800000 millinits"));
+    CHECK(pa_hbm_millinits(c.code()) == 800000);
+    // hysteresis: 8000 lux (>= exit 5000) keeps the tier at a code the SDR ceiling would have clamped
+    CHECK(c.ambient(957, 8000, "PianoSensors") && c.hbmOpen() && c.code() == 1959 && m.code(0) == 1959);
+    CHECK(pa_hbm_millinits(1959) > 600000);
+    // the lux exit (past the 60 s minimum hold): the code comes back to the SDR ceiling of the same target
+    m.now += PA_HBM_MIN_HOLD_MS;
+    CHECK(c.ambient(957, 4000, "PianoSensors") && !c.hbmOpen() && c.code() == PA_SDR_MAX_CODE);
+    CHECK(m.logged("HBM: exited (lux): code 1959 -> 1952"));
+    CHECK(c.ambient(957, 6000, "PianoSensors") && !c.hbmOpen() && c.code() == PA_SDR_MAX_CODE);   // still closed
+    CHECK(c.ambient(1000, 12000, "PianoSensors") && c.hbmOpen() && c.code() == PA_HBM_MAX_CODE);  // bright: in again
+    // the hold's timeout: 1800 s, then a rest, no re-entry at 8000 lux, then a re-entry at 12000
+    m.now += PA_HBM_HOLD_MS;
+    c.thermal(28000, true);
+    CHECK(!c.hbmOpen() && c.code() == PA_SDR_MAX_CODE);
+    CHECK(m.logged("HBM: exited (timeout)") && c.hbmGate().exits(HbmGate::Exit::timeout) == 1);
+    m.now += PA_HBM_REST_MS;
+    c.thermal(28000, true);                                        // rest over, still 12000 lux: the poll re-enters
+    CHECK(c.hbmOpen() && c.code() == PA_HBM_MAX_CODE);
+    CHECK(c.ambient(957, 6000, "PianoSensors") && c.hbmOpen() && c.code() == 1959);   // the hold goes on at 6000
+    m.now += PA_HBM_MIN_HOLD_MS;
+    CHECK(c.ambient(957, 4000, "PianoSensors") && !c.hbmOpen() && c.code() == PA_SDR_MAX_CODE);
+    CHECK(c.ambient(1000, 12000, "PianoSensors") && c.hbmOpen() && c.code() == PA_HBM_MAX_CODE);
+    // the thermal guard: 40.000 C exits at once and blocks; below it the next bright target enters again
+    c.thermal(40000, true);
+    CHECK(!c.hbmOpen() && c.code() == PA_SDR_MAX_CODE);
+    CHECK(m.logged("HBM: exited (thermal)") && c.hbmGate().exits(HbmGate::Exit::thermal) == 1);
+    CHECK(c.ambient(1000, 12000, "PianoSensors") && !c.hbmOpen() && c.code() == PA_SDR_MAX_CODE);   // hot: blocked
+    c.thermal(39990, true);
+    CHECK(c.ambient(1000, 12000, "PianoSensors") && c.hbmOpen() && c.code() == PA_HBM_MAX_CODE);
+    c.thermal(0, false);                                           // the reading lost: out at once
+    CHECK(!c.hbmOpen() && c.code() == PA_SDR_MAX_CODE);
+    CHECK(c.ambient(1000, 12000, "PianoSensors") && !c.hbmOpen()); // no reading: no entry
+    // the user's slider at its top (600 nits): the panel drops to the SDR ceiling, the gate stays open
+    c.thermal(28000, true);
+    CHECK(c.ambient(1000, 12000, "PianoSensors") && c.hbmOpen() && c.code() == PA_HBM_MAX_CODE);
+    CHECK(c.userLevel(PA_SDR_MAX_CODE, "piano-brightness-sync") && c.hbmOpen() && m.code(0) == PA_SDR_MAX_CODE);
+    CHECK(c.ambient(1000, 20000, "PianoSensors") && c.hbmOpen() && c.code() == PA_SDR_MAX_CODE);   // the trim keeps it
+    // a percent level leaves automatic mode and the tier; a manual target does not re-arm it
+    c.percent(100, "test");
+    CHECK(!c.hbmOpen() && m.code(0) == PA_SDR_MAX_CODE && m.logged("HBM: exited (auto)"));
+    CHECK(c.ambient(1000, 12000, "PianoSensors") && !c.hbmOpen() && c.hbmGate().entries() == 6);
+    // re-requesting automatic mode: the next bright target arms the tier again
+    CHECK(c.automatic(true, "setProperties"));
+    CHECK(c.ambient(1000, 12000, "PianoSensors") && c.autoActive() && c.hbmOpen() && c.hbmGate().entries() == 7);
+    // a fault of the sensor: the tier closes too
+    CHECK(c.ambient(-1, 0, "test light") && !c.hbmOpen());
+    CHECK(!m.inBurst);
+    checkWhitelist(m, c.floor());
+  }
+
+  // The tier requested without the automatic path, and without the Android SDR scale: not armed.
+  {
+    Model m = qualifiedPwmPair();
+    Controller c(m);
+    Config cfg = config(0);
+    cfg.android = true;
+    cfg.hbm = true;
+    c.configure(cfg);
+    CHECK(c.survey() && c.start() && !c.hbmArmed() && m.logged("HBM tier: not armed (piano-backlight-auto=1 is not set"));
+    Model u;
+    u.setFound(0, 812, true);
+    u.setFound(1, 812, true);
+    Controller cu(u);
+    Config cfu = config(0);
+    cfu.autoAllowed = cfu.hbm = true;
+    cu.configure(cfu);
+    CHECK(cu.survey() && cu.start() && !cu.hbmArmed() && u.logged("HBM tier: not armed (the Android SDR scale is not live"));
+  }
+
+  // The floor argument's schema: 178 (stock's lowest lit code, 2 nits) at the native API and on the controller.
+  {
+    const NativeBrightness adapter(PA_SDR_MIN_CODE, PA_SDR_MAX_CODE, true);
+    CHECK(adapter.minNits() == 2 && adapter.minFixed() == pa_sdr_floor_fixed(PA_SDR_MIN_CODE));
+    uint16_t code = 0;
+    CHECK(adapter.decode(adapter.minFixed(), code) && code == PA_SDR_MIN_CODE);
+    CHECK(adapter.decode(uint32_t((uint64_t(adapter.milliNits(PA_SDR_MIN_CODE)) << 16) / 1000), code) && code == PA_SDR_MIN_CODE);
+    Model m = qualifiedPwmPair();
+    Controller c(m);
+    Config cfg = config(0);
+    cfg.floor = PA_SDR_MIN_CODE;
+    cfg.android = cfg.autoAllowed = true;
+    c.configure(cfg);
+    CHECK(c.survey() && c.start() && c.floor() == PA_SDR_MIN_CODE && c.ceiling() == PA_SDR_MAX_CODE);
+    c.display(true, 1, 1);
+    CHECK(c.ambient(122, 0, "PianoSensors") && c.autoActive());
+    CHECK(adapter.milliNits(c.code()) >= adapter.milliNits(PA_SDR_MIN_CODE));
+    checkWhitelist(m, c.floor());
+  }
+}
+
 int main()
 {
   testI2c();
@@ -1413,6 +1602,7 @@ int main()
   testNativeBrightness();
   testAndroidBrightness();
   testUserLevel();
+  testHbm();
   testPwmContract();
   testPwmRefusal();
   if (failures) {
