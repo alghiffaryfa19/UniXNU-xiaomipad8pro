@@ -233,6 +233,13 @@ int main()
     ap160.vhtOp[1] = 50;
     const PhyChoice off = phyChoose(ap160, kPhyVht, 2, true, 5180);
     CHECK(off.bw80 && !off.bw160 && off.phyMode == kWmiModeVht80 && off.centerFreq == 5250 && !off.spanRadar);
+    // and a width 0 (a 20 MHz VHT operation that names its own segment) stays off the 80 MHz claim, as today: the fixture's
+    // HT operation names a secondary above, so the choice is the 40 MHz below the VHT width, exactly the old path's
+    ScanEntry ap20 = vhtAp();
+    ap20.vhtOp[0] = 0;
+    ap20.vhtOp[1] = 36;
+    const PhyChoice off20 = phyChoose(ap20, kPhyVht, 2, true, 5180);
+    CHECK(!off20.bw80 && !off20.bw160 && off20.bw40 && off20.phyMode == kWmiModeVht40 && off20.centerFreq == 5190);
     // with the switch on and no domain to ask: the 40 MHz below it (the fixture's HT operation names a secondary above)
     const PhyWish160 noReg = {true, nullptr, false};
     const PhyChoice fb = phyChoose(ap160, kPhyVht, 2, true, 5180, noReg);

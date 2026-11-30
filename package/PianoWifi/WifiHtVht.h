@@ -180,7 +180,7 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   // switch on replaces: width 2 becomes VHT160 where the rules allow it, else the 40 MHz below it; width 3 the same 40 MHz.
   const uint32_t width = net.vhtOp[0], seg0 = net.vhtOp[1];
   bool join80 = false, join160 = false;
-  if (seg0 && (width == 1 || !w160.enabled)) {
+  if (seg0 && width >= 1 && (width == 1 || !w160.enabled)) {
     join80 = true;
   } else if (w160.enabled && width == 2 && seg0) {
     bool spanRadar = false;
