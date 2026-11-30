@@ -15,6 +15,7 @@
 #include "VideoSession.h"
 using namespace pianovideo;
 using namespace pianovideo::session;
+extern "C" volatile uint32_t piano_video_au_4m = 0;   // the host stand-in for vt/PianoVideoVTHost.cpp's definition
 static unsigned failures;
 #define CHECK(x) do { if (!(x)) {std::printf("FAIL line %u: %s\n",__LINE__,#x);++failures;} } while(0)
 struct Hardware {
@@ -132,7 +133,7 @@ struct Peer {
       if(b[10]&1){CHECK(flags==3);releasePending.push_back(b);return 0;}
       CHECK(flags==1);
       if(b[0]==Bitstream){
-        CHECK(b[1]<2&&!inputPending[b[1]]&&b[7]&&b[7]<=(1u<<20));
+        CHECK(b[1]<2&&!inputPending[b[1]]&&b[7]&&b[7]<=vtcontract::auCapBytes());
         inputs[b[1]]=b;inputPending[b[1]]=true;++etbs;
         if(autoEbd)ebd(b[1]);if(etbs==1)psc();
       } else if(b[0]==Raw){CHECK(b[1]<64&&!rawPending[b[1]]&&b[7]==0);raws[b[1]]=b;rawPending[b[1]]=true;++ftbs;}

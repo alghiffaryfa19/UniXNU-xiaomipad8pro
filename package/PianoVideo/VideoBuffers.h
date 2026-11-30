@@ -14,8 +14,14 @@ namespace session
 {
 constexpr uint32_t kArenaBase = kIovaBase + kUcRegionBytes;
 constexpr uint32_t kAvcArenaBytes = 256 * 1024 * 1024, kArenaBytes = 768 * 1024 * 1024;
+constexpr uint32_t kWideReservationBytes = 684u * 1024 * 1024;
 constexpr unsigned kArenaPages = kArenaBytes / 4096, kMaxN = 64, kSlots = 141;
+// Size of each native DMA input slot. The VT host separately caps one AU,
+// including the normalized parameter prefix, at auCapBytes() (1 MiB, 4 MiB with
+// piano-video-au-4m); the wide cap must always fit this slot (VideoSession.h).
 constexpr uint32_t kInputBytes = 7077888, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
+constexpr uint32_t kInputBytesVp9 = Vp9Geometry::InputBytes, kPersistBytesVp9 = Vp9Geometry::PersistBytes;
+constexpr uint32_t kPersistBytesAv1 = Av1Geometry::PersistBytes;   // AV1's input slot is kInputBytes: no VP9 doubling
 constexpr uint32_t comvBytes(unsigned n) { return 43008 * n + 512; }
 enum BufferType : uint32_t { Bitstream = 1, Raw = 2, Partial = 5, Dpb = 6, Bin = 7, Line = 8, Comv = 10, NonComv = 11, Persist = 12 };
 constexpr uint32_t scratchType[5] = {Bin, Comv, NonComv, Line, Partial};
@@ -34,27 +40,41 @@ struct Layout {
   uint32_t bytes = 0;
   bool general = false;
   bool hevc = false;
+  bool vp9 = false;
+  bool av1 = false;
   // AVC above 1920x1088 (AVC-4K.md): fixed at init from the stream's coded size, so a PSC that adopts a smaller coded
   // geometry never changes the aperture or the picture cap of a layout that is already mapped.
   bool avcWide = false;
   AvcGeometry geometry;
   HevcGeometry hevcGeometry;
-  uint32_t arenaLimit() const { return hevc || avcWide ? kArenaBytes : kAvcArenaBytes; }
+  Vp9Geometry vp9Geometry;
+  Av1Geometry av1Geometry;
+  uint32_t arenaLimit() const { return hevc || avcWide || vp9 || av1 ? kArenaBytes : kAvcArenaBytes; }
   uint32_t arenaBytes() const {
-    if (!hevc && !avcWide) return kAvcArenaBytes;
+    if (!hevc && !avcWide && !vp9 && !av1) return kAvcArenaBytes;
     // Back the complete capacity layout, including both scratch generations,
     // Ncap DPB/RAW pairs and their guards. The 4K ceiling is not a minimum
     // allocation for an admitted 1080p session. L3 coverage needs 2 MiB units.
     const uint64_t span = (uint64_t(bytes) + 0x1fffff) & ~0x1fffffull;
     return bytes && span <= kArenaBytes ? uint32_t(span) : 0;
   }
-  unsigned scratchCount() const { return hevc ? HevcGeometry::ScratchCount : general ? AvcGeometry::ScratchCount : 5; }
-  unsigned maxN() const { return hevc ? HevcGeometry::MaxN : avcWide ? kWideAvcMaxN : general ? AvcGeometry::MaxN : kMaxN; }
-  uint32_t scratchSize(unsigned i, unsigned n) const { return hevc ? hevcGeometry.scratchBytes(i, n) : general ? geometry.scratchBytes(i, n) : scratchBytes(i, n); }
-  uint32_t rawBytes() const { return hevc ? hevcGeometry.raw : general ? geometry.raw : kRawBytes; }
-  uint32_t dpbBytes() const { return hevc ? hevcGeometry.dpb : general ? geometry.dpb : kDpbBytes; }
-  uint32_t uvOffset() const { return hevc ? hevcGeometry.uvOffset : general ? geometry.uvOffset : kUvOffset; }
-  uint32_t persistBytes() const { return hevc ? HevcGeometry::PersistBytes : 498176; }
+  unsigned scratchCount() const { return vp9 ? Vp9Geometry::ScratchCount : av1 ? Av1Geometry::ScratchCount : hevc ? HevcGeometry::ScratchCount : general ? AvcGeometry::ScratchCount : 5; }
+  unsigned maxN() const { return vp9 ? Vp9Geometry::MaxN : av1 ? Av1Geometry::MaxN : hevc ? HevcGeometry::MaxN : avcWide ? kWideAvcMaxN : general ? AvcGeometry::MaxN : kMaxN; }
+  // The vp9 generations hold BIN and LINE only (no COMV/NON_COMV); the av1 ones hold BIN, COMV,
+  // LINE and the AV1-only PARTIAL (no NON_COMV); the AVC/HEVC ones follow scratchType[].
+  uint32_t scratchBufType(unsigned i) const {
+    return vp9 ? (i == 0 ? Bin : Line) : av1 ? (i == 0 ? Bin : i == 1 ? Comv : i == 2 ? Line : Partial) : scratchType[i];
+  }
+  uint32_t scratchSize(unsigned i, unsigned n) const { return av1 ? av1Geometry.scratchBytes(i, n) : vp9 ? vp9Geometry.scratchBytes(i, n) : hevc ? hevcGeometry.scratchBytes(i, n) : general ? geometry.scratchBytes(i, n) : scratchBytes(i, n); }
+  uint32_t rawBytes() const { return av1 ? av1Geometry.raw : vp9 ? vp9Geometry.raw : hevc ? hevcGeometry.raw : general ? geometry.raw : kRawBytes; }
+  uint32_t dpbBytes() const { return av1 ? av1Geometry.dpb : vp9 ? vp9Geometry.dpb : hevc ? hevcGeometry.dpb : general ? geometry.dpb : kDpbBytes; }
+  uint32_t uvOffset() const { return av1 ? av1Geometry.uvOffset : vp9 ? vp9Geometry.uvOffset : hevc ? hevcGeometry.uvOffset : general ? geometry.uvOffset : kUvOffset; }
+  uint32_t persistBytes() const { return av1 ? kPersistBytesAv1 : vp9 ? kPersistBytesVp9 : hevc ? HevcGeometry::PersistBytes : 498176; }
+  // The reserved coded geometry of the layout, for the output stride/scanline properties.
+  uint32_t picWidth() const { return av1 ? av1Geometry.width : vp9 ? vp9Geometry.width : hevc ? hevcGeometry.width : general ? geometry.width : 320; }
+  uint32_t picHeight() const { return av1 ? av1Geometry.height : vp9 ? vp9Geometry.height : hevc ? hevcGeometry.height : general ? geometry.height : 240; }
+  uint32_t picStride() const { return av1 ? av1Geometry.stride : vp9 ? vp9Geometry.stride : hevc ? hevcGeometry.stride : general ? geometry.stride : 384; }
+  uint32_t picScanlines() const { return av1 ? av1Geometry.scanlines : vp9 ? vp9Geometry.scanlines : hevc ? hevcGeometry.scanlines : general ? geometry.scanlines : 256; }
   bool add(uint32_t type, unsigned index, uint32_t capacity, uint32_t port)
   {
     const uint64_t off = (uint64_t(bytes) + 16383) & ~16383ull;
@@ -74,16 +94,20 @@ struct Layout {
   }
   bool init()
   {
-    general = hevc = avcWide = false;
+    general = hevc = vp9 = av1 = avcWide = false;
     geometry = AvcGeometry{};
     hevcGeometry = HevcGeometry{};
+    vp9Geometry = Vp9Geometry{};
+    av1Geometry = Av1Geometry{};
     return populate();
   }
   bool init(uint32_t codedWidth, uint32_t codedHeight)
   {
     used = bytes = 0;
-    general = hevc = avcWide = false;
+    general = hevc = vp9 = av1 = avcWide = false;
     hevcGeometry = HevcGeometry{};
+    vp9Geometry = Vp9Geometry{};
+    av1Geometry = Av1Geometry{};
     if (!geometry.configure(codedWidth, codedHeight)) return false;
     general = true;
     avcWide = AvcGeometry::wide(codedWidth, codedHeight);
@@ -92,21 +116,49 @@ struct Layout {
   bool initHevc(uint32_t codedWidth, uint32_t codedHeight, uint32_t depth)
   {
     used = bytes = 0;
-    general = hevc = avcWide = false;
+    general = hevc = vp9 = av1 = avcWide = false;
     geometry = AvcGeometry{};
+    vp9Geometry = Vp9Geometry{};
+    av1Geometry = Av1Geometry{};
     if (!hevcGeometry.configure(codedWidth, codedHeight, depth)) return false;
     general = hevc = true;
+    return populate();
+  }
+  bool initVp9(uint32_t codedWidth, uint32_t codedHeight, uint32_t depth)
+  {
+    used = bytes = 0;
+    general = hevc = vp9 = av1 = avcWide = false;
+    geometry = AvcGeometry{};
+    hevcGeometry = HevcGeometry{};
+    av1Geometry = Av1Geometry{};
+    if (!vp9Geometry.configure(codedWidth, codedHeight, depth)) return false;
+    general = vp9 = true;
+    return populate();
+  }
+  bool initAv1(uint32_t codedWidth, uint32_t codedHeight, uint32_t depth)
+  {
+    used = bytes = 0;
+    general = hevc = vp9 = av1 = avcWide = false;
+    geometry = AvcGeometry{};
+    hevcGeometry = HevcGeometry{};
+    vp9Geometry = Vp9Geometry{};
+    if (!av1Geometry.configure(codedWidth, codedHeight, depth)) return false;
+    general = av1 = true;
     return populate();
   }
   bool populate()
   {
     used = bytes = 0;
-    if (!add(Bitstream, 0, kInputBytes, 1) || !add(Bitstream, 1, kInputBytes, 1) || !add(Persist, 0, persistBytes(), 0))
+    const uint32_t input = vp9 ? kInputBytesVp9 : kInputBytes;
+    if (!add(Bitstream, 0, input, 1) || !add(Bitstream, 1, input, 1) || !add(Persist, 0, persistBytes(), 0))
       return false;
     for (unsigned set = 0; set < 2; ++set)
-      for (unsigned i = 0; i < scratchCount(); ++i)
-        if (!add(scratchType[i], set, scratchSize(i, maxN()), 1))
+      for (unsigned i = 0; i < scratchCount(); ++i) {
+        const uint32_t type = scratchBufType(i);
+        const uint32_t capacity = av1 && type == Partial ? av1Geometry.partialCapacity : scratchSize(i, maxN());
+        if (!add(type, set, capacity, 1))
           return false;
+      }
     for (unsigned i = 0; i < maxN(); ++i)
       if (!add(Dpb, i, dpbBytes(), 2) || !add(Raw, i, rawBytes(), 2))
         return false;

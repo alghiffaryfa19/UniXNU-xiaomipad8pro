@@ -5,10 +5,16 @@
 #include "PianoVideoVTContract.h"
 #include "AvcFixture.h"
 #include "HEVCFixture.h"
+#include "VideoSession.h"
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <string>
+#include <array>
+#include <CommonCrypto/CommonDigest.h>
 using namespace pianovideo;
+using namespace pianovideo::session;
 using namespace vtwire;
 using Bytes = std::vector<uint8_t>;
 static int checks, failures;
@@ -187,6 +193,183 @@ static void submitGate() {
   CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytes);
 }
 
+// The stream submit path itself (session::streamSubmit, VideoSession.h): the scripted firmware peer of
+// stream_host.cpp, so the whole persistent HFI state machine runs against the realistic 1.4 MiB AUs. The
+// c14t clip's FIRST IDR went through nativeInput (the 7 MiB slot bound) but its SECOND, after the finish
+// barrier, hit streamSubmit's narrow constant and ended the session at stage 70 (-22).
+struct StreamHardware {
+  uint64_t clock=0;
+  std::string log;
+  void barrier() {}
+  void cleanToPoc(const void *, uint64_t) {}
+  void stage(int,const char *) {}
+  void sleepMs(unsigned n) {clock+=uint64_t(n)*1000;}
+  uint64_t nowUs() const {return clock;}
+  void note(const char *fmt,...) {
+    char line[1024];va_list ap;va_start(ap,fmt);vsnprintf(line,sizeof line,fmt,ap);va_end(ap);
+    log+=line;log+='\n';
+  }
+  void hashActive(const volatile uint8_t *base,char text[65]) {
+    CC_SHA256_CTX ctx;CC_SHA256_Init(&ctx);
+    activeRows(base,[&](const uint8_t *p,unsigned n){CC_SHA256_Update(&ctx,p,n);});
+    uint8_t digest[32];CC_SHA256_Final(digest,&ctx);hexDigest(digest,text);
+  }
+};
+struct StreamRegisters {
+  bool fault=false,watchdog=false;
+  uint32_t rd(uint64_t pa) {return pa==kIris+kWrapperIntrStatus?(watchdog?8:0):(fault&&(pa&4095)==vsmmu::kFsr?2:0);}
+};
+using StreamWords=std::vector<uint32_t>;
+struct StreamPeer {
+  StreamHardware hw;StreamRegisters ops;vsmmu::Plan plan;hfi::Mem mem;hfi::Ids ids;
+  uint32_t tx[hfi::kBufferWords]={},rx[hfi::kBufferWords]={};
+  struct {volatile uint8_t *arena=nullptr;bool mixedArena=false;} dma;
+  struct {uint32_t fsr=0;} rep;
+  unsigned watchdogSamples=0,watchdogSeen=0,rxEvents=0;
+  std::vector<uint32_t> uc;
+  std::vector<uint8_t> arena;
+  std::array<StreamWords,2> inputs;
+  std::array<bool,2> inputPending={};
+  std::array<StreamWords,64> raws;
+  std::array<bool,64> rawPending={};
+  std::vector<StreamWords> releasePending;
+  std::vector<uint32_t> headers,packets;
+  uint32_t sid=0;
+  unsigned n=4,etbs=0,ftbs=0,dpbs=0,opens=0,closes=0,stops=0,drains=0;
+  unsigned decodeOrderProperties=0;
+  bool autoEbd=true;
+  StreamPeer():uc(kUcBytes/4),arena(kArenaBytes) {mem.uc=uc.data();dma.arena=arena.data();hfi::initQueues(mem);plan.bank=3;plan.pages=128;}
+  static StreamWords packet(uint32_t type,uint32_t flags,uint32_t port,uint32_t payload,const StreamWords &data={}) {
+    StreamWords p={uint32_t(32+4*data.size()),type,flags,payload,port,0x1234,0,0};p.insert(p.end(),data.begin(),data.end());return p;
+  }
+  void reply(const std::vector<StreamWords> &parts,uint32_t session=0) {
+    StreamWords b={32,session?session:sid,0xabc,0,0,0,0,uint32_t(parts.size())};
+    for(const auto &p:parts)b.insert(b.end(),p.begin(),p.end());b[0]=uint32_t(4*b.size());
+    CHECK(hfi::write(mem,hfi::kMsgq,b.data(),b[0],[]{})==0);
+  }
+  void psc() {
+    std::vector<StreamWords> parts={packet(Settings,0,1,0),packet(0x03000103,0,1,1,{0x014000f0}),packet(0x03000105,0,1,13,{0,0}),
+      packet(0x0300010f,0,1,1,{0x00080008}),packet(0x03000120,0,1,1,{1}),packet(0x03000124,0,1,1,{n}),
+      packet(0x03000128,0,1,1,{0}),packet(0x03000107,0,1,1,{2}),packet(0x03000108,0,1,1,{4}),
+      packet(0x03000155,0,1,1,{0x14000003})};
+    reply(parts);
+  }
+  void ebd(unsigned index,bool duplicate=false) {
+    CHECK(index<inputs.size()&&!inputs[index].empty());
+    if(index>=inputs.size()||inputs[index].empty())return;
+    CHECK(inputPending[index]||duplicate);auto b=inputs[index];b[7]=b[8]=b[9]=0;b[10]=0;
+    inputPending[index]=false;reply({packet(Buffers,0,1,5,b)});
+  }
+  unsigned freeRaw() const {for(unsigned i=0;i<n;++i)if(rawPending[i])return i;return 64;}
+  void output(uint64_t token,uint32_t picture=2,uint32_t flags=0,unsigned index=64) {
+    if(index==64)index=freeRaw();
+    CHECK(index<raws.size()&&!raws[index].empty());
+    if(index>=raws.size()||raws[index].empty())return;
+    CHECK(rawPending[index]);auto b=raws[index];rawPending[index]=false;
+    b[7]=kRawBytes;b[8]=uint32_t(token);b[9]=uint32_t(token>>32);b[10]=flags;
+    auto *base=arena.data()+b[2]-kArenaBase;
+    for(unsigned y=0;y<240;++y)for(unsigned x=0;x<320;++x)base[y*384+x]=uint8_t(token+x+y);
+    for(unsigned y=0;y<120;++y)for(unsigned x=0;x<320;++x)base[kUvOffset+y*384+x]=uint8_t((token>>8)+x+y);
+    reply({packet(Buffers,0,2,5,b),packet(0x03000162,0,2,1,{picture})});
+  }
+  void emptyLast() {
+    const unsigned index=freeRaw();CHECK(index<raws.size());if(index>=raws.size())return;
+    auto b=raws[index];rawPending[index]=false;b[7]=b[8]=b[9]=0;b[10]=0x10000000;
+    reply({packet(Buffers,0,2,5,b)});
+  }
+  void packetTrace(const char *,unsigned,const uint32_t *,unsigned) {}
+  void drainDebug() {}
+  int send(unsigned bytes,const char *) {
+    CHECK(hfi::write(mem,hfi::kCmdq,tx,bytes,[]{})==0);
+    uint32_t data[hfi::kBufferWords],got=0;
+    CHECK(hfi::read(mem,hfi::kCmdq,data,sizeof data,&got,[]{})==0);
+    CHECK(got==bytes&&data[7]==1);
+    const auto *p=data+8;const auto type=p[1],flags=p[2],port=p[4],payload=p[3];
+    headers.push_back(data[2]);packets.push_back(p[5]);
+    if(type==Open){CHECK(data[1]==0&&flags==3&&payload==1);sid=p[8];++opens;return 0;}
+    CHECK(data[1]==sid);
+    if(type==Start){CHECK(flags==3&&payload==0&&(port==1||port==2));return 0;}
+    if(type==Resume){CHECK(flags==3&&payload==1);return 0;}
+    if(type==Buffers){
+      CHECK(payload==5&&p[0]==96);StreamWords b(p+8,p+24);CHECK((b[10]&0x200)&&!b[3]&&!b[4]&&!b[6]);
+      if(b[10]&1){CHECK(flags==3);releasePending.push_back(b);return 0;}
+      CHECK(flags==1);
+      if(b[0]==Bitstream){
+        CHECK(b[1]<2&&!inputPending[b[1]]&&b[7]&&b[7]<=vtcontract::auCapBytes());
+        inputs[b[1]]=b;inputPending[b[1]]=true;++etbs;
+        if(autoEbd)ebd(b[1]);if(etbs==1)psc();
+      } else if(b[0]==Raw){CHECK(b[1]<64&&!rawPending[b[1]]&&b[7]==0);raws[b[1]]=b;rawPending[b[1]]=true;++ftbs;}
+      else if(b[0]==Dpb){CHECK(b[1]<n);++dpbs;}
+      return 0;
+    }
+    if(type==Drain){
+      CHECK(flags==7&&port==1&&payload==0);++drains;
+      reply({packet(Drain,1,1,0)});emptyLast();
+      return 0;
+    }
+    if(type==Stop){CHECK(flags==7);++stops;reply({packet(Stop,1,port,0)});return 0;}
+    if(type==Close){CHECK(flags==7&&port==0);++closes;reply({packet(Close,1,0,0)});return 0;}
+    if(type==0x0300015b&&port==1){CHECK(p[8]==1&&payload==1&&etbs==0);++decodeOrderProperties;}
+    if(type==Subscribe)CHECK(flags==3&&payload==11);
+    else CHECK(type>0x03000000&&type<0x03ffffff&&flags==0);
+    return 0;
+  }
+};
+struct StreamFixture {
+  StreamPeer peer;Layout layout;SelfTest<StreamPeer> tx;
+  uint32_t sid=0x56361234;
+  StreamFixture():tx(peer,layout) {CHECK(layout.init());tx.streaming=true;tx.checkGolden=false;tx.expectedPoc=0;tx.expectedProfile=2;tx.expectedLevel=4;tx.psc.poc=0;tx.psc.profile=2;tx.psc.level=4;}
+  void pump() {CHECK(tx.pump()==0);}
+  void releaseAll() {SelfTest<StreamPeer>::OutputFrame f;while(tx.popOutput(f))CHECK(tx.releaseOutput(f.index,f.token)==0);}
+  void drain() {CHECK(tx.beginDrain()==0);pump();CHECK(tx.drainStatus()==1);}
+  void close() {CHECK(tx.shutdown()==0);CHECK(peer.stops==2&&peer.closes==1&&tx.r.closed);}
+};
+// The G16 stream submit: the first IDR still enters through nativeInput (its 7 MiB slot bound), then TWO
+// consecutive 1.4 MiB IDRs go through streamSubmit, the second only after the first's completion (EBD+FBD
+// settled and the input slot freed), both succeeding where the c14t session died. 4 MiB + 1 is still refused,
+// without mutating the session; with the arg off the narrow default refuses the same IDR as today.
+static void streamSubmitGate() {
+  const avcfixture::Stream stream(3840, 2160, 51);   // avc4k30-l51, the c14t stream's shape
+  const Bytes au = avcfixture::lengthPrefixed({stream.sps, stream.pps, stream.idr(0, 1400000)});
+  CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
+  const Bytes over(vtcontract::kMaxAuBytesWide + 1, 0x65);   // refused on size before any walk
+  piano_video_au_4m = 1;   // the arg on, as the c14t boots ran
+  {
+    StreamFixture f;
+    CHECK(f.tx.nativeInput(f.sid, au.data(), uint32_t(au.size()), 59));
+    CHECK(f.tx.transaction() == 0 && f.tx.rawStarted && f.peer.decodeOrderProperties == 1);
+    f.peer.output(59);f.pump();
+    SelfTest<StreamPeer>::OutputFrame frame;
+    CHECK(f.tx.popOutput(frame) && frame.token == 59 && f.tx.releaseOutput(frame.index, frame.token) == 0);
+    CHECK(f.tx.r.etb == 1 && f.tx.r.ebd == 1 && f.tx.r.decoded == 1 && !f.tx.ledger.inputOwned[0]);
+    CHECK(f.tx.streamSubmit(au.data(), uint32_t(au.size()), 61) == 0);   // the c14t token 61: was stage 70 -22
+    f.peer.output(61);f.pump();
+    CHECK(f.tx.popOutput(frame) && frame.token == 61 && f.tx.releaseOutput(frame.index, frame.token) == 0);
+    CHECK(f.tx.r.etb == 2 && f.tx.r.ebd == 2 && f.tx.r.decoded == 2 && !f.tx.ledger.inputOwned[0]);
+    CHECK(f.tx.streamSubmit(au.data(), uint32_t(au.size()), 62) == 0);   // the second after the first's completion
+    f.peer.output(62);f.pump();
+    CHECK(f.tx.popOutput(frame) && frame.token == 62 && f.tx.releaseOutput(frame.index, frame.token) == 0);
+    CHECK(f.tx.r.etb == 3 && f.tx.r.ebd == 3 && f.tx.r.decoded == 3 && !f.tx.ledger.pending);
+    CHECK(f.tx.streamSubmit(over.data(), uint32_t(over.size()), 63) == -22);
+    CHECK(f.tx.r.etb == 3 && !f.tx.r.error && !f.tx.ledger.pending);
+    f.drain();f.close();
+    CHECK(f.peer.etbs == 3 && f.tx.ledger.inputsEmpty() && f.tx.ledger.loansEmpty());
+  }
+  piano_video_au_4m = 0;   // the narrow default keeps today's refusal on the stream path
+  {
+    StreamFixture f;
+    CHECK(f.tx.nativeInput(f.sid, kAccessUnit, sizeof kAccessUnit, 59));
+    CHECK(f.tx.transaction() == 0);
+    f.peer.output(59);f.pump();
+    SelfTest<StreamPeer>::OutputFrame frame;
+    CHECK(f.tx.popOutput(frame) && f.tx.releaseOutput(frame.index, frame.token) == 0);
+    CHECK(f.tx.streamSubmit(au.data(), uint32_t(au.size()), 61) == -22);   // today's 1 MiB bound
+    CHECK(f.tx.streamSubmit(over.data(), uint32_t(over.size()), 61) == -22);
+    CHECK(f.tx.r.etb == 1 && !f.tx.r.error && !f.tx.ledger.pending);
+    f.drain();f.close();
+  }
+}
+
 int main() {
   CHECK(piano_video_au_4m == 0 && vtcontract::auCapBytes() == vtcontract::kMaxAuBytes);   // the default is today's path
   piano_video_au_4m = 1;
@@ -195,6 +378,7 @@ int main() {
   avcCase();
   hevcCase();
   submitGate();
+  streamSubmitGate();
   if (failures) { std::printf("PianoVideo G16 au-4m host FAIL (%d failures)\n", failures); return 1; }
   std::printf("PianoVideo G16 au-4m host PASS (%d checks)\n", checks);
   return 0;
