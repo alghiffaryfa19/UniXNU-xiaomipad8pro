@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""The unit layout profile (LAYOUT.md R2/R6, M3; MULTICONFIG.md §4.3 rank 1): the LUN 0 layout a unit's installer steps use.
+
+Two kinds:
+  pad1 — the fixed, installed layout pinned in common.py (the default: no profile given). Every number is read from common
+         at resolve() time, so tests that patch common's pins see their own values.
+  pad2 — the size-rule instance of a detect-unit.py profile JSON (out/profiles/<serial>.json, key "layout" from
+         tooling/persist/layout_pad2.py), marked "layout_kind": "pad2-size-rule". The stored table is recomputed from the
+         rule and compared before use: a profile of an older rule version is refused, never guessed.
+
+Nothing here touches a device."""
+import json
+import re
+from pathlib import Path
+
+import common
+
+MARKER = 'pad2-size-rule'
+D = common.DEVICE
+
+
+class UnitLayout:
+    """Everything the installer steps read about one unit's LUN 0. All LBAs are 4096-byte blocks."""
+
+    def __init__(self, kind, serial=None, *, lun0_blocks, part_keys, root_parts, esp_number, esp_first, esp_blocks,
+                 esp_backup_key, esp_backup_what, gpt_old_pins, guid_overrides=None, nodes=None, starts=None,
+                 data_store_lba=None, store_last=None, table=None):
+        self.kind = kind                  # 'pad1' | 'pad2'
+        self.serial = serial
+        self.lun0_blocks = lun0_blocks
+        self.lun0_bytes = lun0_blocks * common.LBA
+        self.tail_lba = lun0_blocks - 5   # the backup GPT (5 LBAs)
+        self.part_keys = dict(part_keys)  # GPT name -> the key tablet.sh map's report is kept under
+        self.root_parts = tuple(root_parts)   # the partitions the root-write step may target
+        self.esp_number = esp_number      # the GPT partition number of the ESP (the UEFI device path's HD(n))
+        self.esp_first = esp_first
+        self.esp_blocks = esp_blocks
+        self.esp_backup_key = esp_backup_key
+        self.esp_backup_what = esp_backup_what
+        self.gpt_old_pins = gpt_old_pins  # (primary sha256, backup sha256) of the tables that were there first, or None
+        self.guid_overrides = dict(guid_overrides or {})
+        self.nodes = dict(nodes or {})
+        self.starts = dict(starts or {})
+        self.data_store_lba = data_store_lba
+        self.store_last = store_last
+        self.table = table                # the raw profile layout (pad2), else None
+
+    @property
+    def legacy(self):
+        return self.kind == 'pad1'
+
+    def __repr__(self):
+        return f'UnitLayout({self.kind}, serial={self.serial!r}, esp=LBA {self.esp_first}+{self.esp_blocks})'
+
+
+def pad1_layout():
+    """The fixed layout of the installed pad1 (common.py's pins, read live)."""
+    return UnitLayout('pad1', None,
+                      lun0_blocks=common.LUN0_BLOCKS,
+                      part_keys={'linux_rootfs': 'rootfs', 'linux_data': 'linux_data',
+                                 'macos_root': 'macos_root', 'macos_data': 'macos_data', 'esp': 'esp'},
+                      root_parts=('linux_data', 'linux_rootfs'),
+                      esp_number=common.ESP_INDEX + 1,
+                      esp_first=common.ESP_FIRST, esp_blocks=common.ESP_BLOCKS,
+                      esp_backup_key='linux_rootfs-tail-esp',
+                      esp_backup_what=f'LUN 0 LBA {common.ESP_FIRST}-{common.ESP_FIRST + common.ESP_BLOCKS - 1}: '
+                                      f'the end of linux_rootfs that becomes partition {common.ESP_INDEX + 1}',
+                      gpt_old_pins=(common.GPT_PRIMARY_SHA256, common.GPT_BACKUP_SHA256),
+                      nodes={'lun0': 'sda', 'rootfs': f'sda{common.ROOTFS_INDEX + 1}', 'esp': f'sda{common.ESP_INDEX + 1}',
+                             'boot_a': '<boot_a>', 'boot_b': '<boot_b>',
+                             'vendor_boot_a': '<vendor_boot_a>', 'init_boot_a': '<init_boot_a>'},
+                      starts={'rootfs': common.ROOTFS_FIRST, 'linux_data': common.DATA_FIRST, 'esp': common.ESP_FIRST})
+
+
+def _load_layout_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('layout_pad2', D / 'tooling/persist/layout_pad2.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _hex(value, what):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value.lower()):
+        raise ValueError(f'{what}: expected a sha256 hex digest, got {value!r}')
+    return value.lower()
+
+
+def profile_of(path):
+    """The pad2 UnitLayout of a detect-unit.py profile JSON. Refuses anything the size rule does not reproduce today:
+    a stale profile (an older rule's numbers), an unknown capacity, or a profile without the size-rule marker."""
+    path = Path(path)
+    try:
+        profile = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'{path.name}: cannot read the profile ({exc})') from None
+    if not isinstance(profile, dict) or profile.get('layout_kind') != MARKER:
+        raise ValueError(f'{path.name}: no {MARKER!r} marker: not a size-rule profile (detect-unit.py); the fixed pad1 '
+                         'layout is never taken from a profile file')
+    table = profile.get('layout')
+    if not isinstance(table, dict):
+        raise ValueError(f'{path.name}: no layout table (detect-unit.py wrote none: the capacity was refused)')
+    lp = _load_layout_module()
+    want = lp.table(table.get('blocks'))
+    if not all(table.get(k) == want[k] for k in ('entries', 'esp_first', 'esp_blocks', 'data_store_lba', 'store_bounds',
+                                                 'seed_gib', 'window_blocks', 'blocks', 'last_usable')):
+        raise ValueError(f'{path.name}: its stored layout differs from the size rule\'s table for {table.get("blocks")} '
+                         'blocks: rebuild the profile (detect-unit.py) with the current rule')
+    parts = {e['name']: e for e in want['entries']}
+    for name in ('esp', 'macos_root_a', 'macos_root_b', 'macos_store', 'userdata'):
+        if name not in parts:
+            raise ValueError(f'{path.name}: the size-rule table lacks {name}')
+    pins = profile.get('stock_gpt') or {}
+    gpt_old_pins = None
+    if pins:
+        gpt_old_pins = (_hex(pins.get('head_sha256'), 'stock_gpt.head_sha256'),
+                        _hex(pins.get('tail_sha256'), 'stock_gpt.tail_sha256'))
+    overrides = profile.get('guid_overrides')
+    if overrides is not None and (not isinstance(overrides, dict) or
+                                  any(not re.fullmatch(r'[a-z_0-9]+', k) or not re.fullmatch(
+                                      r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', str(v))
+                                      for k, v in overrides.items())):
+        raise ValueError(f'{path.name}: bad guid_overrides (name -> UUID)')
+    part_keys = {name: name for name in parts}
+    nodes = {'lun0': 'sda', **{name: f'sda{e["number"]}' for name, e in parts.items()},
+             'boot_a': '<boot_a>', 'boot_b': '<boot_b>', 'vendor_boot_a': '<vendor_boot_a>', 'init_boot_a': '<init_boot_a>'}
+    return UnitLayout('pad2', profile.get('serial'),
+                      lun0_blocks=want['blocks'],
+                      part_keys=part_keys,
+                      root_parts=('macos_root_a', 'macos_root_b'),
+                      esp_number=parts['esp']['number'],
+                      esp_first=want['esp_first'], esp_blocks=want['esp_blocks'],
+                      esp_backup_key='esp-region',
+                      esp_backup_what=f'LUN 0 LBA {want["esp_first"]}-{parts["esp"]["last"]}: the esp partition',
+                      gpt_old_pins=gpt_old_pins,
+                      guid_overrides=overrides,
+                      nodes=nodes,
+                      starts={name: e['first'] for name, e in parts.items()},
+                      data_store_lba=want['data_store_lba'],
+                      store_last=want['store_bounds'][1],
+                      table=want)
+
+
+def resolve(profile=None, serial=None):
+    """(layout, where it came from): --profile PATH wins, else the serial's out/profiles/<serial>.json when it is a
+    size-rule profile, else the fixed pad1 layout. A --serial whose profile is missing or unreadable as a size-rule
+    profile stays pad1 (the reason is in the source string)."""
+    if profile is not None:
+        return profile_of(profile), f'--profile {profile}'
+    if serial:
+        path = D / 'out/profiles' / f'{serial}.json'
+        if path.is_file():
+            try:
+                return profile_of(path), str(path)
+            except ValueError as exc:
+                return pad1_layout(), f'the fixed pad1 layout ({exc})'
+        return pad1_layout(), f'the fixed pad1 layout (no {path})'
+    return pad1_layout(), 'the fixed pad1 layout (no --profile, no --serial profile)'

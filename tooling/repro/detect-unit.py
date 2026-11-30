@@ -184,6 +184,7 @@ def detect(a):
         'crypto_state': (getprop or {}).get('ro.crypto.state'),
         'crypto_type': (getprop or {}).get('ro.crypto.type'),
         'lun0_blocks': lun0_blocks, 'capacity': capacity, 'layout': table,
+        'layout_kind': 'pad2-size-rule' if table is not None else None,   # maint-session's unit profile loads only marked ones
         'checks': checks,
     })
     check('LUN 0 logical block size 4096', block_size == 4096, f'{block_size}')
