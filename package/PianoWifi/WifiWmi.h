@@ -479,6 +479,10 @@ struct ScanEntry {
   // first two bytes, the VHT operation's first three), and whether the network speaks WMM (QoS: HT needs it)
   uint8_t htCap[26] = {}, htOp[2] = {}, vhtCap[12] = {}, vhtOp[3] = {};
   bool htCapSeen = false, htOpSeen = false, vhtCapSeen = false, vhtOpSeen = false, wmm = false;
+  // The 802.11d Country element's alpha-2 (PianoWifiReg11dV1 mode 2, REG11D-HOST.md): the two letters the access point
+  // advertises, the third body byte (the environment) ignored. Never logged, never published — only the mode-2 vote reads it.
+  char country[2] = {};
+  bool countrySeen = false;
   uint32_t heardRound = 0;          // the list's round when a frame of the network last came (scanExpire)
 };
 
@@ -676,6 +680,12 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
     } else if (id == kDot11ElementVendor && bytes >= 5 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 &&
                body[3] == 0x02 && body[4] <= 1) {
       out.wmm = true;   // WMM's information (0) or parameter (1) element
+    } else if (id == kDot11ElementCountry && bytes >= 3) {
+      // The Country element's first channel triplet (and every one after it) stays inside the frame by the loop's own
+      // rule: an element that runs past the frame ends the walk before this branch is reached (REG11D-HOST.md).
+      out.country[0] = char(body[0]);
+      out.country[1] = char(body[1]);
+      out.countrySeen = true;
     }
     at += 2 + bytes;
   }
@@ -765,6 +775,11 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
       have.vhtOpSeen = true;
     }
     have.wmm = have.wmm || found.wmm;
+    if (found.countrySeen) {
+      have.country[0] = found.country[0];
+      have.country[1] = found.country[1];
+      have.countrySeen = true;
+    }
     have.heardRound = found.heardRound;
     if (isProbe) ++have.probes;
     else ++have.beacons;

@@ -24,12 +24,20 @@
 //      allows; the code the snapshot already carries is not applied again. What the firmware does not apply is never
 //      acknowledged: "applied" is said only of a code the REG_CHAN_LIST_CC answer confirmed, and until then the previous
 //      country (the board default, CN) stands as the fallback.
+//   2  (2026-11-30, REG11D-HOST.md) the host reads the country itself: the access points' beacons and probe answers in
+//      the scan results the driver already gathers carry the 802.11d Country element, and the host votes over the
+//      distinct BSSIDs of the list — a code needs a majority of the distinct BSSIDs that vote and at least two of them
+//      (one mis-set access point alone never moves the board); XX/ZZ and non-ISO codes are dropped before the vote
+//      counts them. The voted code rides the SAME SET51 transaction mode 1 uses (requestCountry, one
+//      WMI_SET_CURRENT_COUNTRY, the REG_CHAN_LIST_CC answer rebuilds the regdb and the channel list); the carried
+//      country (the board default, CN) stands until the answer confirms the change. One change per scan round (the
+//      round's completion returns it; passBegin too); the firmware's 11d service bit and its scan and event play no part.
 //
 // Host tests: tests/reg11d_host.cpp (the builders and parser against their bytes, the decisions against the sequence).
 
 namespace pianowifi {
 
-constexpr uint32_t kReg11dModeOff = 0, kReg11dModeOn = 1, kReg11dModeMax = 1;
+constexpr uint32_t kReg11dModeOff = 0, kReg11dModeOn = 1, kReg11dModeHost = 2, kReg11dModeMax = 2;
 // The scan period the firmware's own host gives (600 s): the firmware repeats its sweep on it for as long as the scan runs.
 constexpr uint32_t kReg11dScanPeriodMs = 600000;
 
@@ -81,7 +89,7 @@ enum Reg11dRefusal : uint32_t {
   kReg11dNoService,     // the firmware's service bitmap has no 11d-offload bit
   kReg11dInvalid,       // not an ISO 3166-1 alpha-2 code: never applied, the fallback stands
   kReg11dSame,          // the code the regulatory snapshot already carries
-  kReg11dOnce,          // one country change per association: the second event of the same association waits
+  kReg11dOnce,          // one country change per association (mode 1) or scan round (mode 2): the second waits
   kReg11dNoRegSet,      // piano-wifi-reg-set is off: the SET51 transaction does not exist to carry the code
   kReg11dBusy,          // the transaction queue did not take the code (a country is outstanding or ambiguous)
   kReg11dFailed,        // the transaction ended in anything but Applied (rejected, transport, timeout, cancelled)
@@ -95,7 +103,7 @@ inline const char *reg11dRefusalName(uint32_t r)
   case kReg11dNoService: return "no 11d service";
   case kReg11dInvalid: return "not an ISO alpha-2 code";
   case kReg11dSame: return "the country already carried";
-  case kReg11dOnce: return "one country change per association";
+  case kReg11dOnce: return "one country change per association or scan round";
   case kReg11dNoRegSet: return "piano-wifi-reg-set is off";
   case kReg11dBusy: return "the country transaction is busy";
   default: return "the country transaction did not apply it";
@@ -103,6 +111,50 @@ inline const char *reg11dRefusalName(uint32_t r)
 }
 
 enum Reg11dAction : uint32_t { kReg11dActNone = 0, kReg11dActStart = 1, kReg11dActStop = 2 };
+
+// Mode 2's vote over a scan list (REG11D-HOST.md): the list keeps one entry per BSSID, so its entries are the distinct
+// BSSIDs, and each counts once no matter how many frames or channels carried it. An entry with no Country element does
+// not vote (and takes no place in the count); an XX/ZZ or otherwise non-ISO code is dropped before the count too. The
+// decision needs at least two distinct BSSIDs agreeing and a majority of those that vote; a tie decides nothing (the
+// carried country stands). Returns the code as countryAlpha2Word, 0 when no decision.
+inline uint16_t reg11dVote(const ScanList &list)
+{
+  struct Ballot {
+    uint16_t code;
+    uint32_t votes;
+  };
+  Ballot ballot[kScanEntriesMax];
+  uint32_t codes = 0, voters = 0;
+  for (uint32_t i = 0; i < list.count; ++i) {
+    const ScanEntry &e = list.entries[i];
+    if (!e.countrySeen) continue;
+    const uint16_t code = countryAlpha2Word(uint8_t(e.country[0]), uint8_t(e.country[1]));
+    if (!isoCountryAlpha2(uint8_t(code), uint8_t(code >> 8))) continue;
+    ++voters;
+    uint32_t j = 0;
+    while (j < codes && ballot[j].code != code) ++j;
+    if (j == codes) {
+      ballot[codes].code = code;
+      ballot[codes].votes = 0;
+      ++codes;
+    }
+    ++ballot[j].votes;
+  }
+  uint16_t top = 0;
+  uint32_t topVotes = 0;
+  bool tie = false;
+  for (uint32_t j = 0; j < codes; ++j) {
+    if (ballot[j].votes > topVotes) {
+      top = ballot[j].code;
+      topVotes = ballot[j].votes;
+      tie = false;
+    } else if (ballot[j].votes == topVotes) {
+      tie = true;
+    }
+  }
+  if (!topVotes || tie || topVotes < 2 || topVotes * 2 <= voters) return 0;
+  return top;
+}
 
 struct Reg11d {
   uint32_t mode = kReg11dModeOff;
@@ -113,6 +165,10 @@ struct Reg11d {
   bool station = false;        // the station was live on the last turn (the edge)
   bool once = false;           // a country change was attempted for this association (at most one)
   bool watching = false;       // a SET51 transaction is outstanding; the receipt decides it
+  // Mode 2 (REG11D-HOST.md): a scan round of the background list ended with its vote still to run; the vote waits for a
+  // transaction still out, so one round's completion never queues a second country on top of the one it carried.
+  bool voteDue = false;
+  uint32_t rounds = 0, votes = 0;   // mode 2: the scan rounds that ended, the votes that produced a code
   // The outstanding transaction's receipt, written by the publication under the owner's lock (the same pointer the
   // opt-in SET51 ioctl uses, held here so it outlives the turn that queued the code).
   CountrySetResult receipt = CountrySetResult::Cancelled;
@@ -126,8 +182,19 @@ struct Reg11d {
   {
     // The firmware's scan state is gone with its instance; the new association starts its own.
     scan = station = once = watching = false;
+    voteDue = false;
     receipt = CountrySetResult::Cancelled;
     code = 0;
+  }
+
+  // Mode 2: a round of the background scan list ended (PianoWifiScanRefreshV1's completion, either way it went). The
+  // round's one change returns and its vote may run at the ladder's next turn — over the list as it then stands, on the
+  // ladder's own thread (the only writer of the list and of this state).
+  void roundComplete()
+  {
+    ++rounds;
+    once = false;
+    voteDue = true;
   }
 
   // The station's association went live or ended (ath12k starts the 11d scan with the vdev and stops it at the vdev's
@@ -219,7 +286,8 @@ struct Reg11d {
   }
 
   // One line for the sysctl: the mode, the service bit, the scans, the events, the codes, the refusals by kind, then the
-  // last code the firmware applied (never a network identity, only the two letters of the country).
+  // last code the firmware applied (never a network identity, only the two letters of the country), and mode 2's scan
+  // rounds and votes.
   size_t format(char *out, size_t capacity) const
   {
     if (!capacity) return 0;
@@ -279,6 +347,10 @@ struct Reg11d {
     put(" last ");
     if (last) alpha(last);
     else put("none");
+    put(" rounds ");
+    num(rounds);
+    put(" votes ");
+    num(votes);
     return at;
   }
 };
