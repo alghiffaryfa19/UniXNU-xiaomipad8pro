@@ -256,23 +256,23 @@ static void ledgerTests() {
   CHECK(l.freeInput()==0&&!l.find(1));
   CHECK(!l.submit(1,0)&&!l.ebd(0)&&!l.picture(1,0)&&!l.release(0,1)&&!l.retire(1));
   for(unsigned i=0;i<stream::Credits;++i)CHECK(l.accept(i+1));
-  CHECK(!l.accept(99)&&!l.accept(1)&&l.pending==8&&l.highWater==8&&l.accepted==8);
+  CHECK(!l.accept(99)&&!l.accept(1)&&l.pending==stream::Credits&&l.highWater==stream::Credits&&l.accepted==stream::Credits);
   CHECK(l.submit(1,0)&&l.submit(2,1));CHECK(l.freeInput()==-1&&!l.submit(3,0)&&!l.submit(3,2));
   CHECK(l.picture(2,1)&&l.picture(1,0));CHECK(!l.picture(1,2)&&!l.picture(3,2));
   CHECK(l.ebd(1)&&!l.ebd(1));CHECK(l.freeInput()==1&&l.submit(3,1));CHECK(l.inputReuse==1);
   CHECK(!l.release(0,2)&&l.release(0,1)&&!l.release(0,1));
-  CHECK(l.retire(1)&&!l.retire(1)&&l.pending==7);
+  CHECK(l.retire(1)&&!l.retire(1)&&l.pending==stream::Credits-1);
   CHECK(l.ebd(0)&&l.ebd(1));
-  CHECK(l.beginDrain()&&l.barrier==8&&!l.accept(10));CHECK(l.beginDrain()&&!l.drainReady());
+  CHECK(l.beginDrain()&&l.barrier==stream::Credits&&!l.accept(10));CHECK(l.beginDrain()&&!l.drainReady());
   l.ack=true;CHECK(!l.drainReady());l.last=true;CHECK(l.drainReady()&&!l.drained());
-  CHECK(l.release(1,2));for(unsigned i=2;i<=8;++i)CHECK(l.retire(i));
+  CHECK(l.release(1,2));for(unsigned i=2;i<=stream::Credits;++i)CHECK(l.retire(i));
   CHECK(l.drained()&&l.paused&&!l.draining&&!l.drained());CHECK(l.beginDrain()&&l.paused);
   CHECK(l.resume()&&!l.resume()&&!l.ack&&!l.last);
-  CHECK(l.accept(11)&&l.submit(11,0)&&l.picture(11,0)&&l.rawReuse==1);l.cancel();
-  CHECK(l.stopped&&l.cancelled==1&&!l.pending&&!l.accept(12)&&!l.submit(11,1)&&!l.beginDrain());
+  CHECK(l.accept(99)&&l.submit(99,0)&&l.picture(99,0)&&l.rawReuse==1);l.cancel();
+  CHECK(l.stopped&&l.cancelled==1&&!l.pending&&!l.accept(12)&&!l.submit(99,1)&&!l.beginDrain());
   // Cancellation settles identities while physical loans remain owned until
   // the consumer releases them or final quiesce fences the entire arena.
-  CHECK(!l.loansEmpty()&&l.release(0,11)&&!l.release(0,11)&&l.loansEmpty());
+  CHECK(!l.loansEmpty()&&l.release(0,99)&&!l.release(0,99)&&l.loansEmpty());
 }
 static void stockReplyWindowTests() {
   // A stock producer waits for each dfrm reply, but never waits for decoded
@@ -620,8 +620,9 @@ static void corruptInfoTests() {
 }
 static void capacityTests() {
   Fixture f;f.start(1);f.pump();const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
-  for(unsigned token=2;token<=8;++token){CHECK(f.tx.streamSubmit(au,sizeof au,token)==0);f.pump();}
-  CHECK(f.tx.ledger.pending==8&&f.tx.ledger.highWater==8&&f.tx.streamSubmit(au,sizeof au,9)==1&&f.tx.r.etb==8);
+  for(unsigned token=2;token<=stream::Credits;++token){CHECK(f.tx.streamSubmit(au,sizeof au,token)==0);f.pump();}
+  CHECK(f.tx.ledger.pending==stream::Credits&&f.tx.ledger.highWater==stream::Credits&&
+    f.tx.streamSubmit(au,sizeof au,stream::Credits+1)==1&&f.tx.r.etb==stream::Credits);
   // Credits count pictures, not EBDs. An idle but firmware-pending picture
   // still has a deadline; a completely idle session does not.
   CHECK(f.tx.ledger.inputsEmpty());f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrHfiTimeout);

@@ -47,6 +47,8 @@ done
 "$O/host-tests/hevc_host" || { echo "Error: PianoVideo HEVC admission tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/vp9_host.cpp" -o "$O/host-tests/vp9_host"
 "$O/host-tests/vp9_host" || { echo "Error: PianoVideo VP9 admission tests failed" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/av1_host.cpp" -o "$O/host-tests/av1_host"
+"$O/host-tests/av1_host" || { echo "Error: PianoVideo AV1 admission tests failed" >&2; exit 1; }
 python3 "$P/tests/hevc_files_host.py" --host "$O/host-tests/hevc_host" "$P/tests/fixtures/v9/main10-1080.mp4" "$P/tests/fixtures/v9/main8-1080.mp4" \
   || { echo "Error: PianoVideo owned HEVC files failed admission" >&2; exit 1; }
 python3 "$P/tests/fixture_host.py" || { echo "Error: PianoVideo own AVC fixture/golden check failed" >&2; exit 1; }
