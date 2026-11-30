@@ -3,7 +3,7 @@
 capacity instance of the pad2 size rule (tooling/persist/layout_pad2.py), the RAM class and the firmware known-set selector,
 keyed by serial. Host-only against saved files; read-only against a device (fastboot getvar, adb getprop, /proc/meminfo).
 
-  detect-unit.py [--serial S] [--out JSON] [--getvar FILE] [--getprop FILE] [--meminfo FILE]
+  detect-unit.py [--serial S] [--out JSON] [--getvar FILE] [--getprop FILE] [--meminfo FILE] [--no-device]
 
 Each fact source is a saved file when its flag is given (getvar-all.txt from `fastboot getvar all`, `adb shell getprop` output,
 `adb shell cat /proc/meminfo`), otherwise it is read from the device: getvar over fastboot, getprop/meminfo over adb — a unit
@@ -82,12 +82,19 @@ def ram_class_of(memtotal_kib):
 
 
 def devices_of(kind):
-    r = subprocess.run([kind, 'devices'], capture_output=True, text=True, timeout=30)
-    return [line.split('\t')[0].strip() for line in (r.stdout or '').splitlines() if '\t' in line and kind in line]
+    try:
+        r = subprocess.run([kind, 'devices'], capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return []
+    # `serial\tfastboot` / `serial\tdevice`; the adb header line has no tab and drops out.
+    return [line.split('\t')[0].strip() for line in (r.stdout or '').splitlines() if '\t' in line]
 
 
 def device_text(kind, serial, args):
-    r = subprocess.run([kind, '-s', serial, *args], capture_output=True, text=True, timeout=120)
+    try:
+        r = subprocess.run([kind, '-s', serial, *args], capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        raise SystemExit(f'{kind} is not installed: read the facts into files and pass them with their flags') from None
     return r.stdout + r.stderr
 
 
@@ -121,7 +128,7 @@ def detect(a):
     getprop = parse_getprop(Path(a.getprop).read_text(errors='replace')) if a.getprop else None
     meminfo = parse_meminfo(Path(a.meminfo).read_text(errors='replace')) if a.meminfo else None
     serial = None
-    if getvar is None or getprop is None or meminfo is None:      # some fact still needs the device
+    if not a.no_device and (getvar is None or getprop is None or meminfo is None):   # some fact still needs the device
         serial, why = resolve_serial(a)
         if serial is None:
             check('a device to read', False, why)
@@ -198,6 +205,7 @@ def detect(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--serial')
+    p.add_argument('--no-device', action='store_true', help='never invoke fastboot/adb: missing sources refuse instead')
     p.add_argument('--out', type=Path, help='profile JSON (default out/profiles/<serial>.json; "-" prints only)')
     p.add_argument('--getvar', type=Path, help='saved `fastboot getvar all` output')
     p.add_argument('--getprop', type=Path, help='saved `adb shell getprop` output')

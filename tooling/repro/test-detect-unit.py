@@ -124,7 +124,7 @@ class DetectUnit(unittest.TestCase):
             self.assertEqual(p['verdict'], 'REFUSED', what)
 
     def test_refusal_missing_meminfo(self):
-        p = self.run_detect('--getvar', str(self.getvar), '--getprop', str(self.getprop), expect=2)
+        p = self.run_detect('--no-device', '--getvar', str(self.getvar), '--getprop', str(self.getprop), expect=2)
         self.assertEqual(p['verdict'], 'REFUSED')
         self.assertTrue(any('RAM class' in c['what'] and not c['ok'] for c in p['checks']))
 

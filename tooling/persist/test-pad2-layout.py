@@ -196,7 +196,7 @@ class StockBins(unittest.TestCase):
         self.assertEqual(head[2 * B:3 * B], tail[B:2 * B])
         self.assertEqual(head[2 * B:2 * B + 33 * builder.ENTRY], self.entries[:33 * builder.ENTRY])
         new = builder.entries_of(head[2 * B:4 * B], 64)
-        self.assertEqual(builder.check_table(new, 6, self.blocks - 6), None)
+        builder.check_table(new, 6, self.blocks - 6)          # raises SystemExit on any overlap or out-of-range entry
         self.assertEqual({e['number']: (e['name'], e['first_lba'], e['last_lba']) for e in new if e['number'] >= 34},
                          {34: ('userdata', 3632128, 37186559), 35: ('esp',) + DESIGN_1TB['esp'],
                           36: ('macos_root_a',) + DESIGN_1TB['macos_root_a'], 37: ('macos_root_b',) + DESIGN_1TB['macos_root_b'],

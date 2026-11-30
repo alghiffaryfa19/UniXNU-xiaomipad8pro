@@ -95,7 +95,7 @@ def table(blocks):
         raise ValueError(f'root partition {ROOT_BLOCKS} blocks is below MIN_ROOT ({MIN_ROOT_BLOCKS})')
     # The largest power-of-two Data seed in [SEED_GIB_MIN, SEED_GIB_MAX] whose store fits leaving TAIL_MIN.
     seed_gib, window, store_blocks_ = None, None, None
-    for d in (SEED_GIB_MAX >> i for i in range(10)):
+    for d in (SEED_GIB_MAX >> i for i in range(10) if SEED_GIB_MAX >> i >= SEED_GIB_MIN):
         raw = STORE_FRONT_PAD + window_blocks(d) + STORE_RESERVE
         fit = align8(raw)
         if root_b_last + 1 + fit + TAIL_MIN <= last_usable:
