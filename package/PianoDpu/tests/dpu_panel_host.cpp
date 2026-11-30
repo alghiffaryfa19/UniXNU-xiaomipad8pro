@@ -10,8 +10,9 @@
 //   - the failures: a DMA that never finishes (the link left alone, nothing after it), an engine that does not stop (the panel
 //     brought back), an engine that does not start; DCS only; high speed;
 //   - nothing written outside the guard's registers: never TLMM (the panel's reset and supply pins).
-//   - the M5 grey wake replay (bit 4): the on-command prefix after 0x11, record by record on both links in the committed
-//     table's order; the PPS (0x0A, 128 bytes) after 0x29 before video; a hung record or PPS taken back, the wake standing;
+//   - the M5 grey wake replay (bit 4): the on-command prefix before 0x11 (the reference order, M5-GREY2.md), record by
+//     record on both links in the committed table's order; the PPS (0x0A, 128 bytes) after 0x29 before video; a hung
+//     record or PPS taken back, the wake standing; the trace rows carry on-cmd before dcs 11;
 //     the packer's 128 bytes equal to the table's packed128 and describing the encoders' own configuration.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../gen dpu_panel_host.cpp -o /tmp/dpu_panel_host && /tmp/dpu_panel_host
 #include "DpuPanel.h"
@@ -415,11 +416,12 @@ static void testVideoDisplayOn()
   CHECK(m.dcs.size() == dcsBefore + 6 && m.dcs.back().command == 0x29 && m.commandsInFrame == 0 && clean(m));
 }
 
-// The M5 grey wake replay (bit 4, M5-GREY.md): after 0x11 + 120 ms and before 0x29 the committed on-command prefix
+// The M5 grey wake replay (bit 4, M5-GREY.md/M5-GREY2.md): before 0x11 the committed on-command prefix
 // (data/panel/nt36532-on-command.tbl) goes out record by record on both links — the bytes in the table's order, the
-// live rate's group among them — and after 0x29 + 10 ms, before video, the PPS long packet (0x0A, 128 bytes) whose
-// payload is DpuDsc.h's packing of the committed configuration. A hung record or a hung PPS is taken back by the
-// stopped hosts' reset; the wake stands and reports what went out. Without the bit no vendor byte leaves.
+// live rate's group among them, every record landed before the sleep-out DCS — and after 0x29 + 10 ms, before video,
+// the PPS long packet (0x0A, 128 bytes) whose payload is DpuDsc.h's packing of the committed configuration. A hung
+// record or a hung PPS is taken back by the stopped hosts' reset; the wake stands and reports what went out. Without
+// the bit no vendor byte leaves.
 static void testReplay()
 {
   {   // the control: no bit, no vendor byte, no PPS
@@ -448,7 +450,8 @@ static void testReplay()
       at += len;
     }
     CHECK(expect.size() == paneltables::kOnCommandReplayWrites && paneltables::kOnCommandReplayWrites == 95);
-    const Result on = panelOn(m, p, o, off.enginesStopped, off.fetch);
+    TraceRing ring;
+    const Result on = panelOn(m, p, o, off.enginesStopped, off.fetch, &ring);
     CHECK(on.ok && on.replay.ok() && on.replay.sent == expect.size() && on.replay.wanted == expect.size());
     CHECK(on.pps.command == kDsiPps && on.pps.ok && on.pps.doneUs > 0);
     CHECK(m.lit() && m.glitches == 0 && clean(m));
@@ -466,6 +469,24 @@ static void testReplay()
       if (x.command == 0x29 && x.link == 1) d29 = &x;
     CHECK(d29 && m.longWrites.back().ns < d29->ns && d29->ns < m.ppsPackets.front().ns);
     CHECK(d29 && m.ppsPackets.back().ns - d29->ns >= 10000000ull);   // after 0x29 + 10 ms
+    // the reference order (M5-GREY2.md): the whole prefix lands before the sleep-out DCS — every record's store
+    // precedes 0x11's on both links, the PPS after it. The prefix itself carries a `11 04` vendor write, so the
+    // sleep-out DCS here is the parameterless short packet, found by scanning.
+    const auto findSleepOut = [&](unsigned link) {
+      for (const model::Dcs &x : m.dcs)
+        if (x.command == kDcsSleepOut && !x.parameter && x.link == link) return &x;
+      return (const model::Dcs *)nullptr;
+    };
+    const model::Dcs *d11[2] = {findSleepOut(0), findSleepOut(1)};
+    CHECK(d11[0] && d11[1] && m.longWrites.front().ns < d11[0]->ns && m.longWrites.back().ns < d11[0]->ns &&
+          m.longWrites.back().ns < d11[1]->ns);
+    // trace line order: the on-cmd boundary row is logged before the dcs 11 row (the console gate's evidence)
+    int onCmd = -1, sleepOut = -1;
+    for (unsigned i = 0; i < ring.size(); ++i) {
+      if (onCmd < 0 && ring.at(i).step == TraceStep::onCommand) onCmd = int(i);
+      if (sleepOut < 0 && ring.at(i).step == TraceStep::sleepOut) sleepOut = int(i);
+    }
+    CHECK(onCmd >= 0 && sleepOut > onCmd && ring.at(unsigned(onCmd)).us < ring.at(unsigned(sleepOut)).us);
     bool len132[2] = {false, false};
     for (const model::Store &s : m.stores)
       if (s.pa == dsiReg(0, kDsiDmaLength) && s.v == 132) len132[0] = true;

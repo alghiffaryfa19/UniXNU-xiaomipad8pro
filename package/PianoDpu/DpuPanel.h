@@ -31,8 +31,9 @@
 // A DCS short write without a parameter: data type 0x05, header word = last-command flag (bit 31) | type << 16 | command.
 // A long packet (bit 30 set): the word count in the same header (msm's in-memory command format, the layout the boot
 // stages' own 132-byte PPS descriptor uses: last, long, data type 0x0A, word count 128, then the payload little-endian,
-// padded with a zero word). The M5 grey wake replay (bit 4 of machdep.piano_dpu_panel, private M5-GREY.md): after
-// 0x11 + 120 ms and before 0x29 the committed on-command prefix is replayed (data/panel/nt36532-on-command.tbl through
+// padded with a zero word). The M5 grey wake replay (bit 4 of machdep.piano_dpu_panel, private M5-GREY.md/M5-GREY2.md):
+// before 0x11 the committed on-command prefix is replayed — the order all three references and the table's own header
+// send it, because the IC samples its configuration at sleep-out (data/panel/nt36532-on-command.tbl through
 // PanelTables.h: the vendor pages, the page-10 DSC-enable block and the rate group of the live rate), then after 0x29 +
 // 10 ms and before video the 128-byte PPS goes out as a DSI long packet of data type 0x0A on both bonded links — the
 // panel-side decoder configuration Sleep In wipes and nothing native replays, packed by DpuDsc.h (our own VESA DSC
@@ -130,7 +131,7 @@ struct Options {
   bool fullLatch = true;
   bool powerRead = false;      // DCS 0x0a (get power mode) on DSI0 before 0x11 and after 0x29 in the stopped command window (bit 2)
   bool videoDisplayOn = false; // 0x29 once more in video mode after the scan-out restart (bit 3)
-  bool replay = false;         // the M5 grey wake replay (bit 4): the on-command after 0x11, the PPS after 0x29
+  bool replay = false;         // the M5 grey wake replay (bit 4): the on-command before 0x11 (reference order), the PPS after 0x29
   unsigned rateHz = 0;         // with replay: the live rate's panel-side group replaces the table's boot-time B2/B3 bytes
 };
 
@@ -947,6 +948,28 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
   if (enginesStopped && o.powerRead) powerRead(r.power[0]);
   if (!readClean) return finish("the DSI hosts did not come back after an unfinished power-mode read");
 
+  // The M5 grey wake replay (bit 4): the panel's on-command prefix BEFORE 0x11, the order every reference sends it in
+  // (piano_init_sequence, the stock DT block qcom,mdss_dsi_p81_35_02_0b_dualdsi_dsc_vid, the loader's DSIInitSequence,
+  // our own table header; M5-GREY2.md) — everything the IC's own configuration consists of that Sleep In wipes (vendor
+  // pages, page-10 DSC enable, rate group): the IC samples that configuration at sleep-out, so pages written after 0x11
+  // land after the sample and the decoder stays off (the grey). In the stopped command window when the engines stopped,
+  // else in the front porch as the wake's own DCS. A replay that stops short leaves the PPS out too: the panel would
+  // keep a half-loaded configuration.
+  if (o.replay) {
+    trace.boundary(io, TraceStep::onCommand);
+    r.replay = sendOnCommand(io, o, enginesStopped);
+    if (!r.replay.ok() && enginesStopped && r.replay.fail.stores) {
+      // A hung record owns its FIFO: the stopped hosts' reset takes it back, as for a hung wake DCS.
+      bool clean = resetDsiHosts(io, p.ctl, saved, trace);
+      if (clean) {
+        auto wr = [&](uint64_t addr, uint32_t value) { clean &= io.wr(addr, value); };
+        for (unsigned l = 0; l < 2; ++l) restoreDcsLink(io, l, r.replay.fail.before[l], false, wr);
+        clean = clean && setDsiMode(io, saved, true);
+      }
+      if (!clean) return finish("the DSI hosts did not come back after a replay record");
+    }
+  }
+
   r.step = 2;
   r.tUs[1] = io.nowUs() - t0;
   trace.boundary(io, TraceStep::sleepOut);
@@ -955,24 +978,6 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
     io.sleepMs(o.sleepOutMs);
     r.step = 3;
     r.tUs[2] = io.nowUs() - t0;
-    // The M5 grey wake replay (bit 4): the panel's on-command after 0x11 + 120 ms and before 0x29 — everything the
-    // IC's own configuration consists of that Sleep In wipes (vendor pages, page-10 DSC enable, rate group) — in
-    // the stopped command window when the engines stopped, else in the front porch as the wake's own DCS. A replay
-    // that stops short leaves the PPS out too: the panel would keep a half-loaded configuration.
-    if (o.replay) {
-      trace.boundary(io, TraceStep::onCommand);
-      r.replay = sendOnCommand(io, o, enginesStopped);
-      if (!r.replay.ok() && enginesStopped && r.replay.fail.stores) {
-        // A hung record owns its FIFO: the stopped hosts' reset takes it back, as for a hung wake DCS.
-        bool clean = resetDsiHosts(io, p.ctl, saved, trace);
-        if (clean) {
-          auto wr = [&](uint64_t addr, uint32_t value) { clean &= io.wr(addr, value); };
-          for (unsigned l = 0; l < 2; ++l) restoreDcsLink(io, l, r.replay.fail.before[l], false, wr);
-          clean = clean && setDsiMode(io, saved, true);
-        }
-        if (!clean) return finish("the DSI hosts did not come back after a replay record");
-      }
-    }
     trace.boundary(io, TraceStep::displayOn);
     r.dcs[1] = sendDcs(io, kDcsDisplayOn, o, enginesStopped);
     if (r.dcs[1].ok) {
