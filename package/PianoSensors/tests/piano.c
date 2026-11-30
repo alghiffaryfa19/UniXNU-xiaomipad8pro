@@ -704,7 +704,7 @@ static void hub_serve(const unsigned found[SC_TYPES], unsigned rounds)
 static void client(void)
 {
     static const ScOps ops = {NULL, hub_now, hub_send, hub_may, hub_result, hub_trace, hub_change};
-    static const unsigned found[SC_TYPES] = {1, 1, 1, 0, 1, 0};   // registry, accel, gyro, no mag, light, no proximity
+    static const unsigned found[SC_TYPES] = {1, 1, 1, 0, 1, 0, 0};   // registry, accel, gyro, no mag, light, no proximity, no amd
     hub_clock = 1000;
     sc_init(&sc, &ops);
     sc_tick(&sc);
@@ -716,6 +716,9 @@ static void client(void)
     CHECK(!strcmp(sc.sensor[SC_ACCEL].attrs.name, "lsm6dso") && !strcmp(sc.sensor[SC_ACCEL].attrs.vendor, "vendor"));
     CHECK(sc.sensor[SC_ACCEL].attrs.available == 1 && sc.sensor[SC_ACCEL].attrs.rate_count == 4 && sc.sensor[SC_ACCEL].attrs.stream_type == 0);
     CHECK(sc.sensor[SC_MAG].found == 0 && sc.sensor[SC_MAG].attr == SC_ATTR_NONE && sc.sensor[SC_PROX].lookup == SC_LOOKUP_ANSWERED);
+    /* the amd data type the hub does not have: its lookup answered as none found, the stack settled all the same (never failed) */
+    CHECK(sc.sensor[SC_AMD].lookup == SC_LOOKUP_ANSWERED && sc.sensor[SC_AMD].found == 0 && sc.sensor[SC_AMD].attr == SC_ATTR_NONE &&
+          !sc.sensor[SC_AMD].lookup_gave_up);
     CHECK(sc.has_client && sc.client_id == 0x4242 && hub_changed >= SC_TYPES + 4);
     // a late sensor (register_updates): proximity appears; its attributes are asked for
     hub_suid_event("proximity", 1, 0x9000);
@@ -791,6 +794,37 @@ static void client(void)
         if (q.msg_id == SSC_MSG_SUID_REQ) hub_suid_event(q.data_type, 0, 0);   // the other types: none found
     }
     CHECK(sc.sensor[SC_ACCEL].attr == SC_ATTR_GAVE_UP && sc.sensor[SC_ACCEL].attr_tries == SC_ATTR_TRIES);
+    // the amd data type found (the survey's known-positive): its SUID and attributes are read like any other type's
+    static const unsigned amd_found[SC_TYPES] = {0, 0, 0, 0, 0, 0, 1};
+    sc_init(&sc, &ops);
+    sc_service(&sc, 1, 3);
+    hub_serve(amd_found, 60);
+    CHECK(sc_settled(&sc) && sc.sensor[SC_AMD].found == 1 && sc.sensor[SC_AMD].suid.low == 0x7000 &&
+          sc.sensor[SC_AMD].attr == SC_ATTR_READ && !strcmp(sc.sensor[SC_AMD].attrs.name, "lsm6dso"));
+    // the amd lookup whose SUID event never comes: given up after SC_ATTR_TRIES asks, counted as none found, the stack settled
+    sc_init(&sc, &ops);
+    sc_service(&sc, 1, 4);
+    unsigned amd_asked = 0;
+    for (unsigned rounds = 0; rounds < 400 && !sc.sensor[SC_AMD].lookup_gave_up;) {
+        const uint32_t before = hub_sent;
+        sc_tick(&sc);
+        if (hub_sent == before) {hub_clock += 250; continue;}
+        q = hub_request();
+        hub_respond(q.txn, 1);
+        ++rounds;
+        if (!strcmp(q.data_type, "amd")) {
+            ++amd_asked;
+            hub_clock += SC_ATTR_MS;   // the SUID event never comes
+        } else {
+            hub_suid_event(q.data_type, 0, 0);
+            hub_clock += 10;
+        }
+    }
+    CHECK(amd_asked == SC_ATTR_TRIES && sc.sensor[SC_AMD].lookup_gave_up && sc.sensor[SC_AMD].lookup == SC_LOOKUP_ANSWERED &&
+          !sc.sensor[SC_AMD].found);
+    static const unsigned none_found[SC_TYPES] = {0};
+    hub_serve(none_found, 30);
+    CHECK(sc_settled(&sc));
     // malformed and stray input is counted, never trusted
     static const uint8_t junk[] = {4, 1, 0, 0x21, 0, 3, 0, 0x02, 9, 0};
     sc_receive(&sc, junk, sizeof junk);

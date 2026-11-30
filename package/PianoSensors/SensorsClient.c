@@ -4,7 +4,7 @@
 #include "SensorsClient.h"
 #include "SensorsText.h"
 
-const char *const sc_type_name[SC_TYPES] = {"registry", "accel", "gyro", "mag", "ambient_light", "proximity"};
+const char *const sc_type_name[SC_TYPES] = {"registry", "accel", "gyro", "mag", "ambient_light", "proximity", "amd"};
 
 static uint64_t now(ScClient *c) {return c->ops->now_ms(c->ops->context);}
 

@@ -26,8 +26,17 @@
 // most, then the session is released; 5..45); level 4: -als=0|1|2 (1: follow PianoBacklight's automatic mode; 2: always; 0:
 // never), -rotate=0|1|2 (1: follow piano-rotate; 2: always; 0: never), -accel-hz=N (10), -accel-batch=MS (0), -axes=a.. (a+y+x+z).
 // piano-sensors-accel-sample-time=1 times the orientation hold with SSC timestamps (default 0).
+// piano-sensors-extra=1 enables magnetometer and proximity telemetry at level 4 (default 0).
+// piano-sensors-amd=1 enables the raise-to-wake stream (level 4): the "amd" data type is looked up at level 3 regardless (its SUID
+//                    logged, the stack never failing when absent); with the argument an on-change AMD stream on its own QRTR port is
+//                    armed while the system is awake, the display known off and the cover detached, and a moving state asks
+//                    PianoPolicy's user-active request (the display wake), at most one per 3 s (default 0).
+// piano-sensors-gyro-log=1 logs one gyro sample burst at level 4 (SUID from the list, the attributes' lowest rate at or under 25 Hz,
+//                    the first sample and the burst count in the log, piano-sensors-gyro published); no stream is kept after it.
+// piano-sensors-persist=1 replaces the pack's registry with a read-only ext4 snapshot before attach (default 0).
 // Without piano-sensors the driver declines in probe() and maps nothing.
 // Properties on the PianoSensors service (stable; sensors.md §5 lists them with their units).
+#include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -35,7 +44,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
@@ -68,6 +79,7 @@ extern unsigned long gPhysBase, gPhysSize;
 volatile int32_t piano_sensors_stage = 0;
 }
 #include "SmmuStream.h"
+#include "PersistExt4Pack.h"
 
 namespace {
 
@@ -79,7 +91,7 @@ struct Args {
   // level 4 (sensors.md §5c), and the consumers' own arguments it follows
   uint32_t als, rotate, accelHz, accelBatch, accelCover, conditionTrace;
   uint32_t backlight, backlightAuto, rotateAgent, rotateTest;
-  bool backlightAndroid, accelSampleTime;
+  bool backlightAndroid, accelSampleTime, persist, extra, amd, gyroLog;
   char axesText[32];
   SfxAxes axes;
   int axesGiven, axesOk;
@@ -95,7 +107,7 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-sensors", 0);
+  gArgs.level = bootArg("piano-sensors", pianoboot::kDefaultSensorsLevel);
   if (gArgs.level > 4) gArgs.level = 4;
   gArgs.delay = bootArg("piano-sensors-delay", 0);
   if (gArgs.delay > 600) gArgs.delay = 600;
@@ -104,6 +116,10 @@ void readArgs()
   gArgs.bank = bootArg("piano-sensors-bank", PS_CONTEXT_BANK);
   gArgs.smmu = bootArg("piano-sensors-smmu", 1);
   gArgs.nopack = bootArg("piano-sensors-nopack", 0);
+  gArgs.persist = bootArg("piano-sensors-persist", 0) == 1;
+  gArgs.extra = gArgs.level == 4 && bootArg("piano-sensors-extra", 1) == 1;
+  gArgs.amd = gArgs.level == 4 && bootArg("piano-sensors-amd", 1) == 1;
+  gArgs.gyroLog = gArgs.level == 4 && bootArg("piano-sensors-gyro-log", 0) == 1;
   gArgs.channel = bootArg("piano-sensors-channel", 1);
   gArgs.log = bootArg("piano-sensors-log", 1);
   if (gArgs.log > 2) gArgs.log = 2;
@@ -117,16 +133,16 @@ void readArgs()
   if (gArgs.rpcDeadline > 45) gArgs.rpcDeadline = 45;   // the sensor PD's watchdog fired 59 s after an attach left unserved
   gArgs.als = bootArg("piano-sensors-als", 1);
   gArgs.rotate = bootArg("piano-sensors-rotate", 1);
-  gArgs.accelCover = bootArg("piano-sensors-accel-cover", 0) == 1 && gArgs.rotate >= 2;
+  gArgs.accelCover = bootArg("piano-sensors-accel-cover", 1) == 1 && gArgs.rotate >= 2;
   gArgs.accelHz = bootArg("piano-sensors-accel-hz", SS_ACCEL_HZ);
   if (gArgs.accelHz < 1 || gArgs.accelHz > 100) gArgs.accelHz = SS_ACCEL_HZ;
   gArgs.accelBatch = bootArg("piano-sensors-accel-batch", 0);
   if (gArgs.accelBatch > 1000) gArgs.accelBatch = 1000;
   gArgs.accelSampleTime = bootArg("piano-sensors-accel-sample-time", 0) == 1;
   gArgs.conditionTrace = bootArg("piano-sensors-condition-trace", 0);
-  gArgs.backlight = bootArg("piano-backlight", 0);         // PianoBacklight's level: its automatic mode needs 2
+  gArgs.backlight = bootArg("piano-backlight", pianoboot::kDefaultBacklightLevel);         // PianoBacklight's level: its automatic mode needs 2
   gArgs.backlightAuto = bootArg("piano-backlight-auto", 0);
-  gArgs.backlightAndroid = bootArg("piano-backlight-android", 0) == 1;
+  gArgs.backlightAndroid = bootArg("piano-backlight-android", 1) == 1;
   gArgs.rotateAgent = bootArg("piano-rotate", 0);          // piano-rotated exits at 0
   gArgs.rotateTest = bootArg("piano-rotate-test", 0);      // 1: the agent takes its edges from a preference, not from here
   SfxAxes gyro, mag;
@@ -324,41 +340,59 @@ int applySmmu()
   return required;
 }
 
-// ------------------------------------------------------------------------------------------------------------ the pack (the ESP)
+// ------------------------------------------------------------------------------------------------------------ the pack
+constexpr uint64_t kPartitionBlock = 4096;
+
 struct Partition {
   uint32_t lun;
-  uint64_t first;
-  uint64_t cached;
-  uint8_t block[4096];
+  uint64_t first, bytes;
+  mutable uint64_t cached;
+  mutable uint8_t block[kPartitionBlock];
 };
 
-int partitionRead(void *context, uint64_t offset, void *to, size_t length)
+bool partitionReadBytes(const void *context, uint64_t offset, size_t length, void *to)
 {
-  Partition *p = static_cast<Partition *>(context);
+  const auto *p = static_cast<const Partition *>(context);
+  if (offset > p->bytes || length > p->bytes - offset) return false;
   uint8_t *out = static_cast<uint8_t *>(to);
   while (length) {
-    const uint64_t lba = offset / 4096;
-    const size_t within = size_t(offset % 4096);
-    if (!within && length >= 4096) {
-      const uint32_t n = length / 4096 > 256 ? 256 : uint32_t(length / 4096);
-      if (!native_ufs_part_read(p->lun, p->first + lba, n, out)) return -1;
-      out += size_t(n) * 4096;
-      offset += uint64_t(n) * 4096;
-      length -= size_t(n) * 4096;
+    const uint64_t lba = offset / kPartitionBlock;
+    const size_t within = size_t(offset % kPartitionBlock);
+    if (!within && length >= kPartitionBlock) {
+      const uint32_t n = length / kPartitionBlock > 256 ? 256 : uint32_t(length / kPartitionBlock);
+      if (!native_ufs_part_read(p->lun, p->first + lba, n, out)) return false;
+      out += size_t(n) * kPartitionBlock;
+      offset += uint64_t(n) * kPartitionBlock;
+      length -= size_t(n) * kPartitionBlock;
       continue;
     }
     if (p->cached != lba) {
       p->cached = ~0ull;
-      if (!native_ufs_part_read(p->lun, p->first + lba, 1, p->block)) return -1;
+      if (!native_ufs_part_read(p->lun, p->first + lba, 1, p->block)) return false;
       p->cached = lba;
     }
-    const size_t take = 4096 - within < length ? 4096 - within : length;
+    const size_t take = kPartitionBlock - within < length ? kPartitionBlock - within : length;
     memcpy(out, p->block + within, take);
     out += take;
     offset += take;
     length -= take;
   }
-  return 0;
+  return true;
+}
+
+bool partitionGeometry(Partition &part, uint32_t lun, uint64_t first, uint64_t blocks)
+{
+  if (!blocks || blocks > UINT64_MAX / kPartitionBlock || blocks - 1 > UINT64_MAX - first) return false;
+  part.lun = lun;
+  part.first = first;
+  part.bytes = blocks * kPartitionBlock;
+  part.cached = UINT64_MAX;
+  return true;
+}
+
+int partitionRead(void *context, uint64_t offset, void *to, size_t length)
+{
+  return partitionReadBytes(context, offset, length, to) ? 0 : -1;
 }
 
 uint8_t *gPack;
@@ -459,34 +493,23 @@ int loadPackFromAddon()
   return SL_OK;
 }
 
-void loadPack()
+int loadPackFromEsp()
 {
-  const int carried = loadPackFromAddon();
-  if (carried >= 0) {
-    note("pack: %s", gPackText);
-    __atomic_store_n(&gPackState, carried, __ATOMIC_RELEASE);
-    wake(&gRpcEvents, kEvPack);
-    return;
-  }
   uint32_t lun = 0;
   uint64_t first = 0, blocks = 0;
   for (unsigned waited = 0; !native_ufs_part_find(SL_PARTITION, &lun, &first, &blocks); ++waited) {
     if (waited >= 120) {
       strlcpy(gPackText, "no ESP partition (NativeUfs did not publish \"" SL_PARTITION "\" within 120 s)", sizeof gPackText);
-      __atomic_store_n(&gPackState, SL_NOT_FOUND, __ATOMIC_RELEASE);
-      return;
+      return SL_NOT_FOUND;
     }
     IOSleep(1000);
   }
   Partition *part = IOMallocType(Partition);
   FatVolume *volume = IOMallocType(FatVolume);
   int rc = SL_READ;
-  if (part && volume) {
-    part->lun = lun;
-    part->first = first;
-    part->cached = ~0ull;
+  if (part && volume && partitionGeometry(*part, lun, first, blocks)) {
     FatFile f;
-    if (fat_mount(volume, blocks * 4096, partitionRead, part)) {
+    if (fat_mount(volume, part->bytes, partitionRead, part)) {
       rc = SL_NOT_FAT;
     } else if (fat_open(volume, SL_PATH, &f) || f.directory) {
       rc = SL_NOT_FOUND;
@@ -498,6 +521,7 @@ void loadPack()
       SspPack table;
       uint32_t size = 0;
       rc = sl_load(volume, SL_PATH, gPack, f.size, &size, &table);
+      if (rc == SL_OK && size != f.size) rc = SL_INVALID;
       if (rc == SL_OK) {
         gPackBytes = size;
         gPackBits = sl_contents(&table);
@@ -511,6 +535,101 @@ void loadPack()
   if (part) IOFreeType(part, Partition);
   if (volume) IOFreeType(volume, FatVolume);
   if (rc != SL_OK) snprintf(gPackText, sizeof gPackText, "%s (%s on the ESP)", sl_error_name(rc), SL_PATH);
+  return rc;
+}
+
+persist_ext4::Result replaceRegistry(Partition &part, persist_ext4::Reader &image, const char *from)
+{
+  using namespace persist_ext4;
+  Result rc = image.open(&part, part.bytes, partitionReadBytes);
+  if (rc != Result::Ok) return rc;
+  PackLayout layout;
+  rc = registryPack(image, gPack, gPackBytes, layout, nullptr);
+  if (rc != Result::Ok) return rc;
+  const uint32_t bytes = layout.bytes();
+  auto *combined = static_cast<uint8_t *>(IOMallocData(bytes));
+  if (!combined) return Result::Io;
+  rc = registryPack(image, gPack, gPackBytes, layout, combined);
+  SspPack table;
+  uint32_t bits = 0;
+  if (rc == Result::Ok) {
+    if (sl_check(combined, bytes, &table) != SL_OK) {
+      rc = Result::Corrupt;
+    } else {
+      bits = sl_contents(&table);
+      const int version = ssp_find(&table, PackRegistryVersion);
+      SspEntry entry;
+      if (version >= 0) ssp_entry(&table, uint32_t(version), &entry);
+      if (!(bits & SL_HAS_REGISTRY) || version < 0 || entry.flags == SSP_DIRECTORY) rc = Result::Corrupt;
+    }
+  }
+  if (rc != Result::Ok) {
+    IOFreeData(combined, bytes);
+    return rc;
+  }
+  IOFreeData(gPack, gPackBytes);
+  gPack = combined;
+  gPackBytes = bytes;
+  gPackBits = bits;
+  packOk(table, from);
+  return Result::Ok;
+}
+
+const char *persistError(persist_ext4::Result rc)
+{
+  using persist_ext4::Result;
+  switch (rc) {
+    case Result::NotFound: return "partition or registry missing";
+    case Result::Unsupported: return "unsupported or unclean ext4";
+    case Result::Io: return "read or allocation error";
+    case Result::Limit: return "registry exceeds preload limits";
+    default: return "invalid partition, ext4 metadata or registry";
+  }
+}
+
+int loadPersistPack(bool fromAddon)
+{
+  using persist_ext4::Reader;
+  using persist_ext4::Result;
+  uint32_t lun = 0;
+  uint64_t first = 0, blocks = 0;
+  // Loading the ESP already waited for NativeUfs. A RAM addon can be ready first.
+  unsigned retries = fromAddon ? 120 : 0;
+  bool found;
+  while (!(found = native_ufs_part_find("persist", &lun, &first, &blocks)) && retries) {
+    --retries;
+    IOSleep(1000);
+  }
+  Result rc = Result::NotFound;
+  if (found) {
+    Partition *part = IOMallocType(Partition);
+    rc = Result::Io;
+    if (part) {
+      if (!partitionGeometry(*part, lun, first, blocks)) {
+        rc = Result::Corrupt;
+      } else if (Reader *image = IOMallocType(Reader)) {
+        // Keep the reader's block buffer off the thread stack during directory traversal and UFS reads.
+        new (image) Reader;
+        rc = replaceRegistry(*part, *image, fromAddon ? "persist + the RAM image" : "persist + the ESP");
+        image->~Reader();
+        IOFreeType(image, Reader);
+      }
+      IOFreeType(part, Partition);
+    }
+  }
+  if (rc == Result::Ok) return SL_OK;
+  IOFreeData(gPack, gPackBytes);
+  gPack = nullptr;
+  gPackBytes = gPackBits = 0;
+  snprintf(gPackText, sizeof gPackText, "persist: %s", persistError(rc));
+  return rc == Result::NotFound ? SL_NOT_FOUND : rc == Result::Io ? SL_READ : rc == Result::Limit ? SL_TOO_BIG : SL_INVALID;
+}
+
+void loadPack()
+{
+  const int carried = loadPackFromAddon();
+  int rc = carried < 0 ? loadPackFromEsp() : carried;
+  if (rc == SL_OK && gArgs.persist) rc = loadPersistPack(carried >= 0);
   note("pack: %s", gPackText);
   __atomic_store_n(&gPackState, rc, __ATOMIC_RELEASE);
   wake(&gRpcEvents, kEvPack);
@@ -614,35 +733,51 @@ bool mapArena()
 }
 
 // ------------------------------------------------------------------------------------------------------------ the SNS ports
-// Port 0 (gPort) carries the level-3 list; at level 4 each stream has a port of its own (a QMI client of its own at the hub). Every
-// packet goes through one ring to the main thread, tagged with its port's source.
+// The list and the two consumer streams share their original ring. Each optional stream gets its own bounded queue.
 int gPort = -1;
 struct Packet {
-  uint32_t length, source;   // source: 0 the list, 1 + SS_LIGHT / SS_ACCEL
+  uint32_t length, source, node, port;   // source: 0 the list, 1 + stream index
   uint8_t data[2048];
 };
-constexpr unsigned kRing = 32;
-struct Ring {
+template <unsigned Slots> struct PacketRing {
   volatile uint32_t head, tail, dropped;   // head: the DSP thread's, tail: the main thread's
-  Packet slot[kRing];
+  Packet slot[Slots];
 };
+constexpr unsigned kRingSlots = 32, kExtraRingSlots = 8;
+using Ring = PacketRing<kRingSlots>;
+using ExtraRing = PacketRing<kExtraRingSlots>;
 Ring *gRing;
-const uint32_t kSources[1 + SS_STREAMS] = {0, 1 + SS_LIGHT, 1 + SS_ACCEL};
+ExtraRing *gExtraRings;
+const uint32_t kSources[1 + SS_TOTAL_STREAMS] = {0, 1 + SS_LIGHT, 1 + SS_ACCEL, 1 + SS_AMD, 1 + SS_GYRO, 1 + SS_MAG, 1 + SS_PROX};
 
-void snsServer(void *, int, uint32_t, uint32_t, uint32_t) { wake(&gMainEvents, kEvSns); }
-void snsReceive(void *context, uint32_t, uint32_t, const uint8_t *data, uint32_t length)   // the DSP thread: copy and wake
+template <unsigned Slots>
+bool queueSnsPacket(PacketRing<Slots> *ring, uint32_t source, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
-  if (!gRing || length > sizeof gRing->slot[0].data) return;
-  const uint32_t head = __atomic_load_n(&gRing->head, __ATOMIC_RELAXED), tail = __atomic_load_n(&gRing->tail, __ATOMIC_ACQUIRE);
-  if (head - tail >= kRing) {__atomic_fetch_add(&gRing->dropped, 1u, __ATOMIC_RELAXED); return;}
-  Packet &p = gRing->slot[head % kRing];
+  if (!ring || length > sizeof ring->slot[0].data) return false;
+  const uint32_t head = __atomic_load_n(&ring->head, __ATOMIC_RELAXED), tail = __atomic_load_n(&ring->tail, __ATOMIC_ACQUIRE);
+  if (head - tail >= Slots) {__atomic_fetch_add(&ring->dropped, 1u, __ATOMIC_RELAXED); return false;}
+  Packet &p = ring->slot[head % Slots];
   memcpy(p.data, data, length);
   p.length = length;
-  p.source = context ? *static_cast<const uint32_t *>(context) : 0;
-  __atomic_store_n(&gRing->head, head + 1, __ATOMIC_RELEASE);
-  wake(&gMainEvents, kEvPacket);
+  p.source = source;
+  p.node = node;
+  p.port = port;
+  __atomic_store_n(&ring->head, head + 1, __ATOMIC_RELEASE);
+  return true;
 }
-const PianoQrtrClient kSnsClient = {snsServer, snsReceive};
+
+void snsServer(void *, int, uint32_t, uint32_t, uint32_t) { wake(&gMainEvents, kEvSns); }
+void snsReceive(void *context, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+{
+  const uint32_t source = *static_cast<const uint32_t *>(context);
+  if (source <= SS_STREAMS) {
+    if (queueSnsPacket(gRing, source, node, port, data, length)) wake(&gMainEvents, kEvPacket);
+  } else {
+    // Process extra packets on the existing poll cadence so they do not wake the legacy consumers.
+    queueSnsPacket(&gExtraRings[source - 1 - SS_STREAMS], source, node, port, data, length);
+  }
+}
+const PianoQrtrClient kSnsClient = {snsServer, snsReceive}, kExtraSnsClient = {nullptr, snsReceive};
 
 PianoQrtrServer gSns;
 ScClient *gClient;
@@ -666,18 +801,42 @@ const ScOps kScOps = {nullptr, scNow, scSend, scMayRequest, scResult, scTrace, s
 
 // ------------------------------------------------------------------------------------------------------------ level 4: the streams
 SsEngine *gEngine;
-int gStreamPort[SS_STREAMS] = {-1, -1};
-PianoQrtrServer gStreamServer[SS_STREAMS];
+int gStreamPort[SS_TOTAL_STREAMS] = {-1, -1, -1, -1};
+PianoQrtrServer gStreamServer[SS_TOTAL_STREAMS];
 IOService *gSelf;
 void sendAmbient(const SsOutputs &out, const pianoauto::AmbientVersion &version);
+
+void clearExtraQueue(int stream)
+{
+  ExtraRing &ring = gExtraRings[stream - SS_STREAMS];
+  __atomic_store_n(&ring.tail, __atomic_load_n(&ring.head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
 
 // A stream's own port, following service 400 like the list's; the engine starts the stream afresh on it.
 void openStreamPort(int stream)
 {
+  const bool extra = stream >= SS_STREAMS;
+  if (extra) clearExtraQueue(stream);
   gStreamServer[stream] = PianoQrtrServer{};
-  gStreamPort[stream] = piano_qrtr_open(PS_QMI_SNS, PIANO_QRTR_ANY, &kSnsClient, const_cast<uint32_t *>(&kSources[1 + stream]));
+  gStreamPort[stream] = piano_qrtr_open(PS_QMI_SNS, PIANO_QRTR_ANY, extra ? &kExtraSnsClient : &kSnsClient,
+                                      const_cast<uint32_t *>(&kSources[1 + stream]));
   note("%s: QRTR port %d for service %#x (its own QMI client)", ss_stream_name(stream), gStreamPort[stream], PS_QMI_SNS);
   if (gStreamPort[stream] >= 0) ss_port_opened(gEngine, stream);
+}
+
+int ssMayExtra(void *) {return guardState() == SG_RUN && !piano_adsp_quiet();}
+
+void drainExtraQueue(int stream)
+{
+  ExtraRing &ring = gExtraRings[stream - SS_STREAMS];
+  const PianoQrtrServer &server = gStreamServer[stream];
+  const uint32_t head = __atomic_load_n(&ring.head, __ATOMIC_ACQUIRE);
+  while (ring.tail != head) {
+    const Packet &p = ring.slot[ring.tail % kExtraRingSlots];
+    if (server.up && p.node == server.node && p.port == server.port)
+      ss_receive(gEngine, stream, p.data, p.length);
+    __atomic_store_n(&ring.tail, ring.tail + 1, __ATOMIC_RELEASE);
+  }
 }
 
 uint64_t ssNow(void *) {return nowMs();}
@@ -742,6 +901,7 @@ void ssPublish(void *, const SsOutputs *o)
   }
   gSelf->setProperty("piano-sensors-seq", o->seq, 64);
   if (o->changed & SS_OUT_EDGE) gSelf->messageClients(kIOMessageServicePropertyChange);   // piano-rotated's interest notification
+  if (lightChange) gSelf->messageClients(kIOMessageServicePropertyChange);   // PianoBacklight wakes for piano-sensors-light (sensors.md 5a.4)
 }
 void ssClosePort(void *, int stream)
 {
@@ -895,7 +1055,21 @@ void ssLeave(void *)
   note("light: PianoBacklight told to leave automatic mode: %#x", r);
 }
 
-const SsOps kSsOps = {nullptr, ssNow, ssSend, scMayRequest, scResult, ssTrace, ssPublish, ssLeave, ssClosePort};
+// The engine's motion wake (one moving AMD state while armed, rate-limited there): PianoPolicy's user-active path. PianoPolicy
+// gathers its own inputs and refuses when its display is on or the cover attached; here only the call and its outcome are logged.
+void ssMotion(void *)
+{
+  OSDictionary *match = IOService::serviceMatching("PianoPolicy");
+  IOService *policy = match ? IOService::copyMatchingService(match) : nullptr;
+  if (match) match->release();
+  const IOReturn r = policy ? policy->callPlatformFunction("piano-policy-motion-wake", false, const_cast<char *>("motion"), nullptr,
+                                                           nullptr, nullptr)
+                            : kIOReturnNotFound;
+  if (policy) policy->release();
+  note("amd: PianoPolicy's motion wake: %#x", r);
+}
+
+const SsOps kSsOps = {nullptr, ssNow, ssSend, scMayRequest, scResult, ssTrace, ssPublish, ssLeave, ssClosePort, ssMayExtra, ssMotion};
 
 // The power contract (PianoPowerContract.h): kOff asks the thread to disable the streams and acknowledge (at most kSleepWaitMs, then
 // the ports of streams not off are closed); kOn lets them start again.
@@ -951,8 +1125,9 @@ IOService *PianoSensors::probe(IOService *provider, SInt32 *score)
 bool PianoSensors::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  note("start: piano-sensors=%u delay=%u settle=%u bank=%u smmu=%u rpc-pa=%#llx nopack=%u channel=%u log=%u", gArgs.level,
-       gArgs.delay, gArgs.settle, gArgs.bank, gArgs.smmu, (unsigned long long)gArgs.rpcPa, gArgs.nopack, gArgs.channel, gArgs.log);
+  note("start: piano-sensors=%u delay=%u settle=%u bank=%u smmu=%u rpc-pa=%#llx nopack=%u channel=%u log=%u persist=%u", gArgs.level,
+       gArgs.delay, gArgs.settle, gArgs.bank, gArgs.smmu, (unsigned long long)gArgs.rpcPa, gArgs.nopack, gArgs.channel, gArgs.log,
+       unsigned(gArgs.persist));
   note("a client of PianoPower's DSP (PianoAdspContract.h): it never starts, stops or restarts the DSP");
   if (gArgs.level >= 2)
     note("file service: rpc-frame=%u (%s) ladder=%u deadline=%u s: a session that is not listening by then is released", gArgs.rpcFrame,
@@ -962,6 +1137,11 @@ bool PianoSensors::start(IOService *provider)
          "piano-rotate=%u piano-rotate-test=%u", gArgs.als, gArgs.rotate, gArgs.accelHz, gArgs.accelBatch, gArgs.axesText,
          gArgs.axesOk ? "" : " (not a map: the default " PS_ACCEL_AXES ")", gArgs.backlight, gArgs.backlightAuto, gArgs.rotateAgent,
          gArgs.rotateTest);
+  if (gArgs.level >= 4 && gArgs.amd)
+    note("amd: raise to wake on (piano-sensors-amd=1): an on-change AMD stream while the display is known off and the cover detached, "
+         "at most one motion wake per 3 s (PianoPolicy's user-active request)");
+  if (gArgs.level >= 4 && gArgs.gyroLog)
+    note("gyro: discovery log on (piano-sensors-gyro-log=1): one sample burst, then no stream for the rest of the boot");
   if (gArgs.level >= 4 && gArgs.accelCover)
     note("accel: bench acquisition with the cover allowed (piano-sensors-accel-cover=1); display, sleep and guard still gate it");
   if (gArgs.level >= 4 && gArgs.accelSampleTime)
@@ -1005,8 +1185,16 @@ bool PianoSensors::start(IOService *provider)
     sc.accel_batch_ms = gArgs.accelBatch;
     sc.accel_sample_time = gArgs.accelSampleTime;
     sc.axes = gArgs.axes;
+    sc.amd = gArgs.amd;
+    sc.gyro_log = gArgs.gyroLog;
+    if (gArgs.extra) {
+      gExtraRings = static_cast<ExtraRing *>(IOMallocZeroData(sizeof(ExtraRing) * (SS_TOTAL_STREAMS - SS_STREAMS)));
+      sc.extra = gExtraRings != nullptr;
+      note("extra sensors: %s", sc.extra ? "opted in" : "no memory for receive queues");
+    }
     ss_init(gEngine, &kSsOps, &sc);
-    for (int i = 0; i < SS_STREAMS; ++i) openStreamPort(i);
+    for (int i = 0; i < SS_STREAMS; ++i)
+      if (ss_enabled(gEngine, i)) openStreamPort(i);
     setProperty("piano-sensors-edge", ps_edge_name(PS_EDGE_NONE));   // the level-4 interface from the start (sensors.md §5)
     setProperty("piano-sensors-seq", 0ull, 64);
   } else if (gArgs.level >= 4) {
@@ -1037,6 +1225,51 @@ void PianoSensors::rpcThread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-sensors-rpc");
   static_cast<PianoSensors *>(self)->runRpc();
+}
+
+void putNumber(OSDictionary *dict, const char *key, uint64_t value, unsigned bits = 32)
+{
+  if (OSNumber *number = OSNumber::withNumber(value, bits)) {
+    dict->setObject(key, number);
+    number->release();
+  }
+}
+
+// One current snapshot per extra stream on the status tick. No history, calibration coefficients or consumer notifications.
+void publishExtraStatus(int stream)
+{
+  OSDictionary *dict = OSDictionary::withCapacity(10);
+  if (!dict) return;
+  char state[320];
+  ss_status(gEngine, stream, state, sizeof state);
+  if (OSString *value = OSString::withCString(state)) {
+    dict->setObject("stream", value);
+    value->release();
+  }
+  putNumber(dict, "queue-dropped", __atomic_load_n(&gExtraRings[stream - SS_STREAMS].dropped, __ATOMIC_RELAXED));
+  const SsExtra *extra = ss_extra_sample(gEngine, stream);
+  const bool valid = extra && extra->sample.usable;
+  dict->setObject("valid", valid ? kOSBooleanTrue : kOSBooleanFalse);
+  if (extra) {
+    putNumber(dict, "status", extra->sample.status);
+    putNumber(dict, "timestamp", extra->sample.timestamp, 64);
+  }
+  if (valid && stream == SS_MAG) {
+    putNumber(dict, "x-ut-q16", uint32_t(extra->sample.q16[0]));
+    putNumber(dict, "y-ut-q16", uint32_t(extra->sample.q16[1]));
+    putNumber(dict, "z-ut-q16", uint32_t(extra->sample.q16[2]));
+    if (extra->heading_mdeg >= 0) putNumber(dict, "heading-mdeg", uint32_t(extra->heading_mdeg));
+  } else if (valid && stream == SS_GYRO) {
+    putNumber(dict, "x-rads-q16", uint32_t(extra->sample.q16[0]));
+    putNumber(dict, "y-rads-q16", uint32_t(extra->sample.q16[1]));
+    putNumber(dict, "z-rads-q16", uint32_t(extra->sample.q16[2]));
+    putNumber(dict, "burst", gEngine->gyro_logged);
+  } else if (valid) {
+    dict->setObject("near", extra->sample.near ? kOSBooleanTrue : kOSBooleanFalse);
+    putNumber(dict, "raw-adc", extra->sample.raw_adc);
+  }
+  gSelf->setProperty(stream == SS_GYRO ? "piano-sensors-gyro" : stream == SS_MAG ? "piano-sensors-mag" : "piano-sensors-proximity", dict);
+  dict->release();
 }
 
 void PianoSensors::publishStatus(const SgDsp &d, const PianoAdspHealth &h)
@@ -1078,6 +1311,7 @@ void PianoSensors::publishStatus(const SgDsp &d, const PianoAdspHealth &h)
     setProperty("piano-sensors-light-consumer", bool(gEngine->cond.light_consumer));
     if (OSDictionary *streams = OSDictionary::withCapacity(SS_STREAMS)) {
       for (int i = 0; i < SS_STREAMS; ++i) {
+        if (!ss_enabled(gEngine, i)) continue;
         char text[320];
         ss_status(gEngine, i, text, sizeof text);
         strlcat(text, "; consumer: ", sizeof text);
@@ -1090,6 +1324,8 @@ void PianoSensors::publishStatus(const SgDsp &d, const PianoAdspHealth &h)
       setProperty("piano-sensors-streams", streams);
       streams->release();
     }
+    for (int i = SS_STREAMS; i < SS_TOTAL_STREAMS; ++i)
+      if (ss_enabled(gEngine, i)) publishExtraStatus(i);
   }
   (void)d;
 }
@@ -1140,7 +1376,7 @@ void PianoSensors::run()
   int lastState = -1;
   uint64_t published = 0;
   bool first = true;
-  uint32_t waitMs = gClient ? 250 : 1000;
+  uint32_t waitMs = 1000;   // runStreams retunes it; the display's power and the cover arrive as messages (2026-12-01, K11 rank 9)
   if (gEngine) {   // joined once this loop runs, so that a sleep's kOff always finds the thread that acknowledges it
     const IOReturn r = pianopower::join(this);
     note("streams: joined the power tree (%#x): a system sleep disables them first", r);
@@ -1176,7 +1412,7 @@ void PianoSensors::run()
     }
     if (gClient) {
       while (gRing->tail != __atomic_load_n(&gRing->head, __ATOMIC_ACQUIRE)) {
-        const Packet &p = gRing->slot[gRing->tail % kRing];
+        const Packet &p = gRing->slot[gRing->tail % kRingSlots];
         if (!p.source) sc_receive(gClient, p.data, p.length);
         else if (gEngine && p.source <= SS_STREAMS) ss_receive(gEngine, int(p.source) - 1, p.data, p.length);
         __atomic_store_n(&gRing->tail, gRing->tail + 1, __ATOMIC_RELEASE);
@@ -1198,8 +1434,10 @@ void PianoSensors::run()
 }
 
 // Level 4, on the main thread after the list: the guard's word, the ports, the list's sensors, the conditions, a sleep under way, then
-// the engine's tick. Returns how long the thread may wait: 250 ms while the display is on or a stream is busy (the conditions are
-// polled), 1 s at rest with the display off, shorter when the engine has a deadline, 20 ms while a sleep waits for the disables.
+// the engine's tick. Returns how long the thread may wait: 250 ms while a stream is busy or the list is not settled, 1 s at rest —
+// the display's power and the cover are messages (their property changes wake this thread, the properties are read on each pass),
+// so the old 250 ms display-on poll became the 1 s bounded fallback (2026-12-01); shorter when the engine has a deadline, 20 ms
+// while a sleep waits for the disables.
 uint32_t PianoSensors::runStreams(uint64_t t, int state, int reason, const PianoAdspHealth &h)
 {
   static bool closedAfterStrike;
@@ -1223,6 +1461,7 @@ uint32_t PianoSensors::runStreams(uint64_t t, int state, int reason, const Piano
   }
   // A port the engine closed (a sleep's wait ran out, a new default sensor) is opened again, never during a sleep.
   for (int i = 0; i < SS_STREAMS; ++i) {
+    if (!ss_enabled(gEngine, i)) continue;
     if (gStreamPort[i] < 0 && !asleep && t >= reopenAt) {
       openStreamPort(i);
       if (gStreamPort[i] < 0) reopenAt = t + 5000;
@@ -1243,6 +1482,28 @@ uint32_t PianoSensors::runStreams(uint64_t t, int state, int reason, const Piano
     ss_sleep(gEngine, int(asleep));
     note("streams: %s", asleep ? "system sleep: disabling them" : "awake");
   }
+  static uint64_t extraReopenAt[SS_TOTAL_STREAMS - SS_STREAMS];
+  for (int i = SS_STREAMS; i < SS_TOTAL_STREAMS; ++i) {
+    if (!ss_enabled(gEngine, i)) continue;
+    uint64_t &retry = extraReopenAt[i - SS_STREAMS];
+    if (gStreamPort[i] < 0 && !asleep && gStreamPort[SS_LIGHT] >= 0 && gStreamPort[SS_ACCEL] >= 0 &&
+        gEngine->ch[i].found && ss_can_open(gEngine, i) && t >= retry && ssMayExtra(nullptr)) {
+      openStreamPort(i);
+      if (gStreamPort[i] < 0) retry = t + 5000;
+    }
+    PianoQrtrServer s;
+    if (gStreamPort[i] >= 0 && !piano_qrtr_server(gStreamPort[i], &s)) {
+      // SUIDs belong to the hub that answered discovery. A port can follow a different instance during a service change.
+      const bool match = s.up && gSns.up && s.node == gSns.node && s.port == gSns.port && s.instance == gSns.instance;
+      if (s.generation != gStreamServer[i].generation || match != bool(gEngine->ch[i].up)) {
+        clearExtraQueue(i);
+        gStreamServer[i] = s;
+        ss_service(gEngine, i, match, s.generation);
+      }
+    }
+    if (ssMayExtra(nullptr)) drainExtraQueue(i);
+    else clearExtraQueue(i);
+  }
   ss_tick(gEngine);
   if (asleep && __atomic_load_n(&gAckDue, __ATOMIC_ACQUIRE)) {
     const bool idle = ss_idle(gEngine) != 0;
@@ -1250,12 +1511,15 @@ uint32_t PianoSensors::runStreams(uint64_t t, int state, int reason, const Piano
     // Not off in time: their ports are closed (the hub drops a gone client's requests), unless PianoPower asks for quiet (then they
     // stay on through the sleep: nothing is sent while it configures the charger).
     if (!idle && !h.quiet) ss_force_off(gEngine);
+    if (gEngine->cfg.extra && !h.quiet && guardState() != SG_OFF && !piano_adsp_quiet()) ss_force_extra_off(gEngine);
     note("streams: ready for the sleep after %llu ms%s", (unsigned long long)(t - sleepSince),
          idle ? "" : h.quiet ? " (not off: PianoPower asks for quiet)" : " (ports closed)");
     __atomic_store_n(&gAckDue, 0u, __ATOMIC_RELEASE);
     acknowledgeSetPowerState();
   }
-  uint32_t wait = c.display != 0 || !ss_idle(gEngine) || !sc_settled(gClient) ? 250 : 1000;
+  // The display's power is an event (NativeGopDisplay's property change): the conditions are re-read on every pass, so a missed
+  // message costs at most the 1 s fallback, and the 250 ms poll runs only while a stream is busy or the list is not settled.
+  uint32_t wait = !ss_idle(gEngine) || !sc_settled(gClient) ? 250 : 1000;
   const uint64_t due = ss_deadline(gEngine);
   if (due && due <= t) wait = 10;
   else if (due && due - t < wait) wait = due - t < 10 ? 10 : uint32_t(due - t);
@@ -1283,8 +1547,9 @@ void PianoSensors::runRpc()
 {
   // Level 2: a pack first (or piano-sensors-nopack=1), then the guard's word before each bring-up call, its strikes after.
   while (__atomic_load_n(&gPackState, __ATOMIC_ACQUIRE) < 0) waitEvents(&gRpcEvents, 1000);
-  if (gPackState != SL_OK && !gArgs.nopack) {
-    note("file service: not started without a valid pack (%s); piano-sensors-nopack=1 serves an empty one", gPackText);
+  if (gPackState != SL_OK && (gArgs.persist || !gArgs.nopack)) {
+    note("file service: not started without a valid pack (%s)%s", gPackText,
+         gArgs.persist ? "" : "; piano-sensors-nopack=1 serves an empty one");
     return;
   }
   stage(3, "the file service: attach when the guard allows, then serve");

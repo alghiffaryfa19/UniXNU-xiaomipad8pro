@@ -6,12 +6,48 @@
 
 const char *ss_stream_name(int stream)
 {
-    return stream == SS_LIGHT ? "light" : stream == SS_ACCEL ? "accel" : "?";
+    static const char *const names[] = {"light", "accel", "amd", "gyro", "mag", "proximity"};
+    return stream >= 0 && stream < SS_TOTAL_STREAMS ? names[stream] : "?";
 }
 
+static int extra_kind(int i) {return i == SS_GYRO ? SX_GYRO : i == SS_MAG ? SX_MAG : SX_PROXIMITY;}
+static SsExtra *extra_of(SsEngine *e, int i) {return &e->extra[i - SS_STREAMS];}
+static const SsExtra *cextra_of(const SsEngine *e, int i) {return &e->extra[i - SS_STREAMS];}
 static uint64_t now(const SsEngine *e) {return e->ops->now_ms(e->ops->context);}
-static PasStream *stream_of(SsEngine *e, int i) {return i == SS_LIGHT ? &e->light.stream : &e->accel;}
-static const PasStream *cstream_of(const SsEngine *e, int i) {return i == SS_LIGHT ? &e->light.stream : &e->accel;}
+static PasStream *stream_of(SsEngine *e, int i)
+{
+    return i == SS_LIGHT ? &e->light.stream : i == SS_ACCEL ? &e->accel : i == SS_AMD ? &e->amd : &extra_of(e, i)->stream;
+}
+static const PasStream *cstream_of(const SsEngine *e, int i)
+{
+    return i == SS_LIGHT ? &e->light.stream : i == SS_ACCEL ? &e->accel : i == SS_AMD ? &e->amd : &cextra_of(e, i)->stream;
+}
+
+#define SS_EXTRA_REQUEST_MS 250u
+#define SS_EXTRA_FAILURES 6u
+#define SS_EXTRA_MAX_RATE_BITS 0x41c80000u   /* 25 Hz, fits the extra receive queue at the normal poll cadence */
+
+static int extra_failed(const SsEngine *e, int i) {return cextra_of(e, i)->failures >= SS_EXTRA_FAILURES;}
+static int may_extra(const SsEngine *e) {return e->ops->may_extra && e->ops->may_extra(e->ops->context);}
+
+int ss_enabled(const SsEngine *e, int i)
+{
+    if (i < 0 || i >= SS_TOTAL_STREAMS) return 0;
+    if (i < SS_STREAMS) return i != SS_AMD || e->cfg.amd == 1;
+    return i == SS_GYRO ? e->cfg.gyro_log == 1 : e->cfg.extra == 1;
+}
+
+int ss_can_open(const SsEngine *e, int i)
+{
+    return ss_enabled(e, i) && (i < SS_STREAMS || !extra_failed(e, i));
+}
+
+const SsExtra *ss_extra_sample(const SsEngine *e, int i)
+{
+    if (i < SS_STREAMS || !ss_can_open(e, i)) return 0;
+    const SsExtra *extra = cextra_of(e, i);
+    return e->ch[i].open && extra->stream.state == PAS_ON && extra->sample.timestamp ? extra : 0;
+}
 
 int ss_accel_wanted(const SsConditions *c)
 {
@@ -24,12 +60,25 @@ const char *ss_accel_blocker(const SsConditions *c)
            : c->attached == 1 && !c->accel_with_cover ? "cover attached" : 0;
 }
 
+int ss_amd_wanted(const SsConditions *c)
+{
+    return c && !ss_amd_blocker(c);
+}
+
+const char *ss_amd_blocker(const SsConditions *c)
+{
+    return !c ? "no conditions" : c->display != 0 ? "display not off" : c->attached == 1 ? "cover attached" : 0;
+}
+
 void ss_defaults(SsConfig *c)
 {
     SfxAxes gyro, mag;
     c->accel_hz = SS_ACCEL_HZ;
     c->accel_batch_ms = 0;
     c->accel_sample_time = 0;
+    c->extra = 0;
+    c->amd = 0;
+    c->gyro_log = 0;
     sfx_axes_identity(&c->axes);
     sfx_axes_identity(&gyro);
     sfx_axes_identity(&mag);
@@ -92,7 +141,11 @@ static void set_edge(SsEngine *e, int edge, uint64_t at)
     SntText t;
     snt_str(line(e, SS_ACCEL, &t), "edge ");
     snt_str(&t, ps_edge_name(edge));
-    emit(e, SS_ACCEL, &t, at, 0);
+    if (e->cfg.accel_sample_time) {
+        snt_str(&t, " seq=");
+        snt_udec(&t, e->out.seq);
+    }
+    emit(e, SS_ACCEL, &t, at, e->cfg.accel_sample_time && edge == PS_EDGE_NONE);
 }
 
 static void reset_accel(SsEngine *e)
@@ -158,6 +211,20 @@ static void apply(SsEngine *e, uint64_t at)
     pas_want(&e->accel, accel, at);
     e->ch[SS_ACCEL].why = held ? held : ss_accel_blocker(c);
     if (!accel) set_edge(e, PS_EDGE_NONE, at);
+    const int amd = !held && e->cfg.amd == 1 && ss_amd_wanted(c);
+    pas_want(&e->amd, amd, at);
+    e->ch[SS_AMD].why = held ? held : e->cfg.amd != 1 ? "piano-sensors-amd=0" : ss_amd_blocker(c);
+    if (!amd) e->amd_state = -1;
+    for (int i = SS_GYRO; i < SS_TOTAL_STREAMS; ++i) {
+        if (!ss_enabled(e, i)) continue;
+        SsExtra *extra = extra_of(e, i);
+        /* The gyro log keeps no stream: one burst, then off for the boot. The telemetry extras follow the display and lid. */
+        const char *why = held ? held : i == SS_GYRO && e->gyro_logged ? "burst logged"
+                        : c->display == 0 ? "display off" : c->lid == 0 ? "lid closed" : 0;
+        e->ch[i].why = why;
+        pas_want(&extra->stream, !why, at);
+        if (why) extra->sample.timestamp = 0;
+    }
 }
 
 static void restart(SsEngine *e, int i, uint64_t at)
@@ -178,6 +245,12 @@ static void restart(SsEngine *e, int i, uint64_t at)
         reset_accel(e);
         set_edge(e, PS_EDGE_NONE, at);
     }
+    if (i == SS_AMD) e->amd_state = -1;
+    if (i >= SS_STREAMS) {
+        SsExtra *extra = extra_of(e, i);
+        extra->sample.timestamp = extra->last_ticks = 0;
+        extra->close_pending = 0;
+    }
     apply(e, at);
 }
 
@@ -193,16 +266,23 @@ void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config)
     if (e->cfg.accel_batch_ms > 1000) e->cfg.accel_batch_ms = 1000;
     pal_init(&e->light, &e->cfg.stream);
     pas_init(&e->accel, &e->cfg.stream);
+    pas_init(&e->amd, &e->cfg.stream);
+    sx_defaults(&e->extra_config);
+    if (e->cfg.extra == 1) e->extra_config.enabled = SX_ENABLE_MAG | SX_ENABLE_PROXIMITY;
+    if (e->cfg.gyro_log == 1) e->extra_config.enabled |= SX_ENABLE_GYRO;
     reset_accel(e);
     e->cond.display = e->cond.lid = e->cond.attached = -1;
+    e->amd_state = -1;
     e->out.target = -1;
     e->out.edge = PS_EDGE_NONE;
     const uint64_t t = now(e);
-    for (int i = 0; i < SS_STREAMS; ++i) {
+    for (int i = 0; i < SS_TOTAL_STREAMS; ++i) {
+        if (!ss_enabled(e, i)) continue;
         SsChannel *ch = &e->ch[i];
         ch->next_txn = 1;
         ch->last_state = PAS_OFF;
-        ch->on_change = i == SS_LIGHT;
+        ch->on_change = i == SS_LIGHT || i == SS_AMD || i == SS_PROX;
+        if (i >= SS_STREAMS) pas_init(stream_of(e, i), &e->cfg.stream);
         ch->log.budget_ms = SS_LOG_BURST * SS_LOG_REFILL_MS;
         ch->log.at = t;
     }
@@ -211,7 +291,7 @@ void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config)
 
 void ss_port_opened(SsEngine *e, int i)
 {
-    if (i < 0 || i >= SS_STREAMS || e->off) return;
+    if (!ss_can_open(e, i) || e->off) return;
     SsChannel *ch = &e->ch[i];
     ch->open = 1;
     ch->up = 0;
@@ -223,7 +303,7 @@ void ss_port_opened(SsEngine *e, int i)
 
 void ss_service(SsEngine *e, int i, int up, uint32_t generation)
 {
-    if (i < 0 || i >= SS_STREAMS) return;
+    if (!ss_enabled(e, i)) return;
     SsChannel *ch = &e->ch[i];
     up = up ? 1 : 0;
     if (!ch->open || e->off || (up == ch->up && generation == ch->generation)) return;
@@ -251,19 +331,32 @@ static void close_port(SsEngine *e, int i)
 
 void ss_sensor(SsEngine *e, int i, int found, const SscSuid *suid, int64_t stream_type, uint32_t lowest_rate_bits)
 {
-    if (i < 0 || i >= SS_STREAMS || e->off) return;
+    if (!ss_enabled(e, i) || e->off) return;
     SsChannel *ch = &e->ch[i];
     found = found && suid;
     /* the light on change unless its attributes say it streams (then at its lowest rate: the hub's least work); the accelerometer at
-     * the rotation's rate */
-    const int on_change = i == SS_LIGHT && (stream_type != SSC_STREAM_STREAMING || !sfx_positive(lowest_rate_bits));
+     * the rotation's rate; the AMD always on change (its state events are the point) */
+    const int on_change = (i == SS_LIGHT && (stream_type != SSC_STREAM_STREAMING || !sfx_positive(lowest_rate_bits))) ||
+                          (i == SS_PROX && stream_type == SSC_STREAM_ON_CHANGE) || i == SS_AMD;
     const uint32_t rate = i == SS_ACCEL ? sfx_float_from_ratio(e->cfg.accel_hz, 1) : on_change ? 0 : lowest_rate_bits;
+    if (i >= SS_STREAMS) {
+        found = found && (suid->low || suid->high) && !ssc_suid_equal(suid, &ssc_suid_lookup) &&
+                (on_change || (stream_type == SSC_STREAM_STREAMING && rate >= 0x3f800000u && rate <= SS_EXTRA_MAX_RATE_BITS));
+        if (!found && !ch->found) return;
+    }
     if (found == ch->found && (!found || ssc_suid_equal(suid, &ch->suid)) && on_change == ch->on_change && rate == ch->rate_bits) return;
     const PasStream *s = stream_of(e, i);
     /* another default sensor while this one streams: the hub keeps the old one's request on this client, so the client goes (its
      * port closed) and a new port starts clean; a list that only forgot it (the service moved) restarts it here */
-    const int replaced = ch->found && found && !ssc_suid_equal(suid, &ch->suid) &&
-                         (s->state != PAS_OFF || s->outstanding != PAS_ACT_NONE || s->dirty);
+    const int busy = s->state != PAS_OFF || s->outstanding != PAS_ACT_NONE || s->dirty ||
+                     (i >= SS_STREAMS && cextra_of(e, i)->close_pending);
+    const int replaced = i >= SS_STREAMS
+        ? ch->found && ch->open && busy
+        : ch->found && found && !ssc_suid_equal(suid, &ch->suid) && busy;
+    if (i >= SS_STREAMS && replaced && !may_extra(e)) {
+        extra_of(e, i)->sample.timestamp = 0;
+        return;
+    }
     ch->found = found;
     if (found) ch->suid = *suid;
     ch->on_change = on_change;
@@ -275,7 +368,8 @@ void ss_sensor(SsEngine *e, int i, int found, const SscSuid *suid, int64_t strea
         snt_str(&txt, "no sensor in the list");
     } else {
         snt_str(&txt, "sensor ");
-        snt_hex(&txt, suid->low);
+        if (i < SS_STREAMS) snt_hex(&txt, suid->low);
+        else snt_str(&txt, "discovered");
         snt_str(&txt, on_change ? ", on change" : ", streaming at ");
         if (!on_change) {
             snt_milli(&txt, sfx_milli(rate));
@@ -283,21 +377,33 @@ void ss_sensor(SsEngine *e, int i, int found, const SscSuid *suid, int64_t strea
         }
     }
     emit(e, i, &txt, t, 0);
-    if (replaced) close_port(e, i);
+    if (replaced) {
+        if (i >= SS_STREAMS) extra_of(e, i)->sample.timestamp = 0;
+        close_port(e, i);
+    }
     else restart(e, i, t);
 }
 
 void ss_from_list(SsEngine *e, const ScClient *list)
 {
-    static const int type[SS_STREAMS] = {SC_LIGHT, SC_ACCEL};
-    for (int i = 0; i < SS_STREAMS; ++i) {
+    static const int type[SS_TOTAL_STREAMS] = {SC_LIGHT, SC_ACCEL, SC_AMD, SC_GYRO, SC_MAG, SC_PROX};
+    for (int i = 0; i < SS_TOTAL_STREAMS; ++i) {
+        if (!ss_enabled(e, i)) continue;
         const ScSensor *s = &list->sensor[type[i]];
         const int read = s->attr == SC_ATTR_READ;
-        const int counts = list->up && s->lookup == SC_LOOKUP_ANSWERED && s->found && (read || s->attr == SC_ATTR_GAVE_UP) &&
-                           !(read && s->attrs.available == 0);
+        int counts = list->up && s->lookup == SC_LOOKUP_ANSWERED && s->found && (read || (i < SS_STREAMS && s->attr == SC_ATTR_GAVE_UP)) &&
+                     !(read && s->attrs.available == 0);
+        /* Never subscribe to a SUID the list also uses for another data type. */
+        for (int k = 0; counts && i >= SS_STREAMS && k < SC_TYPES; ++k) {
+            const ScSensor *other = &list->sensor[k];
+            if (type[i] != k && other->found && ssc_suid_equal(&s->suid, &other->suid)) counts = 0;
+        }
         uint32_t lowest = 0;
-        for (unsigned k = 0; counts && read && k < s->attrs.rate_count; ++k)   /* positive floats order as their bits */
-            if (sfx_positive(s->attrs.rates[k]) && (!lowest || s->attrs.rates[k] < lowest)) lowest = s->attrs.rates[k];
+        for (unsigned k = 0; counts && read && k < s->attrs.rate_count; ++k) {   /* positive floats order as their bits */
+            const uint32_t rate = s->attrs.rates[k];
+            const int supported = i < SS_STREAMS ? sfx_positive(rate) : rate >= 0x3f800000u && rate <= SS_EXTRA_MAX_RATE_BITS;
+            if (supported && (!lowest || rate < lowest)) lowest = rate;
+        }
         ss_sensor(e, i, counts, counts ? &s->suid : 0, counts && read ? s->attrs.stream_type : -1, lowest);
     }
 }
@@ -326,10 +432,15 @@ static uint32_t build(const SsEngine *e, int i, int action, uint16_t txn, uint8_
 {
     const SsChannel *ch = &e->ch[i];
     uint8_t payload[16], message[160];
+    if (i >= SS_STREAMS) {
+        const uint32_t m = sx_build_request(&e->extra_config, extra_kind(i), &ch->suid, action == PAS_ACT_ENABLE,
+                                            ch->rate_bits, message, sizeof message);
+        return m ? ssc_build_qmi_request(out, cap, txn, message, m, -1) : 0;
+    }
     uint32_t n = 0, msg_id = SSC_MSG_DISABLE_REQ;
     int64_t batch = -1;
     if (action == PAS_ACT_ENABLE) {
-        if (i == SS_LIGHT && ch->on_change) {
+        if ((i == SS_LIGHT || i == SS_AMD) && ch->on_change) {
             msg_id = SSC_MSG_ON_CHANGE_CONFIG;                   /* sns_std_sensor's on-change config: no payload */
         } else {
             msg_id = SSC_MSG_SENSOR_CONFIG;                      /* sns_std_sensor_config {sample_rate} */
@@ -342,9 +453,11 @@ static uint32_t build(const SsEngine *e, int i, int action, uint16_t txn, uint8_
     return m ? ssc_build_qmi_request(out, cap, txn, message, m, -1) : 0;
 }
 
-static void result(SsEngine *e, int ok)
+static void result(SsEngine *e, int i, int ok)
 {
-    if (e->ops->result) e->ops->result(e->ops->context, ok);
+    if (i >= SS_STREAMS) {
+        if (!ok) extra_of(e, i)->failures++;
+    } else if (e->ops->result) e->ops->result(e->ops->context, ok);
 }
 
 /* Logs the stream's transitions and tells the guard about timeouts; a failed stream's outputs go to rest. */
@@ -359,10 +472,12 @@ static void observe(SsEngine *e, int i, uint64_t at)
         reset_accel(e);
         set_edge(e, PS_EDGE_NONE, at);
     }
+    if (i >= SS_STREAMS && (s->dirty || (s->state != PAS_ON && s->state != PAS_ENABLING)))
+        extra_of(e, i)->sample.timestamp = 0;
     if (s->timeouts != ch->timeouts_seen) {
         ch->timeouts += s->timeouts - ch->timeouts_seen;
         ch->timeouts_seen = s->timeouts;
-        result(e, 0);
+        result(e, i, 0);
         snt_str(line(e, i, &t), "no answer within ");
         snt_udec(&t, e->cfg.stream.response_ms);
         snt_str(&t, " ms: the hub's state is unknown (a disable goes first)");
@@ -381,7 +496,7 @@ static void observe(SsEngine *e, int i, uint64_t at)
     line(e, i, &t);
     if (s->state == PAS_ON) {
         snt_str(&t, "on (");
-        if (i == SS_LIGHT && ch->on_change) {
+        if (ch->on_change) {
             snt_str(&t, "on change");
         } else {
             snt_milli(&t, sfx_milli(ch->rate_bits));
@@ -404,7 +519,7 @@ static void observe(SsEngine *e, int i, uint64_t at)
         snt_str(&t, " failures in a row); its outputs at rest");
         emit(e, i, &t, at, 1);
         if (i == SS_LIGHT) leave(e);
-        else set_edge(e, PS_EDGE_NONE, at);
+        else if (i == SS_ACCEL) set_edge(e, PS_EDGE_NONE, at);
     }
 }
 
@@ -414,14 +529,18 @@ static void send_due(SsEngine *e, int i, uint64_t at)
     PasStream *s = stream_of(e, i);
     const int action = pas_action(s, at);
     if (action == PAS_ACT_NONE || !ch->open || !ch->up || !ch->found) return;
-    if (e->ops->may_request && !e->ops->may_request(e->ops->context)) return;
+    if (i >= SS_STREAMS) {
+        SsExtra *extra = extra_of(e, i);
+        if (extra_failed(e, i) || at < extra->request_at || !may_extra(e)) return;
+        extra->request_at = at + SS_EXTRA_REQUEST_MS;
+    } else if (e->ops->may_request && !e->ops->may_request(e->ops->context)) return;
     uint8_t qmi[200];
     const uint16_t txn = ch->next_txn;
     ch->next_txn = (uint16_t)(txn == 0xffff ? 1 : txn + 1);
     const uint32_t n = build(e, i, action, txn, qmi, sizeof qmi);
     if (!n || e->ops->send(e->ops->context, i, qmi, n)) {
         ch->refused_port++;
-        result(e, 0);
+        result(e, i, 0);
         SntText t;
         snt_str(line(e, i, &t), action == PAS_ACT_ENABLE ? "the port refused the enable" : "the port refused the disable");
         emit(e, i, &t, at, 0);
@@ -431,15 +550,17 @@ static void send_due(SsEngine *e, int i, uint64_t at)
     ch->ever_sent = 1;
     ch->txn = txn;
     pas_sent(s, action, at);
-    if (i == SS_ACCEL && ch->requests == 1) {
+    if (i >= SS_STREAMS && action == PAS_ACT_ENABLE) extra_of(e, i)->last_ticks = 0;
+    if (i == SS_ACCEL && (ch->requests == 1 || e->cfg.accel_sample_time)) {
         SntText t;
-        snt_str(line(e, i, &t), "first request:");
+        snt_str(line(e, i, &t), ch->requests == 1 ? "first request:" : "request:");
         snt_kd(&t, "txn", txn);
         snt_ks(&t, "action", action == PAS_ACT_ENABLE ? "enable" : "disable");
         snt_kd(&t, "msg", action == PAS_ACT_ENABLE ? SSC_MSG_SENSOR_CONFIG : SSC_MSG_DISABLE_REQ);
+        if (e->cfg.accel_sample_time) snt_kd(&t, "session", s->sessions);
         snt_str(&t, " suid_low="); snt_hex(&t, ch->suid.low);
         snt_str(&t, " suid_high="); snt_hex(&t, ch->suid.high);
-        emit(e, i, &t, at, 1);   /* one per boot, cannot spend the first-sample log budget */
+        emit(e, i, &t, at, 1);   /* keep the request evidence through repeated opt-in sleep cycles */
     }
     observe(e, i, at);
 }
@@ -469,18 +590,26 @@ static void response(SsEngine *e, int i, const SscQmi *m, uint64_t at)
     if (ok) {
         ch->responses++;
         if (r.has_client) {
+            if (i >= SS_STREAMS && ch->has_client && ch->client_id != r.client_id) {
+                SsExtra *extra = extra_of(e, i);
+                extra->sample.timestamp = extra->last_ticks = 0;
+                s->got_event = 0;
+            }
             ch->has_client = 1;
             ch->client_id = r.client_id;
         }
     } else {
         ch->refused_hub++;
+        if (i >= SS_STREAMS && action == PAS_ACT_DISABLE) extra_of(e, i)->close_pending = 1;
         SntText t;
         snt_str(line(e, i, &t), action == PAS_ACT_ENABLE ? "the hub refused the enable" : "the hub refused the disable");
         snt_kd(&t, "error", bad ? -1 : (int64_t)r.error);
         emit(e, i, &t, at, 0);
     }
     pas_response(s, ok, at);
-    result(e, ok);
+    if (i >= SS_STREAMS && cextra_of(e, i)->close_pending && s->retry_at > cextra_of(e, i)->request_at)
+        extra_of(e, i)->request_at = s->retry_at;
+    result(e, i, ok);
 }
 
 static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at, uint64_t ticks)
@@ -506,6 +635,37 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at, ui
         light_target(e, target, at);
         return;
     }
+    if (i == SS_AMD) {
+        /* sns_amd's state as a std sensor event: data[0] 0.0 stationary, 1.0 moving. A moving edge while the stream is on (the
+         * gate holds: apply() turned it off the moment the display came on or the cover attached) asks for one display wake,
+         * at most one per SS_AMD_WAKE_MS. */
+        if (se->count < 1) {ch->malformed++; return;}
+        if (pas_event(stream_of(e, i), at) == PAS_EV_DROP) {ch->dropped++; return;}   /* the re-arm rule's first event */
+        ch->samples++;
+        const int moving = se->data[0] != 0;
+        const int last = e->amd_state;
+        e->amd_state = moving;
+        const PasStream *s = cstream_of(e, i);
+        if (last != moving) {
+            SntText t;
+            line(e, i, &t);
+            snt_str(&t, moving ? "moving" : "stationary");
+            snt_kd(&t, "session", s->sessions);
+            emit(e, i, &t, at, 0);
+        }
+        if (!moving || last == moving || (s->state != PAS_ON && s->state != PAS_ENABLING)) return;
+        if (e->amd_wake_at && at - e->amd_wake_at < SS_AMD_WAKE_MS) return;
+        e->amd_wake_at = at;
+        e->amd_wakes++;
+        SntText t;
+        line(e, i, &t);
+        snt_str(&t, "motion: display wake requested (");
+        snt_udec(&t, e->amd_wakes);
+        snt_str(&t, " of this boot)");
+        emit(e, i, &t, at, 1);
+        if (e->ops->motion) e->ops->motion(e->ops->context);
+        return;
+    }
     if (se->count < 3) {ch->malformed++; return;}
     const int use = pas_event(s, at);
     if (use == PAS_EV_DROP) {ch->dropped++; return;}
@@ -521,8 +681,11 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at, ui
         snt_km(&t, "z", sfx_milli(se->data[2]));
         snt_str(&t, " m/s^2");
         snt_kd(&t, "session", s->sessions);
-        if (e->cfg.accel_sample_time) snt_kx(&t, "qtimer", ticks);
-        emit(e, i, &t, at, 0);
+        if (e->cfg.accel_sample_time) {
+            snt_kd(&t, "event", SSC_MSG_SENSOR_EVENT);
+            snt_kx(&t, "qtimer", ticks);
+        }
+        emit(e, i, &t, at, e->cfg.accel_sample_time);
     }
     int state;
     if (e->cfg.accel_sample_time) {
@@ -540,12 +703,60 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at, ui
     if (state >= 0) set_edge(e, ps_edge_of(state), at);
 }
 
+static int extra_sample_id(const SsEngine *e, int i, uint32_t id)
+{
+    return id == (i == SS_GYRO || i == SS_MAG ? SSC_MSG_SENSOR_EVENT
+                 : e->ch[i].on_change ? SSC_MSG_PROXIMITY_EVENT : SSC_MSG_PROXIMITY_RECURRENT);
+}
+
+static void sample_extra(SsEngine *e, int i, const SscEvent *ev, uint64_t at)
+{
+    SsChannel *ch = &e->ch[i];
+    SsExtra *extra = extra_of(e, i);
+    SxSample sample;
+    if (sx_decode(&e->extra_config, extra_kind(i), ev, &sample) != SX_OK) {ch->malformed++; return;}
+    if (sample.timestamp <= extra->last_ticks || pas_event(&extra->stream, at) == PAS_EV_DROP) {
+        ch->dropped++;
+        return;
+    }
+    ch->samples++;
+    if (!sample.usable) ch->unreliable++;
+    extra->sample = sample;
+    extra->last_ticks = sample.timestamp;
+    extra->heading_mdeg = i == SS_MAG ? sx_heading_mdeg(&sample) : -1;
+    if (i == SS_GYRO) {
+        SntText t;
+        if (!e->gyro_first_logged) {
+            e->gyro_first_logged = 1;
+            line(e, i, &t);
+            snt_str(&t, "first sample:");
+            snt_km(&t, "x", (int32_t)((int64_t)sample.q16[0] * 1000 / 65536));   /* rad/s, milli */
+            snt_km(&t, "y", (int32_t)((int64_t)sample.q16[1] * 1000 / 65536));
+            snt_km(&t, "z", (int32_t)((int64_t)sample.q16[2] * 1000 / 65536));
+            snt_str(&t, " rad/s");
+            snt_kd(&t, "session", extra->stream.sessions);
+            emit(e, i, &t, at, 0);
+        }
+        if (!e->gyro_logged && ch->samples >= SS_GYRO_LOG_SAMPLES) {
+            e->gyro_logged = 1;
+            line(e, i, &t);
+            snt_str(&t, "burst logged (");
+            snt_udec(&t, ch->samples);
+            snt_str(&t, " samples): the stream goes off for the boot");
+            emit(e, i, &t, at, 1);
+            apply(e, at);   /* the want is gone: the disable goes out at this tick */
+        }
+    }
+}
+
 static void event(SsEngine *e, int i, const SscEvent *ev, uint64_t at)
 {
     SsChannel *ch = &e->ch[i];
     PasStream *s = stream_of(e, i);
     SntText t;
-    if (ev->msg_id == SSC_MSG_SENSOR_EVENT) {
+    if (i >= SS_STREAMS && extra_sample_id(e, i, ev->msg_id)) {
+        sample_extra(e, i, ev, at);
+    } else if (i < SS_STREAMS && ev->msg_id == SSC_MSG_SENSOR_EVENT) {
         SscSensorEvent se;
         if (ssc_parse_sensor_event(ev->payload, ev->length, &se)) {ch->malformed++; return;}
         sample(e, i, &se, at, ev->timestamp);
@@ -570,7 +781,7 @@ static void event(SsEngine *e, int i, const SscEvent *ev, uint64_t at)
         snt_kd(&t, "error", error);
         if (s->state == PAS_ENABLING || s->state == PAS_ON) {
             pas_error(s, at);
-            result(e, 0);
+            result(e, i, 0);
             snt_str(&t, ": a failure; a disable goes first, then a fresh enable");
         }
         emit(e, i, &t, at, 0);
@@ -581,9 +792,10 @@ static void event(SsEngine *e, int i, const SscEvent *ev, uint64_t at)
 
 void ss_receive(SsEngine *e, int i, const uint8_t *data, uint32_t length)
 {
-    if (i < 0 || i >= SS_STREAMS) return;
+    if (!ss_can_open(e, i)) return;
     SsChannel *ch = &e->ch[i];
-    if (e->off || !ch->open) {ch->ignored++; return;}
+    const int extra = i >= SS_STREAMS;
+    if (e->off || !ch->open || (extra && !ch->up)) {ch->ignored++; return;}
     const uint64_t at = now(e);
     SscQmi m;
     if (ssc_qmi_parse(data, length, &m)) {ch->malformed++; return;}
@@ -601,10 +813,35 @@ void ss_receive(SsEngine *e, int i, const uint8_t *data, uint32_t length)
     ch->reports++;
     SscEvents events;
     SscEvent ev;
-    if (ssc_events_open(&events, message, n) || !events.has_suid) {ch->malformed++; return;}
+    const int invalid = extra ? ssc_events_open_strict(&events, message, n) : ssc_events_open(&events, message, n);
+    if (invalid || !events.has_suid) {ch->malformed++; return;}
     if (!ch->found || !ssc_suid_equal(&events.suid, &ch->suid)) {ch->unexpected++; return;}
+    if (extra) {
+        if (!has_client || (ch->has_client && ch->client_id != client)) {ch->unexpected++; return;}
+        /* Validate the entire report before accepting any of its samples. */
+        SscEvents check = events;
+        int rc;
+        while ((rc = ssc_events_next(&check, &ev)) == 1) {
+            SxSample sample;
+            if (extra_sample_id(e, i, ev.msg_id) &&
+                (!ev.timestamp || sx_decode(&e->extra_config, extra_kind(i), &ev, &sample) != SX_OK)) {rc = -1; break;}
+            if (ev.msg_id == SSC_MSG_ERROR_EVENT) {
+                int64_t error;
+                if (ssc_parse_error_event(ev.payload, ev.length, &error) || error < 0) {rc = -1; break;}
+            }
+        }
+        if (rc < 0) {ch->malformed++; return;}
+        const PasStream *s = cstream_of(e, i);
+        if (!ch->has_client && s->state == PAS_ENABLING) {
+            ch->has_client = 1;
+            ch->client_id = client;
+        }
+    }
     int rc;
-    while ((rc = ssc_events_next(&events, &ev)) == 1 && !e->off) event(e, i, &ev, at);
+    while ((rc = ssc_events_next(&events, &ev)) == 1 && !e->off) {
+        event(e, i, &ev, at);
+        if (extra && extra_failed(e, i)) break;
+    }
     if (rc < 0) ch->malformed++;
     observe(e, i, at);
 }
@@ -613,13 +850,18 @@ void ss_tick(SsEngine *e)
 {
     if (e->off) return;
     const uint64_t at = now(e);
-    for (int i = 0; i < SS_STREAMS; ++i) {
+    for (int i = 0; i < SS_TOTAL_STREAMS; ++i) {
+        if (!ss_enabled(e, i)) continue;
         if (!e->ch[i].open) continue;
+        if (i >= SS_STREAMS && (extra_failed(e, i) || cextra_of(e, i)->close_pending)) {
+            if (may_extra(e)) close_port(e, i);
+            continue;
+        }
         if (i == SS_LIGHT) {
             const int32_t target = pal_tick(&e->light, at);
             if (target >= 0) light_target(e, target, at);
         } else {
-            pas_tick(&e->accel, at);
+            pas_tick(stream_of(e, i), at);
         }
         observe(e, i, at);
         send_due(e, i, at);
@@ -635,7 +877,7 @@ uint64_t ss_deadline(const SsEngine *e)
     for (int i = 0; i < SS_STREAMS; ++i) {
         const SsChannel *ch = &e->ch[i];
         if (!ch->open) continue;
-        uint64_t d = i == SS_LIGHT ? pal_deadline(&e->light, at) : pas_deadline(&e->accel, at);
+        uint64_t d = i == SS_LIGHT ? pal_deadline(&e->light, at) : pas_deadline(cstream_of(e, i), at);
         /* due now after a tick: a request that is held (the guard's tokens: try again at the next regular tick; no port or sensor
          * yet: only their arrival changes anything) */
         if (d && d <= at) d = ch->up && ch->found ? at + 250 : 0;
@@ -660,13 +902,15 @@ int ss_idle(const SsEngine *e)
     return 1;
 }
 
-void ss_force_off(SsEngine *e)
+static void force_off(SsEngine *e, int first, int end)
 {
-    for (int i = 0; i < SS_STREAMS; ++i) {
+    for (int i = first; i < end; ++i) {
+        if (!ss_enabled(e, i)) continue;
         SsChannel *ch = &e->ch[i];
         const PasStream *s = stream_of(e, i);
         if (!ch->open || !ch->up) continue;
-        if (s->outstanding == PAS_ACT_NONE && !s->dirty && (s->state == PAS_OFF || s->state == PAS_FAILED)) continue;
+        if (s->outstanding == PAS_ACT_NONE && !s->dirty && (s->state == PAS_OFF || s->state == PAS_FAILED) &&
+            (i < SS_STREAMS || !cextra_of(e, i)->close_pending)) continue;
         const uint64_t at = now(e);
         SntText t;
         snt_str(line(e, i, &t), "not off in time: its port closed (the hub drops a gone client's requests)");
@@ -676,6 +920,9 @@ void ss_force_off(SsEngine *e)
     }
 }
 
+void ss_force_off(SsEngine *e) {force_off(e, 0, SS_STREAMS);}
+void ss_force_extra_off(SsEngine *e) {force_off(e, SS_STREAMS, SS_TOTAL_STREAMS);}
+
 void ss_off(SsEngine *e)
 {
     if (e->off) return;
@@ -684,7 +931,8 @@ void ss_off(SsEngine *e)
     apply(e, at);
     set_edge(e, PS_EDGE_NONE, at);
     leave(e);
-    for (int i = 0; i < SS_STREAMS; ++i) {
+    for (int i = 0; i < SS_TOTAL_STREAMS; ++i) {
+        if (!ss_enabled(e, i)) continue;
         SntText t;
         snt_str(line(e, i, &t), "the guard is off: nothing more is sent, every packet is ignored, the outputs at rest");
         emit(e, i, &t, at, 1);
@@ -693,31 +941,37 @@ void ss_off(SsEngine *e)
 
 void ss_close_all(SsEngine *e)
 {
-    for (int i = 0; i < SS_STREAMS; ++i)
-        if (e->ch[i].open && e->ch[i].ever_sent) close_port(e, i);
+    for (int i = 0; i < SS_TOTAL_STREAMS; ++i)
+        if (ss_enabled(e, i) && e->ch[i].open && e->ch[i].ever_sent) close_port(e, i);
 }
 
 void ss_status(const SsEngine *e, int i, char *out, uint32_t size)
 {
     SntText t;
     snt_start(&t, out, size);
-    if (i < 0 || i >= SS_STREAMS) return;
+    if (!ss_enabled(e, i)) return;
     const SsChannel *ch = &e->ch[i];
     const PasStream *s = cstream_of(e, i);
-    snt_str(&t, e->off ? "off (the guard)" : !ch->open ? "no port" : !ch->up ? "no service" : !ch->found ? "no sensor yet"
+    snt_str(&t, e->off ? "off (the guard)" : !ss_can_open(e, i) ? "failed (extra stream)" :
+              !ch->open ? "no port" : !ch->up ? "no service" : !ch->found ? "no sensor yet"
                                                                                                : pas_state_name(s->state));
     if (ch->why && s->state == PAS_OFF) {
         snt_str(&t, " (");
         snt_str(&t, ch->why);
         snt_str(&t, ")");
     }
-    snt_str(&t, i == SS_LIGHT && ch->on_change ? ", on change" : ", ");
-    if (!(i == SS_LIGHT && ch->on_change)) {
+    snt_str(&t, ch->on_change ? ", on change" : ", ");
+    if (!ch->on_change) {
         snt_milli(&t, sfx_milli(ch->rate_bits));
         snt_str(&t, " Hz asked");
     }
     if (ch->hub_rate_milli) snt_km(&t, " hub Hz", ch->hub_rate_milli);
     if (i == SS_ACCEL && e->cfg.accel_sample_time) snt_kx(&t, "qtimer", e->last_accel_ticks);
+    if (i == SS_AMD) {
+        snt_ks(&t, "motion", e->amd_state < 0 ? "unknown" : e->amd_state ? "moving" : "stationary");
+        snt_kd(&t, "wakes", e->amd_wakes);
+    }
+    if (i == SS_GYRO && e->gyro_logged) snt_str(&t, ", burst logged");
     snt_kd(&t, "sessions", s->sessions);
     snt_kd(&t, "requests", ch->requests);
     snt_kd(&t, "answers", ch->responses);

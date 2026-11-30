@@ -304,6 +304,36 @@ static void keyboard()
   CHECK(u.tickMs(un) == 0);
 }
 
+// PianoSensors' AMD motion wake ("piano-policy-motion-wake", Engine::motionWake; PianoSensors arms and rate-limits the stream):
+// a user-active request with the display off and the cover detached, none with the display on, its state unknown, or the cover
+// attached; decisions only (piano-policy=1): nothing.
+static void motion()
+{
+  Engine e(actLid());
+  Inputs in = base();
+  in.screen = Screen::off;
+  in.attached = false;
+  Actions out;
+  const char *why = "";
+  CHECK(e.motionWake(in, out, &why) && str(out) == "user");
+  in.screen = Screen::on;
+  Actions on;
+  CHECK(!e.motionWake(in, on, &why) && on.n == 0);
+  in.screen = Screen::unknown;
+  Actions dark;
+  CHECK(!e.motionWake(in, dark, &why) && dark.n == 0);
+  in.screen = Screen::off;
+  in.attached = true;
+  Actions attached;
+  CHECK(!e.motionWake(in, attached, &why) && attached.n == 0);
+  Config quiet = actLid();
+  quiet.act = false;
+  Engine q(quiet);
+  in.attached = false;
+  Actions quietOut;
+  CHECK(!q.motionWake(in, quietOut, &why) && quietOut.n == 0);
+}
+
 // NativeGopDisplay's messages (docs/policy.md 5.6): with them the display is an event and nothing ticks for the keyboard; without
 // them (an older KC: no piano-display-power-messages, no message seen) the 5 s tick of before; piano-policy-display-tick=1 forces it.
 static void displayEventsTick()
@@ -1181,6 +1211,7 @@ int main()
   noSleep();
   lidOff();
   keyboard();
+  motion();
   displayEventsTick();
   profile();
   lpmOnly();

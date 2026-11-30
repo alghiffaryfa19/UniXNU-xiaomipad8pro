@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
-/* Level 4 of PianoSensors (docs/drivers/sensors.md section 5c): the two streams macOS's consumers need, each on a QMI client of its own
+/* Level 4 of PianoSensors (docs/drivers/sensors.md section 5c): the streams macOS's consumers need, each on a QMI client of its own
  * (its own QRTR port: libssc and Android's sensors HAL keep one client per sensor) of the hub's sensor client service 400:
  *
  *   light  the default "ambient_light" sensor on change (request 514, no payload; 513 at its lowest advertised rate if its attributes
@@ -10,9 +10,15 @@
  *   accel  the default "accel" sensor streaming at 10 Hz (request 513 {sample_rate}), wanted while the rotation agent reads the edge,
  *          the display is on and the keyboard cover is detached. Each sample (event 1025, data[0..2] = m/s^2) goes through
  *          ps_accel_sample (SensorsFixed's axis map, SensorsOrient's state machine) into the output edge (ps_edge_of).
- *   Both are switched off with message 10 (disable, no payload). The stream's request goes to its sensor's SUID (the level-3 list,
- *   SensorsClient.h, found it); every request goes out only with the guard's token (SensorsGuard.h's sg_may_request) and every
- *   outcome is told to it (a response, a refusal, a missing response, an error event).
+ *   amd    the default "amd" sensor on change (request 514, no payload; the absolute motion detector's stationary/moving states,
+ *          event 1025 data[0] = 0 stationary, nonzero moving), only behind the engine's amd flag (piano-sensors-amd=1) and wanted
+ *          while the display is known off and the cover detached, the system awake: each moving edge, at most one per
+ *          SS_AMD_WAKE_MS, goes to ops->motion (PianoPolicy's user-active request; the display wake).
+ *   Optional mag, proximity and gyro-log channels use the same lifecycle and separate telemetry (sensors.md section 5d); the gyro
+ *          one (behind gyro_log, piano-sensors-gyro-log=1) keeps no stream: it takes one burst of SS_GYRO_LOG_SAMPLES samples,
+ *          logs them, and turns off ("burst logged") for the rest of the boot.
+ *   All use message 10 to disable. Each stream's request goes to its own default SUID from the level-3 list. The consumer streams
+ *   take guard tokens and report their outcomes. Extras observe guard admission and pace requests locally.
  *
  * The off/on rules are AutoStream.h's (Ubuntu v1.1.1's fix as a rule): one request outstanding per client, no nested close, the first
  * event kept also before the enable's answer, a re-arm when it never comes, a disable first when the hub's state is unknown. The
@@ -20,7 +26,7 @@
  * Stream on/off and its failures are logged through a limiter per stream (a burst of 8 lines, then one per 30 s, the lines left out
  * counted in the next one); the counters in ss_status are always complete.
  *
- * Teardown: a condition that goes away (display, lid, cover, consumer) disables the stream; a system sleep (ss_sleep) disables both
+ * Teardown: a condition that goes away (display, lid, cover, consumer) disables the stream; a system sleep (ss_sleep) disables all
  * and, for a stream that is not off within the glue's wait, ss_force_off closes its port (the hub forgets a client whose port is gone:
  * QRTR DEL_CLIENT); the guard's strike (ss_off) sends nothing more: the outputs go to rest (the edge "none", the light's consumer told
  * to leave automatic mode once), every later packet is ignored, and the ports that carried a stream are closed when the glue says the
@@ -31,16 +37,19 @@
 #include <stdint.h>
 #include "SensorsSsc.h"
 #include "SensorsClient.h"
+#include "SensorsExtra.h"
 #include "SensorsPolicy.h"
 #include "AutoLight.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-enum {SS_LIGHT = 0, SS_ACCEL = 1, SS_STREAMS = 2};
+enum {SS_LIGHT = 0, SS_ACCEL = 1, SS_AMD = 2, SS_STREAMS = 3, SS_GYRO = SS_STREAMS, SS_MAG = 4, SS_PROX = 5, SS_TOTAL_STREAMS = 6};
 enum {SS_OUT_LUX = 1, SS_OUT_TARGET = 2, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8};
 #define SS_ACCEL_HZ 10u                  /* the rotation's rate (sensors.md 5a.5): the lowest that still turns within a second */
 #define SS_LUX_MS 250u                   /* the lux output moves at most this often between targets */
+#define SS_AMD_WAKE_MS 3000u             /* at most one motion wake per 3 s (the hold-off of a bouncing AMD) */
+#define SS_GYRO_LOG_SAMPLES 10u          /* the gyro log's one burst, then the stream goes off for the boot */
 #define SS_LOG_BURST 8u
 #define SS_LOG_REFILL_MS 30000u
 
@@ -71,12 +80,19 @@ typedef struct {
     void (*leave)(void *context);
     /* Close the stream's port (the glue's piano_qrtr_close: DEL_CLIENT); a later ss_port_opened gives it a new one. */
     void (*close_port)(void *context, int stream);
+    /* Read-only guard admission for extra traffic. These requests have their own pacing and failure budget. */
+    int (*may_extra)(void *context);
+    /* An AMD moving state while armed (display off, cover detached, awake), rate-limited: PianoPolicy's user-active request. */
+    void (*motion)(void *context);
 } SsOps;
 
 typedef struct {
     uint32_t accel_hz;                   /* SS_ACCEL_HZ (piano-sensors-accel-hz) */
     uint32_t accel_batch_ms;             /* 0: no batching (as libssc); else the hub may hold samples this long */
     int accel_sample_time;               /* 1: use SSC sample time for orientation dwell, 0: use receive time */
+    int extra;                           /* 1: mag and proximity telemetry, 0 by default */
+    int amd;                             /* 1: the AMD stream exists (piano-sensors-amd=1), 0 by default */
+    int gyro_log;                        /* 1: the gyro log's one burst (piano-sensors-gyro-log=1), 0 by default */
     SfxAxes axes;                        /* PS_ACCEL_AXES (piano-sensors-axes) */
     PasConfig stream;                    /* AutoStream's defaults */
 } SsConfig;
@@ -103,7 +119,7 @@ typedef struct {
     uint32_t generation;
     int found;                           /* the level-3 list has its default sensor */
     SscSuid suid;
-    int on_change;                       /* light: 514 (1) or 513 at rate_bits (0) */
+    int on_change;                       /* 514 (1) or 513 at rate_bits (0) */
     uint32_t rate_bits;                  /* 513's sample_rate (float bits) */
     uint16_t next_txn, txn;              /* the transaction of the request out */
     int has_client;
@@ -123,14 +139,32 @@ typedef struct {
 } SsChannel;
 
 typedef struct {
+    PasStream stream;
+    SxSample sample;                     /* timestamp 0 before this session's first sample */
+    uint64_t last_ticks;                  /* most recent accepted SSC timestamp in this session */
+    uint64_t request_at;                 /* extra requests are paced independently of light and accel */
+    unsigned failures;                   /* boot-latched budget, across ports and sessions */
+    int close_pending;                   /* a refused disable left a subscription possibly active */
+    int32_t heading_mdeg;
+} SsExtra;
+
+typedef struct {
     const SsOps *ops;
     SsConfig cfg;
     PalLight light;                      /* the light's stream, policy and smoothing (AutoLight.h) */
     PasStream accel;                     /* the accelerometer's stream (AutoStream.h) */
+    PasStream amd;                       /* the AMD stream (AutoStream.h) */
     SnoState orient;
     uint64_t last_accel_ticks;           /* SSC timestamp of the last orientation input, or 0 before the first */
-    SsChannel ch[SS_STREAMS];
+    SsChannel ch[SS_TOTAL_STREAMS];
+    SxConfig extra_config;
+    SsExtra extra[SS_TOTAL_STREAMS - SS_STREAMS];
     SsConditions cond;
+    int amd_state;                       /* the AMD's last state, -1 none yet: 0 stationary, 1 moving */
+    uint64_t amd_wake_at;                /* the last motion wake (SS_AMD_WAKE_MS between them), 0 none */
+    unsigned amd_wakes;                  /* motion wakes handed to ops->motion */
+    int gyro_logged;                     /* the gyro log's burst is done: its stream stays off for the boot */
+    int gyro_first_logged;               /* its first sample line went out */
     int asleep;                          /* ss_sleep: a system sleep is under way */
     int off;                             /* ss_off: the guard struck (for the rest of the boot) */
     int left;                            /* ops->leave was called */
@@ -141,6 +175,12 @@ typedef struct {
 } SsEngine;
 
 void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config);
+int ss_enabled(const SsEngine *e, int stream);
+int ss_can_open(const SsEngine *e, int stream);
+/* Last sample of an acknowledged extra session, or null. Includes unreliable status. */
+const SsExtra *ss_extra_sample(const SsEngine *e, int stream);
+/* Sleep acknowledgement depends on the base streams. Close remaining extras at the same boundary. */
+void ss_force_extra_off(SsEngine *e);
 /* The glue opened (or reopened) the stream's port. The stream starts afresh once the port sees the service. */
 void ss_port_opened(SsEngine *e, int stream);
 /* The port's view of service 400 (piano_qrtr_server): a new generation starts the stream over (the hub forgot it). */
@@ -157,6 +197,11 @@ void ss_conditions(SsEngine *e, const SsConditions *c);
 int ss_accel_wanted(const SsConditions *c);
 /* The actual condition holding acquisition, or null when wanted. Sleep/guard are applied separately. */
 const char *ss_accel_blocker(const SsConditions *c);
+/* The AMD gate: the display known off and the cover detached (the wake's own rules, so an armed AMD cannot wake a lit display).
+ * Sleep/guard are applied separately. */
+int ss_amd_wanted(const SsConditions *c);
+/* The actual condition holding the AMD stream, or null when wanted. */
+const char *ss_amd_blocker(const SsConditions *c);
 /* A system sleep begins (1: every stream is disabled) or ended (0). */
 void ss_sleep(SsEngine *e, int asleep);
 /* One QMI message the stream's port received. */

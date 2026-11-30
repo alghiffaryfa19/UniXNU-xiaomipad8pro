@@ -18,13 +18,13 @@
 extern "C" {
 #endif
 
-enum {SC_REGISTRY = 0, SC_ACCEL = 1, SC_GYRO = 2, SC_MAG = 3, SC_LIGHT = 4, SC_PROX = 5, SC_TYPES = 6};
+enum {SC_REGISTRY = 0, SC_ACCEL = 1, SC_GYRO = 2, SC_MAG = 3, SC_LIGHT = 4, SC_PROX = 5, SC_AMD = 6, SC_TYPES = 7};
 enum {SC_LOOKUP_TODO = 0, SC_LOOKUP_SENT = 1, SC_LOOKUP_ANSWERED = 2};
 enum {SC_ATTR_NONE = 0, SC_ATTR_TODO = 1, SC_ATTR_SENT = 2, SC_ATTR_READ = 3, SC_ATTR_GAVE_UP = 4};
 #define SC_RESPONSE_MS 2000u
 #define SC_ATTR_MS 5000u
 #define SC_ATTR_TRIES 3u
-extern const char *const sc_type_name[SC_TYPES];   /* the data types: registry, accel, gyro, mag, ambient_light, proximity */
+extern const char *const sc_type_name[SC_TYPES];   /* the data types: registry, accel, gyro, mag, ambient_light, proximity, amd */
 
 typedef struct {
     void *context;

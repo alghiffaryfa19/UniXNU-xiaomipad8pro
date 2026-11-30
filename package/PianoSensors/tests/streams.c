@@ -11,6 +11,9 @@
 //   light     the first sample at once, smoothing, the hysteresis, lux rate limited, darkness; 20 display off/on cycles resume at the
 //             room's level (Ubuntu v1.1.1), the first event before the answer, re-arm, a streaming light sensor at its lowest rate
 //   accel     10 Hz while the cover is detached and the display on; the four edges, flat; cover, display and sleep teardown
+//   amd       piano-sensors-amd=1: the on-change enable (514) with the display known off and the cover detached, one motion wake
+//             per moving edge, the 3 s hold-off, the display-on/cover-attached gates, the SUID absent, amd=0 inert
+//   gyro      piano-sensors-gyro-log=1: one burst at the lowest advertised rate, then "burst logged" and no stream for the boot
 //   guard     no token no request, refusals, missing answers and error events told to the guard; a strike: nothing more, outputs at rest
 //   sleep     disables before the sleep; a hub that does not answer: the port closed, a fresh client after the wake
 //   service   a new generation and a new default sensor start over; the level-3 list feeding the streams end to end
@@ -28,21 +31,26 @@ static void wr64(uint8_t *p, uint64_t v) {wr32(p, (uint32_t)v); wr32(p + 4, (uin
 
 static const SscSuid kLight = {0x1111222233334444ull, 0x5555666677778888ull};
 static const SscSuid kAccel = {0x0123456789abcdefull, 0xfedcba9876543210ull};
+static const SscSuid kAmd = {61, 62}, kGyro = {71, 72};
+static const SscSuid kMag = {31, 32}, kProx = {41, 42};
 
 // ---------------------------------------------------------------- the harness: the engine's ops
 static SsEngine eng;
 static uint64_t clock_ms;
 static int allow = 1;
-static uint32_t tokens_taken, results_ok, results_bad, publishes, leaves, closes[SS_STREAMS], trace_lines;
+static uint32_t tokens_taken, results_ok, results_bad, publishes, leaves, closes[SS_TOTAL_STREAMS], trace_lines, motions;
+static int allow_extra;
 static int verbose;
 static char last_trace[256];
+static char accel_first_sample[256], accel_request[256];
+static unsigned accel_first_samples, accel_requests_logged;
 static SsOutputs out;
 static int edges[64];
 static unsigned edge_count;
 
 static uint64_t op_now(void *c) {(void)c; return clock_ms;}
 static int hub_take(int stream, const uint8_t *data, uint32_t length);
-static int port_refuse[SS_STREAMS];
+static int port_refuse[SS_TOTAL_STREAMS];
 static int op_send(void *c, int stream, const uint8_t *data, uint32_t length)
 {
     (void)c;
@@ -50,12 +58,21 @@ static int op_send(void *c, int stream, const uint8_t *data, uint32_t length)
     return hub_take(stream, data, length);
 }
 static int op_may(void *c) {(void)c; if (allow) tokens_taken++; return allow;}
+static int op_may_extra(void *c) {(void)c; return allow_extra;}
 static void op_result(void *c, int ok) {(void)c; if (ok) results_ok++; else results_bad++;}
 static void op_trace(void *c, const char *line)
 {
     (void)c;
     trace_lines++;
     snprintf(last_trace, sizeof last_trace, "%s", line);
+    if (!strncmp(line, "accel: first sample:", sizeof "accel: first sample:" - 1)) {
+        ++accel_first_samples;
+        snprintf(accel_first_sample, sizeof accel_first_sample, "%s", line);
+    }
+    if (!strncmp(line, "accel:", sizeof "accel:" - 1) && strstr(line, " request:")) {
+        ++accel_requests_logged;
+        snprintf(accel_request, sizeof accel_request, "%s", line);
+    }
     if (verbose) printf("  [%6llu] %s\n", (unsigned long long)clock_ms, line);
 }
 static void op_publish(void *c, const SsOutputs *o)
@@ -68,7 +85,8 @@ static void op_publish(void *c, const SsOutputs *o)
 }
 static void op_leave(void *c) {(void)c; leaves++;}
 static void op_close(void *c, int stream) {(void)c; closes[stream]++;}
-static const SsOps kOps = {NULL, op_now, op_send, op_may, op_result, op_trace, op_publish, op_leave, op_close};
+static void op_motion(void *c) {(void)c; motions++;}
+static const SsOps kOps = {NULL, op_now, op_send, op_may, op_result, op_trace, op_publish, op_leave, op_close, op_may_extra, op_motion};
 
 // ---------------------------------------------------------------- the simulated hub
 typedef struct {
@@ -84,11 +102,12 @@ typedef struct {
     uint64_t client;
     SscSuid suid;
 } HubPort;
-static HubPort hub[SS_STREAMS];
+static HubPort hub[SS_TOTAL_STREAMS];
 static float hub_lux = 300.0f;
+static float amd_state;                 // the hub's amd reports this state: 0 stationary, nonzero moving
 static float pose[3] = {9.81f, 0.0f, 0.0f};
-static uint8_t last_req[SS_STREAMS][256];
-static uint32_t last_req_length[SS_STREAMS];
+static uint8_t last_req[SS_TOTAL_STREAMS][256];
+static uint32_t last_req_length[SS_TOTAL_STREAMS];
 
 typedef struct {
     uint16_t txn;
@@ -97,6 +116,7 @@ typedef struct {
     int has_payload, has_batching;
     uint32_t rate_bits;
     uint64_t batch_us;
+    char lookup_type[32];
 } Req;
 
 // The request as the hub reads it: QMI 0x20 {TLV 0x01 u16 n + sns_client_request_msg}, no jumbo TLV 0x10; the message's four fields.
@@ -154,7 +174,18 @@ static Req parse_req(const uint8_t *data, uint32_t length)
                     CHECK(spb_next(&q, &field, &wire) == 1 && field == 1 && !spb_varint_value(&q, wire, &r.batch_us));
                 } else if (field == 2) {   // payload: sns_std_sensor_config {sample_rate} (or a SUID request's, on the list port)
                     r.has_payload = 1;
-                    if (spb_next(&q, &field, &wire) == 1 && field == 1 && wire == SPB_I32) CHECK(!spb_fixed32_value(&q, wire, &r.rate_bits));
+                    if (spb_next(&q, &field, &wire) == 1 && field == 1) {
+                        if (wire == SPB_I32) CHECK(!spb_fixed32_value(&q, wire, &r.rate_bits));
+                        if (r.msg_id == SSC_MSG_SUID_REQ) {
+                            CHECK(!spb_bytes_value(&q, wire, &pb, &pn) && pn < sizeof r.lookup_type);
+                            memcpy(r.lookup_type, pb, pn);
+                            for (unsigned expected = 2; expected <= 3; ++expected) {
+                                CHECK(spb_next(&q, &field, &wire) == 1 && field == expected);
+                                CHECK(!spb_varint_value(&q, wire, &v) && v == 1);
+                            }
+                            CHECK(spb_next(&q, &field, &wire) == 0);
+                        }
+                    }
                 }
             }
             seen |= 8;
@@ -162,7 +193,7 @@ static Req parse_req(const uint8_t *data, uint32_t length)
             CHECK(!"an unknown field in the request");
         }
     }
-    CHECK(seen == 15 && r.processor == SSC_PROC_APSS && r.delivery == SSC_DELIVERY_WAKEUP);   // every required field
+    CHECK(seen == 15 && r.processor == SSC_PROC_APSS);   // every required field
     return r;
 }
 
@@ -173,6 +204,7 @@ static int hub_take(int stream, const uint8_t *data, uint32_t length)
     memcpy(last_req[stream], data, length);
     last_req_length[stream] = length;
     const Req r = parse_req(data, length);
+    CHECK(r.delivery == (stream < SS_STREAMS ? SSC_DELIVERY_WAKEUP : SSC_DELIVERY_NO_WAKEUP));
     CHECK(ssc_suid_equal(&r.suid, stream == SS_LIGHT ? &kLight : &kAccel) || ssc_suid_equal(&r.suid, &h->suid));
     h->requests++;
     if (h->pending) h->overlapped++;                       // a second request before the first's answer: AutoStream forbids it
@@ -209,10 +241,10 @@ static void respond(int stream, uint16_t txn, int ok)
 
 // A report 0x21 {TLV 0x01 client id, TLV 0x02 u16 n + sns_client_event_msg {suid, events {msg_id, timestamp, payload}...}}.
 typedef struct {uint32_t msg_id; uint8_t payload[96]; uint32_t length;} HubEvent;
-static void report_timed(int stream, const SscSuid *suid, const HubEvent *events, unsigned count, const uint64_t *times,
-                         uint64_t ticks_per_unit)
+static uint32_t build_report(uint8_t ind[800], uint64_t client, const SscSuid *suid, const HubEvent *events, unsigned count,
+                             const uint64_t *times, uint64_t ticks_per_unit)
 {
-    uint8_t body[700], ind[800];
+    uint8_t body[700];
     SpbOut o;
     spb_out(&o, body, sizeof body);
     uint32_t mark = spb_open(&o, 1);
@@ -233,10 +265,18 @@ static void report_timed(int stream, const SscSuid *suid, const HubEvent *events
     const uint32_t tlvs = 11 + 5 + b;
     ind[n++] = SSC_QMI_INDICATION; ind[n++] = 0; ind[n++] = 0; ind[n++] = 0x21; ind[n++] = 0;
     ind[n++] = (uint8_t)tlvs; ind[n++] = (uint8_t)(tlvs >> 8);
-    ind[n++] = 0x01; ind[n++] = 8; ind[n++] = 0; wr64(ind + n, hub[stream].client); n += 8;
+    ind[n++] = 0x01; ind[n++] = 8; ind[n++] = 0; wr64(ind + n, client); n += 8;
     ind[n++] = 0x02; wr16(ind + n, b + 2); n += 2; wr16(ind + n, b); n += 2;
     memcpy(ind + n, body, b);
     n += b;
+    return n;
+}
+
+static void report_timed(int stream, const SscSuid *suid, const HubEvent *events, unsigned count, const uint64_t *times,
+                         uint64_t ticks_per_unit)
+{
+    uint8_t ind[800];
+    const uint32_t n = build_report(ind, hub[stream].client, suid, events, count, times, ticks_per_unit);
     deliver(stream, ind, n);
 }
 
@@ -303,11 +343,14 @@ static void hub_sample(int stream)
     if (stream == SS_LIGHT) {
         const float v[2] = {hub_lux, hub_lux * 3.0f};       // lux and the raw count, as the ALS drivers send them
         ev = sensor_event(v, 2, 3, h->packed);
+    } else if (stream == SS_AMD) {
+        const float v[1] = {amd_state};                     // sns_amd's state: 0 stationary, 1 moving
+        ev = sensor_event(v, 1, 3, h->packed);
     } else {
         ev = sensor_event(pose, 3, 3, h->packed);
     }
     h->samples++;
-    report(stream, stream == SS_LIGHT ? &kLight : &kAccel, &ev, 1);
+    report(stream, stream == SS_LIGHT ? &kLight : stream == SS_AMD ? &kAmd : &kAccel, &ev, 1);
 }
 
 static void hub_step(void)
@@ -393,15 +436,17 @@ static void test_accel_gate_contract(void)
 static void fresh(const SsConfig *cfg)
 {
     memset(hub, 0, sizeof hub);
-    for (int i = 0; i < SS_STREAMS; ++i) hub[i].client = 0x7700 + (uint64_t)i;
-    allow = 1;
+    for (int i = 0; i < SS_TOTAL_STREAMS; ++i) hub[i].client = 0x7700 + (uint64_t)i;
+    allow = allow_extra = 1;
     memset(port_refuse, 0, sizeof port_refuse);
-    tokens_taken = results_ok = results_bad = publishes = leaves = trace_lines = 0;
+    tokens_taken = results_ok = results_bad = publishes = leaves = trace_lines = motions = 0;
+    accel_first_samples = accel_requests_logged = 0;
     memset(closes, 0, sizeof closes);
     memset(last_req_length, 0, sizeof last_req_length);
     memset(&out, 0, sizeof out);
     edge_count = 0;
     hub_lux = 300.0f;
+    amd_state = 0.0f;
     pose[0] = 9.81f; pose[1] = 0; pose[2] = 0;
     clock_ms = 1000;
     ss_init(&eng, &kOps, cfg);
@@ -857,6 +902,62 @@ static void test_accel_wake_sample_time(void)
     printf("PASS accel wake sample time: quick and full sleep, QTimer jump/reset, fresh dwell, same pose after cover bounce\n");
 }
 
+static void test_accel_ten_sleep_cycles(void)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    cfg.accel_sample_time = 1;
+    fresh(&cfg);
+    bring_up(0);
+    conditions(0, 1, 1, 1, 0);
+    const HubEvent portrait = sensor_event((float[]){0, 9.81f, 0}, 3, 3, 1);
+    uint64_t first_ms = 1000;
+    for (unsigned session = 1; session <= 11; ++session) {
+        run(40);
+        CHECK(eng.accel.sessions == session && hub[SS_ACCEL].enables == session);
+        CHECK(accel_requests_logged == 2 * session - 1);
+        char marker[112];
+        snprintf(marker, sizeof marker, "action=enable msg=513 session=%u ", session);
+        CHECK(strstr(accel_request, marker));
+
+        // The QTimer values are independent of the simulated AP receive clock.
+        const uint64_t sample_ms[] = {first_ms, first_ms + 100, first_ms + 200, first_ms + 249, first_ms + 250};
+        for (unsigned i = 0; i < sizeof sample_ms / sizeof sample_ms[0]; ++i) {
+            report_at(SS_ACCEL, &kAccel, &portrait, 1, &sample_ms[i]);
+            CHECK(out.edge == (i == 4 ? PS_EDGE_LEFT : PS_EDGE_NONE));
+        }
+        CHECK(accel_first_samples == session);
+        snprintf(marker, sizeof marker, "session=%u event=1025 qtimer=0x%llx", session, (unsigned long long)(first_ms * 19200));
+        CHECK(strstr(accel_first_sample, marker));
+        char status[320];
+        ss_status(&eng, SS_ACCEL, status, sizeof status);
+        snprintf(marker, sizeof marker, "qtimer=0x%llx sessions=%u ", (unsigned long long)(sample_ms[4] * 19200), session);
+        CHECK(strstr(status, marker));
+        if (session == 11) break;
+
+        const uint64_t seq = out.seq;
+        ss_sleep(&eng, 1);
+        CHECK(out.edge == PS_EDGE_NONE && out.seq == seq + 1);
+        snprintf(marker, sizeof marker, "accel: edge none seq=%llu", (unsigned long long)out.seq);
+        CHECK(strstr(last_trace, marker));
+        report_at(SS_ACCEL, &kAccel, &portrait, 1, &sample_ms[4]);
+        CHECK(out.edge == PS_EDGE_NONE && eng.ch[SS_ACCEL].dropped == session);
+        run(40);
+        CHECK(ss_idle(&eng) && !hub[SS_ACCEL].enabled && hub[SS_ACCEL].disables == session);
+        CHECK(accel_requests_logged == 2 * session);
+        snprintf(marker, sizeof marker, "action=disable msg=10 session=%u ", session);
+        CHECK(strstr(accel_request, marker));
+
+        first_ms = session % 3 == 1 ? sample_ms[4] + 100 : session % 3 == 2 ? sample_ms[4] + 4000000 : 40;
+        ss_sleep(&eng, 0);
+        CHECK(out.edge == PS_EDGE_NONE && eng.last_accel_ticks == 0);
+    }
+    CHECK(out.seq == 21 && clean() == 0 && results_bad == 0 && closes[SS_ACCEL] == 0);
+    CHECK(eng.ch[SS_ACCEL].requests == 21 && eng.ch[SS_ACCEL].responses == 21 && eng.ch[SS_ACCEL].samples == 55);
+    CHECK(eng.ch[SS_ACCEL].log.budget_ms < SS_LOG_REFILL_MS);
+    puts("PASS ten sleep cycles: each request and first QTimer logged, fresh edge after continuity, jumps and resets");
+}
+
 // ---------------------------------------------------------------- guard and strikes
 static void test_accel_cover_acquisition(void)
 {
@@ -1104,6 +1205,7 @@ static void list_serve(void)
         sc_tick(&list);
         if (list_sent == before) {clock_ms += 250; continue;}
         const Req q = parse_req(list_req, list_req_length);
+        CHECK(q.delivery == SSC_DELIVERY_WAKEUP);
         uint8_t resp[32];
         uint32_t n = 0;
         resp[n++] = SSC_QMI_RESPONSE; resp[n++] = (uint8_t)q.txn; resp[n++] = (uint8_t)(q.txn >> 8); resp[n++] = 0x20; resp[n++] = 0;
@@ -1114,10 +1216,14 @@ static void list_serve(void)
         SpbOut o;
         spb_out(&o, p, sizeof p);
         if (q.msg_id == SSC_MSG_SUID_REQ) {
-            // which type: the request's payload names it (as SensorsClient.c asks: registry, accel, gyro, mag, ambient_light, proximity)
-            const char *type = sc_type_name[list.pending_type >= 0 ? list.pending_type : 0];
+            // which type: the request's payload names it (as SensorsClient.c asks: registry, accel, gyro, mag, ambient_light,
+            // proximity, amd)
+            const char *type = q.lookup_type;
+            CHECK(ssc_suid_equal(&q.suid, &ssc_suid_lookup) && !strcmp(type, sc_type_name[list.pending_type]));
             spb_put_string(&o, 1, type);
-            const SscSuid *s = !strcmp(type, "accel") ? &kAccel : !strcmp(type, "ambient_light") ? &kLight : NULL;
+            const SscSuid *s = !strcmp(type, "accel") ? &kAccel : !strcmp(type, "ambient_light") ? &kLight
+                             : !strcmp(type, "gyro") ? &kGyro : !strcmp(type, "amd") ? &kAmd
+                             : !strcmp(type, "mag") ? &kMag : !strcmp(type, "proximity") ? &kProx : NULL;
             if (s) {
                 const uint32_t m = spb_open(&o, 2);
                 spb_put_fixed64(&o, 1, s->low);
@@ -1126,11 +1232,11 @@ static void list_serve(void)
             }
             list_report(&ssc_suid_lookup, SSC_MSG_SUID_EVENT, p, spb_done(&o));
         } else {
-            const int accel = ssc_suid_equal(&q.suid, &kAccel);
+            const int streaming = ssc_suid_equal(&q.suid, &kAccel) || ssc_suid_equal(&q.suid, &kMag) || ssc_suid_equal(&q.suid, &kGyro);
             uint32_t a = spb_open(&o, 1);                 // stream type: 0 streaming, 1 on change (sfixed64)
             spb_put_varint(&o, 1, SSC_ATTR_STREAM_TYPE);
             uint32_t v = spb_open(&o, 2), one = spb_open(&o, 1);
-            spb_put_fixed64(&o, 4, accel ? 0 : 1);
+            spb_put_fixed64(&o, 4, streaming ? SSC_STREAM_STREAMING : SSC_STREAM_ON_CHANGE);
             spb_close(&o, one);
             spb_close(&o, v);
             spb_close(&o, a);
@@ -1224,6 +1330,370 @@ static void test_service(void)
            "unavailable one, junk\n");
 }
 
+static HubEvent proximity_event(unsigned near, uint32_t adc, unsigned status)
+{
+    HubEvent ev = {SSC_MSG_PROXIMITY_EVENT, {0}, 0};
+    SpbOut o;
+    spb_out(&o, ev.payload, sizeof ev.payload);
+    spb_put_varint(&o, 1, near);
+    spb_put_varint(&o, 2, adc);
+    spb_put_varint(&o, 3, status);
+    ev.length = spb_done(&o);
+    return ev;
+}
+
+static void extra_open(int stream, const SscSuid *suid, uint32_t generation)
+{
+    hub[stream].suid = *suid;
+    ss_port_opened(&eng, stream);
+    ss_service(&eng, stream, 1, generation);
+}
+
+static void test_extra_streams(void)
+{
+    const float field[] = {-30.0f, 30.0f, -50.0f};
+    const HubEvent magnetic = sensor_event(field, 3, SX_HIGH, 1), near = proximity_event(1, 933, SX_HIGH);
+    static const ScOps lops = {NULL, list_now, list_send, list_may, list_result, list_trace, list_changed};
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    CHECK(cfg.extra == 0);
+    for (int opt = 0; opt <= 2; ++opt) {
+        cfg.extra = opt;
+        fresh(&cfg);
+        sc_init(&list, &lops);
+        sc_service(&list, 1, 1);
+        list_serve();
+        CHECK(sc_settled(&list) && ssc_suid_equal(&list.sensor[SC_MAG].suid, &kMag) &&
+              ssc_suid_equal(&list.sensor[SC_PROX].suid, &kProx));
+        CHECK(list.sensor[SC_MAG].attr == SC_ATTR_READ && list.sensor[SC_PROX].attr == SC_ATTR_READ);
+
+        extra_open(SS_MAG, &kMag, 1);
+        extra_open(SS_PROX, &kProx, 1);
+        bring_up(0);
+        conditions(1, 1, 1, 1, 0);
+        ss_from_list(&eng, &list);
+        if (opt == 1) {
+            // A default alias must never put an optional subscription on the ALS SUID.
+            list.sensor[SC_MAG].suid = kLight;
+            ss_from_list(&eng, &list);
+            CHECK(!eng.ch[SS_MAG].found && eng.ch[SS_PROX].found);
+            list.sensor[SC_MAG].suid = kMag;
+            ss_from_list(&eng, &list);
+        }
+        allow_extra = 0;
+        run(600);
+        CHECK(hub[SS_MAG].requests == 0 && hub[SS_PROX].requests == 0 && tokens_taken == 2 && results_ok == 2);
+        CHECK(out.lux == 300 && out.target == 370 && out.edge == PS_EDGE_TOP);
+        allow_extra = 1;
+        ss_tick(&eng);
+        if (opt != 1) {
+            report(SS_MAG, &kMag, &magnetic, 1);
+            report(SS_PROX, &kProx, &near, 1);
+            CHECK(!ss_enabled(&eng, SS_MAG) && !ss_enabled(&eng, SS_PROX));
+            CHECK(!eng.ch[SS_MAG].open && !eng.ch[SS_PROX].open && !eng.ch[SS_MAG].reports && !eng.ch[SS_PROX].reports);
+            CHECK(!ss_extra_sample(&eng, SS_MAG) && !ss_extra_sample(&eng, SS_PROX));
+            CHECK(!hub[SS_MAG].requests && !hub[SS_PROX].requests);
+            continue;
+        }
+        const SsOutputs base = out;
+        const Req mag = parse_req(last_req[SS_MAG], last_req_length[SS_MAG]);
+        const Req prox = parse_req(last_req[SS_PROX], last_req_length[SS_PROX]);
+        CHECK(mag.msg_id == SSC_MSG_SENSOR_CONFIG && mag.rate_bits == fb(12.5f) && ssc_suid_equal(&mag.suid, &kMag));
+        CHECK(prox.msg_id == SSC_MSG_ON_CHANGE_CONFIG && !prox.has_payload && ssc_suid_equal(&prox.suid, &kProx));
+        CHECK(!mag.has_batching && !prox.has_batching);
+
+        report(SS_MAG, &kMag, &magnetic, 1);       // the first indication can lead the response
+        report(SS_PROX, &kProx, &near, 1);
+        CHECK(!ss_extra_sample(&eng, SS_MAG) && !ss_extra_sample(&eng, SS_PROX));
+        hub[SS_MAG].pending = hub[SS_PROX].pending = 0;
+        respond(SS_MAG, mag.txn, 1);
+        respond(SS_PROX, prox.txn, 1);
+        const SsExtra *m = ss_extra_sample(&eng, SS_MAG), *p = ss_extra_sample(&eng, SS_PROX);
+        CHECK(m && m->sample.status == SX_HIGH && m->sample.usable && m->sample.q16[0] == -30 * 65536 &&
+              m->sample.q16[2] == -50 * 65536 && m->heading_mdeg == 45000);
+        CHECK(p && p->sample.status == SX_HIGH && p->sample.near && p->sample.raw_adc == 933);
+
+        // Truncation at every QMI byte and malformed protobuf within a complete QMI frame.
+        for (int i = SS_MAG; i <= SS_PROX; ++i) {
+            const SscSuid *suid = i == SS_MAG ? &kMag : &kProx;
+            const HubEvent good = i == SS_MAG ? magnetic : near;
+            const uint64_t times[] = {clock_ms + 1, clock_ms + 2}, no_time[] = {0};
+            uint8_t frame[800];
+            uint32_t n = build_report(frame, hub[i].client, suid, &good, 1, times, 19200);
+            const uint32_t bad = eng.ch[i].malformed, samples_before = eng.ch[i].samples;
+            for (uint32_t cut = 0; cut < n; ++cut) deliver(i, frame, cut);
+            CHECK(eng.ch[i].malformed == bad + n);
+            // Keep the QMI lengths consistent while cutting the final protobuf event short.
+            const uint32_t event_tlv = SSC_QMI_HEADER + 11;   // after the client-ID TLV
+            const uint32_t protobuf = event_tlv + 5;
+            wr16(frame + 5, n - 1 - SSC_QMI_HEADER);
+            wr16(frame + event_tlv + 1, n - 1 - event_tlv - 3);
+            wr16(frame + event_tlv + 3, n - 1 - protobuf);
+            deliver(i, frame, n - 1);
+            HubEvent batch[] = {good, good};
+            batch[1].payload[batch[1].length++] = 0x80;     // unterminated tag in the payload
+            report_at(i, suid, batch, 2, times);
+            report_at(i, suid, &good, 1, no_time);
+            CHECK(eng.ch[i].malformed == bad + n + 3 && eng.ch[i].samples == samples_before);
+            n = build_report(frame, hub[i].client + 1, suid, &good, 1, times, 19200);
+            deliver(i, frame, n);
+            report_at(i, &kLight, &good, 1, times);
+            report(i, suid, &good, 1);                     // same timestamp or older
+            CHECK(eng.ch[i].unexpected == 2 && eng.ch[i].dropped == 1 && eng.ch[i].samples == samples_before);
+            HubEvent calibration = {SSC_MSG_CAL_EVENT, {0xff}, 1};
+            report_at(i, suid, &calibration, 1, times);    // coefficients have no publication path
+            CHECK(eng.ch[i].other == 1 && eng.ch[i].samples == samples_before);
+        }
+
+        for (unsigned status = SX_UNRELIABLE; status <= SX_HIGH; ++status) {
+            ++clock_ms;
+            const HubEvent mag_status = sensor_event(field, 3, (int)status, 0);
+            const HubEvent far = proximity_event(0, UINT32_MAX, status);
+            report(SS_MAG, &kMag, &mag_status, 1);
+            report(SS_PROX, &kProx, &far, 1);
+            m = ss_extra_sample(&eng, SS_MAG); p = ss_extra_sample(&eng, SS_PROX);
+            CHECK(m && m->sample.status == status && m->sample.usable == (status != 0) &&
+                  m->heading_mdeg == (status ? 45000 : -1));
+            CHECK(p && p->sample.status == status && p->sample.usable == (status != 0) && !p->sample.near &&
+                  p->sample.raw_adc == UINT32_MAX);
+        }
+        CHECK(eng.ch[SS_MAG].unreliable == 1 && eng.ch[SS_PROX].unreliable == 1);
+
+        ss_service(&eng, SS_PROX, 1, 2);
+        CHECK(!ss_extra_sample(&eng, SS_PROX) && ss_extra_sample(&eng, SS_MAG));
+        clock_ms += 250;
+        ss_tick(&eng);
+        CHECK(hub[SS_PROX].enables == 2);
+        hub[SS_PROX].pending = 0;
+        respond(SS_PROX, hub[SS_PROX].txn, 1);
+        const HubEvent error = error_event(1);
+        report(SS_MAG, &kMag, &error, 1);
+        CHECK(!ss_extra_sample(&eng, SS_MAG) && !results_bad && results_ok == 2 && tokens_taken == 2 && !leaves);
+        CHECK(out.seq == base.seq && out.edge == base.edge && out.lux == base.lux && out.target == base.target);
+
+        // Repeated extra transport failures retire only that channel, even after an earlier success.
+        port_refuse[SS_MAG] = 1;
+        run(2500);
+        CHECK(closes[SS_MAG] == 1 && !ss_can_open(&eng, SS_MAG) && ss_can_open(&eng, SS_PROX));
+        CHECK(!results_bad && tokens_taken == 2 && out.seq == base.seq && !leaves);
+
+        ss_sleep(&eng, 1);
+        CHECK(!ss_extra_sample(&eng, SS_PROX));
+        hub[SS_PROX].mute = 1;
+        run(100);
+        CHECK(ss_idle(&eng) && !closes[SS_PROX]);          // an unresponsive extra cannot hold the base sleep acknowledgement
+        ss_force_extra_off(&eng);
+        CHECK(closes[SS_PROX] == 1 && !closes[SS_LIGHT] && !closes[SS_ACCEL]);
+
+        // A replacement SUID negotiates from the new attributes and starts a new timestamp session.
+        const SscSuid replacement = {51, 52};
+        list.sensor[SC_PROX].suid = replacement;
+        list.sensor[SC_PROX].attrs.stream_type = SSC_STREAM_STREAMING;
+        ss_from_list(&eng, &list);
+        ss_sleep(&eng, 0);
+        hub[SS_PROX].mute = 0;
+        extra_open(SS_PROX, &replacement, 3);
+        clock_ms += 250;
+        ss_tick(&eng);
+        const Req recurrent = parse_req(last_req[SS_PROX], last_req_length[SS_PROX]);
+        CHECK(recurrent.msg_id == SSC_MSG_SENSOR_CONFIG && recurrent.rate_bits == fb(12.5f) &&
+              ssc_suid_equal(&recurrent.suid, &replacement));
+        hub[SS_PROX].pending = 0;
+        respond(SS_PROX, recurrent.txn, 1);
+        report(SS_PROX, &replacement, &near, 1);
+        CHECK(!ss_extra_sample(&eng, SS_PROX));            // event 769 belongs to the on-change mode
+        HubEvent reading = near;
+        reading.msg_id = SSC_MSG_PROXIMITY_RECURRENT;
+        const uint64_t first[] = {1};
+        report_at(SS_PROX, &replacement, &reading, 1, first);
+        CHECK(ss_extra_sample(&eng, SS_PROX) && ss_extra_sample(&eng, SS_PROX)->sample.timestamp == 19200);
+        ss_off(&eng);
+        CHECK(!ss_extra_sample(&eng, SS_PROX));
+    }
+    printf("PASS extra streams: SUID discovery, opt-in, strict reports, status, independent failures and sleep\n");
+}
+
+// ---------------------------------------------------------------- amd (raise to wake) and the gyro log
+static void amd_bring_up(void)
+{
+    hub[SS_AMD].suid = kAmd;
+    ss_port_opened(&eng, SS_AMD);
+    ss_service(&eng, SS_AMD, 1, 1);
+    ss_sensor(&eng, SS_AMD, 1, &kAmd, SSC_STREAM_ON_CHANGE, 0);
+    run(100);                                              // the hub answers the 514 and reports its state (stationary)
+}
+
+static void test_amd_gate_contract(void)
+{
+    SsConditions c = {0, 0, 0, -1, 0, 0};
+    CHECK(ss_amd_wanted(&c) && !ss_amd_blocker(&c));
+    c.display = 1;
+    CHECK(!ss_amd_wanted(&c) && !strcmp(ss_amd_blocker(&c), "display not off"));
+    c.display = -1;                                        // unknown: never armed (no wake on a guess)
+    CHECK(!ss_amd_wanted(&c));
+    c.display = 0;
+    c.attached = 1;
+    CHECK(!ss_amd_wanted(&c) && !strcmp(ss_amd_blocker(&c), "cover attached"));
+    CHECK(!ss_amd_wanted(NULL));
+}
+
+static void test_amd(void)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    CHECK(cfg.amd == 0 && cfg.gyro_log == 0);
+    test_amd_gate_contract();
+
+    // the SUID absent (amd=1): no request is made on its port, the rest of the stack unchanged
+    cfg.amd = 1;
+    fresh(&cfg);
+    bring_up(0);
+    conditions(0, 0, 0, -1, 0);
+    hub[SS_AMD].suid = kAmd;
+    ss_port_opened(&eng, SS_AMD);
+    ss_service(&eng, SS_AMD, 1, 1);
+    ss_sensor(&eng, SS_AMD, 0, NULL, -1, 0);               // the list: no amd sensor
+    run(5000);
+    CHECK(hub[SS_AMD].requests == 0 && !eng.ch[SS_AMD].found && motions == 0 && out.seq == 0);
+    CHECK(hub[SS_LIGHT].enables == 0 && hub[SS_ACCEL].requests == 0);   // the other streams still off (no consumers)
+
+    // armed (the display known off, the cover detached): the enable is 514 on change, wakeup delivery; a moving edge wakes
+    fresh(&cfg);
+    bring_up(0);
+    conditions(0, 0, 0, -1, 0);
+    amd_bring_up();
+    CHECK(hub[SS_AMD].enables == 1 && hub[SS_AMD].disables == 0 && motions == 0);
+    hub_sample(SS_AMD);                                    // the on-change sensor reports its state: stationary
+    CHECK(motions == 0 && eng.amd_state == 0 && eng.amd_wakes == 0);
+    amd_state = 1.0f;
+    hub_sample(SS_AMD);                                    // lifted: moving
+    CHECK(motions == 1 && eng.amd_wakes == 1);
+    hub_sample(SS_AMD);                                    // still moving (a repeated state): no new edge, no wake
+    CHECK(motions == 1);
+    amd_state = 0.0f;
+    hub_sample(SS_AMD);
+    CHECK(motions == 1 && eng.amd_state == 0);
+    run(SS_AMD_WAKE_MS - 500);                             // inside the hold-off
+    amd_state = 1.0f;
+    hub_sample(SS_AMD);
+    CHECK(motions == 1);                                   // rate-limited
+    run(600);                                              // past 3 s since the wake
+    hub_sample(SS_AMD);                                    // the same moving state: still no new edge
+    CHECK(motions == 1 && eng.amd_state == 1);
+    amd_state = 0.0f;
+    hub_sample(SS_AMD);
+    amd_state = 1.0f;
+    hub_sample(SS_AMD);                                    // a fresh moving edge: wakes
+    CHECK(motions == 2 && eng.amd_wakes == 2);
+    char line[320];
+    ss_status(&eng, SS_AMD, line, sizeof line);
+    CHECK(strstr(line, "motion=moving") && strstr(line, "wakes=2") && strstr(line, "on change"));
+
+    // the display comes on: the stream is disabled, a late moving report wakes nobody; the cover attached: not armed at all
+    conditions(0, 0, 1, -1, 0);
+    run(100);
+    CHECK(hub[SS_AMD].disables == 1 && !eng.amd.want);
+    hub_sample(SS_AMD);
+    CHECK(motions == 2);
+    conditions(0, 0, 0, -1, 1);
+    run(100);
+    CHECK(!eng.amd.want && eng.ch[SS_AMD].why && !strcmp(eng.ch[SS_AMD].why, "cover attached"));
+    hub_sample(SS_AMD);
+    CHECK(motions == 2);
+    conditions(0, 0, 0, -1, 0);                            // detached again: fresh enable
+    amd_state = 0.0f;
+    run(3000);                                             // the hold-off from the last wake is over
+    CHECK(eng.amd.want && hub[SS_AMD].enables == 2);
+    amd_state = 1.0f;
+    hub_sample(SS_AMD);
+    CHECK(motions == 3);
+
+    // a system sleep holds it; the guard's strike ends it (nothing more sent, no wake)
+    amd_state = 0.0f;
+    ss_sleep(&eng, 1);
+    CHECK(!eng.amd.want);
+    run(100);                                              // the disable goes out
+    CHECK(hub[SS_AMD].disables == 2);
+    ss_sleep(&eng, 0);
+    CHECK(eng.amd.want);
+    run(100);                                              // the fresh enable; the hub reports stationary
+    ss_off(&eng);
+    hub_sample(SS_AMD);                                    // ignored after the strike
+    CHECK(motions == 3 && hub[SS_AMD].disables == 2);
+    CHECK(clean() == 0 && results_bad == 0);
+
+    // amd=0 (every argument at its default): the port is refused, no request is ever made, no wake, byte-identical (the bytes
+    // suite's light/accel vectors cover the wire unchanged)
+    cfg.amd = 0;
+    fresh(&cfg);
+    bring_up(0);
+    conditions(0, 0, 0, -1, 0);
+    ss_port_opened(&eng, SS_AMD);
+    ss_service(&eng, SS_AMD, 1, 1);
+    ss_sensor(&eng, SS_AMD, 1, &kAmd, SSC_STREAM_ON_CHANGE, 0);
+    run(5000);
+    CHECK(!ss_enabled(&eng, SS_AMD) && !eng.ch[SS_AMD].open && hub[SS_AMD].requests == 0 && motions == 0 && ss_idle(&eng));
+    printf("PASS amd: 514 on change armed with the display off and the cover detached, one wake per moving edge (3 s hold-off), "
+           "the gates, sleep, the guard, absent SUID and amd=0 inert\n");
+}
+
+static void test_gyro_log(void)
+{
+    // piano-sensors-gyro-log=1: the list's gyro at its lowest advertised rate, one burst of SS_GYRO_LOG_SAMPLES samples, the first
+    // sample and the burst logged, then "burst logged": no stream kept for the rest of the boot
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    cfg.gyro_log = 1;
+    fresh(&cfg);
+    static const ScOps lops = {NULL, list_now, list_send, list_may, list_result, list_trace, list_changed};
+    sc_init(&list, &lops);
+    sc_service(&list, 1, 1);
+    list_serve();
+    CHECK(sc_settled(&list) && list.sensor[SC_GYRO].found == 1 && list.sensor[SC_GYRO].attrs.stream_type == SSC_STREAM_STREAMING);
+    hub[SS_GYRO].suid = kGyro;
+    ss_port_opened(&eng, SS_GYRO);
+    ss_service(&eng, SS_GYRO, 1, 1);
+    conditions(1, 0, 1, 1, 0);
+    bring_up(0);
+    ss_from_list(&eng, &list);
+    run(100);
+    CHECK(eng.ch[SS_GYRO].found && eng.ch[SS_GYRO].rate_bits == fb(12.5f));
+    const Req gyro_req = parse_req(last_req[SS_GYRO], last_req_length[SS_GYRO]);
+    CHECK(gyro_req.msg_id == SSC_MSG_SENSOR_CONFIG && gyro_req.rate_bits == fb(12.5f) && gyro_req.delivery == SSC_DELIVERY_NO_WAKEUP &&
+          ssc_suid_equal(&gyro_req.suid, &kGyro) && !gyro_req.has_batching);
+    hub[SS_GYRO].pending = 0;
+    respond(SS_GYRO, gyro_req.txn, 1);
+    const float spin[] = {0.5f, -0.25f, 1.0f};
+    const HubEvent reading = sensor_event(spin, 3, SX_HIGH, 1);
+    for (unsigned k = 0; k < SS_GYRO_LOG_SAMPLES; ++k) {
+        clock_ms += 80;
+        report(SS_GYRO, &kGyro, &reading, 1);
+    }
+    CHECK(eng.gyro_logged == 1 && eng.gyro_first_logged == 1 && motions == 0);
+    CHECK(strstr(last_trace, "burst logged (10 samples)"));
+    run(200);
+    hub[SS_GYRO].pending = 0;
+    respond(SS_GYRO, hub[SS_GYRO].txn, 1);                 // the burst's disable (extras answer their own)
+    CHECK(hub[SS_GYRO].disables == 1);
+    report(SS_GYRO, &kGyro, &reading, 1);                  // a late sample: kept off, nothing re-enabled
+    run(5000);
+    CHECK(hub[SS_GYRO].requests == 2 && eng.gyro_logged == 1 && !ss_extra_sample(&eng, SS_GYRO));
+    char line[320];
+    ss_status(&eng, SS_GYRO, line, sizeof line);
+    CHECK(strstr(line, "burst logged"));
+    // gyro_log=0 (the default): inert
+    cfg.gyro_log = 0;
+    fresh(&cfg);
+    conditions(1, 0, 1, 1, 0);
+    ss_port_opened(&eng, SS_GYRO);
+    ss_service(&eng, SS_GYRO, 1, 1);
+    run(5000);
+    CHECK(!ss_enabled(&eng, SS_GYRO) && !eng.ch[SS_GYRO].open && hub[SS_GYRO].requests == 0);
+    CHECK(clean() == 0 && results_bad == 0);
+    printf("PASS gyro log: one burst of %u samples at the lowest rate, the first sample and the burst logged, the stream off for "
+           "the boot, gyro_log=0 inert\n", (unsigned)SS_GYRO_LOG_SAMPLES);
+}
+
 // ---------------------------------------------------------------- the log's limiter
 static void test_log(void)
 {
@@ -1268,10 +1738,14 @@ int main(int argc, char **argv)
     test_accel_sample_time(1);
     test_accel_tick_boundaries();
     test_accel_wake_sample_time();
+    test_accel_ten_sleep_cycles();
     test_accel_cover_acquisition();
+    test_amd();
+    test_gyro_log();
     test_guard();
     test_sleep();
     test_service();
+    test_extra_streams();
     test_log();
     printf("PASS PianoSensors stream tests: %u checks\n", checks);
     return 0;
