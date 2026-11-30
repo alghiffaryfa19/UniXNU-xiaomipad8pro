@@ -53,7 +53,7 @@ SRC+=("$B/PianoA830.cpp" "$B/PianoA830Board.cpp" "$B/PianoA830Survey.cpp" "$D/to
 [ -f "$O/gen/PianoA830Firmware.c" ] && SRC+=("$O/gen/PianoA830Firmware.c")
 rm -rf "$O/obj"
 python3 "$D/tooling/k27/build-native-kext.py" PianoA830 "${SRC[@]}" -I "$A" -I "$A/platform/sm8750" -I "$K/ArmSmmu4K" -I "$K/AdrenoPM4" \
-  -I "$B" -I "$O/gen" -I "$GFX" -D ADRENO830_MACOS --obj "${K27_OBJ:-k27-native-obj}" --out "$O/obj"
+  -I "$B" -I "$O/gen" -I "$GFX" -I "$D/package/include" -D ADRENO830_MACOS --obj "${K27_OBJ:-k27-native-obj}" --out "$O/obj"
 rm -f "$O"/*.o
 python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O"
 python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "${K27_KERNEL:-$K27/out/k27/kernel-k27-0059-native.macho}"

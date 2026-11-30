@@ -852,22 +852,27 @@ int main()
         checks+=16;
     }
 
-    /* The temporary GX vote through a DRV-2 model (force-off step 6). */
+    /* The temporary GX vote through a DRV-2 model (force-off step 6): the model completes like the hardware (GH6 a) —
+     * the trigger arms a TCS whose IRQ_STATUS bit sets (and IRQ_CLEAR clears), which is the completion the poll waits for. */
     {
         static std::map<uint32_t,uint32_t> drv2;
         static std::vector<std::pair<uint32_t,uint32_t>> sent;
-        drv2.clear();sent.clear();
+        static unsigned irqPending;
+        drv2.clear();sent.clear();irqPending=0;
         drv2[0x00]=3u<<16;drv2[0x0c]=(3u<<12)|(16u<<27);
         Sm8750RpmhIo io{nullptr,
             [](void *,uint32_t offset)->uint32_t {
                 const uint32_t tcs=offset>=0xd00?(offset-0xd00)%0x2a0:0;
+                if(offset==0xd04)return irqPending;                                                        /* IRQ_STATUS */
                 if(offset>=0xd00+0x2a0*0 && offset<0xd00+0x2a0*3 && offset>=0xd00+0x28 && tcs==0x28)return 1;   /* STATUS idle */
                 if(offset>=0xd00 && tcs>=0x40 && (tcs-0x40)%24==0 && tcs<0x40+24*16)return 0x00010100;      /* CMD_STATUS */
                 return drv2.count(offset)?drv2[offset]:0;},
             [](void *,uint32_t offset,uint32_t value) {
-                drv2[offset]=value;
                 const uint32_t tcs=offset>=0xd00?(offset-0xd00)%0x2a0:0;
-                if(offset>=0xd00 && tcs>=0x34 && (tcs-0x34)%24==8 && tcs<0x34+24*16)sent.push_back({drv2[offset-4],value});},
+                if(offset==0xd08){irqPending&=~value;return;}                                              /* IRQ_CLEAR */
+                drv2[offset]=value;
+                if(offset>=0xd00 && tcs>=0x34 && (tcs-0x34)%24==8 && tcs<0x34+24*16)sent.push_back({drv2[offset-4],value});
+                if(offset>=0xd00 && tcs==0x24 && (value&0x01010000u)==0x01010000u)irqPending|=1u<<(offset-0xd00)/0x2a0;},
             [](void *,unsigned) {}};
         static Sm8750RpmhResources res;
         res=Sm8750RpmhResources{};

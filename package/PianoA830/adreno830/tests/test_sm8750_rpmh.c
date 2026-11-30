@@ -288,6 +288,7 @@ typedef struct {
     unsigned pending;
     uint64_t now, triggered_at, touch_release_at;
     uint32_t irq_poke;                      /* another IRQ_ENABLE bit set while a TCS runs */
+    unsigned irq_armed;                     /* the rule's side (GH6 a): the running TCS's IRQ_ENABLE bit is armed, not masked */
     unsigned reads, writes, nsent, nlog;
     Sent sent[32];
     struct {
@@ -334,7 +335,7 @@ static void rsc_write(void *context, uint32_t reg, uint32_t value)
         if (reg != b + m->control || !(value & Sm8750RpmhAmcTrigger))
             continue;
         CHECK(s < Sm8750RpmhActiveTcs && value == (Sm8750RpmhAmcEnable | Sm8750RpmhAmcTrigger));
-        CHECK(!(m->regs[Sm8750RpmhTcsBase / 4] & (1u << s)));      /* its IRQ is masked while it runs */
+        CHECK(!!(m->regs[Sm8750RpmhTcsBase / 4] & (1u << s)) == m->irq_armed);   /* its IRQ is armed for the poll (masked: old rule) */
         CHECK(m->nsent < 32);
         m->triggered = 1;
         Sent *t = &m->sent[m->nsent++];
@@ -414,7 +415,16 @@ static Rsc *rsc_new(unsigned major, unsigned ncmd)
     m->complete_ms = 1;
     m->pending = ~0u;
     m->lost_value = ~0u;
+    Sm8750RpmhSetIrqOnly(1);                                /* every model starts on the default rule */
+    m->irq_armed = 1;
     return m;
+}
+
+/* The completion rule's A/B (GH6 a): the test-side mirror keeps the model's trigger-time check honest. */
+static void set_irq_only(Rsc *m, unsigned irq_only)
+{
+    Sm8750RpmhSetIrqOnly(irq_only);
+    m->irq_armed = irq_only;
 }
 
 static uint32_t reg_of(const Rsc *m, uint32_t reg)
@@ -830,12 +840,15 @@ static void test_encoding(void)
     CHECK(Sm8750RpmhHostCn0Request(&res, NULL) == Sm8750RpmhArgument);
 }
 
-/* The PKX110-tested sequence of SOC Rpmh.h, for 2 commands on TCS 0. */
-static void test_tcs_sequence(unsigned major)
+/* The PKX110-tested sequence of SOC Rpmh.h, for 2 commands on TCS 0, under both completion rules:
+ * irq_only 1 arms the TCS's IRQ and completes on its IRQ_STATUS bit (the default, GH6 a); 0 masks
+ * it and completes on STATUS plus every CMD_STATUS (the A/B's old side). */
+static void test_tcs_sequence(unsigned major, unsigned irq_only)
 {
     Rsc *m = rsc_new(major, 16);
     Sm8750RpmhIo io = rsc_io(m);
     Sm8750RpmhResult r;
+    set_irq_only(m, irq_only);
     const Sm8750RpmhCmd cmds[2] = {{0x30010, 3}, {0x30000, 4}};
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhOk);
     CHECK(r.tcs == 0 && r.status == 1 && r.command[0] == 0x10100 && r.command[1] == 0x10100 && r.busy == 0);
@@ -845,7 +858,7 @@ static void test_tcs_sequence(unsigned major)
     const struct {
         uint32_t reg, value;
     } want[] = {
-        {0xd00, 0x86},
+        {0xd00, irq_only ? 0x87 : 0x86},
         {c0, 0x10108}, {c0 + 4, 0x30010}, {c0 + 8, 3},
         {c1, 0x10108}, {c1 + 4, 0x30000}, {c1 + 8, 4},
         {b + m->wait, 3}, {b + m->enable, 3},
@@ -985,7 +998,8 @@ static void test_tcs_lost_write(void)
     m->ignored = 0;
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhOk && r.tcs == 0);  /* cleaned TCS is reused */
 
-    m->ignored = 0xd00;                                     /* IRQ_ENABLE mask does not stick: nothing else is written */
+    m->regs[0xd00 / 4] = 0x86;                              /* the TCS's IRQ was off: arming it does not stick either */
+    m->ignored = 0xd00;                                     /* IRQ_ENABLE arm does not stick: nothing else is written */
     m->nlog = 0;
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhIoError && r.step == Sm8750RpmhStepIrqMask);
     CHECK(m->nlog == 1 && m->nsent == 1);
@@ -1005,7 +1019,8 @@ static void test_tcs_cleanup(void)
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhIoError && r.tcs == 0 && m->nsent == 1);
     CHECK(r.step == Sm8750RpmhStepCleanup && r.status == 1 && r.command[1] == 0x10100);
     CHECK(r.reg == tcs(0) + m->control && r.value == 0x01010000 && r.expect == 0x10000);
-    CHECK(reg_of(m, 0xd00) == 0x86 && (reg_of(m, 0xd04) & 1) && Sm8750RpmhDrv2Owner() == 0);
+    /* The cleanup died before the IRQ step: the TCS's armed bit stays enabled and its completion bit pending. */
+    CHECK(reg_of(m, 0xd00) == 0x87 && (reg_of(m, 0xd04) & 1) && Sm8750RpmhDrv2Owner() == 0);
     m->lost_after_trigger = 0;
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhOk && r.tcs == 1 && r.busy == 1);
     free(m);
@@ -1032,11 +1047,13 @@ static void test_tcs_cleanup(void)
 
     m = rsc_new(3, 16);
     io = rsc_io(m);
+    m->regs[0xd00 / 4] = 0x86;                              /* the TCS's IRQ was off before the request */
     m->lost_after_trigger = 0xd00;                          /* the IRQ_ENABLE bit cannot be put back */
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhIoError && r.step == Sm8750RpmhStepCleanup);
-    CHECK(r.reg == 0xd00 && r.value == 0x86 && r.expect == 0x87 && r.tcs == 0);
+    CHECK(r.reg == 0xd00 && r.value == 0x87 && r.expect == 0x86 && r.tcs == 0);
     CHECK(!reg_of(m, tcs(0) + m->control) && !reg_of(m, tcs(0) + m->enable) && !(reg_of(m, 0xd04) & 1));
     m->lost_after_trigger = 0;                              /* the TCS itself is idle again; its IRQ stays off */
+    m->regs[0xd00 / 4] = 0x86;
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhOk && r.tcs == 0 && r.irq_enable == 0x86);
     CHECK(reg_of(m, 0xd00) == 0x86);
     free(m);
@@ -1054,7 +1071,9 @@ static void test_tcs_cleanup(void)
     free(m);
 }
 
-/* Both completion conditions count: every CMD_STATUS completed and the TCS idle again. */
+/* CMD_STATUS saying completed is not completion (GH6 a): every command reads 0x10100 from 1 ms on,
+ * but the TCS's own IRQ_STATUS bit only sets with the idle STATUS at 5 ms — and that bit is what
+ * ends the poll. The A/B's old rule would have ended it at 1 ms; test_tcs_timeout(0) covers that. */
 static void test_tcs_status_lag(void)
 {
     Rsc *m = rsc_new(3, 16);
@@ -1067,32 +1086,75 @@ static void test_tcs_status_lag(void)
     free(m);
 }
 
-static void test_tcs_timeout(void)
+/* The poll runs out: the TCS stays retained (its registers the evidence) and is never used again.
+ * Both completion rules (GH6 a): irq_only 1 leaves the TCS's IRQ armed and carries the last poll's
+ * IRQ_STATUS and CMD_STATUS in the result (the timeout log's values); 0 is the old poll, where a
+ * divergent CMD_STATUS still refuses the transaction. */
+static void test_tcs_timeout(unsigned irq_only)
 {
     Rsc *m = rsc_new(3, 16);
     Sm8750RpmhIo io = rsc_io(m);
     Sm8750RpmhResult r;
+    set_irq_only(m, irq_only);
     const Sm8750RpmhCmd ddr[3] = {{0x50008, 0x642c50b1}, {0x50004, 0x22160858}, {0x50000, 0x60000000}};
     m->complete_ms = -1;
     CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhTimeout);
     CHECK(r.tcs == 0 && r.polls == 2000 && r.step == Sm8750RpmhStepPoll && m->now == 2000000);
-    CHECK(r.status == 0 && r.command[0] == 0 && Sm8750RpmhDrv2Owner() == 0);
-    /* Retained as evidence and never reused: still triggered, commands enabled, IRQ masked. */
+    CHECK(r.status == 0 && r.command[0] == 0 && r.irq_status == 0 && Sm8750RpmhDrv2Owner() == 0);
+    /* Retained as evidence and never reused: still triggered, commands enabled, the IRQ as the rule left it. */
     CHECK(reg_of(m, tcs(0) + m->control) == 0x01010000 && reg_of(m, tcs(0) + m->enable) == 7);
-    CHECK(reg_of(m, tcs(0) + m->wait) == 5 && reg_of(m, 0xd00) == 0x86);
+    CHECK(reg_of(m, tcs(0) + m->wait) == 5 && reg_of(m, 0xd00) == (irq_only ? 0x87 : 0x86));
     m->complete_ms = 3;
     CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhOk && r.tcs == 1 && r.busy == 1 && r.polls == 3);
-    CHECK(reg_of(m, 0xd00) == 0x86 && reg_of(m, tcs(0) + m->control) == 0x01010000);
+    CHECK(reg_of(m, 0xd00) == (irq_only ? 0x87 : 0x86) && reg_of(m, tcs(0) + m->control) == 0x01010000);
 
-    m->partial = 1;                                         /* STATUS idle but one command not completed */
-    CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhTimeout && r.tcs == 1);
-    CHECK(r.status == 1 && r.command[0] == 0x10100 && r.command[2] == 0x100);
-    m->partial = 0;
-    m->garbage = 1;                                         /* all-ones reads are not a completion */
-    CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhTimeout && r.tcs == 2);
-    CHECK(r.command[0] == 0xffffffffu);
-    m->garbage = 0;
-    CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhBusy && r.busy == 7);
+    if (irq_only) {
+        /* A divergent CMD_STATUS no longer holds the transaction: the TCS's own IRQ_STATUS bit
+         * completes it, and the statuses it disagreed with are only evidence. */
+        m->partial = 1;                                     /* the last command never passes issued */
+        CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhOk && r.tcs == 1 && r.polls == 3 && (r.irq_status & 2));
+        CHECK(r.status == 1 && r.command[2] == 0x100);
+        m->partial = 0;
+        m->garbage = 1;                                     /* all-ones CMD_STATUS reads: still just evidence */
+        CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhOk && r.tcs == 1 && r.polls == 3);
+        CHECK(r.command[0] == 0xffffffffu && (r.irq_status & 2));
+        m->garbage = 0;
+    } else {
+        m->partial = 1;                                     /* STATUS idle but one command not completed */
+        CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhTimeout && r.tcs == 1);
+        CHECK(r.status == 1 && r.command[0] == 0x10100 && r.command[2] == 0x100);
+        m->partial = 0;
+        m->garbage = 1;                                     /* all-ones reads are not a completion */
+        CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhTimeout && r.tcs == 2);
+        CHECK(r.command[0] == 0xffffffffu);
+        m->garbage = 0;
+        CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhBusy && r.busy == 7);
+    }
+    free(m);
+}
+
+/* The rule itself (GH6 a): with the TCS's IRQ bit armed, a CMD_STATUS that read completed long
+ * before (status_lag_ms past the whole poll) never completes a request — the poll runs out with
+ * the stale word recorded, the TCS retained; the same request completes when the IRQ bit sets. */
+static void test_tcs_irq_rule(void)
+{
+    Rsc *m = rsc_new(3, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhResult r;
+    set_irq_only(m, 1);
+    const Sm8750RpmhCmd cn0 = {0x5000c, 0x60000001};
+    m->complete_ms = 1;
+    m->status_lag_ms = 100000;                              /* commands done at 1 ms, IRQ/STATUS only after 100 s */
+    CHECK(Sm8750RpmhWriteActive(&io, &cn0, 1, 1, &r) == Sm8750RpmhTimeout);
+    CHECK(r.tcs == 0 && r.polls == 2000 && r.step == Sm8750RpmhStepPoll);
+    CHECK(r.command[0] == 0x10100 && r.irq_status == 0);    /* stale completed CMD_STATUS, IRQ clear: not completion */
+    CHECK(reg_of(m, 0xd00) == 0x87 && Sm8750RpmhDrv2Owner() == 0);   /* retained with its IRQ armed */
+    /* The same request through the next TCS completes as soon as the IRQ bit sets, garbage CMD_STATUS or not. */
+    m->status_lag_ms = 0;
+    m->idle_at = 0;                                         /* the timed-out TCS's pending completion is gone */
+    m->garbage = 1;
+    CHECK(Sm8750RpmhWriteActive(&io, &cn0, 1, 1, &r) == Sm8750RpmhOk && r.tcs == 1 && r.polls == 1);
+    CHECK(r.command[0] == 0xffffffffu && (r.irq_status & 2) && !reg_of(m, tcs(1) + m->control));
     free(m);
 }
 
@@ -1466,8 +1528,9 @@ int main(void)
     test_resources();
     test_levels();
     test_encoding();
-    test_tcs_sequence(2);
-    test_tcs_sequence(3);
+    test_tcs_sequence(2, 1);
+    test_tcs_sequence(3, 1);
+    test_tcs_sequence(3, 0);
     test_tcs_read(2);
     test_tcs_read(3);
     test_tcs_busy();
@@ -1475,7 +1538,9 @@ int main(void)
     test_tcs_lost_write();
     test_tcs_cleanup();
     test_tcs_status_lag();
-    test_tcs_timeout();
+    test_tcs_timeout(1);
+    test_tcs_timeout(0);
+    test_tcs_irq_rule();
     test_tcs_wide();
     test_tcs_irq_bits();
     test_lock();

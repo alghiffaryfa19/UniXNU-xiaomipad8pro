@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // One VRM transaction on the application processor's RSC (apps DRV-2) for a camera rail: an idle ACTIVE TCS (2, 1, then 0), its
 // commands (message id "write, response required", address, data), WAIT_FOR_CMPL and CMD_ENABLE for them, its IRQ enable bit, the
-// trigger, completion polled every 1 ms for at most 100 ms (the TCS's IRQ status bit, or every command's CMD_STATUS completed), then
+// trigger, completion polled every 1 ms for at most 100 ms: only the TCS's own IRQ_STATUS bit decides it (PianoRpmhIrqOnly.h, the
+// Linux rpmh-rsc rule; piano-rpmh-irq-only=0, read once at start, keeps the old OR with every command's CMD_STATUS completed), then
 // the TCS reclaimed. A TCS that did not complete is left as it is and never used again. The caller holds the DRV-2 lock (PianoA830's
 // sm8750_rpmh_drv2_owner) around it, as every other user does.
 // package/PianoBluetooth/BtRpmh.h of this repository (UPSTREAM has its sha256) with the namespace and the command type changed
@@ -13,6 +14,7 @@
 #include <stdint.h>
 #include "CmdDb.h"
 #include "CameraPower.h"
+#include "PianoRpmhIrqOnly.h"
 
 namespace pianocamera {
 
@@ -32,12 +34,14 @@ struct RscIo {
 struct Rsc {
   RscLayout layout{};
   bool stuck[3] = {false, false, false};
+  uint32_t irqOnly = 1;   // piano-rpmh-irq-only (PianoRpmhIrqOnly.h), read once at start: 0 keeps the old completion rule
 };
 
 struct VrmResult {
   int tcs = -1;
   bool done = false;
   unsigned waited = 0;
+  uint32_t irq = 0;   // the IRQ_STATUS word at the last poll (the timeout log's irq_status)
   uint32_t status[3] = {0, 0, 0};
 };
 
@@ -92,7 +96,8 @@ inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned cou
       res.status[c] = io.rd(io.ctx, at + l.cmdStride * c + l.cmdData + 4);
       all &= res.status[c];
     }
-    res.done = (io.rd(io.ctx, l.irqStatus) & bit) || all == kCmdCompleted;
+    res.irq = io.rd(io.ctx, l.irqStatus) & bit;
+    res.done = pianoRpmhDone(rsc.irqOnly, res.irq, all, kCmdCompleted);
     if (res.done || res.waited >= kTcsPollMs) break;
     io.sleepMs(io.ctx, 1);
   }

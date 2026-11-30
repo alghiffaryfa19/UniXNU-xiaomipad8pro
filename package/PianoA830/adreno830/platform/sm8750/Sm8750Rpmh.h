@@ -250,17 +250,22 @@ int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *
  *     or 2; anything else is refused. NTCS [17:12] and NCMD [31:27] in 3..16, n <= NCMD;
  *  3. the first of TCS 0..2 with CONTROL, CMD_ENABLE and WAIT_FOR_CMPL 0, its IRQ_STATUS bit 0
  *     and STATUS 1;
- *  4. clear its IRQ_ENABLE bit; per command MSGID 0x10108, ADDR, DATA; WAIT_FOR_CMPL =
- *     wait_mask; CMD_ENABLE = (1<<n)-1; CONTROL 0x10000, then trigger with 0x01010000. Every
- *     write except the trigger must read back within 100 x 1 us;
- *  5. every 1 ms, at most 2000 times: STATUS 1 and every CMD_STATUS has 0x10100 (and is not
- *     0xffffffff);
+ *  4. arm its IRQ_ENABLE bit (the completion source, step 5); per command MSGID 0x10108, ADDR,
+ *     DATA; WAIT_FOR_CMPL = wait_mask; CMD_ENABLE = (1<<n)-1; CONTROL 0x10000, then trigger with
+ *     0x01010000. Every write except the trigger must read back within 100 x 1 us;
+ *  5. every 1 ms, at most 2000 times: the TCS's own IRQ_STATUS bit (the Linux rpmh-rsc rule,
+ *     GH6 a; CMD_STATUS never decides it);
  *  6. CONTROL 0x10000 then 0, CMD_ENABLE 0, WAIT_FOR_CMPL 0, IRQ_CLEAR the TCS bit, put back
  *     the TCS's original IRQ_ENABLE bit keeping the others as read now.
- * A TCS that timed out is left triggered with its IRQ masked: it is never idle again, so it is
- * not reused, and its registers stay as evidence. A TCS that failed before the trigger is
- * cleaned as in step 6. Commands are checked first: 4-byte aligned address of slave 3, 4 or 5;
- * ARC data <= 0xff, VRM data < 0x2000, BCM data with bits 31 and 28 clear. */
+ * A TCS that timed out is left triggered with its IRQ armed: it is never idle again, so it is
+ * not reused, and its registers stay as evidence (result->irq_status and result->command[] hold
+ * the last poll). A TCS that failed before the trigger is cleaned as in step 6. Commands are
+ * checked first: 4-byte aligned address of slave 3, 4 or 5; ARC data <= 0xff, VRM data < 0x2000,
+ * BCM data with bits 31 and 28 clear.
+ * The completion rule is a live A/B (GH6 a): Sm8750RpmhSetIrqOnly(0) — piano-rpmh-irq-only=0,
+ * read once at the board start — restores the old poll (IRQ masked at step 4; STATUS 1 and every
+ * CMD_STATUS 0x10100, not 0xffffffff, at step 5). Default 1. */
+void Sm8750RpmhSetIrqOnly(uint32_t irq_only);
 int Sm8750RpmhWriteActive(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
     uint32_t wait_mask, Sm8750RpmhResult *result);
 /* Query one validated cmd-db resource's current DRV-2 vote. Only the transport

@@ -46,6 +46,7 @@
 #include "AdspTrace.h"
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
+#include <PianoRpmhIrqOnly.h>
 #include <PianoPowerContract.h>   // piano-dark-idle bit 3: the ADSP thread's slice while dark (pianopower::DarkIdle)
 extern "C" {
 void piano_a830_llcc_audit_wait(bool island3);
@@ -571,13 +572,17 @@ bool gVoted;
 // active-only request as Linux's rpmh-rsc sends it: an idle active TCS (DRV_STATUS non-zero), its commands (MSGID with the response
 // bit: the RSC waits for RPMh's acknowledgement before it reports completion; address; data), WAIT_FOR_CMPL and CMD_ENABLE, the TCS's
 // IRQ_ENABLE bit (its IRQ_STATUS bit is what completion sets), then CONTROL: trigger off, AMC mode off, AMC mode on, AMC mode + trigger.
-// Completion is polled every millisecond for at most 100 ms: the IRQ_STATUS bit and each command's CMD_STATUS (bit 8 issued, bit 16
-// completed). A completed TCS is reclaimed (CMD_ENABLE 0, IRQ_CLEAR, CONTROL off); one that did not complete is left alone (touching
+// Completion is polled every millisecond for at most 100 ms: only the TCS's own IRQ_STATUS bit completes it (PianoRpmhIrqOnly.h;
+// piano-rpmh-irq-only=0, read once at start, keeps the old OR with each command's CMD_STATUS completed — bit 8 issued, bit 16
+// completed — for an A/B). A completed TCS is reclaimed (CMD_ENABLE 0, IRQ_CLEAR, CONTROL off); one that did not complete is left alone (touching
 // a TCS in flight is what the hardware forbids). IRQ_ENABLE is put back as it was either way, so no later completion raises SPI 5.
 constexpr unsigned kActiveTcs = 3;
 constexpr uint32_t kAmcEnable = 1u << 16, kAmcTrigger = 1u << 24, kMsgidWriteResp = 8u | 1u << 8 | 1u << 16;
 constexpr uint32_t kCmdIssued = 1u << 8, kCmdCompleted = 1u << 16;
 bool gTcsStuck[kActiveTcs];
+// piano-rpmh-irq-only (PianoRpmhIrqOnly.h, read once at start in piano_adsp_start): 1 (default) judges completion only on
+// the TCS's own IRQ_STATUS bit; 0 keeps the old OR with every command's CMD_STATUS completed.
+uint32_t gRpmhIrqOnly = 1;
 
 // The DRV-2 owner word of PianoA830 (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h §4.3.4): one 32-bit word, 0 = free,
 // any other value = its owner's tag. The A830 driver holds it around its own TCS transactions, so the installed system (piano-gpu=2)
@@ -654,13 +659,15 @@ int voteLocked(uint32_t lcx, uint32_t lmx, const char *why) {
         irq = rscRead(l.irq_status) & bit;
         s0 = rscRead(base + cmdStatus);
         s1 = rscRead(base + l.cmd_stride + cmdStatus);
-        if ((irq && (s0 & kCmdCompleted) && (s1 & kCmdCompleted)) || waited >= 100) break;
+        if ((gRpmhIrqOnly ? irq : (irq && (s0 & kCmdCompleted) && (s1 & kCmdCompleted))) || waited >= 100) break;
         IOSleep(1);
     }
-    const bool completed = irq || ((s0 & kCmdCompleted) && (s1 & kCmdCompleted));
+    const bool completed = pianoRpmhDone(gRpmhIrqOnly, irq, s0 & s1 & kCmdCompleted, kCmdCompleted);
     say("rsc: %s after %u ms: IRQ_STATUS bit %s, cmd 0 status %#x (%s), cmd 1 status %#x (%s)", completed ? "completed" : "NOT completed",
         waited, irq ? "set" : "clear", s0, s0 & kCmdCompleted ? "completed" : s0 & kCmdIssued ? "issued" : "not issued", s1,
         s1 & kCmdCompleted ? "completed" : s1 & kCmdIssued ? "issued" : "not issued");
+    if (!completed)   // once: what CMD_STATUS still said, now that it can no longer decide completion
+        say("rpmh: tcs %d completion timeout: irq_status %#x, cmd_status %#x, %#x", tcs, irq, s0, s1);
     if (completed) {
         rscWrite(base + l.cmd_enable, 0, "CMD_ENABLE (reclaim)");
         rscWrite(l.irq_clear, bit, "IRQ_CLEAR");
@@ -1445,6 +1452,7 @@ extern "C" void piano_adsp_start(void) {
     PE_parse_boot_argn("piano-power-trace", &gKnobs.trace, sizeof gKnobs.trace);
     PE_parse_boot_argn("piano-power-map", &gKnobs.map, sizeof gKnobs.map);
     PE_parse_boot_argn("piano-power-load-first", &gKnobs.loadFirst, sizeof gKnobs.loadFirst);
+    PE_parse_boot_argn(PIANO_RPMH_IRQ_ONLY_ARG, &gRpmhIrqOnly, sizeof gRpmhIrqOnly);
     PE_parse_boot_argn("piano-glink-intent-grant", &gIntentGrant, sizeof gIntentGrant);
     uint32_t sensors = 0;
     PE_parse_boot_argn("piano-sensors", &sensors, sizeof sensors);

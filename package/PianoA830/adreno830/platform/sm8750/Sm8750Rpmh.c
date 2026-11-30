@@ -388,6 +388,20 @@ uint32_t Sm8750RpmhDrv2Owner(void)
 
 /* --- ACTIVE TCS --------------------------------------------------------------------------- */
 
+/* The completion rule (GH6 a), a live A/B read once at the board start (piano-rpmh-irq-only, the
+ * name shared with the other DRV-2 users in package/include/PianoRpmhIrqOnly.h): 1 (default)
+ * completes on the TCS's own IRQ_STATUS bit — the Linux rpmh-rsc rule (tcs_tx_done) — so the
+ * TCS's IRQ is armed for the transaction instead of masked, and CMD_STATUS never decides it (a
+ * stale COMPLETED word from an earlier request cannot finish a new one early). 0 keeps the old
+ * poll for an A/B on hardware: IRQ masked, STATUS 1 plus every CMD_STATUS completed. No
+ * interrupt handler: the bit is polled. */
+static uint32_t RpmhIrqOnly = 1;
+
+void Sm8750RpmhSetIrqOnly(uint32_t irq_only)
+{
+    RpmhIrqOnly = irq_only ? 1u : 0u;
+}
+
 typedef struct {
     uint32_t wait, control, status, enable, msgid, stride;
 } Layout;
@@ -473,7 +487,9 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
 
     r->step = Sm8750RpmhStepIrqMask;
     const uint32_t irq = r->irq_enable = rd(c, RscIrqEnable);
-    int rc = wr_checked(c, RscIrqEnable, irq & ~bit);
+    /* The TCS's own IRQ_STATUS bit is the completion source (RpmhIrqOnly): arm it — 0 keeps the
+     * old rule and masks it, as Linux's disable does for its interrupt-free callers. */
+    int rc = wr_checked(c, RscIrqEnable, RpmhIrqOnly ? (irq | bit) : (irq & ~bit));
     if (rc)
         return rc;
 
@@ -501,22 +517,24 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
             c->io->delay(c->io->context, Sm8750RpmhPollUs);
             r->polls = p + 1;
             r->status = rd(c, base + l.status);
-            int done = r->status == 1;
+            r->irq_status = rd(c, RscIrqStatus);    /* the completion bit; recorded for the timeout evidence too */
+            int done = RpmhIrqOnly ? (r->irq_status & bit) != 0 : r->status == 1;
             for (unsigned i = 0; i < n; i++) {
                 uint32_t v = rd(c, base + l.msgid + 12 + i * l.stride);
                 r->command[i] = v;
-                done &= v != 0xffffffffu && (v & Sm8750RpmhCmdComplete) == Sm8750RpmhCmdComplete;
+                if (!RpmhIrqOnly)
+                    done &= v != 0xffffffffu && (v & Sm8750RpmhCmdComplete) == Sm8750RpmhCmdComplete;
             }
             if (done) {
                 rc = Sm8750RpmhOk;
                 break;
             }
         }
-        /* A TCS still owned by the hardware stays triggered with its IRQ masked; resetting or
-         * reusing it would need hardware qualification first. */
+        /* A TCS still owned by the hardware stays triggered with its IRQ armed (a late completion
+         * would set its IRQ_STATUS bit, which every user clears before its own trigger);
+         * resetting or reusing it would need hardware qualification first. */
         if (rc)
             return rc;
-        r->irq_status = rd(c, RscIrqStatus);
     }
 
     /* CMD_RESP_DATA follows CMD_STATUS for both RSC layouts. Copy it while

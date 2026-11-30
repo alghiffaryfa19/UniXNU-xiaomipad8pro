@@ -319,6 +319,7 @@ struct RscModel {
   std::map<uint32_t, uint32_t> regs;
   RscLayout l = pianokeyboard::rscLayout(0x00030000);
   bool complete = true;
+  bool staleCmdStatus = false;   // CMD_STATUS left completed by an earlier request while the IRQ never sets (GH6 a)
   unsigned triggers = 0, sleeps = 0, delays = 0, delayedUs = 0;
   uint32_t lastAddr = 0, lastData = 0, lastWait = 0;
 };
@@ -344,6 +345,7 @@ static void testRsc()
         x->lastData = x->regs[at + x->l.cmdData];
         x->lastWait = x->regs[at + x->l.waitForCmpl];
         if (x->complete) x->regs[x->l.irqStatus] |= 1u << t;
+        if (x->staleCmdStatus) x->regs[at + x->l.cmdData + 4] = kCmdCompleted;   // a stale word the trigger leaves behind
       }
       if (off == x->l.irqClear) x->regs[x->l.irqStatus] &= ~v;
     }
@@ -384,6 +386,27 @@ static void testRsc()
     none.sleepMs = nullptr;
     none.delayUs = nullptr;
     CHECK(vrmSend(r2, none, 0x30100, cmds, 1, res) == -22);
+  }
+  {   // GH6 (a): completion is the TCS's own IRQ_STATUS bit only — a stale CMD_STATUS (every command reads kCmdCompleted, the
+      // IRQ bit clear) is not completion, however long it polls; the Rsc's irqOnly=0 (piano-rpmh-irq-only=0, the A/B's old side)
+      // still takes it.
+    RscModel s;
+    for (unsigned t = 0; t < 3; ++t) s.regs[s.l.tcsStride * t + s.l.status] = 1;
+    s.complete = false;      // the trigger never completes: no IRQ, STATUS busy
+    s.staleCmdStatus = true;
+    RscIo sio = io;
+    sio.ctx = &s;
+    Rsc r3;
+    r3.layout = s.l;
+    CHECK(vrmSend(r3, sio, 0x30100, cmds, 1, res) == -60 && res.tcs == 2 && r3.stuck[2] && !res.done);
+    CHECK(res.irq == 0 && res.status[0] == kCmdCompleted && res.waited == kTcsPollMs);   // polled to the deadline, never believed
+    Rsc old;
+    old.layout = s.l;
+    old.irqOnly = 0;
+    CHECK(vrmSend(old, sio, 0x30100, cmds, 1, res) == 0 && res.tcs == 1 && res.done && res.irq == 0);   // the old OR rule takes it
+    s.complete = true;   // an IRQ bit that does set (this trigger's own) completes it: the reclaim leaves it cleared
+    CHECK(vrmSend(r3, sio, 0x30200, cmds, 1, res) == 0 && res.tcs == 0 && res.done && (res.irq & 1u));
+    CHECK(!(s.regs[s.l.irqStatus] & 1u));
   }
   m.complete = true;
   CHECK(vrmSend(rsc, io, 0x30100, cmds, 1, res) == 0 && res.tcs == 1);   // the stuck one is skipped
