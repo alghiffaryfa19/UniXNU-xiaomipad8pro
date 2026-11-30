@@ -27,7 +27,7 @@ typedef struct PianoPcmTransport {
     uint32_t (*play)(void *context, const int16_t *stereo, uint32_t frames);
     /* Gives up to frames frames of `channels` interleaved S16 — the published input stream's channel count (1 the mono mix,
      * 2 the DEC0/DEC1 pair, mic-dual1) — returns how many frames it gave (the engine fills the rest with silence). */
-    uint32_t (*capture)(void *context, int16_t *frames, uint32_t frames, uint32_t channels);
+    uint32_t (*capture)(void *context, int16_t *out, uint32_t frames, uint32_t channels);
     /* The kernel's master volume (0..100 percent, -1: unchanged) and mute (0, 1; -1: unchanged); may be null (no such control). */
     void (*control)(void *context, int volume_percent, int mute);
     /* Independent digital input level/mute, applied after FIFO read and before
