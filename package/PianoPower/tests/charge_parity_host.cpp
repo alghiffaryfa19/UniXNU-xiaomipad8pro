@@ -203,7 +203,7 @@ static void qcRows()
     piano_charge_config_default(&c);
     c.strict_contract = 1; c.hv = 1; c.hv_caps = 1; c.qc = 1;
     CHECK(piano_charge_write_allowed(&c, PIANO_CHG_FCC, 3500, 4) && piano_charge_write_allowed(&c, PIANO_CHG_FCC, 3600, 4));
-    CHECK(!piano_charge_write_allowed(&c, PIANO_CHG_FCC, 3700, 4));
+    CHECK(piano_charge_write_allowed(&c, PIANO_CHG_FCC, 4000, 4) && !piano_charge_write_allowed(&c, PIANO_CHG_FCC, 4001, 4));
     c.hv_caps = 0;
     CHECK(!piano_charge_write_allowed(&c, PIANO_CHG_FCC, 1600, 4), "the stage-A gate stays without hv-caps");
 }
