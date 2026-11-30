@@ -106,7 +106,10 @@ def profile_of(path):
     if not isinstance(table, dict):
         raise ValueError(f'{path.name}: no layout table (detect-unit.py wrote none: the capacity was refused)')
     lp = _load_layout_module()
-    want = lp.table(table.get('blocks'))
+    try:
+        want = lp.table(table.get('blocks'))
+    except (TypeError, ValueError, KeyError, AssertionError) as exc:
+        raise ValueError(f'{path.name}: its layout table is unusable by the size rule ({exc})') from None
     # JSON has no tuples: compare against the rule's table as it survives a JSON round trip
     want_json = json.loads(json.dumps(want))
     if not all(table.get(k) == want_json[k] for k in ('entries', 'esp_first', 'esp_blocks', 'data_store_lba', 'store_bounds',
@@ -120,6 +123,8 @@ def profile_of(path):
     pins = profile.get('stock_gpt') or {}
     gpt_old_pins = None
     if pins:
+        # the pins of the tables that were there first: the head bin's sha256, and the tail bin's LAST 5 LBAs (the
+        # backed-up update region; the NAS tail bin's first block is userdata's last and is neither backed up nor written)
         gpt_old_pins = (_hex(pins.get('head_sha256'), 'stock_gpt.head_sha256'),
                         _hex(pins.get('tail_sha256'), 'stock_gpt.tail_sha256'))
     overrides = profile.get('guid_overrides')

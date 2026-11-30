@@ -309,6 +309,9 @@ def test_session(tmp, stock):
     write_at(lun0, table['data_store_lba'] * B, store_header_bytes(table, identity))
     log = run('map', 'esp', 'check', *profile, *esp_args)
     check('IS the one this ESP resumes' in log, 'bound_store: the store at data-store-lba on macos_store is the ESP\'s')
+    state = json.loads((tmp / 'session/state.json').read_text())
+    check(bool((state.get('companion_pair') or {}).get('vendor_boot_a')),
+          'the unit\'s slot-A pair was recorded as the baseline (no pad1 pin demanded) and the later map matched it')
     check(sha_region(lun0, table['esp_first'] * B, table['esp_blocks'] * B) == common.sha(out / 'esp-pad2.img'),
           'the ESP region holds the image')
     ledger = json.loads((out / 'installed.json').read_text())

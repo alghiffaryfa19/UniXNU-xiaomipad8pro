@@ -224,6 +224,9 @@ for lun in $(adb_q shell 'ls /sys/block' | tr -d '\r' | grep -E '^sd[a-z]+$' | s
     blocks=$((size512 * 512 / lbs))
     [ $((blocks * lbs)) -eq $((size512 * 512)) ] || die "$lun: $((size512 * 512)) bytes are not a whole number of $lbs-byte blocks"
     printf '%s\t/dev/block/%s\t%s\t%s\n' "$lun" "$lun" "$((size512 * 512))" "$lbs" >> "$OUTDIR/LUNS.txt"
+    # 6 logical blocks = the GPT bins of a 4 KiB LUN (protective MBR + header + the 8 KiB entry array + padding);
+    # this unit's LUNs are 4 KiB-native — a 512-byte-sector LUN's GPT spans more blocks and the bins would truncate
+    [ "$lbs" = "4096" ] || info "WARN $lun: logical block size $lbs is not 4096: the 6-block GPT bins assume a 4 KiB LUN"
     for spec in "gpt-head.bin:0:6" "gpt-tail.bin:$((blocks - 6)):6"; do
         suffix=${spec%%:*}; rest=${spec#*:}; skip=${rest%%:*}; count=${rest##*:}
         file=$OUTDIR/$lun-$suffix
@@ -276,6 +279,12 @@ for line in (out / 'SHA256SUMS.txt.part').read_text().splitlines():
     data = (out / name).read_bytes()
     if hashlib.sha256(data).hexdigest() != sha:
         bad.append(name)
+aset = out / 'android-set/SHA256SUMS'
+if aset.is_file():
+    for line in aset.read_text().splitlines():
+        sha, _, name = line.partition('  ')
+        if hashlib.sha256((aset.parent / name).read_bytes()).hexdigest() != sha:
+            bad.append(f'android-set/{name}')
 if bad:
     print('stored files no longer hash to their SHA256SUMS entry: ' + ', '.join(bad), file=sys.stderr)
     sys.exit(1)
