@@ -9,7 +9,8 @@ using namespace slices;
 enum class TraceStep {
   displayOff, displayOffDone, sleepIn, sleepInDone, stopSlave, stopMaster, fetchOff,
   undo, fetchOn, enable, align, start, flush, rate, sleepOut, displayOn,
-  drain, ctlReset, handoff, routeOn, dsiReset, after29, afterMode, afterRoute, afterEnable, pixelLatch, powerRead, end
+  drain, ctlReset, handoff, routeOn, dsiReset, after29, afterMode, afterRoute, afterEnable, pixelLatch, powerRead, end,
+  onCommand, ppsDone
 };
 
 inline bool isHostTraceStep(TraceStep step)
@@ -47,6 +48,8 @@ inline const char *traceStepName(TraceStep step)
   case TraceStep::afterEnable:    return "after-enable";
   case TraceStep::pixelLatch:     return "pixel-latch";
   case TraceStep::powerRead:      return "pm-read";
+  case TraceStep::onCommand:      return "on-cmd";
+  case TraceStep::ppsDone:        return "pps";
   case TraceStep::end:            return "end";
   }
   return "?";

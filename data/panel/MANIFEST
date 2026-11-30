@@ -1,0 +1,4 @@
+# The panel tables, their SHA-256 and every section's record count.
+# Regenerate with tooling/panel/panel-tables.py manifest data/panel after a deliberate extraction.
+nt36532-on-command.tbl f8306e59923add9c23a60c14c051162666621378c99197d2cc73fbc6a4912fc8 writes:97 delays:1 replay_writes:95
+nt36532-dsc.tbl 7cbb630fdd9d5958255d1fdce57b5f92ea68e21cb8b3d346fdad1980b91f13f3 dsc:29 buf_thresh:14 ranges:15 packed128:128

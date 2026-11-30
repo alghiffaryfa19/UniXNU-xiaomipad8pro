@@ -28,8 +28,17 @@
 //     DSI timing DB mode word, idle here either way), CMD_DMA_CTRL, +0x390, the length and CTRL as found. A link whose DMA did not
 //     finish still owns the command. A stopped-host wake can abort it with a controller reset before restoring those words.
 // A DCS short write without a parameter: data type 0x05, header word = last-command flag (bit 31) | type << 16 | command.
+// A long packet (bit 30 set): the word count in the same header (msm's in-memory command format, the layout the boot
+// stages' own 132-byte PPS descriptor uses: last, long, data type 0x0A, word count 128, then the payload little-endian,
+// padded with a zero word). The M5 grey wake replay (bit 4 of machdep.piano_dpu_panel, private M5-GREY.md): after
+// 0x11 + 120 ms and before 0x29 the committed on-command prefix is replayed (data/panel/nt36532-on-command.tbl through
+// PanelTables.h: the vendor pages, the page-10 DSC-enable block and the rate group of the live rate), then after 0x29 +
+// 10 ms and before video the 128-byte PPS goes out as a DSI long packet of data type 0x0A on both bonded links — the
+// panel-side decoder configuration Sleep In wipes and nothing native replays, packed by DpuDsc.h (our own VESA DSC
+// implementation) from data/panel/nt36532-dsc.tbl.
 #pragma once
 #include "DpuPanelTrace.h"
+#include "DpuDsc.h"
 
 namespace pianodpu {
 namespace panel {
@@ -46,6 +55,8 @@ constexpr uint32_t kTrigDmaMask = 7u, kTrigDmaSw = 4u, kTrigBlockDmaInFrame = 1u
 constexpr uint32_t kDmaCtrl1Bit = 1u << 1;
 constexpr uint32_t kDmaDoneTimeoutUs = 50000, kDmaBusyTimeoutUs = 20000, kEngineStopUs = 40000, kEngineStartUs = 50000;
 constexpr uint32_t kPanelReplyTimeoutMs = 1500;
+constexpr uint8_t kDsiDcsLongWrite = 0x39, kDsiPps = 0x0a;   // the long-write and picture-parameter-set data types
+constexpr unsigned kMaxPacketWords = 34;   // the PPS: header word + 128 payload bytes + the odd word's pad
 
 // Owned by the request lock. If a dispatched transition failed, the caller may still have a wake to complete.
 struct RequestGate {
@@ -77,9 +88,22 @@ struct RequestGate {
   }
 };
 
-inline bool dcsAllowed(uint8_t c) { return c == kDcsDisplayOff || c == kDcsSleepIn || c == kDcsSleepOut || c == kDcsDisplayOn; }
+// The sleep commands always; with the replay on (bit 4), every command byte the committed on-command prefix starts
+// a packet with (the vendor page selects and parameters of data/panel/nt36532-on-command.tbl). Without the bit no
+// live path can send a vendor byte.
+inline bool dcsAllowed(uint8_t c, bool replay = false)
+{
+  if (c == kDcsDisplayOff || c == kDcsSleepIn || c == kDcsSleepOut || c == kDcsDisplayOn) return true;
+  if (!replay) return false;
+  for (unsigned at = 0; at < paneltables::kOnCommandReplayBytes;) {
+    const unsigned len = paneltables::kOnCommand[at++];
+    if (len && paneltables::kOnCommand[at] == c) return true;
+    at += len ? len : 2;   // a delay record: len 0 and two bytes
+  }
+  return false;
+}
 struct Packet {
-  uint32_t words[2] = {0, 0};
+  uint32_t words[kMaxPacketWords] = {0, 0};
   unsigned count = 0;
   uint32_t bytes = 0;
 };
@@ -103,6 +127,8 @@ struct Options {
   bool fullLatch = true;
   bool powerRead = false;      // DCS 0x0a (get power mode) on DSI0 before 0x11 and after 0x29 in the stopped command window (bit 2)
   bool videoDisplayOn = false; // 0x29 once more in video mode after the scan-out restart (bit 3)
+  bool replay = false;         // the M5 grey wake replay (bit 4): the on-command after 0x11, the PPS after 0x29
+  unsigned rateHz = 0;         // with replay: the live rate's panel-side group replaces the table's boot-time B2/B3 bytes
 };
 
 struct LinkSaved {
@@ -154,6 +180,31 @@ inline Packet shortPacket(uint8_t type, uint8_t data0, uint8_t data1, bool bta =
   p.count = 2;
   p.bytes = 4;
   return p;
+}
+
+// A long packet (a DCS long write, data type 0x39, or the DSC PPS, 0x0A): the header word with the payload's byte
+// count, then the payload little-endian, padded with a zero word to an even word count. The payload's first byte of
+// a DCS write is the command.
+inline Packet longPacket(uint8_t type, const uint8_t *payload, unsigned len)
+{
+  Packet p;
+  p.words[0] = 0x80000000u | (1u << 30) | uint32_t(type) << 16 | uint32_t(len) << 8;
+  for (unsigned i = 0; i < len; ++i) p.words[1 + i / 4] |= uint32_t(payload[i]) << (8 * (i % 4));
+  p.bytes = 4 + len;
+  p.count = (p.bytes + 3) / 4;
+  p.count += p.count & 1u;   // the FIFO takes words in pairs
+  return p;
+}
+// A DCS write with parameters from an on-command record (the record's bytes: the command first).
+inline Packet dcsWrite(const uint8_t *record, unsigned len)
+{
+  if (len == 1) return dcsShort(record[0]);
+  return longPacket(kDsiDcsLongWrite, record, len);
+}
+// The DSC PPS as the panel expects it: data type 0x0A, the 128 payload bytes, no DCS command byte.
+inline Packet ppsPacket(const uint8_t (&pps)[dsc::kPpsBytes])
+{
+  return longPacket(kDsiPps, pps, unsigned(dsc::kPpsBytes));
 }
 constexpr uint8_t kDsiSetMaxReturn = 0x37, kDsiDcsRead = 0x06, kDcsGetPowerMode = 0x0a, kDsiRxDcsShort1 = 0x21, kDsiRxAckErr = 0x02;
 
@@ -284,6 +335,63 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
     return s;
   }
   return sendPacket(io, dcsShort(command), command, o, commandOnly);
+}
+
+// The M5 grey wake replay (bit 4): the on-command prefix (data/panel/nt36532-on-command.tbl, PanelTables.h) one
+// record at a time through both links, in the stopped command window, delays honored — the vendor pages, the
+// page-10 DSC-enable block and the rate group the live rate names. The bytes are the committed hardware data, and
+// the guard is dcsAllowed widened only while the replay is on. A record that does not finish leaves the replay
+// stopped (its FIFO still owns the link; the caller takes it back with the stopped hosts' reset, as it does for a
+// hung wake DCS).
+struct Replay {
+  bool attempted = false;
+  unsigned sent = 0, wanted = 0;
+  int failedAt = -1;   // the first record that did not go out (-1: all of them did)
+  Sent fail;           // that transfer, when there was one
+  bool ok() const { return attempted && failedAt < 0; }
+};
+
+template <class Io>
+Replay sendOnCommand(Io &io, const Options &o, bool commandOnly)
+{
+  Replay rp;
+  rp.attempted = true;
+  rp.wanted = paneltables::kOnCommandReplayWrites;
+  unsigned at = 0, index = 0;
+  uint8_t payload[kMaxPacketWords * 4];
+  while (at < paneltables::kOnCommandReplayBytes) {
+    const unsigned len = paneltables::kOnCommand[at++];
+    if (!len) {   // a delay in milliseconds, high byte first
+      io.sleepMs(unsigned(paneltables::kOnCommand[at]) << 8 | paneltables::kOnCommand[at + 1]);
+      at += 2;
+      continue;
+    }
+    if (len > sizeof payload) {
+      rp.failedAt = int(index);
+      rp.fail.why = "a record longer than the packet buffer";
+      return rp;
+    }
+    for (unsigned i = 0; i < len; ++i) payload[i] = paneltables::kOnCommand[at + i];
+    // The live rate's group replaces the table's boot-time (120 Hz) B2/B3 bytes when the caller sets a rate.
+    if (o.rateHz && len == 2 && (payload[0] == 0xb2 || payload[0] == 0xb3))
+      for (const Mode &m : kModes)
+        if (m.hz == o.rateHz) payload[1] = payload[0] == 0xb2 ? m.b2 : m.b3;
+    if (!dcsAllowed(payload[0], true)) {
+      rp.failedAt = int(index);
+      rp.fail.why = "a record outside the widened dcsAllowed";
+      return rp;
+    }
+    const Sent s = sendPacket(io, dcsWrite(payload, len), payload[0], o, commandOnly);
+    ++index;
+    if (!s.ok) {
+      rp.failedAt = int(index - 1);
+      rp.fail = s;
+      return rp;
+    }
+    ++rp.sent;
+    at += len;
+  }
+  return rp;
 }
 
 // DCS get_power_mode (0x0a) on DSI0, in the stopped command window only (observation): the maximum return size (1) first, the reply
@@ -609,6 +717,8 @@ struct Result {
   Sent dcs[2];               // the two commands of the sequence
   PowerRead power[2];        // wake with powerRead: DCS 0x0a before 0x11 and after 0x29 (observation)
   Sent videoDisplayOn;       // wake with videoDisplayOn: 0x29 again in video mode after the restart
+  Replay replay;             // wake with replay: the on-command prefix after 0x11, before 0x29
+  Sent pps;                  // wake with replay: the 128-byte PPS (DSI long packet 0x0A) after 0x29, before video
   uint32_t dsiBeforeReset[2] = {};
   Engines engines;
   uint64_t tUs[6] = {};      // when each step started (relative to the call)
@@ -839,6 +949,24 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
     io.sleepMs(o.sleepOutMs);
     r.step = 3;
     r.tUs[2] = io.nowUs() - t0;
+    // The M5 grey wake replay (bit 4): the panel's on-command after 0x11 + 120 ms and before 0x29 — everything the
+    // IC's own configuration consists of that Sleep In wipes (vendor pages, page-10 DSC enable, rate group) — in
+    // the stopped command window when the engines stopped, else in the front porch as the wake's own DCS. A replay
+    // that stops short leaves the PPS out too: the panel would keep a half-loaded configuration.
+    if (o.replay) {
+      trace.boundary(io, TraceStep::onCommand);
+      r.replay = sendOnCommand(io, o, enginesStopped);
+      if (!r.replay.ok() && enginesStopped && r.replay.fail.stores) {
+        // A hung record owns its FIFO: the stopped hosts' reset takes it back, as for a hung wake DCS.
+        bool clean = resetDsiHosts(io, p.ctl, saved, trace);
+        if (clean) {
+          auto wr = [&](uint64_t addr, uint32_t value) { clean &= io.wr(addr, value); };
+          for (unsigned l = 0; l < 2; ++l) restoreDcsLink(io, l, r.replay.fail.before[l], false, wr);
+          clean = clean && setDsiMode(io, saved, true);
+        }
+        if (!clean) return finish("the DSI hosts did not come back after a replay record");
+      }
+    }
     trace.boundary(io, TraceStep::displayOn);
     r.dcs[1] = sendDcs(io, kDcsDisplayOn, o, enginesStopped);
     if (r.dcs[1].ok) {
@@ -849,6 +977,23 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
   }
   const Sent &last = r.dcs[r.step - 2];
   r.tUs[3] = io.nowUs() - t0;
+  // The PPS (replay, bit 4): the 128-byte picture parameter set after 0x29 + 10 ms and before video timing, on both
+  // links, while the panel is awake and — with the engines stopped — the hosts are still in the stopped command
+  // window: the decoder configuration Sleep In wipes and the boot stages send once at boot (M5-GREY.md). A hung
+  // packet is taken back by the stopped hosts' reset; the wake then stands without the PPS and reports it.
+  if (last.ok && o.replay && r.replay.ok()) {
+    trace.boundary(io, TraceStep::ppsDone);
+    const dsc::Pps pps = dsc::pack();
+    r.pps = sendPacket(io, ppsPacket(pps.b), kDsiPps, o, enginesStopped);
+    if (!r.pps.ok && r.pps.stores && enginesStopped) {
+      bool ppsClean = resetDsiHosts(io, p.ctl, saved, trace);
+      if (ppsClean) {
+        auto wr = [&](uint64_t addr, uint32_t value) { ppsClean &= io.wr(addr, value); };
+        for (unsigned l = 0; l < 2; ++l) restoreDcsLink(io, l, r.pps.before[l], false, wr);
+      }
+      if (!ppsClean) return finish("the DSI hosts did not come back after the PPS");
+    }
+  }
   if (enginesStopped) {
     // An unfinished transfer owns its FIFO. Abort it before restoring the DMA words and re-enabling video.
     bool clean = true;

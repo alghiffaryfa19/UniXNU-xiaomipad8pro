@@ -248,6 +248,17 @@ in command-only mode. It restores video mode, programmable fetch and the bonded 
 both INTFs and checks lockstep before replaying PCC. With `piano-dpu-panel-engines=0`, timing stays on and wake commands
 still use the video blanking path.
 
+The M5 grey wake (`machdep.piano_dpu_panel` bit 4, 2026-11-30): Sleep In wipes the NT36532's own configuration — the
+vendor pages, the page-10 DSC-enable block, the rate group and the loaded PPS — and the wake's `0x11`/`0x29` alone left the
+panel decoding nothing (flat grey; `private/host-checks/20261130-verify13/M5-GREY.md`). With the bit on, the wake replays
+the panel's on-command from `data/panel/nt36532-on-command.tbl` (the bytes of the pinned Linux reference and the stock boot
+loader's panel descriptor, byte-identical; `PanelTables.h`, `tooling/panel/panel-tables.py`) between `0x11` + 120 ms and
+`0x29`, one DCS packet per record on both links, and sends the 128-byte DSC PPS after `0x29` + 10 ms before video — a DSI
+long packet of data type 0x0A on both links, packed by `DpuDsc.h` (our own VESA DSC 1.1 implementation) from
+`data/panel/nt36532-dsc.tbl` and checked byte-for-byte in the host tests against the committed `packed128` and the
+configuration the DPU's own DSC encoders run. `dcsAllowed` widens to the table's command bytes only while the bit is on;
+a hung replay record or PPS is taken back by the stopped hosts' reset and the wake stands, logging one on-command/PPS line.
+
 A failed wake aborts an owned DMA in the stopped command path before restoring its saved settings. When the hosts can
 be restored, the driver attempts the bonded video restart. The copy worker waits at most 1.5 s for the panel wake reply,
 then releases touch and uses the normal work-loop signal to resume presentation, VBL and the backlight even on error.

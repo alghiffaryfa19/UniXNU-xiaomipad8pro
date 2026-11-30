@@ -12,24 +12,27 @@
 #                KC_BASE (the base collection with IOSurface, default $PIANO_K27_TREE/out/kc/kc27.bin)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
-P=$D/package/PianoDpu; O=$D/out/native-kexts/PianoDpu
-mkdir -p "$O/host-tests"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/dpu_host.cpp" -o "$O/host-tests/dpu_host"
-"$O/host-tests/dpu_host" || { echo "Error: PianoDpu host tests failed" >&2; exit 1; }
-# B1b (zero-copy flips): the SMMU bank in place, the windows, the flip engine and its safety, against DPU/SMMU/RAM models.
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/dpu_flip_host.cpp" -o "$O/host-tests/dpu_flip_host"
-"$O/host-tests/dpu_flip_host" || { echo "Error: PianoDpu B1b host tests failed" >&2; exit 1; }
-# The writing slices B1c/B1d/B1e (DpuRefresh.h, DpuPcc.h, DpuPanel.h on the timed register model tests/dpu_model.h).
-# B1 milestone 1 (store-free): the 144/120/90/60 Hz timing planner (DpuModes.h) against installed y12k's survey words, and the
-# run-time snapshot (DpuSnapshot.h, machdep.piano_dpu_snapshot with piano-dpu-snapshot=1) on the register model.
-for t in refresh pcc panel modes mode_switch snapshot clean clock_read; do
-  "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/dpu_${t}_host.cpp" -o "$O/host-tests/dpu_${t}_host"
-  "$O/host-tests/dpu_${t}_host" || { echo "Error: PianoDpu $t host tests failed" >&2; exit 1; }
+. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+P=$D/package/PianoDpu; O=$D/out/native-kexts/PianoDpu; G=$O/gen
+mkdir -p "$O/host-tests" "$G"
+# The panel tables (data/panel, DpuPanel.h's replay and PPS): the tool's self-test, then the data as pinned
+# (a changed or truncated table stops the build), then the header DpuDsc.h includes.
+python3 "$D/tooling/panel/panel-tables.py" --self-test
+python3 "$D/tooling/panel/panel-tables.py" check "$D/data/panel" || { echo "Error: data/panel does not match its MANIFEST" >&2; exit 1; }
+python3 "$D/tooling/panel/panel-tables.py" header "$D/data/panel" "$G/PanelTables.h"
+# dpu_mode_switch_host exercises the runtime transaction on the register model.
+for test in "$P"/tests/*_host.cpp; do
+  name=$(basename "$test" .cpp)
+  sources=("$test")
+  if [ "$name" = dpu_dp_scanout_host ]; then sources+=("$P/DpuDpScanout.cpp"); fi
+  "${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    -I "$P" -I "$G" "${sources[@]}" -o "$O/host-tests/$name"
+  "$O/host-tests/$name" || { echo "Error: PianoDpu $name failed" >&2; exit 1; }
 done
 # Bind the optional accessor only when the target IOSurface supplies a unique definition.
 IOSURFACE_CACHE_MODE=0
-if python3 -B - "$K/scripts" "${KC_BASE:-$K/out/kc/kc27.bin}" <<'PY'
+if python3 -B - "$D/tooling/kc" "${KC_BASE:-$K/out/kc/kc27.bin}" <<'PY'
 from pathlib import Path
 from struct import error as StructError
 import sys
@@ -50,12 +53,15 @@ then
 else
   echo "PianoDpu: IOSurface cache-mode accessor unavailable; M2 will require full cleans" >&2
 fi
-python3 "$D/tooling/k27/build-native-kext.py" PianoDpu "$P/PianoDpu.cpp" "$P/DpuFlip.cpp" "$P/DpuSlices.cpp" "$P/DpuSnapshot.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" \
+python3 "$D/tooling/k27/build-native-kext.py" PianoDpu "$P/PianoDpu.cpp" "$P/DpuFlip.cpp" "$P/DpuSlices.cpp" "$P/DpuSnapshot.cpp" \
+  "$P/DpuDpScanout.cpp" "$P/DpuDpKernel.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" -I "$G" \
   -D "PIANO_DPU_IOSURFACE_CACHE_MODE=$IOSURFACE_CACHE_MODE" --obj "${K27_OBJ:-k27-native-obj}"
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # The AHB lock and RPMh helpers come from PianoA830, a library of PianoDpu.json.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhWriteActive \
-  --library-prefix _Sm8750CmdDbArc --library-prefix _Sm8750RpmhReadActive \
-  --library-prefix __ZNK9IOSurface12getCacheModeEv \
+  --library-prefix _native_adreno_display_lease_current --library-prefix _Sm8750CmdDbArc --library-prefix _Sm8750RpmhReadActive \
+  --library-prefix _adreno830_dcvs_display_bound --library-prefix _adreno830_dcvs_display_activity \
+  --library-prefix __ZNK9IOSurface12getCacheModeEv --library-prefix __ZNK9IOSurface13getUnlockSeedEv \
+  --library-prefix __ZNK9IOSurface19getMemoryDescriptorEv \
   | cut -c1-160 >&2
