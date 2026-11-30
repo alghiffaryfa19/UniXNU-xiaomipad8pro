@@ -66,7 +66,7 @@ struct Bench {
       d.switching = 1; d.busocp_ma = p.out.busocp_ma;
     }
     if (p.out.action == PIANO_CP_ACT_SET_BUSOCP) d.busocp_ma = p.out.busocp_ma;
-    if (p.out.action == PIANO_CP_ACT_STOP && pumpObeys) d.switching = 0;
+    if (p.out.action == PIANO_CP_ACT_STOP && pumpObeys) {d.switching = 0; d.stop_proven = 1;}   // the mca path's stop proof
     if (p.out.req_valid & PIANO_CP_REQ_PPS) {
       if (y.volt_pending || y.mipps_cleanup_pending) ++writesWhilePending;
       const uint32_t ceiling = std::min<uint32_t>({y.apdo_max_mv, 2u * (uint32_t)y.vbat_max_mv + 2000u, 11000u});
@@ -288,6 +288,53 @@ static void startFailures() {
   // the buck never takes its barrier: BUCK (no fault), nothing asked
   {Bench b; b.autoBuck = false; b.run(); CHECK(b.until(PIANO_CPS_BUCK_HOLD, 12000)); b.ticks(210);
    CHECK(b.s.exit_reason == PIANO_CPS_EXIT_BUCK); CHECK(b.ppsWords.empty()); CHECK(b.s.faults_this_attach == 0);}
+}
+
+// chgfast floor a (2026-12-01): the parallel-managed buck keeps its input row (the fixed 9 V row here) while the PPS start word
+// waits in SET_START instead of the 0 mA barrier, and two START_FAILs latch the pump for the attach (a new attach clears it).
+static void chgfastStartFail() {
+  Bench b;
+  b.c.mca = 1; b.c.fast = 1;
+  b.d.ctrl2_valid = 1;   // the mca path's live-safety read
+  b.y.mca_entry = b.y.mca_ready = 1;
+  b.y.buck_icl_set_ma = 1600; b.y.buck_fcc_set_ma = 3000;   // HV_PD_ROW_MA's row, as the policy holds it at 9 V
+  b.y.buck_readback = 1;
+  b.autoAck = false;   // the word is queued but never taken: tonight's live signature
+  b.run();
+  CHECK(b.until(PIANO_CPS_SET_START, 15000));
+  b.tick(100);   // the first SET_START call asks the word
+  CHECK(b.ppsWords.size() == 1);
+  bool held = false;
+  for (int i = 0; i < 20 && !held; i++) {
+    held = (b.p.out.req_valid & PIANO_CP_REQ_BUCK) && b.p.out.buck_icl_ma == 1600 && b.p.out.buck_fcc_ma == 3000;
+    if (!held) b.tick(100);
+  }
+  CHECK(held);   // the row, not 0/500: the input stays up while the word waits
+  b.ticks(80);
+  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_START_FAIL);
+  CHECK(b.s.start_fails == 1);
+  CHECK(b.s.state == PIANO_CPS_IDLE);   // one failure: retryable, not latched
+  // the policy re-applies its row while the session is idle, then the session starts again
+  b.y.volt_pending = 0;   // the filter's drop cleared the queued word (the real worker's behavior)
+  b.y.buck_icl_set_ma = 1600; b.y.buck_fcc_set_ma = 3000; b.y.buck_readback = 1;
+  b.now += 61000;   // past the retry
+  b.run();
+  CHECK(b.until(PIANO_CPS_SET_START, 15000));
+  bool latchSeen = false;
+  for (int i = 0; i < 80 && !latchSeen; i++) {
+    b.tick(100);
+    latchSeen = b.s.state == PIANO_CPS_LATCHED && (b.p.events & PIANO_CPS_EV_LATCHED) != 0;
+  }
+  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_START_FAIL);
+  CHECK(b.s.start_fails == 2);
+  CHECK(b.s.state == PIANO_CPS_LATCHED);   // two: the pump is off for this attach
+  CHECK(latchSeen);
+  b.ticks(400);
+  CHECK(b.s.state == PIANO_CPS_LATCHED);   // it stays latched
+  b.y.attach_seq = 2;   // a replug
+  b.tick(100);
+  CHECK(b.s.start_fails == 0);
+  CHECK(b.s.state != PIANO_CPS_LATCHED);
 }
 
 static void latch() {
@@ -560,6 +607,7 @@ int main() {
   happyPath();
   exits();
   startFailures();
+  chgfastStartFail();
   latch();
   stuck();
   guardStuck();
