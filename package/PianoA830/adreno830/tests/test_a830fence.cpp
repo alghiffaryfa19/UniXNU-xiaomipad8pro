@@ -717,6 +717,40 @@ void retireKickWhileIrqOff()
     EXPECT(sink.retires==1 && !rig->fence.retirePending());
     a830HostManualCalls(false);
 }
+
+/* gpu-gap A (machdep.piano_gpu_fence_event, 20261130-ui-perf/ANALYSIS.md): off, a completion wakes the waiter and no poll
+ * step runs (today's behaviour); on, the same wakeup still ends the wait, and a completion the interrupt missed is found
+ * within 1 ms poll slices instead of at the end of the 16 ms safety one (a missed wakeup costs today's behaviour at most).
+ * The A/B's counters (Adreno830Status.h): the wait the wakeup ended went to event_wakes, the wait only its slices advanced
+ * to slice_wakes, the longest wait to wait_max_us. */
+void eventSliceAndCounters()
+{
+    EXPECT(__atomic_load_n(&adreno830_fence_event,__ATOMIC_RELAXED)==0);   /* the boot default */
+    Rig *rig=fresh(true,0,0,16000);   /* the 16 ms safety slice of today, as with 332 on */
+    std::thread complete0([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        complete(rig,1);   /* the interrupt wakes the waiter */
+    });
+    A830WaitStats s{};
+    EXPECT(rig->fence.waitNs(1,1000000000ull,&s)==kIOReturnSuccess);
+    complete0.join();
+    EXPECT(s.woken>=1 && !s.slices);
+    EXPECT(adreno830_gap_event_wakes>=1);
+    const uint64_t max_before=adreno830_gap_wait_max_us;
+    EXPECT(max_before>=2000);   /* the ~2 ms wait is the longest so far */
+    __atomic_store_n(&adreno830_fence_event,1u,__ATOMIC_RELAXED);
+    rig=fresh(true,0,0,16000);
+    std::thread complete1([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        __atomic_store_n(&rig->memptrs[1],3u,__ATOMIC_RELEASE);   /* no interrupt: the 1 ms slice has to find it */
+    });
+    s={};
+    EXPECT(rig->fence.waitNs(3,1000000000ull,&s)==kIOReturnSuccess);
+    complete1.join();
+    EXPECT(s.slices>=4 && !s.woken);   /* poll-slice fallbacks, not one 16 ms safety slice */
+    EXPECT(adreno830_gap_slice_wakes>=1 && adreno830_gap_wait_max_us>=5000);
+    __atomic_store_n(&adreno830_fence_event,0u,__ATOMIC_RELAXED);
+}
 }
 
 int main()
@@ -734,6 +768,7 @@ int main()
     watchdogWithoutIrq();
     watchdogThreaded();
     retireKickWhileIrqOff();
+    eventSliceAndCounters();
     queueMeter();
     queueRacing();
     retirementWrap();

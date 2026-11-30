@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Real VM, ring and execbuf code over two software register peers (ARCHITECTURE 5.4, IMPLEMENTATION_PLAN 2.1 test_submit).
- * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp */
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp Adreno830Status.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoSubmit.h"
 #include <cstdio>

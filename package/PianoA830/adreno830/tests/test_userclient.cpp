@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 /* Real user-client body over software SMMU/CP register peers, and the publish shell's pure policies (windows, fault attribution,
  * open refusal, slot choice). No IOKit. ARCHITECTURE 4.13, 5.4, 6; IMPLEMENTATION_PLAN 2.1 test_userclient (M7, M9, M10).
- * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp */
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp Adreno830Status.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
 #include "NativeAdrenoMeter.h"
+#include "Adreno830Status.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -897,6 +898,38 @@ int main()
             third.releaseAll(&ringclock,1000)==kIOReturnSuccess && p.execbuf.outstanding()==0);
         ++blocks;
     }
+    /* gpu-gap B (machdep.piano_gpu_ext_inflight, 20261130-ui-perf/ANALYSIS.md): the external range's second in-flight job sits in
+     * the newest shared slot (the one the render server's admission reaches last); the third submission gets Busy exactly as with
+     * the one-job admission, the jobs retire in ring order, and 0/1 leaves today's one-job admission. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoUserClient other;
+        CHECK(p.client.setScope(0,Base,0x4000)==kIOReturnSuccess);
+        CHECK(other.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36)==kIOReturnSuccess &&
+            other.setScope(NativeAdrenoAbiMaxQueues,Base+0x4000,0x4000)==kIOReturnSuccess);
+        const uint64_t h0=allocMapped(p.client,4096,Base),h1=allocMapped(other,4096,Base+0x4000);
+        NativeAdrenoAbiSubmitReply reply{};
+        request={};request.buffer_count=1;
+        request.buffers[0]={h0,Base,256};
+        CHECK(p.client.submit(&request,&reply,&ringclock)==kIOReturnSuccess && reply.fence==1);
+        request.buffers[0]={h1,Base+0x4000,256};
+        CHECK(other.submit(&request,&reply,&ringclock)==kIOReturnSuccess && reply.fence==2);   /* the reserved slot */
+        CHECK(other.submit(&request,&reply,&ringclock)==kIOReturnBusy);                        /* today: one job per external range */
+        __atomic_store_n(&adreno830_ext_inflight,2u,__ATOMIC_RELAXED);
+        CHECK(other.submit(&request,&reply,&ringclock)==kIOReturnSuccess && reply.fence==3);   /* the second slot */
+        CHECK(other.submit(&request,&reply,&ringclock)==kIOReturnBusy);                        /* the third waits */
+        CHECK(p.execbuf.outstanding()==3 && adreno830_gap_jobs_peak>=2);
+        /* In-order retire: the completed fence moving to the newest retires the older jobs' references too. */
+        complete(3);
+        CHECK(p.execbuf.retireCompleted()==kIOReturnSuccess && p.execbuf.outstanding()==0);
+        /* The render server's admission untouched: it goes through the shared slots first (the external second slot is the last). */
+        request.buffers[0]={h0,Base,256};
+        CHECK(p.client.submit(&request,&reply,&ringclock)==kIOReturnSuccess && reply.fence==4);
+        complete(4);
+        CHECK(p.execbuf.retireCompleted()==kIOReturnSuccess && p.execbuf.outstanding()==0);
+        __atomic_store_n(&adreno830_ext_inflight,0u,__ATOMIC_RELAXED);
+        ++blocks;
+    }
     /* M10 locks: a BO from the BO pool (and back to it) under the submit object's Memory lock, the submission under its Ring lock, never
      * both. A BO outside the pool touches nothing the cores share: its allocation (the contiguous attempt, the scattered fallback), its
      * write-combining and its release run without the Memory lock, so another client's surface-sized allocation (int-152: 90-130 ms of
@@ -1718,7 +1751,8 @@ int main()
         "maintenance, M9 scanout import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no "
         "Memory lock outside the pool), "
         "dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous fallback, poisoned commit, "
-        "CPU leases, queues, connection bytes by kind, teardown past a refused object\n",blocks);
+        "CPU leases, queues, connection bytes by kind, teardown past a refused object, the external range's second in-flight "
+        "job (machdep.piano_gpu_ext_inflight=2) with the third waiting and an in-order retire\n",blocks);
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
 /* Host double: the page attribute change of user BOs has no host equivalent (no host page is touched); counted with or without the

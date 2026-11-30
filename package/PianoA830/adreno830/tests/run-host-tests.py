@@ -28,7 +28,7 @@ TIER_TESTS = {'test_a830gputier', 'test_tier_boalloc'}
 # ArmSmmu4K (the static builder) and ArmSmmu4KPaged (the on-demand tables, GPU-PAGED P0a): test_pagedvm compares them.
 SMMU_HOST = ['ArmSmmu4KContext', 'ArmSmmu4KProgram', 'ArmSmmu4KLive', 'ArmSmmu4KStreams', 'ArmSmmu4K', 'ArmSmmu4KPaged']
 CORE = ['NativeAdrenoMemory.cpp', 'NativeAdrenoSmmuMemory.cpp']
-SUBMIT = CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoRing.cpp', 'NativeAdrenoSubmit.cpp']
+SUBMIT = CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoRing.cpp', 'NativeAdrenoSubmit.cpp', 'Adreno830Status.cpp']
 # name: (repository sources, extra host objects, pinned PASS line or None, note). Every other test_*.c/.cpp is discovered
 # (its "host-test:" line, else the sources named like it).
 KNOWN = {
@@ -52,7 +52,7 @@ KNOWN = {
         'work in flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang\'s culprit range by fence '
         '(never a passed or poisoned job); poisoned-commit retention; lock hooks', 'M7/M10'),
     'test_userclient': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'],
-        'PASS: 22 user-client blocks over software SMMU/CP peers: transaction with wait_fence validated against the ring (no '
+        'PASS: 23 user-client blocks over software SMMU/CP peers: transaction with wait_fence validated against the ring (no '
         'CPU wait), per-connection faults with FAR attribution, 32 slots with 4 GiB (1+3 large+8 small)/16 GiB (1+3 large+28 '
         'small)/2 GiB windows, slot classes (apps leave 3/4 small slots to the listed processes, which may borrow a large one; an '
         'app never takes a large one), terms per process (the render server\'s in any slot), per-name rows (an idle row without '
@@ -60,7 +60,8 @@ KNOWN = {
         'render server\'s reserve (mapping records, table ranges, BO pool), imports with direction-split maintenance, M9 scanout '
         'import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no Memory lock outside the '
         'pool), dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous '
-        'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, teardown past a refused object', 'M7/M9/M10'),
+        'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, teardown past a refused object, the external '
+        'range\'s second in-flight job (machdep.piano_gpu_ext_inflight=2) with the third waiting and an in-order retire', 'M7/M9/M10'),
     'test_pagedvm': ([], ['smmu'],
         'PASS: paged native4K kit: 5 PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit '
         '(34908 leaves, 7 classes); 16 reserve/commit failure cases; 9 shared-root checks; 11 TLB plan checks; 8 audit findings; '

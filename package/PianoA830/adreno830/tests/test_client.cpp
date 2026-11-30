@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Userspace client and kernel dispatch over software SMMU/CP peers.
- * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp NativeAdrenoClient.cpp */
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp NativeAdrenoClient.cpp Adreno830Status.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoClient.h"
 #include "NativeAdrenoUserClient.h"

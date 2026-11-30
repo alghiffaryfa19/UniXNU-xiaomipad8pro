@@ -3,7 +3,7 @@
  * peers (test_userclient's fixture): off = pooled BOs as before; on = the path outside the pool, without the Memory lock; back off =
  * pooled again; the figures by path (BOs, bytes, failures, times), the wiring and physical walk, the map times by backing, the unmap TLB
  * rule, the submission walk, the machdep.piano_gpu_paged rows and the tick's summary line. No IOKit.
- * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp */
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp Adreno830Status.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPoolBypass.h"
