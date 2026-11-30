@@ -77,7 +77,11 @@ want "$OUT/as-gld.txt" 'self family Mac2 = 0'
 want "$OUT/as-gld.txt" 'RESULT PASS'
 want "$OUT/as-gld.txt" 'gate gld-unknown-gpu (Apple7 or Apple5) = PASS'
 want "$OUT/as-gld.txt" 'gate sampler-aniso64-clamped = PASS'
-want "$OUT/as-gld.err" 'native-metal: sampler maxAnisotropy 64 clamped to 16'
+clampline() {   # clampline FILE: the sampler clamp line (NBLOG prefixes the progname)
+  if grep -qF 'native-metal: sampler maxAnisotropy 64 clamped to 16' "$1"; then echo "PASS $(basename "$1"): sampler maxAnisotropy 64 clamped to 16"; else echo "FAIL $(basename "$1"): no clamp line"; fail=1; fi
+}
+clampline "$OUT/as-gld.err"
+clampline "$OUT/as-other.err"
 gldline() {   # gldline FILE EXPECTED_COUNT: the once-per-process Apple7 line's count
   local n; n=$(grep -cF 'metal: family Apple7 answered for AppleMetalOpenGLRenderer' "$1" || true)
   if [ "$n" = "$2" ]; then echo "PASS $(basename "$1") : Apple7 line x$n"; else echo "FAIL $(basename "$1"): Apple7 line x$n (want $2)"; fail=1; fi
