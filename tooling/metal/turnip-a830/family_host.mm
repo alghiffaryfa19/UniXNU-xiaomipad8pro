@@ -216,8 +216,26 @@ int main(int argc, char **argv)
             if (family(device, f))
                 dawnRow = kFamilies[f - 1001].name;
         printf("dawn limits row = %s\n", dawnRow ?: "Mac1");
+        // UniXNU-piano (0015): the OpenGL-on-Metal renderer's device init (GLDDeviceRec::initWithDisplayMask) accepts a non-x86-vendor
+        // device only if supportsFamily: answers YES for MTLGPUFamilyApple7 (0x3ef, its first ask) or Apple5 (0x3ed), else it asserts
+        // "Unknown GPU!!" (MTLReleaseAssertionFailure, line 405, process-fatal) in every CGL client (cgltest, Safari, IINA). Asked
+        // through an AppleMetalOpenGLRenderer.bundle image (the script's as-gld run) this gate is the c16t fix; through any other
+        // image it stays the device's answer (both NO today), which the script wants as FAIL there.
+        const BOOL apple7 = family(device, 1007), apple5 = family(device, 1005);
+        printf("gate gld-unknown-gpu (Apple7 or Apple5) = %s\n", apple7 || apple5 ? "PASS" : "FAIL");
 
         unsigned failures = 0;
+        // UniXNU-piano (0015): the renderer's Apple7 table (agx2) says maxAnisotropy 64; this device's samplers do 16 (Turnip), so the
+        // frontend clamps the ask to 16 and still makes the sampler (the stderr line "native-metal: sampler maxAnisotropy 64 clamped
+        // to 16", first four asks; the sampler object carries no readable descriptor, so made-or-refused is what a client sees).
+        {
+            MTLSamplerDescriptor *s = [MTLSamplerDescriptor new];
+            s.maxAnisotropy = 64;
+            id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:s];
+            printf("gate sampler-aniso64-clamped = %s\n", sampler ? "PASS" : "FAIL");
+            if (!sampler)
+                ++failures;
+        }
         if (metallib)
             failures += metallibCheck(device, metallib);
         if (expectMac2 >= 0 && mac2 != (BOOL)expectMac2) {

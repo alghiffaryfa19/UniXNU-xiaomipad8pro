@@ -1,0 +1,76 @@
+frontend: supportsFamily MTLGPUFamilyApple7 for the AppleMetalOpenGLRenderer caller alone; sampler maxAnisotropy clamped to 16
+
+With IOGLBundleName published (claude/impl-cgl 70dd32ea), libGFXShared loads Apple's OpenGL-on-Metal renderer and dlopens its
+on-disk main binary (/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer), whose
+device init (GLDDeviceRec::initWithDisplayMask) accepts a non-x86-vendor device only if supportsFamily: answers YES for
+MTLGPUFamilyApple7 (0x3ef, its first ask) or Apple5 (0x3ed) -- it reads exactly these two selectors and a vendorName substring
+scan, no registry tables -- else it asserts "Unknown GPU!!" (MTLReleaseAssertionFailure, line 405, process-fatal) in every CGL
+client (cgltest, Safari, IINA; VLC's OpenGL output). The renderer asks supportsFamily: exactly twice in the whole binary, so this
+one caller class covers it: images under /AppleMetalOpenGLRenderer.bundle/ (the main binary; libGLDPlugin32023.dylib rides in the
+same process and has no call site) are told Apple7 -- plus Apple5 and Apple4, the ladder the claimed family implies -- while every
+other caller keeps the device's own answers (the 0011 design constraint stays intact; Mac2 stays browsers-only, RenderBox stays
+NO). The claimed Apple7 has one number this device does not have: the agx2 table's maxAnisotropy 64 (agx is identical apart from
+its 16; the caps word is the same and the primbits field is written only on the x86-vendor path), so a sampler ask past the
+samplers' real limit (Turnip, 16) is clamped at newSamplerStateWithDescriptor, logged (first four), and still made -- no other
+Apple7-only property is queried by this renderer: everything after the family gate is soft capability bits whose NO answers only
+clear bits. Host tests (family_host, test-family-host.sh): the as-gld run asks through a dylib built under an
+AppleMetalOpenGLRenderer.bundle path -- Apple1-5 and Apple7 YES, Mac2/Apple6/Apple8/Metal3 NO, this program's own answers
+unchanged, the renderer's gate (Apple7 or Apple5) PASS, the once-per-process line "metal: family Apple7 answered for
+AppleMetalOpenGLRenderer" exactly once; as-other keeps the device's answers (Apple7/Apple5 = 0, gate FAIL, no line); a sampler of
+maxAnisotropy 64 is made with the clamp line.
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -5887,8 +5887,12 @@
+  return argumentEncoder(nmb_argument_encoder_new(gDevice,raw.data(),raw.size()),"newArgumentEncoderWithArguments");
+ }
+ - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
++ // UniXNU-piano (0015): the GL renderer's Apple7 table (agx2) says maxAnisotropy 64; these samplers do 16 (Turnip), so an ask past
++ // 16 is clamped here - the value the hardware encoding saturates at anyway - and still made.
++ NSUInteger aniso=d.maxAnisotropy;
++ if(aniso>16){static std::atomic<unsigned> clamped;if(clamped++<4)NBLOG(@"native-metal: sampler maxAnisotropy %lu clamped to 16",(unsigned long)aniso);aniso=16;}
+  NmbSamplerDescriptor s={(uint64_t)d.minFilter,(uint64_t)d.magFilter,(uint64_t)d.mipFilter,(uint64_t)d.sAddressMode,(uint64_t)d.tAddressMode,(uint64_t)d.rAddressMode,
+-     (uint64_t)d.borderColor,(uint64_t)d.normalizedCoordinates,d.maxAnisotropy,(uint64_t)d.compareFunction,(uint64_t)d.lodAverage,d.lodMinClamp,d.lodMaxClamp};
++     (uint64_t)d.borderColor,(uint64_t)d.normalizedCoordinates,(uint64_t)aniso,(uint64_t)d.compareFunction,(uint64_t)d.lodAverage,d.lodMinClamp,d.lodMaxClamp};
+  NmbSampler *handle=nmb_sampler_new(gDevice,&s);
+  if(!handle){NBLOG(@"native-metal: sampler refused: %@",lastError());return nil;}
+  NBSampler *sampler=[NBSampler new];sampler.handle=handle;sampler.descriptor=s;return (id<MTLSamplerState>)sampler;
+@@ -5939,7 +5943,16 @@
+  return [NSString stringWithUTF8String:text.c_str()];
+ }
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+-enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU};
++enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU,FamilyCallerGLD};
++// UniXNU-piano (0015): Apple's OpenGL-on-Metal renderer (libGFXShared dlopens the bundle's on-disk main binary after IOGLBundleName
++// publishes our accelerator entry): its device init (GLDDeviceRec::initWithDisplayMask) accepts a non-x86-vendor device only if
++// supportsFamily: answers YES for MTLGPUFamilyApple7 (its first ask) or Apple5, else it asserts "Unknown GPU!!"
++// (MTLReleaseAssertionFailure, line 405, process-fatal) in every CGL client (cgltest, Safari, IINA). It asks supportsFamily: exactly
++// twice in the whole binary (0x3ef and 0x3ed), so this one caller class covers the entire bundle; the only Apple7-specific number its
++// tables carry beyond what we answer is maxAnisotropy 64, clamped to the samplers' real 16 at newSamplerStateWithDescriptor below.
++static bool gldRendererImage(const char *path) {
++ return strstr(path,"/AppleMetalOpenGLRenderer.bundle/")!=nullptr;
++}
+ // UniXNU-piano (0011): the images that hold ANGLE's Metal display or Dawn's Metal backend (the browsers' GL, WebGL and WebGPU), matched
+ // by exact library basename or framework directory: WebKit's ANGLE, a standalone ANGLE or Dawn, and the Chromium frameworks
+ // that link both in (Chrome, Chromium, Edge, Brave, Electron apps).
+@@ -5967,6 +5980,7 @@
+   if(strstr(caller.dli_fname,"/RenderBox.framework/"))kind=FamilyCallerRenderBox;
+   else if(strstr(caller.dli_fname,"/WebGPU.framework/"))kind=FamilyCallerWebGPU;
+   else if(browserGpuImage(caller.dli_fname))kind=FamilyCallerBrowserGPU;
++  else if(gldRendererImage(caller.dli_fname))kind=FamilyCallerGLD;
+  }
+  std::lock_guard<std::mutex> hold(lock);
+  if(known.size()<4096)known.emplace(address,kind);
+@@ -5990,6 +6004,13 @@
+   if(family==2002)return kind==FamilyCallerBrowserGPU ? YES : gFamilyAnswer(self,_cmd,family);
+   if(kind==FamilyCallerRenderBox)return NO;
+   if(kind==FamilyCallerWebGPU && family==1004)return YES;   // MTLGPUFamilyApple4
++  // UniXNU-piano (0015): the renderer's gate (vendorName scan, then supportsFamily 0x3ef, else 0x3ed, else assert) - Apple7 YES, with
++  // Apple5 and Apple4 answered YES so the ladder below the claimed family holds (Apple1-3 are already the device's YES); this caller's
++  // other families keep the device's answers. Every caller but this one is untouched.
++  if(kind==FamilyCallerGLD){
++   if(family==1007){static std::once_flag told;std::call_once(told,[](){NBLOG(@"metal: family Apple7 answered for AppleMetalOpenGLRenderer");});return YES;}
++   if(family==1004||family==1005)return YES;   // MTLGPUFamilyApple4 / MTLGPUFamilyApple5
++  }
+  }
+  return gFamilyAnswer(self,_cmd,family);
+ }
