@@ -97,6 +97,11 @@ bash "$P/tests/run-battery-health-host.sh"
 # timer, the lease word's USB2HOST bit, and the two-holder model over every ordering of the dock sequences.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/arbiter_host.cpp" -o "$T/arbiter_host"
 "$T/arbiter_host" || { echo "Error: PianoPower USB-C arbiter host tests failed" >&2; exit 1; }
+# wake-on-plug (WakeOnPlug.h, machdep.piano_power_wake_on_plug; owner UX 2026-12-01): the gate, the attach edges (never a
+# detach), the asleep no (the wake mask unchanged there), the display and cover rules, the connector plan's consumer edge,
+# and the 10 s bound for a flapping cable.
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/wake_on_plug_host.cpp" -o "$T/wake_on_plug_host"
+"$T/wake_on_plug_host" || { echo "Error: PianoPower wake-on-plug host tests failed" >&2; exit 1; }
 # The kernel's calendar uses the same arithmetic: k27 0060 adds PmicRtc.h unchanged as osfmk/arm64/piano_rtc.h.
 for p in "$D"/patches/k27/0060-*.patch; do
   [ -f "$p" ] || continue
