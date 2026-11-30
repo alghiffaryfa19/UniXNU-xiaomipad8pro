@@ -69,6 +69,8 @@ class AppleSmartBattery : public IOPMPowerSource {
     number("PianoChargeReason", v.healthReason); number("PianoChargeRevision", v.healthRevision);
     flag("PianoAdapterContractKnown", v.adapterContractKnown);
     text("PianoAdapterSource", v.adapterContractKnown ? "UCSI RDO" : "Rp/unknown");
+    if (v.netValid) number("PianoNetPowerMW", v.netMw);   // charge-parity: the top bar's net battery power
+    if (v.pathName[0]) text("PianoChargePathName", v.pathName);
     setBatteryInstalled(v.installed);
     setExternalConnected(v.external);
     setExternalChargeCapable(v.chargeCapable);

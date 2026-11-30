@@ -43,6 +43,11 @@ struct BatteryValues {
   unsigned healthStop = 80, healthResume = 75, healthReason = 0, healthRevision = 0;
   bool adapterContractKnown = false;
   bool adapter = false;
+  // charge-parity (20261130, the Ubuntu port's top bar): the net battery power (the packs' voltage x current summed, + charging)
+  // and the active path/protocol name (piano_charge_path_name, or the pump's while it holds the source)
+  bool netValid = false;
+  int32_t netMw = 0;
+  char pathName[24] = "";
   bool adapterPd = false;      // the numbers come from a PD contract, not just a Type-C Rp
   unsigned adapterMv = 0, adapterMa = 0, adapterWatts = 0;
   uint32_t adapterFamily = 0;  // kIOPSFamilyCode value: 0xe0004009 USB Type-C (UniXNU-sheng ShengBattmgr.c's table)

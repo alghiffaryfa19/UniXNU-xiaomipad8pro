@@ -242,6 +242,7 @@ uint32_t piano_cp_ibat_target(const PianoCpConfig *c, const PianoCpSys *sys, con
     ci.ibat_ma = sys->ibat_a_ma + sys->ibat_b_ma;
     ci.apdo_ma = c->mca ? source_ibus_budget(sys, drv, vbus_mv) : piano_cp_ibus_budget(sys, drv, vbus_mv);
     ci.vbus_mv = vbus_mv;
+    ci.parity = c->parity;
     uint32_t ma = piano_charge_cp_ibat_ma(&ci, &s->curve);
     if (!c->parity && c->mca && sys->src_kind == PIANO_CPS_SRC_PPS && (c->fast || drv->mipps_verified) &&
         ci.t_cool_c >= 15 && ci.t_warm_c < PIANO_CPS_TBAT_EXIT_MAX &&

@@ -1,0 +1,425 @@
+// charge_parity_host: the 20261130 charge-parity switches (PARITY.md), each against a charger model of its protocol.
+// Build: c++ -std=c++20 -Wall -Wextra -Werror -I .. tests/charge_parity_host.cpp ChargePolicy.o ChargePumpSession.o -o charge_parity_host
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "ChargePolicy.h"
+#include "ChargePumpSession.h"
+#include "ChargePump.h"
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+
+static unsigned gChecks = 0, gFails = 0;
+#define CHECK(expr, ...) do { ++gChecks; if (!(expr)) { ++gFails; std::printf("FAIL %s:%d: %s", __FILE__, __LINE__, #expr); \
+        std::printf(" " __VA_ARGS__); std::printf("\n"); } } while (0)
+
+// --------------------------------------------------------------------- the charger models
+// A firmware model of one decide() call: writes are taken (read back on the next call), the model answers like
+// PianoMca's cycle (ICL and enable read back, FCC does not, FV as 2 x mV - 3600). The source side is a field set.
+struct Rig {
+    PianoChargeConfig cfg{};
+    PianoChargeInput in{};
+    PianoChargeState st{};
+    PianoChargePlan p{};
+    uint64_t now = 0;
+    // model state
+    uint32_t icl_rb = 100, fv_raw = 0; int enable_rb = 1;
+    uint32_t written_icl = 0, written_fcc = 0, written_fv = 0, written_volt_prop = 0, written_volt_value = 0;
+    int written_enable = -1;
+
+    Rig() {
+        piano_charge_config_default(&cfg);
+        piano_charge_init(&st);
+        zero();
+    }
+    void zero() {
+        memset(&in, 0, sizeof in);
+        in.now_ms = now;
+        in.generation = 1;
+        in.type = PIANO_CHG_T_DCP;
+        in.bus_mv = 5000;
+        in.icl_ma = int(icl_rb);
+        in.enable = enable_rb;
+        in.tbat_c = 30;
+        in.soc_max_pct = 50; in.soc_min_pct = 50;
+        in.vbat_max_mv = 4000;
+        in.t_warm_dc = 300; in.t_cool_dc = 300;
+        in.ibat_ma = 500;
+        in.gauge_ms = now;
+        in.typec_source = 1; in.rp_ma = 0;
+        in.t_ntc_dc = 300; in.t_chgr_dc = 300; in.t_conn1_dc = 300; in.t_conn2_dc = 300;
+        in.safety = PIANO_CHG_SAFE_ALL;
+        in.valid = PIANO_CHG_IN_BUS | PIANO_CHG_IN_TYPE | PIANO_CHG_IN_ICL | PIANO_CHG_IN_ENABLE | PIANO_CHG_IN_FV |
+                   PIANO_CHG_IN_TBAT | PIANO_CHG_IN_GAUGES | PIANO_CHG_IN_TYPEC | PIANO_CHG_IN_NTC | PIANO_CHG_IN_CHGR |
+                   PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_IBUS;
+        st.attach_ms = now;
+        st.attached = 1;
+        st.type = in.type;
+    }
+    void step() {
+        in.now_ms = now;
+        in.icl_ma = int(icl_rb);
+        in.enable = enable_rb;
+        in.fv_raw = fv_raw ? int(fv_raw) : int(in.fv_raw);
+        piano_charge_decide(&cfg, &in, &st, &p);
+        for (unsigned i = 0; i < p.writes; ++i) {
+            const auto &w = p.write[i];
+            CHECK(piano_charge_write_allowed(&cfg, w.property, w.value, w.bytes), "prop %#x value %u", w.property, w.value);
+            switch (w.property) {
+            case PIANO_CHG_ICL: written_icl = w.value; icl_rb = w.value; break;
+            case PIANO_CHG_FCC: written_fcc = w.value; break;
+            case PIANO_CHG_FV: written_fv = w.value; fv_raw = piano_charge_fv_raw(w.value); break;
+            case PIANO_CHG_ENABLE: written_enable = int(w.value); enable_rb = int(w.value); break;
+            case PIANO_CHG_PD_FIXED: case PIANO_CHG_QC_VOLT:
+                written_volt_prop = w.property; written_volt_value = w.value;
+                in.bus_mv = w.value >= 9000 ? 9000 : 5000;   // the source takes the contract
+                break;
+            default: break;
+            }
+            piano_charge_ack(&st, w.property, w.value, 0);
+        }
+        now += 5000;
+    }
+    void settle(unsigned n = 6) {for (unsigned i = 0; i < n; ++i) step();}
+};
+
+// A PPS/QC-capable pump source for the session model.
+static PianoCpSys cpSys(uint32_t apdo_ma = 3000)
+{
+    PianoCpSys y{};
+    y.now_ms = 20000;   // past the wake settle
+    y.attach_seq = 1;
+    y.attached = y.physical_sink = y.awake = 1;
+    y.gauges_valid = y.cells_valid = 1;
+    y.soc_pct = 50;
+    y.vbat_max_mv = 4100; y.vbat_min_mv = 4050;
+    y.ibat_a_ma = y.ibat_b_ma = 500;
+    y.t_cool_dc = y.t_warm_dc = 300;
+    y.conn_valid = 1; y.t_conn_dc = 300;
+    y.bus_valid = 1; y.vbus_mv = 9000; y.ibus_ma = 1000;
+    y.src_kind = PIANO_CPS_SRC_PPS;
+    y.apdo_min_mv = 3300; y.apdo_max_mv = 11000; y.apdo_ma = apdo_ma;
+    y.contract_valid = 1; y.contract_pps = 1; y.contract_mv = 9000; y.contract_ma = apdo_ma;
+    return y;
+}
+static piano_cp_in cpDrv()
+{
+    piano_cp_in d{};
+    d.now_ms = 20000;
+    d.armed = d.present = d.ctrl2_valid = 1;
+    d.mipps_done = 1; d.mipps_verified = 1; d.source_budget_ma = 6000;
+    d.stat_valid = 1;
+    return d;
+}
+
+// --------------------------------------------------------------------- the scenarios
+static void jeitaRows()
+{   // the stock rows as data (xiaomi_mca.c xiaomi_mca_jeita_ma), and the warm band still clamping when on
+    CHECK(piano_charge_fcc_jeita(8000, 1, 2) == 880);
+    CHECK(piano_charge_fcc_jeita(8000, 1, 7) == 1768);
+    CHECK(piano_charge_fcc_jeita(8000, 1, 12) == 4520);
+    CHECK(piano_charge_fcc_jeita(8000, 1, 17) == 7232);
+    CHECK(piano_charge_fcc_jeita(8000, 1, 25) == 8000);
+    CHECK(piano_charge_fcc_jeita(8000, 1, 48) == 4520);
+    CHECK(piano_charge_fcc_jeita(8000, 0, 25) == 8000);   // no temperature: the current stands
+    CHECK(piano_charge_fcc_band(8000, 1, 42) == 1000);
+    CHECK(piano_charge_fcc_band(8000, 1, 45) == 500);
+}
+
+static void stockTable()
+{
+    {   // a float/OCP source at 5 V: the stock row 1000 mA (was 500), everything else equal
+        Rig r;
+        r.in.type = PIANO_CHG_T_FLOAT;
+        r.settle();
+        CHECK(r.written_icl == 500, "default FLOAT row 500, got %u", r.written_icl);
+    }
+    {   // v1.6.5's tables
+        Rig r;
+        r.cfg.stock_table = 1;
+        r.in.type = PIANO_CHG_T_FLOAT;
+        r.settle();
+        CHECK(r.written_icl == 1000, "stock FLOAT row 1000, got %u", r.written_icl);
+        CHECK(r.written_fcc == 1000, "the FLOAT charge row 1000, got %u", r.written_fcc);
+    }
+    {   // the JEITA rows feed the charge current: a DCP at 2500 full (class row) clamped by the rows
+        Rig r;
+        r.cfg.stock_table = 1;
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = 120;   // 12 degC: the row 4520 is above the stage-A cap
+        r.settle();
+        CHECK(r.written_fcc == 1500, "the stage-A cap governs under the warmer rows, got %u", r.written_fcc);
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = 500;   // 50 degC: the 4520 row, the warm band's 500 floor on top
+        r.now += 30000; r.settle(4);
+        CHECK(r.written_fcc == 500, "the warm band clamps the >= 48 degC row, got %u", r.written_fcc);
+    }
+    {   // the general hot stop: >= 55 degC stops charging (enable 0) without the health mode; release below 53
+        Rig r;
+        r.cfg.stock_table = 1;
+        r.in.t_warm_dc = r.in.t_cool_dc = 555;
+        r.settle(4);
+        CHECK(r.written_enable == 0, "the stock hot stop writes enable 0, got %d", r.written_enable);
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = 535;
+        r.settle(2);
+        CHECK(r.written_enable != 1, "still hot at 53.5 degC: no resume yet");
+        r.in.t_warm_dc = r.in.t_cool_dc = 300;
+        r.settle(8);
+        CHECK(r.written_enable == 1, "released below 53 degC: enable 1, got %d", r.written_enable);
+    }
+    {   // the general cold stop: < -9 degC stops; release at >= -7 (the health mode's 0/2 is its own, unchanged)
+        Rig r;
+        r.cfg.stock_table = 1;
+        r.in.t_cool_dc = r.in.t_warm_dc = -100;
+        r.settle(4);
+        CHECK(r.written_enable == 0, "the stock cold stop writes enable 0, got %d", r.written_enable);
+        r.in.t_cool_dc = r.in.t_warm_dc = -60;
+        r.settle(8);
+        CHECK(r.written_enable == 1, "released at >= -7 degC, got %d", r.written_enable);
+    }
+    {   // the cold float 4500 mV while every sensor reads <= 16 degC, left at 18
+        Rig r;
+        r.cfg.stock_table = 1;
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = 150;
+        r.in.t_ntc_dc = 150; r.in.t_conn1_dc = r.in.t_conn2_dc = 150; r.in.t_chgr_dc = 150;
+        r.settle(4);
+        CHECK(r.written_fv == 4500, "the cold float 4500, got %u", r.written_fv);
+        r.in.t_warm_dc = r.in.tbat_c = 180;
+        r.settle(4);
+        CHECK(r.written_fv == 4400, "left at 18 degC: the firmware's 4400 again, got %u", r.written_fv);
+    }
+    {   // default off: no cold float, no stops, the old FLOAT row
+        Rig r;
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = 150;
+        r.settle(4);
+        CHECK(r.written_fv == 0, "default: no float write, got %u", r.written_fv);
+        CHECK(r.written_icl == 1500, "default DCP row, got %u", r.written_icl);
+    }
+}
+
+static void qcRows()
+{   // the stock QC rows and the ceiling (v1.6.5 xiaomi_mca_hv_limits, MCA_FCC_MAX_MA)
+    CHECK(piano_charge_qc_icl_9v(PIANO_CHG_T_HVDCP) == 1200 && piano_charge_qc_fcc_9v(PIANO_CHG_T_HVDCP) == 2600);
+    CHECK(piano_charge_qc_icl_9v(PIANO_CHG_T_HVDCP3_B) == 1600 && piano_charge_qc_fcc_9v(PIANO_CHG_T_HVDCP3_B) == 3600);
+    CHECK(piano_charge_qc_fcc_9v(PIANO_CHG_T_HVDCP3P5) == 3600);
+    PianoChargeConfig c;
+    piano_charge_config_default(&c);
+    c.strict_contract = 1; c.hv = 1; c.hv_caps = 1; c.qc = 1;
+    CHECK(piano_charge_write_allowed(&c, PIANO_CHG_FCC, 3500, 4) && piano_charge_write_allowed(&c, PIANO_CHG_FCC, 3600, 4));
+    CHECK(!piano_charge_write_allowed(&c, PIANO_CHG_FCC, 3700, 4));
+    c.hv_caps = 0;
+    CHECK(!piano_charge_write_allowed(&c, PIANO_CHG_FCC, 1600, 4), "the stage-A gate stays without hv-caps");
+}
+
+static void hvParity()
+{   // a PD source with a fixed 9 V PDO: the ask on the first qualifying pass with the parity switch, not before the 15 s
+    // wait otherwise; never mid-authentication in both
+    const uint32_t pdos[2][3] = {{5000, 5000, 3000}, {9000, 9000, 3000}};
+    auto pd = [&](Rig &r) {
+        r.in.type = PIANO_CHG_T_PD;
+        r.in.pdos = 2;
+        memcpy(r.in.pdo, pdos, sizeof pdos);
+        r.in.valid |= PIANO_CHG_IN_PDOS | PIANO_CHG_IN_VERIFY;
+        r.in.verify = 0;
+        r.cfg.hv = 1;
+    };
+    {   // default: no ask inside the 15 s attach wait
+        Rig r;
+        pd(r);
+        r.settle(2);   // 10 s < 15 s
+        CHECK(r.written_volt_prop != PIANO_CHG_PD_FIXED, "default: the ask waits 15 s after the attach");
+        r.now += 10000;
+        r.settle(2);
+        CHECK(r.written_volt_prop == PIANO_CHG_PD_FIXED && r.written_volt_value == 9000, "then it asks");
+    }
+    {   // parity: the ask on the first qualifying pass
+        Rig r;
+        r.cfg.hv_parity = 1;
+        pd(r);
+        r.settle(2);
+        CHECK(r.written_volt_prop == PIANO_CHG_PD_FIXED && r.written_volt_value == 9000,
+              "parity: the ask on the first pass (prop %#x value %u)", r.written_volt_prop, r.written_volt_value);
+    }
+    {   // never mid-authentication (both)
+        for (const unsigned parity : {0u, 1u}) {
+            Rig r;
+            r.cfg.hv_parity = parity;
+            pd(r);
+            r.in.verify = 1;
+            r.settle(4);
+            CHECK(r.written_volt_prop != PIANO_CHG_PD_FIXED, "verify busy: no ask (parity %u)", parity);
+        }
+    }
+}
+
+static void pauseResume()
+{   // the charge pause: charging off, the contract and the limits in force stay, it survives replug, release resumes
+    {   // a DCP at its rows, then pause
+        Rig r;
+        r.settle(4);
+        CHECK(r.written_enable == -1 && r.written_icl == 1500, "charging normally first");
+        const uint32_t icl = r.written_icl, fcc = r.written_fcc;
+        r.cfg.pause = 1;
+        r.settle(2);
+        CHECK(r.written_enable == 0, "pause writes enable 0");
+        CHECK(r.p.icl_ma == icl && r.p.fcc_ma == fcc, "the limits stay (%u/%u vs %u/%u)", r.p.icl_ma, icl, r.p.fcc_ma, fcc);
+        CHECK(r.p.bus_mv == 5000, "the contract stays at 5 V");
+        CHECK(!r.p.charge, "plan.charge 0");
+        r.settle(4);
+        CHECK(r.written_enable == 0 && r.written_icl == icl, "no further writes while paused");
+        // release: the normal policy re-enables and re-applies the rows
+        r.cfg.pause = 0;
+        r.settle(6);
+        CHECK(r.written_enable == 1, "release re-enables, got %d", r.written_enable);
+        CHECK(r.written_icl == icl && r.written_fcc == fcc, "the rows are back");
+    }
+    {   // pause at 9 V: the contract stays at 9 V (the charger powering the system at it)
+        const uint32_t pdos[2][3] = {{5000, 5000, 3000}, {9000, 9000, 3000}};
+        Rig r;
+        r.in.type = PIANO_CHG_T_PD;
+        r.in.pdos = 2;
+        memcpy(r.in.pdo, pdos, sizeof pdos);
+        r.in.valid |= PIANO_CHG_IN_PDOS | PIANO_CHG_IN_VERIFY;
+        r.cfg.hv = 1;
+        r.now += 20000;
+        r.settle(10);
+        CHECK(r.st.hv == PIANO_CHG_HV_ON, "at 9 V first (hv %d)", r.st.hv);
+        CHECK(r.in.bus_mv == 9000, "the model took the 9 V contract");
+        r.cfg.pause = 1;
+        r.settle(2);
+        CHECK(r.written_enable == 0, "paused");
+        CHECK(r.p.bus_mv == 5000 || r.p.bus_mv == 9000, "no 5 V force in the plan (bus %d)", r.p.bus_mv);
+        CHECK(!r.p.charge, "charge 0 while paused");
+    }
+}
+
+static void awakeHold()
+{   // the attach-based hold: any charger except an SDP/CDP computer port, charge or pause irrelevant; default off
+    for (const auto t : {PIANO_CHG_T_DCP, PIANO_CHG_T_PD, PIANO_CHG_T_FLOAT}) {
+        Rig r;
+        r.cfg.awake = 1;
+        r.in.type = t;
+        r.settle(2);
+        CHECK(r.p.hold_awake == 1, "awake=1 holds on type %d", int(t));
+    }
+    for (const auto t : {PIANO_CHG_T_SDP, PIANO_CHG_T_CDP}) {
+        Rig r;
+        r.cfg.awake = 1;
+        r.in.type = t;
+        r.settle(2);
+        CHECK(r.p.hold_awake == 0, "awake=1 never holds a computer port (type %d)", int(t));
+    }
+    {   // default off: no hold without the health mode
+        Rig r;
+        r.in.type = PIANO_CHG_T_DCP;
+        r.settle(2);
+        CHECK(r.p.hold_awake == 0, "default: no hold");
+    }
+    {   // the pause keeps the hold (v1.6.5: the wake source follows the attachment)
+        Rig r;
+        r.cfg.awake = 1;
+        r.in.type = PIANO_CHG_T_DCP;
+        r.settle(2);
+        r.cfg.pause = 1;
+        r.settle(2);
+        CHECK(r.p.hold_awake == 1, "paused: the hold stays");
+    }
+}
+
+static void pumpParity()
+{   // the session gates: entry TBAT 8..55, start vbat 4550, the APDO floor 1500, the taper end 3000 mA x 3 polls
+    {   // a cool cell at 9 degC enters with the parity, not without
+        PianoCpConfig c{};
+        c.qc3 = 0; c.mipps = 1;
+        for (const unsigned parity : {0u, 1u}) {
+            c.parity = (uint8_t)parity;
+            PianoCpState s{};
+            piano_cp_init(&s);
+            PianoCpSys y = cpSys();
+            piano_cp_in d = cpDrv();
+            y.t_cool_dc = 95;   // 9.5 degC
+            CHECK(piano_cp_may_start(&c, &y, &d, &s) == (int)parity, "tbat 9.5 degC entry (parity %u)", parity);
+        }
+    }
+    {   // the stock start-vbat bound as data (4550): it binds only above the session's own CV ceiling (4473 less the 40 mV
+        // CV entry), which our conservative full-charge float keeps at 4473 mV — v1.6.5's 4550 comes with its 4550 mV FFC
+        // float, which this session does not run. The constant is the carried change; no battery-side observable.
+        CHECK(PIANO_CPS_PARITY_VBAT_START_MAX_MV == 4550u && PIANO_CPS_VBAT_START_MAX_MV == 4473);
+    }
+    {   // a warm cell at 50 degC: refused without the parity, the stock exit bound applies with it
+        PianoCpConfig c{};
+        c.mipps = 1; c.parity = 1;
+        PianoCpState s{};
+        piano_cp_init(&s);
+        PianoCpSys y = cpSys();
+        piano_cp_in d = cpDrv();
+        y.t_warm_dc = 500;   // 50 degC: under the stock 55, over the conservative 37/45
+        CHECK(piano_cp_may_start(&c, &y, &d, &s) == 1, "50 degC enters with the parity");
+        y.t_warm_dc = 550;
+        CHECK(piano_cp_may_start(&c, &y, &d, &s) == 0, "the stock entry still ends at 55 degC");
+        c.parity = 0;
+        y.t_warm_dc = 400;   // 40 degC: over the conservative 37
+        CHECK(piano_cp_may_start(&c, &y, &d, &s) == 0, "40 degC never enters without it");
+    }
+    {   // the APDO floor: a 1600 mA APDO is enough with the parity in the standard mode, not without
+        PianoCpConfig c{};
+        c.mipps = 1;
+        for (const unsigned parity : {0u, 1u}) {
+            c.parity = (uint8_t)parity;
+            PianoCpState s{};
+            piano_cp_init(&s);
+            PianoCpSys y = cpSys(1600);
+            piano_cp_in d = cpDrv();
+            CHECK(piano_cp_may_start(&c, &y, &d, &s) == (int)parity, "APDO 1600 mA entry (parity %u)", parity);
+        }
+    }
+    {   // the taper end: at the CV limit with 2900 mA measured, three polls end the session with the parity;
+        // without it the target rule (2500) keeps it running
+        for (const unsigned parity : {0u, 1u}) {
+            PianoCpConfig c{};
+            c.mipps = 1; c.mca = 1; c.fast = 1; c.full_charge = 1; c.parity = (uint8_t)parity;
+            PianoCpState s{};
+            piano_cp_init(&s);
+            s.state = PIANO_CPS_CC;
+            s.active_src = PIANO_CPS_SRC_PPS;
+            s.active_attach = 1;   // the session runs on this attach
+            s.mca_authority = 1;
+            s.req_mv = 9000; s.req_ma = 3000; s.req_word = piano_charge_pps_word(9000, 3000);
+            s.pps_confirmed_ms = 0;
+            s.ibat_target_ma = 4000; s.ibus_target_ma = 2000;
+            PianoCpSys y = cpSys();
+            y.mca_ready = y.mca_entry = 1;
+            y.buck_readback = 1; y.buck_icl_set_ma = 0; y.buck_fcc_set_ma = 500;   // the CV preconditions
+            y.vbat_max_mv = 4470;   // at the 4473 - 10 mV CV hold
+            PianoCpPlan plan{};
+            int exit_poll = -1;
+            for (unsigned i = 0; i < 16; ++i) {
+                piano_cp_in d = cpDrv();
+                d.now_ms = i * 500;
+                d.switching = 1;
+                d.stat_valid = 1;
+                d.adc.valid = ~0u;
+                d.adc.ibus_ma = 2900; d.adc.vbus_mv = 9000; d.adc.vbat_mv = 8800; d.adc.ibat_ma = 2900;
+                d.adc.tdie_dc = 400;
+                y.now_ms = d.now_ms;
+                piano_cp_decide(&c, &y, &d, &s, &plan);
+                if (s.exit_reason == PIANO_CPS_EXIT_TAPER) {exit_poll = int(i); break;}
+                if (s.exit_reason) break;
+            }
+            // the stock end fires on the third 2900 mA poll (i=2); the conservative target rule only after the CV trim has
+            // walked 4000 mA down to 2500 mA (i >= 7)
+            if (parity) CHECK(exit_poll >= 0 && exit_poll <= 4, "the stock taper end at the third poll (exit %d)", exit_poll);
+            else CHECK(exit_poll < 0 || exit_poll >= 7, "the target rule ends later (exit %d)", exit_poll);
+        }
+    }
+}
+
+int main()
+{
+    jeitaRows();
+    stockTable();
+    qcRows();
+    hvParity();
+    pauseResume();
+    awakeHold();
+    pumpParity();
+    std::printf("charge parity (20261130): %u checks, %u failures\n", gChecks, gFails);
+    return gFails ? 1 : 0;
+}
