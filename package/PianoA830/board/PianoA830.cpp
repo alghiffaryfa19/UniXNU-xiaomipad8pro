@@ -108,13 +108,6 @@ extern "C" void adreno830_qualification_resume_seen() { // gpu-lease-resume: the
     IOSimpleLockUnlockEnableInterrupt(gQualLogLock,irq);
   }
 }
-extern "C" void adreno830_qualification_resume_seen() { // gpu-lease-resume: the log sysctl header's counter
-  if(adreno830_qualification_log_ready()) {
-    const auto irq=IOSimpleLockLockDisableInterrupt(gQualLogLock);
-    ++gQualLog->resumes;
-    IOSimpleLockUnlockEnableInterrupt(gQualLogLock,irq);
-  }
-}
 extern "C" void adreno830_qualification_unsafe(A830ExitOrigin origin,uint64_t protectionAt,bool safeLow,bool safeOff) {
   a830ExitTrace.terminal(origin,protectionAt,safeLow,safeOff);
   auto issue = [](uint32_t function) {

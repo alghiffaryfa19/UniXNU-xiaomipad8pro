@@ -150,6 +150,21 @@ int main() {
     gEnv.now+=2500000001ull;
     qual.checkLease(gEnv.now);
     CHECK(qual.reason()==A830QualSensor && !qual.high() && power.qualificationLatched());
+    // LEASE-FIX2: the daily image has no gate - the board's power-tree membership marks the sleep (systemSleep) and refreshes the
+    // guard at the wake (systemWake) before the marker clears; the same 2.5 s lease crosses a 30 s sleep untouched.
+    boot();openPermit();
+    const uint64_t sleptAt=gEnv.now;
+    power.systemSleep();
+    gEnv.now+=30000000000ull;
+    qual.checkLease(gEnv.now);   // the DCVS look, thawed before the board's kOn ran
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    power.systemWake();
+    CHECK(qual.resumeRefreshes()==1 && qual.lastResumeAsleepNs()==gEnv.now-sleptAt);
+    qual.checkLease(gEnv.now);
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    gEnv.now+=2500000001ull;
+    qual.checkLease(gEnv.now);
+    CHECK(qual.reason()==A830QualSensor && !qual.high() && power.qualificationLatched());
 #endif
     std::printf("PASS: C5 qualification: two fresh rounds, partial/invalid/hot/expired guards, independent deadline, actual gate closure, strict recovery refusal/escalation, low M9, sticky wake/thermal/external/park and mutable160 (%u checks)\n",gChecks);
     return 0;

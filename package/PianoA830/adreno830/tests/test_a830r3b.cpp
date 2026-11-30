@@ -513,6 +513,79 @@ static void leaseAcrossSuspend() {
     while(gEnv.now-qual.openedAt()<625000000000ull)driveB();
     CHECK(qual.reason()==A830QualExpired && !qual.high() && power.qualificationLatched());   // run time expires it as before
 }
+/* LEASE-FIX2 (2026-11-30 c16t2): the daily line has no GPU suspend gate (piano-gpu-suspend absent), so fix 1's GPU resume refresh
+ * never ran and the first post-wake checkLease read the stale heartbeat as a dead guard (qual607 7 -> 1035, frametime 19.66 Hz).
+ * PianoA830 now joins the power tree whatever piano-gpu-suspend says: setPowerState(kOff) marks the system sleep (systemSleep),
+ * setPowerState(kOn) refreshes the guard (systemWake, the resumeAfter hook) before the marker clears. The marker covers staleness,
+ * expiry and the capped vote's lease exactly like a shut gate; with the gate too, the gate's own refresh consumes the sleep. */
+static void leaseAcrossSystemSleep() {
+    A830PowerState::SuspendInfo info{};uint32_t wakeUs=0;
+    // (1) the daily case, no gate: permit open -> mark -> 30 s no ticks -> a DCVS checkLease and a tick BEFORE the wake: no fault;
+    // the wake refreshes (one refresh, the marker's full duration), and everything after it sees a fresh heartbeat
+    bootB();openB();driveB(10);
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    const uint64_t sleptAt=gEnv.now;
+    power.systemSleep();   // the board's kOff (PianoA830::setPowerState, before anything else)
+    gEnv.now+=30000000000ull;
+    lease(nullptr,gEnv.now);   // the DCVS service's checkLease, thawed before the board's kOn ran
+    tickB();                   // the guard tick, same window: waits at its raw exit
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    power.systemWake();        // the board's kOn: the refresh first, then the marker clears
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    CHECK(qual.resumeRefreshes()==1 && qual.lastResumeAsleepNs()==gEnv.now-sleptAt);
+    lease(nullptr,gEnv.now);   // the first check after the refresh
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    uint8_t l=7,bus=6;power.limitQualification(l,bus);   // a capped vote against the republished lease cannot latch either
+    CHECK(!qual.reason() && !power.qualificationLatched() && l<=7);
+    // (2) the race window: checks at increasing now between the mark and the wake all decline; after the wake a stall beyond the
+    // lease of RUN time still faults Sensor - the latch stays real
+    bootB();openB();driveB(10);
+    power.systemSleep();
+    gEnv.now+=30000000000ull;
+    qual.checkLease(gEnv.now);qual.checkLease(gEnv.now+250000000);qual.checkLease(gEnv.now+2500000000ull);
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    power.systemWake();
+    CHECK(qual.high() && !qual.reason() && qual.resumeRefreshes()==1);
+    gEnv.now+=251000000;
+    qual.checkLease(gEnv.now);
+    CHECK(qual.reason()==A830QualSensor && !qual.high() && power.qualificationLatched());
+    // (3) a 625 s residency window: 30 min asleep does not count toward expiry (extended by exactly the asleep duration), run time does
+    bootB(true);openB();
+    const uint64_t opened=qual.openedAt();
+    driveB(3000);   // 300 s of run time under the open permit
+    CHECK(qual.high() && !qual.reason());
+    const uint64_t slept2=gEnv.now;
+    power.systemSleep();
+    gEnv.now+=1800000000000ull;
+    power.systemWake();
+    CHECK(qual.high() && !qual.reason());
+    CHECK(qual.openedAt()==opened+(gEnv.now-slept2));   // the window extended by exactly the asleep duration
+    CHECK(qual.resumeRefreshes()==1);
+    driveB(10);
+    CHECK(qual.high() && !qual.reason());
+    while(gEnv.now-qual.openedAt()<625000000000ull)driveB();
+    CHECK(qual.reason()==A830QualExpired && !qual.high() && power.qualificationLatched());
+    // (4) gate coexistence (the l2s2 line): the board marks at kOff before the gate shuts, the gate's own refresh (resume()) consumes
+    // the sleep, the marker adds nothing: one refresh per sleep, one "qual: resume after" line, the marker still covers the wake route
+    bootB(true);openB();
+    const uint64_t opened3=qual.openedAt();
+    driveB(3000);CHECK(qual.high() && !qual.reason());
+    power.systemSleep();   // PianoA830's kOff, before suspendGpu() runs
+    const uint64_t shut3=gEnv.now;
+    CHECK(power.suspend(1000000,&info)==kIOReturnSuccess);   // the gate shuts a moment later
+    gEnv.now+=1800000000000ull;   // 30 min asleep
+    CHECK(power.resume(false,&wakeUs)==kIOReturnSuccess);   // the gate's refresh, before the gate opens
+    CHECK(qual.resumeRefreshes()==1 && qual.lastResumeAsleepNs()==gEnv.now-shut3);   // the gate's window, exactly once
+    CHECK(power.systemSleeping());   // the marker still set: the wake route's checks between the gate open and the board's kOn decline
+    lease(nullptr,gEnv.now);
+    CHECK(qual.high() && !qual.reason());
+    power.systemWake();              // the board's kOn: the marker clears; its pass heals nothing (the gate consumed the sleep)
+    CHECK(!power.systemSleeping());
+    CHECK(qual.resumeRefreshes()==1);   // one refresh per sleep, one "qual: resume after" line
+    CHECK(qual.openedAt()==opened3+(gEnv.now-shut3));
+    lease(nullptr,gEnv.now);
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+}
 #endif   /* ADRENO830_MACOS */
 #ifndef A830_R3B_ENTRY
 #define A830_R3B_ENTRY main
@@ -521,7 +594,8 @@ int A830_R3B_ENTRY() {
     pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();bindNames();stepsAndBoard();failuresB();residencyBudget();
 #ifdef ADRENO830_MACOS
     leaseAcrossSuspend();
+    leaseAcrossSystemSleep();
 #endif
-    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park, lease across suspend (%u checks)\n",gChecks);
+    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park, lease across suspend and across the board's sleep marker (%u checks)\n",gChecks);
     return 0;
 }
