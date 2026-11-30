@@ -585,6 +585,37 @@ static void leaseAcrossSystemSleep() {
     CHECK(qual.openedAt()==opened3+(gEnv.now-shut3));
     lease(nullptr,gEnv.now);
     CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    // (5) gpu-lease3 (private/host-checks/20261201-gpu-lease3): the tablet sequence. PianoThermal parks across the sleep, so its
+    // board record is still the pre-sleep round at the guard's first post-wake tick (valid=0, the age counting the sleep,
+    // 32417 ms observed on c17t-2315, which latched Sensor on exactly that). With the grace: no latch, the permit stays high,
+    // the ceiling is the reversible published cap (1), and PianoThermal's first fresh round hands the verdict back to the contract.
+    bootB();openB();driveB(10);
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    power.systemSleep();
+    gEnv.now+=30000000000ull;
+    power.systemWake();
+    CHECK(qual.resumeRefreshes()==1 && qual.lastResumeAsleepNs()==30000000000ull);
+    auto stale=board(uint32_t(gEnv.now/5000000000ull)+1);
+    stale.valid=0;stale.age_ms[0]=stale.age_ms[1]=32417;   // the pre-sleep round, the age clock never stopped
+    tickB(740,100000000,stale);                            // the guard's first post-wake tick (+13 ms on the tablet)
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    CHECK(!qual.thermal().healthy && power.qualificationCap()==1);   // the published cap's reversible drop, not the latch's
+    tickB(740,100000000,stale);
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    tickB();   // PianoThermal's first fresh post-wake round
+    CHECK(qual.thermal().healthy && qual.high() && !qual.reason() && !power.qualificationLatched());
+    // (6) gpu-lease3: the bound stays real. The same wake with a board record that never goes fresh: the grace suppresses only
+    // the Sensor fault inside 15 s, and the tick past the bound latches exactly as before (reason 4, sticky).
+    bootB();openB();driveB(10);
+    power.systemSleep();
+    gEnv.now+=30000000000ull;
+    power.systemWake();
+    auto dead=board(uint32_t(gEnv.now/5000000000ull)+1);
+    dead.valid=0;dead.age_ms[0]=dead.age_ms[1]=32417;
+    for(unsigned i=0;i<149;++i) {gEnv.now+=100000000;qual.tick(gEnv.now,gpu(),dead,true);}   // ticks to 14.9 s after the wake, inside the bound
+    CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
+    gEnv.now+=100000000;qual.tick(gEnv.now,gpu(),dead,true);   // the bound expired: the dead poller latches
+    CHECK(qual.reason()==A830QualSensor && !qual.high() && power.qualificationLatched());
 }
 #endif   /* ADRENO830_MACOS */
 #ifndef A830_R3B_ENTRY
@@ -596,6 +627,6 @@ int A830_R3B_ENTRY() {
     leaseAcrossSuspend();
     leaseAcrossSystemSleep();
 #endif
-    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park, lease across suspend and across the board's sleep marker (%u checks)\n",gChecks);
+    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park, lease across suspend and across the board's sleep marker, the post-wake board grace and its 15 s bound (%u checks)\n",gChecks);
     return 0;
 }
