@@ -459,7 +459,7 @@ def build_fixtures(ws, stock):
     runs = [(page_first, 4), (page_first + 32, 2)]
     pages = b''.join(bytes([0x50 + k]) * (c * B) for k, (_, c) in enumerate(runs))
     (out / 'store-pages.img').write_bytes(pages)
-    (out / 'store-runs.txt').write_text(''.join(f'0 {d} {c}\n' for d, c in runs))
+    (out / 'store-runs.txt').write_text(''.join(f'{d} {d} {c}\n' for d, c in runs))   # pad1 packer form: SRC=DST
     shared_recipe = make_shared_image(out / 'shared-data.img', table)
     pins = {'ANDROID_VENDOR_BOOT_SHA256': common.sha(vb), 'ANDROID_INIT_BOOT_SHA256': common.sha(ib)}
     return dict(root=root, out=out, profile=profile_path, table=table, head0=head0, tail0=tail0, esp_record=esp_record,

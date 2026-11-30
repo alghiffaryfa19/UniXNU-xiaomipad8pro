@@ -156,7 +156,7 @@ def main():
                    'entry and its fd_bound)')
     p.add_argument('--boot-image', help='the signed selector image name in the boot record')
     p.add_argument('--store-header', type=Path, help='the 4096-byte SHNGDATA header block (kBound at data-store-lba)')
-    p.add_argument('--store-runs', type=Path, help='the packed pool pages\' runs ("0 DST COUNT")')
+    p.add_argument('--store-runs', type=Path, metavar='RUNS.txt', help="the packed pool pages' runs (\"SRC DST COUNT\": pad1's packer emits SRC=DST; a rehearsal file may use 0)")
     p.add_argument('--store-pages', type=Path, help='the pool pages (the runs\' concatenation)')
     p.add_argument('--shared-image', type=Path, help='the host-made full-size sparse HFSX image of shared_data')
     p.add_argument('--rootfs-image', type=Path, help='the prepared Ubuntu root.ext4 (grown to the profile\'s linux_rootfs)')
@@ -266,9 +266,11 @@ def main():
         total, count = 0, 0
         for k, line in enumerate(Path(a.store_runs).read_text().splitlines()):
             f = line.split()
-            if len(f) != 3 or any(not x.isdecimal() for x in f) or int(f[0]) != 0:
-                raise SystemExit(f'{a.store_runs} line {k}: expected "0 DST COUNT"')
+            if len(f) != 3 or any(not x.isdecimal() for x in f):
+                raise SystemExit(f'{a.store_runs} line {k}: expected "SRC DST COUNT"')
             dst, blocks_n = int(f[1]), int(f[2])
+            if int(f[0]) not in (0, dst):   # pad1's packer emits SRC=DST; restore-list ignores column 1
+                raise SystemExit(f'{a.store_runs} line {k}: column 1 is only carried, it must be 0 or the destination itself')
             guard_write(layout, dst, blocks_n, f'store pages run {k}')
             if dst < page_first or dst + blocks_n > first + window:
                 raise SystemExit(f'{a.store_runs} line {k}: LBA {dst}+{blocks_n} outside the window\'s page area '
