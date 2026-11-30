@@ -83,8 +83,10 @@ struct Peer {
        systemError = false;
   bool opened = false, input = false, raw = false, resumed = false;
   bool hevc = false, everyRaw = false;   // everyRaw: an FBD for each queued RAW (direct output queues one at a time)
+  bool vp9 = false;
   uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
   HevcGeometry hg;
+  Vp9Geometry vg;
   std::vector<std::vector<uint32_t>> properties, subscriptions;
   std::vector<uint32_t> uc;
   std::vector<uint8_t> arena;
@@ -143,7 +145,7 @@ struct Peer {
       return 0;
     }
     if (type == 0x01000008) {
-      CHECK(port == 1 && flags == 3 && payload == 1 && p[8] == 0x0100000c && releaseCount == (hevc ? 4u : 5u));
+      CHECK(port == 1 && flags == 3 && payload == 1 && p[8] == 0x0100000c && releaseCount == (vp9 ? 2u : hevc ? 4u : 5u));
       resumed = true;
       for (const auto &b : pendingReleases)
         reply({packet(0x01000009, 0, 1, 5, b)});
@@ -157,7 +159,7 @@ struct Peer {
       std::vector<uint32_t> b(p + 8, p + 24);
       const uint32_t bt = b[0];
       CHECK((b[10] & 0x200) != 0 && b[3] == 0 && b[4] == 0 && b[6] == 0);
-      CHECK(b[2] >= kArenaBase && uint64_t(b[2]) + b[5] <= kArenaBase + (hevc ? kArenaBytes : 64*1024*1024));
+      CHECK(b[2] >= kArenaBase && uint64_t(b[2]) + b[5] <= kArenaBase + (hevc || vp9 ? kArenaBytes : 64*1024*1024));
       if (b[10] & 1) {
         CHECK(flags == 3);
         ++releaseCount;
@@ -173,25 +175,33 @@ struct Peer {
         ++partial;
       }
       if (bt == 6) {
-        CHECK(raw && resumed && b[5] == (hevc ? hg.dpb : 155648));
+        CHECK(raw && resumed && b[5] == (vp9 ? vg.dpb : hevc ? hg.dpb : 155648));
         ++dpbs;
       }
       if (bt == 2) {
-        CHECK(raw && resumed && b[5] == (hevc ? hg.raw : 147456) && b[7] == 0);
+        CHECK(raw && resumed && b[5] == (vp9 ? vg.raw : hevc ? hg.raw : 147456) && b[7] == 0);
         raws.push_back(b);
-        if(hevc && (everyRaw || raws.size()==firmwareMinimum)) {
-          b[7]=(hevcPicture&0x40)?0:hg.raw;b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
+        if((hevc||vp9) && (everyRaw || raws.size()==firmwareMinimum)) {
+          b[7]=(hevcPicture&0x40)?0:(vp9?vg.raw:hg.raw);b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
           reply({packet(0x01000009,0,2,5,b),packet(0x03000162,0,2,1,{hevcPicture})});
         }
       }
       if (bt == 1) {
-        CHECK(input && !raw && b[5] == 7077888 && b[7] == expectedInput.size() && b[8] == uint32_t(expectedToken) && b[9] == uint32_t(expectedToken >> 32));
+        CHECK(input && !raw && b[5] == (vp9 ? 14155776 : 7077888) && b[7] == expectedInput.size() && b[8] == uint32_t(expectedToken) && b[9] == uint32_t(expectedToken >> 32));
         CHECK(std::memcmp(arena.data() + b[2] - kArenaBase, expectedInput.data(), expectedInput.size()) == 0);
         ++inputCount;
         b[7] = 0;
         b[8] = b[9] = 0; // input completion metadata is not an echoed-timestamp contract; RAW is correlated strictly
         reply({packet(type, 0, 1, 5, b)});
-        if (!dropPsc && hevc)
+        if (!dropPsc && vp9)
+          // The VP9 PSC: BITSTREAM_RESOLUTION, CROP_OFFSETS, LUMA_CHROMA_BIT_DEPTH, BUFFER_FW_MIN_OUTPUT_COUNT,
+          // PROFILE and LEVEL. No CODED_FRAMES, no POC, no color, no tier. The coded 736 frame crops 16 bottom rows
+          // to the session's active 720.
+          reply({packet(0x0100000c,0,1,0),packet(0x03000103,0,1,1,{(vg.width<<16)|vg.height}),
+            packet(0x03000105,0,1,13,{0,16}),packet(0x0300010f,0,1,1,{(depth<<16)|depth}),
+            packet(0x03000124,0,1,1,{firmwareMinimum}),packet(0x03000107,0,1,9,{depth==10?2u:0u}),
+            packet(0x03000108,0,1,9,{3})});
+        else if (!dropPsc && hevc)
           reply({packet(0x0100000c,0,1,0),packet(0x03000103,0,1,1,{(hg.width<<16)|hg.height}),
             packet(0x03000105,0,1,13,{0,0}),packet(0x0300010f,0,1,1,{(depth<<16)|depth}),
             packet(0x03000124,0,1,1,{firmwareMinimum}),packet(0x03000107,0,1,9,{depth==10?2u:0u}),
@@ -682,8 +692,105 @@ static void leaseRecovery()
   CHECK(!stream::leaseRecoverable(kErrHfi, kErrHfi, 0x04000001, false, false, 0, false, kOk));             // a session-level event
   CHECK(!stream::leaseRecoverable(kErrHfi, kErrHfiTimeout, 0x06000002, false, false, 0, false, kOk));      // the register disagrees
 }
+// VP9 (VP9-NATIVE-DESIGN.md sections 2-3): the seven input-config properties on codec 5, the PSC field mask
+// (no CODED_FRAMES/POC/color/tier), the PICTURE_TYPE-only output subscription, two scratch generations of BIN+LINE,
+// nine DPB/RAW pairs from the firmware minimum, and the ordinary clean close.
+static void vp9ProtocolTests() {
+  Peer p;
+  p.vp9 = true;
+  p.depth = 8;
+  p.firmwareMinimum = 9;
+  CHECK(p.vg.configure(1280, 736, 8));
+  Layout layout;
+  CHECK(layout.initVp9(1280, 736, 8));
+  SelfTest<Peer> tx(p, layout);
+  for (unsigned i = 0; i < layout.maxN(); ++i) {
+    const auto &raw = *layout.find(Raw, i);
+    std::fill(p.arena.begin() + raw.off, p.arena.begin() + raw.off + raw.capacity, 0x5c);
+  }
+  tx.streaming = true;
+  tx.activeWidth = 1280; tx.activeHeight = 720;
+  tx.expectedProfile = 0; tx.expectedLevel = 3; tx.expectedDepth = 8; tx.expectedTier = 0;
+  tx.psc.resolution = (1280u << 16) | 736; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16; tx.psc.depth = 0x00080008;
+  tx.psc.profile = 0; tx.psc.level = 3; tx.psc.tier = 0; tx.initialPsc = tx.psc;
+  tx.sessionId = 0x5639abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  CHECK(tx.prepareInput() == 0 && p.inputCount == 0 && !p.raw && tx.ledger.pending == 0);
+  p.hw.clock += 10000000;
+  CHECK(tx.pump() == 0 && tx.deadline == UINT64_MAX);
+  // One whole VP9 key frame (the marker/profile/frame_type byte 0 the host walks) with an arbitrary caller token.
+  const uint8_t key[16] = {0x80, 0x9a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+  p.expectedInput.assign(key, key + sizeof key);
+  CHECK(tx.nativeInput(0x5639abcd, key, sizeof key, kTimestamp));
+  CHECK(tx.transaction() == 0 && tx.pump() == 0);
+  CHECK(tx.psc.n == 9 && tx.r.psc == 1 && tx.r.decoded == 1);
+  CHECK(p.partial == 0 && p.releaseCount == 2 && p.dpbs == 9 && p.raws.size() == 9);
+  CHECK(p.comvCounts == std::vector<uint32_t>({4, 9}));   // the harmless COMV-count property stays
+  bool codec5 = false, format8 = false, stride = false, profile = false, level = false, minimum = false, pictureType = false;
+  for (const auto &v : p.properties) {
+    if (v[0] == 0x03000100) codec5 = v[3] == 5;                                    // HFI_CODEC_DECODE_VP9
+    if (v[0] == 0x03000101) format8 = v[3] == 1;                                   // NV12 linear outputs
+    if (v[0] == 0x03000104) stride = v[3] == ((p.vg.stride << 16) | p.vg.scanlines);
+    if (v[0] == 0x03000107) profile = v[3] == 0;
+    if (v[0] == 0x03000108) level = v[3] == 3;
+    if (v[0] == 0x03000124) minimum = v[3] == 9;
+    CHECK(v[0] != 0x03000120 && v[0] != 0x03000128 && v[0] != 0x03000155 && v[0] != kHevcTier);
+  }
+  CHECK(codec5 && format8 && stride && profile && level && minimum);
+  for (const auto &v : p.subscriptions) {
+    for (unsigned i = 1; i < v.size(); ++i) {
+      if (v[i] == 0x03000162) pictureType = v.size() == 2;   // PICTURE_TYPE and nothing beside it
+      CHECK(v[i] != 0x03000120 && v[i] != 0x03000128 && v[i] != 0x03000155 && v[i] != kHevcTier);
+    }
+  }
+  CHECK(pictureType);
+  SelfTest<Peer>::OutputFrame output;
+  CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == p.vg.raw);
+  CHECK(tx.releaseOutput(output.index, output.token) == 0 && tx.ledger.loansEmpty());
+  CHECK(tx.shutdown() == 0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed && !tx.r.close);
+  // The scratch generations hold BIN and LINE: the released set is index 0 of each, disjoint from set 1.
+  CHECK(layout.find(Bin, 0)->released && layout.find(Line, 0)->released && !layout.find(Bin, 1)->released);
+}
+// The VP9 PSC gate: every mandatory field returned and agreeing with the vpcC-configured session; anything
+// missing or disagreeing refuses before adoption, and adoption may only shrink payloads inside the capacities.
+static void vp9GeometryTests() {
+  Peer p;
+  CHECK(p.vg.configure(1280, 736, 8));
+  Layout layout;
+  CHECK(layout.initVp9(1280, 736, 8));
+  SelfTest<Peer> tx(p, layout);
+  tx.streaming = true;
+  tx.activeWidth = 1280; tx.activeHeight = 720;
+  tx.expectedProfile = 0; tx.expectedLevel = 3; tx.expectedDepth = 8;
+  tx.psc.resolution = (1280u << 16) | 736; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16;
+  tx.psc.returned = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 8);
+  tx.psc.depth = 0x00080008; tx.psc.profile = 0; tx.psc.level = 3; tx.psc.n = 9;
+  CHECK(tx.pscSupported());
+  for (unsigned bit : {1u, 2u, 3u, 5u, 7u, 8u}) {
+    tx.psc.returned ^= 1u << bit;
+    CHECK(!tx.pscSupported());
+    tx.psc.returned ^= 1u << bit;
+  }
+  tx.psc.n = 10; CHECK(!tx.pscSupported()); tx.psc.n = 9;
+  tx.psc.depth = 0x000a000a; CHECK(!tx.pscSupported()); tx.psc.depth = 0x00080008;
+  tx.psc.profile = 2; CHECK(!tx.pscSupported()); tx.psc.profile = 0;
+  tx.psc.level = 4; CHECK(!tx.pscSupported()); tx.psc.level = 3;
+  tx.psc.resolution = (1280u << 16) | 768; CHECK(!tx.pscSupported());   // coded above the reserved layout
+  tx.psc.resolution = (1280u << 16) | 736;
+  tx.psc.crop[0] = 16u << 16; CHECK(!tx.pscSupported());                // the crop changes the active picture
+  tx.psc.crop[0] = 0;
+  CHECK(tx.pscSupported() && tx.adoptPscGeometry());
+  CHECK(layout.vp9Geometry.width == 1280 && layout.vp9Geometry.height == 736);
+  CHECK(layout.rawBytes() == p.vg.raw && layout.find(Raw, 8)->size == p.vg.raw && layout.find(Dpb, 8)->size == p.vg.dpb);
+  // A smaller coded geometry (active 704) is adopted inside the reserved capacities.
+  tx.activeHeight = 704;
+  tx.psc.resolution = (1280u << 16) | 704; tx.psc.crop[1] = 0;
+  CHECK(tx.pscSupported() && tx.adoptPscGeometry() && layout.vp9Geometry.height == 704);
+  CHECK(layout.find(Raw, 8)->size == layout.vp9Geometry.raw && layout.arenaBytes() >= layout.bytes);
+}
 int main()
 {
+  vp9ProtocolTests();
+  vp9GeometryTests();
   hevcProtocolTests();
   directOutputTests();
   generalGeometryTests();

@@ -61,7 +61,7 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v
   if (!p || !c.valid() || n < 4 || n > cap) return false;
   const uint32_t b0 = p[0];
   if ((b0 >> 6) != 2) return false;   // frame_marker == 2
-  const uint32_t profile = ((b0 >> 4) & 2) | ((b0 >> 5) & 1);
+  const uint32_t profile = ((b0 >> 4) & 1) * 2 | ((b0 >> 5) & 1);   // low at bit 5, high at bit 4
   if (profile != c.profile) return false;
   out.showExisting = ((b0 >> 3) & 1) != 0;
   out.idr = !out.showExisting && !((b0 >> 2) & 1);   // frame_type 0 is the key frame
