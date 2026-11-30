@@ -42,6 +42,7 @@ struct A830SuspendConfig {
     uint32_t displayWaitMs=300;  /* PreSleep: how long to wait for PianoDpu's panel sleep to finish (it runs on its own thread) */
     bool cancel=false;           /* piano-gpu-suspend-cancel=1 (UniXNU-piano, 2026-11-12): a failed entry cancels the sleep (0064) */
     bool sleepDdr=false;         /* piano-gpu-sleep-ddr=1 (UniXNU-piano, 2026-11-29): the DDR's entries of the kernel's DRV2 sleep set */
+    bool sleepCx=false;          /* piano-sleep-cx=1 (UniXNU-piano, 2026-11-30): the host CX/MX rails into that same set (L2 stage 3) */
     uint32_t failTest=0;         /* piano-gpu-suspend-fail-test=N: suspend N counts as a failed entry, the GPU untouched (a test) */
 };
 
@@ -233,6 +234,79 @@ static inline const char *A830SleepDdrName(uint8_t v)
     }
 }
 
+/* ---- UniXNU-piano (2026-11-30): the host CX/MX rails in the same DRV2 sleep set (L2 stage 3, piano-sleep-cx=1) -------------------
+ * docs/power.md, private/host-checks/20261130-sleep-l3/ANALYSIS.md §7: stage 2's set drops every standing bandwidth word, and
+ * the AOP's cxsd stayed 0 because the host CX/MX ARCs (cmd-db "cx.lvl", "mx.lvl", slave 3) are ACTIVE-only votes at NOM_L1 —
+ * the AOP never sees a sleep corner for CX on DRV2. The same registration path as stage 2 (the kernel's table is generic,
+ * {address, asleep, wake}, and its flush writes MSGID+addr+data into the SLEEP TCS, so an ARC level rides it as a BCM word
+ * does — k27 0086 / 0087 unchanged, no new kernel patch): at PreSleep, after the DDR set registered, the two rail entries go
+ * in too — asleep the retention corner (hlvl 0, the votes gone: what railVlvl=0 gives), awake the held level (NOM_L1 0x140
+ * on the tablet) restored by the WAKE TCS, which the RSC plays as the CPU subsystem comes back, before the CPUs run and so
+ * before any owner powers up; the board's PostResume puts the same level back through the ACTIVE votes, and kOn wakes the
+ * GPU only after that.
+ * The gate is the DDR gate's verdict plus the CX-collapse guards: the LLCC island reading reserved NOW (CX collapse resets
+ * the board when it is not: C3, Ubuntu — the same live read the kernel's flush gate makes) and every owner of a CX/MX
+ * consumer reporting its hardware down, ranked as ANALYSIS.md §2 lists them: PianoA830 itself (the DDR gate: the GPU in its
+ * full slumber with its votes down, the scan-out stopped, the gadget quiesced), the MMX clients (mxc.lvl / mmcx.lvl / MM1:
+ * a client whose need stands keeps MX — and through the MMCX parent, CX — up), NativeUfs (the link in Hibern8: CX's parent
+ * clock domain must be free: C10/C11), PianoWifi (PCIe0 and the QMP PHY parked: WLAN_EN low, PERST# asserted, rails given
+ * back). Any one of them not down: the set stays exactly as stage 2 left it and one line names the blocker (blocked-by). */
+enum A830SleepCxVerdict : uint8_t {
+    A830SleepCxOk,              /* registered */
+    A830SleepCxOff,             /* machdep.piano_sleep_cx is 0: today's behaviour exactly */
+    A830SleepCxDdr,             /* the DDR set is not registered (this entry rides that gate) */
+    A830SleepCxIslandArg,       /* piano-llcc-island-live is not 1: nobody reads the island at the freeze */
+    A830SleepCxIsland,          /* the island does not read reserved now: CX collapse would reset the board */
+    A830SleepCxVideo,           /* PianoVideo's MMX need stands (the core or its rails are up) */
+    A830SleepCxCamera,          /* PianoCamera's MMX need stands */
+    A830SleepCxMmOther,         /* another MMX client's need stands (the reserved display / GPU slots) */
+    A830SleepCxWifi,            /* PianoWifi has not parked PCIe0 for this sleep (or reports no state at all) */
+    A830SleepCxUfs,             /* NativeUfs has not put the link into Hibern8 for this sleep */
+    A830SleepCxRails,           /* the gate passed but the rails give no entry: the votes are not held, or a saved level is 0
+                                 * (sleep would equal wake) — the board's check after the builder answers, never the gate's */
+};
+struct A830SleepCxInputs {
+    bool enabled;               /* machdep.piano_sleep_cx reads 1 now (the live switch) */
+    bool ddrRegistered;         /* the DDR set fully registered at this PreSleep */
+    bool islandLive;            /* piano-llcc-island-live=1 */
+    bool islandReserved;        /* the two island words read now: reserved ways 0x7fffffff, no bonus way */
+    bool mmxVideoDown;          /* no need recorded for the video client (mxc, mmcx, MM1) */
+    bool mmxCameraDown;         /* none for the camera client */
+    bool mmxOtherDown;          /* none for the reserved display / GPU slots */
+    bool wifiParked;            /* parked for the latest sleep: parked-for >= sleeps */
+    bool ufsHibernated;         /* the link in Hibern8 with the queue held for this sleep */
+};
+static inline uint8_t A830SleepCxGate(const A830SleepCxInputs *in)
+{
+    if(!in->enabled)return A830SleepCxOff;
+    if(!in->ddrRegistered)return A830SleepCxDdr;
+    if(!in->islandLive)return A830SleepCxIslandArg;
+    if(!in->islandReserved)return A830SleepCxIsland;
+    if(!in->mmxVideoDown)return A830SleepCxVideo;
+    if(!in->mmxCameraDown)return A830SleepCxCamera;
+    if(!in->mmxOtherDown)return A830SleepCxMmOther;
+    if(!in->wifiParked)return A830SleepCxWifi;
+    if(!in->ufsHibernated)return A830SleepCxUfs;
+    return A830SleepCxOk;
+}
+static inline const char *A830SleepCxName(uint8_t v)
+{
+    switch(v) {
+    case A830SleepCxOk:return "registered";
+    case A830SleepCxOff:return "off (machdep.piano_sleep_cx=0)";
+    case A830SleepCxDdr:return "blocked-by PianoA830: the DDR set is not registered";
+    case A830SleepCxIslandArg:return "blocked-by the LLCC island: piano-llcc-island-live is not 1";
+    case A830SleepCxIsland:return "blocked-by the LLCC island: it does not read reserved now";
+    case A830SleepCxVideo:return "blocked-by PianoVideo: its MMX need stands";
+    case A830SleepCxCamera:return "blocked-by PianoCamera: its MMX need stands";
+    case A830SleepCxMmOther:return "blocked-by PianoMmVotes: another client's need stands";
+    case A830SleepCxWifi:return "blocked-by PianoWifi: PCIe0 is not parked for this sleep";
+    case A830SleepCxUfs:return "blocked-by NativeUfs: the link is not in Hibern8 for this sleep";
+    case A830SleepCxRails:return "blocked-by PianoA830: the rails' votes are not held";
+    default:return "unknown";
+    }
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -252,6 +326,12 @@ uint32_t adreno830_sleep_ddr_bcms(A830SleepBcm *out,uint32_t max,uint32_t *kbps)
 /* UniXNU-piano (2026-11-30): the AMC's standing words alone, named and classed the same way, read now (no held check):
  * the sleep set's extras and the boot line's survey. */
 uint32_t adreno830_amc_standing(A830SleepBcm *out,uint32_t max);
+/* UniXNU-piano (2026-11-30, L2 stage 3): the host CX/MX rail entries for the same kernel table, at most `max` of `out`:
+ * cx.lvl first, then mx.lvl, asleep the retention corner (0: the votes gone), awake the level gSaved holds (what
+ * PostResume puts back before kOn wakes the GPU — the same value the WAKE TCS restores). 0 when this PreSleep's votes
+ * are not down, the rails are not held, a rail's saved level is 0 (the kernel refuses sleep==wake), or its address is
+ * not there; an entry's wake is a level, so the commit bit plays no part here (slave 3, the kernel's check is <= 0xff). */
+uint32_t adreno830_sleep_cx_entries(A830SleepVote *out,uint32_t max);
 #ifdef __cplusplus
 }
 #endif

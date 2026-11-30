@@ -315,24 +315,59 @@ static void testSleepDdr()
     CHECK(std::strcmp(A830SleepDdrName(200),"unknown")==0);
 }
 
+/* UniXNU-piano (2026-11-30, L2 stage 3, machdep.piano_sleep_cx=1): the host CX/MX rails in the same set and their gate. */
+static void testSleepCx()
+{
+    /* The gate, one input at a time from a passing one: every guard of ANALYSIS.md §2, in its order. */
+    A830SleepCxInputs in{};
+    in.enabled=true;in.ddrRegistered=true;in.islandLive=true;in.islandReserved=true;
+    in.mmxVideoDown=true;in.mmxCameraDown=true;in.mmxOtherDown=true;in.wifiParked=true;in.ufsHibernated=true;
+    CHECK(A830SleepCxGate(&in)==A830SleepCxOk);
+    A830SleepCxInputs t=in;t.enabled=false;CHECK(A830SleepCxGate(&t)==A830SleepCxOff);   /* the live switch off: today's behaviour */
+    t=in;t.ddrRegistered=false;CHECK(A830SleepCxGate(&t)==A830SleepCxDdr);
+    t=in;t.islandLive=false;CHECK(A830SleepCxGate(&t)==A830SleepCxIslandArg);
+    t=in;t.islandReserved=false;CHECK(A830SleepCxGate(&t)==A830SleepCxIsland);   /* C3: collapse would reset the board */
+    t=in;t.mmxVideoDown=false;CHECK(A830SleepCxGate(&t)==A830SleepCxVideo);
+    t=in;t.mmxCameraDown=false;CHECK(A830SleepCxGate(&t)==A830SleepCxCamera);
+    t=in;t.mmxOtherDown=false;CHECK(A830SleepCxGate(&t)==A830SleepCxMmOther);
+    t=in;t.wifiParked=false;CHECK(A830SleepCxGate(&t)==A830SleepCxWifi);
+    t=in;t.ufsHibernated=false;CHECK(A830SleepCxGate(&t)==A830SleepCxUfs);
+    /* The order of the refusals: the first failing condition names it (blocked-by (owner)). */
+    t=in;t.ddrRegistered=false;t.islandReserved=false;t.wifiParked=false;CHECK(A830SleepCxGate(&t)==A830SleepCxDdr);
+    t=in;t.islandLive=false;t.islandReserved=false;t.wifiParked=false;CHECK(A830SleepCxGate(&t)==A830SleepCxIslandArg);
+    t=in;t.islandReserved=false;t.wifiParked=false;CHECK(A830SleepCxGate(&t)==A830SleepCxIsland);
+    t=in;t.wifiParked=false;t.ufsHibernated=false;CHECK(A830SleepCxGate(&t)==A830SleepCxWifi);
+    for(uint8_t k=A830SleepCxOk;k<=A830SleepCxRails;++k)CHECK(std::strcmp(A830SleepCxName(k),"unknown")!=0);
+    CHECK(std::strcmp(A830SleepCxName(200),"unknown")==0);
+    /* Every blocked name says the owner the run data will read (ANALYSIS.md §2's ranked list). */
+    for(uint8_t k=A830SleepCxDdr;k<=A830SleepCxUfs;++k)CHECK(std::strstr(A830SleepCxName(k),"blocked-by"));
+    CHECK(std::strstr(A830SleepCxName(A830SleepCxRails),"blocked-by PianoA830"));
+    /* The config carries the switch next to the DDR's (the board's suspendConfigure reads both). */
+    A830SuspendConfig c{};
+    CHECK(!c.sleepDdr&&!c.sleepCx);
+    c.sleepDdr=true;c.sleepCx=true;
+    CHECK(c.sleepDdr&&c.sleepCx);
+}
+
 int main()
 {
     resetAll();
     testTargets();
     testMachine();
     testSleepDdr();
+    testSleepCx();
 #ifdef ADRENO830_MACOS
     adreno830_profile_value=A830ProfileDesign;   /* the sequences as test_a830powerstate writes them (annibale: one more oobClear) */
     testFromP0();
     testRefusals();
     testFromSlumber();
-    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the DDR's sleep-set entries and their gate, the four-step machine in every order with its "
+    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the DDR's sleep-set entries and their gate, the CX/MX gate, the four-step machine in every order with its "
                 "refusals and block, the power state's gate (full slumber from P0, from a CX-keeping slumber, kept from a full one; "
                 "no wake, tick or submission while shut, a waiting submission without the mutex; busy, holder, lost, unfinished "
                 "recovery and failed entry refused with nothing changed or with the recovery; resume with and without the wake) "
                 "(%u checks)\n",gChecks);
 #else
-    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the DDR's sleep-set entries and their gate, the four-step machine (%u checks)\n",gChecks);
+    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the DDR's sleep-set entries and their gate, the CX/MX gate, the four-step machine (%u checks)\n",gChecks);
 #endif
     return 0;
 }
