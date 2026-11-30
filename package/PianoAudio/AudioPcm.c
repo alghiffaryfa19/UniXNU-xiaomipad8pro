@@ -20,9 +20,9 @@ static uint32_t null_play(void *context, const int16_t *stereo, uint32_t frames)
     return frames;
 }
 
-static uint32_t null_capture(void *context, int16_t *mono, uint32_t frames)
+static uint32_t null_capture(void *context, int16_t *frames, uint32_t frames_count, uint32_t channels)
 {
-    (void)context; (void)mono; (void)frames;
+    (void)context; (void)frames; (void)frames_count; (void)channels;
     return 0;
 }
 

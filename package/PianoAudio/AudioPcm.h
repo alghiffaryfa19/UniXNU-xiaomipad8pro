@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The PCM transport under PianoAudio's macOS devices (PianoAudioDevice.cpp), in place of a virtio-snd transport: each device's
- * engine thread hands it one period at a time, interleaved S16 at 48 kHz (the speaker's stereo out, the microphone's mono in).
+ * engine thread hands it one period at a time, interleaved S16 at 48 kHz (the speaker's stereo out, the microphone's input in
+ * the stream's published channel count).
  *   null  (AudioPcm.c): takes every output period and gives no input, so the devices run on their own clock into silence (the HAL
  *         still has a default output; nothing reaches any hardware): piano-audio=3..7
  *   dsp   (AudioDsp.cpp, piano-audio=8..10): play() puts the Speaker's periods into AudioLive.h's ring, which the live thread takes
@@ -24,8 +25,9 @@ typedef struct PianoPcmTransport {
     void (*running)(void *context, int output, int input);
     /* Takes up to frames stereo frames; returns how many it took. */
     uint32_t (*play)(void *context, const int16_t *stereo, uint32_t frames);
-    /* Gives up to frames mono frames; returns how many it gave (the engine fills the rest with silence). */
-    uint32_t (*capture)(void *context, int16_t *mono, uint32_t frames);
+    /* Gives up to frames frames of `channels` interleaved S16 — the published input stream's channel count (1 the mono mix,
+     * 2 the DEC0/DEC1 pair, mic-dual1) — returns how many frames it gave (the engine fills the rest with silence). */
+    uint32_t (*capture)(void *context, int16_t *frames, uint32_t frames, uint32_t channels);
     /* The kernel's master volume (0..100 percent, -1: unchanged) and mute (0, 1; -1: unchanged); may be null (no such control). */
     void (*control)(void *context, int volume_percent, int mute);
     /* Independent digital input level/mute, applied after FIFO read and before
@@ -42,6 +44,9 @@ const PianoPcmTransport *piano_pcm_null(void);
 void piano_pcm_null_stats(PianoPcmNullStats *out);
 /* AudioDsp.cpp: the DSP transport (levels 8-10); null until piano_audio_live_prepare() made its shared state. */
 const PianoPcmTransport *piano_pcm_dsp(void);
+/* AudioDsp.cpp: the Mic device's published input channel count for the mode now set (1 mono, 2 mic-dual1; 1 before the
+ * live worker exists). PianoAudioDevice.cpp latches it into the device at each HAL (re)connect. */
+int piano_audio_input_channels(void);
 
 /* PianoAudioDevice.cpp: links its classes under IOAudio2Family's (IOAudio2Device, IOAudio2DeviceUserClient) and publishes the
  * "Speaker" and "Mic" devices on the transport. The devices published (bit 0 Speaker, bit 1 Mic), or -1 (the family's classes not
