@@ -588,6 +588,109 @@ void testHostRound()
   for (const char *p = line; *p; ++p) assert(*p != ':');   // no address-like text: only the two letters name a country
 }
 
+// REG11D-RESET.md: piano-wifi-reg-11d=2 with neither piano-wifi-reg-set nor piano-wifi-reg-snap. startLadder allocates
+// the publication's lock only under reg-snap (gArgs.regSnap ? IOLockAlloc() : nullptr) and reg-set implies reg-snap
+// (countrySetEnabled), so the installed args leave gRegulatoryLock NULL — and reg11dApply's first statement was
+// IOLockLock(NULL), the data abort ~20 s after boot. The guard's decision, host-side, with the lock exactly as the
+// kext has it: a NULL lock counts the vote (newCountry against no carried country, the setting off) and nothing else
+// happens — no lock take, no publication, no WMI, no receipt.
+void testApplyNoLock()
+{
+  const uint16_t sg = countryAlpha2Word('S', 'G');
+  ScanList votes;
+  for (const uint8_t who : {uint8_t(1), uint8_t(2)}) {   // two BSSIDs carry SG: the vote decides
+    ScanEntry &e = votes.entries[votes.count++];
+    e.bssid[0] = who;
+    e.bssid[1] = 0x42;
+    e.countrySeen = true;
+    e.country[0] = 'S';
+    e.country[1] = 'G';
+  }
+  assert(reg11dVote(votes) == sg);
+
+  // reg11dApply's shape, with the lock and the publication as parameters: the kext's gRegulatoryLock/gRegulatory are
+  // allocated together (startLadder) or not at all, so a NULL lock means both are absent.
+  uint32_t lockTakes = 0;
+  Reg11d s;
+  s.mode = kReg11dModeHost;
+  auto apply = [&](Reg11d &st, void *lock, RegulatoryPublication *pub, bool regSet, uint16_t country) {
+    if (!lock) return st.newCountry(country, 0, false);   // the guard: count and stop, before any lock
+    ++lockTakes;
+    uint16_t current = 0;
+    const RegulatorySnapshot &snap = pub->snapshot();
+    if (snap.valid) current = countryAlpha2Word(uint8_t(snap.country[0]), uint8_t(snap.country[1]));
+    const Reg11dRefusal want = st.newCountry(country, current, regSet);
+    if (want != kReg11dOk) return want;
+    ++lockTakes;
+    st.receipt = CountrySetResult::Cancelled;
+    pub->requestCountry(country, 1000, st.receipt);
+    if (st.receipt != CountrySetResult::Pending) {
+      ++st.busy;
+      ++st.refused;
+      return kReg11dBusy;
+    }
+    st.queued();
+    return want;
+  };
+
+  // mode 2, reg-set=0 reg-snap=0 (the installed args): the vote is counted, nothing else happens
+  void *lock = nullptr;   // gRegulatoryLock as startLadder left it
+  s.roundComplete();
+  const uint16_t voted = reg11dVote(votes);
+  assert(voted == sg);
+  ++s.votes;
+  assert(apply(s, lock, nullptr, false, voted) == kReg11dNoRegSet);
+  assert(lockTakes == 0);   // the guard returned before the first IOLockLock
+  assert(s.events == 1 && s.votes == 1 && s.noRegSet == 1 && s.refused == 1);
+  assert(s.receipt == CountrySetResult::Cancelled && !s.watching && s.last == 0);
+  // the second round re-arms the one change and counts the refusal again
+  s.roundComplete();
+  assert(!s.once && s.rounds == 2);
+  ++s.votes;
+  assert(apply(s, lock, nullptr, false, sg) == kReg11dNoRegSet);
+  assert(s.noRegSet == 2 && s.votes == 2);
+  // the sysctl line: the refusal counted, nothing applied
+  char line[1024];
+  s.format(line, sizeof line);
+  assert(strstr(line, "reg-set-off 2") && strstr(line, "last none"));
+  assert(strstr(line, "rounds 2 votes 2"));
+
+  // mode 2, reg-set=1 reg-snap=1 (the regset control boot's args): the lock and the publication exist, the voted code
+  // rides the SET51 transaction and the firmware's answer applies it — today's behaviour, unchanged
+  RegulatoryPublication on;
+  uint64_t gen = on.begin();
+  Reg11d t;
+  t.mode = kReg11dModeHost;
+  t.roundComplete();
+  ++t.votes;
+  assert(apply(t, &gen, &on, true, reg11dVote(votes)) == kReg11dOk);
+  assert(lockTakes == 2 && t.receipt == CountrySetResult::Pending && t.watching);
+  uint32_t sends = 0;
+  auto send = [&](uint16_t) { ++sends; return 1; };
+  assert(on.countryTurn(gen, 1000, send) && sends == 1);   // one WMI_SET_CURRENT_COUNTRY
+  RegDomain answer;
+  answer.alpha2[0] = 'S';
+  answer.alpha2[1] = 'G';
+  answer.status = 0;
+  assert(on.acceptCountryEvent(gen, answer, 1200));
+  ChanList applied;   // the driver's onCountryEvent: accept, then update with the rebuilt channel list
+  chanListBuild(applied, answer, true, true);
+  assert(on.update(gen, answer, applied));
+  assert(t.watchTurn() == 1 && t.applied == 1 && t.last == sg);
+  // the next round votes SG again, now the carried country: refused as today
+  t.roundComplete();
+  ++t.votes;
+  assert(apply(t, &gen, &on, true, sg) == kReg11dSame && t.same == 1);
+
+  // mode 0: no caller reaches the apply (reg11dTurn returns, the event hook is gated to mode 1) — nothing ran
+  Reg11d off;
+  off.mode = kReg11dModeOff;
+  assert(off.rounds == 0 && off.votes == 0 && off.events == 0 && off.refused == 0 && off.last == 0);
+  char line0[1024];
+  (void)off.format(line0, sizeof line0);
+  assert(strstr(line0, "PianoWifiReg11dV1 mode 0 ") == line0 && strstr(line0, "rounds 0 votes 0"));
+}
+
 void testFormat()
 {
   Reg11d s;
@@ -653,6 +756,7 @@ int main()
   testTransaction();
   testAnswerPath();
   testHostRound();
+  testApplyNoLock();
   testFormat();
   printf("reg11d_host: all checks passed\n");
   return 0;
