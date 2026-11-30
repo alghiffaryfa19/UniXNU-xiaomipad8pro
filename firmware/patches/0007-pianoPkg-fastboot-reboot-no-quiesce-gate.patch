@@ -1,0 +1,47 @@
+diff --git a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
+index 41baf03..b5a93eb 100644
+--- a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
++++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
+@@ -736,11 +736,20 @@ FbCommand (
+       return;
+     }
+     FbReply ("OKAY", "", FbNextBoot);
+-  } else if ((AsciiStrCmp (Cmd, "reboot") == 0) || (AsciiStrCmp (Cmd, "continue") == 0)) {
++  } else if (AsciiStrCmp (Cmd, "reboot") == 0) {
++    // A cold reset needs no clean teardown; a stuck Pogo session must never
++    // remove the only way out of the menu.
++    if (FbQuiescePogo () != EFI_SUCCESS) {
++      DEBUG ((DEBUG_ERROR, "fastboot: reboot despite Pogo quiesce failed\n"));
++    }
++
++    FbReply ("OKAY", "", FbNextReboot);
++  } else if (AsciiStrCmp (Cmd, "continue") == 0) {
+     if (FbQuiescePogo () != EFI_SUCCESS) {
+       FbFail ("Pogo quiesce failed");
+       return;
+     }
++
+     FbReply ("OKAY", "", FbNextReboot);
+   } else {
+     FbFail ("not supported by piano-uefi");
+@@ -780,9 +789,17 @@ TxDone (
+       mNext = FbNextCommand;
+       // The menu may have reopened Pogo while the acknowledgement was in flight.
+       if (FbQuiescePogo () != EFI_SUCCESS) {
+-        DEBUG ((DEBUG_ERROR, "fastboot: handoff cancelled, Pogo quiesce failed\n"));
+-        mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
+-      } else if (Next == FbNextBoot) {
++        if (Next == FbNextBoot) {
++          DEBUG ((DEBUG_ERROR, "fastboot: handoff cancelled, Pogo quiesce failed\n"));
++          mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
++          break;
++        }
++
++        // A cold reset needs no clean teardown either.
++        DEBUG ((DEBUG_ERROR, "fastboot: cold reset despite Pogo quiesce failed\n"));
++      }
++
++      if (Next == FbNextBoot) {
+         BootDownloaded ();
+       } else {
+         gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
