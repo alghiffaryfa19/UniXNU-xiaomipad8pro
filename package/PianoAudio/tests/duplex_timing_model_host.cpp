@@ -88,7 +88,7 @@ void read_mic(uint64_t frame, bool)
 {
     const auto size = piano_audio_timing_profile(PIANO_AUDIO_TIMING_LEGACY)->ringFrames;
     int16_t in[kHalFrames]{}, from_ring[kHalFrames];
-    const uint32_t received = audio_live_capture(&sh, in, kHalFrames);
+    const uint32_t received = audio_live_capture(&sh, in, kHalFrames, 1);
     piano_audio_copy_to_ring(mic_hal, size, frame, in, kHalFrames, 1);
     piano_audio_copy_from_ring(from_ring, mic_hal, size, frame, kHalFrames, 1);
     if (!duplex.watch_input) return;

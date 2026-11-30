@@ -14,7 +14,7 @@ static unsigned checks;
 #define N(a) (sizeof(a)/sizeof((a)[0]))
 static AudioLive live;
 static AudioLiveShared shared;
-static int16_t output[AUDIO_LIVE_RING*2], input[AUDIO_LIVE_MIC_RING];
+static int16_t output[AUDIO_LIVE_RING*2], input[AUDIO_LIVE_MIC_RING*2];
 static uint8_t dma[AUDIO_DMA_BYTES];
 
 /* Spread the measured count/byte increments inside each observed one-second
@@ -99,7 +99,7 @@ static void replay(unsigned batch, unsigned phase, int ppm)
         }
         if (ms>=next_read) {
             int16_t samples[240];
-            const unsigned n=audio_live_capture(&shared,samples,240);
+            const unsigned n=audio_live_capture(&shared,samples,240,1);
             if (shared.input_hal.missing && shared.input_hal.missing==240u-n)
                 fprintf(stderr,"first deficit: ms=%u count=%u frames=%llu avg=%d target=%d fill=%u\n",
                         ms,k-1,(unsigned long long)replay_frames,live.mic_drift.avg/64,

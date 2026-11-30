@@ -24,11 +24,27 @@ typedef struct {
 } Result;
 
 static AudioLiveShared sh;
-static int16_t out[AUDIO_LIVE_RING * 2], in[AUDIO_LIVE_MIC_RING];
+static int16_t out[AUDIO_LIVE_RING * 2], in[AUDIO_LIVE_MIC_RING * 2];
 
 static int16_t sample(uint64_t index)
 {
     return (int16_t)(1u + index % 30000u);
+}
+
+/* Default-mode producer emulation for the two-channel Mic ring: every mono sample becomes an
+ * interleaved (m,m) frame (chunked, so any count works); returns the frames written like audio_ring_write. */
+static uint32_t mic_write_mono(AudioRing *r, const int16_t *mono, uint32_t n)
+{
+    uint32_t done = 0;
+    while (done < n) {
+        const uint32_t want = n - done > 512u ? 512u : n - done;
+        int16_t pair[512 * 2];
+        for (uint32_t i = 0; i < want; ++i) { pair[2 * i] = mono[done + i]; pair[2 * i + 1] = mono[done + i]; }
+        const uint32_t w = audio_ring_write(r, pair, want);
+        done += w;
+        if (w != want) break;   /* ring full: the rest is dropped and counted like a single write's tail */
+    }
+    return done;
 }
 
 static void produce(uint64_t until, unsigned burst, uint64_t *next, uint64_t *frames)
@@ -38,7 +54,7 @@ static void produce(uint64_t until, unsigned burst, uint64_t *next, uint64_t *fr
         for (unsigned b = 0; b < burst; ++b) {
             for (unsigned i = 0; i < AUDIO_PERIOD_FRAMES; ++i)
                 pcm[i] = sample(*frames + i);
-            CHECK(audio_ring_write(&sh.in, pcm, AUDIO_PERIOD_FRAMES) == AUDIO_PERIOD_FRAMES);
+            CHECK(mic_write_mono(&sh.in, pcm, AUDIO_PERIOD_FRAMES) == AUDIO_PERIOD_FRAMES);
             *frames += AUDIO_PERIOD_FRAMES;
         }
         *next += (uint64_t)burst * 10000u;
@@ -73,7 +89,7 @@ static Result run(unsigned batch, unsigned burst, unsigned delay, enum DelaySite
         if (late > r.max_us) r.max_us = late;
         if (late > period_us) ++r.late_periods;
         produce(now, burst, &next, &produced);
-        const unsigned n = audio_live_capture(&sh, pcm, batch);
+        const unsigned n = audio_live_capture(&sh, pcm, batch, 1);
         if (sh.input_primed) CHECK(n == batch);
         for (unsigned i = 0; i < n; ++i) CHECK(pcm[i] == sample(read++));
         done += batch;

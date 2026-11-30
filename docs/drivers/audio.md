@@ -138,7 +138,7 @@ digitally, and owns every safety limit (§10.2) below whatever the HAL does.
 IOUserClient`, their metaclasses linked at run time under `IOAudio2Device` / `IOAudio2DeviceUserClient` (the family's subclass
 contract is closed and its names are taken), one IOResources nub per device ("piano-audio-out", "piano-audio-in"), published once
 IOBSD is up. Below it, `AudioPcm.h`'s transport interface replaces virtio-snd: `running(output, input)`, `play(stereo, frames)`,
-`capture(mono, frames)` and the transport's own latency, called from each device's engine thread one 5 ms period at a time. Today
+`capture(frames, channels)` and the transport's own latency, called from each device's engine thread one 5 ms period at a time. Today
 only the null transport exists (it takes every period and gives silence); level 8's DSP transport is `audio_output_period` (§7.1)
 into the ring the period pump drains. The KC builder's vtable check covers subclasses of a kept kext's class; these derive from
 kernel classes (compiled against the same headers), so `tooling/k27/check-audio2-family.py` checks instead what the run-time link
@@ -163,7 +163,7 @@ the iOS-family stacks; to be confirmed by ear, §10.19); the kernel's master vol
 `piano-audio-volume=P` and the Speaker device's properties `piano-audio-volume` (0..100) / `piano-audio-mute` (a boolean), ramped
 by at most 1/32 a period. Level 10 does the same for the Mic: the capture plan (the VA clocks, the mic graphs, the VA macro's DMIC
 path between the prepares and the starts) while the device runs. The VA source
-is selectable. The Mic still receives mono with the first 100 ms silenced.
+is selectable. The Mic receives the mono mix (or, with mic-dual1, the DEC0/DEC1 pair — below) with the first 100 ms silenced.
 
 ### 6. Boot args
 
@@ -183,6 +183,7 @@ is selectable. The Mic still receives mono with the first 100 ms silenced.
 | `piano-audio-mic-late-recovery=1` | 0 | level 10, mic-late1 (section 16): three late Mic periods (READ_DONE over 250 ms) latch the Mic OFF for the boot however far apart they are; with this exact token, 60 s of on-time READ_DONEs inside one capture run expire the counted stops (`live: mic: cleared N late stops after 60000 ms of clean capture`). Three inside one minute still latch it OFF |
 | `piano-audio-mic-route=-1\|0\|2\|4\|6` | -1 | level 10: DEC0 DMIC and mono source. -1 selects legacy DMIC0/DMIC2 mean. 4 selects the main/top mic. |
 | `piano-audio-mic-route-diag=0\|1` | 0 | Allow a root operator to arm one bounded stereo window before the mono selection. |
+| `machdep.piano_audio_mic_dual=0\|1` (root sysctl, no boot arg) | 0 | level 10, mic-dual1 (registered only when the Mic runs): 1 = the Mic FIFO carries VA DEC0 (DMIC0, side-top) and DEC1 (DMIC2, side-bottom) as two channels — the Ubuntu UCM "Mic" pair, same decimators, clocks, pins, gain and 150 Hz HPF as the mono path — and the Mic device publishes a 2-channel input stream at its next HAL reconnect (coreaudiod restart); 0 = the mono mix in both channels, today exactly. Content-only: the tap ("Mic (noise reduced)") keeps the mono mean, the pre-mix window and every route/level/mute contract are unchanged, one `inpt` level/mute covers both channels. The flip takes effect from the next capture period; `piano-audio-probe snapshot input` must show `channels=2` after the reconnect |
 | `piano-audio-smmu=0` | 1 | skip the SMMU stream scan (global page only); level 6 then leaves the SMMU alone (stream 0x1001 must bypass already) |
 | `piano-audio-ports=N` | 0 | the GPR source ports (§10.10, `AudioDspLink.h`): 0 Ubuntu's (APM 1, PRM 2, data 0x10000000), 1 sheng's (APM and data 0x2001, PRM 2), 2 SunUEFI's (APM 3, PRM 7, data 0x10000000) |
 | `piano-audio-ports-try=1` | 0 | level 2's readiness query walks the other sets, each once, while nobody answers (10 unanswered queries a set); an answer of any kind keeps the set; every query is logged with its port |
@@ -776,6 +777,40 @@ diagnostic setting also clears it. See `tooling/native/piano-mic-diag.md`
 for local decoding and the distinction between pre-mix, driver and app evidence.
 Host verification covers the route changes. Physical mic acceptance requires
 a live run and a separately authorized application recording.
+
+#### mic-dual1: the two-decimator Mic (2026-11-30)
+
+The capture graph, DMA and period pump were already stereo (DEC0 and DEC1,
+two S16 channels per 10 ms period); the driver mixed them to mono at the last
+hop and published a 1-channel input stream. With `machdep.piano_audio_mic_dual=1`
+(root; registered once the Mic path can run) the Mic FIFO carries DEC0 and DEC1
+as two channels and the device publishes 2-channel S16 48 kHz — the stock
+`va-mic-dmic` pair (Ubuntu UCM `Mic`: VA DEC0 <- DMIC0, side-top, DEC1 <- DMIC2,
+side-bottom, gain 124, 2-channel capture; Android records the same pair as
+`speaker-dmic-endfire` and exposes `LAYOUT_FRONT_BACK`). Nothing in the hardware
+path changes: same VA bring-up, pins (LPI gpio6-9 at 4 mA), 2.4 MHz DMIC clock
+(divider 4), decimator gain and 150 Hz high-pass gate on both decimators, same
+capture plan and pump; only the period's last hop differs.
+
+The mode is a content switch, safe to flip live: the FIFO and every counter stay
+frame-based, the producer takes the new content from the next capture period, and
+a one-channel reader (the HAL engine of a connection made before the flip)
+compacts channel 0 — the pre-flip delivery exactly. The device latches its
+published channel count only where a HAL connection is established (attach, each
+user-client start), so the published format and every engine run of a connection
+agree by construction; the flip is observed at the next Mic reconnect (restart
+coreaudiod) and witnessed by `piano-audio-probe snapshot input` (`channels=2`,
+`bytes_per_frame=4`) and the device's `piano-audio-input-channels` registry
+property. One `inpt` level/mute still covers every channel (the controls map
+channel 1 and 2; the delivery gain/mute multiplies both), mute stays exact zero
+on both. The tap behind "Mic (noise reduced)" keeps the mono mean (DEC0+DEC1)/2,
+the pre-mix window keeps raw DEC0/DEC1, and VPIO/RNNoise consumers are unchanged.
+Host: live_host's dual scenario (mid-run flip through the real worker, per-channel
+decimator values on their own channels, no plan restart) and the direct
+two-channel delivery/level/mute/chunking checks; `va_host` already pins the pair
+itself (DEC0 mux per route, DEC1 <- DMIC2, 150 Hz HPF, gain register 124 = +40 dB,
+DIV4). A tablet check records 10 s from both mics with the speakers muted and
+compares the channels' levels (the study's `20261130-gap-audio-mic/ANALYSIS.md`).
 
 ### Capture V2 completion layout
 
