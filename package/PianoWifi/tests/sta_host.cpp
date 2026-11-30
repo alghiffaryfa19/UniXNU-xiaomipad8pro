@@ -39,7 +39,8 @@ static const uint8_t kName[] = {'h', 'o', 'm', 'e', 0xe5, 0xae, 0xb6};
 // ============================================================================================== frames of the air
 // A beacon with the elements a join reads: the name, the rates, the TIM (DTIM), the RSN element (when given), HT.
 static std::vector<uint8_t> beacon(const uint8_t *bssid, const uint8_t *name, uint32_t nameLength, bool rsn, bool band5,
-                                   uint16_t capability, const std::vector<uint8_t> &rsnBody = {})
+                                   uint16_t capability, const std::vector<uint8_t> &rsnBody = {},
+                                   const std::vector<uint8_t> &extraElements = {})
 {
   std::vector<uint8_t> f(kDot11HeaderBytes + kDot11BeaconFixedBytes, 0);
   f[0] = kDot11SubtypeBeacon;
@@ -68,6 +69,7 @@ static std::vector<uint8_t> beacon(const uint8_t *bssid, const uint8_t *name, ui
                                                                       0x00, 0x0f, 0xac, 2, 0x0c, 0}
                                               : rsnBody);
   element(kDot11ElementHtCap, std::vector<uint8_t>(26, 0));
+  f.insert(f.end(), extraElements.begin(), extraElements.end());
   return f;
 }
 
@@ -472,7 +474,7 @@ struct Model {
   std::vector<uint32_t> checks;                   // every frame check's bits
   uint32_t psMode = 0xffffffff, routing = 0, nonQosTidBus = 0;
   std::vector<uint32_t> tids;
-  uint32_t startFreq = 0, startMode = 0xff, startInfo = 0, startBi = 0, startDtim = 0;
+  uint32_t startFreq = 0, startMode = 0xff, startInfo = 0, startBi = 0, startDtim = 0, startCenterFreq = 0;
   uint32_t peerAssocAid = 0, peerAssocFlags = 0, peerAssocMode = 0xff, peerAssocRates = 0;
   std::vector<uint8_t> rates;
   uint32_t upAid = 0;
@@ -638,6 +640,7 @@ struct Model {
       startBi = wmiGet(c, 2);
       startDtim = wmiGet(c, 3);
       startFreq = wmiGet(ch, 0);
+      startCenterFreq = wmiGet(ch, 1);
       startInfo = wmiGet(ch, 3);
       startMode = startInfo & kWmiChanInfoModeMask;
       std::vector<uint8_t> resp = fixed(kWmiTagVdevStartRespEvent, {0, 0, 0, startStatus, 3, 0});
@@ -1279,6 +1282,82 @@ static void testPowerSaveOffRace()
   }
 }
 
+// wifi-gap (20261130-gap-wifi-bands): the transmit power cap of the options, and a 160 MHz network joined under the option bit
+// (VHT operation width 2, centre segment 50) — and the same network with the switch off, which joins exactly as before.
+static void testWifiGap()
+{
+  {   // the transmit power limits of both bands carry the options' value (the board's 22 dBm would be 44 half-dB)
+    Model m;
+    m.networks();
+    StaOptions o = fastOptions();
+    o.txPowerHalfDbm = 44u | kWmiTxPowerLimitReasonSar << 8;
+    m.begin(o);
+    CHECK(m.run() == kStaDone);
+    CHECK(m.pdevParams.size() == 2 && m.pdevParams[0] == std::make_pair(kWmiPdevParamTxPowerLimit2g, 44u | 1u << 8));
+    CHECK(m.pdevParams[1] == std::make_pair(kWmiPdevParamTxPowerLimit5g, 44u | 1u << 8));
+  }
+  // A 160 MHz access point (the machine's own 5 GHz one, made 160 wide: HT operation with a secondary above, WMM, VHT
+  // capability and a VHT operation of width 2 at the centre segment 50 = 5250 MHz).
+  auto ap160Elements = [] {
+    std::vector<uint8_t> e;
+    e.push_back(kDot11ElementHtOperation);
+    e.push_back(2);
+    e.push_back(40);   // the HT operation's primary (the beacon is on 5200)
+    e.push_back(0x05);   // a secondary above, any width
+    e.push_back(kDot11ElementVendor);
+    e.push_back(7);
+    e.push_back(0x00);
+    e.push_back(0x50);
+    e.push_back(0xf2);
+    e.push_back(0x02);
+    e.push_back(0x00);
+    e.push_back(0x01);
+    e.push_back(0x00);
+    e.push_back(kDot11ElementVhtCap);
+    e.push_back(12);
+    for (unsigned i = 0; i < 12; ++i) e.push_back(0);
+    e.push_back(kDot11ElementVhtOperation);
+    e.push_back(3);
+    e.push_back(2);    // width 2: 160 MHz
+    e.push_back(50);   // its centre segment
+    e.push_back(0);
+    return e;
+  };
+  const auto gapModel = [ap160Elements] {
+    Model m;
+    m.networks();
+    m.reg.maxBw5 = 160;   // the domain's own maximum (the event's "5 GHz 2-160 MHz"); its two 5 GHz rules touch at 5250
+    addToList(m.list, beacon(kAp5, kName, sizeof kName, true, true, kDot11CapEss | kDot11CapPrivacy, {}, ap160Elements()),
+              5200, -50);
+    return m;
+  };
+  {   // with the option bit the join takes VHT160: mode 15 at the 160 centre, started passive (the span's 52-64 are radar)
+    Model m = gapModel();
+    StaOptions o = fastOptions();
+    o.phy = kPhyVht;
+    o.flags |= kStaFlag160Mhz;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.startFreq == 5200);
+    CHECK(m.startMode == kWmiModeVht160 && m.startCenterFreq == 5250);
+    CHECK((m.startInfo & kWmiChanInfoPassive) && !(m.startInfo & kWmiChanInfoDfs));
+    CHECK(m.peerAssocMode == kWmiModeVht160);
+    // the association's own VHT capability advertises the 160 width set
+    uint32_t at = 0;
+    while (at + 1 < m.assocFrame.size() && m.assocFrame[at] != kDot11ElementVhtCap) ++at;
+    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && (m.assocFrame[at + 2] & 0x04) && !(m.assocFrame[at + 2] & 0x08));
+  }
+  {   // with the switch off, today's join exactly: the mode of 80 at the 160 centre, never passive
+    Model m = gapModel();
+    StaOptions o = fastOptions();
+    o.phy = kPhyVht;
+    o.flags &= ~kStaFlag160Mhz;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.startFreq == 5200);
+    CHECK(m.startMode == kWmiModeVht80 && m.startCenterFreq == 5250 && !(m.startInfo & kWmiChanInfoPassive));
+    CHECK(m.peerAssocMode == kWmiModeVht80);
+  }
+}
+
 int main()
 {
   testUserStopCycles();
@@ -1292,6 +1371,7 @@ int main()
   testJoinWpa2();
   testJoinOpen();
   testFailures();
+  testWifiGap();
   std::printf(failures ? "sta_host: %d check(s) failed\n" : "sta_host: all passed\n", failures);
   return failures ? 1 : 0;
 }
