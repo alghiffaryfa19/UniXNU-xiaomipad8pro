@@ -17,6 +17,11 @@ import common
 
 MARKER = 'pad2-size-rule'
 D = common.DEVICE
+PROFILES_DIR = None   # the out/profiles root (default D/'out/profiles'); a patch point for the tests
+
+
+def profiles_root():
+    return PROFILES_DIR or (D / 'out/profiles')
 
 
 class UnitLayout:
@@ -102,8 +107,10 @@ def profile_of(path):
         raise ValueError(f'{path.name}: no layout table (detect-unit.py wrote none: the capacity was refused)')
     lp = _load_layout_module()
     want = lp.table(table.get('blocks'))
-    if not all(table.get(k) == want[k] for k in ('entries', 'esp_first', 'esp_blocks', 'data_store_lba', 'store_bounds',
-                                                 'seed_gib', 'window_blocks', 'blocks', 'last_usable')):
+    # JSON has no tuples: compare against the rule's table as it survives a JSON round trip
+    want_json = json.loads(json.dumps(want))
+    if not all(table.get(k) == want_json[k] for k in ('entries', 'esp_first', 'esp_blocks', 'data_store_lba', 'store_bounds',
+                                                      'seed_gib', 'window_blocks', 'blocks', 'last_usable')):
         raise ValueError(f'{path.name}: its stored layout differs from the size rule\'s table for {table.get("blocks")} '
                          'blocks: rebuild the profile (detect-unit.py) with the current rule')
     parts = {e['name']: e for e in want['entries']}
@@ -148,7 +155,7 @@ def resolve(profile=None, serial=None):
     if profile is not None:
         return profile_of(profile), f'--profile {profile}'
     if serial:
-        path = D / 'out/profiles' / f'{serial}.json'
+        path = profiles_root() / f'{serial}.json'
         if path.is_file():
             try:
                 return profile_of(path), str(path)

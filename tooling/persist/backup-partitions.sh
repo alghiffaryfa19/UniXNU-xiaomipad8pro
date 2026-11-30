@@ -85,11 +85,9 @@ run_root_stream() {   # a binary stream to local stdout (stdin already closed: a
 if command -v sha256sum >/dev/null 2>&1; then
     HASH_HOST=sha256sum
 elif command -v shasum >/dev/null 2>&1; then
-    HASH_HOST="shasum -a 256"
-elif command -v openssl >/dev/null 2>&1; then
-    HASH_HOST="openssl dgst -sha256"
+    HASH_HOST="shasum -a 256"   # macOS; both print '<sha256>  <name>'
 else
-    die "no host sha256 tool (sha256sum, shasum, openssl)"
+    die "no host sha256 tool (sha256sum, shasum)"
 fi
 host_sha() { $HASH_HOST "$1" | awk '{print $1}'; }
 
