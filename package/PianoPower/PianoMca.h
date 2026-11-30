@@ -57,13 +57,18 @@ extern "C" {
  * the diagnostic answers. */
 #define PIANO_MCA_INPUT_SUSPEND 0x2019u   /* 1 byte: 1 = the USB input is suspended */
 #define PIANO_MCA_AICL_ENABLE 0x2012u     /* 1 byte */
+#define PIANO_MCA_RERUN_AICL 0x2013u
+#define PIANO_MCA_RESTART_AICL 0x2014u
 #define PIANO_MCA_AICL_STATUS 0x2029u     /* 4 bytes */
 /* The firmware's own view of the port and the float voltage, read for the diag line (docs/ubuntu-history/device.md §3.1). */
 #define PIANO_MCA_OTG_BOOST 0x200du       /* OTG boost status */
+#define PIANO_MCA_PEN_BOOST 0x200fu       /* pen/wireless boost readback, source profile only */
 #define PIANO_MCA_OTG_GATE 0x200eu        /* OTG gate status */
 #define PIANO_MCA_TYPEC_MODE 0x21015u
 #define PIANO_MCA_SNK_SRC 0x21022u        /* sink/source mode */
 #define PIANO_MCA_USB_TYPE 0x20001u
+#define PIANO_MCA_TERM_CURRENT 0x2006u
+#define PIANO_MCA_PD_VERIFIED 0x21010u
 #define PIANO_MCA_TERM_VOLT 0x2007u       /* reads 2 x mV - 3600 (the default 4400 mV reads 5200) */
 #define PIANO_MCA_OTG_PLUGIN 0x21020u
 #define PIANO_MCA_CC_TOGGLE 0x21021u      /* 1 byte */
@@ -112,9 +117,9 @@ enum {
 
 /* The fields one cycle reads, in order. */
 enum {
-    McaBusVoltage, McaBusCurrent, McaType, McaIcl, McaTbat, McaChargeEnable, McaStatus, McaPackVoltage, McaPackCurrent,
+    McaBusVoltage, McaBusCurrent, McaType, McaPdState, McaPdos, McaIcl, McaTbat, McaChargeEnable, McaStatus, McaPackVoltage, McaPackCurrent,
     McaInputSuspend, McaAiclEnable, McaAiclStatus, McaOtgBoost, McaOtgGate, McaTypecMode, McaSnkSrc, McaUsbType, McaTermVolt,
-    McaCpState, McaOtgCfg, McaCidCfg, McaOtgPlugin, McaCcToggle, McaDataRole, McaPdState, McaVerify, McaPdos, McaLpd, McaFields
+    McaCpState, McaOtgCfg, McaCidCfg, McaOtgPlugin, McaCcToggle, McaDataRole, McaVerify, McaLpd, McaPdVerified, McaPenBoost, McaFields
 };
 
 /* receive results */
@@ -134,14 +139,17 @@ enum {McaHvOff = 0, McaHvAsked = 1, McaHvOn = 2, McaHvBlocked = 3};
 typedef struct {
     int32_t value[McaFields];
     uint32_t valid;                  /* bit per field */
-    uint32_t pdo[7][3];              /* min mV, max mV, max mA; slot n - 1 is the source's object n (an empty slot is all zero) */
-    uint8_t pdos;                    /* the last object's position (value[McaPdos] bits 8-14: slots left empty as unusable) */
+    uint32_t pdo[7][3];              /* decoded MCA capability tuples in returned order, with empty slots preserved */
+    uint8_t pdos;                    /* last usable MCA slot + 1 (value[McaPdos] bits 8-14: unusable slots) */
     /* the cycle */
     uint8_t cursor, in_flight, refresh_wanted;
+    uint8_t refresh_restarts;   /* chg-events: answer-boundary restarts since the last completed pass-through; capped so a
+                                 * notification storm cannot pin the cycle at field 0 forever (the finish()-time restart is the fallback) */
+    uint8_t source_reads, source_blocks_writes, source_uncertain;
     uint32_t seq, sent_property, sent_opcode;
     /* the writes the policy queued, sent between cycles; sent_write: one of them is in flight (the built-in policy uses 4 entries,
      * an external one all 6) */
-    struct {uint32_t property, value; uint8_t bytes;} queue[6];
+    struct {uint32_t property, value; uint8_t bytes;} queue[8];
     uint8_t queued, sent_write;
     /* the policy: 0 reads only, 1 writes at 5 V; hv_allowed adds the 9 V request */
     uint8_t policy, hv_allowed, attached, hv, hv_checks, attach_cycles;
@@ -157,12 +165,14 @@ typedef struct {
     /* the last 0x800a answer that matched nothing (McaIgnored): opcode, property, sequence, and the sequence then in flight */
     uint32_t ignored_answers, ignored_opcode, ignored_property, ignored_seq, ignored_retcode, ignored_in_flight;
     uint8_t unsuspend_allowed, unsuspend_tries;
-    uint8_t pdo_clamp;               /* piano-power-pdo-mca: a source object above 5 A (within its PD field) reads as 5 A */
+    uint8_t cp_mca, cp_high_current, cp_buck_owned, fast_buck, full_buck;
+    uint8_t pdo_clamp;               /* piano-power-pdo-mca: clamp vendor objects to policy limits */
     uint8_t board_allowed, board_done, board_tries;   /* the board configuration: bit 0 CP state, 1 OTG, 2 CID */
     uint8_t icl_tries, fcc_tries, enable_tries;
-    /* external, charge/pd1: fcc_fast admits the charge current up to 3500 mA (piano-power-hv-caps: the stock 9 V rows), fv_hot the
-     * float voltage 0x2007 = 4400 or 4060 mV (piano-power-fv-hot: the warm row); both 0 by default */
-    uint8_t fcc_fast, fv_hot;
+    /* external, charge/pd1: fcc_fast admits the charge current up to PIANO_MCA_FCC_FAST (piano-power-hv-caps: the stock rows;
+     * 20261130 parity: the stock write whitelist MCA:1245 is 100..4000 mA), fv_hot the float voltage 0x2007 = 4400 or 4060 mV
+     * (piano-power-fv-hot: the warm row); both 0 by default */
+    uint8_t fcc_fast, fv_hot, pd_buck, pd_mipps;
     uint32_t icl_want, fcc_want;     /* what the last cycle wanted (tries restart when it changes) */
     uint32_t icl_set, fcc_set;       /* what the firmware took since its start (0: nothing yet) */
     int32_t ext_tbat_c;              /* the gauges' temperature, from the owner */
@@ -177,6 +187,7 @@ typedef struct {
     uint32_t cycles, answers, errors, timeouts, ignored, notifications, writes_ok, writes_failed, refused, pan_notifies, pan_acks;
     uint32_t links;
     uint8_t settled;                 /* the last cycle of this link ended with nothing left to write (piano_mca_configured) */
+    uint8_t source_aicl;             /* the external 5 V source policy owns AICL enable and rerun */
     int32_t last_result;
     uint32_t last_property, last_value;
     uint32_t events;
@@ -203,12 +214,15 @@ void piano_mca_allow_ucsi(PianoMca *m, int allow);
 void piano_mca_clamp_pdos(PianoMca *m, int on);
 /* External policy (charge/pd1): the charge current up to PIANO_MCA_FCC_FAST (fcc_fast) and the float voltage 4400 / 4060 mV
  * (fv_hot); both refused otherwise, as before. */
-#define PIANO_MCA_FCC_FAST 3500u
+#define PIANO_MCA_FCC_FAST 4000u   /* stock write whitelist 100..4000 mA (20261130 parity; the QC3 row is 3600) */
 #define PIANO_MCA_FV_DEFAULT 4400u
 #define PIANO_MCA_FV_HOT 4060u
 void piano_mca_allow_fast(PianoMca *m, int fcc_fast, int fv_hot);
 /* A message from the channel (any of the three owners); returns a Mca* result. */
 int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length);
+/* Exact stock notify framing: the notification ID is in the body. */
+enum {McaOtgNone, McaOtgOn, McaOtgOff, McaOtgBoostChanged, McaOtgWet};
+int piano_mca_otg_notify(const uint8_t *data, uint32_t length);
 /* The owner's timer gave up on the request (or the port request) in flight. */
 void piano_mca_timeout(PianoMca *m);
 void piano_mca_pan_timeout(PianoMca *m);
@@ -249,6 +263,15 @@ int piano_mca_configured(const PianoMca *m);
 const char *piano_mca_status_name(int32_t status);
 
 static inline int piano_mca_has(const PianoMca *m, int field) {return (int)((m->valid >> field) & 1u);}
+
+/* The firmware's USB online flag, the same property Ubuntu's port publishes as POWER_SUPPLY_PROP_ONLINE: xiaomi_mca.c:104 defines
+ * MCA_PROP_USB_ONLINE 0x20001, :560 maps it into the property table, :4812-4813 answers ONLINE from it and :3356 / the change-report
+ * sample :5659 test it == 1; the battmgr twin is qcom_battmgr.c:150 (USB_ONLINE), :3262-3263 publishing the cached usb.online as
+ * POWER_SUPPLY_PROP_ONLINE and :3837 caching that flag from the response (same dir). Here the same 0x20001 is PIANO_MCA_USB_TYPE
+ * (its name at :69 stays), read every codec cycle into McaUsbType and printed by the port diag as "online (0x20001)"
+ * (PianoPower.cpp:2519-2522). Exactly == 1 like Ubuntu, not != 0: the flag is the firmware's attach state, a value outside
+ * 0 and 1 is not "online" there either. */
+static inline int piano_mca_usb_online(const PianoMca *m) {return piano_mca_has(m, McaUsbType) && m->value[McaUsbType] == 1;}
 
 /* The policy's pieces, exposed for the host tests. */
 typedef struct PianoMcaAux {
