@@ -15,7 +15,7 @@ PianoKeyboard        # the keyboard cover (WN8030: keys, touchpad, hall sensor; 
 PianoNullEthernet    # a built-in en0 without hardware: TimeSync (and so WindowServer) needs a built-in interface
 PianoPower           # battery gauges, charger port, the DSP charger path; inert without piano-power=N
 PianoTorch           # the rear torch (PM8550 flash LED, docs/drivers/torch.md): 1 read-only survey, 2 control (read-back, time limit, thermal guard); inert without piano-torch=N
-PianoIR              # the IR transmitter (QUP2 SE7 "SE15" MOSI = GPIO29, docs/drivers/ir.md): 1 read-only survey, 2 the GENI SE DMA transmitter (emission-free loopback, GPIO29 parked low between sends; tooling/native/piano-ir); inert without piano-ir=N; after PianoA830 (its GCC lock word)
+PianoIR              # the IR transmitter (QUP2 SE7 "SE15" MOSI = GPIO29, docs/drivers/ir.md): 1 the only level, a survey plus the GENI transmitter (SE DMA when the FIFO is off, FIFO PIO otherwise; one user-client send; GPIO29 driven low between sends; tooling/native/piano-ir; machdep.piano_ir_state); inert without piano-ir=1; after PianoA830 (its GCC lock word)
 PianoCamera          # the two cameras (docs/drivers/camera.md): 1 a read-only survey (clocks, GDSCs, CCI0, pins, rails, SMMU), 2 each sensor powered, its chip ID read over its bus, powered down again (exactly what was changed); inert without piano-camera=N; after PianoA830 (its DRV-2 and GCC lock words)
 PianoThermal         # SoC temperatures (TSENS), protection, CPU frequency over SCMI (docs/drivers/thermal.md); inert without piano-thermal=N / piano-cpufreq=N; after PianoA830 (its GPU hooks)
 PianoTouch           # the NT36532E touch screen (docs/drivers/touch.md); inert without piano-touch=N; after PianoA830 (its GCC lock word)

@@ -8,7 +8,13 @@
 // so it is rejected too). Every refusal is -EINVAL, errno-style.
 #ifndef PIANO_IR_VALIDATE_H
 #define PIANO_IR_VALIDATE_H
-#include "GeniSpi.h"   // only the GENI_ERR_* macros (the header itself does no I/O)
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include "GeniSpi.h"   // only the GENI_ERR_* macros (the header itself does no I/O); C linkage so the kext binds GeniSpi.c's C objects
+#ifdef __cplusplus
+}
+#endif
 #include "IrWave.h"
 #include "PianoIrMsg.h"
 

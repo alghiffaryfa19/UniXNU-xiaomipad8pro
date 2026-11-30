@@ -268,7 +268,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-ir"
-about = "the IR transmitter from macOS (docs/drivers/ir.md section 3): sudo piano-ir status|raw|nec|blink; sends need PianoIR at piano-ir=2"
+about = "the IR transmitter from macOS (docs/drivers/ir.md): sudo piano-ir status|send-nec|send-raw; sends need PianoIR at piano-ir=1"
 default_on = true
 
 [[unit.file]]
@@ -276,7 +276,7 @@ source = "tooling/native/piano-ir/piano-ir.c"
 build = "cc"
 arch = "arm64"
 cflags = ["-I", "package/PianoIR"]
-inputs = ["package/PianoIR/IrWave.h", "package/PianoIR/PianoIRClient.h"]
+inputs = ["package/PianoIR/IrEncoders.h", "package/PianoIR/PianoIrMsg.h"]
 frameworks = ["IOKit", "CoreFoundation"]
 dest = "/usr/local/bin/piano-ir"
 mode = "0755"
