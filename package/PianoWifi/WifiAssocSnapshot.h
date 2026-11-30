@@ -30,7 +30,7 @@ struct piano_wifi_assoc_snapshot {
   uint8_t auth_type;  // 1=open, 2=WPA2-PSK
   uint8_t cipher;     // 0=open, 4=CCMP-128
   uint8_t op_mode;    // 1=station
-  uint8_t reserved;
+  uint8_t reserved;   // wifi-gap: the association's PHY kind (WifiHtVht.h PhyKind: 0 legacy, 1 HT, 2 VHT); zero before wifi-gap
   uint32_t associate_result;
   uint32_t user_stop;  // public link hidden during user stop/replacement; local leave is voluntary
   uint32_t join_generation;  // accepted SET20 serial, zero for kernel-only diagnostic joins

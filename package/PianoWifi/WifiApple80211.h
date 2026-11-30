@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The apple80211 requests (docs/drivers/wifi-menu.md section 5, milestones M1/M2): the BSD ioctls SIOCSA80211 / SIOCGA80211 that
-// airportd and IO80211.framework send to a Wi-Fi interface (private/host-checks/20261114-io80211/REPORT.md section 2: the 40-byte
+// airportd and IO80211.framework send to a Wi-Fi interface (the private evidence notes section 2: the 40-byte
 // request, the 27.3 request numbers), their answers' layouts and the handler that answers from PianoWifi's own state: the
 // identity, power, channels, scan list, and (when sheng bit 0x100 is enabled) the supplicant association snapshot. Portable:
 // no kernel header; the kext (PianoWifi80211.h) gives it copyin/copyout, a scratch buffer and its
@@ -13,7 +13,9 @@
 #include <stdint.h>
 #include "WifiHw.h"   // kScanEntriesMax, kSsidMax
 #include "WifiAssocSnapshot.h"
+#include "WifiRegulatory.h"
 #include "WifiProfile.h"
+#include "WifiScanRefresh.h"
 #include "WifiWmi.h"
 
 namespace pianowifi {
@@ -118,6 +120,7 @@ enum : uint32_t {
   kEvLinkChanged = 4,
   kEvAssocDone = 9,
   kEvScanDone = 10,
+  kEvCountryCodeChanged = 11,
   kEvScanCacheUpdated = 15,
   kEvDriverAvailable = 55,
 };
@@ -198,24 +201,63 @@ inline BsdEventPayload bsdEventPayload(uint32_t code, const LinkEvent &link, boo
 // Guard start() and take() with the request lock. The delayed callback posts
 // one completion per accepted scan, including scans overtaken by power-off.
 struct ScanCompletions {
-  bool start() { return pending_++ == 0; }
-  uint32_t take() {
-    const uint32_t pending = pending_;
-    pending_ = 0;
-    return pending;
+  struct Batch { uint32_t expired = 0, current = 0; };
+  bool pending() const { return expired_ || ready_ || cache_.count || radio_.count; }
+  bool start(uint64_t epoch, uint64_t due, uint64_t ticket = 0) {
+    const bool arm = !pending();
+    if (epoch != epoch_) discardEpoch(epoch);
+    if (ticket && ticket != ticket_) {
+      // The worker only issues a newer ticket once the earlier one is settled.
+      ready_ += radio_.count;
+      radio_ = {};
+      ticket_ = ticket;
+    }
+    Wait &wait = ticket ? radio_ : cache_;
+    if (!wait.count) wait.due = due;
+    ++wait.count;
+    return arm;
+  }
+  Batch take(uint64_t epoch, uint64_t now, uint64_t &retryAt, uint64_t settled = 0) {
+    if (!epoch || epoch != epoch_) discardEpoch(epoch);
+    Batch ready = {expired_, ready_};
+    expired_ = ready_ = 0;
+    retryAt = 0;
+    if (cache_.count) {
+      if (now >= cache_.due) ready.current += drain(cache_);
+      else retryAt = cache_.due;
+    }
+    if (radio_.count) {
+      const uint64_t pollAt = now + WifiScanRefresh::kPollMs;
+      const uint64_t next = pollAt < radio_.due ? pollAt : radio_.due;
+      if (now >= radio_.due || settled >= ticket_) ready.current += drain(radio_);
+      else if (!retryAt || next < retryAt) retryAt = next;
+    }
+    return ready;
   }
 
  private:
-  uint32_t pending_ = 0;
+  struct Wait { uint64_t due = 0; uint32_t count = 0; };
+  Wait cache_, radio_;
+  uint64_t epoch_ = 0, ticket_ = 0;
+  uint32_t expired_ = 0, ready_ = 0;
+
+  static uint32_t drain(Wait &wait) {
+    const uint32_t count = wait.count;
+    wait = {};
+    return count;
+  }
+
+  void discardEpoch(uint64_t epoch) {
+    expired_ += ready_ + drain(cache_) + drain(radio_);
+    ready_ = 0;
+    epoch_ = epoch;
+  }
 };
 
 template <typename Post>
-inline void postScanCompletions(uint32_t pending, bool power, Post post)
+inline void postScanCompletions(uint32_t pending, Post post)
 {
-  while (pending--) {
-    if (power) post(kEvScanCacheUpdated);
-    post(kEvScanDone);
-  }
+  while (pending--) post(kEvScanDone);
 }
 
 // SET 20 carries one of two fixed association records.  The field meanings and offsets are
@@ -282,8 +324,13 @@ constexpr uint32_t kOpModeStation = 1;
 enum : uint32_t { kPhyAuto = 0x1, kPhy11a = 0x2, kPhy11b = 0x4, kPhy11g = 0x8, kPhy11n = 0x10, kPhy11ac = 0x80 };
 constexpr uint32_t kPhySupported = kPhyAuto | kPhy11a | kPhy11b | kPhy11g | kPhy11n | kPhy11ac;
 // Channel flags: 20 MHz, 2.4 GHz, 5 GHz, active (not passive-only). sheng's conservative set (REPORT.md 5: Ventura's menu wanted
-// conservative scan-channel flags).
-enum : uint32_t { kChan20MHz = 0x2, kChan2GHz = 0x8, kChan5GHz = 0x10, kChanActive = 0x80 };
+// conservative scan-channel flags). 20261201-wifi-160 (rank 5): the wider-width bits continue the width family — 20 MHz is bit 1,
+// so 40 MHz is bit 2, 80 MHz bit 5 and 160 MHz bit 6 (bit 7 stays Apple's active gate, the one the RE parser discusses:
+// 20261116-wifi-re ANALYSIS:269; bit 13/0x2000 is Apple's RSSI path, untouched). What Apple derives from these bits for the
+// wdutil width annotation stays unknown (the analysis: it is Apple-side); the parser-confirmed width path is the CHANNELS_INFO
+// 40/80 bytes below (kChannelsInfo40At/80At). A wide link no longer reads /20 because we never say it is 20 MHz wide.
+enum : uint32_t { kChan20MHz = 0x2, kChan40MHz = 0x4, kChan2GHz = 0x8, kChan5GHz = 0x10, kChan80MHz = 0x20,
+                  kChan160MHz = 0x40, kChanActive = 0x80 };
 // Card capabilities, the bit numbers of the bitmap: AES, AES-CCM, power management, short slot, short preamble, WPA2, short
 // guard interval at 20 MHz, TSN — sheng's set (what this station does: WPA2-PSK with CCMP, power save, 11n). 27.3 (host analysis
 // 2026-11-14, docs/drivers/wifi-menu.md section 5.2): a raw 23-byte bitmap from offset 0, no version word, asked by
@@ -330,8 +377,8 @@ struct ChannelList {
 static_assert(sizeof(ChannelList) == 8 + 12 * kChannelsMax, "channel list");
 
 // IO80211's CHANNELS_INFO reply is an out-of-line 0x2720-byte record on 27.3.
-// The parser consumes a 16-bit count at +0x0c, six byte arrays at the offsets
-// below (one 0x190-byte slot per channel), and one 32-bit bitmap array at +0x12d0.
+// The 27.3 parser (0x1c464d210) uses the count at +0x0c and indexes the byte
+// arrays below with a unit stride. 0x190 is the distance between byte arrays.
 constexpr uint32_t kChannelsInfoBytes = 0x2720;
 constexpr uint32_t kChannelsInfoCountAt = 0x0c;
 constexpr uint32_t kChannelsInfoChannelAt = 0x32e;
@@ -341,7 +388,7 @@ constexpr uint32_t kChannelsInfoPassiveAt = 0x7de;
 constexpr uint32_t kChannelsInfo40At = 0x96e;
 constexpr uint32_t kChannelsInfo80At = 0xafe;
 constexpr uint32_t kChannelsInfoBitmapAt = 0x12d0;
-constexpr uint32_t kChannelsInfoStride = 0x190;
+constexpr uint32_t kLegacyChannelsInfoStride = 0x190;
 
 constexpr uint16_t kChannelFreqs[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
                                       5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825};
@@ -404,7 +451,7 @@ constexpr uint32_t kVersionBytes = 384;
 // COUNTRY_CODE: 3 bytes, a C string (27.3, as sheng's).
 inline bool validCountryCode(uint8_t a, uint8_t b)
 {
-  return a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z';
+  return regCountryAlpha2(a, b);
 }
 
 inline void setRegulatoryCountry(char (&out)[3], const char *text, uint32_t length)
@@ -437,6 +484,7 @@ struct Bss {
   uint8_t rateCount = 0;
   uint8_t rsn[64] = {};          // the RSN element whole (48, length, body)
   uint8_t rsnLength = 0;
+  uint64_t heardNs = 0;           // absent from snapshots on the default path
 };
 
 struct ScanSnapshot {
@@ -478,11 +526,16 @@ inline uint32_t rsnElementBytes(const Bss &b)
   return security.truncated ? 0 : b.rsnLength;
 }
 
-inline void fillChannel(Channel &c, uint32_t mhz, uint32_t channel)
+// `widthMhz` (20261201-wifi-160, rank 5) is the negotiated link's width, 0 when the caller does not state one: the scan
+// list's entries are 20 MHz channels (the width stays unset, as today); the CHANNEL answer of an associated station carries
+// the link's own width bit instead of always claiming 20 MHz. One width bit, not accumulated: the flags name the channel's
+// operating width, not what it could do.
+inline void fillChannel(Channel &c, uint32_t mhz, uint32_t channel, uint32_t widthMhz = 0)
 {
   c.version = 1;
   c.channel = channel ? channel : channelOfFreq(mhz);
-  c.flags = kChan20MHz | (mhz >= 4900 ? kChan5GHz : kChan2GHz);
+  c.flags = (widthMhz >= 160 ? kChan160MHz : widthMhz >= 80 ? kChan80MHz :
+             widthMhz >= 40 ? kChan40MHz : kChan20MHz) | (mhz >= 4900 ? kChan5GHz : kChan2GHz);
 }
 
 // The elements of a scan result, rebuilt from what the list keeps (the list does not keep the frame's elements): SSID (0), the
@@ -515,11 +568,10 @@ inline uint32_t buildElements(const Bss &b, uint8_t *out, uint32_t capacity, boo
 // user-client paths must return the full record even though our named struct contains only the common 1164-byte prefix.
 inline uint32_t resultBytes(const ScanResult &) { return kScanResultBytes27; }
 
-// The full record's TIMESTAMP (the caller's buffer holds kScanResultBytes27): the time the record is handed out. The list is the
-// last completed scan's (refreshed at every SCAN_REQ from the published list), so its age as airportd counts it starts here.
-inline void stampScanResult(uint8_t *record, uint64_t nowNs)
+// The full record's TIMESTAMP is the RX time for dated entries and the read time for legacy entries or the current AP.
+inline void stampScanResult(uint8_t *record, uint64_t stamp)
 {
-  for (unsigned i = 0; i < 8; ++i) record[kScanResultTimestampAt + i] = uint8_t(nowNs >> (8 * i));
+  for (unsigned i = 0; i < 8; ++i) record[kScanResultTimestampAt + i] = uint8_t(stamp >> (8 * i));
 }
 
 inline void fillScanResult(ScanResult &r, const Bss &b)
@@ -565,7 +617,7 @@ constexpr uint32_t kAcceptDefault = kAcceptInfraEnumerated;
 
 // The UniXNU-sheng binding bits (`piano-wifi-sheng=MASK` at boot, `machdep.piano_wifi_sheng` at run time; each bit its own
 // A/B, docs/drivers/wifi-menu.md section 9): what their macOS-27.3 en0 binding — hardware-verified on our exact OS build
-// 26C5035r — does that ours does not (private/host-checks/20261115-unixnu-sheng/STUDY.md section 1). Their WifiNet.cpp /
+// 26C5035r — does that ours does not (private evidence notes section 1). Their WifiNet.cpp /
 // ShengEthernet.cpp are BSD-2-Clause-Patent prior art; nothing of their code is used here, the values and layouts are
 // calibration data. The kext implements 0x1/0x2/0x8/0x10/0x20 around this header; 0x4 is answered here (CARD_CAPABILITIES).
 enum : uint32_t {
@@ -615,11 +667,15 @@ constexpr bool useIfnet2Old(uint32_t mode) { return (mode & kIfnet2Old) != 0; }
 struct Association {
   bool associated = false;
   bool authorized = false;
+  bool vht = false;                // wifi-gap: the association's PHY is VHT (the snapshot's reserved byte, PhyKind 2)
+  bool he = false;                 // wifi6-he: the association's PHY is HE (PhyKind 3, opt-in piano-wifi-he)
   uint8_t ssid[kSsidMax] = {};
   uint8_t ssidLength = 0;
   uint8_t bssid[6] = {};
   uint16_t channel = 0;
   uint32_t frequency = 0;
+  uint32_t channelWidthMhz = 0;      // 20261201-wifi-160: the link's negotiated width (0: not stated, read as 20 MHz);
+                                     // the CHANNEL answer's width bit and the counters' width follow it, not the display
   int32_t rssi = -95;
   int32_t noise = -95;
   uint32_t rate = 0;
@@ -636,11 +692,14 @@ inline Association associationFromSnapshot(const struct piano_wifi_assoc_snapsho
   Association next;
   next.associated = raw.associated != 0;
   next.authorized = raw.authorized != 0;
+  next.vht = raw.reserved == 2;   // the association's PHY kind (WifiHtVht.h PhyKind); 2 is VHT
+  next.he = raw.reserved == 3;    // wifi6-he: 3 is HE (kPhyHe), the opt-in lane's kind
   next.ssidLength = raw.ssid_length <= kSsidMax ? raw.ssid_length : kSsidMax;
   for (unsigned i = 0; i < next.ssidLength; ++i) next.ssid[i] = raw.ssid[i];
   for (unsigned i = 0; i < sizeof next.bssid; ++i) next.bssid[i] = raw.bssid[i];
   next.channel = raw.channel;
   next.frequency = raw.frequency_mhz;
+  next.channelWidthMhz = raw.channel_width_mhz;   // 20261201-wifi-160: the width the join chose (snapshot v4)
   next.rssi = raw.rssi_dbm;
   next.noise = raw.noise_dbm;
   next.rate = raw.rate_mbps;
@@ -651,6 +710,17 @@ inline Association associationFromSnapshot(const struct piano_wifi_assoc_snapsho
   next.generation = raw.join_generation;
   next.state = raw.state;
   return next;
+}
+
+inline LinkEvent associationLinkEvent(const Association &next, const struct piano_wifi_assoc_snapshot &raw)
+{
+  LinkEvent link = {};
+  link.down = !next.authorized;
+  link.rssi = next.rssi;
+  link.noise = uint16_t(next.noise);
+  link.involuntary = !raw.user_stop;
+  if (link.down && link.involuntary) link.reason = raw.disconnect_reason;
+  return link;
 }
 
 constexpr unsigned kAssociateWaitMs = 8000, kAssociateWaitStepMs = 20;
@@ -730,6 +800,10 @@ struct State {
   uint16_t associationCapability = 0;
   uint8_t associationRsnLength = 0;
   uint8_t associationRsn[PIANO_WIFI_ASSOC_RSN_MAX] = {};
+  // wifi6-he: the chip's own HE capability words (the radio kext hands them over the boundary function; empty and invalid
+  // without piano-wifi-he). GET 570 answers them only while an HE association is up.
+  bool heCapValid = false;
+  uint32_t heCapWords[8] = {};
   bool eventPower = true;
   LinkEvent linkEvent = {};        // event4 and GET156 agree, including a voluntary leave
   uint32_t cursor = 0;            // the next SCAN_RESULT
@@ -799,7 +873,7 @@ struct Identity {
 // What the kext does after the answer, outside its lock.
 enum : uint32_t {
   kDoPowerChanged = 0x1,   // post kEvPowerChanged
-  kDoScanStarted = 0x2,    // arm the scan's completion (kEvScanDone after the time a short scan takes)
+  kDoScanStarted = 0x2,    // request a radio refresh and arm the scan's completion
   kDoDisassociate = 0x8,   // ask the radio worker to tear down and suppress retry
   kDoRefreshScan = 0x4,    // (asked before the handler runs for SCAN_REQ: the kext refreshes the snapshot first)
 };
@@ -811,6 +885,7 @@ struct Answer {
   bool accepted = false;   // answered by an accept mode, not by a handler of ours
   bool associationProfile = false;  // SET 20 parsed into associationProfileData below
   bool powerOn = false;            // requested SET19 state, published only by the owner
+  uint16_t requestedCountry = 0;   // opt-in SET51, applied by the radio worker
   uint32_t associationProblem = kAssociateProblemNone;
   uint32_t associationLayout = 0;
   uint32_t associationHeader0 = 0;
@@ -1022,32 +1097,48 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
 }  // namespace detail
 
 // The channels this station scans (level 6's list: WifiLink.h, 2.4 GHz 1-13 and the 5 GHz non-radar ones).
-inline uint32_t fillChannelList(ChannelList &out)
+inline uint32_t fillChannelList(ChannelList &out, const RegulatorySnapshot *regulatory = nullptr)
 {
   detail::zero(reinterpret_cast<uint8_t *>(&out), sizeof out);
   out.version = 1;
-  for (uint16_t f : kChannelFreqs) {
-    fillChannel(out.list[out.count], f, 0);
-    out.list[out.count].flags |= kChanActive;
-    ++out.count;
+  out.count = regulatory ? regulatory->count : kChannelCount;
+  static_assert(kWmiChanListMax <= kChannelsMax, "regulatory list fits the Apple channel list");
+  for (uint32_t i = 0; i < out.count; ++i) {
+    const uint32_t freq = regulatory ? regulatory->channels[i].frequency : kChannelFreqs[i];
+    fillChannel(out.list[i], freq, 0);
+    if (!regulatory || !regulatory->channels[i].passive) out.list[i].flags |= kChanActive;
   }
   return 8 + 12 * out.count;
 }
 
 // The 27.3 CHANNELS_INFO parser reads only the prefix selected by count. Keep
-// every reserved byte zero and advertise the same 22 active 20-MHz channels as
-// the supported-channel answer; no DFS/passive/wide-channel facts are claimed.
-inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity)
+// every reserved byte zero. The channel bitmap uses the same 20-MHz flags as GET27/254.
+inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const RegulatorySnapshot *regulatory = nullptr)
 {
   if (!out || capacity < kChannelsInfoBytes) return 0;
   detail::zero(out, kChannelsInfoBytes);
-  const uint16_t count = uint16_t(kChannelCount);
+  const uint16_t count = uint16_t(regulatory ? regulatory->count : kChannelCount);
   out[kChannelsInfoCountAt] = uint8_t(count);
   out[kChannelsInfoCountAt + 1] = uint8_t(count >> 8);
-  for (uint32_t i = 0; i < kChannelCount; ++i) {
-    const uint8_t channel = uint8_t(channelOfFreq(kChannelFreqs[i]));
-    out[kChannelsInfoChannelAt + i * kChannelsInfoStride] = channel;
-    const uint32_t bitmap = i < 13 ? (kChan20MHz | kChan2GHz | kChanActive) : (kChan20MHz | kChan5GHz | kChanActive);
+  for (uint32_t i = 0; i < count; ++i) {
+    Channel channel;
+    fillChannel(channel, regulatory ? regulatory->channels[i].frequency : kChannelFreqs[i], 0);
+    uint32_t bitmap = channel.flags;
+    if (!regulatory || !regulatory->channels[i].passive) bitmap |= kChanActive;
+    if (regulatory) {
+      out[kChannelsInfoChannelAt + i] = uint8_t(channel.channel);
+      out[kChannelsInfoIndoorAt + i] = regulatory->channels[i].indoor;
+      out[kChannelsInfoDfsAt + i] = regulatory->channels[i].radar;
+      out[kChannelsInfoPassiveAt + i] = regulatory->channels[i].passive;
+      // wifi-gap (20261130-gap-wifi-bands): the channel's width facts. GAPS.md 20261116-wifi-re: the 27.3 parser feeds
+      // +0x96e/+0xafe to CHANNELINFO_40MHZ/80MHZ (booleans) — all zeros before, because nothing wrote them; there is no 160
+      // byte in that parser. The domain's AUTO-BW merged width decides (WifiAssoc.h regMaxBwMerged): CN's 5150-5350 rules
+      // merge to 200 MHz, so channels 36-64 report the 80 MHz byte.
+      out[kChannelsInfo40At + i] = regulatory->channels[i].maxBwMhz >= 40 ? 1 : 0;
+      out[kChannelsInfo80At + i] = regulatory->channels[i].maxBwMhz >= 80 ? 1 : 0;
+    } else {
+      out[kChannelsInfoChannelAt + i * kLegacyChannelsInfoStride] = uint8_t(channel.channel);
+    }
     for (unsigned byte = 0; byte < sizeof bitmap; ++byte)
       out[kChannelsInfoBitmapAt + i * sizeof(uint32_t) + byte] = uint8_t(bitmap >> (8 * byte));
   }
@@ -1055,7 +1146,8 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity)
 }
 
 // One request. `scratch` holds kScratchBytes. The kext refreshes s.scan first for a SCAN_REQ / SCAN_REQ_MULTIPLE set.
-inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const UserIo &io, uint8_t *scratch)
+inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const UserIo &io, uint8_t *scratch,
+                     const RegulatorySnapshot *regulatory = nullptr, bool countrySet = false)
 {
   using namespace detail;
   Answer a;
@@ -1092,8 +1184,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       s.cacheCleared = true;
       return a;
     case kCountryCode: {
-      // Firmware owns the regulatory domain. Never acknowledge an unperformed
-      // change. SET51 is version1 + alpha2/NUL/pad (8 bytes), unlike GET51.
+      // SET51 is version1 + alpha2/NUL/pad (8 bytes), unlike GET51.
       uint8_t country[8];
       if (rq.length != sizeof country) { a.error = kErrInval; return a; }
       if ((a.error = copyIn(rq, io, country, sizeof country))) return a;
@@ -1101,7 +1192,14 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
         a.error = kErrInval;
         return a;
       }
-      if (country[4] != uint8_t(s.country[0]) || country[5] != uint8_t(s.country[1])) a.error = kErrUnsupported;
+      if (countrySet) {
+        if (country[7] || !isoCountryAlpha2(country[4], country[5])) a.error = kErrInval;
+        else a.requestedCountry = countryAlpha2Word(country[4], country[5]);
+        return a;
+      }
+      const char *applied = regulatory ? regulatory->country : s.country;
+      if ((regulatory && (!regulatory->valid || (applied[0] == 'X' && applied[1] == 'X'))) ||
+          country[4] != uint8_t(applied[0]) || country[5] != uint8_t(applied[1])) a.error = kErrUnsupported;
       return a;
     }
     case kLocale:
@@ -1200,7 +1298,9 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     PhyMode *p = reinterpret_cast<PhyMode *>(scratch);
     p->version = 1;
     p->supported = kPhySupported;
-    p->active = s.association.associated ? kPhy11n : 0;
+    // wifi-gap: the active mode follows the association's PHY (11ac on a VHT association, 11n otherwise); it read 11n for
+    // every association before.
+    p->active = s.association.associated ? (s.association.vht ? kPhy11ac : kPhy11n) : 0;
     a.error = copyOut(rq, io, p, sizeof *p, a);
     return a;
   }
@@ -1224,7 +1324,8 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     if (!s.association.associated) { a.error = kErrNotAssociated; return a; }
     if (rq.length == 0 || !rq.data) a.error = value(rq, io, s.association.channel, a);
     else { ChannelAnswer *c = reinterpret_cast<ChannelAnswer *>(scratch); c->version = 1;
-      fillChannel(c->channel, s.association.frequency, s.association.channel);
+      // 20261201-wifi-160 (rank 5): the answer carries the link's negotiated width, not always 20 MHz
+      fillChannel(c->channel, s.association.frequency, s.association.channel, s.association.channelWidthMhz);
       a.error = copyOut(rq, io, c, sizeof *c, a); }
     return a;
   case kRate:
@@ -1288,24 +1389,27 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     }
     a.error = kErrUnsupported;
     return a;
-  case kCountryCode:
+  case kCountryCode: {
     if (!(s.gaps & kGapCountryCode)) {
       a.error = kErrUnsupported;
       return a;
     }
-    a.error = bytes(rq, io, s.country, 3, a);
+    char country[3];
+    if (regulatory) setRegulatoryCountry(country, regulatory->country, 2);
+    a.error = bytes(rq, io, regulatory ? country : s.country, 3, a);
     return a;
+  }
   case kChannelsInfo:
     if (!(s.gaps & kGapChannelsInfo)) {
       a.error = kErrUnsupported;
       return a;
     }
-    a.error = copyOut(rq, io, scratch, fillChannelsInfo(scratch, kScratchBytes), a);
+    a.error = copyOut(rq, io, scratch, fillChannelsInfo(scratch, kScratchBytes, regulatory), a);
     return a;
   case kSupportedChannels:
   case kHwSupportedChannels: {
     ChannelList *l = reinterpret_cast<ChannelList *>(scratch);
-    const uint32_t n = fillChannelList(*l);
+    const uint32_t n = fillChannelList(*l, regulatory);
     a.error = copyOut(rq, io, l, n, a);
     return a;
   }
@@ -1313,6 +1417,16 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     if (!s.power) {
       a.error = kErrPowerOff;
       return a;
+    }
+    uint64_t heardNs = 0;
+    while (!s.cacheCleared && s.cursor < s.scan.count) {
+      const Bss &b = s.scan.bss[s.cursor];
+      heardNs = b.heardNs;
+      bool joined = heardNs && s.association.associated;
+      for (unsigned i = 0; joined && i < 6; ++i) joined = b.bssid[i] == s.association.bssid[i];
+      if (joined) heardNs = 0;
+      if (!scanExpired(heardNs, s.nowNs)) break;
+      ++s.cursor;
     }
     if (s.cacheCleared || s.cursor >= s.scan.count) {
       s.cursor = 0;
@@ -1322,13 +1436,26 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     }
     ScanResult *r = reinterpret_cast<ScanResult *>(scratch);
     fillScanResult(*r, s.scan.bss[s.cursor]);
-    stampScanResult(scratch, s.nowNs);
+    const uint64_t stamp = heardNs && heardNs < s.nowNs ? heardNs : s.nowNs;
+    r->ageMs = uint32_t((s.nowNs - stamp) / 1000000);
+    stampScanResult(scratch, stamp);
     a.error = copyOut(rq, io, r, resultBytes(*r), a);
     if (a.error) return a;   // the cursor stays where it is: a faulted record is asked for again (review 2026-11-14 F9)
     ++s.cursor;
     ++s.resultsServed;
     return a;
   }
+  case kHeCapability:
+    // wifi6-he (opt-in): the chip's HE capability, {version, MAC capability word, its extension, PHY capability words 0-2,
+    // the MCS supports of the two bands}. Only while an HE association is up and the radio handed its words over; without
+    // the lane this falls to the default below, exactly the answer before wifi6-he (zero-filled or unsupported).
+    if (s.association.associated && s.association.he && s.heCapValid) {
+      w[0] = 1;
+      for (unsigned i = 0; i < 8; ++i) w[1 + i] = s.heCapWords[i];
+      a.error = copyOut(rq, io, w, 36, a);
+      return a;
+    }
+    [[fallthrough]];
   default:
     if (s.accept & kAcceptUnknownGets) {
       a.accepted = true;
