@@ -145,6 +145,11 @@ class Runner:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('#include "XnuMemoryFixture.h"\n')
         (includes / 'kern/clock.h').write_text('#include "Adreno830HostClock.h"\n')
+        # NativeAdrenoCpu.cpp's kernel headers (the preemption pin, the page sizes, the page cache attributes): the CPU doubles.
+        for name in ('kern/cpu_data.h', 'vm/vm_map.h', 'mach/vm_param.h', 'vm/memory_types.h'):
+            path = includes / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('#include "Adreno830HostCpu.h"\n')
         self.includes = ['-I', includes, '-I', TESTS, '-I', ROOT, '-I', ROOT.parents[1] / 'include'] + (['-DADRENO830_MACOS'] if args.macos else [])
         self.objects = {}
 

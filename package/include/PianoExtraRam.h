@@ -453,6 +453,26 @@ class Pool {
   }
 };
 
+// The published records as DRAM, whatever use tag each one serves: every record the validator accepts, copied whole.
+// This is the publication itself, not a serving pool (use UseNone: no run is "ours"; a stage-3 record is published
+// whatever stage is served), so it is what a driver classifies a physical page against when the kernel's own window
+// does not cover it (GH7: pages outside the window are either one of these records or device memory). A refused
+// record is a carve-out or a hole, not driver DRAM, and is left out. Returns the number kept (cap: the caller's table).
+inline unsigned loadAcceptedRuns(const uint8_t *prop, size_t bytes, uint64_t xnuBase, uint64_t xnuSize, Run *out, unsigned cap)
+{
+  Pool pool;
+  Config cfg;
+  cfg.use = UseNone;
+  cfg.stage = UINT32_MAX;
+  cfg.xnuBase = xnuBase;
+  cfg.xnuSize = xnuSize;
+  pool.load(prop, bytes, cfg);
+  unsigned n = 0;
+  for (uint32_t r = 0; r < pool.count && n < cap; ++r)
+    if (pool.runs[r].state != StateRefused) out[n++] = pool.runs[r].run;
+  return n;
+}
+
 } // namespace pianoxram
 
 #endif
