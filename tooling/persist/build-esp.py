@@ -87,6 +87,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'adt'))
 import common  # noqa: E402
 import firmware  # noqa: E402
 import boot_args  # noqa: E402   # with_clock_floor: the ADT's RTC-invalid floor (args governance 2026-12-01)
+# the daily profile's Category A flags (the 2026-12-02 hidden-features audit's Fix-image gate), by path like build-ram-images.py
+daily_cat_a = common.by_path('daily_cat_a', Path(__file__).resolve().parents[1] / 'k273/daily-cat-a-args.py')  # noqa: E402
 
 EPOCH = 1262304000
 LABEL, SERIAL = 'PIANOESP', '50494e4f'
@@ -118,7 +120,9 @@ PROFILES = {
                  'console, monitor with "reset fastboot", user pipe; its cold start piano-usb-cold=auto by default) + the keyboard and '
                  'pointer from the Mac (piano-usb-hid=1) + the desktop\'s input drivers as the desk images ran them on 2026-11-12 '
                  '(docs/attended-desktop.md section 3: the keyboard cover with its touchpad and swipes, the backlight with its keys, '
-                 'the touch screen at level 2, the GPU hang check at 10 s), no verbose console (--fast-boot 1 by default)',
+                 'the touch screen at level 2, the GPU hang check at 10 s), no verbose console (--fast-boot 1 by default) + the '
+                 'Category A flags of the 2026-12-02 hidden-features audit (daily-cat-a-args.py: usbhost=4, dp=2, '
+                 'gop-display-frame-info, keyboard-auth, wifi join-current/avail-retry; --no-cat-a disables the two driver levels)',
         # the Data store's base (base-seed.py): the installed seed and its trust cache, never a restaged seed (docs/data-store.md
         # section 9); the Metal plugin and our userland come as the system layer (--layer), not in the seed
         'kc': 'out/k27/kc-k27-native.bin', 'adt': 'out/adt/piano-k27.adt', 'trust': 'base', 'seed': 'base',
@@ -145,6 +149,12 @@ PROFILES = {
         # k27 0063 (docs/boot-guard.md): the installed system always guards its boot; --boot-guard 0 leaves it out
         'boot_guard': 180,
         'charging': 2,
+        # the Category A flags of the 2026-12-02 hidden-features audit's Fix-image gate (tooling/k273/daily-cat-a-args.py):
+        # piano-usbhost=4, piano-dp=2, native-gop-display-frame-info=1, piano-keyboard-auth=1, piano-wifi-join-current=1,
+        # piano-wifi-avail-retry=1 on the macos entry (--no-cat-a leaves them out; --arg NAME=... overrides one, the
+        # A/B rollback piano-usbhost=0 piano-dp=0 native-gop-display-frame-info=0 included; macos-diag keeps the
+        # pre-promotion line, both as the 999-byte budget's escape and as the timed-reset A/B baseline)
+        'cat_a': True,
         # build-ram-images.py PIANO_FAST_BOOT=1 (docs/boot-time.md): no -v, as the desk and boot guard images ran; --fast-boot 0 for -v
         'fast_boot': 1},
 }
@@ -160,10 +170,6 @@ CHARGING = {
         # the collection's PianoPower must have the steps (a 2026-11-11 one would take the Rp current at once): its boot argument
         'kc_marker': b'piano-power-rp-max'},
 }
-# Profile arguments the menu's "fastboot" entry (a reset after 1 s) leaves out.
-NOT_IN_FASTBOOT = ('piano-gpu', 'piano-gpu-delay', 'piano-power', 'piano-usb', 'piano-usb-hid', 'piano-power-policy', 'piano-power-rp',
-                   'piano-thermal', 'piano-thermal-adc', 'piano-gpu-hang-ms', 'piano-keyboard', 'piano-keyboard-gestures',
-                   'piano-backlight', 'piano-backlight-keys', 'piano-touch', 'piano-wifi-native-boot')
 DROPPED = ('piano-reset-after', 'piano-reset-to', 'data-persist', 'droidvm-utc')
 # Set only by their own options (--replace-data, --flatten-data; data-persist is always 2 here), so the intent is explicit and recorded.
 STORE_ARGS = ('data-persist', 'data-store-replace', 'data-store-flatten')
@@ -182,6 +188,14 @@ def store_args(a):
     if a.flatten_data:
         out.append('data-store-flatten=1')
     return out
+
+
+def esp_blocks_check(blocks):
+    """The ESP size in 4096-byte blocks: at least pad1's 1 GiB, at most 16 GiB, 8 MiB-aligned (the layouts' rule)."""
+    if blocks % 2048 or not common.ESP_BLOCKS <= blocks <= 16 * 262144:
+        raise SystemExit(f'--esp-blocks {blocks}: a multiple of 2048 (8 MiB) in [{common.ESP_BLOCKS}, {16 * 262144}] '
+                         '(pad1: 262144 = 1 GiB; pad2 triple-os: 524288 = 2 GiB)')
+    return blocks
 
 
 def loud(text):
@@ -215,13 +229,16 @@ def check_trust(a, trust, base=None, resumes=False):
     return {'installed_trust': str(installed), 'missing_cdhashes': len(missing)}
 
 
-def check_store(a, seed, kc):
+def check_store(a, seed, kc, args=(), *, bounds=None, esp_first=common.ESP_FIRST):
     """This ESP's seed against the installed one, and the collection's store guard: a record, a loud note, or a refusal."""
     installed, source = common.installed_seed(a.out)
     same = common.same_seed(seed['identity_sha256'], installed)
     guard = common.kc_has_store_guard(kc)
     this, theirs = seed['identity_sha256'][:8], (installed or '')[:8]
-    common.check_store_size(seed)
+    common.check_store_size(seed, args, bounds=bounds, esp_first=esp_first)
+    if common.pool_only_args(args):
+        return {'installed_seed': installed, 'installed_seed_from': source, 'same_seed': same, 'kc_has_store_guard': guard,
+                'replace': None, 'flatten': False}
     if a.flatten_data and not guard:
         raise SystemExit(f'--flatten-data: {kc} has no store guard (NativeRamBlock before docs/data-store.md): it cannot flatten')
     if installed and not same:
@@ -368,7 +385,20 @@ def charging_of(a, profile):
     return profile.get('charging') if level is None else level
 
 
-def args_of(a, profile, utc):
+def cat_a_args(a, profile, args):
+    """ARGS (the macos entries' base, every --arg already applied) with the Category A flags of the
+    2026-12-02 hidden-features audit's Fix-image gate added (tooling/k273/daily-cat-a-args.py): on for a
+    profile that asks for them (daily), off with --no-cat-a (ARGS unchanged), and an explicit --arg
+    NAME=VALUE wins - merge() adds only flags whose name ARGS does not carry yet, so the A/B rollback
+    tokens (piano-usbhost=0 piano-dp=0 native-gop-display-frame-info=0) and any other value stand as
+    given, unduplicated."""
+    wanted = getattr(a, 'cat_a', None)
+    if wanted is None:
+        wanted = profile.get('cat_a', False)
+    return daily_cat_a.merge(args) if wanted else list(args)
+
+
+def args_of(a, profile, utc, *, legacy=False):
     ram = common.ram_images()
     base = [x for x in ram.K27_ARGS if x.split('=', 1)[0] not in DROPPED + tuple(getattr(a, 'drop_arg', None) or [])]
     if a.rtc_offset is not None and any(x.split('=', 1)[0] in ('piano-rtc', 'piano-rtc-offset') for x in a.arg):
@@ -394,19 +424,43 @@ def args_of(a, profile, utc):
     # (stamped into the staged ADT below, k27 0060 reads it when the PMIC RTC gives no date).
     base += ['data-persist=2']
     store = store_args(a)
-    macos = base + store + ['sheng-smp=1']
+    # The timed-reset entry retains the old opt-in levels. The installed daily
+    # entry gets the compiled levels unless a profile or caller overrides them.
+    macos = cat_a_args(a, profile, base) + store + ['sheng-smp=1']
     diag = base + store + [f'piano-reset-after={a.diag_reset_after}', 'piano-reset-to=bootloader', 'sheng-smp=1']
+    diag += boot_args.diagnostic_driver_args(diag, feature_controls=True)
+    daily = profile is PROFILES['daily']
+    if daily and not legacy:
+        levels = boot_args.governed_driver_levels()
+        macos = [word for word in macos
+                 if (name := boot_args.name_of(word)) in given or word != f'{name}={levels.get(name)}']
+        if getattr(a, 'cat_a', None) is False:
+            macos += [word for word in daily_cat_a.ROLLBACK[:2] if boot_args.name_of(word) not in given]
+    elif not legacy:
+        macos += boot_args.diagnostic_driver_args(macos, feature_controls=True)
     # The way back to ABL fastboot from the menu: no UFS root, no store, no console mirror (the previous run's log stays in cvp).
-    quiet = ('native-ufs-root', 'native-ufs-diagnostics', 'pstore-console', 'pstore-console-size') + NOT_IN_FASTBOOT
-    fastboot = [x for x in base if x.split('=', 1)[0] not in quiet + ('data-persist',) and not x.startswith(GUARD_PREFIX)] + [
+    quiet = ('native-ufs-root', 'native-ufs-root-part', 'native-ufs-probe', 'native-ufs-pool-only', 'native-ufs-shared-part', 'native-ufs-diagnostics',
+             'data-store-part', 'data-store-lba', 'pstore-console', 'pstore-console-size', 'data-persist')
+    fastboot = [x for x in base if boot_args.name_of(x) not in quiet and not x.startswith('piano-')] + [
         'data-persist=0', 'piano-reset-after=1', 'piano-reset-to=bootloader', 'sheng-smp=1']
+    fastboot += boot_args.diagnostic_driver_args(fastboot)
     lines = {'macos': ' '.join(macos), 'macos-diag': ' '.join(diag), 'fastboot': ' '.join(fastboot)}
     for name, line in lines.items():
-        if len(line) >= 1000:
-            raise SystemExit(f'{name}: kernel command line is {len(line)} bytes; DarwinBoot passes at most 1023')
         if '"' in line or '\\' in line:
             raise SystemExit(f'{name}: a quote or backslash in the arguments')
     return lines
+
+
+def fit_entry_args(lines, adt, kc):
+    prefixes = {}
+    for name, line in lines.items():
+        prefix, tail = boot_args.fit(line.split(), name)
+        if tail:
+            if not boot_args.kc_has_boot_args(kc):
+                raise SystemExit(f'{name}: the diagnostic overrides need k27 0066 in {kc}')
+            adt = boot_args.with_set(adt, name, tail)
+        prefixes[name] = ' '.join(prefix)
+    return prefixes, adt
 
 
 def clock_text(a):
@@ -429,7 +483,7 @@ def config_text(a, lines, prev, guard=0):
     text += entry.format(id='macos', title='macOS (native)', dir='', args=lines['macos'])
     text += entry.format(id='macos-diag', title=f'macOS, reset to fastboot after {a.diag_reset_after} s', dir='', args=lines['macos-diag'])
     if prev:
-        text += entry.format(id='macos-prev', title='macOS, previous kernel collection', dir='previous/', args=lines['macos'])
+        text += entry.format(id='macos-prev', title='macOS, previous kernel collection', dir='previous/', args=lines.get('macos-prev', lines['macos']))
     text += entry.format(id='fastboot', title='Reset into fastboot (ABL)', dir='', args=lines['fastboot'])
     text += ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
              '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n'
@@ -535,6 +589,11 @@ def main():
     p.add_argument('--arg', action='append', default=[], help='one more kernel argument NAME=VALUE (replaces the same NAME)')
     p.add_argument('--drop-arg', action='append', default=[], metavar='NAME',
                    help='leave one of the RAM images\' base arguments out (e.g. native-ufs-diagnostics, when the lines run long)')
+    p.add_argument('--esp-hiddsec', type=common.esp_hiddsec, default=common.ESP_FIRST, metavar='LBA')
+    p.add_argument('--esp-blocks', type=int, default=common.ESP_BLOCKS, metavar='BLOCKS',
+                   help='the ESP size in 4096-byte blocks (pad1: %d = 1 GiB; pad2\'s triple-os ESP: %d = 2 GiB, layout_pad2)'
+                   % (common.ESP_BLOCKS, 524288))
+    p.add_argument('--store-bounds', type=int, nargs=2, metavar=('FIRST', 'LAST'), help='inclusive LBAs of the pool Data partition')
     p.add_argument('--default', default='macos-diag', help='the menu default (macos-diag for the test phase, macos for daily use)')
     p.add_argument('--diag-reset-after', type=int, default=240)
     p.add_argument('--timeout', type=int, default=3, help='menu seconds (the UEFI log can be read with oem dump meanwhile)')
@@ -555,6 +614,13 @@ def main():
                    help='the charging level (docs/drivers/charging-policy.md section 16): 2 PianoPower level 2 with ChargePolicy and the '
                    'stepped Type-C current (+ PianoThermal\'s ADC), 1 level 1 (the PMIC on its own, read only). Default: the '
                    'profile\'s (daily 2, others none)')
+    p.add_argument('--cat-a', dest='cat_a', action='store_true', default=None,
+                   help='the Category A flags of the 2026-12-02 hidden-features audit on the macos entries '
+                   '(piano-usbhost=4 piano-dp=2 native-gop-display-frame-info=1 piano-keyboard-auth=1 piano-wifi-join-current=1 '
+                   'piano-wifi-avail-retry=1; tooling/k273/daily-cat-a-args.py). Default: the profile\'s (daily on)')
+    p.add_argument('--no-cat-a', dest='cat_a', action='store_false',
+                   help='leave the Category A flags out (the pre-promotion line); --arg NAME=VALUE overrides one flag either way '
+                   '(the A/B rollback: --arg piano-usbhost=0 --arg piano-dp=0 --arg native-gop-display-frame-info=0)')
     p.add_argument('--replace-data', nargs='?', const='1', metavar='1|HEX8',
                    help='data-store-replace on the macos entries: an intended one-time switch to this seed that STARTS THE DATA STORE '
                    'OVER when it belongs to another seed (1: any other seed\'s store; HEX8: only the store of that seed, the 8 hex '
@@ -575,12 +641,16 @@ def main():
     p.add_argument('--name', help='output base name (default esp-<profile>-<default>)')
     p.add_argument('--out', type=Path, default=common.DEVICE / 'out/persistent')
     a = p.parse_args()
+    a.esp_blocks = esp_blocks_check(a.esp_blocks)
     profile = PROFILES[a.profile]
     a.fast_boot = fast_boot_of(a, profile)
     inputs, base, layer = resolve_inputs(a, profile)
     for n, path in inputs.items():
         if not path.is_file():
             raise SystemExit(f'{n}: {path} is missing')
+    common.require_kc(inputs['kc'])
+    if a.prev_kc:
+        common.require_kc(a.prev_kc)
     pack = check_sensor_pack(a.sensor_pack) if a.sensor_pack else None
     preset, preset_stock = check_audio_preset(a.audio_preset, a.audio_preset_any) if a.audio_preset else (None, False)
     natives, vm_era, kc_rtc, kc_guard = kc_bundles(inputs['kc'])
@@ -641,31 +711,44 @@ def main():
     fw_private = {f'{firmware.ESP_DIR}/{pin["path"]}' for pin in fw_pins if pin['private']}
     seed = common.seed_info(inputs['seed'])
     window = seed['store_blocks']
-    data_store = check_store(a, seed, inputs['kc'])
+    lines = args_of(a, profile, a.utc)
+    macos_args = lines['macos'].split()
+    root_part = common.root_part_of(macos_args)
+    pool_only = common.pool_only_args(macos_args)
+    store_part, store_lba = common.store_args_of(macos_args)
+    store = {'window_blocks': window,
+             'first_lba_now': common.store_first(common.ROOTFS_LAST, window),
+             'first_lba_after': common.store_first(common.ROOTFS_NEW_LAST, window)}
+    if store_part != common.LEGACY_ROOT_PART:
+        store = {'partition': store_part, 'first_lba': store_lba, 'blocks': window, 'bound': True}
+    data_store = check_store(a, seed, inputs['kc'], macos_args, bounds=a.store_bounds, esp_first=a.esp_hiddsec)
+    if pool_only:
+        store = common.pool_store(macos_args, seed, bounds=a.store_bounds, esp_first=a.esp_hiddsec)
     data_store['trust'] = check_trust(a, inputs['trust'], base, resumes=data_store['same_seed'])
     data_store['base'] = {'identity_sha256': base['record']['identity_sha256'], 'dir': base['dir'].name,
                           'source': base['record']['source']} if base else None
     data_store['layer'] = layer
-    lines = args_of(a, profile, a.utc)
     ba = common.ram_images().boot_args_module()
     readers = {'live': True, 'layer': a.layer, 'seed': None if data_store['same_seed'] else inputs['seed']}
-    ba.check_userland({k: lines[k] for k in ('macos', 'macos-diag')}, inputs['adt'].read_bytes(), inputs['kc'], **readers)
+    adt = boot_args.with_clock_floor(inputs['adt'].read_bytes(), a.utc)
+    lines, adt = fit_entry_args(lines, adt, inputs['kc'])
+    ba.check_userland({k: lines[k] for k in ('macos', 'macos-diag')}, adt, inputs['kc'], **readers)
     if prev:
-        ba.check_userland({'macos-prev': lines['macos']}, prev['adt'].read_bytes(), prev['kc'], **readers)
+        previous_line = args_of(a, profile, a.utc, legacy=True)['macos']
+        prev_lines, prev_adt = fit_entry_args({'macos-prev': previous_line}, prev['adt'].read_bytes(), prev['kc'])
+        ba.check_userland(prev_lines, prev_adt, prev['kc'], **readers)
+        lines.update(prev_lines)
     config = config_text(a, lines, prev, guard)
     name = a.name or f'esp-{a.profile}-{a.default}'
-    a.out.mkdir(parents=True, exist_ok=True)
-    image = a.out / f'{name}.img'
-    with tempfile.TemporaryDirectory(prefix='piano-esp-') as scratch:
+    with (common.stage_esp_output(a.out, name) as image,
+          tempfile.TemporaryDirectory(prefix='piano-esp-') as scratch):
         stage = Path(scratch) / 'stage'
         payloads = stage / 'EFI/UniXNU/Payloads'
         payloads.mkdir(parents=True)
         (stage / 'EFI/UniXNU/unixnu.toml').write_text(config)
         shutil.copyfile(inputs['kc'], payloads / 'kernel.macho')
-        shutil.copyfile(inputs['adt'], payloads / 'kernel.macho.adt')
-        # args governance 2026-12-01: the build time as the ADT's RTC-invalid clock floor (no droidvm-utc on the line)
-        (payloads / 'kernel.macho.adt').write_bytes(
-            boot_args.with_clock_floor((payloads / 'kernel.macho.adt').read_bytes(), a.utc))
+        common.require_kc(payloads / 'kernel.macho')
+        (payloads / 'kernel.macho.adt').write_bytes(adt)
         shutil.copyfile(inputs['trust'], payloads / 'kernel.macho.trustcache')
         shutil.copyfile(inputs['seed'], payloads / 'scratch-data.img')
         for pin, data in fw_found:   # EFI/UniXNU/firmware/<path>, long names (FAT keeps their case)
@@ -679,14 +762,16 @@ def main():
         if prev:
             (payloads / 'previous').mkdir()
             shutil.copyfile(prev['kc'], payloads / 'previous/kernel.macho')
-            shutil.copyfile(prev['adt'], payloads / 'previous/kernel.macho.adt')
+            common.require_kc(payloads / 'previous/kernel.macho')
+            (payloads / 'previous/kernel.macho.adt').write_bytes(prev_adt)
             shutil.copyfile(prev['trust'], payloads / 'previous/kernel.macho.trustcache')
         for path in [stage, *stage.rglob('*')]:
             os.utime(path, (EPOCH, EPOCH))
         want = {str(f.relative_to(stage)): common.sha(f) for f in sorted(stage.rglob('*')) if f.is_file()}
-        image.unlink(missing_ok=True)
-        mtools('mformat', '-C', '-F', '-S', '5', '-M', '4096', '-T', str(common.ESP_BLOCKS), '-h', '1', '-s', '1', '-c', '1',
-               '-H', str(common.ESP_FIRST), '-v', LABEL, '-N', SERIAL, '-i', str(image), '::')
+        mtools('mformat', '-C', '-F', '-S', '5', '-M', '4096', '-T', str(a.esp_blocks), '-h', '1', '-s', '1', '-c', '1',
+               '-H', str(a.esp_hiddsec), '-v', LABEL, '-N', SERIAL, '-i', str(image), '::')
+        if a.esp_hiddsec != common.ESP_FIRST:
+            common.set_esp_hiddsec(image, a.esp_hiddsec)
         mtools('mcopy', '-i', str(image), '-s', '-Q', '-m', str(stage / 'EFI'), '::/')
         # mtools' own view: geometry, and every file copied back out.
         minfo = mtools('minfo', '-i', str(image), '::').stdout
@@ -694,52 +779,56 @@ def main():
         back.mkdir()
         mtools('mcopy', '-i', str(image), '-s', '-n', '::/EFI', str(back))
         mback = {str(f.relative_to(back)): common.sha(f) for f in sorted(back.rglob('*')) if f.is_file()}
-    if image.stat().st_size != common.ESP_BLOCKS * common.LBA:
-        raise SystemExit(f'{image}: {image.stat().st_size} bytes, not the partition\'s {common.ESP_BLOCKS * common.LBA}')
-    fat = common.fat32_read(image)
-    got = {n: common.hashlib.sha256(b).hexdigest() for n, b in fat['files'].items()}
-    problems = list(fat['problems'])
-    if fat['sector_bytes'] != 4096 or fat['sectors_per_cluster'] != 1 or fat['total_sectors'] != common.ESP_BLOCKS:
-        problems.append('geometry is not 4096-byte sectors, 1 per cluster, 262144 sectors')
-    if fat['hidden_sectors'] != common.ESP_FIRST or fat['label'] != LABEL or fat['serial'] != SERIAL:
-        problems.append('hidden sectors, label or serial')
-    if got != want:
-        problems.append(f'independent reader: files differ from the stage ({sorted(set(got) ^ set(want)) or "contents"})')
-    if mback != want:
-        problems.append('mtools copy-back differs from the stage')
-    if 'sector size: 4096 bytes' not in minfo:
-        problems.append('minfo does not report 4096-byte sectors')
-    if problems:
-        raise SystemExit(f'{image}: ' + '; '.join(problems))
-    record = {
-        'status': 'OFFLINE_BUILD_NOT_DEVICE_TESTED', 'image': image.name, 'bytes': image.stat().st_size, 'sha256': common.sha(image),
-        'partition': {'lun': 0, 'index': common.ESP_INDEX + 1, 'first_lba': common.ESP_FIRST, 'blocks': common.ESP_BLOCKS,
-                      'dd': f'bs=1M seek={common.ESP_FIRST * common.LBA >> 20} count={common.ESP_BLOCKS * common.LBA >> 20}'},
-        'profile': a.profile, 'about': profile['about'], 'extra_args': a.arg, 'fast_boot': a.fast_boot, 'deny_exec': a.deny_exec,
-        'default': a.default,
-        'timeout': a.timeout,
-        'utc': a.utc, 'rtc_offset': a.rtc_offset, 'kc_has_rtc_calendar': kc_rtc, 'boot_guard': guard, 'charging': level,
-        'kc_has_boot_guard': kc_guard, 'cmdlines': lines,
-        # XNU's RAM window the ADT asks for: maint-session.py writes the ESP only onto a boot_a whose DarwinBoot takes it
-        'ram_window': common.adt_ram_window(inputs['adt']),
-        'inputs': {n: {'path': str(path), 'sha256': common.sha(path)} for n, path in inputs.items()},
-        'previous': {n: {'path': str(path), 'sha256': common.sha(path)} for n, path in prev.items()} if prev else None,
-        'kc_natives': natives, 'adt_vmm_present': vmm,
-        'sensor_pack': {'sha256': common.sha(pack), 'bytes': pack.stat().st_size, 'private': 'this unit only'} if pack else None,
-        'audio_preset': {'sha256': common.sha(preset), 'bytes': preset.stat().st_size, 'stock': preset_stock,
-                         'vendor_data': 'the owner\'s own copy: never committed'} if preset else None,
-        'firmware': {'dir': str(fw_dir), 'files': firmware.record(fw_pins, fw_found, fw_problems)},
-        'seed': seed, 'data_store': data_store,
-        'store': {'window_blocks': window,
-                  'first_lba_now': common.store_first(common.ROOTFS_LAST, window),
-                  'first_lba_after': common.store_first(common.ROOTFS_NEW_LAST, window)},
-        'fat': {k: v for k, v in fat.items() if k not in ('files', 'problems')},
-        'files': {n: ('private' if n in fw_private else h) for n, h in want.items()}, 'unixnu_toml': config,
-    }
-    common.write_json(a.out / f'{name}.json', record)
-    print(f'{image.name}: {record["bytes"]} bytes sha256 {record["sha256"]} (profile {a.profile}, default {a.default}, '
-          f'seed identity {seed["identity_sha256"][:16]}' + (', the pinned base' if base and inputs['seed'] == base['seed'] else '') +
-          (f', layer {layer["archive_sha256"][:16]}' if layer else '') + ')')
+        if image.stat().st_size != a.esp_blocks * common.LBA:
+            raise SystemExit(f'{image}: {image.stat().st_size} bytes, not the partition\'s {a.esp_blocks * common.LBA}')
+        fat = common.fat32_read(image)
+        if fat['problems']:
+            raise SystemExit(f'{image.name}: {fat["problems"]}')
+        got = {n: common.hashlib.sha256(b).hexdigest() for n, b in fat['files'].items()}
+        problems = list(fat['problems'])
+        if fat['sector_bytes'] != 4096 or fat['sectors_per_cluster'] != 1 or fat['total_sectors'] != a.esp_blocks:
+            problems.append(f'geometry is not 4096-byte sectors, 1 per cluster, {a.esp_blocks} sectors')
+        if fat['hidden_sectors'] != a.esp_hiddsec or fat['label'] != LABEL or fat['serial'] != SERIAL:
+            problems.append('hidden sectors, label or serial')
+        if got != want:
+            problems.append(f'independent reader: files differ from the stage ({sorted(set(got) ^ set(want)) or "contents"})')
+        if mback != want:
+            problems.append('mtools copy-back differs from the stage')
+        if 'sector size: 4096 bytes' not in minfo:
+            problems.append('minfo does not report 4096-byte sectors')
+        if problems:
+            raise SystemExit(f'{image}: ' + '; '.join(problems))
+        record = {
+            'status': 'OFFLINE_BUILD_NOT_DEVICE_TESTED', 'image': image.name, 'bytes': image.stat().st_size, 'sha256': common.sha(image),
+            'partition': common.esp_partition(a.esp_hiddsec, a.esp_blocks),
+            'profile': a.profile, 'about': profile['about'], 'extra_args': a.arg, 'fast_boot': a.fast_boot, 'deny_exec': a.deny_exec,
+            'default': a.default,
+            'timeout': a.timeout,
+            'utc': a.utc, 'rtc_offset': a.rtc_offset, 'kc_has_rtc_calendar': kc_rtc, 'boot_guard': guard, 'charging': level,
+            'kc_has_boot_guard': kc_guard, 'cmdlines': lines,
+            # XNU's RAM window the ADT asks for: maint-session.py writes the ESP only onto a boot_a whose DarwinBoot takes it
+            'ram_window': common.adt_ram_window(inputs['adt']),
+            'inputs': {n: {'path': str(path), 'sha256': common.sha(path)} for n, path in inputs.items()},
+            'previous': {n: {'path': str(path), 'sha256': common.sha(path)} for n, path in prev.items()} if prev else None,
+            'kc_natives': natives, 'adt_vmm_present': vmm,
+            'sensor_pack': {'sha256': common.sha(pack), 'bytes': pack.stat().st_size, 'private': 'this unit only'} if pack else None,
+            'audio_preset': {'sha256': common.sha(preset), 'bytes': preset.stat().st_size, 'stock': preset_stock,
+                             'vendor_data': 'the owner\'s own copy: never committed'} if preset else None,
+            'firmware': {'dir': str(fw_dir), 'files': firmware.record(fw_pins, fw_found, fw_problems)},
+            'seed': seed, 'data_store': data_store,
+            'store': store,
+            # the Category A flags that landed on the macos entry (the promoted ones and the --arg overrides alike)
+            'cat_a': [x for x in macos_args if boot_args.name_of(x) in set(daily_cat_a.names(daily_cat_a.CAT_A_FLAGS))],
+            **({'root_partition': root_part} if pool_only or common.is_phase_a({'store': store}) else {}),
+            'fat': {k: v for k, v in fat.items() if k not in ('files', 'problems')},
+            'files': {n: ('private' if n in fw_private else h) for n, h in want.items()}, 'unixnu_toml': config,
+        }
+        if pool_only or common.shared_part_of(macos_args) or common.is_phase_a(record):
+            common.check_esp_payloads(fat['files'], record)
+        common.write_json(image.with_suffix('.json'), record)
+        print(f'{image.name}: {record["bytes"]} bytes sha256 {record["sha256"]} (profile {a.profile}, default {a.default}, '
+              f'seed identity {seed["identity_sha256"][:16]}' + (', the pinned base' if base and inputs['seed'] == base['seed'] else '') +
+              (f', layer {layer["archive_sha256"][:16]}' if layer else '') + ')')
 
 
 if __name__ == '__main__':
