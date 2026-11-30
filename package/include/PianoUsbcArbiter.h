@@ -55,6 +55,7 @@ enum {
     PIANO_USBC_SW_LANES,           /* 0 any pin, 4 C/E only, 2 D/F only (an admission policy: the PPM picks the pin) */
     PIANO_USBC_SW_DIO_USB,         /* 0/1: DIO4485 USB D+/D- switch kept ON in pin C/E (default 1) */
     PIANO_USBC_SW_LEASE_S,         /* 0 no dead-man timer, 1..3600 s */
+    PIANO_USBC_SW_NOPAN,           /* 0/1: the strict USB2 host gate admits a no-PAN OTG UFP on the plan's epoch (piano-usbhost-nopan) */
     PIANO_USBC_SW_COUNT
 };
 
@@ -122,7 +123,7 @@ constexpr unsigned kFunctionSwitches = (1u << PIANO_USBC_SW_HOST) | (1u << PIANO
 inline const char *switchName(unsigned sw)
 {
     static const char *const names[PIANO_USBC_SW_COUNT] = {"host", "host_deadline_s", "strict", "sinkhost", "repeater", "source",
-                                                           "drswap", "dp", "lanes", "dio_usb", "lease_s"};
+                                                           "drswap", "dp", "lanes", "dio_usb", "lease_s", "nopan"};
     return sw < PIANO_USBC_SW_COUNT ? names[sw] : "?";
 }
 
@@ -135,7 +136,7 @@ inline bool switchValid(unsigned sw, int32_t v)
         case PIANO_USBC_SW_LANES: return v == 0 || v == 2 || v == 4;
         case PIANO_USBC_SW_LEASE_S: return v >= 0 && v <= 3600;
         case PIANO_USBC_SW_STRICT: case PIANO_USBC_SW_SINKHOST: case PIANO_USBC_SW_REPEATER: case PIANO_USBC_SW_SOURCE:
-        case PIANO_USBC_SW_DRSWAP: case PIANO_USBC_SW_DIO_USB: return v == 0 || v == 1;
+        case PIANO_USBC_SW_DRSWAP: case PIANO_USBC_SW_DIO_USB: case PIANO_USBC_SW_NOPAN: return v == 0 || v == 1;
         default: return false;
     }
 }
