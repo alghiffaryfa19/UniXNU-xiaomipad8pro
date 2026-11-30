@@ -13,6 +13,10 @@
 #include <string>
 #include <array>
 #include <CommonCrypto/CommonDigest.h>
+
+// The 10-bit lane gate: the host tests run it closed (default 0).
+extern "C" volatile uint32_t piano_video_enc_10bit;
+volatile uint32_t piano_video_enc_10bit = 0;
 using namespace pianovideo;
 using namespace pianovideo::session;
 using namespace vtwire;

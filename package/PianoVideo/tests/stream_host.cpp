@@ -13,6 +13,10 @@
 #include <string>
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoSession.h"
+
+// The 10-bit lane gate: the host tests run it closed (default 0).
+extern "C" volatile uint32_t piano_video_enc_10bit;
+volatile uint32_t piano_video_enc_10bit = 0;
 using namespace pianovideo;
 using namespace pianovideo::session;
 extern "C" volatile uint32_t piano_video_au_4m = 0;   // the host stand-in for vt/PianoVideoVTHost.cpp's definition
