@@ -15,11 +15,84 @@
 - **RAM only, `ram16g-hevc1`, November 26.** The **684 MiB** mixed HEVC arena (274 MiB from region 0 and 410 MiB from XNU)
   passed its reservation self-test. **24/24** decoded 4K Main10 frames matched the golden P010 hashes, 12 on first open and
   12 on resident reopen, with no video faults.
-  [November 26 RAM results](../results-2026-11-26.md#efi-memory-battery-and-video)
+  [November 26 RAM results](../results-2026-11-26.md#efi-memory-battery-and-video) · [4K admission and qualification on both units](video-4k-qualification.md)
 
 See the [pending AVC cancellation analysis for `ram16g-hevc1`](video-hevc-cancel.md).
 The opt-in E1 H.264 encode self-test is host-tested and built for arm64e. Tablet qualification is pending.
 [E1 integration and qualification](video-encode-e1.md) · [Hardware backlog, B10](../BACKLOG-hardware.md#2-backlog-b1b15)
+
+The [bounded VT encoder](#19-bounded-vt-avc-encoder) is opt-in and has host-side
+coverage for AVC framing, IOSurface copy, ownership, and teardown.
+
+## Wide decoder admission and timing
+
+The start descriptor supplies AVC or HEVC parameter sets. Ordinary MP4 files can carry their only picture clock in the sample table. With the validated wide reservation, start uses the declared level, coded frame size and DPB to qualify the stream. For AVC and HEVC through level 5.1, the driver estimates unknown work at 30 pictures/s, capped at the level maximum. A known coded rate must meet both the workload limit and the 60 fps budget. Contradictory explicit clocks fail the timing check.
+
+Wide HEVC levels 5.2, 6.0 and 6.1 are enabled by default. Set `piano-video-hevc-l61=0` or write `0` as root to `machdep.piano_video_hevc_l61` to cap new sessions at 5.1. Inventory and `dcap` advertise the configured limit when the wide reservation and client policy allow it. The session keeps its admission policy through `dcan` and native prepare/submit. The higher levels use the 5.1 picture size and DPB limits (six pictures at UHD), 3840×2160 active and 3840×2176 coded, Main/Main10 8/10-bit and the existing AU cap. The start log reports the 60 fps luma reference workload. The driver sends the parsed level to firmware.
+
+| Reference behavior | PianoVideo implementation | Comparison |
+| --- | --- | --- |
+| Linux piano `51d28211803b`, `drivers/media/platform/qcom/venus/vdec.c:475–490,1631–1632` accepts the client's frame interval and defaults to 1/30 s. | `vt/PianoVideoCodec.h:93–102,121–159` uses the coded clock when available and caps the initial estimate otherwise. | Same default rate. The VT start descriptor has no equivalent client interval. |
+| Linux Iris on SM8750 (`iris_platform_vpu3x.c`, `iris_platform_sm8550.h`, `iris_vb2.c`) checks dimensions (96–8192 per axis), instance macroblocks/frame (8192×4352 / 256) and aggregate macroblocks/frame. | `PianoVideoCodec.h` enforces the validated reservation, coded and active dimensions, HEVC luma and DPB limits. Levels 5.2–6.1 use the 5.1 limit of 8,912,896 luma samples/picture. | PianoVideo qualifies a single 4K HEVC session within the reserved layout. |
+| `iris_vdec.c:456–472` measures input submissions. `iris_vpu_common.c:467–505` sizes the decoder clock vote from macroblocks, compressed input size and firmware overhead. The platform's aggregate macroblocks/s check is called by the encoder (`iris_venc.c`). | `PianoVideoCadence.h` uses the four-pipe Stage 2 vote at the native 240 MHz operating point to pace HEVC levels 5.2–6.1. | The VT worker holds a frame's admission until the modeled decode time of the previous admission has elapsed. |
+| Iris sends the session `HFI_PROP_LEVEL` and records the firmware's reported level (`iris_hfi_gen2_command.c`, `iris_hfi_gen2_response.c`). The Gen2 decoder has a host-defined V4L2 level control menu (`iris_hfi_gen2.c`, `iris_ctrls.c`), and stream admission has no parsed HEVC level check. | PianoVideo checks the parsed level for admission and sends its mapped enum in `HFI_PROP_LEVEL` (`VideoSession.h`). | Linux host admission supplies evidence about driver policy. Firmware acceptance and sustained playback of this asset still require a tablet run. |
+| AOSP Android 15 maps the client frame-rate and operating-rate settings into Codec2 parameters. [CCodecConfig.cpp:394–403,612–614](https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-15.0.0_r1/media/codec2/sfplugin/CCodecConfig.cpp#394) | `vt/PianoVideoVTContract.h:341–353` reads a validated sample DTS, PTS or output PTS. | VT supplies per-sample clocks after start. The coded parameter sets can omit timing. |
+
+The cadence guard observes successive 16-interval windows. Two over-budget media windows, each resolved beyond clock quantization, trigger `declined-rate-measured`. PTS-only input is reordered within its DPB depth. A resolved below-budget window clears the hot count. An epoch change or timestamp discontinuity resets media measurement. For ordinary untimed streams, arrival timing requires eight hot windows.
+
+HEVC levels 5.2–6.1 measure request arrival cadence for diagnostics and use the normalized AU's size and coded dimensions to pace admission. At 3840×2160 the modeled interval ranges from 7.881 ms for a VPP-bound AU to 9.502 ms for the largest Golden Gate AU (542,920 bytes). Both fit 79 requests/s with 240 fps sample timestamps. The worker holds early replies in the existing ordered admission queue and keeps processing output acknowledgements. A synchronous decode with pipelining disabled waits for the same budget before entering hardware. Sustained excess delays admission and the decoder retains its native lease.
+
+The WebKit GPU process receives the HEVC Main/Main10 candidate at the configured wide level while the wide reservation is held. Its AVC candidate remains at Level 4.2. The PV service grants the WebKit family name only to the platform-signed GPU helper holding the WebKit GPU sandbox entitlement. Chrome’s GPU and utility helpers share the kernel grant name and signing identifier, so Chrome has no decoder grant.
+
+On a live WebKit HEVC session, the legacy cadence guard or an over-envelope sample can return `kVTInvalidSessionErr` (-12903) through the PV selector. WebCore 27.3 requests a flush for that status. Other clients receive the existing unsupported-format completion for a cadence trip. The next WebKit create during the eight-second recovery window gets `kVTVideoDecoderNotAvailableNowErr` (-12913) once. Previously admitted frames finish through their original callback and ACK. The worker then cancels and closes the native lease. `dcan` reports false on that decoder. The measured-rate diagnostic is emitted at most once per 30 seconds, with every trip counted in the per-codec state.
+
+`machdep.piano_video_vt_state` reports `admitted`, `declined` and `frames-out` by opening task (`webkit-gpu`, `chrome-gpu`, `vt-xpc`, `other`). A successful start increments admitted, a refused create/start or first midstream withdrawal increments declined, and an acknowledged image increments frames-out. Inventory probes, paced frames awaiting admission and empty completions leave these counters alone.
+
+Read `machdep.piano_video_vt_state` for per-codec `admitted-wide`, `admitted-level-high` (HEVC levels 5.2–6.1), `admit-unknown`, `declined-rate-measured` and the latest completed window in `measured-millifps`. Read `machdep.piano_video_vt_timing` for min/average/max microseconds over the last 256 successfully acknowledged copy-mode pictures. `lookup-us`, `map-copy-unmap-us`, `close-us` and `demt-ack-wait-us` correspond to the per-frame debug lines. The ACK interval ends when the guest reply enters the host.
+
+## Decoder work mode and HFI session properties (video7)
+
+`machdep.piano_video_stage` is root-writable. The decoder samples it at HFI OPEN. The default 0 follows Linux. Values 1 and 2 force the corresponding work mode for that session, including its first SETTINGS_CHANGE. In automatic mode the two writes use the initial coded input size and the firmware-reported coded size, respectively. Stage 1 requires fewer than 3,600 rounded-up 16×16 macroblocks and both dimensions below 1,280 pixels. Thus 640×480 selects 1, while 1280×720, 1280×480, 480×1280 and 960×960 select 2. The RAW stride and cropped display size do not determine the stage. Linux sets the input format in `iris_vdec.c:241–247` and adopts the PSC size in `iris_hfi_gen2_response.c:539–545`.
+
+Video8 accepts the success flag on a correlated STAGE reply. The U32 contains firmware status. SESSION_ERROR or SYSTEM_ERROR on that property takes precedence over success and triggers one STAGE_1 retry on the open session. A second refusal ends the session with confirmed STOP/CLOSE. Unrelated faults and timeouts follow the normal fault path. With the default flags, stage 2 and its fallback request confirmation before START or RESUME. Ordinary stage 1 uses its original flags 0. Root can set `machdep.piano_video_stage_linuxflags=1` before OPEN to send every STAGE with flags 0, including the PSC replay. That mode proceeds without an ACK and still handles a correlated error.
+
+`machdep.piano_video_quiet` is root-writable and takes effect immediately. Its default 0 preserves the per-frame traces. At 1 the driver skips the two diagnostic AU hashes and successful submit, completion, surface, admission and transport traces. Errors, session lifecycle, binary packet history, counters, copy timing and Demt ACK timing remain available. Collect native submit/EBD/FBD timestamps at quiet 0.
+
+### Linux comparison
+
+Linux lines refer to `drivers/media/platform/qcom/iris/` in the piano tree at `51d28211803b`. PianoVideo lines refer to `package/PianoVideo/`. Port 0 is session-wide, port 1 is BITSTREAM and port 2 is RAW. OPEN below includes input configuration before START. PSC includes first input pause, output configuration, the port-2 replay and START. Linux dispatches the open properties at `iris_vdec.c:373` and `iris_ctrls.c:1717–1728`, and the capture configuration at `iris_vdec.c:405`. The per-codec lists are in `iris_hfi_gen2.c:1952–1999,2009–2014`. Status compares the production decoder wire behavior on the indicated path.
+
+| HFI property (hex), path | Linux file and line | PianoVideo file and line | Same / different / missing |
+|---|---|---|---|
+| **STAGE 0300010a**, OPEN + PSC, port 0 | `iris_ctrls.c:562–582`, `iris_utils.c:12–23`, `iris_utils.h:33–34`, `iris_platform_common.h:47–48`, PSC `iris_common.c:114–123` | `VideoSession.h:29–34,403–434,587–596,1056,1081,1137` | **Same** automatic size rule, position, U32 and port. **Different** response request for stage 2 and its confirmed fallback. Linux sends flags 0. |
+| PIPE 0300010b, OPEN + PSC, port 0 | `iris_ctrls.c:482–488,585–598`, `iris_platform_vpu3x.c:222`, `iris_common.c:121` | `VideoSession.h:1081,1137` | Same, 4 on both writes. |
+| CODEC 03000100, OPEN, port 0 | `iris_hfi_gen2_command.c:762–795`, `iris_hfi_gen2_defines.h:202–207` | `VideoSession.h:1066` | Same enum, AVC 1, HEVC 3, VP9 5, AV1 7. |
+| DEC_DEFAULT_HEADER 03000168, OPEN, port 1 | `iris_hfi_gen2_command.c:800–812,851–853` | `VideoSession.h:1066` | Same, 0. |
+| DECODE_ORDER_OUTPUT 0300015b, OPEN + AV1 input replay | `iris_hfi_gen2_command.c:667–682` | `VideoSession.h:1067,719` | Different policy. Linux writes the client-set display delay control. VT streaming always requests decode order (1). |
+| BITSTREAM_RESOLUTION 03000103, OPEN 1 → PSC 2 | `iris_hfi_gen2_command.c:184–222,987–991` | `PianoVideo.cpp:1463–1464,1502`, `VideoSession.h:1074,1147` | Same packed width/height and U32 replay. Different initial alignment for VP9/AV1 (PianoVideo reserves 32, Linux uses 16). |
+| CROP_OFFSETS 03000105, OPEN 1 → PSC 2 | `iris_hfi_gen2_command.c:226–282,992–997` | `VideoSession.h:1072,1145`, `PianoVideo.cpp:1503–1504` | Same two packed words and port-2 replay. The initial offsets reflect each driver's coded padding. |
+| LUMA_CHROMA_BIT_DEPTH 0300010f, OPEN 1 → PSC 2 | `iris_hfi_gen2_command.c:285–299,1003–1007` | `PianoVideo.cpp:1499`, `VideoSession.h:1074,1147` | Different seed. Linux starts at 8. PianoVideo uses the admitted 8/10-bit format. Same returned-depth replay. |
+| CODED_FRAMES 03000120, AVC OPEN 1 → PSC 2 | `iris_hfi_gen2_command.c:302–318,998–1002` | `VideoSession.h:44,171–174,1074,1147` | Same progressive AVC flag, replayed on RAW. |
+| BUFFER_FW_MIN_OUTPUT_COUNT 03000124, OPEN 1 → PSC 2 | `iris_vpu_buffer.c:2373–2392`, `iris_hfi_gen2_command.c:321–334,1008–1012` | `VideoSession.h:44,1074,1147`, `PianoVideo.cpp:1500` | Different VP9 seed (4, Linux 9). Both use 4 for AVC/HEVC and 11 for AV1, then replay the firmware count. |
+| PIC_ORDER_CNT_TYPE 03000128, AVC OPEN 1 → PSC 2 | `iris_hfi_gen2_command.c:337–352,1013–1017` | `PianoVideo.cpp:1492,1496`, `VideoSession.h:1074,1147` | Different seed, AVC SPS POC versus Linux's initial 0. Same RAW replay. |
+| PROFILE 03000107 and LEVEL 03000108, OPEN ports 1/2 → PSC 2 | `iris_hfi_gen2_command.c:398–459,1023–1032`, `iris_hfi_gen2.c:929–964,991–1063` | `VideoSession.h` (`kPscIds`, `prepareInput` and the RAW replay in `transaction`) | Same input enum encoding, RAW capability writes and U32 replay. PianoVideo selects the admitted codec's parsed profile and level. |
+| TIER 03000109, HEVC/AV1 OPEN 1 → PSC 2 | `iris_hfi_gen2_command.c:602–617,1033–1037`, `iris_hfi_gen2.c:1066–1084` | `VideoSession.h:35,175,1074,1080,1147` | Same input enum and RAW U32 replay. Missing the separate Linux capability-loop writes for HEVC RAW tier and AV1 input U32 tier. |
+| SIGNAL_COLOR_INFO 03000155, AVC/HEVC/AV1 OPEN 1 → PSC 2 | `iris_hfi_gen2_command.c:355–395,1018–1022` | `PianoVideo.cpp:1505`, `VideoSession.h:1074,1147` | Same packed color word on input and U32 replay, derived from VT format metadata or Linux V4L2 color fields. |
+| DEC_START_FROM_RAP_FRAME 03000169, OPEN, port 1 | `iris_hfi_gen2.c:1174–1181` | `VideoSession.h:1080` | Same, 1. |
+| BUFFER_HOST_MAX_COUNT 03000123, OPEN, port 1 | `iris_hfi_gen2.c:1124–1131`, `iris_platform_common.h:22` | `VideoSession.h:1080` | Same, 64. |
+| COMV_BUFFER_COUNT 03000193, OPEN + PSC, port 1 | `iris_hfi_gen2_command.c:1293–1305,1335–1338` | `VideoSession.h:1037,1081,1137` | Different placement. Linux sends before a COMV queue. PianoVideo sends before each scratch allocation set, including VP9 without COMV, with 4 then the PSC count. |
+| OPB_ENABLE 03000184, PSC, port 2 | `iris_hfi_gen2_command.c:462–473`, `iris_utils.c:36–41` | `VideoSession.h:1116` | Same, 1 for split output. |
+| COLOR_FORMAT 03000101, PSC, port 2 | `iris_hfi_gen2_command.c:476–508`, `iris_hfi_gen2_defines.h:191–195` | `VideoSession.h:1116` | Same linear output enums, NV12 1 and P010 3. |
+| LINEAR_STRIDE_SCANLINE 03000104, PSC, port 2 | `iris_hfi_gen2_command.c:512–543` | `VideoSession.h:1117` | Same two packed pixel-stride/scanline words. The 32-aligned Y scanlines give the same UV half-height. |
+| UBWC_STRIDE_SCANLINE 03000190, PSC, port 2 | `iris_hfi_gen2_command.c:546–599` | `VideoSession.h:1119–1132` | Different. Linux selects by capture pixel format and skips linear output. PianoVideo sends the four-word reference-surface layout for AV1. |
+| AV1_FILM_GRAIN_PRESENT 03000180 and AV1_SUPER_BLOCK_ENABLED 03000181, OPEN/AV1 PSC | `iris_hfi_gen2_command.c:634–665,1038–1047`, `iris_hfi_gen2.c:1987–1999` | `VideoSession.h:38–39,447–456,729,1078,1142–1150` | Different. Linux implements both setters but lists only film grain in the Gen2 change subscription and RAW replay. PianoVideo writes both on input at open and volatile replay, and omits both from the change subscription and RAW replay. |
+| AV1_DRAP_CONFIG 03000189 and AV1_OP_POINT 03000182, OPEN, port 1 | `iris_hfi_gen2.c:1087–1094,1114–1121`, `iris_ctrls.c:1721–1728` | `VideoSession.h:1066–1082` | Missing both Linux capability writes (defaults 0). |
+| NO_OUTPUT 0300016a / PICTURE_TYPE 03000162 / CABAC_SESSION 03000121 / WORST_COMPRESSION_RATIO 03000174 / WORST_COMPLEXITY_FACTOR 03000175, property subscriptions | `iris_hfi_gen2.c:2022–2043`, `iris_hfi_gen2_command.c:1083–1119` | `VideoSession.h:442–456,1082,1150` | Same input NO_OUTPUT, RAW PICTURE_TYPE, AVC CABAC and AV1 WORST pair. Different HEVC subscription adds CABAC on PianoVideo. |
+| FRAME_RATE 0300010c, max bitrate and operating rate/priority/low latency, OPEN + PSC | `iris_hfi_gen2.c:1952–1999,2009–2020`, `iris_hfi_gen2_command.c:620–632` | `VideoSession.h:1066–1082,1116–1150` | Same decoder behavior. Neither sends these pacing properties. FRAME_RATE belongs to the encoder list. |
+
+The stage-2 cadence hypothesis gives 32,400 macroblocks × 60 cycles / 240 MHz = 8.1 ms of VPP time per 4K frame. The host peer models the parser returning the input in 1 ms and the VPP serving a frame every 8 ms. The stage-1 peer returns input and output together at 17 ms. With the same two slots and 2 ms handoff, steady model intervals are 8 and 19 ms respectively. Device 2 must establish the actual EBD, FBD and throughput.
+
+If stage 2 still returns inputs late, compare quiet 0/1 first. Removing the analysis's estimated console cost would shorten a 20 ms cycle to 12–13 ms (77–83 fps). A later ICC experiment could test whether an 826 MB/s 4K vote cuts write-phase turnaround to 9–10 ms, or about 12 ms end to end (83 fps). A native two-in-flight experiment with fused EBD at 17 ms and a 2 ms handoff still gives about 19 ms (53 fps). Even eliminating the entire 2 ms handoff gives 18 ms (56 fps), and the video6 window A/B measured 51.45 vs 52.04 fps.
 
 ## Historical bring-up notes
 
@@ -221,17 +294,20 @@ collapsed, votes dropped; on = nothing until the next session.
 | `piano-video-resumes=N` | 0 | level 4: resume / ping / idle / collapse cycles after the first collapse (the test plan: 10) |
 | `piano-video-unload=1` | 0 | level 4: end with Linux's deinit (resume, PAS shutdown, off, the bank and UC region released); 0 leaves the steady state (collapsed, firmware kept) |
 | `piano-video-stop=STEP` | 0 | levels 2-4: power everything down after step STEP (§12.6's numbers): the bisecting aid |
-| `piano-video-enc=1` | 0 | level 6 with a successful boot reservation: run one native H.264 encode self-test on synthetic NV12 (§18) |
+| `piano-video-enc=1` | 0 | enable Iris encoding at level 6 with a successful boot reservation (§18–19) |
+| `piano-video-vt-enc=1` | 0 | select the VT AVC encoder peer when `piano-video-enc=1` and the VT service is enabled |
 | `piano-video-enc-delay=S` | 120 | E1 start delay in seconds (0–3600) |
 | `piano-video-enc-res=R` | 0 | E1 input size (0 for 640×480, 1 for 1280×720, 2 for 1920×1080, 3 for 320×240) |
 | `piano-video-enc-frames=N` | 10 | E1 frame count (2–120) |
 | `piano-video-enc-kbps=K` | 2000 | E1 variable bitrate in kbit/s (100–40000) |
 | `piano-video-mmcx-floor=VLVL` | 0x140 | the MMCX vote is never below this and never lowered under it (NOM_L1: the boot display's need, §12.1); 0 only once a native display votes its own |
-| `piano-video-codecs=MASK` | 0 | the EXTRA fourccs the VT host offers as stubs: bit0 `vp09`, bit1 `av01`. An offered fourcc's codec query (`,cod` in `dcap` and `+dec`) is answered as supported and its `dsta` is logged once (`vid-vp9: dsta request for …`) and refused with the unsupported-format status, so VideoToolbox takes its software decoder; no Iris/HFI VP9/AV1 session exists yet. An offered fourcc is also added to the `decs` inventory (the qualified entries' six keys and rating, the class id `+dec` selects, the stub's hardware-only capability dict), which is what gives VideoToolbox a paravirtualized candidate to register — without it the browser's own `VTRegisterSupplementalVideoDecoderIfAvailable('vp09')` opt-in has nothing to select and its hardware probe stays false. Who asks: `machdep.piano_video_vt_state` (`vp09-asked`, `av01-asked`) |
+| `piano-video-codecs=MASK` | 1 | bit 0 offers `vp09` and bit 1 offers `av01`. VP9 appears in `decs` when the native driver is ready. Chrome calls `VTRegisterSupplementalVideoDecoderIfAvailable('vp09')` before its hardware probe. The PV inventory and `dcap` advertise hardware acceleration for VP9 profile 0. Root can change bit 0 with `machdep.piano_video_vp9_offer`. |
+| `piano-video-vp9-native` | 1 | routes offered VP9 to the native decoder. The wide reservation admits limited-range 8-bit profile 0 through 4096×2160 at Level 5.1 with 60 fps and workload checks. A value of 0 selects the diagnostic stub for new sessions. Live control is `machdep.piano_video_vp9_native`. |
 | `piano-video-direct=MODE` | 0 | decode into IOSurfaces the VPU writes directly (1/2: the cache-sync policy); live `machdep.piano_video_direct` |
 | `piano-video-vt-park=MS` (live `machdep.piano_video_vt_park`) | 500 (code default since combined13; 0 = off) | a started VideoToolbox decoder idle for MS ms is parked (its worker stops, the native lease goes back) when the same client creates another decoder, instead of that decoder being refused; the ESP carries no argument for it. State: `machdep.piano_video_vt_state` |
 | `machdep.piano_video_retire_wait_ms` (live, no boot argument) | 250 (code default; 0 = the park behaviour above exactly) | IRIS-2SESSION (b): the client's second `+dec` gives its healthy started predecessor up to this many ms to go QUIET (nothing pending, owed or rejected, idle >= 100) before the park above runs, so a QuickTime-style pre-roll decoder still draining its last picture is retired instead of the new decoder being refused (-12910); past the budget the refusal stands (QuickTime never retries). Retires: `retired-on-second-dec`, expiries: `quiet-wait-timeouts`, in `machdep.piano_video_vt_state` |
 | `piano-video-au-4m=1` | 0 | raise the one-access-unit bound from 1 MiB to 4 MiB (G16, AVC-4K.md §1.7): the AVC/HEVC AU walk and the eight software staging buffers take the larger size; the PV message bound is already 4 MiB, so a whole AU above 1 MiB arrives in one message. Boot-latched (a session's staging and its free agree). State: `machdep.piano_video_vt_state` |
+| `piano-video-irq=0` | 1 | the IRIS A2H message interrupt (SPI 174 / INTID 206, level high; VideoHw.h `kIrisSpi`; the line Linux's `iris_probe.c` requests and `iris_hfi_queue.c` services) wakes the native HFI waits instead of their 1 ms polls: attached once per boot at the first successful level-6 session boot, the ISR clears the A2H bit (`A2HSOFTINTCLR`, write to clear) and kicks the session / VT-host / encoder waiters. Storm-guarded (2000 stray handler entries in 100 ms retire the line) and miss-guarded (three HFI waits that run out their whole budget in a row do the same; both log). `=0` (and every refused attach: the line taken elsewhere, the WRAPPER/CPU_CS pages unmappable) keeps the polled waits |
 
 ### 7. Kernel collection
 
@@ -937,12 +1013,11 @@ run stay XNU-backed.
 
 ### 18. E1 bounded native H.264 encode self-test
 
-E1 exercises the native Iris encoder once with synthetic frames. VideoToolbox still reports zero hardware encoders through
-`encs`, and movie encoding continues through `VTEncoderXPCService` in software. The native self-test requires one literal
-`piano-video-enc=1` token, level 6 and a successful boot reservation. Omission, a zero value or duplicate keys leave it off.
+E1 exercises the native Iris encoder once with synthetic frames. It requires one literal
+`piano-video-enc=1` token, level 6, a successful boot reservation, and the VT encoder gate to be off.
 
 - `VideoEncode.h` defines the aligned NV12 input, bitstream and VPU35 internal buffer sizes for the four supported sizes.
-  The arena maps two raw buffers, two bitstream buffers and the internal buffers. The H.264 script uses High 5.0, CABAC,
+  The arena maps four raw buffers, four bitstream buffers and the internal buffers. The H.264 script uses High 5.0, CABAC,
   variable bitrate, headers joined to the first IDR and zero B-frames.
 - `VideoEncodeSession.h` follows the pinned Linux Iris stream-on order. It opens one session, configures and starts the
   raw port, provisions the internal buffers and starts the bitstream port. The session submits the bounded frame count,
@@ -955,3 +1030,105 @@ E1 exercises the native Iris encoder once with synthetic frames. VideoToolbox st
 - The host suites check opt-in parsing, arena mapping, scripted HFI transactions and FFmpeg grading of the synthetic
   pattern. The macOS host suite also exercises the VT cancellation path under ASan/UBSan.
   [E1 integration and qualification](video-encode-e1.md)
+
+### 19. Bounded VT AVC encoder
+
+At level 6 with the VT service published and a successful boot reservation,
+`piano-video-enc=1 piano-video-vt-enc=1` enables encoder inventory and dispatch
+and suppresses the E1 worker. Both switches default to zero and require a
+single literal enable token each. With either switch off, `encs` version 6
+reports an empty array and encoder requests are refused.
+
+- Inventory publishes one `avc1` record with host ID
+  `com.unixnu.pianovideo.encoder.avc`, rating 400, and a truthful
+  `VTSupportedProfileArray`: the five admitted H.264 profiles (Baseline,
+  Constrained Baseline, Main, High, Constrained High) at AutoLevel plus the
+  level-specific names through 5.2 (33 entries, so VideoToolbox filters
+  before selection). `esta` admits 128×128 through 4096×2160 (the coded
+  geometry is the codec-aligned crop; the sizing closure is the Linux
+  `iris_vpu33_buf_size` restated as pure functions). Sizes beyond the 256 MiB
+  backing's 1920×1080 envelope need the RAM16G wide reservation and return
+  -12915, so VideoToolbox degrades to software for that session. Frame rate
+  is the client's `ExpectedFrameRate` (1–60; non-integral hints run at the
+  nearest integral rate). Linear video-range `420v` input. Average bitrate
+  (100,000–40,000,000 bit/s) and keyframe interval (1–300) are set before
+  hardware preparation; color primaries, matrix and transfer are unspecified.
+  Per-frame options: Boolean `ForceKeyFrame`. Extra attachments are
+  unsupported.
+- The property contract maps the rate keys onto the HFI RC table:
+  `ConstantBitRate` runs CBR (HFI stage 1, peak at the target, BIN re-sized
+  by the closure; incompatible with `AverageBitRate`, which VT also refuses
+  as a combination), `Quality` 0–1 runs CQ (`HFI_RC_CQ` with
+  `HFI_PROP_QUALITY_MODE` 0–100), plain `AverageBitRate` runs VBR.
+  `ProfileLevel` selects the profile/level tables (entropy follows the
+  Linux rule: CABAC by default, Baseline profiles CAVLC).
+- Prepare and implicit first-frame setup reserve the same Iris owner as
+  decode. A held owner returns `kVTVideoEncoderNotAvailableNowErr` (-12915).
+  Input copies use the owning task's IOSurface lookup and read lock, checked
+  plane extents, a read-only kernel map, and private padded RAW storage.
+  Mixed write-back RAW is cleaned to PoC before ETB. Returned bitstream is
+  invalidated before any CPU read.
+- Encoded samples carry AVCC, inline `avcC`, original presentation time and
+  duration, and dependency attachments. The framer validates the session's
+  own profile/level/geometry (no fixed 1080p constants). `Eemt` queue
+  entries fit the 16 KiB guest limit. The worker keeps pumping HFI through
+  backpressure and retires each emitted frame on its final ACK.
+- `ecfr` compares the inclusive cutoff in rational time with epoch ordering.
+  When firmware progress requires a drain, Iris fences the submitted batch
+  and resumes both ports in the same session. That batch may also complete
+  frames beyond the cutoff. Invalidate settles accepted frame obligations
+  before its status reply. Removal and client death join the worker and
+  release the owner after a confirmed close or quarantine the core.
+
+The scripted host coverage and arm64e build cover the checked implementation.
+Sustained hardware throughput at 720p/1080p60/4K, CBR/CQ behavior, and the
+application selection matrix still require runtime qualification.
+[PianoVideo host runner](../../package/PianoVideo/tests/run-bringup-host.sh)
+
+### 20. Experimental VT HEVC Main encoder
+
+Add `piano-video-enc-hevc=1` to the two encoder switches above to publish
+`hvc1` in the version 6 inventory as
+`com.unixnu.pianovideo.encoder.hevc`. The HEVC switch defaults to zero. Each
+of the three switches requires a single literal enable token.
+
+- The HEVC path admits 96×96 through 3840×2160 at the client's frame rate
+  (1–60; non-integral hints run at the nearest integral rate), linear
+  video-range `420v`, HEVC Main or Main-Still 8-bit, Main tier, level 5.0
+  (the firmware default; VT names only AutoLevel strings), and the shared
+  RC table (VBR/CBR/CQ per §19). It accepts `HEVC_Main_AutoLevel` and
+  `HEVC_MainStill_AutoLevel` with a target bitrate of 100,000–25,000,000
+  bit/s. HEVC, AVC and decode contend for the same Iris owner; sizes beyond
+  1920×1080 need the RAM16G wide reservation (-12915 otherwise, so
+  VideoToolbox degrades that session to software).
+- The 10-bit lane is opt-in and off by default:
+  `machdep.piano_video_enc_10bit=1` moves live HEVC sessions to P010 input
+  (`x420` at the `Epba` negotiation), `HFI_PROP_LUMA_CHROMA_BIT_DEPTH` 10,
+  and the Main10 profile (`HEVC_Main10_AutoLevel` joins the inventory
+  array; the firmware pairs 10-bit only with Main10). The sizing closure
+  carries the ten-bit variants of the Linux formulas. Until a tablet run
+  proves vpu35_p4 accepts the 10-bit raw config, the gate stays closed and
+  Main10 is refused as before. The HDR10 static SEI (mastering display +
+  content light), HEIC stills (grid enable + thumbnail mode) and MV-HEVC
+  (per-frame VIEW_ID) remain refused: their vendor property IDs are not in
+  the mainline HFI header (RE-10BIT-HEIC-MVHEVC.md; a follow-up RE reads
+  them from the vendor kernel module).
+- Codec 4 uses codec-aligned coded dimensions (32-row LCUs; 1080p is
+  1920×1088 with eight rows of bottom crop, so no standalone VPSS). The
+  internal buffers come from the same pure sizing closure as AVC at the
+  session's rate control and stage; the reference 1080p VBR stage-2
+  allocations in bytes are BIN 21,661,184, COMV 458,752, NON_COMV 345,600,
+  LINE 973,824, reconstruction 12,636,160 and ARP 204,800.
+- The first output access unit must be an IDR with joined VPS, SPS and PPS.
+  The generalized framer checks the session's profile/depth/level syntax,
+  crop, limited range and timing at the session's frame rate. Color
+  primaries, transfer and matrix are unspecified. Repeated parameter sets
+  must match. Samples include inline `hvcC` (8- or 10-bit depth fields as
+  parsed), four-byte NAL lengths, and the original guest timing.
+
+Host coverage exercises the HFI script (per rate control), the sizing
+closure against the Linux-derived tables through 4K/DCI, sample framing at
+720p/1080p/4K and MainStill, and the VT lifecycle including the 10-bit
+negotiation. The macOS host test also builds a CoreMedia sample from the
+emitted format record and NAL data. Iris firmware output, stock 27.3 PV
+reconstruction and application throughput require runtime qualification.
