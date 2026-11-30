@@ -40,15 +40,22 @@ static void testPacket()
   CHECK(p.words[0] == 0x80050028u && p.words[1] == 0 && p.count == 2 && p.bytes == 4);
   CHECK(dcsShort(kDcsSleepOut).words[0] == 0x80050011u);
   CHECK(dcsAllowed(0x28) && dcsAllowed(0x10) && dcsAllowed(0x11) && dcsAllowed(0x29) && !dcsAllowed(0x51) && !dcsAllowed(0x01));
-  // long packets: a DCS long write (0x39) of the 17-parameter page-10 block and the PPS (0x0A, 128 bytes, 34 words)
+  // long packets: a DCS long write (0x39) of the 17-parameter page-10 block and the PPS (0x0A, 128 bytes, 34 words);
+  // the word count little-endian in the header's bits 15:0 (msm dsi_cmd_dma_add, the boot loader's descriptor), the
+  // DMA length the packet's bytes padded to a word multiple
   const uint8_t block[] = {0x91, 0xab, 0xa8, 0x00, 0x18, 0xd2, 0x00, 0x00, 0x00, 0x02, 0x9f, 0x00, 0x0b, 0x04, 0x86, 0x02, 0xdc};
   const Packet lw = dcsWrite(block, sizeof block);
-  CHECK(lw.words[0] == (0x80000000u | (1u << 30) | (0x39u << 16) | (sizeof block << 8)) && lw.bytes == 4 + sizeof block && lw.count == 6);
+  CHECK(lw.words[0] == (0x80000000u | (1u << 30) | (0x39u << 16) | sizeof block) && lw.bytes == 4 + sizeof block && lw.count == 6 && lw.dmaBytes == 24);
   CHECK(uint8_t(lw.words[1] >> 8) == 0xab && uint8_t(lw.words[4] >> 16) == 0x86);   // payload little-endian per word
-  CHECK(dcsWrite(block, 1).words[0] == 0x80050091u);   // a one-byte record stays a short write
+  // the replay's first record (`ff 27`, 2 bytes): WC 2, DMA length 8
+  const uint8_t rec0[] = {0xff, 0x27};
+  const Packet r0 = dcsWrite(rec0, sizeof rec0);
+  CHECK(r0.words[0] == (0x80000000u | (1u << 30) | (0x39u << 16) | 2) && r0.bytes == 6 && r0.dmaBytes == 8);
+  CHECK(dcsWrite(block, 1).words[0] == 0x80050091u && dcsWrite(block, 1).dmaBytes == 4);   // a one-byte record stays a short write
   const Packet pp = ppsPacket(paneltables::kPps);
-  CHECK(pp.words[0] == 0xc00a8000u && pp.bytes == 132 && pp.count == 34);
+  CHECK(pp.words[0] == 0xc00a0080u && pp.bytes == 132 && pp.count == 34 && pp.dmaBytes == 132);   // the loader's `80 00 0a c0`
   CHECK(pp.words[33] == 0 && uint8_t(pp.words[1]) == paneltables::kPps[0] && uint8_t(pp.words[22] >> 24) == paneltables::kPps[87]);
+  CHECK(dcsShort(kDcsDisplayOff).dmaBytes == 4 && shortPacket(kDsiSetMaxReturn, 1, 0).dmaBytes == 4);   // shorts: DMA length 4
   // the guard widens only with the replay on: every command byte the committed prefix starts a packet with, and
   // nothing else
   for (uint8_t c = 1; c; ++c) {

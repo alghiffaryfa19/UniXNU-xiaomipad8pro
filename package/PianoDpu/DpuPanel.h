@@ -21,7 +21,8 @@
 //   - INTR_CTRL = its enables (odd bits) | 1 (the done bit is write-one-to-clear); CTRL |= command mode (bit 2);
 //     TEST_PATTERN_GEN_CTRL = 0x30006 (CMD_DMA_TPG_EN, TPG_DMA_FIFO_MODE, pattern 3: the DMA FIFO); the packet's words into the
 //     FIFO (+0x17c), an odd count padded with a zero word; CMD_DMA_CTRL: broadcast (31) and master (30) cleared, FROM_FRAME_BUFFER
-//     (28) set, LOW_POWER (26) set for LP; the second DMA control word (+0x390) bit 1 cleared; DMA length = the packet's bytes;
+//     (28) set, LOW_POWER (26) set for LP; the second DMA control word (+0x390) bit 1 cleared; DMA length = the packet's
+//     bytes padded to a word multiple (msm's `(size + 3) & ~0x3`, the loader's 0x84);
 //   - TRIG_DMA = 1 on DSI0 and DSI1; in video, when TRIG_CTRL's BLOCK_DMA_WITHIN_FRAME (bit 12) is clear the trigger waits for INTF1's line
 //     counter in the front porch first; INTR_CTRL bit 0 on both within 50 ms;
 //   - restore: INTR_CTRL enables | 1, TEST_PATTERN_GEN_CTRL = 0, +0x1ec pulsed 1 then 0 (PeripheralIO's FIFO reset; SunUEFI's
@@ -106,6 +107,7 @@ struct Packet {
   uint32_t words[kMaxPacketWords] = {0, 0};
   unsigned count = 0;
   uint32_t bytes = 0;
+  uint32_t dmaBytes = 0;   // DMA_LENGTH: the packet's bytes padded to a word multiple (msm `(size + 3) & ~0x3`; the FIFO pair pad is not part of it)
 };
 inline Packet dcsShort(uint8_t command)
 {
@@ -114,6 +116,7 @@ inline Packet dcsShort(uint8_t command)
   p.words[1] = 0;   // the odd count's pad word
   p.count = 2;
   p.bytes = 4;
+  p.dmaBytes = 4;
   return p;
 }
 
@@ -179,18 +182,21 @@ inline Packet shortPacket(uint8_t type, uint8_t data0, uint8_t data1, bool bta =
   p.words[1] = 0;
   p.count = 2;
   p.bytes = 4;
+  p.dmaBytes = 4;
   return p;
 }
 
 // A long packet (a DCS long write, data type 0x39, or the DSC PPS, 0x0A): the header word with the payload's byte
-// count, then the payload little-endian, padded with a zero word to an even word count. The payload's first byte of
-// a DCS write is the command.
+// count little-endian in bits 15:0 (msm's dsi_cmd_dma_add and the boot loader's own PPS descriptor `80 00 0a c0`:
+// last, long, type 0x0A, WC 128), then the payload little-endian, padded with a zero word to an even FIFO word
+// count. The payload's first byte of a DCS write is the command.
 inline Packet longPacket(uint8_t type, const uint8_t *payload, unsigned len)
 {
   Packet p;
-  p.words[0] = 0x80000000u | (1u << 30) | uint32_t(type) << 16 | uint32_t(len) << 8;
+  p.words[0] = 0x80000000u | (1u << 30) | uint32_t(type) << 16 | uint32_t(len & 0xffff);
   for (unsigned i = 0; i < len; ++i) p.words[1 + i / 4] |= uint32_t(payload[i]) << (8 * (i % 4));
   p.bytes = 4 + len;
+  p.dmaBytes = (p.bytes + 3) & ~3u;
   p.count = (p.bytes + 3) / 4;
   p.count += p.count & 1u;   // the FIFO takes words in pairs
   return p;
@@ -263,7 +269,7 @@ Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, boo
     for (unsigned w = 0; w < pk.count; ++w) wr(dsiReg(l, kDsiTpgFifo), pk.words[w]);
     wr(dsiReg(l, kDsiCmdDmaCtrl), (k.dma & ~(kDmaBroadcast | kDmaMaster | kDmaLowPower)) | kDmaFromBuffer | (o.lowPower ? kDmaLowPower : 0));
     wr(dsiReg(l, kDsiDmaCtrl1), k.dma1 & ~kDmaCtrl1Bit);
-    wr(dsiReg(l, kDsiDmaLength), pk.bytes);
+    wr(dsiReg(l, kDsiDmaLength), pk.dmaBytes);
   }
   if (s.refused) {
     s.why = "the store guard refused a store";
