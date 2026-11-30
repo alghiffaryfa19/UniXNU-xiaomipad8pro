@@ -66,6 +66,14 @@ struct Run {
   int go() { return rc = t.run(); }
 };
 
+// The E1 geometry table (the shipped kInternal rows at the pin, with the VPSS rule).
+struct SizeCase {
+  uint32_t width, height, vpssBytes;
+};
+constexpr SizeCase kE1Sizes[] = {
+    {320, 240, 131072}, {640, 480, 0}, {1280, 720, 1449984}, {1920, 1080, 0},
+};
+
 static void bootGateTests()
 {
   CHECK(!bootEnabled("") && !bootEnabled("piano-video=6 piano-video-enc=0"));
@@ -94,7 +102,48 @@ static void geometryTests()
        21661184, 983040, 542720, 984576, 12636160},
   };
   Geometry g;
-  CHECK(kInternalCount == 4);
+  // The closure equals the shipped tables row by row (the E1 pin), and the HEVC reference closure.
+  for (const auto &c : cases) {
+    CHECK(g.configure(c.width, c.height));
+    CHECK(g.internal.bin == c.bin && g.internal.comv == c.comv && g.internal.nonComv == c.nonComv);
+    CHECK(g.internal.line == c.line && g.internal.dpb == c.dpb && g.internal.vpss == c.vpssBytes);
+  }
+  CHECK(g.configure(1920, 1080, CodecEncodeHevc));
+  CHECK(g.internal.bin == 21661184 && g.internal.comv == 458752 && g.internal.nonComv == 345600);
+  CHECK(g.internal.line == 973824 && g.internal.dpb == 12636160 && !g.internal.vpss);
+  // ANALYSIS.md 3.2: 4K and DCI at VBR, recomputed from the Linux formulas; HEVC's 32-row
+  // alignment keeps its bitstream port at the padded height, so its VPSS stays zero.
+  CHECK(g.configure(3840, 2160));
+  CHECK(g.internal.bin == 85712384 && g.internal.comv == 3892224 && g.internal.nonComv == 1312256);
+  CHECK(g.internal.line == 1422080 && g.internal.dpb == 50434048 && g.internal.vpss == 12607488);
+  CHECK(g.bitstreamBytes == 6266880 && g.rawBytes == 12533760);
+  CHECK(g.configure(3840, 2160, CodecEncodeHevc));
+  CHECK(g.internal.bin == 86342144 && g.internal.comv == 1828864 && g.internal.nonComv == 542976);
+  CHECK(g.internal.line == 1399552 && g.internal.dpb == 50434048 && !g.internal.vpss);
+  CHECK(g.configure(4096, 2160));
+  CHECK(g.internal.bin == 91395584 && g.internal.comv == 4150272 && g.internal.nonComv == 1377024);
+  CHECK(g.internal.line == 1468672 && g.internal.dpb == 53776384 && g.internal.vpss == 13443072);
+  CHECK(g.bitstreamBytes == 6684672 && g.rawBytes == 13369344);
+  CHECK(g.configure(4096, 2160, CodecEncodeHevc));
+  CHECK(g.internal.bin == 92071424 && g.internal.comv == 1950720 && g.internal.nonComv == 559616);
+  CHECK(g.internal.line == 1446400 && g.internal.dpb == 53776384 && !g.internal.vpss);
+  // RC variants at 1080p (video-encode.md): CBR runs stage 1 (BIN 13,083,136) and CQ doubles the
+  // bitstream estimate below the uncompressed size (1,568,768 -> 3,133,440) and re-sizes BIN.
+  CHECK(g.configure(1920, 1080, CodecEncodeAvc, RcCbrCfr));
+  CHECK(g.internal.bin == 13083136);
+  CHECK(g.configure(1920, 1080, CodecEncodeAvc, RcCq));
+  CHECK(g.bitstreamBytes == 3133440 && g.internal.bin > 21661184);
+  CHECK(g.configure(1920, 1080, CodecEncodeHevc, RcCbrCfr));
+  CHECK(g.internal.bin == binSize(1920, 1088, RcCbrCfr, Stage1, 32));
+  CHECK(g.configure(1280, 720, CodecEncodeHevc));
+  CHECK(g.internal.bin == 9787904);
+  // The 10-bit lane (machdep.piano_video_enc_10bit): P010 strides and the ten-bit internal sizing.
+  CHECK(g.configure(1920, 1080, CodecEncodeHevc, RcVbrCfr, true));
+  CHECK(g.stride == 3840 && g.rawBytes == 2 * 3133440 && g.codedWidth == 1920 && g.codedHeight == 1088);
+  CHECK(g.internal.line > 973824 && g.internal.dpb > 12636160);
+  const Script ten = inputConfig(g);
+  CHECK(ten.p[0].v[0] == ColorP010 && ten.p[4].id == PropBitDepth && ten.p[4].v[0] == BitDepth10 && ten.n == 6);
+
   // Layouts: no overlap, guards between buffers, inside the AVC arena, every byte of every buffer mapped.
   for (const auto &c : cases) {
     CHECK(g.configure(c.width, c.height));
@@ -141,8 +190,8 @@ static void geometryTests()
   }
 
   const uint32_t invalid[][2] = {
-      {0, 0}, {0, 480}, {640, 0}, {641, 480}, {640, 481}, {800, 600}, {320, 480}, {1920, 1088},
-      {1922, 1080}, {1920, 1082}, {3840, 2160}, {65536 + 640, 480}, {640, 65536 + 480},
+      {0, 0}, {0, 480}, {640, 0}, {127, 480}, {128, 127}, {96, 96},
+      {8193, 8192}, {8192, 4353}, {65536 + 640, 480}, {640, 65536 + 480},
       {UINT32_MAX, 480}, {640, UINT32_MAX}, {0xffffff80, 0xffffffe0},
   };
   session::Layout rejected;
@@ -153,6 +202,30 @@ static void geometryTests()
     CHECK(!g.rawBytes && !g.bitstreamBytes && !g.codedResolution() && !g.codedCrop() && !g.internal.bin);
     CHECK(!buildLayout(rejected, g) && !rejected.used && !rejected.bytes);
   }
+  // The dimension envelope (ANALYSIS.md 4.2): the codec minimums, the per-session MBpf ceiling,
+  // and every admitted geometry checking out.
+  CHECK(admittedDimension(CodecEncodeAvc, 128, 128) && admittedDimension(CodecEncodeHevc, 96, 96));
+  CHECK(!admittedDimension(CodecEncodeAvc, 96, 96) && !admittedDimension(CodecEncodeHevc, 96, 95));
+  CHECK(admittedDimension(CodecEncodeAvc, 4096, 2160) && admittedDimension(CodecEncodeHevc, 3840, 2160));
+  CHECK(!admittedDimension(CodecEncodeAvc, 8192, 4353) && admittedDimension(CodecEncodeAvc, 8192, 4352));
+  CHECK(!admittedDimension(CodecEncodeAvc, 0, 1080) && !admittedDimension(CodecEncodeHevc, 96, 0));
+  // Profile/level tables: AVC 5 profiles, HEVC Main/MainStill (+ Main10 only 10-bit), levels to 6.0/6.2.
+  for (uint32_t p : {AvcBaseline, AvcConstrainedBaseline, AvcMain, AvcHigh, AvcConstrainedHigh})
+    CHECK(admittedProfile(CodecEncodeAvc, p) && !admittedProfile(CodecEncodeAvc, p + 200));
+  for (uint32_t p : {HevcMain, HevcMainStill}) CHECK(admittedProfile(CodecEncodeHevc, p));
+  CHECK(!admittedProfile(CodecEncodeHevc, HevcMain10) && admittedProfile(CodecEncodeHevc, HevcMain10, true));
+  CHECK(admittedLevel(CodecEncodeAvc, AvcLevel60) && !admittedLevel(CodecEncodeAvc, AvcLevel60 + 1));
+  CHECK(admittedLevel(CodecEncodeHevc, HevcLevel62) && !admittedLevel(CodecEncodeHevc, HevcLevel62 + 1));
+  CHECK(!admittedDepthPair(CodecEncodeAvc, AvcHigh, true) && !admittedDepthPair(CodecEncodeHevc, HevcMain, true));
+  CHECK(admittedDepthPair(CodecEncodeHevc, HevcMain10, true) && admittedDepthPair(CodecEncodeHevc, HevcMain, false));
+  CHECK(!admittedDepthPair(CodecEncodeHevc, HevcMainStill, true));
+  // The entropy rule: CABAC by default; Baseline and Constrained-Baseline force CAVLC.
+  CHECK(entropyCabac(CodecEncodeAvc, AvcHigh) && entropyCabac(CodecEncodeAvc, AvcConstrainedHigh));
+  CHECK(entropyCabac(CodecEncodeAvc, AvcMain) && entropyCabac(CodecEncodeHevc, HevcMain));
+  CHECK(!entropyCabac(CodecEncodeAvc, AvcBaseline) && !entropyCabac(CodecEncodeAvc, AvcConstrainedBaseline));
+  CHECK(maxHfiBitrate(CodecEncodeAvc, AvcHigh) == 160000000 && maxHfiBitrate(CodecEncodeAvc, AvcBaseline) == 220000000);
+  CHECK(maxHfiBitrate(CodecEncodeHevc, HevcMain) == 160000000);
+  CHECK(stageFor(RcCbrCfr) == Stage1 && stageFor(RcVbrCfr) == Stage2 && stageFor(RcCq) == Stage2);
   for (uint32_t capacity : {0u, 256u * 1024 * 1024, UINT32_MAX}) {
     CHECK(g.configure(640, 480));
     g.rawBytes = capacity;
@@ -194,10 +267,10 @@ static void residentArenaTests()
     CHECK(session::buildArena(tables, core.layout, pages.data(), session::kAvcArenaBytes));
     const auto avcLeaves = words;
 
-    for (const auto &size : kInternal) {
+    for (const auto &size : kE1Sizes) {
       core.encoder = bootEnabled("piano-video=6 piano-video-enc=1");
       CHECK(core.encGeometry.configure(size.width, size.height));
-      CHECK(core.prepareLayout() && core.layout.used == (size.vpss ? 15u : 14u));
+      CHECK(core.prepareLayout() && core.layout.used == (size.vpssBytes ? 15u : 14u));
       CHECK(session::buildArena(tables, core.layout, pages.data(), session::kAvcArenaBytes));
       const auto *arp = core.layout.find(9, 0);
       if (arp) {
@@ -266,10 +339,37 @@ static void settingsAndReopenTests()
   peer.bind(g, layout);
   const Settings invalid[] = {
       {.fps = 0}, {.fps = 61}, {.fps = 65536}, {.fps = UINT32_MAX},
-      {.bitrate = 0}, {.bitrate = 99999}, {.bitrate = 40000001}, {.bitrate = UINT32_MAX},
+      {.bitrate = 0}, {.bitrate = 99999}, {.bitrate = 160000001}, {.bitrate = UINT32_MAX},
       {.gop = 0}, {.gop = 301}, {.gop = UINT32_MAX},
       {.frames = 0}, {.frames = 1}, {.frames = 121}, {.frames = UINT32_MAX},
+      {.rc = RcOff}, {.rc = RcCbrVfr}, {.rc = RcLossless},
+      {.rc = RcCq, .quality = 101}, {.rc = RcCq, .quality = UINT32_MAX},
+      {.rc = RcCbrCfr, .peak = 1999999},
+      {.profile = 3}, {.profile = 5}, {.profile = AvcConstrainedHigh + 1},
+      {.level = AvcLevel60 + 1}, {.level = UINT32_MAX},
   };
+  // The 10-bit pairing rule: Main10 only with tenBit, tenBit only with Main10 (declaration order:
+  // profile before codec before tenBit).
+  const Settings hevcInvalid[] = {
+      {.profile = HevcMain10, .codec = CodecEncodeHevc},
+      {.profile = HevcMain, .codec = CodecEncodeHevc, .tenBit = true},
+      {.profile = HevcMainStill, .codec = CodecEncodeHevc, .tenBit = true},
+  };
+  for (const auto &settings : hevcInvalid) CHECK(!admitted(settings));
+  CHECK(!admitted(Settings{.profile = HevcMainStill, .codec = CodecEncodeHevc}));   // default level is AVC's 5.0
+  CHECK(admitted(Settings{.profile = HevcMainStill, .level = LevelHevc50, .codec = CodecEncodeHevc}));
+  Settings hevcTen{};
+  hevcTen.profile = HevcMain10;
+  hevcTen.level = LevelHevc50;
+  hevcTen.codec = CodecEncodeHevc;
+  hevcTen.tenBit = true;
+  CHECK(admitted(hevcTen));   // the gate itself lives in the VT derive path (machdep.piano_video_enc_10bit)
+  CHECK(admitted(Settings{}));
+  // The RC table: CBR carries a peak at or above the target; CQ carries a quality 0..100.
+  CHECK(admitted(Settings{.rc = RcCbrCfr, .peak = 2000000}));
+  CHECK(admitted(Settings{.rc = RcCq, .quality = 80}));
+  CHECK(admitted(Settings{.rc = RcCq, .quality = 0}));
+  CHECK(admitted(Settings{.fps = 1}) && admitted(Settings{.fps = 60}));
   CHECK(admitted(Settings{}));
   for (const auto &settings : invalid) {
     EncodeSelfTest<Peer> t(peer, layout);
@@ -465,12 +565,12 @@ static void sessionTests()
     CHECK(r.t.r.streamBytes > 3000 && r.stream[4] == 0x67);
     CHECK(r.peer.hw.log.find("E1 result PASS") != std::string::npos);
   }
-  for (const auto &size : {kInternal[0], kInternal[2], kInternal[3]}) {
+  for (const auto &size : {kE1Sizes[0], kE1Sizes[2], kE1Sizes[3]}) {
     Run r(size.width, size.height);
     r.t.set.frames = 2;
     CHECK(r.go() == 0 && r.t.r.pass());
     const unsigned vpss = bufferIndex(r.peer, BufVpss);
-    if (size.vpss)
+    if (size.vpssBytes)
       CHECK(vpss != ~0u && r.peer.sent[vpss].port == PortRaw && bufferIndex(r.peer, 9) < vpss &&
             vpss < indexOf(r.peer, Start, PortRaw));
     else
