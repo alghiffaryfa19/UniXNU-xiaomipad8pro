@@ -1041,13 +1041,13 @@ void PianoWifi80211::applyInterfaceBinding(bool on)
     setProperty("IO80211InterfaceRole", "Infrastructure");
     if (fIfName[0]) setProperty("IOInterfaceName", fIfName);
     setProperty("IOInterfaceNamePrefix", "en");
-    setProperty("NativeSandboxGrantProcess", "airportd");
+    setProperty("NativeSandboxGrantProcess", "airportd,wifip2pd");
     if (fNetif) {
       fNetif->setProperty(kIOPrimaryInterface, true);
       fNetif->setProperty("IO80211InterfaceRole", "Infrastructure");
       fNetif->setProperty("IOInterfaceNamePrefix", "en");
       fNetif->setProperty("IOClassNameOverride", "IO80211Interface");
-      fNetif->setProperty("NativeSandboxGrantProcess", "airportd");
+      fNetif->setProperty("NativeSandboxGrantProcess", "airportd,wifip2pd");
       if (fUcMode & pianowifi::a80211::kUcOffer)
         fNetif->setProperty("IOUserClientClass", "PianoWifi80211Uc");
     }

@@ -1,0 +1,40 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index e92c3a1..eef8b46 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4449,8 +4449,10 @@ is_io_service_set_authorization_id(
+ 
+ /* Routine io_service_open_ndr */
+ /*
+- * The native GPU driver names, by the property NativeSandboxGrantProcess on its accelerator service, the one process (the render server) to which it
+- * grants its own user client in place of the sandbox's verdict: the original profiles name no class of that driver. Nothing else is affected.
++ * The native driver names, by the property NativeSandboxGrantProcess on its service, the processes to which it grants its own
++ * user client in place of the sandbox's verdict: the original profiles name no class of that driver. The property is a comma
++ * list of process names (the UniXNU-sheng form, e.g. "airportd,wifip2pd"); the open passes when the caller's name equals one
++ * member exactly (no prefix match). Nothing else is affected.
+  */
+ extern "C" void proc_selfname(char * buf, int size);
+ static bool
+@@ -4462,7 +4464,21 @@ native_sandbox_grant(IOService * service)
+ 		return false;
+ 	}
+ 	proc_selfname(name, sizeof(name));
+-	return 0 == strncmp(name, process->getCStringNoCopy(), sizeof(name) - 1);
++	size_t namelen = strnlen(name, sizeof(name) - 1);
++	const char * grant = process->getCStringNoCopy();
++	const char * rest = grant;
++	while (*rest != '\0') {
++		const char * comma = strchr(rest, ',');
++		size_t memberlen = (comma ? (size_t)(comma - rest) : strlen(rest));
++		if (memberlen == namelen && 0 == strncmp(name, rest, namelen)) {
++			return true;
++		}
++		if (!comma) {
++			break;
++		}
++		rest = comma + 1;
++	}
++	return false;
+ }
+ 
+ kern_return_t

@@ -54,7 +54,7 @@ diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 +}
 +
 +SYSCTL_PROC(_machdep, OID_AUTO, piano_restart_started,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED,
 +    0, 0, sysctl_piano_restart_started, "I",
 +    "piano: 1 once a restart or power-off has begun (write 1 before a restart reason of your own): the boot guard leaves it alone");
 +
