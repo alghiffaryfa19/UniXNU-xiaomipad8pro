@@ -5,7 +5,7 @@
 // (run with sudo, or from the root shell of pianousb-shell).
 //   piano-ir status                                   (also without arguments): machdep.piano_ir_state
 //   piano-ir send-nec ADDR CMD [--repeat N] [--carrier HZ] [--duty PCT]
-//                                                   an NEC frame (ADDR 0..0xff, CMD 0..0xff) and N repeat codes 108 ms apart
+//                                                   an NEC frame (ADDR 0..0xff, CMD 0..0xff) and N repeat codes 110 ms apart
 //   piano-ir send-raw [--carrier HZ] [--duty PCT] D ...
 //                                                   durations in us, pulse first, alternating, pulse last (odd count); ir-ctl's
 //                                                   "+9000 -4500" signs and "pulse"/"space" words are accepted; "-" reads them
@@ -42,7 +42,9 @@ static long long number(const char *s)
 {
   char *end = NULL;
   errno = 0;
-  const long long v = strtoll(s, &end, 0);
+  // base 10 unless the string is explicitly hex (0x/0X): base 0 would read a leading zero as octal, so '0777' meant 511
+  const int base = (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 16 : 10;
+  const long long v = strtoll(s, &end, base);
   return (!errno && end != s && !*end && v >= 0) ? v : -1;
 }
 
@@ -185,7 +187,7 @@ int main(int argc, char **argv)
     PianoIrTxIn in;
     PianoIrTxOut out;
     fill(&in, frame, (unsigned)n, carrier, duty);
-    long long start = monoUs();   // the send returns once the frame is on the wire: each repeat starts 108 ms after the last start
+    long long start = monoUs();   // the send returns once the frame is on the wire: each repeat starts 110 ms after the last start
     rc = transmit(conn, &in, &out);
     for (long long r = 0; r < repeat && rc == 0; r++) {
       // the NEC repeat code is the 8-bit address+command again: here the same frame, 110 ms after the previous start

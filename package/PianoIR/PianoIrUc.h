@@ -73,7 +73,9 @@ IOReturn PianoIrUc::externalMethod(uint32_t selector, IOExternalMethodArguments 
   if (args->structureInput && args->structureInputSize == sizeof(PianoIrTxIn)) {
     in = static_cast<const PianoIrTxIn *>(args->structureInput);
   } else if (args->structureInputDescriptor && args->structureInputDescriptor->getLength() == sizeof(PianoIrTxIn)) {
-    if (args->structureInputDescriptor->readBytes(0, &inBuf, sizeof inBuf) != 0) {
+    // readBytes returns the number of bytes copied (the repo convention: NativeUfs.cpp, PianoWifiUcTransport.h): a short
+    // read is the failure, a full read is success.
+    if (args->structureInputDescriptor->readBytes(0, &inBuf, sizeof inBuf) != sizeof inBuf) {
       fOwner->noteSelector(selector, args->structureInputSize, args->structureOutputSize, args->scalarInputCount, 0,
                            kIOReturnBadArgument, fCalls);
       return kIOReturnBadArgument;

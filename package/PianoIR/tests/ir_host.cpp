@@ -138,7 +138,7 @@ static void testBitmap()
 // --------------------------------------------------------------------------------------- 4. the segment splitter
 static void testSplit()
 {
-  // 1023 entries of 800 us (512 pulses, 511 spaces): 1570048 samples, 196256 bytes of wire: several segments.
+  // 1023 entries of 800 us (512 pulses, 511 spaces): 1023*1536 = 1571328 samples, 196416 bytes of wire: several segments.
   std::vector<uint32_t> d(1023, 800);
   IrStream st;
   CHECK(irStreamBuild(d.data(), 1023, 38000, 40, &st) == 0);
@@ -207,6 +207,9 @@ static void testValidate()
   uint32_t carrier = 0, duty = 0;
   CHECK(irCheckTxIn(&in, &carrier, &duty) == 0 && carrier == kCarrierDefaultHz && duty == kDutyDefault);   // defaults applied
   PianoIrTxIn bad = in;
+  bad.reserved = 1;                                       // the reserved word must be zero
+  CHECK(irCheckTxIn(&bad, &carrier, &duty) == -22);
+  bad = in;
   bad.count = 0;
   CHECK(irCheckTxIn(&bad, &carrier, &duty) == -22);
   bad = in;

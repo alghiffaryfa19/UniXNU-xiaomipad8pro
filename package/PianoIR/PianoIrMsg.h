@@ -4,7 +4,8 @@
 // entry a pulse and the last entry a pulse (odd count); carrierHz 0 means the default 38 kHz, dutyPct 0 the default 40 %.
 // The out is the result in errno-style codes (err 0 ok, else -EINVAL/-ENODEV/-EPERM/-EBUSY/-ETIMEDOUT/-EIO) with the measured
 // wire: bytes is the whole split wire's bytes (segments zero-padded), wireUs the waveform's length, mode 1 FIFO PIO and 2 SE
-// DMA, cmdDone the engine's M_CMD_DONE bit of the last segment (0/1), carrierHz/period/high what the engine actually ran at.
+// DMA, cmdDone 1 when the engine is idle again after the last segment (SE_GENI_STATUS M_ACTIVE clear: M_CMD_DONE is not armed
+// in SE DMA mode), carrierHz/period/high what the engine actually ran at.
 #ifndef PIANO_IR_MSG_H
 #define PIANO_IR_MSG_H
 #include <stdint.h>
@@ -26,7 +27,7 @@ typedef struct PianoIrTxOut {
   uint32_t bytes;              // the whole wire in bytes (every segment zero-padded to 1024, concatenated)
   uint32_t wireUs;             // the waveform's length in microseconds (samples at 1.92 MS/s, without segment gaps)
   uint32_t mode;               // 1 FIFO PIO, 2 SE DMA (0 when nothing ran)
-  uint32_t cmdDone;            // the engine's M_CMD_DONE seen on the last segment (0/1)
+  uint32_t cmdDone;            // 1 when the engine is idle after the last segment (M_ACTIVE clear; M_CMD_DONE is not armed in SE DMA mode)
   uint32_t carrierHz;          // the carrier actually used (defaults applied)
   uint32_t period;             // samples per carrier period
   uint32_t high;               // high samples per period (0 < high < period)
