@@ -102,14 +102,8 @@ def field_of(copy, offset, entries_offset, header_offset):
     return f'{copy} block {offset // B} +{offset % B}'
 
 
-def read_stock(backup_dir):
-    head0 = (backup_dir / STOCK_HEAD).read_bytes()
-    tail0 = (backup_dir / STOCK_TAIL).read_bytes()
-    if common.hashlib.sha256(head0).hexdigest() != STOCK_HEAD_SHA256 or common.hashlib.sha256(tail0).hexdigest() != STOCK_TAIL_SHA256:
-        raise SystemExit(f'{backup_dir}: {STOCK_HEAD} / {STOCK_TAIL} are not the stock tables this builder is pinned to '
-                         f'(sha256 {STOCK_HEAD_SHA256[:16]} / {STOCK_TAIL_SHA256[:16]})')
-    if len(head0) != 6 * B or len(tail0) != 6 * B:
-        raise SystemExit('unexpected stock bin sizes (6 blocks each expected)')
+def parse_tables(head0, tail0):
+    """The geometry checks of read_stock on the two raw 6-block copies: (h1, entries_blob, blocks, first_usable, last_usable)."""
     h1, h2 = header(head0[B:2 * B]), header(tail0[5 * B:6 * B])
     blocks = h1['alternate_lba'] + 1
     if h2['my_lba'] != blocks - 1 or h1['alternate_lba'] != blocks - 1 or h2['alternate_lba'] != 1:
@@ -131,6 +125,18 @@ def read_stock(backup_dir):
         raise SystemExit('a header CRC of the stock tables is wrong')
     if first_usable != 6 or last_usable != blocks - 6:
         raise SystemExit(f'unexpected usable range {first_usable}-{last_usable}')
+    return h1, entries_blob, blocks, first_usable, last_usable
+
+
+def read_stock(backup_dir):
+    head0 = (backup_dir / STOCK_HEAD).read_bytes()
+    tail0 = (backup_dir / STOCK_TAIL).read_bytes()
+    if common.hashlib.sha256(head0).hexdigest() != STOCK_HEAD_SHA256 or common.hashlib.sha256(tail0).hexdigest() != STOCK_TAIL_SHA256:
+        raise SystemExit(f'{backup_dir}: {STOCK_HEAD} / {STOCK_TAIL} are not the stock tables this builder is pinned to '
+                         f'(sha256 {STOCK_HEAD_SHA256[:16]} / {STOCK_TAIL_SHA256[:16]})')
+    if len(head0) != 6 * B or len(tail0) != 6 * B:
+        raise SystemExit('unexpected stock bin sizes (6 blocks each expected)')
+    h1, entries_blob, blocks, first_usable, last_usable = parse_tables(head0, tail0)
     return head0, tail0, h1, entries_blob, blocks, first_usable, last_usable
 
 

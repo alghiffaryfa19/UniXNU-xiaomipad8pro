@@ -123,6 +123,7 @@ def test_capture_boundaries():
         ('linux_rootfs', 'sde13', '0', 'a mapped partition of LUN 0'),
     ):
         session = object.__new__(maint.Session)
+        session.layout = maint.unit_profile.pad1_layout()
         session.execute = True
         session.esp = {'default': 'fixture', 'cmdlines': {'fixture': f'native-ufs-root-part={part}'}}
         session.log = lambda _: None

@@ -4,8 +4,9 @@
 # one subcommand per telnet line. Every subcommand prints key=value lines; nothing writes unless its name says so (copy, write,
 # restore, discard, zero, job).
 # Devices are found from sysfs every time (LUN 0 = the disk on UFS target 0, partitions by PARTNAME), never assumed.
-#   map                                   LUN 0 disk, block size, size; boot_a/boot_b/vendor_boot_a/init_boot_a; linux_rootfs/esp
+#   map                                   LUN 0 geometry and partition names, and the slot-A/slot-B boot partitions
 #   hash DEV SKIP COUNT [BS]              sha256 of COUNT blocks of BS (default 4096) bytes at block SKIP, page cache dropped first
+#   hash-list FILE DEV COLUMN            sha256 of FILE's SRC (1) or DST (2) runs in order, page cache dropped first
 #   zero-sha COUNT [BS]                   sha256 of COUNT zero blocks (to tell an all-zero region)
 #   peek DEV LBA OFFSET LENGTH            hex of LENGTH bytes at OFFSET in 4096-byte block LBA
 #   send DEV SKIP COUNT BS PORT           stream the blocks to the host's TCP PORT (maint-session.py receives and checks);
@@ -77,8 +78,9 @@ map)
 	echo "lun0_block_size=$(cat /sys/block/$l/queue/logical_block_size)"
 	echo "lun0_bytes=$(blockdev --getsize64 /dev/$l)"
 	echo "mounted=$(grep -c '^/dev/sd' /proc/mounts)"
-	for n in boot_a boot_b vendor_boot_a init_boot_a linux_rootfs linux_data esp; do
-		case $n in linux_*|esp) disk=$l ;; *) disk= ;; esac   # LUN 0's own entries only on LUN 0
+	for n in boot_a boot_b vendor_boot_a init_boot_a linux_rootfs linux_data macos_root macos_data esp \
+		macos_root_a macos_root_b macos_store linux_area userdata shared_data; do
+		case $n in linux_*|macos_*|esp|userdata) disk=$l ;; *) disk= ;; esac   # LUN 0's own entries only on LUN 0
 		set -- $(part_by_name "$n" $disk)
 		[ $# -eq 0 ] && { echo "$n=none"; continue; }
 		[ $# -ne 3 ] && die "partition name $n is not unique"
@@ -86,8 +88,18 @@ map)
 	done
 	;;
 hash)   # from the medium: the page cache is dropped first
-	sync; { echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null
-	dd if="/dev/$1" bs="${4:-4096}" skip="$2" count="$3" 2>/dev/null | sha256sum | cut -d' ' -f1 | sed 's/^/sha256=/'
+	sync || die "sync before read-back"
+	if [ -z "${PIANO_PP_DIR:-}" ]; then
+		{ echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null || die "drop caches before read-back"
+	fi
+	if [ -x "$P/maint-fast-io" ]; then
+		exec "$P/maint-fast-io" hash "/dev/$1" "$2" "$3" "${4:-4096}"
+	fi
+	status=$(mktemp "$P/.hash.XXXXXXXX") || die "create read-back status file"
+	trap 'rm -f "$status"' 0
+	got=$({ dd if="/dev/$1" bs="${4:-4096}" skip="$2" count="$3" 2>/dev/null; echo $? > "$status"; } | sha256sum) || die "read-back SHA-256"
+	[ "$(cat "$status")" = 0 ] || die "read-back failed for /dev/$1"
+	echo "sha256=${got%% *}"
 	;;
 zero-sha)
 	dd if=/dev/zero bs="${2:-4096}" count="$1" 2>/dev/null | sha256sum | cut -d' ' -f1 | sed 's/^/sha256=/'
@@ -105,10 +117,12 @@ send)   # both statuses collected in files: the pipeline's own status would be n
 	echo "sent=0"
 	;;
 fetch)
-	rm -f "$P/$1"
-	wget -q -O "$P/$1" "http://$(host_ip):$3/$1" || die "wget $1"
-	got=$(sha256sum "$P/$1" | cut -d' ' -f1)
+	tmp=$(mktemp "$P/.fetch.XXXXXXXX") || die "create transfer file"
+	trap 'rm -f "$tmp"' 0
+	wget -q -O "$tmp" "http://$(host_ip):$3/$1" || die "wget $1"
+	got=$(sha256sum "$tmp" | cut -d' ' -f1)
 	[ "$got" = "$2" ] || die "$1 sha256 $got, expected $2"
+	mv -f "$tmp" "$P/$1" || die "publish $1"
 	echo "fetched=$1 sha256=$got bytes=$(wc -c < "$P/$1")"
 	;;
 file-sha)
@@ -130,7 +144,15 @@ copy-list)   # FILE DEV: FILE's lines "SRC DST COUNT" (4096-byte blocks of /dev/
 	;;
 hash-list)   # FILE DEV COLUMN: the SHA-256 of FILE's runs read from the medium in order (COLUMN 1: the SRC blocks, 2: the DST blocks)
 	[ -f "$P/$1" ] || die "no $1"
-	sync; { echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null
+	cache_rc=0
+	sync || cache_rc=1
+	if [ -z "${PIANO_PP_DIR:-}" ]; then
+		{ echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null || cache_rc=1
+	fi
+	if [ -x "$P/maint-fast-io" ]; then
+		[ "$cache_rc" = 0 ] || die "sync or drop caches before read-back"
+		exec "$P/maint-fast-io" hash-list "$P/$1" "/dev/$2" "$3"
+	fi
 	while read -r s d c || [ -n "$s" ]; do
 		if [ "$3" = 1 ]; then at=$s; else at=$d; fi
 		dd if="/dev/$2" bs=4096 skip="$at" count="$c" 2>/dev/null
@@ -172,7 +194,11 @@ restore)
 job)
 	name=$1; shift
 	rm -f "$P/$name.rc" "$P/$name.log"
-	setsid sh -c "sh $P/tablet.sh $*; echo \$? > $P/$name.rc" > "$P/$name.log" 2>&1 < /dev/null &
+	setsid sh -c '
+		folder=$1; name=$2; shift 2
+		sh "$folder/tablet.sh" "$@"; rc=$?
+		printf "%s\n" "$rc" > "$folder/$name.rc.new" && mv -f "$folder/$name.rc.new" "$folder/$name.rc"
+	' sh "$P" "$name" "$@" > "$P/$name.log" 2>&1 < /dev/null &
 	echo "started=$name"
 	;;
 job-status)

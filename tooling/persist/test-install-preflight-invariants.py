@@ -9,6 +9,8 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
+import shutil
 import socket
 import struct
 import subprocess
@@ -36,10 +38,13 @@ def load(name):
 maint = load('maint-session')
 gpt = load('build-gpt')
 chunks = load('fetch-chunks')
+fixtures = load('test-persist')
 B = common.LBA
 PROTECTED = ('userdata', 'super', 'metadata', 'boot_b', 'vendor_boot_b', 'init_boot_b', 'xbl', 'abl',
              'tz', 'hyp', 'vbmeta', 'dtbo', 'persist')
 GPT_REGIONS = ((0, 'lun0-gpt-primary', 'gpt-head.bin'), (maint.TAIL_LBA, 'lun0-gpt-backup', 'gpt-tail.bin'))
+HOST_POPEN = subprocess.Popen
+FAT_TOOLS = {name: shutil.which(name) for name in ('mformat', 'mcopy')}
 
 
 def sha(data):
@@ -89,6 +94,12 @@ class OfflineTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return value
 
+    def host_popen(self, argv, *args, **kwargs):
+        self.assertIn(argv[0], FAT_TOOLS, f'unexpected subprocess {argv[0]}')
+        if FAT_TOOLS[argv[0]] is None:
+            self.skipTest('mtools required for the FAT fixture')
+        return HOST_POPEN([FAT_TOOLS[argv[0]], *argv[1:]], *args, **kwargs)
+
 
 class InstallPreflight(OfflineTest):
     def setUp(self):
@@ -99,7 +110,8 @@ class InstallPreflight(OfflineTest):
         for folder in (self.out, self.session, self.nas):
             folder.mkdir(parents=True)
         self.start(mock.patch.dict(os.environ, {'PATH': os.defpath, 'HOME': str(self.root),
-                                                'PIANO_BACKUP_DIR': str(self.nas.parent)}, clear=True))
+                                                'PIANO_BACKUP_DIR': str(self.nas.parent),
+                                                'PIANO_TEST_NO_REAL_DEVICE': '1'}, clear=True))
         self.start(mock.patch.object(maint, 'OUT', self.out))
         self.probe = self.start(mock.patch.object(maint.localnet, 'preflight', return_value=('allowed', 'fixture')))
         self.tablet = self.start(mock.patch.object(maint.Session, 't', side_effect=self.tablet_command))
@@ -153,6 +165,7 @@ class InstallPreflight(OfflineTest):
         if command == 'fetch':
             name, digest, _ = args
             self.assertEqual(common.sha(self.served_files[name]), digest)
+            return {'fetched': f'{name} sha256={digest} bytes={self.served_files[name].stat().st_size}'}
         elif command == 'write':
             self.write_region(*args)
         elif command != 'rereadpt':
@@ -231,6 +244,60 @@ class InstallPreflight(OfflineTest):
         self.probe.assert_not_called()
         self.tablet.assert_not_called()
 
+    def test_invalid_kc_in_fat_preflight_stops_entire_session(self):
+        # Real FAT32 and Mach-O fixtures. Allow only the two local FAT construction tools.
+        for problem in ('binary', 'alternate'):
+            image = self.out / f'{problem}.img'
+            self.addCleanup(image.unlink, missing_ok=True)
+            with mock.patch.object(subprocess, 'Popen', self.host_popen):
+                if problem == 'binary':
+                    fixtures.make_test_esp(image, fmt=plistlib.FMT_BINARY)
+                else:
+                    fixtures.make_test_esp(image, extra_kernel=fixtures.kc_bytes(b'<?xml invalid'))
+            common.write_json(image.with_suffix('.json'), dict(image=image.name, sha256=common.sha(image), default='macos-diag', seed={}))
+            for stage in ('esp', 'esp-final', 'esp-delta'):
+                with self.subTest(problem=problem, stage=stage):
+                    self.assert_before_write(self.run_session('--esp', image.name, '--esp-final', image.name, 'gpt', stage),
+                                             'bplist00' if problem == 'binary' else 'invalid XML plist')
+        self.probe.assert_not_called()
+        self.tablet.assert_not_called()
+        self.readback.assert_not_called()
+
+    def test_delta_refuses_corrupt_or_missing_rollback_before_contact(self):
+        old, new = (self.out / n for n in ('old.img', 'new.img'))
+        with mock.patch.object(subprocess, 'Popen', self.host_popen):
+            fixtures.make_test_esp(old, fmt=plistlib.FMT_BINARY)
+            fixtures.make_test_esp(new)
+        for image in (old, new):
+            common.write_json(image.with_suffix('.json'), dict(image=image.name, sha256=common.sha(image), default='macos-diag', seed={}))
+        common.write_json(self.out / 'installed.json', json.loads(old.with_suffix('.json').read_text()))
+        for problem in ('bplist00', 'No such file'):
+            with self.subTest(problem=problem):
+                self.assert_before_write(self.run_session('--esp', new.name, 'map', 'esp-delta'), problem)
+            old.unlink(missing_ok=True)
+        self.probe.assert_not_called()
+        self.tablet.assert_not_called()
+
+    def test_esp_publication_requires_both_exact_hashes(self):
+        record = {'image': 'test.img', 'sha256': 'a' * 64, 'seed': {}}
+        session = maint.Session.__new__(maint.Session)
+        session.layout = maint.unit_profile.pad1_layout()
+        session.execute, session.sim = True, {}
+        session.log, session.save_esp = mock.Mock(), mock.Mock()
+        session.region_sha = mock.Mock()
+        ledger = self.out / 'installed.json'
+        ledger.write_text('previous')
+        for got in (('a' * 64, 'a' * 63), ('b' * 64, 'a' * 64), (None, 'a' * 64)):
+            session.region_sha.side_effect = got
+            with self.assertRaisesRegex(maint.Stop, 'ESP read back'):
+                maint.verify_esp_write(session, record, 'sda', 'sda37')
+            self.assertEqual(ledger.read_text(), 'previous')
+            session.save_esp.assert_not_called()
+        session.region_sha.side_effect = ('a' * 64, 'a' * 64)
+        maint.verify_esp_write(session, record, 'sda', 'sda37')
+        self.assertEqual(json.loads(ledger.read_text())['sha256'], 'a' * 64)
+        session.save_esp.assert_called_once_with('test.img', 'a' * 64)
+
     def test_gpt_install_succeeds_with_valid_inputs_and_no_hold(self):
         code, log = self.run_session('gpt')
         self.assertEqual(code, 0, log)
@@ -246,6 +313,7 @@ class InstallPreflight(OfflineTest):
             with self.subTest(partition=name):
                 args = SimpleNamespace(root_part=name, root_image=str(image), root_sha256=common.sha(image))
                 session = maint.Session.__new__(maint.Session)
+                session.layout = maint.unit_profile.pad1_layout()
                 session.a, session.execute, session.state = args, True, {}
                 session.save = mock.Mock()
                 with self.assertRaisesRegex(maint.Stop, 'the partitions macOS owns'):
@@ -361,6 +429,74 @@ class ChunkVerification(OfflineTest):
             with self.assertRaisesRegex(chunks.FetchError, 'cache-free SSD SHA-256 differs'):
                 self.fetch(self.frame(0, self.first), self.frame(1, self.last))
         self.assertFalse(self.destination.exists())
+
+
+class MaintenanceLink(OfflineTest):
+    def setUp(self):
+        super().setUp()
+        self.session = maint.Session.__new__(maint.Session)
+        self.session.layout = maint.unit_profile.pad1_layout()
+        self.session.execute = True
+        self.session.a = SimpleNamespace(http_port=8000)
+        self.session.log, self.session.serve = mock.Mock(), mock.Mock()
+        self.session.t = mock.Mock()
+        self.start(mock.patch.object(maint.time, 'sleep'))
+
+    def test_esp_receive_preserves_backup_created_after_existence_check(self):
+        nas = self.root / 'nas'
+        nas.mkdir()
+        path = nas / f'{maint.ESP_BACKUP}.img'
+        payload = b'A' * B
+        evidence = b'interrupted backup from another session'
+        server, connection = mock.Mock(), mock.Mock()
+        connection.recv.return_value = payload
+
+        def accept():
+            path.write_bytes(evidence)
+            return connection, None
+
+        server.accept.side_effect = accept
+        self.session.dir = self.root
+        self.session.state = {}
+        self.session.state_path = self.root / 'state.json'
+        self.session.a.nc_port = 9000
+        self.session.nas = mock.Mock(return_value=(nas, nas.name))
+        self.session.host_ip = mock.Mock(return_value='127.0.0.1')
+        self.session.region_sha = mock.Mock(return_value=sha(payload))
+        self.session.sha_nocache = common.sha
+        with mock.patch.object(socket, 'create_server', return_value=server):
+            with self.assertRaisesRegex(maint.Stop, 'backup destination already exists'):
+                self.session.backup(maint.ESP_BACKUP, 'sda', common.ESP_FIRST, 1, B, 'ESP')
+        self.assertEqual(path.read_bytes(), evidence)
+        self.assertEqual(list(nas.iterdir()), [path])
+        self.assertFalse(self.session.state_path.exists())
+        connection.recv.assert_not_called()
+        connection.close.assert_called_once()
+        server.close.assert_called_once()
+
+    def test_fetch_retries_transport_and_requires_exact_acknowledgment(self):
+        image = self.root / 'new.img'
+        image.write_bytes(b'x')
+        digest = common.sha(image)
+        self.session.t.side_effect = (maint.Stop('tablet: wget new.img'), maint.LinkDrop('connection dropped'),
+                                      {'fetched': f'new.img sha256={digest} bytes=1'})
+        self.session.fetch(image.name, image, digest)
+        self.assertEqual(self.session.t.call_count, 3)
+        self.session.t.reset_mock()
+        self.session.t.side_effect = [dict(fetched=f'new.img sha256={digest} bytes=0')]
+        with self.assertRaisesRegex(maint.Stop, 'exact download size and SHA-256'):
+            self.session.fetch(image.name, image, digest)
+        self.assertEqual(self.session.t.call_count, 1)
+
+    def test_write_launch_is_never_replayed_and_poll_reconnects(self):
+        self.session.t.side_effect = maint.LinkDrop('connection dropped')
+        with self.assertRaises(maint.LinkDrop):
+            self.session.job('esp-write', 'write', 'new.img', 'sda37', 0, maint.MiB)
+        self.session.t.assert_called_once()
+        self.session.t.reset_mock()
+        self.session.t.side_effect = (dict(started='esp-write'), maint.LinkDrop('connection dropped'), dict(rc='0'))
+        self.session.job('esp-write', 'write', 'new.img', 'sda37', 0, maint.MiB)
+        self.assertEqual([call.args[0] for call in self.session.t.call_args_list], ['job', 'job-status', 'job-status'])
 
 
 if __name__ == '__main__':
