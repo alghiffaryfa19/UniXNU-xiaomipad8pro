@@ -1,4 +1,4 @@
-# Sensors: ambient light, accelerometer, gyroscope, proximity through the ADSP's sensor hub: PianoSensors
+# PianoSensors and the ADSP sensor hub
 
 ## Daily status (2026-11-27)
 
@@ -8,10 +8,22 @@
   [Hardware backlog, B3 and B13](../BACKLOG-hardware.md#2-backlog-b1b15) · [Support status](../STATUS.md)
 - **RAM qualification, `v131y12t-qual1`, November 27.** The accelerometer stream and the `piano-rotated` boot-argument read
   past 1024 bytes both passed. Auto-rotate stays off on the daily profile. Physical rotation on all four edges and cover
-  attach/detach still need RAM qualification. Proximity and compass remain open.
+  attach/detach still need RAM qualification.
   [November 27 RAM results](../results-2026-11-27.md#ram-qualification) · [Hardware backlog, B3](../BACKLOG-hardware.md#2-backlog-b1b15) · [Auto-rotate](auto-rotate.md)
 
+S6 adds a read-only ext4 registry source behind `piano-sensors-persist=1`. The default is `0` and selects the calibration pack.
+The S6 runtime path has host verification. The hardware gate remains **HOLD**. [S6 design](#5b1-s6-read-only-persist) · [Fix-image gate](#fix-image-gate)
+
+**B3, November 28.** Level 4 can stream magnetometer and proximity telemetry with `piano-sensors-extra=1`. The default is `0`.
+Host verification passed. Native sampling, magnetic heading accuracy and the on-device comparison remain open.
+[Extra stream contract](#5d-opt-in-magnetometer-and-proximity) · [Fix-image gate](#fix-image-gate)
+
 ## Historical bring-up notes
+
+Saved stock Android enumeration confirms LSM6DSO gyro, QMC630x magnetometer and STK3BCx physical proximity;
+the three November 27 rotation/combo runs discover all three SSC types after initialization.
+The original offline helpers covered all three types. Gyroscope sampling remains a host-test path.
+[Package README](../../package/PianoSensors/README.md#b3-offline-sensor-model)
 
 The design, boot arguments, test plans and measurements below describe the builds under test at the time.
 
@@ -87,11 +99,9 @@ the v1.1.1 "light stops after off/on" fix: a nested close cancelled an open's fi
 
 ### 4. UniXNU template to build on
 
-**PaganiSensors** (UniXNU-Pagani-Drivers 3d570b7, BSD-2-Clause-Patent; OnePlus 13T, SM8750, iOS; host-tested only): taken unchanged
-(sha256 in `UPSTREAM`): `SensorsPb` (protobuf), `SensorsSsc` (QMI + SNS), `SensorsRpc` (the reverse file service: attach, listener,
-read-only `apps_std`, `apps_mem` heap pages, link loss), `SensorsPack` (the read-only file tree), `SensorsFixed`, `SensorsOrient`, and
-their tests. Derived: the pack builder (piano's ODM archive, a soc0 allowlist, never written into a repository) and `SensorsRpc` (an
-`admit` hook: a call the guard declines is answered at once with `SSR_EUNSUPPORTED`, counted as `declined`). PAG's manager
+**PaganiSensors** (UniXNU-Pagani-Drivers 3d570b7, BSD-2-Clause-Patent, OnePlus 13T, SM8750, iOS) contributed the portable framework
+and tests. PianoSensors adapted the pack builder for Piano's ODM archive and soc0 allowlist, added the guard's `admit` hook to
+`SensorsRpc`, and added strict event envelope validation to `SensorsSsc` for the opt-in streams. PAG's manager
 (`SensorsCore`: streams, retries, iOS units) was the template of levels 3 and 4, not taken. New: `SensorsGuard` and `SensorsHealth.h`
 (section 7), `SensorsPolicy` (section 5), `SensorsClient` (level 3: one connection, lookups then attributes, the guard asked for each
 request), `SensorsStream` (level 4, §5c: a client per stream over PianoAuto's `AutoStream`/`AutoLight`), `SensorsLoad` and
@@ -125,7 +135,8 @@ PianoSensors : IOService on IOPlatformExpertDevice (not HID: no macOS consumer r
   |-- ambient_light (514, on change; AutoLight) -> SensorsPolicy curve -> piano-sensors-light-target -> PianoBacklight (§5a.4)
   |-- accel (513, 10 Hz, only while the cover is detached; AutoStream) -> SensorsOrient -> property piano-sensors-edge (§5a.5)
   |      -> launch agent piano-rotated: cover attached -> 0 deg; else the edge -> WindowServer's rotation -> PianoTouch (§5a.2, 5a.3)
-  '-- proximity, gyro, mag: discovered and listed, never streamed
+  |-- mag / proximity (opt-in) -> read-only telemetry (§5d)
+  '-- gyro: discovered and listed
 ```
 
 **The files.** One pack (`SensorsPack.h`) built on the host by `tools/make-sensor-pack.py` from this tablet's own registry backup and
@@ -182,12 +193,15 @@ notification: poll at most 4 times a second, or the kernel consumer reads them o
 | `piano-sensors-pack` | string | level 1+ | the pack's verdict: `ok: N entries, B bytes;` and which of sns_reg_config, json.lst, registry, soc0 it holds, or the error |
 | `piano-sensors-smmu`, `-arena` | string | level 1+ | the four streams' entries (planned at 1, set at 2); the arena's address and verdict |
 | `piano-sensors-rpc` | string | level 1+ | the file service: stage, attaches, calls, opens, missing, reads, refused (writes), declined (guard), bytes, first missing path |
-| `piano-sensors-types` | dictionary | level 3 | data type (`registry`, `accel`, `gyro`, `mag`, `ambient_light`, `proximity`) -> `pending`, `none`, `no answer`, or `found N: name (vendor), available A, streaming/on change, rates L-H Hz` |
+| `piano-sensors-types` | dictionary | level 3 | data type (`registry`, `accel`, `gyro`, `mag`, `ambient_light`, `proximity`, `amd`) -> `pending`, `none`, `no answer`, or `found N: name (vendor), available A, streaming/on change, rates L-H Hz` |
 | `piano-sensors-lux` | number | level 4 | the front light sensor's last reading, integer lux (with each target, else at most every 250 ms) |
 | `piano-sensors-light-target` | number | level 4 | the backlight target, permille 0..1000 (`ps_als_step`); absent before the first sample |
 | `piano-sensors-edge` | string | level 4 | the panel edge that is up: `top`, `left`, `bottom`, `right`, `none` (`ps_edge_name` of `ps_edge_of`, after SensorsOrient's hold; `none` while the stream is not wanted, failed or off; `none` at start) |
 | `piano-sensors-seq` | number | level 4 | moves by one with every change of the three above (0 at start), set after them; an edge change also sends `kIOMessageServicePropertyChange` |
-| `piano-sensors-streams` | dictionary | level 4 | `light`, `accel` -> state (`off (display off)`, `enabling`, `on`, `disabling`, `failed`, `no port`, `no service`, `no sensor yet`, `off (the guard)`), the request (`on change` / `N Hz asked`, the hub's rate), sessions, requests, answers, refused, unanswered, rearmed, errors, samples, dropped, and `consumer: ...` (§5c.2) |
+| `piano-sensors-streams` | dictionary | level 4 | `light`, `accel` -> state (`off (display off)`, `enabling`, `on`, `disabling`, `failed`, `no port`, `no service`, `no sensor yet`, `off (the guard)`), the request (`on change` / `N Hz asked`, the hub's rate), sessions, requests, answers, refused, unanswered, rearmed, errors, samples, dropped, and `consumer: ...` (§5c.2); with `piano-sensors-amd=1` also `amd` with its `motion=` state and `wakes=` count (§5e) |
+
+With the diagnostic opt-in, the service also publishes the read-only dictionaries `piano-sensors-mag` and
+`piano-sensors-proximity`. [Field definitions](#5d-opt-in-magnetometer-and-proximity)
 
 The rotation agent applies `ps_rotation_step` itself (SensorsPolicy.c is plain C and links into user space) with PianoKeyboard's
 `piano-keyboard-attached` and the user's lock; the backlight takes `piano-sensors-light-target`.
@@ -201,7 +215,7 @@ The rotation agent applies `ps_rotation_step` itself (SensorsPolicy.c is plain C
 - Rotation: the kernel publishes the edge that is up (`piano-sensors-edge`, after SensorsOrient's 250 ms hold); the launch agent
   `piano-rotated` settles it (600 ms), keeps rotations 1 s apart, holds 0 deg while the cover is attached (Ubuntu's rule) and sets
   WindowServer's own rotation (verdict R1, §5a.1); PianoTouch follows the rotation read back.
-- Proximity, gyroscope, magnetometer, the rear light sensor: unused (§5a.7).
+- Opt-in proximity and magnetometer supply telemetry. The gyroscope and rear light sensor have no macOS consumer (§5a.7).
 
 ### 5a. The consumers on macOS: rotation, touch, automatic brightness (package/PianoAuto)
 
@@ -240,6 +254,12 @@ the user      defaults com.unixnu.piano-rotated Locked; notifyutil -p ...prefs  
 WindowServer  CGDisplayRotation (read back) + the display reconfiguration callback   --+        v
               <-- -[MPDisplay setOrientation:] (by name, encodings checked first)    <-- rotate (level 2)
 PianoTouch    <-- piano-touch-rotation (setProperties): the rotation shown            <-- touch (level 3)
+PianoAudio    <-- machdep.piano_audio_miplay_rot written (the user-writable rotation-only sysctl): the MIPLAY request's
+                  rotation field follows the rotation shown, taken at PianoAudio's next speaker start, so the stereo lands on
+                  the physically left/right quad pair (0/90/180/270 degrees as r 1/0/3/2, AutoRotate.c par_audio_rotation —
+                  Android's MiSound rows over Ubuntu's speaker-rotation routes; the perf and pregain bits of the request in
+                  force are the kext's to keep; MIPLAY off, the sysctl absent or a refused write: one log line, the speakers
+                  unchanged)
 ```
 
 A global LaunchAgent (`daemon/com.unixnu.piano-rotated.plist`: LoginWindow and Aqua sessions, since WindowServer's display services are
@@ -261,10 +281,12 @@ turned to another edge; the user's lock; only on the console's session with the 
 | `piano-rotate-cover=N` | 2 | 2 held at 0 while attached; 1 turned to 0 at attach only; 0 the cover ignored |
 | `piano-rotate-test=1` | 0 | the edge from the preference `TestEdge` (`defaults write com.unixnu.piano-rotated TestEdge -int 1`, then `notifyutil -p com.unixnu.piano-rotated.prefs`) instead of PianoSensors |
 
-Command line (USB root shell): `--probe` (displays, the setter, `canChangeOrientation`, the three drivers' properties; changes nothing),
+Command line (USB root shell): `--probe` (displays, the setter, `canChangeOrientation`, the three drivers' properties, PianoAudio's
+`machdep.piano_audio_miplay_rot`; changes nothing),
 `--set DEG [--touch]` (one rotation, read back), `--level N`, `--stderr`. Log: `log show --last 5m --predicate 'subsystem ==
 "com.unixnu.piano-rotated"'` (`start: level ...`, `edge up: left`, `keyboard cover attached`, `wants 90 degrees: the tablet turned`,
-`rotate 0 -> 90 degrees: asked`, `display 0x.. shows 90 degrees`, `PianoTouch told 90 degrees: taken`; failures: `MonitorPanel has no
+`rotate 0 -> 90 degrees: asked`, `display 0x.. shows 90 degrees`, `PianoTouch told 90 degrees: taken`, `speakers follow 90 degrees:
+rotation 0 (machdep.piano_audio_miplay_rot = 0 ...)`; failures: `MonitorPanel has no
 ... (another macOS build?)`, `WindowServer offers no rotation ... (canChangeOrientation NO)`, `the rotation asked for did not show`).
 
 #### 5a.3 PianoTouch: the rotation input (built: `piano-touch-rotate=1`, touch.md §5)
@@ -284,7 +306,8 @@ Command line (USB root shell): `--probe` (displays, the setter, `canChangeOrient
 
 - Boot argument `piano-backlight-auto=1` (default 0: targets refused with `kIOReturnUnsupported`, nothing changes).
 - Two inputs, the same effect: PianoSensors' `piano-sensors-light-target` (with `piano-sensors-seq`, `piano-sensors-lux`; §5's table),
-  read on PianoBacklight's 250 ms poll and inert until PianoSensors publishes it; and the platform function below.
+  inert until PianoSensors publishes it — since 2026-12-01 (K11 rank 9) each light change messages, PianoBacklight wakes, and its
+  250 ms poll is a 1 s bounded fallback; and the platform function below.
 - `callPlatformFunction("PianoBacklightAmbient", false, (void *)(intptr_t)permille, (void *)source, (void *)(uintptr_t)lux, 0)`:
   permille of the code range (1000 = 2047), the light policy's output; -1 leaves automatic mode with the code as it is. Records the
   newest and wakes the thread like `PianoBacklightStep`; `kIOReturnNotReady` before its lock exists. `PianoBacklightClient.h` has the
@@ -301,8 +324,9 @@ Command line (USB root shell): `--probe` (displays, the setter, `canChangeOrient
 #### 5a.5 PianoSensors' side (its kext at S4: `AutoStream.h`, `AutoLight.h`; built, §5c)
 
 The outputs are §5's level-4 properties as landed: `piano-sensors-light-target` (permille), `piano-sensors-lux`, `piano-sensors-edge`
-(`ps_edge_name`), `piano-sensors-seq`, set without a notification but for the edge (a `kIOMessageServicePropertyChange` with each
-change); both consumers poll them at most 4 times a second. The kext calls `registerService()` in `start()` at every level, so
+(`ps_edge_name`), `piano-sensors-seq`, set without a notification but for the edge and, since 2026-12-01 (K11 rank 9), each light
+change (a `kIOMessageServicePropertyChange`: piano-rotated and PianoBacklight are woken — PianoBacklight's 250 ms polls became a
+1 s bounded fallback). The kext calls `registerService()` in `start()` at every level, so
 matching (PianoBacklight's `copyMatchingService`, the agent's notifications) finds it; both still find it by class too. As built
 (§5c), these notes hold with three precisions: the light's consumer is PianoBacklight's automatic mode read from its boot arguments
 and properties (the kext sends no target through the platform function, only the -1 below); each stream has its own QMI client; the
@@ -331,12 +355,11 @@ whole framebuffer rows written); only with `canChangeOrientation NO`, a second t
 `CGDisplaySetDisplayMode`. PianoDpu (B1b): R1's surfaces flip as today; a 180-degree flip is FLIP_LR|FLIP_UD with the two halves'
 sources swapped (the left mixer fetches the surface's right half); 90/270 always go to the copy.
 
-#### 5a.7 Unused: proximity, gyroscope, magnetometer, the rear light sensor
+#### 5a.7 Sensors without desktop consumers
 
-Proximity has no consumer on a Mac: no call or ear detection, the screen goes off by display sleep and the folio's hall (PianoBacklight's
-`piano-backlight-lid`); waking on approach would keep a stream on while the display sleeps (DSP traffic, sensor power) for little gain.
-It is discovered and listed at S2, never streamed. The gyroscope could gate rotation while the tablet turns (the settle time does that),
-the magnetometer has no macOS consumer, the rear light/flicker sensor (`ambient_light_back`) is not the one facing the user.
+Display sleep and the folio's hall switch still control screen blanking. Rotation uses the accelerometer and its settle time.
+Brightness uses the front light sensor. Magnetometer and proximity telemetry is available through the opt-in service properties.
+[Extra stream contract](#5d-opt-in-magnetometer-and-proximity)
 
 #### 5a.8 Test plan (attended RAM boots, the GPU profile so WindowServer runs; nothing needs the sensors until R3)
 
@@ -444,6 +467,33 @@ then `make-sensor-pack.py --dump out/sensors/dump --out out/sensors/pack.bin --l
 registry as a count). The tool warns when sns_reg_config, json.lst or the persist registry is missing (without the registry the DSP falls
 back to the ROM's generic calibration).
 
+#### 5b.1 S6 read-only persist
+
+With PianoSensors enabled, exactly `piano-sensors-persist=1` selects the ext4 registry. The driver first validates the base pack
+from the RAM addon or ESP, then locates GPT partition `persist` using NativeUfs. The base pack still supplies vendor/ODM files and
+other entries outside the registry. The partition adapter uses bounded 4 KiB NativeUfs reads. Its only storage operations are GPT
+lookup and read. The ext4 reader expects stable input and performs no mount, journal replay, repair or write-through.
+
+The freestanding reader checks superblock geometry and clean state, the primary group descriptors and inode tables, visited extent
+tree levels, inode-local inline data, and directory records. It supports 1, 2 and 4 KiB filesystem blocks, legacy and extent block
+maps, sparse files and the supported indexed-directory layouts. It verifies the supported ext4 metadata checksums and rejects
+unsupported features, out-of-range reads, malformed visited metadata, symlinks and directory cycles. Allocation ownership and
+unvisited subtrees are outside the validation boundary. [Reader format and limits](../../package/PianoSensors/PERSIST-EXT4.md)
+
+Before the sensor PD attaches, S6 measures and then builds one bounded `SSCPACK1` buffer in RAM. It maps
+`/sensors/registry` to `/mnt/vendor/persist/sensors/registry` and replaces the entire registry subtree, including the outer
+version/list files and the inner `registry` tree. It requires `sns_reg_version` and at least one inner registry file.
+The existing SSC service parses the resulting table and serves its exact file bytes, including empty files. Empty directories
+are omitted as in the pack tool. A missing partition, invalid image, short read, size limit or allocation failure stops the service
+before attach when S6 is requested. Set the switch to `0` to return to the addon/ESP path.
+
+`tooling/k27/build-native-piano-sensors.sh` passed the PianoSensors and PianoAuto host suites, the arm64e build and the import
+check. The S6 tests run with ASan/UBSan and `-Wall -Wextra -Werror`. They cover extent depths 0–4, multi-block and inline
+directories, inline file reads across the xattr boundary, corrupt metadata, bounded read failures and registry replacement.
+Both the hand-built fixtures and a synthetic `mke2fs` image were checked against the production pack tool's serialization.
+The parsed entry names, flags, sizes and bytes matched, including the base pack's vendor/ODM entries.
+[Build script](../../tooling/k27/build-native-piano-sensors.sh) · [S6 tests](../../package/PianoSensors/tests/persist_ext4_ro_host.cpp)
+
 ### 5c. Level 4: the streams (`piano-sensors=4`, S4), as built
 
 Status, 2026-11-11: built, host-tested (`tests/streams.c`, a simulated hub sending the service's message shapes; PianoAuto's
@@ -488,19 +538,21 @@ Outputs (§5's table): each light sample through `ps_als_step` (AutoLight: the f
 smoothing at most every 250 ms and only while it moves) into `piano-sensors-light-target`, the lux into `piano-sensors-lux` (with each
 target, else at most every 250 ms); each accelerometer sample through `ps_accel_sample` (the axis map `piano-sensors-axes`, SensorsOrient's
 250 ms hold) into `piano-sensors-edge`; `piano-sensors-seq` moves by one with every change and is set after the values, an edge change
-also sends `kIOMessageServicePropertyChange`. The consumers are unchanged: PianoBacklight's 250 ms poll takes the target (§5a.4),
+also sends `kIOMessageServicePropertyChange`, and since 2026-12-01 (K11 rank 9) a light change does too. The consumers are
+unchanged: PianoBacklight takes the target on its wake (its 250 ms poll a 1 s bounded fallback, §5a.4),
 piano-rotated reads the edge on each sequence move or notification (§5a.2).
 
 #### 5c.3 Battery
 
-- The lowest report rates: the light on change (nothing while the room stays the same); the accelerometer at 10 Hz, the rotation's need
-  (the driver's nearest rate at or above, logged); nothing else streams (proximity, gyroscope, magnetometer, the rear light: §5a.7).
+- The default streams are light on change and acceleration at 10 Hz (the hub's nearest rate at or above, logged). The magnetometer
+  and proximity streams require the [diagnostic opt-in](#5d-opt-in-magnetometer-and-proximity).
 - A stream runs only while its consumer needs it: the light with the automatic brightness on, the display on and the lid open; the
   accelerometer only with the rotation agent, the display on and the cover detached (the docked landscape needs no sensor). Each is
   disabled at the main thread's next pass after its condition goes.
 - Before every system sleep both are off (§5c.4); after the wake they start afresh only if wanted.
-- The main thread polls the conditions every 250 ms while the display is on or a stream is busy, every second at rest with the display
-  off (the display's and the cover's change messages wake it at once); the engine itself keeps no timer at rest (a deadline only for an
+- The main thread wakes on the display's and the cover's change messages at once; since 2026-12-01 (K11 rank 9) the 250 ms
+  conditions poll runs only while a stream is busy or the list is not settled, else the 1 s bounded fallback re-reads them (the
+  display-off and cover events never wait for it); the engine itself keeps no timer at rest (a deadline only for an
   answer due, a first event due, a smoothing step).
 - Stream on/off and failure lines go through a limiter per stream (8 lines, then one per 30 s, the lines left out counted in the next
   one); `piano-sensors-streams` keeps the complete counters.
@@ -534,6 +586,65 @@ at rest`. The sleep: `streams: system sleep: disabling them`, `streams: ready fo
 `streams: awake`. The strike: `... the guard is off: nothing more is sent, every packet is ignored, the outputs at rest`, `light:
 PianoBacklight told to leave automatic mode: 0x0`, `light: QRTR port 24 closed`.
 
+### 5d. Opt-in magnetometer and proximity
+
+Use `piano-sensors=4 piano-sensors-extra=1`. Exactly `1` enables telemetry. Omitting the flag or setting `0` keeps the existing
+level-3 inventory, with no extra stream ports, receive queues or properties.
+
+- The inventory's `mag` and `proximity` lookups request the default SUID with updates. Each extra waits for readable attributes and
+  rejects unavailable or shared SUIDs. `mag` requests 513 at the lowest advertised rate in 1–25 Hz. `proximity`
+  uses 514 for on-change mode, or 513 at the lowest advertised rate in 1–25 Hz for a streaming SUID. Both use APSS/no-wakeup
+  delivery and disable with message 10. [Qualcomm magnetometer schema](https://github.com/qualcomm/sensinghub/blob/v2.2.2/apis/proto/sns_mag.proto) ·
+  [Qualcomm proximity schema](https://github.com/qualcomm/sensinghub/blob/v2.2.2/apis/proto/sns_proximity.proto)
+- Each extra has its own QRTR port and eight-packet receive queue. The driver drains those queues with bounded work after the
+  legacy receive queue. Extras run with the display on and lid open, outside system sleep, and send traffic only when the shared
+  DSP guard allows it. Each extra paces its own requests and retires for the boot after six request failures. The legacy streams
+  own their guard tokens, brightness target, rotation edge, sequence and notifications. Extra streams disable on sleep and can
+  be closed at the existing acknowledgement boundary when the DSP can be told. Sleep acknowledgement depends on the legacy streams.
+- The magnetometer receives three factory-calibrated floats in µT (event 1025). The driver uses the SSC device axes and the DSP's own
+  calibration from the active registry. The heading is the clockwise magnetic azimuth of device +Y when held level and face up,
+  computed as `atan2(-X, Y)` in the XY plane. It excludes tilt compensation and magnetic declination. The heading is absent below
+  1 µT horizontal magnitude or with unusable accuracy. The driver ignores calibration parameter events.
+  [Qualcomm magnetometer schema](https://github.com/qualcomm/sensinghub/blob/v2.2.2/apis/proto/sns_mag.proto)
+- Proximity receives near/far and raw ADC counts in events 769 (on change) and 1031 (streaming). The raw reading is the SSC distance
+  proxy. The schema provides no per-sample distance in centimetres.
+  [Qualcomm proximity schema](https://github.com/qualcomm/sensinghub/blob/v2.2.2/apis/proto/sns_proximity.proto)
+
+Each read-only IORegistry dictionary refreshes on the one-second status tick. An opening session, inactive stream or unreliable sample
+has `valid=false`. Decoded samples require a matching SUID and QMI client, correct protobuf fields and a strictly increasing nonzero
+SSC timestamp within the session. Samples collected before the enable response become visible after successful acknowledgement.
+
+| Keys | Meaning |
+|---|---|
+| `stream`, `queue-dropped` | bounded stream state and counters, and the count of receive queue overflows |
+| `valid`, `status`, `timestamp` | usability flag, SSC accuracy (0 unreliable, 1 low, 2 medium, 3 high), and 64-bit 19.2 MHz SSC ticks. Accuracy and timestamp appear once a sample is available. |
+| `x-ut-q16`, `y-ut-q16`, `z-ut-q16` | valid magnetic axes as signed 32-bit two's-complement values scaled by 65,536, bounded to ±5000 µT each |
+| `heading-mdeg` | magnetic heading in millidegrees, 0–359999, when available |
+| `near`, `raw-adc` | valid proximity samples provide a Boolean and an unsigned 32-bit ADC value |
+| `x-rads-q16`, `y-rads-q16`, `z-rads-q16`, `burst` | the gyro log's last sample (rad/s scaled by 65,536) and whether the burst is done (`piano-sensors-gyro`) |
+
+### 5e. AMD raise to wake and the gyro log
+
+**AMD** (`piano-sensors-amd=1`, default 0; study 20261130-gap-sens-wake feature 1). The `amd` data type (Qualcomm's absolute motion
+detector: the accelerometer's motion-detect interrupt as a stationary/moving state, `sns_amd.proto`) is looked up at level 3 whatever
+the argument says — its SUID shows in `piano-sensors-types`, a missing or unanswered lookup never fails the stack (counted as none
+found, like every other type). With the argument, level 4 opens an `amd` stream on its own QRTR port like light and accel: on change
+(request 514, no payload, wakeup delivery), its own default SUID, guard tokens and outcomes shared with the other consumer streams,
+a system sleep disables it first. It is wanted only while the display is known off (`piano-display-power` 0, not the unknown -1) and
+the cover detached (`piano-keyboard-attached` not 1); the moment either ends, `apply` disables it. An event 1025 whose `data[0]` is
+nonzero (1.0 moving, 0.0 stationary) that changes the state while the stream is on asks PianoPolicy's
+`piano-policy-motion-wake` — at most once per 3 s (`SS_AMD_WAKE_MS`), never while asleep or after a guard strike. PianoPolicy re-checks
+its own inputs (display off, cover detached) and makes the same `requestUserActive` the cover open, the power key and gpio95 use.
+Counters and state (`motion=stationary/moving/unknown`, `wakes=N`) are in the `amd` entry of `piano-sensors-streams`. Every new
+argument at its default leaves the wire unchanged: no `amd` port, no request, no wake (the streams suite's byte vectors still assert
+the light and accel requests).
+
+**Gyro log** (`piano-sensors-gyro-log=1`, default 0; study feature 3, no consumer). `gyro` is looked up at level 3 like every type.
+With the argument, level 4 treats the default gyro like an extra channel (its own port, no-wakeup delivery, 513 at the attributes'
+lowest advertised rate in 1–25 Hz): the first sample is logged in rad/s, after `SS_GYRO_LOG_SAMPLES` (10) samples the burst is logged
+and the stream is turned off for the rest of the boot ("burst logged"), never re-enabled. The last sample is published as
+`piano-sensors-gyro`. EIS itself waits for the camera lane (the study's feature 3 verdict).
+
 ### 6. Boot args
 
 | Argument | Default | Values |
@@ -551,11 +662,14 @@ PianoBacklight told to leave automatic mode: 0x0`, `light: QRTR port 24 closed`.
 | `piano-sensors-delay=S`, `-log=0..2` | 0, 1 | wait first; log volume (2: every SNS line) |
 | `piano-sensors-als=0\|1\|2` (level 4) | 1 | the light stream: 1 while PianoBacklight's automatic mode takes targets (`piano-backlight=2 piano-backlight-auto=1`, not manual by the user's choice); 2 always (lux without a consumer: S4); 0 never |
 | `piano-sensors-rotate=0\|1\|2` (level 4) | 1 | the accelerometer stream: 1 while piano-rotated reads the edge (`piano-rotate>=1`, not `piano-rotate-test=1`); 2 always (S4); 0 never |
+| `piano-sensors-extra=1` (level 4) | 0 | enable read-only magnetometer and proximity telemetry ([§5d](#5d-opt-in-magnetometer-and-proximity)) |
+| `piano-sensors-amd=1` (level 4) | 0 | the raise-to-wake stream ([§5e](#5e-amd-raise-to-wake-and-the-gyro-log)): an on-change AMD stream while awake with the display known off and the cover detached; a moving edge asks PianoPolicy's user-active request, at most one per 3 s. The `amd` data type is looked up at level 3 regardless (its SUID in `piano-sensors-types`) |
 | `piano-sensors-accel-cover=1` (level 4) | 0 | bench acquisition with the cover attached, only with forced `piano-sensors-rotate>=2`; real cover state and the rotation agent's cover lock remain in force; display, system sleep and guard still gate sampling |
 | `piano-sensors-condition-trace=1` | 0 | log each change seen from NativeGopDisplay/PianoKeyboard and the resulting accelerometer gate (`wanted` or its reason) |
 | `piano-sensors-accel-hz=N` (level 4) | 10 | the rate asked (1..100 Hz); the driver runs its nearest at or above (logged) |
 | `piano-sensors-accel-batch=MS` (level 4) | 0 | the hub may hold accelerometer samples this long (`batch_period`; 0: none, as libssc; at most 1000) |
 | `piano-sensors-accel-sample-time=1` (level 4) | 0 | use SSC sample timestamps for orientation dwell, with a limit of two requested sample periods between measurements. See [auto-rotate.md](auto-rotate.md). |
+| `piano-sensors-gyro-log=1` (level 4) | 0 | the gyro discovery log ([§5e](#5e-amd-raise-to-wake-and-the-gyro-log)): one burst of 10 samples at the attributes' lowest rate (at most 25 Hz), the first sample and the burst count logged, then no stream for the boot |
 | `piano-sensors-axes=a..` (level 4) | `a+y+x+z` | the accelerometer map (SensorsFixed text), for the four-edge test; a text that is not a map: the default, logged |
 
 The consumers' own arguments: `piano-rotate*` (the agent, §5a.2) and `piano-backlight-auto=1` (PianoBacklight, §5a.4).
@@ -568,7 +682,7 @@ and `com.unixnu.driver.NativeUfs` as libraries), listed after both in `configs/k
 objects, the import check: 354 kernel imports, 9 from the libraries). Two threads (`piano-sensors`: health, guard, SNS client, the
 streams, properties; `piano-sensors-rpc`: the file service); PianoPower's callbacks only record and wake them. At level 4 the kext
 joins the power tree once its main thread runs (`setPowerState`, §5c.4). Rules (`SensorsGuard.c` and `SensorsHealth.h`, host-tested;
-level 4 adds none: its requests take the same tokens and count as the same failures, and after a strike it sends nothing more):
+the light and accelerometer take the same tokens and count as the same failures, and all streams stop after a strike):
 
 1. A client only: never start, stop or restart the DSP, never vote its rails or touch RPMh/AOSS; no re-attach after a failed attach in
    the same boot (Ubuntu's `Restart=no`).
@@ -578,8 +692,9 @@ level 4 adds none: its requests take the same tokens and count as the same failu
    generation or the charger domain not up, a new link generation or the DSP not up once we started, or a health report of another
    contract version turns the sensors off for the rest of the boot. Before the first request a charger restart only starts the
    settling over.
-4. Rate: 8 requests at once, 4 per second (each bring-up call of the file service and each SNS request takes one); a failure (a
-   refused or unanswered attach, a refused, unanswered or erroring SNS request) backs off 1, 2, 4 ... 64 s; 6 failures in 10 minutes: off.
+4. Rate: the shared bucket permits 8 requests at once and 4 per second for attach, inventory, light and accel. Their failures
+   back off 1, 2, 4 ... 64 s, and 6 failures in 10 minutes trip the guard. The [extra streams](#5d-opt-in-magnetometer-and-proximity)
+   have their own request pacing and failure budget.
 5. The DSP's file calls are answered at once from memory; when off, each is still answered, with an error (a silent listener blocks a
    PD thread, which `sns_watchdog` kills the DSP for); more than 3000 file calls in a minute (a PD in a loop): off.
 6. Read only: persist and the pack are never written; no per-unit value is logged at default levels; only the allowlisted soc0 names
@@ -605,7 +720,7 @@ Every run with `piano-power=2` (PianoPower starts the DSP; the sensors never do)
 | S3 sensor list | `=3`: + SUID lookups and attributes, no stream | `-types`: registry, accel, gyro, ambient_light, proximity, mag found with names and rates (without the file service, as SUN saw: accel none); guard `run` all along | built; 1-2 boots |
 | S4 streams | `=4`: light on change -> `piano-sensors-light-target` / PianoBacklight; accel 10 Hz while the cover is detached -> `piano-sensors-edge`; 20 light off/on cycles; the streams off before a system sleep (§5c, §8.1) | lux follows a lamp, the backlight within 2 s; readings after every cycle (v1.1.1); the four edges named right (fix `-axes` if not); `ready for the sleep` before each sleep | built and host-tested; 3 boots (§8.1) |
 | S5 rotation | the agent (staged and signed like the GPU plugin), the cover lock, touch rotation (the consumers' work) | each edge upright with touch at the four corners (Ubuntu's table); attached -> normal | 3-5 days, 2-3 boots |
-| S6 B13 | persist's registry read at run time (ext4 reader), or the RAM overlay if S2 asked for it | readings identical with the pack's registry; at rest 9.81 +- 0.1 m/s^2 on each face; light within 10 % of Ubuntu's under one lamp | 3-5 days, 1-2 boots |
+| S6 B13 | Default-off, read-only ext4 registry preload; host verified | readings identical with the pack's registry; at rest 9.81 +- 0.1 m/s^2 on each face; light within 10 % of Ubuntu's under one lamp | [Fix-image gate](#fix-image-gate) |
 
 What is left: the boots of S1-S4 (one batched session, §8.1), then S5 and S6, about 1-2 weeks, and 9-14 attended boots for all six.
 Fails safe: everything stops at the first guard event; a reboot returns to the tablet's normal boot.
@@ -798,7 +913,7 @@ the SM8750 devicetree (GPL-2.0), hexagonrpc and the Ubuntu project's patches to 
 (GPL-3.0) and libqmi (LGPL-2.1) are specification only: behaviour, numbers and layouts as facts, no code or text copied. qualcomm/fastrpc
 (BSD-3-Clause) was read for its IDL's numbers only. No Qualcomm, ST, Sensortek or Xiaomi binary is reverse engineered. The DSP firmware,
 the vendor/ODM sensor configuration and this unit's persist registry are data read at run time from the owner's own tablet (or a pack
-under the ignored `out/`), never committed and never another unit's. PianoAuto (BSD-2-Clause-Patent) is this repository's own code; of
+under the ignored `out/`), never committed and never another unit's. PianoAuto (GPL-2.0-or-later) is this repository's own code; of
 Apple's it uses public SDK headers, and for the one private call (System Settings' rotation setter) class and selector names with their
 runtime type encodings, plus exported symbol names that are only cited: no Apple binary was disassembled or decompiled
 (`package/PianoAuto/UPSTREAM`). The msm DPU catalog (GPL-2.0) gave the pipes' rotation facts only. Level 4's requests, events and
@@ -836,3 +951,35 @@ grant ACKs; FIFO pressure retains both without duplicate allocation/counting. Re
 close/reopen frees dynamic buffers. Linux's allocation behaviour was studied as a specification; no source text was copied.
 The diagnostic comparison keeps one committed KC and changes either this grant switch or `piano-audio=0`, independently.
 These controls have host validation only; their effect on the shared-edge stall needs tablet evidence.
+
+## Fix-image gate
+
+**B3 HOLD for attended RAM qualification.** Keep `piano-sensors-extra=0` on the daily profile.
+
+1. **Host entry passed.** The native build ran the PianoSensors and PianoAuto host suites and compiled the arm64e objects with
+   the import check. ASan/UBSan and `-Wall -Wextra -Werror` covered default SUID discovery, strict and truncated SNS frames,
+   accuracy, azimuth, off/on isolation, service replacement and sleep. The privacy scan and repository doc-links check passed.
+2. **RAM control and candidate.** In a separately authorized session, boot the same build with the same private calibration
+   source and display/rotation settings. Use `piano-sensors-extra=0` for the control and exactly `1` for the candidate. Verify the
+   effective arguments, both sensors in `piano-sensors-types` and the two telemetry properties only in the candidate.
+3. **Sensor and regression checks.** Hold the tablet level and compare all four magnetic cardinal headings against a reference
+   away from magnetic interference. Verify clockwise progression, wraparound and recovery after display sleep. Move a target
+   across the optical sensor's near/far threshold repeatedly and record the corresponding raw ADC changes. Repeat the lamp,
+   four-edge rotation, cover and sleep/wake checks in both boots. Require normal charging, stable DSP/link and charger generations,
+   and no guard strikes, repeated timeouts or new drops during ordinary use.
+4. **Rollback.** Omit the extra flag or set it to `0`. Retain the qualified daily image and keep unit calibration and raw registry
+   evidence private.
+
+**S6 HOLD for hardware qualification.** Keep `piano-sensors-persist=0` on the daily profile. The partition's geometry, cleanliness
+and equivalence to the installed unit pack remain unverified. [B13 calibration evidence](sensors-calibration.md#fix-image-gate)
+
+1. **Host entry passed.** PianoSensors and PianoAuto host suites, ASan/UBSan registry equivalence and error cases,
+   arm64e compile and import check, privacy scan and repository doc-links check.
+2. **Read-only unit evidence.** With separate owner authorization, qualify an immutable unit image using `verifyRegistry`.
+   Require a supported clean filesystem and identical registry paths, sizes and bytes against the exact unit pack. Keep any
+   unit data and digests private. Stop on a mismatch, unsupported features, checksum failure or I/O error.
+3. **Attended RAM comparison.** After the unit image passes, use the same base pack and driver build with the S6 switch at
+   `0` for the control and `1` for the candidate. Verify the effective boot arguments and `piano-sensors-pack` source.
+   Require successful SSC file serving and sensor discovery, acceleration at rest within 0.1 m/s² of 9.81 on each face, and
+   ALS within 10% of the Ubuntu reference under the same lamp. Require stable charging and DSP/link generations. Stop on
+   a guard strike, file-call storm or charging regression. Persist access stays read-only throughout.

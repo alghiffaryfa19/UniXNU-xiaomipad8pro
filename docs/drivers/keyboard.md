@@ -94,6 +94,7 @@ which are unchanged.
 | `piano-keyboard-hall-active-low=0` | 1 | Ubuntu DT polarity: 1 means raw low is closed and high is open; 0 inverts it |
 | `piano-keyboard-hall-trace=1` | 0 | log every gpio80 poll as raw level, logical level, edge-latch state and accepted state |
 | `piano-keyboard-hall-sim=1` | 0 | registers `machdep.piano_keyboard_hall_sim` (root writes 0 closed, 1 open, -1 the sensor): a test's cover, accepted and published like gpio80's (PianoPolicy and the clamshell see a close/open), real samples ignored while set; a system wake gives the cover back to the sensor (`HallSim.h`, `keyboard_host` `testHallSim`). Without the argument the sysctl does not exist. What only a physical close adds: the magnet, gpio80 and the kernel's cover-open wake |
+| `piano-keyboard-hall2=1` | 0 | the cover's table hall (gpio11, `sns_oem_hall.json`'s `.table_hall`): a read-only survey — one CTL/IO/INTR_CFG line at start, every edge logged with its time next to gpio80's accepted state (the fold/unfold log records the polarity). No property, no rule: nothing but the log changes |
 | `piano-keyboard-lid=1` / `2` | 0 | tell IOPMrootDomain the hall state as a clamshell: 1 with clamshell sleep disabled first, 2 with it allowed |
 | `piano-keyboard-touchpad=V` | 1 | touchpad command value on attach (2: not sent) |
 | `piano-keyboard-dpi=N` | 400 | pointer resolution declared to macOS (120..4000); lower = faster |
