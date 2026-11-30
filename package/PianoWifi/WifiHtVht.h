@@ -7,12 +7,13 @@
 // capabilities. The rules are 802.11's (the capability and operation elements) and the firmware's own (the facts of its peer
 // association command, read from the Ubuntu tree's behaviour: docs/drivers/wifi.md section 3); no code of that tree is here.
 //
-// The receive block-ack agreements these associations need are WifiBa.h's (boot 10s; 10r without them: 4.3 Mbit/s). What is
-// left for later: HE, 160 MHz.
+// The receive block-ack agreements these associations need are WifiBa.h's (boot 10s; 10r without them: 4.3 Mbit/s). 160 MHz
+// joined here in wifi-gap (20261130-gap-wifi-bands). What is left for later: HE (and HE160 behind it).
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
 #include "WifiWmi.h"
+#include "WifiAssoc.h"   // the regulatory event the 160 MHz wish is checked against (WifiAssoc.h has none of this header)
 
 namespace pianowifi {
 
@@ -29,7 +30,8 @@ enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2 };
 
 struct PhyChoice {
   uint32_t kind = kPhyLegacy;       // what is used (the wish limited by the network and the band)
-  bool qos = false, bw40 = false, bw80 = false, ht40Above = false;
+  bool qos = false, bw40 = false, bw80 = false, bw160 = false, ht40Above = false;
+  bool spanRadar = false;           // the 160 MHz's span holds radar subchannels (WifiAssoc.h vht160Allowed): start passive
   uint32_t phyMode = kWmiModeLegacy5;
   uint32_t centerFreq = 0;          // the operating width's centre (0: the channel's own)
   uint32_t peerFlags = 0, htCaps = 0, maxMpdu = 0, mpduDensity = 0, rateCaps = 0, nss = 1, vhtCaps = 0;
@@ -38,6 +40,16 @@ struct PhyChoice {
   // the VHT rate set as the firmware reads it (its "receive" is the peer's transmit: the field names are the wire's)
   uint32_t vhtRxMaxRate = 0, vhtRxMcs = 0, vhtTxMaxRate = 0, vhtTxMcs = 0;
   const char *why = "";             // why the wish was cut down (the log says it)
+};
+
+// The 160 MHz wish (wifi-gap, 20261130-gap-wifi-bands; owner 11-30 18:0x "160 MHz 频宽可以打开"): piano-wifi-160mhz /
+// machdep.piano_wifi_160mhz, default on. With it off the choice is exactly the one before it (any VHT width joins as 80 MHz at
+// its segment's centre); with it on, width 2 joins as VHT160 (mode 15) at its segment's centre when the domain's rules allow
+// it, and a width 2 the rules refuse and a width 3 (80+80) take the 40 MHz below it instead of today's wrong 80 MHz claim.
+struct PhyWish160 {
+  bool enabled = false;
+  const RegDomain *reg = nullptr;
+  bool validated = false;           // read the rules the way the validated snapshot does (band and flag checks)
 };
 
 namespace phydetail {
@@ -66,7 +78,8 @@ inline uint16_t vhtLimit(uint16_t theirs, uint16_t ours)
 // channel's. HT needs the network's HT capability and operation elements and WMM; VHT needs 5 GHz and its VHT capability and
 // operation elements as well. 40 MHz needs the network's HT operation to name a secondary channel and its HT capability to allow
 // 40 MHz; 80 MHz needs its VHT operation's width 1 and a centre segment.
-inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq)
+inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq,
+                           const PhyWish160 &w160 = PhyWish160{})
 {
   using namespace phydetail;
   PhyChoice c;
@@ -160,15 +173,38 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   c.vhtRxMcs = vhtLimit(apTxMap, kOwnVhtMcsMap);
   c.vhtTxMaxRate = apRxHighest;
   c.vhtTxMcs = rxLimited;
-  // 80 MHz: the VHT operation's width 1 and its first centre segment (a channel number)
+  // The VHT operation's width: 1 = 80 MHz with its first centre segment (a channel number); 2 = 160 MHz, whose segment is the
+  // 160 MHz's own centre (802.11ac); 3 = 80+80 (both segments named, which this station does not do). Without the 160 MHz wish
+  // (the switch off) every width with a segment joins as 80 MHz at the segment's centre, exactly as before — a width 2 network
+  // then gets the mode of an 80 MHz channel with its 160 MHz centre (the study's latent wrong-centre claim), which is what the
+  // switch on replaces: width 2 becomes VHT160 where the rules allow it, else the 40 MHz below it; width 3 the same 40 MHz.
   const uint32_t width = net.vhtOp[0], seg0 = net.vhtOp[1];
-  if (width >= 1 && seg0) {
+  bool join80 = false, join160 = false;
+  if (seg0 && (width == 1 || !w160.enabled)) {
+    join80 = true;
+  } else if (w160.enabled && width == 2 && seg0) {
+    bool spanRadar = false;
+    if (w160.reg && vht160Allowed(*w160.reg, freq, 5000 + 5 * seg0, w160.validated, spanRadar)) {
+      join160 = true;
+      c.spanRadar = spanRadar;
+    } else {
+      c.why = "the network is 160 MHz wide and the domain's rules do not allow it here";
+    }
+  } else if (w160.enabled && width == 3) {
+    c.why = "the network is 80+80 wide; this station takes the width below it";
+  }
+  if (join80) {
     c.bw80 = true;
     c.peerFlags |= kWmiPeerFlag80;
     c.centerFreq = 5000 + 5 * seg0;
     c.ht40Above = c.bw40 && c.ht40Above;
+  } else if (join160) {
+    c.bw160 = true;
+    c.peerFlags |= kWmiPeerFlag80;   // the VHT peer's flag as before; the width itself is the mode (15) and the centre
+    c.centerFreq = 5000 + 5 * seg0;
+    c.ht40Above = c.bw40 && c.ht40Above;
   }
-  c.phyMode = c.bw80 ? kWmiModeVht80 : c.bw40 ? kWmiModeVht40 : kWmiModeVht20;
+  c.phyMode = c.bw160 ? kWmiModeVht160 : c.bw80 ? kWmiModeVht80 : c.bw40 ? kWmiModeVht40 : kWmiModeVht20;
   return c;
 }
 

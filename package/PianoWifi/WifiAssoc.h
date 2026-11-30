@@ -131,6 +131,48 @@ inline bool regChannel(const RegDomain &reg, uint32_t freq, RegChannel &out)
   return false;
 }
 
+// The largest bandwidth the domain's rules allow at a frequency, read the way the kernel reads an AUTO-BW rule (net/wireless/
+// reg.c reg_get_max_bandwidth_from_range at d9d5ae10: the contiguous run of rules around the rule in question, merged, its
+// width — touching rules count). Our regulatory event carries each rule's own width only (the WMI event has no AUTO-BW bit),
+// so the merged run stands for it: wireless-regdb's CN marks 5150-5250 and 5250-5350 AUTO-BW and the event's rules say 80 MHz
+// each, but they touch at 5250 and merge to 200 MHz — which is what lets channels 36-64 make one 160 MHz channel. Returns 0
+// when no rule covers the frequency.
+inline uint32_t regMaxBwMerged(const RegDomain &reg, uint32_t freq)
+{
+  int32_t at = -1;
+  for (uint32_t i = 0; i < reg.ruleCount; ++i) {
+    if (freq < reg.rule[i].startKhz || freq > reg.rule[i].endKhz) continue;
+    at = int32_t(i);
+    break;
+  }
+  if (at < 0) return 0;
+  uint32_t low = reg.rule[at].startKhz, high = reg.rule[at].endKhz;
+  for (int32_t i = at - 1; i >= 0 && reg.rule[i].endKhz >= low; --i) low = reg.rule[i].startKhz;
+  for (uint32_t i = uint32_t(at) + 1; i < reg.ruleCount && reg.rule[i].startKhz <= high; ++i) high = reg.rule[i].endKhz;
+  return high - low;
+}
+
+// A 160 MHz operation the domain allows, in the kernel's terms (_cfg80211_chandef_usable at d9d5ae10: every 20 MHz subchannel
+// of the span a channel the domain allows, none of them flagged "no 160", which reg_rule_to_chan_bw_flags decides from the
+// AUTO-BW merged width). Checked here: the domain's own 5 GHz maximum at least 160 (the event's "5 GHz 2-160 MHz"), every one
+// of the span's eight subchannels a rule allows, and the merged rule width at the primary's rule at least 160. `spanRadar`
+// says whether any subchannel is a radar one (52-64 for CN): the started device then goes out passive and transmits only once
+// the network is heard, as the 80 MHz path does for a radar channel.
+inline bool vht160Allowed(const RegDomain &reg, uint32_t primaryFreq, uint32_t centerFreq, bool validated, bool &spanRadar)
+{
+  spanRadar = false;
+  if (!reg.seen || !reg.ruleCount || !primaryFreq || centerFreq < 4980) return false;
+  if (primaryFreq < centerFreq - 80 || primaryFreq > centerFreq + 80) return false;
+  if (reg.maxBw5 < 160) return false;
+  if (regMaxBwMerged(reg, primaryFreq) < 160) return false;
+  for (uint32_t k = 0; k < 8; ++k) {
+    RegChannel sub;
+    if (!regChannel(reg, centerFreq - 70 + 20 * k, sub, validated) || !sub.allowed) return false;
+    spanRadar = spanRadar || sub.radar;
+  }
+  return true;
+}
+
 // ------------------------------------------------------------------------------------------------- 702: the channel list
 struct ChanListEntry {
   uint32_t freq = 0, info = 0, reg1 = 0, reg2 = 0;
