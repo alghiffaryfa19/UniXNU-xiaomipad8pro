@@ -707,6 +707,10 @@ void native_adreno_mailbox_display(bool dark);
  * effective level (NativeAdrenoVm::coherence(): 0 none, 1 GPU-read-only imports coherent after V9a, 2 also GPU-written imports after
  * V9b/V9c with pagani-gpu-coherent=2), never above 1 unless the published DeviceInfo carries NativeAdrenoDeviceCachedCoherent. */
 uint32_t native_adreno_coherent_imports(void);
+/* gpu-gap A (20261130-ui-perf/ANALYSIS.md, machdep.piano_gpu_fence_event): the display's fence wait on the completion event,
+ * the 1 ms poll as the bounded timeout (NativeAdrenoPublish.cpp; the board's callPlatformFunction
+ * "native-adreno-fence-event-wait" runs it). kIOReturnUnsupported with the switch off or before the fence started. */
+IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns);
 /* The promise behind the plugin's seed rule (AdrenoMetal SurfaceMaintenance.h, METAL2VULKAN_SURFACE_CLEAN=seed), a property of the accelerator and
  * the published service, value 1: NativeAdrenoVm::mapLocked cleans and invalidates an import's pages through their physical addresses, once,
  * after the pin and before the GPU can see them, so lines the zero fill or the pages' last owner left dirty are gone before the first GPU

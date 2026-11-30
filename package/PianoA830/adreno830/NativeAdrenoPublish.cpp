@@ -2163,6 +2163,19 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
     *retired=int32_t(written-recorded)>=0?written:recorded;
     return true;
 }
+/* UniXNU-piano (gpu-gap A, 20261130-ui-perf/ANALYSIS.md): the display's fence wait on the completion event instead of its
+ * 1 ms poll (NativeGopDisplay's GopFence wait; PianoA830::callPlatformFunction "native-adreno-fence-event-wait"). seq /
+ * timeout_ns as A830Fence::waitNs takes them: kIOReturnSuccess once the GPU retired seq (the fence interrupt's wakeup or
+ * already passed), kIOReturnTimeout when the budget passed without it (the caller's poll step: a missed wakeup costs one),
+ * kIOReturnUnsupported with the switch off (machdep.piano_gpu_fence_event=0: today's poll) or before the fence started.
+ * Thread context only (blocks on the fence event); no MMIO, no lock. */
+extern "C" IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns)
+{
+    if(!__atomic_load_n(&adreno830_fence_event,__ATOMIC_ACQUIRE))return kIOReturnUnsupported;
+    A830Fence *fence=A830Fence::instance();
+    if(!fence)return kIOReturnUnsupported;
+    return fence->waitNs(seq,timeout_ns);
+}
 /* UniXNU-piano (macOS 27): the hang verdict's snapshot (A830Recovery::capture plus the orchestrator's CP pipe and SMMU registers) as
  * three console lines, what a hang after login has to be read from: the cause, the fences, the ring pointers, where BR's IB1/IB2 stood,
  * the pipes' fault and protect status and the GPU bank's last fault. Once per recovery or loss (A830Recovery: two recoveries a minute). */

@@ -80,7 +80,11 @@ uint64_t A830Fence::sliceAbs() const
 }
 
 /* ARCHITECTURE 4.13.3. assert_wait before the second look at the fence, so a wakeup between the look and thread_block is not
- * lost; the slice only covers a lost interrupt. No lock and no MMIO anywhere on this path. */
+ * lost; the slice only covers a lost interrupt. No lock and no MMIO anywhere on this path.
+ * gpu-gap A (machdep.piano_gpu_fence_event=1, 20261130-ui-perf): the slice is always the 1 ms poll slice, so the wait blocks
+ * on the completion event (the fence interrupt's thread_wakeup) with today's poll step as the bounded timeout fallback: a
+ * missed wakeup costs one poll slice, i.e. today's behaviour at most. The A/B's counters (Adreno830Status.h): a wait a
+ * wakeup ended went to event_wakes, a wait only its slices advanced to slice_wakes, every wait to wait_max_us. */
 IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats,const volatile uint32_t *closing)
 {
     A830WaitStats local{};
@@ -91,7 +95,9 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
      * A seqno somebody waits for has been handed to the CP: the watchdog learns about it here even when the submit path does
      * not report it with submitted(). */
     if(!passed(seq) && (!any() || static_cast<int32_t>(seq-lastSubmitted())>0))submitted(seq);
-    const uint64_t slice=sliceAbs();
+    const uint64_t slice=__atomic_load_n(&adreno830_fence_event,__ATOMIC_RELAXED)?
+        a830NsToAbs(uint64_t(A830_FENCE_POLL_SLICE_US)*1000):sliceAbs();
+    const uint64_t began=a830Now();
     bool after_slice=false;
     IOReturn result;
     for(;;) {
@@ -126,6 +132,15 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
     /* With 332 off (storm guard) nothing kicks retirement: the waiter that saw the fence pass does. */
     if(result==kIOReturnSuccess && config_.irq && config_.irq->off() && retirePending())config_.irq->kickRetire();
     s.returned=a830Now();
+    /* gpu-gap A's counters: the wait a wakeup ended vs the wait only its timeout slices advanced, and the longest wait. */
+    if(s.woken)__atomic_fetch_add(&adreno830_gap_event_wakes,1u,__ATOMIC_RELAXED);
+    else if(s.slices)__atomic_fetch_add(&adreno830_gap_slice_wakes,1u,__ATOMIC_RELAXED);
+    {
+        const uint64_t waited_us=a830AbsToNs(s.returned-began)/1000;
+        uint64_t seen=__atomic_load_n(&adreno830_gap_wait_max_us,__ATOMIC_RELAXED);
+        while(waited_us>seen &&
+              !__atomic_compare_exchange_n(&adreno830_gap_wait_max_us,&seen,waited_us,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+    }
     /* A waiter that saw its fence pass before the interrupt's top half measures those completions itself (while polling, the
      * only ones measured before the DCVS thread's take). */
     if(result==kIOReturnSuccess)queueCompleted(s.returned,polling());

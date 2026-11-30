@@ -5,6 +5,10 @@
 
 extern "C" {
 Adreno830Status adreno830_status={.magic=Adreno830StatusMagic,.version=Adreno830StatusVersion,.bytes=uint16_t(sizeof(Adreno830Status))};
+/* gpu-gap (20261130-ui-perf): both switches off at boot: today's behaviour exactly (Adreno830Status.h). */
+volatile uint32_t adreno830_fence_event,adreno830_ext_inflight;
+volatile uint64_t adreno830_gap_event_wakes,adreno830_gap_slice_wakes,adreno830_gap_wait_max_us;
+volatile uint32_t adreno830_gap_jobs_peak;
 /* Weak empty defaults for boards without the boot overlay or before the publish shell provides the registry property and
  * the user-space report page; PD/drivers/BootProgress and NativeAdrenoPublish.cpp supply the strong definitions. A
  * statically linked kernel refuses undefined weak references, so the defaults are definitions, not weak imports. */
