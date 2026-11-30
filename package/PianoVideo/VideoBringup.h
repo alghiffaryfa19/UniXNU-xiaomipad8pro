@@ -105,6 +105,7 @@ class Bringup {
   Options opt;
   uint32_t avcWidth = 0, avcHeight = 0; // selected before DMA preparation; zero preserves the legacy qualification
   bool hevc = false;
+  bool vp9 = false;
   uint32_t bitdepth = 8;
   // E1 (piano-video-enc=1): an encoder session's buffers replace the decoder layout while encoder is set; cleared after it.
   bool encoder = false;
@@ -523,7 +524,8 @@ class Bringup {
   bool prepareLayout()
   {
     if (encoder) return enc::buildLayout(layout, encGeometry);
-    return hevc ? layout.initHevc(avcWidth, avcHeight, bitdepth) :
+    return vp9 ? layout.initVp9(avcWidth, avcHeight, bitdepth) :
+           hevc ? layout.initHevc(avcWidth, avcHeight, bitdepth) :
            avcWidth ? layout.init(avcWidth, avcHeight) : layout.init();
   }
   bool mapArena()
