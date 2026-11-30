@@ -14,7 +14,11 @@ enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
  * for want of a slot. 32 ranges since 2026-10-30 (every app may be a Metal client); a recovery's range masks are 32 bits.
  * UniXNU-piano (2026-11-22, private GPU-SLOTS.md): 64 ranges on macOS, one per connection slot of the publish shell (an installed session
  * refused every app after 24 GPU connections), so the masks are 64 bits (NativeAdrenoRangeMask) and the ring has 64 reserved + 12
- * shared jobs; the upstream build keeps 32 and 44. */
+ * shared jobs; the upstream build keeps 32 and 44.
+ * gpu-gap B (20261130-ui-perf/ANALYSIS.md, machdep.piano_gpu_ext_inflight=2): the newest shared slot is also the external ranges'
+ * second job slot (their reserved job active is the only way slotLocked looks there, so a range never holds two of the shared
+ * slots): the render server's own slot and the eleven shared slots before it are as before, and the fences, the order and the
+ * recovery's replay do not care which slot a job sits in. */
 #ifdef ADRENO830_MACOS
 enum : uint32_t {NativeAdrenoSubmitRangeCount=64};   /* NativeAdrenoRangeMask (NativeAdrenoStatus.h) is 64 bits */
 #else
@@ -160,6 +164,8 @@ class NativeAdrenoSubmit final {
     /* The unlocked bodies; every public method takes the Ring lock around one of them. */
     Job *findLocked(uint32_t fence);
     Job *slotLocked(uint32_t range);
+    /* gpu-gap B: the external range's second job slot (machdep.piano_gpu_ext_inflight=2), null with the one-job admission. */
+    Job *extSecondLocked(uint32_t range);
     bool rangeOutstandingLocked(uint32_t first,uint32_t count) const;
     size_t outstandingLocked() const;
     IOReturn releaseLocked(Job &);

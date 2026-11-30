@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoSubmit.h"
 #include "AdrenoPM4.h"
+#include "Adreno830Status.h"
 #include <IOKit/IOLib.h>
 
 /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address and IB_SIZE in dwords (bits 0..19), exactly as the
@@ -65,9 +66,21 @@ NativeAdrenoSubmit::Job *NativeAdrenoSubmit::slotLocked(uint32_t range)
 {
     if(!jobs_[range].active)return &jobs_[range];
     /* Admission control (ARCHITECTURE 4.17, 5.4): only the render server's range takes the shared slots. */
-    if(range)return nullptr;
+    if(range)return extSecondLocked(range);
     for(uint32_t i=NativeAdrenoSubmitRanges;i<NativeAdrenoSubmitJobs;++i)if(!jobs_[i].active)return &jobs_[i];
     return nullptr;
+}
+/* gpu-gap B (machdep.piano_gpu_ext_inflight=2, 20261130-ui-perf/ANALYSIS.md): the external range's second in-flight job, in the
+ * newest shared slot (the one the render server's admission reaches last). Reached only with the range's reserved job active, so
+ * a range never holds two shared slots and never more than two jobs; the third submission finds both busy and gets Busy, exactly
+ * as with the one-job admission (the caller waits for its oldest fence). 0/1: today's behaviour, no shared slot for any range.
+ * One in-order ring: the fences, the completion order, the back-pressure and a recovery's replay are as before. */
+NativeAdrenoSubmit::Job *NativeAdrenoSubmit::extSecondLocked(uint32_t range)
+{
+    (void)range;
+    if(__atomic_load_n(&adreno830_ext_inflight,__ATOMIC_RELAXED)<2)return nullptr;
+    Job &second=jobs_[NativeAdrenoSubmitJobs-1];
+    return second.active?nullptr:&second;
 }
 bool NativeAdrenoSubmit::rangeOutstandingLocked(uint32_t first,uint32_t count) const
 {
@@ -272,6 +285,13 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     ++stats_.submissions;
     const size_t now_outstanding=outstandingLocked();
     if(now_outstanding>stats_.peak_jobs)stats_.peak_jobs=now_outstanding;
+    /* gpu-gap B's in-flight peak, since boot (Adreno830Status.h; the board's piano_gpu_busy shows it). */
+    {
+        uint32_t seen=__atomic_load_n(&adreno830_gap_jobs_peak,__ATOMIC_RELAXED);
+        const uint32_t value32=uint32_t(now_outstanding);
+        while(value32>seen &&
+              !__atomic_compare_exchange_n(&adreno830_gap_jobs_peak,&seen,value32,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+    }
     *fence=value;
     return kIOReturnSuccess;
 }
