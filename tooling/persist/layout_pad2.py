@@ -9,9 +9,13 @@ a superset of 1 MiB and 128 KiB. `userdata` keeps its stock start, type GUID, un
 Entries 1-33 keep their indexes, numbers and LBAs byte for byte; the backup GPT stays at the end of the disk.
 
   layout-pad2.py [--blocks LUN0_BLOCKS] [--json OUT.json]
+  layout-pad2.py --triple-os SPEC.json [--json OUT.json]
 
-prints the table for a capacity (257933312 = 1 TB by default) and refuses a capacity the rule cannot serve. The stock GPT of the
-1 TB unit is read by build-gpt-pad2.py, which turns this table into new-primary.bin / new-backup.bin; nothing here touches a device.
+prints the table for a capacity (257933312 = 1 TB by default) and refuses a capacity the rule cannot serve. With --triple-os it
+builds the unit profile's explicit triple-os layout instead (pad2's is the committed pad2-triple-os.template.json: copy it, fill
+in the serial, keep the copy out of the repo) and --json writes the completed unit profile (spec + computed table) that
+unit_profile.profile_of and build-gpt-pad2.py --profile accept. The stock GPT of the 1 TB unit is read by build-gpt-pad2.py,
+which turns either table into new-primary.bin / new-backup.bin; nothing here touches a device.
 """
 import argparse
 import json
@@ -42,6 +46,18 @@ LINUX_AREA_BLOCKS = 16777216       # 64 GiB, optional
 LINUX_TYPE = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'      # Linux filesystem
 TAIL_MIN = 524288                  # 2 GiB unallocated before the backup GPT
 ENTRY_COUNT = 64                   # stock header value, unchanged
+
+# The "triple-os" layout kind (LAYOUT.md "Layout v3 (triple-OS, owner 2026-12-01)"): pad1's installed structure —
+# userdata | esp | macos_data (ONE APFS pool in a bound store) | linux_rootfs | shared_data (HFSX share) — with a
+# unit profile's explicit sizes, order and reserved tail instead of the size rule's A/B roots. A per-unit profile
+# states the sizes; the serial never enters the repo (the template is committed, serial-bearing copies live in
+# private/ or ~/.config/piano/<serial>/).
+TRIPLE_OS_MARKER = 'pad2-triple-os'
+TRIPLE_OS_ORDER = ('userdata', 'esp', 'macos_data', 'linux_rootfs', 'shared_data')
+MACOS_DATA_TYPE = LINUX_TYPE       # pad1's macos_data carries the Linux-fs type GUID (kit-v2-final, cosmetic: nothing reads it)
+SHARED_TYPE = '48465300-0000-11AA-AA11-00306543ECAC'      # HFS+ (the HFSX share), as pad1's #38
+ESP_GIB_MAX = 16                   # 2 GiB is the design point; a profile may oversize but not wildly
+ROOTFS_GIB_MAX = 512               # policy ceiling on any explicit size
 
 
 def align8(x):
@@ -75,8 +91,9 @@ def unique_guid(disk_guid, name, number):
 
 
 def table(blocks):
-    """The layout for LUN 0 with BLOCKS 4 KiB blocks: entries #34.. (userdata shrunk, esp, two roots, store, optional
-    linux_area) plus every number the later stages pin: data-store-lba, ESP -H, the store bounds (window .. partition last).
+    """The default size-rule layout for LUN 0 with BLOCKS 4 KiB blocks: entries #34.. (userdata shrunk, esp, two roots,
+    store, optional linux_area) plus every number the later stages pin: data-store-lba, ESP -H, the store bounds
+    (window .. partition last).
 
     Raises ValueError for a capacity the rule refuses: unknown, a root below MIN_ROOT, no Data seed left, or a tail under
     TAIL_MIN (256 GB's documented escape hatches — dropping macos_root_b or a smaller userdata — are deliberate one-offs,
@@ -136,27 +153,118 @@ def table(blocks):
             'entries_used': 34 + len(entries) - 1}
 
 
+def _gib(value, what, lo, hi):
+    if not isinstance(value, int) or isinstance(value, bool) or not lo <= value <= hi:
+        raise ValueError(f'{what}: expected whole GiB in [{lo}, {hi}], got {value!r}')
+    return value
+
+
+def triple_os(spec):
+    """The triple-os layout (LAYOUT.md "Layout v3") of a unit profile's explicit SPEC: pad1's installed structure with
+    this unit's sizes, in this order, ending in a reserved tail no tool may allocate. Spec keys: lun0_blocks,
+    userdata_gib, esp_gib, pool_gib (the ONE APFS pool), linux_rootfs_gib, reserved_tail_blocks, order (must equal
+    TRIPLE_OS_ORDER when present). Returns the same shape as table() plus 'kind' and 'reserved_tail'.
+
+    macos_data is sized by pad1's store rule (the cutover kit, TRIPLE-OS-DISK-ARCHITECTURE.md §5.1): the bound store
+    occupies W(pool) blocks, placed end-derived below a 1 GiB reserve (store_first = partition_last + 1 - reserve - W,
+    NativeUfs.cpp:1748; pad1's installed store 90,734,586 = 124,552,186 + 1 - 262144 - W(128) reproduces), so the
+    partition is align8(2047 + W + reserve) and the window lands at store_first + 2047 — the same arithmetic as the
+    default rule's step 4. shared_data takes everything the reserved tail leaves, floored to 8 MiB: the tail can only
+    end up larger than requested, never smaller.
+
+    Raises ValueError for an unknown capacity, a size outside its bounds, or no room left for shared_data."""
+    if not isinstance(spec, dict):
+        raise ValueError('the triple-os spec must be a JSON object')
+    order = spec.get('order', TRIPLE_OS_ORDER)
+    if tuple(order) != TRIPLE_OS_ORDER:
+        raise ValueError(f'order must be {list(TRIPLE_OS_ORDER)}, got {order!r}')
+    blocks = spec.get('lun0_blocks')
+    if blocks not in CAPACITIES:
+        raise ValueError(f'LUN 0 with {blocks} blocks: no measured capacity class ({sorted(CAPACITIES)}); the profile '
+                         'refuses to guess — read the block count again (maintenance image /sys/block/sdX/size)')
+    last_usable = blocks - 6
+    u_gib = _gib(spec.get('userdata_gib'), 'userdata_gib', USERDATA_GIB_MIN, USERDATA_GIB_MAX)
+    esp_gib = _gib(spec.get('esp_gib'), 'esp_gib', 1, ESP_GIB_MAX)
+    pool_gib = _gib(spec.get('pool_gib'), 'pool_gib', SEED_GIB_MIN, SEED_GIB_MAX)
+    rootfs_gib = _gib(spec.get('linux_rootfs_gib'), 'linux_rootfs_gib', MIN_ROOT_BLOCKS // 262144, ROOTFS_GIB_MAX)
+    tail = spec.get('reserved_tail_blocks')
+    if not isinstance(tail, int) or isinstance(tail, bool) or not TAIL_MIN <= tail <= last_usable:
+        raise ValueError(f'reserved_tail_blocks: expected blocks in [{TAIL_MIN}, {last_usable}], got {tail!r}')
+    userdata_last = USERDATA_FIRST + u_gib * 262144 - 1
+    esp_first, esp_blocks = align8(userdata_last + 1), esp_gib * 262144
+    esp_last = esp_first + esp_blocks - 1
+    md_first = align8(esp_last + 1)
+    window = window_blocks(pool_gib)
+    md_blocks = align8(STORE_FRONT_PAD + window + STORE_RESERVE)
+    md_last = md_first + md_blocks - 1
+    tailpad = md_blocks - (STORE_FRONT_PAD + window + STORE_RESERVE)
+    data_store_lba = md_last + 1 - STORE_RESERVE - window
+    assert data_store_lba == md_first + STORE_FRONT_PAD + tailpad
+    lr_first = align8(md_last + 1)
+    lr_last = lr_first + rootfs_gib * 262144 - 1
+    sd_first = lr_last + 1
+    sd_blocks = (last_usable - sd_first + 1 - tail) // ALIGN * ALIGN
+    if sd_blocks < ALIGN:
+        raise ValueError(f'no room for shared_data: {last_usable - sd_first + 1} blocks remain after linux_rootfs, '
+                         f'the reserved tail asks {tail} — shrink a size or the tail')
+    sd_last = sd_first + sd_blocks - 1
+    real_tail = last_usable - sd_last
+    entries = [
+        {'index': 33, 'number': 34, 'name': 'userdata', 'first': USERDATA_FIRST, 'last': userdata_last,
+         'blocks': u_gib * 262144, 'type_guid': USERDATA_TYPE, 'stock': True},
+        {'index': 34, 'number': 35, 'name': 'esp', 'first': esp_first, 'last': esp_last, 'blocks': esp_blocks,
+         'type_guid': ESP_TYPE},
+        {'index': 35, 'number': 36, 'name': 'macos_data', 'first': md_first, 'last': md_last, 'blocks': md_blocks,
+         'type_guid': MACOS_DATA_TYPE},
+        {'index': 36, 'number': 37, 'name': 'linux_rootfs', 'first': lr_first, 'last': lr_last,
+         'blocks': rootfs_gib * 262144, 'type_guid': LINUX_TYPE},
+        {'index': 37, 'number': 38, 'name': 'shared_data', 'first': sd_first, 'last': sd_last, 'blocks': sd_blocks,
+         'type_guid': SHARED_TYPE},
+    ]
+    return {'kind': TRIPLE_OS_MARKER, 'blocks': blocks, 'capacity': capacity_of(blocks), 'first_usable': 6,
+            'last_usable': last_usable, 'entries': entries, 'seed_gib': pool_gib, 'window_blocks': window,
+            'store_blocks': md_blocks, 'data_store_lba': data_store_lba, 'esp_first': esp_first,
+            'esp_blocks': esp_blocks, 'store_bounds': (data_store_lba, md_last),
+            'reserved_tail': {'first': sd_last + 1, 'last': last_usable, 'blocks': real_tail},
+            'tail_blocks': real_tail, 'entries_used': 34 + len(entries) - 1}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--blocks', type=int, default=257933312, help='LUN 0 block count in 4 KiB LBAs (default 1 TB)')
-    p.add_argument('--json', type=Path)
+    p.add_argument('--triple-os', type=Path, help='a triple-os spec JSON (the committed template, serial filled in): build '
+                   'that unit profile\'s layout instead of the default size rule')
+    p.add_argument('--json', type=Path, help='output: the layout table, or with --triple-os the completed unit profile')
     a = p.parse_args()
     try:
-        t = table(a.blocks)
-    except ValueError as exc:
+        if a.triple_os:
+            loaded = json.loads(a.triple_os.read_text())
+            spec = loaded.get('layout_spec') if isinstance(loaded, dict) else None
+            t = triple_os(spec if isinstance(spec, dict) else loaded)
+        else:
+            t = table(a.blocks)
+    except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from None
     lines = [f'LUN 0: {t["blocks"]} blocks = {t["blocks"] * B / 2 ** 30:.2f} GiB ({t["capacity"]}), '
              f'usable 6-{t["last_usable"]}, {t["entries_used"]} of {ENTRY_COUNT} entries used',
              f'Data seed D = {t["seed_gib"]} GiB, window W = {t["window_blocks"]} blocks, '
              f'data-store-lba = {t["data_store_lba"]}, store bounds {t["store_bounds"][0]}..{t["store_bounds"][1]}',
              f'ESP -H {t["esp_first"]}, unallocated tail {t["tail_blocks"]} blocks = {t["tail_blocks"] * B / 2 ** 30:.2f} GiB']
+    if t.get('kind') == TRIPLE_OS_MARKER:
+        rt = t['reserved_tail']
+        lines[2] += f' (reserved tail {rt["first"]}-{rt["last"]}: no tool may allocate it)'
     for e in t['entries']:
         lines.append(f'  #{e["number"]:2d} {e["name"]:12} {e["first"]:>10}-{e["last"]:<10} {e["blocks"]:>10} blocks '
                      f'{e["blocks"] * B / 2 ** 30:8.2f} GiB  {e["type_guid"]}')
     print('\n'.join(lines))
     if a.json:
         a.json.parent.mkdir(parents=True, exist_ok=True)
-        a.json.write_text(json.dumps(t, indent=1) + '\n')
+        if a.triple_os:
+            profile = dict(loaded if isinstance(loaded, dict) else {})
+            profile['layout'] = json.loads(json.dumps(t))
+            a.json.write_text(json.dumps(profile, indent=1) + '\n')
+        else:
+            a.json.write_text(json.dumps(t, indent=1) + '\n')
 
 
 if __name__ == '__main__':

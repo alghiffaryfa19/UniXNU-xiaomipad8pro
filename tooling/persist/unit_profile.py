@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """The unit layout profile (LAYOUT.md R2/R6, M3; MULTICONFIG.md §4.3 rank 1): the LUN 0 layout a unit's installer steps use.
 
-Two kinds:
+Three kinds:
   pad1 — the fixed, installed layout pinned in common.py (the default: no profile given). Every number is read from common
          at resolve() time, so tests that patch common's pins see their own values.
-  pad2 — the size-rule instance of a detect-unit.py profile JSON (out/profiles/<serial>.json, key "layout" from
+  pad2 size rule — the size-rule instance of a detect-unit.py profile JSON (out/profiles/<serial>.json, key "layout" from
          tooling/persist/layout_pad2.py), marked "layout_kind": "pad2-size-rule". The stored table is recomputed from the
          rule and compared before use: a profile of an older rule version is refused, never guessed.
+  pad2 triple os — a unit profile marked "layout_kind": "pad2-triple-os" (LAYOUT.md "Layout v3"): pad1's installed
+         structure with the profile's explicit sizes ("layout_spec"), its "layout" table recomputed from that spec and
+         compared before use the same way. The serial-bearing file stays out of the repo (private/ or
+         ~/.config/piano/<serial>/); the committed template is tooling/persist/pad2-triple-os.template.json.
 
 Nothing here touches a device."""
 import json
@@ -91,21 +95,75 @@ def _hex(value, what):
     return value.lower()
 
 
+def _gpt_pins(path, profile):
+    """The optional stock_gpt pins of the tables that were there first: the head bin's sha256, and the tail bin's LAST
+    5 LBAs (the backed-up update region; the NAS tail bin's first block is userdata's last and is neither backed up nor
+    written)."""
+    pins = profile.get('stock_gpt') or {}
+    if not pins:
+        return None
+    return (_hex(pins.get('head_sha256'), 'stock_gpt.head_sha256'),
+            _hex(pins.get('tail_sha256'), 'stock_gpt.tail_sha256'))
+
+
+def _guid_overrides(path, profile):
+    overrides = profile.get('guid_overrides')
+    if overrides is not None and (not isinstance(overrides, dict) or
+                                  any(not re.fullmatch(r'[a-z_0-9]+', k) or not re.fullmatch(
+                                      r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', str(v))
+                                      for k, v in overrides.items())):
+        raise ValueError(f'{path.name}: bad guid_overrides (name -> UUID)')
+    return overrides
+
+
+def _unit_layout(want, path, profile, root_parts):
+    """The UnitLayout the unit's steps use, from a verified table and the profile's pins/nodes."""
+    parts = {e['name']: e for e in want['entries']}
+    part_keys = {name: name for name in parts}
+    nodes = {'lun0': 'sda', **{name: f'sda{e["number"]}' for name, e in parts.items()},
+             'boot_a': '<boot_a>', 'boot_b': '<boot_b>', 'vendor_boot_a': '<vendor_boot_a>', 'init_boot_a': '<init_boot_a>'}
+    return UnitLayout('pad2', profile.get('serial'),
+                      lun0_blocks=want['blocks'],
+                      part_keys=part_keys,
+                      root_parts=root_parts,
+                      esp_number=parts['esp']['number'],
+                      esp_first=want['esp_first'], esp_blocks=want['esp_blocks'],
+                      esp_backup_key='esp-region',
+                      esp_backup_what=f'LUN 0 LBA {want["esp_first"]}-{parts["esp"]["last"]}: the esp partition',
+                      gpt_old_pins=_gpt_pins(path, profile),
+                      guid_overrides=_guid_overrides(path, profile),
+                      nodes=nodes,
+                      starts={name: e['first'] for name, e in parts.items()},
+                      data_store_lba=want['data_store_lba'],
+                      store_last=want['store_bounds'][1],
+                      table=want)
+
+
 def profile_of(path):
-    """The pad2 UnitLayout of a detect-unit.py profile JSON. Refuses anything the size rule does not reproduce today:
-    a stale profile (an older rule's numbers), an unknown capacity, or a profile without the size-rule marker."""
+    """The pad2 UnitLayout of a unit layout profile JSON (size rule or triple os). Refuses anything the current rule or
+    the profile's own spec does not reproduce today: a stale profile (older numbers), an unknown capacity, or a profile
+    without a known marker."""
     path = Path(path)
     try:
         profile = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
         raise ValueError(f'{path.name}: cannot read the profile ({exc})') from None
-    if not isinstance(profile, dict) or profile.get('layout_kind') != MARKER:
-        raise ValueError(f'{path.name}: no {MARKER!r} marker: not a size-rule profile (detect-unit.py); the fixed pad1 '
-                         'layout is never taken from a profile file')
+    if not isinstance(profile, dict):
+        raise ValueError(f'{path.name}: not a JSON object')
+    lp = _load_layout_module()
+    marker = profile.get('layout_kind')
+    if marker == MARKER:
+        return _size_rule_profile(path, profile, lp)
+    if marker == lp.TRIPLE_OS_MARKER:
+        return _triple_os_profile(path, profile, lp)
+    raise ValueError(f'{path.name}: no {MARKER!r} or {lp.TRIPLE_OS_MARKER!r} marker: not a unit layout profile; the '
+                     'fixed pad1 layout is never taken from a profile file')
+
+
+def _size_rule_profile(path, profile, lp):
     table = profile.get('layout')
     if not isinstance(table, dict):
         raise ValueError(f'{path.name}: no layout table (detect-unit.py wrote none: the capacity was refused)')
-    lp = _load_layout_module()
     try:
         want = lp.table(table.get('blocks'))
     except (TypeError, ValueError, KeyError, AssertionError) as exc:
@@ -120,37 +178,26 @@ def profile_of(path):
     for name in ('esp', 'macos_root_a', 'macos_root_b', 'macos_store', 'userdata'):
         if name not in parts:
             raise ValueError(f'{path.name}: the size-rule table lacks {name}')
-    pins = profile.get('stock_gpt') or {}
-    gpt_old_pins = None
-    if pins:
-        # the pins of the tables that were there first: the head bin's sha256, and the tail bin's LAST 5 LBAs (the
-        # backed-up update region; the NAS tail bin's first block is userdata's last and is neither backed up nor written)
-        gpt_old_pins = (_hex(pins.get('head_sha256'), 'stock_gpt.head_sha256'),
-                        _hex(pins.get('tail_sha256'), 'stock_gpt.tail_sha256'))
-    overrides = profile.get('guid_overrides')
-    if overrides is not None and (not isinstance(overrides, dict) or
-                                  any(not re.fullmatch(r'[a-z_0-9]+', k) or not re.fullmatch(
-                                      r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', str(v))
-                                      for k, v in overrides.items())):
-        raise ValueError(f'{path.name}: bad guid_overrides (name -> UUID)')
-    part_keys = {name: name for name in parts}
-    nodes = {'lun0': 'sda', **{name: f'sda{e["number"]}' for name, e in parts.items()},
-             'boot_a': '<boot_a>', 'boot_b': '<boot_b>', 'vendor_boot_a': '<vendor_boot_a>', 'init_boot_a': '<init_boot_a>'}
-    return UnitLayout('pad2', profile.get('serial'),
-                      lun0_blocks=want['blocks'],
-                      part_keys=part_keys,
-                      root_parts=('macos_root_a', 'macos_root_b'),
-                      esp_number=parts['esp']['number'],
-                      esp_first=want['esp_first'], esp_blocks=want['esp_blocks'],
-                      esp_backup_key='esp-region',
-                      esp_backup_what=f'LUN 0 LBA {want["esp_first"]}-{parts["esp"]["last"]}: the esp partition',
-                      gpt_old_pins=gpt_old_pins,
-                      guid_overrides=overrides,
-                      nodes=nodes,
-                      starts={name: e['first'] for name, e in parts.items()},
-                      data_store_lba=want['data_store_lba'],
-                      store_last=want['store_bounds'][1],
-                      table=want)
+    return _unit_layout(want, path, profile, ('macos_root_a', 'macos_root_b'))
+
+
+def _triple_os_profile(path, profile, lp):
+    spec = profile.get('layout_spec')
+    if not isinstance(spec, dict):
+        raise ValueError(f'{path.name}: no layout_spec (the explicit sizes, order and reserved tail; the committed '
+                         'template is tooling/persist/pad2-triple-os.template.json)')
+    try:
+        want = lp.triple_os(spec)
+    except (TypeError, ValueError, KeyError, AssertionError) as exc:
+        raise ValueError(f'{path.name}: its layout_spec is unusable ({exc})') from None
+    want_json = json.loads(json.dumps(want))
+    stored = profile.get('layout')
+    if not isinstance(stored, dict) or not all(stored.get(k) == want_json[k] for k in
+                                               ('entries', 'esp_first', 'esp_blocks', 'data_store_lba', 'store_bounds',
+                                                'seed_gib', 'window_blocks', 'blocks', 'last_usable', 'reserved_tail')):
+        raise ValueError(f'{path.name}: its stored layout differs from the triple-os spec\'s table: rebuild the profile '
+                         '(layout_pad2.py --triple-os SPEC.json --json PROFILE.json) with the current spec')
+    return _unit_layout(want, path, profile, ('linux_rootfs',))
 
 
 def resolve(profile=None, serial=None):

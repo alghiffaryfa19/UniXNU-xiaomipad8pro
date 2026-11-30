@@ -18,10 +18,11 @@ it belongs to). The script refuses to write them if any other byte differs, if t
 or if the result does not parse back to exactly the expected table. The tablet-side write order is backup region FIRST, then
 primary, each with a read-back hash (INSTALL.en.md §6; persistent-boot.md §5 step gpt). Nothing touches a device.
 
-  build-gpt-pad2.py --backup-dir DIR [--out DIR] [--guid NAME=GUID ...]
+  build-gpt-pad2.py --backup-dir DIR [--out DIR] [--guid NAME=GUID ...] [--profile UNIT_PROFILE.json]
 
 --backup-dir holds the stock sda-gpt-head.bin / sda-gpt-tail.bin (env PIANO_PAD2_STOCK_GPT); it defaults to the NAS backup and
-must never be written to — the script refuses an --out inside it.
+must never be written to — the script refuses an --out inside it. --profile takes a unit layout profile (unit_profile.py: the
+size-rule marker or pad2-triple-os, LAYOUT.md "Layout v3"): its verified table replaces the default size rule's.
 """
 import argparse
 import os
@@ -140,7 +141,7 @@ def read_stock(backup_dir):
     return head0, tail0, h1, entries_blob, blocks, first_usable, last_usable
 
 
-def build_tables(head0, tail0, h1, entries_blob, blocks, first_usable, last_usable, guid_overrides):
+def build_tables(head0, tail0, h1, entries_blob, blocks, first_usable, last_usable, guid_overrides, table_override=None):
     if blocks not in layout_pad2.CAPACITIES:
         raise SystemExit(f'a {blocks}-block LUN 0 is no measured capacity (layout-pad2.CAPACITIES)')
     old = entries_of(entries_blob, ENTRY_COUNT)
@@ -155,7 +156,9 @@ def build_tables(head0, tail0, h1, entries_blob, blocks, first_usable, last_usab
     if not ud or (ud['name'], ud['first_lba'], ud['last_lba'], ud['type']) != (
             'userdata', layout_pad2.USERDATA_FIRST, last_usable, layout_pad2.USERDATA_TYPE):
         raise SystemExit(f'entry index 33 is not userdata {layout_pad2.USERDATA_FIRST}-{last_usable}: {ud}')
-    t = layout_pad2.table(blocks)
+    t = table_override if table_override is not None else layout_pad2.table(blocks)
+    if t['blocks'] != blocks:
+        raise SystemExit(f'the layout is for a {t["blocks"]}-block LUN 0, the stock tables are {blocks}')
     disk_guid = uuid.UUID(bytes_le=h1['disk_guid'])
     # The new entries: userdata keeps every byte of its 128 but the EndingLBA; 35.. are appended from the rule.
     blob = bytearray(entries_blob)
@@ -227,6 +230,9 @@ def main():
     p.add_argument('--out', type=Path, default=common.DEVICE / 'out/persistent')
     p.add_argument('--guid', action='append', default=[], metavar='NAME=GUID',
                    help='override a new partition\'s unique GUID (e.g. --guid esp=...); default uuid5 of the disk GUID')
+    p.add_argument('--profile', type=Path,
+                   help='a unit layout profile JSON (unit_profile.profile_of): its verified table (size rule or '
+                        'pad2-triple-os) replaces the default size rule\'s')
     a = p.parse_args()
     if not a.backup_dir:
         raise SystemExit('--backup-dir (or env PIANO_PAD2_STOCK_GPT) is required: the folder with the stock '
@@ -237,8 +243,12 @@ def main():
         name, _, guid = item.partition('=')
         overrides[name.strip().lower()] = str(uuid.UUID(guid)).upper()
     head0, tail0, h1, entries_blob, blocks, first_usable, last_usable = read_stock(a.backup_dir)
+    override = None
+    if a.profile:
+        import unit_profile
+        override = unit_profile.profile_of(a.profile).table
     head, tail, old, new, new_parts, t, ecrc, lines = build_tables(head0, tail0, h1, entries_blob, blocks, first_usable,
-                                                                   last_usable, overrides)
+                                                                   last_usable, overrides, override)
     out_backup = tail[B:6 * B]           # LBAs B-5..B-1; userdata's last block (tail[:B]) is not part of the output
     if a.out.resolve().is_relative_to(a.backup_dir.resolve()):
         raise SystemExit(f'--out {a.out} is inside the backup dir {a.backup_dir}: the NAS is never written')
@@ -249,6 +259,7 @@ def main():
     changed = [e for e in new if e not in old]
     record = {
         'status': 'OFFLINE_BUILD_NOT_DEVICE_TESTED', 'lun': 0, 'lba_bytes': B, 'capacity': t['capacity'],
+        'layout_kind': t.get('kind', 'pad2-size-rule'),
         'disk_blocks': blocks, 'disk_guid': str(uuid.UUID(bytes_le=h1['disk_guid'])).upper(),
         'first_usable_lba': first_usable, 'last_usable_lba': last_usable,
         'originals': {STOCK_HEAD: STOCK_HEAD_SHA256, STOCK_TAIL: STOCK_TAIL_SHA256},

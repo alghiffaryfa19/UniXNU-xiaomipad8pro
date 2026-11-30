@@ -1,0 +1,18 @@
+{
+ "layout_kind": "pad2-triple-os",
+ "serial": "",
+ "comment": "pad2's unit layout: the triple-OS structure of pad1 with the owner's sizes (owner decision 2026-12-01 01:2x, the private evidence notes 'Layout v3'). Copy me, fill in the serial, and keep the copy out of the repo (private/ or ~/.config/piano/<serial>/); complete it with tooling/persist/layout_pad2.py --triple-os SPEC.json --json PROFILE.json, then build the tables with build-gpt-pad2.py --backup-dir ... --profile PROFILE.json. Sizes: userdata_gib/esp_gib/pool_gib/linux_rootfs_gib in GiB, reserved_tail_blocks in 4 KiB blocks (a floor: alignment can only grow the tail, never shrink it); shared_data takes everything the tail leaves; order is fixed to pad1's structure.",
+ "layout_spec": {
+  "lun0_blocks": 257933312,
+  "order": ["userdata", "esp", "macos_data", "linux_rootfs", "shared_data"],
+  "userdata_gib": 128,
+  "esp_gib": 2,
+  "pool_gib": 256,
+  "linux_rootfs_gib": 128,
+  "reserved_tail_blocks": 52180987
+ },
+ "stock_gpt": {
+  "head_sha256": "03b04375a9d472f4f6b2254de35442b4b29816e398d74e85d7d8d9e608b77ccf",
+  "tail_sha256": "ef99968bd93b7647c9c0c1cd5a0e3ad2595098788bf14bf1f774fe2b10b0ef3e"
+ }
+}
