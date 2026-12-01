@@ -31,7 +31,6 @@ import argparse
 import hashlib
 import json
 import re
-import struct
 import sys
 from pathlib import Path
 
@@ -326,8 +325,7 @@ def main():
             vh = f.read(512)
         if vh[0:2] != b'HX':
             raise SystemExit(f'{a.shared_image}: no HX signature at 1024 (got {vh[0:2]!r})')
-        jib, = struct.unpack_from('<I', vh, 12)          # HFS+ volume header: journalInfoBlock at offset 12
-        block_size, total_blocks = struct.unpack_from('<II', vh, 40)
+        jib, block_size, total_blocks = common.hfsx_volume_header(vh)   # the HFS+ volume header is big-endian
         if jib != 0 or total_blocks * block_size != shared_e['blocks'] * B:
             raise SystemExit(f'{a.shared_image}: journaled (jib {jib}) or wrong size ({total_blocks} x {block_size})')
         shared_entry.update({'image': str(a.shared_image), 'sha256': sha(a.shared_image), 'status': 'READY'})

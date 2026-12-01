@@ -424,9 +424,9 @@ def make_shared_image(path, table):
     with open(path, 'wb') as f:
         f.truncate(size)
     vh = bytearray(512)
-    vh[0:2], vh[2:4] = b'HX', struct.pack('<H', 5)
-    struct.pack_into('<III', vh, 4, 0x100, int.from_bytes(b'10.0', 'little'), 0)   # unmounted clean, last mount, no journal
-    struct.pack_into('<III', vh, 40, 4096, blocks, blocks - 64)
+    vh[0:2], vh[2:4] = b'HX', struct.pack('>H', 5)
+    struct.pack_into('>III', vh, 4, 0x100, int.from_bytes(b'10.0', 'big'), 0)   # unmounted clean, last mount, no journal
+    struct.pack_into('>III', vh, 40, 4096, blocks, blocks - 64)   # the HFS+ volume header is big-endian
     vh[512 - 2:512] = b'\x00\x00'
     if shutil.which('newfs_hfs'):
         r = subprocess.run(['newfs_hfs', '-s', '-v', 'Shared', str(path)], capture_output=True, text=True)
