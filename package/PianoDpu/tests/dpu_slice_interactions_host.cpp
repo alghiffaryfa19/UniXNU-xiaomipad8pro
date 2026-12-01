@@ -81,6 +81,7 @@ void testStartup()
       boot.numbers["piano-dpu-panel"] = row.panel ? 1u : 0u;   // the governed default is on; 0 keeps the row's off case
       if (row.pcc) boot.numbers["piano-dpu-pcc"] = 1;
       boot.numbers["piano-dpu-modes"] = row.modes ? 1u : 0u;   // the governed default is 120; 0 keeps the row's no-mode case
+      boot.numbers["native-gop-display-night-shift"] = 0u;   // the governed default is on; 0 keeps the row's pcc case (one PCC)
       for (int explicitVote : {-1, 0, 1, 2}) {
         if (explicitVote >= 0) boot.numbers["piano-dpu-ahb-vote"] = unsigned(explicitVote);
         const auto args = boot.slices();
@@ -105,7 +106,7 @@ void testStartup()
   args = boot.slices();
   CHECK(!args.nightShift && args.pcc == 1 && args.ahbVote == 0);
 
-  boot = BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 1}, {"piano-dpu-panel", 0}}};   // panel 0: the governed default is on
+  boot = BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 1}, {"piano-dpu-panel", 0}, {"native-gop-display-night-shift", 0}}};   // panel 0 / night shift 0: the governed defaults are on; the row tests the plan refresh alone
   boot.refresh = "plan";
   args = boot.slices();
   CHECK(args.modeHz == 60 && !args.modesEnabled() && args.refresh == kRefreshPlan && args.ahbVote == 0);
@@ -275,9 +276,9 @@ void testDailyMode()
       CHECK(result.why && !result.timingTouched);
     }
   };
-  checkDaily(BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 0}, {"piano-dpu-panel", 0}}}, true);   // modes/panel 0: the governed defaults are 120/on
+  checkDaily(BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 0}, {"piano-dpu-panel", 0}, {"native-gop-display-night-shift", 0}}}, true);   // modes/panel/night-shift pinned off: the governed defaults are 120/on/on
   for (unsigned value : {0u, 1u, 2u, UINT32_MAX}) {
-    checkDaily(BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 0}, {"piano-dpu-panel", 0}, {"piano-dpu-panel-video-only", value}}}, value == 1);
+    checkDaily(BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 0}, {"piano-dpu-panel", 0}, {"native-gop-display-night-shift", 0}, {"piano-dpu-panel-video-only", value}}}, value == 1);
   }
   checkTiming(takeReadOnlySnapshot(io, false).state, 60, 576, 4620);
   CHECK(io.stores.size() == before && io.dcs.empty());

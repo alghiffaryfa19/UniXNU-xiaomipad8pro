@@ -73,7 +73,10 @@ struct Vbl {
 void testCadence()
 {
     const auto defaults = slices::readStartupArgs([](auto...) { return false; }, [](auto...) { return false; });
-    CHECK(!defaults.nightShift && !defaults.panel && !gopcolor::nightShiftEnabled(0, false));
+    // args governance 2026-12-01: absence now carries the installed defaults (night shift and the panel's
+    // light sleep on); an explicit =0 boot would still read both off. The cadence math below is unaffected
+    // (pure functions of hz). nightShiftEnabled(0, ..) stays false: only the literal 1 enables it.
+    CHECK(defaults.nightShift && defaults.panel && !gopcolor::nightShiftEnabled(0, false));
     CHECK(goprefresh::periodNs(60) == 16666666 && goprefresh::periodFixed(60) == 0x04444444);
     Vbl daily{60, false};
     daily.arm(1000000);
