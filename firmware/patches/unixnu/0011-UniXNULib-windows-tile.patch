@@ -1,25 +1,5 @@
-diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-index b048798..96b859e 100644
---- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
-+++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-@@ -263,6 +263,15 @@ typedef struct {
-   UNIXNU_KEXT          *Kexts;
-   UINTN            KextCount;
-   BOOLEAN          KextConfigError;
-+  //
-+  // UniXNU-piano: explicit Windows entry specifiers (type "windows"). The
-+  // GUID holds the 16 GPT unique-partition bytes in memory order; the label
-+  // is the volume's FAT label, compared case-insensitively. Both optional;
-+  // an entry with neither stays on the config volume.
-+  //
-+  BOOLEAN          HasVolumeGuid;
-+  UINT8            VolumeGuid[16];
-+  CHAR16           *VolumeLabel;
- } UNIXNU_ENTRY;
- 
- typedef enum {
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
-index 7e6c29d..3491108 100644
+index 416b557..f130770 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 @@ -1118,6 +1118,7 @@ AddEntry (
@@ -63,7 +43,7 @@ index 7e6c29d..3491108 100644
    } else if (AsciiStrCmp (Type, "action") == 0) {
      Entry->Type = UniXNUEntryAction;
      Action      = TomlGetString (Table, "action", "");
-@@ -1165,11 +1185,52 @@ AddEntry (
+@@ -1169,11 +1189,52 @@ AddEntry (
    }
  
    Path = TomlGetString (Table, "path", NULL);
@@ -117,7 +97,7 @@ index 7e6c29d..3491108 100644
    Entry->Args   = UniXNUAsciiToUnicode (TomlGetString (Table, "args", NULL));
    Entry->Confirm = UniXNUAsciiToUnicode (TomlGetString (Table, "confirm", NULL));
    {
-@@ -1418,6 +1479,94 @@ AddUbuntuLoader (
+@@ -1422,6 +1483,94 @@ AddUbuntuLoader (
    }
  }
  
@@ -212,7 +192,7 @@ index 7e6c29d..3491108 100644
  // ---------------------------------------------------------------------------
  // Top level
  // ---------------------------------------------------------------------------
-@@ -1681,6 +1830,7 @@ UniXNUConfigLoad (
+@@ -1685,6 +1834,7 @@ UniXNUConfigLoad (
    if (Loaded) {
      if (Config->Error[0] == '\0') {
        AddUbuntuLoader (Config);
@@ -220,7 +200,7 @@ index 7e6c29d..3491108 100644
      }
      UnicodeSPrint (Label, sizeof (Label), L"config: %s", (CONST CHAR16 *)PcdGetPtr (PcdUniXNUConfigPath));
    } else {
-@@ -1704,6 +1854,7 @@ UniXNUConfigLoad (
+@@ -1708,6 +1858,7 @@ UniXNUConfigLoad (
      Count = AddFallbackLoaders (Config, ImageHandle);
      Index = Config->EntryCount;
      AddUbuntuLoader (Config);
@@ -228,11 +208,31 @@ index 7e6c29d..3491108 100644
      if ((Count == 0) && (Config->EntryCount == Index)) {
        //
        // Only the actions are left. Say so instead of showing a menu that
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index 9ee1f9d..32ea219 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -271,6 +271,15 @@ typedef struct {
+   UNIXNU_KEXT          *Kexts;
+   UINTN            KextCount;
+   BOOLEAN          KextConfigError;
++  //
++  // UniXNU-piano: explicit Windows entry specifiers (type "windows"). The
++  // GUID holds the 16 GPT unique-partition bytes in memory order; the label
++  // is the volume's FAT label, compared case-insensitively. Both optional;
++  // an entry with neither stays on the config volume.
++  //
++  BOOLEAN          HasVolumeGuid;
++  UINT8            VolumeGuid[16];
++  CHAR16           *VolumeLabel;
+ } UNIXNU_ENTRY;
+ 
+ typedef enum {
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-index 775df57..fe7ae15 100644
+index 986811d..5791fca 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -459,6 +459,16 @@ UniXNUPickerMenuRun (
+@@ -460,6 +460,16 @@ UniXNUPickerMenuRun (
          if (uefi_picker_has_file (Entry->Volume, Entry->Path)) {
            Action = PICKER_BOOT_UBUNTU;
          }
@@ -249,3 +249,15 @@ index 775df57..fe7ae15 100644
        } else if ((Entry->Type == UniXNUEntryXnu) &&
                   ((AsciiStrCmp (Entry->Id, "macos") == 0) || (AsciiStrnCmp (Entry->Id, "macos-", 6) == 0)))
        {
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 6adfccb..ef8f271 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -73,6 +73,7 @@
+ [Guids]
+   gEfiEventExitBootServicesGuid   ## SOMETIMES_CONSUMES
+   gEfiFileInfoGuid                ## CONSUMES
++  gEfiFileSystemInfoGuid          ## CONSUMES
+   gFdtTableGuid                   ## SOMETIMES_CONSUMES ## SOMETIMES_PRODUCES
+   gLinuxEfiInitrdMediaGuid        ## SOMETIMES_PRODUCES
+   gUniXNUBlockSliceGuid        ## SOMETIMES_PRODUCES
