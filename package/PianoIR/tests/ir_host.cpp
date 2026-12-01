@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host test of PianoIR's portable part (IrWave.h, IrValidate.h, PianoIrMsg.h, IrBus.h, IrEncoders.h): the carrier arithmetic,
-// the us->sample rounding, the MSB-first bitmap (checked against a recomputation written here, not against IrWave's own
-// helpers), the segment splitter and its caps, the user-client argument validation, the boot-argument gate, the TX mode
-// policy and the FIFO path's bounded wait, and the NEC golden frame through IrEncoders.h (a C header with an extern "C"
-// guard, includable from C++) - plus the TX sequence itself driven over a mocked SE register file (GeniSpi.c linked in):
-// IF_DISABLE=1 bring-up in FIFO PIO, a 16 KiB NEC air frame through the watermark refills with no DMA register armed,
-// and the wedged engine's bounded -ETIMEDOUT.
+// Host test of PianoIR's portable part (IrWave.h, IrValidate.h, PianoIrMsg.h, IrBus.h, GpiDma.h, IrEncoders.h): the carrier
+// arithmetic, the us->sample rounding, the MSB-first bitmap (checked against a recomputation written here, not against
+// IrWave's own helpers), the segment splitter and its caps, the user-client argument validation, the boot-argument gate,
+// the TX mode policy and the FIFO/GPI paths' bounded wait, the NEC golden frame through IrEncoders.h (a C header with an
+// extern "C" guard, includable from C++), and the GPI facts (GpiDma.h): the SE15 TRE encoding against the ANALYSIS-GPI §5
+// dword table, the ring wrap/avail math, the event decoding, and the gpii-from-mask selection - plus the FIFO TX sequence
+// itself driven over a mocked SE register file (GeniSpi.c linked in): IF_DISABLE=1 bring-up in FIFO PIO, a 16 KiB NEC air
+// frame through the watermark refills with no DMA register armed, and the wedged engine's bounded -ETIMEDOUT. The full
+// mock-GPI sequence (bring-up/send/teardown over a simulated engine) lives in tests/gpi_host.cpp.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../PianoTouch -I../../PianoDwc3 -I../../include ir_host.cpp \
 //       ../../PianoTouch/GeniSpi.c -o /tmp/ir_host && /tmp/ir_host
+#include "GpiDma.h"
 #include "IrBus.h"
 #include "IrEncoders.h"
 #include "IrValidate.h"
@@ -274,8 +277,10 @@ static void testGate()
 // ------------------------------------------------------------------ 7. the TX mode and the FIFO path's bounded wait
 static void testModePollLimit()
 {
-  // the mode policy (IrBus.h): the spi-geni-qcom fallthrough codified - FIFO for every IF_DISABLE reading
-  CHECK(irUseFifo(true) && irUseFifo(false));
+  // the mode policy (IrBus.h): spi-geni-qcom's table verbatim - a FIFO-disabled engine runs GPI DMA (irUseGpi), a
+  // FIFO-capable one runs FIFO PIO (irUseFifo); the two answers are complements
+  CHECK(!irUseFifo(true) && irUseGpi(true));    // IF_DISABLE=1 (the tablet's SE15): GPI DMA
+  CHECK(irUseFifo(false) && !irUseGpi(false));  // FIFO-capable (BT's SE6 shape): FIFO untouched
   // the 16 KiB NEC air frame: one segment, and its poll limit covers twice the wire time plus the 100 ms margin
   uint32_t nec[IR_NEC_ENTRIES];
   CHECK(ir_nec_frame(0x04, 0x08, nec) == IR_NEC_ENTRIES);
@@ -388,8 +393,8 @@ int mockUp(struct geni_spi *s)
   int rc = geni_spi_read_info(s);
   if (!rc) {
     s->use_dma = 0;
-    s->allow_fifo_disabled = irUseFifo(s->info.fifo_disabled) ? 1 : 0;
-    rc = geni_spi_init(s);
+    s->allow_fifo_disabled = 1;   // geniUp's wiring: init's config-only writes run on both modes (IrBus.h irUseGpi
+    rc = geni_spi_init(s);        // picks the transmit path; this test drives the FIFO transfer over a FIFO mock)
   }
   if (!rc) rc = geni_spi_setup(s, 0, 0);
   if (!rc) rc = geni_spi_set_clock(s, kSampleHz, 19200000u, 0);
@@ -434,6 +439,99 @@ static void testFifoRegisterMock()
   CHECK(!gSe.dmaModeEnSeen && gSe.dmaArmWrites == 0);
 }
 
+// --------------------------------------------------- 9. the GPI facts (GpiDma.h, ANALYSIS-GPI §5/§2/§7/§9)
+// 1 TRE encoding: the TX burst's three TREs equal the §5 dword table exactly (word_sz 4, div 10, src 0, cmd 1, types
+//   0x22/0x20/0x10, CHAIN+CHAIN+IEOT, no LINK, no BEI); the Immediate-DMA form for len <= 8.
+// 2 ring math: WP advance + wrap over the 64 elements; the avail count; the doorbell LSB = ring base LSB + the WP offset.
+// 3 event decode: SUCCESS/EOT complete; UNEXP_ERR errors; STALE skipped; the ptr discriminator rejects a GO-TRE ptr;
+//   the packed layout matches gpi.c's __packed xfer_compl_event byte for byte.
+// 4 gpii selection: mask 0x1e -> 1..4 in ascending order, the first all-zero CHSTATE pair wins; all-nonzero -> no gpii.
+static void testGpiFacts()
+{
+  using namespace pianogpi;
+  const SpiTxCfg tx;   // the defaults: word 4, div 10, src 0, cs 0, frag 0
+  // 1. the §5 table, dword by dword (gpi_create_spi_tre, gpi.c:1702-1794)
+  const Tre c = config0(tx), g = go(tx);
+  CHECK(c.d[0] == (4u | (1u << 24) | (1u << 25)));   // WORD_SZ 4, TX_PACK, RX_PACK; no LOOPBACK/CS/CPHA/CPOL (mode 0)
+  CHECK(c.d[1] == 0);
+  CHECK(c.d[2] == 10u);                              // CLK_DIV 10, CLK_SRC 0
+  CHECK(c.d[3] == ((typeConfig0 << 16) | treChain));
+  CHECK(g.d[0] == 1u);                               // SPI_TX, FRAG 0, CS 0
+  CHECK(g.d[1] == 0 && g.d[2] == 0);                 // rx_len 0
+  CHECK(g.d[3] == ((typeGo << 16) | treChain));
+  const uint64_t pa = 0x123456780ull;
+  const Tre d = dma(pa, 16400);
+  CHECK(d.d[0] == 0x23456780u && d.d[1] == 1u);      // the buffer PA, both halves
+  CHECK(d.d[2] == 16400u);
+  CHECK(d.d[3] == ((typeDma << 16) | treIeot));      // IEOT only on the DMA TRE (MEM_TO_DEV)
+  CHECK(!(c.d[3] & (treIeot | treLink | treBei)) && !(g.d[3] & (treIeot | treLink | treBei)));
+  // the split caps hold in one DMA TRE: 32 KiB << the 24-bit length bound (16 MiB - 1)
+  CHECK(kMaxSegmentBytes <= dmaLen);
+  // Immediate-DMA (gpi.c:1766-1777): data inline little-endian, len nibble, IEOT
+  const uint8_t five[5] = {0x61, 0x62, 0x63, 0x64, 0x65};
+  const Tre i = immDma(five, 5);
+  CHECK(i.d[0] == 0x64636261u && i.d[1] == 0x65u);
+  CHECK(i.d[2] == 5u && i.d[3] == ((typeImmDma << 16) | treIeot));
+  // 2. ring math over the 64-element channel ring
+  const uintptr_t base = 0x1000;
+  CHECK(ringNext(base, base, kChRingBytes) == base + kElBytes);
+  uintptr_t wp = base;
+  for (unsigned n = 0; n < 64; ++n) wp = ringNext(wp, base, kChRingBytes);
+  CHECK(wp == base);                                 // 64 advances wrap to the start
+  CHECK(ringAvail(base, base, base, kChRingBytes) == 63);           // one element always reserved
+  CHECK(ringAvail(base + 3 * kElBytes, base, base, kChRingBytes) == 60);
+  CHECK(ringAvail(base + 63 * kElBytes, base, base, kChRingBytes) == 0);   // full (the reserved slot)
+  CHECK(ringAvail(base + 2 * kElBytes, base + 4 * kElBytes, base, kChRingBytes) == 1);
+  // the doorbell carries the new WP's physical address, one 32-bit store (gpi.c:717-735)
+  CHECK(uint32_t(pa + 3 * kElBytes) == 0x234567b0u);   // base LSB + the WP offset, MSB latched at setup
+  // 3. the event element: the packed layout must match gpi.c's __packed xfer_compl_event (ptr 0..7, length 8..10,
+  //    code 11, status 12..13, type 14, chid 15)
+  Event e = {};
+  e.ptr = pa;
+  e.length = 16400;
+  e.code = tceEot;
+  e.status = 0;
+  e.type = evTypeXferComplete;
+  e.chid = 0;
+  const uint8_t *raw = reinterpret_cast<const uint8_t *>(&e);
+  CHECK(raw[8] == 0x10 && raw[9] == 0x40 && raw[10] == 0);   // 16400 = 0x4010 little-endian in 24 bits
+  CHECK(raw[11] == 2 && raw[12] == 0 && raw[13] == 0 && raw[14] == 0x22 && raw[15] == 0);
+  CHECK(eventOk(e) && eventMatches(e, pa));
+  CHECK(!eventMatches(e, pa - kElBytes));            // the GO TRE's ring address is rejected
+  CHECK(!eventMatches(e, pa) == false && [&] { Event other = e; other.chid = 1; return !eventMatches(other, pa); }());
+  Event err = e;
+  err.code = tceUnexpErr;
+  CHECK(!eventOk(err));                              // UNEXP_ERR: error, the ERROR_LOG read is the caller's move
+  Event stale = e;
+  stale.type = evTypeStale;
+  CHECK(!eventOk(stale));                            // STALE: logged and skipped
+  Event succ = e;
+  succ.code = tceSuccess;
+  CHECK(eventOk(succ));                              // SUCCESS and EOT both complete the burst
+  // 4. the gpii selection (gpi_find_avail_gpii's shape, gpi.c:2108-2147)
+  uint32_t states[16][2] = {};
+  auto rd = [&](uint32_t n, uint32_t k) { return states[n][k]; };
+  CHECK(gpiiFromMask(0x1e, rd) == 1);                // 1..4 masked, first all-zero pair wins
+  states[1][0] = stateAllocated;
+  CHECK(gpiiFromMask(0x1e, rd) == 2);
+  states[2][1] = stateStarted;
+  CHECK(gpiiFromMask(0x1e, rd) == 3);
+  for (uint32_t n = 1; n <= 4; ++n) states[n][0] = states[n][1] = stateStarted;
+  CHECK(gpiiFromMask(0x1e, rd) == ~0u);              // all-nonzero: the refusal, nothing written
+  states[4][0] = states[4][1] = stateNotAllocated;
+  CHECK(gpiiFromMask(0x18, rd) == 4);                // only {3,4} masked; 3 busy, 4 free
+  // the register-map facts the bring-up leans on (gpi.c:71-212)
+  CHECK(chCntxt0(1, 0) == 0x24000u && chCntxt0(1, 1) == 0x24080u && evCntxt0(1) == 0x25000u);
+  CHECK(chDoorbell(1, 0) == 0x26000u && evDoorbell(1) == 0x26100u);
+  CHECK(chCmd(1) == 0x27008u && evCmd(1) == 0x27010u && errorLog(1) == 0x27200u);
+  CHECK(chScratch0(1, 0) == 0x24060u && chQos(1, 0) == 0x2405cu);
+  CHECK(chCntxt0(4, 1) == 0x30080u);                 // stride 0x4000, 0x80 per chid
+  CHECK(scratch0(1, 1, 7) == ((1u << 16) | (1u << 4) | 7u));
+  CHECK(chCmdWord(chStart, 0) == (1u << 24) && chCmdWord(chStop, 0) == (2u << 24));
+  CHECK(stateOf(0x00200000u) == stateStarted && stateOf(0) == stateNotAllocated);
+  CHECK(kChRingBytes == 1024 && kEvRingBytes == 4096 && kElBytes == 16 && kBurstTres == 3 && kCmdTimeoutUs == 250000);
+}
+
 int main()
 {
   testCarrier();
@@ -445,6 +543,7 @@ int main()
   testModePollLimit();
   testNecGolden();
   testFifoRegisterMock();
+  testGpiFacts();
   std::printf("PianoIR host tests: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

@@ -10,4 +10,7 @@ class IOBufferMemoryDescriptor : public OSObject {
                                                      IOByteCount alignment = 0);
   virtual uint64_t getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options);
   virtual void *getBytesNoCopy();
+  // The write-combine CPU mapping of the block (the GPI lane's second mapping); defined/overridden in the host test TU.
+  virtual IOMemoryMap *createMappingInTask(task_t task, IOOptionBits options, IOOptionBits mapType = kIOMapAnywhere,
+                                           uint64_t offset = 0, uint64_t length = 0);
 };

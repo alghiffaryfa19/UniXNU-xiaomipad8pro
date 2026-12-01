@@ -13,11 +13,13 @@
 //   case 5: the map unmapped again (run()'s bail-unmap wake): kOn does not touch the bus, gBusUp false.
 //   case 6: the FIFO-disabled engine (IF_DISABLE=1, the tablet's state): run() itself executes over the mock
 //           register pages (the worker thread captured and joined on a pthread), brings up and surveys
-//           config-only, and then leaves gBusUp false with the survey-only state line (ANALYSIS-3's guard:
-//           a FIFO command on this engine wedges the machine, so sends refuse at the gBusUp gate); a transmit
-//           returns -ENODEV having written NOTHING to any mapped page (the gate precedes every MMIO: no GCC
-//           votes, no SE register, no pin write), and the state line still carries the refusal reason after
-//           the refused send.
+//           config-only, then runs the GPI lane's steps 1-2 (ANALYSIS-GPI): the GPII survey reads the (zero)
+//           gpi window green, but the SMMU of this mock holds no MMU-500 identity registers, so planSmmuStream
+//           refuses before ANY write - the survey-only refusal stays (gBusUp false, "survey only" state line);
+//           a transmit returns -ENODEV having written NOTHING to any mapped page (the gate precedes every
+//           MMIO: no GCC votes, no SE register, no pin write, no gpi-window store), and the state line still
+//           carries the refusal reason after the refused send. The mock-GPI bring-up/send/teardown sequence
+//           with a working simulated engine lives in tests/gpi_host.cpp.
 //   case 7: foreign voters in the word (the board's `votes as found 00f1009f`): bring-up's release clears ONLY
 //           bit 17 and the owners' bits survive; then the EXACT old-CLI call sequence - newUserClient type 0 +
 //           selector 0 with the 4112-byte OOL descriptor PianoIrTxIn - refuses -ENODEV and touches nothing.
@@ -143,6 +145,7 @@ bool IOUserClient::isInactive() { return false; }
 void IOUserClient::free() {}
 IOByteCount IOBufferMemoryDescriptor::getPhysicalSegment(IOByteCount, IOByteCount *, IOOptionBits) { return 0; }
 void *IOBufferMemoryDescriptor::getBytesNoCopy() { return nullptr; }
+IOMemoryMap *IOBufferMemoryDescriptor::createMappingInTask(task_t, IOOptionBits, IOOptionBits, uint64_t, uint64_t) { return nullptr; }
 IOByteCount IOMemoryDescriptor::getLength() { return 0; }
 IOReturn IOMemoryDescriptor::prepare(IODirection) { return kIOReturnSuccess; }
 IOReturn IOMemoryDescriptor::complete(IODirection) { return kIOReturnSuccess; }
@@ -346,20 +349,23 @@ int main()
     for (int ms = 0; ms < 10000 && piano_ir_stage != 4; ++ms) usleep(1000);
     CHECK(piano_ir_stage == 4);                 // bring-up completed: the survey ran, the engine is configured
     CHECK(gSpi.info.fifo_disabled == 1);        // the mock engine reads as the tablet does
-    CHECK(!gBusUp);                             // THE GUARD: geniUp succeeded, IF_DISABLE=1, the bus stays down
+    CHECK(!gBusUp);                             // THE GUARD: geniUp succeeded, but the GPI lane refused (step 2:
+                                                // the mock SMMU holds no MMU-500 identity), so the bus stays down
+    CHECK(!gGpiUp && gGpii == ~0u);             // the GPI claim is back (gpiDown's refuse path)
     char state[256];
     stateLine(state, sizeof state);
-    CHECK(strstr(state, "survey only") != nullptr && strstr(state, "GPI-DMA") != nullptr);
+    CHECK(strstr(state, "survey only") != nullptr && strstr(state, "GPI bring-up refused") != nullptr);
     CHECK(voteWord() == 0x00f1009fu);           // bring-up left no vote behind: bit 17 round-tripped, the owners'
                                                 // bits untouched (pre-fix this reads 0x00f10090: the theft - the
                                                 // run-c173dp-1652 repro, ANALYSIS-4)
     // The refused send: valid NEC in, -ENODEV out, and not one write to any mapped page (no GCC votes, no SE
-    // register - no M_CMD0, no FIFO word, no TRANS_LEN - no QUP, no SMMU, no pin).
+    // register - no M_CMD0, no FIFO word, no TRANS_LEN - no QUP, no SMMU, no pin, no gpi-window store).
     uint32_t nec[IR_NEC_ENTRIES];
     CHECK(ir_nec_frame(0x04, 0x08, nec) == IR_NEC_ENTRIES);
     const std::vector<std::vector<uint8_t>> before = {
         snap((const void *)gGcc.va, kGccBytes),  snap((const void *)gSe.va, kSe15Bytes),
         snap((const void *)gQup.va, kQup2Bytes), snap((const void *)gSmmu.va, kSmmuBytes),
+        snap((const void *)gGpi.va, kGpi2Bytes),
         snap((const void *)pinVa(0), kTlmmStride), snap((const void *)pinVa(1), kTlmmStride),
         snap((const void *)pinVa(2), kTlmmStride), snap((const void *)pinVa(3), kTlmmStride)};
     PianoIrTxIn in;
@@ -376,7 +382,8 @@ int main()
     CHECK(memcmp((const void *)gSe.va, before[1].data(), kSe15Bytes) == 0);
     CHECK(memcmp((const void *)gQup.va, before[2].data(), kQup2Bytes) == 0);
     CHECK(memcmp((const void *)gSmmu.va, before[3].data(), kSmmuBytes) == 0);
-    for (unsigned p = 0; p < kPins; ++p) CHECK(memcmp((const void *)pinVa(p), before[4 + p].data(), kTlmmStride) == 0);
+    CHECK(memcmp((const void *)gGpi.va, before[4].data(), kGpi2Bytes) == 0);
+    for (unsigned p = 0; p < kPins; ++p) CHECK(memcmp((const void *)pinVa(p), before[5 + p].data(), kTlmmStride) == 0);
     stateLine(state, sizeof state);
     CHECK(strstr(state, "survey only") != nullptr);   // the refusal reason survives the refused send
     // Break run() out of its sleep loop: PianoIR::thread tears down (the votes released, the maps gone).

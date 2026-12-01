@@ -13,6 +13,7 @@ void IOFreeData(void *, size_t);
 enum : IOOptionBits {
   kIOMapAnywhere = 1,
   kIOMapInhibitCache = 8,
+  kIOMapWriteCombineCache = 0x18,
   kIODirectionNone = 0,
   kIODirectionIn = 2,
   kIODirectionOut = 1,

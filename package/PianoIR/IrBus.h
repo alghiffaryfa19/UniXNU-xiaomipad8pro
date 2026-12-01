@@ -27,6 +27,15 @@ constexpr uint64_t kQup2 = 0x008c0000, kQup2Bytes = 0x2000;
 constexpr uint64_t kTlmm = 0x0f100000, kTlmmStride = 0x1000;
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;
 constexpr uint16_t kQup2Stream = 0x423;
+// The QUP2 wrapper's GPI DMA engine (gpi_dma2, dma-controller@800000 in the pinned sm8750.dtsi:802-826): reg window
+// 0x800000+0x60000, its register pages sit at window-0x10000 (the sm6350-class ee_offset, gpi.c:2197-2200), the apps EE's
+// GPII instances are 1..4 (dma-channel-mask 0x1e, gpi.c:476/2083), and the engine's own fetch stream is 0x436 (the node's
+// iommus, sm8750.dtsi:823) — 0x423 is the wrapper/SE-side stream the GPI lane never writes.
+constexpr uint64_t kGpi2 = 0x00800000, kGpi2Bytes = 0x60000;
+constexpr uint32_t kGpiEeOffset = 0x10000;
+constexpr uint16_t kGpi2Stream = 0x436;
+constexpr uint32_t kGpiiMask = 0x1e;   // GPII 1..4 available for the apps EE
+constexpr uint32_t kSe15GpiSeid = 7;   // spi15's dmas cells (sm8750.dtsi:1337-1338): seid 7 = QUP2 SE7
 
 constexpr uint32_t kGccVote = 0x52010;
 enum : uint32_t { kVoteCore = 1u << 0, kVoteSAhb = 1u << 1, kVoteMAhb = 1u << 2, kVoteCore2x = 1u << 3, kVoteS7 = 1u << 17 };
@@ -40,12 +49,13 @@ constexpr uint32_t kOwnVoteBits = kVoteS7;
 constexpr uint32_t kGccVoteTag = 0x49523031;   // "IR01", PianoIR's tag in PianoA830's GCC lock word
 constexpr uint32_t kClockOff = 1u << 31, kHwCtl = 1u << 1;
 
-// The transmit mode, a fact: GENI FIFO PIO for every engine state. irUseFifo codifies spi-geni-qcom's table (a
-// FIFO-disabled engine falls back to FIFO when no GPI DMA channel exists, even with IF_DISABLE set) reduced to
-// PianoIR's one answer - the SE-internal DMA master is never armed and no SMMU entry is ever written (the bypassed
-// 0x423 DMA fetch wedges the machine: host-checks/20261201-pianoir/TX-RESET.md). The owners' own mode, Linux's/
-// Android's GPI DMA on stream 0x423 translated, stays a later gate.
-inline bool irUseFifo(bool fifo_disabled) { (void)fifo_disabled; return true; }
+// The transmit mode, a fact: spi-geni-qcom's table verbatim (spi_geni_init, spi-geni-qcom.c:716-737). A FIFO-disabled
+// engine runs GPI DMA (the owner mode: Linux, Android's ir_spi_tx_piano, and the pinned piano DT's irled@0); a FIFO-
+// capable engine runs FIFO PIO. The SE-internal DMA master is never armed on either path; the only SMMU entry the GPI
+// lane writes is the 0x436 bypass bank (ANALYSIS-GPI §3-§4: the engine's own fetch stream, the board-proven SmmuStream
+// pattern). irUseFifo keeps its name for the callers; irUseGpi is the GPI gate.
+inline bool irUseFifo(bool fifo_disabled) { return !fifo_disabled; }
+inline bool irUseGpi(bool fifo_disabled) { return fifo_disabled; }
 
 struct Branch {
   const char *name;
