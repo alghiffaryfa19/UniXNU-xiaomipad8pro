@@ -6,7 +6,7 @@
 
 Asserts, over `git ls-files`:
 
-1. A root LICENSE exists and states BSD-2-Clause-Patent, and a root
+1. A root LICENSE exists and states GPL-2.0-or-later, and a root
    NOTICE.md exists.
 2. Every tracked source file carries an `SPDX-License-Identifier` header
    with a licence id on the allow-list, or is covered by the nearest
@@ -39,6 +39,7 @@ LICENCE_NAME = re.compile(r'^(LICENSE|LICENCE|COPYING)(\.\w+)?$')
 SPDX = re.compile(r'SPDX-License-Identifier:\s*([A-Za-z0-9.\-]+)')
 UPSTREAM_LICENCE = re.compile(r'SPDX-License-Identifier|LICENSE', re.IGNORECASE)
 ALLOWED_IDS = {
+    'GPL-2.0-or-later',
     'BSD-2-Clause-Patent', 'BSD-2-Clause', 'BSD-3-Clause',
     'MIT', 'CC0-1.0',
 }
@@ -138,8 +139,8 @@ def check(root, files, notice_text=None):
     lic = root / 'LICENSE'
     if not lic.is_file():
         errors.append(('LICENSE', 'no root LICENSE'))
-    elif 'BSD-2-Clause-Patent' not in read_head(lic):
-        errors.append(('LICENSE', 'root LICENSE does not state BSD-2-Clause-Patent'))
+    elif 'GPL-2.0-or-later' not in read_head(lic):
+        errors.append(('LICENSE', 'root LICENSE does not state GPL-2.0-or-later'))
     if notice_text is None:
         notice = root / NOTICE_NAME
         notice_text = notice.read_text(errors='replace') if notice.is_file() else ''
