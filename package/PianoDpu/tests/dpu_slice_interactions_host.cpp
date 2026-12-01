@@ -78,9 +78,9 @@ void testStartup()
   for (unsigned level : {1u, 2u, 3u}) {
     for (const auto &row : cases) {
       BootArgs boot{{{"piano-dpu", level}}};
-      if (row.panel) boot.numbers["piano-dpu-panel"] = 1;
+      boot.numbers["piano-dpu-panel"] = row.panel ? 1u : 0u;   // the governed default is on; 0 keeps the row's off case
       if (row.pcc) boot.numbers["piano-dpu-pcc"] = 1;
-      if (row.modes) boot.numbers["piano-dpu-modes"] = 1;
+      boot.numbers["piano-dpu-modes"] = row.modes ? 1u : 0u;   // the governed default is 120; 0 keeps the row's no-mode case
       for (int explicitVote : {-1, 0, 1, 2}) {
         if (explicitVote >= 0) boot.numbers["piano-dpu-ahb-vote"] = unsigned(explicitVote);
         const auto args = boot.slices();
@@ -91,19 +91,21 @@ void testStartup()
         CHECK(args.wanted() == (row.panel || row.pcc || row.modes));
         const unsigned expectedVote = explicitVote >= 0 ? unsigned(explicitVote) : level >= 2 ? row.ahbVote : 0;
         CHECK(args.ahbVote == expectedVote);
-        CHECK(!boot.cleanSkip(1) && !boot.cleanSkip(4));
+        CHECK(!boot.cleanSkip(1) && boot.cleanSkip(4));   // piano-dpu-clean-skip absent now defaults to 1 (strict at level 4)
       }
     }
   }
 
-  BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-pcc", 1}, {"native-gop-display-night-shift", 1}}};
+  // panel/modes pinned to 0: the governed defaults are on/120; the row tests the PCC sharing, not the defaults
+  BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-pcc", 1}, {"native-gop-display-night-shift", 1},
+                {"piano-dpu-panel", 0}, {"piano-dpu-modes", 0}}};
   auto args = boot.slices();
   CHECK(args.nightShift && args.wanted() && args.pcc == 0 && args.ahbVote == 1);
   boot.numbers["native-gop-display-night-shift"] = 2;
   args = boot.slices();
   CHECK(!args.nightShift && args.pcc == 1 && args.ahbVote == 0);
 
-  boot = BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 1}}};
+  boot = BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 1}, {"piano-dpu-panel", 0}}};   // panel 0: the governed default is on
   boot.refresh = "plan";
   args = boot.slices();
   CHECK(args.modeHz == 60 && !args.modesEnabled() && args.refresh == kRefreshPlan && args.ahbVote == 0);
@@ -267,15 +269,15 @@ void testDailyMode()
   const auto checkDaily = [&](const BootArgs &boot, bool videoOnly) {
     const auto args = boot.slices();
     CHECK(!args.wanted() && !args.panel && !args.panelTrace && args.panelVideoOnly == videoOnly && !args.nightShift);
-    CHECK(args.ahbVote == 0 && args.refresh == kRefreshOff && !boot.cleanSkip(4));
+    CHECK(args.ahbVote == 0 && args.refresh == kRefreshOff && boot.cleanSkip(4));   // clean-skip absent now defaults to 1 at level 4
     for (unsigned hz : {60u, 90u, 120u, 144u}) {
       const auto result = modes::switchTo(io, hz, {.fixedHz = args.modeHz}, unexpected, unexpected);
       CHECK(result.why && !result.timingTouched);
     }
   };
-  checkDaily(BootArgs{{{"piano-dpu", 2}}}, true);
+  checkDaily(BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 0}, {"piano-dpu-panel", 0}}}, true);   // modes/panel 0: the governed defaults are 120/on
   for (unsigned value : {0u, 1u, 2u, UINT32_MAX}) {
-    checkDaily(BootArgs{{{"piano-dpu", 2}, {"piano-dpu-panel", 0}, {"piano-dpu-panel-video-only", value}}}, value == 1);
+    checkDaily(BootArgs{{{"piano-dpu", 2}, {"piano-dpu-modes", 0}, {"piano-dpu-panel", 0}, {"piano-dpu-panel-video-only", value}}}, value == 1);
   }
   checkTiming(takeReadOnlySnapshot(io, false).state, 60, 576, 4620);
   CHECK(io.stores.size() == before && io.dcs.empty());
@@ -332,7 +334,7 @@ void testPanelVideoOnlyCycles()
 void testInterleavedSlices()
 {
   const BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-clean-skip", 1},
-                       {"piano-dpu-modes", 1}, {"native-gop-display-night-shift", 1}}};
+                       {"piano-dpu-modes", 1}, {"piano-dpu-panel", 0}, {"native-gop-display-night-shift", 1}}};
   const auto args = boot.slices();
   CHECK(args.nightShift && args.modesEnabled() && args.ahbVote == 1 && !args.panel);
 
