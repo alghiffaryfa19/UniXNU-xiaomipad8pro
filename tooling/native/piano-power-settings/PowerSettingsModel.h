@@ -129,10 +129,106 @@ static inline int ps_lock_parse(const char *text)
 // Whether a request may be served: root, or a member of admin.
 static inline int ps_peer_allowed(uid_t euid, int is_admin) { return euid == 0 || is_admin; }
 
-enum ps_request_status { PS_REQ_OK, PS_REQ_BAD_OP, PS_REQ_BAD_KEY, PS_REQ_BAD_VALUE, PS_REQ_DENIED };
-enum ps_op { PS_OP_NONE, PS_OP_GET, PS_OP_SET };
+// ---------------------------------------------------------------------------------- the OS switch's boot flag (T-16 / impl-os-switch)
+// firmware/selector/bootflag.h (a READ-ONLY spec) stores one PMIC SDAM byte that picks the next or the default OS among macOS, Android
+// (HyperOS on this tablet) and Ubuntu. The daemon (piano-power-settings.c) writes it as root through the machine-only sysctl
+// machdep.piano_bootflag, which the PianoDwc3 kext owns and which refuses every write unless the boot argument piano-bootflag-write=1
+// is set; the byte itself is root-only to READ as well (kauth_cred_issuser), so the pane and the menu read it through the daemon.
+// The writer's requests (bootflag.h enum piano_bootflag_req): 1..8 are valid; 9/10 are once-/default-Windows, reserved for the coming
+// Windows tile and refused here until that consumer lands. Everything else is refused.
+enum ps_bootflag_req {
+  PS_BF_REQ_ONCE_ANDROID = 1, PS_BF_REQ_ONCE_MACOS = 2, PS_BF_REQ_ONCE_CLEAR = 3,
+  PS_BF_REQ_DEFAULT_ANDROID = 4, PS_BF_REQ_DEFAULT_MACOS = 5, PS_BF_REQ_RESET = 6,
+  PS_BF_REQ_ONCE_UBUNTU = 7, PS_BF_REQ_DEFAULT_UBUNTU = 8,
+  PS_BF_REQ_ONCE_WINDOWS = 9, PS_BF_REQ_DEFAULT_WINDOWS = 10
+};
+#define PS_BF_REQ_LAST PS_BF_REQ_DEFAULT_WINDOWS
+#define PS_BF_SYSCTL "machdep.piano_bootflag"
 
-// A request as the Mach service decodes it: OP "get" / "set", KEY and VALUE strings (null when absent or not a string).
+// What the daemon reports for a boot-flag request (its errno and the kext's refusal mapped to one of these; the UI localizes).
+enum ps_bootflag_status {
+  PS_BF_OK,              // the request reached the flag (or the read succeeded)
+  PS_BF_RESERVED,        // 9 or 10: the Windows one-shot/default is reserved, not applied
+  PS_BF_BAD_REQUEST,     // not a number, or outside 1..10
+  PS_BF_WRITE_REFUSED,   // EPERM: the boot argument piano-bootflag-write=1 is not set
+  PS_BF_FOREIGN,         // the byte is owned by another writer, not ours to write
+  PS_BF_WRITE_FAILED,    // the SDAM write (or its read-back) failed
+  PS_BF_READ_FAILED      // machdep.piano_bootflag is not there (PianoDwc3 absent or older)
+};
+
+// A boot-flag request number parsed from the request string (the daemon's "bootflag-set" value), or -1 (absent or not a number).
+static inline int ps_bootflag_parse(const char *text)
+{
+  if (!text) return -1;
+  while (*text == ' ' || *text == '\t') ++text;
+  if (*text < '0' || *text > '9') return -1;
+  long v = 0;
+  while (*text >= '0' && *text <= '9') {
+    v = v * 10 + (*text++ - '0');
+    if (v > 1000000) v = 1000000;
+  }
+  while (*text == ' ' || *text == '\t' || *text == '\n') ++text;
+  if (*text) return -1;
+  return (int)v;
+}
+
+// The whitelist of a parsed request: 1..8 valid, 9/10 reserved, anything else refused. Pure (no sysctl): tests check every request.
+static inline enum ps_bootflag_status ps_bootflag_request_check(int req)
+{
+  if (req >= PS_BF_REQ_ONCE_ANDROID && req <= PS_BF_REQ_DEFAULT_UBUNTU) return PS_BF_OK;
+  if (req == PS_BF_REQ_ONCE_WINDOWS || req == PS_BF_REQ_DEFAULT_WINDOWS) return PS_BF_RESERVED;
+  return PS_BF_BAD_REQUEST;
+}
+
+static inline const char *ps_bootflag_status_text(enum ps_bootflag_status s)
+{
+  switch (s) {
+    case PS_BF_OK: return "";
+    case PS_BF_RESERVED: return "reserved for the Windows tile (once-/default-Windows), not offered yet";
+    case PS_BF_BAD_REQUEST: return "unknown boot-flag request (a number 1..8)";
+    case PS_BF_WRITE_REFUSED: return "the boot-flag write is refused: the boot argument piano-bootflag-write=1 is not set";
+    case PS_BF_FOREIGN: return "another writer owns the boot flag byte; it is not ours to change";
+    case PS_BF_WRITE_FAILED: return "the boot-flag write failed";
+    case PS_BF_READ_FAILED: return "the boot flag could not be read (PianoDwc3 absent or older)";
+  }
+  return "?";
+}
+
+// What starts next, decoded from the raw byte (machdep.piano_bootflag). Mirrors bootflag.h's v2 encode/decode (the v1 0xA0 family is
+// still honoured as input): ONCE is the pending one-shot (-1 none), DEF the persistent default. 0 when the byte is ours (the 0x00
+// baseline or a v1/v2 value), -1 when another writer owns it (the selector would boot macOS).
+enum ps_bootflag_target { PS_BF_T_MACOS, PS_BF_T_ANDROID, PS_BF_T_UBUNTU };
+static inline int ps_bootflag_target_of(unsigned once_f)
+{
+  return once_f == 1 ? PS_BF_T_ANDROID : once_f == 2 ? PS_BF_T_MACOS : once_f == 3 ? PS_BF_T_UBUNTU : -1;
+}
+static inline int ps_bootflag_decode(int byte, int *once, int *def)
+{
+  const unsigned v = (unsigned)byte;
+  if ((v & 0xF0) == 0xE0) {   // v2 family: bits 1:0 ONCE, bits 3:2 DEFAULT (0 default macOS, 3 Windows reserved)
+    const unsigned of = v & 0x3, df = (v >> 2) & 0x3;
+    *once = ps_bootflag_target_of(of);
+    *def = df == 1 ? PS_BF_T_ANDROID : df == 2 ? PS_BF_T_UBUNTU : PS_BF_T_MACOS;
+    return 0;
+  }
+  if ((v & 0xF8) == 0xA0 && (v & 0x3) != 0x3) {   // v1 family, ours (0xA3 / 0xA7 have both ONCE bits and stay foreign)
+    *once = (v & 1) ? PS_BF_T_ANDROID : (v & 2) ? PS_BF_T_MACOS : -1;
+    *def = (v & 4) ? PS_BF_T_ANDROID : PS_BF_T_MACOS;
+    return 0;
+  }
+  if (v == 0) {   // the baseline: nothing pending, default macOS
+    *once = -1;
+    *def = PS_BF_T_MACOS;
+    return 0;
+  }
+  return -1;   // foreign
+}
+
+enum ps_request_status { PS_REQ_OK, PS_REQ_BAD_OP, PS_REQ_BAD_KEY, PS_REQ_BAD_VALUE, PS_REQ_DENIED };
+enum ps_op { PS_OP_NONE, PS_OP_GET, PS_OP_SET, PS_OP_BF_GET, PS_OP_BF_SET };
+
+// A request as the Mach service decodes it: OP "get" / "set" / "bootflag" / "bootflag-set", KEY and VALUE strings (null when absent or
+// not a string). For "bootflag-set" VALUE is the boot-flag request number (a number); VALUE is unused by the read.
 struct ps_request {
   enum ps_op op;
   int key, value;
@@ -145,6 +241,15 @@ static inline enum ps_request_status ps_request_parse(const char *op, const char
   if (!strcmp(op, "get")) {
     out->op = PS_OP_GET;
     return PS_REQ_OK;
+  }
+  if (!strcmp(op, "bootflag")) {   // read the raw byte (root-only; the daemon is root)
+    out->op = PS_OP_BF_GET;
+    return PS_REQ_OK;
+  }
+  if (!strcmp(op, "bootflag-set")) {   // write a request; the whitelist is checked against ps_bootflag_request_check by the daemon
+    out->op = PS_OP_BF_SET;
+    out->value = ps_bootflag_parse(value);
+    return out->value < 0 ? PS_REQ_BAD_VALUE : PS_REQ_OK;
   }
   if (strcmp(op, "set")) return PS_REQ_BAD_OP;
   out->op = PS_OP_SET;

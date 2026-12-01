@@ -42,10 +42,11 @@ if strings "$out/piano-power-settings" | grep -E 'PIANO_PS_|pps-host'; then fail
 for s in machdep.piano_policy_lid_sleep_batt machdep.piano_policy_lid_sleep_ac machdep.piano_policy_powerkey_action \
          machdep.piano_policy_display_sleep_served piano-policy-display-sleep-requests /usr/bin/pmset com.unixnu.piano.power-settings \
          /Library/Preferences/com.unixnu.piano.plist com.apple.screensaver askForPassword askForPasswordDelay /usr/bin/defaults \
-         /bin/launchctl /usr/bin/sudo PianoBacklight piano-backlight-auto piano-backlight-auto-requested AutomaticBrightness; do
+         /bin/launchctl /usr/bin/sudo PianoBacklight piano-backlight-auto piano-backlight-auto-requested AutomaticBrightness \
+         machdep.piano_bootflag piano-bootflag-write=1 bootflag-set "reserved for the Windows tile (once-/default-Windows), not offered yet"; do
   strings "$out/piano-power-settings" | grep -qxF "$s" || fail "the installed build lacks $s"
 done
-echo '  ok    warning-free, no host hooks, the sysctl, property, service and plist names are there'
+echo '  ok    warning-free, no host hooks, the sysctl, property, service, plist and boot-flag names are there'
 
 echo '3. the daemon'
 xcrun clang "${flags[@]}" -DPIANO_PS_HOST_TEST ../piano-power-settings.c -framework IOKit -framework CoreFoundation -o "$out/pps"
@@ -410,5 +411,85 @@ sleep 0.5
 [ "$(blcalls)" = "$n" ] && ! [ -e "$BL" ] || fail '"on" without automatic mode wrote something'
 echo '  ok    "on" without automatic mode: nothing to do, no retry, no write'
 stop_daemon "$L7"
+
+# the OS switch's boot flag ---------------------------------------------------------------------------------------------------------
+echo "6. the OS switch's boot flag (machdep.piano_bootflag: the root-only read, the kext's piano-bootflag-write gate, the 1..8 / 9-10 whitelist)"
+BLF=$SC/machdep.piano_bootflag            # the raw byte the daemon reads and writes (the host stand-in for the SDAM byte)
+BWR=$SC/piano-bootflag-write              # the piano-bootflag-write boot argument as the kext holds it (1 = writes allowed)
+bval() { cat "$BLF" 2> /dev/null || echo absent; }
+rm -f "$BLF" "$BWR"; : > "$LOG"
+L8=com.unixnu.test.pps8.$$
+start_daemon "$L8" "$SERVICE.bf" 80 "$out/pmset"
+SERVICE=$SERVICE.bf
+wait_for 'the boot-flag daemon answers' client get
+# the flag sysctl is absent (PianoDwc3 not loaded): the read is -1, a write says it could not be read
+get=$(client bootflag) || true
+printf '%s\n' "$get" | grep -qxF 'bootflag=-1' || { printf '%s\n' "$get"; fail 'bootflag: absent byte is not -1'; }
+printf '%s\n' "$(client get)" | grep -qxF 'bootflag=-1' || fail 'get: the boot flag is not reported'
+res=$(client bootflag-set 1 || true)
+printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -qF 'could not be read' || { printf '%s\n' "$res"; fail 'write with the flag absent is not READ_FAILED'; }
+printf '%s\n' "$res" | grep -qxF 'bfstatus=6' || fail 'READ_FAILED status'
+echo '  ok    the flag sysctl absent: the read is -1, a write reports the flag could not be read (PianoDwc3 absent)'
+# the byte is ours, writes allowed: the read reports it, a valid request reaches it (the host writes the request number as the byte)
+echo 0 > "$BLF"; echo 1 > "$BWR"
+get=$(client bootflag) || fail 'read the byte'
+printf '%s\n' "$get" | grep -qxF 'bootflag=0' || fail 'read: default macOS (0x00) not reported'
+echo 0 > "$BLF"; res=$(client bootflag-set 2) || { printf '%s\n' "$res"; fail 'once-macos refused'; }
+printf '%s\n' "$res" | grep -qxF 'ok=1' && printf '%s\n' "$res" | grep -qxF 'bfstatus=0' || { printf '%s\n' "$res"; fail 'once-macos: not ok'; }
+[ "$(bval)" = 2 ] || fail 'once-macos: the request did not reach the byte'; logged 'bootflag request 2 from uid' || fail 'no log line for the write'
+echo 0 > "$BLF"; client bootflag-set 7 > /dev/null || fail 'once-ubuntu refused'
+[ "$(bval)" = 7 ] || fail 'once-ubuntu: the byte'; echo 0 > "$BLF"; client bootflag-set 4 > /dev/null || fail 'default-android refused'
+[ "$(bval)" = 4 ] || fail 'default-android: the byte'; echo 0 > "$BLF"; client bootflag-set 8 > /dev/null || fail 'default-ubuntu refused'
+[ "$(bval)" = 8 ] || fail 'default-ubuntu: the byte'; echo 0 > "$BLF"; client bootflag-set 3 > /dev/null || fail 'once-clear refused'
+[ "$(bval)" = 3 ] || fail 'once-clear: the byte'; echo 0 > "$BLF"; client bootflag-set 6 > /dev/null || fail 'reset refused'
+[ "$(bval)" = 6 ] || fail 'reset: the byte'
+echo '  ok    the byte is ours and piano-bootflag-write=1: every request 1..8 reaches it (once, clear, default, reset)'
+# 9/10 reserved with the reserved note, the byte untouched; anything outside 1..10 refused
+before=$(cat "$BLF")
+for r in 9 10; do
+  res=$(client bootflag-set $r || true)
+  printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -qF 'reserved for the Windows tile' || { printf '%s\n' "$res"; fail "$r: not the reserved note"; }
+  printf '%s\n' "$res" | grep -qxF 'bfstatus=1' || fail "$r: not the RESERVED status"
+done
+[ "$(cat "$BLF")" = "$before" ] || fail 'a reserved request changed the byte'
+logged 'reserved for the Windows tile' || fail 'no log line for a reserved request'
+echo '  ok    9 and 10 (once-/default-Windows) refused with the reserved note, the byte untouched'
+before=$(cat "$BLF")
+for bad in 'bootflag-set' 'bootflag-set junk' 'bootflag-set 0' 'bootflag-set 11' 'bootflag-set -1' 'bootflag-set 1x'; do
+  # shellcheck disable=SC2086
+  res=$(client $bad || true)
+  printf '%s\n' "$res" | grep -qxF 'ok=0' || { printf '%s\n' "$res"; fail "accepted: $bad"; }
+  printf '%s\n' "$res" | grep -q '^error=.' || fail "no error text: $bad"
+done
+[ "$(cat "$BLF")" = "$before" ] || fail 'a refused request changed the byte'
+echo '  ok    no request, a non-number, 0, 11, -1 and a trailing-junk number all refused; the byte untouched'
+# the kext refuses every write when piano-bootflag-write=1 is not set: the exact hint
+echo 0 > "$BLF"; echo 0 > "$BWR"
+res=$(client bootflag-set 1 || true)
+printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -qF 'piano-bootflag-write=1' || { printf '%s\n' "$res"; fail 'write-disabled hint missing'; }
+printf '%s\n' "$res" | grep -qxF 'bfstatus=3' || fail 'not the WRITE_REFUSED status'
+[ "$(bval)" = 0 ] || fail 'write-disabled: the byte changed'
+rm -f "$BWR"
+res=$(client bootflag-set 4 || true); printf '%s\n' "$res" | grep -qF 'piano-bootflag-write=1' || fail 'the hint is missing when the boot argument is absent'
+echo '  ok    piano-bootflag-write=0 (or absent): the write refused with the exact piano-bootflag-write=1 hint, the byte untouched'
+# a byte another writer owns: not ours to change
+printf '85\n' > "$BLF"   # 0x55: neither the v2 0xE0 nor the v1 0xA0 family, and not the 0x00 baseline
+echo 1 > "$BWR"
+res=$(client bootflag-set 1 || true)
+printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -qF 'another writer owns the boot flag' || { printf '%s\n' "$res"; fail 'foreign byte not refused'; }
+printf '%s\n' "$res" | grep -qxF 'bfstatus=4' || fail 'not the FOREIGN status'
+printf '%s\n' "$(client bootflag)" | grep -qxF 'bootflag=85' || fail 'the foreign byte is not reported'
+echo '  ok    a byte another writer owns (0x55): FOREIGN, the byte is not ours to change (reported as 85)'
+stop_daemon "$L8"
+# a peer that is neither root nor an administrator cannot read or write the boot flag
+SERVICE=com.unixnu.test.power-settings.bfdenied.$$
+L9=com.unixnu.test.pps9.$$
+echo 0 > "$BLF"; echo 1 > "$BWR"
+start_daemon "$L9" "$SERVICE" 4242 "$out/pmset"
+res=$(client bootflag || true); printf '%s\n' "$res" | grep -q '^error=not allowed' || { printf '%s\n' "$res"; fail 'a non-admin boot-flag read was not refused'; }
+res=$(client bootflag-set 1 || true); printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -q '^error=not allowed' || fail 'a non-admin boot-flag write was accepted'
+[ "$(bval)" = 0 ] || fail 'a refused boot-flag write changed the byte'
+stop_daemon "$L9"
+echo '  ok    a peer that is neither root nor admin: the boot-flag read and write both refused, the byte untouched'
 
 echo 'run-power-settings-host: ok'

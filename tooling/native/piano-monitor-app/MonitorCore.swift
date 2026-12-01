@@ -279,6 +279,18 @@ final class MonitorModel: ObservableObject {
   @Published var gpuMhz: Double = 0
   @Published var skinC: Double = 0
   @Published var watts: Double = 0
+  // the OS switch's boot flag (read through the piano-power-settings daemon; machdep.piano_bootflag is root-only both ways)
+  @Published var bootFlag = -1                    // the raw byte (-1 unreadable, or the daemon absent)
+  @Published var bootDaemon = false               // the daemon answered the read
+  @Published var bootError = ""                   // why it did not (when bootDaemon is false)
+
+  // the boot flag, read once the popover opens (not every tick: the byte only changes on a request)
+  func refreshBootFlag() {
+    let r = BootFlagClient.read()
+    bootDaemon = r.ok
+    bootError = r.error
+    bootFlag = r.bootflag
+  }
 
   private func push(_ list: inout [Double], _ v: Double?) {
     list.append(v ?? list.last ?? 0)
@@ -296,6 +308,109 @@ final class MonitorModel: ObservableObject {
     push(&gpuHist, s.gpu.have ? s.gpu.mhz : nil)
     push(&tempHist, s.skinMC.map { $0 / 1000.0 })
     push(&powerHist, s.battery.sysWatts.map(abs))
+  }
+}
+
+/* ---- the OS switch's boot flag (firmware/selector/bootflag.h) through the piano-power-settings daemon ---- */
+
+struct BootFlagReply {
+  var ok = false
+  var error = ""
+  var bootflag = -1        // machdep.piano_bootflag raw byte (-1 unreadable or daemon absent), or the byte after a successful write
+  var bfstatus = 0         // the daemon's ps_bootflag_status for a write (0 = ok; also for a read)
+}
+
+enum BootFlagClient {
+  static let service = "com.unixnu.piano.power-settings"
+
+  static func request(op: String, value: String?) -> BootFlagReply {
+    var r = BootFlagReply()
+    let c = xpc_connection_create_mach_service(service, nil, 0)
+    xpc_connection_set_event_handler(c) { _ in }
+    xpc_connection_resume(c)
+    let m = xpc_dictionary_create(nil, nil, 0)
+    xpc_dictionary_set_string(m, "op", op)
+    if let value = value { xpc_dictionary_set_string(m, "value", value) }
+    let a = xpc_connection_send_message_with_reply_sync(c, m)
+    if xpc_get_type(a) == XPC_TYPE_DICTIONARY {
+      r.ok = xpc_dictionary_get_bool(a, "ok")
+      if let e = xpc_dictionary_get_string(a, "error") { r.error = String(cString: e) }
+      r.bootflag = xpc_dictionary_get_value(a, "bootflag") != nil ? Int(xpc_dictionary_get_int64(a, "bootflag")) : -1
+      r.bfstatus = Int(xpc_dictionary_get_int64(a, "bfstatus"))
+    } else if xpc_get_type(a) == XPC_TYPE_ERROR {
+      r.ok = false
+      r.error = a === XPC_ERROR_CONNECTION_INVALID
+        ? "the piano-power-settings daemon is not running" : "the piano-power-settings daemon did not answer"
+    }
+    xpc_connection_cancel(c)
+    return r
+  }
+
+  static func read() -> BootFlagReply { request(op: "bootflag", value: nil) }   // the daemon does the root-only byte read
+  static func write(_ req: Int) -> BootFlagReply { request(op: "bootflag-set", value: String(req)) }   // a whitelisted request
+
+  // the restart is the client's job (like piano-startup-disk): /sbin/shutdown -r now, no sudo, no sysctl
+  static func shutdownNow() -> Int32 {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/sbin/shutdown")
+    p.arguments = ["-r", "now"]
+    p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run(); p.waitUntilExit(); return p.terminationStatus }
+    catch { return -1 }
+  }
+}
+
+// One "重启到 / Restart into" choice: a boot-flag request and its bilingual title.
+struct BootChoice: Identifiable {
+  let id: Int
+  let req: Int
+  let title: String
+}
+
+// The boot flag byte decoded into what starts next, mirroring bootflag.h (v2 encode, the v1 0xA0 family still honoured as input).
+// once is a pending one-shot target or nil; def the persistent default. Android is HyperOS on this tablet.
+enum BootFlag {
+  static let macos = "macOS", android = "HyperOS", ubuntu = "Ubuntu"
+
+  static func decode(_ byte: Int) -> (ours: Bool, once: String?, def: String) {
+    if byte < 0 { return (false, nil, macos) }   // unreadable
+    let v = byte & 0xFF
+    if (v & 0xF0) == 0xE0 {   // v2 family: bits 1:0 ONCE, bits 3:2 DEFAULT (0 default macOS, 3 Windows reserved -> macOS)
+      let of = v & 3, df = (v >> 2) & 3
+      let once = of == 1 ? android : of == 2 ? macos : of == 3 ? ubuntu : nil
+      return (true, once, df == 1 ? android : df == 2 ? ubuntu : macos)
+    }
+    if (v & 0xF8) == 0xA0 && (v & 3) != 3 {   // v1 family, ours (0xA3 / 0xA7 both ONCE bits: foreign)
+      let once = (v & 1) != 0 ? android : (v & 2) != 0 ? macos : nil
+      return (true, once, (v & 4) != 0 ? android : macos)
+    }
+    if v == 0 { return (true, nil, macos) }   // the baseline: nothing pending, default macOS
+    return (false, nil, macos)                // another writer owns it
+  }
+
+  // once and default for each of the three systems, in display order; the request numbers are bootflag.h's (1..8)
+  static let choices: [BootChoice] = [
+    BootChoice(id: 0, req: 1, title: "重启到 HyperOS（一次） · Restart into HyperOS once"),
+    BootChoice(id: 1, req: 4, title: "设为默认 HyperOS · Make HyperOS the default"),
+    BootChoice(id: 2, req: 2, title: "重启到 macOS（一次） · Restart into macOS once"),
+    BootChoice(id: 3, req: 5, title: "设为默认 macOS · Make macOS the default"),
+    BootChoice(id: 4, req: 7, title: "重启到 Ubuntu（一次） · Restart into Ubuntu once"),
+    BootChoice(id: 5, req: 8, title: "设为默认 Ubuntu · Make Ubuntu the default"),
+  ]
+
+  // the Chinese hint for a refused request (the monitor's error surface); the daemon's status enum values (ps_bootflag_status)
+  static func errorText(_ status: Int) -> String {
+    switch status {
+    case 1: return "Windows（once-/default-Windows）为后续功能预留，暂未提供。"
+    case 2: return "未知的启动标志请求（应为 1..8）。"
+    case 3: return "需要在启动参数加 piano-bootflag-write=1（当前为 0，内核拒绝写入）。"
+    case 4: return "启动标志由其他写入者占用，我们改不了。"
+    case 5: return "启动标志写入失败。"
+    case 6: return "读不到启动标志（PianoDwc3 未加载或版本过旧）。"
+    default: return "启动请求未完成。"
+    }
   }
 }
 
@@ -364,6 +479,28 @@ enum MonitorSelfTest {
 
     let empty = MonitorParse.cpufreqState("")
     expect(empty.clusters.isEmpty && empty.skinMC == nil, "garbled: empty line parses to nothing")
+
+    // the OS switch's boot flag decode (bootflag.h's baseline, v2 family, the v1 family still honoured, foreign bytes)
+    expect(BootFlag.decode(0x00).ours && BootFlag.decode(0x00).once == nil && BootFlag.decode(0x00).def == BootFlag.macos,
+           "bootflag: 0x00 baseline, default macOS, nothing pending")
+    expect(BootFlag.decode(0xE1).once == BootFlag.android && BootFlag.decode(0xE1).def == BootFlag.macos,
+           "bootflag: 0xE1 once Android, default macOS")
+    expect(BootFlag.decode(0xE4).once == nil && BootFlag.decode(0xE4).def == BootFlag.android,
+           "bootflag: 0xE4 default Android, no once")
+    expect(BootFlag.decode(0xEA).once == BootFlag.macos && BootFlag.decode(0xEA).def == BootFlag.ubuntu,
+           "bootflag: 0xEA once macOS, default Ubuntu")
+    expect(BootFlag.decode(0xE3).once == BootFlag.ubuntu && BootFlag.decode(0xE3).def == BootFlag.macos,
+           "bootflag: 0xE3 once Ubuntu")
+    expect(BootFlag.decode(0xEF).once == BootFlag.ubuntu && BootFlag.decode(0xEF).def == BootFlag.macos,
+           "bootflag: 0xEF Windows default reserved -> macOS")
+    expect(BootFlag.decode(0xA5).ours && BootFlag.decode(0xA5).once == BootFlag.android && BootFlag.decode(0xA5).def == BootFlag.android,
+           "bootflag: v1 0xA5 once+default Android still honoured")
+    expect(!BootFlag.decode(0xA3).ours && !BootFlag.decode(0x55).ours && !BootFlag.decode(-1).ours,
+           "bootflag: 0xA3 / 0x55 / -1 foreign or unreadable")
+    expect(BootFlag.choices.count == 6 && BootFlag.choices.map(\.req) == [1, 4, 2, 5, 7, 8],
+           "bootflag: the six Restart-into requests are 1,4,2,5,7,8")
+    expect(BootFlag.errorText(3).contains("piano-bootflag-write=1") && BootFlag.errorText(1).contains("Windows"),
+           "bootflag: the refused hints name piano-bootflag-write and the Windows reserved note")
 
     print(fail == 0 ? "selftest pass: 0 failures" : "SELFTEST FAIL: \(fail) failures")
     return fail

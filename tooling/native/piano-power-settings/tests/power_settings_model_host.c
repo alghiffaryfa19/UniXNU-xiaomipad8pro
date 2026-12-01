@@ -97,6 +97,49 @@ int main(void)
         ps_requests_decide(0, 5) == PS_SERVE_RESET && ps_requests_decide(4, 5) == PS_SERVE_RESET &&
         ps_requests_decide(0, UINT32_MAX) == PS_SERVE_NEW && ps_requests_decide(1, UINT32_MAX) == PS_SERVE_NEW);
 
+  // the OS switch's boot flag (firmware/selector/bootflag.h, mirrored): the request parse, the whitelist, the status text, the decode
+  {
+    CHECK(ps_bootflag_parse("1") == 1 && ps_bootflag_parse("7") == 7 && ps_bootflag_parse("8") == 8 && ps_bootflag_parse("9") == 9 &&
+          ps_bootflag_parse("10") == 10 && ps_bootflag_parse(" 7 ") == 7 && ps_bootflag_parse("3\n") == 3);
+    CHECK(ps_bootflag_parse("0") == 0 && ps_bootflag_parse("") == -1 && ps_bootflag_parse("  ") == -1 && ps_bootflag_parse(NULL) == -1 &&
+          ps_bootflag_parse("x") == -1 && ps_bootflag_parse("1x") == -1 && ps_bootflag_parse("-5") == -1 && ps_bootflag_parse("1.5") == -1);
+    // the requests are bootflag.h's: 1..8 valid, 9/10 (once-/default-Windows) reserved, everything else refused
+    CHECK(PS_BF_REQ_ONCE_ANDROID == 1 && PS_BF_REQ_DEFAULT_UBUNTU == 8 && PS_BF_REQ_LAST == 10 &&
+          !strcmp(PS_BF_SYSCTL, "machdep.piano_bootflag"));
+    for (int r = 1; r <= 8; ++r) CHECK(ps_bootflag_request_check(r) == PS_BF_OK);
+    CHECK(ps_bootflag_request_check(9) == PS_BF_RESERVED && ps_bootflag_request_check(10) == PS_BF_RESERVED);
+    CHECK(ps_bootflag_request_check(0) == PS_BF_BAD_REQUEST && ps_bootflag_request_check(11) == PS_BF_BAD_REQUEST &&
+          ps_bootflag_request_check(-1) == PS_BF_BAD_REQUEST && ps_bootflag_request_check(1000000) == PS_BF_BAD_REQUEST);
+    CHECK(*ps_bootflag_status_text(PS_BF_OK) == 0);
+    for (int s = PS_BF_RESERVED; s <= PS_BF_READ_FAILED; ++s) CHECK(*ps_bootflag_status_text((enum ps_bootflag_status)s));
+    CHECK(strstr(ps_bootflag_status_text(PS_BF_RESERVED), "Windows") && strstr(ps_bootflag_status_text(PS_BF_RESERVED), "reserved") &&
+          strstr(ps_bootflag_status_text(PS_BF_WRITE_REFUSED), "piano-bootflag-write"));
+    // a boot-flag-set request the daemon refuses before it touches the sysctl
+    struct ps_request bfr;
+    CHECK(ps_request_parse("bootflag", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_BF_GET);
+    CHECK(ps_request_parse("bootflag", "junk", "junk", &bfr) == PS_REQ_OK && bfr.op == PS_OP_BF_GET);
+    CHECK(ps_request_parse("bootflag-set", NULL, "4", &bfr) == PS_REQ_OK && bfr.op == PS_OP_BF_SET && bfr.value == 4);
+    CHECK(ps_request_parse("bootflag-set", NULL, "8", &bfr) == PS_REQ_OK && bfr.value == 8);
+    CHECK(ps_request_parse("bootflag-set", NULL, "9", &bfr) == PS_REQ_OK && bfr.value == 9);   // parse ok; the daemon calls it reserved
+    CHECK(ps_request_parse("bootflag-set", NULL, "junk", &bfr) == PS_REQ_BAD_VALUE);
+    CHECK(ps_request_parse("bootflag-set", NULL, NULL, &bfr) == PS_REQ_BAD_VALUE);
+    CHECK(ps_request_parse("bootflag-set", NULL, "1x", &bfr) == PS_REQ_BAD_VALUE);
+    // the raw byte decodes into what starts next: bootflag.h's baseline, v2 family, the v1 family still honoured, and foreign bytes
+    int once, def;
+    CHECK(ps_bootflag_decode(0x00, &once, &def) == 0 && once == -1 && def == PS_BF_T_MACOS);   // baseline: nothing pending, default macOS
+    CHECK(ps_bootflag_decode(0xE1, &once, &def) == 0 && once == PS_BF_T_ANDROID && def == PS_BF_T_MACOS);   // once Android, default macOS
+    CHECK(ps_bootflag_decode(0xE4, &once, &def) == 0 && once == -1 && def == PS_BF_T_ANDROID);              // default Android, no once
+    CHECK(ps_bootflag_decode(0xEA, &once, &def) == 0 && once == PS_BF_T_MACOS && def == PS_BF_T_UBUNTU);    // once macOS, default Ubuntu
+    CHECK(ps_bootflag_decode(0xE3, &once, &def) == 0 && once == PS_BF_T_UBUNTU && def == PS_BF_T_MACOS);    // once Ubuntu, default macOS
+    CHECK(ps_bootflag_decode(0xEF, &once, &def) == 0 && once == PS_BF_T_UBUNTU && def == PS_BF_T_MACOS);    // Windows default reserved -> macOS
+    CHECK(ps_bootflag_decode(0xA1, &once, &def) == 0 && once == PS_BF_T_ANDROID && def == PS_BF_T_MACOS);   // v1 once Android
+    CHECK(ps_bootflag_decode(0xA2, &once, &def) == 0 && once == PS_BF_T_MACOS && def == PS_BF_T_MACOS);     // v1 once macOS
+    CHECK(ps_bootflag_decode(0xA4, &once, &def) == 0 && once == -1 && def == PS_BF_T_ANDROID);              // v1 default Android
+    CHECK(ps_bootflag_decode(0xA5, &once, &def) == 0 && once == PS_BF_T_ANDROID && def == PS_BF_T_ANDROID); // v1 once + default Android
+    CHECK(ps_bootflag_decode(0xA3, &once, &def) == -1 && ps_bootflag_decode(0xA7, &once, &def) == -1);      // both ONCE bits: foreign
+    CHECK(ps_bootflag_decode(0x55, &once, &def) == -1 && ps_bootflag_decode(-1, &once, &def) == -1);        // another writer / unreadable: foreign
+  }
+
   // the plist
   char dir[] = "/tmp/pps-model-XXXXXX";
   CHECK(mkdtemp(dir));

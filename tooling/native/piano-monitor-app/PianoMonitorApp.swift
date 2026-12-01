@@ -32,7 +32,7 @@ struct PianoMonitorApp: App {
   var body: some Scene {
     MenuBarExtra {
       PopoverView(model: model)
-        .onAppear { model.tick() }
+        .onAppear { model.tick(); model.refreshBootFlag() }
     } label: {
       Text(MenuLabel.text(model: model))
     }
@@ -139,6 +139,8 @@ struct PopoverView: View {
           .frame(maxHeight: 88, alignment: .top)
           .fixedSize(horizontal: false, vertical: true)
       }
+      Divider()
+      BootFlagSection(model: model)
     }
     .padding(12)
     .frame(width: 340)
@@ -203,6 +205,61 @@ struct Sparkline: View {
         if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
       }
       ctx.stroke(path, with: .color(.accentColor), style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
+    }
+  }
+}
+
+/* ---- the OS switch's "重启到 / Restart into" section ------------------------------------------------ */
+
+struct BootFlagSection: View {
+  @ObservedObject var model: MonitorModel
+  @State private var pending: BootChoice?
+  @State private var errorText: String?
+
+  private var decoded: (ours: Bool, once: String?, def: String) { BootFlag.decode(model.bootFlag) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text("重启到 / Restart into").font(.caption).bold()
+      if !model.bootDaemon {
+        Text("piano-power-settings 守护进程未运行，暂时改不了启动系统 · the daemon is not running")
+          .font(.caption2).foregroundStyle(.secondary)
+      } else if !decoded.ours {
+        Text("启动标志不可用（PianoDwc3 未加载或被其他写入者占用）· boot flag unavailable")
+          .font(.caption2).foregroundStyle(.secondary)
+      } else {
+        Text("默认 \(decoded.def)；待启动一次：\(decoded.once ?? "无")")
+          .font(.caption2).foregroundStyle(.secondary)
+      }
+      ForEach(BootFlag.choices) { c in
+        Button(c.title) { pending = c }
+          .disabled(!model.bootDaemon)   // degrade: no click-time failure when the daemon is absent
+      }
+    }
+    .alert("重新启动？ / Restart?", isPresented: Binding(
+      get: { pending != nil }, set: { if !$0 { pending = nil } })) {
+      Button("取消 / Cancel", role: .cancel) { pending = nil }
+      Button("立即重启 / Restart now") { if let c = pending { send(c) } }
+    } message: {
+      Text(pending.map { "\($0.title)\n将写入启动标志并立即重启。" } ?? "")
+    }
+    .alert("启动请求被拒绝 / The restart request was refused", isPresented: Binding(
+      get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
+      Button("好 / OK") { errorText = nil }
+    } message: {
+      Text(errorText ?? "")
+    }
+  }
+
+  // confirm -> the boot-flag request through the daemon (never a sysctl here); on success the restart is the client's job
+  private func send(_ choice: BootChoice) {
+    pending = nil
+    let r = BootFlagClient.write(choice.req)
+    if r.ok && r.bfstatus == 0 {
+      let rc = BootFlagClient.shutdownNow()   // the flag reached the byte: restart now (the client's job)
+      if rc != 0 { errorText = "启动磁盘已保存，但未能重新启动 (shutdown status \(rc))。" }
+    } else {
+      errorText = r.ok ? BootFlag.errorText(r.bfstatus) : r.error   // the exact hint, or why the daemon could not be reached
     }
   }
 }

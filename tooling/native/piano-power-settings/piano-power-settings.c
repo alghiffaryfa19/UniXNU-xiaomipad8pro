@@ -15,7 +15,11 @@
 //      owns and PianoBacklight's automatic mode (only when they differ). A missing plist means
 //      the defaults (battery sleep, power display off, key display off); a bad value falls back to that key's default, logged.
 //   2. serves the Mach service: "get" and "set" (key, value), from a peer whose euid is root or a member of admin. The plist is written
-//      here, atomically (the UI never writes it, never touches a sysctl).
+//      here, atomically (the UI never writes it, never touches a sysctl). "bootflag" reads the OS switch's byte (machdep.piano_bootflag is
+//      root-only both ways, so the pane and PianoMonitor read it here); "bootflag-set" <request> writes it: the request number is checked
+//      against the whitelist first (1..8 valid, 9/10 reserved for the Windows tile, anything else refused) and only then written as root by
+//      sysctlbyname; the PianoDwc3 kext refuses every write unless piano-bootflag-write=1 (EPERM), and the daemon maps that and the other
+//      errno/kext refusals to a ps_bootflag_status for the client. The restart itself is the client's job (shutdown -r now).
 //   3. serves the power key's display-off request: PianoPolicy bumps the property piano-policy-display-sleep-requests on its service and
 //      sends kIOMessageServicePropertyChange; on a counter above the last handled one this runs /usr/bin/pmset displaysleepnow (the root
 //      daemon of piano-policy-agent does the same for the cover) and writes machdep.piano_policy_display_sleep_served. If the display
@@ -158,6 +162,44 @@ static int sysctl_text(const char *name, char *out, size_t size)
   if (sysctlbyname(name, out, &len, NULL, 0)) return errno;
   out[len < size ? len : size - 1] = 0;
   return 0;
+}
+
+// ------------------------------------------------------------------------------------------------------------ the OS switch's boot flag
+// machdep.piano_bootflag (firmware/selector/bootflag.h): root-only to read AND write (the PianoDwc3 kext gates both with
+// kauth_cred_issuser), so the pane and the menu read it through this daemon. The kext refuses every write unless the boot argument
+// piano-bootflag-write=1 is set (EPERM), and refuses a byte another writer owns (also EPERM). The daemon is root, so it reads the byte,
+// decides whether it is ours (skip the write if it is not), and writes the whitelisted request.
+static int bootflag_read(int *byte)
+{
+  *byte = -1;
+  return sysctl_get(PS_BF_SYSCTL, byte);   // 0 or an errno (ENOENT: PianoDwc3 absent or older)
+}
+
+// The piano-bootflag-write boot argument as the kext holds it (host tests only: the file DIR/piano-bootflag-write; absent = writes refused).
+#ifdef PIANO_PS_HOST_TEST
+static int bootflag_write_allowed(void)
+{
+  int v = 0;
+  return sysctl_get("piano-bootflag-write", &v) == 0 && v == 1;
+}
+#endif
+
+// Writes a whitelisted request (the caller already checked 1..8) and maps the outcome to a ps_bootflag_status. The byte is read first: if
+// it is not ours the write is skipped (FOREIGN), so the EPERM that comes back after a byte that is ours is only the piano-bootflag-write=0
+// refusal. Host tests emulate the kext's piano-bootflag-write gate with the file DIR/piano-bootflag-write.
+static enum ps_bootflag_status bootflag_write(int req)
+{
+  int byte = -1;
+  if (bootflag_read(&byte)) return PS_BF_READ_FAILED;
+  int once, def;
+  if (ps_bootflag_decode(byte, &once, &def) != 0) return PS_BF_FOREIGN;
+#ifdef PIANO_PS_HOST_TEST
+  if (!bootflag_write_allowed()) return PS_BF_WRITE_REFUSED;
+#endif
+  const int err = sysctl_set(PS_BF_SYSCTL, req);
+  if (err == 0) return PS_BF_OK;
+  if (err == EPERM) return PS_BF_WRITE_REFUSED;
+  return PS_BF_WRITE_FAILED;
 }
 
 // ------------------------------------------------------------------------------------------------------------- PianoBacklight
@@ -674,6 +716,9 @@ static void fill_state(xpc_object_t reply)
   xpc_dictionary_set_int64(reply, "served", served);
   char status[1536];
   if (!sysctl_text(PS_SYSCTL_STATUS, status, sizeof status)) xpc_dictionary_set_string(reply, "policy", status);
+  int bootflag = -1;
+  bootflag_read(&bootflag);   // the raw byte (-1 when PianoDwc3 is absent); the UI decodes it
+  xpc_dictionary_set_int64(reply, "bootflag", bootflag);
 }
 
 static void handle(xpc_connection_t peer, xpc_object_t msg)
@@ -711,7 +756,22 @@ static void handle(xpc_connection_t peer, xpc_object_t msg)
     watch_plist();   // a plist that did not exist before is watched now
     notify_post(PS_NOTIFY_CHANGED);
   }
-  if (st == PS_REQ_OK && r.op == PS_OP_GET && !gHaveSettings) apply("get");
+  if (st == PS_REQ_OK && r.op == PS_OP_BF_SET) {   // the OS switch: the whitelist first, then the sysctl write as root
+    const enum ps_bootflag_status bs = r.value < 0 ? PS_BF_BAD_REQUEST : ps_bootflag_request_check(r.value);
+    enum ps_bootflag_status outcome = bs;
+    if (bs == PS_BF_OK) outcome = bootflag_write(r.value);
+    xpc_dictionary_set_bool(reply, "ok", outcome == PS_BF_OK);
+    xpc_dictionary_set_int64(reply, "bfstatus", outcome);
+    int byte = -1;
+    bootflag_read(&byte);   // the byte after the write (or the current one when it did not go in)
+    xpc_dictionary_set_int64(reply, "bootflag", byte);
+    if (outcome != PS_BF_OK) xpc_dictionary_set_string(reply, "error", ps_bootflag_status_text(outcome));
+    say("bootflag request %d from uid %u: %s", r.value, (unsigned)euid,
+        outcome == PS_BF_OK ? "written" : ps_bootflag_status_text(outcome));
+    xpc_connection_send_message(peer, reply);
+    return;
+  }
+  if (st == PS_REQ_OK && (r.op == PS_OP_GET || r.op == PS_OP_BF_GET) && !gHaveSettings) apply("get");
   xpc_dictionary_set_bool(reply, "ok", st == PS_REQ_OK);
   if (st != PS_REQ_OK) xpc_dictionary_set_string(reply, "error", ps_status_text(st));
   else fill_state(reply);
@@ -775,6 +835,20 @@ static int cmd_check(void)
     requests_read(&requests);
   }
   printf("display_sleep_requests=%u\ndisplay_sleep_served=%d\n", requests, e1 ? -1 : served);
+  {
+    // the OS switch's boot flag: the raw byte, what starts next, and whether the kext allows writes on this boot
+    int byte = -1, once = -1, def = PS_BF_T_MACOS;
+    const int be = bootflag_read(&byte);
+    const int ours = !be && ps_bootflag_decode(byte, &once, &def) == 0;
+    printf("bootflag=%d%s\n", be ? -1 : byte, ours ? "" : be ? " (absent)" : " (foreign)");
+    if (ours)
+      printf("bootflag_next=%s\nbootflag_default=%s\n",
+             once < 0 ? "none" : once == PS_BF_T_ANDROID ? "HyperOS" : once == PS_BF_T_MACOS ? "macOS" : "Ubuntu",
+             def == PS_BF_T_ANDROID ? "HyperOS" : def == PS_BF_T_UBUNTU ? "Ubuntu" : "macOS");
+    char arg[64];
+    if (!sysctl_text("kern.bootargs", arg, sizeof arg) && strstr(arg, "piano-bootflag-write=1"))
+      printf("bootflag_write=allowed\n");
+  }
   char status[1536];
   if (!sysctl_text(PS_SYSCTL_STATUS, status, sizeof status)) {
     const char *c = strstr(status, "choices:");

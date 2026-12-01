@@ -9,6 +9,7 @@ static int failures, checks;
 
 static NSString *gOp, *gKey, *gValue;
 static struct ps_client_result gReply;
+static int gRestarts;
 
 static int transport(NSString *op, NSString *key, NSString *value, struct ps_client_result *r)
 {
@@ -16,6 +17,8 @@ static int transport(NSString *op, NSString *key, NSString *value, struct ps_cli
   *r = gReply;
   return r->ok ? 0 : -1;
 }
+// the boot-flag byte and status the daemon's reply carries (the pane reads them through the daemon, never a sysctl)
+static void setBoot(int bootflag, long long bfstatus) { gReply.bootflag = bootflag; gReply.bfstatus = bfstatus; }
 
 static void setReply(int ok, const char *a, const char *b, const char *c, const char *error)
 {
@@ -98,6 +101,59 @@ int main(void)
     CHECK([c.statusField.stringValue containsString:@"kernel part is not available"]);
     // the Lock Screen button points at System Settings
     CHECK([c.lockScreenButton.title containsString:@"Lock Screen"]);
+
+    // the "重启到 / Restart into" section: the six boot-flag choices, disabled until the daemon answers, enabled once it does
+    CHECK(c.restartButtons.count == 6);
+    setReply(0, "", "", "", "the piano-power-settings daemon is not running");
+    setBoot(-1, 0);
+    [c refresh];
+    for (int b = 0; b < 6; ++b) CHECK(!c.restartButtons[b].enabled);   // the daemon is gone: nothing can be requested
+    CHECK([c.bootStatusField.stringValue containsString:@"unavailable"]);   // the byte is unreadable without the daemon
+    setReply(1, "sleep", "displayOff", "displayOff", "");
+    setBoot(0xE3, PS_BF_OK);   // once Ubuntu, default macOS (the byte the daemon read)
+    [c refresh];
+    for (int b = 0; b < 6; ++b) CHECK(c.restartButtons[b].enabled);   // the daemon answered: the choices are usable
+    CHECK([c.bootStatusField.stringValue containsString:@"Ubuntu"] && [c.bootStatusField.stringValue containsString:@"next boot once"]);
+    for (int b = 0; b < 6; ++b) CHECK([c.restartButtons[b].title isEqualToString:@(pane_boot_choices[b].title)]);
+    CHECK([c.restartButtons[0].title containsString:@"HyperOS"] && [c.restartButtons[2].title containsString:@"macOS"] &&
+          [c.restartButtons[4].title containsString:@"Ubuntu"]);
+    // once choices say "Restart into", the default choices say "the default" (the bilingual copy of PaneModel.h)
+    for (int b = 0; b < 6; ++b)
+      CHECK([c.restartButtons[b].title containsString:(b % 2 == 0 ? @"Restart into" : @"the default")]);
+    // a click writes the boot-flag request through the daemon (never a sysctl); on success the restart runs (the client's job)
+    c.autoConfirm = YES;
+    c.restartRunner = ^int { ++gRestarts; return 0; };
+    gRestarts = 0;
+    setReply(1, "sleep", "displayOff", "displayOff", "");
+    setBoot(0xE3, PS_BF_OK);
+    [c.restartButtons[4] performClick:nil];   // 重启到 Ubuntu（一次）= request 7
+    CHECK([gOp isEqualToString:@"bootflag-set"] && gKey == nil && [gValue isEqualToString:@"7"]);
+    CHECK(gRestarts == 1);   // the flag reached the byte, so shutdown -r now ran
+    setReply(1, "sleep", "displayOff", "displayOff", "");
+    setBoot(0xA5, PS_BF_OK);
+    [c.restartButtons[0] performClick:nil];   // 重启到 HyperOS（一次）= request 1
+    CHECK([gValue isEqualToString:@"1"] && gRestarts == 2);
+    // the kext refuses the write (piano-bootflag-write=0): the exact hint shows and nothing restarts
+    setReply(0, "", "", "", "the boot-flag write is refused");
+    setBoot(0, PS_BF_WRITE_REFUSED);
+    gRestarts = 0;
+    [c.restartButtons[1] performClick:nil];   // 设为默认 HyperOS = request 4
+    CHECK([gOp isEqualToString:@"bootflag-set"] && [gValue isEqualToString:@"4"]);
+    CHECK(gRestarts == 0);
+    CHECK([c.bootStatusField.stringValue containsString:@"piano-bootflag-write=1"]);
+    // a reserved request (the daemon's reserved note): surfaced, nothing restarts
+    setReply(0, "", "", "", "reserved");
+    setBoot(0, PS_BF_RESERVED);
+    gRestarts = 0;
+    [c.restartButtons[3] performClick:nil];   // a request whose reply the daemon marked reserved
+    CHECK([gValue isEqualToString:@"5"] && gRestarts == 0);
+    CHECK([c.bootStatusField.stringValue containsString:@"Windows"]);
+    // the daemon comes back: the choices are usable again
+    setReply(1, "sleep", "displayOff", "displayOff", "");
+    setBoot(0, PS_BF_OK);
+    [c refresh];
+    for (int b = 0; b < 6; ++b) CHECK(c.restartButtons[b].enabled);
+    CHECK([c.bootStatusField.stringValue containsString:@"nothing pending"]);
   }
   if (failures) {
     printf("pane_view_host: %d of %d checks FAILED\n", failures, checks);

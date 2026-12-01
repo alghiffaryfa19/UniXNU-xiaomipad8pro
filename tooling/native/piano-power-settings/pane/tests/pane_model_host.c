@@ -92,6 +92,44 @@ int main(void)
   CHECK(strstr(text, "3 (served 2)"));
   pane_status(&r, text, 12);   // a small buffer is cut, not overrun
   CHECK(strlen(text) == 11);
+
+  // "重启到 / Restart into": the six choices are the boot-flag requests (once and default for each of the three systems), bilingual
+  CHECK(PANE_BOOT_N == 6);
+  CHECK(pane_boot_request(0) == PS_BF_REQ_ONCE_ANDROID && pane_boot_request(1) == PS_BF_REQ_DEFAULT_ANDROID &&
+        pane_boot_request(2) == PS_BF_REQ_ONCE_MACOS && pane_boot_request(3) == PS_BF_REQ_DEFAULT_MACOS &&
+        pane_boot_request(4) == PS_BF_REQ_ONCE_UBUNTU && pane_boot_request(5) == PS_BF_REQ_DEFAULT_UBUNTU);
+  for (int c = 0; c < PANE_BOOT_N; ++c) {
+    CHECK(ps_bootflag_request_check(pane_boot_request(c)) == PS_BF_OK);   // every offered request is valid (1..8)
+    CHECK(*pane_boot_choices[c].title && (strstr(pane_boot_choices[c].title, "Restart") || strstr(pane_boot_choices[c].title, "default")));
+    CHECK(strstr(pane_boot_choices[c].title, "HyperOS") || strstr(pane_boot_choices[c].title, "macOS") ||
+          strstr(pane_boot_choices[c].title, "Ubuntu"));
+  }
+  CHECK(strstr(pane_boot_choices[0].title, "重启") && strstr(pane_boot_choices[1].title, "设为默认"));   // once, then default, in Chinese
+  CHECK(pane_boot_request(-1) == -1 && pane_boot_request(PANE_BOOT_N) == -1);
+  // the target names and the boot-flag line, decoded from the raw byte the daemon read
+  CHECK(!strcmp(pane_boot_target_name(PS_BF_T_ANDROID), "HyperOS") && !strcmp(pane_boot_target_name(PS_BF_T_UBUNTU), "Ubuntu") &&
+        !strcmp(pane_boot_target_name(PS_BF_T_MACOS), "macOS"));
+  struct ps_client_result b;
+  memset(&b, 0, sizeof b);
+  b.ok = 1;
+  b.bootflag = 0;   // the baseline: default macOS, nothing pending
+  pane_boot_status(&b, text, sizeof text);
+  CHECK(strstr(text, "macOS") && strstr(text, "无待启动") && strstr(text, "nothing pending"));
+  b.bootflag = 0xE3;   // once Ubuntu, default macOS (bootflag.h)
+  pane_boot_status(&b, text, sizeof text);
+  CHECK(strstr(text, "Ubuntu") && strstr(text, "macOS") && strstr(text, "next boot once"));
+  b.bootflag = 0xA5;   // v1 once Android + default Android, still honoured
+  pane_boot_status(&b, text, sizeof text);
+  CHECK(strstr(text, "HyperOS") && strstr(text, "next boot once"));
+  b.bootflag = -1;   // PianoDwc3 absent
+  pane_boot_status(&b, text, sizeof text);
+  CHECK(strstr(text, "不可用") && strstr(text, "unavailable") && strstr(text, "PianoDwc3"));
+  b.bootflag = 0x55;   // another writer owns the byte
+  pane_boot_status(&b, text, sizeof text);
+  CHECK(strstr(text, "unavailable") && strstr(text, "another writer"));
+  // the localized hint for a refused request: the piano-bootflag-write=0 case names the boot argument, 9/10 say Windows reserved
+  for (int s = PS_BF_RESERVED; s <= PS_BF_READ_FAILED; ++s) CHECK(*pane_boot_error((enum ps_bootflag_status)s));
+  CHECK(strstr(pane_boot_error(PS_BF_WRITE_REFUSED), "piano-bootflag-write=1") && strstr(pane_boot_error(PS_BF_RESERVED), "Windows"));
   if (failures) {
     printf("pane_model_host: %d of %d checks FAILED\n", failures, checks);
     return 1;

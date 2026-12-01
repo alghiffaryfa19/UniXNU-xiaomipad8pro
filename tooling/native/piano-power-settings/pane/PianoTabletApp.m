@@ -48,6 +48,9 @@ int main(int argc, char **argv)
       pane_status(&r, status, sizeof status);
       printf("%s\n", status);
       for (int k = 0; k < PS_NKEYS; ++k) printf("%s=%s\n", ps_key_names[k], r.value[k]);
+      char boot[400];
+      pane_boot_status(&r, boot, sizeof boot);
+      printf("bootflag=%lld\nbootflag_line=%s\n", (long long)r.bootflag, boot);
       return rc ? 1 : 0;
     }
     NSApplication *app = NSApplication.sharedApplication;

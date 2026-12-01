@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# piano-boot (Ubuntu): friendly OS names -> bootflag.sh (the v2 SDAM boot-flag codec, firmware/selector/bootflag.h).
+# Subcommands: macos|android|ubuntu (one-shot), default-macos|default-android|default-ubuntu, clear, reset, show|status;
+# anything else passes through to bootflag.sh (--dry-run, once-windows ...). The SDAM nvmem node is root-owned, so an
+# admin run is expected: sudo piano-boot ... or pkexec piano-boot ... (polkit prompts). Non-root only advises; the
+# request then fails in bootflag.sh on the node's permissions. A successful request needs a normal restart of the
+# tablet. bootflag.sh sits next to this script (byte-identical copy of tooling/switch/bootflag.sh, the source of truth).
+set -u
+
+case "$0" in
+  */*) H=${0%/*} ;;                                        # dirname without the binary: works on a bare-minimum PATH
+  *)   p=$(command -v -- "$0" 2>/dev/null) || p=""
+       case "$p" in */*) H=${p%/*} ;; *) H="" ;; esac ;;
+esac
+S=$H/bootflag.sh
+if [ ! -f "$S" ]; then
+  echo "piano-boot: no bootflag.sh next to me (expected $S)" >&2
+  exit 1
+fi
+
+map() {  # friendly name -> bootflag.sh subcommand; everything else passes through
+  case "$1" in
+    macos)               echo once-macos ;;
+    android)             echo once-android ;;
+    ubuntu)              echo once-ubuntu ;;
+    default-macos|default-android|default-ubuntu) echo "$1" ;;
+    clear)               echo once-clear ;;
+    reset)               echo reset ;;
+    status)              echo show ;;
+    *)                   echo "$1" ;;
+  esac
+}
+
+if [ "$(id -u)" != 0 ]; then
+  echo "piano-boot: the SDAM nvmem node is root-owned; run 'sudo piano-boot ...' or 'pkexec piano-boot ...'" >&2
+fi
+
+req=$(map "${1:-show}")
+[ "$#" -gt 0 ] && shift
+exec "${TEST_SH:-sh}" "$S" "$req" "$@"

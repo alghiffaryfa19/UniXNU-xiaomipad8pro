@@ -1,6 +1,6 @@
 --- a/package/UniXNUPkg/Library/UniXNULib/Boot.c	2026-11-24 06:44:55
 +++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c	2026-11-24 06:44:55
-@@ -10,6 +10,11 @@
+@@ -10,6 +10,13 @@
  #include <Guid/Fdt.h>
  #include <Protocol/UniXNULoader.h>
  
@@ -8,11 +8,13 @@
 +#define PIANO_REQ_ONCE_ANDROID_VALUE   1
 +#define PIANO_REQ_DEFAULT_ANDROID_VALUE  4
 +#define PIANO_REQ_DEFAULT_MACOS_VALUE  5
++#define PIANO_REQ_ONCE_UBUNTU_VALUE    7
++#define PIANO_REQ_DEFAULT_UBUNTU_VALUE 8
 +
  STATIC
  EFI_STATUS
  RunAction (
-@@ -28,6 +33,15 @@
+@@ -28,6 +33,21 @@
      case UniXNUActionExit:
        UniXNULog ("action: exit");
        return EFI_SUCCESS;
@@ -25,12 +27,18 @@
 +    case UniXNUActionMacosDefault:
 +      UniXNULog ("action: macos-default");
 +      return PianoBootFlagAction (PIANO_REQ_DEFAULT_MACOS_VALUE);
++    case UniXNUActionUbuntu:
++      UniXNULog ("action: ubuntu");
++      return PianoBootFlagAction (PIANO_REQ_ONCE_UBUNTU_VALUE);
++    case UniXNUActionUbuntuDefault:
++      UniXNULog ("action: ubuntu-default");
++      return PianoBootFlagAction (PIANO_REQ_DEFAULT_UBUNTU_VALUE);
      default:
        break;
    }
 --- a/package/UniXNUPkg/Library/UniXNULib/Config.c	2026-11-24 06:44:55
 +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c	2026-11-24 06:44:55
-@@ -1148,6 +1148,12 @@
+@@ -1148,6 +1148,16 @@
        Entry->Action = UniXNUActionShutdown;
      } else if (AsciiStrCmp (Action, "exit") == 0) {
        Entry->Action = UniXNUActionExit;
@@ -40,15 +48,25 @@
 +      Entry->Action = UniXNUActionAndroidDefault;
 +    } else if (AsciiStrCmp (Action, "macos-default") == 0) {
 +      Entry->Action = UniXNUActionMacosDefault;
++    } else if (AsciiStrCmp (Action, "ubuntu") == 0) {
++      Entry->Action = UniXNUActionUbuntu;
++    } else if (AsciiStrCmp (Action, "ubuntu-default") == 0) {
++      Entry->Action = UniXNUActionUbuntuDefault;
      } else if (AsciiStrCmp (Action, "tools") == 0) {
        Entry->Action = UniXNUActionTools;
      } else {
 --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h	2026-11-24 06:44:55
 +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h	2026-11-24 06:44:55
-@@ -47,6 +47,12 @@
+@@ -47,6 +47,18 @@
    VOID
    );
  
++// UniXNU-piano: PianoBootFlag.c observer read (picker decision-record freshness check)
++EFI_STATUS
++PianoBootFlagRead (
++  OUT UINT8  *Val
++  );
++
 +// UniXNU-piano: PianoBootFlag.c
 +EFI_STATUS
 +PianoBootFlagAction (
@@ -58,7 +76,7 @@
  VOID
  EFIAPI
  UniXNULog (
-@@ -203,7 +209,10 @@
+@@ -203,7 +209,12 @@
    UniXNUActionReset,
    UniXNUActionShutdown,
    UniXNUActionExit,
@@ -66,7 +84,9 @@
 +  UniXNUActionTools,
 +  UniXNUActionAndroid,          ///< UniXNU-piano: boot flag once Android, restart
 +  UniXNUActionAndroidDefault,   ///< UniXNU-piano: boot flag default Android, restart
-+  UniXNUActionMacosDefault      ///< UniXNU-piano: boot flag default macOS, restart
++  UniXNUActionMacosDefault,     ///< UniXNU-piano: boot flag default macOS, restart
++  UniXNUActionUbuntu,           ///< UniXNU-piano: boot flag once Ubuntu, restart
++  UniXNUActionUbuntuDefault     ///< UniXNU-piano: boot flag default Ubuntu, restart
  } UNIXNU_ACTION;
  
  typedef struct {
@@ -83,7 +103,7 @@
    MdePkg/MdePkg.dec
 --- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c	1970-01-01 07:30:00
 +++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c	2026-11-24 06:44:55
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,169 @@
 +/** @file
 +  UniXNU-piano (T-16 UEFI OS switch): the menu actions "android", "android-default" and "macos-default". They set piano's
 +  Android/macOS boot flag (SID 0 SDAM 0x7100 byte 0x49, PianoBootFlag.h = UniXNU-piano firmware/selector/bootflag.h, byte for byte)
@@ -230,42 +250,105 @@
 +  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 +  return EFI_SUCCESS;
 +}
++
++/**
++  Read the boot flag byte without writing (observer read): the picker uses it to check the selector
++  decision record for this boot (selector.c). No write, no reset.
++**/
++EFI_STATUS
++PianoBootFlagRead (
++  OUT UINT8  *Val
++  )
++{
++  BOOLEAN  Ee0;
++  INTN     Apid;
++
++  if (Val == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++  Apid = FindSdam (&Ee0);
++  if ((Apid < 0) || (Read8 (Apid, Val) != 0)) {
++    UniXNULog ("picker: cell 0x7149 unreadable (APID %d)", (INT32)Apid);
++    return EFI_DEVICE_ERROR;
++  }
++  return EFI_SUCCESS;
++}
 --- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h	1970-01-01 07:30:00
 +++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h	2026-11-24 06:44:55
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,237 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/*
-+ * The Android/macOS boot flag of piano's combined boot_a (T-16 UEFI OS switch). Plain C99, no library calls: the selector (before
-+ * UEFI, MMU off), the FD (UniXNULib), a kext (C++) and the host tests include it.
++ * The Android/macOS/Ubuntu boot flag of piano's combined boot_a (T-16 UEFI OS switch). Plain C99, no library calls: the selector
++ * (before UEFI, MMU off), the FD (UniXNULib), a kext (C++) and the host tests include it.
 + *
-+ * Storage: one byte, SID 0 SDAM 0x7100 (PPID 0x071) offset 0x49, next to ABL's restart reason at 0x48. The byte is a CANDIDATE
-+ * until the read-only survey shows it reads 0x00 across boots (private/host-checks/20261123-switcher/UEFI-SWITCH-DESIGN.md §2).
++ * Storage: one byte, SID 0 SDAM 0x7100 (PPID 0x071) offset 0x49, between ABL's restart reason (0x48) and the boot-guard byte
++ * (0x4A, bootguard_sdam.h). The byte was a CANDIDATE until the read-only survey showed it reads 0x00 across boots
++ * (private/host-checks/20261123-switcher/UEFI-SWITCH-DESIGN.md §2); it went live with the v13.1y12u switcher install.
 + *
-+ *   0x00              never written (the survey baseline): default macOS, no one-shot
-+ *   0xA0 | bits       ours: bit 0 ONCE_ANDROID, bit 1 ONCE_MACOS, bit 2 DEFAULT_ANDROID, bit 3 must be 0, and at most one ONCE bit
-+ *   anything else     not ours: never written by any of our writers; the selector boots macOS
++ * Encoding v2 (since impl-os-switch; v1 values keep their meaning byte for byte):
 + *
-+ * A writer only writes over 0x00 or one of our values. The selector consumes a ONCE bit (clears it, reads it back) before it jumps;
-+ * a value that is ours with no bit left is stored as 0x00, so the byte is back at its baseline whenever nothing is pending.
++ *   0x00              baseline: nothing pending, default macOS (also the stored form "default macOS, no one-shot")
++ *   0xA0 | bits       v1 family, FROZEN, still honoured as input, never written by a v2 writer:
++ *                     bit 0 once Android, bit 1 once macOS, bit 2 default Android, at most one ONCE bit;
++ *                     ours = 0xA0, 0xA1, 0xA2, 0xA4, 0xA5, 0xA6; 0xA3 and 0xA7 (both ONCE bits) stay foreign
++ *   0xE0 | bits       v2 family, what every writer now stores:
++ *                     bits 1:0 ONCE field (0 none, 1 Android, 2 macOS, 3 Ubuntu),
++ *                     bits 3:2 DEFAULT field (0 macOS, 1 Android, 2 Ubuntu, 3 Windows reserved)
++ *                     stored form: 0x00 when both fields are none/macOS, else 0xE0 | once | default << 2
++ *   anything else     foreign: never written by any of our writers; the selector boots macOS
++ *
++ * A v1 selector reading a v2 byte finds it foreign and boots macOS without writing (fail-safe); a v2 selector honours both
++ * families, so a byte written before a firmware update still works.
++ *
++ * A writer only writes over 0x00 or one of our values, then reads the byte back. The pre-UEFI selector consumes a one-shot
++ * (writes the default-only byte and reads it back) before it jumps: it is the only clearer of ONCE bits. DEFAULT bits persist
++ * until a writer changes them. Whenever nothing is pending the byte is back at 0x00.
++ *
++ * Windows: PIANO_REQ_ONCE_WINDOWS and PIANO_REQ_DEFAULT_WINDOWS are reserved for impl-picker-windows (the coming Windows tile).
++ * piano_bootflag_apply refuses both today — the DEFAULT field has the Windows code reserved but nothing consumes it yet, and a
++ * Windows one-shot has no encoding at all (the ONCE field is full) — so no dead byte can reach the tablet. The requests land
++ * together with the consumer.
++ *
++ * Boot-guard interaction: the guard counts failed pre-XNU macOS attempts in 0x4A and may halt to fastboot/shutdown; it never
++ * touches 0x49. A default-Ubuntu boot is not an XNU entry, so a broken Ubuntu install cannot trip the guard — the escape is
++ * vol-up at the next selector pass (Ubuntu's flip pair is macOS), or a writer on any OS clearing the flag.
 + */
 +#ifndef PIANO_BOOTFLAG_H
 +#define PIANO_BOOTFLAG_H
 +
 +#define PIANO_BOOTFLAG_PPID		0x071u	/* SID 0, SDAM 0x7100 */
 +#define PIANO_BOOTFLAG_OFFSET		0x49u
-+#define PIANO_BOOTFLAG_MAGIC		0xA0u
-+#define PIANO_BOOTFLAG_MAGIC_MASK	0xF8u	/* magic nibble + reserved bit 3 */
-+#define PIANO_BOOTFLAG_ONCE_ANDROID	0x01u
++#define PIANO_BOOTFLAG_MAGIC		0xA0u	/* v1 family */
++#define PIANO_BOOTFLAG_MAGIC_MASK	0xF8u	/* v1: magic nibble + reserved bit 3 */
++#define PIANO_BOOTFLAG_ONCE_ANDROID	0x01u	/* v1 bits, frozen */
 +#define PIANO_BOOTFLAG_ONCE_MACOS	0x02u
 +#define PIANO_BOOTFLAG_DEFAULT_ANDROID	0x04u
 +#define PIANO_BOOTFLAG_ONCE_MASK	0x03u
++#define PIANO_BOOTFLAG_MAGIC2		0xE0u	/* v2 family */
++#define PIANO_BOOTFLAG_MAGIC2_MASK	0xF0u
++#define PIANO_BOOTFLAG_ONCE_SHIFT	0	/* v2 bits 1:0: the ONCE field */
++#define PIANO_BOOTFLAG_DEF_SHIFT	2	/* v2 bits 3:2: the DEFAULT field */
++#define PIANO_BOOTFLAG_DEF_MASK		0x0Cu
++
++/* ONCE-field values (v2 bits 1:0). */
++#define PIANO_ONCE_F_NONE		0x0u
++#define PIANO_ONCE_F_ANDROID		0x1u
++#define PIANO_ONCE_F_MACOS		0x2u
++#define PIANO_ONCE_F_UBUNTU		0x3u
++
++/* DEFAULT-field values (v2 bits 3:2). macOS is 0 so "nothing pending" stores 0x00. */
++#define PIANO_DEF_F_MACOS		0x0u
++#define PIANO_DEF_F_ANDROID		0x1u
++#define PIANO_DEF_F_UBUNTU		0x2u
++#define PIANO_DEF_F_WINDOWS		0x3u	/* reserved for impl-picker-windows, never stored today */
 +
 +/* What starts. */
 +enum piano_target {
 +	PIANO_TARGET_STOCK = 0,		/* the stock kernel, ABL's own path (recovery, off-mode charging, no UEFI payload, guards) */
 +	PIANO_TARGET_ANDROID = 1,	/* the stock kernel because the flag or the key asked for Android */
 +	PIANO_TARGET_MACOS = 2,		/* the UEFI payload (our FD), which boots macOS from the ESP */
-+	PIANO_TARGET_FASTBOOT = 3	/* restart reason bootloader + PSCI reset: ABL fastboot */
++	PIANO_TARGET_FASTBOOT = 3,	/* restart reason bootloader + PSCI reset: ABL fastboot */
++	PIANO_TARGET_UBUNTU = 4		/* the UEFI payload, which hands the picker a Ubuntu preference (impl-os-switch) */
 +};
 +
 +/* 1 when the byte is ours (or the 0x00 baseline), 0 when another writer owns it. */
@@ -273,67 +356,80 @@
 +{
 +	if (v == 0)
 +		return 1;
-+	if ((v & PIANO_BOOTFLAG_MAGIC_MASK) != PIANO_BOOTFLAG_MAGIC)
-+		return 0;
-+	return (v & PIANO_BOOTFLAG_ONCE_MASK) != PIANO_BOOTFLAG_ONCE_MASK;
++	if ((v & PIANO_BOOTFLAG_MAGIC2_MASK) == PIANO_BOOTFLAG_MAGIC2)
++		return 1;
++	return (v & PIANO_BOOTFLAG_MAGIC_MASK) == PIANO_BOOTFLAG_MAGIC &&
++	       (v & PIANO_BOOTFLAG_ONCE_MASK) != PIANO_BOOTFLAG_ONCE_MASK;
 +}
 +
-+/* The stored form of a set of bits: 0x00 when nothing is set. */
-+static inline unsigned piano_bootflag_encode(unsigned bits)
++/* Decode a byte that is ours into its v2 fields; -1 when it is foreign. ONCE_F_NONE with DEF_F_MACOS for 0x00. */
++static inline int piano_bootflag_decode(unsigned v, unsigned *once_f, unsigned *def_f)
 +{
-+	bits &= PIANO_BOOTFLAG_ONCE_MASK | PIANO_BOOTFLAG_DEFAULT_ANDROID;
-+	return bits ? (PIANO_BOOTFLAG_MAGIC | bits) : 0u;
++	if (!piano_bootflag_ours(v))
++		return -1;
++	*once_f = v ? (v >> PIANO_BOOTFLAG_ONCE_SHIFT) & PIANO_BOOTFLAG_ONCE_MASK : PIANO_ONCE_F_NONE;
++	*def_f = (v & PIANO_BOOTFLAG_MAGIC2_MASK) == PIANO_BOOTFLAG_MAGIC2 ?
++		(v >> PIANO_BOOTFLAG_DEF_SHIFT) & 0x3u :
++		(v & PIANO_BOOTFLAG_DEFAULT_ANDROID) ? PIANO_DEF_F_ANDROID : PIANO_DEF_F_MACOS;
++	return 0;
 +}
 +
++/* The stored form of a (once, default) pair: 0x00 when nothing is pending. */
++static inline unsigned piano_bootflag_encode(unsigned once_f, unsigned def_f)
++{
++	if (once_f == PIANO_ONCE_F_NONE && def_f == PIANO_DEF_F_MACOS)
++		return 0u;
++	return PIANO_BOOTFLAG_MAGIC2 | ((once_f & 0x3u) << PIANO_BOOTFLAG_ONCE_SHIFT) |
++	       ((def_f & 0x3u) << PIANO_BOOTFLAG_DEF_SHIFT);
++}
++
++/* The v1 stored set (what a v1 writer could leave) plus the v2 family; 0xA0 is valid-but-unstored in both. */
 +static inline int piano_bootflag_default_android(unsigned v)
 +{
-+	return piano_bootflag_ours(v) && (v & PIANO_BOOTFLAG_DEFAULT_ANDROID);
++	unsigned once, def;
++	return piano_bootflag_decode(v, &once, &def) == 0 && def == PIANO_DEF_F_ANDROID;
 +}
 +
-+/* Requests of the writers (FD menu, macOS sysctl, Android module). */
++/* Requests of the writers (FD menu, macOS sysctl, Android/Ubuntu CLI). */
 +enum piano_bootflag_req {
-+	PIANO_REQ_ONCE_ANDROID = 1,	/* next boot Android (a pending ONCE_MACOS is replaced) */
++	PIANO_REQ_ONCE_ANDROID = 1,	/* next boot Android (a pending one-shot is replaced) */
 +	PIANO_REQ_ONCE_MACOS = 2,	/* next boot macOS */
 +	PIANO_REQ_ONCE_CLEAR = 3,	/* drop a pending one-shot */
 +	PIANO_REQ_DEFAULT_ANDROID = 4,	/* persistent default Android */
 +	PIANO_REQ_DEFAULT_MACOS = 5,	/* persistent default macOS (the factory state) */
-+	PIANO_REQ_RESET = 6		/* everything back to 0x00 */
++	PIANO_REQ_RESET = 6,		/* everything back to 0x00 */
++	PIANO_REQ_ONCE_UBUNTU = 7,	/* next boot Ubuntu */
++	PIANO_REQ_DEFAULT_UBUNTU = 8,	/* persistent default Ubuntu */
++	PIANO_REQ_ONCE_WINDOWS = 9,	/* reserved for impl-picker-windows: apply refuses it today */
++	PIANO_REQ_DEFAULT_WINDOWS = 10	/* reserved for impl-picker-windows: apply refuses it today */
 +};
++
++#define PIANO_REQ_LAST		PIANO_REQ_DEFAULT_WINDOWS
 +
 +/*
 + * The new byte for a request on the byte read now. Returns 0 and sets *out, or -1 when the byte is not ours (the writer must not
-+ * write) or the request is unknown. A writer then writes *out (only when it differs) and reads it back.
++ * write), the request is unknown, or the request is a reserved WINDOWS one. A writer then writes *out (only when it differs) and
++ * reads it back.
 + */
 +static inline int piano_bootflag_apply(unsigned old, int req, unsigned *out)
 +{
-+	unsigned bits;
++	unsigned once, def;
 +
-+	if (!piano_bootflag_ours(old))
++	if (piano_bootflag_decode(old, &once, &def) != 0)
 +		return -1;
-+	bits = old ? (old & (PIANO_BOOTFLAG_ONCE_MASK | PIANO_BOOTFLAG_DEFAULT_ANDROID)) : 0u;
 +	switch (req) {
-+	case PIANO_REQ_ONCE_ANDROID:
-+		bits = (bits & ~PIANO_BOOTFLAG_ONCE_MASK) | PIANO_BOOTFLAG_ONCE_ANDROID;
-+		break;
-+	case PIANO_REQ_ONCE_MACOS:
-+		bits = (bits & ~PIANO_BOOTFLAG_ONCE_MASK) | PIANO_BOOTFLAG_ONCE_MACOS;
-+		break;
-+	case PIANO_REQ_ONCE_CLEAR:
-+		bits &= ~PIANO_BOOTFLAG_ONCE_MASK;
-+		break;
-+	case PIANO_REQ_DEFAULT_ANDROID:
-+		bits |= PIANO_BOOTFLAG_DEFAULT_ANDROID;
-+		break;
-+	case PIANO_REQ_DEFAULT_MACOS:
-+		bits &= ~PIANO_BOOTFLAG_DEFAULT_ANDROID;
-+		break;
-+	case PIANO_REQ_RESET:
-+		bits = 0;
-+		break;
-+	default:
++	case PIANO_REQ_ONCE_ANDROID:	once = PIANO_ONCE_F_ANDROID; break;
++	case PIANO_REQ_ONCE_MACOS:	once = PIANO_ONCE_F_MACOS; break;
++	case PIANO_REQ_ONCE_UBUNTU:	once = PIANO_ONCE_F_UBUNTU; break;
++	case PIANO_REQ_ONCE_CLEAR:	once = PIANO_ONCE_F_NONE; break;
++	case PIANO_REQ_DEFAULT_ANDROID:	def = PIANO_DEF_F_ANDROID; break;
++	case PIANO_REQ_DEFAULT_MACOS:	def = PIANO_DEF_F_MACOS; break;
++	case PIANO_REQ_DEFAULT_UBUNTU:	def = PIANO_DEF_F_UBUNTU; break;
++	case PIANO_REQ_RESET:		once = PIANO_ONCE_F_NONE; def = PIANO_DEF_F_MACOS; break;
++	default:			/* 1..8 handled above; 9/10 (WINDOWS) and everything else refuse */
 +		return -1;
 +	}
-+	*out = piano_bootflag_encode(bits);
++	*out = piano_bootflag_encode(once, def);
 +	return 0;
 +}
 +
@@ -357,18 +453,21 @@
 +};
 +
 +/*
-+ * Order (UEFI-SWITCH-DESIGN.md §3):
++ * Order (UEFI-SWITCH-DESIGN.md §3, extended for Ubuntu in impl-os-switch):
 + *   1. guards (not EL1 / MMU on) -> stock; ABL's recovery or off-mode-charging boot -> stock; no UEFI payload -> stock.
 + *   2. vol-down -> ABL fastboot (a second road; ABL's own vol-down at power-on is before us and unchanged).
 + *   3. the flag unreadable or not ours -> macOS, nothing written.
-+ *   4. a ONCE bit picks the system, else the DEFAULT bit; vol-up -> the other system than that.
-+ *   5. a ONCE bit is consumed (written back without it); if that write fails -> macOS.
++ *   4. the ONCE field picks the system, else the DEFAULT field (reserved Windows code falls back to macOS); vol-up overrides
++ *      with the flip pair Android<->macOS, Ubuntu->macOS.
++ *   5. a one-shot is consumed (written back without it); if that write fails -> macOS.
++ * The FD's picker learns the macOS/Ubuntu choice from the selector's decision record (selector.c), not from the byte: the
++ * one-shot is already consumed when the picker runs.
 + */
 +static inline struct piano_sel_out piano_select(const struct piano_sel_in *in)
 +{
 +	struct piano_sel_out o;
-+	unsigned v = in->flag;
-+	int android;
++	unsigned v = in->flag, once, def;
++	int had_once;
 +
 +	o.target = PIANO_TARGET_MACOS;
 +	o.write_flag = 0;
@@ -382,23 +481,33 @@
 +		o.target = PIANO_TARGET_FASTBOOT;
 +		return o;
 +	}
-+	if (!in->flag_ok || !piano_bootflag_ours(v)) {
++	if (!in->flag_ok || piano_bootflag_decode(v, &once, &def) != 0) {
 +		/* fail-safe; vol-up still reaches Android */
 +		o.target = in->key_up ? PIANO_TARGET_ANDROID : PIANO_TARGET_MACOS;
 +		return o;
 +	}
-+	if (v & PIANO_BOOTFLAG_ONCE_ANDROID)
-+		android = 1;
-+	else if (v & PIANO_BOOTFLAG_ONCE_MACOS)
-+		android = 0;
-+	else
-+		android = (v & PIANO_BOOTFLAG_DEFAULT_ANDROID) != 0;
-+	if (in->key_up)
-+		android = !android;
-+	o.target = android ? PIANO_TARGET_ANDROID : PIANO_TARGET_MACOS;
-+	if (v && (v & PIANO_BOOTFLAG_ONCE_MASK)) {
++	had_once = once != PIANO_ONCE_F_NONE;
++	if (in->key_up) {
++		/* vol-up overrides with the flip pair: Android<->macOS (v1), Ubuntu->macOS; the byte's default survives */
++		unsigned eff = had_once ? once : def == PIANO_DEF_F_ANDROID ? PIANO_ONCE_F_ANDROID :
++			def == PIANO_DEF_F_UBUNTU ? PIANO_ONCE_F_UBUNTU : PIANO_ONCE_F_MACOS;
++		once = eff == PIANO_ONCE_F_ANDROID ? PIANO_ONCE_F_MACOS :
++			eff == PIANO_ONCE_F_MACOS ? PIANO_ONCE_F_ANDROID : PIANO_ONCE_F_MACOS;
++		o.target = once == PIANO_ONCE_F_ANDROID ? PIANO_TARGET_ANDROID : PIANO_TARGET_MACOS;
++	} else if (!had_once) {
++		/* no one-shot: the DEFAULT field decides; the reserved Windows code falls back to macOS */
++		switch (def) {
++		case PIANO_DEF_F_ANDROID:	o.target = PIANO_TARGET_ANDROID; break;
++		case PIANO_DEF_F_UBUNTU:	o.target = PIANO_TARGET_UBUNTU; break;
++		default:			o.target = PIANO_TARGET_MACOS; break;
++		}
++	} else {
++		o.target = once == PIANO_ONCE_F_ANDROID ? PIANO_TARGET_ANDROID :
++			once == PIANO_ONCE_F_UBUNTU ? PIANO_TARGET_UBUNTU : PIANO_TARGET_MACOS;
++	}
++	if (had_once) {
 +		o.write_flag = 1;
-+		o.new_flag = piano_bootflag_encode(v & PIANO_BOOTFLAG_DEFAULT_ANDROID);
++		o.new_flag = piano_bootflag_encode(PIANO_ONCE_F_NONE, def);
 +	}
 +	return o;
 +}

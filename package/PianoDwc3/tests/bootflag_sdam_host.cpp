@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests of package/include/PianoBootFlagSdam.h against a model of one SPMI channel pair (observer + owner) on a 256-byte SDAM:
 // the survey never stores to the owner channel and reads 0x40..0xbf; a request is refused before any store when writes are off,
-// the request is unknown, the byte is foreign, or the APID is not EE 0's; a write changes byte 0x49 only and is read back; channel
-// failures, a denied write and a lying read-back are reported; every request over all 256 bytes agrees with bootflag.h.
+// the request is unknown or out of range (0, 11, -1), reserved (the Windows 9/10, refused as badRequest whatever the byte holds),
+// the byte is foreign, or the APID is not EE 0's; a write changes byte 0x49 only and is read back; channel failures, a denied
+// write and a lying read-back are reported; the v2 Ubuntu requests, the frozen legacy 0xA0 family (decoded through the v2 fields,
+// re-encoded to the 0xE0 family) and every request over all 256 bytes agree with bootflag.h.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. bootflag_sdam_host.cpp -o /tmp/bootflag_sdam_host && /tmp/bootflag_sdam_host
 #include <cstdio>
 #include <cstring>
@@ -117,8 +119,14 @@ int main()
     CHECK(o.status == pb::Status::writeDisabled && m.ownerStores == 0, "writes off: refused, no store");
     o = req(m, 0);
     CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "request 0 refused");
-    o = req(m, 7);
-    CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "request 7 refused");
+    o = req(m, 11);
+    CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "request 11 (past PIANO_REQ_LAST) refused");
+    o = req(m, -1);
+    CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "request -1 refused");
+    o = req(m, PIANO_REQ_ONCE_WINDOWS);
+    CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "reserved once-windows refused before any read or store");
+    o = req(m, PIANO_REQ_DEFAULT_WINDOWS, true, false);
+    CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "reserved default-windows refused as badRequest with writes off");
     m.sdam[0x49] = 0x5c;
     o = req(m, PIANO_REQ_RESET);
     CHECK(o.status == pb::Status::notOurs && m.ownerStores == 0 && m.sdam[0x49] == 0x5c, "foreign byte: refused, untouched");
@@ -136,7 +144,7 @@ int main()
     Model m;
     const Model ref;
     pb::Outcome o = req(m, PIANO_REQ_ONCE_ANDROID);
-    CHECK(o.status == pb::Status::ok && o.before == 0 && o.after == 0xa1 && m.sdam[0x49] == 0xa1, "once-android: 0x00 -> 0xa1");
+    CHECK(o.status == pb::Status::ok && o.before == 0 && o.after == 0xe1 && m.sdam[0x49] == 0xe1, "once-android: 0x00 -> 0xe1 (v2 family)");
     CHECK(othersKept(m, ref), "only byte 0x49 changed");
     CHECK(m.ownerWrites == 1, "one owner-channel command (%u)", m.ownerWrites);
     Model d;
@@ -152,16 +160,67 @@ int main()
     o = req(c, PIANO_REQ_DEFAULT_ANDROID);
     CHECK(o.status == pb::Status::readBackMismatch, "a lying read-back reported");
   }
-  // every request on every byte agrees with bootflag.h
+  // v2: the Ubuntu one-shot and default, the frozen legacy family decoded through the v2 fields (the write stores the 0xE0 family),
+  // and the reserved Windows requests refused as badRequest whatever the byte holds
+  {
+    Model m;
+    const Model ref;
+    pb::Outcome o = req(m, PIANO_REQ_ONCE_UBUNTU);
+    CHECK(o.status == pb::Status::ok && o.before == 0 && o.after == 0xe3 && m.sdam[0x49] == 0xe3, "once-ubuntu: 0x00 -> 0xe3");
+    CHECK(othersKept(m, ref), "once-ubuntu: only byte 0x49 changed");
+    m.sdam[0x49] = 0xe3;
+    o = req(m, PIANO_REQ_ONCE_CLEAR);
+    CHECK(o.status == pb::Status::ok && o.before == 0xe3 && o.after == 0 && m.sdam[0x49] == 0, "once-clear of an Ubuntu one-shot: 0xe3 -> 0x00");
+    m.sdam[0x49] = 0;
+    o = req(m, PIANO_REQ_DEFAULT_UBUNTU);
+    CHECK(o.status == pb::Status::ok && o.after == 0xe8 && m.sdam[0x49] == 0xe8, "default-ubuntu: 0x00 -> 0xe8");
+    Model m2;
+    m2.sdam[0x49] = 0xe8;
+    o = req(m2, PIANO_REQ_ONCE_CLEAR);
+    CHECK(o.status == pb::Status::unchanged && m2.sdam[0x49] == 0xe8 && m2.ownerStores == 0, "once-clear keeps an Ubuntu default: unchanged");
+    m.sdam[0x49] = 0xe4;   // default Android, no one-shot
+    o = req(m, PIANO_REQ_DEFAULT_UBUNTU);
+    CHECK(o.status == pb::Status::ok && o.before == 0xe4 && o.after == 0xe8 && m.sdam[0x49] == 0xe8, "0xe4 + default-ubuntu -> 0xe8");
+    // frozen legacy 0xA0 inputs: decoded through the v2 fields, the write re-encodes to the 0xE0 family
+    m.sdam[0x49] = 0xa6;   // default Android + once macOS
+    o = req(m, PIANO_REQ_ONCE_CLEAR);
+    CHECK(o.status == pb::Status::ok && o.before == 0xa6 && o.after == 0xe4 && m.sdam[0x49] == 0xe4, "legacy 0xa6 + once-clear -> 0xe4");
+    m.sdam[0x49] = 0xa4;   // default Android
+    o = req(m, PIANO_REQ_DEFAULT_MACOS);
+    CHECK(o.status == pb::Status::ok && o.before == 0xa4 && o.after == 0 && m.sdam[0x49] == 0, "legacy 0xa4 + default-macos -> 0x00");
+    m.sdam[0x49] = 0xa1;   // once Android
+    o = req(m, PIANO_REQ_ONCE_UBUNTU);
+    CHECK(o.status == pb::Status::ok && o.before == 0xa1 && o.after == 0xe3 && m.sdam[0x49] == 0xe3, "legacy 0xa1 + once-ubuntu -> 0xe3");
+    m.sdam[0x49] = 0xa5;   // default Android + once Android
+    o = req(m, PIANO_REQ_RESET);
+    CHECK(o.status == pb::Status::ok && o.before == 0xa5 && o.after == 0 && m.sdam[0x49] == 0, "legacy 0xa5 + reset -> 0x00");
+    Model m3;
+    m3.sdam[0x49] = 0xa3;   // both ONCE bits: foreign
+    o = req(m3, PIANO_REQ_ONCE_UBUNTU);
+    CHECK(o.status == pb::Status::notOurs && m3.sdam[0x49] == 0xa3 && m3.ownerStores == 0, "legacy 0xa3 stays foreign: refused, untouched");
+    // reserved Windows requests: badRequest on an ours byte and on a foreign byte alike, never a read or a store
+    Model m4;
+    m4.sdam[0x49] = 0xe8;
+    o = req(m4, PIANO_REQ_ONCE_WINDOWS);
+    CHECK(o.status == pb::Status::badRequest && m4.sdam[0x49] == 0xe8 && m4.ownerStores == 0, "reserved once-windows on an ours byte: badRequest");
+    Model m5;
+    m5.sdam[0x49] = 0x5c;
+    o = req(m5, PIANO_REQ_DEFAULT_WINDOWS);
+    CHECK(o.status == pb::Status::badRequest && m5.sdam[0x49] == 0x5c && m5.ownerStores == 0, "reserved default-windows on a foreign byte: badRequest");
+  }
+  // every request on every byte agrees with bootflag.h (requests 1..8 apply; 9/10 are refused by piano_bootflag_apply, which the
+  // kext surfaces as badRequest without ever touching the SDAM, so a reserved request is never reported as "not ours")
   for (unsigned v = 0; v < 256; ++v)
-    for (int r = PIANO_REQ_ONCE_ANDROID; r <= PIANO_REQ_RESET; ++r) {
+    for (int r = PIANO_REQ_ONCE_ANDROID; r <= PIANO_REQ_DEFAULT_WINDOWS; ++r) {
       Model m;
       const Model ref;
       m.sdam[0x49] = uint8_t(v);
       unsigned want = 0;
+      const bool reserved = r == PIANO_REQ_ONCE_WINDOWS || r == PIANO_REQ_DEFAULT_WINDOWS;
       const int a = piano_bootflag_apply(v, r, &want);
       const pb::Outcome o = req(m, r);
-      if (a != 0) CHECK(o.status == pb::Status::notOurs && m.sdam[0x49] == v && m.ownerStores == 0, "%#x req %d refused", v, r);
+      if (reserved) CHECK(a != 0 && o.status == pb::Status::badRequest && m.sdam[0x49] == v && m.ownerStores == 0, "%#x reserved req %d refused", v, r);
+      else if (a != 0) CHECK(o.status == pb::Status::notOurs && m.sdam[0x49] == v && m.ownerStores == 0, "%#x req %d refused", v, r);
       else if (want == v) CHECK(o.status == pb::Status::unchanged && m.ownerStores == 0, "%#x req %d unchanged", v, r);
       else CHECK(o.status == pb::Status::ok && m.sdam[0x49] == want && othersKept(m, ref), "%#x req %d -> %#x", v, r, want);
     }

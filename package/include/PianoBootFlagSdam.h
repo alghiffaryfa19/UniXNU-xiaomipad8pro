@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The macOS side of piano's Android/macOS boot flag (T-16 UEFI OS switch): the read-only SDAM survey and the flag request, over
+// The macOS side of piano's Android/macOS/Ubuntu boot flag (T-16 UEFI OS switch): the read-only SDAM survey and the flag request, over
 // the SPMI arbiter v7 as EE 0. Portable: the kext glue (PianoDwc3's sysctls machdep.piano_sdam_survey / machdep.piano_bootflag) passes
 // the channel accessors; package/PianoDwc3/tests/bootflag_sdam_host.cpp drives it against an arbiter + SDAM model.
-//   flag     SID 0 SDAM 0x7100 (PPID 0x071) byte 0x49, the encoding and the requests of firmware/selector/bootflag.h (shared with the
-//            pre-UEFI selector and the FD);
+//   flag     SID 0 SDAM 0x7100 (PPID 0x071) byte 0x49, the v2 encoding and the requests of firmware/selector/bootflag.h (shared with
+//            the pre-UEFI selector and the FD): the 0xE0 family carries the ONCE field (bits 1:0: none, Android, macOS, Ubuntu) and
+//            the DEFAULT field (bits 3:2: macOS, Android, Ubuntu, Windows reserved); the frozen legacy 0xA0 family is honoured as
+//            input; a writer stores 0x00 or the 0xE0 family only;
 //   survey   bytes 0x40..0xBF of the same SDAM, observer reads only (8 bytes each), never a write;
 //   request  read the byte, piano_bootflag_apply (refused when the byte is not ours), write it through the EE-0 owner channel only
-//            when it changes, read it back. Writes need the caller's explicit permission (the boot argument piano-bootflag-write=1,
-//            default 0): without it a request is refused before any channel store.
+//            when it changes, read it back. Requests 1..8 apply; 9/10 (once-/default-Windows, reserved for the coming Windows
+//            picker) pass the range gate and piano_bootflag_apply refuses them: they are refused as badRequest before any channel
+//            store, so a reserved request never reads or writes the SDAM. Writes need the caller's explicit permission (the boot
+//            argument piano-bootflag-write=1, default 0): without it a request is refused before any channel store.
 #ifndef PIANO_BOOTFLAG_SDAM_H
 #define PIANO_BOOTFLAG_SDAM_H
 #include <stdint.h>
@@ -64,19 +68,22 @@ struct Outcome {
   uint8_t before = 0, after = 0;
 };
 
-// A request (bootflag.h piano_bootflag_req, 1..6) on the flag byte. ownerEe0: the APID's owner is EE 0 (checked by the caller from
-// the arbiter's owner table). allowWrite: the boot argument.
+// A request (bootflag.h piano_bootflag_req, 1..8; 9/10 are reserved and refused as badRequest) on the flag byte. ownerEe0: the
+// APID's owner is EE 0 (checked by the caller from the arbiter's owner table). allowWrite: the boot argument.
 template <class ObsRd, class ObsWr, class ChnRd, class ChnWr, class Delay>
 Outcome request(ObsRd &&obsRd, ObsWr &&obsWr, ChnRd &&chnRd, ChnWr &&chnWr, Delay &&delayUs, int req, bool ownerEe0, bool allowWrite)
 {
   Outcome o;
   uint8_t v = 0;
-  if (req < PIANO_REQ_ONCE_ANDROID || req > PIANO_REQ_RESET) { o.status = Status::badRequest; return o; }
+  if (req < PIANO_REQ_ONCE_ANDROID || req > PIANO_REQ_LAST) { o.status = Status::badRequest; return o; }
+  // 9/10 pass the range gate but piano_bootflag_apply refuses them (the Windows picker has not landed): surface the refusal as
+  // badRequest on an ours byte, not as "not ours" - and refuse before any read or store, as an unknown request does.
+  if (req == PIANO_REQ_ONCE_WINDOWS || req == PIANO_REQ_DEFAULT_WINDOWS) { o.status = Status::badRequest; return o; }
   if (!allowWrite) { o.status = Status::writeDisabled; return o; }
   if (pianospmi::readStable(obsRd, obsWr, delayUs, kFlagOffset, &v, 1) != pianospmi::Result::ok) return o;
   o.before = o.after = v;
   unsigned nv = 0;
-  if (piano_bootflag_apply(v, req, &nv) != 0) { o.status = Status::notOurs; return o; }
+  if (piano_bootflag_apply(v, req, &nv) != 0) { o.status = Status::notOurs; return o; }  // 1..8: the byte is not ours
   if (nv == v) { o.status = Status::unchanged; return o; }
   if (!ownerEe0) { o.status = Status::notOwner; return o; }
   const uint8_t w = uint8_t(nv);

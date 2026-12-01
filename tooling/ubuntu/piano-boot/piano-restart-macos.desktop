@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Restart into macOS
+Name[zh_CN]=重启进入 macOS
+GenericName=Piano boot flag
+GenericName[zh_CN]=Piano 启动标志
+Comment=Request a one-shot macOS boot; restart the tablet normally afterwards
+Comment[zh_CN]=请求下次一次性启动 macOS；随后正常重启平板
+Exec=pkexec /usr/local/bin/piano-boot once-macos
+Terminal=false
+Icon=system-reboot
+Categories=System;Settings;
+StartupNotify=false

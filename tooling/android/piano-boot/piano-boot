@@ -1,0 +1,54 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# piano-boot (Android): friendly OS names -> bootflag.sh (the v2 SDAM boot-flag codec, firmware/selector/bootflag.h).
+# Subcommands: macos|android|ubuntu (one-shot), default-macos|default-android|default-ubuntu, clear, reset, show|status;
+# anything else passes through to bootflag.sh (--dry-run, once-windows ...). Root is needed for the SDAM nvmem node:
+# non-root re-execs through `su -c`; with no su it errors with a hint. A successful request needs `su -c reboot`.
+# bootflag.sh sits next to this script (a byte-identical copy of tooling/switch/bootflag.sh; that original is the
+# source of truth the repo's tests exercise).
+set -u
+
+case "$0" in
+  */*) H=${0%/*} ;;                                        # dirname without the binary: works on a bare-minimum PATH
+  *)   p=$(command -v -- "$0" 2>/dev/null) || p=""
+       case "$p" in */*) H=${p%/*} ;; *) H="" ;; esac ;;
+esac
+S=$H/bootflag.sh
+if [ ! -f "$S" ]; then
+  echo "piano-boot: no bootflag.sh next to me (expected $S)" >&2
+  exit 1
+fi
+
+map() {  # friendly name -> bootflag.sh subcommand; everything else passes through
+  case "$1" in
+    macos)               echo once-macos ;;
+    android)             echo once-android ;;
+    ubuntu)              echo once-ubuntu ;;
+    default-macos|default-android|default-ubuntu) echo "$1" ;;
+    clear)               echo once-clear ;;
+    reset)               echo reset ;;
+    status)              echo show ;;
+    *)                   echo "$1" ;;
+  esac
+}
+
+if [ "$(id -u)" != 0 ]; then
+  su_path=$(command -v su 2>/dev/null) || su_path=""
+  if [ -n "$su_path" ]; then
+    # Re-exec as root. Quote every operand ('..', embedded ' escaped) and forward the bootflag env into the su command.
+    q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+    cmd=$(q "${TEST_SH:-sh}")
+    cmd="$cmd $(q "$0")"
+    for a in "$@"; do cmd="$cmd $(q "$a")"; done
+    envs=""
+    [ -n "${PIANO_BOOTFLAG_NVMEM:-}" ]     && envs="$envs PIANO_BOOTFLAG_NVMEM=$(q "$PIANO_BOOTFLAG_NVMEM")"
+    [ -n "${PIANO_BOOTFLAG_BACKEND:-}" ]   && envs="$envs PIANO_BOOTFLAG_BACKEND=$(q "$PIANO_BOOTFLAG_BACKEND")"
+    exec su -c "$envs $cmd"
+  fi
+  echo "piano-boot: the SDAM nvmem node is root-only and no su was found; run 'su -c piano-boot ...' (Magisk root) or install the Magisk module" >&2
+  exit 1
+fi
+
+req=$(map "${1:-show}")
+[ "$#" -gt 0 ] && shift
+exec "${TEST_SH:-sh}" "$S" "$req" "$@"

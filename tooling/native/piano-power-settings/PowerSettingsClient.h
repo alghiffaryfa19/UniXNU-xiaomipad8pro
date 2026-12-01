@@ -26,6 +26,8 @@ struct ps_client_result {
   uint64_t requests;                  // display-off requests PianoPolicy made
   int64_t served;                     // and the daemon's served count (-1: no sysctl)
   char policy[1536];                  // machdep.piano_policy
+  int64_t bootflag;                   // machdep.piano_bootflag raw byte (-1 when unreadable), or the byte after a successful write
+  int64_t bfstatus;                   // a ps_bootflag_status for a boot-flag-set reply (0 = PS_BF_OK; also for a read)
 };
 
 static inline int ps_client_call(const char *service, const char *op, const char *key, const char *value, struct ps_client_result *r)
@@ -57,12 +59,24 @@ static inline int ps_client_call(const char *service, const char *op, const char
     r->served = xpc_dictionary_get_int64(a, "served");
     const char *p = xpc_dictionary_get_string(a, "policy");
     snprintf(r->policy, sizeof r->policy, "%s", p ? p : "");
+    r->bootflag = xpc_dictionary_get_value(a, "bootflag") ? xpc_dictionary_get_int64(a, "bootflag") : -1;
+    r->bfstatus = xpc_dictionary_get_int64(a, "bfstatus");
   }
   PS_XPC_RELEASE(a);
   PS_XPC_RELEASE(m);
   xpc_connection_cancel(c);
   PS_XPC_RELEASE(c);
   return r->ok ? 0 : -1;
+}
+
+// The OS switch's boot flag through the daemon (firmware/selector/bootflag.h): REQ < 0 reads the raw byte; a REQ (1..8) writes the request
+// and reports the kext's status in r->bfstatus and the byte after the write in r->bootflag. The restart is the caller's job (shutdown -r now).
+static inline int ps_bootflag_call(const char *service, int req, struct ps_client_result *r)
+{
+  if (req < 0) return ps_client_call(service ? service : PS_SERVICE, "bootflag", NULL, NULL, r);
+  char v[16];
+  snprintf(v, sizeof v, "%d", req);
+  return ps_client_call(service ? service : PS_SERVICE, "bootflag-set", NULL, v, r);
 }
 
 #endif

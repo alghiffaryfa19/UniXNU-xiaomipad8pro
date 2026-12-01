@@ -5,7 +5,7 @@
 #                                      UniXNU's edk2 feed is the same commit)
 #   Mu-Silicium-piano/Binaries/        Device-Binaries a1501e0c, sparse: dodge/MdeModulePkg + the dodge QcomPkg references
 #   piano-uefi-UniXNU-piano/           worktree of piano-uefi 31545f9 (branch unixnu) + firmware/patches/*.patch
-#   UniXNU/                            + firmware/patches/unixnu/*.patch (the UniXNUPkg the FD builds)
+#   UniXNU/                            + firmware/patches/unixnu/*.patch and the neutral picker sources
 #   links: Platforms/Xiaomi/pianoPkg, Resources/Configs/piano.toml, Binaries/piano, Resources/MuPatches/piano-mu-basecore.patch
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
@@ -56,11 +56,47 @@ if [ ! -d "$P" ]; then
   git -C "$R/piano-uefi" worktree add -q --detach "$P" "$commit"
   for p in "$D"/firmware/patches/*.patch; do git -C "$P" apply "$p"; done
 fi
-for p in "$D"/firmware/patches/*.patch; do git -C "$P" apply --reverse --check "$p" 2>/dev/null || git -C "$P" apply "$p"; done
+apply_series() {
+  local repo=$1; shift
+  local patches=("$@")
+  local i applied=0
+  for ((i=${#patches[@]}-1; i>=0; i--)); do
+    if git -C "$repo" apply --reverse --check "${patches[$i]}" 2>/dev/null; then
+      applied=$((i + 1))
+      break
+    fi
+  done
+  for ((i=0; i<applied; i++)); do
+    if ! git -C "$repo" apply --reverse --check "${patches[$i]}" 2>/dev/null &&
+       git -C "$repo" apply --check "${patches[$i]}" 2>/dev/null; then
+      git -C "$repo" apply "${patches[$i]}"
+    fi
+  done
+  for ((i=applied; i<${#patches[@]}; i++)); do
+    git -C "$repo" apply --reverse --check "${patches[$i]}" 2>/dev/null ||
+      git -C "$repo" apply "${patches[$i]}"
+  done
+}
+apply_series "$P" "$D"/firmware/patches/*.patch
 # Mu-Silicium deltas (SEC keeps the boot loader's x0 = DT in the entry-argument HOB UniXNURamDiskDxe reads).
-for p in "$D"/firmware/patches/mu-silicium/*.patch; do git -C "$M" apply --reverse --check "$p" 2>/dev/null || git -C "$M" apply "$p"; done
+apply_series "$M" "$D"/firmware/patches/mu-silicium/*.patch
 # UniXNU core deltas (UniXNULib: a boot image's RAM payload wins over a FAT ESP on UFS; docs/persistent-boot.md).
-for p in "$D"/firmware/patches/unixnu/*.patch; do git -C "$R/UniXNU" apply --reverse --check "$p" 2>/dev/null || git -C "$R/UniXNU" apply "$p"; done
+apply_series "$R/UniXNU" "$D"/firmware/patches/unixnu/*.patch
+picker=$R/UniXNU/package/UniXNUPkg/Library/UniXNULib/PianoPicker
+for lib in "${picker%/PianoPicker}" "$P/uefi/pianoPkg/Library/DeviceBootManagerLib"; do
+  cp "$D/firmware/selector/halt_site.h" "$D/firmware/bootmenu/piano_fw_halt.h" "$lib/"
+done
+mkdir -p "$picker"
+for source in apple_picker.c apple_picker.h picker_font.h picker_sprites.h \
+              uefi_picker_disk_detect.c uefi_picker_disk_detect.h \
+              uefi_picker_glue.c uefi_picker_glue.h pogo_uefi_kb.c pogo_uefi_kb.h \
+              pogo_sm8750_backend.c pogo_sm8750_backend.h \
+              pogo_uefi_platform.c pogo_uefi_platform.h \
+              piano_tools_logic.c piano_tools_logic.h \
+              uefi_picker_record.c uefi_picker_record.h; do
+  cmp -s "$D/firmware/bootmenu/$source" "$picker/$source" ||
+    cp "$D/firmware/bootmenu/$source" "$picker/$source"
+done
 mkdir -p "$M/Resources/MuPatches"
 ln -sfn "$P/uefi/pianoPkg" "$M/Platforms/Xiaomi/pianoPkg"
 ln -sfn "$P/uefi/piano.toml" "$M/Resources/Configs/piano.toml"
