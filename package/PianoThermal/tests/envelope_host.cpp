@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of Envelope.h (the hardware safety envelope, owner 2026-11-29 13:3x): the skin curve's rungs and hysteresis, the
 // comparison with the stock daily scene at 37-44 C, the battery guard, and a model of cpuTick's full-table branch (Governor, the
 // 95 C limit, the launch pin, the performance floor) that checks every poll: never above the junction limit, never above the skin

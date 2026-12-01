@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Following the panel's display power without polling (docs/policy.md 5.6, docs/power.md "Idle wakeups by driver"):
 // NativeGopDisplay publishes "piano-display-power" (boolean) on every power change call and messages
 // kIOMessageServicePropertyChange (argument: the property's name) on each change; its "piano-display-power-messages" = true says so

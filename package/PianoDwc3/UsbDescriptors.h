@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The descriptors of the piano debug gadget: a composite device (IAD) with kPorts CDC-ACM functions and, with
 // piano-usb-net=1, a CDC-NCM network function after them; USB 2.0 high/full speed. Port 0 is the kernel console and monitor,
 // port 1 the user pipe (/dev/pianousb). Layout from the USB 2.0 spec (chapter 9), the USB IAD ECN, CDC 1.2 / PSTN 1.2 (ACM),

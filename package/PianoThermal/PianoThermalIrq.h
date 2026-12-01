@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal's uplow-interrupt hook (PianoThermalIrq.cpp, piano-thermal-irq=1): the calls PianoThermal.cpp makes. Every call is
 // today's behaviour unchanged while piano-thermal-irq is 0 (the default). docs/drivers/thermal.md section 13.
 #ifndef PIANO_THERMAL_IRQ_HOOK_H

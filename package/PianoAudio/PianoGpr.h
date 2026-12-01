@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The audio DSP's packet router (GPR) on the GLINK channel "adsp_apps": every packet starts with a 24-byte header (version and header
  * size in words, total size, destination and source domain, source and destination port, token, opcode) followed by the payload. This
  * is the codec and the first exchange an audio client makes: asking the DSP's audio framework manager (APM) whether the framework is

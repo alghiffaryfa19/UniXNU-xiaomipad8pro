@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano-dark-idle (2026-11-29): one display-off mode every driver follows, the portable part (host test include/tests/
 // dark_idle_host.cpp). The kernel side, the helper a driver uses, is pianopower::DarkIdle in PianoPowerContract.h; the owner (the
 // mask, the sysctls, the pre-lit wait) is NativeGopDisplay. docs/power.md "Dark idle" is the design; the private analysis is

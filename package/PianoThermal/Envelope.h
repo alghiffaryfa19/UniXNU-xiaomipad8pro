@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal: the hardware safety envelope (owner 2026-11-29 13:3x: macOS draws more power than Android, so performance may be
 // released beyond Android's comfort limits as long as the hardware temperatures stay safe). Portable; host-tested by
 // tests/envelope_host.cpp. Three limits, each one only ever lowering a ceiling:

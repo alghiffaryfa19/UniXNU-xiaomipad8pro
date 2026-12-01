@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of GopLateBoost.h: the late-frame boost rule of NativeGopDisplay (native-gop-display-late-boost).
 #include <cstdint>
 #include <cstdio>

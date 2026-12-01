@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of package/common/PianoIrq.h's facts and state machines: the TLMM INTR_CFG encoding (against the words PianoTouch
 // and PianoKeyboard wrote before it existed), the reserved GPIOs, the PDC map, Backoff, StormGuard, MissGuard and WakeStats.
 #include "../PianoIrq.h"

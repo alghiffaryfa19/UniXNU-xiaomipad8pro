@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The panel backlight of piano: two Kinetic KTZ8866 ICs, the same brightness on both. Portable (no kernel headers): built into the
 // kext (PianoBacklight.cpp, which brings the buses, the clock and the log) and into tests/backlight_host.cpp (a register model).
 //

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The GPU boost request, sender side (input kexts): PianoA830's "piano-gpu-boost" platform function (GPU-DAILY.md, boost342).
 //   callPlatformFunction("piano-gpu-boost", false, (void *)(uintptr_t)mhzOrLevel, (void *)(uintptr_t)holdMs, nullptr, nullptr)
 //   param1: 0 = PianoA830's input boost (its touch-boost level, 525 MHz, under every ceiling), 1..16 = a GMU level, else MHz;

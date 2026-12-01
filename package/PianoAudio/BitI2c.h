@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // package/PianoKeyboard/BitI2c.h of this repository (UPSTREAM has its sha256), with the namespace and the include guard changed and
 // this line added: PianoKeyboard is not modified, so level 5 carries its own copy for the amplifiers' bus (as PianoBacklight does).
 // I2C master in software on two TLMM pins, open drain: a line is driven low or released to its pull-up, never driven high. The WN8030

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Frame info for CoreAnimation's heartbeat (native-gop-display-frame-info=1|2, default 0: off; docs/drivers/native-gop-display.md).
 //
 // Decoded on 27.3 (QuartzCore 1223.20.4): WindowServer's heartbeat on this display is two CADisplayTimers (IOMFBServer's timer

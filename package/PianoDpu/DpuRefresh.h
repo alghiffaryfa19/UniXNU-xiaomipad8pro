@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu B1c: 120 <-> 60 Hz by the vertical front porch alone (docs/drivers/dpu.md §4.3), portable (tests/dpu_refresh_host.cpp).
 //
 // The panel's 120 Hz mode has 2310 lines; its 60 Hz mode is the same line with VFP + 2310 (4620 lines): no DCS command (the panel's

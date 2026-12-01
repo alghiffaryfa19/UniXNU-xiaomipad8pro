@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Host tests of the run-time firmware loader (package/include/PianoFirmware.h, package/common/PianoFirmware*.c) and its tools
 (tooling/persist/firmware.py), end to end on synthetic files:
 

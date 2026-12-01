@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # install-piano-rotated.sh [DIR]: on the tablet, as root (the USB root shell, or the Data seed's boot job through
 # tooling/k27/stage-soft-metal.py --boot-run). Puts the agent from DIR (default /private/var/piano/rotated, where stage-soft-metal.py

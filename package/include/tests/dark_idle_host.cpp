@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoDarkIdle.h (piano-dark-idle): the slot phases (enter, abort, recall, leave), the owner's dark / pre-lit / mask
 // transitions, the pre-lit ordering on a model of the display-on call (every waited slot lit before the backlight, the GPU's DDR vote up
 // before PianoDpu's up-switch, PianoDpu back before the backlight), the entering race under threads, the state line, the drivers'

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "AudioSafety.h"
 
 #define DC_POLE 32604   /* 0.995 in Q15 */

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Synopsys DWC_usb3x device-mode register facts used by PianoDwc3 (offsets from the core base, usb@a600000 on piano).
 // Facts from the controller's programming model as mainline Linux drivers/usb/dwc3/core.h and gadget.h describe it, and as
 // Project-SunUEFI's piano DWC3 driver (BSD-2-Clause-Patent) checked them on this tablet (docs/drivers/usb-device-debug.md).

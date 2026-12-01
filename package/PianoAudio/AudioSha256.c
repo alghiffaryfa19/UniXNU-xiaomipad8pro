@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "AudioSha256.h"
 
 static const uint32_t K[64] = {

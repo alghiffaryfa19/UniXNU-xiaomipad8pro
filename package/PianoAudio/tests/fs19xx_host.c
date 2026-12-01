@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the FS19xx core (Fs19xx.c) against a register model of piano's four amplifiers on one bus:
 //   - probe: the late first answer after a cold reset, an absent amplifier, a foreign device;
 //   - the preset container: a synthetic fs19xx.fsm (made-up register data, the documented structure: no vendor data in this file),

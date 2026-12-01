@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoIR's shared user-client contract (C-clean: the kext and tooling/native/piano-ir include the same file). ONE method:
 // selector 0 transmits one IR waveform. The in list is a durations script: microseconds, alternating pulse/space, the first
 // entry a pulse and the last entry a pulse (odd count); carrierHz 0 means the default 38 kHz, dutyPct 0 the default 40 %.

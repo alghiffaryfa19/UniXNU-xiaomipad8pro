@@ -1,4 +1,4 @@
-PianoDpu is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Level 1: a read-only survey; level 2 (B1b): the zero-copy
+PianoDpu is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). Level 1: a read-only survey; level 2 (B1b): the zero-copy
 flips (DpuSmmu.h, DpuFlip.h, DpuFlip.cpp, PianoDpuFlipClient.h, tests/dpu_flip_host.cpp; provenance in the B1b paragraph at the end);
 the opt-in writing slices B1c (refresh), B1d (Night Light), B1e (panel sleep) (DpuSlices.h/.cpp, DpuRefresh.h, DpuPcc.h, DpuPanel.h,
 tests/dpu_model.h and dpu_{refresh,pcc,panel}_host.cpp; their facts below). What it takes from other work, and from where:

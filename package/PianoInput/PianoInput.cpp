@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoInput: native input for macOS 27 on piano (SM8750) as HID devices. First source: the three physical keys (power, vol-,
 // vol+), read from the PMICs over SPMI (Buttons.h, SpmiObserver.h) and published as a Consumer Control (HidReports.h) that
 // IOHIDFamily's IOHIDEventDriver turns into Power / Volume Increment / Volume Decrement key events. The touch screen (NT36532E

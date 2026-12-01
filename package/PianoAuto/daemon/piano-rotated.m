@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // piano-rotated: automatic display rotation on native macOS for piano (docs/drivers/sensors.md section 5a). A launchd agent
 // (com.unixnu.piano-rotated.plist: the login window's session and each user's, so it acts at the login window too) that

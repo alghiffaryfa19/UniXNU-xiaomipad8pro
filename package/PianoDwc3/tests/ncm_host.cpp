@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of the network function's portable parts: NTB16 encode (Ncm.h NtbWriter) and decode (parseNtb16) against this file's
 // own reading of CDC NCM 1.0 section 3 (an independent encoder that puts the NDP first, a strict decoder), round trips, malformed
 // blocks; the NTB parameters; the frame queue; the TX FIFO plan with piano's measured core (T1 probe) and its failure cases.

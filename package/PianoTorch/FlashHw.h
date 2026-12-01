@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The facts PianoTorch uses: piano's rear torch is the PM8550 flash LED module, its two factory-wired channels driven together
 // (docs/drivers/torch.md section 2). Portable: no I/O, no store; host-tested by tests/torch_host.cpp.
 //

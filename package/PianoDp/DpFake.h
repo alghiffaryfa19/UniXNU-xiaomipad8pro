@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDp D6: the macOS-side probe of an external display, with no DP code and no hardware. NativeGopDisplay publishes a second
 // IOMobileFramebuffer instance on its own AppleParavirtGPU nub (DisplayPortCount 2), backed by a RAM surface instead of the panel's
 // boot framebuffer, that starts disconnected and is hot-plugged on a timer: does WindowServer extend the desktop onto it?

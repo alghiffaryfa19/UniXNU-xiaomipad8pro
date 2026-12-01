@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The kernel-wide secure-call lock: one owner of the secure world's yielding SiP calls (SCM over SMC) at a time, across every native
 // kext that makes them (PianoA830: GPU_INIT_REGS, the SMMU aperture, PAS 13 for the ZAP shader, SET_REMOTE_STATE; PianoPower: PAS 36
 // and 1 for the DSP, PAS shutdown; PianoVideo from its level 3: PAS 9 and MP_VIDEO_VAR). docs/scm-lock.md is the reference. Include

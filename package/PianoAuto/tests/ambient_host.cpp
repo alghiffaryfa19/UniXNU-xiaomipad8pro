@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // c++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -I.. -I../../PianoSensors -I../../include -I../../PianoBacklight ambient_host.cpp ../AutoStream.c ../AutoLight.c ../../PianoSensors/SensorsPolicy.c ../../PianoSensors/SensorsOrient.c ../../PianoSensors/SensorsFixed.c -o /tmp/piano-ambient-host && /tmp/piano-ambient-host
 // Host tests of AmbientBacklight.h (PianoBacklight's automatic mode, docs/drivers/sensors.md section 5a), synthetic inputs only:

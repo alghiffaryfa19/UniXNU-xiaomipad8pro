@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // package/PianoKeyboard/BitI2c.h of this repository (UPSTREAM has its sha256) with the namespace, the include guard and this comment
 // changed, the code unchanged: PianoKeyboard is not modified, so PianoCamera carries its own copy (as PianoBacklight and PianoAudio
 // do), for the front sensor's bus (gpio4/gpio5) and the rear sensor's when piano-camera-rear-bus=1 (gpio115/gpio116).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoUsbHost level 5 (docs/drivers/usb-host.md section 8, H5): the DWC3 switched to host mode and our own minimal xHCI probe on
 // it: halt, HCRST, a command ring and one event ring, a No-Op command that must complete with the right TRB pointer, the root
 // ports' power and connection state, an optional USB 2 port reset; and the way back to device mode. Portable (host tests in

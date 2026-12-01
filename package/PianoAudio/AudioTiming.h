@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* IOAudio2's `io buffer frame size` is the HAL ring modulus. It is
  * independent of both the selected HAL callback size and our kernel batching.
  * Keep the published geometry fixed across StartIO and control notifications;

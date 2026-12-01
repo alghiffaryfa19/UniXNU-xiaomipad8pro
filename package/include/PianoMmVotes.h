@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The multimedia votes several drivers share on apps DRV-2: the rails MXC ("mxc.lvl") and MMCX ("mmcx.lvl") and the multimedia
 // NoC's BCM MM1 ("MM1"). One RPMh vote per resource per DRV: a DRV-2 vote replaces that DRV's earlier one, so two drivers voting the
 // same resource from DRV-2 overwrite each other, and one's release would drop the other's need. This helper reference-counts them:

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* PianoAudio's levels 4-7 (docs/drivers/audio.md section 8) as one state machine over the pieces below it, run after level 2's DSP
  * link reached "APM ready" (or, without the DSP, level 5 alone):
  *   4  the LPASS clocks through the DSP's resource manager (PRM): the TDM bit clock requested and released; the VA macro's two votes

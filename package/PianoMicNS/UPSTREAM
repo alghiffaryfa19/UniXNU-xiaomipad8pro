@@ -1,4 +1,4 @@
-PianoMicNS ("Mic (noise reduced)") is code for UniXNU-piano (BSD-2-Clause-Patent, ../PianoAudio/LICENSE) but for two parts:
+PianoMicNS ("Mic (noise reduced)") is code for UniXNU-piano (GPL-2.0-or-later, ../PianoAudio/LICENSE) but for two parts:
 
 UniXNU-sheng (unixnu-research/UniXNU-sheng, main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af), BSD-2-Clause-Patent (owner decision
 2026-11-17 [COPY0123]: UniXNU repository code may be copied with its licence header and a NOTICE entry):

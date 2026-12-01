@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Host tests of the microphone tap's ABI (AudioTap.h), shared by the kext (writer) and the "Mic (noise reduced)" plug-in (reader):
 // the header's offsets, the ring's wrap, a reader that keeps up, a reader that was lapped (refused), a reader whose copy the writer

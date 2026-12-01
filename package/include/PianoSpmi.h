@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The SPMI transaction lock and the arbiter's channel primitives every native kext uses: one transaction at a time on piano's SPMI
 // PMIC arbiter (v7, DT spmi@c400000, EE 0, the application processor) across PianoPower (gauges' charger reads, the complex watch,
 // the charger writes, the RTC), PianoThermal (the ADC's conversions), PianoWifi, PianoBluetooth, PianoCamera, PianoDwc3 (the eUSB2

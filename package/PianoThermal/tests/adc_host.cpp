@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of PianoThermal's B6 parts (docs/drivers/thermal.md section 12):
 //   - Ntc.h: the Steinhart-Hart coefficients derived again from the part's three parameters, the fixed-point ln, the integer curve
 //     against the same formula in double, sign, monotony, the defining points, the code -> resistance step;

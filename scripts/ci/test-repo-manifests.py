@@ -24,7 +24,7 @@ SKIP_FILE = 'scripts/ci/self-tests.skip'
 
 # The Ethernet companion builds from the same package as PianoWifi.
 SOURCE_PACKAGES = {'PianoWifiEthernet': 'PianoWifi'}
-# These two packages use UPSTREAM for their BSD license declaration.
+# These two packages use UPSTREAM for their GPL-2.0-or-later license declaration.
 LICENSE_IN_UPSTREAM = {'ARMPlatformStandIn', 'PianoNullEthernet'}
 SHA = re.compile(r'[0-9a-f]{40}')
 # The lock's remote sources use public GitHub HTTPS URLs without credentials.
@@ -261,7 +261,7 @@ def validate_kext_build(root, names):
         if not upstream.strip():
             raise ValueError(f'{package}/UPSTREAM: expected source provenance')
         if package.name in LICENSE_IN_UPSTREAM:
-            if 'BSD-2-Clause-Patent' not in upstream:
+            if 'GPL-2.0-or-later' not in upstream:
                 raise ValueError(f'{package}/UPSTREAM: expected the license declaration')
         elif not (root / package / 'LICENSE').is_file():
             raise ValueError(f'{package}/LICENSE: missing package license')

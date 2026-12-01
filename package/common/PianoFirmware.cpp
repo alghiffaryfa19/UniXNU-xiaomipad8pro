@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The kernel side of <PianoFirmware.h>: the three sources (built in, the boot's addon, the ESP through NativeUfs) over the portable
 // PianoFirmwareCore.c / PianoFirmwareZlib.c. Compiled into each kext that uses it (with one FatVolume.c), so no kext depends on
 // another for it; the only imports are NativeUfs's partition reader (the kext links after NativeUfs, as every user of the ESP does)

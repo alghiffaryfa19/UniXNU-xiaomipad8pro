@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Replay HAL's independently cached modulo-write contract against the device
  * reader, including the former small-prefix failure and both batching modes. */
 #include <stdint.h>

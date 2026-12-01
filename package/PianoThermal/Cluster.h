@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal: a CPU cluster's temperature against its trips (the Governor's thermal input), and the "near a trip" test that makes
 // the poll fast. Portable; host-tested by tests/thermal_host.cpp.
 //

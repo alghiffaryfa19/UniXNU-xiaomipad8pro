@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Startup policy and serialized M2/M3/M4/M5 transactions on the timed DPU model.
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dpu_slice_interactions_host.cpp -o /tmp/dpu_slice_interactions_host && /tmp/dpu_slice_interactions_host
 #include "DpuClockRead.h"

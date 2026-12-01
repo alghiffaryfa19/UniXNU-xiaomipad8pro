@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../../PianoDpu gop_vbl_nightshift_stress_host.cpp -o /tmp/gop_vbl_nightshift_stress_host && /tmp/gop_vbl_nightshift_stress_host
 //
 // Drive the work loop with a virtual clock. Threads rendezvous at the panel

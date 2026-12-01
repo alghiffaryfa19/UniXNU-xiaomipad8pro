@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // CDC-NCM for the piano network function (PianoDwc3, piano-usb-net=1): NTB16 framing of the bulk transfers, the NTB parameters
 // the host reads, the class request and notification codes, and the frame queue between the USB thread and the network side.
 // From the USB CDC NCM 1.0 specification (public): section 3 (NTH16, NDP16, datagram alignment), 6.2 (requests), 6.3

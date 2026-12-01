@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // NativeSoftGpu: the registry accelerator for macOS 27's Metal discovery on a board without a GPU driver. It only advertises a Metal
 // plugin (MetalPluginName NativeSoftMetal, package/NativeSoftMetal): no hardware, no user client, no memory.
 //

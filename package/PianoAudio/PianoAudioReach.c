@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* UniXNU-sheng package/ShengAudioReach.c (UPSTREAM): the writer, graph_open, the graph, memory, buffer and PRM commands and ar_parse
  * as there; piano's graphs, the logger, MFC and TDM parameters, the channel maps and the DSP address are this file's. */
 #include "PianoAudioReach.h"

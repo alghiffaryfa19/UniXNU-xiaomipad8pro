@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of IOKit/IOService.h: the IOService surface PianoIR.cpp and PianoPowerContract.h compile
 // against. Every member is a declaration; the host test TU defines the ones the kext TU calls. The power
 // management, matching, notification and interest members exist so the contract header's inline helpers parse.

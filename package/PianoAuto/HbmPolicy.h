@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoBacklight's HBM gate (piano-brightness-hbm=1, 2026-11-30, the gap-brightness study's ONE change A): the codes above
 // the Android SDR ceiling (1953..2047, 600 -> 800 nits) are reachable only from the automatic-brightness path in bright
 // light, with stock's entry rules as data (private/host-checks/20261130-gap-brightness/ANALYSIS.md A4):

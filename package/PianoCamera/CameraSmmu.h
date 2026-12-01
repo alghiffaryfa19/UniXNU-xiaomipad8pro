@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera level 3: the route of the camera's stream 0x1c00 (every CAMSS write master; DT camss iommus) through the apps SMMU, as
 // level 1's survey finds it, and the frame buffer's bus address on that route:
 //   bypass     one stream-match group covers 0x1c00 and its S2CR bypasses (type 1), or translates through a bank with translation

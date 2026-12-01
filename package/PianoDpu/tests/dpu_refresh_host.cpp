@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoDpu B1c (DpuRefresh.h) on the timed register model (dpu_model.h):
 //   - the path read and the refusals (not the 120 Hz family, DSI/INTF disagreeing, programmable fetch on, a gate closed);
 //   - 120 -> 60 -> 120 Hz: the exact stores in their order, all inside one frame and the line window, the latch, no glitch, the

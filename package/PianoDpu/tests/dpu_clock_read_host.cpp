@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // c++ -std=c++20 -Wall -Wextra -Werror dpu_clock_read_host.cpp -o /tmp/dpu_clock_read_host && /tmp/dpu_clock_read_host
 #include "../DpuClockRead.h"
 #include <cstdarg>

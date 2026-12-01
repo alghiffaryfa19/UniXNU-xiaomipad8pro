@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of the power-management core: the IOPMPowerState row and the acknowledge value
 // PianoPowerContract.h's powerStates()/kAckNow use.
 #pragma once

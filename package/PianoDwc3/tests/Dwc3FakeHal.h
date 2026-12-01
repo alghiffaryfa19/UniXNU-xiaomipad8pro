@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Shared host fixture for the DWC3 register, event-ring, and DMA interface.
 #pragma once
 #include "Dwc3Gadget.h"

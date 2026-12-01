@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The PianoTorch service's interface, header only (no link dependency): the names other code uses to reach it.
 //
 // From macOS (an administrator, IORegistryEntrySetCFProperties on the service of class "PianoTorch"; tooling/native/piano-torch):

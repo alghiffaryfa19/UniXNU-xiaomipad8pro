@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // NativeSoftMetal: the Metal plugin of NativeSoftGpu's accelerator (package/NativeSoftGpu). It makes a Metal device with no GPU behind it,
 // so that macOS 27's WindowServer gets past its wait for a Metal device and draws the desktop on the CPU.
 //

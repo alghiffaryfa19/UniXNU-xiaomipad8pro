@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // NativeGopDisplay's Night Shift entry points on 27.3 and their logging helpers (tests/gop_host.cpp).
 //   - set_matrix(location, const uint64_t (*)[3][3]) (slot 309): QuartzCore's update_color_matrix calls
 //     IOMobileFramebufferSetMatrix(handle, 9, matrix) (user client selector 0x37) with nine words of two's-complement S31.32, row-major

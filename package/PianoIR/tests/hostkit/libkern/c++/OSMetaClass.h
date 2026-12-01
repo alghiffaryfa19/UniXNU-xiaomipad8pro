@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of libkern's OSMetaClass core: OSObject with a plain refcount, and the declare/define macros
 // reduced to the constructors the macros produce on the device. No meta classes, no registry.
 #pragma once

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Offline hotplug model for one routed SST sink. Events are serialized.
 #pragma once
 #include "DpExternalModes.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal: the TSENS upper/lower threshold ("uplow") interrupts behind piano-thermal-irq=1. Portable (no IOKit): the kernel side
 // (PianoThermalIrq.cpp) and tests/uplow_host.cpp (against a model of the controller and a level-triggered line) include it.
 // docs/drivers/thermal.md section 13.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // UniXNU-piano: a stand-in for the diagnostic-data service of a Mac (docs/identity.md section 9), compiled into ARMPlatformStandIn
 // (tooling/k27/build-native-standin.sh) and matched on IOResources (tooling/k27/kext/ARMPlatformStandIn.json). No hardware access.
 //

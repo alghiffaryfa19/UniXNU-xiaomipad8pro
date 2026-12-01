@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Where level 5 finds the amplifier preset, the owner's own copy of the stock foursemi/piano/fs19xx.fsm: first through the shared
  * firmware loader (<PianoFirmware.h>) against the kext's pin PianoAudio/fs19xx.fsm, from a RAM image's addon or the ESP's
  * EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm (AudioBoard.cpp presetPinned); then, as here, the copy tooling/persist/build-esp.py

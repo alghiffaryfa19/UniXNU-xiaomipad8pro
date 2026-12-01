@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of HidInput.h (the input port's command parser and line framing) and of the report layouts against the descriptors the
 // HID devices declare (package/PianoKeyboard/HidDescriptors.h): every report the parser builds must have the size and report ID
 // that a walk of the descriptor gives.

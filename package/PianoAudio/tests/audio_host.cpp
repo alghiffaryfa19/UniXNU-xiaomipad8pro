@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoAudio's level 1 survey (AudioSurvey.h) against register models:
 //   - what is loaded: exactly the fourteen audio pins' two TLMM words each, nothing in an LPASS block, the I2C hub's engine, the
 //     DSP's registers or anywhere else; the SMMU scan reads only the global page;

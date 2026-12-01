@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of kern/thread.h: the thread calls the kext TU links (start/terminate/name) as no-ops.
 #pragma once
 #include <stdint.h>

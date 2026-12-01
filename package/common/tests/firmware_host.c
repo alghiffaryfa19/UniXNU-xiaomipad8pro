@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The firmware loader's portable part (PianoFirmwareCore.c, PianoFirmwareZlib.c over package/PianoPower/FatVolume.c) against
 // what tooling/persist/firmware.py makes: an ESP-like FAT32 image (4096-byte sectors, one per cluster, as build-esp.py formats it)
 // and an NGPUADD2 addon (as build-ram-images.py puts in a RAM image), with the pins `firmware.py stage` wrote (pins.h). Synthetic

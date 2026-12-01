@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // The plug-in's IO path (PianoMicNS.c built with PIANO_MICNS_TEST_TAP: the tap is this test's memory, the core in passthrough) as
 // the HAL drives it: StartIO, then ReadInput cycles of 512 frames at consecutive sample times while the tap fills 100 ppm fast in

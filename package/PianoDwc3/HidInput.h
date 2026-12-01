@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The input port's command protocol (PianoDwc3 port 2, piano-usb-hid=1): the Mac (tooling/native/piano-input.py) sends one ASCII
 // command per line; each is answered with one line that never repeats what was sent. The commands are HID reports in the layouts of
 // package/PianoKeyboard/HidDescriptors.h, which the two PianoUsbHID devices (keyboard, pointer) declare:

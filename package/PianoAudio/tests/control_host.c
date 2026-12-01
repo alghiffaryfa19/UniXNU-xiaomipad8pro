@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Integer selector-2 values and an independent IOAudio2 receiver wire decoder.
 #include <stdint.h>

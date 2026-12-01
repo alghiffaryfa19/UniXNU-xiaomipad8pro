@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. smc_key_churn_stress_host.cpp -o /tmp/smc_key_churn_stress_host && /tmp/smc_key_churn_stress_host
 // Exercise the selector-2 wire contract and interleave calls with real battery mapping and policy steps.
 #include "Smc.h"

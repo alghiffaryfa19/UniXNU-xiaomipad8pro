@@ -1,4 +1,4 @@
-PianoIR is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE): piano's IR transmitter (owner item HW-IR, 2026-11-24). What it
+PianoIR is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): piano's IR transmitter (owner item HW-IR, 2026-11-24). What it
 takes from other work, and from where:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:

@@ -1,6 +1,5 @@
-PianoDp is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE): USB-C DisplayPort Alt Mode (backlog B8), the first slices D1
-(the read-only survey), D2 (the port events) and D6's shared part (DpFake.h, used by NativeGopDisplay). What it takes from other work,
-and from where:
+PianoDp is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): USB-C DisplayPort Alt Mode (backlog B8), including D1/D2,
+the D3 register engine exercised on the host, and D6's shared part (DpFake.h, used by NativeGopDisplay).
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoDpu/PianoDpu.cpp (sha256 af3789dff806aa010f68c38067f60fc6d27f7d930445bfd7434e4f204f76e7b3): the kext's shape (probe
@@ -23,11 +22,19 @@ displayport-controller@af54000 (its five register blocks, clocks and names, powe
 clock-controller@af00000, phy@88e8000, pmic-glink (connector@0, orientation-gpios).
 
 Specifications only (no code, comment or table copied): the Ubuntu piano kernel (piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01;
-GPL-2.0):
+GPL-2.0). Register facts for the host engine were checked against b5100d5f2e0bb80e1191d521a48596674608eb3d:
   drivers/gpu/drm/msm/dp/dp_reg.h (sha256 a7da1521cf1b280967f599344d2078d1298989b01c25d5e210bacb27a5ea783b): register offsets and
     bit names of the ahb, aux, link and p0 blocks;
   drivers/gpu/drm/msm/dp/dp_ctrl.c (sha256 113668369bec83fd48567995310f8c87a73947a234be5119758f9cf49a901786): the core / link /
-    stream clock groups and their order, where the version is read;
+    stream clock groups and their order, where the version is read, the link config and MAINLINK_READY fields, and AHB interrupt triplets;
+  drivers/gpu/drm/msm/dp/dp_aux.c (sha256 241b80f7337bd3dd095c1b36c91a27ee1b47f9bea3b2512d7e9b6663fb04b891): AUX FIFO header,
+    receive index, transaction flags, error interrupts and AUX reset delay;
+  drivers/gpu/drm/msm/dp/dp_link.c (sha256 27e3ba1fd6a0adf9f82e02d18ea86b75048ef5d3cff7e5b2cb9a751416506435): one drive pair
+    for active lanes, based on the largest requested swing and pre-emphasis within the permitted combined level;
+  include/drm/display/drm_dp.h (sha256 c16caea8a4bd02c2fcffe1f60f4c516ec81e28189088fce9ecafd4b6e048af9a): receiver capability,
+    training and lane adjustment DPCD fields;
+  drivers/gpu/drm/drm_edid.c (sha256 85dbe1d5f088949a97c4e07fb484df17527ef971ab2431053595ebb42dbd4552): the 594 MHz CTA-861
+    UHD60 timings for VICs 97 and 107, and the distinction between regular and YCbCr 4:2:0-only short video descriptors;
   drivers/gpu/drm/msm/dp/dp_display.c (sha256 149f13db7bf066ccaf8bb07e5be4b5a15ba381047e7c16e3a5662ec53eb4f3d9): msm_dp_snapshot's
     refusal of unclocked reads;
   drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c (sha256 4953c2d35534f91c59bf062eee2324afd1f0e354fe7d0cc73b6a1f24bf1de324):
@@ -38,8 +45,8 @@ GPL-2.0):
     DP_PHY_INTF_SEL;
   drivers/phy/qualcomm/phy-qcom-qmp-combo.c (sha256 a8e8384679f6445e25d049267046b9766ad8aee2dd6b80bffb1411aaaaa92457): the v8
     offsets, sm8750_usb3dpphy_cfg's register layout, the DP_COM bits, the mux mapping by pin assignment (qmp_combo_typec_mux_set), the
-    status polls (qmp_v456_configure_dp_phy, qmp_v4_configure_dp_phy); its serdes/TX tables and AUX init words are NOT taken (an
-    owner decision, docs/BACKLOG-hardware.md section 4);
+    status polls (qmp_v456_configure_dp_phy, qmp_v4_configure_dp_phy). The separate data/dp manifest records the provenance and
+    licence of the generated PHY tuning data;
   drivers/phy/qualcomm/phy-qcom-qmp-dp-phy.h (sha256 727ff7bc45b642ea5db00f54c6590a0957454ec3c3a55ce428b578fea0731b7c),
     phy-qcom-qmp-dp-phy-v6.h (sha256 6db2c0f7e6c8f3790b104fd17b81eb4dd696f59beb229553c4f38a9e7a05a6c9), phy-qcom-qmp-qserdes-com-v8.h
     (sha256 89110804b8524cd37438fbfc67982700ab1473715f33a9de4b67dcaa8777076d), phy-qcom-qmp-dp-com-v3.h (sha256
@@ -51,6 +58,8 @@ GPL-2.0):
     values, the worker's order (orientation, SVID and mux, HPD; the safe state), three ports;
   drivers/usb/typec/mux/fsa4480.c (sha256 a22b79d2d64eef959b993e6b1fc216e0cdd13c115fb98e1e39b104fb589e3ae1): the SWITCH_ENABLE /
     SWITCH_SELECT bits per state and pin assignment, A/B refused, the SBU delays.
+  drivers/usb/dwc3/dwc3-qcom.c (sha256 df296cf16859a5683f5b6d2c7872b775387502c54da5754e987be33e9afb9add): QSCRATCH PIPE selection
+    fields and clock-off settling intervals.
 
 General knowledge (no source text): DisplayPort's 8b/10b payload (rate x 8 / 10 per lane); the CTA-861 pixel clocks of 3840x2160@30
 (297 MHz) and 1920x1080@60 (148.5 MHz) and the CVT reduced-blanking ones of 3840x2160@60 (533.25 MHz) and 2560x1440@60 (241.5 MHz).

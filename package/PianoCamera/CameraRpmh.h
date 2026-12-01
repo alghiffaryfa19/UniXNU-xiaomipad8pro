@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // One VRM transaction on the application processor's RSC (apps DRV-2) for a camera rail: an idle ACTIVE TCS (2, 1, then 0), its
 // commands (message id "write, response required", address, data), WAIT_FOR_CMPL and CMD_ENABLE for them, its IRQ enable bit, the
 // trigger, completion polled every 1 ms for at most 100 ms: only the TCS's own IRQ_STATUS bit decides it (PianoRpmhIrqOnly.h, the

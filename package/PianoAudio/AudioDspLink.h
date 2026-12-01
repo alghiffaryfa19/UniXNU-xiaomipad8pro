@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* PianoAudio's side of the shared DSP (docs/drivers/audio.md 10.1; PianoPower owns the DSP, package/include/PianoAdspContract.h):
  *   the guard      when audio may send anything at all: the DSP up with its charger domain up and settled, PianoPower not asking for
  *                  quiet; and off for the rest of the boot at the first sign of trouble (the fatal bit or a fatal report, a crash

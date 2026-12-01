@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (c) 2026 Leo Zhang. */
 /* The USB-C connector arbiter (stage C0 of the dock concurrency plan): PianoPower, the sole UCSI owner and the receiver of every port
  * notification (PAN, owner 0x800c), publishes ONE connector plan per connector epoch, and the run-time switches of the port

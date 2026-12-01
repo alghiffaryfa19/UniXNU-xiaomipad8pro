@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoIR's IOUserClient (included by PianoIR.cpp): ONE method, selector 0 (kPianoIrSelectorTransmit), a structure in and out.
 // The in is a PianoIrTxIn (the exact size is required: IOConnectCallStructMethod from tooling/native/piano-ir); the out is a
 // PianoIrTxOut carrying the errno-style result in err - the kern_return is always kIOReturnSuccess for a well-formed call, the

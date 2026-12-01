@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The console's reader of the kernel log ring (PianoDwc3's port 0, docs/drivers/usb-device-debug.md section 18). The ring's header
 // says only where the writer is now: start = total % cap and size = min(total, cap) (k27 0055/0058 pstore-console), or the message
 // buffer's write index. The reader keeps absolute positions over it.

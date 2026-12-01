@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of LogCursor.h, the console's reader of the kernel log ring, against a model of k27 0055's lock-free writers. Each
 // write reserves its bytes with an atomic add, copies them, then stores the header (start = end % cap, size = min(end, cap)) from
 // its own end, so writers that finish out of order move the header back.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoIR's portable part (IrWave.h, IrValidate.h, PianoIrMsg.h, IrBus.h, IrEncoders.h): the carrier arithmetic,
 // the us->sample rounding, the MSB-first bitmap (checked against a recomputation written here, not against IrWave's own
 // helpers), the segment splitter and its caps, the user-client argument validation, the boot-argument gate, the TX mode

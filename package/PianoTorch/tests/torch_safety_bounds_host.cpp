@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all torch_safety_bounds_host.cpp -o /tmp/torch_safety_bounds_host && /tmp/torch_safety_bounds_host
 
 #include "../TorchCore.h"

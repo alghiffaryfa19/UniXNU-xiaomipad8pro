@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoDpu M3 (DpuModeSwitch.h): every directed switch, 100 back-to-back switches, refusals and rollback.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. dpu_mode_switch_host.cpp -o /tmp/dpu_mode_switch_host && /tmp/dpu_mode_switch_host
 #include "DpuModeSwitch.h"

@@ -1,4 +1,4 @@
-PianoBacklight is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). What it takes from other work, and from where:
+PianoBacklight is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). What it takes from other work, and from where:
 
 UniXNU-sheng (unixnu-research/UniXNU-sheng, main), BSD-2-Clause-Patent:
   package/AppleARMBacklight.cpp (ShengBacklight) and docs/drivers/sheng-backlight.md in UniXNU

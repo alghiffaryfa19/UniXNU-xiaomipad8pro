@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoBacklight's portable parts: BitI2c.h against a bit-level model of a KTZ8866 (address 0x11, register pointer with
 // auto-increment, repeated-START reads, NACK for another address, clock stretching); Ktz8866.h's steps, levels and log limit; the
 // Controller's register sequences on two register models (survey writes nothing; boot level; display off/on; steps and the floor;

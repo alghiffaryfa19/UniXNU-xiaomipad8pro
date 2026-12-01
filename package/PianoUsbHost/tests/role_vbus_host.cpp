@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 role_vbus_host.cpp -o /tmp/role_vbus_host && /tmp/role_vbus_host
 #include "UsbRoleVbusModel.h"
 #include <array>

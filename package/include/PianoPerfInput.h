@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The input boost's event (2026-11-22, the owner's "touch/input boost"; docs/drivers/thermal.md section 15): every input kext tells
 // PianoThermal that it just sent macOS a HID report, without a link dependency: callPlatformFunction("piano-perf-input", source) on
 // the registered PianoThermal service, at most once per kMinGapNs per kext. PianoThermal stamps the time, wakes its thread when no

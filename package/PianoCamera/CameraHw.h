@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera: piano's camera facts (SM8750 CAMSS, the camera clock controllers, CCI0, the two sensors' rails, pins and buses), each
 // with its source. Facts only; no code, comment or table of a source is copied. Sources:
 //   DT    = out/inputs/piano-boot.dtb (the running Ubuntu DT, dtc -I dtb -O dts): clock-controller@ade0000 (camcc: power-domains

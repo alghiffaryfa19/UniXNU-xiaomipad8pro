@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the shared multimedia votes (package/include/PianoMmVotes.h): two simulated clients (PianoVideo, PianoCamera), each
 // its own PianoMmVotes with its own tag, over one set of words and one model of apps DRV-2 (the vote it holds per resource):
 //   - one user: the commands are exactly those PianoVideo's VideoRpmh.h sent before the helper (its railsUp/railsDown/bus rules,

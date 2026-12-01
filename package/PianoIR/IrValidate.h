@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoIR's portable argument validation and gate (C++ header: the kext's transmit and the host tests share it; no I/O here).
 // The gate: the kext is inert unless the boot argument piano-ir is >= 1; only level 1 exists (a bigger level clamps to 1, the
 // kext notes it). irTransmitDecision is the gate's answer before any bus action: -ENODEV when closed.

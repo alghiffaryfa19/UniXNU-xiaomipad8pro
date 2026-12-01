@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of PianoThermal's portable parts:
 //   - Tsens.h: the TSENS v2 status/threshold/version/ctrl decode (sign, units, VALID), the deci-degree text, the sensor map's shape,
 //     the poll against a register model (VALID retries, implausible readings, stale stand-ins, unmapped controllers, hottest);

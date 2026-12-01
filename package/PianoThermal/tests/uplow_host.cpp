@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of TsensIrq.h, the TSENS upper/lower threshold interrupts (piano-thermal-irq=1), against a model of the four
 // controllers (thresholds compared with each sensor's temperature, TM_Sn_STATUS's UPPER/LOWER bits, the up/low mask and clear, an
 // optional status latch, TM_INT_EN) and of a level-triggered line that calls the handler while it is up, unmasked, attached and

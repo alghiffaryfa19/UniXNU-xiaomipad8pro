@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Level 5: piano's four FS19xx amplifiers as one group, on Fs19xx.h's core: out of reset, probed, the vendor preset checked and each
  * amplifier configured from its block, powered down and muted; their status; and for the test tone (level 7) the start at a test gain,
  * the unmute, the group check and the way back: muted, powered down, held in reset.

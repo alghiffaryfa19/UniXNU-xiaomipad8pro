@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoPolicy's PM settings controller for macOS's scheduled wakes (piano-sleep-sched=1, k27 0088; docs/policy.md section 14),
 // portable so that it is host-tested (tests/sched_host.cpp). On a Mac the RTC driver registers IOPMrootDomain's settings
 // controller for the wake calendar keys and programs its alarm; here the controller turns each setting into the kind and value

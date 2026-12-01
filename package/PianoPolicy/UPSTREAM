@@ -1,4 +1,4 @@
-PianoPolicy is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Nothing is copied from anywhere. What it is based on:
+PianoPolicy is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). Nothing is copied from anywhere. What it is based on:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoKeyboard: its published properties (piano-keyboard-hall, -attached, -status, kIOMessageServicePropertyChange) and

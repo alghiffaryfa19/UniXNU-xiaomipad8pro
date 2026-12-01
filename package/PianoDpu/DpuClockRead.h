@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "DpuSurvey.h"
 #include "../PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of the AppleSMC stand-in's answers (Smc.h) against the 27.3 clients' call sequences, as read on the decoded shared cache
 // and in powerd (docs/policy.md section 12): IOKit.framework's _smcReadKey (key info, then a read of that size, the bytes copied in
 // reverse) and smcSupportsHPM (true only for "read succeeded and the byte is 1", cached per process); powerd's own read (with its

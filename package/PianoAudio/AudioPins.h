@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio levels 4-6: the pin values the kext writes (and gives back), and the LPASS registers level 4 reads. Portable, no access
 // here (tests/audio_host.cpp checks them); the kext (AudioBoard.cpp) stores what these return.
 //   TLMM CTL (Linux pinctrl-sm8750.c as a specification: mux 5:2, pull 1:0, drive 8:6, output enable 9, eGPIO present 11 / enable 12;

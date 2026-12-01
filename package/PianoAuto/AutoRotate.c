@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
 /* The display rotation agent's policy: see AutoRotate.h. */
 #include "AutoRotate.h"

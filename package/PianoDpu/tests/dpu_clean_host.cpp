@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // c++ -std=c++20 -Wall -Wextra -Werror -I .. dpu_clean_host.cpp -o /tmp/dpu_clean_host && /tmp/dpu_clean_host
 #include "DpuClean.h"
 #include <array>

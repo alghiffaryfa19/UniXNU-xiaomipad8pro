@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera: continuous contrast autofocus for the rear camera on the Spectra pixel path (piano-camera-af=1). Pure arithmetic:
 // a sharpness measure on the NV12 luma the hardware ISP wrote, and the state machine that turns one sample per settled lens
 // position into the next lens position. Nothing here touches hardware: Stream (CameraStream.h) feeds it frames and hands its moves

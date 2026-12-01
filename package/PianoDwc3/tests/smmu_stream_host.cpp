@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of SmmuStream.h on an SMMU register model shaped like piano's apps SMMU after NativeUfs (IDR1 0x60000053:
 // 83 banks, 128 pages; SID 0x60 on bank 82, as logs/native-runs/20261111-004859-loop recorded).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. smmu_stream_host.cpp -o /tmp/smmu_stream_host && /tmp/smmu_stream_host

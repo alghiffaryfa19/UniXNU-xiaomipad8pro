@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoTorch's portable part (docs/drivers/torch.md section 4): the SPMI write channel, the level 1 survey of the PM8550 flash
 // module, the only writes level 2 makes (an allowlist of registers of that one peripheral, each written read-modify-write
 // under its mask and read back), the torch on/off sequences, and the guard that turns the torch off (time limit, the module's own

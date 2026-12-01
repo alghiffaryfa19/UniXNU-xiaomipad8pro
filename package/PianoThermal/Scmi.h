@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal: SCMI performance protocol (0x13) over the shared-memory channel the CPUCP firmware serves, with the CPUCP mailbox
 // as the doorbell. Portable (no IOKit): the kext gives the loads/stores, tests/thermal_host.cpp a model of the platform.
 //

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The rule of every DSP exchange of PianoAudio (docs/drivers/audio.md 10.1: the DSP also runs the charger firmware and nothing restarts
  * it natively): one command at a time, each answer checked; at the first error (an answer with a non-zero status, a missing answer, the
  * DSP going down, the owner's abort, e.g. its watchdog) the steps already done are undone in reverse order, and the amplifiers are

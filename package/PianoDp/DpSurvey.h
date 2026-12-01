@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDp D1: the read-only survey of the DisplayPort path: what is read, behind which gate, and what the readings say. Portable (host
 // tests in tests/dp_host.cpp): every hardware access goes through Load, a function of a physical address returning the 32-bit word
 // there. There is no store anywhere in this file, so the survey cannot write to the hardware.

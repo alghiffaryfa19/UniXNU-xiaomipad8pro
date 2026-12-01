@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // package/PianoDwc3/SmmuStream.h of this repository (UPSTREAM has its sha256), with the namespace changed to pianoaudio and
 // this line added: PianoDwc3 is not modified, so level 6 carries its own copy for the DSP's PCM streams 0x1001/0x1081/0x1041/0x1061.
 // The USB stream (SID 0x40) through a bypass context bank of the apps SMMU (ARM SMMUv2 / MMU-500 programming model): a bank

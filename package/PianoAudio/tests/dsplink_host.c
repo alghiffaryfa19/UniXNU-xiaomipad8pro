@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of PianoAudio's DSP guard, inbox and level-2 exchange (AudioDspLink.c) against PianoPower's health as the contract
 // describes it and a model of the APM: nothing is sent before the DSP, our channel and the charger domain are up and settled, nor
 // while PianoPower asks for quiet; one query at a time, answered, retried, given up; off for the rest of the boot at a fatal report,

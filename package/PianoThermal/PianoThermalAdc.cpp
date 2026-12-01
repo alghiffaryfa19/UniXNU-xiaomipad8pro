@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal B6 in the kernel: the PMIC ADC thread, its console lines and IORegistry properties, and the board temperatures for
 // charging safety (package/include/PianoBoardTemps.h). On (level 1) unless piano-thermal-adc=0 (c17.2 governance: absent = 1).
 // docs/drivers/thermal.md section 12.

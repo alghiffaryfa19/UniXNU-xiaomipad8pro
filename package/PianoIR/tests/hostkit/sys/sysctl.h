@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of sys/sysctl.h: the XNU-shaped runtime OID the kext registers (registerOid's fields) and the
 // SYSCTL_OUT the handler uses. sysctl_register_oid is a no-op on the host.
 #pragma once

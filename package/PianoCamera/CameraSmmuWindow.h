@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // package/PianoWifi/WifiSmmuWindow.h of this repository (sha256 0e48005c9b635b92249d4611e6ec026aaf0227c2035ebb1584f043339aa642e5),
 // with the namespace changed to pianocamera, WifiHw.h replaced by CameraHw.h (and the window's two constants it took from there,
 // below), and these lines added: PianoWifi is not modified. PianoCamera level 3 maps its frame buffer with it for stream 0x1c00 when

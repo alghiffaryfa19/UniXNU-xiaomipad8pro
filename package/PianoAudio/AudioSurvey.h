@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio level 1: what the survey reads and what the readings say. Portable (host tests in tests/audio_host.cpp): every hardware
 // access goes through Load, a function of a physical address that returns the 32-bit word there. There is no store anywhere in this
 // file, so a level 1 survey cannot write to the hardware.

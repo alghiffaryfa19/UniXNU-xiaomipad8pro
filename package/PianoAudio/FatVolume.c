@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* package/PianoPower/FatVolume.c of this repository, copied byte for byte but for this line (UPSTREAM has its sha256):
  * Kept identical to the shared owner by the build guard; ordinary mounts remain strict. */
 #include "FatVolume.h"

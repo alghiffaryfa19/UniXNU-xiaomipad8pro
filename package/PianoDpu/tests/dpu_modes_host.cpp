@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of DpuModes.h: the per-link timing words of 144/120/90/60 Hz.
 // The anchor is the installed system's own boot survey (installed v13.1y12k, 2026-11-25, the PianoDpu survey lines):
 //   intf1/intf2 raw: hsync 02400010 period 00144d80 vwidth 00000480 dv 0000ee80-0013b47f dhctl 01ca0020

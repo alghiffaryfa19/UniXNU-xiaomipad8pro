@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal B6: a board thermistor's resistance as a temperature, integer only (the kext uses no floating point). Portable: the
 // kext and tests/adc_host.cpp include it. docs/drivers/thermal.md section 12.
 //

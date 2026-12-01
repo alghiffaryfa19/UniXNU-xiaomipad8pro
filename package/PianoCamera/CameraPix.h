@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera: the register plan of the SM8750 Spectra pixel path (full CSID IPP -> full TFE 980 Bayer pipeline -> NV12 on the FD
 // write masters 7/8), as pure data and arithmetic. Nothing here touches hardware: Stream (CameraStream.h) replays the plan through
 // its allowlist behind piano-camera-pix=1, and uses the slot rotation and the output metering below.

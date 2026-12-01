@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The HID devices PianoInput publishes, one PianoHIDDevice (one IOHIDDevice) per input kind:
 //   buttons  a Consumer Control: Power (0x30), Volume Increment (0xE9), Volume Decrement (0xEA), one bit each, no report ID.
 //            A consumer-only device: IOHIDEventDriver posts the keys and Keyboard Setup Assistant has nothing to ask about.

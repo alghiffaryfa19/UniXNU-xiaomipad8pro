@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // A synthetic fs19xx.fsm for the host tests: the container's documented structure (Fs19xx.h) with made-up register data, one block
 // per piano amplifier address. No vendor data: the stock preset is never read by any test.
 #pragma once

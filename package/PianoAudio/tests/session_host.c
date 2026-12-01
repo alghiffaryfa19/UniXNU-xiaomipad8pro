@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of levels 4-7 (AudioSession.c) against a model of the DSP (PRM clocks and votes, the APM's graphs, the shared memory
 // endpoint playing one 10 ms buffer after another) and of the four amplifiers on their bus and reset lines, in simulated time:
 //   - the DSP commands of each level in the designed order, each from the port of the port set (Ubuntu's, sheng's, SunUEFI's);

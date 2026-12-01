@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
 /* One sensor stream of the hub, switched on and off as its consumer's conditions change (the ambient light with the display and the
  * cover's lid, the accelerometer with the cover): PianoSensors' kext (level S4, docs/drivers/sensors.md section 5a) keeps one of these

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I../../include -I../../PianoKeyboard -I"${camera_stress_gen:=$(mktemp -d)}$(python3 ../../../tooling/camera/sensor-tables.py header ../../../data/camera "${camera_stress_gen:?}/CameraTables.h")" camera_stream_lifecycle_stress_host.cpp -o /tmp/camera_stream_lifecycle_stress_host && /tmp/camera_stream_lifecycle_stress_host ; camera_rc=$?; rm -f "${camera_stress_gen:?}/CameraTables.h"; rmdir "$camera_stress_gen"; exit "$camera_rc"
 // Virtual time and explicit worker completions drive the modeled CMIO clients and ABI 2 lifecycle.
 // DMA reservation, RAW layout, SMMU programming, ISP unpacking and output helpers are production code.

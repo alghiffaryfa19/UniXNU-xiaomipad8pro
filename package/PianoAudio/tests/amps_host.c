@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the four-amplifier group (AudioAmps.c) against a register model of piano's amplifiers with their reset lines:
 // the reset sequence, all four or none, the preset verdicts, the test gain cap at start, the mute-first way down, the group check.
 //   cc -std=c11 -Wall -Wextra -Werror amps_host.c ../AudioAmps.c ../Fs19xx.c ../AudioSha256.c && ./a.out

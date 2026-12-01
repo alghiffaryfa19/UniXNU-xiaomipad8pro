@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // One boot addon for every user (docs/kc-space.md section 6): the container tooling/persist/firmware.py makes for a RAM image with
 // PianoSensors' pack entry and firmware entries is accepted by both readers, each finding only its own entry.
 //   shared_addon_host ADDON FIRMWARE_PATH

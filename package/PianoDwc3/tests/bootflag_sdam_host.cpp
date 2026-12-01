@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of package/include/PianoBootFlagSdam.h against a model of one SPMI channel pair (observer + owner) on a 256-byte SDAM:
 // the survey never stores to the owner channel and reads 0x40..0xbf; a request is refused before any store when writes are off,
 // the request is unknown or out of range (0, 11, -1), reserved (the Windows 9/10, refused as badRequest whatever the byte holds),

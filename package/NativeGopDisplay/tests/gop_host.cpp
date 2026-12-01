@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of NativeGopDisplay's composition and swap pipeline (GopCompose.h):
 //   - geometry: rectangles, clamping, clipping at the panel's four edges, the cursor's damage (one box or two rectangles);
 //   - pixels: round(a * b / 255) exhaustively, premultiplied 'BGRA' over an opaque pixel against a reference, saturation, the half

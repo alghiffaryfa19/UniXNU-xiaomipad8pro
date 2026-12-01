@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoIR's C encoders (package/PianoIR/IrEncoders.h): the NEC golden frame (asserted entry by entry against a
 // list computed here from the protocol's constants), an RC5 round-trip through a small decoder written for the encoder's own
 // Manchester convention, the Sony leader and bit structure, and the pulse-first / pulse-last contract (Sony ends on a space

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera's first software ISP (docs/drivers/camera.md section 4.4, its first version): one RAW10 MIPI-packed frame to 8-bit
 // sRGB at a reduced size, on the CPU, in user space (tooling/native/piano-camera-grab; later the camera extension). Plain C (C99 and
 // C++), no allocation: the caller gives the work buffer (3 floats per output pixel).

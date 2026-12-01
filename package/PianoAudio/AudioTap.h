@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Leo Zhang. */
 /* PianoAudio's microphone tap (private/host-checks MIC-NS.md section 8): the raw mono Mic frames for the "Mic (noise reduced)"
  * AudioServerPlugIn (userland/piano-micns), which runs a noise suppressor on them in the HAL's driver service. The live thread writes

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of CameraPix.h: the pixel path's geometry, buffer slots and register plan against values worked out by hand from
 // the register formats (the register plan of docs/drivers/camera.md section 4.6).
 #include <cassert>

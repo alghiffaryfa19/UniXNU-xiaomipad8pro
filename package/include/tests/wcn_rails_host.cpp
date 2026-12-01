@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the shared WCN7860 rails helper (package/include/PianoWcnRails.h, docs/drivers/bluetooth.md §7.1), two simulated radios
 // (Wi-Fi and Bluetooth, each its own PianoWcnRails with its own tag and hold mutex) over one pair of words and one model of the PMIC
 // and apps DRV-2:

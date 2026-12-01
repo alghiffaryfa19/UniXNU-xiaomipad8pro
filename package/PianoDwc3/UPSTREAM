@@ -1,4 +1,4 @@
-PianoDwc3 is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). What it takes from other work, and from where:
+PianoDwc3 is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). What it takes from other work, and from where:
 
 Project-SunUEFI 4ef87402e9d58465af871e4c4f4a5de87599d81c (unixnu-research/Project-SunUEFI; files BSD-2-Clause-Patent)
   uefi/core/PianoDwc3Device.c  piano-measured DWC3 takeover order and values: PHY interfaces woken before DCTL.CSFTRST, the

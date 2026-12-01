@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // EDID 1.4, CTA-861 and DisplayID timing model. No allocation or I/O.
 #pragma once
 #include <stddef.h>

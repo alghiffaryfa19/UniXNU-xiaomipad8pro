@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Replay the sparse wake-3 ledger's known FIFO boundaries through the real
  * refill code. It does not invent timings for unrecorded successful refills or
  * model DSP hardware lead. live_host separately exercises the entire FSM. */

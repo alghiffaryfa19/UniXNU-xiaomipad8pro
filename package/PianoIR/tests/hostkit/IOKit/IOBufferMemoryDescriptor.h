@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of IOBufferMemoryDescriptor.h: a zero-filled allocation behind the descriptor interface.
 #pragma once
 #include <IOKit/IOService.h>

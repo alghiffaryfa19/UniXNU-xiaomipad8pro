@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu: the hardware facts of piano's display path (SM8750 MDSS / DPU 12.0, two DSI 6G controllers driving one NT36532 panel),
 // each with its source. Every number here is a fact read from a source, never code: the piano boot DT (out/inputs/piano-boot.dtb,
 // "DT"), the Linux msm DPU/DSI driver and its SM8750 catalog in the Ubuntu piano kernel (GPL-2.0, read as the specification only:

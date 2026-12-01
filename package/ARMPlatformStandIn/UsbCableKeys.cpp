@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // UniXNU-piano: AppleARMPlatform's USB cable-type keys, compiled into ARMPlatformStandIn for BluetoothFamily's USB dependencies and the
 // optional USB host stack (tooling/k27/build-native-standin.sh; docs/drivers/usb-host.md section 5.2). IOUSBHostFamily and
 // IOAccessoryManager refer to them by pointer; the link report (kc-build27-piano.py, "stand-ins lack:") names them and places them in

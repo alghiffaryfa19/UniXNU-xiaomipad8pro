@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The PCM transport under PianoAudio's macOS devices (PianoAudioDevice.cpp), in place of a virtio-snd transport: each device's
  * engine thread hands it one period at a time, interleaved S16 at 48 kHz (the speaker's stereo out, the microphone's input in
  * the stream's published channel count).

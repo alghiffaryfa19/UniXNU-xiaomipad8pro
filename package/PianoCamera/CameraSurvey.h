@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera level 1 (piano-camera=1): the read-only survey of the camera hardware as the boot chain left it, and the checks that
 // decide whether level 2 may power a sensor. Portable: every access is a load through Loader::rd (the kernel maps the page on
 // demand), every PMIC access an observer read through Pmic, the cmd-db lookup a read of the copied database; nothing here stores

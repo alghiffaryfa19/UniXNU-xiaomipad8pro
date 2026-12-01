@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Host tests of "Mic (noise reduced)"'s core (MicNsCore.c) against PianoAudio's tap (AudioTap.h) in simulated time: a writer at the
 // DSP's rate (480-frame periods, returned in batches of one to four, its clock +-200 ppm off the reader's) and a reader at the host

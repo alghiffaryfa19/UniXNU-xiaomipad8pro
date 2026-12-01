@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal B6: conversions of piano's board thermistors on the PMIC ADC5 gen3, through the SPMI PMIC arbiter v7 as EE 0, and a
 // round over the eleven channels with its error handling. Portable (no IOKit): the kext (PianoThermalAdc.cpp) and
 // tests/adc_host.cpp (a register model of the arbiter, the SDAM and the PBS sequencer) include it. docs/drivers/thermal.md

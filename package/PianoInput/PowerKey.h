@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The power key with PianoPolicy (docs/policy.md 5.1): what the buttons report tells macOS about it, and when PianoPolicy is asked.
 // Portable (no kernel headers): PianoInput.cpp feeds it the debounced key after every sample, tests/buttons_host.cpp drives it.
 //

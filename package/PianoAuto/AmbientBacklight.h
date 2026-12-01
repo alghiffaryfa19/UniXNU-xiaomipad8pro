@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // PianoBacklight's automatic mode, for PianoBacklight's owner to take in (docs/drivers/sensors.md section 5a, "PianoBacklight").
 // Header only, portable C++ as Ktz8866.h (no kernel header, no allocation, integer only); host-tested against PianoBacklight's own

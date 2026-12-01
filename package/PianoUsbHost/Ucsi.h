@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The USB Type-C Connector System Software Interface (UCSI) as piano's DSP serves it on PianoPower's PMIC_RTR_ADSP_APPS channel (owner
 // 0x800b, package/include/PianoUsbcContract.h), and the DSP's USB-C port notifications (owner 0x800c): the framing, the mailbox, the
 // commands and the data structures the client (UcsiClient.h) needs for roles, power direction and orientation. Portable, no I/O.

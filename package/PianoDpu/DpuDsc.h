@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu, the panel's DSC picture parameter set: pack the 128 PPS bytes the NT36532 decoder expects from the
 // panel's committed configuration (data/panel/nt36532-dsc.tbl, tooling/panel/panel-tables.py's PanelTables.h).
 // Our own implementation of the VESA DSC 1.1/1.2 specification: the PPS field list of its Table 4.1 and the

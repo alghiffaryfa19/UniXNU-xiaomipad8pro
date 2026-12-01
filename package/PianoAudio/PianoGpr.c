@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* UniXNU-sheng package/ShengGpr.c (UPSTREAM), unchanged but for the header's name. */
 #include "PianoGpr.h"
 

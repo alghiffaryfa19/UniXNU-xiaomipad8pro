@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Offline B7 contract. Inputs are observations and outputs are simulated requests. No MMIO, GLINK, or kext entry points.
 #pragma once
 

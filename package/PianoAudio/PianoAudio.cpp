@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio: the speakers and microphones of piano (SM8750: four FourSemi FS19xx amplifiers on the I2C hub's SE0 and the LPAIF
 // secondary TDM interface, DMICs on the LPASS VA macro, all driven through the audio DSP's AudioReach graph manager) for macOS 27,
 // native at EL1. Design, ladder and test plan: docs/drivers/audio.md. Facts and their sources: AudioHw.h. The levels (each runs the

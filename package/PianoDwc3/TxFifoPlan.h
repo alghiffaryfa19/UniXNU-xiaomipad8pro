@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The DWC3's TX FIFO layout for the IN endpoints PianoDwc3 uses with the network function (piano-usb-net=1). IN endpoint n sends
 // from TX FIFO n (DEPCFG's FIFO number); GTXFIFOSIZn holds its start (bits 31:16) and depth (DWC_usb3 15:0, DWC_usb31/32 14:0;
 // bit 15 there is TXFRAMNUM), in MDWIDTH-wide words of one TX FIFO RAM (RAM1, or RAM0 shared with the RX FIFO when the core has a

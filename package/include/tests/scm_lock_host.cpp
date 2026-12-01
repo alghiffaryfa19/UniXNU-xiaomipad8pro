@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the secure-call lock protocol (package/include/PianoScmLock.h, docs/scm-lock.md):
 //   - take/give: the word goes to the kext's tag and back; nested holds of one kext only count; the last give frees the word;
 //   - waiting: a word held by another kext is waited for in 1 ms sleeps, reported at the first wait, every second and when it

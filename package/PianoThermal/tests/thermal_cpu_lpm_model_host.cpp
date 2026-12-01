@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fsanitize=float-cast-overflow -fno-sanitize-recover=all -I../../include -I../../PianoA830/adreno830/platform/sm8750 thermal_cpu_lpm_model_host.cpp -o /tmp/thermal_cpu_lpm_model_host && /tmp/thermal_cpu_lpm_model_host
 // Offline B13 coverage. The Android qualification session adds a cool dwell, paired rollback, and
 // LPM restoration around the real selector and governor. Those session rules are test-only.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The composed location-9 white-point matrix and independent brightness correction on 27.3.
 // This opt-in path retains only changes relative to the boot reference (docs/drivers/dpu-m4-pcc-colour.md).
 #pragma once

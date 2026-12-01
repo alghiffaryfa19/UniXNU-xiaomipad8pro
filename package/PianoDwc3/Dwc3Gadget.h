@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // A minimal DWC3 device-mode (gadget) core for the piano debug channel: one event buffer, EP0 control transfers (chapter 9 and
 // the CDC-ACM class requests), and one bulk IN + one bulk OUT transfer in flight per ACM port; optionally a CDC-NCM network
 // function (NCM class requests, its alternate setting, notifications, one NTB16 in flight each way). Polled, single-threaded:

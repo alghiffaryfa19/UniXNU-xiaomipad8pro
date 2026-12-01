@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal B6: the snapshot of a round that the ADC thread publishes, and package/include/PianoBoardTemps.h's answer built from
 // it (which channel is which role, validity, age). Portable: the kext (PianoThermalAdc.cpp, which adds the sequence count) and
 // tests/adc_host.cpp include it. docs/drivers/thermal.md section 12.

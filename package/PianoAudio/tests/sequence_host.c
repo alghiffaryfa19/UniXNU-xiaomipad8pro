@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the DSP exchange rule (AudioSequence.c) against a model of the DSP: piano's speaker plan comes up in the order the
 // design names, stops in exactly the reverse order, and on an error at any step (a refused command, a missing answer, a failed
 // amplifier start, the owner's abort, the DSP going down) undoes exactly what was done, the amplifiers first; the period pump.

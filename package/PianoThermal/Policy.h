@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal level 2: the protection state machine over a Monitor poll (Tsens.h). Portable; host-tested by tests/thermal_host.cpp.
 //
 // States, worst sensor wins, each entered at its threshold and left only below threshold - hysteresis:

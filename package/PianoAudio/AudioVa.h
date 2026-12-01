@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Level 10: the LPASS VA macro and LPI DMIC pins. Access only while the PRM macro and
  * dcodec votes and TX core MCLK hold. DEC1 keeps the side-bottom DMIC2 reference.
  * Register and pin facts from Linux lpass-va-macro and sm8650-lpass-lpi, piano DT,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoDpu's level 1 survey (DpuSurvey.h) against register models:
 //   - the gate: nothing of DISPCC is loaded with GCC's display AHB clock off, nothing of MDSS/DPU/DSI with the GDSC, the AHB or the
 //     MDP clock off; with the gate open, every load lies in GCC's two words, DISPCC, MDSS/DPU, the two DSI controllers or the

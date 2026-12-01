@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # firmware/patches/darwinboot/region0-allow.json (what DarwinBoot publishes for region0) and package/include/PianoExtraRam.h (what the
 # kexts accept) must agree: every allowed run with its use tag and stage, every never-use span. Also checks the JSON itself: 2 MiB
 # alignment, sizes, no overlap between allowed runs and never spans, everything inside region0.

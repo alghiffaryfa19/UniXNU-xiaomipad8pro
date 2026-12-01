@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang. USB's boot-lifetime WB identity S1 domain.
 // Register facts: ARM SMMUv2; UniXNU QcomDwc3 e4efe95; this repository's
 // VideoSmmu.h (the apps SMMU's observed ASIDPNE/TBI and legal-release contract).

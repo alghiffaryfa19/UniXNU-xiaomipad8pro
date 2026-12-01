@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal: piano's four TSENS v2 controllers, their sensor map with the stock trip points, the register decode and one poll of
 // every sensor. Portable (no IOKit): the kext and tests/thermal_host.cpp include it. Nothing here writes a register.
 //

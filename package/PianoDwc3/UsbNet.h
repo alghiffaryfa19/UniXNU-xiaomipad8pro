@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Between PianoDwc3.cpp (the USB thread and the gadget core) and PianoUsbNet.cpp (the IOEthernetController; IONetworkingFamily's
 // headers stay in that file): the frame queues both ways, the link state, the counters. piano-usb-net=1 only. Kernel only.
 #pragma once

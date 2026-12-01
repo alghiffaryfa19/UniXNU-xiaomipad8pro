@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The piano power contract: what a native piano driver does for system sleep and idle, and what the kernel offers it
 // (k27 0061 piano-cpuidle, 0062 piano-sleep = suspend-to-idle). docs/power.md §4 is the reference, with the list of what each
 // driver adds; this header is its code side. Include it as <PianoPowerContract.h> (tooling/k27/build-native-kext.py puts

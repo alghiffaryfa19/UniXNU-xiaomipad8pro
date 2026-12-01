@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The USB stream (SID 0x40) through a bypass context bank of the apps SMMU (ARM SMMUv2 / MMU-500 programming model): a bank
 // with translation off (SCTLR.M = 0) and VA64 (CBA2R bit 0, so DMA above 4 GiB passes), the stream's S2CR pointing at it.
 // Modelled on UniXNU-sm8750-common kits/Sm8750Platform/SmmuTakeover.h (BSD-2-Clause-Patent), which NativeUfs uses for SID

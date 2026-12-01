@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Speaker protection on the audio DSP (piano-audio-spk=1, docs/drivers/audio.md section 12): the stock FourSemi FSADSP pair that
  * Android opens for this tablet's speakers, instead of the passthrough device graph (PianoAudioReach.h's 0x4005):
  *   V/I subgraph 0xb00000d5, opened and started first:

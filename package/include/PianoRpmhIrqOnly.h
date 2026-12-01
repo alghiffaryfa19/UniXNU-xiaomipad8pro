@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The RPMh AMC write completion rule shared by every apps DRV-2 user (GH6 a): a transaction completes when the TCS's own
 // IRQ_STATUS bit sets — the Linux rpmh-rsc rule (tcs_tx_done) — and never on CMD_STATUS, whose COMPLETED word can be left
 // over from an earlier request (our copies clear a stale IRQ bit before the trigger but never a stale CMD_STATUS). The

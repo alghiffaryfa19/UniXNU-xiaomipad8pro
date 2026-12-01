@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "AudioDspLink.h"
 
 static void zero(void *p, unsigned n) {for (unsigned i = 0; i < n; ++i) ((uint8_t *)p)[i] = 0;}

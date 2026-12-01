@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Speaker-only diagnostics. One owner writes; readers copy atomic words and
  * validate the slot's publication sequence. No allocation or logging on refill. */
 #ifndef PIANO_AUDIO_LEDGER_H

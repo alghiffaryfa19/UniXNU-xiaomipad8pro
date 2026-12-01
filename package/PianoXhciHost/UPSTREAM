@@ -1,4 +1,4 @@
-PianoXhciHost is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE): the three-override subclass of the kernel
+PianoXhciHost is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): the three-override subclass of the kernel
 collection's generic Apple xHCI driver that PianoUsbHost's nub needs (path A2, docs/drivers/usb-host.md §5.4). What it takes
 from other work, and from where:
 

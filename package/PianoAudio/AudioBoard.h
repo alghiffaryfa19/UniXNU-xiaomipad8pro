@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio levels 4-6, the kext side: the hardware AudioSession.c drives through AudioSessionOps (AudioBoard.cpp): the amplifiers'
 // bit-banged bus on gpio64/65 and their reset lines, the TDM pins, the apps SMMU's entries for the DSP's PCM streams, the DMA buffers
 // in PianoAudio's slice of the DSP-addressable memory, the VA macro and LPI pin loads, and the preset read from the ESP.

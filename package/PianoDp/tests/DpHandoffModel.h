@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Shared host fixtures for serialized HPD and D6 scanout.
 #pragma once
 #include "DpHotplug.h"

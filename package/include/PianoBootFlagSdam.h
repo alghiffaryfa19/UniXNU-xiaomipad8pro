@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The macOS side of piano's Android/macOS/Ubuntu boot flag (T-16 UEFI OS switch): the read-only SDAM survey and the flag request, over
 // the SPMI arbiter v7 as EE 0. Portable: the kext glue (PianoDwc3's sysctls machdep.piano_sdam_survey / machdep.piano_bootflag) passes
 // the channel accessors; package/PianoDwc3/tests/bootflag_sdam_host.cpp drives it against an arbiter + SDAM model.

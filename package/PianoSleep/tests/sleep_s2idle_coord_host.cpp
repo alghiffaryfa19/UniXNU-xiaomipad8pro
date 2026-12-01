@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer sleep_s2idle_coord_host.cpp -o /tmp/sleep_s2idle_coord_host && /tmp/sleep_s2idle_coord_host
 //
 // Virtual-time model of IOCPUSleepKernel and piano_s2idle_enter at piano-sleep-state=1

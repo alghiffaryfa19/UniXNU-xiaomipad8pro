@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of PianoDp's first slices against models (docs/drivers/displayport.md D1, D2, D6):
 //   - D1 (DpSurvey.h) on a register model: nothing of DISPCC without GCC's display AHB; nothing of the DP controller while the MDSS
 //     gate is closed or its AUX clock is off, its link block only with LINK and LINK_INTF on, p0 only with PIXEL0 too; the AUX FIFO

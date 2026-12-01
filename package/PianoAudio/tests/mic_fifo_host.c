@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (c) 2026 Leo Zhang. */
 /* Transport-boundary replay, not an invented DSP/READ refill clock. Including
  * production C lets the test drive the actual static capture_period boundary.

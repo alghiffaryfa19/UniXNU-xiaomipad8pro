@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoUsbHost's level 5 (XhciHost.h) against a register model of the DWC3 core, its QSCRATCH glue, the GCC gates and
 // an xHCI that executes a command ring and produces events into its event ring in the model's DMA memory:
 //   - the gates: nothing stored with the core unclocked; no QSCRATCH store unless the glue clocks read on right before it (a clock

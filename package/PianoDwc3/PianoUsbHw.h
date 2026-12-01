@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano (Xiaomi Pad 8 Pro, SM8750) USB facts for PianoDwc3. Sources (no code copied from any of them):
 //   DT  = out/inputs/piano-boot.dtb, the running Ubuntu DT (dtc -I dtb -O dts): usb@a600000, phy@88e3000, phy@88e8000,
 //         pmic@7/phy@fd00, iommu@15000000, spmi@c400000, clock-controller@100000 / @f204008

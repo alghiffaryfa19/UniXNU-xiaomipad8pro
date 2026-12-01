@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu's run-time snapshot in the kernel (B1 milestone 1; DpuSnapshot.h is the portable part and its host tests): with the boot
 // argument `piano-dpu-snapshot=1` (default 0: nothing registered, nothing mapped), a read-only string sysctl
 //   sudo sysctl -n machdep.piano_dpu_snapshot

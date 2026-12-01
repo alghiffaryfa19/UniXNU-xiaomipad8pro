@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera level 2 (piano-camera=2): one sensor powered as its Linux driver powers it, its chip ID read over its bus, and the
 // sensor powered down again; then the other one. Portable over an ops class O (the kernel's in PianoCamera.cpp; the host tests'
 // board model in tests/camera_host.cpp), with:

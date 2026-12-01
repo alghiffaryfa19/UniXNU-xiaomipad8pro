@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoDpu's idle refresh (DpuIdle.h): the decision engine (idle -> low -> frame/burst -> 120, input wake, display
 // off -> dark -> on before the backlight, live setting changes mid-state, deep idle, failure), the rate clock, M3's runtime
 // transaction over the 120 Hz VFP family on the timed register model (DpuModeSwitch.h vfpFamily), and the flip latch timeout.

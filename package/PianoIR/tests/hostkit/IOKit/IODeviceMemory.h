@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of IODeviceMemory.h: withRange() hands out a zero-filled host buffer; map() returns an
 // IOMemoryMap over it (the mocked map: mapRegion on the host reads and writes real memory through it).
 #pragma once

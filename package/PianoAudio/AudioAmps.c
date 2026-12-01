@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The four amplifiers as a group: see AudioAmps.h. */
 #include "AudioAmps.h"
 #include "AudioSha256.h"

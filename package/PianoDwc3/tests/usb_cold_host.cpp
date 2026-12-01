@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of UsbCold.h, PianoDwc3's cold start (piano-usb-cold), against a model of piano's USB hardware: GCC (the USB30 GDSC, the
 // branch clocks, the RCGs, GPLL0's vote word, the two BCRs), the TCSR reference clock, the DWC3 core (device controller and xHCI run
 // bits), QSCRATCH, the M31 PHY, the eUSB2 repeater and the three rails behind SPMI and RPMh. The model records every access the

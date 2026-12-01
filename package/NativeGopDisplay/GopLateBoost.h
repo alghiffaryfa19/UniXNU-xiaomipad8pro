@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The compositor's late frames told to the GPU governor (native-gop-display-late-boost=MHZ, machdep.native_gop_late_boost; default 0:
 // off). Analysis: docs/drivers/native-gop-display.md (the native-gop-display-late-boost row).
 //

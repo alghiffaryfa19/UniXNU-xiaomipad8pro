@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The IR bus of piano: QUP2 serial engine 7 ("SE15", spi@89c000, `xiaomi,piano-ir-spi` in the pinned piano DT) on GPIO28 MISO,
 // 29 MOSI (the IR LED itself, active high), 30 CLK, 31 CS, and the clocks and pins that keep it running. Facts only (no I/O
 // here, tests/ir_host.cpp checks that it carries no write path); sources are pinned in package/PianoIR/UPSTREAM:

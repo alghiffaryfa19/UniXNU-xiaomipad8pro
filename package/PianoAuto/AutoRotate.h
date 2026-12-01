@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
 /* The display rotation agent's policy (piano-rotated, docs/drivers/sensors.md section 5a): the rotation WindowServer should show and
  * the one PianoTouch is told, from the panel edge PianoSensors reports up, the keyboard cover (PianoKeyboard's piano-keyboard-attached),

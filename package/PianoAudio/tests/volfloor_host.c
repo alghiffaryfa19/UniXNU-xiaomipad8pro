@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // vol-floor1 (AudioLive.h audio_volume_floor_select): the master volume's floor. Pins the fixed-point curve generator bit
 // for bit: floor -36 regenerates today's squared-curve table exactly (the regression), floor -60 (the default) and -72 pin

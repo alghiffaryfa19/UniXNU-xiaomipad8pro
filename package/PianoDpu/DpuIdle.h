@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu idle refresh (2026-11-29): a driver-internal refresh downshift under the one published 120 Hz timing, portable (host
 // tests in tests/dpu_idle_host.cpp). docs/drivers/dpu.md section 4.8 is the design.
 //

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock: OSString/OSNumber declarations (the kext TU only passes them through).
 #pragma once
 #include <libkern/c++/OSMetaClass.h>

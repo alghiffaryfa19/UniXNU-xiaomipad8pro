@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The FourSemi FS19xx smart amplifier (piano: four of them, DEVID 0x2900, on the I2C hub's SE0 at 0x34-0x37, fed by the secondary
  * TDM): the register model, probe and identity, the vendor preset container (fs19xx.fsm, read at run time from the owner's tablet,
  * never committed: only its documented structure is parsed here), the power sequences, mute, the gain cap and the status reads.

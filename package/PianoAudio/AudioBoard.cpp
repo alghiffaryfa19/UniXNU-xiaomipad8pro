@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio levels 4-10, the kext side (AudioBoard.h): every store of these levels to the hardware is here, each one a value the
 // host-tested headers compute (AudioPins.h, SmmuStream.h, BitI2c.h, AudioVa.h), and only on the pins and registers listed below:
 //   TLMM   gpio64/65 (the amplifiers' bus, bit-banged, given back as found after each burst), gpio129/108/128/107 (the amplifiers'

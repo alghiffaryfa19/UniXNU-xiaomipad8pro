@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The portable part of the firmware loader: see PianoFirmwareCore.h. */
 #include "PianoFirmwareCore.h"
 

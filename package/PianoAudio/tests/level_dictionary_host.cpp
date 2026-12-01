@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Decode the driver's published fields using the 27.3 IOAudio2 CF contract.
 #include <CoreFoundation/CoreFoundation.h>
 #include <cmath>

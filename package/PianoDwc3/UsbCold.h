@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDwc3's cold start (piano-usb-cold, docs/drivers/usb-device-debug.md section 17): the USB controller, its eUSB2 PHY, the eUSB2
 // repeater and their rails brought up from this driver's own tables, whatever the boot path left, instead of relying on the state
 // ABL fastboot leaves behind.

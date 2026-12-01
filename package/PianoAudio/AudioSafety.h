@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The speaker-safety half of PianoAudio's output path (docs/drivers/audio.md 10.2): no speaker protection runs on piano, so every
  * period the kernel hands the DSP goes through this chain, below whatever the HAL does:
  *   stereo (or mono) S16 -> the four slots FL FR LS RS (top left, top right, bottom left, bottom right in landscape)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The GPU's Android-curve preset (gpu/throttle1, owner 2026-11-24 05:45: the full Android curve is the kext default, not only the ESP's
 // arguments). With piano-gpu >= 2, piano-gpu-android-curve != 0 (default 1) and NONE of the preset's arguments on the command line,
 // each preset argument reads as the installed v13.1y12c line gives it (the R3b daily guard with Android's bin-2 curve, floor 222 MHz,

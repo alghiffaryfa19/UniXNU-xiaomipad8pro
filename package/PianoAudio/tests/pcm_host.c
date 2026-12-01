@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the speaker-safety chain and the PCM ring (AudioSafety.c): the slot mapping, the DC blocker's response (DC gone,
 // 1 kHz kept, -3 dB near 38 Hz), the ceiling that no input crosses, start muted and the fades, the test tone's level, length and
 // shape, the stream guard, the single-producer ring with its overrun and underrun handling.

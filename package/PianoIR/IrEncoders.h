@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoIR's frame encoders (plain C, header-only, so the future app reuses this exact file; no IOKit, no I/O, facts from the
 // public protocol descriptions): durations in microseconds, pulse first, alternating, the first entry a pulse.
 //   ir_nec_frame  NEC (carrier 38 kHz): 9000 us pulse, 4500 us space, 32 bits LSB first (address, ~address, command,

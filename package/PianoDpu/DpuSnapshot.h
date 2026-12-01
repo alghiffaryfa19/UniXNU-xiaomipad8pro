@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu's run-time snapshot (B1 milestone 1, `piano-dpu-snapshot=1`, read through `sysctl machdep.piano_dpu_snapshot`): the
 // registers the later milestones depend on, read fresh at the call on the running system (idle, while something moves, during
 // display sleep, after a wake), next to what the planners would write. Portable and store-free (host tests in

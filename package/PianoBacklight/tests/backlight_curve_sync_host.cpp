@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Build: clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -working-directory "${backlight_objects:=$(mktemp -d "${TMPDIR:-/tmp}/backlight-curve.XXXXXXXX")}" -I"$PWD/../../include" -I"$PWD/../../PianoSensors" -c "$PWD"/../../PianoSensors/Sensors{Policy,Fixed,Orient}.c "$PWD"/../../PianoAuto/Auto{Light,Stream}.c && trap 'rm -r "$backlight_objects"' EXIT && clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../include -I../../PianoSensors backlight_curve_sync_host.cpp "$backlight_objects"/*.o -o /tmp/backlight_curve_sync_host && /tmp/backlight_curve_sync_host
 
 #include "BitI2c.h"

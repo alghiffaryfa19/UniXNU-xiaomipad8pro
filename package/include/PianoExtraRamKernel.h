@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // The kernel half of PianoExtraRam.h (docs/extra-ram.md): one pool per using kext. It reads /chosen/piano-extra-ram and the boot
 // arguments, runs the self-test through a write-combined CPU window (IODeviceMemory, as PianoAudio maps the cdsp slice: the runs lie

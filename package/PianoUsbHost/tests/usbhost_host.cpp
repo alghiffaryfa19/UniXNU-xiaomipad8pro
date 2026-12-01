@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoUsbHost's level 1 survey (UsbHostSurvey.h) against register models:
 //   - what is loaded and when: the TLMM and GCC/TCSR words always; DWC3, QSCRATCH and the xHCI capability words only with the core
 //     powered and clocked; the xHCI operational/port/extended-capability words only in host or OTG mode (or level 2); the QMP PHY

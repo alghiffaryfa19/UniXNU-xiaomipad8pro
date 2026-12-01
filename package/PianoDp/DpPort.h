@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDp D2: the DSP's USB-C port notifications (PMIC GLINK owner 0x800c, opcode 0x16) as PianoPower hands them over
 // (PianoAdspContract.h, piano_port_events): the decoder, the pin-assignment table, the link budget and the per-port HPD state machine
 // whose transitions the kext logs (attach, detach, DisplayPort entry and exit, pin assignment, orientation, HPD up/down, IRQ_HPD).

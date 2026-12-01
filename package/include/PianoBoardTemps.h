@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The board temperatures PianoThermal reads from piano's PMIC ADC (B6, docs/drivers/thermal.md section 12): the battery's, the
 // charger's and the two connector thermistors, for charging safety (PianoPower) and any other kext. C and C++.
 //

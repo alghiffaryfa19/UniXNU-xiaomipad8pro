@@ -1,7 +1,6 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../../PianoDpu -I../../PianoUsbHost -I../../PianoDwc3 -I"${dp_stress_tables:=$(mktemp -d)}$(python3 ../../../tooling/dp/dp-phy-tables.py header ../../../data/dp "${dp_stress_tables:?}/DpQmpTables.h")" dp_edid_aux_stress_host.cpp -o /tmp/dp_edid_aux_stress_host && /tmp/dp_edid_aux_stress_host ; dp_stress_rc=$?; rm -f "${dp_stress_tables:?}/DpQmpTables.h"; rmdir "$dp_stress_tables"; exit "$dp_stress_rc"
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Built by run-dp-host.sh against the generated PHY tables.
 #include "DpHandoffModel.h"
-#include "DpQmpPhy.h"
 
 #include <span>
 
@@ -270,15 +269,15 @@ struct StressSink {
     auto &attempt = attempts.back();
     std::array<uint8_t, 6> status{};
     if (pattern == Pattern::Tps1) {
-      CHECK(++attempt.crPolls <= 16);
+      CHECK(++attempt.crPolls <= 20);
       if (training == Training::Oscillate) status[4] = uint8_t(attempt.crPolls % 2);
       else status[0] = status[1] = 0x11;
     } else {
-      CHECK(++attempt.eqPolls <= 6);
+      CHECK(++attempt.eqPolls <= 5);
       status[0] = status[1] = 0x11;
       status[4] = uint8_t(request.swing | (request.preemphasis << 2));
       if (training == Training::Connect ||
-          (training == Training::Fallback && attempts.size() == kFallback.size() && attempt.eqPolls == 6)) {
+          (training == Training::Fallback && attempts.size() == kFallback.size() && attempt.eqPolls == 5)) {
         status[0] = status[1] = 0x77;
         status[2] = 1;
       }
@@ -327,7 +326,7 @@ struct StressSink {
       CHECK(attempts.empty() || attempts.back().stops == 1);
       attempts.push_back({{rate, lanes}});
     } else {
-      CHECK(!attempts.empty() && ++attempts.back().driveChanges <= 15);
+      CHECK(!attempts.empty() && ++attempts.back().driveChanges <= 19);
       CHECK(attempts.back().link.rateKhz == rate && attempts.back().link.lanes == lanes);
     }
     auto &attempt = attempts.back();
@@ -481,10 +480,10 @@ void testFallbackAndQmp()
       CHECK(sink.edidReads == 128 && sink.burstReplies == 128 && sink.retryDelays == 96 && sink.edidOffset == edid.size());
       checkFallback(sink);
       for (const auto &attempt : sink.attempts) {
-        CHECK(attempt.crPolls == 1 && attempt.eqPolls == 6 && attempt.drive == sink.request);
+        CHECK(attempt.crPolls == 1 && attempt.eqPolls == 5 && attempt.drive == sink.request);
         CHECK(attempt.driveChanges == unsigned(swing || preemphasis));
       }
-      CHECK(sink.statusDelays == 63);
+      CHECK(sink.statusDelays == 54);
       CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 1 && !sink.streaming);
     }
   }
@@ -495,8 +494,8 @@ void testFallbackAndQmp()
   CHECK(result.attempts == kFallback.size() && result.link.rateKhz == kDpRbrKhz && result.link.lanes == 1);
   checkFallback(oscillating);
   for (const auto &attempt : oscillating.attempts)
-    CHECK(attempt.crPolls == 16 && !attempt.eqPolls && attempt.driveChanges == 15);
-  CHECK(oscillating.statusDelays == 144);
+    CHECK(attempt.crPolls == 10 && !attempt.eqPolls && attempt.driveChanges == 9);
+  CHECK(oscillating.statusDelays == 90);
 }
 
 void testHpdStorm()

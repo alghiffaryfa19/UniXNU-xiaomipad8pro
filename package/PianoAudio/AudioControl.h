@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* IOAudio2 selector 2 carries integer raw steps, already converted by HAL
  * from the public scalar/dB properties. The UInt64 slot is not a float. */
 #ifndef PIANO_AUDIO_CONTROL_H

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of piano's graph manager commands (PianoAudioReach.c): packet sizes, parameter block layout and the fields the DSP reads,
 // checked against the layout the DSP's reference client produces for the graphs Ubuntu runs on piano (Xiaomi-Pad-8-Pro.m4), and a
 // few packets compared byte for byte with hand-assembled ones. The harness (blocks(), CHECK) is UniXNU-sheng's tests/audioreach_host.c.

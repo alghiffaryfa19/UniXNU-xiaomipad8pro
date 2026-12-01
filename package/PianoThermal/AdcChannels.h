@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal B6: piano's eleven board thermistors on the PMIC ADC (docs/drivers/thermal.md section 12): which PMIC, which ADC
 // channel, its conversion settings and its role. Portable: the kext and tests/adc_host.cpp include it; `adc_host --map` prints it
 // for tooling/k27/check-adc-map.py, which compares it with the piano DT (the build does, when the DT and dtc are there).

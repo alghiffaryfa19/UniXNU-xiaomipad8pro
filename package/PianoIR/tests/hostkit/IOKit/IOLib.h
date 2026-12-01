@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of IOLib.h: IOLog, the delays, the data allocations (definitions in the host test TU).
 #pragma once
 #include <libkern/c++/OSMetaClass.h>

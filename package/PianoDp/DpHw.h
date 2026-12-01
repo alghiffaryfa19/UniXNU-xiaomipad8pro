@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDp: the hardware facts of piano's USB-C DisplayPort path (SM8750: the DP controller at af54000, the DP half of the QMP USB3/DP
 // combo PHY at 88e8000, the DSP's USB-C port notifications, the DIO4485 SBU switch), each with its source. Every number here is a fact
 // read from a source, never code:

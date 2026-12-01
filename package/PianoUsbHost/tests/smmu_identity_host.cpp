@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang. Model observed apps-SMMU semantics, not ideal MMIO.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 smmu_identity_host.cpp -o /tmp/smmu_identity_host && /tmp/smmu_identity_host
 #include "SmmuIdentity.h"

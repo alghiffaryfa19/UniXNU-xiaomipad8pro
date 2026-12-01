@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Firmware and data files a native kext reads at run time instead of carrying them in the kernel collection (docs/kc-space.md).
  *
  * The collection's room for the native kexts' __DATA_CONST and __DATA is a few holes between Apple's kexts (tooling/k27/kc-space.py

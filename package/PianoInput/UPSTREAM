@@ -1,4 +1,4 @@
-PianoInput is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE) around one vendored class. What it takes from other work,
+PianoInput is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE) around one vendored class. What it takes from other work,
 and from where:
 
 macOS-DroidVM (github.com/Droid-VM/macOS-DroidVM) 11ac316b789d81fc9f734e15645456f536c05141 (branch el1/native-variant),

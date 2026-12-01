@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The fixed refresh contract of NativeGopDisplay (boot-arg native-gop-display-120=1; docs/drivers/native-gop-display.md "120 Hz"):
 // the numbers the driver gives macOS 27.3 for one rate, so that every interface WindowServer reads tells the same rate.
 //   - the timing element (TimingElements, raw +56 = Hz << 16): QuartzCore's mode refresh, CGDisplayModeGetRefreshRate;

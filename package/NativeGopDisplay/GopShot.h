@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Version 1 of machdep.native_gop_display_shot: header followed by tightly packed little-endian pixels.
 // format is the IOSurface FourCC for a flip, or BGRA for the boot framebuffer.
 #pragma once

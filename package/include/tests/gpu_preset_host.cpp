@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoGpuAndroidPreset.h (gpu/throttle1): the Android-curve preset applies only with piano-gpu >= 2, no
 // piano-gpu-android-curve=0 and none of its arguments given; one given argument switches the whole preset off (no mix).
 #include "PianoGpuAndroidPreset.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of IOUserClient.h: the client surface PianoIrUc.h compiles against (externalMethod's argument
 // structure with both the inline and the descriptor form, and IOMemoryDescriptor's byte accessors).
 #pragma once

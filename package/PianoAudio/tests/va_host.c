@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the VA macro's DMIC path (AudioVa.c) against a register model of the macro's first page with its reset values:
 // the order (the macro's clock first; each decimator powered up before the DMIC clocks start; the decimators unmuted last; off: muted
 // first, the macro's clock last), the values (48 kHz, DEC0 <- DMIC0, DEC1 <- DMIC2, the DMIC select, 150 Hz, the gain, 2.4 MHz,

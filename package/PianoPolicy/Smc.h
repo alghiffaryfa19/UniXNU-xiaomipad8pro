@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Smc.h: what piano's AppleSMC stand-in answers (docs/policy.md section 12), portable C++ so the host test (tests/smc_host.cpp)
 // runs the same code as the kext (AppleSmc.cpp).
 //

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The addon's zlib streams inflated with the loader's own allocator (PianoFwOps), the same code in the kernel and in the host tests.
  * The kernel's zlib is built with NO_ZCFUNCS: it has no default allocator, so its uncompress() (zalloc 0) would call a null function;
  * inflateInit/inflate/inflateEnd with zalloc/zfree set are what libkern's zlib supports. zfree gets no size, so every block carries

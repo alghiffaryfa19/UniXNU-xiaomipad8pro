@@ -1,4 +1,4 @@
-PianoUsbHostStandIn is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE): the stand-in for seven Apple SoC kexts Apple's USB
+PianoUsbHostStandIn is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): the stand-in for seven Apple SoC kexts Apple's USB
 host stack reaches through its libraries (docs/drivers/usb-host.md section 5.2). What it takes from other work, and from where:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent: package/ARMPlatformStandIn/ARMPlatformStandIn.cpp (provenance: its UPSTREAM):

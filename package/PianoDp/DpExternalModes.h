@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // D6 timings for a future IOAV/WindowServer publisher. No allocation or I/O.
 #pragma once
 #include "DpFake.h"

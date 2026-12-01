@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoTorch's portable part (FlashHw.h, TorchCore.h, TorchSpmi.h) against a model of the SPMI arbiter v7 (APID map,
 // owner table, EE 0's observer channels, the owner write channels) with the PM8550 flash module and two other peripherals:
 //   - level 1: only observer reads of the flash APID, never a write, never another peripheral, never past its 256 bytes;

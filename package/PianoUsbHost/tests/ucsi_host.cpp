@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of PianoUsbHost's UCSI client (UcsiClient.h), its codec (Ucsi.h), the port's witnesses and the role switch (PortRole.h)
 // against a simulated PPM: the DSP's UCSI owner 0x800b as the framing of package/include/PianoUsbcContract.h carries it (a read is
 // the header alone and is answered with the 48-byte (1.x) or 528-byte (2.x) mailbox and a return code; a write carries a whole

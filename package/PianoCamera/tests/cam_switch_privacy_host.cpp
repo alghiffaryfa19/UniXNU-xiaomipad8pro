@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all cam_switch_privacy_host.cpp -o /tmp/cam_switch_privacy_host && /tmp/cam_switch_privacy_host
 // Deterministic interleavings of ABI 2 ownership and CMIO's last-stream-client stop.
 // App clients, device enumeration, sensor power and the privacy LED are modeled.

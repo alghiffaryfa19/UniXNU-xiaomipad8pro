@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The flash module's SPMI port: reads over EE 0's observer channel of its APID (package/PianoPower/SpmiObserver.h, included, not
 // copied), writes over its owner channel (TorchCore.h spmiWriteByte), as the Bus TorchCore.h's Controller takes. The kext and the
 // host test use this same adapter, so the test exercises the arbiter protocol the kext speaks.

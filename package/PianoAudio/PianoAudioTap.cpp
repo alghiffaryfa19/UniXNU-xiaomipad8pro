@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // The microphone tap (AudioTap.h; private/host-checks MIC-NS.md section 8): the service "piano-mic-tap" (class PianoMicTap, on
 // IOResources) and its user client PianoMicTapUserClient, through which the "Mic (noise reduced)" AudioServerPlugIn

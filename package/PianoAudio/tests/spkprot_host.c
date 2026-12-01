@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of speaker protection's packets and plan (AudioSpkProt.c) with SYNTHETIC private files (no ACDB byte, no calibration):
 //   - the two private files: accepted as documented, refused for every malformation (magic, version, count, sizes, truncation,
 //     trailing bytes, a module outside the two graphs, a parameter twice, a TDM interface, an endpoint format, lane or channel map

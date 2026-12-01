@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Offline Goal 9 fixture. See README.md for the hardware references and Fix-image gate.
 #pragma once
 

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Numeric FIFO boundaries from aud-sleep1 wake-3 (61-event ledger, SHA256
  * d6d39a162d19096874e96cca0baea3bc02de849f2452f720d45ab0cbf9cd6fc6).
  * Only refill exceptions: not a reconstruction of unrecorded timing. */

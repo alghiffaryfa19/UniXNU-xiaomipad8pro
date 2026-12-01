@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // AppleSmc.cpp: piano's AppleSMC stand-in (docs/policy.md section 12), linked into PianoPolicy's kext with its own personality on
 // IOResources and its own boot argument; it does not need piano-policy and changes no clock.
 //

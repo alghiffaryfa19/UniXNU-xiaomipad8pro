@@ -1,4 +1,4 @@
-PianoThermal is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). No source file was copied from anywhere. What it takes
+PianoThermal is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). No source file was copied from anywhere. What it takes
 from other work, and from where:
 
 Adreno830 (github.com/Shad0w23333/Adreno830, main 1a1321056ffc5428ae925f4680093718b46ca7c2, unixnu.lock pin."Adreno830"), MIT;

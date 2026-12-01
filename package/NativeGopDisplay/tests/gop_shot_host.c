@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all gop_shot_host.c -o /tmp/gop_shot_host && /tmp/gop_shot_host
 #include <assert.h>
 #include <stdio.h>

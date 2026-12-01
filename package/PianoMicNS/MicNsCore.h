@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Leo Zhang. */
 /* The processing core of "Mic (noise reduced)" (PianoMicNS.c; private/host-checks MIC-NS.md section 8), without Core Audio: the raw
  * mono frames from PianoAudio's tap (package/PianoAudio/AudioTap.h) through RNNoise (third_party/rnnoise, 480-frame blocks at 48 kHz)

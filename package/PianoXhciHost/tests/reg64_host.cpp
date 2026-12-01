@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of Reg64.h (the only behaviour PianoXhciHost adds to Apple's generic xHCI driver, docs/drivers/usb-host.md §5.4)
 // against a model register file: a 64-bit write is two 32-bit stores with the **high half first**, each followed by a barrier; a
 // 64-bit read is two 32-bit loads, low half first; the halves are not swapped, not truncated and not widened; a write of an

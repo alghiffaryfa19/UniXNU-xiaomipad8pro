@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* SHA-256 (FIPS 180-4), for one job: telling whether the amplifier preset read from the owner's odm partition is the file Ubuntu
  * runs on piano (its size and digest are published in xiaomipad-8pro-mainline firmware/piano-audio.json: stock build
  * OS3.0.303.0.WPYCNXM). New code; portable C, no allocation. */

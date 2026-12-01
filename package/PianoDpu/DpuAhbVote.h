@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu: piano-dpu-ahb-vote=N, GCC's display AHB branch (GCC_DISP_AHB_CBCR, GCC 0x27004) before the level 1 survey: the only
 // stores of level 1, all to that one register, under PianoA830's GCC vote lock word (sm8750_gcc_vote_owner, as PianoTouch, PianoDwc3,
 // PianoWifi and PianoBluetooth take it). Portable (host tests in tests/dpu_host.cpp): the hardware through Load / Store, the lock

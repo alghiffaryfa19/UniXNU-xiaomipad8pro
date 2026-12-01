@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoPolicy's state machine (Policy.h): every combination of cover x power source x display x Low Power Mode x
 // system sleep (absent, on without the cover-open wake, on with it) against the rules; then the sequences IOPMrootDomain,
 // PianoThermal and PianoA830 are sent (start, close and open on battery and on power, plugging and unplugging with the cover

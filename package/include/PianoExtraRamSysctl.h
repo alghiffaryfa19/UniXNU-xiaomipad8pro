@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // machdep.piano_extra_ram_<use>: the report of a PianoExtraRamKernel.h pool as a root-only, read-only string (docs/extra-ram.md).
 // Include it in its own source file of the kext (it brings <sys/sysctl.h>; see PianoExtraRamKernel.h).

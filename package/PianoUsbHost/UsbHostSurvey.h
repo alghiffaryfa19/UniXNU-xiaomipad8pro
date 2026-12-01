@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoUsbHost level 1: what the survey reads, when it may read it, and what the readings say. Portable (host tests in
 // tests/usbhost_host.cpp): every MMIO access goes through Load, a function of a physical address that returns the 32-bit word
 // there. There is no store anywhere in this file, so the survey cannot write to the hardware. (The PMIC Type-C block and the eUSB2

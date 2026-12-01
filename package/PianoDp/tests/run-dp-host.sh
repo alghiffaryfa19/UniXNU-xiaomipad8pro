@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 
 CDPATH='' cd -- "$(dirname -- "$0")/../../.."

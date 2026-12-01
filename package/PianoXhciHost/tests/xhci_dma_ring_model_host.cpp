@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // B7 offline model for split MMIO, DMA layout, and controller loan teardown.
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoUsbHost -I../../PianoDwc3 xhci_dma_ring_model_host.cpp -o /tmp/xhci_dma_ring_model_host && /tmp/xhci_dma_ring_model_host
 #include "Reg64.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the GPR packet codec and the audio framework readiness query (PianoGpr.c; UniXNU-sheng package/tests/gpr_host.c, only the include renamed).
 #include <stdio.h>
 #include <stdlib.h>

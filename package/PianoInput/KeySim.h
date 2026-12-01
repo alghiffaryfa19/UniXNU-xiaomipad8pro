@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // A simulated key press for unattended tests (private/host-checks/20261124-keys-lid/ANALYSIS.md): machdep.piano_input_sim, root
 // writes, refused unless the boot argument piano-input-sim=1. The simulated keys are OR'ed into the decoded PMIC sample, so the
 // press goes through everything a real one does after the register read: the debounce, PowerKey.h (held back for PianoPolicy,

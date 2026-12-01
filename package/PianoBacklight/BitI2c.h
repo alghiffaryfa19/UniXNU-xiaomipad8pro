@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // I2C master in software on two TLMM pins, open drain: a line is driven low or released to its pull-up, never driven high. Register
 // writes and register reads (write the register, repeated START, read N bytes), clock stretching honoured. A copy of
 // package/PianoKeyboard/BitI2c.h (same repository, BSD-2-Clause-Patent; PianoPower's Gauge.h I2cBus generalised, run on piano at

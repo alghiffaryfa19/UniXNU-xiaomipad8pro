@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of package/include/PianoSpmi.h, the SPMI transaction lock every native kext shares (docs/spmi-lock.md):
 //   - the protocol alone: take/give, nesting, the counts, the interrupt mask balanced, the bound's take-over, a lost hold;
 //   - the primitives against one channel: the command word, the byte packing, the retries outside the hold, the drain after a

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu B1b, the SMMU part (docs/drivers/dpu.md section 4.2): the DPU stream's own context bank of the apps SMMU, reprogrammed in
 // place with a page table of ours. The route (the stream-match group of 0x800 and its S2CR) is never written: moving the live stream to
 // another bank reset the SoC on Linux. Portable (host tests in tests/dpu_flip_host.cpp): every register access goes through an Io

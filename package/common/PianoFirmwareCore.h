@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The portable part of the firmware loader (<PianoFirmware.h>): pins, the check, a file from a FAT volume, an entry of the boot's
  * addon. No allocation, hashing or decompression of its own: the caller's ops do them (the kernel: IOMallocData, libkern's SHA-256 and
  * zlib; the host tests: malloc, CommonCrypto, zlib). No C library either, so it compiles freestanding (package/common/tests). The addon

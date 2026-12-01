@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Levels 4-7 as one state machine: see AudioSession.h. */
 #include "AudioSession.h"
 #include "PianoGpr.h"

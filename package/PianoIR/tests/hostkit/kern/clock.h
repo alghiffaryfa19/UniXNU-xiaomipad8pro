@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of kern/clock.h: mach_absolute_time + the ns conversion (clock_gettime backed).
 #pragma once
 #include <stdint.h>

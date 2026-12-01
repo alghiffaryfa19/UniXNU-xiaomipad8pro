@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano (Xiaomi Pad 8 Pro, SM8750) facts for the audio path, as PianoAudio's level 1 survey reads them, and the blocks it does not
 // read (yet). Sources (facts only, no code, comment or table copied from any of them):
 //   DT   = out/inputs/piano-boot.dtb, the running Ubuntu DT (dtc -I dtb -O dts): geniqup@9c0000 / i2c@980000 and its four

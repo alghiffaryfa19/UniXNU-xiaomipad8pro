@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests only: a surface's memory descriptor as far as XNU's read-only prepare rule goes (its observed behaviour, modelled; the
 // tablet's "IOMemoryDescriptor ... prepared read only" report of 2026-11-15 is this rule refusing):
 //   - a prepare while nothing holds the memory wires it; when it is kIODirectionOut the memory is marked "prepared read only";

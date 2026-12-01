@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // The built bundle as the HAL's driver service takes it (27.3 com.apple.audio.Core-Audio-Driver-Service.helper: SecStaticCodeCreateWithPath
 // + SecStaticCodeCheckValidity, then CFBundleCreate, CFPlugInFindFactoriesForPlugInTypeInPlugIn(kAudioServerPlugInTypeUUID),

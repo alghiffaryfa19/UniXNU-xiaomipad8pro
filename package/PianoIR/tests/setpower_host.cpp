@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoIR.cpp's setPowerState with a mocked map (hostkit/): the ab-0449 data-abort shape
 // (host-checks/20261201-pianoir/ANALYSIS.md). PianoIR.cpp is compiled verbatim against the hostkit mocks; the
 // rd32/wr32 inline asm reads and writes real host memory through the mocked GCC map, so a kOn that touches the

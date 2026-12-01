@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of GopFrameInfo.h (native-gop-display-frame-info): schema, packet, hand-off, the reported time, and a model of the
 // 27.3 consumer (IOMFBDisplay::add_timing + the heartbeat timer's phase alignment) fed by a 119.9984 Hz panel.
 #include <cmath>

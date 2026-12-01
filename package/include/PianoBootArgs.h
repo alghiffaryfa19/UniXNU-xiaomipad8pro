@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef PIANO_BOOT_ARGS_H
 #define PIANO_BOOT_ARGS_H
 

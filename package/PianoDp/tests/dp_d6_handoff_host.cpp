@@ -1,12 +1,191 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dp_d6_handoff_host.cpp -o /tmp/dp_d6_handoff_host && /tmp/dp_d6_handoff_host
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Built by run-dp-host.sh against PianoPower's PAN codec and generated PHY tables.
 // D6 handoff model. AUX, the work loop, scanout, and IOMFB callbacks are simulated.
 // DpHotplug supplies the EDID, link training, IRQ recovery, and timing admission.
 #include "DpHandoffModel.h"
+#include "PianoMca.h"
+#include "PortEvents.h"
 
 namespace {
 using namespace pianodp;
 using namespace pianodp::test;
+
+PianoUsbcObservation connector(uint16_t version, bool attached, bool reverse, unsigned generation = 1)
+{
+  PianoUsbcObservation observation{};
+  observation.version = PIANO_USBC_OBSERVATION_VERSION;
+  observation.owned = observation.ready = observation.valid = 1;
+  observation.generation = generation;
+  observation.expires_ms = 5000;
+  observation.ucsi_version = version;
+  observation.connector = 1;
+  observation.status_bytes = 11;
+  observation.status[2] = attached ? 0x49 : 0; // connected and partner's Alt Mode flag
+  observation.status[10] = reverse ? 0x40 : 0; // UCSI 2.x orientation bit
+  return observation;
+}
+
+void testPanHandoff()
+{
+  Handoff h;
+  // Exercise the same enable, receive, fan-out and per-port ACK codec as PianoPower.
+  // No UCSI writes, USB role changes or hardware are simulated by these calls.
+  PianoMca mca;
+  piano_mca_init(&mca, 0, 0);
+  piano_mca_link(&mca, 1);
+  uint8_t request[PIANO_MCA_PAN_REQUEST_BYTES];
+  const auto reply = PanMessage{0x0c, 0x80, 0, 0, 1, 0, 0, 0, PIANO_MCA_PAN_WRITE};
+  CHECK(piano_mca_pan_next(&mca, request) == sizeof request && request[12] == PIANO_MCA_PAN_ENABLE);
+  CHECK(piano_mca_receive(&mca, reply.data(), sizeof request) == McaPanDone);
+  const PianoPortClient client{[](void *context, const PianoPortEvent *event) {
+    static_cast<Handoff *>(context)->receive(event->data, event->length);
+  }};
+  CHECK(piano_port_events(&client, &h) == 0);
+  const auto deliver = [&](const PanMessage &wire) {
+    CHECK(piano_mca_receive(&mca, wire.data(), wire.size()) == McaPanNotified);
+    CHECK(piano_port_publish(wire.data(), wire.size()) == 1);
+    CHECK(piano_mca_pan_next(&mca, request) == sizeof request && request[12] == PIANO_MCA_PAN_ACK && request[16] == wire[12]);
+    CHECK(piano_mca_receive(&mca, reply.data(), sizeof request) == McaPanDone);
+  };
+
+  h.sinkEdid = makeEdid(kUhd60, {kCta});
+  for (uint8_t pin : {3, 4, 5}) {
+    for (uint8_t orientation : {0, 1}) {
+      const bool reverse = orientation == 1;
+      // 1.10 contributes attachment only. Its orientation byte is deliberately opposite.
+      h.observe(pin == 3 ? connector(pianoucsi::kV1_1, true, !reverse) : connector(pianoucsi::kV2_0, true, reverse));
+      auto wire = panMessage(true, false, pin, orientation);
+      deliver(wire);
+      h.advance(Handoff::kDebounceMs);
+      const bool twoLanes = pin == 4;
+      active(h, kDpHbr2Khz, twoLanes ? 2 : 4, twoLanes ? 1920 : 3840, twoLanes ? 1080 : 2160,
+             twoLanes ? 148500000 : 594000000);
+      const QmpRoute expected{uint8_t(twoLanes ? 2 : 4), uint8_t(twoLanes ? 0xf8 : 0xe0),
+                             uint8_t((twoLanes ? 0x18 : 0) | (reverse ? 0x60 : 0)), uint8_t(twoLanes ? 3 : 2),
+                             uint8_t(reverse ? 3 : 2), uint8_t(reverse ? 0x4c : 0x5c)};
+      CHECK(h.qmpRoute == expected);
+
+      wire[20] |= 0x80; // short HPD pulse, sampled HPD stays high
+      deliver(wire);
+      h.run();
+      CHECK(h.port.lastIrq().linkHealthy && h.qmpRoute == expected && h.registrations == h.removals + 1);
+
+      wire[14] = kMuxNone;
+      wire[20] = 0x80; // safe state, including stray IRQ bit with HPD low
+      deliver(wire);
+      h.run();
+      parked(h);
+    }
+  }
+  CHECK(h.probes == 6 && h.phyAttempts == 6 && h.irqReads == 6 && h.teardowns == 6);
+  CHECK(piano_port_seen() == 18);
+  piano_port_reset_for_test();
+}
+
+void testRouteInvalidation()
+{
+  Handoff h;
+  h.observe(connector(pianoucsi::kV2_0, true, true));
+  CHECK(h.panel.submit(1));
+  const Flip panelFlip = h.panel.begin();
+
+  auto bad = panMessage(true, true, 3, 1);
+  for (uint8_t mux : std::array<uint8_t, 5>{kMuxNone, kMuxUsb3, kMuxUsb3Dp, kMuxTunnel, 0xff}) {
+    bad[14] = mux;
+    h.receive(bad.data(), bad.size());
+    h.advance(Handoff::kDebounceMs);
+  }
+  for (uint8_t pin : {0, 1, 2, 7}) h.signal(true, true, pin, 1);
+  h.signal(true, true, 3, 0); // UCSI and PAN disagree
+  h.signal(true, true, 3, 0xff); // UCSI cannot fill in an absent PAN orientation
+  h.advance(Handoff::kDebounceMs);
+  parked(h);
+  CHECK(!h.probes && !h.irqReads && h.notices.empty());
+
+  h.signal(true, false, 3, 1);
+  h.advance(Handoff::kDebounceMs);
+  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  auto foreign = panMessage(false, true, 3, 1);
+  h.receive(foreign.data(), foreign.size() - 1);
+  h.receive(foreign.data(), foreign.size() + 1);
+  foreign[12] = 1;
+  h.receive(foreign.data(), foreign.size());
+  h.run();
+  CHECK(h.probes == 1 && !h.teardowns);
+
+  h.observe(connector(pianoucsi::kV2_0, true, false));
+  h.run();
+  parked(h);
+  h.observe(connector(pianoucsi::kV2_0, true, true));
+  h.advance(Handoff::kDebounceMs);
+  parked(h); // corroboration alone cannot replay the old PAN
+
+  h.signal(true, false, 3, 1);
+  h.advance(Handoff::kDebounceMs);
+  h.observe(connector(pianoucsi::kV2_0, true, true, 2));
+  h.run();
+  parked(h); // a new PPM generation needs its own PAN
+  h.observe(connector(pianoucsi::kV2_0, false, false, 2));
+  h.signal(true, true, 3, 1);
+  h.advance(Handoff::kDebounceMs);
+  parked(h); // a fresh disconnect vetoes stale HPD high
+  h.advance(5001); // the UCSI witness expired, even though its publisher is silent
+  h.signal(true, false, 3, 1);
+  h.advance(Handoff::kDebounceMs);
+  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  CHECK(h.probes == 3 && h.panel.present(panelFlip));
+  auto replaced = panMessage(true, true, 3, 1);
+  replaced[11] = 0; // header SVID changed, even though payload SVID and HPD stayed set
+  h.receive(replaced.data(), replaced.size());
+  h.run();
+  parked(h);
+
+  h.signal(true, false, 3, 1);
+  h.advance(Handoff::kDebounceMs);
+  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  h.observe({}); // the PPM owner went away before a replacement is observed
+  h.run();
+  parked(h);
+}
+
+void testOrientationAndTrainingFallback()
+{
+  Handoff h;
+  plug(h);
+  CHECK(h.external.submit(1) && h.panel.submit(1));
+  const Flip stale = h.external.begin();
+  const Flip panelFlip = h.panel.begin();
+  h.observe(connector(pianoucsi::kV1_1, true, false));
+  h.signal(true, true); // queue IRQ on the old route
+  h.signal(true, true, 3, 1); // same pin and high HPD, but the polarity changed
+  CHECK(!h.vblank(stale));
+  h.run();
+  parked(h);
+  CHECK(!h.irqReads && (h.external.completed.back() == Completion{stale, false}));
+
+  h.maxTrainedRate = kDpHbrKhz; // HBR2 fails CR
+  h.maxEqualizedRate = kDpRbrKhz; // HBR passes CR but fails EQ
+  h.advance(Handoff::kDebounceMs - 1);
+  CHECK(h.probes == 1);
+  h.advance(1);
+  active(h, kDpRbrKhz, 4, 1920, 1080, 148500000);
+  CHECK(h.qmpRoute && h.qmpRoute->typec == 3 && h.qmpRoute->phyMode == 0x4c);
+  // The sink advertised HBR3, but the piano cap applies before the first attempt.
+  constexpr uint32_t rates[]{kDpHbr2Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
+  CHECK(h.phySelections.size() == std::size(rates));
+  for (size_t i = 0; i < std::size(rates); ++i)
+    CHECK(h.phySelections[i].rateKhz == rates[i] && h.phySelections[i].lanes == 4);
+  CHECK(h.external.submit(stale.swap));
+  CHECK(!h.vblank(stale) && h.vblank(h.external.begin()) && h.panel.present(panelFlip));
+
+  h.signal(true, false, 5, 1); // another four-lane pin still invalidates the current stream
+  h.run();
+  parked(h);
+  h.advance(Handoff::kDebounceMs);
+  active(h, kDpRbrKhz, 4, 1920, 1080, 148500000);
+  unplug(h);
+  parked(h);
+}
 
 void testDebounceAndIrqStorm()
 {
@@ -122,10 +301,10 @@ void testModeAdmission()
   unplug(h);
 
   plug(h, 4); // pin D leaves two lanes for DP
-  active(h, kDpHbr2Khz, 2, 3840, 2160, 297000000);
+  active(h, kDpHbr2Khz, 2, 2560, 1440, 241500000);
   CHECK(h.port.modes().count == 4 && h.port.modes().modes[0].pixelHz == 241500000);
   CHECK(h.port.modes().modes[1].pixelHz == 148500000 && h.port.modes().modes[2].refresh16_16 == (24u << 16));
-  CHECK(h.selected == h.port.modes().modes[3] && h.selected.refresh16_16 == (30u << 16));
+  CHECK(h.selected == h.port.modes().modes[0] && h.port.modes().modes[3].refresh16_16 == (30u << 16));
   unplug(h);
 
   h.maxTrainedLanes = 2;
@@ -229,6 +408,9 @@ void testSleepAndWake()
 
 int main()
 {
+  testPanHandoff();
+  testRouteInvalidation();
+  testOrientationAndTrainingFallback();
   testDebounceAndIrqStorm();
   testTrainingUnplugAndStreamRollback();
   testModeAdmission();

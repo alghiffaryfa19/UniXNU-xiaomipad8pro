@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal in the kernel: the TSENS upper/lower threshold ("uplow") interrupts, off unless piano-thermal-irq=1 (and PianoThermal
 // runs: piano-thermal >= 1). The design and its state machine are TsensIrq.h's (host-tested by tests/uplow_host.cpp); this file is
 // the kernel's side of it: the four GIC SPIs 771-774 through ArmCpu (package/common/PianoIrq.h's SpiLine: level, the storm guard),

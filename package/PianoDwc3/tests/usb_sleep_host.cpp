@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of UsbSleep.h: what a system sleep's off and on do to PianoDwc3's gadget (keep the console for a configured host with
 // piano-sleep-usb=1, else a soft disconnect; nothing before the takeover; the interrupt masked), the clock check at the wake (an
 // unclocked glue is never touched again), and the QSCRATCH guard (no write while asleep or unclocked: recorded, the last value

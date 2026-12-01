@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // D0 single-sink, 8b/10b DisplayPort link training and stream arithmetic.
 #pragma once
 #include "DpEdid.h"

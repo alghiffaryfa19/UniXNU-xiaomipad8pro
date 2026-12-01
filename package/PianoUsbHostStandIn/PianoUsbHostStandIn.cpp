@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Stand-in for seven Apple SoC kexts Apple's USB host stack reaches through its libraries (scripts/kc-build.py "stands_in_for";
 // docs/drivers/usb-host.md section 5.2): IOUSBHostFamily -> AppleSMC -> RTBuddy / AppleA7IOP / AppleARMPMU /
 // AppleEmbeddedTempSensor, IOAccessoryManager -> AppleOnboardSerial, and IOSlowAdaptiveClockingFamily. They drive Apple's own SoC

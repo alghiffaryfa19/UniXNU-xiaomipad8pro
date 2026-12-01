@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The audio DSP's graph manager (APM) and resource manager (PRM) commands for piano's speaker and microphone paths, as GPR packets.
  * UniXNU-sheng package/ShengAudioReach.{h,c} (UPSTREAM: the packet writer, the graph-open layout, the graph commands, the memory map,
  * the buffer commands, the PRM requests and the answer parser, hardware-verified on SM8550) with piano's graphs instead of sheng's:

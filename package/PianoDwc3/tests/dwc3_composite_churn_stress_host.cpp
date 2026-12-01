@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Offline composite USB traffic against the portable gadget, byte rings, HID parser and handoff/sleep policies.
 // Build: c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. dwc3_composite_churn_stress_host.cpp -o /tmp/dwc3_composite_churn_stress_host && /tmp/dwc3_composite_churn_stress_host
 #include "ByteRing.h"

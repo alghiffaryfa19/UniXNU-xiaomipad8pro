@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // B1b's presentation cadence and the split clean (docs/drivers/dpu.md §4.1 "cadence"): portable, no kernel headers.
 //   - Hist: a fixed histogram of microsecond intervals (0.25 ms buckets to 50 ms, one overflow bucket), its percentiles and the
 //     coarse bands the 120 Hz analysis grades by (<=9.5 ms one 120 Hz period, 9.5-12.5, 12.5-18 two periods, 18-26, 26-35, >35 ms).

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Speaker protection on the audio DSP: see AudioSpkProt.h. */
 #include "AudioSpkProt.h"
 #include "AudioSession.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of level 5's preset source (AudioPreset.c over FatVolume.c, AudioAmps.c's verdict) on a FAT32 image made by mtools the
 // way build-esp.py makes the ESP (4096-byte sectors, one per cluster), holding a synthetic container (synthetic_fsm.h: made-up data)
 // at EFI/UniXNU/piano-fs19xx.fsm, an empty file and one too big:

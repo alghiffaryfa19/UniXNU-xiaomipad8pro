@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of CameraAf.h: the sharpness measure on synthetic NV12 luma, the full search against simulated lenses (a contrast
 // curve over the DAC range with noise, and the curve the tablet recorded on 11-29), and continuous focus on top of it: a static
 // scene is left alone, a change of light or a hand through the frame starts no search, a small move of the subject a short one, a

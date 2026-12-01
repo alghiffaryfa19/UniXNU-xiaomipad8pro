@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Portable row-band partitioning shared by NativeGopDisplay and its host tests.
 #pragma once
 #include "GopCompose.h"

@@ -1,4 +1,4 @@
-PianoUsbHost is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Levels 1 and 2: a read-only survey; level 5: host mode with
+PianoUsbHost is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). Levels 1 and 2: a read-only survey; level 5: host mode with
 our own minimal xHCI probe; level 6: Apple's AppleUSBXHCI on our nub (path A1). What it takes from other work, and from where:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:

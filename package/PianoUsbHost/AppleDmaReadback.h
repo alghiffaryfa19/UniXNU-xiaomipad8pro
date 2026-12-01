@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang. The readable xHCI DMA pointers only.
 // xHCI 5.4.5, Table 5-24: CRCR[63:6] always reads as zero, even after
 // successful command DMA. Keep its raw status for diagnostics, never use it

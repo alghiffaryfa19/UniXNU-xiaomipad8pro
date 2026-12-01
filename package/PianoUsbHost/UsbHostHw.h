@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano (Xiaomi Pad 8 Pro, SM8750) facts for USB host mode and the Type-C port, as PianoUsbHost's level 1 survey reads them. Names
 // and layout are ours; no code or table is copied from any source. Each block says where its facts come from and how sure they are
 // (docs/drivers/usb-host.md section 2 has the same facts with their state):

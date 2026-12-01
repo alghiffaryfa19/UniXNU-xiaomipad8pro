@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host-test mock of IOMessage.h: the power message constants (unused values on the host).
 #pragma once
 #include <libkern/c++/OSMetaClass.h>

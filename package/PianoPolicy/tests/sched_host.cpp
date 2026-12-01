@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of PmSchedule.h: PianoPolicy's PM settings controller for macOS's scheduled wakes (piano-sleep-sched=1, k27 0088).
 // The calendar's UTC seconds against the host's timegm() over 1970..2399 (leap days, century rules, every month end), the clear
 // (year 0, value 0), every refusal (unknown key, wrong type, wrong size, a field out of range), and the four keys' kinds.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera's plan: several of docs/drivers/camera.md section 8.1's test images on one boot. piano-camera-plan=NAME,NAME,...
 // names them (c1b c2f c2r c2rg c2r24 c3rp c3r c3rs c3f, at most kPlanMax); after level 1's survey each runs with exactly its
 // image's arguments (level, sensor, stop, pattern, frames, rear bus, MCLK), in the order given, and the next one starts only
