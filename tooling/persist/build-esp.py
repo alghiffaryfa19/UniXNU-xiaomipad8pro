@@ -83,8 +83,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'adt'))
 import common  # noqa: E402
 import firmware  # noqa: E402
+import boot_args  # noqa: E402   # with_clock_floor: the ADT's RTC-invalid floor (args governance 2026-12-01)
 
 EPOCH = 1262304000
 LABEL, SERIAL = 'PIANOESP', '50494e4f'
