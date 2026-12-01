@@ -202,6 +202,9 @@ struct A830DcvsStats {
 
 class A830Dcvs {
 public:
+    /* gpu-nolatch: how long the annibale vote stop lasts (an unacknowledged vote ends the frequency changes; the vote
+     * path then tries again - a GMU that acknowledges once more resumes, one that fails again re-stops). */
+    static constexpr uint64_t VoteStopRetryNs=10000000000ull;
     IOReturn init(const A830DcvsConfig &config,const A830DcvsTable &table,const A830PowerIo &io,const A830PowerEnv &env,
                   const A830DcvsOps &ops,A830PowerState *power,A830Recovery *recovery,const Sm8750TsensIo *tsens);
     /* S10: fixed mode votes pagani-gpu-perf once; then the service thread starts (both modes). */
@@ -291,6 +294,7 @@ private:
     bool initialized_=false,started_=false;
     bool forceVote_=false;
     bool annibale_=false,hot_=false,stopped_=false;   /* the profile at init(); annibale thermal hold; votes ended */
+    uint64_t stoppedAtNs_=0;   /* gpu-nolatch: when the votes stopped (the retry's clock) */
     /* levels */
     uint8_t level_=0,bus_=0,floor_=1,knobCeiling_=1,thermalCeiling_=1;
     /* thermal loop (design profile) */

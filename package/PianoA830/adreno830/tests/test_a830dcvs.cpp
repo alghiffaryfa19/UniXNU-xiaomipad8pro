@@ -16,6 +16,9 @@
  * recovery one level per 2 s, pagani-gpu-ttarget, 607 MHz without readings and the top at once from a cool first reading,
  * one-level up steps under thermal pressure, and the hooks PaganiArmCpu reads (adreno830_thermal_state, adreno830_cpu_hint). */
 #include "A830PowerFakes.h"
+#ifdef ADRENO830_MACOS
+#include "../../../include/PianoGpuDisplayActivity.h"
+#endif
 
 static A830PowerState gPower;
 static A830Recovery gRecovery;
@@ -37,16 +40,17 @@ static void temperature(int deci)
 
 static constexpr uint64_t WindowNs=16000000ull;
 
-static void boot(A830DcvsConfig config=A830DcvsConfig{},bool sensors=true,const A830PowerConfig &power=A830PowerConfig{})
+static void boot(A830DcvsConfig config=A830DcvsConfig{},bool sensors=true,const A830PowerConfig &power=A830PowerConfig{},
+                 const A830DcvsOps &ops=gDcvsOps,const A830PowerEnv &env=gPowerEnv)
 {
     resetAll();
     gTsensReads=0;
     gQueuePower=&gPower;
     temperature(450);
-    CHECK(gPower.init(power,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
-    CHECK(gRecovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&gPower)==kIOReturnSuccess);
+    CHECK(gPower.init(power,gIo,env,gPowerOps)==kIOReturnSuccess);
+    CHECK(gRecovery.init(A830RecoveryConfig{},gIo,env,gPowerOps,gRecoveryOps,&gPower)==kIOReturnSuccess);
     gPower.start(config.initialLevel,config.initialBus);
-    CHECK(gDcvs.init(config,kTable,gIo,gPowerEnv,gDcvsOps,&gPower,&gRecovery,sensors?&gTsensIo:nullptr)==kIOReturnSuccess);
+    CHECK(gDcvs.init(config,kTable,gIo,env,ops,&gPower,&gRecovery,sensors?&gTsensIo:nullptr)==kIOReturnSuccess);
     CHECK(gDcvs.start()==kIOReturnSuccess);
 }
 
@@ -106,6 +110,40 @@ static void testLevels()
     CHECK(A830Dcvs::abQuantize(0xffffffffu,18597656)==(0xfffeu<<16|0x100u));
     CHECK(A830Dcvs::abQuantize(1,18597656)==(1u<<16|0x100u));
     CHECK(A830Dcvs::abQuantize(5,0)==A830_HFI_BW_NO_AB);
+}
+
+static void testCapReleaseKeepsDemandBound()
+{
+    for(const bool windowDue:{false,true}) {
+        A830DcvsConfig config;
+        config.kgsl=true;config.windowMs=10;config.minMhz=443;config.qualificationR3b=true;
+        A830DcvsOps ops=gDcvsOps;
+        ops.qualificationThermal=[](void *) -> uint64_t {return (1ull<<40)|9u;}; // healthy snapshot from the last guard round
+        boot(config,false,A830PowerConfig{},ops);
+        gPower.setQualificationLease(gEnv.now+1000000000ull);
+        gPower.setQualificationCeiling(3,gDcvs.busOf(3));
+        step(0,false,10000000);
+        CHECK(gDcvs.level()==3 && gDcvs.khz(gDcvs.floorLevel())==443000);
+
+        gPower.setQualificationCeiling(4,gDcvs.busOf(4));
+        unsigned capChecks=0;
+        gPower.qualificationGuard([](void *context,uint64_t,A830ExitContext source) {
+            // Let the first DCVS lookup see 389 MHz, then release to 734 MHz.
+            if(source==A830ExitContext::Dcvs && ++*static_cast<unsigned *>(context)==2)
+                gPower.setQualificationCeiling(9,gDcvs.busOf(9));
+        },&capChecks);
+        const size_t votes=gOps.votes.size();
+        const uint32_t windows=gDcvs.stats().windows;
+        step(0,false,windowDue?10000000:1000000);
+        gPower.qualificationGuard(nullptr,nullptr);
+
+        CHECK(capChecks>=2 && gPower.qualificationCap()==9);
+        CHECK(gDcvs.stats().windows==windows+(windowDue?1u:0u));
+        CHECK(gOps.votes.size()==votes+1 && gDcvs.khz(gOps.votes.back().first)<=443000);
+        CHECK(gDcvs.level()==(windowDue?5:4));
+        step(0,false,1000000);
+        CHECK(gDcvs.level()==5 && gDcvs.khz(gOps.votes.back().first)==443000);
+    }
 }
 
 static void testUpDown()
@@ -383,19 +421,26 @@ static void testThermalRules()
     steps(24,950);   /* the levels above 734 MHz at one per 12 saturated windows (the sustain rule) */
     CHECK(gDcvs.level()==11);
     ++heatCases;
-    /* Readings lost for good (Sm8750ThermalInvalidLimit windows): 607 MHz while they are; back cool: the top at once. */
+    /* Readings lost for good: macOS applies the unreadable limit immediately. */
     for(unsigned s=1;s<=8;++s)gTsens[s]&=~(1u<<21);
     steps(7,950);
+#ifdef ADRENO830_MACOS
+    CHECK(gDcvs.ceiling()==7);
+#else
     CHECK(gDcvs.ceiling()==11);
+#endif
     steps(2,950);
     CHECK(gDcvs.ceiling()==7 && gDcvs.stats().zone==Sm8750ThermalUnknown);
     steps(300,950);
     CHECK(gDcvs.ceiling()==7 && gDcvs.level()==7);
     temperature(500);
     step(950);
+#ifdef ADRENO830_MACOS
+    CHECK(gDcvs.ceiling()==7);
+    steps(125*9,950);
+#endif
     CHECK(gDcvs.ceiling()==11);
-    /* Readings lost right after an emergency: the zone keeps Critical through the first 7 invalid windows, then the ceiling
-     * climbs back to the 607 MHz unreadable cap one level per 500 ms instead of staying at 389 MHz. */
+    /* macOS holds the emergency ceiling through a fault and until a complete sample clears it. */
     boot(c);
     steps(100,0,false);
     temperature(1060);
@@ -403,11 +448,24 @@ static void testThermalRules()
     CHECK(gDcvs.ceiling()==4);
     for(unsigned s=1;s<=8;++s)gTsens[s]&=~(1u<<21);
     steps(8,950);
-    CHECK(gDcvs.ceiling()==4 && gDcvs.stats().zone==Sm8750ThermalUnknown && !gDcvs.stats().emergency);
+    CHECK(gDcvs.ceiling()==4 && gDcvs.stats().zone==Sm8750ThermalUnknown);
+#ifdef ADRENO830_MACOS
+    steps(300,950);
+    CHECK(gDcvs.ceiling()==4 && gDcvs.stats().emergency);
+    temperature(1000);
+    steps(32,950);
+    CHECK(gDcvs.ceiling()==4 && gDcvs.stats().emergency);
+    temperature(500);
+    steps(125*2,950);
+#else
+    CHECK(!gDcvs.stats().emergency);
     steps(32*3+2,950);
+#endif
     CHECK(gDcvs.ceiling()==7);
+#ifndef ADRENO830_MACOS
     steps(100,950);
     CHECK(gDcvs.ceiling()==7 && gDcvs.level()==7);
+#endif
     /* A warm first reading (78 C) leaves the start-up cap (607 MHz) in place: the loop works from it. */
     boot(c);
     temperature(780);
@@ -893,18 +951,44 @@ static void testAnnibale()
     temperature(900);   /* the design's 85 C cap would be 607 MHz; annibale holds 160 MHz */
     step(950);
     CHECK(gDcvs.ceiling()==1 && gDcvs.stats().zone==Sm8750ThermalHot);
-    /* No usable reading: no sensors at all (from the first window); sensors that lose VALID for good (once the zone goes
-     * Unknown, after Sm8750ThermalInvalidLimit windows; a short gap keeps the last reading). */
+    /* No usable reading: no sensors at all, or sensors that lose VALID. */
     boot(c,false);
     steps(5,950);
     CHECK(gDcvs.ceiling()==1 && gDcvs.level()==1 && gTsensReads==0 && gDcvs.stats().thermalHot);
     boot(c);steps(20,950);
     for(unsigned n=1;n<=8;++n)gTsens[n]&=~(1u<<21);
     steps(4,950);
+#ifdef ADRENO830_MACOS
+    CHECK(gDcvs.ceiling()==1 && gDcvs.level()==1);
+#else
     CHECK(gDcvs.ceiling()==3 && gDcvs.level()==3);
+#endif
     steps(10,950);
     CHECK(gDcvs.ceiling()==1 && gDcvs.level()==1 && gDcvs.stats().zone==Sm8750ThermalUnknown);
-    /* An unacknowledged vote ends the changes: no retry, the target stays the level the GMU has. */
+#ifdef ADRENO830_MACOS
+    // Losing the hottest zone cannot use the remaining cool values to clear the hold.
+    temperature(599);
+    steps(20,950);
+    CHECK(gDcvs.ceiling()==3);
+    temperature(730);
+    step(950);
+    temperature(400);
+    gTsens[3]&=~Sm8750TsensValidBit;
+    steps(20,950);
+    CHECK(gDcvs.ceiling()==1 && gDcvs.stats().thermalHot);
+    temperature(600);
+    step(950);
+    CHECK(gDcvs.ceiling()==1);
+    temperature(599);
+    steps(20,950);
+    CHECK(gDcvs.ceiling()==3 && !gDcvs.stats().thermalHot);
+    // A newly written slot caps pending wake/target votes before another governor service tick.
+    adreno830_dcvs_set_ceiling(160000);
+    gPower.setTarget(3,3);
+    CHECK(gPower.targetLevel()==1 && gPower.targetBus()==2);
+    adreno830_dcvs_set_ceiling(0);
+#endif
+    /* An unacknowledged vote ends the changes: no retry within the stop's delay, the target stays the level the GMU has. */
     boot(c);
     gOps.fail["perfVote"]=kIOReturnTimeout;
     steps(3,950);
@@ -914,6 +998,12 @@ static void testAnnibale()
     steps(200,950);
     temperature(800);steps(10,950);temperature(450);steps(10,950);
     CHECK(gOps.count("perfVote")==attempts && gDcvs.level()==1 && gPower.targetLevel()==1);
+    /* gpu-nolatch: the stop is no longer for the boot - VoteStopRetryNs later the vote path tries again, and a GMU that
+     * acknowledges once more resumes the changes (one that fails again re-stops for another delay). */
+    gEnv.now+=A830Dcvs::VoteStopRetryNs;
+    gOps.fail.erase("perfVote");
+    steps(3,950);
+    CHECK(gOps.count("perfVote")==attempts+1 && gDcvs.level()>1 && gPower.targetLevel()>1);
     /* Fixed mode (pagani-gpu-dcvs=0): pagani-gpu-perf under the 342 MHz ceiling, voted at once. */
     A830DcvsConfig fixed=c;fixed.governor=false;fixed.fixedLevel=7;
     boot(fixed);
@@ -1062,7 +1152,7 @@ static void testPark()
 }
 
 /* gpu-daily2 (GPU-ANDROID.md 5): the input floor. Light composed frames (10 % busy, one submission per window) hold 342 MHz
- * instead of the demand level 160; 64 ms without a submission ends it (the idle rule); a heavy load still climbs over it; the
+ * instead of the demand level 160; a quiet ring for 410 ms ends it; a heavy load still climbs over it; the
  * runtime switch turns it off and on; a ceiling below it wins. */
 static void testInputFloor()
 {
@@ -1075,7 +1165,7 @@ static void testInputFloor()
     CHECK(gDcvs.level()==3);
     steps(60,100);
     CHECK(gDcvs.level()==3);
-    steps(6,0,false);
+    steps(26,0,false);
     CHECK(gDcvs.level()==1);
     step(100);
     CHECK(gDcvs.level()>=3);
@@ -1190,7 +1280,49 @@ static void testAcFloor()
     CHECK(adreno830_dcvs_ac_floor()==0);      /* a new governor starts without it */
 }
 
-/* gpu-boost342c (BOOST342.md): the input floor holds 80 ms after a submission and ends on time; the counters of
+static void testSustainedFloor()
+{
+    adreno830_profile_value=A830ProfileDesign;
+    constexpr uint64_t Ms10=10000000ull;
+    A830DcvsConfig c;
+    c.kgsl=true;c.windowMs=10;c.idleMs=80;c.sustainKhz=0;c.wakeBoostKhz=0;c.minMhz=222;c.initialLevel=2;
+    for(const bool ac:{true,false}) {
+        boot(c);
+        if(ac)CHECK(adreno830_dcvs_set_ac_floor(607)==0);
+        else CHECK(adreno830_dcvs_set_input_floor(607)==0);
+        for(unsigned i=0;i<50;++i)step(0,false,Ms10);
+        CHECK(gDcvs.level()==2);
+
+        // Each frame retires at once. The intervening ticks see an empty ring and no GPU busy time.
+        for(const unsigned gapMs:{90u,170u,300u,400u,400u}) {
+            step(100,true,Ms10);
+            CHECK(gDcvs.level()==7);
+            for(unsigned elapsedMs=10;elapsedMs<gapMs;elapsedMs+=10) {
+                step(0,false,Ms10);
+                CHECK(!gPower.inFlight() && gDcvs.level()==7);
+            }
+        }
+        step(0,false,Ms10);
+        CHECK(gDcvs.level()==7);
+        step(0,false,Ms10);
+        CHECK(gDcvs.level()==2);
+
+        step(100,true,Ms10);
+        CHECK(gDcvs.level()==7);
+        gDcvs.noteSubmit();
+        ++gOps.lastSubmitted;
+        for(unsigned i=0;i<42;++i)step(0,false,Ms10);
+        CHECK(gPower.inFlight() && gDcvs.level()==7);
+        temperature(1055);
+        step(0,false,Ms10);
+        CHECK(gPower.inFlight() && gDcvs.ceiling()<7 && gDcvs.level()==gDcvs.ceiling());
+        gOps.retired=gOps.lastSubmitted;
+        step(0,false,Ms10);
+        CHECK(gDcvs.level()<=2);
+    }
+}
+
+/* gpu-boost342c (BOOST342.md): the 80 ms burst boundary still governs the counters of
  * machdep.piano_gpu_busy (bursts, burst submissions at the lowest level, busy time at the lowest level); with the floor set, sustained
  * work of 50 ms busy at or above the 75 % target goes to the top (Android's msm-adreno-tz CEILING), lighter streams do not. */
 static void testBoost342c()
@@ -1208,9 +1340,9 @@ static void testBoost342c()
     CHECK(adreno830_dcvs_busy(a)==0);
     step(100);                                /* a burst begins: the floor at once */
     CHECK(gDcvs.level()==3);
-    steps(4,0,false);                         /* 64 ms later still held (80 ms) */
+    steps(25,0,false);                        /* Still held at 400 ms. */
     CHECK(gDcvs.level()==3);
-    steps(1,0,false);                         /* 80 ms: ended */
+    step(0,false);                            /* 416 ms: the idle rule has fired. */
     CHECK(gDcvs.level()==1);
     steps(30,100);                            /* a light 60 fps stream: held at 342 all along */
     CHECK(gDcvs.level()==3);
@@ -1246,7 +1378,7 @@ static void testBoost342c()
     CHECK(gDcvs.level()<7 && gDcvs.stats().burstTops==0);   /* the floor off: the governor as before */
 }
 
-/* gpu/fullopp1 (private/host-checks/20261122-gpu-fullopp/ANALYSIS.md 3.2, 3.4): the KGSL mode (pagani-gpu-governor=2: 10 ms windows on the
+/* gpu/fullopp1 (private evidence notes 3.2, 3.4): the KGSL mode (pagani-gpu-governor=2: 10 ms windows on the
  * timer whatever the TEs, the idle rule at 80 ms, no sustain limit, the race to the top without the input floor) and a boost's cap
  * (Android's launch: a 443 MHz floor and a cap for the hold, the lowest cap of overlapping requests, gone when the hold ends). */
 static void testFullOpp()
@@ -1301,11 +1433,270 @@ static void testFullOpp()
     adreno830_profile_value=A830ProfileDesign;
 }
 
+#ifdef ADRENO830_MACOS
+static void testActiveIdleMin()
+{
+    adreno830_profile_value=A830ProfileAnnibale;
+    constexpr uint64_t Window=10000000ull;
+    A830DcvsConfig c;
+    c.kgsl=true;c.windowMs=10;c.idleMs=80;c.idleWindowMs=250;c.wakeBoostKhz=0;c.sustainKhz=0;
+    c.minMhz=222;c.maxLevel=7;c.qualification607=true;c.qualificationR3b=true;
+    A830DcvsOps ops=gDcvsOps;
+    ops.qualificationThermal=[](void *) -> uint64_t {return (1ull<<40)|7;};
+
+    boot(c,true,{},ops);
+    for(unsigned i=0;i<10;++i)step(0,false,Window);
+    CHECK(gDcvs.level()==2 && gDcvs.bus()==2);
+    const unsigned locks=gEnv.locks;
+    CHECK(gPower.acquire()==kIOReturnSuccess && gEnv.locks==locks);
+    gPower.release();
+
+    c.activeIdleMin=true;
+    boot(c,true,{},ops);
+    gPower.setQualificationCeiling(7,6);
+    gPower.setQualificationLease(gEnv.now+100*Window);
+    for(unsigned i=0;i<7;++i)step(0,false,Window);
+    step(0,false,Window-1);
+    CHECK(gPower.votedLevel()==2);
+    step(0,false,1);
+    CHECK(gPower.phase()==A830PowerActive && gDcvs.level()==1 && gDcvs.floorLevel()==2);
+    CHECK(gPower.targetLevel()==2 && gPower.targetBus()==2); // Keep the next M9 at the capped demand floor.
+
+    adreno830_dcvs_set_ceiling(160000);
+    const size_t voteCount=gOps.votes.size();
+    CHECK(gPower.acquire()==kIOReturnSuccess && gPower.votedLevel()==1 && gOps.votes.size()==voteCount);
+    gPower.release();
+    adreno830_dcvs_set_ceiling(0);
+
+    CHECK(gPower.acquire()==kIOReturnSuccess);
+    CHECK(gPower.holders()==1 && gPower.votedLevel()==2 && gPower.votedBus()==2);
+    CHECK(gOps.votes.size()==voteCount+1 && gOps.votes.back().first==2 && gDcvs.level()==1); // ACK before dispatch or a service tick.
+    gPower.release();
+    const unsigned wakes=gEnv.wakes;
+    const uint32_t lowSubmits=gDcvs.stats().lowSubmits;
+    gDcvs.noteSubmit();
+    step(100,true,1000000);
+    CHECK(gEnv.wakes>wakes && gDcvs.level()==2 && gDcvs.stats().lowSubmits==lowSubmits);
+    for(unsigned i=0;i<12;++i)step(1000,true,Window);
+    CHECK(gDcvs.level()==7 && gDcvs.bus()==6);
+    for(unsigned i=0;i<7;++i)step(0,false,Window);
+    CHECK(gDcvs.level()>1);
+    step(0,false,Window);
+    CHECK(gDcvs.level()==1 && gOps.votes.back().first==1 && gOps.votes.back().second==2);
+    CHECK(gOps.hostDdr.empty() && gPower.stats().entries==0);
+
+    CHECK(gPower.acquire()==kIOReturnSuccess);
+    CHECK(gPower.votedLevel()==2);
+    step(0,false,1000000);
+    CHECK(gDcvs.level()==2); // A holder may be about to submit.
+    gPower.release();
+    ++gOps.lastSubmitted; // Queue work without the submission hook.
+    for(unsigned i=0;i<12;++i)step(0,false,Window);
+    CHECK(gDcvs.level()==2 && gPower.inFlight());
+    const uint64_t delayedTick=gEnv.now+Window;
+    gEnv.now=delayedTick+9*Window;
+    gOps.retired=gOps.lastSubmitted;
+    gDcvs.serviceTick(delayedTick);
+    for(unsigned i=0;i<7;++i)step(0,false,Window);
+    CHECK(gDcvs.level()==2); // A long-running job starts its quiet interval at retirement.
+    step(0,false,Window);
+    CHECK(gDcvs.level()==1);
+
+    gDcvs.requestBoost(525000,30);
+    step(0,false,1000000);
+    CHECK(gDcvs.level()==6);
+    step(0,false,3*Window);
+    CHECK(gDcvs.level()==1); // Boost expires between stretched windows.
+    adreno830_dcvs_set_ceiling(342000);
+    gDcvs.requestBoost(607000,30);
+    step(1000,true,Window);
+    CHECK(gDcvs.level()==3);
+    gPower.holdQualificationLow(true);
+    step(1000,true,Window);
+    CHECK(gDcvs.level()==1 && gDcvs.bus()==2); // A thermal low hold still wins over all demand/boosts.
+    gPower.holdQualificationLow(false);
+    adreno830_dcvs_set_ceiling(0);
+    gPower.setQualificationLease(gEnv.now);
+    step(1000,true,Window);
+    CHECK(gPower.guardLimit()==1 && !gPower.qualificationBlocked() && gDcvs.level()<=3);
+
+    static bool takeHolder;
+    A830PowerEnv race=gPowerEnv;
+    race.lock=[](void *context) {
+        if(takeHolder) {
+            takeHolder=false;
+            CHECK(gPower.acquire()==kIOReturnSuccess);
+        }
+        envLock(context);
+    };
+    boot(c,true,{},ops,race);
+    for(unsigned i=0;i<7;++i)step(0,false,Window);
+    takeHolder=true;
+    step(0,false,Window);
+    CHECK(gPower.holders()==1 && gPower.votedLevel()==2 && gOps.votes.empty());
+    gPower.release();
+
+    boot(c,true,{},ops);
+    gPower.qualificationGuard([](void *,uint64_t,A830ExitContext) {},nullptr);
+    gRecovery.qualification(nullptr,nullptr);
+    gRecovery.qualificationR3b();gRecovery.qualificationDaily();
+    for(unsigned i=0;i<8;++i)step(0,false,Window);
+    CHECK(gPower.votedLevel()==1);
+    gOps.fail["perfVote"]=kIOReturnTimeout;
+    CHECK(gPower.acquire()==A830ReturnNotResponding && !gPower.holders());
+    CHECK(gRecovery.pending() && gPower.qualificationBlocked() && gDcvs.stats().voteFailures==1);
+    step(0,false,1000000);
+    CHECK(!gRecovery.pending() && !gPower.qualificationBlocked() && gPower.qualificationLatched() && gRecovery.stats().recoveries==1);
+    CHECK(gPower.acquire()==kIOReturnSuccess && gPower.votedLevel()==2);
+    gPower.release();
+
+    boot(c,true,{},ops);
+    for(unsigned i=0;i<8;++i)step(0,false,Window);
+    CHECK(gPower.votedLevel()==1 && gPower.enterSlumber(A830SlumberCxKeep)==kIOReturnSuccess);
+    CHECK(gPower.phase()==A830PowerSlumber);
+    CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive);
+    CHECK(gOps.lastArgs.level==2 && gOps.lastArgs.bus==2 && gPower.votedLevel()==2);
+    gPower.release();
+
+    c.governor=false;c.fixedLevel=3;
+    boot(c,true,{},ops);
+    for(unsigned i=0;i<10;++i)step(0,false,Window);
+    CHECK(gDcvs.level()==3 && gDcvs.floorLevel()==2);
+    adreno830_profile_value=A830ProfileDesign;
+}
+
+static void testDisplayBound()
+{
+    constexpr uint64_t Ms=1000000;
+    A830DcvsConfig c;
+    c.acd=true;
+    c.windowMs=10;
+    c.wakeBoostKhz=0;
+    gDcvs={};
+    boot(c);
+    step(0,false,10*Ms);
+    step(0,false,10*Ms);
+    CHECK(!adreno830_dcvs_display_bound());
+    CHECK(gDcvs.level()==1 && gDcvs.ceiling()==11);
+    adreno830_dcvs_display_activity(gEnv.now);
+    step(30,false,10*Ms);
+    CHECK(gDcvs.level()==1);
+
+    adreno830_dcvs_set_display_bound(gEnv.now);
+    CHECK(adreno830_dcvs_display_bound());
+    step(30,false,10*Ms);
+    CHECK(gDcvs.khz(gDcvs.level())==734000 && gDcvs.bus()==8);  // The reading before enable is ignored.
+    adreno830_dcvs_display_activity(gEnv.now);
+    step(30,false,250*Ms);
+    CHECK(gDcvs.level()==11);
+    for(unsigned i=0;i<30;++i)step(30,false,10*Ms);
+    CHECK(gDcvs.level()==9 && gDcvs.bus()==8);  // Stale display, sustained light load.
+
+    adreno830_dcvs_display_activity(gEnv.now);
+    step(29,false,10*Ms);
+    CHECK(gDcvs.level()==9);
+    adreno830_dcvs_display_activity(0);
+    step(30,false,10*Ms);
+    step(0,false,409*Ms);
+    gDcvs.noteSubmit();
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.stats().wakeBoosts==0);  // Busy-only light work extends the quiet interval.
+    step(0,false,10*Ms);  // The next window observes the submission.
+    step(0,false,401*Ms);
+    CHECK(gDcvs.level()==1);
+
+    adreno830_dcvs_display_activity(gEnv.now);
+    adreno830_dcvs_set_ceiling(342000);
+    step(30,false,10*Ms);
+    CHECK(gDcvs.khz(gDcvs.level())==342000 && gDcvs.bus()==3);
+    adreno830_dcvs_set_ceiling(0);
+    adreno830_dcvs_set_display_bound(0);
+    CHECK(!adreno830_dcvs_display_bound());
+    step(0,false,500*Ms);
+    step(30,false,10*Ms);
+    CHECK(gDcvs.level()==1);
+
+    c.thermalTargetDeci=800;
+    boot(c);
+    temperature(760);
+    for(unsigned i=0;i<40;++i)step(0,false,10*Ms);
+    adreno830_dcvs_set_display_bound(gEnv.now);
+    adreno830_dcvs_display_activity(gEnv.now);
+    step(30,false,10*Ms);
+    CHECK(gDcvs.level()==2 && gDcvs.stats().pressureSteps==1);
+    adreno830_dcvs_set_display_bound(0);
+}
+#endif
+
+/* gpu-thermal-latch (2026-12-06): the annibale 70/60 C hold with per-zone validity (Sm8750TsensZonesFilter). One gpuss zone that
+ * stops reporting while the others read 40-50 C no longer holds 160 MHz: its last value is held for the 2 s bound (125 windows)
+ * and then it is "no data"; a real 70 C on a live zone still holds at once and below 60 C releases at once; a zone lost hot stays
+ * held while the live zones read 60 C or more; fewer than 4 live zones is still "no usable reading" (macOS: 160 MHz). */
+static unsigned zoneFaultCases;
+static void testAnnibaleZoneFault()
+{
+    adreno830_profile_value=A830ProfileAnnibale;
+    A830DcvsConfig c;c.initialLevel=1;c.initialBus=2;c.maxGiven=true;c.maxMhz=607;
+    boot(c);steps(20,950);
+    CHECK(gDcvs.ceiling()==7 && gDcvs.level()==7);
+    gTsens[5]&=~Sm8750TsensValidBit;                 /* zone gpuss-4 dead for good, the others at 41-45 C */
+    unsigned held=0;
+    for(unsigned i=0;i<3750;++i) {step(950);held+=gDcvs.ceiling()==1;}   /* 60 s */
+    CHECK(held==0 && gDcvs.level()==7 && !gDcvs.stats().thermalHot);
+    CHECK(gDcvs.stats().faultedZones==0x10 && gDcvs.stats().zoneEpisodes==1 && gDcvs.stats().zoneExclusions==1);
+    ++zoneFaultCases;
+    temperature(700);gTsens[5]&=~Sm8750TsensValidBit;   /* 70 C on a live zone: held at once */
+    step(950);
+    CHECK(gDcvs.ceiling()==1 && gDcvs.stats().thermalHot);
+    temperature(650);gTsens[5]&=~Sm8750TsensValidBit;steps(40,950);
+    CHECK(gDcvs.ceiling()==1);
+    temperature(599);gTsens[5]&=~Sm8750TsensValidBit;step(950);   /* below 60 C on every live zone: back at once */
+    CHECK(gDcvs.ceiling()==7 && !gDcvs.stats().thermalHot);
+    ++zoneFaultCases;
+    /* the hottest zone (gpuss-2, sensor 3) vanishes at 73 C while the others read 69 C: held past the bound; once they cool the
+     * stale value is dropped and the hold releases */
+    temperature(730);step(950);
+    CHECK(gDcvs.ceiling()==1);
+    gTsens[3]&=~Sm8750TsensValidBit;steps(200,950);
+    CHECK(gDcvs.ceiling()==1 && gDcvs.stats().thermalHot);
+    temperature(500);gTsens[3]&=~Sm8750TsensValidBit;step(950);
+    CHECK(gDcvs.ceiling()==7 && !gDcvs.stats().thermalHot && (gDcvs.stats().faultedZones&0x4));
+    /* review P1: the excluded zone stays out when the live zones warm again (65 C, below the 70 C hold): its stale 73 C must not
+     * come back and hold 160 MHz */
+    temperature(650);gTsens[3]&=~Sm8750TsensValidBit;steps(100,950);
+    CHECK(gDcvs.ceiling()==7 && !gDcvs.stats().thermalHot && (gDcvs.stats().faultedZones&0x4));
+    ++zoneFaultCases;
+    /* review P0: 5 zones lost at 66 C with 3 live zones at 62-65 C: held values do not make a quorum (macOS: the unreadable hold) */
+    temperature(500);steps(2,950);
+    temperature(660);steps(2,950);
+    for(unsigned n=1;n<=5;++n)gTsens[n]&=~Sm8750TsensValidBit;
+    steps(200,950);
+#ifdef ADRENO830_MACOS
+    CHECK(gDcvs.ceiling()==1 && gDcvs.stats().thermalHot);
+#endif
+    ++zoneFaultCases;
+    temperature(500);step(950);                       /* it reads again: joins in, nothing faulted */
+    CHECK(gDcvs.stats().faultedZones==0 && gDcvs.ceiling()==7);
+    ++zoneFaultCases;
+    /* fewer than 4 live zones: no usable reading */
+    for(unsigned n=1;n<=5;++n)gTsens[n]&=~Sm8750TsensValidBit;
+    steps(200,950);
+#ifdef ADRENO830_MACOS
+    CHECK(gDcvs.ceiling()==1 && gDcvs.level()==1);
+#else
+    CHECK(gDcvs.ceiling()==7);
+#endif
+    temperature(450);steps(2,950);
+    CHECK(gDcvs.ceiling()==7);
+    ++zoneFaultCases;
+}
+
 int main()
 {
     /* The design profile for the cases written for it; testAnnibale switches to the annibale one (the boot default). */
     adreno830_profile_value=A830ProfileDesign;
     testLevels();
+    testCapReleaseKeepsDemandBound();
     testUpDown();
     testBoosts();
     testThermalSettle();
@@ -1320,12 +1711,18 @@ int main()
     testUnderruns();
     testServiceAndStatus();
     testAnnibale();
+    testAnnibaleZoneFault();
     testMaxLevel();
     testInputFloor();
     testBoostRequests();
     testAcFloor();
+    testSustainedFloor();
     testBoost342c();
     testFullOpp();
+#ifdef ADRENO830_MACOS
+    testActiveIdleMin();
+    testDisplayBound();
+#endif
     adreno830_profile_value=A830ProfileDesign;
     testScreen();
     testPark();
@@ -1344,8 +1741,8 @@ int main()
                 "annibale profile: 342 MHz unless pagani-gpu-dcvs-max, 160 MHz at 70 C or unreadable until below 60 C, bw "
                 "without 0xFFFF0000, an unacknowledged vote ends the changes; pagani-gpu-maxlevel: %u ceiling cases (ramp "
                 "160/342/607/734 MHz with the DT bus, level n, the top beyond the table under ACD off, dcvs-max, thermal "
-                "hold, fixed mode, design); the input floor (342 MHz held 64 ms after each submission, off/on at run time, under the "
-                "ceilings); the screen rule through the service thread (PaganiPanel's word, dark touches "
+                "hold, fixed mode, design); input and AC floors across 90-400 ms submission gaps, idle release and thermal ceilings; "
+                "the screen rule through the service thread (PaganiPanel's word, dark touches "
                 "ignored, no window polling while dark, the display's refresh tick wakes it at the touch level) (%u checks)\n",
                 compositingCases,headroomCases,heatCases,maxLevelCases,gChecks);
     return 0;

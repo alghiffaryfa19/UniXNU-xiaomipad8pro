@@ -49,6 +49,7 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
     config_=config;io_=io;env_=env;ops_=ops;rops_=recoveryOps;power_=power;
     snapshot_={};stats_={};
     pendingCause_=A830FaultNone;pendingDetail_=0;lost_=running_=replaying_=false;
+    __atomic_store_n(&lostAtNs_,0,__ATOMIC_RELEASE);   // gpu-nolatch
     qualification_=qualificationClosed_=qualificationR3b_=daily_=false;protectionAt_=0;lowRequest_=0;unsafe_=nullptr;unsafeContext_=nullptr;
     safeOff_=false;
     qualificationSafeLow_=false;
@@ -160,6 +161,21 @@ IOReturn A830Recovery::runPending()
     if(request)__atomic_store_n(&lowRequest_,0u,__ATOMIC_RELEASE);
     power_->unlock();
     return result;
+}
+
+/* gpu-nolatch: the lost GPU's slow self-revive (A830Recovery.h). One attempt per delay; a failed revive loses the GPU
+ * again (loseLocked re-stamps the clock) and the next attempt follows a delay later. */
+bool A830Recovery::reviveTick(uint64_t now)
+{
+    if(!initialized_ || !config_.enabled || !__atomic_load_n(&lost_,__ATOMIC_ACQUIRE))return false;
+    const uint64_t at=__atomic_load_n(&lostAtNs_,__ATOMIC_ACQUIRE);
+    if(!at || now<at || now-at<ReviveDelayNs)return false;
+    const uint8_t cause=stats_.lostCause!=A830FaultNone?stats_.lostCause:uint8_t(A830FaultWake);
+    __atomic_store_n(&lost_,false,__ATOMIC_RELEASE);
+    __atomic_store_n(&lostAtNs_,0,__ATOMIC_RELEASE);
+    __atomic_fetch_add(&stats_.revives,1u,__ATOMIC_RELAXED);
+    report(cause,0);   // the original cause again: recoverLocked runs the full off + restart once
+    return true;
 }
 
 IOReturn A830Recovery::recover(uint8_t cause,uint64_t detail)
@@ -324,6 +340,7 @@ void A830Recovery::readIbs(uint8_t pipe,A830IbState *out) const
 void A830Recovery::loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn result)
 {
     __atomic_store_n(&lost_,true,__ATOMIC_RELEASE);
+    __atomic_store_n(&lostAtNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);   // gpu-nolatch: the revive delay's zero point
     stats_.lostCause=cause;stats_.lostStep=step;stats_.lostResult=result;
     power_->markLost();
     rops_.gate(rops_.context,A830GateLost,cause);

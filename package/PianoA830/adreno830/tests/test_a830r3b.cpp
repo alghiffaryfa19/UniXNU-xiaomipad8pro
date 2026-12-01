@@ -458,6 +458,134 @@ static void failuresB() {
     }
     bootB();openB();qual.fault(A830QualSensor,gEnv.now);gEnv.now+=5000000000ull;qual.tick(gEnv.now,gpu(),board(100),true);CHECK(unsafe==1);
 }
+/* gpu-nolatch (private/host-checks/20261201-gpuhot + the owner's 12-01 directive: no sticky GPU locks, temperature
+ * throttling with hysteresis is the only protection kept): EVERY latch reason releases after its cool-down dwell - the
+ * hot reasons want the die strictly below 60 C and the exit's board source gone (the NTCs strictly under the 60/35 hold),
+ * Sensor/Expired/Vote want only readings the live guard cannot immediately re-fault on; the release is gated on the low
+ * transaction being confirmed and the recovery quiescent, needs 30 s of continuous cool rounds (one bad round restarts
+ * it), and re-qualifies through the normal path (ladder restarted at 3, a fresh window, the permit re-opened the same
+ * tick). A re-trip latches again from scratch (latchTrips counts the incidents). The lost GPU's revive (A830Recovery::
+ * reviveTick, gpu-nolatch too) brings even a final loss back after its 60 s delay, and the qualification latch on top of
+ * it releases through the same dwell. machdep.piano_gpu_limits' builder (A830Bind.h) names the limit, reason, since,
+ * peak and next re-check. */
+static unsigned gLatchNotes;
+static void latchNoteB(void *,uint64_t nowNs,uint64_t firedNs,int32_t peakDeci,uint32_t trips,uint32_t reason) {
+    ++gLatchNotes;CHECK(firedNs && nowNs>firedNs && peakDeci>=740 && trips>=1 && reason);
+    CHECK(A830Qualification::reasonName(reason)!=nullptr);
+}
+static void coolB(unsigned n,int32_t msm=59999,int32_t quiet=34999) {
+    for(unsigned i=0;i<n;++i) {
+        auto b=board(uint32_t((gEnv.now+100000000)/5000000000ull)+1);
+        b.milli_c[0]=msm;b.milli_c[1]=quiet;
+        tickB(590,100000000,b);   // 59.0 C: under the 60 C release line (the 740 default is cool for the ladder, not for the dwell)
+    }
+}
+static void limitsLineB() {
+    char buf[320];
+    A830LimitLineIn in;in.reason=A830QualGpuHot;in.bind.latched=true;in.bind.cap=3;in.capMhz=342;in.bind.voted=3;
+    in.sinceUs=1000;in.peakDeci=850;in.rawDeci=590;in.boardDeci=45;in.recheckUs=31000;in.dwellUs=1000;in.trips=1;
+    const size_t n=a830LimitLine(buf,sizeof buf,in);
+    CHECK(n && n<sizeof buf);
+    CHECK(strstr(buf,"limit=") && strstr(buf,"why=") && strstr(buf,"reason=gpuhot") && strstr(buf,"latched=1"));
+    CHECK(strstr(buf,"cap=3") && strstr(buf,"cap_mhz=342") && strstr(buf,"voted=3"));
+    CHECK(strstr(buf,"since_us=1000") && strstr(buf,"peak_dC=850") && strstr(buf,"raw_dC=590") && strstr(buf,"board_dC=45"));
+    CHECK(strstr(buf,"recheck_us=31000") && strstr(buf,"dwell_us=1000") && strstr(buf,"trips=1"));
+    A830LimitLineIn free0;free0.bind.cap=7;free0.bind.voted=7;free0.capMhz=607;free0.releasedUs=42000;
+    a830LimitLine(buf,sizeof buf,free0);
+    CHECK(strstr(buf,"reason=none") && strstr(buf,"latched=0") && strstr(buf,"cap_mhz=607") && strstr(buf,"released_us=42000"));
+}
+static void gpuhotRelease() {
+    limitsLineB();
+    // (1) heat -> latch (+ the low transaction) -> cool 30 s -> release -> the ladder re-qualifies -> re-heat -> latch again
+    gLatchNotes=0;
+    bootB();openB();driveB(10);qual.latchNote(latchNoteB,nullptr);
+    tickB(850);
+    CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && power.qualificationCap()==1 && !qual.high());
+    CHECK(qual.latchTrips()==1);
+    CHECK(recovery.runPending()==0 && recovery.qualificationSafeLow());   // the low transaction confirmed
+    driveB(299,590);   // 29.8 s below 60 C: the dwell is not done, the latch holds
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualGpuHot && dcvs.ceiling()==3);
+    driveB(2,590);     // the dwell completes at 30.0 s; the release and the permit's re-open land on that tick
+    CHECK(!power.qualificationLatched() && !qual.reason() && gLatchNotes==1 && qual.latchTrips()==1);
+    CHECK(qual.high() && qual.openedAt() && qual.latchReleasedAt()<=gEnv.now);
+    CHECK(qual.thermal().step==3 && dcvs.ceiling()==3);   // the ladder restarted at the floor
+    driveB(120);
+    CHECK(qual.thermal().step==7 && dcvs.level()==7 && dcvs.ceiling()==7);   // the ladder's own climb
+    tickB(850);
+    CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && qual.latchTrips()==2 && gLatchNotes==1);
+    CHECK(recovery.runPending()==0);
+    driveB(302,590);   // cool again: the second release, the second note, the permit back
+    CHECK(!power.qualificationLatched() && !qual.reason() && gLatchNotes==2 && qual.high());
+    // (2) flapping: a hot dip inside the dwell restarts it and cannot shorten the 30 s
+    bootB();openB();driveB(10);qual.latchNote(latchNoteB,nullptr);   // bootB rebuilt the object: the note re-registers
+    tickB(850);CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && qual.latchTrips()==1);
+    CHECK(recovery.runPending()==0);
+    driveB(295,590);   // 29.4 s in
+    tickB(850);    // one hot round: the dwell restarts (no new fault: the incident is the same one)
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualGpuHot && qual.latchTrips()==1);
+    driveB(299,590);CHECK(power.qualificationLatched());   // 29.8 s after the dip: no release
+    driveB(2,590);CHECK(!power.qualificationLatched() && !qual.reason() && qual.latchTrips()==1 && gLatchNotes==3);
+    // (3) the board exit releases on its own dwell (the NTCs strictly under the 60/35 hold) and latches again
+    bootB();openB();driveB(10);qual.latchNote(latchNoteB,nullptr);   // bootB rebuilt the object: the note re-registers
+    auto b=board(uint32_t((gEnv.now+100000000)/5000000000ull)+1);b.milli_c[0]=65000;tickB(740,100000000,b);   // the board clock stays on gEnv.now (a fixed round would run coolB's samples backwards)
+    CHECK(qual.reason()==A830QualBoardHot && power.qualificationLatched() && power.qualificationCap()==1 && qual.latchTrips()==1);
+    CHECK(recovery.runPending()==0);
+    coolB(40,60000,35000);   // at the hold's release line, not under it: 4 s gone without dwell
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualBoardHot);
+    coolB(306);              // 30.6 s under it: released
+    CHECK(!power.qualificationLatched() && !qual.reason() && gLatchNotes==4 && qual.high());
+    b=board(uint32_t((gEnv.now+100000000)/5000000000ull)+1);b.milli_c[0]=65000;tickB(740,100000000,b);
+    CHECK(qual.reason()==A830QualBoardHot && power.qualificationLatched() && qual.latchTrips()==2);   // re-heat latches again
+    // (4) Sensor releases: the low transaction holds the conservative cap while the readings are bad, the dwell runs
+    // only on readings the guard cannot re-fault on, and a re-trip latches again
+    bootB();openB();driveB(10);qual.latchNote(latchNoteB,nullptr);
+    qual.fault(A830QualSensor,gEnv.now);
+    CHECK(qual.reason()==A830QualSensor && power.qualificationLatched() && qual.latchTrips()==1);
+    CHECK(recovery.runPending()==0 && recovery.qualificationSafeLow());
+    auto bad=gpu();bad.valid=254;
+    for(unsigned i=0;i<31;++i) {gEnv.now+=100000000;qual.tick(gEnv.now,bad,board(uint32_t(gEnv.now/5000000000ull)+1),true);}
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualSensor && dcvs.ceiling()==1);   // 3.1 s of invalid: the conservative published cap, no dwell
+    for(unsigned i=0;i<300;++i) {gEnv.now+=100000000;qual.tick(gEnv.now,bad,board(uint32_t(gEnv.now/5000000000ull)+1),true);}
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualSensor);   // persistently invalid: the cap stays, the guard keeps retrying
+    driveB(299,590);
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualSensor);   // 29.8 s of valid cool: not yet
+    driveB(2,590);
+    CHECK(!power.qualificationLatched() && !qual.reason() && gLatchNotes==5 && qual.high());   // released, permit re-opened
+    CHECK(qual.thermal().step==3);
+    driveB(120);CHECK(qual.thermal().step==7 && dcvs.level()==7);   // the ladder's own climb
+    qual.fault(A830QualSensor,gEnv.now);
+    CHECK(qual.reason()==A830QualSensor && power.qualificationLatched() && qual.latchTrips()==2);   // re-trip latches again
+    CHECK(recovery.runPending()==0);
+    // (5) Expired releases: the soaked permit ends, the dwell runs, the armed permit re-opens with a fresh window
+    bootB();openB();const uint64_t opened=qual.openedAt();
+    while(gEnv.now-opened<602000000000ull)tickB();
+    CHECK(qual.reason()==A830QualExpired && power.qualificationLatched());
+    CHECK(recovery.runPending()==0 && recovery.qualificationSafeLow());
+    driveB(310,590);
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.high() && qual.openedAt()>opened);   // a fresh window
+    // (6) Vote releases: the unacknowledged vote's low transaction confirms, the dwell runs, the ladder climbs again
+    bootB();openB();driveB(90);qual.latchNote(latchNoteB,nullptr);
+    gOps.fail["perfVote"]=kIOReturnTimeout;dcvs.forceQualificationVote();driveB();
+    CHECK(qual.reason()==A830QualVote && power.qualificationLatched() && qual.latchTrips()==1);
+    gOps.fail.erase("perfVote");
+    CHECK(recovery.qualificationSafeLow());   // the low transaction confirmed inside the vote path's runPending
+    driveB(310,590);
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.high());
+    driveB(120);CHECK(dcvs.level()==7);   // the ladder's own climb back
+    // (7) even the lost GPU revives (gpu-nolatch: the hang guard's cap is no longer final), and the qualification latch
+    // the strict loss left on top releases through the same dwell
+    bootB();openB();driveB(10);qual.latchNote(latchNoteB,nullptr);
+    recovery.declareLost(A830FaultGmu,0,kIOReturnTimeout);
+    CHECK(recovery.lost() && recovery.stats().revives==0);
+    CHECK(!recovery.reviveTick(gEnv.now));   // the delay gates: nothing before 60 s of loss
+    CHECK(!recovery.reviveTick(gEnv.now+A830Recovery::ReviveDelayNs-1));
+    driveB(605,590);   // crosses the delay: the service tick revives, the restart runs, the guard ticks on
+    CHECK(!recovery.lost() && recovery.stats().revives==1 && recovery.stats().recoveries>=1);
+    CHECK(qual.reason()==A830QualVote && power.qualificationLatched() && recovery.qualificationSafeLow());   // the strict loss's latch, now named
+    driveB(310,590);
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.high());   // the full round trip: lost -> revived -> unlatched -> permit back
+    driveB(120);CHECK(dcvs.level()==7);
+}
 /* gpu-lease-resume (2026-11-30 c14-sleep-latch): a system sleep must not trip the qualification's one-way latch. The 250 ms
  * guard lease measures guard-thread liveness while the system RUNS: the GPU resume refreshes the heartbeat and the guard lease
  * before the gate opens (so no DCVS/wake/HFI path judges them stale), the permit window extends by the suspended duration, the
@@ -622,11 +750,11 @@ static void leaseAcrossSystemSleep() {
 #define A830_R3B_ENTRY main
 #endif
 int A830_R3B_ENTRY() {
-    pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();bindNames();stepsAndBoard();failuresB();residencyBudget();
+    pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();bindNames();stepsAndBoard();failuresB();gpuhotRelease();residencyBudget();
 #ifdef ADRENO830_MACOS
     leaseAcrossSuspend();
     leaseAcrossSystemSleep();
 #endif
-    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park, lease across suspend and across the board's sleep marker, the post-wake board grace and its 15 s bound (%u checks)\n",gChecks);
+    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park, lease across suspend and across the board's sleep marker, the post-wake board grace and its 15 s bound, gpu-nolatch: every latch reason's 30 s cool-down release (re-latch, dwell restarts, the limits line) and the lost GPU's revive (%u checks)\n",gChecks);
     return 0;
 }

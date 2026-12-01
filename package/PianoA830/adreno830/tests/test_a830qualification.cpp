@@ -44,6 +44,25 @@ static void step(bool heartbeat=true) {
     if(heartbeat)qual.tick(gEnv.now,gpu(),board(3),true);
     gHw.busyTicks+=A830_XO_HZ*16/1000;dcvs.noteSubmit();dcvs.serviceTick(gEnv.now);
 }
+/* gpu-nolatch (the owner's 12-01 directive): the legacy R3a line's latch releases too - after the fault's recovery came
+ * back (its low transaction confirmed), 30 s of readings the fault block cannot re-fault on lift the latch and the armed
+ * permit re-opens; a re-trip latches again. 29 s of cool readings keep it (the dwell is continuous). */
+static void legacyLatchRelease() {
+    boot();openPermit();for(unsigned i=0;i<10;++i)step();
+    qual.fault(A830QualVote,gEnv.now);
+    CHECK(recovery.runPending()==kIOReturnSuccess);
+    CHECK(qual.reason()==A830QualVote && power.qualificationLatched());
+    step();CHECK(dcvs.level()<=3);   // the service tick syncs the restart's low vote under the latch's clamp
+    for(unsigned i=0;i<29;++i) {gEnv.now+=1000000000ull;qual.tick(gEnv.now,gpu(),board(uint32_t(gEnv.now/5000000ull)+9),true);}
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualVote && !qual.high());   // 29 s: the dwell is not done
+    gEnv.now+=1000000000ull;qual.tick(gEnv.now,gpu(),board(uint32_t(gEnv.now/5000000ull)+9),true);
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.high());   // 30.0 s: released, the armed permit re-opened
+    for(unsigned i=0;i<100;++i)step();CHECK(dcvs.level()==7);   // back to the top
+    qual.fault(A830QualSensor,gEnv.now);CHECK(recovery.runPending()==kIOReturnSuccess);
+    CHECK(qual.reason()==A830QualSensor && power.qualificationLatched());   // a re-trip latches again
+    for(unsigned i=0;i<31;++i) {gEnv.now+=1000000000ull;qual.tick(gEnv.now,gpu(),board(uint32_t(gEnv.now/5000000ull)+9),true);}
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.high());
+}
 int main() {
     // Recorded R3a2: valid TSENS, fresh/in-bound ADC, but max >=70C. This is not a5s cadence/lease failure.
     boot();auto recorded=board(4);recorded.milli_c[0]=57753;recorded.milli_c[1]=33079;
@@ -137,6 +156,7 @@ int main() {
     piano_gpu_temps b={};b.version=1;CHECK(fillGpuTemps(s,10001000,&b) && b.valid==3);
     CHECK(fillGpuTemps(s,10002000,&b) && !b.valid);
     s.state=3;CHECK(fillGpuTemps(s,1000,&b) && !b.valid);
+    legacyLatchRelease();
 #ifdef ADRENO830_MACOS
     // gpu-lease-resume: the same resume refresh guards the non-R3b qualification's 2.5 s lease across a system sleep.
     boot();openPermit();
@@ -166,6 +186,6 @@ int main() {
     qual.checkLease(gEnv.now);
     CHECK(qual.reason()==A830QualSensor && !qual.high() && power.qualificationLatched());
 #endif
-    std::printf("PASS: C5 qualification: two fresh rounds, partial/invalid/hot/expired guards, independent deadline, actual gate closure, strict recovery refusal/escalation, low M9, sticky wake/thermal/external/park and mutable160 (%u checks)\n",gChecks);
+    std::printf("PASS: C5 qualification: two fresh rounds, partial/invalid/hot/expired guards, independent deadline, actual gate closure, strict recovery refusal/escalation, low M9, sticky wake/thermal/external/park and mutable160, gpu-nolatch: the legacy latch releases after the 30 s cool-down dwell (%u checks)\n",gChecks);
     return 0;
 }

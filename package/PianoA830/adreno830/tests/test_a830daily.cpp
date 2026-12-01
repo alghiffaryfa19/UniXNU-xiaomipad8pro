@@ -74,6 +74,40 @@ static void dailyRecovery() {
     CHECK(recovery.stats().recoveries>=1);
 }
 
+/* gpu-nolatch (the owner's 12-01 directive: no sticky GPU locks; temperature throttling with hysteresis is the only
+ * protection kept): in daily mode too every latch reason releases after the 30 s cool-down dwell and the permit re-arms
+ * itself through the normal path (ladder restarted at 3, a fresh climb); a re-heat latches again. The hard-exit case in
+ * main() stays capped only while its die sits at 65 C - above the 60 C release line. */
+static unsigned gDailyNotes;
+static void latchNoteD(void *,uint64_t nowNs,uint64_t firedNs,int32_t peakDeci,uint32_t trips,uint32_t reason) {
+    ++gDailyNotes;CHECK(firedNs && nowNs>firedNs && peakDeci>=550 && trips>=1 && reason);   // the daily drive's die peak (650 on the Sensor case)
+}
+static void dailyLatchRelease() {
+    bootD(true);
+    for(unsigned i=0;i<60 && !qual.high();++i)tickD();
+    driveD(100,true);CHECK(dcvs.level()==7);
+    tickD(1000);   // 100 C: the guard exit, the low transaction, the latch
+    CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && power.qualificationCap()==1 && qual.latchTrips()==1);
+    for(unsigned i=0;i<305;++i) {tickD(550);dcvs.serviceTick(gEnv.now);}   // 30.5 s at 55 C (serviceTick runs the low vote)
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.high() && qual.openedAt());
+    driveD(120,true);CHECK(dcvs.level()==7);   // the ladder's own climb back to the top
+    tickD(1000);
+    CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && qual.latchTrips()==2);
+    // a Sensor latch releases the same way: the conservative cap while the readings are bad, released once they are sound
+    bootD(true);
+    for(unsigned i=0;i<60 && !qual.high();++i)tickD();
+    driveD(100,true);qual.latchNote(latchNoteD,nullptr);gDailyNotes=0;
+    qual.fault(A830QualSensor,gEnv.now);
+    CHECK(qual.reason()==A830QualSensor && power.qualificationLatched() && qual.latchTrips()==1);
+    dcvs.serviceTick(gEnv.now);CHECK(recovery.qualificationSafeLow());   // the low transaction: the conservative cap
+    auto dead=board(uint32_t(gEnv.now/5000000000ull)+1);dead.valid=1;   // a stopped board poller: no release, keep retrying
+    for(unsigned i=0;i<305;++i) {tickD(550,100000000,dead);dcvs.serviceTick(gEnv.now);}
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualSensor);
+    driveD(305,true);   // healthy readings again: 30.5 s of dwell
+    CHECK(!power.qualificationLatched() && !qual.reason() && gDailyNotes==1 && qual.high());
+    driveD(120,true);CHECK(dcvs.level()==7);
+}
+
 int main() {
     /* 1. auto-arm and no expiry */
     bootD(true);
@@ -100,15 +134,17 @@ int main() {
     CHECK(qual.reason()==A830QualBoardHot && power.qualificationCap()==1);
     driveD(30,true);
     CHECK(lowVotes==1 && dcvs.level()<=3 && !recovery.lost() && !qual.high());
-    driveD(200,true);CHECK(dcvs.level()<=3);              /* no re-arm within the boot */
+    driveD(200,true);CHECK(dcvs.level()<=3);              /* no re-arm while the die stays at 65 C (above the 60 C release line) */
     /* 3. without daily(): ready, but nothing arms by itself */
     bootD(false);
     for(unsigned i=0;i<60;++i)tickD();
     CHECK(qual.ready() && !qual.high() && !qual.isDaily());
     driveD(100,true);CHECK(dcvs.level()<=3);
+    dailyLatchRelease();
     dailyRecovery();
     std::printf("PASS: R3b daily mode: auto-armed, no expiry over 800 s, 40 x (607 and the floor) with %u ordinary votes, 0 faults; "
-                "a board hard exit still takes the low vote (<= 342 for the boot); no auto-arm without daily(); daily recovery: a watchdog "
+                "a board hard exit still takes the low vote (<= 342 for the boot); no auto-arm without daily(); gpu-nolatch: the GpuHot "
+                "and Sensor latches release after the 30 s cool-down dwell and re-arm, a re-trip latches again; daily recovery: a watchdog "
                 "hang restarts without strict/latch/unsafe and 607 comes back, a failed restart is lost without the unsafe exit, an "
                 "unacknowledged vote recovers to <= 342 without strict/unsafe, no protection deadline\n",
                 unsigned(transitions));

@@ -18,7 +18,9 @@
  *   OOB_GPU set, as its first bring-up did) -> fence waiters woken ->
  *   interrupt lines and the storm-guarded ones re-enabled (armcpu_spi_enable) -> gate open, "GPU RUN".
  * The SMMU contexts are not touched while CX stayed up. A failed recovery, or the 3rd report within 60 s, makes the
- * loss permanent: the gate stays closed (newUserClient refuses, every connection is faulted), "GPU LOST" stays.
+ * loss final: the gate stays closed (newUserClient refuses, every connection is faulted), "GPU LOST" stays - and
+ * gpu-nolatch's reviveTick re-reports the cause one delay later (60 s), so even that state recovers without a reboot
+ * when the condition was transient (a really dead GPU just retries slowly forever).
  * In-flight jobs are failed, not replayed (design 4.13.4) -- unless the replay ops are there (UniXNU-piano 2026-11-22, private
  * 20261122-render/ANALYSIS.md; Linux msm recover_worker is the behaviour reference): then nobody is faulted at the gate; once the GMU
  * is forced off the plan op names the culprit (a client's cause only: the job the CP stood in), faults its connection alone and
@@ -116,6 +118,8 @@ struct A830RecoveryStats {
     /* UniXNU-piano (2026-11-22): recoveries that replayed (the replay ops ran), jobs replayed, gate-to-open time of the last and the
      * longest recovery in microseconds. */
     uint32_t replayRecoveries,jobsReplayed,lastUs,maxUs;
+    /* gpu-nolatch: revives of a lost GPU (reviveTick: the loss cleared and the original cause re-reported). */
+    uint32_t revives;
 };
 /* The step a failed replay is lost at (stage S6, A830Recovery::recoverLocked): after A830WakeStepIrq. */
 enum : uint16_t {A830RecoveryStepReplay=0x18};
@@ -132,6 +136,14 @@ public:
     bool qualificationLowConfirmed() const {return qualificationSafeLow();}
     /* Service thread: run the pending recovery, if any. */
     IOReturn runPending();
+    /* gpu-nolatch (the owner's 12-01 directive: no permanent GPU locks; only temperature throttling stays): the loss is
+     * no longer final. The service thread calls this every tick while lost: after ReviveDelayNs of loss it clears the
+     * loss and re-reports the original cause, so recoverLocked runs the full off + restart once - a restart that fails
+     * loses the GPU again and the next attempt is a delay later (a GPU that is really gone just retries slowly forever;
+     * a transient one - a wedged CX, a brownout - comes back without a reboot). Disabled under config_.enabled=false
+     * (the M7-M9 line, whose loss is final by design). Returns true when it scheduled a revive. */
+    bool reviveTick(uint64_t now);
+    static constexpr uint64_t ReviveDelayNs=60000000000ull;
     /* Synchronous recovery of `cause` (takes the power mutex). */
     IOReturn recover(uint8_t cause,uint64_t detail);
     /* Final loss without a recovery attempt (also the M7-M9 path). Takes the power mutex. */
@@ -201,6 +213,7 @@ private:
     uint8_t pendingCause_=A830FaultNone;
     uint64_t pendingDetail_=0;
     bool lost_=false,running_=false,initialized_=false,replaying_=false;
+    uint64_t lostAtNs_=0;   /* gpu-nolatch: when loseLocked made the loss final (the revive delay's zero point) */
     bool qualification_=false,qualificationClosed_=false,qualificationR3b_=false,daily_=false;
     bool strictMode() const {return qualificationR3b_ && !daily_;}
     bool closesQualification(uint8_t cause) const {return qualification_ && !(daily_ && A830FaultBlamesClient(cause));}

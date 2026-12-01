@@ -331,6 +331,40 @@ static void testProfiles()
     adreno830_profile_value=A830ProfileDesign;
 }
 
+/* gpu-nolatch: the loss is no longer final - after the 60 s revive delay the lost GPU re-reports its original cause and
+ * the full restart runs again; a failed revive loses it for another delay, and the M7-M9 line (enabled=false) never
+ * revives. */
+static void testRevive()
+{
+    boot();
+    const unsigned recoveries0=gRecovery.stats().recoveries;
+    gRecovery.declareLost(A830FaultWptrFence,0,kIOReturnTimeout);
+    CHECK(gRecovery.lost() && gRecovery.stats().revives==0);
+    CHECK(!gRecovery.reviveTick(gEnv.now));   // the delay gates: nothing before 60 s of loss
+    CHECK(!gRecovery.reviveTick(gEnv.now+1));
+    CHECK(!gRecovery.reviveTick(gEnv.now+A830Recovery::ReviveDelayNs-1));
+    gEnv.now+=A830Recovery::ReviveDelayNs;
+    CHECK(gRecovery.reviveTick(gEnv.now));   // the loss cleared, the original cause reported again
+    CHECK(!gRecovery.lost() && gRecovery.stats().revives==1 && gRecovery.pending());
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && gRecovery.stats().recoveries==recoveries0+1);
+    CHECK(gOps.gates.back()==A830GateOpen && adreno830_recovery_gate()==A830GateOpen);
+    /* a new fault whose restart fails loses the GPU again; the next attempt follows a delay later */
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    gRecovery.report(A830FaultHang,0);
+    CHECK(gRecovery.runPending()!=kIOReturnSuccess && gRecovery.lost());
+    gOps.fail.erase("gmuStart");
+    CHECK(!gRecovery.reviveTick(gEnv.now));
+    gEnv.now+=A830Recovery::ReviveDelayNs;
+    CHECK(gRecovery.reviveTick(gEnv.now) && gRecovery.stats().revives==2);
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && !gRecovery.lost());
+    /* the M7-M9 line (enabled=false) never revives: its loss is final by design (a fresh init's counters start at 0) */
+    A830RecoveryConfig off;off.enabled=false;
+    boot(off);
+    gRecovery.declareLost(A830FaultGmu,0,kIOReturnTimeout);
+    gEnv.now+=2*A830Recovery::ReviveDelayNs;
+    CHECK(gRecovery.lost() && !gRecovery.reviveTick(gEnv.now) && gRecovery.stats().revives==0);
+}
+
 int main()
 {
     /* The design profile for the cases written for it; testProfiles compares the annibale one (the boot default). */
@@ -342,12 +376,14 @@ int main()
     testCauseMatrix();
     testFailedRecovery();
     testReports();
+    testRevive();
     testWatchdog();
     testSlumberInteraction();
     testProfiles();
     std::printf("PASS: A830 recovery: gate, mask, snapshot, jobs failed, GBIF halt GX/client/arbiter, forceOff, S4-S7 "
                 "without timer re-seed or SMMU while CX stayed up, fence waiters, irq restore; 3rd in 60 s and failed "
-                "restarts final; reports coalesce; 2 s watchdog; slumber/wake faults recover; the same restart in the "
+                "restarts final, gpu-nolatch: the loss revives after its 60 s delay (a failed revive waits another, "
+                "enabled=false never revives); reports coalesce; 2 s watchdog; slumber/wake faults recover; the same restart in the "
                 "annibale and design profiles, the annibale slumber after it releasing the kept OOB_GPU (%u checks)\n",gChecks);
     return 0;
 }
