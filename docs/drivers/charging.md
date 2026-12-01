@@ -109,7 +109,11 @@ Boot arguments: `piano-power=0|1|2` (default 0: probe declines, nothing mapped),
 `piano-power-health=1`, `-health-stop=N`, `-health-resume=N`, `piano-power-kick=0|1`: charging-policy.md §8, §15, §17),
 `piano-power-wdog=0|1|2` (the charger watchdog: read only, pet, pet and clear the bite's charging stop (default); §18), and for the DSP
 bring-up (§5a): `piano-power-delay=S` (30: seconds before the bring-up), `piano-power-stop=N` (stop before step N),
-`piano-power-rpmh=0` (no lcx/lmx proxy votes), `piano-power-qmp=0` (no AOSS load_state), `piano-power-trace=0`.
+`piano-power-rpmh=0` (no lcx/lmx proxy votes), `piano-power-qmp=0` (no AOSS load_state), `piano-power-trace=0`,
+`piano-adsp-irq=0` (the IPCC receive doorbell, SPI 229/INTID 261, stays polled; default 1 attaches it and the handler wakes
+the DSP thread, so charger/UCSI/BATTMGR messages are taken at once and the 20/2/1/200 ms poll slices stand down to a 1 s
+bound while the line is live — a storm or three missed edges return the ladder; `AdspIpcc.h`,
+`tests/adsp_irq_host.cpp`; `power-irq.md` §2.2).
 
 ## 4. Build (done here) and the kernel collection
 
@@ -408,7 +412,7 @@ firmware's live contract at level 2 (bus voltage, the fixed PDO the bus sits on 
 the `ps:` line says which (`adapter PD contract` / `adapter Rp`). One line per charger generation logs the source's PDO list
 (`mca: the source's PDOs (N): …`, read-only): on the wall PD charger the firmware contracts at 5 V by itself (`type PD`, PD state 2
 SNK_Ready) and higher fixed PDOs wait for the host's 0x21018 request (`piano-power-hv=1`); mid-session that contract dropped
-(PD state 1, type SDP) as the Rp ramp passed ~2 A at 5 V. Evidence and the fix: `private/host-checks/20261115-chgui/FIX.md` (local).
+(PD state 1, type SDP) as the Rp ramp passed ~2 A at 5 V. Evidence and the fix: the private evidence notes (local).
 
 **Test image** (owner present or the installed config; in the main checkout):
 

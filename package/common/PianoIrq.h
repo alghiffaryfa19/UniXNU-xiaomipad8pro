@@ -44,6 +44,8 @@ constexpr uint32_t kSpiDwc3HsPhy = 131;     // "hs_phy_irq"
 constexpr uint32_t kSpiTlmmSummary = 208;   // pinctrl@f100000: every TLMM GPIO whose INTR_CFG targets the apps processor (KPSS)
 constexpr uint32_t kSpiQup1Se2 = 355;       // spi@a88000 (the touch controller's serial engine)
 constexpr uint32_t kSpiQup1Se6 = 363;       // i2c@a98000 (the keyboard cover's serial engine; PianoKeyboard bit-bangs the pins)
+constexpr uint32_t kSpiIpcc = 229;          // mailbox@406000: the IPCC receive doorbell (LPASS GLINK/QMP + SMP2P, AOP QMP; asserted
+                                            // while RECV_ID holds a pending id, so clearing them deasserts it)
 
 // PDC (interrupt-controller@b220000, qcom,pdc-ranges <pin spi count>): a PDC input pin becomes GIC SPI `spi + (pin - first)`,
 // as level-high or rising edge (the PDC inverts falling edges and active-low levels).

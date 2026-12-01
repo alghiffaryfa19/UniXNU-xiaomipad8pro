@@ -17,6 +17,11 @@ T=$D/out/native-kexts/PianoPower/host-tests; mkdir -p "$T"
 "$T/observe_host" || { echo "Error: read-only ADSP observation host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$D/package/include" "$P/tests/rpmh_irq_only_host.cpp" -o "$T/rpmh_irq_only_host"
 "$T/rpmh_irq_only_host" || { echo "Error: PianoAdsp RSC completion host tests failed" >&2; exit 1; }
+# The IPCC receive doorbell as an interrupt (AdspIpcc.h, piano-adsp-irq=1): the handler's drain over a fake RECV_ID
+# register (a wake ends the wait at once, a foreign doorbell wakes nobody, 32 per entry, strays/storm and the misses
+# fall back to the ladder), the wait's bound and the verdict's truth table.
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/common" "$P/tests/adsp_irq_host.cpp" -o "$T/adsp_irq_host"
+"$T/adsp_irq_host" || { echo "Error: PianoAdsp IPCC doorbell IRQ host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror "$P/tests/trace_host.cpp" -o "$T/trace_host"
 "$T/trace_host" || { echo "Error: ADSP trace decoding host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/pon_history_host.cpp" -o "$T/pon_history_host"

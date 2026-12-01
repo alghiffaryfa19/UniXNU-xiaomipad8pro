@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // piano's audio DSP (ADSP, LPASS), which runs the charger firmware. UniXNU-sheng's AdspProbe.cpp (SM8550, hardware-verified there;
-// UPSTREAM) with SM8750's addresses and three changes for the native k27 kernel collection: no interrupts (it has no SPI attach, so
-// the IPCC doorbells and the RSC done bit are polled from the DSP thread), the secure calls through Sm8750Scm (Adreno830, MIT: the
+// UPSTREAM) with SM8750's addresses and three changes for the native k27 kernel collection: the IPCC receive doorbell as an
+// interrupt behind piano-adsp-irq (default 1, SPI 229 via PianoIrq.h; the sheng line polled it, and the RSC done bit is still
+// polled), the secure calls through Sm8750Scm (Adreno830, MIT: the
 // SM8750 wait-queue protocol, verified there for the GPU's PAS), and a console line at every stage.
 //
 // piano-power=1 runs only piano_adsp_survey: it reads what the boot stages left (the SMEM partition and items, the DSP's SMP2P state,
@@ -20,7 +21,8 @@
 //
 // Design (sheng's): one kernel thread owns every step and all protocol state. The thread waits on an event with a deadline for each
 // step (QMP 1 s per phase, RPMh 100 ms, DSP ready 5 s) and polls the doorbells every few milliseconds while it waits; afterwards it
-// sleeps between doorbells (20 ms idle, 1 ms for a bounded command reply wait) and client sends. No lock is held across a wait. Clients (PianoAdsp.h) register
+// sleeps between doorbells -- woken by the IPCC line when it is attached (above), else a 20 ms idle and 1 ms for a bounded command
+// reply wait -- and client sends. No lock is held across a wait. Clients (PianoAdsp.h) register
 // channels and queue sends from any thread; their callbacks run on this thread. SMEM is read only inside the APPS partitions and the
 // global one (other partitions may be closed to the HLOS: a whole-SMEM read on the 13T faulted).
 //
@@ -31,7 +33,9 @@
 // (stop before step N; what the earlier steps did stays),
 // piano-power-qmp=0 (no AOSS load_state), piano-power-rpmh=0 (no lcx/lmx proxy votes), piano-power-trace=0, piano-power-map=N
 // (the carveout mapping: 0 write-combined = Normal non-cacheable as Linux's ioremap_wc, 1 Device-nGnRE, 2 Device-nGnRnE),
-// piano-power-load-first=1 (an image's segments are written before its init_image and mem_setup).
+// piano-power-load-first=1 (an image's segments are written before its init_image and mem_setup),
+// piano-adsp-irq=0 (the IPCC receive doorbell stays polled; default 1 attaches SPI 229/INTID 261 and the handler wakes this
+// thread, the 20/2/1/200 ms slices standing down to the 1 s bound while the line is live, AdspIpcc.h).
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -42,6 +46,8 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <PianoObserveSysctl.h>
+#include <PianoIrq.h>
+#include "AdspIpcc.h"
 #include "AdspObserve.h"
 #include "AdspTrace.h"
 #define PIANO_SCM_LOCK_KERNEL 1
@@ -75,6 +81,13 @@ constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kI
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvSend = 16;
+// The IPCC receive doorbell's pure facts (AdspIpcc.h) and this file's constants say the same thing (the host tests run the
+// header's handler against a fake register; this file keeps the register side and every console line).
+static_assert(adspipcc::kSpi == pianoirq::kSpiIpcc && adspipcc::kEvSmp2p == kEvSmp2p && adspipcc::kEvGlink == kEvGlink &&
+              adspipcc::kEvAop == kEvAop && adspipcc::kNone == kIpccNone && adspipcc::kMissLimit == 3);
+static_assert(adspipcc::id(kClientLpass, kSignalGlinkQmp) == ipccId(kClientLpass, kSignalGlinkQmp) &&
+              adspipcc::id(kClientLpass, kSignalSmp2p) == ipccId(kClientLpass, kSignalSmp2p) &&
+              adspipcc::id(kClientAop, kSignalGlinkQmp) == ipccId(kClientAop, kSignalGlinkQmp));
 // Six channels: PianoPower's IPCRTR and PMIC_RTR_ADSP_APPS, then the clients' (PianoAdspContract.h); a queue of 16 messages each.
 constexpr unsigned kClients = PIANO_ADSP_CHANNELS, kQueue = 16;
 static_assert(kClients <= QCOM_GLINK_MAX_CHANNELS, "a GLINK channel per client slot");
@@ -82,9 +95,14 @@ constexpr uint32_t kSlowCallbackMs = 20;
 constexpr uint32_t kBringUpSliceMs = 2, kSteadySliceMs = 20;
 constexpr uint32_t kReplySliceMs = 1, kReplyFastMs = 100, kReplyTrackMs = 2000, kReplyReportMs = 30000;
 
-struct Knobs {uint32_t delay, stop, qmp, rpmh, trace, map, loadFirst;};
-Knobs gKnobs = {0, 0, 1, 1, 1, 0, 0};
+struct Knobs {uint32_t delay, stop, qmp, rpmh, trace, map, loadFirst, irq;};
+Knobs gKnobs = {0, 0, 1, 1, 1, 0, 0, 1};   // irq: piano-adsp-irq, the IPCC receive doorbell (SPI 229) on by default
 int gCurrent;   // the step begun last
+// The IPCC receive doorbell's interrupt state (AdspIpcc.h's Core; PianoIrq.h's line and miss guard; the port, the
+// handler, the attach and the fallback live in the block after wake(), where the registers and the wake-up word are).
+adspipcc::Core gIpccIrq;
+pianoirq::SpiLine gIrqLine;
+pianoirq::MissGuard gIrqMiss = pianoirq::missGuard(adspipcc::kMissLimit);
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache) {
@@ -280,9 +298,10 @@ uint32_t replyPollSlice(uint64_t now) {
             n += gReplyHistogram[median];
             if (n > gReplyCount / 2) break; // upper median, exact integer-ms histogram
         }
-        say("[aud-adsp1:pending-reply-1ms] replies %u total %llu median-ms %u max-ms %u pending %u expired %u overflow %u slice-ms %u bound-ms %u idle-ms %u",
+        say("[aud-adsp1:pending-reply-1ms] replies %u total %llu median-ms %u max-ms %u pending %u expired %u overflow %u slice-ms %u bound-ms %u idle-ms %u irq %s entries %llu taken %llu strays %llu missed %u",
             gReplyCount, (unsigned long long)gReplyTotal, median, gReplyMax, pending, gReplyExpired, gReplyOverflow,
-            kReplySliceMs, kReplyFastMs, kSteadySliceMs);
+            kReplySliceMs, kReplyFastMs, kSteadySliceMs, gIpccIrq.on ? "on" : "off", (unsigned long long)adspipcc::entries(gIpccIrq),
+            (unsigned long long)adspipcc::taken(gIpccIrq), (unsigned long long)gIrqLine.strays, gIrqMiss.total);
         bzero(gReplyHistogram, sizeof gReplyHistogram);
         gReplyCount = gReplyMax = gReplyExpired = gReplyOverflow = 0;
         gReplyReportAt = now;
@@ -378,6 +397,47 @@ void wake(uint32_t bits) {
     thread_wakeup((event_t)&gPending);
 }
 
+// ---- the IPCC receive doorbell as an interrupt (piano-adsp-irq, default 1; AdspIpcc.h, PianoIrq.h) ----
+// SPI 229 (INTID 261, level high): the line is asserted while RECV_ID holds a pending doorbell, so the handler clears
+// every pending id (AdspIpcc.h's drain, at most 32 per entry) and the line deasserts; it marks the event bits and wakes
+// this thread at once instead of the next slice. The steady 20/200 ms and 1 ms reply slices stand down to the 1 s bound
+// (AdspIpcc.h kFallbackMs) while the line is live; bring-up keeps its 2 ms slice. A storm of empty entries disables the
+// line at the distributor (SpiLine's guard), three waits that ran out with doorbells waiting behind them declare it dead
+// (MissGuard): either way the ladder returns (the polled path, the same one piano-adsp-irq=0 keeps).
+struct IpccPort {
+    uint32_t recvId() {return rd(gIpcc, kIpccRecvId);}
+    void clear(uint32_t id) {
+        wr(gIpcc, kIpccRecvClear, id);
+        ++gObserveRecv; gObserveLastRecv = id; gObserveRecvMs = nowMs();
+        ++gObserveClears; gObserveLastClear = id;
+    }
+    bool stray() {return gIrqLine.stray();}
+    void wake(uint32_t bits) {
+        __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gPending);
+    }
+};
+IpccPort gIpccPort;
+void ipccInterrupt(void *) {adspipcc::service(gIpccPort, gIpccIrq);}
+
+void attachIrq() {
+    if (!gKnobs.irq) {say("irq: piano-adsp-irq=0: the doorbells stay polled (the slices as they were)"); return;}
+    const uint32_t spi = adspipcc::kSpi, id = pianoirq::intid(spi);
+    const IOReturn r = gIrqLine.attach(id, false, ipccInterrupt, nullptr);
+    gIpccIrq.on = r == kIOReturnSuccess;
+    const uint32_t rb = gIrqLine.readback;
+    say("irq: IPCC SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x); %s",
+        spi, id, gIpccIrq.on ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1, (rb >> 8) & 0xff,
+        gIpccIrq.on ? "doorbells wake the DSP thread (the wait's bound 1 s)" : "polled instead");
+}
+void irqOff(const char *why) {
+    gIpccIrq.on = false;
+    if (gIrqLine.up) gIrqLine.disable();
+    say("irq: off (%s): %llu entries, %llu taken, %llu strays, %u missed; polled from now on", why,
+        (unsigned long long)adspipcc::entries(gIpccIrq), (unsigned long long)adspipcc::taken(gIpccIrq),
+        (unsigned long long)gIrqLine.strays, gIrqMiss.total);
+}
+
 // ---- doorbells, polled: acknowledge, record ----
 uint32_t pollHardware() {
     ++gObservePolls;
@@ -392,9 +452,7 @@ uint32_t pollHardware() {
             ++gObserveRecv; gObserveLastRecv = id; gObserveRecvMs = nowMs();
             ++gObserveClears; gObserveLastClear = id;
             if (id == ipccId(kClientLpass, kSignalGlinkQmp)) traceBell(true, id);
-            if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
-            else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
-            else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+            bits |= adspipcc::bitsFor(id);
         }
         if (bits) gDoorbells = gDoorbells + 1;
     }
@@ -432,12 +490,30 @@ void adspDarkChanged(void *) {
     gDarkAdsp.value(__atomic_load_n(&gAdspDark, __ATOMIC_ACQUIRE) ? pianodark::kAdspSliceMs : kSteadySliceMs);
 }
 
-// Waits for an event up to ms milliseconds, looking at the doorbells every slice; returns the event bits (0: the deadline passed).
+// Waits for an event up to ms milliseconds, looking at the doorbells every slice; returns the event bits (0: the deadline
+// passed). With the IPCC line live (piano-adsp-irq, above) the handler wakes this thread and the slice only bounds a missed
+// edge (1 s steady; bring-up keeps its 2 ms), back to the ladder the moment the line dies (a storm, or AdspIpcc.h's verdict:
+// kMissLimit waits that ran out with doorbells waiting behind them).
 uint32_t waitEvents(uint32_t ms) {
     uint64_t deadline;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    bool armed = false, timedOut = false;
+    uint64_t taken = 0;
     for (;;) {
-        uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL) | pollHardware();
+        uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
+        const uint32_t polled = pollHardware();
+        if (polled) bits |= polled;
+        if (gIpccIrq.on && !gIrqLine.live()) irqOff("storm: the line was disabled at the distributor");
+        if (gIpccIrq.on) {
+            const bool handled = adspipcc::taken(gIpccIrq) != taken;
+            switch (adspipcc::verdict(armed, timedOut, handled, polled != 0)) {
+            case adspipcc::Verdict::miss:
+                if (gIrqMiss.miss()) irqOff("doorbells waited out 3 waits with the line up: it never fires; polled from now on");
+                break;
+            case adspipcc::Verdict::delivered: gIrqMiss.delivered(); break;
+            case adspipcc::Verdict::none: break;
+            }
+        }
         // Observe on the existing polling cadence; do not add service/QRTR ticks or alter event deadlines.
         if (gGlinkStarted) intentSummary();
         if (bits) {
@@ -448,10 +524,17 @@ uint32_t waitEvents(uint32_t ms) {
         uint32_t slice = gSliceMs == kSteadySliceMs ? replyPollSlice(nowMs()) : gSliceMs;
         if (gSliceMs == kSteadySliceMs)   // piano-dark-idle bit 3 (above)
             slice = pianodark::adspSliceMs(slice, kSteadySliceMs, __atomic_load_n(&gAdspDark, __ATOMIC_ACQUIRE) != 0, nowMs(), gAdspEventMs);
+        const bool irq = gIpccIrq.on && gIrqLine.live() && gSliceMs == kSteadySliceMs;
+        slice = adspipcc::sliceMs(slice, irq);
+        armed = irq;
+        taken = adspipcc::taken(gIpccIrq);
         assert_wait_timeout((event_t)&gPending, THREAD_UNINT, slice < ms ? slice : ms, kMillisecondScale);
-        bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
-        if (bits) {clear_wait(current_thread(), THREAD_AWAKENED); return bits;}
-        thread_block(THREAD_CONTINUE_NULL);
+        if (__atomic_load_n(&gPending, __ATOMIC_ACQUIRE)) {   // woken before the block: the bits stay for the loop's top
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            timedOut = false;
+        } else {
+            timedOut = thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT;
+        }
     }
 }
 
@@ -1173,6 +1256,7 @@ bool start() {
         release(dtb); release(adsp); return false;
     }
     enableDoorbells();
+    attachIrq();   // the receive doorbell's interrupt: the enables are in, so an id can arrive from now on
     ipccWrite(kIpccSend, ipccId(kClientLpass, kSignalSmp2p), "SEND LPASS SMP2P");
     stage(PianoAdspDoorbells);
 
@@ -1452,6 +1536,7 @@ extern "C" void piano_adsp_start(void) {
     PE_parse_boot_argn("piano-power-trace", &gKnobs.trace, sizeof gKnobs.trace);
     PE_parse_boot_argn("piano-power-map", &gKnobs.map, sizeof gKnobs.map);
     PE_parse_boot_argn("piano-power-load-first", &gKnobs.loadFirst, sizeof gKnobs.loadFirst);
+    PE_parse_boot_argn("piano-adsp-irq", &gKnobs.irq, sizeof gKnobs.irq);
     PE_parse_boot_argn(PIANO_RPMH_IRQ_ONLY_ARG, &gRpmhIrqOnly, sizeof gRpmhIrqOnly);
     PE_parse_boot_argn("piano-glink-intent-grant", &gIntentGrant, sizeof gIntentGrant);
     uint32_t sensors = 0;
@@ -1462,9 +1547,10 @@ extern "C" void piano_adsp_start(void) {
     if (gTraceEnabled) say("[sens-trace1] ev=armed cap=64-per-port-per-boundary doorbells=64-per-direction trigger=first-514");
     if (gKnobs.delay > 600) gKnobs.delay = 600;
     if (gKnobs.map > 2) gKnobs.map = 0;
-    say("bring-up: delay %u s, stop before step %u%s, AOSS load_state %s, lcx/lmx votes %s, trace %s, carveouts %s, segments %s",
+    say("bring-up: delay %u s, stop before step %u%s, AOSS load_state %s, lcx/lmx votes %s, trace %s, carveouts %s, segments %s, doorbell irq %s",
         gKnobs.delay, gKnobs.stop, gKnobs.stop ? "" : " (none)", gKnobs.qmp ? "on" : "off", gKnobs.rpmh ? "on" : "off",
-        gKnobs.trace ? "on" : "off", carveoutCacheName(), gKnobs.loadFirst ? "before init_image (load-first)" : "after mem_setup");
+        gKnobs.trace ? "on" : "off", carveoutCacheName(), gKnobs.loadFirst ? "before init_image (load-first)" : "after mem_setup",
+        gKnobs.irq ? "on (SPI 229)" : "off (polled)");
     Sm8750ScmInit(&gScm, &gScmOps);
     gScm.budget_us = 30u * 1000u * 1000u;  // a large image's authentication takes longer than the default second
     piano_qrtr_start();                    // the router link registers before the DSP can open it
