@@ -2937,6 +2937,65 @@ static void testLinkDetachWakeGeneration()
   CHECK(r.allAllowed());
 }
 
+// chg-events (2026-12-01): the attach/detach decision on the bus-online edge, at the read answer. The firmware's type-2 "changed"
+// notification re-reads the bus first (field 0), and ChargeLink::step decides on the 4 V level change itself (ChargePolicy.c
+// ONLINE_MV) instead of waiting for the cycle count or the 5 s timer: here the codec is idle between the owner's sweeps, the
+// cycle count unchanged, and the field is set by hand as the answer would set it.
+static void testLinkOnlineEdge()
+{
+  LinkRig r{LinkOptions()};
+  r.d.props[PIANO_MCA_BUS_VOLTAGE] = 300000;
+  r.period();
+  r.period();                         // detached and settled: the last decision was the cycle's own
+  const uint32_t cycles = r.m.cycles;
+  const unsigned decisions = r.link.decisions;
+  auto setBus = [&](uint32_t uv) {r.m.value[McaBusVoltage] = int32_t(uv); r.m.valid |= 1u << McaBusVoltage;};
+  auto queuedIcl = [&](uint32_t value) {
+    for (unsigned i = 0; i < r.m.queued; ++i) if (r.m.queue[i].property == PIANO_MCA_ICL && r.m.queue[i].value == value) return true;
+    return false;
+  };
+  // (i) mid-cycle, the bus valid below 4 V, the cycle count unchanged: the level did not move, nothing is decided
+  setBus(3990000);
+  LinkOutcome o = r.stepOnce();
+  CHECK(!o.decided && !r.m.queued && r.link.decisions == decisions && r.m.cycles == cycles);
+  // (ii) the bus raised to 5 V with no cycle ended: the next step decides the attach and queues the row's input limit (the
+  // write itself waits for the cycle's end: writes go between cycles, PianoMca.c piano_mca_next)
+  setBus(5000000);
+  o = r.stepOnce();
+  CHECK(o.decided && (o.events & PIANO_CHG_EV_ATTACH) && r.m.cycles == cycles && r.link.decisions == decisions + 1);
+  CHECK(o.queued >= 1 && queuedIcl(900));
+  // (iv) the level steady online: the same answer again decides nothing (no decision spam while the sweeps stay away)
+  for (int i = 0; i < 3; ++i) {o = r.stepOnce(); CHECK(!o.decided);}
+  CHECK(r.link.decisions == decisions + 1 && r.m.cycles == cycles);
+  // the fallback sweep is unchanged: the cycle's end still decides, and sends the queued row; the firmware answers it, so
+  // the policy now holds the 900 as the firmware's (ChargePolicy.c detached(): the restore is planned against icl_set, which
+  // a write's answer sets)
+  r.d.props[PIANO_MCA_BUS_VOLTAGE] = 5000000;
+  r.period();
+  const uint32_t settledCycles = r.m.cycles;
+  const unsigned settledDecisions = r.link.decisions;
+  CHECK(settledCycles > cycles && r.d.last(PIANO_MCA_ICL) == 900 && !r.m.queued);
+  // (iii) the bus back below 4 V, mid-cycle again: the detach is decided at once and the firmware's own limit restored
+  setBus(300000);
+  o = r.stepOnce();
+  CHECK(o.decided && (o.events & PIANO_CHG_EV_DETACH) && !(o.events & PIANO_CHG_EV_ATTACH) && r.m.cycles == settledCycles);
+  CHECK(r.link.decisions == settledDecisions + 1 && queuedIcl(100) && !queuedIcl(900));
+  for (int i = 0; i < 3; ++i) {o = r.stepOnce(); CHECK(!o.decided);}
+  // (v) the validity cleared: the sample is not touched whatever the value says, and the edge fires once the field is valid
+  // again at the new level
+  r.m.valid &= ~(1u << McaBusVoltage);
+  r.m.value[McaBusVoltage] = 5000000;
+  o = r.stepOnce();
+  CHECK(!o.decided && r.link.decisions == settledDecisions + 1);
+  r.m.valid |= 1u << McaBusVoltage;
+  o = r.stepOnce();
+  CHECK(o.decided && (o.events & PIANO_CHG_EV_ATTACH) && r.link.decisions == settledDecisions + 2 && r.m.cycles == settledCycles);
+  // the sweep behind the edge again: the codec's own cycle sends the queued row, and nothing else moves
+  r.d.props[PIANO_MCA_BUS_VOLTAGE] = 5000000;
+  r.period();
+  CHECK(r.m.cycles > settledCycles && r.d.last(PIANO_MCA_ICL) == 900 && r.allAllowed());
+}
+
 static void testLinkGates()
 {
   // charger_pd not up (the codec linked on the 60 s fallback): the board configuration is the codec's, no policy write
@@ -3419,6 +3478,7 @@ int main()
   testLinkKick();
   testLinkPd();
   testLinkDetachWakeGeneration();
+  testLinkOnlineEdge();
   testLinkGates();
   testLinkHealth();
   testLinkSleepShutdown();

@@ -743,6 +743,18 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         m->valid &= ~(1u << field);
     }
     advance(m);
+    /* chg-events (2026-12-01): a notification that landed mid-cycle restarts the cycle here, at the first answer boundary.
+     * piano_mca_refresh defers to refresh_wanted while a cycle runs and finish() honors it only at the cycle end, so a type-2
+     * "changed" notification waited a whole pass-through before the bus (field 0) was re-read; the policy's attach term is that
+     * field. advance() is blind (cursor++ per answer), so the restart must happen at an answer boundary: the in-flight answer
+     * has landed and nothing is skipped. !queued keeps drop_write()'s write-then-readback order (the writes still go out first,
+     * the remembered refresh waits for them as before). finish() is unchanged: cycles++ only on a completed pass-through, and
+     * its own refresh_wanted handling stays as the fallback. */
+    if (m->refresh_wanted && !m->queued && m->cursor != NO_CYCLE && m->cursor < McaFields) {
+        m->refresh_wanted = 0;
+        m->cursor = 0;
+        skip_to_wanted(m);
+    }
     return finish(m) ? McaCycleDone : McaAnswer;
 }
 
