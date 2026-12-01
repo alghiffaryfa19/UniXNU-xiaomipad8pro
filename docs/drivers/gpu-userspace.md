@@ -308,7 +308,7 @@ To switch the plugin's ICD for a CPU fallback:
 
 - Mesa: MIT.
 - Adreno830, ArmSmmu4K, AdrenoPM4 and AdrenoMetal: MIT.
-- The plugin (`NativeAdrenoMetalPlugin.mm`): BSD-2-Clause-Patent.
+- The plugin (`NativeAdrenoMetalPlugin.mm`): GPL-2.0-or-later (the macOS-DroidVM-derived Metal plugin).
 - The bridge: metal2vulkan, GPL-2.0-or-later OR LGPL-3.0-or-later. It is linked statically into the plugin. If the bundle is ever
   published, honour the LGPL's terms for static linking.
 - Binaries are never committed. Provenance of every input: `tooling/metal/UPSTREAM`.

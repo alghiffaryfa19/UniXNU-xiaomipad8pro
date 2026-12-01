@@ -418,7 +418,7 @@ port's IN endpoint, e.g. a TX FIFO 5/6 of size 0: `--no-ack` still sends). The m
 
 ### 13. Licence note
 
-New code under BSD-2-Clause-Patent (`package/PianoDwc3/LICENSE`). Taken from BSD-2-Clause-Patent sources with attribution
+New code under GPL-2.0-or-later (`package/PianoDwc3/LICENSE`). Taken from BSD-2-Clause-Patent sources with attribution
 (`UPSTREAM`): Project-SunUEFI (takeover order, quirks, M31 init values), QcomDwc3's `QcomDwc3.cpp` (SPMI read and GDSC
 pattern), UniXNU-sm8750-common `SmmuTakeover.h` (bypass bank shape). Not used: QcomDwc3's GPL-2.0 PHY headers, any Linux code
 (Linux files were read as the specification only). The network function (§14) is written from the public USB CDC NCM 1.0 and

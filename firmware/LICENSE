@@ -1,0 +1,33 @@
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+This licence covers the repository's own firmware parts that are compiled
+into the UniXNU/EDK2 firmware image (the FD): firmware/selector/, the
+firmware/bootmenu/ picker, and the firmware/patches/ series for the EDK2,
+Mu-Silicium, UniXNU and DarwinBoot trees. They stay BSD-2-Clause-Patent
+like the trees they are built into and remain upstreamable there; the
+rest of the repository is GPL-2.0-or-later (see the root LICENSE and
+NOTICE.md). The selector follows piano-uefi's contract and deliberately
+does not use piano-uefi's GPL-2.0 keys.c (firmware/selector/NOTICE.md).
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

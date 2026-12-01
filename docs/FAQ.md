@@ -99,5 +99,7 @@ Start with [known-issues.md](known-issues.md) — if it is listed, it is known. 
 repository with your console capture.
 
 **What licence?**
-Our code is BSD-2-Clause-Patent (a root `LICENSE` and `NOTICE.md` ship with the release). Third-party parts keep
-their own licences; Apple's payloads and vendor firmware are never distributed — you fetch those yourself.
+Our code is GPL-2.0-or-later (a root `LICENSE` and `NOTICE.md` ship with the release) — a strong copyleft: distributing
+a modified version means publishing its corresponding source. Third-party parts keep their own licences, and the
+exceptions listed in `NOTICE.md` (our patch series for the BSD-licensed UniXNU/EDK2 trees, the vendored parts) keep
+theirs; Apple's payloads and vendor firmware are never distributed — you fetch those yourself.

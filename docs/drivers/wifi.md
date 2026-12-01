@@ -2005,7 +2005,7 @@ network (§5.2 C).
 
 ### 11. Licence note
 
-This repository's packages are BSD-2-Clause-Patent. Linux (`pcie-qcom`, `phy-qcom-qmp-pcie`, `pwrseq-qcom-wcn`, `mhi`, `qrtr`, ath12k,
+This repository's own packages are GPL-2.0-or-later (the vendored parts keep their own licences, NOTICE.md). Linux (`pcie-qcom`, `phy-qcom-qmp-pcie`, `pwrseq-qcom-wcn`, `mhi`, `qrtr`, ath12k,
 mac80211) and SUN's kernel patches are GPL-2.0: specification only (behaviour, register offsets and bit positions as facts);
 no code, comment or table is copied. Levels 5 and 6 rest on that rule more than any level before them: the message identifiers,
 each field's tag and type, the order of the exchange, the ring and descriptor layouts and the tables of sections 12 and 14 are

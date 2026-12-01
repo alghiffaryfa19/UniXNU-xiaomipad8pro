@@ -269,7 +269,7 @@ the display asleep).
 ### 11. Licence note
 
 Linux's ktz8866 driver and Project-SunUEFI's patch to it (GPL-2.0) were read as the specification only; nothing of them is in this
-repository. Register facts come from the public KTZ8866 datasheet. PianoBacklight is BSD-2-Clause-Patent
+repository. Register facts come from the public KTZ8866 datasheet. PianoBacklight is GPL-2.0-or-later
 (`package/PianoBacklight/LICENSE`), its I2C engine PianoKeyboard's (same licence).
 
 #### Automatic-light session and applied-state evidence

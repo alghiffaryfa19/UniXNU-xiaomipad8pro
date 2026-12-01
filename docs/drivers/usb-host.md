@@ -295,7 +295,7 @@ implement. Provenance (the fixture's repository, commit and sha256; the collecti
 re-derived from our own collection with `tooling/k27/xhci-abi.py check-kc`. No Apple code, no Apple bytes; the generated header is
 a build output.
 
-**The subclass** (`package/PianoXhciHost`, BSD-2-Clause-Patent, own code): no instance field, three overrides —
+**The subclass** (`package/PianoXhciHost`, GPL-2.0-or-later, own code): no instance field, three overrides —
 
 | Slot | Override | Why |
 |---:|---|---|

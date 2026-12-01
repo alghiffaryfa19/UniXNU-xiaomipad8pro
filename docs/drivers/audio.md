@@ -709,7 +709,7 @@ Ubuntu (reboot), or later AirPlay/Bluetooth from macOS.
 
 ### 11. Licence note
 
-This repository's packages are BSD-2-Clause-Patent. Linux (q6apm, audioreach, gpr, q6prm and q6prm-clocks, q6dsp-lpass-clocks,
+This repository's own packages are GPL-2.0-or-later (the vendored parts keep their own licences, NOTICE.md). Linux (q6apm, audioreach, gpr, q6prm and q6prm-clocks, q6dsp-lpass-clocks,
 q6apm-lpass-dais, lpass-va-macro, the FS19xx driver, the piano machine driver sc8280xp.c, pinctrl-sm8750, pinctrl-msm, the LPASS
 LPI pinctrl and its sm8650 table, ASoC's power sequence order) and Project-SunUEFI's kernel patches are GPL-2.0: specification only
 (behaviour, IDs and register positions as facts; `AudioVa.c`'s offsets, fields, values and order are such facts, written fresh);

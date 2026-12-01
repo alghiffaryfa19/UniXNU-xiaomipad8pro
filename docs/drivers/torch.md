@@ -314,5 +314,5 @@ Without `piano-torch` nothing is mapped. Level 2 refusing leaves level 1's surve
 Linux's `leds-qcom-flash.c`, `spmi-pmic-arb.c` and the piano dts (GPL-2.0) are read as the specification only (offsets, fields,
 sequences, the current arithmetic); nothing is copied. Xiaomi's vendor `leds-qti-flash.c` (MiCode piano-w-oss, GPL-2.0) and the
 factory tree's nodes were read the same way on 2026-11-15 (the channel wiring, STATUS1's open bit, INT_RT_STS, MITIGATION).
-Ubuntu's MIT tools are read for behaviour. PianoTorch is BSD-2-Clause-Patent;
+Ubuntu's MIT tools are read for behaviour. PianoTorch is GPL-2.0-or-later;
 provenance in `package/PianoTorch/UPSTREAM`.

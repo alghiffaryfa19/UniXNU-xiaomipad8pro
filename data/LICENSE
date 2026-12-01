@@ -1,0 +1,10 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+This directory's register tables (*.tbl) are data extracted from the
+pinned Linux GPL-2.0 reference (yzddmr6/linux-sm8750-piano; commits and
+per-file SHA-256 in each subdirectory's MANIFEST and README.md) and keep
+the GPL-2.0-only terms of their source — the repository's
+GPL-2.0-or-later default does not extend to them. The metadata files
+(MANIFEST, README.md) and the data/usb-xhci ABI notes are the
+repository's own under GPL-2.0-or-later (the root LICENSE); this file
+exists to state the tables' own terms, not to relicense them.
