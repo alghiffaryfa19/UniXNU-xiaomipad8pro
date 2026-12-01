@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all cam_switch_privacy_host.cpp -o /tmp/cam_switch_privacy_host && /tmp/cam_switch_privacy_host
 // Deterministic interleavings of ABI 2 ownership and CMIO's last-stream-client stop.
+// `busy` here means "not admitted while the old session still owns the hardware": the kext now answers such a Start by
+// ending the old session and admitting the new one after its teardown (camera_live_handover_host.cpp), never earlier.
 // App clients, device enumeration, sensor power and the privacy LED are modeled.
 #include "../CameraIsp.h"
 #include "../CameraSmmu.h"
