@@ -2,12 +2,13 @@ PianoIR is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE): piano's IR 
 takes from other work, and from where:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
-  package/PianoTouch/GeniSpi.c / GeniSpi.h (sha256 2042cfc9647391e24d5a558202046425ac62a05adfc73afe769367b8374e3f91 / e73891e4571c5323bca27aaf987bafa002856dfa1dcee156ff31b119e2d3ae3c):
-    compiled into the kext unchanged, not copied (the GENI SPI engine: SE DMA, the FIFO path, the clock divider).
-  package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): included, not copied (the bypass bank for
-    stream 0x423).
+  package/PianoTouch/GeniSpi.c / GeniSpi.h (sha256 f9372506718763ee71eec80230bc2ef08ac65543ca20f208a54e5388b7ca4e2c / 2bdb0795edc8bdfe3df5e25cc733f8fca53aa88ab8dc5cd1f33d68afe9324555; refreshed 2026-12-01 after 1bcdcbb8's 2026-11-28 hardening - the older 2042cfc9/e73891e4 pins predate it):
+    compiled into the kext unchanged, not copied (the GENI SPI engine: SE DMA, the FIFO path, the clock divider; PianoIR
+    drives only its FIFO path - build-native-piano-ir.sh pins this hash).
+  package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): included, not copied (the stream-0x423
+    survey: planSmmuStream reads the entry; PianoIR applies no bypass, applySmmuStream is never called).
   package/PianoTouch/PianoTouch.cpp: the SE bring-up order (votes under PianoA830's lock word, the branch check before every engine
-    access, the contiguous DMA buffer kept to the end, the cache maintenance, the SMMU on the matching thread), re-written here.
+    access, the SMMU on the matching thread), re-written here (PianoIR took no DMA buffer or cache maintenance: FIFO PIO only).
   package/PianoTorch/PianoTorch.cpp, tooling/native/piano-torch/piano-torch.c: the kext's shape (probe gate on the boot argument,
     the stage breadcrumb, an administrator-only IOUserClient) and the tool's form, re-written.
   package/PianoBluetooth/BtHw.h: the QUP2 vote word and RCG/DFS layout (facts), re-expressed for the s7 engine in IrBus.h.

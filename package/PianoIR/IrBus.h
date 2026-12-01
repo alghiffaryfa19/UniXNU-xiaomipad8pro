@@ -11,7 +11,8 @@
 //   TLMM (0x0f100000): the four pins' function 1 is qup2_se7, 6 mA (CTL[8:6] = 2), no bias (the DT's qup-spi7 states); the
 //     idle state the DT asks for: gpio28/30/31 muxed back to plain GPIO at 2 mA bias-disable and gpio29 (MOSI) a GPIO output
 //     driven LOW - MOSI low is the only IR-off state on this board (no regulator; the lamp supply is fixed)
-//   SMMU (apps SMMU 0x15000000, 0x100000): QUP2's stream 0x423 (the SE-DMA path; GPI DMA would be 0x436, not used here)
+//   SMMU (apps SMMU 0x15000000, 0x100000): QUP2's stream 0x423 is the wrapper's translated stream - Linux's GPI-DMA
+//     path (the DT's iommus = <&apps_smmu 0x423 0x0>). PianoIR writes no SMMU entry; the bring-up survey only reads it
 //   the lock word of 0x52010 is PianoA830's sm8750_gcc_vote_owner (0 free, else the holder's tag; compare-exchange ACQUIRE to
 //     take, RELEASE to free, 10 us steps, at most ~50 ms); our tag is 0x49523031 ("IR01")
 #ifndef PIANO_IR_BUS_H
@@ -32,6 +33,13 @@ enum : uint32_t { kVoteCore = 1u << 0, kVoteSAhb = 1u << 1, kVoteMAhb = 1u << 2,
 constexpr uint32_t kVoteBits = kVoteCore | kVoteSAhb | kVoteMAhb | kVoteCore2x | kVoteS7;
 constexpr uint32_t kGccVoteTag = 0x49523031;   // "IR01", PianoIR's tag in PianoA830's GCC lock word
 constexpr uint32_t kClockOff = 1u << 31, kHwCtl = 1u << 1;
+
+// The transmit mode, a fact: GENI FIFO PIO for every engine state. irUseFifo codifies spi-geni-qcom's table (a
+// FIFO-disabled engine falls back to FIFO when no GPI DMA channel exists, even with IF_DISABLE set) reduced to
+// PianoIR's one answer - the SE-internal DMA master is never armed and no SMMU entry is ever written (the bypassed
+// 0x423 DMA fetch wedges the machine: host-checks/20261201-pianoir/TX-RESET.md). The owners' own mode, Linux's/
+// Android's GPI DMA on stream 0x423 translated, stays a later gate.
+inline bool irUseFifo(bool fifo_disabled) { (void)fifo_disabled; return true; }
 
 struct Branch {
   const char *name;

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of PianoIR's portable part (IrWave.h, IrValidate.h, PianoIrMsg.h, IrBus.h, IrEncoders.h): the carrier arithmetic,
 // the us->sample rounding, the MSB-first bitmap (checked against a recomputation written here, not against IrWave's own
-// helpers), the segment splitter and its caps, the user-client argument validation, the boot-argument gate and the NEC
-// golden frame through IrEncoders.h (a C header with an extern "C" guard, includable from C++).
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../PianoTouch -I../../PianoDwc3 -I../../include ir_host.cpp -o /tmp/ir_host && /tmp/ir_host
+// helpers), the segment splitter and its caps, the user-client argument validation, the boot-argument gate, the TX mode
+// policy and the FIFO path's bounded wait, and the NEC golden frame through IrEncoders.h (a C header with an extern "C"
+// guard, includable from C++) - plus the TX sequence itself driven over a mocked SE register file (GeniSpi.c linked in):
+// IF_DISABLE=1 bring-up in FIFO PIO, a 16 KiB NEC air frame through the watermark refills with no DMA register armed,
+// and the wedged engine's bounded -ETIMEDOUT.
+//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../PianoTouch -I../../PianoDwc3 -I../../include ir_host.cpp \
+//       ../../PianoTouch/GeniSpi.c -o /tmp/ir_host && /tmp/ir_host
 #include "IrBus.h"
 #include "IrEncoders.h"
 #include "IrValidate.h"
@@ -267,6 +271,30 @@ static void testGate()
   CHECK(kMaxSegmentBytes == 32768 && kSegmentPadTo == 1024 && kMaxDurations == 1024 && kSampleHz == 1920000);
 }
 
+// ------------------------------------------------------------------ 7. the TX mode and the FIFO path's bounded wait
+static void testModePollLimit()
+{
+  // the mode policy (IrBus.h): the spi-geni-qcom fallthrough codified - FIFO for every IF_DISABLE reading
+  CHECK(irUseFifo(true) && irUseFifo(false));
+  // the 16 KiB NEC air frame: one segment, and its poll limit covers twice the wire time plus the 100 ms margin
+  uint32_t nec[IR_NEC_ENTRIES];
+  CHECK(ir_nec_frame(0x04, 0x08, nec) == IR_NEC_ENTRIES);
+  IrStream st;
+  CHECK(irStreamBuild(nec, IR_NEC_ENTRIES, 0, 0, &st) == 0);
+  IrSegment segs[kMaxSegments];
+  unsigned n = 0;
+  CHECK(irSplitSegments(st, segs, kMaxSegments, &n) == 0 && n == 1 && segs[0].bytes <= kMaxSegmentBytes);
+  const unsigned limit = irFifoPollLimitUs(segs[0].bytes);
+  const uint64_t wireSegmentUs = uint64_t(segs[0].bytes) * 8ull * 1000000ull / kSampleHz;
+  CHECK(limit == unsigned(100000u + 2u * wireSegmentUs));   // the formula: margin + twice the wire
+  CHECK(limit >= 2u * st.wireUs + 100000u);                 // the whole frame's wire is inside one segment here
+  // the whole send's worst case: kMaxSegments full-size segments, every one waited out - bounded under 3 s, far from
+  // the boot-guard watchdog's 32 s bite (a wedged FIFO returns -ETIMEDOUT, it never holds the caller near it)
+  const unsigned full = irFifoPollLimitUs(kMaxSegmentBytes);
+  CHECK(full == 100000u + 2u * unsigned(uint64_t(kMaxSegmentBytes) * 8ull * 1000000ull / kSampleHz));
+  CHECK(uint64_t(kMaxSegments) * full < 3000000ull);
+}
+
 // ----------------------------------------------------------------------- NEC golden frame through the C encoder header
 static void testNecGolden()
 {
@@ -293,6 +321,119 @@ static void testNecGolden()
   for (unsigned i = 0; i < IR_NEC_ENTRIES; ++i) CHECK(us[i] == want[i]);
 }
 
+// --------------------------------------------------- 8. the TX sequence against the SE register mock (FIFO PIO)
+// GeniSpi.c linked in and driven over a mocked register file: bring-up with IF_DISABLE=1 (the tablet's state, the
+// spi-geni-qcom fallthrough), a 16 KiB NEC air frame shifted out through watermark refills - with no DMA master armed
+// and no SMMU-style shortcut anywhere - and the wedged engine's bounded -ETIMEDOUT (cancel/abort, snap, still no DMA).
+namespace {
+struct SeMock {
+  uint32_t regs[0x1000 / 4];
+  unsigned fifoWords;        // words written to SE_GENI_TX_FIFOn (4 bytes each)
+  uint32_t lenBytes;         // SE_SPI_TX_TRANS_LEN
+  bool armed, silent;        // armed: M_CMD0 written; silent: the engine never raises an interrupt source
+  bool dmaModeEnSeen;        // SE_GENI_DMA_MODE_EN ever written with GENI_DMA_MODE_EN
+  unsigned dmaArmWrites;     // writes to any SE_DMA_{TX,RX}_{PTR_L,H,ATTR,LEN,IRQ_EN_SET}
+  unsigned gsiEventNonZero;  // nonzero SE_GSI_EVENT_EN writes
+  int wmLast;                // last SE_GENI_TX_WATERMARK_REG write (-1 none)
+  uint32_t mcmd0;
+  unsigned cancelWrites, abortWrites;
+};
+SeMock gSe;
+uint32_t seMockRd(void *ctx, uint32_t reg)
+{
+  SeMock *m = static_cast<SeMock *>(ctx);
+  switch (reg) {
+    case 0x068: return 0x00010100u;   // GENI_FW_REVISION_RO: protocol 1 (SPI)
+    case 0x064: return 1u;            // GENI_IF_DISABLE_RO: the FIFO interface is disabled (the tablet as found)
+    case 0x040: return 0u;            // SE_GENI_STATUS: idle
+    case 0xe24: return (32u << 24) | (16u << 16);   // SE_HW_PARAM_0: 32-bit words, TX FIFO depth 16
+    case 0x004: return 0x300a0000u;   // QUPV3_HW_VER_REG: major 3, minor 10 (the 0xff0000 depth mask)
+    case 0x800: return 0u;            // SE_GENI_TX_FIFO_STATUS: the mock engine drains as it shifts
+    case 0x610:                       // SE_GENI_M_IRQ_STATUS
+      if (m->silent) return 0u;
+      if (m->armed && m->fifoWords * 4u < m->lenBytes) return 1u << 30;   // TX FIFO watermark: refill
+      if (m->armed) return 1u << 0;                                       // M_CMD_DONE
+      return 0u;
+    default: return m->regs[(reg & 0xffcu) / 4u];
+  }
+}
+void seMockWr(void *ctx, uint32_t reg, uint32_t v)
+{
+  SeMock *m = static_cast<SeMock *>(ctx);
+  switch (reg) {
+    case 0x700: ++m->fifoWords; break;      // SE_GENI_TX_FIFOn: one FIFO word
+    case 0x26c: m->lenBytes = v; break;     // SE_SPI_TX_TRANS_LEN
+    case 0x600: m->mcmd0 = v; m->armed = true; break;   // SE_GENI_M_CMD0
+    case 0x258: if (v & 1u) m->dmaModeEnSeen = true; break;   // SE_GENI_DMA_MODE_EN
+    case 0x80c: m->wmLast = int(v); break;  // SE_GENI_TX_WATERMARK_REG
+    case 0x604: if (v & (1u << 2)) ++m->cancelWrites;   // SE_GENI_M_CMD_CTRL_REG: CANCEL / ABORT
+                if (v & (1u << 1)) ++m->abortWrites;
+                m->armed = false; break;
+    case 0xc30: case 0xc34: case 0xc38: case 0xc3c: case 0xc4c:   // the DMA master's arm registers
+    case 0xd30: case 0xd34: case 0xd38: case 0xd3c: case 0xd4c: ++m->dmaArmWrites; break;
+    case 0xe18: if (v) ++m->gsiEventNonZero; break;   // SE_GSI_EVENT_EN
+    default: break;
+  }
+  m->regs[(reg & 0xffcu) / 4u] = v;
+}
+void seMockDelay(void *, unsigned) {}
+
+// bring-up + the clock, as PianoIR's geniUp/transmitLocked drive them (use_dma 0, allow_fifo_disabled from irUseFifo)
+int mockUp(struct geni_spi *s)
+{
+  memset(&gSe, 0, sizeof gSe);
+  memset(s, 0, sizeof *s);
+  s->se = {&gSe, seMockRd, seMockWr, seMockDelay};
+  s->wrapper = {&gSe, seMockRd, seMockWr, seMockDelay};
+  int rc = geni_spi_read_info(s);
+  if (!rc) {
+    s->use_dma = 0;
+    s->allow_fifo_disabled = irUseFifo(s->info.fifo_disabled) ? 1 : 0;
+    rc = geni_spi_init(s);
+  }
+  if (!rc) rc = geni_spi_setup(s, 0, 0);
+  if (!rc) rc = geni_spi_set_clock(s, kSampleHz, 19200000u, 0);
+  return rc;
+}
+}  // namespace
+
+static void testFifoRegisterMock()
+{
+  struct geni_spi s;
+  CHECK(mockUp(&s) == 0);
+  CHECK(s.info.fifo_disabled == 1);                       // the mock engine reads as the tablet does
+  CHECK(!gSe.dmaModeEnSeen && gSe.gsiEventNonZero == 0);  // bring-up armed no DMA mode, no GSI events
+  // the 16 KiB NEC air frame through the FIFO: watermark refills to M_CMD_DONE, no DMA register touched
+  uint32_t nec[IR_NEC_ENTRIES];
+  CHECK(ir_nec_frame(0x04, 0x08, nec) == IR_NEC_ENTRIES);
+  IrStream st;
+  CHECK(irStreamBuild(nec, IR_NEC_ENTRIES, 0, 0, &st) == 0);
+  IrSegment segs[kMaxSegments];
+  unsigned n = 0;
+  CHECK(irSplitSegments(st, segs, kMaxSegments, &n) == 0 && n == 1);
+  uint32_t words[kMaxSegmentBytes / 4u];
+  const int synth = irSynthSegment(st, segs[0], words, kMaxSegmentBytes / 4u);
+  CHECK(synth == int(segs[0].bytes) && synth > 16000);    // the "16 KiB" air frame
+  uint8_t wire[kMaxSegmentBytes];
+  irWireBytes(words, unsigned(synth) / 4u, wire);
+  s.poll_limit = irFifoPollLimitUs(unsigned(synth));
+  const int rc = geni_spi_transfer(&s, wire, nullptr, unsigned(synth), 0);
+  CHECK(rc == 0);
+  CHECK(gSe.fifoWords * 4u == unsigned(synth));           // every byte handed to the (mock) FIFO
+  CHECK(gSe.fifoWords > s.info.tx_fifo_depth);            // many watermark refills, not one blast
+  CHECK(gSe.wmLast == 0);                                 // the watermark request is dropped at the end
+  CHECK(gSe.mcmd0 == (1u << 27));                         // M_CMD0: TX_ONLY, no FRAGMENTATION
+  CHECK(!gSe.dmaModeEnSeen && gSe.dmaArmWrites == 0 && gSe.gsiEventNonZero == 0);
+  // the wedged engine: bounded -ETIMEDOUT inside poll_limit, cancel/abort recovery, snap taken, still no DMA registers
+  CHECK(mockUp(&s) == 0);
+  s.poll_limit = 10;
+  gSe.silent = true;
+  CHECK(geni_spi_transfer(&s, wire, nullptr, 64, 0) == -110);
+  CHECK(s.snap_valid == 1);
+  CHECK(gSe.cancelWrites == 1 && gSe.abortWrites == 1);
+  CHECK(!gSe.dmaModeEnSeen && gSe.dmaArmWrites == 0);
+}
+
 int main()
 {
   testCarrier();
@@ -301,7 +442,9 @@ int main()
   testSplit();
   testValidate();
   testGate();
+  testModePollLimit();
   testNecGolden();
+  testFifoRegisterMock();
   std::printf("PianoIR host tests: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

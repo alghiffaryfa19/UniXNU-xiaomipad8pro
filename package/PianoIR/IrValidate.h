@@ -27,6 +27,17 @@ inline uint32_t irLevelClamped(uint64_t level) { return level > 1u ? 1u : uint32
 // What a transmit does when the gate is shut: -ENODEV before any bus action.
 inline int irTransmitDecision(uint64_t level) { return irGateOpen(level) ? kErrOk : kErrNodev; }
 
+// The FIFO transfer's bounded wait, in microseconds (GeniSpi's poll_limit, which counts polls): the FIFO path spins
+// every poll (about 1 us: one register read plus IODelay), so the limit is twice the segment's time on the wire (8-bit
+// words at kSampleHz) plus a fixed 100 ms margin. One send is at most kMaxSegments segments, so a wedged FIFO holds the
+// caller for at most kMaxSegments * this - bounded far under the boot-guard watchdog window (never a reset; the
+// transfer returns -ETIMEDOUT and the engine is cancelled/aborted). host-checks/20261201-pianoir/TX-RESET.md.
+inline unsigned irFifoPollLimitUs(uint32_t bytes)
+{
+  const uint64_t wireUs = uint64_t(bytes) * 8ull * 1000000ull / kSampleHz;
+  return unsigned(100000u + 2u * wireUs);
+}
+
 // Checks one PianoIrTxIn (defaults applied: *carrier/*duty get the effective values). 0 or -EINVAL.
 inline int irCheckTxIn(const PianoIrTxIn *in, uint32_t *carrierHz, uint32_t *dutyPct)
 {
