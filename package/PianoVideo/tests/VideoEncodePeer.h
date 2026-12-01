@@ -11,18 +11,74 @@
 #include <string>
 #include <vector>
 #include "../VideoEncodeSession.h"
+#include "IrqModel.h"
 
 namespace encfixture {
 using namespace pianovideo;
 using namespace pianovideo::enc;
+// irq_host.cpp also sees session's identical command words through SessionPeer.h; pick the encoder's.
+using pianovideo::enc::Open;
+using pianovideo::enc::Close;
+using pianovideo::enc::Start;
+using pianovideo::enc::Stop;
+using pianovideo::enc::Drain;
+using pianovideo::enc::Resume;
+using pianovideo::enc::Buffers;
 
-struct TestHw {
+struct TestHw : IrqModel<TestHw> {
+  struct Range {
+    const void *base = nullptr;
+    uint64_t bytes = 0;
+    bool matches(const void *p, uint64_t n) const { return base == p && bytes == n; }
+  };
+  struct DmaWrite {
+    uint8_t *base;
+    std::vector<uint8_t> data;
+  };
+  Range rawClean;
+  std::vector<uint8_t> irisRaw;
+  std::vector<Range> cleans, invalidates;
+  std::vector<DmaWrite> dmaWrites;
   uint64_t clock = 0;
+  unsigned sleepSpins = 0;   // sleepMs poll steps (K11 #32's audited metric; the wake path never calls it)
   int phase = 0;
   std::string log;
+  void runDue()   // the firmware's completion off its own schedule, independent of the interrupt path
+  {
+    if (fireWork && clock >= fireAtUs) {
+      const auto work = fireWork;
+      auto *context = fireContext;
+      disarmFire();
+      work(context);
+    }
+  }
+  void sleepMs(unsigned n)
+  {
+    clock += uint64_t(n) * 1000;
+    ++sleepSpins;
+    runDue();
+  }
   void barrier() {}
+  void cleanToPoc(const void *p, uint64_t bytes)
+  {
+    rawClean = {p, bytes};
+    cleans.push_back(rawClean);
+    const auto *base = static_cast<const uint8_t *>(p);
+    irisRaw.assign(base, base + bytes);
+  }
+  void invalidateFromPoc(const void *p, uint64_t bytes)
+  {
+    const Range range{p, bytes};
+    invalidates.push_back(range);
+    const auto it = std::find_if(dmaWrites.begin(), dmaWrites.end(), [&](const DmaWrite &write) {
+      return range.matches(write.base, write.data.size());
+    });
+    if (it != dmaWrites.end()) {
+      std::copy(it->data.begin(), it->data.end(), it->base);
+      dmaWrites.erase(it);
+    }
+  }
   void stage(int s, const char *) { phase = s; }
-  void sleepMs(unsigned n) { clock += uint64_t(n) * 1000; }
   uint64_t nowUs() { return clock += 10; }
   void note(const char *fmt, ...)
   {
@@ -55,7 +111,7 @@ struct Peer {
   hfi::Mem mem;
   hfi::Ids ids;
   uint32_t tx[hfi::kBufferWords] = {}, rx[hfi::kBufferWords] = {};
-  struct { volatile uint8_t *arena = nullptr; } dma;
+  struct { volatile uint8_t *arena = nullptr; bool mixedArena = false; } dma;
   struct { uint32_t fsr = 0; } rep;
   unsigned watchdogSamples = 0, watchdogSeen = 0, rxEvents = 0;
   uint32_t activeSid = 0;
@@ -77,7 +133,10 @@ struct Peer {
   bool faultOnRaw = false, watchdogOnStop = false;
   bool rejectArp = false, reportArpOnStop = false, errorCloseAck = false, errorBitstreamStart = false;
   bool reorderFirstBatch = false, zeroRawTimestamps = false, wrongRawIndex = false;
+  bool streaming = false, dropOpenAck = false, wrongStartPort = false, dropResumeAck = false;
   OutputReply firstOutput = OutputReply::Normal;
+  uint32_t outputOffset = 0;
+  std::vector<TestHw::Range> rawDmaReads, bitstreamDmaWrites;
   uint32_t sessionErrorProp = 0;
   Peer() : uc(kUcBytes / 4)
   {
@@ -129,7 +188,7 @@ struct Peer {
     };
     const bool idr = raw[8] == 0;
     const auto mode = idr ? firstOutput : OutputReply::Normal;
-    const uint32_t dataOffset = mode == OutputReply::AtCapacity ? 4 : 0;
+    const uint32_t dataOffset = mode == OutputReply::AtCapacity ? 4 : outputOffset;
     if (badBitstream) nal = {0x12, 0x34, 0x56};
     else if (idr) {
       put(7, 12); put(8, 4); put(5, 3000);
@@ -137,7 +196,10 @@ struct Peer {
     } else put(1, 800);
     CHECK(nal.size() <= out[5] - dataOffset);
     const uint32_t off = out[2] - session::kArenaBase;
-    std::copy(nal.begin(), nal.end(), dma.arena + off + dataOffset);
+    auto *base = const_cast<uint8_t *>(dma.arena + off + dataOffset);
+    bitstreamDmaWrites.push_back({base, nal.size()});
+    if (dma.mixedArena) hw.dmaWrites.push_back({base, nal});
+    else std::copy(nal.begin(), nal.end(), base);
     out[6] = dataOffset;
     out[7] = uint32_t(nal.size());
     switch (mode) {
@@ -181,6 +243,7 @@ struct Peer {
       activeSid = p[8];
       openedSessions.push_back(activeSid);
       frame = 0;
+      if (streaming && !dropOpenAck) reply({packet(Open, 1, PortNone, 0)});
       return 0;
     }
     CHECK(activeSid && data[1] == activeSid);
@@ -205,8 +268,16 @@ struct Peer {
         const uint64_t timestamp = uint64_t(v[9]) << 32 | v[8];
         CHECK(timestamp == uint64_t(frame) * 1000000000ULL / fps);
         const volatile uint8_t *base = dma.arena + (v[2] - session::kArenaBase);
+        const auto *address = const_cast<const uint8_t *>(base);
+        rawDmaReads.push_back({address, v[7]});
+        // Iris sees the snapshot at the clean, and each submission needs a new clean.
         bool same = true;
-        pattern(g, frame, [&](uint32_t at, uint8_t want) { same &= base[at] == want; });
+        if (dma.mixedArena) {
+          same = hw.rawClean.matches(address, v[7]);
+          base = hw.irisRaw.data();
+          hw.rawClean = {};
+        }
+        if (same) pattern(g, frame, [&](uint32_t at, uint8_t want) { same &= base[at] == want; });
         (same ? patternOk : patternBad)++;
         ++frame;
         CHECK(std::none_of(rawPending.begin(), rawPending.end(), [&](const auto &in) { return in[1] == v[1]; }));
@@ -287,7 +358,11 @@ struct Peer {
     }
     if (type == Start) {
       CHECK(!arp.empty() && layout->find(9, 0)->queued);
-      reply({packet(Start, port == PortBitstream && errorBitstreamStart ? 4 : 1, port, 0)});
+      reply({packet(Start, port == PortBitstream && errorBitstreamStart ? 4 : 1, wrongStartPort ? 3 - port : port, 0)});
+    }
+    if (type == Resume) {
+      CHECK(streaming && flags == 3 && payload == PayloadU32 && words == 1 && p[8] == Drain);
+      if (!dropResumeAck) reply({packet(Resume, 1, port, 0)});
     }
     return 0;
   }

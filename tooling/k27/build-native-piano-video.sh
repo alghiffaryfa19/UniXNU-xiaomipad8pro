@@ -37,6 +37,10 @@ done
 "$O/host-tests/geometry_host" || { echo "Error: PianoVideo AVC geometry tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/session_host.cpp" -o "$O/host-tests/session_host"
 "$O/host-tests/session_host" || { echo "Error: PianoVideo V4 protocol/arena tests failed" >&2; exit 1; }
+# K11 #32: the HFI waits sleep on the modeled IRIS A2H interrupt (SPI 174) instead of spinning sleepMs(1); the A2H
+# watchdog stays bounded, storm/miss retire the line into the polled path, piano-video-irq=0 keeps the polls.
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/irq_host.cpp" -o "$O/host-tests/irq_host"
+"$O/host-tests/irq_host" || { echo "Error: PianoVideo IRIS wake tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/stream_host.cpp" -o "$O/host-tests/stream_host"
 "$O/host-tests/stream_host" || { echo "Error: PianoVideo V6 streaming ownership tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/hevc_host.cpp" -o "$O/host-tests/hevc_host"

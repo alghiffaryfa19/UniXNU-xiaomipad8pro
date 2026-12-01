@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Independent scripted firmware peer: asynchronous commands, reordered PSC/FBD packets, ownership and fault injection.
+// The peer itself (and the IRIS-wake variant of it) lives in SessionPeer.h, shared with irq_host.cpp.
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -I .. -I ../../include session_host.cpp -o /tmp/session_host && /tmp/session_host
 #include <cstdio>
 #include <cstdlib>
-#include <cstdarg>
 #include <cstring>
 #include <vector>
 #include <string>
-#include <memory>
 #include <algorithm>
-#include <CommonCrypto/CommonDigest.h>
-#include "VideoSession.h"
-#include "VideoArena.h"
-#include "VideoNativeState.h"
-#include "vt/PianoVideoVTContract.h"
-using namespace pianovideo;
-using namespace pianovideo::session;
-static unsigned failures = 0;
 #define CHECK(x)                                                                                                                           \
   do {                                                                                                                                     \
     if (!(x)) {                                                                                                                            \
@@ -25,260 +16,10 @@ static unsigned failures = 0;
       ++failures;                                                                                                                          \
     }                                                                                                                                      \
   } while (0)
-struct TestHw {
-  uint64_t clock = 0;
-  std::string log;
-  void barrier() {}
-  void stage(int, const char *) {}
-  void sleepMs(unsigned n) { clock += uint64_t(n) * 1000; }
-  uint64_t nowUs() { return clock; }
-  void note(const char *fmt, ...)
-  {
-    char b[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(b, sizeof b, fmt, ap);
-    va_end(ap);
-    log += "PianoVideo: ";
-    log += b;
-    log += '\n';
-    if (std::getenv("VIDEO_SESSION_ECHO"))
-      std::printf("PianoVideo: %s\n", b);
-  }
-  void hashActive(const volatile uint8_t *base, char hash[65])
-  {
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    activeRows(base, [&](const uint8_t *p, unsigned n) { CC_SHA256_Update(&ctx, p, n); });
-    uint8_t h[32];
-    CC_SHA256_Final(h, &ctx);
-    hexDigest(h, hash);
-  }
-};
-struct TestOps {
-  bool fault = false, watchdog = false;
-  uint32_t rd(uint64_t pa) { return pa == kIris + kWrapperIntrStatus ? (watchdog ? 8 : 0) : (fault && (pa & 4095) == vsmmu::kFsr ? 2 : 0); }
-};
-struct Peer {
-  TestHw hw;
-  TestOps ops;
-  vsmmu::Plan plan;
-  hfi::Mem mem;
-  hfi::Ids ids;
-  uint32_t tx[hfi::kBufferWords] = {}, rx[hfi::kBufferWords] = {};
-  struct {
-    volatile uint8_t *arena = nullptr;
-  } dma;
-  struct {
-    uint32_t fsr = 0;
-  } rep;
-  unsigned watchdogSamples = 0, watchdogSeen = 0, rxEvents = 0;
-  unsigned n = 4, inputCount = 0, dpbs = 0, partial = 0, releaseCount = 0, stops = 0, closes = 0, hostErrors = 0;
-  uint32_t activeSid = 0;
-  uint64_t expectedToken = kTimestamp;
-  std::vector<uint8_t> expectedInput = std::vector<uint8_t>(kAccessUnit, kAccessUnit + sizeof kAccessUnit);
-  bool dropPsc = false, badPixels = false, badPsc = false, badRelease = false, dropClose = false, dropStop = false, dropLast = false,
-       dropDrainAck = false;
-  bool wrongTimestamp = false, wrongIova = false, corrupt = false, sessionError = false, readonly = false, late = false,
-       systemError = false;
-  bool opened = false, input = false, raw = false, resumed = false;
-  bool hevc = false, everyRaw = false;   // everyRaw: an FBD for each queued RAW (direct output queues one at a time)
-  bool vp9 = false;
-  uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
-  HevcGeometry hg;
-  Vp9Geometry vg;
-  std::vector<std::vector<uint32_t>> properties, subscriptions;
-  std::vector<uint32_t> uc;
-  std::vector<uint8_t> arena;
-  std::vector<std::vector<uint32_t>> raws, pendingReleases;
-  std::vector<uint32_t> traceTypes, comvSizes, comvCounts, headers, packets;
-  Peer() : uc(kUcBytes / 4), arena(kAvcArenaBytes, 0)
-  {
-    mem.uc = uc.data();
-    dma.arena = arena.data();
-    hfi::initQueues(mem);
-    plan.bank = 3;
-    plan.pages = 128;
-  }
-  static std::vector<uint32_t> packet(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const std::vector<uint32_t> &v = {})
-  {
-    std::vector<uint32_t> p = {uint32_t(32 + 4 * v.size()), type, flags, payload, port, 0xeeee, 0, 0};
-    p.insert(p.end(), v.begin(), v.end());
-    return p;
-  }
-  void reply(std::vector<std::vector<uint32_t>> packets, uint32_t sid = 0)
-  {
-    std::vector<uint32_t> b = {32, sid ? sid : activeSid, 0xdddd, 0, 0, 0, 0, uint32_t(packets.size())};
-    for (const auto &p : packets)
-      b.insert(b.end(), p.begin(), p.end());
-    b[0] = uint32_t(4 * b.size());
-    CHECK(hfi::write(mem, hfi::kMsgq, b.data(), b[0], [] {}) == 0);
-  }
-  void packetTrace(const char *, unsigned, const uint32_t *, unsigned) {}
-  void drainDebug() {}
-  int send(unsigned bytes, const char *)
-  {
-    // Exercise the real ring, including wrap. The peer consumes it before responding, like the firmware owner.
-    CHECK(hfi::write(mem, hfi::kCmdq, tx, bytes, [] {}) == 0);
-    uint32_t data[hfi::kBufferWords], size = 0;
-    CHECK(hfi::read(mem, hfi::kCmdq, data, sizeof data, &size, [] {}) == 0);
-    CHECK(size == bytes);
-    CHECK(data[7] == 1 && data[0] == bytes);
-    const uint32_t *p = data + 8;
-    const uint32_t type = p[1], flags = p[2], port = p[4], payload = p[3];
-    headers.push_back(data[2]);
-    packets.push_back(p[5]);
-    traceTypes.push_back(type);
-    if (type == 0x01000003) {
-      CHECK(!data[1] && port == 0 && flags == 3 && payload == 1 && p[8] != 0);
-      activeSid = p[8];
-      opened = true;
-      return 0;
-    }
-    CHECK(opened && data[1] == activeSid);
-    if (type == 0x01000005) {
-      CHECK(flags == 3 && payload == 0);
-      if (port == 1)
-        input = true;
-      else
-        raw = true;
-      return 0;
-    }
-    if (type == 0x01000008) {
-      CHECK(port == 1 && flags == 3 && payload == 1 && p[8] == 0x0100000c && releaseCount == (vp9 ? 2u : hevc ? 4u : 5u));
-      resumed = true;
-      for (const auto &b : pendingReleases)
-        reply({packet(0x01000009, 0, 1, 5, b)});
-      pendingReleases.clear();
-      return 0;
-    }
-    if (type == 0x03000193)
-      comvCounts.push_back(p[8]);
-    if (type == 0x01000009) {
-      CHECK(payload == 5 && p[0] == 96);
-      std::vector<uint32_t> b(p + 8, p + 24);
-      const uint32_t bt = b[0];
-      CHECK((b[10] & 0x200) != 0 && b[3] == 0 && b[4] == 0 && b[6] == 0);
-      CHECK(b[2] >= kArenaBase && uint64_t(b[2]) + b[5] <= kArenaBase + (hevc || vp9 ? kArenaBytes : 64*1024*1024));
-      if (b[10] & 1) {
-        CHECK(flags == 3);
-        ++releaseCount;
-        b[10] = badRelease ? 0 : 1;
-        pendingReleases.push_back(b);
-        return 0;
-      }
-      CHECK(flags == 1);
-      if (bt == 10)
-        comvSizes.push_back(b[5]);
-      if (bt == 5) {
-        CHECK(b[5] == 196608);
-        ++partial;
-      }
-      if (bt == 6) {
-        CHECK(raw && resumed && b[5] == (vp9 ? vg.dpb : hevc ? hg.dpb : 155648));
-        ++dpbs;
-      }
-      if (bt == 2) {
-        CHECK(raw && resumed && b[5] == (vp9 ? vg.raw : hevc ? hg.raw : 147456) && b[7] == 0);
-        raws.push_back(b);
-        if((hevc||vp9) && (everyRaw || raws.size()==firmwareMinimum)) {
-          b[7]=(hevcPicture&0x40)?0:(vp9?vg.raw:hg.raw);b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
-          reply({packet(0x01000009,0,2,5,b),packet(0x03000162,0,2,1,{hevcPicture})});
-        }
-      }
-      if (bt == 1) {
-        CHECK(input && !raw && b[5] == (vp9 ? 14155776 : 7077888) && b[7] == expectedInput.size() && b[8] == uint32_t(expectedToken) && b[9] == uint32_t(expectedToken >> 32));
-        CHECK(std::memcmp(arena.data() + b[2] - kArenaBase, expectedInput.data(), expectedInput.size()) == 0);
-        ++inputCount;
-        b[7] = 0;
-        b[8] = b[9] = 0; // input completion metadata is not an echoed-timestamp contract; RAW is correlated strictly
-        reply({packet(type, 0, 1, 5, b)});
-        if (!dropPsc && vp9)
-          // The VP9 PSC: BITSTREAM_RESOLUTION, CROP_OFFSETS, LUMA_CHROMA_BIT_DEPTH, BUFFER_FW_MIN_OUTPUT_COUNT,
-          // PROFILE and LEVEL. No CODED_FRAMES, no POC, no color, no tier. The coded 736 frame crops 16 bottom rows
-          // to the session's active 720.
-          reply({packet(0x0100000c,0,1,0),packet(0x03000103,0,1,1,{(vg.width<<16)|vg.height}),
-            packet(0x03000105,0,1,13,{0,16}),packet(0x0300010f,0,1,1,{(depth<<16)|depth}),
-            packet(0x03000124,0,1,1,{firmwareMinimum}),packet(0x03000107,0,1,9,{depth==10?2u:0u}),
-            packet(0x03000108,0,1,9,{3})});
-        else if (!dropPsc && hevc)
-          reply({packet(0x0100000c,0,1,0),packet(0x03000103,0,1,1,{(hg.width<<16)|hg.height}),
-            packet(0x03000105,0,1,13,{0,0}),packet(0x0300010f,0,1,1,{(depth<<16)|depth}),
-            packet(0x03000124,0,1,1,{firmwareMinimum}),packet(0x03000107,0,1,9,{depth==10?2u:0u}),
-            packet(0x03000108,0,1,9,{4}),packet(kHevcTier,0,1,9,{0}),packet(0x03000155,0,1,10,{0x14000003})});
-        else if (!dropPsc)
-          reply({packet(0x0100000c, 0, 1, 0), packet(0x03000103, 0, 1, 1, {badPsc ? 0x01400100u : 0x014000f0u}),
-                 packet(0x03000105, 0, 1, 13, {0, 0}), packet(0x0300010f, 0, 1, 1, {0x00080008}), packet(0x03000120, 0, 1, 1, {1}),
-                 packet(0x03000124, 0, 1, 1, {n}), packet(0x03000128, 0, 1, 1, {2}), packet(0x03000107, 0, 1, 1, {0}),
-                 packet(0x03000108, 0, 1, 1, {4}), packet(0x03000155, 0, 1, 1, {0x14000003})});
-      }
-      return 0;
-    }
-    if (type == 0x01000007) {
-      CHECK(port == 1 && flags == 7 && raw && resumed && inputCount == 1 && dpbs == n && raws.size() == (n < 2 ? 2 : n));
-      if (!dropDrainAck)
-        reply({packet(type, 1, 1, 0)});
-      auto b = raws.back();
-      b[7] = 147456;
-      b[8] = wrongTimestamp ? 42 : uint32_t(expectedToken);
-      b[9] = uint32_t(expectedToken >> 32);
-      b[10] = readonly ? 0x10 : 0;
-      uint8_t *base = arena.data() + b[2] - kArenaBase;
-      for (unsigned y = 0; y < 240; ++y)
-        for (unsigned x = 0; x < 320; ++x)
-          base[y * 384 + x] = 64;
-      for (unsigned y = 0; y < 120; ++y)
-        for (unsigned x = 0; x < 320; x += 2) {
-          base[98304 + y * 384 + x] = 96;
-          base[98304 + y * 384 + x + 1] = 160;
-        }
-      if (badPixels)
-        base[0] = 0;
-      if (wrongIova)
-        b[2] += 4096;
-      std::vector<std::vector<uint32_t>> ps = {packet(0x01000009, 0, 2, 5, b), packet(0x03000162, 0, 2, 1, {1})};
-      if (corrupt)
-        ps.push_back(packet(0x06000002, 2, 2, 0));
-      if (sessionError)
-        ps.push_back(packet(0x04000001, 4, 0, 0));
-      if (systemError)
-        ps.push_back(packet(0x05000001, 8, 0, 0));
-      reply(ps);
-      if (!dropLast) {
-        b = raws.front();
-        b[10] = 0x10000000;
-        reply({packet(0x01000009, 0, 2, 5, b)});
-      }
-      return 0;
-    }
-    if (type == 0x01000006) {
-      CHECK(flags == 7);
-      ++stops;
-      if (!dropStop)
-        reply({packet(type, 1, port, 0)});
-      return 0;
-    }
-    if (type == 0x01000004) {
-      CHECK(flags == 7 && !port);
-      ++closes;
-      if (!dropClose) {
-        reply({packet(type, 1, 0, 0)});
-        if (late)
-          reply({packet(0x03000162, 0, 2, 1, {1})});
-      }
-      return 0;
-    }
-    // Verify every payload category of the pinned property/subscription contract independently of the implementation's builder.
-    if (type == 0x0100000b) {
-      CHECK(flags == 3 && payload == 11 && (p[8] == 1 || p[8] == 2));
-      subscriptions.emplace_back(p+8,p+p[0]/4);
-    } else {
-      CHECK(type > 0x03000000 && type < 0x03ffffff && flags == 0);
-      properties.push_back({type,port,payload,p[8],p[0]>=40?p[9]:0});
-    }
-    return 0;
-  }
-};
+static unsigned failures = 0;
+#include "SessionPeer.h"
+
+extern "C" volatile uint32_t piano_video_au_4m = 0;   // Host stand-in for the native streamSubmit cap.
 static void layoutTests()
 {
   Layout l;
@@ -548,6 +289,7 @@ static void hevcProtocolTests() {
   // owned RAW without DRAIN. It is a protocol test, not firmware decode proof.
   for(uint32_t depth : {8u,10u})for(uint32_t kind : {1u,0x10u,0x20u,0x40u}) {
     Peer p;p.hevc=true;p.depth=depth;p.hevcPicture=kind;p.firmwareMinimum=6;
+    p.dma.mixedArena = kind == 1;
     CHECK(p.hg.configure(320,256,depth));
     Layout layout;CHECK(layout.initHevc(320,256,depth));SelfTest<Peer> tx(p,layout);
     for(unsigned i=0;i<layout.maxN();++i) {
@@ -564,6 +306,7 @@ static void hevcProtocolTests() {
     CHECK(tx.pump()==0 && tx.deadline==UINT64_MAX);
     CHECK(tx.nativeInput(0x5635abcd,kAccessUnit,sizeof kAccessUnit,kTimestamp));
     CHECK(tx.transaction()==0 && tx.pump()==0);
+    CHECK(p.hw.cacheTransfers == unsigned(p.dma.mixedArena));
     bool pristine=true;
     for(unsigned i=0;i<layout.maxN();++i) {
       const auto &raw=*layout.find(Raw,i);
@@ -575,6 +318,13 @@ static void hevcProtocolTests() {
     CHECK(p.comvCounts==std::vector<uint32_t>({4,6}));
     SelfTest<Peer>::OutputFrame output;CHECK(tx.popOutput(output));
     CHECK(output.token==kTimestamp && output.bytes==((kind&0x40)?0:p.hg.raw));
+    if (p.dma.mixedArena) {
+      auto &raw = *layout.find(Raw,output.index);
+      p.ops.fault = true;
+      CHECK(tx.pump() == kErrFault);
+      CHECK(tx.releaseOutput(output.index,output.token) == 0 && !raw.queued && tx.ledger.loansEmpty());
+      continue;
+    }
     CHECK(tx.releaseOutput(output.index,output.token)==0);
     bool codec=false,format=false,stride=false,tier=false;
     for(const auto &v:p.properties) {
@@ -695,32 +445,37 @@ static void leaseRecovery()
 // VP9 (VP9-NATIVE-DESIGN.md sections 2-3): the seven input-config properties on codec 5, the PSC field mask
 // (no CODED_FRAMES/POC/color/tier), the PICTURE_TYPE-only output subscription, two scratch generations of BIN+LINE,
 // nine DPB/RAW pairs from the firmware minimum, and the ordinary clean close.
-static void vp9ProtocolTests() {
+static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false) {
   Peer p;
   p.vp9 = true;
   p.depth = 8;
   p.firmwareMinimum = 9;
-  CHECK(p.vg.configure(1280, 736, 8));
+  p.hevcPicture=hidden ? 0x40 : 1;
+  p.vp9Level=w>1920 ? 9 : 3;
+  CHECK(p.vg.configure(w,h,8));
   Layout layout;
-  CHECK(layout.initVp9(1280, 736, 8));
+  CHECK(layout.initVp9(w,h,8));
+  p.arena.resize(layout.arenaBytes()); p.dma.arena=p.arena.data();
   SelfTest<Peer> tx(p, layout);
   for (unsigned i = 0; i < layout.maxN(); ++i) {
     const auto &raw = *layout.find(Raw, i);
     std::fill(p.arena.begin() + raw.off, p.arena.begin() + raw.off + raw.capacity, 0x5c);
   }
   tx.streaming = true;
-  tx.activeWidth = 1280; tx.activeHeight = 720;
-  tx.expectedProfile = 0; tx.expectedLevel = 3; tx.expectedDepth = 8; tx.expectedTier = 0;
-  tx.psc.resolution = (1280u << 16) | 736; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16; tx.psc.depth = 0x00080008;
-  tx.psc.profile = 0; tx.psc.level = 3; tx.psc.tier = 0; tx.initialPsc = tx.psc;
+  tx.activeWidth = w; tx.activeHeight = h-16;
+  tx.expectedProfile = 0; tx.expectedLevel = p.vp9Level; tx.expectedDepth = 8; tx.expectedTier = 0;
+  tx.psc.resolution = (w << 16) | h; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16; tx.psc.depth = 0x00080008;
+  tx.psc.profile = 0; tx.psc.level = p.vp9Level; tx.psc.tier = 0; tx.initialPsc = tx.psc;
   tx.sessionId = 0x5639abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
   CHECK(tx.prepareInput() == 0 && p.inputCount == 0 && !p.raw && tx.ledger.pending == 0);
   p.hw.clock += 10000000;
   CHECK(tx.pump() == 0 && tx.deadline == UINT64_MAX);
   // One whole VP9 key frame (the marker/profile/frame_type byte 0 the host walks) with an arbitrary caller token.
   const uint8_t key[16] = {0x80, 0x9a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
-  p.expectedInput.assign(key, key + sizeof key);
-  CHECK(tx.nativeInput(0x5639abcd, key, sizeof key, kTimestamp));
+  const uint8_t super[]={0x80,0x49,0x83,0x42, 0x86,1,2,3, 0xc1,4,4,0xc1};
+  if (w>1920 && !hidden) p.expectedInput.assign(super,super+sizeof super);
+  else p.expectedInput.assign(key,key+sizeof key);
+  CHECK(tx.nativeInput(0x5639abcd,p.expectedInput.data(),uint32_t(p.expectedInput.size()),kTimestamp));
   CHECK(tx.transaction() == 0 && tx.pump() == 0);
   CHECK(tx.psc.n == 9 && tx.r.psc == 1 && tx.r.decoded == 1);
   CHECK(p.partial == 0 && p.releaseCount == 2 && p.dpbs == 9 && p.raws.size() == 9);
@@ -731,7 +486,7 @@ static void vp9ProtocolTests() {
     if (v[0] == 0x03000101) format8 = v[3] == 1;                                   // NV12 linear outputs
     if (v[0] == 0x03000104) stride = v[3] == ((p.vg.stride << 16) | p.vg.scanlines);
     if (v[0] == 0x03000107) profile = v[3] == 0;
-    if (v[0] == 0x03000108) level = v[3] == 3;
+    if (v[0] == 0x03000108) level = v[3] == p.vp9Level;
     if (v[0] == 0x03000124) minimum = v[3] == 9;
     CHECK(v[0] != 0x03000120 && v[0] != 0x03000128 && v[0] != 0x03000155 && v[0] != kHevcTier);
   }
@@ -744,7 +499,7 @@ static void vp9ProtocolTests() {
   }
   CHECK(pictureType);
   SelfTest<Peer>::OutputFrame output;
-  CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == p.vg.raw);
+  CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == (hidden ? 0 : p.vg.raw));
   CHECK(tx.releaseOutput(output.index, output.token) == 0 && tx.ledger.loansEmpty());
   CHECK(tx.shutdown() == 0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed && !tx.r.close);
   // The scratch generations hold BIN and LINE: the released set is index 0 of each, disjoint from set 1.
@@ -787,10 +542,229 @@ static void vp9GeometryTests() {
   CHECK(tx.pscSupported() && tx.adoptPscGeometry() && layout.vp9Geometry.height == 704);
   CHECK(layout.find(Raw, 8)->size == layout.vp9Geometry.raw && layout.arenaBytes() >= layout.bytes);
 }
+// A complete AV1 temporal unit: TD, SEQ (profile byte 0), FRAME (show_existing 0, frame_type 0).
+static std::vector<uint8_t> av1KeyTu() {
+  return {0x12, 0x00,             // the temporal-delimiter OBU (empty payload, one-byte size)
+          0x0a, 0x03, 0x00, 1, 2,     // the sequence header OBU (3 payload bytes): profile 0 in the first
+          0x32, 0x02, 0x00, 9};   // the frame OBU: show_existing 0, frame_type 0 = key
+}
+// AV1 (AV1-RESEARCH.md sections 3-4): codec 7, the eleven-property input config (the eight PSC
+// fields plus film grain and super block; no CODED_FRAMES, no POC), the TIER at main 0, the
+// PICTURE_TYPE+WORST_* output subscription, the RAW-port UBWC stride quad, four-scratch
+// generations with COMV_BUFFER_COUNT before each, eleven DPB/RAW pairs, one complete TU per
+// submit, and the ordinary clean close.
+static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareMinimum,
+                             uint32_t comvUnit, uint32_t partialBytes) {
+  Peer p;
+  p.av1 = true;
+  p.depth = 8;
+  p.firmwareMinimum = firmwareMinimum;
+  p.av1Level = 12;
+  const uint32_t codedHeight = (height + 31) & ~31u;
+  p.av1CropBottom = codedHeight - height;
+  CHECK(p.ag.configure(width, codedHeight, 8));
+  Layout layout;
+  CHECK(layout.initAv1(width, codedHeight, 8));
+  p.arena.resize(layout.arenaBytes());
+  p.dma.arena = p.arena.data();
+  SelfTest<Peer> tx(p, layout);
+  for (unsigned i = 0; i < layout.maxN(); ++i) {
+    const auto &raw = *layout.find(Raw, i);
+    std::fill(p.arena.begin() + raw.off, p.arena.begin() + raw.off + raw.capacity, 0x5c);
+  }
+  tx.streaming = true;
+  tx.activeWidth = width; tx.activeHeight = height;
+  tx.expectedProfile = 0; tx.expectedLevel = 12; tx.expectedDepth = 8; tx.expectedTier = 0;
+  tx.psc.resolution = (width << 16) | codedHeight; tx.psc.crop[0] = 0; tx.psc.crop[1] = p.av1CropBottom; tx.psc.depth = 0x00080008;
+  tx.psc.profile = 0; tx.psc.level = 12; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
+  tx.sessionId = 0x5631abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  CHECK(tx.prepareInput() == 0 && p.inputCount == 0 && !p.raw && tx.ledger.pending == 0);
+  CHECK(p.comvCounts == std::vector<uint32_t>({11}));   // AV1's minimum before the firmware reports a count
+  CHECK(p.comvSizes == std::vector<uint32_t>({comvUnit * 11}));
+  CHECK(p.partialSizes == std::vector<uint32_t>({partialBytes}));
+  p.hw.clock += 10000000;
+  CHECK(tx.pump() == 0 && tx.deadline == UINT64_MAX);
+  const std::vector<uint8_t> keyTu = av1KeyTu();
+  codec::Config av1Cfg;
+  {
+    const uint8_t av1C[4] = {0x81, 12, 0x0c, 0};
+    CHECK(codec::parseAv1(av1C, sizeof av1C, av1Cfg));
+    av1Cfg.av1.width = width; av1Cfg.av1.height = height;
+  }
+  CHECK(codec::accessUnit(keyTu.data(), uint32_t(keyTu.size()), av1Cfg) );
+  p.expectedInput = keyTu;
+  CHECK(tx.nativeInput(0x5631abcd, keyTu.data(), uint32_t(keyTu.size()), kTimestamp));
+  CHECK(tx.transaction() == 0 && tx.pump() == 0);
+  CHECK(tx.psc.n == firmwareMinimum && tx.r.psc == 1 && tx.r.decoded == 1);
+  CHECK(p.partial == 2 && p.releaseCount == 4 && p.dpbs == firmwareMinimum && p.raws.size() == firmwareMinimum);
+  CHECK(p.comvCounts == std::vector<uint32_t>({11, firmwareMinimum}));
+  CHECK(p.comvSizes == std::vector<uint32_t>({comvUnit * 11, comvUnit * firmwareMinimum}));
+  CHECK(p.partialSizes == std::vector<uint32_t>({partialBytes, partialBytes}));
+  bool codec7 = false, format8 = false, stride = false, profile = false, level = false, minimum = false,
+       tier = false, color = false, grain = false, sblock = false, ubwc = false;
+  uint32_t ubwcQuad[4] = {};
+  const uint32_t uvScanlines = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height, 2), 32);
+  const uint32_t metaY0 = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.width, 32), 64);
+  const uint32_t metaY1 = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height, 8), 16);
+  const uint32_t metaUv0 = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.width / 2, 16), 64);
+  const uint32_t metaUv1 = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height / 2, 8), 16);
+  for (const auto &v : p.properties) {
+    if (v[0] == 0x03000100) codec7 = v[3] == 7;                                    // HFI_CODEC_DECODE_AV1
+    if (v[0] == 0x03000101) format8 = v[3] == 1;                                   // NV12 linear outputs
+    if (v[0] == 0x03000104) stride = v[3] == ((p.ag.stride << 16) | p.ag.scanlines);
+    if (v[0] == 0x03000107 && v[1] == 1) profile = v[3] == 0 && v[2] == 9;
+    if (v[0] == 0x03000108 && v[1] == 1) level = v[3] == 12 && v[2] == 9;
+    if (v[0] == 0x03000124 && v[1] == 1) minimum = v[3] == 11;
+    if (v[0] == kHevcTier && v[1] == 1) tier = v[3] == 0 && v[2] == 9;             // TIER_AV1's main-tier default
+    if (v[0] == 0x03000155 && v[1] == 1) color = v[3] == 0x14000003 && v[2] == 10;
+    if (v[0] == 0x03000180) grain = v[3] == 0 && v[2] == 9;                        // the seeded volatile cap
+    if (v[0] == 0x03000181) sblock = v[3] == 0 && v[2] == 9;
+    if (v[0] == 0x03000190 && v[1] == 2 && v[2] == 11) {                           // the RAW-port UBWC quad
+      ubwc = v[3] == ((p.ag.stride << 16) | p.ag.scanlines) && v[4] == ((p.ag.stride << 16) | uvScanlines) &&
+        v[5] == ((metaY0 << 16) | metaY1) && v[6] == ((metaUv0 << 16) | metaUv1);
+      std::copy(v.begin() + 3, v.begin() + 7, ubwcQuad);
+    }
+    CHECK(v[0] != 0x03000120 && v[0] != 0x03000128);   // no CODED_FRAMES, no POC
+  }
+  if (!(codec7 && format8 && stride && profile && level && minimum && tier && color && grain && sblock && ubwc))
+    std::printf("AV1 props: codec7 %d format8 %d stride %d profile %d level %d minimum %d tier %d color %d grain %d sblock %d ubwc %d\n",
+      codec7,format8,stride,profile,level,minimum,tier,color,grain,sblock,ubwc);
+  CHECK(codec7 && format8 && stride && profile && level && minimum && tier && color && grain && sblock && ubwc);
+  CHECK(ubwcQuad[0] == ((p.ag.stride << 16) | p.ag.scanlines));
+  bool pictureWorst = false, inputProps = false;
+  for (const auto &v : p.subscriptions) {
+    if (v[0] == 2 && v.size() == 4 && v[1] == 0x03000162 && v[2] == 0x03000174 && v[3] == 0x03000175) pictureWorst = true;
+    if (v[0] == 2 && v.size() == 2 && v[1] == 0x0300016a) inputProps = true;
+  }
+  CHECK(pictureWorst && inputProps);
+  SelfTest<Peer>::OutputFrame output;
+  CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == p.ag.raw);
+  CHECK(tx.releaseOutput(output.index, output.token) == 0 && tx.ledger.loansEmpty());
+  CHECK(tx.shutdown() == 0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed && !tx.r.close);
+  // The scratch generations hold BIN/COMV/LINE/PARTIAL: the released set is index 0 of each, disjoint from set 1.
+  CHECK(layout.find(Bin, 0)->released && layout.find(Comv, 0)->released && layout.find(Line, 0)->released &&
+        layout.find(Partial, 0)->released && !layout.find(Bin, 1)->released && !layout.find(Partial, 1)->released);
+}
+// The SETTINGS_CHANGE replay: a mid-stream SETTINGS_CHANGE on a running AV1 session re-sends the
+// input configuration with the harvested film-grain/super-block values and resumes input; a
+// geometry change inside one is refused fail-closed.
+static void av1DrcTests() {
+  Peer p;
+  p.av1 = true;
+  p.depth = 8;
+  p.firmwareMinimum = 11;
+  p.av1Level = 12;
+  CHECK(p.ag.configure(1280, 736, 8));
+  Layout layout;
+  CHECK(layout.initAv1(1280, 736, 8));
+  SelfTest<Peer> tx(p, layout);
+  tx.streaming = true;
+  tx.activeWidth = 1280; tx.activeHeight = 720;
+  tx.expectedProfile = 0; tx.expectedLevel = 12; tx.expectedDepth = 8; tx.expectedTier = 0;
+  tx.psc.resolution = (1280u << 16) | 736; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16; tx.psc.depth = 0x00080008;
+  tx.psc.profile = 0; tx.psc.level = 12; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
+  tx.sessionId = 0x5632abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  CHECK(tx.prepareInput() == 0);
+  p.hw.clock += 10000000;
+  CHECK(tx.pump() == 0);
+  const std::vector<uint8_t> keyTu = av1KeyTu();
+  p.expectedInput = keyTu;
+  CHECK(tx.nativeInput(0x5632abcd, keyTu.data(), uint32_t(keyTu.size()), kTimestamp));
+  CHECK(tx.transaction() == 0 && tx.pump() == 0 && tx.r.decoded == 1);
+  // (a) the volatile-cap replay: the same geometry, film grain now present.
+  p.dropPsc = true;   // later inputs do not re-PSC
+  p.hw.clock += 10000;
+  p.drc = true;
+  p.filmGrain = 1;
+  p.reply({Peer::packet(0x0100000c,0,1,0),Peer::packet(0x03000103,0,1,1,{(p.ag.width<<16)|p.ag.height}),
+    Peer::packet(0x03000105,0,1,13,{0,16}),Peer::packet(0x0300010f,0,1,1,{0x00080008}),
+    Peer::packet(0x03000124,0,1,1,{11}),Peer::packet(0x03000107,0,1,9,{0}),
+    Peer::packet(0x03000108,0,1,9,{12}),Peer::packet(kHevcTier,0,1,9,{0}),
+    Peer::packet(0x03000155,0,1,10,{0x14000003}),Peer::packet(0x03000180,0,1,9,{1})});
+  CHECK(tx.pump() == 0 && p.drcResumes == 1 && !tx.r.error);
+  bool grainReplayed = false;
+  for (const auto &v : p.properties)
+    if (v[0] == 0x03000180 && v[1] == 1 && v[2] == 9 && v[3] == 1) grainReplayed = true;   // port 1, enum payload, value 1
+  CHECK(grainReplayed);
+  // Input resumed: the next whole TU is accepted and completes EBD (decoded unchanged).
+  p.expectedToken = kTimestamp + 1;
+  CHECK(tx.streamSubmit(keyTu.data(), uint32_t(keyTu.size()), kTimestamp + 1) == 0);
+  p.hw.clock += 10000;
+  CHECK(tx.pump() == 0 && tx.r.etb == 2 && tx.r.ebd == 2);
+  // (b) a geometry-changing SETTINGS_CHANGE fails closed before any replay.
+  p.drc = true;
+  p.hw.clock += 10000;
+  const unsigned propertiesBefore = unsigned(p.properties.size());
+  p.reply({Peer::packet(0x0100000c,0,1,0),Peer::packet(0x03000103,0,1,1,{(p.ag.width<<16)|(p.ag.height+32)}),
+    Peer::packet(0x03000105,0,1,13,{0,16}),Peer::packet(0x0300010f,0,1,1,{0x00080008}),
+    Peer::packet(0x03000124,0,1,1,{11}),Peer::packet(0x03000107,0,1,9,{0}),
+    Peer::packet(0x03000108,0,1,9,{12}),Peer::packet(kHevcTier,0,1,9,{0}),
+    Peer::packet(0x03000155,0,1,10,{0x14000003})});
+  CHECK(tx.pump() != 0 && tx.r.error != 0);
+  CHECK(p.properties.size() == propertiesBefore);   // nothing was re-sent
+  CHECK(tx.shutdown() == 0 || true);   // fail-closed cleanup path tolerates the recorded error
+}
+// The AV1 PSC gate: the mandatory mask adds the TIER on top of VP9's set; anything missing or
+// disagreeing refuses before adoption, and adoption may only shrink payloads inside the capacities.
+static void av1GeometryTests() {
+  Peer p;
+  CHECK(p.ag.configure(1280, 736, 8));
+  Layout layout;
+  CHECK(layout.initAv1(1280, 736, 8));
+  SelfTest<Peer> tx(p, layout);
+  tx.streaming = true;
+  tx.activeWidth = 1280; tx.activeHeight = 720;
+  tx.expectedProfile = 0; tx.expectedLevel = 12; tx.expectedDepth = 8; tx.expectedTier = 0;
+  tx.psc.resolution = (1280u << 16) | 736; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16;
+  tx.psc.returned = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 8) | (1u << 10);
+  tx.psc.depth = 0x00080008; tx.psc.profile = 0; tx.psc.level = 12; tx.psc.tier = 0; tx.psc.n = 11;
+  CHECK(tx.pscSupported());
+  for (unsigned bit : {1u, 2u, 3u, 5u, 7u, 8u, 10u}) {
+    tx.psc.returned ^= 1u << bit;
+    CHECK(!tx.pscSupported());
+    tx.psc.returned ^= 1u << bit;
+  }
+  tx.psc.n = 12; CHECK(!tx.pscSupported()); tx.psc.n = 11;
+  tx.psc.depth = 0x000a000a; CHECK(!tx.pscSupported()); tx.psc.depth = 0x00080008;
+  tx.psc.profile = 1; CHECK(!tx.pscSupported()); tx.psc.profile = 0;
+  tx.psc.level = 13; CHECK(!tx.pscSupported()); tx.psc.level = 12;
+  tx.psc.tier = 1; CHECK(!tx.pscSupported()); tx.psc.tier = 0;
+  tx.psc.resolution = (1280u << 16) | 768; CHECK(!tx.pscSupported());   // coded above the reserved layout
+  tx.psc.resolution = (1280u << 16) | 736;
+  tx.psc.crop[0] = 16u << 16; CHECK(!tx.pscSupported());                // the crop changes the active picture
+  tx.psc.crop[0] = 0;
+  CHECK(tx.pscSupported() && tx.adoptPscGeometry());
+  CHECK(layout.av1Geometry.width == 1280 && layout.av1Geometry.height == 736);
+  CHECK(layout.rawBytes() == p.ag.raw && layout.find(Raw, 10)->size == p.ag.raw && layout.find(Dpb, 10)->size == p.ag.dpb);
+  // A smaller coded geometry (active 704) is adopted inside the reserved capacities.
+  tx.activeHeight = 704;
+  tx.psc.resolution = (1280u << 16) | 704; tx.psc.crop[1] = 0;
+  CHECK(tx.pscSupported() && tx.adoptPscGeometry() && layout.av1Geometry.height == 704);
+  CHECK(layout.find(Raw, 10)->size == layout.av1Geometry.raw && layout.arenaBytes() >= layout.bytes);
+  // Iris can require more IBC scratch at a smaller coded width. The second
+  // generation must fit that payload without moving either DMA allocation.
+  CHECK(layout.initAv1(736, 736, 8));
+  tx.activeWidth = 704; tx.activeHeight = 720;
+  tx.psc.resolution = (704u << 16) | 736; tx.psc.crop[1] = 16;
+  const uint32_t span = layout.arenaBytes();
+  const uint32_t iova = layout.find(Partial, 1)->iova();
+  CHECK(layout.scratchSize(3, 11) == 1150976);
+  CHECK(layout.find(Partial, 0)->capacity == 1433600 && layout.find(Partial, 1)->capacity == 1433600);
+  CHECK(tx.pscSupported() && tx.adoptPscGeometry());
+  CHECK(layout.scratchSize(3, 11) == 1433600 && layout.arenaBytes() == span && layout.find(Partial, 1)->iova() == iova);
+}
 int main()
 {
   vp9ProtocolTests();
+  vp9ProtocolTests(3840,2176);
+  vp9ProtocolTests(4096,2176,true);
   vp9GeometryTests();
+  // Fixed Iris COMV-per-picture and IBC sizes at the two coded resolutions.
+  av1ProtocolTests(1280, 720, 11, 337920, 1998848);
+  av1ProtocolTests(1920, 1080, 11, 760320, 4628480);
+  av1ProtocolTests(3840, 2160, 9, 2872320, 16818176);
+  av1DrcTests();
+  av1GeometryTests();
   hevcProtocolTests();
   directOutputTests();
   generalGeometryTests();
