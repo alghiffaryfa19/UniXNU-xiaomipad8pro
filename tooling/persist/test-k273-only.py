@@ -11,6 +11,9 @@ fastboot, no backup disk, and no file of out/ or CRITICAL-BACKUP: every fixture 
    it the three added byte for byte, the record marking the private ones 'private' (no hash anywhere in the record or the output),
    the option inert when nothing is missing (the same image and record); refusals (a file missing from DIR, a wrong size, a wrong
    private hash shown nowhere, a base file that is not the pin's even when DIR has the right one, DIR not a directory).
+2c. --sensor-pack: a real SSCPACK1 pack is accepted and a wrong magic, a wrong size field, a short file, one above 4 MiB and a
+   missing file are refused (check_sensor_pack); the builder stages it at EFI/UniXNU/piano-sensors.pack byte for byte, marks it
+   private, replaces the base's stale pack and refuses an invalid pack without leaving a build.
 3. tablet.sh discard-info / discard / zero on a fake sysfs: the partition guard (never the disk, never another partition).
 4. maint-session.py against test-persist.py's fake tablet, on a made-up GPT (linux_rootfs small, holding the 27.0.1 store header
    place LBA 68119455; linux_data and the ESP where they are), the 27.3 store bound at the end of linux_data, a boot_a v5 stand-in:
@@ -29,6 +32,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -42,6 +46,11 @@ sys.path.insert(0, str(HERE))
 import common  # noqa: E402
 
 D = HERE.parents[1]
+sys.path.insert(0, str(D / 'tooling/kc/tests'))
+sys.path.insert(0, str(D / 'tooling/adt'))
+from kc_fixture import kc_bytes, prelink_plist  # noqa: E402
+import boot_args  # noqa: E402
+
 spec = importlib.util.spec_from_file_location('test_persist', HERE / 'test-persist.py')
 tp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tp)
@@ -86,9 +95,8 @@ def pin(path, data, private=False):
     return struct.pack('<8s88sII32s', b'PianoFw1', path.encode(), len(data), int(private), hashlib.sha256(data).digest())
 
 
-def make_kc(markers, pins):
-    head = b'\xcf\xfa\xed\xfe' + bytes(8) + struct.pack('<I', 12) + bytes(16)
-    return head + b'\0'.join(markers) + b'\0' * 8 + b''.join(pins) + os.urandom(4096)
+def make_kc(markers, pins, *, fmt=plistlib.FMT_XML):
+    return kc_bytes(prelink_plist(fmt=fmt), b'\0'.join(markers) + b'\0' * 8 + b''.join(pins) + os.urandom(4096))
 
 
 def make_seed(logical, pages=1):
@@ -225,10 +233,12 @@ def test_builder(tmp):
     files = fat['files']
     check(not fat['problems'] and common.sha(img) == rec['sha256'] and img.stat().st_size == common.ESP_BLOCKS * B,
           'the image: 1 GiB FAT32 that the independent reader reads, its record\'s sha256')
-    want = {'EFI/UniXNU/Payloads/k273/kernel.macho': inputs['kc273'], 'EFI/UniXNU/Payloads/k273/kernel.macho.adt': inputs['adt273'],
+    # args governance 2026-12-01: the staged ADT is the input plus the clock floor (the line's droidvm-utc, 1700000000 here)
+    want = {'EFI/UniXNU/Payloads/k273/kernel.macho': inputs['kc273'], 'EFI/UniXNU/Payloads/k273/kernel.macho.adt': boot_args.with_clock_floor(inputs['adt273'], 1700000000),
             'EFI/UniXNU/Payloads/k273/kernel.macho.trustcache': inputs['trust273'],
             'EFI/UniXNU/Payloads/k273/scratch-data.img': inputs['seed273'], 'EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm': inputs['fsm']}
-    check(all(files.get(p) == b for p, b in want.items()), 'the 27.3 payload and its pinned firmware byte for byte')
+    check(all(files.get(p) == b for p, b in want.items()), 'the 27.3 payload and its pinned firmware byte for byte (the ADT with the clock floor)')
+    check(rec.get('clock_floor') == 1700000000, 'the record names the clock floor')
     check(set(files) == set(want) | {'EFI/UniXNU/unixnu.toml'}, f'nothing else: no 27.0.1 payload, no unpinned firmware ({sorted(files)})')
     check(sorted(rec['dropped']) == sorted(p for p in base['files'] if p not in want and p != 'EFI/UniXNU/unixnu.toml'),
           'the record lists the dropped files')
@@ -243,7 +253,8 @@ def test_builder(tmp):
     check(fb['path'] == k['path'] and fb['initrd'] == k['initrd'] and 'data-persist=0' in fbargs and 'piano-reset-after=1' in fbargs and
           'piano-reset-to=bootloader' in fbargs and not any(a.split('=')[0] in ('native-ufs-root', 'native-ufs-root-part', 'data-store-lba',
                                                                                'pstore-console') for a in fbargs) and
-          [a for a in fbargs if a.startswith('piano-')] == ['piano-reset-after=1', 'piano-reset-to=bootloader'],
+          [a for a in fbargs if a.startswith('piano-')] ==
+          ['piano-reset-after=1', 'piano-reset-to=bootloader'] + boot_args.diagnostic_driver_args([]),
           'fastboot: the 27.3 payload, reset after 1 s, no UFS root, no store, no console mirror, no piano-* driver')
     check(not any(common.entry_uses_rootfs(e) for e in menu['entry']), 'no entry uses linux_rootfs')
     check(rec['kind'] == 'k273-only' and rec['seed'] == seed273 and rec['store']['partition'] == 'linux_data' and
@@ -377,6 +388,339 @@ def test_builder_firmware_dir(tmp):
     shutil.rmtree(out, ignore_errors=True)
 
 
+def test_builder_sensor_pack(tmp):
+    """--sensor-pack PACK: check_sensor_pack accepts a real SSCPACK1 pack (its own size at 16, at most 4 MiB) and refuses
+    a wrong magic, a size field that is not the file's, a short file and one above 4 MiB; the builder stages the pack at
+    EFI/UniXNU/piano-sensors.pack byte for byte, marks it private (no hash in the record), REPLACES the base ESP's stale
+    pack (the pad2 bug: pad1's pack silently carried over) and refuses an invalid pack without leaving a build."""
+    print('== build-k273-esp.py --sensor-pack')
+    spec = importlib.util.spec_from_file_location('build_esp', HERE / 'build-esp.py')
+    build_esp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_esp)
+
+    def pack_bytes(magic=b'SSCPACK1', payload=b'\x22' * 64, size=None):
+        return magic + b'\0' * 8 + struct.pack('<Q', (24 + len(payload)) if size is None else size) + payload
+
+    def refused(data, what, path=None):
+        f = path or (tmp / 'pack.bin')
+        if data is not None:
+            f.write_bytes(data)
+        try:
+            build_esp.check_sensor_pack(f)
+            check(False, f'{what}: accepted')
+        except SystemExit as exc:
+            check('not a sensor pack' in str(exc) or 'at most 4 MiB' in str(exc) or 'is missing' in str(exc),
+                  f'{what}: refused ({str(exc).strip()[-70:]})')
+
+    good = pack_bytes(payload=b'\x11' * 96)
+    good_path = tmp / 'good.pack'
+    good_path.write_bytes(good)
+    check(build_esp.check_sensor_pack(good_path) == good_path.resolve(), 'a real SSCPACK1 pack: accepted')
+    refused(pack_bytes(magic=b'SSCPACK2'), 'a wrong magic')
+    refused(pack_bytes(size=999), "a size field that is not the file's")
+    refused(b'SSCPACK1', 'an 8-byte file')
+    refused(pack_bytes(payload=os.urandom(5 << 20)), 'a 5 MiB pack')
+    refused(None, 'a missing pack', path=tmp / 'no-such.pack')
+
+    out = tmp / 'sp-out'
+    out.mkdir()
+    make_dual(out, 'esp-dual', line_273())
+    stale = pack_bytes(payload=b'\x33' * 48)   # pad1's pack, as the pad2 base ESP silently carried it
+    stale_path = tmp / 'stale.pack'
+    stale_path.write_bytes(stale)
+    os.utime(stale_path, (1262304000, 1262304000))
+    mtools('mcopy', '-i', str(out / 'esp-dual.img'), '-n', '-m', str(stale_path),
+           '::/EFI/UniXNU/piano-sensors.pack')
+    base = json.loads((out / 'esp-dual.json').read_text())
+    base['files']['EFI/UniXNU/piano-sensors.pack'] = hashlib.sha256(stale).hexdigest()
+    base['sha256'] = common.sha(out / 'esp-dual.img')
+    common.write_json(out / 'esp-dualpk.json', base)
+    rc, log = build(out, 'esp-dualpk', '--name', 'esp-sp', '--sensor-pack', str(good_path))
+    check(rc == 0, f'a build with --sensor-pack: builds ({log.strip().splitlines()[-1][-80:] if log.strip() else ""})')
+    if rc == 0:
+        new_files = common.fat32_read(out / 'esp-sp.img')['files']
+        record = json.loads((out / 'esp-sp.json').read_text())
+        record_txt = (out / 'esp-sp.json').read_text()
+        check(new_files.get('EFI/UniXNU/piano-sensors.pack') == good,
+              'the image holds the given pack byte for byte')
+        check(new_files.get('EFI/UniXNU/piano-sensors.pack') != stale, "the base's stale pack is replaced")
+        check(record.get('files', {}).get('EFI/UniXNU/piano-sensors.pack') == 'private',
+              "the record marks the staged pack 'private'")
+        check(hashlib.sha256(good).hexdigest() not in record_txt and hashlib.sha256(stale).hexdigest() not in record_txt,
+              'no pack hash anywhere in the record')
+    bad = tmp / 'bad.pack'
+    bad.write_bytes(pack_bytes(magic=b'NOTAPACK'))
+    rc, log = build(out, 'esp-dualpk', '--name', 'esp-bad', '--sensor-pack', str(bad), expect=1)
+    check(rc != 0 and 'not a sensor pack' in log, 'an invalid pack: the builder refuses')
+    check(not (out / 'esp-bad.img').exists() and not (out / 'esp-bad.json').exists(),
+          'no refused build left an image or a record')
+    shutil.rmtree(out, ignore_errors=True)
+
+
+def test_builder_rollback_from(tmp):
+    """--rollback-from PREV_ESP.json: copies previous verified 27.3 kernel.macho, .adt, .trustcache into
+    EFI/UniXNU/Payloads/k273/rollback/ and adds id='macos-rollback' in unixnu.toml; refuses binary-plist KC,
+    seed mismatch, and corrupted records; leaves default builds unchanged."""
+    print('== build-k273-esp.py --rollback-from')
+    out = tmp / 'rb-out'
+    out.mkdir()
+    markers = [b'com.unixnu.driver.NativeUfs', b'com.unixnu.driver.NativeRamBlock', b'data-store-lba=%llu',
+               b'piano-boot-guard: healthy after %u s', b'root-part=%s', b'piano-power-rp-max', b'data-store-replace',
+               b'piano-rtc: count %u + offset %u']
+    fsm, old_fw = os.urandom(4348), os.urandom(1000)
+    rollback_fw_path = 'PianoTest/rollback.bin'
+    rollback_fw = b'private rollback firmware fixture'
+    fw_dir = tmp / 'rollback-fw'
+    (fw_dir / rollback_fw_path).parent.mkdir(parents=True)
+    (fw_dir / rollback_fw_path).write_bytes(rollback_fw)
+    seed_common = make_seed(24 << 30, 3)
+    prev_inputs = {
+        'fsm': fsm, 'old_fw': old_fw,
+        'kc273': make_kc(markers, [pin('PianoAudio/fs19xx.fsm', fsm), pin(rollback_fw_path, rollback_fw, private=True)]),
+        'adt273': make_adt(WINDOW13), 'trust273': os.urandom(3000), 'seed273': seed_common,
+        'kc': make_kc(markers[:1] + [b'data-store-replace'], [pin('PianoAudio/fs19xx.fsm', fsm), pin('Old/old.bin', old_fw)]),
+        'adt': make_adt(WINDOW13), 'trust': os.urandom(2000), 'seed': make_seed(12 << 30, 2),
+    }
+    new_inputs = dict(prev_inputs,
+                      kc273=make_kc(markers, [pin('PianoAudio/fs19xx.fsm', fsm)]),
+                      adt273=make_adt(WINDOW13), trust273=os.urandom(3000))
+    make_dual(out, 'esp-prev-dual', line_273(), prev_inputs)
+    rc, log = build(out, 'esp-prev-dual', '--name', 'esp-prev', '--firmware-dir', str(fw_dir))
+    check(rc == 0, f'previous verified ESP builds ({log.strip()[-80:]})')
+    make_dual(out, 'esp-new-dual', line_273(), new_inputs)
+
+    # Default build without --rollback-from has no rollback entry or files.
+    rc, _ = build(out, 'esp-new-dual', '--name', 'esp-default')
+    def_rec = json.loads((out / 'esp-default.json').read_text()) if rc == 0 else {}
+    def_files = common.fat32_read(out / 'esp-default.img')['files'] if rc == 0 else {}
+    check(rc == 0 and 'rollback' not in def_rec and 'macos-rollback' not in def_rec.get('cmdlines', {}) and
+          not any('rollback/' in p for p in def_files),
+          'default build without --rollback-from has zero rollback artifacts')
+
+    # Build with --rollback-from stages previous kernel.macho, .adt, .trustcache and adds macos-rollback.
+    rc, log = build(out, 'esp-new-dual', '--name', 'esp-with-rb', '--rollback-from', str(out / 'esp-prev.json'))
+    check(rc == 0 and 'rollback payload from esp-prev.img (macos-rollback)' in log,
+          f'with --rollback-from: builds ({log.strip().splitlines()[-1][-90:] if log.strip() else ""})')
+    rec = json.loads((out / 'esp-with-rb.json').read_text()) if rc == 0 else {}
+    fat = common.fat32_read(out / 'esp-with-rb.img') if rc == 0 else {'files': {}, 'problems': ['failed']}
+    files = fat['files']
+    rb_prefix = 'EFI/UniXNU/Payloads/k273/rollback/'
+    check(not fat['problems'] and
+          files.get(rb_prefix + 'kernel.macho') == prev_inputs['kc273'] and
+          files.get(rb_prefix + 'kernel.macho.adt') == boot_args.with_clock_floor(prev_inputs['adt273'], 1700000000) and
+          files.get(rb_prefix + 'kernel.macho.trustcache') == prev_inputs['trust273'],
+          'rollback files staged byte for byte under EFI/UniXNU/Payloads/k273/rollback/ (the ADT with its clock floor)')
+    check(files.get('EFI/UniXNU/Payloads/k273/kernel.macho') == new_inputs['kc273'] and
+          files.get(rb_prefix + 'kernel.macho') != new_inputs['kc273'],
+          'primary and rollback KCs are distinct and both intact')
+    menu = common.toml_loads(files['EFI/UniXNU/unixnu.toml'].decode())
+    ids = [e['id'] for e in menu['entry']]
+    rb = next((e for e in menu['entry'] if e['id'] == 'macos-rollback'), {})
+    check(menu['boot']['default'] == 'macos-27.3' and 'macos-rollback' in ids and
+          rb.get('path') == 'Payloads/k273/rollback/kernel.macho' and
+          rb.get('initrd') == 'Payloads/k273/scratch-data.img' and
+          rb.get('type') == 'xnu',
+          f'unixnu.toml default stays macos-27.3 and adds macos-rollback ({ids})')
+    check(common.check_esp_payloads(files, rec) == WINDOW13,
+          'common.check_esp_payloads validates both primary and rollback KCs')
+    check(rec.get('rollback', {}).get('from_esp') == 'esp-prev.img' and
+          rec['rollback']['files']['kc']['sha256'] == sha(prev_inputs['kc273']),
+          'record records rollback provenance and file hashes')
+    staged_fw = 'EFI/UniXNU/firmware/' + rollback_fw_path
+    check(files.get(staged_fw) == rollback_fw and rec['files'].get(staged_fw) == 'private' and
+          sha(rollback_fw) not in (out / 'esp-with-rb.json').read_text() + log,
+          'rollback-only private firmware is staged and its digest stays private')
+
+    # Give the changed image a fresh outer receipt. Only the KC pin authenticates the private file.
+    bad_fw = bytes([rollback_fw[0] ^ 1]) + rollback_fw[1:]
+    prev_files = common.fat32_read(out / 'esp-prev.img')['files']
+    prev_files[staged_fw] = bad_fw
+    bad_image = out / 'esp-prev-bad-fw.img'
+    make_esp(bad_image, prev_files)
+    prev_record = json.loads((out / 'esp-prev.json').read_text())
+    bad_record = bad_image.with_suffix('.json')
+    common.write_json(bad_record, dict(prev_record, image=bad_image.name, sha256=common.sha(bad_image)))
+    for name, base, extra, reason in (
+        ('x-primary-fw', bad_image.stem, (), 'the base\'s file is not the one'),
+        ('x-rollback-fw', 'esp-new-dual', ('--rollback-from', str(bad_record)), 'does not match rollback KC pin'),
+    ):
+        rc, log = build(out, base, '--name', name, *extra, expect=1)
+        check(rc != 0 and reason in log and not any(sha(data)[:16] in log for data in (rollback_fw, bad_fw))
+              and not list(out.glob(f'{name}.*')), f'{name}: changed private firmware is refused without publishing either digest')
+
+    # Refusal 1: rollback ESP containing binary plist (bplist00) KC is refused.
+    bplist_kc = make_kc(markers, [pin('PianoAudio/fs19xx.fsm', fsm)], fmt=plistlib.FMT_BINARY)
+    bplist_files = dict(files)
+    bplist_files['EFI/UniXNU/Payloads/k273/kernel.macho'] = bplist_kc
+    # Make a minimal previous ESP holding the bad bplist00 KC
+    bad_toml = files['EFI/UniXNU/unixnu.toml'].decode()
+    bad_prev_files = {
+        'EFI/UniXNU/unixnu.toml': bad_toml.encode(),
+        'EFI/UniXNU/Payloads/k273/kernel.macho': bplist_kc,
+        'EFI/UniXNU/Payloads/k273/kernel.macho.adt': prev_inputs['adt273'],
+        'EFI/UniXNU/Payloads/k273/kernel.macho.trustcache': prev_inputs['trust273'],
+        'EFI/UniXNU/Payloads/k273/scratch-data.img': seed_common,
+        'EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm': fsm,
+    }
+    make_esp(out / 'esp-prev-bplist.img', bad_prev_files)
+    common.write_json(out / 'esp-prev-bplist.json', {
+        'status': 'TEST', 'image': 'esp-prev-bplist.img', 'bytes': (out / 'esp-prev-bplist.img').stat().st_size,
+        'sha256': common.sha(out / 'esp-prev-bplist.img'), 'files': {n: sha(b) for n, b in bad_prev_files.items()},
+        'unixnu_toml': bad_toml,
+    })
+    rc, log = build(out, 'esp-new-dual', '--name', 'x-bplist', '--rollback-from', str(out / 'esp-prev-bplist.json'), expect=1)
+    check(rc != 0 and 'bplist00' in log, 'rollback ESP with bplist00 KC: refused')
+
+    # Refusal 2: rollback ESP with different Data seed is refused.
+    other_seed_inputs = dict(prev_inputs, seed273=make_seed(24 << 30, 3))
+    make_dual(out, 'esp-other-seed-dual', line_273(), other_seed_inputs)
+    rc_s, _ = build(out, 'esp-other-seed-dual', '--name', 'esp-other-seed', '--firmware-dir', str(fw_dir))
+    check(rc_s == 0, 'other-seed ESP fixture built')
+    rc, log = build(out, 'esp-new-dual', '--name', 'x-seed', '--rollback-from', str(out / 'esp-other-seed.json'), expect=1)
+    check(rc != 0 and 'differs from current seed' in log, 'rollback ESP with another seed: refused')
+
+    # Refusal 3: nonexistent --rollback-from file is refused.
+    rc, log = build(out, 'esp-new-dual', '--name', 'x-miss', '--rollback-from', str(out / 'no-such.json'), expect=1)
+    check(rc != 0 and 'not a file' in log, 'missing --rollback-from file: refused')
+    shutil.rmtree(out, ignore_errors=True)
+
+
+def make_arm64_pe_fixture(size=4096):
+    buf = bytearray(size)
+    buf[0:2] = b'MZ'
+    struct.pack_into('<I', buf, 0x3c, 0x80)
+    buf[0x80:0x84] = b'PE\x00\x00'
+    struct.pack_into('<H', buf, 0x84, 0xAA64)
+    return bytes(buf)
+
+
+def make_fdt_fixture(size=256):
+    buf = bytearray(size)
+    struct.pack_into('>II', buf, 0, 0xD00DFEED, size)
+    return bytes(buf)
+
+
+def make_cpio_gz_fixture():
+    # Minimal valid newc cpio trailer archive, gzipped.
+    trailer = b'070701' + b'0' * 88 + b'0000000B' + b'0' * 8 + b'TRAILER!!!\x00\x00\x00\x00'
+    return gzip.compress(trailer, mtime=0)
+
+
+def make_maint_bootimg_v2(kernel, initrd, dtb, cmdline):
+    page = 4096
+    align = lambda n: (n + page - 1) // page * page  # noqa: E731
+    hdr = bytearray(page)
+    hdr[0:8] = b'ANDROID!'
+    struct.pack_into('<10I', hdr, 8, len(kernel), 0x8000, len(initrd), 0x01000000, 0, 0, 0x100, page, 2, 0)
+    cmd_bytes = cmdline.encode('ascii')
+    hdr[64:64 + len(cmd_bytes)] = cmd_bytes
+    hdr[576:608] = bytes([0xB3]) * 32  # id[8] digest sits at 576..608, extra_cmdline at 608..1632
+    struct.pack_into('<IQIIQ', hdr, 1632, 0, 0, 1660, len(dtb), 0x01f00000)
+    return (bytes(hdr) + kernel.ljust(align(len(kernel)), b'\0') +
+            initrd.ljust(align(len(initrd)), b'\0') + dtb.ljust(align(len(dtb)), b'\0'))
+
+
+def test_builder_maint_and_shell(tmp):
+    """--maint-from (bootimg v2 and dir) + --shell-efi: stages EFI/UniXNU/Payloads/maint/{Image,initrd.gz,piano.dtb}
+    and EFI/UniXNU/Tools/Shell.efi, adds id='maint-linux' in unixnu.toml (default stays macos-27.3), validates
+    byte-for-byte read-back and refusals."""
+    print('== build-k273-esp.py --maint-from / --shell-efi')
+    out = tmp / 'maint-out'
+    out.mkdir()
+    base, inputs, _ = make_dual(out, 'esp-base-m', line_273())
+    m_kernel = make_arm64_pe_fixture(8192)
+    m_initrd = make_cpio_gz_fixture()
+    m_dtb = make_fdt_fixture(512)
+    m_cmd = 'rdinit=/init console=ttyMSM0,115200n8 log_buf_len=2M panic=15 piano.diag=maintenance piano.maint_idle=600'
+    bootimg = tmp / 'boot-ram-maintenance.img'
+    bootimg.write_bytes(make_maint_bootimg_v2(m_kernel, m_initrd, m_dtb, m_cmd))
+    shell_efi = tmp / 'Shell.efi'
+    shell_bytes = make_arm64_pe_fixture(4096)
+    shell_efi.write_bytes(shell_bytes)
+
+    # 1. Build from Android bootimg v2 + --shell-efi.
+    rc, log = build(out, 'esp-base-m', '--name', 'esp-maint-img', '--maint-from', str(bootimg),
+                    '--shell-efi', str(shell_efi), '--timeout', '7')
+    check(rc == 0 and 'maintenance Linux from boot-ram-maintenance.img (maint-linux)' in log and
+          'UEFI Shell staged at EFI/UniXNU/Tools/Shell.efi' in log,
+          f'--maint-from bootimg v2 + --shell-efi builds ({log.strip().splitlines()[-1][-90:] if log.strip() else ""})')
+    rec = json.loads((out / 'esp-maint-img.json').read_text()) if rc == 0 else {}
+    fat = common.fat32_read(out / 'esp-maint-img.img') if rc == 0 else {'files': {}, 'problems': ['failed']}
+    files = fat['files']
+    check(not fat['problems'] and
+          files.get('EFI/UniXNU/Payloads/maint/Image') == m_kernel and
+          files.get('EFI/UniXNU/Payloads/maint/initrd.gz') == m_initrd and
+          files.get('EFI/UniXNU/Payloads/maint/piano.dtb') == m_dtb and
+          files.get('EFI/UniXNU/Tools/Shell.efi') == shell_bytes,
+          'maint kernel, initrd, dtb and Shell.efi staged byte for byte')
+    menu = common.toml_loads(files['EFI/UniXNU/unixnu.toml'].decode()) if files else {}
+    m_entry = next((e for e in menu.get('entry', []) if e['id'] == 'maint-linux'), {})
+    check(menu.get('boot', {}).get('default') == 'macos-27.3' and
+          m_entry.get('type') == 'linux' and
+          m_entry.get('path') == 'Payloads/maint/Image' and
+          m_entry.get('initrd') == 'Payloads/maint/initrd.gz' and
+          m_entry.get('dtb') == 'Payloads/maint/piano.dtb' and
+          m_entry.get('args') == m_cmd,
+          'unixnu.toml default stays macos-27.3 and adds type=linux maint-linux entry')
+    check(rec.get('timeout') == menu['boot']['timeout'] == 7, 'the ESP menu and record agree on the timeout override')
+    check(common.check_esp_payloads(files, rec) == WINDOW13,
+          'common.check_esp_payloads accepts ESP with maint-linux + Shell.efi')
+    check(rec.get('maintenance', {}).get('source_kind') == 'bootimg-v2' and
+          rec['maintenance']['files']['kernel']['sha256'] == sha(m_kernel) and
+          rec.get('shell_efi', {}).get('sha256') == sha(shell_bytes),
+          'build record carries maintenance and shell_efi provenance + hashes')
+
+    # 2. Build from directory produces identical maintenance files.
+    mdir = tmp / 'maint-dir'
+    mdir.mkdir()
+    (mdir / 'Image').write_bytes(m_kernel)
+    (mdir / 'initrd.gz').write_bytes(m_initrd)
+    (mdir / 'piano.dtb').write_bytes(m_dtb)
+    (mdir / 'cmdline.txt').write_text(m_cmd + '\n')
+    rc, log = build(out, 'esp-base-m', '--name', 'esp-maint-dir', '--maint-from', str(mdir))
+    rec_d = json.loads((out / 'esp-maint-dir.json').read_text()) if rc == 0 else {}
+    check(rc == 0 and rec_d.get('maintenance', {}).get('source_kind') == 'dir' and
+          rec_d['maintenance']['files'] == rec['maintenance']['files'],
+          '--maint-from directory stages identical files')
+
+    # 3. Refusals: non-PE kernel, non-gzip initrd, non-FDT dtb, missing piano.diag=maintenance, non-PE shell.
+    bad_dir = tmp / 'maint-bad'
+    bad_dir.mkdir()
+    (bad_dir / 'Image').write_bytes(b'NOT_PE' * 200)
+    (bad_dir / 'initrd.gz').write_bytes(m_initrd)
+    (bad_dir / 'piano.dtb').write_bytes(m_dtb)
+    rc, log = build(out, 'esp-base-m', '--name', 'x-badk', '--maint-from', str(bad_dir), expect=1)
+    check(rc != 0 and 'missing MZ header' in log, 'non-PE maint kernel refused')
+
+    (bad_dir / 'Image').write_bytes(m_kernel)
+    (bad_dir / 'initrd.gz').write_bytes(b'not gzip')
+    rc, log = build(out, 'esp-base-m', '--name', 'x-badinitrd', '--maint-from', str(bad_dir), expect=1)
+    check(rc != 0 and 'not gzip-compressed' in log, 'non-gzip maint initrd refused')
+
+    (bad_dir / 'initrd.gz').write_bytes(m_initrd[:-1])
+    rc, log = build(out, 'esp-base-m', '--name', 'x-truncated', '--maint-from', str(bad_dir), expect=1)
+    check(rc != 0 and 'invalid gzip initrd' in log and 'Traceback' not in log and
+          not (out / 'x-truncated.img').exists() and not (out / 'x-truncated.json').exists(),
+          'truncated gzip maint initrd refused before publishing')
+
+    (bad_dir / 'initrd.gz').write_bytes(m_initrd)
+    (bad_dir / 'piano.dtb').write_bytes(b'NOT_FDT' * 20)
+    rc, log = build(out, 'esp-base-m', '--name', 'x-baddtb', '--maint-from', str(bad_dir), expect=1)
+    check(rc != 0 and 'FDT magic' in log, 'non-FDT maint dtb refused')
+
+    (bad_dir / 'piano.dtb').write_bytes(m_dtb)
+    (bad_dir / 'cmdline.txt').write_text('rdinit=/init console=ttyMSM0,115200n8\n')
+    rc, log = build(out, 'esp-base-m', '--name', 'x-badcmd', '--maint-from', str(bad_dir), expect=1)
+    check(rc != 0 and 'piano.diag=maintenance' in log, 'maint cmdline without piano.diag=maintenance refused')
+
+    bad_shell = tmp / 'bad-shell.efi'
+    bad_shell.write_bytes(b'not pe')
+    rc, log = build(out, 'esp-base-m', '--name', 'x-badshell', '--shell-efi', str(bad_shell), expect=1)
+    check(rc != 0 and 'missing MZ header' in log, 'non-PE --shell-efi refused')
+
+    shutil.rmtree(out, ignore_errors=True)
+
+
 def test_tablet_sh(tmp):
     print('== tablet.sh discard-info / discard / zero (a fake sysfs)')
     fs, dev = tmp / 'fs', tmp / 'dev'
@@ -434,30 +778,6 @@ def test_tablet_sh(tmp):
 # ---------------------------------------------------------------------------------------------------------------------------
 # the fake tablet
 
-def make_gpt(parts):
-    """A GPT of LUN 0 with PARTS [(index, name, first, last)]: (head 6 blocks, tail 5 blocks), CRCs right."""
-    entries = bytearray(64 * 128)
-    for index, name, first, last in parts:
-        struct.pack_into('<16s16sQQQ', entries, index * 128, os.urandom(16), os.urandom(16), first, last, 0)
-        entries[index * 128 + 56:index * 128 + 56 + 2 * len(name)] = name.encode('utf-16le')
-    crc = zlib.crc32(entries)
-    disk = os.urandom(16)
-
-    def header(current, backup, at):
-        h = bytearray(92)
-        struct.pack_into('<8sIIIIQQQQ16sQIII', h, 0, b'EFI PART', 0x00010000, 92, 0, 0, current, backup, 6, common.DATA_LAST, disk, at,
-                         64, 128, crc)
-        struct.pack_into('<I', h, 16, zlib.crc32(h))
-        return bytes(h).ljust(B, b'\0')
-
-    mbr = bytearray(B)
-    mbr[510:512] = b'\x55\xaa'
-    last = common.LUN0_BLOCKS - 1
-    head = bytes(mbr) + header(1, last, 2) + bytes(entries) + bytes(2 * B)
-    tail = bytes(entries) + bytes(2 * B) + header(last, 1, last - 4)
-    return head, tail
-
-
 def store_block(identity, pages, generation, bound=None, ext=True):
     raw = bytearray(B)
     raw[:8] = b'SHNGDATA'
@@ -490,7 +810,7 @@ def build_tablet(tmp, out, dual, seed273):
     lun0 = root / 'lun0.img'
     with open(lun0, 'wb') as f:
         f.truncate(common.LUN0_BLOCKS * B)
-    head, tail = make_gpt([(34, 'linux_rootfs', ROOTFS_FIRST, ROOTFS_FIRST + ROOTFS_BLOCKS - 1),
+    head, tail = tp.make_gpt([(34, 'linux_rootfs', ROOTFS_FIRST, ROOTFS_FIRST + ROOTFS_BLOCKS - 1),
                            (35, 'linux_data', common.DATA_FIRST, common.DATA_LAST),
                            (36, 'esp', common.ESP_FIRST, common.ESP_FIRST + common.ESP_BLOCKS - 1)])
     tp.write_at(lun0, 0, head)
@@ -545,13 +865,17 @@ def snapshot(root, out):
             'boot_b': tp.sha_region(lun4, tp.LUN4['boot_b'][1], tp.LUN4['boot_b'][2])}
 
 
-def test_session(tmp, out, dual, seed273, inputs):
+def test_session(tmp, out, dual, seed273, inputs, keep=False):
     print('== maint-session.py: the 27.3-only ESP and linux_rootfs (a fake tablet)')
     root = build_tablet(tmp, out, dual, seed273)
     lun0, lun4 = root / 'lun0.img', root / 'lun4.img'
     nas, home = tmp / 'nas', tmp / 'home'
     nas.mkdir()
     home.mkdir()
+    stock = home / 'Downloads/XiaomiPad8Pro-Ubuntu/CRITICAL-BACKUP/android-set'
+    stock.mkdir(parents=True)
+    for name in ('boot', 'vendor_boot', 'init_boot'):
+        (stock / f'{name}.img').write_text(f'fixture {name}')
     (tmp / 'fake-shell.py').write_text(f'import sys; sys.path.insert(0, {str(HERE)!r}); import importlib.util\n'
                                        f'spec = importlib.util.spec_from_file_location("t", {str(HERE / "test-persist.py")!r})\n'
                                        'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n'
@@ -560,14 +884,19 @@ def test_session(tmp, out, dual, seed273, inputs):
     (tmp / 'maint-wrap.py').write_text(f'import os, runpy, sys\nsys.path.insert(0, {str(HERE)!r})\nimport common\n'
                                        'common.VENDOR_BOOT_A_SHA256 = os.environ["FAKE_VENDOR_BOOT_A_SHA256"]\n'
                                        'common.INIT_BOOT_A_SHA256 = os.environ["FAKE_INIT_BOOT_A_SHA256"]\n'
+                                       'for name, pin in (("boot", "ANDROID_BOOT_A_SHA256"), ("vendor_boot", "ANDROID_VENDOR_BOOT_SHA256"),\n'
+                                       '                  ("init_boot", "ANDROID_INIT_BOOT_SHA256")):\n'
+                                       '    setattr(common, pin,\n'
+                                       '            common.sha(common.BACKUP / "android-set" / (name + ".img")))\n'
                                        f'sys.argv[0] = {str(MAINT)!r}\nrunpy.run_path({str(MAINT)!r}, run_name="__main__")\n')
     env = dict(os.environ, FAKE_ROOT=str(root), PIANO_PERSIST_OUT=str(out), PIANO_MAINT_HOST='127.0.0.1', PIANO_BACKUP_DIR=str(nas),
                PIANO_SERIAL='test', PIANO_MAINT_SHELL=str(tmp / 'fake-shell.py'), PYTHONDONTWRITEBYTECODE='1', HOME=str(home),
-               PIANO_JOB_POLL='0.2',
+               PIANO_JOB_POLL='0.2', PIANO_TEST_NO_REAL_DEVICE='1',   # the guard: a fake tablet's session never runs a real fastboot
                FAKE_VENDOR_BOOT_A_SHA256=tp.sha_region(lun4, tp.LUN4['vendor_boot_a'][1], tp.LUN4['vendor_boot_a'][2]),
                FAKE_INIT_BOOT_A_SHA256=tp.sha_region(lun4, tp.LUN4['init_boot_a'][1], tp.LUN4['init_boot_a'][2]))
     for k in [k for k in env if k.startswith('PIANO_') and k not in ('PIANO_PERSIST_OUT', 'PIANO_MAINT_HOST', 'PIANO_BACKUP_DIR',
-                                                                       'PIANO_SERIAL', 'PIANO_MAINT_SHELL', 'PIANO_JOB_POLL')]:
+                                                                       'PIANO_SERIAL', 'PIANO_MAINT_SHELL', 'PIANO_JOB_POLL',
+                                                                       'PIANO_TEST_NO_REAL_DEVICE')]:
         env.pop(k)
     E = 'esp-k273-only.img'
     esp = ['--esp', E, '--esp-final', E]
@@ -587,6 +916,13 @@ def test_session(tmp, out, dual, seed273, inputs):
 
     def state():
         return json.loads(state_path.read_text())
+
+    def retire_backup_set():
+        # The next phase starts a new set. Release the old synthetic ESP backup first.
+        if not keep and (name := state().get('backup_name')):
+            backup = nas / name
+            if backup.is_dir():
+                shutil.rmtree(backup)
 
     def esp_region():
         return tp.sha_region(lun0, common.ESP_FIRST * B, common.ESP_BLOCKS * B)
@@ -619,11 +955,13 @@ def test_session(tmp, out, dual, seed273, inputs):
         check('is NOT the one this ESP resumes' in log and why in log and esp_region() == start['ESP'],
               f'esp-final refuses the 27.3-only ESP over a store {what}; the ESP untouched')
     tp.write_at(lun0, hdr, good)
-    common.write_json(out / 'esp-k273-off.json', dict(rec, image='esp-k273-off.img', sha256='ab' * 32,
+    os.link(out / rec['image'], out / 'esp-k273-off.img')
+    common.write_json(out / 'esp-k273-off.json', dict(rec, image='esp-k273-off.img',
                                                       store=dict(rec['store'], first_lba=STORE_LBA + 8)))
     log = run('map', 'esp-final', '--esp', 'esp-k273-off.img', '--esp-final', 'esp-k273-off.img', expect=3)
     check('NativeUfs puts a' in log and esp_region() == start['ESP'], 'esp-final refuses a record whose window is not NativeUfs\'s place')
     (out / 'esp-k273-off.json').unlink()
+    (out / 'esp-k273-off.img').unlink()
     tp.write_at(lun4, tp.LUN4['boot_a'][1], b'ANDROID!v4 stand-in')
     log = run('map', 'esp-final', *esp, '--boot-image', 'boot-test4-signed.img', expect=3)
     check('that pair never boots' in log and esp_region() == start['ESP'], 'esp-final refuses the 13 GiB ESP over an 8 GiB FD (the pair rule)')
@@ -716,8 +1054,8 @@ def test_session(tmp, out, dual, seed273, inputs):
     dual_text = (out / 'esp-dual.json').read_text()
     common.write_json(out / 'esp-dual.json', dict(dual, default='macos'))
     log = run('rollback', 'esp-final', *esp, expect=3)
-    check('holds no root image now: rollback rootfs-clear first' in log and esp_region() == rec['sha256'],
-          'rollback esp-final to an ESP whose default boots linux_rootfs: refused while it is cleared')
+    check('ESP menu default or command lines differ from the build record' in log and esp_region() == rec['sha256'],
+          'rollback esp-final refuses a saved image whose default entry differs from its build record')
     (out / 'esp-dual.json').write_text(dual_text)
 
     # -- rollback rootfs-clear, resumed; the plain discard; everything back -----------------------------------------------------
@@ -824,6 +1162,7 @@ def test_session(tmp, out, dual, seed273, inputs):
           tp.sha_region(lun0, STORE_LBA * B, (1 + bo) * B) == old_window[0], 'rollback k273-store-grow: the old root back on linux_data')
 
     # -- esp-delta: only the changed MiB of a newer ESP over the installed v2; rollback esp-final puts v2 back --------------------
+    retire_backup_set()
     rc, _ = build(out, 'esp-k273-short', '--seed', str(tmp / 'seed-200.img'), '--root-part', 'linux_rootfs', '--arg', 'piano-wifi=8',
                   '--name', 'esp-k273-v3')
     v3 = json.loads((out / 'esp-k273-v3.json').read_text()) if rc == 0 else {}
@@ -834,6 +1173,7 @@ def test_session(tmp, out, dual, seed273, inputs):
     run('map', '--esp', 'esp-k273-v3.img')
     run('rollback', 'esp-final', '--esp', 'esp-k273-v3.img')
     check(esp_region() == v2['sha256'], 'rollback esp-final after esp-delta: v2 again (its image was the backup)')
+    retire_backup_set()
 
     # -- check over a stale session state (2026-11-23 18:56, the real case): an older session left esp_written/esp_sha256 of an ESP
     #    no longer on the tablet (v9, untagged), its build record still here; a --new-backup run that writes no ESP (map backup
@@ -866,9 +1206,12 @@ def main():
         test_entry_uses_rootfs()
         out, dual, inputs, seed273 = test_builder(tmp)
         test_builder_firmware_dir(tmp)
+        test_builder_sensor_pack(tmp)
+        test_builder_rollback_from(tmp)
+        test_builder_maint_and_shell(tmp)
         (tmp / 'sh').mkdir()
         test_tablet_sh(tmp / 'sh')
-        test_session(tmp, out, dual, seed273, inputs)
+        test_session(tmp, out, dual, seed273, inputs, keep=bool(a.keep))
     finally:
         if not a.keep:
             shutil.rmtree(tmp, ignore_errors=True)
