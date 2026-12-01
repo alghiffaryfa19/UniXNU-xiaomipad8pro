@@ -52,6 +52,16 @@ no hang.
   exits and `UniXNUToolsStopPogo` gates the launch, exactly as for the
   Android/Ubuntu entries.
 
+## Boot flag (decision, 2026-12-01 selector merge)
+
+The tile is the only Windows road: the boot-flag protocol v2's Windows codes
+(requests 9 `once-windows` / 10 `default-windows`, DEFAULT field 3) stay
+reserved and REFUSED — no flag writer emits them ([boot-flag.md](boot-flag.md)).
+The picker tile needs no flag: its detection already knows Windows is present,
+and a once-windows byte would dead-end a fastboot-booted FD whose selector
+cannot chainload bootmgfw. The tools' Default Boot OS cycler offers
+macOS/Android/Ubuntu only.
+
 ## Host tests
 
 `make -C firmware/bootmenu test` covers the scan with 0/1/2 Windows volumes and

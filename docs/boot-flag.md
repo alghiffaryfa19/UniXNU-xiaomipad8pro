@@ -36,8 +36,19 @@ families, so a byte written before a firmware update still works.
 | 6 | `reset` | everything back to `0x00` |
 | 7 | `once-ubuntu` | next boot Ubuntu |
 | 8 | `default-ubuntu` | persistent default Ubuntu |
-| 9 | `once-windows` | reserved for the coming Windows picker (`impl-picker-windows`); refused everywhere today |
-| 10 | `default-windows` | reserved; refused everywhere today (the ONCE field is full and nothing consumes the Windows DEFAULT code yet) |
+| 9 | `once-windows` | reserved; refused everywhere (no writer may emit it — see below) |
+| 10 | `default-windows` | reserved; refused everywhere (no writer may emit it — see below) |
+
+## Decision (2026-12-01, selector merge): Windows never rides the flag
+
+With the Windows tile merged ([windows-picker.md](windows-picker.md)), requests 9/10 and the v2 DEFAULT
+code 3 stay reserved and REFUSED: `piano_bootflag_apply` rejects them, every writer (FD menu actions,
+macOS sysctl whitelist 1..8, `bootflag.sh`, both `piano-boot` wrappers, the tools' Default Boot OS
+cycler) refuses to emit them, and no flag writer may emit them until a lane explicitly re-opens this.
+Windows is launched only from the picker tile — the tile's own detection already answers "is Windows
+there?", a flag would add a second source of truth the selector cannot act on (it boots the FD, not
+bootmgfw), and a stale once-windows byte would dead-end a fastboot-booted FD. The selector still
+treats a hand-written Windows DEFAULT code as macOS (fail-safe).
 
 ## Who writes
 
