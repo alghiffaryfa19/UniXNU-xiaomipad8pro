@@ -28,6 +28,8 @@
 #   boot.json           the signed selector (build-boot.py + sign), its fd_bound >= the ESP's ram_window (checked in the plan)
 #   store-header.bin    write-plan-pad2.py --emit-header
 #   store-runs.txt + store-pages.img   the packed pool pages, the pad1 kit-macos-128g way (optional: Data starts empty)
+#   store-head.img      the packer's own header + presence bitmap (packed-256g/store-head.img): the exact pool bitmap —
+#                       the gaps it joined into the runs stay absent (without it every run page is marked present)
 #   shared-data.img     newfs_hfs -s -v Shared over a full-size sparse file (pad1's recipe; owners disabled on first mount)
 #   root.ext4           the prepared Ubuntu root, grown to the profile's linux_rootfs (optional: it stays empty otherwise)
 #
@@ -219,7 +221,7 @@ gpt)
 android)
     confirm 'stage android: boot Android once now - its first boot reformats the shrunk userdata (metadata is NOT erased)'
     size=$(fb_out getvar partition-size:userdata | sed -n 's/^.*partition-size:userdata:[[:space:]]*//p' | head -1)
-    case $size in 0x*) : ;; *) die "partition-size:userdata=$size (expected hex)" ;; esac
+    case $size in 0x*|[0-9a-fA-F]*) : ;; *) die "partition-size:userdata=$size (expected hex)" ;; esac
     python3 - "$size" "$PROFILE" "$PERSIST" <<'PY' | tee -a "$L" || die 'userdata is not the profile size (ABL may report ~8 GiB less; anything else is unexpected)'
 import json, sys
 from pathlib import Path
@@ -242,6 +244,12 @@ system)
     confirm 'stage system writes store-fresh + shared-format + boot_a (selector) + the ESP, in that order (the pair rule)'
     [ -f "$OUT/store-header.bin" ] && SESSION_ARGS+=(--store-header "$OUT/store-header.bin")
     [ -f "$OUT/store-runs.txt" ] && SESSION_ARGS+=(--store-runs "$OUT/store-runs.txt" --store-pages "$OUT/store-pages.img")
+    if [ -f "$OUT/store-head.img" ]; then
+        SESSION_ARGS+=(--store-head "$OUT/store-head.img")   # the packer's exact pool bitmap (joined gaps stay absent)
+    elif [ -f "$OUT/store-runs.txt" ]; then
+        log 'system: NOTE no store-head.img in OUT: the pool bitmap is derived from the runs (every run page present);'
+        log '  copy the packer'"'"'s store-head.img beside store-runs.txt for the exact bitmap (pack receipt present_pages)'
+    fi
     [ -f "$OUT/shared-data.img" ] && SESSION_ARGS+=(--shared-image "$OUT/shared-data.img")
     if [ -f "$OUT/root.ext4" ]; then
         SESSION_ARGS+=(--root-image "$OUT/root.ext4" --root-sha256 "$(sha "$OUT/root.ext4")" --root-part linux_rootfs)

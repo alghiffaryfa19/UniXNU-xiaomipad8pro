@@ -660,6 +660,14 @@ def main():
         check(all(w.get('first_lba', 0) + w.get('blocks', 0) <= reserved or 'boot_a' in str(w) for w in every),
               'no planned write reaches the reserved tail')
 
+        # the packer's own head (packed-256g/store-head.img's shape) beside the runs: stage system serves its bitmap
+        # verbatim — present pages 0-3 (run 1) and 33 (run 2's tail); the joined gap 32 stays absent
+        bitmap_blocks = common.bitmap_blocks(table['seed_gib'] * 262144)
+        packer_bm = bytearray(bitmap_blocks * B)
+        for p in (0, 1, 2, 3, 33):
+            packer_bm[p >> 3] |= 1 << (p & 7)
+        (out / 'store-head.img').write_bytes((out / 'store-header.bin').read_bytes() + bytes(packer_bm))
+
         print('== gpt (maintenance session)')
         stage('gpt')
         check(sha_region(lun0, 0, 6 * B) == gpt['gpt-head.bin']['sha256'] and
@@ -675,9 +683,9 @@ def main():
         check(sha_region(lun0, table['data_store_lba'] * B, B) == hashlib.sha256(bytes(B)).hexdigest(),
               'the foreign header is gone again (the store window is blank)')
 
-        print('== android sanity')
+        print('== android sanity (SM8750 ABL prints the size WITHOUT a 0x prefix)')
         fb_state.write_text(fb_state.read_text().replace('partition-size:userdata: 0xF2853FB000',
-                                                         'partition-size:userdata: 0x2000000000'))
+                                                         'partition-size:userdata: 2000000000'))
         stage('android')
 
         print('== system (store-fresh + shared-format + boot-a + esp, then slot-success-crc)')
@@ -687,8 +695,13 @@ def main():
         check(header.is_file() and read_at(lun0, table['data_store_lba'] * B, B) == header.read_bytes(),
               'the fresh store header is on the disk at data-store-lba')
         bitmap_blocks = common.bitmap_blocks(table['seed_gib'] * 262144)
-        check(sha_region(lun0, (table['data_store_lba'] + 1) * B, bitmap_blocks * B) ==
-              hashlib.sha256(bytes(bitmap_blocks * B)).hexdigest(), 'the presence bitmap is all-absent')
+        got = read_at(lun0, (table['data_store_lba'] + 1) * B, bitmap_blocks * B)
+        got_bits = int.from_bytes(got, 'little')
+        want_bits = 0
+        for p in (0, 1, 2, 3, 33):       # run 1 whole + run 2's tail; the joined gap 32 stays absent
+            want_bits |= 1 << p
+        check(got == bytes(packer_bm) and got_bits == want_bits and got_bits.bit_count() == 5,
+              "the presence bitmap is the packer head's, byte for byte (5 bits; the joined gap 32 absent)")
         page_first = fx['page_runs'][0][0]
         got = read_at(lun0, page_first * B, 4 * B) + read_at(lun0, fx['page_runs'][1][0] * B, 2 * B)
         check(got == (out / 'store-pages.img').read_bytes(), 'the pool pages are in the window (read back)')
@@ -712,6 +725,28 @@ def main():
             f.seek(2 * B + 12 * 128 + 48)
             attrs = struct.unpack_from('<Q', f.read(8))[0]
         check(attrs >> 54 & 1 == 1, 'slot-success-crc set bit 54 of boot_a')
+
+        print('== the firstboot present-0 repair: --store-bitmap-only over the bound store (the 0c0d0093 lane)')
+        write_at(lun0, (table['data_store_lba'] + 1) * B, bytes(bitmap_blocks * B))   # the incident: a zero bitmap
+        check(int.from_bytes(read_at(lun0, (table['data_store_lba'] + 1) * B, bitmap_blocks * B), 'little') == 0,
+              'the incident reproduced: an all-zero presence bitmap under the valid bound header')
+        repair = subprocess.run([sys.executable, str(HERE / 'maint-session.py'), '--serial', SERIAL,
+                                 '--esp', 'esp-pad2.img', '--boot-image', 'boot-pad2-signed.img',
+                                 '--profile', str(fx['profile']), '--http-port', '18320', '--nc-port', '19320',
+                                 '--store-header', str(out / 'store-header.bin'),
+                                 '--store-runs', str(out / 'store-runs.txt'), '--store-pages', str(out / 'store-pages.img'),
+                                 '--store-head', str(out / 'store-head.img'), '--store-bitmap-only',
+                                 'maint-boot', 'store-fresh'],
+                                capture_output=True, text=True, env=env, timeout=1200)
+        rlog = repair.stdout + repair.stderr
+        (ws / 'repair-store-bitmap.log').write_text(rlog)
+        check(repair.returncode == 0, f'the --store-bitmap-only repair session -> rc {repair.returncode}')
+        if repair.returncode != 0:
+            print(rlog[-2500:])
+        check('restore-list' not in rlog and '--store-bitmap-only: rewriting' in rlog,
+              'the repair never serves the pages again')
+        check(read_at(lun0, (table['data_store_lba'] + 1) * B, bitmap_blocks * B) == bytes(packer_bm),
+              'the packer bitmap is back, byte for byte (the pages were never re-written)')
 
         print('== verify (read-only session)')
         stage('verify')

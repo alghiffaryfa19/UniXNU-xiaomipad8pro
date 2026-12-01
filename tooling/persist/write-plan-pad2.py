@@ -264,9 +264,10 @@ def main():
     store = {'what': f'the fresh bound store on {store_e["name"]} #{store_e["number"]}: window LBA {first}-{first + window - 1} '
                      f'({window} blocks, W({table["seed_gib"]}) = {table["seed_gib"]}*262144 + 8*{table["seed_gib"]} + 1) below the '
                      f'1 GiB reserve (ends {store_e["last"] - common.RESERVE_BLOCKS})',
-             'step': 'maint-session.py store-fresh --store-header HDR.bin [--store-runs RUNS.txt --store-pages PAGES.img]',
-             'order': 'the packed pool pages first (restore-list, the pad1 cutover way), then the header + all-absent bitmap '
-                      'as one file LAST',
+             'step': 'maint-session.py store-fresh --store-header HDR.bin [--store-runs RUNS.txt --store-pages PAGES.img '
+                     '[--store-head PACKER-HEAD.img]]',
+             'order': 'the packed pool pages first (restore-list, the pad1 cutover way), then the header + presence bitmap '
+                      '(the packer head\'s bytes, else derived from the runs) as one file LAST',
              'first_lba': first, 'blocks': window,
              'pool_pages_producer': 'pad1\'s kit-macos-128g way: the APFS pool from the c17 seed, resized on a host clone '
                                     '(kit-macos-128g/build-128g-pool.py), packed to runs + pages (pack-store), the store made '
