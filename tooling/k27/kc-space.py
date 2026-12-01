@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Space in a built k27 kernel collection: the native kexts' segment sizes, the free gaps per segment kind, the headroom left.
 
     kc-space.py KC.bin [--natives KC.natives.json] [--top N] [--gaps N] [--fit KIND=SIZE ...]

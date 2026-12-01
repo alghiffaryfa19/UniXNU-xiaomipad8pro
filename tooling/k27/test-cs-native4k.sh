@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of k27 0067's work split (tooling/k27/cs-native4k/cs_native4k_policy.h: chunks, claiming, the first error, the 4 KiB table
 # equal to the one-thread pass with 1-16 threads), with and without the sanitizers, and the check that patches/k27/0067 adds that
 # header byte for byte as bsd/kern/cs_native4k_policy.h.

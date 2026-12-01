@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # tmo: a command on the tablet with a time limit, for the probe checklists (docs/drivers/wifi-menu.md). macOS has no timeout(1)
 # and a tablet command that never returns has held a whole session's ssh before (wm1b, 2026-11-14: CoreWLAN's scan).
 #   tmo.sh SECONDS command [args...]      -> the command's own status, or 124 when the limit ran out

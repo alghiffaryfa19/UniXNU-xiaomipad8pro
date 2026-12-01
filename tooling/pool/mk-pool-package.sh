@@ -1,30 +1,42 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
-# mk-pool-package.sh [--base ESP.img]: the pool install's package (out/pool/install) and output folder (out/persistent) in this
-# worktree, for tooling/pool/pool-install.sh. Copies the base line's package (BASE_PACKAGE, default the out/v131-install
-# of the supplied BASE_WORKTREE): install-functions.sh, install-gate.sh, maintenance/ (the maintenance image),
+# SPDX-License-Identifier: GPL-2.0-or-later
+# mk-pool-package.sh [--base ESP.img]: stage a pool package (POOL_PACKAGE) and persistence directory (PIANO_PERSIST_OUT)
+# for tooling/pool/pool-install.sh. BASE_PACKAGE supplies install-functions.sh, install-gate.sh, maintenance/,
 # evidence/v12-observations.json, and installed-check.py with exactly one change (the pool ESP record's kind k273-pool and default
 # macos-27.3-pool accepted besides k273-only / macos-27.3). Adds pool-host.sh, pool-device.sh, pool-inventory-check.sh and the
-# pool-manifest binary. out/persistent gets clones (cp -c) of the v13.1y10 worktree's records, images, GPT and boot files and its
+# pool-manifest and ino-advance binaries. The persistence directory gets clones (cp -c) of BASE_OUT's records, images, GPT and boot files and its
 # installed.json; --base ESP.img (a rehearsal before tonight's install) writes installed.json for that ESP instead, from its record.
 # Writes PACKAGE.sha256 (checked by pool-install.sh's pre phase) and PACKAGE.tsv (sha256, bytes, path, source). Refuses while a round
 # of this package holds the tablet lock.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd -P)
-# The base worktree holds the ESP named by the main ledger.
+source "$D/tooling/pool/pool-host.sh"
 MAINCK=$(git -C "$D" rev-parse --path-format=absolute --git-common-dir); MAINCK=${MAINCK%/.git}
+LEDGER=${POOL_MAIN_LEDGER:-$MAINCK/out/persistent}
 LEDGER_IMG=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image"])' \
-    "${POOL_MAIN_LEDGER:-$MAINCK/out/persistent}/installed.json")
-Y10W=${BASE_WORKTREE:-${Y10_WORKTREE:-}}
-[ -n "$Y10W" ] || { echo 'set BASE_WORKTREE to the worktree holding the base install' >&2; exit 1; }
-Y10P=${BASE_PACKAGE:-${Y10_PACKAGE:-$Y10W/out/v131-install}}
-[ -f "$Y10W/out/persistent/$LEDGER_IMG" ] ||
-    { echo "refused: BASE_WORKTREE does not contain the ESP named in the main ledger" >&2; exit 1; }
-for f in install-functions.sh install-gate.sh installed-check.py maintenance; do
-    [ -e "$Y10P/$f" ] || { echo "refused: the base package $Y10P has no $f" >&2; exit 1; }
+    "$LEDGER/installed.json")
+[[ "$LEDGER_IMG" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.img$ ]] || { echo 'invalid ledger image name' >&2; exit 1; }
+BASE_WORKTREE=${BASE_WORKTREE:-${Y10_WORKTREE:-}}
+BASE_OUT=${BASE_OUT:-${BASE_WORKTREE:+$BASE_WORKTREE/out/persistent}}
+[ -n "$BASE_OUT" ] || { echo 'set BASE_OUT or BASE_WORKTREE to locate the installed ESP and boot files' >&2; exit 1; }
+if [ "$LEDGER_IMG" = "$POOL_V10_ESP" ]; then
+    [ -n "${POOL_MAIN_LEDGER:-}" ] && cmp -s "$LEDGER/installed.json" "$BASE_OUT/installed.json" ||
+        { echo 'v10-daily needs an explicit POOL_MAIN_LEDGER matching the base installed receipt' >&2; exit 1; }
+    [ -n "${BASE_PACKAGE:-}" ] ||
+        { echo 'set BASE_PACKAGE to the compatible install helpers and maintenance image for v10-daily' >&2; exit 1; }
+    pool_v10_boot_sha "$BASE_OUT" > /dev/null
+else
+    BASE_PACKAGE=${BASE_PACKAGE:-${Y10_PACKAGE:-$BASE_WORKTREE/out/v131-install}}
+fi
+BASE_MAINTENANCE=${BASE_MAINTENANCE:-$BASE_PACKAGE/maintenance}
+[ -f "$BASE_OUT/$LEDGER_IMG" ] ||
+    { echo "refused: BASE_OUT does not contain the ESP named in POOL_MAIN_LEDGER" >&2; exit 1; }
+[ -d "$BASE_MAINTENANCE" ] || { echo "refused: no maintenance directory at $BASE_MAINTENANCE" >&2; exit 1; }
+for f in install-functions.sh install-gate.sh installed-check.py; do
+    [ -f "$BASE_PACKAGE/$f" ] || { echo "refused: the base package $BASE_PACKAGE has no $f" >&2; exit 1; }
 done
-PKG=$D/out/pool/install
-OUT=$D/out/persistent
+PKG=${POOL_PACKAGE:-$D/out/pool/install}
+OUT=${PIANO_PERSIST_OUT:-$D/out/persistent}
 BASE=''
 while [ $# -gt 0 ]; do case $1 in --base) BASE=${2:?}; shift 2;; *) echo "usage: mk-pool-package.sh [--base ESP.img]" >&2; exit 1;; esac; done
 if [ -f /tmp/piano-tablet.lock/owner ] && grep -q "^$PKG/rounds/" /tmp/piano-tablet.lock/owner; then
@@ -34,8 +46,8 @@ mkdir -p "$PKG" "$OUT"
 copy() {   # SOURCE DEST: through a new file
     cp -p "$1" "$2.new" && mv -f "$2.new" "$2"
 }
-for f in install-functions.sh install-gate.sh; do copy "$Y10P/$f" "$PKG/$f"; done
-python3 - "$Y10P/installed-check.py" "$PKG/installed-check.py" <<'PY'
+for f in install-functions.sh install-gate.sh; do copy "$BASE_PACKAGE/$f" "$PKG/$f"; done
+python3 - "$BASE_PACKAGE/installed-check.py" "$PKG/installed-check.py" <<'PY'
 import sys
 src, dst = sys.argv[1:]
 text = open(src).read()
@@ -46,15 +58,34 @@ assert text.count(old) == 1, 'installed-check.py: the profile rule is not the ex
 open(dst + '.new', 'w').write(text.replace(old, new))
 PY
 mv -f "$PKG/installed-check.py.new" "$PKG/installed-check.py"
-rm -rf "$PKG/maintenance.new"; cp -cRp "$Y10P/maintenance" "$PKG/maintenance.new"; rm -rf "$PKG/maintenance"; mv "$PKG/maintenance.new" "$PKG/maintenance"
-mkdir -p "$PKG/evidence"; copy "$Y10P/evidence/v12-observations.json" "$PKG/evidence/v12-observations.json"
-for f in pool-host.sh pool-device.sh pool-inventory-check.sh pool-live-check.py; do copy "$D/tooling/pool/$f" "$PKG/$f"; done
-[ -x "$D/out/pool/pool-manifest" ] || bash "$D/tooling/pool/build-pool-manifest.sh" > /dev/null
-copy "$D/out/pool/pool-manifest" "$PKG/pool-manifest"
-# out/persistent: clones of the v13.1y10 worktree's (never its session or backups)
-for f in "$Y10W"/out/persistent/*; do
+rm -rf "$PKG/maintenance.new"; cp -cRp "$BASE_MAINTENANCE" "$PKG/maintenance.new"; rm -rf "$PKG/maintenance"; mv "$PKG/maintenance.new" "$PKG/maintenance"
+if [ -f "$BASE_PACKAGE/evidence/v12-observations.json" ] || [ "$LEDGER_IMG" != "$POOL_V10_ESP" ]; then
+    mkdir -p "$PKG/evidence"
+    copy "$BASE_PACKAGE/evidence/v12-observations.json" "$PKG/evidence/v12-observations.json"
+fi
+for f in pool-host.sh pool-device.sh pool-inventory-check.sh pool-inventory-apfs.py pool-live-check.py; do copy "$D/tooling/pool/$f" "$PKG/$f"; done
+manifest=${POOL_MANIFEST:-$D/out/pool/pool-manifest}
+if [ -z "${POOL_MANIFEST:-}" ] && { [ ! -x "$manifest" ] || [ "$D/tooling/pool/pool-manifest.c" -nt "$manifest" ]; }; then
+    bash "$D/tooling/pool/build-pool-manifest.sh" > /dev/null
+fi
+[ -x "$manifest" ] || { echo "refused: no executable pool-manifest at $manifest" >&2; exit 1; }
+copy "$manifest" "$PKG/pool-manifest"
+# ino-advance (the SystemOS copy's inode floor, pool-device.sh extract systemos): built with pool-manifest, next to it
+inoadv=${POOL_INO_ADVANCE:-$D/out/pool/ino-advance}
+if [ -z "${POOL_INO_ADVANCE:-}" ] && { [ ! -x "$inoadv" ] || [ "$D/tooling/pool/ino-advance.c" -nt "$inoadv" ]; }; then
+    bash "$D/tooling/pool/build-pool-manifest.sh" > /dev/null
+fi
+[ -x "$inoadv" ] || { echo "refused: no executable ino-advance at $inoadv" >&2; exit 1; }
+copy "$inoadv" "$PKG/ino-advance"
+# The installed base and its boot/GPT artifacts come from the selected base output.
+for f in "$BASE_OUT"/*; do
     b=$(basename "$f")
     case "$b" in session|*.bak-*|*.new|*-pool*) continue;; esac
+    if [ "$LEDGER_IMG" = "$POOL_V10_ESP" ]; then
+        case "$b" in installed.json|"$POOL_V10_ESP"|"${POOL_V10_ESP%.img}.json"|"$POOL_V10_BOOT"|boot-v10-tools-apple-picker.json|gpt.json|gpt-head.bin|gpt-tail.bin) ;;
+            *) continue;;
+        esac
+    fi
     [ -f "$f" ] || continue
     if [ ! -f "$OUT/$b" ] || ! cmp -s "$f" "$OUT/$b"; then cp -c -p "$f" "$OUT/$b.new" 2>/dev/null || cp -p "$f" "$OUT/$b.new"; mv -f "$OUT/$b.new" "$OUT/$b"; fi
 done
@@ -74,8 +105,9 @@ fi
 { printf 'sha256\tbytes\tpath\tsource\n'
   while read -r h p; do
       p=${p#./}; src=''
-      case "$p" in install-functions.sh|install-gate.sh|maintenance/*|evidence/*) src=$Y10P/$p;; installed-check.py) src="$Y10P/installed-check.py (one rule changed)";;
-                   pool-manifest) src=$D/out/pool/pool-manifest;; *) src=$D/tooling/pool/$p;; esac
+      case "$p" in install-functions.sh|install-gate.sh|evidence/*) src=$BASE_PACKAGE/$p;; installed-check.py) src="$BASE_PACKAGE/installed-check.py (one rule changed)";;
+                   maintenance/*) src=$BASE_MAINTENANCE/${p#maintenance/};;
+                   pool-manifest) src=$manifest;; ino-advance) src=$inoadv;; *) src=$D/tooling/pool/$p;; esac
       printf '%s\t%s\t%s\t%s\n' "$h" "$(stat -f %z "$PKG/$p")" "$p" "$src"
   done < "$PKG/PACKAGE.sha256"; } > "$PKG/PACKAGE.tsv"
 printf 'pool package %s: %s files; out/persistent installed.json = %s\n' "$PKG" "$(wc -l < "$PKG/PACKAGE.sha256" | tr -d ' ')" \

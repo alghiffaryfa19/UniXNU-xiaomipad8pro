@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """A material directory (scratch-data.img, kernel.macho.trustcache, userland.json) that is an existing one plus the GPU addon:
 the seed's own /Library/GPUBundles/<name>.bundle cloned to /private/var/ngpu/addons/<name>.bundle (stage.py's seed_gpu_addon), the

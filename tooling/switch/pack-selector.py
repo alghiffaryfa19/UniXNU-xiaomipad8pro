@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Build piano's combined boot_a (T-16 UEFI OS switch): the stock Android boot.img with firmware/selector placed after the kernel's
 memory footprint and the UEFI payload (BootShim + FD + DTB, the kernel field of a persistent macOS-set v4 boot.img) after it.
 The Android ramdisk is the only ramdisk carried. The kernel's second instruction now branches to the selector, and image_size

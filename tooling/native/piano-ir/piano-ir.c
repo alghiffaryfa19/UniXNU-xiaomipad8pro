@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano-ir: the IR transmitter from the tablet's macOS (docs/drivers/ir.md). Talks to the PianoIR kext (boot argument
 // piano-ir=1) through its ONE user-client method (selector 0, package/PianoIR/PianoIrMsg.h); the encoders are
 // package/PianoIR/IrEncoders.h and the kext checks every send itself. The kext offers the client only to an administrator

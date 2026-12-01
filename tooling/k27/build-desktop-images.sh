@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The desktop images (docs/attended-desktop.md, 2026-11-12): RAM images for using the macOS desktop on the tablet, from this
 # checkout's kernel collection, ADT and Turnip stage, each a profile with every input driver and nothing that slows the session:
 #

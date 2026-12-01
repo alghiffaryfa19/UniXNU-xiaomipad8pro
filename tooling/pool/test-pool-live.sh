@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of T-20 v2 R1b (PLAN-v2.md): pool-manifest --paths + pool-live-check.py. No root, no tablet: a made-up OS layer and SystemOS
 # layer, their manifests (as make-volume-archive.sh writes them), and a merged tree standing in for the live union `/` (SystemOS wins
 # for a name both have, directories keep the top layer's attributes), with Data content behind a firmlink source and another file system's

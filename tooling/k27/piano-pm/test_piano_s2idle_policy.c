@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of k27 0064's piano_s2idle_policy.h: the LLCC island asked only at an ss3 decision (and what it decides there), the
 // live verdict's console lines, and a driver's cancel of the suspend in progress (its window across the drivers' kOff, PreSleep
 // and the park, the first caller kept, the refusals, the freeze, the next sleep untouched, the test trigger).

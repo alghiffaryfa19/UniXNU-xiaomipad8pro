@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of tooling/pool/pool-capture-check.sh (no root, no tablet). By default the disk commands are simulated and the files
 # carry fixture NXSB headers. Use --real-apfs to create and attach fresh APFS images with hdiutil/diskutil.
 set -u

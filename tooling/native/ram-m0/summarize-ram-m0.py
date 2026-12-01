@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Print one summary per ram-m0-tab.sh snapshot, then the M0 pressure hint."""
 import re
 import sys

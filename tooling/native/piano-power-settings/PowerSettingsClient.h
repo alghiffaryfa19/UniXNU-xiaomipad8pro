@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The Mach-service client of piano-power-settings (docs/policy.md section 13), shared by the settings pane, the fallback app and the host
 // tests. The UI never writes the plist or a sysctl: every change is a "set" request to the root daemon.

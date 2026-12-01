@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Host tests of piano-battery-saver (docs/policy.md section 4.2).
 
 The real script runs under /bin/sh (and /bin/dash where present) against stub tools on PATH (pmset, mdutil, launchctl, stat, id,

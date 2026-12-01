@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The settings plist (/Library/Preferences/com.unixnu.piano.plist): read as a file (not through cfprefsd, whose cache could be stale for
 // a root daemon) and written atomically (a temporary file in the same directory, fsync, rename), keeping every other key it holds.

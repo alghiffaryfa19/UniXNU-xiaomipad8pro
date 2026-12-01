@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Apply k27 patch 0083 (k27-volgrp-ids) to a scratch copy of the files it touches and check the kernel side.
 
 The XNU source is read only. It must carry the k27 series through 0082 (0079's native_owner_data_systemdata, 0081's

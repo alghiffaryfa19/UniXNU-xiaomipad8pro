@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Compile check of package/include/PianoPowerContract.h as a kext sees it (tooling/k27/test-piano-pm.sh --kext): a minimal
 // driver that joins the power tree, takes a latency hold around a transfer, asks for the last wake's reason and, when its
 // hardware would not go down, cancels the suspend (k27 0064, through IOPMrootDomain: no kernel symbol). Not linked into anything.

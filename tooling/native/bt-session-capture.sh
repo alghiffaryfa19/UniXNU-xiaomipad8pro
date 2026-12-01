@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Run on the Mac. BT_SESSION_SSH must implement the harness tsudo --raw 'command' interface.
 set -euo pipefail
 umask 077

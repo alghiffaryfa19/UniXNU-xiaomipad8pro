@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of k27 0066's string handling (tooling/k27/piano-bootargs/piano_bootargs_policy.h: the set a selector names, the merge
 # of DarwinBoot's line and the ADT's tail, kern.bootargs' clip), with and without the sanitizers; the check that patches/k27/0066
 # adds that header byte for byte as pexpert/arm/piano_bootargs_policy.h; and the host side (tooling/adt/boot_args.py: the split, the

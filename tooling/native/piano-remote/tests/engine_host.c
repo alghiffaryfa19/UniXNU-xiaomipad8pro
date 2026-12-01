@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * Host test harness for the Piano Remote engine (tooling/ir/SPEC.md §6).
  * Modes: default = run all tests; --goldgen <fixtures> <golden-dir> = regenerate the
  * golden irext vectors from the fixtures DIRECTLY via ir_binary_open (raw decode is

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The abort reporter of the native A830 path's Metal plugin (linked into NativeAdrenoMetal by tooling/metal/build-turnip-a830.sh;
 // docs/drivers/gpu-userspace.md "Desktop readiness"): NativeSoftMetal's (package/NativeSoftMetal/NativeSoftMetalPlugin.mm, this
 // repository's own) in the processes of a desktop session that load the GPU's plugin. A WindowServer, Dock or Finder that dies after the

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // App entry (SPEC §4 "PianoRemoteApp"): WindowGroup + NavigationStack, simple push flow,
 // and the About page (per-category counts, source pins, licence note, PianoIR state).
 // PianoRemoteSelfTest=1 runs a headless check instead of the UI (no NSApplication.run).

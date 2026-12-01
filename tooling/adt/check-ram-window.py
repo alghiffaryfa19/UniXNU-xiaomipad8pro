@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Offline check of XNU's RAM window for an image's inputs: what DarwinBoot (firmware/patches/darwinboot/0001) will place, against
 the ADT's DRAM range, the FD's bound and the k27 kernel's limits. No device is touched.
 

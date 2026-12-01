@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Capture with the tablet harness, then fetch the root-owned PNG over its verified chunk transport.
 set -euo pipefail
 umask 077

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // pool-manifest: one line per file-system object under ROOT, for comparing each volume with its copy (T-20).
 // The same binary runs on the host and on the tablet.
 //

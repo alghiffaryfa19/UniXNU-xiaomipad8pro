@@ -2,7 +2,7 @@
 # run-monitor-app-host.sh - PianoMonitor.app host tests: build, the parser selftest against the
 # captured fixture files (shared with piano-top: ../../piano-top/tests/fixtures), the bundle seal
 # and the plist. No tablet, no kernel: the app binary runs its --selftest and exits.
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 set -euo pipefail
 cd "$(dirname "$0")/.."

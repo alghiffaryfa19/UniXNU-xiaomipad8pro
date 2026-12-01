@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Exercise the installer's detached-step receipt handling with no device connection.
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)

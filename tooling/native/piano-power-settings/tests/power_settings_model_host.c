@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host test of PowerSettingsModel.h and PowerSettingsPlist.h: keys and values, the sysctl each choice writes, the request rules (parse,
 // peer allowed), the counter decision (with wraparound), the plist read (absent, bad, partial, invalid values) and write (atomic, other keys

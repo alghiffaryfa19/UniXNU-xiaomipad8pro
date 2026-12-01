@@ -1,47 +1,74 @@
 #!/bin/bash
-# The Metal plugin for piano's real GPU natively (docs/drivers/gpu-userspace.md): the VM's NativeAdrenoMetal.bundle, its plugin,
-# frontend and Rust bridge (metal2vulkan) unchanged, with Turnip rebuilt against Adreno830's kernel ABI (NativeAdrenoABI.h v2), so
-# that Turnip's darwin backend talks to the native accelerator's user client (AGXAccelerator, open type 0x4147, the NTNL tunnel)
-# instead of the VM's virtio-gpu context.
-#
-#   tooling/metal/build-turnip-a830.sh        -> out/turnip-a830/NativeAdrenoMetal.bundle (arm64e-apple-macos14.0, ad hoc signed)
-#
-# Then tooling/k27/stage-soft-metal.py --out out/turnip-a830/stage out/turnip-a830/NativeAdrenoMetal.bundle puts it into a Data seed
-# and its CDHashes into a trust cache; tooling/k27/build-native-image.sh does both by itself when PianoA830 is linked.
-#
-# Inputs, all read only (nothing is written outside out/turnip-a830):
-#   - Mesa: the VM-era work tree $TURNIP_TREE/.cache/mesa-work (Mesa cecc0e9 + UniXNU-turnip's 21 patches/mesa + the k27 tree's
-#     patches/mesa-macos; tooling/metal/UPSTREAM), copied to out/turnip-a830/mesa, then tooling/metal/turnip-a830/mesa/*.patch;
-#   - the ABI: package/PianoA830/adreno830/NativeAdrenoABI.h when the kernel side has it, else $ADRENO830_TREE/NativeAdrenoABI.h, plus
-#     tooling/metal/turnip-a830/NativeAdrenoABICompat.h for the one v1/Adreno740 name the backend uses and v2 lacks;
-#   - the plugin: $PIANO_K27_TREE/overlay/metal/NativeAdrenoMetalPlugin.mm, the frontend $TURNIP_TREE/drivers/AdrenoMetal through
-#     $PIANO_K27_TREE/scripts/piano-frontend-patch.py and then tooling/metal/turnip-a830/frontend/*.patch (2026-11-11: the console after a
-#     login; with them the plugin is linked here, no longer the VM's binary), the plugin source with tooling/metal/turnip-a830/plugin/*.patch
-#     (2026-11-25, plugin 0012) as a patched copy in out/turnip-a830/plugin, the prebuilt bridge $PIANO_K27_TREE/out/metal/bridge/libnative_metal_bridge.a (metal2vulkan,
-#     GPL-2.0+/LGPL-3.0+, built on the private build host by $PIANO_K27_TREE/scripts/build-metal-bridge-macos.py), as $PIANO_K27_TREE/build-metal-plugin-piano.sh;
-#   - $TURNIP_TREE/scripts/macho-weak-self-binds.py (dyld's flat lookups of Mesa's weak entry points).
-# Provenance and licences: tooling/metal/UPSTREAM.
-#
-#   environment: DEVELOPER_DIR (default /Applications/Xcode.app/Contents/Developer), PIANO_K27_TREE (tooling/k27/k27-tree.sh),
-#                TURNIP_TREE (default: UniXNU-turnip next to the k27 tree), ADRENO830_TREE,
-#                PIANO_A830_ABI (another NativeAdrenoABI.h), PYTHON315 (the venv's interpreter), JOBS (ninja -j)
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Build the native arm64e Metal bundle and Turnip driver. See tooling/metal/UPSTREAM.
+# --check-inputs verifies the standalone inputs without building or creating output.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
-H=$HOME/Downloads/XiaomiPad8Pro-Ubuntu
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
-# TURNIP_K27_TREE: the k27 tree whose plugin source and bridge this reads, when the build's PIANO_K27_TREE is another (the 27.3
-# line's clone, tooling/k273/build-k273-image.sh): the bridge's path is in the plugin, so the plugin is the same from either line.
-K=${TURNIP_K27_TREE:-$K}
-T=${TURNIP_TREE:-$(dirname "$K")/UniXNU-turnip}   # default: the UniXNU-turnip checkout next to the k27 tree
-A=${ADRENO830_TREE:-$H/unixnu-research/Adreno830}
 P=$D/tooling/metal/turnip-a830
-O=$D/out/turnip-a830
-# Adreno830 1a13210's NativeAdrenoABI.h and the VM's bridge (out/metal/bridge, 2026-11-10 01:32): what this was built and checked with.
+O=${TURNIP_BUILD_DIR:-$D/out/turnip-a830}
+case $#:${1:-} in
+  0:|1:--check-inputs) ;;
+  *) echo 'usage: build-turnip-a830.sh [--check-inputs]' >&2; exit 2 ;;
+esac
+
+# TURNIP_TREE is shorthand for the three independent source paths.
+SRC=${TURNIP_MESA_DIR:-${TURNIP_TREE:+$TURNIP_TREE/.cache/mesa-work}}
+U=${TURNIP_FRONTEND_DIR:-${TURNIP_TREE:+$TURNIP_TREE/drivers/AdrenoMetal}}
+BIND=${TURNIP_BIND_HELPER:-${TURNIP_TREE:+$TURNIP_TREE/scripts/macho-weak-self-binds.py}}
+: "${SRC:?set TURNIP_MESA_DIR or TURNIP_TREE}" "${U:?set TURNIP_FRONTEND_DIR or TURNIP_TREE}" \
+  "${BIND:?set TURNIP_BIND_HELPER or TURNIP_TREE}" "${PIANO_METAL_BRIDGE:?set PIANO_METAL_BRIDGE to the arm64e bridge archive}"
+BRIDGE=$PIANO_METAL_BRIDGE
 ABI_PIN=20ac9298bb390d86788c1fc58155e1f9581ffa942e222752efc95c67cb5670d2
 BRIDGE_PIN=81d46fae51eea467eac152cbc7817658986c9d7bb25ae54fa40cba0c3b516d4d
+MESA_PIN=72651a5e60ee3c5451b725c30b661cbfd24fe86dd16cbb478ace837262ea304d
+FRONTEND_PIN=8a4ba45165a4899dac857d22336ce85cd42717145867116792fb7b4dcf08c718
+BIND_PIN=082c17fcf1e6fab29c42383050eb456f891fada0beedd2a945b94400775abdbb
+
+sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+require_digest() {
+  if [ "$1" != "$2" ]; then
+    echo "$3 SHA-256 mismatch: expected $2, got $1" >&2
+    exit 1
+  fi
+}
+[ -f "$SRC/meson.build" ] || { echo "no Mesa meson.build under TURNIP_MESA_DIR" >&2; exit 1; }
+[ -f "$U/NativeBridgeMetalFrontend.mm" ] || { echo "no frontend source under TURNIP_FRONTEND_DIR" >&2; exit 1; }
+SRC=$(cd "$SRC" && pwd -P)
+U=$(cd "$U" && pwd -P)
+BIND=$(cd "$(dirname "$BIND")" && pwd -P)/$(basename "$BIND")
+BRIDGE=$(cd "$(dirname "$BRIDGE")" && pwd -P)/$(basename "$BRIDGE")
+BRIDGE_ID=$(sha "$BRIDGE")
+require_digest "$BRIDGE_ID" "${PIANO_METAL_BRIDGE_SHA256:-$BRIDGE_PIN}" PIANO_METAL_BRIDGE
+BIND_ID=$(sha "$BIND")
+require_digest "$BIND_ID" "${TURNIP_BIND_HELPER_SHA256:-$BIND_PIN}" TURNIP_BIND_HELPER
+MESA_DIGEST=$(python3 -B "$D/tooling/kernel/build-kernel.py" --hash-tree "$SRC")
+require_digest "$MESA_DIGEST" "${TURNIP_MESA_DIR_SHA256:-$MESA_PIN}" TURNIP_MESA_DIR
+FRONTEND_ID=$(python3 -B "$D/tooling/kernel/build-kernel.py" --hash-tree "$U")
+require_digest "$FRONTEND_ID" "${TURNIP_FRONTEND_DIR_SHA256:-$FRONTEND_PIN}" TURNIP_FRONTEND_DIR
+ABI=$D/package/PianoA830/adreno830/NativeAdrenoABI.h
+ABI_OVERRIDE=${PIANO_A830_ABI:-}
+if [ ! -f "$ABI" ]; then
+  ABI_OVERRIDE=${ABI_OVERRIDE:-${ADRENO830_TREE:+$ADRENO830_TREE/NativeAdrenoABI.h}}
+fi
+if [ -n "$ABI_OVERRIDE" ]; then
+  ABI=$ABI_OVERRIDE
+  require_digest "$(sha "$ABI")" "${PIANO_A830_ABI_SHA256:-$ABI_PIN}" PIANO_A830_ABI
+fi
+grep -Eq 'NativeAdrenoAbiVersion *= *2,' "$ABI" || { echo "$ABI is not ABI version 2" >&2; exit 1; }
+if [ "${1:-}" = --check-inputs ]; then echo 'Metal inputs verified'; exit 0; fi
+
+# Source and build directories must be disjoint before rsync stages Mesa.
+python3 -B - "$O" "$SRC" "$U" <<'PYTHON'
+from pathlib import Path
+import sys
+out, *sources = [Path(path).resolve() for path in sys.argv[1:]]
+if any(out.is_relative_to(source) or source.is_relative_to(out) for source in sources):
+    sys.exit('TURNIP_BUILD_DIR must be disjoint from the verified source directories')
+PYTHON
+export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 mkdir -p "$O/abi" "$O/plugin"
+O=$(cd "$O" && pwd -P)
 
 put() {   # put SRC DEST: copy only when different, so an unchanged input keeps its time and nothing rebuilds
   cmp -s "$1" "$2" || cp "$1" "$2"
@@ -52,24 +79,19 @@ stale() {   # stale OUT IN...: OUT is missing or older than one of IN
   for i in "$@"; do [ "$i" -nt "$out" ] && return 0; done
   return 1
 }
-sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+apply_patch_file() {
+  local input=$1; shift
+  LC_ALL=C /usr/bin/patch -f -s -F 0 -V never -r /dev/null "$@" < "$input" || {
+    echo "patch did not apply: $(basename "$input")" >&2
+    return 1
+  }
+}
 
-# 1. The ABI directory Turnip's darwin backend is built with (-Dtu-darwin-abi-dir): the kernel's header as it is, a wrapper of the
-#    name the backend includes, the compat names, and the k27 tree's virtgpu ABI header (DroidVMVirtgpuABI.h, the name the backend
-#    includes; the virtgpu backend still compiles, unused: it runs only with TU_DARWIN_VIRTGPU=1).
-ABI=${PIANO_A830_ABI:-}
-if [ -z "$ABI" ]; then
-  ABI=$A/NativeAdrenoABI.h
-  [ -f "$D/package/PianoA830/NativeAdrenoABI.h" ] && ABI=$D/package/PianoA830/NativeAdrenoABI.h
-  [ -f "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" ] && ABI=$D/package/PianoA830/adreno830/NativeAdrenoABI.h
-fi
-[ -f "$ABI" ] || { echo "no NativeAdrenoABI.h at $ABI (ADRENO830_TREE or PIANO_A830_ABI)" >&2; exit 1; }
-grep -Eq 'NativeAdrenoAbiVersion *= *2,' "$ABI" || { echo "$ABI is not ABI version 2" >&2; exit 1; }
-[ "$(sha "$ABI")" = "$ABI_PIN" ] || echo "note: $ABI differs from Adreno830 1a13210's (sha256 $(sha "$ABI")); building against it"
+# 1. Stage the native ABI, compatibility definitions and the dormant virtgpu ABI.
 put "$ABI" "$O/abi/NativeAdrenoABI.v2.h"
 put "$P/NativeAdrenoABICompat.h" "$O/abi/NativeAdrenoABICompat.h"
-put "$K/out/x12377/src-gpu/drivers/NativeAdreno/DroidVMVirtgpuABI.h" "$O/abi/DroidVMVirtgpuABI.h"
-{ echo "/* Generated by tooling/metal/build-turnip-a830.sh: the kernel's ABI ($ABI, sha256 $(sha "$ABI")) and the compat names. */"
+put "$P/DroidVMVirtgpuABI.h" "$O/abi/DroidVMVirtgpuABI.h"
+{ echo "/* Generated by tooling/metal/build-turnip-a830.sh from the kernel ABI and compatibility definitions. */"
   echo '#include "NativeAdrenoABI.v2.h"'
   grep -q NativeAdrenoParamsOwnedCoherent "$ABI" || echo '#include "NativeAdrenoABICompat.h"'
   # Older v2 headers can build this backend. A kernel has to advertise the optional request before Turnip uses it.
@@ -78,15 +100,18 @@ put "$K/out/x12377/src-gpu/drivers/NativeAdreno/DroidVMVirtgpuABI.h" "$O/abi/Dro
 put "$O/abi/NativeAdrenoABI.h.new" "$O/abi/NativeAdrenoABI.h"
 rm -f "$O/abi/NativeAdrenoABI.h.new"
 
-# 2. Mesa: the VM's tree, copied again (rsync restores what the patches changed) and patched, when the tree or the patches changed.
-SRC=$T/.cache/mesa-work
-[ -f "$SRC/meson.build" ] || { echo "no Mesa work tree at $SRC (TURNIP_TREE)" >&2; exit 1; }
+# 2. Restore the verified Mesa source before applying the local patch series.
+# The series is 0001-0019, then 0021 (device-generated commands on Darwin A830, DGC stays default off: TU_DARWIN_DGC=0),
+# 0022 (the device teardown frees the GPU VA holes with their tree links gone) and 0023 (a pipeline command stream whose
+# device is NULL refuses to grow). 0020 (the CB continuation) stays out. The glob applies them in numeric order; a missing
+# or duplicate number is a staged-series mistake, so check the count before applying.
 PATCHES=("$P"/mesa/*.patch)
-MESA_ID=$( { echo "$SRC"; cat "${PATCHES[@]}"; } | shasum -a 256 | cut -c1-16)
-if [ "$(cat "$O/mesa.stamp" 2>/dev/null)" != "$MESA_ID" ] ||
-   [ -n "$(find "$SRC" -path "$SRC/.git" -prune -o -type f -newer "$O/mesa.stamp" -print -quit)" ]; then
-  rsync -a --delete --exclude /.git "$SRC/" "$O/mesa/"
-  for p in "${PATCHES[@]}"; do patch -s -p1 -d "$O/mesa" < "$p"; done
+[[ ${#PATCHES[@]} -eq 22 ]] || { echo "expected 22 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
+MESA_ID=$( { echo "$MESA_DIGEST"; cat "${PATCHES[@]}"; } | shasum -a 256 | cut -d' ' -f1)
+if [ "$(cat "$O/mesa.stamp" 2>/dev/null)" != "$MESA_ID" ] || [ "$0" -nt "$O/mesa.stamp" ]; then
+  rm -f "$O/mesa.stamp"
+  rsync -a --checksum --delete --exclude .git "$SRC/" "$O/mesa/"
+  for p in "${PATCHES[@]}"; do apply_patch_file "$p" -p1 -d "$O/mesa"; done
   echo "$MESA_ID" > "$O/mesa.stamp"
   echo "mesa: $SRC + ${#PATCHES[@]} patch(es) -> $O/mesa"
 fi
@@ -150,13 +175,14 @@ ninja -C "$O/build" -j"${JOBS:-$(sysctl -n hw.ncpu)}" > "$O/build.log" 2>&1 \
   || { grep -E 'error:|FAILED' "$O/build.log" | head -40 >&2; exit 1; }
 LIB=$O/build/src/freedreno/vulkan/libvulkan_freedreno.dylib
 TURNIP=$O/libvulkan_freedreno.dylib
-if stale "$TURNIP" "$LIB"; then
+if stale "$TURNIP" "$LIB" "$0" || [ "$(cat "$O/bind.src" 2>/dev/null)" != "$BIND_ID" ]; then
   cp "$LIB" "$TURNIP.new"
-  python3 "$T/scripts/macho-weak-self-binds.py" "$TURNIP.new"
+  python3 "$BIND" "$TURNIP.new"
   # The weak-bind rewrite voids the linker's signature: XNU rejected the stale page in WindowServer in the VM. Ad hoc again.
   codesign -f -s - "$TURNIP.new" 2> /dev/null
   codesign -v "$TURNIP.new"
   mv "$TURNIP.new" "$TURNIP"
+  printf '%s\n' "$BIND_ID" > "$O/bind.src"
 fi
 
 # 5. The plugin, as the VM's build-metal-plugin-piano.sh makes it: its plugin and patched frontend over the prebuilt bridge, then this
@@ -165,31 +191,27 @@ fi
 #    (ld-1267) lays the linker-made __objc_stubs out in a different order from link to link (2 outcomes in 8 links of the same
 #    objects, -reproducible or not), and without them ten links in a row were byte for byte the same. The calls are the classic
 #    objc_msgSend ones.
-U=$T/drivers/AdrenoMetal
-BRIDGE=$K/out/metal/bridge/libnative_metal_bridge.a
-[ -f "$BRIDGE" ] || { echo "no bridge at $BRIDGE" >&2; exit 1; }
-[ "$(sha "$BRIDGE")" = "$BRIDGE_PIN" ] || echo "note: $BRIDGE is not the bridge this was checked with (sha256 $(sha "$BRIDGE"))"
 FRONTEND_PATCHES=()
 for p in "$P"/frontend/*.patch; do [ -f "$p" ] && FRONTEND_PATCHES+=("$p"); done
 CXX=(xcrun clang++ -target arm64e-apple-macos14.0 -isysroot "$SDK" -fobjc-arc -O2 -std=c++17 -Wno-deprecated-declarations -c
-     -x objective-c++ -I "$U" -I "$P/frontend")
+     -x objective-c++ -I "$U" -I "$P/frontend" "-ffile-prefix-map=$O/plugin=." "-ffile-prefix-map=$P=." "-ffile-prefix-map=$U=.")
 if [ ${#FRONTEND_PATCHES[@]} -gt 0 ] || [ -f "$P/abort_reporter.mm" ]; then CXX+=(-fno-objc-msgsend-selector-stubs); fi
 # A change of the compile flags recompiles both objects.
-printf '%s\n' "${CXX[@]}" > "$O/plugin/flags.new"
+printf '%s\n' "$FRONTEND_ID" "${CXX[@]}" > "$O/plugin/flags.new"
 if ! cmp -s "$O/plugin/flags.new" "$O/plugin/flags"; then rm -f "$O/plugin/plugin.o" "$O/plugin/frontend.o" "$O/plugin/reporter.o"; mv "$O/plugin/flags.new" "$O/plugin/flags"
 else rm -f "$O/plugin/flags.new"; fi
-# The plugin's source: the k27 tree's overlay as it is, or, with tooling/metal/turnip-a830/plugin/*.patch (in order; plugin 0012: a
+# The repo-owned plugin source, or, with tooling/metal/turnip-a830/plugin/*.patch (in order; plugin 0012: a
 # client with no writable cache directory opens without the disk cache), a patched copy at out/turnip-a830/plugin/plugin.mm. The
 # effective source's hash is kept (plugin/plugin.src): a change of it, also back to the unpatched overlay, recompiles plugin.o.
-PLUGIN_SRC=$K/overlay/metal/NativeAdrenoMetalPlugin.mm
+PLUGIN_SRC=$P/plugin/NativeAdrenoMetalPlugin.mm
 PLUGIN_PATCHES=()
 for p in "$P"/plugin/*.patch; do [ -f "$p" ] && PLUGIN_PATCHES+=("$p"); done
 if [ ${#PLUGIN_PATCHES[@]} -gt 0 ]; then
   cp "$PLUGIN_SRC" "$O/plugin/plugin.mm.new"
   for p in "${PLUGIN_PATCHES[@]}"; do
-    patch -s "$O/plugin/plugin.mm.new" < "$p" || { echo "plugin patch $p does not apply" >&2; exit 1; }
+    apply_patch_file "$p" "$O/plugin/plugin.mm.new"
   done
-  put "$O/plugin/plugin.mm.new" "$O/plugin/plugin.mm"; rm -f "$O/plugin/plugin.mm.new" "$O/plugin/plugin.mm.new.orig"
+  put "$O/plugin/plugin.mm.new" "$O/plugin/plugin.mm"; rm -f "$O/plugin/plugin.mm.new"
   PLUGIN_SRC=$O/plugin/plugin.mm
 else
   rm -f "$O/plugin/plugin.mm"
@@ -200,12 +222,12 @@ else rm -f "$O/plugin/plugin.src.new"; fi
 if stale "$O/plugin/plugin.o" "$PLUGIN_SRC" "$U/NativeBridgeMetalFrontend.h"; then
   "${CXX[@]}" "$PLUGIN_SRC" -o "$O/plugin/plugin.o"
 fi
-if [ ${#PLUGIN_PATCHES[@]} -gt 0 ]; then echo "plugin: $K/overlay/metal/NativeAdrenoMetalPlugin.mm + ${#PLUGIN_PATCHES[@]} patch(es) -> $PLUGIN_SRC"; fi
-python3 "$K/scripts/piano-frontend-patch.py" "$U/NativeBridgeMetalFrontend.mm" "$O/plugin/frontend.mm.new" 2> "$O/plugin/frontend-patch.log"
+if [ ${#PLUGIN_PATCHES[@]} -gt 0 ]; then echo "plugin: $P/plugin/NativeAdrenoMetalPlugin.mm + ${#PLUGIN_PATCHES[@]} patch(es) -> $PLUGIN_SRC"; fi
+python3 "$P/frontend/piano-frontend-patch.py" "$U/NativeBridgeMetalFrontend.mm" "$O/plugin/frontend.mm.new" 2> "$O/plugin/frontend-patch.log"
 for p in ${FRONTEND_PATCHES[@]+"${FRONTEND_PATCHES[@]}"}; do
-  patch -s "$O/plugin/frontend.mm.new" < "$p" || { echo "frontend patch $p does not apply" >&2; exit 1; }
+  apply_patch_file "$p" "$O/plugin/frontend.mm.new"
 done
-put "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm"; rm -f "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm.new.orig"
+put "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm"; rm -f "$O/plugin/frontend.mm.new"
 if stale "$O/plugin/frontend.o" "$O/plugin/frontend.mm" "$U/NativeBridgeMetalFrontend.h" "$U/bridge/NativeMetalObjects.h" "$P/frontend/SurfaceResidency.h" "$P/frontend/AirSignature.h"; then
   "${CXX[@]}" "$O/plugin/frontend.mm" -o "$O/plugin/frontend.o"
 fi
@@ -219,27 +241,26 @@ else
   rm -f "$O/plugin/reporter.o"
 fi
 EXE=$O/plugin/NativeAdrenoMetal
-# ld 27106.1 does not link this reproducibly (two links of the same objects differ in __objc_stubs, 2026-11-11). When both objects
-# are byte for byte the VM's and the bridge is the pinned one, the VM's linked executable is taken: the plugin then is exactly the
-# one WindowServer ran in the VM (its CDHash already in the VM-era trust cache). PIANO_A830_RELINK=1 links anyway.
-VMP=$K/out/metal/plugin
-if [ "${PIANO_A830_RELINK:-0}" != 1 ] && [ ${#EXTRA_OBJECTS[@]} = 0 ] && cmp -s "$O/plugin/plugin.o" "$VMP/plugin.o" &&
-   cmp -s "$O/plugin/frontend.o" "$VMP/frontend.o" &&
-   [ "$(sha "$BRIDGE")" = "$BRIDGE_PIN" ] && [ -f "$VMP/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal" ]; then
-  put "$VMP/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal" "$EXE"
-  PLUGIN_FROM="the VM's linked executable (plugin.o, frontend.o and the bridge byte-identical to its inputs)"
-elif stale "$EXE" "$O/plugin/plugin.o" "$O/plugin/frontend.o" "$BRIDGE" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} ||
+if stale "$EXE" "$0" "$O/plugin/plugin.o" "$O/plugin/frontend.o" "$BRIDGE" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} ||
+     [ "$(cat "$O/plugin/bridge.src" 2>/dev/null)" != "$BRIDGE_ID" ] ||
      [ "${PIANO_A830_RELINK:-0}" = 1 ]; then
-  xcrun ld -arch arm64e -platform_version macos 14.0 27.2 -syslibroot "$SDK" -F "$K/overlay/metal/frameworks" \
-    -bundle -dead_strip -o "$EXE" "$O/plugin/plugin.o" "$O/plugin/frontend.o" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} "$BRIDGE" \
+  # Strip the bridge archive's debug map, which records compiler-host source and archive paths.
+  # Keep the last linked product intact until the new link succeeds.
+  rm -f "$EXE.new"
+  xcrun ld -arch arm64e -platform_version macos 14.0 27.2 -syslibroot "$SDK" -F "$D/package/NativeSoftMetal/frameworks" \
+    -bundle -dead_strip -S -o "$EXE.new" "$O/plugin/plugin.o" "$O/plugin/frontend.o" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} "$BRIDGE" \
     -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework IOGPU \
     -lobjc -lc++ -lSystem -liconv 2>&1 | { grep -v "was built for newer" || true; }
-  PLUGIN_FROM="linked here"
-else
-  PLUGIN_FROM="linked here earlier"
+  mv "$EXE.new" "$EXE"
 fi
+printf '%s\n' "$BRIDGE_ID" > "$O/plugin/bridge.src"
 
-# 6. The bundle: what the VM's had (Contents/Info.plist, MacOS/NativeAdrenoMetal, MacOS/libvulkan_freedreno.dylib).
+# 6. Check the linked inputs before updating the deliverable. Rust file!() strings also need source path remapping at compile time.
+if ! python3 "$D/tooling/metal/check-bundle-paths.py" "$EXE" "$TURNIP" --checkout "$D" --checkout "$SRC" --checkout "$U" --checkout "$O"; then
+  echo "Metal bundle path check failed. For bridge source paths, set PIANO_METAL_BRIDGE to an archive built with Rust path remapping." >&2
+  exit 1
+fi
+# 7. The bundle: what the VM's had (Contents/Info.plist, MacOS/NativeAdrenoMetal, MacOS/libvulkan_freedreno.dylib).
 B=$O/NativeAdrenoMetal.bundle/Contents
 mkdir -p "$B/MacOS"
 put "$EXE" "$B/MacOS/NativeAdrenoMetal"
@@ -257,17 +278,8 @@ except FileNotFoundError:
 if not same:
     open(sys.argv[1], 'wb').write(data)
 EOF
-if cmp -s "$VMP/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal" "$B/MacOS/NativeAdrenoMetal"; then
-  echo "plugin: byte-identical to the VM's: $PLUGIN_FROM"
-else
-  echo "plugin: not the VM's binary ($PLUGIN_FROM)"
-fi
 for f in NativeAdrenoMetal libvulkan_freedreno.dylib; do
   echo "$f: $(codesign -dv --verbose=4 "$B/MacOS/$f" 2>&1 | sed -n 's/^CDHash=//p' | head -1) $(lipo -archs "$B/MacOS/$f") $(stat -f %z "$B/MacOS/$f") bytes"
 done
 grep -h 'frontend edit skipped' "$O/plugin/frontend-patch.log" || true
-# 7. The bundle must not depend on where this checkout is: its CDHashes go into the installed trust cache and its files into the
-#    system layer (docs/data-store.md section 9), so main and every worktree have to build the same bytes. A path of this checkout, a
-#    worktree's, or a source path that climbs out of out/turnip-a830 (the copied build directory of step 4) stops the build here.
-python3 "$D/tooling/metal/check-bundle-paths.py" "$O/NativeAdrenoMetal.bundle" --checkout "$D" || exit 1
 echo "$O/NativeAdrenoMetal.bundle (Turnip on $(basename "$(dirname "$ABI")")/NativeAdrenoABI.h v2)"

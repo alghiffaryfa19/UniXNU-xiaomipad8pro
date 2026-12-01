@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Check the byte-for-byte copy of a host policy header added by a kernel patch (and changed by later ones, applied in order)."""
 import argparse
 import subprocess

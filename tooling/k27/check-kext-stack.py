@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The deepest stack a native kext's own code can take from a thread's entry, before the kernel's frames (a static bound).
 
     check-kext-stack.py OBJECT.o ENTRY [--indirect NAME,...] [--max BYTES]

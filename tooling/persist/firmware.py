@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The run-time firmware files of the native kexts (package/include/PianoFirmware.h, docs/kc-space.md): the pins a kernel collection's
 kexts carry, the staged copies in the ignored out/firmware/, the ESP's EFI/UniXNU/firmware/ and a RAM image's addon.
 

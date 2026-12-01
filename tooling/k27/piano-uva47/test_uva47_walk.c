@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of k27 0075's tables: a model of the pmap's table builder (pmap_create_options_internal's root and 0010 shim,
 // pmap_ttne, pmap_expand, pmap_enter's leaf, pmap_nest's twig copy, pmap_insert_commpage's L1 copy, pmap_unmap_commpage and
 // pmap_deallocate_all_leaf_tts) driven by pmap_uva47_policy.h, checked against an independent ARMv8-A stage-1 walker written from

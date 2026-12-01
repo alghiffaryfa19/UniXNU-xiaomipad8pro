@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // vaprobe: what V8's sandbox meets on this kernel's user address space (read-only for the system: it maps, touches and unmaps
 // its own memory only). Known positive: a real 16 KiB macOS (128 TiB, ok, 200/200, all checks ok); known negative: k27 0010's
 // 39-bit user space (y12k / uva47-ctl1: ~512 GiB, FAIL, ~146/200, the 100/127 TiB pages FAIL (KERN_NO_SPACE / KERN_INVALID_ADDRESS)).

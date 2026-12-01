@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * Engine-internal glue shared by pr_irlib.c / pr_encode.c / pr_irx.c / pr_tx.c and the host
  * test harness. Not part of the app-facing API (PrRemoteEngine.h holds exactly SPEC §2).
  */

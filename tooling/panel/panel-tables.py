@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """piano's panel tables (data/panel/*.tbl): check and emit the C header PianoDpu builds from.
 
 The source revision, input files and format are in data/panel/README.md. The tables are committed

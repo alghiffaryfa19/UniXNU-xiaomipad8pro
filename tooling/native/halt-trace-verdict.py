@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Name the waiter of a halt or restart from a boot log with k27 0068's `piano-halt: ...` markers (piano-halt-trace=1)
 and k27 0069's `piano-psci-halt: ...` lines (the PSCI reset/power-off of PE_halt_restart).
 

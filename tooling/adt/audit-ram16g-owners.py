@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Offline receipts for the RAM16G slabs (322 in recorder format 1, 472 in format 2). Never authorizes release.
 
 Inputs are read-efi-map-audit.py's complete text and retained owner console text.

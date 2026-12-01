@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path

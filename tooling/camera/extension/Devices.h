@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
 #define PIANO_PATTERN_ID @"6A1F2A8E-4C2B-4E8F-9B57-50494E4F0001"

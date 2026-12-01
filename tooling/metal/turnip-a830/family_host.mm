@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The GPU families and capability answers browsers read, from the staged plugin itself (gpu/family1,
 // private analysis 20261124-browser-gpu §9): ANGLE's Metal display (Chrome's WebGL/GL), Dawn's Metal adapter (Chrome's WebGPU and
 // Graphite) and WebKit's WebGPU decide on these answers before they draw anything.

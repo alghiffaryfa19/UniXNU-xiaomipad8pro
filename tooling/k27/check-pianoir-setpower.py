@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 Leo Zhang. All rights reserved.
 """Audit PianoIR's setPowerState in the built kext object or a KC: every touch of the GCC map must be gGcc-guarded.
 

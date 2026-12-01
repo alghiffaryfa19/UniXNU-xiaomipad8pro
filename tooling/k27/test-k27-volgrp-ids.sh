@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of k27 0083's decisions (tooling/k27/volgrp-ids/k27_volgrp_ids.h: the file id a paired boot volume reports, its
 # inverse, where a by-id lookup goes, the d_ino rewrite), with and without the sanitizers, and the check that patches/k27/0083
 # adds that header byte for byte as bsd/vfs/k27_volgrp_ids.h. The kernel side: tooling/k27/test-k27-volgrp-ids.py <xnu>.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Name the addresses in a boot log's `pc-sample:` and `sample:` lines (the k27 kernel's bring-up profilers, osfmk/kern/exception.c:
 pc-sample=S [pc-sample-hz=N] and sample-name=NAME[,NAME] [sample-period=S]).
 

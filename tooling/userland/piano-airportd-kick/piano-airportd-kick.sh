@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Normal launchd/IOKit discovery gets the first opportunity to adopt the
 # interface. Start a missing daemon or restart one that failed to adopt it.
 # The CoreWLAN job starts only after the current PID has read the driver.

@@ -1,6 +1,6 @@
 /* PianoMonitorApp.swift - the menu-bar monitor: label, popover with sparklines, launch at login.
  *
- * SPDX-License-Identifier: BSD-2-Clause-Patent
+ * SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026, Leo Zhang. All rights reserved.
  *
  * The data side is MonitorCore.swift (the same parsers and sources as piano-top). The app is

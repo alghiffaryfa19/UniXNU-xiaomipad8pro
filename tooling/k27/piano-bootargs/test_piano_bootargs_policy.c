@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of k27 0066's string handling (piano_bootargs_policy.h): the property a selector names, the merge of the line and
 // the ADT's tail, and kern.bootargs' clip. tooling/k27/test-piano-bootargs.sh builds and runs it.
 #include <stdio.h>

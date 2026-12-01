@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * irlib.bin reader (tooling/ir/SPEC.md §1): whole file into memory, bounds-checked header /
  * string / record / blob parsing. Lookup trusts the converter's record order (cats ascending,
  * zh brands before ascii brands, per §1) — no re-sorting. The STB display (brand = city,

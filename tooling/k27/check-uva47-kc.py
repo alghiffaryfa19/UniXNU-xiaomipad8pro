@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """check-uva47-kc.py KERNEL [--baseline]: k27 0075 "user VA 47-bit" in a built k27 kernel (Mach-O, unstripped), no KC needed.
 
 Reads the kernel's own symbol table and data (no external tools):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Coalesce weak definitions across a native kext's objects, as a static link with ld would, before the k27 KC links them.
 
     coalesce-weak.py IN/objects.json OUT_DIR [--report]

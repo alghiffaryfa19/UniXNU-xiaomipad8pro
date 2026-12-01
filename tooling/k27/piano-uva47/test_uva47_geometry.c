@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of k27 0075's geometry decisions (pmap_uva47_policy.h): the 47-bit user attribute (root level 0, the T0SZ_HW 17 mask,
 // a 2048-byte root that the root allocator rounds to a page), the table indices of the addresses the user space depends on, the
 // width and the map end, the kernel's attribute left native, and piano-uva47=0 giving 0010's 39-bit attribute, shim and map end.

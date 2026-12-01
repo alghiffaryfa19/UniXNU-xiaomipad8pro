@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # piano-keyboard-type: the tablet's own HID keyboards known to loginwindow, so it never takes the keyboard cover for an unknown
 # keyboard and opens Keyboard Setup Assistant (2026-11-21: a Data store without this file, a RAM image's or a reinstall from the

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano-torch: the rear torch from the tablet's macOS (docs/drivers/torch.md section 5). Talks to the PianoTorch kext (kernel boot
 // argument piano-torch=2) through its IORegistry properties; the kext checks the caller is an administrator (run with sudo, or
 // from the root shell of pianousb-shell) and does every hardware check itself (limits, read-back, time limit, temperatures).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The hand-installed job piano-keepawake replaces (host-tested by tests/keepawake_legacy_host.c). On 2026-11-17 the installed
 // tablet got /Library/LaunchDaemons/com.unixnu.piano.keepawake.plist by hand, never in the manifest: /usr/bin/caffeinate -dims,

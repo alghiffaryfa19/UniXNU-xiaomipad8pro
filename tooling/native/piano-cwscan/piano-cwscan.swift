@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano-cwscan: what CoreWLAN (through airportd) sees of the Wi-Fi interface, for the apple80211 milestones
 // (docs/drivers/wifi-menu.md sections 5.8 and 6): the interface names, the power, the mode, and one scan's count and error. Never a
 // network's name or address: counts by band and security only, so its output can go into a log or a report.

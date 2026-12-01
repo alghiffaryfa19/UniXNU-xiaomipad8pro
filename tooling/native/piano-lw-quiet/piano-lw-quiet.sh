@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # piano-lw-quiet (LT-D10, owner 2026-11-25 09:28: keep the password login, fix the login-window CPU loop).
 # At the login window (nobody owns /dev/console) Apple's audiomxd spins in a BTAudioRoutingRequest retry loop (UpdateAudioState ->
 # "No user logged in" -> "audioaccessoryd died" -> again), ~1.3 cores on piano with configd answering its console-user queries; the

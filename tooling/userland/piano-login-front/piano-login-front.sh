@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # piano-login-front: once at login, the Finder brought to the front. On the owner's Data the session could start with
 # AccessibilityUIServer frontmost (an agent without menus), which keeps the menu bar off the screen until another app is activated
 # (seen on the tablet 2026-11-13 01:38: the menu bar's windows offscreen with AccessibilityUIServer frontmost; activating the Finder

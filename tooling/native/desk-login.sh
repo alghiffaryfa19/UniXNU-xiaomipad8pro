@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Log in to the debug account over PianoDwc3's simulated keyboard, or unlock its locked screen. The
 # password goes only to piano-input.py on stdin.
 #

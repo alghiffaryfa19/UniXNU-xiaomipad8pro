@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of k27 0063's piano_guard_policy.h (the boot guard's decisions without hardware): the watchdog's holders, the
 // health decision and its tick schedule, the test argument, the milestone's name as p_comm keeps it, and machdep.piano_boot_guard.
 // tooling/k27/test-piano-guard.sh builds and runs it and checks that the patch carries this header byte for byte.

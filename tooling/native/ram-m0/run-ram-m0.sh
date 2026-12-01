@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Mac side of RAM16G milestone M0 (private/host-checks/20261125-ram16g/ANALYSIS.md): read-only memory snapshots of the INSTALLED boot over
 # the maintenance ssh. MAIN SESSION ONLY, on the Mac with the tablet USB. Takes /tmp/piano-tablet.lock (refuses when held) unless
 # LOCK_HELD=1. Nothing is uploaded: ram-m0-tab.sh goes over ssh on stdin (bash -s), as the ssh user (no root needed).

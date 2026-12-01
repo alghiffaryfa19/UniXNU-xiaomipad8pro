@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Add a zero-filled /chosen/piano-extra-ram placeholder to a flattened ADT.
 Patched DarwinBoot fills it with up to 16 little-endian records of 24 bytes
 each (u64 base, u64 size, u32 bank, u32 use). An older FD leaves it zeroed.

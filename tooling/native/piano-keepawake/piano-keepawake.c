@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // piano-keepawake: the tablet stays out of idle sleep while it is worked on over the USB debug link, and only then
 // (docs/userland.md section 6a; the rule is KeepAwakePolicy.h's). A root LaunchDaemon (com.unixnu.piano-keepawake: RunAtLoad,

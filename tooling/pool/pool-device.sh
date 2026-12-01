@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # pool-device.sh: the tablet side of T-20. The 27.3 System volume (the OS window, 84581E99...) and the SystemOS volume (07AD53B3...)
 # copied into two new role-less APFS volumes of the owner's Data container, so that `/`, its SystemOS union and Data share one
 # container's free space. Runs as root on the running system (rsudo), the old entry booted, from a work folder the host filled

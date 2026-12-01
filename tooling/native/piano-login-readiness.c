@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Read only UI proof, except prepare focuses the already selected account's
 // secure field. No password value is read or printed. AX denial fails closed.

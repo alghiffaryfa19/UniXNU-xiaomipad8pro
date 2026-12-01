@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Diff the per-driver effective-configuration lines of two serial consoles.
 
 The governance proof (private/host-checks/20261201-args-governance/): a boot with the full c17.2 argument

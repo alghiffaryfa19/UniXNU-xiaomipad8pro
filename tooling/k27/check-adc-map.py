@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Check PianoThermal's board thermistor map (package/PianoThermal/AdcChannels.h, printed by its host test with --map) against the
 piano DT (B6, docs/drivers/thermal.md section 12).
 

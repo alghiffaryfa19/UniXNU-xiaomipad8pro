@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The audio test images of docs/drivers/audio.md section 8.8 (PianoAudio levels 5-10), each a RAM image whose addon carries the
 # amplifier preset (PIANO_FW_ADDON=1: the stock fs19xx.fsm build-native-piano-audio.sh staged in out/firmware/PianoAudio/ for the
 # kext's pin; nothing is written to the ESP), with the USB console and piano-reset-after as the backstop. No other DSP client and no

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Run the thumbnail and sensor-table checks against synthetic inputs."""
 from pathlib import Path
 import subprocess

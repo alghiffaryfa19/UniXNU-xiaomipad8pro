@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Initialize the two stock camera apps through their own AVFoundation histories.
 // No AVCaptureSession, device input, or camera acquisition is created here.

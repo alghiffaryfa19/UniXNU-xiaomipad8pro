@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # piano-policy-agent: the userland half of PianoPolicy (docs/policy.md section 4), for the native macOS on piano. Three things the
 # kernel cannot see or do on its own:
 #   1. macOS Low Power Mode lives in userland only: powerd keeps it as the notify name com.apple.system.lowpowermode (state 0/1)

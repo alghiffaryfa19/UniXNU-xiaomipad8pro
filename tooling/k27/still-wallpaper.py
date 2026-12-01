@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The test images' still wallpaper (docs/drivers/gpu-userspace.md, "Allocation limits and the video wallpaper, 2026-11-12"): the files
 tooling/k27/still-wallpaper.sh installs at boot, written here once, the same bytes every time.
 

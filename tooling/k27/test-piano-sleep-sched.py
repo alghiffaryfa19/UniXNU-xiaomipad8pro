@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Apply k27 patch 0088 to scratch copies of its files and check the platform side of macOS's scheduled wakes and dark wake.
 
 The XNU source is read only. It must carry the k27 series through 0086 as the 27.3 line builds it. Checked on the patched source:

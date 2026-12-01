@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The sensors' batched tablet test (docs/drivers/sensors.md §8.1): one RAM image per step S1..S4, built in one go from one kernel
 # collection, run in order in one attended session and stopped at the first failure. Every image has PianoPower level 2 (it starts the
 # DSP; the sensors never do), the USB console and root shell, the buttons, the GPU profile, Data volatile (data-persist=0), and a

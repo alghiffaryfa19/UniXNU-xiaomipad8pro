@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Hand the boot-ON guard to desktop policy once a real console login and
 // published AirPort state are stable. Raw SET19 has no user-origin bit.

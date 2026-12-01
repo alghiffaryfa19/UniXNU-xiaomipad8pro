@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Engine host tests (tooling/ir/SPEC.md §6): builds the engine + the vendored irext
 # decoder + the host test binary, ensures the mini irlib, then runs from the worktree
 # root (the test opens out/ir/irlib-mini.bin by a root-relative path).

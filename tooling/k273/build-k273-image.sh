@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The 27.3 line's kernel collection, ADT and RAM images (docs/k273-line.md): tooling/k27/build-native-image.sh with the 27.3 line's
 # inputs instead of the 27.0.1 line's. Same native kexts (configs/k27-native-kexts.txt, check-native-kexts.py), same k27 kernel
 # (xnu-12377 + 0001-0065) relinked at the 27.3 collection's addresses, Apple's kexts from 27.3's kernelcache.release.mac17j, the

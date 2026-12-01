@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Leo Zhang.
  * Explicit root-only PianoAudio engineering diagnostic, not a HAL recorder.
  * Uses the published mic-delivery1 ABI; never requests or changes TCC access.

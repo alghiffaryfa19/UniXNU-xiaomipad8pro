@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Generate PianoTouch's calibration header from this unit's Ubuntu touchscreen calibration (or the linear-map fallback).
 
     gen-touch-calibration.py --out HEADER [--name kUnit] [--invert-y env|none|0|1] [--none | CALIBRATION.json]

@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # On the tablet, from the seed's boot job (tooling/k27/stage-boot-run.py --file / --boot-run; docs/power.md 1.2): for an unattended
 # native run, print to the kernel console (/dev/console: console_write, so the pstore mailbox and the USB console get it without
 # stderr-log) what the idle CPU load is made of:

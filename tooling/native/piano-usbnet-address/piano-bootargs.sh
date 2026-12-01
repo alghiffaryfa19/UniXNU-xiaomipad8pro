@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Source this to read the merged line, with a fallback for kernels before k27 0076.
 piano_bootargs() {
   local args

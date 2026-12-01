@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # piano's Android/macOS/Ubuntu boot flag from a shell: Android (Magisk module, root) through the SDAM nvmem file, and, once the kext
 # sysctl exists, macOS through `sysctl machdep.piano_bootflag`. The codec is firmware/selector/bootflag.h's v2, byte for byte (the
 # host test compares both over every value and request).

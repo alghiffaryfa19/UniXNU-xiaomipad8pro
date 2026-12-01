@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano-camera-grab: one capture per sensor from PianoCamera's user client (level 5, kernel boot argument piano-camera=5;
 // docs/drivers/camera.md section 4.5), its RAW10 frame through the first software ISP (package/PianoCamera/CameraIsp.h: quads, grey
 // world, a digital gain, sRGB) to a PPM, its numbers and a thumbnail as lines on stdout. An administrator only (the kext checks).

@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host tests of the Android piano-boot wrapper: the friendly-name mapping to bootflag.sh over the nvmem fixture (root path via
 # a mock id), the su re-exec (mock su: quoting, env forwarding, exit-code pass-through), the no-su hint, a missing bootflag.sh,
 # pass-through (--dry-run, the refused reserved once-windows, an unknown request) and the byte-identical copy rule against

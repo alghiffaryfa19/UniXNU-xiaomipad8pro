@@ -1,5 +1,5 @@
 /*
- * SPDX-License-Identifier: BSD-2-Clause-Patent
+ * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * k27 0066's string handling (UniXNU-piano tooling/k27/piano-bootargs/piano_bootargs_policy.h, host-tested by
  * tooling/k27/test-piano-bootargs.sh; the patch adds this file byte for byte as pexpert/arm/piano_bootargs_policy.h).

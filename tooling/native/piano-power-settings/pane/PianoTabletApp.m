@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // PianoTabletSettings.app: the same view as the preference pane (PianoSettingsController) in a window, for a System Settings that does not
 // host legacy panes. `PianoTabletSettings --check` prints the daemon's answer and exits (no window).

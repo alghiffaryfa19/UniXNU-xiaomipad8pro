@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # Builds PianoTablet.prefPane and PianoTabletSettings.app (the fallback) into DIR, ad hoc signed, and prints each Mach-O's CDHash (the value
 # for the boot trust cache; configs/userland.toml builds the same files through tooling/userland/stage.py, which computes it).

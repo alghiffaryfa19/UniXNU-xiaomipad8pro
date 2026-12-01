@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host tests of k27 0075 "user VA 47-bit" (tooling/k27/piano-uva47):
 #   test-uva47-geometry  the policy's attribute, indices, width, map end and piano-uva47=0 control (pmap_uva47_policy.h);
 #   test-uva47-walk      a model of the pmap's table builder against an independent ARMv8 4 KiB walker at T0SZ 17;

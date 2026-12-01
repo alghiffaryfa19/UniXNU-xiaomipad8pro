@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # pool-capture.sh: T-20 v2's tablet session T1: the root image's OS and SystemOS
 # windows captured while nothing mounts them, the source of the System and SystemOS copies. Run from the Mac the tablet's USB is on,
 # attached (Local Network privacy), with the installed system running (or the tablet in ABL fastboot). Writes NOTHING on the tablet.

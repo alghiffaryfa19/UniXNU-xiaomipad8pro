@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # A mock tablet for tooling/pool's host tests: DIR/bin/{diskutil,mount,umount,chflags,id,sw_vers,df} as pool-device.sh and
 # pool-install.sh call them. State in $MOCKD: a fixture Data volume in container disk3; the old windows' volumes, OS
 # 84581E99... on disk4 and SystemOS 07AD53B3... on disk5 (their raw bytes: $MOCKD/raw-disk4, raw-disk5); a created volume NAME in

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host test of the pane's model (PaneModel.h): every group's options map to the daemon values both ways, every reply maps to the radios, an
 // unreachable daemon is the status line and nothing selected.

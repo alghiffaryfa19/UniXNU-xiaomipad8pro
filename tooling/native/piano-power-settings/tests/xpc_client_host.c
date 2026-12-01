@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test client of piano-power-settings' Mach service: xpc_client_host SERVICE OP [KEY VALUE]; prints the reply as lines.
 #include "../PowerSettingsClient.h"
 #include <stdlib.h>

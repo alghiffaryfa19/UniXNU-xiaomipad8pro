@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Which files of a raw APFS container image are stored compressed, without mounting it (read only; `diskutil mount` can hang on
 the build Mac).
 

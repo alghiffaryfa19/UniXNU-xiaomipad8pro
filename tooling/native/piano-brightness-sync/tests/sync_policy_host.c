@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Host tests of SyncPolicy.h:
 //   cc -std=c11 -Wall -Wextra -Werror sync_policy_host.c -o /tmp/sync_policy_host && /tmp/sync_policy_host

@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # Native piano has no AppleKeyStore unlock contract. passd can accept a synchronous
 # payment query before its coordinator exists and never reply. Disable that job

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>

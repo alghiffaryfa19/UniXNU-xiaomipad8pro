@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # Host tests of piano-power-settings (docs/policy.md section 13); nothing outside a temporary directory is written:
 #   1. PowerSettingsModel.h and PowerSettingsPlist.h (power_settings_model_host.c, sanitizers)

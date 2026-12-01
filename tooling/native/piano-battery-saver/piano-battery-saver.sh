@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # piano-battery-saver: on battery, quiet the background work the user does not see; on external power, put it back
 # (owner 2026-11-29). Userland only, stock tools only (notifyutil, pmset, stat, id, dscl, plutil, cmp, install, launchctl,
 # mdutil, pgrep, taskpolicy, logger), configuration through documented tools and the account's own wallpaper store; nothing of

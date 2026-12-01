@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Engine bridge (SPEC §4 "Library"): categories / brands / models / search. The loaded
 // irlib image is read-only after pr_open, so these reads stay on the main thread while
 // sends run on the serial send queue. Brand order is the converter's (zh brands first) —

@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # pool-inventory-check.sh INVENTORY_DIR [ARCHIVE_OS ARCHIVE_SYSTEMOS]: T-20 plan A's preflight over the read-only inventory of the
 # installed system (the inventory-YYYYmmdd-HHMMSS/ folder from INVENTORY-READS.sh). Host only:
 # it reads files, never the tablet. Exit 0 when every refusal gate passes, 1 when one fails, 2 when the folder is not a complete

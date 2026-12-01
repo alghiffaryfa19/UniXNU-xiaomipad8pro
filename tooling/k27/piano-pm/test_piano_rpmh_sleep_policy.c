@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of k27 0086's decisions (piano_rpmh_sleep_policy.h): the owner-registered sleep / wake table and its order in the
 // two sets, every refusal of the gate (the arguments, the island, the layout, the solver, a busy ACTIVE TCS, a set armed by
 // someone else, a full table, a write that does not read back), the flush itself on a model of DRV2's registers, the levels

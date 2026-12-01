@@ -1,7 +1,7 @@
 /* MonitorCore.swift - the PianoMonitor app's data side: the same sources and parsers as
  * tooling/native/piano-top (monitor_parse.h), the 1 Hz sampler and the fixture selftest.
  *
- * SPDX-License-Identifier: BSD-2-Clause-Patent
+ * SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026, Leo Zhang. All rights reserved.
  *
  * Sources (all world-readable, no root):

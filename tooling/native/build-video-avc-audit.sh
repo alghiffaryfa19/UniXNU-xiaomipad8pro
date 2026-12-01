@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host-only CoreMedia audit; never opens a decoder or contacts a device.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)

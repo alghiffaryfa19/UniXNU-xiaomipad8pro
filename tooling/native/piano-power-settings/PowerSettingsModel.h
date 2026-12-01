@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // piano-power-settings' portable part: the three policy settings (cover close on battery, cover close on power, power key short
 // press) and automatic brightness, their plist keys and values, the sysctls PianoPolicy takes the first three through, the rule for

@@ -1,5 +1,5 @@
 /*
- * SPDX-License-Identifier: BSD-2-Clause-Patent
+ * SPDX-License-Identifier: GPL-2.0-or-later
  * Host test of cs_native4k_policy.h (k27 0067): with 1 to 16 participants on real threads, chunk sizes from one block to 4 MiB,
  * buffers smaller than a chunk and signed ranges that end inside a block, the derived 4 KiB table equals the one-thread pass byte
  * for byte, every block is verified exactly once, and every page derived exactly once; a bad block anywhere, or a read error, fails

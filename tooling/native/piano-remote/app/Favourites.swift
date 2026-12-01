@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // 我的遥控器 (SPEC §4 "Favourites"): persisted in UserDefaults as a JSON array of
 // {cat, brandName}. NAMES are stored, not indexes — brand rows are re-resolved by name
 // against the opened library so a rebuilt irlib never pins a stale index.

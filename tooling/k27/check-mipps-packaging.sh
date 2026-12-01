@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # A daily image whose boot arguments carry piano-power-mipps=1 needs both halves of MiPPS: the kext built with the private key file's
 # pin (tooling/k27/build-native-piano-power.sh with PIANO_POWER_MIPPS_KEYS, or PIANO_POWER_MIPPS=require) and the ESP's
 # EFI/UniXNU/firmware/PianoPower/mipps-keys.bin (build-k273-esp.py --firmware-dir out/firmware). Without either the kext logs

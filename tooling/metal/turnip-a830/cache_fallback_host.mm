@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Plugin 0012 on the build Mac, over the hostsim (as plugin_host): the plugin's own device path (NativeAdrenoMetalDevice
 // -initWithAcceleratorPort:, i.e. deviceForPort with its m2v cache-directory probe), not native_bridge_metal_open directly.
 // test-cache-fallback-host.sh runs it once under a sandbox that denies every write in the plugin's five candidates (the user cache and

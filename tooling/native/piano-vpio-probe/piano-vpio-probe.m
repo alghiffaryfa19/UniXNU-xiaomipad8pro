@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // piano-vpio-probe: does macOS's own CPU voice processing (VPIO: AUVoiceIO, kAudioUnitSubType_VoiceProcessingIO, the unit FaceTime,
 // Messages, Safari WebRTC and AVAudioEngine voice-processing apps run) cancel echo and suppress noise on this tablet? It plays a

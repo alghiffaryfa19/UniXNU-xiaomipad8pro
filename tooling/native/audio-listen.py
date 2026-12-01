@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Listen to the tablet through a microphone on the Mac: record, then find test tones (no numpy needed).
 
   audio-listen.py record --seconds N --out FILE.wav [--device "HD Pro Webcam C920"]   16 kHz mono through ffmpeg (avfoundation)

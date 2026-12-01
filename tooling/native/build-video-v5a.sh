@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Ordinary arm64 tool; no private entitlement and no target access.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)

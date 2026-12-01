@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # App host tests (tooling/ir/SPEC.md §6): builds PianoRemote.app against the mini fixture
 # irlib, then asserts the bundle layout, a thin arm64 Mach-O exe, the ad-hoc signature,
 # the IOKit/SwiftUI links, the licence texts, Info.plist, and a headless self-test run of

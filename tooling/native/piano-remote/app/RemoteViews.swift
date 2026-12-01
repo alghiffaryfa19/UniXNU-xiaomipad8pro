@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Navigation + remote layouts (SPEC §4 "RemoteViews"): the simple push flow (categories →
 // brands → models → remote), the irext key layout built from pr_key_count/pr_key_name
 // matched BY zh label string, the flipper command grid, and the "试下一个代码" bar.

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * Piano Remote engine API (tooling/ir/SPEC.md §2). The SwiftUI app imports this through a
  * bridging header; names must match the spec exactly. C-clean: no IOKit types here.
  * Clean-room note: the protocol timing facts of our encoders (pr_encode.c) were reviewed

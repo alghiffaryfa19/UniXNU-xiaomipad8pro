@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The idle-load test images of docs/power.md 1.2 and 6.5 (2026-11-12: P11 of that night's queue, PerfPowerServices and audiomxd
 # spinning a core in every boot, and P9, the governor that followed them to 3532 MHz): RAM images of pm-idle1's profile (the GPU
 # profile, PianoPower's battery lines, the USB console, piano-cpuidle=1 for the per-CPU idle residency lines) at the idle login

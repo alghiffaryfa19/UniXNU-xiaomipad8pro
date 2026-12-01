@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # piano-data-concurrent (configs/userland.toml; docs/data-store.md "Concurrent mode at boot"): switches the direct Data store to concurrent
 # admission ONCE per boot, after the mount, the path qualified on the tablet (dab-r2/dab-w1, the power cut m5dur-m4cc-cut4/verify4: serial
 # at mount with data-store-concurrent=2, then machdep.piano_data_concurrent=1 at run time). The boot line keeps data-store-concurrent=2.

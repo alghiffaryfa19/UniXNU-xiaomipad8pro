@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Extract, check and emit piano's SM8750 DisplayPort PHY data.
 
 The source revision, input files and table format are in data/dp/README.md.

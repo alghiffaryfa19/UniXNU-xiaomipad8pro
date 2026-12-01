@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 #import "Replay.h"
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>

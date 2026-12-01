@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 Leo Zhang.
 """Read the percentage property from a saved AppleSmartBattery registry dump."""
 import argparse

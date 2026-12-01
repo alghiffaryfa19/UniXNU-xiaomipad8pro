@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host build/self-test only. No target access; no private entitlement.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)

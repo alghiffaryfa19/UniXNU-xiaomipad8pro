@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera.app: the host of PianoCamera's camera extension (docs/drivers/camera.md section 4.5.2). No window; its commands print
 // to stdout (as root over the USB root shell, from piano-camera-sysext's boot job, or by the logged-in user):
 //   /Applications/PianoCamera.app/Contents/MacOS/PianoCamera activate [SECONDS]    submit the activation request; wait for its

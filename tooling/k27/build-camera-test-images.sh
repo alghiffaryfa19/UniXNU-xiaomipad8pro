@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The test images of docs/drivers/camera.md section 8.1 (PianoCamera, B11): c1 the read-only survey, c1x the survey without the
 # clock controllers (only if c1 hangs), c1b c1's re-test (level 2 stopped after its checks: GCC's camera branches enabled and
 # CAMCC's domains voted, so the step-202 survey reads both clock controllers, then all as found; c1 found them unreadable),

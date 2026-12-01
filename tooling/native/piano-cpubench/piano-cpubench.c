@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano-cpubench: a fixed-work CPU micro-benchmark for the native macOS on piano (the perf lane, 2026-11-22). Each test does a fixed
 // amount of work and prints its wall time, so the same binary on the same boot compares two CPU policies
 // (machdep.piano_cpufreq_perf 0 / 1) or two machines. No device access, no privileges, no network.

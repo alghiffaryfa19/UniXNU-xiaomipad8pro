@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Build PianoRemote.app (tooling/ir/SPEC.md §5): engine C + the vendored irext decoder
 # compiled with clang (device mode: no PR_HOST_TX, links IOKit), the SwiftUI app compiled
 # with swiftc through the bridging header, the bundle assembled and ad-hoc signed.

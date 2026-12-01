@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of k27 0069's decisions (piano_halt_policy.h): which PSCI call PE_halt_restart makes for each PEHaltRestart type, and
 // the restart word that keeps the boot guard from writing the restart reason once a restart has begun, single-threaded through
 // every order of the steps and with two threads racing (the guard's health decision and PianoDwc3's "reset fastboot").

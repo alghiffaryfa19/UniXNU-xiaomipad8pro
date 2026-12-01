@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Host-only actual CoreMedia demux/format and bounded AVC/HEVC admission audit.
 // Reads compressed samples; never creates a VT decoder or contacts the tablet.

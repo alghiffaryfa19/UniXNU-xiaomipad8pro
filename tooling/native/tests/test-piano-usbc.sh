@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of tooling/native/piano-usbc against a fake sysctl: every arm writes the dead-man timer first and renews last, names only
 # switches the arbiter knows (package/include/PianoUsbcArbiter.h switchName) with values in their ranges, and every arm that enables a
 # function carries a timer.

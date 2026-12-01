@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The staged plugin itself on the build Mac, over the host copy of Adreno830's kernel stack (tooling/metal/check-turnip-a830-host.py
 // inserts its IOKit shim): the bundle's executable (NativeAdrenoMetal: the VM's plugin, frontend and metal2vulkan bridge) is
 // dlopen'ed, its frontend opens a Metal device on the bundle's Turnip (TU_DARWIN_SERVICE=AGXAccelerator, as the plugin sets it), and

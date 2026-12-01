@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Check the governed boot-argument defaults: every removed token's compiled default equals its installed value.
 
 Args governance (private/host-checks/20261201-args-governance/, owner 2026-12-01): a boot argument that was

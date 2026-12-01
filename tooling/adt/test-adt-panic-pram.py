@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The panic region audit (PANIC-LOG.md, 2026-11-30-combined16: the /pram change).
 
 XNU's check_for_panic_log (pexpert/arm/pe_init.c:129-186) takes /pram reg (two u64s: physical address, size) with

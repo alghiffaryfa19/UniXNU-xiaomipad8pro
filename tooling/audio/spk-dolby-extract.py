@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """MIPLAY's private file for PianoAudio (package/PianoAudio/AudioSpkProt.h, docs/drivers/audio.md section 12.1), made on the owner's
 Mac from the owner's own copies. Its contents, the map below and anything this tool reads are never committed, printed or put in a
 published image; the tool prints counts and sizes only.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The view of the "Cover & Power Button" settings, shared by the preference pane (PianoTabletPane.m) and the fallback app
 // (PianoTabletApp.m) so that both are the same code. Every change is a "set" request to piano-power-settings; nothing here writes

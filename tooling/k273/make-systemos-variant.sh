@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # A modified copy of the 27.3 line's SystemOS window (tooling/k273/make-systemos.sh's output): a Metal plugin bundle added under
 # /System/Library/Extensions, the one plugin directory WebKit's GPU process may map executable (GPUProcess.sb; ANALYSIS.md section 10 of
 # private/host-checks/20261124-browser-gpu). The copy keeps the pinned window's volume UUID, so the ADT's owner-systemos-uuid and every

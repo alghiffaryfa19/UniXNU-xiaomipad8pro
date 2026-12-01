@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The 27.3 line's root image for linux_data (docs/k273-line.md), and the seed and trust cache its RAM images take:
 #
 #   OUT/root.img                 SHNGROOT manifest (tooling/native/make-root-manifest.py, as linux_rootfs's) at byte 0, then the

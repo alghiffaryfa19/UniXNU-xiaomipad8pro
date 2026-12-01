@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Build package/SoftwareAES (UniXNU's software IOAESAccelerator, for AppleImage4's finalization: package/SoftwareAES/UPSTREAM) as a k27
 # native kext: objects in out/native-kexts/SoftwareAES for tooling/k27/kext/SoftwareAES.json.
 set -euo pipefail

@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of tooling/pool/pool-device.sh against a mock tablet (tooling/pool/mock-tablet.sh: no root, no disk, no tablet), both
 # volumes (os, systemos): the real aa and pool-manifest on two small made-up trees. Every refusal of preflight, the idempotent steps,
 # a tampered copy refused by verify, the fstab block added once and given back byte for byte, undo refused while / runs on a copy and

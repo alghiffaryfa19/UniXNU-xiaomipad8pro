@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * irext glue (tooling/ir/SPEC.md §2): one remote open at a time — ir_binary_open →
  * ir_decode → ir_close per send, serialised with a pthread mutex. The vendored decoder is
  * built WITHOUT BOARD_PC, so it uses our blob pointer directly (no copy) — the loaded

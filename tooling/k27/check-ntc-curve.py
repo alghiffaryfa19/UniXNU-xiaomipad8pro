@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Compare PianoThermal's board thermistor curve (package/PianoThermal/Ntc.h: Steinhart-Hart from the part's R25, B25/50 and
 B25/85) with the vendor resistance-temperature data Linux tabulates for the same part (adcmap7_100k, "NTCG104EF104", in
 drivers/iio/adc/qcom-vadc-common.c of a Linux tree). The table is read from that tree at run time; nothing of it is kept.

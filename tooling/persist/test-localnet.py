@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """Host test for the Local Network preflight (localnet.py) and its use in maint-session.py (LT-D6, 2026-11-25).
 Mocks: the route/arp/nc commands and the socket; maint-session.py runs in-process with a nonexistent step, so a preflight that did

@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host check of plugin 0012 (tooling/metal/turnip-a830/plugin/0012-plugin-open-without-disk-cache.patch), on the build Mac over the
 # hostsim, through the plugin's own deviceForPort (cache_fallback_host.mm):
 #   tooling/metal/turnip-a830/test-cache-fallback-host.sh BUNDLE SHIM [BASELINE_BUNDLE]

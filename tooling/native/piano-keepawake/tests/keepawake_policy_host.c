@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host tests of KeepAwakePolicy.h (run by run-keepawake-host.sh):
 //   cc -std=c11 -Wall -Wextra -Werror keepawake_policy_host.c -o /tmp/keepawake_policy_host && /tmp/keepawake_policy_host

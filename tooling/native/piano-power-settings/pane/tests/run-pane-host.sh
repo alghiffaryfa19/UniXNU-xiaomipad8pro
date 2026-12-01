@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # Host tests of the settings pane and the fallback app: the model, the view against a stand-in transport, the bundles (build, plist, symbols,
 # principal class), the app's --check against a live daemon of this user (a launchd job with its own Mach service name).

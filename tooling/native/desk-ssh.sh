@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # ssh into the tablet over the USB network (piano-usb-net=1: the desk-dev image, tooling/k27/desk-dev.sh; docs/drivers/usb-device-debug.md
 # section 14.8), on the Mac. No root needed.
 #

@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Can this Mac build the piano images? Read only: it runs version queries and looks for files, it installs and changes nothing.
 #
 #   tooling/repro/check-host.sh          one line per requirement (ok / WARN / FAIL / GAP), exit 1 when any FAIL

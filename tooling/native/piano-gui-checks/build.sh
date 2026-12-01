@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 exec xcrun clang++ -std=c++17 -arch arm64 -fobjc-arc -mmacosx-version-min=14.0 -Wall -Wextra -Werror \

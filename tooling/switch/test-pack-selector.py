@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Host tests of pack-selector.py: synthetic v4 boot images with an AVB footer built here, every refusal, the undo check, the
 layout, check-signed; then, read only, the real stock android-set boot.img + macos-set-v5 kernel when both exist on this host.
   test-pack-selector.py SELECTOR_BIN [--real ANDROID_BOOT UEFI_BOOT]"""

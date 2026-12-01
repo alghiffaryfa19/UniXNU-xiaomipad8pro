@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host test of PianoSettingsController's view (the pane's and the app's): the radios of a reply, a click as a "set" request with the right key
 // and value (through a stand-in transport: no daemon, no sysctl), an error reply disabling everything and showing the reason.

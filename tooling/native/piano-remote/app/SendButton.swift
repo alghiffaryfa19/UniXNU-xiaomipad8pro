@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Shared send pipeline (SPEC §4 "SendButton"): every engine send runs on ONE serial
 // background queue; the result is delivered back on the main actor. While a send is in
 // flight the panel is disabled (`busy`), and failures alert with the engine's zh reason.

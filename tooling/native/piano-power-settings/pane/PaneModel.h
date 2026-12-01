@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The settings pane's portable part: the four radio groups (their texts, in display order, and the daemon values they stand for), the
 // mapping from the daemon's values to the selected radio, and the status text. Plain C so tests/pane_model_host.c checks it without AppKit.

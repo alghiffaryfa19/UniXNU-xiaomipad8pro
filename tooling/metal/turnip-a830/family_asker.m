@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // family_host's stand-in for a browser's GPU image: the plugin answers supportsFamily: by the image the call comes from (frontend
 // 0011), so family_host asks through this library built under the name of that image (libGLESv2.dylib: ANGLE's) and under a
 // neutral name (libFamilyOther.dylib) for the control. The call below is this image's own code, as ANGLE's is in its image; it must

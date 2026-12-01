@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # pool-capture-check.sh WINDOWS_DIR: the host gates of a T-20 v2 capture (PLAN-v2.md step 2; maint-session.py window-capture wrote
 # WINDOWS_DIR/CAPTURE.json, os.img, systemos.img). No root, nothing written but WINDOWS_DIR/CHECK.txt; the images are attached read-only
 # and never mounted. Per window: the file's size = CAPTURE.json's; its sha256 read without the page cache = CAPTURE.json's (= the

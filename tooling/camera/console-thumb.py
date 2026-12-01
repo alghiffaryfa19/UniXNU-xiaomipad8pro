@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The camera thumbnails piano-camera-grab printed on the tablet's console, as PNG files (no tablet access needed: the console log or
 the mailbox copy has them).
 

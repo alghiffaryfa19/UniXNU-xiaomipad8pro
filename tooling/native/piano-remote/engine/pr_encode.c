@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * Flipper protocol encoders (tooling/ir/SPEC.md §3) — Flipper-firmware wire semantics,
  * clean-room from public protocol docs + the Flipper firmware sources (facts, no code).
  * Output: durations list in microseconds, pulse first, alternating, odd count (trailing

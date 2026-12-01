@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # On the tablet, from the seed's boot job (tooling/k27/stage-boot-run.py --file / --boot-run; the diag image of
 # tooling/k27/build-desktop-images.sh, docs/attended-desktop.md): what the console log cannot say about the desktop session, printed
 # to the kernel console (/dev/console: console_write, so the pstore mailbox and the USB console get it without stderr-log):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """A copy of an already staged Data seed (default the Turnip stage: out/turnip-a830/stage) with a test's additions, nothing else
 changed: no bundle is copied again and the trust cache is copied byte for byte. For test images (docs/power.md 1.2):
 

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* piano-wifi-port: a listener on PianoWifi's 802.1X port (docs/drivers/wifi.md section 13.7), for the tablet itself. It
  * connects to the kernel control com.unixnu.driver.PianoWifi.8021x (root only; piano-wifi=8), asks for the LINK message, and
  * prints every message the kext sends: its type, length, the association's state and generation, and for EAPOL frames which

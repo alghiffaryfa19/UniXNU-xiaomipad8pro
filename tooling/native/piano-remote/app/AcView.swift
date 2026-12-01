@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // AC panel (SPEC §4 "AcView", cat 1 + flag bit0). Every change sends the FULL frame
 // composed from the current state via pr_send_ac with the matching function code
 // (0 power 1 mode 2 temp-up 3 temp-down 4 fan 5 swing — confirmed in pr_irx.c);

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // piano-brightness-sync's decision (host-tested: tests/sync_policy_host.c). CoreBrightness never reads the panel back: its level
 // starts from its BrightnessLevelNits preference and changes only by its own commits, so while PianoBacklight's automatic mode

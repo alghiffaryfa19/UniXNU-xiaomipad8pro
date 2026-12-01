@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Policy and selector-ABI checks only; never call a real preferred-camera writer.
 #define PIANO_CAMERA_DEFAULT_HOST_TEST 1

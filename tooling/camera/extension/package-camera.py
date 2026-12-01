@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Build and verify the native arm64 B-TC camera package. Identity details stay in memory."""
 import argparse
 import hashlib

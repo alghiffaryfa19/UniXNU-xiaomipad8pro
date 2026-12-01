@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of k27 0063's decisions (tooling/k27/piano-guard/piano_guard_policy.h: the watchdog's holders, the boot guard's health
 # decision and tick schedule, piano-boot-guard-test, the milestone's name, machdep.piano_boot_guard), with and without the
 # sanitizers, and the check that patches/k27/0063 adds that header byte for byte as osfmk/arm64/piano_guard_policy.h.

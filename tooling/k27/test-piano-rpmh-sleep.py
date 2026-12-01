@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Apply k27 patch 0086 to scratch copies of its files and check where the DRV2 sleep / wake sets sit in the suspend.
 
 The XNU source is read only. It must carry the k27 series through 0085 as the 27.3 line builds it (0062/0064's piano_pm.c as

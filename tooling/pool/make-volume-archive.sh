@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # One volume's archive for T-20 plan A (tooling/pool/pool-device.sh), made on the Mac from a raw window image: the OS window (the
 # IPSW's System volume container 141-22233-021.dmg 40d8282e..., the root image's OS window) or the SystemOS window (the pinned
 # out/inputs/k273/root/systemos.img a5346509...), or a window pulled from the tablet when the inventory finds it differs. Run as root

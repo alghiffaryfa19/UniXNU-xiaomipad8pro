@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The test images of docs/policy.md section 9 (PianoPolicy: the cover, the power key, the keyboard's display wake, Low Power Mode),
 # in the order of risk, from a KC with the 0062 kernel and PianoKeyboard. Each is a RAM image of the GPU profile with the drivers the
 # policy watches (PianoKeyboard level 2 with piano-keyboard-lid=0, PianoPower's battery as macOS's power source, PianoBacklight level

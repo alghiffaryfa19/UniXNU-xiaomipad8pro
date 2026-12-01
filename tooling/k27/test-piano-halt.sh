@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of k27 0069's decisions (tooling/k27/piano-halt/piano_halt_policy.h: PE_halt_restart's PSCI call per PEHaltRestart
 # type, the restart word that stops the boot guard's restart-reason write once a restart has begun), with and without the
 # sanitizers (thread sanitizer for the race), and the check that patches/k27/0069 adds that header byte for byte as

@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of tooling/pool/pool-inventory-check.sh on made-up inventory folders: a pass, each refusal gate (R1-R4), VOID inventories.
 set -u
 D=$(cd "$(dirname "$0")/../.." && pwd)

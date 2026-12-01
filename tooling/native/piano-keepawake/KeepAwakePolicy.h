@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // piano-keepawake's decision (no I/O; host-tested by tests/keepawake_policy_host.c): which power assertions it holds.
 //

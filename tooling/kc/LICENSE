@@ -1,0 +1,16 @@
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+
+This licence covers this directory's own code: it is free software; you can
+redistribute it and/or modify it under the terms of the GNU General Public
+License as published by the Free Software Foundation; either version 2 of
+the License, or (at your option) any later version. It applies unless a
+file's SPDX header, a subdirectory's licence or an UPSTREAM file says
+otherwise: third-party and vendored parts keep their own copyright holders
+and licences (see NOTICE.md and the root LICENSE).
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
+for more details.

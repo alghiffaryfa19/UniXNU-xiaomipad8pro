@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """List every import of a native kext that the k27 kernel does not define, before the KC link (which stops at the first one).
 
     check-kext-imports.py OBJECTS.json KERNEL.macho [--library-prefix PREFIX ...]

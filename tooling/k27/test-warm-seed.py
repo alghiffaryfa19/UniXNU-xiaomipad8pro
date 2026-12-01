@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Host test of tooling/k27/warm-seed.py's pure parts (no seed, no sudo, no tablet): the member selection (a kept member's every
 parent directory and its AppleDouble entry, nothing else), the pack filter copying entries with their owners, the owner guard, the
 tablet's collector (no single quote: it travels inside sh -c '...'; tar's patterns quoted), and rc.server. The build itself (mount,

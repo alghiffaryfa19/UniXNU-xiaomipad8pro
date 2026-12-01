@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Check PianoThermal's uplow interrupt table (package/PianoThermal/TsensIrq.h, printed by tests/uplow_host --map) against the piano DT.
 
     check-tsens-irq.py PIANO.dtb MAP.txt

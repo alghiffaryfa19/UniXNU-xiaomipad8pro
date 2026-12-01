@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Read the 8-bit PNG scanout and uncompressed BMP fixtures with the stdlib."""
 import struct
 import zlib

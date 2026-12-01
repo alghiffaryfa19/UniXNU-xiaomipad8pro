@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Every host test of the T-16 UEFI OS switch: the selector build and its codec/decision tests, the packer (with the real stock
 # + macos-set images, read only, when they exist on this host), the shell flag tool, and the offline SW-B safety model.
 set -euo pipefail

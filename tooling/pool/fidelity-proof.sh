@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host proof of T-20 plan A's copies (ANALYSIS-A.md check C14), both volumes, run as root on the Mac: the archives of the pinned OS
 # (141-22233-021.dmg 40d8282e...) and SystemOS (systemos.img a5346509...) windows made by make-volume-archive.sh, then
 # tooling/pool/pool-device.sh itself (preflight, create, extract, verify for os and systemos, fstab, undo) against a stand-in for the

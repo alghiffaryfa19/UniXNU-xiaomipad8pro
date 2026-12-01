@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host tests of LegacyJob.h (run by run-keepawake-host.sh): a scratch directory stands for /, a launchctl stand-in records its
 // calls and keeps the "loaded" state in a file.

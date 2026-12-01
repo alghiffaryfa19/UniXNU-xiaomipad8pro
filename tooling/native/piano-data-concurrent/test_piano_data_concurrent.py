@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the boot daemon with stub mount, sysctl and sleep commands."""
 import os
 import subprocess

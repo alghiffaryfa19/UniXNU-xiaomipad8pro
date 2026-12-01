@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # pool-host.sh: the host-side functions of v13.1y10's installer (out/v131-install/install-v131y10.sh of the v13.1y10 package: phase,
 # stop_capture, fb, abl, wait_abl, disk_boot, ms, read_ledger, publish_ledger), copied for tooling/pool/pool-install.sh, which sources
 # the package copies of install-functions.sh and install-gate.sh first (rssh, rsudo, put, settle, desk_login, create_remote, go_abl,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """PianoAudio's macOS devices are C++ subclasses of IOService and IOUserClient whose metaclasses are linked, at run time, under
 IOAudio2Family's IOAudio2Device and IOAudio2DeviceUserClient (package/PianoAudio/PianoAudioDevice.cpp, the VM-era audio kext's scheme). The KC
 builder's vtable check covers subclasses of a kept kext's class; these derive from kernel classes, so this checks what the run-time

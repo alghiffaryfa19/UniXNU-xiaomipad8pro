@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host tests of the Ubuntu piano-boot wrapper: the friendly-name mapping to bootflag.sh over the nvmem fixture, the
 # sudo/pkexec advisory when not root (mock id), pass-through (--dry-run, the refused reserved once-windows, an unknown
 # request, a foreign byte), a missing bootflag.sh, the desktop entries (keys, bilingual names, pkexec Exec per OS) and

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Generate package/PianoA830/board/PianoGpuInputs.h, the device-tree constants of piano's A830 board (Adreno830Board).
 
 Derived from UniXNU-Pagani_SM8750 scripts/prepare-pagani-gpu-inputs.py (25b1109, BSD-2-Clause-Patent; its FDT reader, the KGSL

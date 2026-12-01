@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host rehearsal of PLAN-v2.md's sudo steps S1 + S2 (T-20 v2) on a stand-in capture, as root on the Mac mini (no tablet):
 #   sudo -A bash tooling/pool/rehearse-capture-archive.sh [OUT]          (default out/pool/rehearse-capture)
 # A small APFS container image (one volume "SystemOS" with files, a hard link, a symlink, xattrs, a compressed file, a restricted flag

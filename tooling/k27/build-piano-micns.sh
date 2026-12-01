@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang.
 # Build package/PianoMicNS ("Mic (noise reduced)", private/host-checks MIC-NS.md section 8): the host tests first (the core against
 # PianoAudio's tap ABI, package/PianoAudio/AudioTap.h, in simulated time: passthrough integrity under +-200 ppm drift, RNNoise on

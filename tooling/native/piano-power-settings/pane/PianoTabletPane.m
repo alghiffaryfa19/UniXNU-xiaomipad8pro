@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // PianoTablet.prefPane: "Cover & Power Button" in System Settings (a legacy preference pane, shown at the bottom of the sidebar).
 // Built with clang, no Xcode project; the view is PianoSettingsController's (shared with the fallback app).

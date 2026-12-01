@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The charging test images of docs/drivers/charging-policy.md section 15 (2026-11-12): unattended RAM images of the daily profile's
 # drivers (the GPU at the login window, the USB console, PianoThermal's ADC for the connector thermistors) on the Mac's USB-C cable,
 # each a 600 s run, that decide the daily profile's charging level by the battery's sign at the login window:

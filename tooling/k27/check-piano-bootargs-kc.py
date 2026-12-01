@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """check-piano-bootargs-kc.py FILE [--kc] [--baseline]: k27 0076 (kern.piano_bootargs) in a built k27 kernel or kernel collection.
 
 FILE is the unstripped native kernel (Mach-O; its symbol table is read) or, with --kc, the kernel collection a build made from it

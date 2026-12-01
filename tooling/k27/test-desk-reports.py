@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Host test of tooling/k27/desk-reports.sh (the diag desktop image's boot-job reporter, docs/attended-desktop.md) on this Mac, with
 stand-ins for launchctl, log and ps on PATH and the "minute" scaled to 0 s:
 

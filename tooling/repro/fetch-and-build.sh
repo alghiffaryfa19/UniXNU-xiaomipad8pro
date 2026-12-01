@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # One entry for an outside build of the piano 27.3 images (skills/install-piano-macos/SKILL.md): every Apple input fetched from
 # Apple on this Mac and checked against tooling/repro/pins.json, then the existing build tools in order. Nothing here touches a
 # tablet; nothing from the IPSW is ever written outside out/.

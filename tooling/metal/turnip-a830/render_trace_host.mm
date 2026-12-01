@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // What the login window's renderers ask of the Metal device (docs/drivers/gpu-userspace.md, "The login window's rendering, 2026-11-12"):
 // RenderBox (SwiftUI's renderer: RBDevice, RBDrawable, RBDisplayList, RBShape, RBFill, driven through the Objective-C runtime) and Core
 // Animation (CARenderer over a layer tree: shape layers, a corner-radius layer, a CABackdropLayer with a blur, CASDFLayer glass

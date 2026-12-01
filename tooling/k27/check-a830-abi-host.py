@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The PianoA830 ABI handshake on the Mac, against Adreno830's host simulator (gpu-native-plan.md step 3). No device, no GPU.
 
     check-a830-abi-host.py [--turnip LIBVULKAN_FREEDRENO.dylib] [--vulkan-include DIR] [--expect-turnip pass|fail]

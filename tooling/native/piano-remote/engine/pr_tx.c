@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * PianoIR user client (tooling/ir/SPEC.md §2): the ONE selector-0 IOConnectCallStructMethod
  * with PianoIrTxIn/Out (contract: package/PianoIR/PianoIrMsg.h). Host-test builds define
  * PR_HOST_TX and get a counting stub instead of IOKit. The engine's send entry points call

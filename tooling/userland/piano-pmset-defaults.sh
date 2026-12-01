@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # piano-pmset-defaults: the recommended power timers (docs/policy.md section 7) set once, for each power source, unless the owner
 # already set that source's timers. Installed as /usr/local/libexec/piano-pmset-defaults and run by the one-shot LaunchDaemon

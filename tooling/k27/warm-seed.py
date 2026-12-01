@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """A warm Data seed for RAM test images: the caches one desktop boot builds (LaunchServices' databases, the font registry, the
 icon store, ...) carried into a copy of the seed, so later RAM boots skip rebuilding them (docs/boot-time.md section 10: lsd
 rebuilds its database on every RAM boot, ~20-25 s at one core before Installer Progress / loginwindow, and the first login's

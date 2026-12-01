@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # Host tests of piano-keepawake (docs/userland.md section 6a); nothing outside a temporary directory is written:
 #   1. KeepAwakePolicy.h: the rule for every input combination, IOLinkStatus and IOPS decoding, the reconcile transitions

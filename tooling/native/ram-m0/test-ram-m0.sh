@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Exercise the collector on the Mac and the runner with a local fake SSH transport.
 set -uo pipefail
 [ "$(uname)" = Darwin ] || { echo "SKIP: needs macOS (vm_stat, memory_pressure)"; exit 0; }

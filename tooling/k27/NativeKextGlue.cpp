@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Module start/stop for a driver that scripts/kc-build.py links into the collection as a kext of its own.
 // OSKext::start runs the C++ constructors (OSRuntimeInitializeCPP) around these; the driver itself starts through IOKit matching.
 #include <mach/kmod.h>

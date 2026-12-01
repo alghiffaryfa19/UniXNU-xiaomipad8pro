@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of sign-on-remote.sh --props-from (SIGN_DRY=1: nothing leaves this host): the stock props, rollback and the fixed boot
 # partition size are taken from pack-selector.py's .avb.json; a file for another partition, a zero rollback or no props is refused.
 set -u

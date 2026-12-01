@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Grade a read-only Bluetooth preflight. Exit 0 READY, 1 NOT-READY, or 2 VOID."""
 
 import argparse

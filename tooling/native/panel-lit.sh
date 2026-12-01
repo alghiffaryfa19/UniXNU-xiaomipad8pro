@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Capture a fresh panel image, or grade a saved fixture with --grade.
 set -euo pipefail
 if [ "${1:-}" = --grade ]; then

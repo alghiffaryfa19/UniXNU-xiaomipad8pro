@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The boot guard's test images (docs/boot-guard.md §5, k27 0063), from a KC whose kernel has 0063. Each is a RAM image of the GPU
 # profile (as the installed system boots: PianoA830 and Turnip, vmm-present 0, the USB console and the buttons) WITHOUT
 # piano-reset-after and piano-reset-to (PIANO_RESET_AFTER=0): the guard is the only thing that resets the tablet, as on the

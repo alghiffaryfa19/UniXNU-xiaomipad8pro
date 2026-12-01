@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host check of frontend 0011 (MTLGPUFamilyMac2 for the browsers' GPU images alone), on the build Mac over the hostsim:
 #   tooling/metal/turnip-a830/test-family-host.sh BUNDLE SHIM [METALLIB]
 # BUNDLE: a NativeAdrenoMetal.bundle (tooling/metal/build-turnip-a830.sh); SHIM: the hostsim's IOKit shim, the macOS kernel build

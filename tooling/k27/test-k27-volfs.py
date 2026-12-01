@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Apply k27 patch 0085 (k27-volfs) to a scratch copy of the files it touches and check it.
 
 The XNU source is read only and must carry the k27 series through 0083 (0083's group-wide course in

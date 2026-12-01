@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 Leo Zhang. All rights reserved.
 # Build piano-mic-probe (configs/userland.toml unit piano-mic-probe; docs/drivers/audio.md): thin arm64, macOS 14+, signed ad hoc as
 # com.unixnu.piano.mic.probe with piano-mic-probe.entitlements (com.apple.private.tcc.allow = [kTCCServiceMicrophone] +

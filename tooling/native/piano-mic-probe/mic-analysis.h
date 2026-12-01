@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang. All rights reserved.
 /*
  * piano-mic-probe's signal analysis: WAV read/write, levels, a Welch power spectrum, the test tone's bin against the local noise

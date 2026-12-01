@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # piano-usbnet-address (configs/userland.toml; docs/drivers/usb-device-debug.md section 14.9): the USB network's debug address
 # (169.254.80.2/16 on PianoUsbNet's interface, MAC 02:50:49:41:4e:02, the address tooling/native/desk-ssh.sh dials) kept through
 # configd's own configuration of that interface. desk-dev.sh sets it with `ipconfig set IF MANUAL`, which is IPConfiguration's

@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Tablet side of RAM16G milestone M0 (read-only): one snapshot of the memory state of the INSTALLED boot, on stdout.
 # Nothing is written, nothing is tuned: sysctl reads, vm_stat, memory_pressure WITHOUT options (it only reports;
 # -l/-p would apply pressure and are never used), the GPU paged-VM and tier sysctls, and the NativeAdrenoGpu window keys.

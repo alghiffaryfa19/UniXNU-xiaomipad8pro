@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+/* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Leo Zhang. All rights reserved.
  * Panic-only, bounded text selection and BGRA rendering. No kernel services.
  */

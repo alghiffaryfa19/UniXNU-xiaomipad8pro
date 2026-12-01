@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of firmware/patches/darwinboot/0002 (RAM16G R1 and R3): DarwinBoot at unixnu.lock's pin + 0001 + 0002 in a temporary copy,
 # then its own host tests: Test/window-size.c (0001), Test/extra-ram.c (region1 collection, region0 map checks and encoding),
 # Test/test-extra-ram-adt.py (the production AdtNode on /chosen piano-extra-ram), test-kernel-parser.py and test-packed-ramdisk.py

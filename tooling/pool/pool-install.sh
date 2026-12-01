@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # pool-install.sh: the T-20 install session moves the System (OS) and SystemOS volumes into the Data container. Run
 # from the Mac mini, attached (Local Network privacy), with the tablet on the installed v13.1y10 at the desktop or the login window.
 # Wired to v13.1y10's own functions through the pool package (tooling/pool/mk-pool-package.sh: out/pool/install holds copies of the

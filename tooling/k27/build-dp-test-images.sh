@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The test images of docs/drivers/displayport.md section 8.2 (PianoDp's first slices, B8): D1 the read-only survey, D2 the port events
 # with a monitor or dock (attended), D6 the fake second display (no hardware) in four variants. Each is a RAM image of the GPU profile
 # (the login screen of 2026-11-11: PianoA830, the Turnip stage, ADT vmm-present 0) with the USB console and piano-reset-after as the

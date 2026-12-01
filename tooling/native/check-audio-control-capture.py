@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 Leo Zhang.
 """Strict host-side checks of bounded IOAudio2 test captures; no tablet access."""
 import argparse

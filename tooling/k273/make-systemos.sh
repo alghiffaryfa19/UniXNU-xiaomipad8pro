@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The 27.3 line's SystemOS window: the volume the k27 kernel union-mounts read-only over / (its owner chain, /chosen
 # owner-systemos-uuid), made on this Mac with sudo from the 27.3 IPSW's images. The same content as the 27.0.1 line's (the k27
 # tree's scripts/make-macos-systemos.sh, which made it on a Linux host with linux-apfs): the SystemOS cryptex's files, the App

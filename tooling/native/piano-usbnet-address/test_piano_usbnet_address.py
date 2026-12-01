@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Host test of piano-usbnet-address.sh with stub commands (sysctl, ifconfig, ipconfig, networksetup, scutil): without piano-usb-net it
 does nothing; with desk-dev's fixed address it sets the interface's SystemConfiguration service (configd's own, else a new one on the
 hardware port) to Manual 169.254.80.2/16, and when "configd" replaces the address during the guard it logs what was there instead

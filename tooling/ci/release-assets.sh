@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The release's assets around the built binaries (release.yml): the recipes, the install skill, the FD's hash, notes and one
 # SHA-256 manifest over everything. Run from the tagged checkout.
 #

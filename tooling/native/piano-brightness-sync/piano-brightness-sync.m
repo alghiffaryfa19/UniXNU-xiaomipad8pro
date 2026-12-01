@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // piano-brightness-sync: CoreBrightness and PianoBacklight's automatic mode agree on the panel's level, so the Control Center /
 // menu-bar brightness slider shows the real brightness and the user's moves trim the automatic curve (2026-11-21, SLIDER-INIT.md;

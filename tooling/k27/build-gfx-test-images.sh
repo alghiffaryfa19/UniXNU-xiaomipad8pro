@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The test images of the login window's GPU rendering (docs/drivers/gpu-userspace.md "The login window's rendering, 2026-11-12"):
 # Turnip 0007 (a sysmem pass's draws that read the attachments they render to wait for the earlier draws' writes) against the control
 # without it, the wider flush, the kernel's IO-coherence test, and every render-pass barrier kept. Each is a RAM image of the GPU

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // The plugin's abort reporter (tooling/metal/turnip-a830/abort_reporter.mm) on the build Mac (tooling/metal/check-turnip-a830-host.py):
 // the staged NativeAdrenoMetal is dlopen'ed with PIANO_METAL_REPORT=2 in the environment (its constructor installs the reporter), then
 // the process dies the way a desktop process would: abort() with a message, an uncaught Objective-C exception, or a bad access. The

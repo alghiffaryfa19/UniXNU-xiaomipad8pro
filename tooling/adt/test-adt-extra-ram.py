@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """adt_extra_ram.py: the placeholder lands in /chosen only, zero-filled, the tree stays well formed, a second add is refused,
 other nodes and properties are byte-identical."""
 import importlib.util

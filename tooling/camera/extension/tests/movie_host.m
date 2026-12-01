@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // The movie probe's file check (PianoCameraCapture --movie) on movies written here with VideoToolbox's H.264: a continuous 10 s
 // recording passes; a short one, an HEVC one and a cut timeline (two media segments, what verify-1's rear recording had) fail.

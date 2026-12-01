@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // piano-wifi-supplicant: the user-space side of PianoWifi's 802.1X port (docs/drivers/wifi.md section 13.7): the WPA2-Personal
 // key handshake of a station joining the owner's own network, as IEEE 802.11-2020 section 12.7 describes it, over the kernel
 // control socket com.unixnu.driver.PianoWifi.8021x (package/PianoWifi/PianoWifiNet.h is the whole contract).

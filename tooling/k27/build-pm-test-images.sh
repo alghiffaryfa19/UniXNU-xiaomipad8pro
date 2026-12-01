@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The power test images of docs/power.md §6 (k27 0061 CPU idle, 0062 suspend-to-idle; the ufs* images: the storage side,
 # docs/drivers/ufs.md §12.8; island, gsleep*, gmeasure: the GPU's part, L1, G1-G3, GM; cancel0, cancel, llccsleep, llccidle3: k27
 # 0064's C0, C1, L2, L3, built only from a 0064 kernel), in the order of risk, from a KC whose kernel has 0061 and 0062. Each is a RAM image of the GPU profile (as the installed system boots: PianoA830 and Turnip,
