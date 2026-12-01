@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoWifi80211: PianoWifiEthernet as a Wi-Fi interface for airportd (docs/drivers/wifi-menu.md section 5, milestone M1), behind
-// piano-wifi-apple80211=1 (default off: PianoWifiEthernet, the Ethernet-like path, stays the default and the control).
+// piano-wifi-apple80211 (default on, the installed value compiled in; governance): =0 keeps PianoWifiEthernet, the
+// Ethernet-like path, as the control.
 // Included once, at the end of PianoWifiEthernet.cpp: it derives from PianoWifiEthernet (declared there) and changes nothing of
 // it — the data path, the link, the en0 hand-over and the scan list's copy are PianoWifiEthernet's own.
 //
@@ -342,11 +343,12 @@ void unregisterAcceptSysctl()
 }
 }  // namespace
 
-// Only with piano-wifi-apple80211=1; otherwise PianoWifiEthernet (the same match category, a lower score) starts instead.
+// On unless piano-wifi-apple80211=0 (governance: absent means on, the installed value compiled in); with =0 PianoWifiEthernet
+// (the same match category, a lower score) starts instead.
 IOService *PianoWifi80211::probe(IOService *provider, SInt32 *score)
 {
-  uint32_t on = 0;
-  if (!PE_parse_boot_argn("piano-wifi-apple80211", &on, sizeof on) || !on) return nullptr;
+  uint32_t on = 1;
+  if (PE_parse_boot_argn("piano-wifi-apple80211", &on, sizeof on) && !on) return nullptr;
   return IO80211Controller::probe(provider, score);
 }
 

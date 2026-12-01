@@ -15,7 +15,8 @@
 // history of how associations ended, readable with machdep.piano_wifi_ends on the installed system (its console is the only
 // other record and it overwrites).
 //
-// Modes (piano-wifi-deaf-restart=N, machdep.piano_wifi_deaf_restart, default 0 = no change of behaviour):
+// Modes (piano-wifi-deaf-restart=N, machdep.piano_wifi_deaf_restart, default 1 — the installed value compiled in;
+// =0 = no change of behaviour):
 //   1  a join that associated, was not authorized and received no data-path entry in the kDeafMinUpMs or more before it
 //      ended (not by the user, a suspend or a drop test's own leave) restarts the firmware;
 //   2  as 1, and every association that a beacon miss ended restarts the firmware right away (no deaf join first).

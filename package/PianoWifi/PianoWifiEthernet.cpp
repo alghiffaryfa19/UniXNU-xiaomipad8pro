@@ -538,8 +538,8 @@ bool PianoWifiEthernet::start(IOService *provider)
   // the start; both stay published either way, so the run-time switch (machdep.piano_wifi_sheng, PianoWifi80211::applyMedium)
   // only re-selects, never re-publishes.
   // Without piano-wifi-sheng the 802.11 medium is selected (kShengBootDefault, PianoWifiMediaDefaultV1); =0 keeps the Ethernet one.
-  uint32_t apple80211On = 0, sheng = pianowifi::a80211::kShengBootDefault;
-  PE_parse_boot_argn("piano-wifi-apple80211", &apple80211On, sizeof apple80211On);
+  uint32_t apple80211On = 1, sheng = pianowifi::a80211::kShengBootDefault;
+  PE_parse_boot_argn("piano-wifi-apple80211", &apple80211On, sizeof apple80211On);   // absent: on, as the probe gate reads it
   PE_parse_boot_argn("piano-wifi-sheng", &sheng, sizeof sheng);
   OSDictionary *media = OSDictionary::withCapacity(2);
   IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex),

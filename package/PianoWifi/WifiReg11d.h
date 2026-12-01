@@ -18,7 +18,8 @@
 // WMI_REG_CHAN_LIST_CC event, which rebuilds the regdb and the channel list the driver already publishes — the country
 // then reaches airportd through the existing GET51 / country reporting. Nothing here invents a country of its own.
 //
-// Modes (piano-wifi-reg-11d=N, default 0 = today's behaviour exactly: no WMI 11d command, no event read):
+// Modes (piano-wifi-reg-11d=N, default 2 — the installed value compiled in; 0 = today's behaviour exactly:
+// no WMI 11d command, no event read):
 //   1  the 11d scan follows the association (one start when it comes up, one stop at its end), at most one country change
 //      per association, and only codes the SET51 machinery exists for (piano-wifi-reg-set=1) and ISO 3166-1 alpha-2
 //      allows; the code the snapshot already carries is not applied again. What the firmware does not apply is never
