@@ -82,13 +82,13 @@ piano-keyboard-hall-active-low|E|1|package/PianoKeyboard/PianoKeyboard.cpp:188|b
 piano-policy-lid|A|1|package/PianoPolicy/PianoPolicy.cpp:135|gArgs\.lid = bootArg\("piano-policy-lid", (1)\)
 piano-policy-profile|A|2|package/PianoPolicy/PianoPolicy.cpp:136|gArgs\.profile = bootArg\("piano-policy-profile", (2)\)
 piano-policy-lid-arm|E|1|package/PianoPolicy/PianoPolicy.cpp:435|bootArg\("piano-policy-lid-arm",\s?(1)\)
-native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1205|uint32_t builtin = (1);
-native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1335|unsigned nightShift = (1);
-native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1494|unsigned shot = (1);
-native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1397|unsigned lossless = (1);
-piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1119|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
-piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1138|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
-piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1149|bootArg\("piano-dpu-flip-ring", (1)\)
+native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1224|uint32_t builtin = (1);
+native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1354|unsigned nightShift = (1);
+native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1513|unsigned shot = (1);
+native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1416|unsigned lossless = (1);
+piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1209|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
+piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1228|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
+piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1239|bootArg\("piano-dpu-flip-ring", (1)\)
 piano-dpu-clean-skip|A|1|package/PianoDpu/DpuClean.h:12|bootArg\("piano-dpu-clean-skip", (1)\)
 piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:67|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
 piano-dpu-panel|A|1|package/PianoDpu/DpuSliceArgs.h:80|argNumber\("piano-dpu-panel", (1), 0, UINT32_MAX\)
@@ -127,18 +127,17 @@ piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:163|gArgs\.extraRam 
 piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:168|bootArg\("piano-video-extra-ram-hevc", (1)\)
 piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:173|clampArg\("piano-video-au-4m", (1), 1\)
 piano-gpu-hang-ms|A|10000|package/PianoA830/board/PianoA830.cpp:660|bootArg\("piano-gpu-hang-ms", (10000)\)
-piano-gpu-idle-votes|A|3|package/PianoA830/board/PianoA830.cpp:789|bootArg\("piano-gpu-idle-votes", (3)\)
-piano-gpu-user-vm|A|1|package/PianoA830/board/PianoA830.cpp:2722|bootArg\("piano-gpu-user-vm", (1)\)
-piano-gpu-boost|A|1|package/PianoA830/board/PianoA830.cpp:2880|gBoostArg = bootArg\("piano-gpu-boost", (1)\)
-piano-gpu-wire-workers|A|3|package/PianoA830/board/PianoA830.cpp:2731|bootArg\("piano-gpu-wire-workers", (3)\)
-piano-gpu-mem|A|-|package/PianoA830/board/PianoA830.cpp:1801|PE_parse_boot_argn\("piano-gpu-mem", value, sizeof value - 1\)\) return true
+piano-gpu-idle-votes|A|3|package/PianoA830/board/PianoA830.cpp:804|bootArg\("piano-gpu-idle-votes", (3)\)
+piano-gpu-user-vm|A|1|package/PianoA830/board/PianoA830.cpp:2737|bootArg\("piano-gpu-user-vm", (1)\)
+piano-gpu-boost|A|1|package/PianoA830/board/PianoA830.cpp:2895|gBoostArg = bootArg\("piano-gpu-boost", (1)\)
+piano-gpu-wire-workers|A|3|package/PianoA830/board/PianoA830.cpp:2746|bootArg\("piano-gpu-wire-workers", (3)\)
+piano-gpu-mem|A|-|package/PianoA830/board/PianoA830.cpp:1816|PE_parse_boot_argn\("piano-gpu-mem", value, sizeof value - 1\)\) return true
 piano-sleep-state|E|1|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:286|static uint32_t piano_sleep_state = (1);
 piano-sleep-max|E|-|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:289|static uint32_t piano_sleep_max_s;
 native-ufs-irq|A|1|package/NativeUfs/NativeUfs.cpp:1660|uint32_t want = (1), spin = 0;
 native-ufs-fast|A|1|package/NativeUfs/NativeUfs.cpp:4366|uint32_t fast = (1), perf = 0, workers = 0
-piano-gpu-idle|E|1|package/PianoA830/board/PianoA830.cpp:781|bootArg\("piano-gpu-idle", (1)\)
-piano-gpu-skin-table|E|1|package/PianoA830/board/PianoA830.cpp:2890|bootArg\("piano-gpu-skin-table", (1)\)
-piano-gpu-gl|A|1|package/PianoA830/board/PianoA830.cpp:3099|publishGl = bootArg\("piano-gpu-gl", (1)\)|the CGL publication's A/B switch (K15/K18, the 70dd32ea re-land); a second reader (Adreno830Start.cpp, the VM path) shares the default
+piano-gpu-idle|E|1|package/PianoA830/board/PianoA830.cpp:796|bootArg\("piano-gpu-idle", (1)\)
+piano-gpu-skin-table|E|1|package/PianoA830/board/PianoA830.cpp:2905|bootArg\("piano-gpu-skin-table", (1)\)
 piano-bt-spmi|E|1|package/PianoBluetooth/PianoBluetooth.cpp:139|gArgs\.level < 2 \? 0 : (1)|the conditional default already yields 1 at the installed context (wifi>=2)
 native-ufs-qd|A|-|package/NativeUfs/NativeUfs.cpp:1765|uint32_t want = 1;\n  if \(PE_parse_boot_argn \("native-ufs-qd", &want, sizeof \(want\)\) && want != 1\) return;|site-pin: the init-1 + explicit-refuse form IS the default (the installed 1)
 piano-extra-ram-any|A|-|package/include/PianoExtraRam.h:165|uint32_t anyOwner = UseVideo;|site-pin: UseVideo = 3 (PianoExtraRam.h:38), the installed 3
@@ -160,3 +159,5 @@ native-ufs-shared-part|V|-|package/NativeUfs/NativeUfs.cpp:4578|(gWantShared = g
 # time is the ADT's /chosen piano-clock-floor (the RTC-invalid floor); the timezone is the OS's /etc/localtime.
 droidvm-utc|V|-|patches/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch:168|[(]droidvm-utc off the command line[)]: the RTC-invalid floor is /chosen/(piano-clock-floor)|site-pin: the RTC-invalid floor is the ADT property (make-piano-adt --clock-floor; the builders stamp it)
 droidvm-tz|V|-|-|-|no repo reader: the seed settime.sh's tz repoint (kern.bootargs reader) never fires; /etc/localtime is the OS image's own setting
+native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1791|uint32_t vblankArg = (1);|the DPU's vsync as the display tick (K11 #6); 0 keeps the software timers (the leash/miss fallbacks unchanged)
+piano-rsc-irq|E|1|package/PianoPower/PianoAdsp.cpp:675|uint32_t gRscIrqArg = (1);|the RSC TCS-done wake between the polls (K11 #7, PianoRscIrq.h; PianoKeyboard/PianoCamera/PianoVideo read the same default); 0 keeps the 1 ms sleeps, and the no-sleep readers (Wifi/Bt/A830) stay polled either way

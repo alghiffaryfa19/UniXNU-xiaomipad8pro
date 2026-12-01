@@ -50,6 +50,25 @@ struct PianoDpuScanoutDiagnostics {
 // Optional pointer-sized value in handoff. Legacy callers pass nullptr. Only pass this at a producer handoff with known completion.
 constexpr uintptr_t kPianoDpuFlipProducerComplete = 1;
 
+// K11 #6: the DPU's vsync as the display tick (NativeGopDisplay's GOP vblank timer and DP head poll, audit #37/#38).
+// The caller hands its provider-less IOInterruptEventSource (PianoIrq.h workLoopSource's shape); while armed, PianoDpu
+// keeps the requested INTF vsync bits of TOP INTR_EN on (besides its own flush-time enable) and its SPI 83 handler
+// triggers the source on each of them (interruptOccurred from primary interrupt context: the action runs on the
+// caller's work loop). kIOReturnOffline: the vsync interrupt is not live (piano-dpu-irq=0, storm, not serving) — the
+// caller keeps its software timer (the bounded fallback; the caller's own miss guard disarms after three misses).
+#define kPianoDpuVblankFunction "PianoDpuVblank"
+#define kPianoDpuVblankVersion 1u
+// TOP0 INTR bits (DpuHw.h): INTF0's vsync (the DP head) 25, INTF1's (the panel) 27.
+constexpr uint32_t kPianoDpuVsyncIntf0 = 1u << 25, kPianoDpuVsyncIntf1 = 1u << 27;
+struct PianoDpuVblankRequest {
+  uint32_t size;    // sizeof(PianoDpuVblankRequest)
+  uint32_t version; // kPianoDpuVblankVersion
+  uint32_t arm;     // 1 arm, 0 disarm; p2 is always this caller's IOInterruptEventSource * (its owner keeps it until
+                    // after the disarm: the slot is matched by it, so two instances never take each other's slot)
+  uint32_t mask;    // the vsync bits to arm (kPianoDpuVsyncIntf0 | kPianoDpuVsyncIntf1; others ignored)
+  uint32_t outLive; // out: 1 while the vsync interrupt is live
+};
+
 enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipShown = 0,     // latched: on the panel
   kPianoDpuFlipOff,           // not serving: piano-dpu-flip below 4, not ready yet, or off for the boot after a failure

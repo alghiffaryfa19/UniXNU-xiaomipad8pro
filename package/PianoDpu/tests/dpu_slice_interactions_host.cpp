@@ -476,6 +476,7 @@ struct DailyFlipIo {
   void barrier() { events.push_back(FlipEvent::barrier); }
   void vsyncArm() {}
   bool irqLive() { return false; }
+  uint32_t clientVsync() const { return 0; }   // no PianoDpuVblank client in this model (K11 #6)
   uint64_t irqCount() { return 0; }
   uint32_t takeIrqBits() { return 0; }
   void irqDelivered() { CHECK(false); }

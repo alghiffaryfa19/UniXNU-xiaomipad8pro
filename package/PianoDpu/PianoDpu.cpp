@@ -607,6 +607,8 @@ IOReturn PianoDpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p
 {
   IOReturn result = kIOReturnUnsupported;
   if (flipFunction(name, p1, p2, &result)) return result;
+  if (name && name->isEqualTo(kPianoDpuVblankFunction))   // K11 #6: the vsync clients (NativeGopDisplay's ticks)
+    return vblankFunction(p1, p2, &result);
   if (name && name->isEqualTo(kPianoDpuScanoutFunction))
     return scanoutRead(static_cast<PianoDpuScanoutRequest *>(p1), static_cast<PianoDpuScanoutDiagnostics *>(p2));
   if (dpuSlicesPlatformFunction(name, p1, p2, p3, &result)) return result;

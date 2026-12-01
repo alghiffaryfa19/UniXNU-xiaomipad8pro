@@ -53,6 +53,7 @@
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
 #include <PianoRpmhIrqOnly.h>
+#include <PianoRscIrq.h>          // K11 #7: the TCS-done line (SPI 5) wakes voteLocked's wait instead of the 1 ms sleeps
 #include <PianoPowerContract.h>   // piano-dark-idle bit 3: the ADSP thread's slice while dark (pianopower::DarkIdle)
 extern "C" {
 void piano_a830_llcc_audit_wait(bool island3);
@@ -666,6 +667,13 @@ bool gTcsStuck[kActiveTcs];
 // piano-rpmh-irq-only (PianoRpmhIrqOnly.h, read once at start in piano_adsp_start): 1 (default) judges completion only on
 // the TCS's own IRQ_STATUS bit; 0 keeps the old OR with every command's CMD_STATUS completed.
 uint32_t gRpmhIrqOnly = 1;
+// K11 #7 (PianoRscIrq.h): the TCS-done line. piano-rsc-irq (read once at start, default 1): the wait between the polls
+// sits on PianoAdsp's shared wake word (the first DRV-2 user to start attached SPI 5) in 10 ms slices; the old 1 ms
+// sleep runs while the line is not live (piano-rsc-irq=0, no owner, storm) and after 3 completions nobody woke us for
+// (gRscIrqGuard: the line is dead for us, the sleeps from then on). voteLocked sleeps already (IOSleep), so the wake is
+// legal exactly where the sleep was.
+uint32_t gRscIrqArg = 1;
+PianoRscGuard gRscIrqGuard = {};
 
 // The DRV-2 owner word of PianoA830 (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h §4.3.4): one 32-bit word, 0 = free,
 // any other value = its owner's tag. The A830 driver holds it around its own TCS transactions, so the installed system (piano-gpu=2)
@@ -737,15 +745,33 @@ int voteLocked(uint32_t lcx, uint32_t lmx, const char *why) {
     rscWrite(base + l.control, kAmcEnable, "CONTROL (AMC mode on)");
     rscWrite(base + l.control, kAmcEnable | kAmcTrigger, "CONTROL (AMC mode on + trigger)");
     uint32_t irq = 0, s0 = 0, s1 = 0;
-    unsigned waited = 0;
-    for (;; ++waited) {
+    unsigned waited = 0;   // the ms waited (slices of the wake word or the 1 ms sleeps, as before ~100)
+    const uint32_t rscSeen = pianorsc::now();
+    int rscWoke = 0;
+    for (;;) {
         irq = rscRead(l.irq_status) & bit;
         s0 = rscRead(base + cmdStatus);
         s1 = rscRead(base + l.cmd_stride + cmdStatus);
         if ((gRpmhIrqOnly ? irq : (irq && (s0 & kCmdCompleted) && (s1 & kCmdCompleted))) || waited >= 100) break;
-        IOSleep(1);
+        uint32_t slice = 0;
+        if (pianoRscWaitStep(gRscIrqArg && pianorsc::live(), gRscIrqGuard.dead, 10, 100 - waited, &slice)) {
+            if (pianorsc::wait(rscSeen, slice)) rscWoke = 1;
+            waited += slice;
+        } else {
+            IOSleep(1);
+            ++waited;
+        }
     }
+    // The line's account (after the rule): a completion the wake delivered — or whose kick landed before the first
+    // wait could (the word moved since the transaction began) — keeps the guard; one completed with no movement in
+    // 10 ms slices counts a miss — 3 in a row and the 1 ms sleeps return for this boot.
     const bool completed = pianoRpmhDone(gRpmhIrqOnly, irq, s0 & s1 & kCmdCompleted, kCmdCompleted);
+    if (completed && pianorsc::live() && gRscIrqArg) {
+        if (rscWoke || pianorsc::now() != rscSeen) pianoRscDelivered(&gRscIrqGuard);
+        else if (pianoRscMissed(&gRscIrqGuard, 3))
+            say("rsc: %d completions without a wake (SPI 5 entries %llu): the 1 ms polls from now on", gRscIrqGuard.total,
+                (unsigned long long)pianorsc::entries());
+    }
     say("rsc: %s after %u ms: IRQ_STATUS bit %s, cmd 0 status %#x (%s), cmd 1 status %#x (%s)", completed ? "completed" : "NOT completed",
         waited, irq ? "set" : "clear", s0, s0 & kCmdCompleted ? "completed" : s0 & kCmdIssued ? "issued" : "not issued", s1,
         s1 & kCmdCompleted ? "completed" : s1 & kCmdIssued ? "issued" : "not issued");
@@ -1538,6 +1564,8 @@ extern "C" void piano_adsp_start(void) {
     PE_parse_boot_argn("piano-power-load-first", &gKnobs.loadFirst, sizeof gKnobs.loadFirst);
     PE_parse_boot_argn("piano-adsp-irq", &gKnobs.irq, sizeof gKnobs.irq);
     PE_parse_boot_argn(PIANO_RPMH_IRQ_ONLY_ARG, &gRpmhIrqOnly, sizeof gRpmhIrqOnly);
+    PE_parse_boot_argn(PIANO_RSC_IRQ_ARG, &gRscIrqArg, sizeof gRscIrqArg);
+    pianorsc::ensure("PianoAdsp");   // K11 #7: the first DRV-2 user to start attaches SPI 5; the others follow its state
     PE_parse_boot_argn("piano-glink-intent-grant", &gIntentGrant, sizeof gIntentGrant);
     uint32_t sensors = 0;
     PE_parse_boot_argn("piano-sensors", &sensors, sizeof sensors);

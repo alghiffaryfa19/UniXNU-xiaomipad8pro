@@ -44,6 +44,6 @@ KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
 # IOHIDDevice's symbols come from IOHIDFamily, the DRV-2 owner word from PianoA830 (both libraries of the descriptor; PianoA830 is
 # in the kext list, which links before PIANO_EXTRA_KEXTS), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
-  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _sm8750_rpmh_drv2_owner | cut -c1-160 >&2
+  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ | cut -c1-160 >&2
 sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoKeyboard.json" > "$D/out/k27/kext/PianoKeyboard.json"
 echo "$D/out/k27/kext/PianoKeyboard.json"

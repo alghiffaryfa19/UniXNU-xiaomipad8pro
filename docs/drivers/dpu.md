@@ -63,9 +63,12 @@ hypervisor family, "K90" = an SM8750 phone). Every offset is in `package/PianoDp
   `0002-display.patch` (`msm_dsi_host_update_vfp`, `dpu_hw_intf_update_vtotal`) is the seamless VFP path to follow.
 - Panel off (K:72cfce4c86e5, "use the P81 stock shutdown timing"): DCS display-off 0x28, 20 ms, sleep-in 0x10, 100 ms, reset
   asserted, supplies off in reverse with post-off waits avee 2 ms, avdd 3 ms, vddio 2 ms. On: supplies, reset pin (active low)
-  physically 0 for 10 ms, 1 for 3, 0 for 3, 1 for 15, the init (vendor block, DSC PPS, B2/B3), sleep-out 0x11, 120 ms, display-on 0x29. Teardown (K:c55958fa09dd,
-  K:b7a813e2245c, K:608ff1b238a0): stop the slave INTF timing engine, then the master; reset the shared CTL only after both stopped;
-  DSI host 1 off before host 0, PHYs after; never reset MDSS while the panel scans (v0.3.1: 42 clean DPMS cycles).
+  physically 0 for 10 ms, 1 for 3, 0 for 3, 1 for 15; vendor/PWM/DSC-enable/B2/B3 init,
+  sleep-out 0x11, 120 ms, display-on 0x29, then the 128-byte PPS on both links. Ubuntu v1.4.0's
+  kernel `83f0f89bed14` supersedes the earlier slave-first teardown: stop master INTF1, prove both
+  effective engines stopped, reset and hand off the shared CTL with pixel resources retained, then stop
+  slave INTF2. DSI host 1 powers off before host 0, PHYs after; never reset MDSS while the panel scans.
+  [Pinned sequence and byte comparison](dpu-m5-analysis.md#end-to-end-wake-audit-2026-11-28)
 - Night Light: GNOME's gamma LUT through GC v2 over REGDMA (`dpu_hw_gcv2.c`); `dpu_crtc.c` maps a CTM to the PCC (S3.15).
 - Measured (Linux): MDSS IRQ ~137/s with vblank on, ~8/s idle; 144 Hz: one DMA plane, multirect 2×1600, XR24.
 
@@ -90,8 +93,9 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    0x80000000–0xffffffff, read-write as the untranslated bank was (the splash at 0xfc800000 keeps scanning through the switch), L1[1]
    and everything below 0x10000000 invalid, L1[0] → L2 → L3 windows: 4 slots of 32 MiB at 0x10000000 + 32 MiB·n, read-only, each
    surface followed by a 4-page guard on a zeroed 16 KiB scratch page (a fetch burst past the last row reads zeros instead of
-   faulting); one 3200×2136 surface is 6675 pages. 66 table pages, physically contiguous, written through the cacheable kernel mapping
-   and cleaned by VA (DC CVAC) before every TLB sync (the walker is not coherent: TCR IRGN0/ORGN0 = 0, MAIR0 attr 0 = 0x44 normal
+   faulting). One 3200×2136 surface is 6675 pages. The cursor window adds one L3 page, for 67 contiguous table pages, written
+   through the cacheable kernel mapping and cleaned by VA (DC CVAC) before every TLB sync (the walker is not coherent:
+   TCR IRGN0/ORGN0 = 0, MAIR0 attr 0 = 0x44 normal
    non-cacheable; MAIR0's other attributes and MAIR1 are ours too but unused, MAIR1 is not written). TCR2 PASize = IDR2's output size
    (at least 36 bits: XNU's RAM ends at 0xc00000000; capped at 48) and SEP = 7 (sheng: SEP 0 faulted every IOVA with bit 31 set). The
    format is decided at run time from the survey: CBAR type 1 (stage 1, stage 2 bypass) → stage-1 descriptors and TCR/TCR2/MAIR0;
@@ -134,30 +138,35 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    the bank back as found and every window let go (with a pipe that might still fetch a window, the window and its memory stay:
    translation off would turn its IOVA into a physical address); flips off for the boot ("PianoDpuFlip" answers kPianoDpuFlipOff,
    NativeGopDisplay copies). A revert while idle leaves the last copied frame in the boot framebuffer on the panel until the next swap.
-6. *Cursor*: since 2026-11-12 NativeGopDisplay composes WindowServer's cursor layer over the frame in the boot framebuffer
-   (native-gop-display.md §5a); in flip mode a frame is offered to the DPU only while no cursor is on the panel, else composed and
-   the boot framebuffer put back (flips resume once the cursor hides). Since the evening of 2026-11-12 the frames under a cursor are
-   damage copies (native-gop-display.md §5c), so flip mode with a cursor costs one whole composition when the cursor shows up over a
-   flipped frame and then only each frame's dirty region. *The cursor plane* (step 5, designed, not built: the frame stays flipped
-   under the cursor), from the survey and msm's SM8750 catalog and v12 code read as the specification:
-   - the pipe: DMA4 (msm marks DMA4/DMA5 cursor-capable), idle in the survey; one rect (no multirect); SRC_SIZE/SRC_XY the glyph
-     rectangle of WindowServer's 128x128 cursor surface, OUT_SIZE/OUT_XY its place in panel coordinates (the survey: VIG1's output is
-     at x 1600, so with source split a pipe's output is in the mixer pair's coordinates, and msm leaves a pipe narrower than
-     max_linewidth (8192) whole across the LM0/LM1 boundary, staged in both LMs), clipped at the panel's edges; SRC0_ADDR the cursor
-     surface through an SMMU window of its own (16 pages, a fifth small slot), YSTRIDE0 its row bytes; SRC_FORMAT 0x000237ff and
-     UNPACK 0x03020001 as VIG0's, with SRCC3_EN kept (per-pixel alpha); SRC_OP_MODE 0x80000000 (PE_OVERRIDE, as msm and VIG0); the
-     QoS, CDP and clock-control registers left as reset (a 128x128 pipe is ~8 MB/s at 120 Hz) unless the step's underrun check says
-     otherwise;
-   - the mixers: LM0 and LM1 stage 6 (0x40 + 0x30 * 6, above the splash pipes' stage 5): FG_SRC_SEL byte 0 = DMA type 0, rect 0, id 4
-     (0x04), byte 1 none (0xc0); BLEND_OP 0x600 (FG constant alpha, BG alpha from the FG pixel, inverted: premultiplied over, msm's
-     DRM_MODE_BLEND_PREMULTI with an opaque plane), CONST_ALPHA 0x03ff0000 (v12: 10-bit, fg << 16 | bg); hidden: FG_SRC_SEL 0xc0c0;
-   - the CTL: PIPE_ACTIVE and FETCH_ACTIVE with DMA4's bit (4) added, CTL_FLUSH DMA4's bit (13) plus LM0/LM1's (6, 7) when the
-     staging changes, a move or a new image only DMA4's; one flush with the frame's VIG0/VIG1 bits when both change;
-   - NativeGopDisplay: with the plane serving, a frame flips whatever the cursor does and a cursor-only swap is a cursor request
-     (position, image, hidden), not a copy; the plane's fault and underrun checks are the flips' (a revert hides it).
-   Ladder: step 5 = step 4 plus a test cursor (a 128x128 checker with a transparent hole) shown at the panel's centre, across the
-   LM split at x 1600 and off the right edge, 1 s each, over the boot framebuffer, then hidden; pass: visible at each place, the
-   hole shows the panel through it, fsr 0, no underrun.
+6. *Cursor* (B1b step 5). With a qualified native-size CTL0 route, DMA4 scans a linear premultiplied BGRA IOSurface up to
+   128×128. The fifth IOVA window has two guarded cursor mappings. The outgoing glyph stays wired through the drain edge on both
+   links. The cursor clean uses the wired DRAM aperture before a flush, including layer-1 swaps that reuse the backing. The
+   driver clips all four edges in panel coordinates and advances the source origin by the clipped amount. Both mixers select
+   DMA4 at stage 6, even when the glyph fits wholly on one side. A move across the seam keeps the same selectors.
+
+   The DMA4-only flush is `0x2000` for moves and glyph changes while visible. Show and hide add LM0, LM1 and CTL
+   (`0x220c0`). A simultaneous frame uses the same flush with the VIG0/VIG1 bits added. A hide, refusal, display-off edge,
+   panel sleep or mode change removes the selectors and the active bits before proceeding. If a recovery latch cannot be
+   verified, the flipper quarantines the output and holds the mappings.
+
+   The default `native-gop-display-cursor-plane=1` keeps the cursor out of CPU composition while DMA4 can present it.
+   `native-gop-display-cursor-plane=0` or root's live `machdep.native-gop-display-cursor-plane=0` selects the existing
+   software cursor and pauses flips while it is visible. A live disable clears DMA4 immediately. The next swap uses
+   the software plan. A software cursor already drawn into the boot framebuffer needs a new frame before DMA4 can take over.
+
+   **Step 5** (`piano-dpu-flip=5`, with the cursor plane enabled) first shows a 128×128 checker with a transparent hole
+   over the boot framebuffer near centre, across the seam and clipped at the right edge, one second each. The probe hides
+   the checker before serving swaps. Inspect the hole, seam and right edge on the tablet and confirm FSR and underruns stay zero.
+   Boot with `piano-dpu-snapshot=1` for a read of the SMMU bank, CTL0 active masks and the two LM selectors under the flip lock.
+
+   | Linux file:line | Ours file:line | Same/different/missing |
+   |---|---|---|
+   | `catalog/dpu_12_0_sm8750.h:126`, `dpu_kms.c:840` | `DpuHw.h:74`, `DpuOverlayPlan.h:141` | Same DMA4 base and cursor capability. The cursor uses DMA4 in single-rect mode. |
+   | `dpu_hw_sspp.c:21`, `:147`, `:263`, `:375`, `:446`, `:472`, `../mdp_format.c:350` | `DpuHw.h:79`, `DpuCursorPlan.h:7`, `:28` | Same linear BGRA (DRM ARGB8888), SRCC3_EN, PE_OVERRIDE, 1:1 rectangles, pixel-extension ROI, address and pitch. |
+   | `dpu_plane.c:871`, `dpu_crtc.c:397`, `:438`, `:550` | `DpuOverlayPlan.h:149`, `DpuCursorPlan.h:69` | Same one source across a two-mixer pair and global output coordinates for the pair. |
+   | `dpu_crtc.c:323`, `dpu_hw_lm.c:150`, `:205`, `:285`, `:378` | `DpuOverlayPlan.h:144`, `DpuCursorPlan.h:69` | Same v12 crossbar, 10-bit alpha and premultiplied operation including COLOR_OUT3. |
+   | `dpu_hw_ctl.c:231`, `:248`, `:773`, `:888` | `DpuHw.h:92`, `DpuOverlayPlan.h:143`, `DpuFlip.h:537` | Same DMA4/LM0/LM1/CTL flush bits and v12 active masks. Legacy CTL_LAYER staging is disabled on v12. |
+   | `dpu_plane.c:1518`, `:1526`, `:1802` | `DpuCursorPlan.h:19`, `DpuFlip.h:1111` | Different commit granularity. Linux uses an atomic commit. DMA4 reuses the flip lock and flushes just the SSPP for motion. QoS, CDP and VBIF tuning are left as found pending the underrun check. |
 
 **4.3 Refresh switching (B1c).** M3 establishes a fixed 60 Hz timing with programmable fetch enabled. The original
 B1c 120 ↔ 60 Hz experiment below requires programmable fetch off. [M3 qualification](dpu-m3.md)
@@ -231,6 +240,12 @@ light sleep and stops fetch using the B1e command path. The DCS packet uses the 
 helper in `UniXNU-sm8750-common` PeripheralIO. Light sleep retains panel supplies, panel reset, PHY and the configured DPU pixel path. With M4 on as well
 (lead/v131y12m merge), PianoDpu replays Night Shift inside the synchronous wake, before NativeGopDisplay releases the display;
 M4 alone keeps its notify from the display power gate.
+
+Current optical status (2026-11-28): **HOLD**, daily `piano-dpu-panel=0`. The m5ab1 video-only
+handoff clears host contention and keeps DSI1 FIFO-clean but still wakes dark at YAVG 21.5. The
+[M5 fix-image gate](dpu-m5-analysis.md#fix-image-gate) records the completed host analysis;
+panel command receipt and decoder state remain unknown, so B1 M5 is still open.
+
 At startup the M5a worker checks the live dual-DSI video path, requests both INTF frame and line counters with `COUNT_EN = 3`
 where needed, and verifies that both frame and line counters actually advance. The qualification capture showed live counters on
 both links while `COUNT_EN` read back zero. The readback is diagnostic. If the live counter check fails, an M5a sleep request is
@@ -250,7 +265,7 @@ still use the video blanking path.
 
 The M5 grey wake (`machdep.piano_dpu_panel` bit 4, 2026-11-30): Sleep In wipes the NT36532's own configuration — the
 vendor pages, the page-10 DSC-enable block, the rate group and the loaded PPS — and the wake's `0x11`/`0x29` alone left the
-panel decoding nothing (flat grey; `private/host-checks/20261130-verify13/M5-GREY.md`). With the bit on, the wake replays
+panel decoding nothing (flat grey; the private evidence notes). With the bit on, the wake replays
 the panel's on-command from `data/panel/nt36532-on-command.tbl` (the bytes of the pinned Linux reference and the stock boot
 loader's panel descriptor, byte-identical; `PanelTables.h`, `tooling/panel/panel-tables.py`) **before `0x11`** — the order all
 three references and the table's own header send it, since the IC samples its configuration at sleep-out
@@ -316,7 +331,9 @@ stretched (120/60/50/48/30 Hz in the stock list). The idle refresh uses that fam
 - **Off by default.** `piano-dpu-idle-refresh=0`. The root sysctls `machdep.piano_dpu_idle_refresh` (bits),
   `machdep.piano_dpu_idle_hz`, `machdep.piano_dpu_idle_dark_hz`, `machdep.piano_dpu_idle_ms` and `machdep.piano_dpu_idle_deep_ms`
   change it on a running boot. `machdep.piano_dpu_idle_state` reads the rate, the target, the transitions, the last reason, the
-  up-switch times and the time at each rate. It is refused with `piano-dpu-dyn-refresh=1`, direct scanout or `piano-dpu-panel`.
+  up-switch times and the time at each rate. It is refused with the external hardware pair, direct scanout or `piano-dpu-panel`.
+  Where the built-in software pair is active, the idle controller can downshift while the display is off. Use
+  `piano-dpu-dyn-refresh=0` to try the lit idle and content-rate policies.
   It is armed only after NativeGopDisplay's first verified 120 Hz mode call.
 - **Failures (2026-11-29, after the first tablet run).** The runtime cadence check measures two line-anchored positions per link
   (frame and line counters read together inside the active lines), so it does not depend on when the polling thread wakes. The
@@ -352,17 +369,23 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 |---|---|---|
 | `piano-dpu` | 0 | 1: the read-only survey (loads only); 2: the survey, then B1b's ladder (`piano-dpu-flip`) |
 | `piano-dpu-ahb-vote=0\|1\|2` | 0 at level 1, 1 at level 2 (2026-11-12) | §8 "B1a with the AHB vote": 1 the gate takes Linux's rule for GCC's hardware-gated display AHB branch (CLK_ENABLE set only if clear: nothing written on the tablet), 2 also forces it on. Level 2 needs the survey's path, which needs the gate open: dpu-ahb1 passed with 1 |
-| `piano-dpu-flip=N` | 1 | B1b's steps (§8): 1 the boot framebuffer's addresses flushed again ×3; 2 + shifted 64 rows for 2 s and back; 3 + the DPU's SMMU bank in place, a test pattern through window 0 for 2 s, the fault status after a minute, the bank back as found; 4 the bank in place and flips served to NativeGopDisplay |
-| `piano-dpu-irq=0` | 1 | CTL_FLUSH polled every ~1 ms instead of the vsync interrupt (SPI 83) |
+| `piano-dpu-flip=N` | 4 | B1b's steps (§8): 1 the boot framebuffer's addresses flushed again ×3; 2 + shifted 64 rows for 2 s and back; 3 + the DPU's SMMU bank in place, a test pattern through window 0 for 2 s, the fault status after a minute, the bank back as found; 4 the bank in place and flips served to NativeGopDisplay. 5 runs the DMA4 probe before serving. |
+| `piano-dpu-direct-scanout=0` | 1 | Turns off the single-layer desktop handoff for A/B. The fixed internal flip profile uses the A830 producer lease when admission passes. |
+| `piano-dpu-irq=0` | 1 | CTL_FLUSH polled every ~1 ms instead of the vsync interrupt (SPI 83); with 0 nothing serves the vsync clients either |
+| `piano-dpu-latch-2stage=1` | 0 | For serving flips with no live vsync IRQ, sleep until 300 µs before the next predicted INTF1 VBLANK when the phase is fresh, then poll every 150 µs. A coarse wake that finds CTL already accepted discards the anchor. Read `piano-dpu-latch-2stage` on the PianoDpu service and coarse/fine/overshoot totals in the optional cadence log |
+| `PianoDpuVblank` (platform function, no boot arg of its own) | — | K11 #6: the vsync as NativeGopDisplay's tick (its `native-gop-display-vblank-irq` decides; docs/drivers/native-gop-display.md). The caller hands its provider-less `IOInterruptEventSource` and the TOP INTR vsync bits it wants (INTF1 27 the panel, INTF0 25 the DP head); while armed this driver keeps those bits on between its flips (a flip's enable-off does not take a client's bit), the SPI 83 handler triggers the source per edge, and the slices' frame waits (`DpuSlices.h` `waitFrameEdge`, `DpuModeSwitch.h` `waitPosition`, the `Io` `waitEdge`) sleep on the same wake instead of their 50/100 us spins. `kIOReturnOffline` when the vsync interrupt is not live (`piano-dpu-irq=0`, a storm, not serving): the caller keeps its timer. Two slots: the panel's and the DP head's instances can be armed at once |
 | `piano-dpu-clean=N` | 1 | a surface's fetched rows cleaned from the CPU caches before each flip: 0 never, 1 through a cacheable alias when XNU makes one, 2 refuse a surface without one |
 | `piano-dpu-clean-skip=1` | 0 | at flip step 4, use strict aperture cleans and the verified-WC backing epoch. This selects the pixel-clean policy independently of `piano-dpu-clean` and `piano-dpu-clean-threads`. Root can select the full-clean control with `machdep.piano_dpu_clean_skip=0` and restore the conditional policy with `=1`. |
 | `piano-dpu-flush=MASK` | 0 | the CTL_FLUSH bits of a flip instead of the pipes' own (0x3 for VIG0+VIG1); e.g. 0x20003 adds the CTL's bit 17 if the pipes' bits alone do not latch |
 | `piano-dpu-underrun=0` | 1 | an underrun neither stops the ladder nor reverts |
 | `piano-dpu-latch=MS` | 50 | the latch timeout (10..500): past it, a revert and flips off for the boot |
 | `piano-dpu-clean-threads=N` | 1 | the clean of a flip split over N threads (1..8; `DpuCadence.h` `cleanBand`: the same DC CVAC over the same lines, each band ending with its own DSB, one more DSB before the flush); a band whose thread does not start is cleaned by the flip's own thread. Ranges under 1 MiB stay on one thread. At `piano-dpu-flip=4` also `machdep.piano_dpu_clean_threads` (root writes 1..8 at run time, so one boot compares) |
+| `piano-dpu-flip-ring=1` | 0 | at `piano-dpu-flip=4`: one record per latched new-surface flip (monotonic time, INTF1 frame and line counters before the flush and after the latch, latch wait) in a ring of 8,192, read through the read-only `machdep.piano_dpu_flip_ring`; `piano-frametime` reads it for the panel-side present cadence ([frame-time probe](../tools/frametime.md#panel-side-series-the-flip-ring)). Off: nothing allocated, no register read added to a flip |
+| `piano-dpu-pipeline=1` | 0 | NativeGopDisplay's side of the flip path: a queued swap waits for the GPU sequence read when it was queued; live off-control `machdep.piano_dpu_pipeline`. PianoDpu itself is unchanged (one flip per latch). See [native-gop-display.md](native-gop-display.md) §3 and [the swap pipeline](m120-throughput.md#swap-pipeline-2026-11-29). |
 | `piano-dpu-cadence=S` | 0 | two lines every S s of flips, each under the console's 256-byte line: `cadence N:` latched-flip interval percentiles and bands (<=9.5, 9.5-12.5, 12.5-18, 18-26, 26-35, >35 ms), new frames per second, the clean-thread count; `cadence N cpu:` the clean, the latch wait, the CPU part (map + clean) and the arrival (request after the previous latch: a late frame vs a slow flip) percentiles; the presented cadence of the 120 Hz contract (`native-gop-display-120`) |
 | `piano-dpu-watch=S` | 10 | the fault/underrun check while a surface is on the panel (0 off; nothing wakes while the boot framebuffer is) |
-| `native-gop-display-flip=0\|1` | 1 with `piano-dpu=2 piano-dpu-flip=4`, else 0 (2026-11-12) | (NativeGopDisplay's) each swap's surface to PianoDpu's flip, the copy (damage copies, native-gop-display.md §5c) when refused or while a cursor is on the panel; 0 keeps the copy at step 4 |
+| `native-gop-display-flip=0\|1` | 1 with `piano-dpu=2 piano-dpu-flip=4`, else 0 (2026-11-12) | (NativeGopDisplay's) each swap's surface to PianoDpu's flip, the copy (damage copies, native-gop-display.md §5c) when refused. 0 keeps CPU composition. |
+| `native-gop-display-cursor-plane=0\|1` | 1 | DMA4 cursor on the qualified built-in flip route. Root can set `machdep.native-gop-display-cursor-plane` to 0 or 1 while running. |
 | `piano-dpu-smmu=N` | 2 | 0 skip the SMMU; 1 global pages; 2 also the bank's registers (B1b steps 3-4 need them); 3 also walk the bank's translation (loads from the boot loader's table memory: opt-in; with it B1b may take over a bank the boot loader translates) |
 | `piano-dpu-measure=MS` | 1000 | the frame-counter interval (20..10000) |
 | `piano-dpu-delay=S`, `piano-dpu-repeat=S`, `piano-dpu-samples=N` | 0, 0, 3 | wait first; re-measure every S s, N times (after WindowServer starts, across display sleep) |
@@ -382,6 +405,14 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-panel-test=N` | 0 | Standalone `piano-dpu=1` test, N cycles of 5 s asleep and 5 s awake. Use display power for flip-mode qualification. |
 | `piano-dpu-snapshot=1` | 0 | B1 milestone 1 (`DpuSnapshot.h`, `DpuSnapshot.cpp`): `sudo sysctl -n machdep.piano_dpu_snapshot` reads the path's registers at the call (loads only, behind the survey's gate; root; at most once per 100 ms): CTL, INTF1/2 timing, engines and counters, both DSI controllers' TOTAL/ACTIVE, timing-shadow words, command path and clock/lane state, the DSPPs' PCC/GC, the live mode classified against `DpuModes.h` and each mode's 144/120/90/60 Hz words, B1c's VFP verdict; each line also on the console (`PianoDpu: snap: ...`) |
 | `piano-dpu-clkread=1` | 0 | Enables the root snapshot with MDP RCG/PLL0 rates, display CRM configuration and RPMh read responses for apps DRV-2 MM0/SH0/ACV/MC0 and MMCX/MXC. [SM8750 readback](dpu-clkread.md) |
+
+The handoff requires a fresh, full-panel slot 0 submission, a verified linear BGRA layout and a producer lease for the
+exact backing and rendered revision. PianoA830 certifies a drained ring in the current producer epoch and excludes submission
+and cache changes for the leased imported allocation through SMMU retirement. Outside a direct handoff, refusals take the
+ordinary flip or copy path. Retiring a direct window can compose into a private framebuffer and recheck the producer before copying those
+pixels to the shadow. Missing metadata, unsupported slots or an invalid producer revision preserve the previous complete image. A confirmed CTL flush followed by a later boundary on both links precedes retirement. A latch timeout retains both
+windows. An unacknowledged TLB invalidation keeps the affected window pinned and blocks power-off until the shadow handoff and
+invalidation complete.
 
 ## 7. Kernel collection
 
@@ -585,17 +616,17 @@ Record: the latch mean/max, the clean mean (the CPU cost of a flip: a 27 MB clea
 then the CPU's caches were not cleaned; a stale tile on the panel would say the frame needs it: `piano-dpu-clean=2`), the maps count
 (WindowServer's swap chain length). Failure lines: `NativeGopDisplay: flip refused (...)` (the first 8, with the reason), `revert:
 ...` then `B1b off for the boot: ...` (the copy from then on), `flip: SMMU fault: fsr ... far ...` / `flip: underrun ...` / `watch:
-...`, `vsync: 3 waits of 10 ms in a row with no interrupt ...: polled from now on`. A cursor on the panel makes NativeGopDisplay
-copy instead of flip (since 2026-11-12, §4.2.6: `flip mode: a cursor is on the panel: ...` once, and the periodic line's `or a cursor
-was on the panel: N`); macOS hides the pointer while typing, which is when the flips show.
+...`, `vsync: 3 waits of 10 ms in a row with no interrupt ...: polled from now on`. On a qualified route, the periodic line's
+`plane_swaps` and `plane_moves` grow with the pointer visible and the copied and cursor-forced counts stay flat. See the step-5
+probe in §4.2.6 for the geometry and the boot comparison.
 
 B1c, B1d, B1e: below (§8.1-8.3).
 
 Every image of B1c-B1e is built like B1a's, with its arguments in `PIANO_EXTRA_ARGS` after `piano-dpu=1`, and copied away (each build
 rewrites `out/ram`); `build-ram-images.py` refuses a command line over DarwinBoot's 1023 bytes, so keep each image to its own slice.
 The survey's lines (B1a above) come first in every run; the slices start after its `stage 5: done`. `...` = values to record. They
-are tested at `piano-dpu=1`, apart from B1b's ladder: with `piano-dpu=2` the slices' thread runs beside B1b's (each waits for its own
-CTL_FLUSH bits; B1c clears the INTF underrun bits B1b watches), so the two are combined only after both passed alone.
+are tested at `piano-dpu=1`, apart from B1b's ladder. With `piano-dpu=2`, the slice and flip threads share the CTL transaction lock.
+The B1c refresh transaction also checks INTF underrun status.
 
 ```sh
 img() { PIANO_GPU=2 PIANO_VMM_PRESENT=0 PIANO_RESET_AFTER=${2:-300} PIANO_EXTRA_ARGS="panic_on_crash_disabled=1 piano-usb=2 piano-dpu=1 $3" \
@@ -803,10 +834,9 @@ and the SPI 83 handler, which stays attached: ArmCpu has no detach); step 4's fa
 14. Does a DSI controller left in video mode with its INTF stopped (hours of display sleep) restart cleanly with the INTF? Linux has
    that state only between the encoder's and the host's disable. → e1's 50 cycles; the fallback is `piano-dpu-panel-engines=0`.
 15. The TDDI touch while the panel sleeps (touch and display are one chip): PianoTouch may see errors until the wake → e1.
-16. CTL_FLUSH taken as write-one-to-set (msm always writes its whole pending mask): B1b's flips (the pipes' bits) and B1c/B1d's
-    flushes (INTF, DSPP) come from different threads, each waiting for its own bits only; a boot where one latch drops the other's
-    bits would ask for one lock over every CTL_FLUSH writer. B1b's vsync handler clears underrun bits too, so with B1b running B1c's
-    underrun check may see fewer (the rate and lockstep checks stay).
+16. CTL_FLUSH is inferred to be write-one-to-set (msm writes its whole pending mask). Flips, refresh and PCC writes share the
+    transaction lock. The B1b interrupt handler can acknowledge underruns while B1c is checking the links. B1c still checks rate and
+    lockstep.
 17. **Programmable fetch is on as the boot stages leave it** (installed v13.1y12k's survey, 2026-11-25: INTF_CONFIG 80800000 on INTF1
     and INTF2; bit 31 is msm's programmable-fetch enable, `dpu_hw_intf_setup_prg_fetch`), against §4.3's "stays off" (that is what
     Linux programs on piano: 106 lines of VSYNC+VBP exceed the 24-line worst case). So B1c's `refuse()` rejects the real path as built,
@@ -823,3 +853,30 @@ FIFO route follows UniXNU-sm8750-common's PeripheralIO.h (BSD-2-Clause-Patent), 
 flip, latch poll, window slots and in-place bank enable (with its SEP 7, terminate-on-fault and undo facts) in new code; the SMMU
 registers and the descriptor format follow the ARM SMMU v2 architecture and VMSAv8-64 (ARM's public specifications). K90 (APSL 2.0)
 was read for facts only. Provenance: `package/PianoDpu/UPSTREAM`.
+
+## Fix-image gate
+
+**HOLD under OWNER-1037.** Host verification covers the installed fixed-120 Hz profile with flip-lossless, M2, Night Shift and native
+capture. B3 rotation, panel engine sleep and dynamic refresh retain their existing opt-in gates. Direct scanout still needs
+tablet RAM qualification. The daily blank
+path uses the backlight and leaves scanout active. The optional panel path parks presentation, restores its bonded fetch and timing
+state, then replays colour. Physical lid and system sleep behavior still needs evidence from a separately authorized qualification.
+
+| Area | Host audit result |
+|---|---|
+| Blank, lid and sleep recovery | Logical display power now reaches the Night Shift worker independently of the optional DCS panel transaction. An all-zero location-9 matrix still leaves the active transform intact. Wake or modeset forces replay of the last desired state on the live DSPP0/1 path, with up to three delayed retries after a deferral. The backlight-only path retains the M2 epochs because the WC mappings stay wired. Starting an optional panel timing transition invalidates the epochs. The next eligible GOP copy after a power edge composes the whole base again. |
+| Fixed 120 Hz and opt-in refresh | The model verifies bonded 120 Hz, both DSPP readbacks, the fixed refresh attributes and the return to the same scanout target. Legacy VFP and legacy PCC writes now share the flip transaction lock. Legacy auto refresh backs off briefly when direct scanout owns the path. The dynamic selector can return `NotReady` while display power or PCC recovery is pending, preserving the current mode and presentation. Dynamic 60/120 and direct scanout remain mutually exclusive. |
+| Native screenshot | Each attempt pins the DPU window and its prepared descriptor through readback. The copy worker and each staged chunk share a lock, with the lock dropped before user copyout. A power transition or presentation change invalidates the capture. Blank or unavailable returns `ENXIO`. Contention returns `EBUSY`, and the CLI makes at most eight attempts. The version 1 reply remains 3200×2136 in physical panel axes. The four-angle fixtures supply pre-rotated pixels and check corners and row padding. The live WindowServer surface layout in each orientation remains a hardware check. |
+| M2 and backing lifetime | Legacy flip handoff retains the requested descriptor through the DPU call. M2 checks its identity before and after cleaning and refuses a stale backing before CTL programming. Cache qualification remains per wired slot and per backing. GOP damage compares full layout fields, including the visible plane offset and stride, and detects a replacement descriptor for the same current surface. The four-thread option applies to the legacy alias clean. M2 uses serial physical-aperture maintenance and drains it before programming. |
+| Submit diagnostic | The sampler uses record `+0xd8` with ABI 2 and `+0x98` with ABI 1. PROGRAM still indexes by the family's request ID. The [presentation feedback gate](presented-time.md#fix-image-gate) remains open. |
+
+**Host verification.** All 12 PianoDpu C++ suites, the Python startup-order check, and all 5 NativeGopDisplay C++ suites plus its C
+screenshot suite passed. The compiled suites used ASan/UBSan and `-Wall -Wextra -Werror`. Both arm64e kext builds used the 27.3
+mac17j inputs. The family comparison covered 379 IOMobileFramebuffer, 483 Legacy and 40 request slots. In-memory relocation found
+zero unresolved imports (376 for PianoDpu and 581 for NativeGopDisplay) and verified 266 and 445 inherited PAC contracts
+respectively. The privacy diff and documentation link checks passed.
+
+**Qualification still pending.** An attended run needs to confirm repeated lid and s2idle recovery, both link counters and PCC
+readbacks after wake, correct screenshot corners at all four angles, and stable flips and clean-skip accounting under allocation
+churn. A failed hardware latch or loss of the SMMU/clock route across a real power transition remains outside the host model.
+The hold stays in force.

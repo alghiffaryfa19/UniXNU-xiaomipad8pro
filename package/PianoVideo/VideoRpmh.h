@@ -23,10 +23,48 @@
 #pragma once
 #include <stdint.h>
 #include <PianoMmVotes.h>
+#include <PianoRscIrq.h>
 #include "VideoOps.h"
 
 namespace pianovideo {
 namespace rpmh {
+
+// K11 #7 (PianoRscIrq.h): the shared TCS-done line's wake (SPI 5) as the wait between the polls, in 10 ms slices
+// instead of the 1 ms sleeps — for an Hw that arms its TCS's IRQ_ENABLE bit and wires the set. The Hw set
+// tcsWakeGen/tcsWakeLive/tcsWakeWait/tcsWakeDone is duck-typed (VideoIrq.h's shape) once per instantiation: models
+// without it (the host bring-up) keep the exact polled path. PianoVideo's own Hw answers tcsWakeLive 0 and keeps the
+// sleeps: its transaction MASKS the TCS's IRQ_ENABLE bit below (its completion rule is the old STATUS + every
+// CMD_STATUS completed, judged without the line), so its completions never fire the shared line.
+
+template <bool C> struct RscTag {};
+template <class T> T &rscDeclared();   // never defined: only decltype sees it
+
+template <class Hw>
+struct RscCapable {
+  template <class T>
+  static auto test(int) -> decltype(uint32_t(rscDeclared<T &>().tcsWakeGen()),
+                                    int(rscDeclared<T &>().tcsWakeLive()),
+                                    int(rscDeclared<T &>().tcsWakeWait(uint32_t(), uint32_t())),
+                                    void(rscDeclared<T &>().tcsWakeDone(bool())), char());
+  template <class> static short test(...);
+  static constexpr bool value = sizeof(test<Hw>(0)) == sizeof(char);
+};
+
+template <class Hw> uint32_t tcsWakeGen(Hw &hw, RscTag<true>) { return hw.tcsWakeGen(); }
+template <class Hw> uint32_t tcsWakeGen(Hw &, RscTag<false>) { return 0; }
+template <class Hw> uint32_t tcsWakeGen(Hw &hw) { return tcsWakeGen(hw, RscTag<RscCapable<Hw>::value>()); }
+
+template <class Hw> int tcsWakeLive(Hw &hw, RscTag<true>) { return hw.tcsWakeLive(); }
+template <class Hw> int tcsWakeLive(Hw &, RscTag<false>) { return 0; }
+template <class Hw> int tcsWakeLive(Hw &hw) { return tcsWakeLive(hw, RscTag<RscCapable<Hw>::value>()); }
+
+template <class Hw> int tcsWakeWait(Hw &hw, uint32_t seen, uint32_t ms, RscTag<true>) { return hw.tcsWakeWait(seen, ms); }
+template <class Hw> int tcsWakeWait(Hw &, uint32_t, uint32_t, RscTag<false>) { return 0; }
+template <class Hw> int tcsWakeWait(Hw &hw, uint32_t seen, uint32_t ms) { return tcsWakeWait(hw, seen, ms, RscTag<RscCapable<Hw>::value>()); }
+
+template <class Hw> void tcsWakeDone(Hw &hw, bool woke, RscTag<true>) { hw.tcsWakeDone(woke); }
+template <class Hw> void tcsWakeDone(Hw &, bool, RscTag<false>) {}
+template <class Hw> void tcsWakeDone(Hw &hw, bool woke) { tcsWakeDone(hw, woke, RscTag<RscCapable<Hw>::value>()); }
 
 // --------------------------------------------------------------------------------------------------------------------- cmd-db
 constexpr uint32_t kMagic = 0x0c0330db, kDataOffset = 144, kEntryBytes = 24, kSlaves = 8;
@@ -201,8 +239,12 @@ int transactLocked(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool 
     ops.wr(kRscDrv2 + base + l.control, kAmcEnable | kAmcTrigger, "rsc CONTROL: AMC mode + trigger");
     r->step = kTcsPoll;
     rc = kErrRpmh;
-    for (unsigned p = 0; p < kCompletePolls; ++p) {
-      ops.hw.sleepMs(1);
+    // K11 #7: the wait between the polls on the shared TCS-done wake (10 ms slices), the 1 ms sleeps without it; the
+    // total budget stays kCompletePolls ms (the header's original bound).
+    const uint32_t seen = tcsWakeGen(ops.hw);
+    int woke = 0;
+    unsigned slept = 0;
+    for (unsigned p = 0; slept < kCompletePolls; ++p) {
       r->polls = p + 1;
       r->status = ops.rd(kRscDrv2 + base + l.status);
       bool done = r->status == 1;
@@ -213,7 +255,16 @@ int transactLocked(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool 
       }
       if (done) {
         rc = kOk;
+        tcsWakeDone(ops.hw, woke != 0);
         break;
+      }
+      uint32_t slice = 0;
+      if (pianoRscWaitStep(tcsWakeLive(ops.hw), 0, 10, kCompletePolls - slept, &slice)) {
+        if (tcsWakeWait(ops.hw, seen, slice)) woke = 1;
+        slept += slice;
+      } else {
+        ops.hw.sleepMs(1);
+        ++slept;
       }
     }
     if (rc) {   // still the hardware's: left triggered with its interrupt masked, never used again

@@ -5,6 +5,10 @@
 // Linux rpmh-rsc rule; piano-rpmh-irq-only=0, read once at start, keeps the old OR with every command's CMD_STATUS completed), then
 // the TCS reclaimed. A TCS that did not complete is left as it is and never used again. The caller holds the DRV-2 lock (PianoA830's
 // sm8750_rpmh_drv2_owner) around it, as every other user does.
+// K11 #7 (PianoRscIrq.h): when the RscIo carries the shared TCS-done line's callbacks (PianoCamera.cpp wires them;
+// piano-rsc-irq, default 1), the wait between the polls sits on its wake word in 10 ms slices instead of the 1 ms sleeps;
+// 3 completions nobody woke us for (Rsc's guard) send the sleeps back for the boot. The host tests leave the callbacks
+// null: the sleeps, unchanged.
 // package/PianoBluetooth/BtRpmh.h of this repository (UPSTREAM has its sha256) with the namespace and the command type changed
 // (CameraPower.h's VrmCmd for PianoWcnRails.h's PianoWcnVrmCmd); the sequence is unchanged (PianoWifi's vrmLocked and PianoKeyboard's
 // voteLocked are the same). The register layout is package/PianoKeyboard/CmdDb.h's (included, not copied). Level 3 split it in two:
@@ -15,6 +19,7 @@
 #include "CmdDb.h"
 #include "CameraPower.h"
 #include "PianoRpmhIrqOnly.h"
+#include "PianoRscIrq.h"
 
 namespace pianocamera {
 
@@ -29,12 +34,18 @@ struct RscIo {
   uint32_t (*rd)(void *ctx, uint32_t off) = nullptr;
   void (*wr)(void *ctx, uint32_t off, uint32_t value) = nullptr;
   void (*sleepMs)(void *ctx, unsigned ms) = nullptr;
+  // The shared TCS-done line (PianoRscIrq.h, K11 #7), null without it: the wake word's value and one wait of up to ms.
+  uint32_t (*wakeNow)(void *ctx) = nullptr;
+  int (*wakeWait)(void *ctx, uint32_t seen, unsigned ms) = nullptr;
+  int (*wakeLive)(void *ctx) = nullptr;
 };
 
 struct Rsc {
   RscLayout layout{};
   bool stuck[3] = {false, false, false};
   uint32_t irqOnly = 1;   // piano-rpmh-irq-only (PianoRpmhIrqOnly.h), read once at start: 0 keeps the old completion rule
+  uint32_t rscIrq = 1;    // piano-rsc-irq (PianoRscIrq.h), read once at start: 0 keeps the 1 ms sleeps between the polls
+  PianoRscGuard guard = {};   // completions nobody woke us for (3 in a row: the sleeps from then on)
 };
 
 struct VrmResult {
@@ -90,6 +101,8 @@ inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned cou
   io.wr(io.ctx, at + l.control, control & ~(kAmcTrigger | kAmcEnable));
   io.wr(io.ctx, at + l.control, kAmcEnable);
   io.wr(io.ctx, at + l.control, kAmcEnable | kAmcTrigger);
+  const uint32_t wakeSeen = io.wakeNow ? io.wakeNow(io.ctx) : 0;
+  int woke = 0;
   for (;; ++res.waited) {
     uint32_t all = kCmdCompleted;
     for (unsigned c = 0; c < count; ++c) {
@@ -99,7 +112,21 @@ inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned cou
     res.irq = io.rd(io.ctx, l.irqStatus) & bit;
     res.done = pianoRpmhDone(rsc.irqOnly, res.irq, all, kCmdCompleted);
     if (res.done || res.waited >= kTcsPollMs) break;
-    io.sleepMs(io.ctx, 1);
+    const bool live = io.wakeLive && io.wakeLive(io.ctx);
+    uint32_t slice = 0;
+    if (pianoRscWaitStep(rsc.rscIrq && live, rsc.guard.dead, 10, kTcsPollMs - res.waited, &slice)) {
+      if (io.wakeWait(io.ctx, wakeSeen, slice)) woke = 1;
+      res.waited += slice - 1;   // the loop's ++res.waited makes the slice whole
+    } else {
+      io.sleepMs(io.ctx, 1);
+    }
+  }
+  if (res.done && rsc.rscIrq && io.wakeLive && io.wakeLive(io.ctx)) {
+    // A completion the wake delivered — or whose kick landed before the first wait could (the word moved since the
+    // transaction began) — keeps the guard; one completed with no movement counts a miss — 3 in a row and the 1 ms
+    // sleeps return for the boot (PianoRscIrq.h). The caller logs the guard's totals with its own RSC line.
+    if (woke || (io.wakeNow && io.wakeNow(io.ctx) != wakeSeen)) pianoRscDelivered(&rsc.guard);
+    else pianoRscMissed(&rsc.guard, 3);
   }
   if (res.done) {
     io.wr(io.ctx, at + l.cmdEnable, 0);

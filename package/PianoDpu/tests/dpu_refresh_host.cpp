@@ -157,6 +157,7 @@ static void testPollBounds()
     uint64_t nowUs() const { return now; }
     void delayUs(uint32_t us) { now += us; }
     void sleepMs(uint32_t ms) { now += uint64_t(ms) * 1000; }
+    bool waitEdge(uint32_t) const { return false; }   // no vsync here: the 50 us spins these bounds pin
   } io;
   Frames edge;
   CHECK(!waitFrameEdge(io, 150, nullptr) && !waitFrameEdge(io, 0, &edge) && io.now == io.start);

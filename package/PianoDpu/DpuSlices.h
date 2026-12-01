@@ -9,6 +9,8 @@
 //   void delayUs(uint32_t us)             a short spin
 //   void sleepMs(uint32_t ms)             a blocking sleep
 //   uint64_t nowUs()                      a monotonic clock
+//   bool waitEdge(uint32_t us)            one wait of the MDSS SPI 83 vsync wake within us (K11 #6; true: the edge came);
+//                                         false: no live line — the callers keep their spins
 //   uintptr_t irqOff(); void irqRestore(uintptr_t)   a few back-to-back stores with nothing in between
 //
 // The store guard (storeAllowed) is the whole list of registers the three slices write: CTL flush words, INTF1/INTF2's timing
@@ -234,14 +236,15 @@ Frames readFrames(Io &io)
   return r;
 }
 
-// The next frame start of INTF1: its frame counter seen changing (polled every 50 us), at most timeoutUs. The time and both counts.
+// The next frame start of INTF1: its frame counter seen changing, at most timeoutUs. The time and both counts. The wait
+// between the reads: the Io's waitEdge (one sleep of the MDSS SPI 83 vsync wake, K11 #6) where the line is live, else the
+// 50 us spin as before (the same slice the PlainPoll pause takes; the kernel Io and the timed model both provide waitEdge).
 template <class Io, class Poll = PlainPoll>
 bool waitFrameEdge(Io &io, uint32_t timeoutUs, Frames *edge, const Poll &poll = {})
 {
   if (!edge || !timeoutUs) return false;
   const uint32_t f0 = io.rd(intfReg(1, kIntfFrameCount));
   const uint64_t start = io.nowUs();
-  io.delayUs(50);
   for (;;) {
     const Frames r = readFrames(io);
     const PollRead a{intfReg(1, kIntfFrameCount), r.f[0]}, b{intfReg(2, kIntfFrameCount), r.f[1]};
@@ -252,7 +255,14 @@ bool waitFrameEdge(Io &io, uint32_t timeoutUs, Frames *edge, const Poll &poll = 
       *edge = r;
       return true;
     }
-    poll.pause(io, 50, false, a, b);
+    const uint64_t elapsed = io.nowUs() - start;
+    const uint32_t left = elapsed >= timeoutUs ? 0 : timeoutUs - uint32_t(elapsed);
+    if (left < 50) {
+      io.delayUs(left);
+      continue;
+    }
+    if (!io.waitEdge(left < 20000 ? left : 20000))   // no live line: the 50 us spin as before
+      poll.pause(io, 50, false, a, b);
   }
 }
 

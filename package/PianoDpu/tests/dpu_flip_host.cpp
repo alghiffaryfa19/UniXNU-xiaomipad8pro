@@ -451,6 +451,7 @@ struct HostHw {
   bool attached = false;
   void attachIrq() { attached = irq; }
   bool irqLive() const { return attached && !irqDead; }
+  uint32_t clientVsync() const { return 0; }   // no PianoDpuVblank client in the model (K11 #6)
   void irqMiss()
   {
     if (++misses >= 3) irqDead = true;
