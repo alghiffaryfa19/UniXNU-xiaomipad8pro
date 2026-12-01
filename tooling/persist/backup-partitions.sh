@@ -52,7 +52,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -n "$SERIAL" ] || { usage >&2; die "-s SERIAL is required (every adb call carries -s)"; }
-command -v adb >/dev/null 2>&1 || die "adb is not in PATH"
+adb_bin=$(command -v adb 2>/dev/null) || die "adb is not in PATH"
+# PIANO_TEST_NO_REAL_DEVICE=1 (the rehearsals' guard): the adb binary must be a fake shim — one beside a piano-fake-shims
+# marker file — or the run stops BEFORE the binary runs (a rehearsal once ran the real adb while tablets were attached).
+if [ "${PIANO_TEST_NO_REAL_DEVICE:-}" = "1" ] && [ ! -f "${adb_bin%/*}/piano-fake-shims" ]; then
+    die "PIANO_TEST_NO_REAL_DEVICE=1: adb at $adb_bin is not a fake shim (no piano-fake-shims beside it): a rehearsal never runs a real fastboot/adb"
+fi
 command -v python3 >/dev/null 2>&1 || die "python3 is not in PATH (the manifest and the final check are built with it)"
 
 adb_q() { adb -s "$SERIAL" "$@" < /dev/null; }   # stdin from /dev/null: adb must never eat the caller's stdin

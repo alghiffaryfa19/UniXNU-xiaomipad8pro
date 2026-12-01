@@ -31,6 +31,12 @@ SERIAL = 'fakeserial'
 failures = []
 
 
+def hermetic_path(root):
+    """The shim dir first, then the system dirs: the homebrew platform-tools (a real adb, seen executed by a rehearsal on
+    2026-12-01) is not on a test's PATH."""
+    return os.pathsep.join([str(root), '/usr/bin', '/bin', '/usr/sbin', '/sbin'])
+
+
 def check(ok, what):
     print(('  ok    ' if ok else '  FAIL  ') + what, flush=True)
     if not ok:
@@ -160,6 +166,8 @@ def make_shims(root):
     shim = root / 'adb'
     shim.write_text(ADB_SHIM)
     shim.chmod(0o755)
+    (root / 'piano-fake-shims').write_text('the fake adb stands here; PIANO_TEST_NO_REAL_DEVICE=1 refuses anything else\n')
+    (root / 'python3').symlink_to(sys.executable)   # backup-partitions.sh and the shim's shebang run python3 by name
     su = bin_ / 'su'
     su.write_text(SU_SHIM)
     su.chmod(0o755)
@@ -170,8 +178,9 @@ def make_shims(root):
 
 
 def run_script(root, *args, expect=0, stdin_junk=False):
-    env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
+    env = dict(os.environ, PATH=hermetic_path(root),
                FAKE_ADB_ROOT=str(root), FAKE_ADB_SERIAL=SERIAL, FAKE_ADB_DEVICES=f'other,{SERIAL}',
+               PIANO_TEST_NO_REAL_DEVICE='1',   # the guard: the shim must be the only adb reachable
                PIANO_BACKUP_DIR=str(root / 'backup'))
     stdin = subprocess.DEVNULL
     feeder = None
@@ -254,9 +263,9 @@ def main():
         print('== 2. the same over a non-root adbd (su -c)')
         out2 = tmp / 'sets' / 'noroot'
         p = subprocess.run(['sh', str(SCRIPT), '-s', SERIAL, '-o', str(out2)], capture_output=True, text=True,
-                           env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
+                           env=dict(os.environ, PATH=hermetic_path(root),
                                     FAKE_ADB_ROOT=str(root), FAKE_ADB_SERIAL=SERIAL,
-                                    FAKE_ADB_DEVICES=SERIAL, FAKE_ADB_NO_ROOT='1',
+                                    FAKE_ADB_DEVICES=SERIAL, FAKE_ADB_NO_ROOT='1', PIANO_TEST_NO_REAL_DEVICE='1',
                                     PIANO_BACKUP_DIR=str(tmp / 'backup')), stdin=subprocess.DEVNULL, timeout=300)
         check(p.returncode == 0, f'backup-partitions.sh over su -c -> {p.returncode}')
         if p.returncode != 0:
@@ -285,9 +294,10 @@ def main():
         p = run_script(root, '-s', 'nosuchserial', '-o', str(tmp / 'sets' / 'x'), expect=1)
         check('not attached' in p.stderr, 'an unattached serial is refused')
         p = subprocess.run(['sh', str(SCRIPT), '-s', SERIAL, '-o', str(tmp / 'sets' / 'y')], capture_output=True, text=True,
-                           env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
+                           env=dict(os.environ, PATH=hermetic_path(root),
                                     FAKE_ADB_ROOT=str(root), FAKE_ADB_SERIAL=SERIAL,
                                     FAKE_ADB_DEVICES=SERIAL, FAKE_ADB_NO_ROOT='1', FAKE_ADB_SU_BROKEN='1',
+                                    PIANO_TEST_NO_REAL_DEVICE='1',
                                     PIANO_BACKUP_DIR=str(tmp / 'backup')), stdin=subprocess.DEVNULL, timeout=60)
         check(p.returncode == 1 and 'no root over adb' in p.stderr, 'no root and no su: refused before any copy')
         check(not (tmp / 'sets' / 'y').exists() or not any((tmp / 'sets' / 'y').rglob('*.img')),

@@ -150,7 +150,8 @@ def run_tests(tmp):
     nas.mkdir()
     (tmp / 'fake-shell.py').write_text(SHELL.format(here=str(HERE), tp=str(HERE / 'test-persist.py')))
     env = dict(os.environ, FAKE_ROOT=str(root), PIANO_PERSIST_OUT=str(out), PIANO_MAINT_HOST='127.0.0.1', PIANO_BACKUP_DIR=str(nas),
-               PIANO_SERIAL='test', PIANO_MAINT_SHELL=str(tmp / 'fake-shell.py'), PYTHONDONTWRITEBYTECODE='1', PIANO_JOB_POLL='0.1')
+               PIANO_SERIAL='test', PIANO_MAINT_SHELL=str(tmp / 'fake-shell.py'), PYTHONDONTWRITEBYTECODE='1', PIANO_JOB_POLL='0.1',
+               PIANO_TEST_NO_REAL_DEVICE='1')   # the guard: a fake tablet's session never runs a real fastboot
     for k in ('FAKE_SEND_FAIL', 'FAKE_MOVING'):
         env.pop(k, None)
 
@@ -287,6 +288,7 @@ def run_flow(tmp):
     lock = tmp / 'tablet.lock'
     env = dict(os.environ, FAKE_ROOT=str(root), PIANO_PERSIST_OUT=str(out), PIANO_MAINT_HOST='127.0.0.1', PIANO_BACKUP_DIR=str(nas),
                PIANO_SERIAL='test', PIANO_MAINT_SHELL=str(tmp / 'fake-shell.py'), PYTHONDONTWRITEBYTECODE='1', PIANO_JOB_POLL='0.1',
+               PIANO_TEST_NO_REAL_DEVICE='1',   # the guard: a fake tablet's session never runs a real fastboot
                POOL_FAKE='1', POOL_RSUDO=str(seams / 'rsudo'), POOL_GO_ABL=str(seams / 'go-abl'), POOL_MS=str(seams / 'ms'),
                POOL_DISK_BOOT=str(seams / 'disk-boot'), POOL_LIVE_BOOT=str(seams / 'live-boot'), POOL_BATTERY=str(seams / 'battery'),
                POOL_MAIN_LEDGER=str(ledger), POOL_LOCK=str(lock), POOL_RUNS=str(tmp / 'rounds'), POOL_ROOT_JSON=str(rj),

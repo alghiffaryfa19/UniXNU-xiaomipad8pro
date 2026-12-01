@@ -33,7 +33,10 @@
 #
 # rehearsal/second-machine seams (never set on a real run): PIANO_MAINT_SHELL, PIANO_MAINT_HOST, PIANO_INSTALL_FASTBOOT,
 # PIANO_INSTALL_ADB, PIANO_INSTALL_SHIM_PATH (prepended to PATH for backup-partitions.sh's adb), PIANO_LOCALNET_PREFLIGHT,
-# PIANO_JOB_POLL, PIANO_INSTALL_ASSUME_YES (skip the attended confirmations), PIANO_V110 (the maintenance image).
+# PIANO_JOB_POLL, PIANO_INSTALL_ASSUME_YES (skip the attended confirmations), PIANO_V110 (the maintenance image), and
+# PIANO_TEST_NO_REAL_DEVICE=1 (the rehearsals' guard: every fastboot/adb binary must be a fake shim — one beside a
+# piano-fake-shims marker file — or the stage stops BEFORE the binary runs; 2026-12-01 a rehearsal ran the real fastboot
+# while two tablets were attached).
 set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -94,8 +97,18 @@ ms_boot() { log 'maint-session.py maint-boot'; python3 "$PERSIST/maint-session.p
 ms_rb() { log "maint-session.py rollback $1"; python3 "$PERSIST/maint-session.py" \
         "${SESSION_ARGS[@]}" rollback "$1" >> "$L" 2>&1 \
         || { tail -30 "$L" | sed 's/^/  | /' | tee -a "$L" >&2; die "rollback $1 failed (see $L)"; }; }
-fb() { "${PIANO_INSTALL_FASTBOOT:-fastboot}" -s "$SERIAL" "$@" >> "$L" 2>&1 || die "fastboot $* failed"; }
-fb_out() { "${PIANO_INSTALL_FASTBOOT:-fastboot}" -s "$SERIAL" "$@" 2>&1; }
+# the guard behind PIANO_TEST_NO_REAL_DEVICE=1: a binary is a fake shim only when the piano-fake-shims marker file sits
+# beside it (the tests write it into their shim directory); anything else dies before it runs
+shim_or_die() {   # BIN
+    [ "${PIANO_TEST_NO_REAL_DEVICE:-}" = 1 ] || return 0
+    local bin=$1 p
+    p=$(command -v -- "$bin" 2>/dev/null || true)
+    if [ -z "$p" ] || [ ! -f "${p%/*}/piano-fake-shims" ]; then
+        die "PIANO_TEST_NO_REAL_DEVICE=1: $bin at ${p:-no binary on PATH} is not a fake shim (no piano-fake-shims beside it): a rehearsal never runs a real fastboot/adb"
+    fi
+}
+fb() { local bin=${PIANO_INSTALL_FASTBOOT:-fastboot}; shim_or_die "$bin"; "$bin" -s "$SERIAL" "$@" >> "$L" 2>&1 || die "fastboot $* failed"; }
+fb_out() { local bin=${PIANO_INSTALL_FASTBOOT:-fastboot}; shim_or_die "$bin"; "$bin" -s "$SERIAL" "$@" 2>&1; }
 backupdir_of() {   # the newest verified backup set of this serial (stage backup writes it; gpt/build consume it)
     local base=${PIANO_BACKUP_DIR:?'PIANO_BACKUP_DIR is not set'}
     ls -d "$base/$SERIAL"/backup-* 2>/dev/null | sort | tail -1
@@ -130,8 +143,9 @@ backup)
     base=${PIANO_BACKUP_DIR:?'PIANO_BACKUP_DIR is not set (the NAS backup root)'}
     set_dir="$base/$SERIAL/backup-$(date +%Y%m%d-%H%M%S)"
     log "backup: full partition backup -> $set_dir (userdata skipped: fresh, its wipe is accepted)"
-    PATH="${PIANO_INSTALL_SHIM_PATH:+$PIANO_INSTALL_SHIM_PATH:}$PATH" \
-        bash "$PERSIST/backup-partitions.sh" -s "$SERIAL" -o "$set_dir" >> "$L" 2>&1 \
+    stage_path="${PIANO_INSTALL_SHIM_PATH:+$PIANO_INSTALL_SHIM_PATH:}$PATH"
+    PATH="$stage_path" shim_or_die adb   # the adb backup-partitions.sh will find: a fake shim, never a real binary
+    PATH="$stage_path" bash "$PERSIST/backup-partitions.sh" -s "$SERIAL" -o "$set_dir" >> "$L" 2>&1 \
         || { tail -20 "$L" | sed 's/^/  | /' >&2; die 'backup-partitions.sh failed (see the log)'; }
     [ -f "$set_dir/manifest.json" ] || die 'no manifest.json: the set is incomplete'
     python3 - "$PROFILE" "$set_dir" <<'PY' | tee -a "$L" || die 'the stock sda bins differ from the profile stock_gpt pins'

@@ -228,7 +228,8 @@ def fake_session(tmp, root, out, pins, serial=None):
     nas.mkdir(exist_ok=True)
     env = dict(os.environ, FAKE_ROOT=str(root), PIANO_PERSIST_OUT=str(out), PIANO_MAINT_HOST='127.0.0.1',
                PIANO_BACKUP_DIR=str(nas), PIANO_MAINT_SHELL=str(tmp / 'fake-shell.py'),
-               PIANO_LOCALNET_PREFLIGHT='off', PIANO_JOB_POLL='0.2', PYTHONDONTWRITEBYTECODE='1')
+               PIANO_LOCALNET_PREFLIGHT='off', PIANO_JOB_POLL='0.2', PIANO_TEST_NO_REAL_DEVICE='1',
+               PYTHONDONTWRITEBYTECODE='1')
     if serial:
         env['PIANO_SERIAL'] = serial
     else:

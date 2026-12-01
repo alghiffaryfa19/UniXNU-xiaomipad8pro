@@ -2,8 +2,8 @@
 """Host-only tests of tooling/persist (no tablet, no fastboot, no NAS):
 
 1. tablet.sh's read/write subcommands on a scratch file (hash, peek, zero-sha, copy, write, fetch, send, restore), against Python.
-2. maint-session.py's whole write path against a FAKE TABLET: a sparse 510 GB file as LUN 0 holding the real current GPT
-   (CRITICAL-BACKUP new-primary/new-backup.bin), a root manifest and a Data store bound to a test seed (window shrunk to 2049
+2. maint-session.py's whole write path against a FAKE TABLET: a sparse 510 GB file as LUN 0 holding a synthetic GPT
+   with the install geometry, a root manifest and a Data store bound to a test seed (window shrunk to 2049
    blocks), a sparse LUN 4 with boot_a/vendor_boot_a/init_boot_a/boot_b, a temporary "NAS" directory, and a stand-in for
    maint-shell.py that runs tablet.sh's subcommands in Python over those files (partitions as offset views of the disks).
    Runs map, backup, gpt, store (move), esp, check, boot-a, check, then the rollbacks esp, store, gpt, boot-a, and checks that
@@ -13,10 +13,13 @@
   test-persist.py [--keep DIR]
 """
 import argparse
+import fcntl
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
+import plistlib
 import shutil
 import socket
 import struct
@@ -25,10 +28,13 @@ import sys
 import tempfile
 import zlib
 from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import common  # noqa: E402
+sys.path.insert(0, str(common.DEVICE / 'tooling/kc/tests'))
+from kc_fixture import kc_bytes, prelink_plist  # noqa: E402
 
 B = common.LBA
 MiB = 1 << 20
@@ -126,6 +132,22 @@ def write_at(path, start, data):
         f.write(data)
 
 
+def write_sparse(path, start, data):
+    """Avoid allocating gigabytes of all-zero sectors in scratch-only media fixtures."""
+    if not path.exists():
+        with path.open('wb') as stream:
+            stream.truncate(start + len(data))
+    with path.open('r+b', buffering=0) as stream:
+        for at in range(0, len(data), 4 * MiB):
+            chunk = data[at:at + 4 * MiB]
+            offset = start + at
+            if sys.platform == 'darwin' and not (offset % B or len(chunk) % B) and chunk.count(0) == len(chunk):
+                fcntl.fcntl(stream.fileno(), 99, struct.pack('=IIqq', 0, 0, offset, len(chunk)))  # F_PUNCHHOLE
+            else:
+                stream.seek(offset)
+                stream.write(chunk)
+
+
 def http_get(port, name):
     c = http.client.HTTPConnection('127.0.0.1', int(port), timeout=60)
     c.request('GET', '/' + name)
@@ -184,7 +206,8 @@ def fake_tablet(root, pp, argv):
             got = hashlib.sha256(data).hexdigest()
             if got != a[1]:
                 return f'error={a[0]} sha256 {got}, expected {a[1]}'
-            (pp / a[0]).write_bytes(data)
+            (pp / a[0]).unlink(missing_ok=True)
+            write_sparse(pp / a[0], 0, data)
             return f'fetched={a[0]} sha256={got} bytes={len(data)}'
         if cmd == 'copy':
             path, src, length = region(nodes, a[0], int(a[1]), int(a[3]), B)
@@ -227,12 +250,12 @@ def fake_tablet(root, pp, argv):
         if cmd == 'write':
             data = (pp / a[0]).read_bytes()
             path, start, _ = region(nodes, a[1], int(a[2]), len(data) // int(a[3]) or 1, int(a[3]))
-            write_at(path, start, data)
+            write_sparse(path, start, data)
             return f'written={a[0]}'
         if cmd == 'restore':
             data = http_get(a[4], a[0])
             path, start, _ = region(nodes, a[1], int(a[2]), len(data) // int(a[3]), int(a[3]))
-            write_at(path, start, data)
+            write_sparse(path, start, data)
             return f'restored={a[0]}'
         if cmd == 'job':
             text = fake_tablet(root, pp, a[1:])
@@ -447,15 +470,97 @@ def test_tablet_sh(tmp):
     check(got.get('linux_rootfs') == 'sda35 448487424 123731968', 'map: linux_rootfs')
 
 
-def build_fake(tmp, fixtures=None):
-    fixtures = fixtures if fixtures is not None else common.DEVICE / 'out/persistent'
+def make_test_esp(image, *, fmt=plistlib.FMT_XML, window=0x200000000, extra_kernel=None, default='macos-diag'):
+    def node(properties, children=()):
+        header = struct.pack('<II', len(properties), len(children))
+        return header + b''.join(struct.pack('<32sI', key, len(value)) + value + bytes(-len(value) % 4)
+                                 for key, value in properties) + b''.join(children)
+
+    chosen = node([(b'name', b'chosen\0'), (b'darwinboot-memory-size', struct.pack('<Q', window))])
+    adt = node([(b'name', b'device-tree\0')], [chosen])
+    menu = (f'[boot]\ndefault = "{default}"\n[[entry]]\nid = "{default}"\ntype = "xnu"\n'
+            'path = "Payloads/kernel.macho"\nargs = "piano-reset-after=240"\n')
+    with tempfile.TemporaryDirectory() as temp:
+        efi = Path(temp) / 'EFI'
+        payload = efi / 'UniXNU/Payloads'
+        payload.mkdir(parents=True)
+        (payload.parent / 'unixnu.toml').write_text(menu)
+        (payload / 'kernel.macho').write_bytes(kc_bytes(prelink_plist(fmt=fmt)))
+        (payload / 'kernel.macho.adt').write_bytes(adt)
+        if extra_kernel is not None:
+            (payload / 'previous').mkdir()
+            (payload / 'previous/kernel.macho').write_bytes(extra_kernel)
+        for path in (efi, *efi.rglob('*')):
+            os.utime(path, (1262304000, 1262304000))
+        env = dict(os.environ, MTOOLS_SKIP_CHECK='1', TZ='UTC', SOURCE_DATE_EPOCH='1262304000')
+        subprocess.run(['mformat', '-C', '-F', '-S', '5', '-M', '4096', '-T', str(common.ESP_BLOCKS), '-h', '1', '-s', '1', '-c', '1',
+                        '-H', str(common.ESP_FIRST), '-v', 'PIANOESP', '-N', '50494e4f', '-i', str(image), '::'], env=env, check=True)
+        subprocess.run(['mcopy', '-i', str(image), '-s', '-Q', '-m', str(efi), '::/'], env=env, check=True)
+
+
+def make_gpt(parts):
+    """Build both GPT copies with the reference LUN 0 geometry and valid CRCs."""
+    entries = bytearray(64 * 128)
+    for index, name, first, last in parts:
+        offset = index * 128
+        struct.pack_into('<16s16sQQQ', entries, offset, os.urandom(16), os.urandom(16), first, last, 0)
+        name = name.encode('utf-16le')
+        entries[offset + 56:offset + 56 + len(name)] = name
+    crc = zlib.crc32(entries)
+    disk = os.urandom(16)
+
+    def header(current, backup, at):
+        h = bytearray(92)
+        struct.pack_into('<8sIIIIQQQQ16sQIII', h, 0, b'EFI PART', 0x00010000, 92, 0, 0, current, backup, 6, common.DATA_LAST,
+                         disk, at, 64, 128, crc)
+        struct.pack_into('<I', h, 16, zlib.crc32(h))
+        return bytes(h).ljust(B, b'\0')
+
+    mbr = bytearray(B)
+    mbr[510:512] = b'\x55\xaa'
+    last = common.LUN0_BLOCKS - 1
+    head = bytes(mbr) + header(1, last, 2) + entries + bytes(2 * B)
+    tail = bytes(entries) + bytes(2 * B) + header(last, 1, last - 4)
+    return head, tail
+
+
+def make_install_fixtures(fixtures):
+    ref = fixtures / 'ref'
+    ref.mkdir(parents=True)
+    head, tail = make_gpt([(common.ROOTFS_INDEX, 'linux_rootfs', common.ROOTFS_FIRST, common.ROOTFS_LAST),
+                           (common.DATA_INDEX, 'linux_data', common.DATA_FIRST, common.DATA_LAST)])
+    (fixtures / 'new-primary.bin').write_bytes(head)
+    (fixtures / 'new-backup.bin').write_bytes(tail)
+    pins = {'GPT_PRIMARY_SHA256': hashlib.sha256(head).hexdigest(), 'GPT_BACKUP_SHA256': hashlib.sha256(tail).hexdigest()}
+    spec = importlib.util.spec_from_file_location('build_gpt', HERE / 'build-gpt.py')
+    gpt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gpt)
+    with patch.multiple(common, **pins):
+        primary, backup, _, _, guid, *_ = gpt.build_tables(head, tail)
+    (fixtures / 'gpt-head.bin').write_bytes(primary)
+    (fixtures / 'gpt-tail.bin').write_bytes(backup)
+    common.write_json(fixtures / 'gpt.json', {'gpt-head.bin': {'sha256': hashlib.sha256(primary).hexdigest()},
+                                             'gpt-tail.bin': {'sha256': hashlib.sha256(backup).hexdigest()},
+                                             'esp_guid': str(guid)})
+    for name, number in (('boot_a', 13), ('vendor_boot_a', 23), ('init_boot_a', 28)):
+        image = ref / f'{number}-{name}.img'
+        with image.open('wb') as stream:
+            stream.write(f'ANDROID! synthetic {name}'.encode())
+            stream.truncate(LUN4[name][2])
+        pins[f'{name.upper()}_SHA256'] = common.sha(image)
+    return pins
+
+
+def build_fake(tmp, fixtures=None, *, backup=None):
+    fixtures = fixtures if fixtures is not None else Path(os.environ.get('PIANO_TEST_PERSIST_OUT', str(common.DEVICE / 'out/persistent')))
+    backup = backup if backup is not None else common.BACKUP
     root = tmp / 'tablet'
     root.mkdir()
     lun0 = root / 'lun0.img'
     with open(lun0, 'wb') as f:
         f.truncate(common.LUN0_BLOCKS * B)
-    write_at(lun0, 0, (common.BACKUP / 'new-primary.bin').read_bytes())
-    write_at(lun0, (common.LUN0_BLOCKS - 5) * B, (common.BACKUP / 'new-backup.bin').read_bytes())
+    write_at(lun0, 0, (backup / 'new-primary.bin').read_bytes())
+    write_at(lun0, (common.LUN0_BLOCKS - 5) * B, (backup / 'new-backup.bin').read_bytes())
     manifest = bytearray(B)
     manifest[:8] = b'SHNGROOT'
     struct.pack_into('<IIQ', manifest, 8, 1, 2, 31 * 10 ** 9 // B * B)
@@ -485,9 +590,7 @@ def build_fake(tmp, fixtures=None):
     for name in ('gpt.json', 'gpt-head.bin', 'gpt-tail.bin'):
         shutil.copyfile(fixtures / name, out / name)
     esp = out / 'esp-test.img'
-    with open(esp, 'wb') as f:
-        f.truncate(common.ESP_BLOCKS * B)
-    write_at(esp, 0, b'\xeb\x58\x90MTOO4050' + os.urandom(4 * MiB))
+    make_test_esp(esp)
     rec = {'image': esp.name, 'sha256': common.sha(esp), 'default': 'macos-diag', 'profile': 'test',
            'cmdlines': {'macos-diag': 'piano-reset-after=240'}, 'seed': {'identity_sha256': identity.hex(), 'pages': PAGES},
            'store': {'window_blocks': window}}
@@ -509,19 +612,39 @@ def snapshot(root, window, old):
             'manifest': sha_region(lun0, common.ROOTFS_FIRST * B, B)}
 
 
-def test_session(tmp):
-    print('== maint-session.py against a fake tablet')
-    root, out, window, old = build_fake(tmp)
-    nas = tmp / 'nas'
+def fake_session(tmp, root, out, pins):
+    nas, home = tmp / 'nas', tmp / 'home'
     nas.mkdir()
+    stock = home / 'Downloads/XiaomiPad8Pro-Ubuntu/CRITICAL-BACKUP/android-set'
+    stock.mkdir(parents=True)
+    pins = dict(pins)
+    for name, pin in (('boot', 'ANDROID_BOOT_A_SHA256'), ('vendor_boot', 'ANDROID_VENDOR_BOOT_SHA256'),
+                      ('init_boot', 'ANDROID_INIT_BOOT_SHA256')):
+        image = stock / f'{name}.img'
+        image.write_text(f'synthetic stock {name}')
+        pins[pin] = common.sha(image)
     env = dict(os.environ, FAKE_ROOT=str(root), PIANO_PERSIST_OUT=str(out), PIANO_MAINT_HOST='127.0.0.1',
                PIANO_BACKUP_DIR=str(nas), PIANO_SERIAL='test', PIANO_MAINT_SHELL=str(tmp / 'fake-shell.py'),
+               PIANO_LOCALNET_PREFLIGHT='off', PIANO_JOB_POLL='0.2', HOME=str(home),
+               PIANO_TEST_NO_REAL_DEVICE='1',   # the guard: a fake tablet's session must never run a real fastboot
                PYTHONDONTWRITEBYTECODE='1')
     (tmp / 'fake-shell.py').write_text(f'import sys; sys.path.insert(0, {str(HERE)!r}); import importlib.util\n'
                                        f'spec = importlib.util.spec_from_file_location("t", {str(Path(__file__).resolve())!r})\n'
                                        'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n'
                                        'sys.stdout.write(m.fake_shell(sys.argv[1]))\n')
-    base = ['python3', str(HERE / 'maint-session.py'), '--session', str(tmp / 'session'), '--esp', 'esp-test.img',
+    maint = HERE / 'maint-session.py'
+    wrapper = tmp / 'maint-wrap.py'
+    wrapper.write_text(f'import runpy, sys\nsys.path.insert(0, {str(HERE)!r})\nimport common\n'
+                       f'for name, digest in {pins!r}.items():\n    setattr(common, name, digest)\n'
+                       f'sys.argv[0] = {str(maint)!r}\nrunpy.run_path({str(maint)!r}, run_name="__main__")\n')
+    return env, [sys.executable, str(wrapper), '--session', str(tmp / 'session')]
+
+
+def test_session(tmp, fixtures, pins):
+    print('== maint-session.py against a fake tablet')
+    root, out, window, old = build_fake(tmp, fixtures, backup=fixtures)
+    env, base = fake_session(tmp, root, out, pins)
+    base += ['--esp', 'esp-test.img',
             '--esp-final', 'esp-test.img', '--boot-image', 'boot-test-signed.img', '--http-port', '18000', '--nc-port', '19000']
 
     def run(*steps, expect=0):
@@ -540,9 +663,9 @@ def test_session(tmp):
     names = sorted(state.get('backups', {}))
     check(names == sorted(['lun0-gpt-primary', 'lun0-gpt-backup', 'boot_a', 'boot_b', 'vendor_boot_a', 'init_boot_a',
                            'linux_rootfs-tail-esp', 'linux_rootfs-store']), f'backups {names}')
-    bdir = nas / state['backup_name']
+    bdir = tmp / 'nas' / state['backup_name']
     check(all(common.sha(bdir / e['file']) == e['sha256'] for e in state['backups'].values()), 'every NAS copy hashes to its record')
-    check(state['backups']['lun0-gpt-primary']['sha256'] == common.GPT_PRIMARY_SHA256, 'GPT backup = CRITICAL-BACKUP new-primary.bin')
+    check(state['backups']['lun0-gpt-primary']['sha256'] == pins['GPT_PRIMARY_SHA256'], 'GPT backup matches the original fixture GPT')
     run('gpt', 'store', 'esp', 'check')
     lun0 = root / 'lun0.img'
     gpt = json.loads((out / 'gpt.json').read_text())
@@ -555,7 +678,7 @@ def test_session(tmp):
     check(sha_region(root / 'lun4.img', LUN4['boot_a'][1], LUN4['boot_a'][2]) == common.sha(out / 'boot-test-signed.img'), 'boot_a = the image')
     # An ESP update once installed: the store at the new place is the one its first boot opens.
     rec = json.loads((out / 'esp-test.json').read_text())
-    shutil.copyfile(out / 'esp-test.img', out / 'esp-other.img')
+    os.link(out / 'esp-test.img', out / 'esp-other.img')
     common.write_json(out / 'esp-other.json', {**rec, 'image': 'esp-other.img', 'seed': {**rec['seed'], 'identity_sha256': 'ab' * 32}})
     log = run('map', 'esp-final', '--esp', 'esp-other.img', '--esp-final', 'esp-other.img', expect=3)
     check('is NOT the one this ESP resumes' in log and 'is not the seed of the store' in log,
@@ -593,21 +716,13 @@ def test_session(tmp):
     check('changed since its verified backup' in log, 'an unexplained change of boot_b stops the backup step')
 
 
-def test_pair_rule(tmp):
+def test_pair_rule(tmp, fixtures, pins):
     """The boot_a/ESP pair (docs/persistent-boot.md section 12): an ESP asking for a 13 GiB RAM window only after boot_a has an FD
     whose DarwinBoot takes it, and the rollbacks in the reverse order."""
     print('== maint-session.py: the boot_a FD and the ESP\'s RAM window (a fake tablet)')
-    root, out, window, old = build_fake(tmp)
-    nas = tmp / 'nas'
-    nas.mkdir()
-    env = dict(os.environ, FAKE_ROOT=str(root), PIANO_PERSIST_OUT=str(out), PIANO_MAINT_HOST='127.0.0.1',
-               PIANO_BACKUP_DIR=str(nas), PIANO_SERIAL='test', PIANO_MAINT_SHELL=str(tmp / 'fake-shell.py'),
-               PYTHONDONTWRITEBYTECODE='1')
-    (tmp / 'fake-shell.py').write_text(f'import sys; sys.path.insert(0, {str(HERE)!r}); import importlib.util\n'
-                                       f'spec = importlib.util.spec_from_file_location("t", {str(Path(__file__).resolve())!r})\n'
-                                       'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n'
-                                       'sys.stdout.write(m.fake_shell(sys.argv[1]))\n')
-    base = ['python3', str(HERE / 'maint-session.py'), '--session', str(tmp / 'session'), '--http-port', '18010', '--nc-port', '19010']
+    root, out, window, old = build_fake(tmp, fixtures, backup=fixtures)
+    env, base = fake_session(tmp, root, out, pins)
+    base += ['--http-port', '18010', '--nc-port', '19010']
 
     def run(*steps, expect=0):
         r = subprocess.run(base + list(steps), capture_output=True, text=True, env=env, timeout=3600)
@@ -629,8 +744,7 @@ def test_pair_rule(tmp):
     common.write_json(out / 'boot-v5.json', {'series': 5, 'fd': {'sha256': 'ce' * 32, 'ram_window': common.DARWIN_WINDOW_MAX},
                                              'signed': {image5.name: {'sha256': common.sha(image5)}}})
     rec = json.loads((out / 'esp-test.json').read_text())
-    shutil.copyfile(out / 'esp-test.img', out / 'esp-13g.img')
-    write_at(out / 'esp-13g.img', 8 * MiB, b'the 13 GiB ADT')
+    make_test_esp(out / 'esp-13g.img', window=0x33fe00000)
     common.write_json(out / 'esp-13g.json', {**rec, 'image': 'esp-13g.img', 'sha256': common.sha(out / 'esp-13g.img'),
                                              'ram_window': 0x33fe00000})
     installed = snapshot(root, window, old)
@@ -657,6 +771,62 @@ def test_pair_rule(tmp):
           'rollback esp-final, then boot-a: both as installed (the new backup set\'s copies)')
 
 
+def test_maint_attach(tmp):
+    print('== maint-attach bootstrap')
+    spec = importlib.util.spec_from_file_location('maint_session', HERE / 'maint-session.py')
+    maint = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(maint)
+    digest = common.sha(maint.TABLET_SH)
+    staged = '/run/pp/tablet.sh.new'
+    upload = (f'mkdir -p /run/pp && wget -q -O {staged} http://192.0.2.1:8000/tablet.sh '
+              f'&& sha256sum {staged}')
+
+    def need(condition, what):
+        if not condition:
+            raise maint.Stop(what)
+
+    s = Mock(execute=True, env={'PIANO_MAINT_HOST': '192.0.2.2'})
+    s.a.http_port = 8000
+    s.a.maint_fast_io = None
+    s.host_ip.return_value = '192.0.2.1'
+    s.need.side_effect = need
+    s.shell.side_effect = ['', 'host_ip=192.0.2.1\n', f'{digest}  {staged}\n', '', 'ready']
+    maint.STEPS['maint-attach']['run'](s)
+    check(s.wait_shell.call_args_list == [call()] and not s.fastboot.called and not s.wait.called,
+          'attach waits for the maintenance shell without fastboot')
+    check(s.shell.call_args_list == [
+        call('piano-maint idle 3600'), call('. /etc/piano-network; echo "host_ip=$PIANO_HOST_IP"'),
+        call(upload, 300), call(f'mv -f {staged} /run/pp/tablet.sh'), call('piano-maint status'),
+    ], 'attach sets the idle limit, downloads and verifies tablet.sh before publishing it')
+    check(s.serve.call_args_list == [call({'tablet.sh': maint.TABLET_SH})] and s.save.call_args_list == [
+        call(maintenance={'source': 'attach', 'host': '192.0.2.2', 'port': 2323,
+                          'idle_seconds': 3600, 'tablet_sh_sha256': digest}),
+    ], 'attach serves the local helper and records the verified session')
+
+    s.reset_mock()
+    s.shell.side_effect = ['', 'host_ip=192.0.2.1\n', f'{digest}  /some/other/file\n']
+    try:
+        maint.maint_attach(s)
+    except maint.Stop:
+        check(s.shell.call_count == 3 and not s.save.called, 'attach rejects an unverified script without publishing it')
+    else:
+        check(False, 'attach rejects an unverified script without publishing it')
+
+    helper = tmp / 'maint-fast-io-test-elf'
+    helper.write_bytes(b'fixture')
+    helper_digest = common.sha(helper)
+    s.reset_mock()
+    s.a.maint_fast_io = helper
+    s.shell.side_effect = ['', 'host_ip=192.0.2.1\n', f'{digest}  {staged}\n', '', '', 'ready']
+    maint.STEPS['maint-attach']['run'](s)
+    helper_staged = '/run/pp/maint-fast-io.new'
+    empty = hashlib.sha256().hexdigest()
+    check(s.fetch.call_args_list == [call('maint-fast-io.new', helper, helper_digest)] and
+          s.shell.call_args_list[-2] == call(f'chmod 755 {helper_staged} && got=$({helper_staged} hash /dev/null 0 0) '
+                                             f'&& test "$got" = sha256={empty} && mv -f {helper_staged} /run/pp/maint-fast-io'),
+          'attach can fetch, verify, and publish the optional maint-fast-io helper')
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--fake-shell', nargs=2)
@@ -668,10 +838,13 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix='piano-persist-test-')) if not a.keep else a.keep
     tmp.mkdir(parents=True, exist_ok=True)
     try:
+        test_maint_attach(tmp)
         test_tablet_sh(tmp)
-        test_session(tmp)
+        fixtures = tmp / 'fixtures'
+        pins = make_install_fixtures(fixtures)
+        test_session(tmp, fixtures, pins)
         (tmp / 'pair').mkdir()
-        test_pair_rule(tmp / 'pair')
+        test_pair_rule(tmp / 'pair', fixtures, pins)
     finally:
         if not a.keep:
             shutil.rmtree(tmp, ignore_errors=True)

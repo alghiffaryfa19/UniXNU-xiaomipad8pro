@@ -3,7 +3,10 @@
 sparse 1 TB LUN 0 image holding this unit's STOCK tables (PIANO_PAD2_STOCK_GPT or the pad2 NAS backup, copied — the NAS is
 never written), a fake adb (stage backup over a small /dev/block tree whose sda GPT-bin reads serve the stock bins), a fake
 fastboot (getvar state, boot/reboot logged), the fake maintenance shell of test-persist/test-pad2-session, and the REAL
-maintenance RAM image (PIANO_V110, sha-pinned as maint-session requires). Nothing touches a device; no NAS.
+maintenance RAM image (PIANO_V110, sha-pinned as maint-session requires). Nothing touches a device; no NAS. Hermetic: the
+shim directory is the ONLY fastboot/adb on PATH (no /opt/homebrew/bin) and PIANO_TEST_NO_REAL_DEVICE=1 makes install-pad2.sh,
+backup-partitions.sh and maint-session.py refuse any binary that is not one of the shims; test_hermetic proves a
+real-looking fastboot/adb first on PATH is never executed.
 
 Flow:
   detect -> backup -> build (gpt bins + store header + the write plan) -> gpt (maintenance session: the new tables written
@@ -315,6 +318,50 @@ class PortHolder:
 # ---------------------------------------------------------------------------------------------------------------------------
 # Fixtures
 
+def test_hermetic(tmp):
+    """PIANO_TEST_NO_REAL_DEVICE=1 (2026-12-01, after a rehearsal executed the real fastboot while two tablets were
+    attached): with a real-looking fastboot/adb FIRST on PATH and none of the seams set, install-pad2.sh (stage android's
+    fastboot, stage backup's adb) and maint-session.py (step abl-check) must stop at the guard, and the binaries on PATH must
+    never execute. The stand-ins for the real binaries just append their argv to a log and exit 0 — if the guard ever fails,
+    the log shows it and no device is touched. Runs without the stock bins: this is about the guard, not the tablet."""
+    print('== the guard: a real-looking fastboot/adb on PATH is never executed')
+    real, log = tmp / 'real', tmp / 'real-binaries.log'
+    real.mkdir(parents=True)
+    for name in ('fastboot', 'adb'):
+        (real / name).write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nexit 0\n")
+        (real / name).chmod(0o755)
+    base = dict(os.environ, PATH=os.pathsep.join([str(real), '/usr/bin', '/bin', '/usr/sbin', '/sbin']),
+                PIANO_TEST_NO_REAL_DEVICE='1', PIANO_SERIAL=SERIAL, PIANO_LOCALNET_PREFLIGHT='off',
+                PIANO_PERSIST_OUT=str(tmp / 'guard-out'), PIANO_BACKUP_DIR=str(tmp / 'guard-nas'),
+                PIANO_INSTALL_ASSUME_YES='1', PYTHONDONTWRITEBYTECODE='1')
+    for seam in ('PIANO_INSTALL_FASTBOOT', 'PIANO_INSTALL_ADB', 'PIANO_INSTALL_SHIM_PATH', 'PIANO_MAINT_SHELL', 'PIANO_V110'):
+        base.pop(seam, None)   # no seams: the PATH lookup is exactly what must be refused
+
+    def run(argv):
+        return subprocess.run(argv, capture_output=True, text=True, env=base, timeout=600)
+
+    r = run(['bash', str(HERE / 'install-pad2.sh'), 'android'])
+    out = r.stdout + r.stderr
+    # fb_out's die runs inside $(... | sed | head): the guard line lands in the stage's run.log, the stage dies with the
+    # empty-getvar refusal either way - what matters is rc 1 and the binary never running
+    run_logs = list((tmp / 'guard-out/runs').glob('*-android/run.log')) if (tmp / 'guard-out/runs').is_dir() else []
+    check(r.returncode == 1 and any('PIANO_TEST_NO_REAL_DEVICE=1' in p.read_text() and 'not a fake shim' in p.read_text()
+                                    for p in run_logs),
+          f'install-pad2.sh android stops at the guard before fastboot runs (rc {r.returncode}, run.log {bool(run_logs)})')
+    r = run(['bash', str(HERE / 'install-pad2.sh'), 'backup'])
+    out = r.stdout + r.stderr
+    check(r.returncode == 1 and 'PIANO_TEST_NO_REAL_DEVICE=1' in out and 'backup-partitions.sh failed' not in out,
+          f'install-pad2.sh backup stops at the adb guard before backup-partitions.sh runs (rc {r.returncode})')
+    r = run([sys.executable, str(HERE / 'maint-session.py'), '--session', str(tmp / 'guard-out/session'),
+             '--serial', SERIAL, 'abl-check'])
+    out = r.stdout + r.stderr
+    check(r.returncode == 3 and 'PIANO_TEST_NO_REAL_DEVICE=1' in out and 'not a fake shim' in out,
+          f'maint-session.py abl-check stops at the guard before fastboot runs (rc {r.returncode})')
+    if r.returncode not in (0, 3):
+        print(out[-1500:])
+    check(not log.exists() or log.read_text() == '', 'the real-looking binaries on PATH were never executed')
+
+
 def make_pool_esp(image, record_path, table, *, ram_window=0x340000000):
     """A synthetic pool-only ESP at the pad2 geometry: FAT32 4 KiB (-H esp_first, -T esp_blocks), the pool line as the
     default entry's arguments, a KC carrying the pool markers, a minimal DBRDISK1 seed of the profile's pool size."""
@@ -480,6 +527,7 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix='piano-install-pad2-'))
     ports = PortHolder(2323)
     try:
+        test_hermetic(tmp)
         if not stock:
             print('== the rehearsal skips: no stock GPT bins (env PIANO_PAD2_STOCK_GPT or the pad2 NAS backup)')
             return
@@ -499,6 +547,10 @@ def main():
         (shim / 'fastboot').write_text(FASTBOOT_SHIM)
         for name in ('adb', 'fastboot'):
             (shim / name).chmod(0o755)
+        (shim / 'piano-fake-shims').write_text(
+            'this directory holds the rehearsal\'s fake adb/fastboot (+ python3 -> this interpreter); a binary beside this\n'
+            'marker is a shim, anything else is real and PIANO_TEST_NO_REAL_DEVICE=1 refuses to run it\n')
+        (shim / 'python3').symlink_to(sys.executable)   # install-pad2.sh and maint-session run python3 by name
         (ws / 'fake-shell.py').write_text(
             'import sys\n'
             f'sys.path.insert(0, {str(HERE)!r})\n'
@@ -523,8 +575,11 @@ def main():
                    PIANO_INSTALL_ESP='esp-pad2.img', PIANO_INSTALL_BOOT='boot-pad2-signed.img',
                    PIANO_INSTALL_HTTP_PORT='18320', PIANO_INSTALL_NC_PORT='19320',
                    PIANO_INSTALL_FASTBOOT=str(shim / 'fastboot'), PIANO_INSTALL_ADB=str(shim / 'adb'),
-                   PIANO_INSTALL_SHIM_PATH=str(shim), PYTHONDONTWRITEBYTECODE='1')
-        env['PATH'] = str(shim) + os.pathsep + env['PATH']   # maint-session's own fastboot calls hit the shim too
+                   PIANO_INSTALL_SHIM_PATH=str(shim), PIANO_TEST_NO_REAL_DEVICE='1', PYTHONDONTWRITEBYTECODE='1')
+        # hermetic: the shims are the ONLY fastboot/adb/python3 reachable — the homebrew platform-tools (a real fastboot,
+        # seen executed by a rehearsal on 2026-12-01) is not on this PATH, and maint-session skips its PLATFORM_TOOLS
+        # prepend while the guard is on
+        env['PATH'] = os.pathsep.join([str(shim), '/usr/bin', '/bin', '/usr/sbin', '/sbin'])
         v110 = os.environ.get('PIANO_INSTALL_V110')
         if not v110:
             probe = common.DEVICE / 'private/v1.1.0/release/boot/boot-ram-maintenance.img'
