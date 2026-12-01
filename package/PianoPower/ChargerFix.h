@@ -314,6 +314,16 @@ enum class FixStep : uint8_t { none = 0, pulse = 1, aicl = 2, suspend = 3 };
 
 constexpr uint8_t kMiscAiclCmd = 0x44, kAiclRestart = 0x02;
 constexpr uint8_t kUsbinCmdIl = 0x40, kUsbinSuspendBit = 0x01, kUsbinRtPlugin = 0x10;
+
+// USBIN's real-time plug-in bit: the rt byte at +0x10 (kBlockRt, ChargerWdog.h:44, already included above) with bit 4
+// (kUsbinRtPlugin) set, read when the snapshot has the block's status window (kCxStatus 0x06..+0x10 covers it, :47;
+// CxSnapshot::reg :81). The one hardware view on the AP that flips on a plug-out (measured edge +0x10 11>04,
+// private/host-checks/20261201-chg-stuck); a default or unreadable snapshot reads false, its reg() does.
+inline bool cxUsbInPlugged(const CxSnapshot &s)
+{
+  uint8_t rt = 0;
+  return s.reg(kCxUsbin, kBlockRt, &rt) && (rt & kUsbinRtPlugin) != 0;
+}
 constexpr uint32_t kFixDisabledMs = 20000;     // DISABLED this long before a step
 constexpr uint32_t kFixJudgeMs = 15000;        // a step is judged this long after its last write
 constexpr uint32_t kFixStepGapMs = 15000;      // after a "no change", the next step this long after the judge

@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 #include "SpmiObserver.h"
 #include "ChargerPmic.h"
@@ -37,6 +39,24 @@ static int gFailures = 0;
       ++gFailures;                                                               \
     }                                                                            \
   } while (0)
+
+// Read a kext source file for the source-audit checks, copying the pattern of power_buck_health_stress_host.cpp:534 and
+// cp_safety_invariants_host.cpp:261 (they read ../PianoPower.cpp from the tests directory): that relative path first, and the
+// repo-root one too, since run-charge-host.sh and build-native-piano-power.sh run the binaries from the root. "" on none.
+static std::string readKextFile(const char *name)
+{
+  for (const char *dir : {"../", "package/PianoPower/", ""}) {
+    std::ifstream f(std::string(dir) + name);
+    if (f.is_open()) return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
+  return {};
+}
+static unsigned countIn(const std::string &hay, const char *needle)
+{
+  unsigned n = 0;
+  for (size_t pos = hay.find(needle); pos != std::string::npos; pos = hay.find(needle, pos + 1)) ++n;
+  return n;
+}
 
 // ------------------------------------------------------------------------------------------------------------- SPMI model
 struct Arb {
@@ -1660,6 +1680,127 @@ static void testMcaCodec()
   CHECK(piano_mca_receive(&m, resp, sizeof resp) == McaIgnored);
 }
 
+// --------------------------------------------------------- the battery's AC evidence (publishBattery, the chg-stuck finding)
+// busPower follows the firmware's USB online flag (piano_mca_usb_online, Ubuntu's exact == 1) instead of a bus-voltage
+// threshold, and the USBIN rt plugin bit (cxUsbInPlugged) is the cross-check that flips on a plug-out; the kext's own
+// override is audited at the end against the real source.
+static void testAcEvidence()
+{
+  // cxUsbInPlugged over the complex's snapshots: USBIN's rt byte at +0x10 (kBlockRt) with the plugin bit (bit 4).
+  // rt 0x11 (plug-in, the dev14 attach) says plugged, rt 0x04 says not; a snapshot not taken, or one whose USBIN status
+  // never read, says not as well (its reg() does).
+  {
+    FixPmic f;
+    FixRig r(f, FixMode::off);
+    uint8_t v = 0;
+    const CxSnapshot a = r.cx.read(r.io, true, 0);
+    CHECK(a.reg(kCxUsbin, kBlockRt, &v) && v == 0x11 && cxUsbInPlugged(a));
+    f.U(f.usbin)[0x10] = 0x04;
+    const CxSnapshot b = r.cx.read(r.io, true, 1000);
+    CHECK(b.reg(kCxUsbin, kBlockRt, &v) && v == 0x04 && !cxUsbInPlugged(b));
+    const CxSnapshot untouched;
+    CHECK(!untouched.taken && !cxUsbInPlugged(untouched));
+    CxSnapshot unreadable;
+    unreadable.taken = true;   // taken, but the USBIN block's status part never read
+    CHECK(!unreadable.r[kCxUsbin].statusOk && !cxUsbInPlugged(unreadable));
+  }
+
+  // piano_mca_usb_online: exactly == 1 like Ubuntu (xiaomi_mca.c:3356; not != 0), and only when the cycle read 0x20001.
+  {
+    PianoMca m;
+    piano_mca_init(&m, 0, 0);
+    m.valid |= 1u << McaUsbType;
+    m.value[McaUsbType] = 1;
+    CHECK(piano_mca_usb_online(&m));
+    m.value[McaUsbType] = 0;
+    CHECK(!piano_mca_usb_online(&m));
+    m.value[McaUsbType] = 2;   // Ubuntu calls nothing outside 1 online
+    CHECK(!piano_mca_usb_online(&m));
+    m.value[McaUsbType] = 1;
+    m.valid = 0;               // the firmware did not answer the flag this cycle: no evidence either
+    CHECK(!piano_mca_usb_online(&m));
+  }
+
+  // The bug, modeled end to end (20261201-chg-stuck): a PD source attached, then unplugged. After the detach the firmware
+  // keeps answering 0x20002 with its cached last PD read (4971000 uV, never decaying) while the flag Ubuntu trusts clears,
+  // and USBIN's rt byte flips the measured edge 0x11>04 (+0x06 02>00): the evidence goes true -> false across the edge.
+  {
+    Dsp d;
+    d.props[PIANO_MCA_BUS_VOLTAGE] = 4971000;
+    d.props[PIANO_MCA_USB_TYPE] = 1;   // online while attached
+    PianoMca m;
+    piano_mca_init(&m, 1, 0);
+    piano_mca_link(&m, 1);
+    cycle(m, d);
+    CHECK(piano_mca_has(&m, McaBusVoltage) && m.value[McaBusVoltage] == 4971000 && piano_mca_usb_online(&m));
+    FixPmic f;
+    FixRig r(f, FixMode::off);
+    CHECK(cxUsbInPlugged(r.cx.read(r.io, true, 0)));   // attached: USBIN rt 0x11, the plugin bit set
+    d.props[PIANO_MCA_USB_TYPE] = 0;                   // the detach: the flag clears, the cached bus read stays
+    f.U(f.usbin)[0x06] = 0x00;                         // input-valid cleared, as the report's edge reads it
+    f.U(f.usbin)[0x10] = 0x04;                         // rt 11>04, the plug-out the PMIC Type-C never delivered
+    CHECK(!cxUsbInPlugged(r.cx.read(r.io, true, 30000)));
+    // two publish cycles after the detach: the flag read twice, false both, while the stale 4971 mV stays all along
+    cycle(m, d);
+    CHECK(!piano_mca_usb_online(&m) && piano_mca_has(&m, McaBusVoltage) && m.value[McaBusVoltage] == 4971000);
+    cycle(m, d);
+    CHECK(!piano_mca_usb_online(&m) && piano_mca_has(&m, McaBusVoltage) && m.value[McaBusVoltage] == 4971000);
+  }
+
+  // The real attach the override exists for (commit 6833bd6e): cable in with charge stopped (battery health), this round's
+  // contract not answering: the flag says online and USBIN reads plugged, so the evidence keeps AC connected anyway.
+  {
+    Dsp d;
+    d.props[PIANO_MCA_BUS_VOLTAGE] = 9000000;
+    d.props[PIANO_MCA_USB_TYPE] = 1;
+    PianoMca m;
+    piano_mca_init(&m, 1, 0);
+    piano_mca_link(&m, 1);
+    cycle(m, d);
+    FixPmic f;
+    FixRig r(f, FixMode::off);
+    CHECK(piano_mca_usb_online(&m) && cxUsbInPlugged(r.cx.read(r.io, true, 0)));   // busPower true: AC kept
+  }
+
+  // Source role (OTG): our own boost is never USBIN's plugin bit and the firmware is not online as a sink; the boosted bus
+  // reads high, the evidence is false, so our own sourcing can never leave AC on.
+  {
+    Dsp d;
+    d.props[PIANO_MCA_BUS_VOLTAGE] = 5000000;   // our own boosted bus
+    d.props[PIANO_MCA_USB_TYPE] = 0;            // not online as a sink
+    PianoMca m;
+    piano_mca_init(&m, 1, 0);
+    piano_mca_link(&m, 1);
+    cycle(m, d);
+    FixPmic f;
+    FixRig r(f, FixMode::off);
+    f.U(f.usbin)[0x10] = 0x04;                  // USBIN never plugged: the power comes from the battery, not the port
+    CHECK(piano_mca_has(&m, McaBusVoltage) && m.value[McaBusVoltage] == 5000000);
+    CHECK(!piano_mca_usb_online(&m) && !cxUsbInPlugged(r.cx.read(r.io, true, 0)));   // busPower false
+  }
+
+  // Source audit of the real kext (the pattern of power_buck_health_stress_host.cpp:534 and cp_safety_invariants_host.cpp:261):
+  // publishBattery gates busPower on the firmware flag, the voltage conjunction is gone everywhere (the pump safety gate's
+  // own busOk at PianoPower.cpp:2373 is a different term and stays), and nothing outside BatteryMap.h's honest base and that
+  // one override (which must name ucsiPower/busPower) writes external or chargeCapable.
+  {
+    const std::string code = readKextFile("PianoPower.cpp");
+    CHECK(!code.empty());
+    CHECK(code.find("const bool fwUsbOnline = piano_mca_usb_online(&fMca);") != std::string::npos);
+    CHECK(code.find("const bool busPower = fwUsbOnline;") != std::string::npos);
+    CHECK(code.find("cxUsbInPlugged(fCxLast)") != std::string::npos);
+    CHECK(code.find("McaBusVoltage) && fMca.value[McaBusVoltage] >= 4000000") == std::string::npos);
+    CHECK(countIn(code, "v.external =") == 1);   // the one override ...
+    CHECK(code.find("if (!ownBusNow && (ucsiPower || busPower)) v.external = v.chargeCapable = true;") != std::string::npos);
+    CHECK(countIn(code, "v.chargeCapable =") == 1);   // ... on that same line
+    const std::string map = readKextFile("BatteryMap.h");
+    CHECK(!map.empty());
+    CHECK(countIn(map, "v.external =") == 1);   // ... and BatteryMap.h's honest base is its only writer
+    CHECK(map.find("v.external = port && port->ok ? port->sourceSeen : pack.charging;") != std::string::npos);
+    CHECK(countIn(map, "v.chargeCapable =") == 1);
+  }
+}
+
 static void testMcaPolicy()
 {
   // The allowlist.
@@ -3265,6 +3406,7 @@ int main()
   testGaugeReobserve();
   testBuckQueueCancellation();
   testMcaCodec();
+  testAcEvidence();
   testMcaPolicy();
   testMcaHv();
   testBoardConfig();
