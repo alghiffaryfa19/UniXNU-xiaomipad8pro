@@ -148,6 +148,19 @@ def main():
     macos_flags = kernel_flags + ['-DADRENO830_MACOS']
     macos_objects = kits + [compile_one(A830 / f'{n}.cpp', macos_out / f'{n}.o', macos_flags, headers) for n in CORE]
     macos_objects.append(compile_one(SIM / 'host_gpu_service.cpp', macos_out / 'host_gpu_service.o', macos_flags, headers))
+    # NativeAdrenoSubmit's admission switch and in-flight peak (machdep.piano_gpu_ext_inflight, gpu-gap B) are defined in
+    # Adreno830Status.cpp, the board's status rows, which this core does not link: the host's copies, at the kernel's defaults (0: one
+    # job per external range), only for a tree whose submit path reads them and whose core does not define them.
+    submit_source = (A830 / 'NativeAdrenoSubmit.cpp').read_text()
+    status_globals = [n for n in ('adreno830_ext_inflight', 'adreno830_gap_jobs_peak') if n in submit_source]
+    if status_globals:
+        stub = out / 'host_status_globals.cpp'
+        stub_text = '#include <cstdint>\n' + ''.join(f'volatile uint32_t {n} = 0;\n' for n in status_globals)
+        if not stub.exists() or stub.read_text() != stub_text:
+            stub.write_text(stub_text)
+        stub_object = compile_one(stub, out / 'host_status_globals.o', [], [])
+        objects.append(stub_object)
+        macos_objects.append(stub_object)
     # The shim, answering the macOS plugin's service name as the iOS one: a generated copy, the source stays as it is.
     shim_source = out / 'host_iokit_shim.cpp'
     text = (SIM / 'host_iokit_shim.cpp').read_text()
