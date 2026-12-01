@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
-// Copyright (c) 2026, Leo Zhang. All rights reserved.
 /*
  * piano (k27 0069): the restart/power-off decisions that touch no hardware (osfmk/arm64/machine_routines.c), as plain inline C so
  * that they are host-tested (UniXNU-piano tooling/k27/piano-halt: this file byte for byte, and test_piano_halt_policy.c).
