@@ -26,13 +26,16 @@ same day) are listed at the bottom.
   the installed line; the on-tablet check has not run yet.
 - **After a long sleep, the GPU stays capped near 342 MHz (~20 fps UI) until you reboot** (verified 2026-12-01).
   A post-sleep grace fix is in the installed line; the on-tablet check has not run yet.
-- **Safari plays video at about 90 fps instead of 120 and logs "vsync failed"** (verified 2026-12-01). The boot
-  arguments that fix it are known but are not on by default.
+- **Safari's frame pacing, reread on 2026-12-01: requestAnimationFrame runs at a clean 120.0 callbacks/s** on the
+  installed line (missed callbacks ≤ 0.12 %; the earlier "about 90 fps / vsync failed" reading was a test-page
+  classification artefact — WebKit's whole-millisecond timestamps counted 10-11 ms intervals as 16.7 ms frames).
+  The panel-side check — a flip-ring capture during a Safari animation, which alone proves every callback reaches
+  the glass — is still pending, so Safari 120 Hz presentation is not yet confirmed end to end.
 - **After the display sleeps, the panel can wake grey/frozen until you reboot** (verified 2026-11-30 owner check;
   2026-12-01 evidence review). The replay fix is unproven; a December 1 RAM attempt never actually slept, so it is
   not a pass either.
-- **The screen scans at 120 Hz but apps present roughly 60 new frames/s** (flip-ring measurement on the installed
-  system, 2026-11-29); Safari's ~90 fps above is the current ceiling for video.
+- **The screen scans at 120 Hz but composition delivers roughly 60 new frames/s** (flip-ring measurement on the installed
+  system, 2026-11-29); Safari's rAF cadence above is callback-side only until the panel-side capture lands.
 
 ## Sleep, battery life, clock
 
@@ -81,10 +84,13 @@ same day) are listed at the bottom.
 
 ## Hardware still unproven
 
-- **IR remote transmit does nothing** (verified 2026-12-01). The receive driver comes up clean and reports
-  ready, but no actual reception has been confirmed on the tablet yet (the dedicated receiver was never set up
-  for a capture); the transmit fix and its refusal guard land only with the release-candidate kernel
-  collection, which is built but not yet installed.
+- **IR remote transmit is not fixed — the installed release candidate does not transmit either** (verified
+  2026-12-01 17:0x on the installed c17.3 candidate). The SE15 engine's FIFO interface is firmware-disabled
+  (`IF_DISABLE=1`); all three earlier transmit lanes (SE-internal DMA, FIFO PIO) wedged the machine within
+  ~10 ms, so the candidate ships a refusal guard instead: sends are rejected up front and the tablet survives.
+  The only owner mode that can actually transmit is GPI DMA, and that path has not landed. The receive driver
+  comes up clean and reports ready, but no actual reception has been confirmed on the tablet yet (the dedicated
+  receiver was never set up for a capture).
 - USB host devices, external displays (DisplayPort), stylus, VP9/AV1 decode and 10-bit encode: untested on the
   tablet. NPU/CDSP work is host-tested only and is excluded from this release.
 
