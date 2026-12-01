@@ -16,9 +16,23 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+// Section 8 smokes the MPS inits Espresso takes over an IOSurface buffer (frontend 0018); the frameworks are optional
+// for this file's older SDKs, checked where they are used.
+#ifdef __has_include
+#if __has_include(<MetalPerformanceShaders/MetalPerformanceShaders.h>)
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#define PIANO_MPS 1
+#endif
+#if __has_include(<MetalPerformanceShadersGraph/MPSGraph.h>)
+#import <MetalPerformanceShadersGraph/MPSGraph.h>
+#define PIANO_MPSGRAPH 1
+#endif
+#endif
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -33,6 +47,45 @@ static std::vector<std::string> gMissing;
 static void missing(const char *cls, const char *selector) { gMissing.push_back(std::string(cls) + " " + selector); }
 static unsigned gFailures;
 #define CHECK(cond, ...) do { if (!(cond)) { ++gFailures; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
+
+// Apple keeps newBufferWithIOSurface: in its private device protocol, not the SDK's Metal headers: this host test
+// declares the selector (frontend 0018 answers it on the plugin's device class).
+@protocol NBIOSurfaceBufferSPI <NSObject>
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface;
+@end
+
+@interface HostDrawable : NSObject
+@property(nonatomic) unsigned presents;
+@property(nonatomic) CFTimeInterval lastTime;
+- (void)present;
+- (void)presentAtTime:(CFTimeInterval)time;
+@end
+
+@implementation HostDrawable
+- (void)present { ++_presents; }
+- (void)presentAtTime:(CFTimeInterval)time { ++_presents; _lastTime = time; }
+@end
+
+static void drawable_completion(id<MTLCommandQueue> queue)
+{
+    HostDrawable *drawable = [HostDrawable new];
+    id<MTLCommandBuffer> done = [queue commandBuffer];
+    [done presentDrawable:(id)drawable];
+    [done presentDrawable:(id)drawable atTime:1.25];
+    [done commit];
+    [done waitUntilCompleted];
+    CHECK(done.status == MTLCommandBufferStatusCompleted && drawable.presents == 2 && drawable.lastTime == 1.25,
+          "successful completion delivers both drawable presentations");
+
+    id<MTLCommandBuffer> refused = [queue commandBuffer];
+    [refused encodeWaitForEvent:(id)[NSObject new] value:1];
+    [refused presentDrawable:(id)drawable];
+    [refused presentDrawable:(id)drawable atTime:2.5];
+    [refused commit];
+    [refused waitUntilCompleted];
+    CHECK(refused.status == MTLCommandBufferStatusError && refused.error && drawable.presents == 2,
+          "failed command reports its error without presenting a drawable");
+}
 
 static bool finish(id<MTLCommandBuffer> cb, const char *what)
 {
@@ -99,6 +152,8 @@ int main(int argc, char **argv)
         CHECK(queue, "command queue");
         if (!compute || !render || !queue)
             return 1;
+        if (getenv("PIANO_TEST_DRAWABLE_COMPLETION"))
+            drawable_completion(queue);
 
         // 1. compute over shared buffers
         std::vector<float> in(1000);
@@ -508,6 +563,125 @@ int main(int argc, char **argv)
         if (!videoFits)
             printf("video: no 4096x2160 frame with a per-object limit of %llu MiB (below 256 MiB: no window of piano's)\n",
                    (unsigned long long)(perObject >> 20));
+
+        // 8. IOSurface-backed buffers (frontend 0018, 2026-12-01): the device SPI newBufferWithIOSurface: that Espresso's VCP
+        //    memory buffers take. Before 0018 the missing hook answered it nil, the nil buffer's nil device asserted
+        //    MPSNDArray.mm:759 ("device may not be nil") and mediaanalysisd crashed on every Photos analysis (325 identical
+        //    reports, 2026-11-18..12-01). The device must answer the selector now, and its buffer is the import: the device
+        //    that made it, the whole page-rounded allocation as its length, the surface's own mapped pages as its contents,
+        //    one import shared with the texture over the same surface (no second BoImport), nil for nil and empty surfaces,
+        //    and a clean release: the runtime's CFRetain of the surface goes with its import (releaseSurface) and the
+        //    kernel's live objects come back to where they were. MPSGraphTensorData's and MPSNDArray's inits over the
+        //    buffer - the crash's own inits - must succeed where the nil buffer used to assert.
+        {
+            id<NBIOSurfaceBufferSPI> surfaceDevice = (id<NBIOSurfaceBufferSPI>)(id)device;
+            CHECK([device respondsToSelector:@selector(newBufferWithIOSurface:)],
+                  "the device class does not answer newBufferWithIOSurface:");
+            CHECK(![surfaceDevice newBufferWithIOSurface:nil], "newBufferWithIOSurface: made a buffer over a nil surface");
+            // The section 2 surface is still imported by its texture: the buffer over it takes that same import
+            // (surfaceBuffer's identity: surface id, base, page-rounded bytes), so the kernel sees no second BoImport.
+            const unsigned importsBeforeShared = successes(16);
+            id<MTLBuffer> shared = surface ? [surfaceDevice newBufferWithIOSurface:surface] : nil;
+            CHECK(shared, "a buffer over the section 2 surface");
+            if (shared) {
+                CHECK(shared.contents == IOSurfaceGetBaseAddress(surface) && shared.length == IOSurfaceGetAllocSize(surface),
+                      "the buffer over the section 2 surface is not the texture's import (contents %p, length %lu, surface %p/%zu)",
+                      shared.contents, (unsigned long)shared.length, IOSurfaceGetBaseAddress(surface), IOSurfaceGetAllocSize(surface));
+                CHECK(successes(16) == importsBeforeShared, "the kernel saw %u new BoImport(s) for an import the texture already made",
+                      successes(16) - importsBeforeShared);
+            }
+            // The VCP model's tensor surface: 1024x1024 BGRA, 4 MiB of floats, end to end over the import path.
+            NSDictionary *tensor = @{(id)kIOSurfaceWidth: @1024, (id)kIOSurfaceHeight: @1024, (id)kIOSurfaceBytesPerElement: @4,
+                                     (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
+            IOSurfaceRef surfaceVCP = IOSurfaceCreate((__bridge CFDictionaryRef)tensor);
+            CHECK(surfaceVCP, "a 1024x1024 BGRA tensor surface");
+            unsigned waited = 0;
+            if (surfaceVCP) {
+                const CFIndex baseRetain = CFGetRetainCount(surfaceVCP);
+                const unsigned liveBefore = liveObjects ? liveObjects() : 0, importBefore = successes(16);
+                @autoreleasepool {
+                    id<MTLBuffer> buffer = [surfaceDevice newBufferWithIOSurface:surfaceVCP];
+                    CHECK(buffer, "newBufferWithIOSurface: on a 4 MiB BGRA surface");
+                    if (buffer) {
+                        CHECK((id)buffer.device == (id)device, "the surface buffer's device is not the device that made it");
+                        CHECK(buffer.length == IOSurfaceGetAllocSize(surfaceVCP), "the surface buffer's length is %lu, not the surface's %zu",
+                              (unsigned long)buffer.length, IOSurfaceGetAllocSize(surfaceVCP));
+                        CHECK(buffer.contents && buffer.contents == IOSurfaceGetBaseAddress(surfaceVCP),
+                              "the surface buffer's contents are not the surface's own pages");
+                        CHECK(CFGetRetainCount(surfaceVCP) == baseRetain + 1,
+                              "the import holds no CFRetain of the surface (count %ld against the surface's %ld)",
+                              (long)CFGetRetainCount(surfaceVCP), (long)baseRetain);
+                        CHECK(successes(16) > importBefore, "the kernel saw no BoImport for the surface buffer");
+                        // The pages are the caller's own memory, imported without a copy: what the buffer writes, the surface reads.
+                        ((uint32_t *)buffer.contents)[buffer.length / 4 - 1] = 0xa5a5a5a5u;
+                        CHECK(((const uint32_t *)IOSurfaceGetBaseAddress(surfaceVCP))[IOSurfaceGetAllocSize(surfaceVCP) / 4 - 1] == 0xa5a5a5a5u,
+                              "a write through the buffer is not the surface's own memory");
+                        // Espresso's init (MPSGraphTensorData) and the assert's own init (MPSNDArray, device and buffer
+                        // alias) over the surface buffer: on the nil buffer of before 0018, the device was nil and they asserted.
+                        if (NSClassFromString(@"MPSGraphTensorData")) {
+#ifdef PIANO_MPSGRAPH
+                            id tensorData = [[MPSGraphTensorData alloc] initWithMTLBuffer:buffer shape:@[@1024, @1024]
+                                                                                  dataType:MPSDataTypeFloat32];
+                            CHECK(tensorData, "MPSGraphTensorData over the surface buffer (Espresso's init)");
+                            tensorData = nil;
+#else
+                            printf("note: this SDK has no MPSGraph headers; the tensor data smoke is skipped\n");
+#endif
+                        } else
+                            printf("note: this macOS has no MPSGraphTensorData class; the tensor data smoke is skipped\n");
+                        if (NSClassFromString(@"MPSNDArray")) {
+#ifdef PIANO_MPS
+                            MPSNDArrayDescriptor *desc =
+                                [MPSNDArrayDescriptor descriptorWithDataType:MPSDataTypeFloat32 shape:@[@1024, @1024]];
+                            id ndArray = desc ? [[MPSNDArray alloc] initWithDevice:device descriptor:desc] : nil;
+                            CHECK(ndArray, "MPSNDArray on the device (the assert's init: device may not be nil)");
+                            ndArray = nil;
+                            id alias = desc ? [[MPSNDArray alloc] initWithBuffer:buffer offset:0 descriptor:desc] : nil;
+                            CHECK(alias, "MPSNDArray aliasing the surface buffer");
+                            CHECK([alias userBuffer] == (id)buffer, "the aliased NDArray does not report the surface buffer");
+                            alias = nil;
+#else
+                            printf("note: this SDK has no MPS headers; the NDArray smoke is skipped\n");
+#endif
+                        } else
+                            printf("note: this macOS has no MPSNDArray class; the NDArray smoke is skipped\n");
+                    }
+                    buffer = nil;   // the caller's reference goes; the runtime frees its import of the pages with it
+                }
+                // The runtime frees the import when its last user is gone (a completion thread may run the release);
+                // the CFRetain of the surface and the kernel's import object go with it. The macOS kernel runs the piano kext's
+                // own client logic, which holds the import until the kernel reclaims it, exactly like the tablet (the churn
+                // check above tolerates it there): the pages the GPU may still be reading stay held, which is the guarantee
+                // patch 0018 makes - the runtime keeps its CFRetain until the import is freed. The upstream hostsim frees the
+                // import on release, so there the balance must return.
+                const char *inserted = getenv("DYLD_INSERT_LIBRARIES");
+                const bool kernelHoldsImport = inserted && strstr(inserted, "/macos/") != nullptr;
+                while (waited < 100 && (CFGetRetainCount(surfaceVCP) != baseRetain || (liveObjects && liveObjects() > liveBefore))) {
+                    usleep(10000);
+                    ++waited;
+                }
+                if (CFGetRetainCount(surfaceVCP) == baseRetain) {   // the import was freed (upstream mode; the kernel may reclaim early)
+                    CHECK(!liveObjects || liveObjects() <= liveBefore,
+                          "kernel objects live %u after the surface buffer, %u before it: the import leaked",
+                          liveObjects ? liveObjects() : 0, liveBefore);
+                } else if (kernelHoldsImport) {                     // the kernel holds the import: the retain and the object are bounded to one
+                    CHECK(CFGetRetainCount(surfaceVCP) == baseRetain + 1,
+                          "the kernel-held import holds %ld retains of the surface, not one",
+                          (long)CFGetRetainCount(surfaceVCP) - (long)baseRetain);
+                    CHECK(!liveObjects || liveObjects() <= liveBefore + 1,
+                          "kernel objects live %u after the surface buffer, %u before it: more than the import itself",
+                          liveObjects ? liveObjects() : 0, liveBefore);
+                } else {
+                    CHECK(false, "the import's CFRetain of the surface outlived its release (count %ld)",
+                          (long)CFGetRetainCount(surfaceVCP));
+                }
+                printf("surface buffer: the 4 MiB BGRA surface's import answered (device, %lu-byte length, the surface's pages, "
+                       "CFRetain %ld -> %ld in %u ms, live objects %u -> %u%s)\n", (unsigned long)IOSurfaceGetAllocSize(surfaceVCP),
+                       (long)baseRetain, (long)CFGetRetainCount(surfaceVCP), waited * 10, liveBefore, liveObjects ? liveObjects() : 0,
+                       CFGetRetainCount(surfaceVCP) == baseRetain ? ", freed" : ", held until reclaim");
+                CFRelease(surfaceVCP);
+            }
+        }
         for (auto &m : gMissing)
             printf("missing selector: %s\n", m.c_str());
         if (surface)

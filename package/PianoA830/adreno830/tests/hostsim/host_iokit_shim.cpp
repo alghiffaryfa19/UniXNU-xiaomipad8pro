@@ -57,6 +57,17 @@ static io_service_t shim_IOServiceGetMatchingService(mach_port_t port,CFDictiona
     if(sentinel!=1 && sentinel!=2)return IOServiceGetMatchingService(port,matching);
     return static_cast<io_service_t>(sentinel);
 }
+/* The plural form, for a client that reaches it without the service's own path (MPSGraph's system-info query does):
+ * a sentinel dictionary is the tablet's GPU service, which this host's registry does not hold. Answer an empty,
+ * real iterator, the same nothing the tablet answers (its machine has no IOGPU service either), so the query
+ * fails the way it fails there and the client falls back to MTLDevice (MPSGraphSystemInfo's ~20MB fallback line). */
+static kern_return_t shim_IOServiceGetMatchingServices(mach_port_t port,CFDictionaryRef matching,io_iterator_t *iterator) {
+    if(trace())fprintf(stderr,"shim: IOServiceGetMatchingServices(%p)\n",(const void *)matching);
+    const uintptr_t sentinel=reinterpret_cast<uintptr_t>(matching);
+    if(sentinel!=1 && sentinel!=2)return IOServiceGetMatchingServices(port,matching,iterator);
+    CFMutableDictionaryRef none=IOServiceMatching("HostsimIOServiceAbsent");
+    return IOServiceGetMatchingServices(port,none,iterator);
+}
 static kern_return_t shim_IOServiceOpen(io_service_t service,task_port_t task,uint32_t type,io_connect_t *connect) {
     if(trace())fprintf(stderr,"shim: IOServiceOpen(%u, 0x%x)\n",service,type);
     if(service!=1 && service!=2)return IOServiceOpen(service,task,type,connect);
@@ -106,6 +117,7 @@ INTERPOSE(shim_getpagesize, getpagesize);
 INTERPOSE(shim_sysconf, sysconf);
 INTERPOSE(shim_IOServiceMatching, IOServiceMatching);
 INTERPOSE(shim_IOServiceGetMatchingService, IOServiceGetMatchingService);
+INTERPOSE(shim_IOServiceGetMatchingServices, IOServiceGetMatchingServices);
 INTERPOSE(shim_IOServiceOpen, IOServiceOpen);
 INTERPOSE(shim_IOServiceClose, IOServiceClose);
 INTERPOSE(shim_IOObjectRelease, IOObjectRelease);

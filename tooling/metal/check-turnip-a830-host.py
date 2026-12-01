@@ -266,7 +266,8 @@ def main():
         source = D / 'tooling/metal/turnip-a830/plugin_host.mm'
         if stale(host, source):
             run(['xcrun', 'clang++', *ARCH, '-fobjc-arc', '-std=c++17', '-O1', '-x', 'objective-c++', source, '-o', host,
-                 '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface', '-framework', 'CoreVideo'])
+                 '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface', '-framework', 'CoreVideo',
+                 '-framework', 'MetalPerformanceShaders', '-framework', 'MetalPerformanceShadersGraph'])
         cache = out / 'm2v-cache'
         shutil.rmtree(cache, ignore_errors=True)
         cache.mkdir()
