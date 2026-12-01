@@ -74,6 +74,12 @@ tail -1 "$T/pon-history-fixture.txt"
   "$P/tests/cp_session_host.cpp" "$T/ChargePumpSession_san.o" "$T/ChargePolicy_san.o" -o "$T/cp_session_host_san"
 "$T/cp_session_host_san"
 "$T/cp_driver_host_san"
+# G3 (P7): the pump session's clean stand-down for a reverse-VBUS source loan (no fault strike, no latch,
+# restart refused while the loan is live, charging re-armed on its own afterwards, the 80% hold intact).
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/ChargePumpSession.c" -o "$T/ChargePumpSession_loan.o"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/loan_settle_host.cpp" \
+  "$T/ChargePumpSession_loan.o" "$T/ChargePolicy.o" "$T/PianoMca.o" -o "$T/loan_settle_host"
+"$T/loan_settle_host"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/battery_host.cpp" -o "$T/battery_host"   # BatteryMap.h (piano-power-ps)
 # The orderly shutdown at critical battery (CriticalBattery.h, piano-power-crit): limits, confirmation, band, never on external power
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" \

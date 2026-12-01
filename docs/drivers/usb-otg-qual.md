@@ -101,13 +101,19 @@ VBUS discharge confirmation is established by these sources. Rp/status/LEDs and 
 isolation. Low-load measurement and later dock isolation evidence are required; do not parallel supplies to test this.
 
 The host-release gate does not consume `PianoCharge` own-bus/CP-OFF/readback state; the charging guard runs independently on
-PianoPower's worker. There is no cross-driver acknowledgement that a prior in-flight charging request has settled before a
-host loan begins. Keep this as a missing automatic interlock and an attended observation, rather than claiming atomic power/data
-handoff. Any unexplained charging write or missing guard telemetry ends the trial.
+PianoPower's worker. The P7 cross-driver settle acknowledgement landed with G3 (2026-12-02): while a source-lease ticket stands,
+PianoPower sets `source_blocks_writes` (the pump session exits with the clean `PIANO_CPS_EXIT_LOAN` — never a fault strike or a
+latch — and MiPPS attempts are held) and publishes `PIANO_USBC_HOST_POWER_SETTLED` in the shared observation only once the same
+settled-and-not-forward condition the reverse gate requires is true; PianoUsbHost begins the loan only on that fresh flag
+(`sourcePowerSettled`, tests `loan_settle_host.cpp`/`b7_loan_host.cpp` `testSourceSettleAndDfp`). Charging is never refused: the
+daily `piano-power-cp=1 piano-power-mipps=1` defaults and the 80/75 hold stand down for the loan and re-arm on their own at the
+replug, with no reboot. This is still not an atomic power/data handoff; any unexplained charging write or missing guard telemetry
+ends the trial.
 
-Keep `piano-power-cp=0` and MiPPS off. The native forward pump needs both its boot opt-in and root arm, but boot arguments alone
-do not prove hardware OFF: `PianoPower::sampleSafety` reads SC8541 CTRL2 even with the driver disabled. Require fresh
-`PianoCharge.SafetyValid & 1` and `CPControl & 0x10 == 0` before and throughout a loan. Do not write the CP arm sysctl.
+With G3 the attended trial may keep the daily `piano-power-cp=1` + `piano-power-mipps=1` defaults (the loan quiesces them), but the
+native forward pump still needs both its boot opt-in and root arm, and boot arguments alone do not prove hardware OFF:
+`PianoPower::sampleSafety` reads SC8541 CTRL2 even with the driver disabled. Require fresh `PianoCharge.SafetyValid & 1` and
+`CPControl & 0x10 == 0` for the pump path before and throughout a loan. Do not write the CP arm sysctl.
 
 ### Controller, DMA, xHCI and device mode return
 

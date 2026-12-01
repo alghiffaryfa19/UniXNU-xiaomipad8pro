@@ -4,6 +4,7 @@
 // delays, and fault injection (NAK, stuck SDA, clock stretch, a register that ignores writes, CHG_EN latency and a stop that does not
 // take, the SC8541's own watchdog).
 #include "ChargePumpImpl.h"
+#include "ReverseVbus.h"
 #include "Gauge.h"
 #include <cstdio>
 #include <cstring>
@@ -39,6 +40,7 @@ struct Dev {
 struct Sc8541Sim : Dev {
   Clock *clk;
   uint8_t regs[256] = {};
+  unsigned ignoreWrite = 0;        // ignore the nth write only
   int stuckReg = -1;               // writes to it are ignored (read-back mismatch)
   unsigned chgEnLatencyMs = 50;    // CHG_EN reads set this long after it is written
   uint64_t chgEnSetAtMs = 0;
@@ -80,7 +82,7 @@ struct Sc8541Sim : Dev {
     tick();
     writes++;
     writeLog.push_back(r);
-    if (int(r) == stuckReg) return;
+    if (int(r) == stuckReg || writes == ignoreWrite) return;
     if (r == PIANO_CP_REG_CTRL3) lastWdWriteMs = clk->ms();
     if (r == PIANO_CP_REG_CTRL2) {
       const bool on = v & PIANO_CP_CHG_EN;
@@ -401,6 +403,55 @@ static void testStopStuck()
   CHECK(r.drv.guard(r.i2c), "second guard: clear");
 }
 
+static void testPhysicalProof()
+{
+  Rig hot;
+  hot.drv.verifyHardware = true;
+  hot.armAll();
+  hot.cp.regs[PIANO_CP_REG_ADC_BASE + 2 * PIANO_CP_ADC_TDIE + 1] = 230; // 115.0 C
+  CHECK(hot.drv.probe(hot.i2c) && !hot.drv.start(hot.i2c, 3500) && !hot.cp.chgEn,
+        "hot die refuses physical enable");
+  Rig interrupted;
+  interrupted.drv.verifyHardware = true;
+  interrupted.armAll();
+  CHECK(interrupted.drv.probe(interrupted.i2c) && interrupted.drv.start(interrupted.i2c, 3500), "start with readback delay");
+  interrupted.drv.stop(interrupted.i2c, 0);
+  CHECK(!interrupted.cp.chgEn && interrupted.drv.stopPending(), "stop cancels an enable before CTRL2 reads set");
+  for (unsigned fault = 0; fault < 3; ++fault) {
+    Rig r;
+    r.drv.verifyHardware = true;
+    r.armAll();
+    CHECK(r.drv.probe(r.i2c) && r.drv.start(r.i2c, 3500), "opt-in start");
+    piano_cp_in in{};
+    r.drv.pollSwitching(r.i2c);
+    r.drv.fill(&in);
+    CHECK(in.ctrl2_valid && !in.switching, "write ACK does not prove CHG_EN");
+    r.advanceMs(100);
+    r.cp.regs[0x15] = 0x04;  // normal VBUS present
+    r.cp.regs[0x1b] = 0x80;  // ADC done
+    r.drv.pollSwitching(r.i2c);
+    r.drv.fill(&in);
+    CHECK(in.ctrl2_valid && in.switching && in.stat_valid && !r.drv.takeFaults(), "physical CHG_EN confirmed");
+    if (fault == 0) r.cp.chgEn = false;
+    if (fault == 1) r.cp.regs[0x13] = 0x02; // live VBUS OVP
+    if (fault == 2) r.cp.regs[0x1b] |= 0x04; // latched thermal shutdown
+    r.drv.pollSwitching(r.i2c);
+    CHECK(r.drv.takeFaults() & PIANO_CP_FAULT_HW, "hardware fault %u", fault);
+    r.drv.stop(r.i2c, 0);
+    CHECK(!r.drv.guard(r.i2c), "early guard cannot prove stop");
+    r.advanceMs(PIANO_CP_GUARD_MS);
+    r.cp.nackAddrCount = 1;
+    CHECK(!r.drv.guard(r.i2c) && r.drv.stopPending(), "failed guard requires another observation");
+    CHECK(r.drv.takeFaults() & PIANO_CP_FAULT_STOP_STUCK, "read failure raises STOP_STUCK");
+    r.drv.fill(&in);
+    CHECK(!in.stop_proven && !in.ctrl2_valid, "a failed read gives no stop proof");
+    r.advanceMs(PIANO_CP_GUARD_MS);
+    CHECK(r.drv.guard(r.i2c) && !r.drv.stopPending(), "guard completes on confirmed clear");
+    r.drv.fill(&in);
+    CHECK(in.stop_proven && in.ctrl2_valid && !in.switching, "physical stop proved");
+  }
+}
+
 static void testBusOcp()
 {
   Rig r;
@@ -495,6 +546,177 @@ static void testWatchdogUnderLoad()
   CHECK(!r.drv.switching(), "driver: not switching after the stall");
 }
 
+static void testReverseGate()
+{
+  Rig r;
+  ReverseVbus gate;
+  ReverseVbus::Inputs in{false, true, true, true, false, true, true, true, false, false};
+  gate.step(r.i2c, in);
+  CHECK(!gate.blocksSink() && !r.cp.reads && !r.cp.writes, "no request: no SC8541 access");
+  in.request = true;
+  in.forward = true;
+  gate.step(r.i2c, in);
+  CHECK(gate.blocksSink() && !gate.permits() && !r.cp.writes, "forward CP owner excludes reverse, including CHG_EN read latency");
+  in.forward = false;
+  r.cp.chgEn = true;
+  r.advanceMs(100);
+  gate.step(r.i2c, in);
+  CHECK(!gate.permits() && !r.cp.writes, "independent CHG_EN readback excludes reverse");
+  r.cp.chgEn = false;
+  in.penOff = false;
+  gate.step(r.i2c, in);
+  CHECK(!gate.permits() && !r.cp.writes, "pen or wireless boost active or unreadable");
+  in.penOff = true;
+  r.cp.regs[ReverseVbus::kGate] = ReverseVbus::kManual;
+  gate.step(r.i2c, in);
+  CHECK(!gate.permits() && !r.cp.writes, "manual isolation from another client conflicts");
+  r.cp.regs[ReverseVbus::kGate] = 2;
+  in.settled = false;
+  gate.step(r.i2c, in);
+  CHECK(!gate.permits() && !r.cp.writes, "sink write still in flight");
+  in.settled = true;
+  in.gate = false;
+  gate.step(r.i2c, in);
+  CHECK(gate.ownsHardware() && !gate.permits() && r.cp.writes == 2, "SC8541 enabled, wait for independent gate readback");
+  in.gate = true;
+  gate.step(r.i2c, in);
+  CHECK(gate.permits() && r.cp.writes == 2 && r.cp.regs[ReverseVbus::kGate] == 0x62, "readback grants lease, duplicate ON writes nothing");
+  in.on = false;
+  gate.step(r.i2c, in);
+  CHECK(!gate.permits() && gate.ownsHardware() && gate.safeForSleep() && r.cp.regs[ReverseVbus::kGate] == 0x42,
+        "OFF verifies isolation while retaining ownership until detach");
+  in.on = true;
+  gate.step(r.i2c, in);
+  CHECK(!gate.permits() && gate.blocksSink(), "late ON cannot revive an isolated lease");
+  r.cp.regs[PIANO_CP_REG_REVERSE] = 0x85;
+  r.cp.regs[ReverseVbus::kReverseMode] = 0x92;
+  in.cleanup = true;
+  gate.step(r.i2c, in);
+  CHECK(!gate.ownsHardware() && !gate.permits() && r.cp.regs[ReverseVbus::kGate] == 2, "detach clears manual enable with readback");
+  CHECK(r.cp.regs[PIANO_CP_REG_REVERSE] == 1 && r.cp.regs[ReverseVbus::kReverseMode] == 2, "detach clears only reverse bits");
+  gate.newRequest();
+  in.cleanup = false;
+  gate.step(r.i2c, in);
+  CHECK(gate.permits(), "a fresh ticket can enable again after verified retirement");
+}
+
+static void testReverseFaults()
+{
+  {
+    Rig r;
+    ReverseVbus gate;
+    ReverseVbus::Inputs in{true, true, true, true, false, true, true, true, false, false};
+    gate.step(r.i2c, in);
+    CHECK(gate.permits(), "verified source before actuator telemetry disappears");
+    in.gate = false;
+    gate.step(r.i2c, in);
+    CHECK(!gate.permits() && (r.cp.regs[ReverseVbus::kGate] & ReverseVbus::kGateMask) == ReverseVbus::kManual,
+          "lost actuator readback revokes and disables");
+  }
+  for (unsigned write : {1u, 2u}) {
+    Rig r;
+    ReverseVbus gate;
+    ReverseVbus::Inputs in{true, true, true, true, false, true, true, true, false, false};
+    r.cp.ignoreWrite = write;
+    gate.step(r.i2c, in);
+    CHECK(!gate.permits() && (r.cp.regs[ReverseVbus::kGate] & ReverseVbus::kGateMask) == ReverseVbus::kManual,
+          "failed ON write %u forces the gate off", write);
+    gate.step(r.i2c, in);
+    CHECK(!gate.permits(), "failed ticket cannot be retried as a new enable");
+  }
+
+  for (unsigned reg : {unsigned(ReverseVbus::kGate), unsigned(ReverseVbus::kReverseMode), PIANO_CP_REG_REVERSE, PIANO_CP_REG_CTRL2}) {
+    Rig r;
+    ReverseVbus gate;
+    ReverseVbus::Inputs in{true, true, true, true, false, true, true, true, false, false};
+    gate.step(r.i2c, in);
+    CHECK(gate.permits(), "lease enabled before fault injection");
+    r.cp.stuckReg = int(reg);
+    r.cp.regs[ReverseVbus::kReverseMode] = 0x92;
+    r.cp.regs[PIANO_CP_REG_REVERSE] = 0x84;
+    r.cp.regs[PIANO_CP_REG_CTRL2] = PIANO_CP_EN_BYPASS;
+    r.cp.regs[PIANO_CP_REG_STAT_FIRST] = 0x80;  // protection trip seen during active monitor
+    gate.step(r.i2c, in);
+    CHECK(!gate.permits() && gate.ownsHardware() && gate.blocksSink() && !gate.safeForSleep(),
+          "readback failure at %#x keeps ownership and defers sleep", reg);
+    r.cp.stuckReg = -1;
+    in.request = false;
+    gate.step(r.i2c, in);
+    CHECK(!gate.permits() && gate.ownsHardware() && gate.safeForSleep() &&
+          (r.cp.regs[ReverseVbus::kGate] & ReverseVbus::kGateMask) == ReverseVbus::kManual,
+          "revocation retry verifies isolation at %#x without reopening the gate", reg);
+    in.cleanup = true;
+    gate.step(r.i2c, in);
+    CHECK(!gate.ownsHardware() && !(r.cp.regs[ReverseVbus::kGate] & ReverseVbus::kGateMask),
+          "detach returns gate control after verified cleanup at %#x", reg);
+  }
+}
+
+// G3 (P7, the loan cycle at the SC8541 gate): the boost arms only after the charging settle, a charging restart
+// mid-loan isolates it (the back-feed interlock), the physical detach returns the gate, and a DFP (the Mac) at
+// boot never sees a single SC8541 access.
+static void testSourceLoanSettle()
+{
+  // (a) daily CP+MiPPS still running (the pump owns the source, MiPPS in flight): the gate waits, no access at all
+  {
+    Rig r;
+    ReverseVbus gate;
+    ReverseVbus::Inputs busy{true, true, true, false, true, true, true, true, false, false};
+    gate.newRequest();
+    for (unsigned i = 0; i < 4; ++i) gate.step(r.i2c, busy);
+    CHECK(gate.state() == ReverseVbus::State::waiting && !gate.permits() && !r.cp.reads && !r.cp.writes,
+          "charging busy: the gate waits with zero SC8541 access (settled confirmation before the boost)");
+  }
+  // (a) the settle completed (a fresh ticket after the stand-down): the boost arms with readback, then the
+  // interlock isolates it the moment charging tries to come back, until the independent physical detach.
+  {
+    Rig r;
+    ReverseVbus gate;
+    ReverseVbus::Inputs settled{true, true, true, true, false, true, true, true, false, false};
+    gate.newRequest();
+    gate.step(r.i2c, settled);
+    CHECK(gate.permits() && gate.ownsHardware() && gate.blocksSink() && r.cp.writes == 2 &&
+          r.cp.regs[ReverseVbus::kGate] == (ReverseVbus::kManual | ReverseVbus::kOvpGate),
+          "settled: the boost arms once (manual gate, OVP off) and the permit commits; sinks blocked while ours");
+    ReverseVbus::Inputs resumed{true, true, true, false, true, true, true, true, false, false};
+    r.cp.regs[ReverseVbus::kReverseMode] = 0x92;
+    r.cp.regs[PIANO_CP_REG_REVERSE] = 0x84;
+    gate.step(r.i2c, resumed);
+    CHECK(!gate.permits() && gate.ownsHardware() && gate.state() == ReverseVbus::State::isolated &&
+          (r.cp.regs[ReverseVbus::kGate] & ReverseVbus::kGateMask) == ReverseVbus::kManual,
+          "a charging restart mid-loan isolates the boost and keeps ownership until the detach");
+    CHECK((r.cp.regs[PIANO_CP_REG_CTRL2] & ReverseVbus::kCpMode) == 0 &&
+          (r.cp.regs[PIANO_CP_REG_REVERSE] & 0x84) == 0 && (r.cp.regs[ReverseVbus::kReverseMode] & 0x90) == 0,
+          "isolation clears the pump mode and the reverse bits");
+    resumed.cleanup = true;   // the independent physical detach
+    gate.step(r.i2c, resumed);
+    CHECK(!gate.ownsHardware() && !(r.cp.regs[ReverseVbus::kGate] & ReverseVbus::kGateMask),
+          "the detach returns the gate to the firmware");
+    resumed.request = false;
+    gate.step(r.i2c, resumed);
+    CHECK(gate.state() == ReverseVbus::State::idle, "the retired ticket leaves the gate idle");
+    gate.newRequest();
+    resumed.cleanup = false;
+    resumed.request = true;
+    resumed.settled = true;
+    resumed.forward = false;
+    gate.step(r.i2c, resumed);
+    CHECK(gate.permits(), "a fresh settled ticket arms again (the cycle is repeatable)");
+  }
+  // (b) Mac DFP plugged at boot: we sink, no route, no boost evidence — never a single reverse attempt
+  {
+    Rig r;
+    ReverseVbus gate;
+    ReverseVbus::Inputs dfp{true, false, false, true, false, true, false, false, false, false};
+    for (unsigned i = 0; i < 8; ++i) gate.step(r.i2c, dfp);
+    CHECK(gate.state() == ReverseVbus::State::waiting && !gate.permits() && !r.cp.reads && !r.cp.writes,
+          "Mac DFP at boot: zero reverse-boost attempts (no SC8541 read or write)");
+    gate.step(r.i2c, {});
+    CHECK(gate.state() == ReverseVbus::State::idle && !r.cp.reads && !r.cp.writes,
+          "the retired ticket: back to idle, still zero access");
+  }
+}
+
 int main()
 {
   testAllowlist();
@@ -506,9 +728,13 @@ int main()
   testNak();
   testStuckBus();
   testStopStuck();
+  testPhysicalProof();
   testBusOcp();
   testAdc();
   testWatchdogUnderLoad();
+  testReverseGate();
+  testReverseFaults();
+  testSourceLoanSettle();
   std::printf("cp_driver_host: %d passed, %d failed\n", gPass, gFail);
   return gFail ? 1 : 0;
 }
