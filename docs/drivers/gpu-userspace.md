@@ -619,6 +619,13 @@ DYLD_INSERT_LIBRARIES=$O/hostsim/libhostiokit.dylib HOSTSIM_GPU=a830 HOSTSIM_PAG
   environment or the file `/private/var/ngpu/debug/no-app-mac2`; log line `metal: family Mac2 answered for an app image (NAME)`.
   0016 also answers `supportsShaderBarycentricCoordinates` from the runtime's family rows (YES here) instead of the base class's
   unfilled NO. Host check: `tooling/metal/turnip-a830/test-family-host.sh`.
+- **Extended-range 10-bit formats** (`supportsExtendedXR10Formats`; `BGRA10_XR`, `BGR10_XR` and their sRGB forms) are withheld
+  from the render server only (WindowServer: it would pick a wide-gamut framebuffer the display chain cannot present) since
+  frontend 0017; a client gets the runtime's answer (YES: the runtime makes the four formats, also over `w30r` / `w40a` surfaces).
+  Until then every process but the `*Poster*` extensions was told NO, and `CAMetalLayer`, which asks the layer's device before it
+  takes such a format, raised `CAMetalLayerInvalid: unsupported extended range format` in Weather's astronomy view (the app aborted
+  at its first launch, 2026-12-01). A/B: `NMB_CLIENT_XR10=0` or the file `/private/var/ngpu/debug/no-client-xr10`. Host check:
+  `tooling/metal/turnip-a830/test-xr10-host.sh`. Not yet seen on the tablet: how WindowServer composites a client's XR10 layer.
 - **Core Animation's glass and backdrop** (a `CASDFLayer` with `CASDFElementLayer` circle and capsule elements, `CASDFGlassDisplacementEffect`,
   and a `CABackdropLayer` with a blur). The last pass into the target surface draws the elements' SDF pieces (`…S1…_Iscd`, `…_Irsd`)
   into a memoryless RGBA16F colour attachment 1, then the glass draw (`…Tdgd…_IsrcM1`) reads attachments 0 and 1 back in the same

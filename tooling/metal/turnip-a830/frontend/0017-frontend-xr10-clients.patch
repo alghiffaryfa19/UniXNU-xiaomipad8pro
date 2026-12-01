@@ -1,0 +1,55 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026, Leo Zhang.
+
+frontend: extended-range 10-bit formats are withheld from the render server only
+
+Weather aborted 2.7 s after its first launch on the tablet (2026-12-01): "*** Terminating app due to uncaught exception
+'CAMetalLayerInvalid', reason: 'unsupported extended range format'", raised by -[CAMetalLayer setPixelFormat:] under WeatherUI's
+-[CLKUIMetalQuadView initWithFrame:identifier:options:colorSpace:asyncRenderQueue:] (the astronomy view, NUNIAstronomyVistaView).
+That view takes its layer format from its color space (1: BGRA8Unorm, 2: BGR10_XR_sRGB, 3: BGRA10_XR_sRGB, a table in WeatherUI) and
+sets it without asking the device; QuartzCore's layer_private_check_pixel_format asks the layer's device
+supportsExtendedXR10Formats for those formats and raises on NO. This file answered NO to every process not named *Poster*: the
+formats are withheld because the render server would pick a wide-gamut framebuffer the display chain cannot present, a reason
+that holds for the render server alone. The runtime makes all four formats, as textures and over 'w30r' / 'w40a' surfaces. So only
+the render server (WindowServer; backboardd; PosterBoard as before) is told NO; a client gets the runtime's answer, as the
+*Poster* extensions already did. Any client that sets such a layer format no longer aborts.
+
+A/B: NMB_CLIENT_XR10=0 in a process's environment, or the file /private/var/ngpu/debug/no-client-xr10, restores the old answer.
+Host check: tooling/metal/turnip-a830/test-xr10-host.sh (a client, WindowServer, PosterBoard, a *Poster* name, the switch).
+Context: UniXNU-turnip 527b8b7a31192df14b96d10a70c339845ed2cd12, native frontend after the earlier piano patches (0001-0016).
+
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -6076,6 +6076,17 @@
+  }
+  return gFamilyAnswer(self,_cmd,family);
+ }
++// UniXNU-piano (0017): the processes extended-range 10-bit formats are withheld from: the render server (WindowServer here,
++// backboardd on the line this file comes from), whose framebuffer choice is the reason for withholding them, and PosterBoard as
++// before. A/B: NMB_CLIENT_XR10=0 in a process's environment, or the file /private/var/ngpu/debug/no-client-xr10 (which a sandboxed app
++// may not see), withholds them from clients too, as before 0017 (processes named *Poster* excepted, as before).
++static bool xr10Withheld() {
++ const char *name=getprogname();
++ if(!strcmp(name,"WindowServer") || !strcmp(name,"backboardd") || !strcmp(name,"PosterBoard"))return true;
++ if(strstr(name,"Poster"))return false;
++ if(const char *e=getenv("NMB_CLIENT_XR10"))return atoi(e)==0;
++ return access("/private/var/ngpu/debug/no-client-xr10",F_OK)==0;
++}
+ static void installAnswers(Class cls) {
+  class_addMethod(cls,sel_registerName("droidvmFamilyBlockers:"),(IMP)familyBlockers,"@24@0:8q16");
+  uint32_t kind=0;
+@@ -6095,7 +6106,13 @@
+    // Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only. The render server picks its
+    // wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver could not show it (int-089: the
+    // swap's surface was '&w4a', 8 bytes per pixel, and every swap was refused).
+-   if(!strcmp(name,"supportsExtendedXR10Formats") && (!strstr(getprogname(),"Poster") || !strcmp(getprogname(),"PosterBoard")))value=0;
++   // UniXNU-piano (0017): withheld from the process that owns the framebuffer, not from its clients. CAMetalLayer asks the layer's own
++   // device before it takes an extended-range format (layer_private_check_pixel_format: supportsExtendedXR10Formats, else it raises
++   // CAMetalLayerInvalid "unsupported extended range format"), and system code sets those formats without asking, as every Apple
++   // silicon GPU has them: Weather's astronomy view (WeatherUI's CLKUIMetalQuadView: BGR10_XR_sRGB or BGRA10_XR_sRGB by its color
++   // space) aborted the app at its first launch. The runtime makes the four formats, also over 'w30r' and 'w40a' surfaces, so a
++   // client gets the runtime's answer (xr10Withheld below).
++   if(!strcmp(name,"supportsExtendedXR10Formats") && xr10Withheld())value=0;
+    gAnswers[sel]=value;
+    class_addMethod(cls,sel,kind==NMB_ANSWER_COUNT?(IMP)countAnswer:(IMP)flagAnswer,kind==NMB_ANSWER_COUNT?"Q16@0:8":"B16@0:8");
+    break;
