@@ -152,8 +152,9 @@ inline bool plan(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, uint
 }
 
 // One ring's registers: the copy engine's sequence (WifiCe.h programRing), with the idle link ring's two differences — no ring
-// identifier check (misc bit 0) and no tail pointer address (the WBM keeps its own).
-inline void program(Dp &dp, const ChipIo &io, CeRing &r, bool hostProduces, bool idleLink = false)
+// identifier check (misc bit 0) and no tail pointer address (the WBM keeps its own). `msi`: the MSI wake's words (WifiMsix.h).
+inline void program(Dp &dp, const ChipIo &io, CeRing &r, bool hostProduces, bool idleLink = false,
+                    const MsixRingWords *msi = nullptr)
 {
   const uint32_t sizeWords = r.entries * r.words;
   r.ours = r.taken = 0;
@@ -163,16 +164,21 @@ inline void program(Dp &dp, const ChipIo &io, CeRing &r, bool hostProduces, bool
         uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
   write(dp, io, r.r0 + kRingId, (r.words & kRingIdEntrySizeMask) | (hostProduces ? 0u : (r.ringId & 0xffu) << kRingIdRingIdShift));
   if (hostProduces) {
-    write(dp, io, r.r0 + kSrcRingConsumerInt0, 0);
+    write(dp, io, r.r0 + kSrcRingConsumerInt0, msi ? msi->intSetup : 0);
     write(dp, io, r.r0 + kSrcRingConsumerInt1, 0);
     if (!idleLink) {
       write(dp, io, r.r0 + kSrcRingTpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
       write(dp, io, r.r0 + kSrcRingTpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
     }
   } else {
-    write(dp, io, r.r0 + kDstRingProducerInt, 0);
+    write(dp, io, r.r0 + kDstRingProducerInt, msi ? msi->intSetup : 0);
     write(dp, io, r.r0 + kDstRingHpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
     write(dp, io, r.r0 + kDstRingHpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
+  }
+  if (msi) {
+    write(dp, io, r.r0 + kRingMsiBaseLo, msi->baseLo);
+    write(dp, io, r.r0 + kRingMsiBaseHi, msi->baseHi);
+    write(dp, io, r.r0 + kRingMsiData, msi->data);
   }
   write(dp, io, r.r2, 0);
   write(dp, io, r.r2 + 4, 0);
@@ -266,12 +272,12 @@ inline const char *dpBlockName(uint32_t block)
 struct DpBlockRange {
   uint32_t first = 0, last = 0, r2 = 0;
 };
-inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block)
+inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block, bool msix = false)
 {
-  auto ring = [](const CeRing &r, bool hostProduces) {
+  auto ring = [&](const CeRing &r, bool hostProduces) {
     DpBlockRange g;
     g.first = r.r0;
-    g.last = r.r0 + (hostProduces ? kSrcRingConsumerInt1 : kDstRingProducerInt);
+    g.last = r.r0 + (msix ? kRingMsiData : (hostProduces ? kSrcRingConsumerInt1 : kDstRingProducerInt));
     g.r2 = r.r2;
     return g;
   };
@@ -291,8 +297,11 @@ inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block)
 // The rings' registers, the idle link ring filled with every link descriptor, and the reorder unit's set-up, block by block.
 // `trace(ctx, block)` runs before each block's first access (the owner logs it and lets the console take the line); blocks
 // above `lastBlock` are left out, and then the data path is not "programmed" (nothing polls a half-made set of rings).
+// `msix` (the MSI wake, WifiMsix.h): the five data rings carry their MSI1 words and their interrupt mitigation — the
+// transmit rings ath12k's tx user (1000 us / 256 entries), the receive ones its rx user (200 us / 128), the exception and
+// release rings its "other" (256 us / 1); the idle link ring never interrupts (the WBM keeps it fed continuously).
 template <class Trace>
-inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace trace)
+inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace trace, bool msix = false)
 {
   using namespace dpdetail;
   if (!dp.planned) return;
@@ -304,11 +313,41 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
       dp.probeGen = io.read(io.ctx, kDpReoGenEnable);
       dp.probeIdleMisc = io.read(io.ctx, kDpIdleLinkR0 + kRingMisc);
       break;
-    case kDpBlockTcl: program(dp, io, dp.tcl, true); break;
-    case kDpBlockTxComp: program(dp, io, dp.txComp, false); break;
-    case kDpBlockReo: program(dp, io, dp.reo, false); break;
-    case kDpBlockReoExc: program(dp, io, dp.reoExc, false); break;
-    case kDpBlockRel: program(dp, io, dp.rel3, false); break;
+    case kDpBlockTcl: {
+      const MsixRingWords w = msix ? msixRingWords(true, kMsixTargetAddr, kMsixVecDp, kMsixTmrTxUs,
+                                                   kDpTclEntryWords * kMsixBatchTxEntries)
+                                   : MsixRingWords{};
+      program(dp, io, dp.tcl, true, false, msix ? &w : nullptr);
+      break;
+    }
+    case kDpBlockTxComp: {
+      const MsixRingWords w = msix ? msixRingWords(false, kMsixTargetAddr, kMsixVecDp, kMsixTmrTxUs,
+                                                   kDpWbmEntryWords * kMsixBatchTxEntries)
+                                   : MsixRingWords{};
+      program(dp, io, dp.txComp, false, false, msix ? &w : nullptr);
+      break;
+    }
+    case kDpBlockReo: {
+      const MsixRingWords w = msix ? msixRingWords(false, kMsixTargetAddr, kMsixVecDp, kMsixTmrRxUs,
+                                                   kDpReoEntryWords * kMsixBatchRxEntries)
+                                   : MsixRingWords{};
+      program(dp, io, dp.reo, false, false, msix ? &w : nullptr);
+      break;
+    }
+    case kDpBlockReoExc: {
+      const MsixRingWords w = msix ? msixRingWords(false, kMsixTargetAddr, kMsixVecDp, kMsixTmrOtherUs,
+                                                   kDpReoEntryWords * kMsixBatchOtherEntries)
+                                   : MsixRingWords{};
+      program(dp, io, dp.reoExc, false, false, msix ? &w : nullptr);
+      break;
+    }
+    case kDpBlockRel: {
+      const MsixRingWords w = msix ? msixRingWords(false, kMsixTargetAddr, kMsixVecDp, kMsixTmrRxUs,
+                                                   kDpWbmEntryWords * kMsixBatchRxEntries)
+                                   : MsixRingWords{};
+      program(dp, io, dp.rel3, false, false, msix ? &w : nullptr);
+      break;
+    }
     case kDpBlockIdle: {
       program(dp, io, dp.idle, true, true);
       // each link descriptor one entry of the idle ring (its address, manager "WBM idle descriptor list", cookie = its index)
@@ -346,9 +385,9 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
   dp.programmed = true;
 }
 
-inline void dpProgram(Dp &dp, const ChipIo &io)
+inline void dpProgram(Dp &dp, const ChipIo &io, bool msix = false)
 {
-  dpProgramBlocks(dp, io, kDpBlocks - 1, [](uint32_t) {});
+  dpProgramBlocks(dp, io, kDpBlocks - 1, [](uint32_t) {}, msix);
 }
 
 // True when the hardware would rewrite the entries' cookies (something else set conversion up): the log says so.

@@ -892,16 +892,23 @@ void PianoWifi80211::waitAssociationOutcome()
   uint64_t start = 0, now = 0, elapsedNs = 0;
   clock_get_uptime(&start);
   const char *outcome = nullptr;
+  // The radio kext's publish wakes this wait whenever the snapshot changes — the join's outcome among them (k11 #3). The
+  // 8 s cap of associateWaitOutcome stays the bound, and the 20 ms step stands as the fallback for a radio kext that has
+  // no wake (its serial never moves past the first look).
+  uint32_t serial = piano_wifi_assoc_snapshot_serial();
+  uint32_t wakes = 0;
   while (!outcome) {
-    IOSleep(kAssociateWaitStepMs);
+    const bool moved = piano_wifi_assoc_snapshot_wait(serial, kAssociateWaitStepMs);
     bzero(&raw, sizeof raw);
     if (piano_wifi_assoc_snapshot_v4(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) { outcome = "no snapshot"; break; }
+    serial = piano_wifi_assoc_snapshot_serial();
     clock_get_uptime(&now);
     absolutetime_to_nanoseconds(now - start, &elapsedNs);
     outcome = associateWaitOutcome(raw, generation, elapsedNs);
+    if (moved && !outcome) ++wakes;
   }
-  note80211("%s: PianoWifiAssociateWaitV1 generation %u: %s after %llu ms", fIfName, unsigned(generation), outcome,
-            (unsigned long long)(elapsedNs / 1000000ull));
+  note80211("%s: PianoWifiAssociateWaitV1 generation %u: %s after %llu ms (%u publication wakes)", fIfName, unsigned(generation),
+            outcome, (unsigned long long)(elapsedNs / 1000000ull), wakes);
 }
 
 // Coalesce scans on the pending timer and post one completion per accepted request.

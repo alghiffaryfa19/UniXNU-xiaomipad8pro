@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include "WifiHw.h"
 #include "WifiMhi.h"
+#include "WifiMsix.h"
 
 namespace pianowifi {
 
@@ -129,7 +130,9 @@ inline bool planRing(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, 
 
 // The registers of one ring. A ring the host produces into (the source and the destination rings) tells the chip where to write
 // its tail pointer; a ring the chip produces into (the destination-status ring) tells it where to write its head pointer.
-inline void programRing(Ce &ce, const ChipIo &io, CeRing &r, bool hostProduces)
+// `msi` (the MSI wake, WifiMsix.h): the ring's own MSI1 address/data and its interrupt mitigation words go in beside them,
+// so the chip raises the vector when it completes work here; without it, no interrupt of any kind (the owner polls).
+inline void programRing(Ce &ce, const ChipIo &io, CeRing &r, bool hostProduces, const MsixRingWords *msi = nullptr)
 {
   const uint32_t sizeWords = r.entries * r.words;
   // The host's two indexes and the word the chip writes its own pointer into all start at zero, so that a ring programmed
@@ -142,16 +145,22 @@ inline void programRing(Ce &ce, const ChipIo &io, CeRing &r, bool hostProduces)
             uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
   chipWrite(ce, io, r.r0 + kRingId,
             (r.words & kRingIdEntrySizeMask) | (hostProduces ? 0u : (r.ringId & 0xffu) << kRingIdRingIdShift));
-  // No interrupt of any kind: no MSI address, no timer and no batch threshold (the owner polls).
+  // No interrupt of any kind: no MSI address, no timer and no batch threshold (the owner polls) — unless the MSI wake is
+  // asked for, whose words sit at their own offsets of the same block.
   if (hostProduces) {
-    chipWrite(ce, io, r.r0 + kSrcRingConsumerInt0, 0);
+    chipWrite(ce, io, r.r0 + kSrcRingConsumerInt0, msi ? msi->intSetup : 0);
     chipWrite(ce, io, r.r0 + kSrcRingConsumerInt1, 0);
     chipWrite(ce, io, r.r0 + kSrcRingTpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
     chipWrite(ce, io, r.r0 + kSrcRingTpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
   } else {
-    chipWrite(ce, io, r.r0 + kDstRingProducerInt, 0);
+    chipWrite(ce, io, r.r0 + kDstRingProducerInt, msi ? msi->intSetup : 0);
     chipWrite(ce, io, r.r0 + kDstRingHpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
     chipWrite(ce, io, r.r0 + kDstRingHpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
+  }
+  if (msi) {
+    chipWrite(ce, io, r.r0 + kRingMsiBaseLo, msi->baseLo);
+    chipWrite(ce, io, r.r0 + kRingMsiBaseHi, msi->baseHi);
+    chipWrite(ce, io, r.r0 + kRingMsiData, msi->data);
   }
   chipWrite(ce, io, r.r2, 0);
   chipWrite(ce, io, r.r2 + 4, 0);
@@ -231,19 +240,23 @@ inline bool cePlan(Ce &ce, Arena &arena, uint32_t pipeMask = kCePipeMaskLevel6)
 }
 
 // The rings' registers, through the window. The destination ring also carries the largest buffer the chip may fill.
-inline void ceProgram(Ce &ce, const ChipIo &io)
+// `msix`: the rings carry the MSI wake's words (WifiMsix.h) and raise vector kMsixVecCe when they complete work.
+inline void ceProgram(Ce &ce, const ChipIo &io, bool msix = false)
 {
   using namespace cedetail;
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) {
     CePipe &pipe = ce.pipes[i];
-    if (pipe.hasSrc) programRing(ce, io, pipe.src, true);
+    const MsixRingWords src = msix ? msixRingFor(true, kMsixVecCe, pipe.src.words) : MsixRingWords{};
+    const MsixRingWords dst = msix ? msixRingFor(true, kMsixVecCe, pipe.dst.words) : MsixRingWords{};
+    const MsixRingWords status = msix ? msixRingFor(false, kMsixVecCe, pipe.status.words) : MsixRingWords{};
+    if (pipe.hasSrc) programRing(ce, io, pipe.src, true, msix ? &src : nullptr);
     if (!pipe.hasDst) continue;
-    programRing(ce, io, pipe.dst, true);
+    programRing(ce, io, pipe.dst, true, msix ? &dst : nullptr);
     const uint32_t dstUnit = kUnitCe0Dst + pipe.pipe * kCeUnitStride;
     const uint32_t ctrl = (io.read(io.ctx, dstUnit + kCeDstRingCtrl) & ~kCeDstRingCtrlMaxLen) |
                           (kCeHostPipes[i].bufferBytes & kCeDstRingCtrlMaxLen);
     chipWrite(ce, io, dstUnit + kCeDstRingCtrl, ctrl);
-    programRing(ce, io, pipe.status, false);
+    programRing(ce, io, pipe.status, false, msix ? &status : nullptr);
   }
 }
 

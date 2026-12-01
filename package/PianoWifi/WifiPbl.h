@@ -94,8 +94,11 @@ struct MsiSetup {
   const char *why = nullptr;   // why it was not enabled
 };
 // rd/wr reach the endpoint's configuration space (dword offsets). cap is the MSI capability level 3 found (0: none).
+// vectors: 1 (the default, everything before the MSI wake) or a power of two up to 32 — the multiple-message enable is set
+// to match, because a per-vector user (MHI's context vectors, WifiMhi.h) computes its message data as the cap's data base
+// plus its vector number, which only works while several vectors are enabled.
 template <class Read, class Write>
-inline bool msiEnable(MsiSetup &m, Read rd, Write wr, uint32_t cap, uint64_t address, uint16_t data)
+inline bool msiEnable(MsiSetup &m, Read rd, Write wr, uint32_t cap, uint64_t address, uint16_t data, uint32_t vectors = 1)
 {
   renew(m);
   m.cap = cap;
@@ -105,20 +108,26 @@ inline bool msiEnable(MsiSetup &m, Read rd, Write wr, uint32_t cap, uint64_t add
   m.ctlBefore = head >> 16;
   m.is64 = (m.ctlBefore & kMsiCtl64) != 0;
   if ((address & 3) || (!m.is64 && (address >> 32))) return m.why = "the sink's address does not fit the capability", false;
-  wr(cap, (head & 0xffffu) | (m.ctlBefore & ~(kMsiCtlEnable | kMsiCtlMmeMask)) << 16);   // off while it is programmed
+  uint32_t mme = 0, count = 1;
+  while (count < vectors && count < 32 && mme < 5) {
+    count *= 2;
+    ++mme;
+  }
+  const uint32_t ctl = (m.ctlBefore & ~kMsiCtlMmeMask) | (mme << 4);
+  wr(cap, (head & 0xffffu) | (ctl & ~(kMsiCtlEnable | kMsiCtlMmeMask)) << 16);   // off while it is programmed
   wr(cap + 4, uint32_t(address));
   if (m.is64) wr(cap + 8, uint32_t(address >> 32));
   wr(cap + (m.is64 ? 0xc : 8), data);
   if (m.ctlBefore & kMsiCtlMask) wr(cap + (m.is64 ? 0x10 : 0xc), 0);   // no vector masked
   wr(0x04, (rd(0x04) & 0xffffu) | kCommandIntxDisable);                 // INTx off; the status half is write-one-to-clear: 0
-  wr(cap, (head & 0xffffu) | ((m.ctlBefore & ~kMsiCtlMmeMask) | kMsiCtlEnable) << 16);   // one vector, on
+  wr(cap, (head & 0xffffu) | (ctl | kMsiCtlEnable) << 16);              // `count` vectors, on
   m.ctl = rd(cap) >> 16;
   m.addressLo = rd(cap + 4);
   m.addressHi = m.is64 ? rd(cap + 8) : 0;
   m.data = rd(cap + (m.is64 ? 0xc : 8)) & 0xffffu;
   m.command = rd(0x04);
-  m.enabled = (m.ctl & kMsiCtlEnable) && m.addressLo == uint32_t(address) && m.addressHi == uint32_t(address >> 32) &&
-              m.data == data;
+  m.enabled = (m.ctl & kMsiCtlEnable) && (m.ctl & kMsiCtlMmeMask) == (mme << 4) && m.addressLo == uint32_t(address) &&
+              m.addressHi == uint32_t(address >> 32) && m.data == data;
   if (!m.enabled) m.why = "the capability did not read back";
   return m.enabled;
 }

@@ -1,4 +1,4 @@
-# args-governed-defaults.txt - the governed boot arguments (owner 2026-12-01, private/host-checks/20261201-args-governance/).
+# args-governed-defaults.txt - the governed boot arguments (owner 2026-12-01, the private evidence notes).
 # One row per token: name|class|installed-value|reader[:line]|needle[|note]
 #   class A: the compiled default replaces the token (needle's first group = the default at the reader; the row
 #            also needs the token's name literal within +-8 lines: a moved reader fails here, not on the tablet).
@@ -73,6 +73,7 @@ piano-wifi-apple80211|A|1|package/PianoWifi/PianoWifi.cpp:416|gArgs\.apple80211 
 piano-wifi-l8|E|-|package/PianoWifi/PianoWifi.cpp:282|bootArg\("piano-wifi-l8", kL8Default\)|kL8Default = 0x37 = 55 (WifiDp.h:54, an OR of bit constants): site-pin
 piano-wifi-apple80211-gaps|E|-|package/PianoWifi/PianoWifi80211.h:399|\("piano-wifi-apple80211-gaps", &gaps, sizeof gaps\)\) fState->gaps = gaps & kGapAll
 piano-wifi-en0|E|1|package/PianoWifi/PianoWifiEthernet.cpp:522|takeEn0 = level >= 8 \? (1) : 0
+piano-wifi-msix|E|1|package/PianoWifi/PianoWifi.cpp:233|gArgs\.msix = bootArg\("piano-wifi-msix", (1)\)|the MSI wake default-on (k11 #3); 0 is the polled ladder fallback
 piano-usb-hid|A|1|package/PianoDwc3/PianoDwc3.cpp:174|gArgs\.hid = bootArg\("piano-usb-hid", (1)\)
 piano-usb-net-txflow|A|1|package/PianoDwc3/PianoDwc3.cpp:177|gArgs\.netTxFlow = bootArg\("piano-usb-net-txflow", (1)\)
 piano-keyboard-gestures|A|1|package/PianoKeyboard/PianoKeyboard.cpp:196|gArgs\.gestures = bootArg\("piano-keyboard-gestures", (1)\)

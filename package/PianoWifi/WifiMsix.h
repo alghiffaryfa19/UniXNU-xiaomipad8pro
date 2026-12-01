@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// PianoWifi level 6/7, the endpoint's MSI wake (P0 K11 #3, 2026-12-01): the WCN7850's completions (the MHI event rings, the
+// copy engine's rings, the data-path rings) reach the host as PCIe MSIs, and the associated ladder sleeps on them instead of
+// polling the chip every 2 ms. Pure pieces here (the register facts, the word builders, the probe/miss/fallback state
+// machine); the SPI line, the wake word and the ladder's sleep live in PianoWifi.cpp on PianoIrq.h.
+//
+// The route (facts, each read from a source named below):
+//   the controller's integrated MSI receiver (DesignWare "iMSI-RX"): an inbound MWr whose address matches MSI_CTRL_ADDR is
+//   terminated by the receiver and never reaches the AXI bus, so the target can be any 32-bit address no BAR uses. The
+//   message's data value is the vector number: bits [4:0] index the status bit, bits above pick the group of 32. The
+//   receiver's registers sit in the controller's DBI space and its eight groups raise the controller's "msi0".."msi7" lines
+//   (GIC SPI 141..148; WifiHw.h: the DT's interrupts), "global" SPI 140 beside them.
+//     reference: torvalds/linux drivers/pci/controller/dwc/pcie-designware.h (PCIE_MSI_ADDR_LO 0x820, ADDR_HI 0x824,
+//     INTR0_ENABLE 0x828, INTR0_MASK 0x82c, INTR0_STATUS 0x830, MAX_MSI_IRQS 256, 32 per ctrl, 12-byte ctrl stride;
+//     pcie-designware-host.c: msg->data = hwirq, dw_handle_msi_irq reads INTR0_STATUS, dw_pci_bottom_ack clears it
+//     write-one-to-clear; the MSI target "doesn't need to be mapped ... terminated by the iMSI-RX ... try cfg0_base",
+//     per DWC databook r6.21a §3.10.2.3).
+//   the target address: kConfig (0x40100000), the controller's config-window base — the same 32-bit address Linux's DWC
+//   host picks first (pp->cfg0_base), and on this board a plain PCIe memory address.
+//   the endpoint: its MSI capability (WifiPbl.h msiEnable) is programmed with the receiver's address and a data base of 0,
+//   with 32 vectors enabled (MME 5): the firmware's per-vector data is then the cap's data base plus the vector number,
+//   which is what MHI's contexts already carry — WifiMhi.h's BHI_INTVEC 0 and the two event rings' vectors 1 and 2.
+//   the chip's rings: each ring of the copy engine and the data path carries its own MSI1 address/data (both directions at
+//   the same block-relative offsets) and its interrupt mitigation words. Verified on the WCN7850's register map
+//   (ath12k wifi7/hal_wcn7850.c `wcn7850_regs`: SRC tcl1 base 0x900 with consumer_int_setup_ix0 0x930, ix1 0x934,
+//   msi1_base 0x948/0x94c/0x950; DST reo1 base 0x4e4 with producer_int_setup 0x508, msi1_base 0x52c/0x530/0x534 — deltas
+//   0x30/0x34/0x48/0x4c/0x50 from either block; field masks wifi7/hal.h: timer threshold bits 31:16, batch counter 14:0,
+//   low threshold 15:0, MSI1 address high bits 7:0, MSI1 enable bit 8; the DST ring's timer threshold goes in as microseconds
+//   divided by eight, the SRC ring's as microseconds). ath12k's mitigation for the users: transmit 1000 us / 256 entries,
+//   receive 200 us / 128, everything else 256 us / 1 — the batch counter counts ring words (entries * entry words).
+//   the vectors of this driver (INTR0 bits, one shared line): 0 BHI, 1 the MHI control event ring, 2 the MHI data event
+//   ring (both WifiMhi.h's), 3 every copy-engine ring, 4 every data-path ring — ath12k's own WCN7850 "one MSI" summary
+//   (pci.c msi_config_one_msi: MHI, CE, WAKE and DP all on base vector 0) needs per-user vectors only to spread its NAPI
+//   groups; this driver's whole data path already runs on the ladder's one thread, so the receiver's status word is read,
+//   cleared and turned into one wake.
+//   the hardware gate, honestly: Linux on piano delivers these MSIs through the GIC ITS (DT msi-map), which XNU does not
+//   drive; this path uses the controller's own receiver and its msi0 SPI line instead, the route sheng (SM8550) takes.
+//   Whether the SM8750's receiver is wired to its line is not verifiable from the host, so the bring-up probes it with a
+//   bounded window and every miss ends in the polled fallback — the ladder keeps its own turn and nothing wedges.
+#pragma once
+#include <stdint.h>
+#include "WifiHw.h"
+#include "../common/PianoIrq.h"
+
+namespace pianowifi {
+
+// ---- the receiver's registers, in the controller's DBI window (kWinDbi) ----
+constexpr uint32_t kMsiRxCtrlStride = 12;                       // INTRn block = INTR0 block + n * 12 bytes
+constexpr uint32_t kMsiRxAddrLo = 0x820, kMsiRxAddrHi = 0x824;
+constexpr uint32_t kMsiRxIntrEnable(unsigned ctrl) { return 0x828 + ctrl * kMsiRxCtrlStride; }
+constexpr uint32_t kMsiRxIntrMask(unsigned ctrl) { return 0x82c + ctrl * kMsiRxCtrlStride; }
+constexpr uint32_t kMsiRxIntrStatus(unsigned ctrl) { return 0x830 + ctrl * kMsiRxCtrlStride; }
+// The target the endpoint's and the rings' MSI addresses name: the config-window base (kConfig, WifiHw.h), 32-bit.
+constexpr uint64_t kMsixTargetAddr = kConfig;
+constexpr uint32_t kMsixCtrlCount = 1;    // every vector of this driver lands in group 0 (msi0, SPI 141)
+// The controller's own MSI lines (WifiHw.h: the DT's interrupts): "msi0".."msi7" are GIC SPI 141..148, "global" SPI 140.
+constexpr uint32_t kSpiPcie0Msi0 = 141;
+
+// The message's data value is the vector number: group = data / 32, status bit = data % 32.
+constexpr uint32_t kMsixVecCtrl(unsigned data) { return data / 32u; }
+constexpr uint32_t kMsixVecBit(unsigned data) { return data % 32u; }
+constexpr uint32_t kMsixVecData(unsigned bit) { return bit; }   // this driver's vectors are all inside group 0
+
+// This driver's vectors (INTR0 bits): WifiMhi.h owns 0..2, the rings here get the next two.
+constexpr uint32_t kMsixVecBhi = 0, kMsixVecMhiCtrl = 1, kMsixVecMhiData = 2, kMsixVecCe = 3, kMsixVecDp = 4;
+
+// ---- the words a ring gets when the MSI wake is asked for (block-relative offsets, both ring directions) ----
+constexpr uint32_t kRingMsiBaseLo = 0x48, kRingMsiBaseHi = 0x4c, kRingMsiData = 0x50;
+constexpr uint32_t kRingMsiBaseHiAddrShift = 32, kRingMsiBaseHiAddrMask = 0xffu, kRingMsiEnable = 1u << 8;
+// source direction (the ring the host produces into): CONSUMER_INT_SETUP IX0 at kSrcRingConsumerInt0, IX1 at +4;
+// destination direction: PRODUCER_INT_SETUP at kDstRingProducerInt.
+constexpr uint32_t kRingIntTmrShift = 16, kRingIntTmrMask = 0xffffu;      // microseconds (DST: programmed as us / 8)
+constexpr uint32_t kRingIntBatchShift = 0, kRingIntBatchMask = 0x7fffu;   // ring words (entries * descriptor words)
+constexpr uint32_t kRingIntLowShift = 0, kRingIntLowMask = 0xffffu;       // IX1's low threshold
+constexpr uint32_t kRingDstTmrDiv = 8;
+
+// The mitigation of ath12k's users, as this driver's rings meet them (WifiHw.h holds the descriptors' word counts).
+constexpr uint32_t kMsixTmrTxUs = 1000, kMsixBatchTxEntries = 256;    // the transmit rings (CE out, TCL)
+constexpr uint32_t kMsixTmrRxUs = 200, kMsixBatchRxEntries = 128;     // the receive rings (the chip produces into)
+constexpr uint32_t kMsixTmrOtherUs = 256, kMsixBatchOtherEntries = 1; // everything else
+
+// One ring's MSI words, built. batchWords: the ring's entries * descriptor words for the batch threshold (kept at one
+// entry when the ring is smaller). timerUs as the ath12k user's value; a destination-direction ring takes it in as us/8.
+// IX1 (the source ring's low threshold) stays off: batch and timer alone drive the ring.
+struct MsixRingWords {
+  uint32_t baseLo = 0, baseHi = 0, data = 0, intSetup = 0;
+};
+inline MsixRingWords msixRingWords(bool srcDirection, uint64_t targetAddr, uint32_t vecBit, uint32_t timerUs,
+                                   uint32_t batchWords)
+{
+  MsixRingWords w;
+  w.baseLo = uint32_t(targetAddr & 0xffffffffu);
+  w.baseHi = uint32_t((targetAddr >> kRingMsiBaseHiAddrShift) & kRingMsiBaseHiAddrMask) | kRingMsiEnable;
+  w.data = kMsixVecData(vecBit);
+  const uint32_t tmr = (srcDirection ? timerUs : timerUs / kRingDstTmrDiv) & kRingIntTmrMask;
+  w.intSetup = (tmr << kRingIntTmrShift) | (batchWords & kRingIntBatchMask);
+  return w;
+}
+// The words for one of this driver's rings: the copy-engine rings take ath12k's "other" mitigation on both sides (their
+// messages are small and latency matters), the data-path rings take the transmit one on the host's rings and the receive
+// one on the chip's.
+inline MsixRingWords msixRingFor(bool srcDirection, uint32_t user, uint32_t entryWords)
+{
+  const uint32_t tmr = user == kMsixVecCe ? kMsixTmrOtherUs : (srcDirection ? kMsixTmrTxUs : kMsixTmrRxUs);
+  const uint32_t entries = user == kMsixVecCe ? kMsixBatchOtherEntries
+                                              : (srcDirection ? kMsixBatchTxEntries : kMsixBatchRxEntries);
+  const uint32_t bit = user == kMsixVecCe ? kMsixVecCe : kMsixVecDp;
+  return msixRingWords(srcDirection, kMsixTargetAddr, bit, tmr, entryWords * entries);
+}
+
+// ---- the probe, the miss guard and the fallback: one state machine the ladder's turn reads ----
+//   off        piano-wifi-msix=0: the polled ladder exactly as before.
+//   probing    the line is attached and everything is programmed; the window (kMsixProbeWindowMs from begin) waits for the
+//              first delivered interrupt (the bring-up itself makes completions); the ladder keeps its old poll meanwhile.
+//   live       the ladder sleeps on the wake word, bounded by kMsixSliceMs; a slice that runs out while the rings moved
+//              (work found, no interrupt delivered) is a miss; missLimit in a row falls back.
+//   fallback   the polled ladder as before, with the line left attached but the wake no longer trusted (the strays' storm
+//              guard at the distributor stays on duty). A fallback is never un-done in a boot.
+// Two writers: the interrupt handler (delivered, stray) runs in primary interrupt context on the boot CPU; the ladder's
+// thread runs the rest. The fields they share are volatile and stepped with the kernel's atomics, so both build the same
+// on the host (where the tests call them in sequence).
+struct Msix {
+  enum Phase : uint8_t { off, probing, live, fallback };
+  static constexpr uint32_t kMsixProbeWindowMs = 4000;
+  static constexpr uint32_t kMsixSliceMs = 50;
+  static constexpr uint32_t kMsixMissLimit = 8;
+
+  volatile uint32_t phase = off;
+  uint32_t missLimit = kMsixMissLimit;
+  uint32_t probeFrom = 0;              // the ladder thread only, from begin() to the probe's end
+  volatile uint32_t irqs = 0;          // delivered interrupts (the handler)
+  volatile uint32_t strays = 0;        // interrupts with an empty status word (the handler)
+  uint32_t timeouts = 0, misses = 0;   // the ladder thread only
+  volatile uint32_t missRun = 0;       // the handler clears it, the ladder's timeouts raise it
+  volatile uint32_t lastBits = 0;      // the last status word delivered (which vectors fired)
+  const char *why = nullptr;           // a fallback's reason, or why it never probed (set before the phases it explains)
+
+  Phase read() const { return Phase(__atomic_load_n(&phase, __ATOMIC_ACQUIRE)); }
+  bool isProbing() const { return read() == probing; }
+  bool isLive() const { return read() == live; }
+  bool isPolled() const { return read() == off || read() == fallback; }
+  void setPhase(Phase p) { __atomic_store_n(&phase, uint32_t(p), __ATOMIC_RELEASE); }
+  bool probingExpired(uint32_t nowMs) const { return isProbing() && nowMs - probeFrom >= kMsixProbeWindowMs; }
+  uint32_t irqCount() const { return __atomic_load_n(&irqs, __ATOMIC_ACQUIRE); }
+
+  void begin(bool requested, uint32_t nowMs)
+  {
+    if (!requested) {
+      setPhase(off);
+      why = "piano-wifi-msix=0";
+      return;
+    }
+    probeFrom = nowMs;
+    missRun = misses = timeouts = 0;
+    irqs = 0;
+    strays = 0;
+    why = nullptr;
+    setPhase(probing);
+  }
+
+  // An interrupt arrived and its status word had bits (the handler). True when this ends the probe as live.
+  bool delivered(uint32_t status)
+  {
+    __atomic_store_n(&lastBits, status, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&irqs, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&missRun, 0u, __ATOMIC_RELEASE);
+    if (isProbing()) {
+      setPhase(live);
+      return true;
+    }
+    return false;
+  }
+  // An interrupt arrived with an empty status word: counted; the SPI line's storm guard does the disabling.
+  void stray() { __atomic_add_fetch(&strays, 1u, __ATOMIC_RELAXED); }
+
+  // A live slice ran out with no delivered interrupt (the ladder's thread). `work`: the rings moved since the previous
+  // look (completions arrived that no interrupt reported). Returns the phase after it.
+  Phase sliceTimeout(bool work)
+  {
+    ++timeouts;
+    if (!isLive()) return read();
+    if (!work) return read();   // a quiet slice owes nothing: the miss run stands
+    ++misses;
+    if (__atomic_add_fetch(&missRun, 1u, __ATOMIC_ACQ_REL) >= missLimit) {
+      setPhase(fallback);
+      why = "the completions stopped arriving as interrupts";
+      return read();
+    }
+    return live;
+  }
+  // The probe's window ran out with no interrupt at all.
+  void probeExpired()
+  {
+    if (!isProbing()) return;
+    setPhase(fallback);
+    why = "no interrupt in the probe window";
+  }
+};
+
+}  // namespace pianowifi

@@ -47,6 +47,15 @@ struct piano_wifi_assoc_snapshot {
 // the larger snapshot into an older front end's buffer.
 int piano_wifi_assoc_snapshot_v4(struct piano_wifi_assoc_snapshot *out);
 
+// How many times the published snapshot has changed (a publish whose record differs from the stored one; the radio kext's
+// publish runs on its ladder's thread). A waiter takes the serial, sleeps on piano_wifi_assoc_snapshot_wait, and knows a
+// change happened without polling the record.
+uint32_t piano_wifi_assoc_snapshot_serial(void);
+// Sleeps until the serial moves past `serial` (the record changed) or `ms` pass. Returns 1 when it moved, 0 when the
+// deadline ended (and when no radio kext with the wake is loaded). The front end's association-outcome wait sleeps on this
+// instead of stepping 20 ms.
+int piano_wifi_assoc_snapshot_wait(uint32_t serial, uint32_t ms);
+
 // 1 while the radio can scan and join (a pass reached level 7, the chip is up and the user power is ON), else 0: the front end
 // posts it to airportd as DRIVER_AVAILABLE (BSD event 55).
 int piano_wifi_assoc_radio_usable(void);
