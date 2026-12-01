@@ -134,3 +134,10 @@ piano-gpu-wire-workers|A|3|package/PianoA830/board/PianoA830.cpp:2731|bootArg\("
 piano-gpu-mem|A|-|package/PianoA830/board/PianoA830.cpp:1801|PE_parse_boot_argn\("piano-gpu-mem", value, sizeof value - 1\)\) return true
 piano-sleep-state|E|1|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:286|static uint32_t piano_sleep_state = (1);
 piano-sleep-max|E|-|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:289|static uint32_t piano_sleep_max_s;
+native-ufs-irq|A|1|package/NativeUfs/NativeUfs.cpp:1606|uint32_t want = (1), spin = 0;
+native-ufs-fast|A|1|package/NativeUfs/NativeUfs.cpp:4290|uint32_t fast = (1), perf = 0, workers = 0
+piano-gpu-idle|E|1|package/PianoA830/board/PianoA830.cpp:781|bootArg\("piano-gpu-idle", (1)\)
+piano-gpu-skin-table|E|1|package/PianoA830/board/PianoA830.cpp:2890|bootArg\("piano-gpu-skin-table", (1)\)
+piano-bt-spmi|E|1|package/PianoBluetooth/PianoBluetooth.cpp:139|gArgs\.level < 2 \? 0 : (1)|the conditional default already yields 1 at the installed context (wifi>=2)
+native-ufs-qd|A|-|package/NativeUfs/NativeUfs.cpp:1710|uint32_t want = 1;\n  if \(PE_parse_boot_argn \("native-ufs-qd", &want, sizeof \(want\)\) && want != 1\) return;|site-pin: the init-1 + explicit-refuse form IS the default (the installed 1)
+piano-extra-ram-any|A|-|package/include/PianoExtraRam.h:165|uint32_t anyOwner = UseVideo;|site-pin: UseVideo = 3 (PianoExtraRam.h:38), the installed 3
