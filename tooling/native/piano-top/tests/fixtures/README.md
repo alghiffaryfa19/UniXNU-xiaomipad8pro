@@ -14,3 +14,7 @@ ireg-s1.txt          the ioreg subtree shape of the PianoPower service (PianoCha
                      parent, the AppleSmartBattery node below): 20261201-chgfast s-1 (on AC, not
                      charging, packs discharging; the u32-wrapped negative amperages).
 ireg-s4.txt          s-4: PD 5 V attach in flight (InputMW 0, MiPPS set-start).
+ireg-s5.txt          s-5: charging on USB 5 V - composed to the pad1 piano-top line the parser bug
+                     came from (batt 70 % +5.2 W chg | in 8.4 W USB 5 V): PianoNetPowerMW +5200
+                     (+ charging), InputMW 8400, so the system estimate is 8.4 - 5.2 = 3.2 W.
+                     Not a tablet capture.

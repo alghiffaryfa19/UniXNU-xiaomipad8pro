@@ -262,8 +262,10 @@ static int parse_ioreg_battery(const char *s, struct monitor_battery *o)
 /* Watts the two sign conventions produce:
  * battery W  = V(mV) x A(mA) / 1e6, negative = discharging (the Mac convention the driver
  *              follows: "InstantAmperage", PianoPower/PianoBattery.cpp:88)
- * system est = charger input W - battery W (what the system itself draws, when PianoNetPowerMW
- *              is absent; PianoNetPowerMW is the packs' net power, + charging) */
+ * system est = charger input W minus the packs' flow (PianoNetPowerMW, + charging, when published;
+ *              else V x A). Charging: input minus the battery charge power (pad1: 8.4 W in - 5.2 W
+ *              chg = 3.2 W). Discharging: input minus a negative = the battery discharge power
+ *              plus whatever input feeds the system; without input, the discharge alone. */
 static double monitor_battery_watts(const struct monitor_battery *b)
 {
   if (!b->have_voltage || !b->have_instant) return 0;
@@ -271,9 +273,9 @@ static double monitor_battery_watts(const struct monitor_battery *b)
 }
 static double monitor_system_watts(const struct monitor_battery *b, double battery_w)
 {
-  if (b->have_net) return (double)b->net_mw / 1000.0 - battery_w;
-  if (b->have_input) return (double)b->input_mw / 1000.0 - battery_w;
-  return -battery_w;                       /* on battery: the draw is -battery W */
+  const double pack_w = b->have_net ? (double)b->net_mw / 1000.0 : battery_w;
+  if (b->have_input) return (double)b->input_mw / 1000.0 - pack_w;
+  return -pack_w;                          /* on battery: the draw is the pack's discharge */
 }
 static double monitor_temp_c_mC(long mc)      { return (double)mc / 1000.0; }
 static double monitor_temp_c_dC(long dc)      { return (double)dc / 10.0; }

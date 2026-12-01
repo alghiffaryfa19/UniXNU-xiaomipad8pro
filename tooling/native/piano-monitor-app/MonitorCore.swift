@@ -49,11 +49,13 @@ struct BatteryState {
     guard let v = voltageMv, let a = instantMa else { return nil }
     return v * a / 1e6
   }
-  var sysWatts: Double? {       // charger input minus what the packs take (or give back)
+  var sysWatts: Double? {       // charger input minus the packs' flow: PianoNetPowerMW (+ charging)
+                                // when published, else V x A. Charging: input - charge power
+                                // (pad1: 8.4 - 5.2 = 3.2 W); discharging: the discharge power (+ input)
     guard let w = watts else { return nil }
-    if let net = netMw { return net / 1000.0 - w }
-    if let input = inputMw { return input / 1000.0 - w }
-    return -w
+    let pack = netMw.map { $0 / 1000.0 } ?? w
+    if let input = inputMw { return input / 1000.0 - pack }
+    return -pack
   }
 }
 
@@ -341,6 +343,14 @@ enum MonitorSelfTest {
       expect(abs((b.watts ?? 0) + 4.33037) < 0.001, "ireg s1: watts -4.33")
       expect(abs((b.sysWatts ?? 0) - 11.39937) < 0.001, "ireg s1: sys ~11.40 W")
     } else { fail += 1; print("FAIL ireg-s1 fixture missing") }
+
+    if let txt = read("ireg-s5.txt") {
+      let b = MonitorParse.ioregBattery(txt)
+      expect(b.inputMw == 8400 && b.netMw == 5200, "ireg s5: input 8400, net 5200 (+ charging)")
+      expect(b.instantMa == 1182 && b.charging == true && b.pct == 70, "ireg s5: +1182 mA charging, 70 %")
+      expect(abs((b.watts ?? 0) - 5.2008) < 0.001, "ireg s5: watts +5.20 (4400 mV x 1182 mA)")
+      expect(abs((b.sysWatts ?? 0) - 3.2) < 0.001, "ireg s5: sys 8.4 in - 5.2 chg = 3.2 W")
+    } else { fail += 1; print("FAIL ireg-s5 fixture missing") }
 
     if let txt = read("truncated-dtab.txt") {
       let c = MonitorParse.cpufreqState(txt)

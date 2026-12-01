@@ -377,6 +377,23 @@ static void selftest(const char *dir)
     free(txt);
   } else { g_fail++; printf("FAIL ireg-s4 fixture missing\n"); }
 
+  /* s-5: charging on USB 5 V (pad1's reported line): the system estimate is the input minus the
+   * battery charge power; PianoNetPowerMW (+ charging) is the pack side when published */
+  if ((txt = read_file(FIXTURE("ireg-s5.txt")))) {
+    struct monitor_battery s5;
+    memset(&s5, 0, sizeof s5);
+    parse_ioreg_battery(txt, &s5);
+    expect(s5.have_input && EQ(s5.input_mw, 8400) && s5.have_net && EQ(s5.net_mw, 5200),
+           "ireg s5: input 8400 mW, net 5200 mW (+ charging)");
+    expect(s5.have_instant && EQ(s5.instant_ma, 1182) && s5.charging && EQ(s5.capacity_pct, 70),
+           "ireg s5: instant +1182 mA, charging, 70 %");
+    const double w5 = monitor_battery_watts(&s5);
+    expect(w5 > 5.19 && w5 < 5.21, "ireg s5: battery watts about +5.2 (4400 mV x 1182 mA)");
+    const double sys5 = monitor_system_watts(&s5, w5);
+    expect(sys5 > 3.19 && sys5 < 3.21, "ireg s5: system estimate 8.4 in - 5.2 chg = 3.2 W");
+    free(txt);
+  } else { g_fail++; printf("FAIL ireg-s5 fixture missing\n"); }
+
   /* a battery subtree with none of our keys must not fabricate values */
   {
     struct monitor_battery e;
