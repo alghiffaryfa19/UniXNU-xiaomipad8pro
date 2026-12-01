@@ -10,7 +10,7 @@
 //   slot 419  the 64-bit register read: two 32-bit loads, low half first.
 //   slot 421  the 64-bit register write: the high half first, then the low half, each followed by a barrier - Linux's
 //             `write-64-hi-lo-quirk`, which every DWC3 host carries. The base class of this collection reaches a **4-byte** write
-//             helper for 64-bit registers (private/host-checks/20261114-xhci/REPORT.md §1), so a ring above 4 GiB would be latched
+//             helper for 64-bit registers (private evidence notes §1), so a ring above 4 GiB would be latched
 //             with half an address without this override; the read/modify/write accessors dispatch through slots 419 and 421, so
 //             they are fixed by the same two.
 //
@@ -18,6 +18,13 @@
 // halted/reset controller Apple's start() finds - stays outside this class, in PianoUsbHost's nub and host switch. Apple's generic
 // ARM layer (AppleUSBXHCIARM) and its SoC leaves are deliberately **not** the base class: they want AppleARMIODevice resources,
 // Apple's Type-C PHY, mapper and clock sessions, and they do not override the 64-bit accessors anyway.
+//
+// Sleep (X6, docs/drivers/sleep-wake-audit.md): this class has NO local pianopower::join / setPowerState - the ABI gate keeps the
+// vtable at these three overrides, and a second PM registration would fight the Apple family's own power plane. The sleep lane is
+// the loan's: PianoUsbHost's hostSleepInterest ends the loan (LoanEnd::suspend, host-tested in role_vbus_host's Abort::sleep over
+// every loan phase) before the power-tree kOff wave, xhciStop touches nothing without glueClocked() (the SoC-reset hazard,
+// host-tested in xhcihost_host), and PianoUsbHost::setPowerState cancels a suspend whose controller could not retire. While an A2
+// session is up, the accessors only run from Apple's started stack, which the loan tears down first.
 //
 // The base-class declarations come from OriginalUsbXhciABI.h, generated at build time by tooling/k27/xhci-abi.py from
 // data/usb-xhci/abi-26C5035r-mac17j.json (slot numbers, PAC diversities and names; no Apple code). The build refuses to link
@@ -97,7 +104,8 @@ extern "C" {
 kern_return_t piano_xhcihost_start(kmod_info_t *, void *)
 {
   IOLog("PianoXhciHost: linked (AppleUSBXHCI subclass, 3 overrides: desired power, read64, write64; instance size %u bytes, the "
-        "original's); it matches only PianoUsbHostNub (piano-usbhost=6 piano-usbhost-a2=1)\n", unsigned(sizeof(PianoXhciHost)));
+        "original's); it matches only PianoUsbHostNub (piano-usbhost=6 piano-usbhost-a2=1); sleep is the loan's lane "
+        "(PianoUsbHost's hostSleepInterest and setPowerState, no local PM)\n", unsigned(sizeof(PianoXhciHost)));
   return KERN_SUCCESS;
 }
 

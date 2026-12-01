@@ -13,6 +13,7 @@
 #include "DpSurvey.h"
 #include "DpPort.h"
 #include "DpFake.h"
+#include "DpSleepGate.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -456,6 +457,39 @@ static void testFake()
   CHECK(std::strlen(kFakeUuid) == 36 && std::strcmp(kFakeUuid, "4E474F50-4449-5350-0000-000000008750") != 0);
 }
 
+void testSleepGate()
+{
+  using pianodp::SleepGate;
+  // Awake at rest: the live path is open and the freeze needs nothing.
+  SleepGate g;
+  CHECK(!g.blockLive() && g.mayFreeze());
+  // The power thread's kOff: admissions blocked at once, the worker owes a confirmation.
+  g.suspend();
+  CHECK(g.blockLive() && !g.mayFreeze());
+  // The ladder still holds the route: the bounded wait must keep refusing the freeze.
+  g.confirm(true, false);
+  CHECK(g.blockLive() && !g.mayFreeze());
+  // A pending restore ladder may still touch the PHY: still not freezable.
+  g.confirm(false, true);
+  CHECK(!g.mayFreeze());
+  // The route and the stream are down, nothing pending: the quiesce is confirmed.
+  g.confirm(false, false);
+  CHECK(g.blockLive() && g.mayFreeze());
+  // A late port event that finds work again re-opens the debt: the worker reports honestly and the freeze waits.
+  g.confirm(true, true);
+  CHECK(g.blockLive() && !g.mayFreeze());
+  g.confirm(false, false);
+  CHECK(g.blockLive() && g.mayFreeze());
+  // kOn (also after a cancelled suspend): the ladder re-admits on its next pass.
+  g.resume();
+  CHECK(!g.blockLive() && g.mayFreeze());
+  // A fresh suspend after a resume owes its confirmation again.
+  g.suspend();
+  CHECK(!g.mayFreeze());
+  g.confirm(false, false);
+  CHECK(g.mayFreeze());
+}
+
 int main()
 {
   testGates();
@@ -465,6 +499,7 @@ int main()
   testPins();
   testStateMachine();
   testFake();
+  testSleepGate();
   std::printf("PianoDp host tests: %s\n", failures ? "FAILED" : "passed");
   return failures ? 1 : 0;
 }
