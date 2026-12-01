@@ -612,6 +612,13 @@ DYLD_INSERT_LIBRARIES=$O/hostsim/libhostiokit.dylib HOSTSIM_GPU=a830 HOSTSIM_PAG
 
 - **The device answers `MTLGPUFamilyApple1` to `Apple3`** to every caller but RenderBox (frontend `familyForCaller`), not `Apple4` and
   later, nor `Mac2`. Those families have programmable blending, so Core Animation reads the framebuffer in its shaders.
+  Per-caller answers on top of that (the device's own answer stays what the system's code sees): `Mac2` to the browsers' GPU images
+  (0011), `Apple7`/`Apple5`/`Apple4` to Apple's OpenGL-on-Metal renderer (0015), and since 0016 `Mac2` to an app's own image (code
+  outside /System, /usr, /bin, /sbin, /Library/Apple and this plugin): on macOS every Metal device is in Mac2, and Mac apps take a
+  device outside it as no GPU (Blender 5.3 then ran its no-GPU backend and crashed at launch). A/B: `NMB_APP_MAC2=0` in the app's
+  environment or the file `/private/var/ngpu/debug/no-app-mac2`; log line `metal: family Mac2 answered for an app image (NAME)`.
+  0016 also answers `supportsShaderBarycentricCoordinates` from the runtime's family rows (YES here) instead of the base class's
+  unfilled NO. Host check: `tooling/metal/turnip-a830/test-family-host.sh`.
 - **Core Animation's glass and backdrop** (a `CASDFLayer` with `CASDFElementLayer` circle and capsule elements, `CASDFGlassDisplacementEffect`,
   and a `CABackdropLayer` with a blur). The last pass into the target surface draws the elements' SDF pieces (`…S1…_Iscd`, `…_Irsd`)
   into a memoryless RGBA16F colour attachment 1, then the glass draw (`…Tdgd…_IsrcM1`) reads attachments 0 and 1 back in the same
