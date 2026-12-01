@@ -1,0 +1,11 @@
+o PianoPowerService  <class IOService, id 0x100000abc, registered, matched, active, busy 0 (0 ms), retain 9>
+    | |   "PianoCharge" = {"IBUS"=0,"Connected"=1,"ChargePath"=2,"Pack0SOC"=59,"BatteryTempDeciC"=401,"Pack0TempDC"=401,"MiPPSVerified"=1,"MiPPSState"=3,"ChargePathName"="PD 5 V","Pack0MA"=4294966072,"Pack0MV"=3913,"VBUS"=5007,"InputMW"=0,"BatteryMW"=4294956389,"PianoPumpState"="set-start"}
+    | |   "PianoChargePathName" = "PD 5 V"
+    |   |   "Voltage" = 3905
+    |   |   "CurrentCapacity" = 59
+    |   |   "InstantAmperage" = 18446744073709548822
+    |   |   "Amperage" = 18446744073709549030
+    |   |   "IsCharging" = No
+    |   |   "ExternalConnected" = Yes
+    |   |   "BatteryData" = {"Temperature"=4010,"Voltage"=3905,"CycleCount"=124}
+    |   }

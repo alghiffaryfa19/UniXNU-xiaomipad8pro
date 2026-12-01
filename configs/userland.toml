@@ -415,6 +415,49 @@ dest = "/Applications/PianoTabletSettings.app/Contents/Info.plist"
 mode = "0644"
 
 [[unit]]
+name = "piano-top"
+about = "the tablet's CPU/GPU frequency, temperatures and power, one compact line a second (tooling/native/piano-top): machdep.piano_cpufreq_state per-cluster MHz + skin/battery temps + charger mW, machdep.piano_gpu_state MHz/level/cap/why, the AppleSmartBattery + PianoCharge IORegistry (Voltage, InstantAmperage, PianoNetPowerMW, InputMW/IBUS/VBUS, ChargePathName) read straight through IOKit (< 1 % CPU at 1 Hz); --json, --once, --interval, --policy, --ireg FILE (a captured dump), --selftest against the captured strings in its tests/fixtures"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-top/piano-top.c"
+build = "cc"
+inputs = ["tooling/native/piano-top/monitor_parse.h"]
+arch = "arm64"
+frameworks = ["CoreFoundation", "IOKit"]
+dest = "/usr/local/bin/piano-top"
+mode = "0755"
+
+[[unit]]
+name = "piano-monitor-app"
+about = "PianoMonitor.app (/Applications, LSUIElement, arm64, ad hoc, shown as 'Piano Monitor'; tooling/native/piano-monitor-app): a menu-bar item 'CPU 2.7 GHz · GPU 607 · 41°C · 8.2 W' (the segments are toggles), a popover with the live values and 5-minute sparklines (CPU/GPU MHz, skin temp, system watts) and machdep.piano_policy, a launch-at-login toggle (SMAppService); the same parsers and sources as piano-top (its binary must be trusted: the unit puts the CDHash in the boot trust cache; stage.py computes it)"
+default_on = true
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-monitor-app"]
+output = "out/piano-monitor-app/PianoMonitor.app/Contents/MacOS/PianoMonitor"
+inputs = ["tooling/native/piano-monitor-app/PianoMonitorApp.swift", "tooling/native/piano-monitor-app/MonitorCore.swift",
+          "tooling/native/piano-monitor-app/Info-app.plist"]
+dest = "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-monitor-app/Info-app.plist"
+build = "copy"
+dest = "/Applications/PianoMonitor.app/Contents/Info.plist"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-monitor-app"]
+output = "out/piano-monitor-app/PianoMonitor.app/Contents/PkgInfo"
+inputs = ["tooling/native/piano-monitor-app/PianoMonitorApp.swift"]
+dest = "/Applications/PianoMonitor.app/Contents/PkgInfo"
+mode = "0644"
+trust = false
+
+[[unit]]
 name = "piano-keyboard-type"
 about = "the keyboard cover, the touch screen and the USB debug keyboard known to loginwindow as ANSI (missing keys of /Library/Preferences/com.apple.keyboardtype.plist only), so a Data store without them never opens Keyboard Setup Assistant (2026-11-21)"
 default_on = true

@@ -1,0 +1,17 @@
+o PianoPowerService  <class IOService, id 0x100000abc, registered, matched, active, busy 0 (0 ms), retain 9>
+    | |   "PianoCharge" = {"FVValid"=1,"HandoverFault"=0,"IBUS"=1494,"Sink"=1,"Connected"=1,"ChargePath"=1,"Ladder"=1,"Pack0SOC"=60,"BatteryTempDeciC"=414,"Pack0TempDC"=414,"Pack1TempDC"=370,"VirtualSkinDeciC"=430,"Mode"=1,"Pack0Valid"=1,"Pack1Valid"=1,"MiPPSActive"=0,"ChargePathName"="USB 5 V","Pack0MA"=4294966757,"Pack0MV"=3975,"Pack1MA"=4294966724,"Pack1MV"=3972,"VBUS"=4732,"InputMW"=7069,"BatteryMW"=4294962966,"PianoPumpState"="idle","UCSIVersion"=272}
+    | |   "PianoChargeBuild" = "PianoBuckContractV1"
+    | |   "PianoAdapterSource" = "Rp/unknown"
+    | |   "AdapterDetails" = {"Watts"=3,"FamilyCode"=18446744073172697097,"AdapterVoltage"=5000,"Current"=500,"AdapterID"=0,"IsWireless"=No}
+    | |   "PianoChargeRevision" = 0
+    | |   "PianoChargePathName" = "USB 5 V"
+    |   |   "Voltage" = 3973
+    |   |   "CurrentCapacity" = 60
+    |   |   "InstantAmperage" = 18446744073709550526
+    |   |   "PianoChargeLimitEnabled" = No
+    |   |   "Amperage" = 18446744073709550673
+    |   |   "PianoAdapterContractKnown" = No
+    |   |   "IsCharging" = No
+    |   |   "ExternalConnected" = Yes
+    |   |   "BatteryData" = {"Serial"="Piano-bq27z561-A+B","NominalChargeCapacity"=9006,"RemainingCapacity"=5367,"AverageCurrent"=18446744073709550673,"Temperature"=4140,"MaxCapacity"=9006,"DesignCapacity"=9200,"AppleRawMaxCapacity"=9006,"CycleCount"=124,"Voltage"=3973}
+    |   }

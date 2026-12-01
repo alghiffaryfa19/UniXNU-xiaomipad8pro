@@ -1,0 +1,1 @@
+at_us=1396100606 lvl=2 mhz=222 cap=13 cap_mhz=1050 why=demand bind=skinband want=2 table=envelope band=1 step=14 ext=0 skin_dC=428 skin_ok=1 raw_dC=722 filt_dC=736 xo_dC=513 latched=0 high=1

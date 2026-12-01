@@ -1,0 +1,1 @@
+perf=1 profile=3 above_refused=0/0 tick_ms=20 skin_mC=42865 skin_valid=1 skin_inputs=0x1f uptime_ms=307114 boost=1 launches=125 inputs=34 launch_boosts=13 input_boosts=7 launch_boost_ms=46532 input_boost_ms=2078 gpu_boost=125/125/1 | c0 now_mhz=2745 ceil_mhz=2745 perfcap

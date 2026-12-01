@@ -1,0 +1,16 @@
+Fixtures: real captured strings from the tablet, used verbatim by the parser selftests of
+piano-top (`piano-top --selftest --fixtures tests/fixtures`) and PianoMonitor.app
+(`PianoMonitor --selftest --fixtures <this dir>`).
+
+cpufreq-sample1.txt  machdep.piano_cpufreq_state, full: 20261201-chgfast/live-samples/sample-1.txt
+                     (private/host-checks on the capture host): two clusters, res_ms, the fo,
+                     power_state and env sections.
+gpu-sample1.txt      machdep.piano_gpu_state, full: the same capture.
+policy-sample1.txt   machdep.piano_policy: the human status line (shown as-is, never parsed).
+truncated-dtab.txt   the same cpufreq sysctl as 20261130-combined16/run-c16t-1704/d-tab.txt's
+                     capture `cut` truncated it (~360 chars): the parsers must keep the fields
+                     before the cut and leave the rest missing.
+ireg-s1.txt          the ioreg subtree shape of the PianoPower service (PianoCharge dict on the
+                     parent, the AppleSmartBattery node below): 20261201-chgfast s-1 (on AC, not
+                     charging, packs discharging; the u32-wrapped negative amperages).
+ireg-s4.txt          s-4: PD 5 V attach in flight (InputMW 0, MiPPS set-start).

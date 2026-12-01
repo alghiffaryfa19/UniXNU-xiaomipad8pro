@@ -1,0 +1,208 @@
+/* PianoMonitorApp.swift - the menu-bar monitor: label, popover with sparklines, launch at login.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause-Patent
+ * Copyright (c) 2026, Leo Zhang. All rights reserved.
+ *
+ * The data side is MonitorCore.swift (the same parsers and sources as piano-top). The app is
+ * LSUIElement (no Dock icon), polls at 1 Hz while running, and never talks to the kernel beyond
+ * the read-only sysctls and the IORegistry.
+ */
+import SwiftUI
+import ServiceManagement
+
+@main
+struct PianoMonitorMain {
+  static func main() {
+    var fixtures = ""
+    var args = Array(CommandLine.arguments.dropFirst())
+    if let at = args.firstIndex(of: "--selftest") {
+      args.remove(at: at)
+      if let at = args.firstIndex(of: "--fixtures"), at + 1 < args.count { fixtures = args[at + 1] }
+      let fail = MonitorSelfTest.run(fixtures: fixtures)
+      exit(fail == 0 ? 0 : 1)
+    }
+    PianoMonitorApp.main()
+  }
+}
+
+struct PianoMonitorApp: App {
+  @StateObject private var model = MonitorModel()
+  @Environment(\.scenePhase) private var scenePhase
+
+  var body: some Scene {
+    MenuBarExtra {
+      PopoverView(model: model)
+        .onAppear { model.tick() }
+    } label: {
+      Text(MenuLabel.text(model: model))
+    }
+    .menuBarExtraStyle(.window)
+  }
+}
+
+/* ---- the menu-bar label (configurable segments, the brief's "CPU 2.7 GHz · GPU 607 · 41°C · 8.2 W") ---- */
+
+enum MenuLabel {
+  static func ghz(_ mhz: Double) -> String {
+    mhz >= 1000 ? String(format: "%.1f GHz", mhz / 1000.0) : String(format: "%.0f MHz", mhz)
+  }
+  static func text(model: MonitorModel) -> String {
+    var parts: [String] = []
+    let s = model.sample
+    if UserDefaults.standard.object(forKey: "showCPU") == nil || UserDefaults.standard.bool(forKey: "showCPU") {
+      if let best = s.clusters.compactMap(\.nowMhz).max() { parts.append("CPU \(ghz(best))") }
+    }
+    if UserDefaults.standard.object(forKey: "showGPU") == nil || UserDefaults.standard.bool(forKey: "showGPU") {
+      if s.gpu.have { parts.append("GPU \(ghz(s.gpu.mhz))") }
+    }
+    if UserDefaults.standard.object(forKey: "showTemp") == nil || UserDefaults.standard.bool(forKey: "showTemp") {
+      if let skin = s.skinMC { parts.append(String(format: "%.0f°C", skin / 1000.0)) }
+    }
+    if UserDefaults.standard.object(forKey: "showPower") == nil || UserDefaults.standard.bool(forKey: "showPower") {
+      if let w = s.battery.sysWatts { parts.append(String(format: "%.1f W", abs(w))) }
+    }
+    return parts.isEmpty ? "Piano" : parts.joined(separator: " · ")
+  }
+}
+
+/* ---- the popover -------------------------------------------------------------------------------- */
+
+struct PopoverView: View {
+  @ObservedObject var model: MonitorModel
+  @AppStorage("showCPU") private var showCPU = true
+  @AppStorage("showGPU") private var showGPU = true
+  @AppStorage("showTemp") private var showTemp = true
+  @AppStorage("showPower") private var showPower = true
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("PianoMonitor").font(.headline)
+      if model.sample.clusters.isEmpty && !model.sample.gpu.have {
+        Text("no piano data on this machine")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+      Section {
+        if showCPU {
+          Row(title: "CPU",
+              value: model.sample.clusters.isEmpty
+                ? "n/a"
+                : model.sample.clusters.map { "c\($0.id) \(MenuLabel.ghz($0.nowMhz ?? 0))" }
+                  .joined(separator: "  "),
+              history: model.cpuHist, unit: "MHz")
+          if let ps = model.sample.powerState {
+            Text("power_state \(ps)").font(.caption2).foregroundStyle(.secondary)
+          }
+        }
+        if showGPU {
+          Row(title: "GPU",
+              value: model.sample.gpu.have
+                ? String(format: "%.0f MHz  L%.0f  cap %.0f  %@", model.sample.gpu.mhz,
+                         model.sample.gpu.lvl, model.sample.gpu.capMhz,
+                         model.sample.gpu.why.isEmpty ? "-" : model.sample.gpu.why)
+                : "n/a",
+              history: model.gpuHist, unit: "MHz")
+        }
+        if showTemp {
+          let skin = model.sample.skinMC.map { $0 / 1000.0 }
+          let gpuRaw = model.sample.gpu.have ? model.sample.gpu.rawDC / 10.0 : nil
+          let batt = model.sample.battMC.map { $0 / 1000.0 }
+          Row(title: "Temps",
+              value: String(format: "skin %@  GPU %@  batt %@",
+                            tempStr(skin), tempStr(gpuRaw), tempStr(batt)),
+              history: model.tempHist, unit: "°C")
+        }
+        if showPower {
+          let b = model.sample.battery
+          Row(title: "Power",
+              value: String(format: "%@  in %@  sys ~%@",
+                            battStr(b), inputStr(b), sysStr(b)),
+              history: model.powerHist, unit: "W")
+          if let path = b.path { Text("charge path \(path)").font(.caption2).foregroundStyle(.secondary) }
+        }
+      }
+      Divider()
+      HStack {
+        Toggle("Launch at login", isOn: Binding(
+          get: { SMAppService.mainApp.status == .enabled },
+          set: { on in
+            do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+            catch {}
+          }))
+        Spacer()
+        Text("1 Hz").font(.caption).foregroundStyle(.secondary)
+      }
+      if !model.sample.policy.isEmpty {
+        Divider()
+        Text(model.sample.policy)
+          .font(.system(size: 9, design: .monospaced))
+          .foregroundStyle(.secondary)
+          .frame(maxHeight: 88, alignment: .top)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(12)
+    .frame(width: 340)
+    .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in model.tick() }
+  }
+
+  private func tempStr(_ v: Double?) -> String { v.map { String(format: "%.1f°C", $0) } ?? "-" }
+  private func battStr(_ b: BatteryState) -> String {
+    guard let w = b.watts else { return "batt -" }
+    let tag = b.charging == true ? "chg" : (b.external == true ? "" : "disch")
+    return String(format: "batt %.1f W %@  %@", w, tag, b.pct.map { String(format: "%.0f%%", $0) } ?? "-")
+  }
+  private func inputStr(_ b: BatteryState) -> String {
+    guard b.inputMw != nil || b.vbusMv != nil else { return "-" }
+    var parts: [String] = []
+    if let mw = b.inputMw { parts.append(String(format: "%.1f W", mw / 1000.0)) }
+    if let vbus = b.vbusMv { parts.append(String(format: "%.0f mV", vbus)) }
+    return parts.joined(separator: " ")
+  }
+  private func sysStr(_ b: BatteryState) -> String {
+    b.sysWatts.map { String(format: "%.1f W", abs($0)) } ?? "-"
+  }
+}
+
+struct Row: View {
+  let title: String
+  let value: String
+  let history: [Double]
+  let unit: String
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      HStack {
+        Text(title).font(.caption).bold()
+        Spacer()
+        Text(value).font(.system(size: 11, design: .monospaced))
+      }
+      Sparkline(values: history)
+        .frame(height: 28)
+        .background(.quinary, in: RoundedRectangle(cornerRadius: 4))
+      Text("5 min · \(unit)").font(.caption2).foregroundStyle(.secondary)
+    }
+  }
+}
+
+/* the 5-minute sparkline: a polyline over the history ring, autoscaled */
+struct Sparkline: View {
+  let values: [Double]
+
+  var body: some View {
+    Canvas { ctx, size in
+      let pts = values
+      guard pts.count >= 2 else { return }
+      var lo = pts.min() ?? 0, hi = pts.max() ?? 1
+      if hi - lo < 0.001 { lo -= 0.5; hi += 0.5 }
+      let range = hi - lo
+      var path = Path()
+      for (i, v) in pts.enumerated() {
+        let x = size.width * CGFloat(i) / CGFloat(MonitorModel.capacity - 1)
+        let y = size.height * (1 - CGFloat((v - lo) / range)) * 0.9 + size.height * 0.05
+        let p = CGPoint(x: x, y: y)
+        if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+      }
+      ctx.stroke(path, with: .color(.accentColor), style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
+    }
+  }
+}
