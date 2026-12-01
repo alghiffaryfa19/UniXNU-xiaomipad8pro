@@ -112,6 +112,8 @@ def main():
     p.add_argument('--gop-display', dest='gop_display', action='store_true', help=argparse.SUPPRESS)   # the default; kept for old commands
     # A test ADT's /defaults vmm-present (configs/k27-adt.toml has 1; see its note). 0 is the truthful value natively: Core Animation then
     # gives WindowServer 8-bit framebuffers instead of the half-float ones of a virtual machine (docs/drivers/soft-metal.md §9).
+    # The unit's own macOS serial (MULTICONFIG.md section 4.1: per-unit PIANO_MACOS_SERIAL) instead of the identity table's made-up
+    # shared one (configs/k273-adt.toml: DVMPIANO001): two units must never report the same serial.
     p.add_argument('--vmm-present', type=int, choices=(0, 1))
     # XNU's RAM window (/chosen darwinboot-memory-size) instead of configs/k27-adt.toml's owned_memory_size: 0x200000000 for an image
     # or ESP booted by an FD whose DarwinBoot lacks firmware/patches/darwinboot/0001 (it refuses more than 8 GiB).
@@ -130,6 +132,9 @@ def main():
     p.add_argument('--identity', type=Path, default=Path(os.environ.get('PIANO_ADT_IDENTITY', DEVICE / 'configs/k27-adt.toml')))
     p.add_argument('--root-volume-uuid', default=os.environ.get('PIANO_ROOT_VOLUME_UUID'))
     p.add_argument('--systemos-uuid', default=os.environ.get('PIANO_SYSTEMOS_UUID'))
+    p.add_argument('--serial-number', default=os.environ.get('PIANO_MACOS_SERIAL'),
+                   help='the unit macOS serial for / (the identity table holds the line\'s shared make-up one; '
+                        'PIANO_MACOS_SERIAL is the per-serial env override, MULTICONFIG.md section 4.1)')
     a = p.parse_args()
     dtb = a.dtb_out or a.output.with_suffix('.hw.dtb')
     dtb.parent.mkdir(parents=True, exist_ok=True)
@@ -146,6 +151,10 @@ def main():
         config['payload']['adt']['root_match_volume_uuid'] = a.root_volume_uuid.upper()
     if a.systemos_uuid:
         config['adt']['chosen']['string']['owner-systemos-uuid'] = a.systemos_uuid.upper()
+    if a.serial_number:
+        if not (len(a.serial_number) == 11 and a.serial_number.isalnum()):
+            raise SystemExit(f'--serial-number {a.serial_number!r}: an IOPlatformSerialNumber is 11 alphanumeric characters')
+        config['adt']['root']['string']['serial-number'] = a.serial_number
     if a.vmm_present is not None:
         config['adt']['defaults']['u32']['vmm-present'] = a.vmm_present
     if a.ram_window is not None:

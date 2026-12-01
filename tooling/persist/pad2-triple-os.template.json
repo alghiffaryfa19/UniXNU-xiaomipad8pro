@@ -13,6 +13,7 @@
  },
  "stock_gpt": {
   "head_sha256": "03b04375a9d472f4f6b2254de35442b4b29816e398d74e85d7d8d9e608b77ccf",
-  "tail_sha256": "ef99968bd93b7647c9c0c1cd5a0e3ad2595098788bf14bf1f774fe2b10b0ef3e"
+  "tail_sha256": "242404bfd4549b2f53e49518b33f298c2a8b3838ae19919e0d073b5d558e0cb7",
+  "tail_sha256_note": "the tail bin's LAST 5 LBAs (the backed-up update region; unit_profile._gpt_pins / install-pad2.sh / maint-session read the live disk's last 5 LBAs). The whole 6-LBA sda-gpt-tail.bin hashes ef99968bd93b7647c9c0c1cd5a0e3ad2595098788bf14bf1f774fe2b10b0ef3e — that is build-gpt-pad2.py STOCK_TAIL_SHA256's whole-file pin of its INPUT bin, a different fact; do not copy it here (2026-12-01 pad2-a4: the first capture recorded it and every consumer refused)."
  }
 }

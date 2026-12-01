@@ -394,8 +394,11 @@ class TripleOs(unittest.TestCase):
         # The committed template (no serial) is the pad2 unit profile's spec.
         template = json.loads(Path(__file__).with_name('pad2-triple-os.template.json').read_text())
         self.assertEqual((template['layout_kind'], template['serial']), (layout.TRIPLE_OS_MARKER, ''))
-        self.assertEqual(template['stock_gpt'], {'head_sha256': builder.STOCK_HEAD_SHA256,
-                                                 'tail_sha256': builder.STOCK_TAIL_SHA256})
+        # The pins are the consumers' convention (unit_profile._gpt_pins / install-pad2.sh / maint-session): the head bin's
+        # sha256, and the tail bin's LAST 5 LBAs — NOT the whole 6-LBA bin (that is build-gpt-pad2.py STOCK_TAIL_SHA256's
+        # pin of its own INPUT bin, a different fact; the first capture recorded it and every consumer refused, 2026-12-01).
+        self.assertEqual(template['stock_gpt']['head_sha256'], builder.STOCK_HEAD_SHA256)
+        self.assertNotEqual(template['stock_gpt']['tail_sha256'], builder.STOCK_TAIL_SHA256)
         t = layout.triple_os(template['layout_spec'])
         self.assertEqual({e['name']: (e['first'], e['last']) for e in t['entries']}, TRIPLE_OS_1TB)
         self.assertEqual((t['data_store_lba'], t['esp_first'], t['tail_blocks']), (37713919, 37187584, TRIPLE_OS_TAIL[2]))
@@ -417,7 +420,8 @@ class TripleOs(unittest.TestCase):
                              {'lun0': 'sda', 'userdata': 'sda34', 'esp': 'sda35', 'macos_data': 'sda36',
                               'linux_rootfs': 'sda37', 'shared_data': 'sda38'})
             self.assertEqual(ul.part_keys, {name: name for name in TRIPLE_OS_1TB})
-            self.assertEqual(ul.gpt_old_pins, (builder.STOCK_HEAD_SHA256, builder.STOCK_TAIL_SHA256))
+            self.assertEqual(ul.gpt_old_pins[0], builder.STOCK_HEAD_SHA256)
+            self.assertNotEqual(ul.gpt_old_pins[1], builder.STOCK_TAIL_SHA256)
             # Any drift between the stored layout and the spec is refused, never guessed.
             stale = {**profile, 'layout': {**profile['layout'], 'data_store_lba': 12345}}
             (Path(td) / 'stale.json').write_text(json.dumps(stale))
