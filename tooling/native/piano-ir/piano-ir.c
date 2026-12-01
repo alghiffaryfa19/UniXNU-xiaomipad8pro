@@ -113,6 +113,7 @@ static int transmit(io_connect_t conn, const PianoIrTxIn *in, PianoIrTxOut *out)
                           : out->err == -1 ? "not privileged" : out->err == -16 ? "another send is in flight"
                           : out->err == -110 ? "the engine timed out" : "the engine failed";
     fprintf(stderr, "piano-ir: err %d (%s)\n", out->err, why);
+    if (out->err == -19) showState();   // the state line is the refusal reason (e.g. the survey-only GPI-DMA note)
     return 1;
   }
   printf("sent: %u bytes, %u us wire at %u Hz (period %u, high %u), mode %s, cmd_done %u\n", out->bytes, out->wireUs,

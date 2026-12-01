@@ -11,6 +11,13 @@
 //           s7 RCG (the mock page holds XO 19.2 MHz's zeros) and turns gBusUp on with gSourceHz = 19200000;
 //   case 4: kOff while mapped: releaseVotes runs and clears the vote bits (nothing stays on);
 //   case 5: the map unmapped again (run()'s bail-unmap wake): kOn does not touch the bus, gBusUp false.
+//   case 6: the FIFO-disabled engine (IF_DISABLE=1, the tablet's state): run() itself executes over the mock
+//           register pages (the worker thread captured and joined on a pthread), brings up and surveys
+//           config-only, and then leaves gBusUp false with the survey-only state line (ANALYSIS-3's guard:
+//           a FIFO command on this engine wedges the machine, so sends refuse at the gBusUp gate); a transmit
+//           returns -ENODEV having written NOTHING to any mapped page (the gate precedes every MMIO: no GCC
+//           votes, no SE register, no pin write), and the state line still carries the refusal reason after
+//           the refused send.
 //   c++ -std=c++20 -I tests/hostkit -I .. -I ../../PianoTouch -I ../../PianoDwc3 -I ../../include
 //       setpower_host.cpp geni_spi.host.o -o setpower_host   (GeniSpi.c compiled separately, same flags)
 #include <atomic>
@@ -19,9 +26,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <vector>
 
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/libkern.h>
+#include "IrEncoders.h"   // the NEC frame of case 6 (a C header, static inline: the kext itself does not encode)
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSBoolean.h>
 #include <kern/clock.h>
@@ -175,11 +185,25 @@ uint64_t mach_absolute_time() {
 }
 int absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *nanoseconds) { *nanoseconds = abstime; return 0; }
 
-bool PE_parse_boot_argn(const char *, void *, int) { return false; }
+// piano-ir=1 for the run()-driven case (case 6); unset for the rest (the kext's readArgs sees what this returns).
+static bool gMockPianoIrArg = false;
+bool PE_parse_boot_argn(const char *name, void *buf, int size) {
+  if (gMockPianoIrArg && name && strcmp(name, "piano-ir") == 0 && buf && size == int(sizeof(uint64_t))) {
+    *static_cast<uint64_t *>(buf) = 1;
+    return true;
+  }
+  return false;
+}
 
 thread_t current_thread() { return nullptr; }
-kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *thread) {
-  *thread = reinterpret_cast<thread_t>(0x1);   // started, never run: run()'s map does not exist (the boot race)
+// start()'s worker is NOT started here: the function is captured, and case 6 runs it on a real pthread so the
+// service's own run() (the guard's site) executes against the mock register pages.
+static void (*gWorkerFn)(void *, wait_result_t) = nullptr;
+static void *gWorkerArg = nullptr;
+kern_return_t kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *thread) {
+  gWorkerFn = fn;
+  gWorkerArg = arg;
+  *thread = reinterpret_cast<thread_t>(0x1);
   return KERN_SUCCESS;
 }
 void thread_deallocate(thread_t) {}
@@ -213,6 +237,12 @@ PianoIR *startedService()
   auto *d = new PianoIR;
   if (!d->start(nullptr)) return nullptr;   // gLock allocated, powerJoined_, the worker stubbed: run() unmapped
   return d;
+}
+
+// A mapped page's bytes, for the zero-MMIO memcmp of case 6.
+std::vector<uint8_t> snap(const void *p, size_t n)
+{
+  return std::vector<uint8_t>(static_cast<const uint8_t *>(p), static_cast<const uint8_t *>(p) + n);
 }
 
 }  // namespace
@@ -276,6 +306,79 @@ int main()
     CHECK(sm8750_gcc_vote_owner == 0);
     d->free();
     delete d;
+  }
+  // Case 6: the FIFO-disabled engine (IF_DISABLE=1, the tablet's state): the service's own run() executes over
+  // mock register pages, brings up config-only and leaves gBusUp false with the survey-only state line; a
+  // transmit refuses -ENODEV with zero MMIO anywhere (the gBusUp gate precedes every access), and the reason
+  // survives the refused send.
+  {
+    gMockPianoIrArg = true;
+    readArgs();                                 // gArgs.level = 1: sends may be attempted (the decision gate passes)
+    PianoIR *d = startedService();
+    CHECK(d != nullptr);
+    CHECK(gWorkerFn != nullptr);
+    // The register pages, mapped before run() so the poked SE identity is what geniUp's read_info sees
+    // (mapRegion is idempotent: run()/geniUp() reuse these maps). GCC zeros: votes clear, branches reading on,
+    // the s7 RCG at XO 19.2 MHz. The SE reads as the tablet does: SPI firmware, IF_DISABLE=1, idle.
+    CHECK(mapRegion(gGcc, kGcc, kGccBytes));
+    for (unsigned p = 0; p < kPins; ++p)
+      CHECK(mapRegion(gPin[p].page, kTlmm + uint64_t(kGpio[p]) * kTlmmStride, kTlmmStride));
+    CHECK(mapRegion(gSe, kSe15, kSe15Bytes));
+    wr32(gSe.va + 0x004, 0x300a0000u);                    // QUPV3_HW_VER_REG: major 3, minor 10
+    wr32(gSe.va + 0x040, 0u);                             // SE_GENI_STATUS: idle
+    wr32(gSe.va + 0x064, 1u);                             // GENI_IF_DISABLE_RO: the FIFO interface disabled
+    wr32(gSe.va + 0x068, 0x00010100u);                    // GENI_FW_REVISION_RO: protocol 1 (SPI)
+    wr32(gSe.va + 0xe24, (32u << 24) | (16u << 16));      // SE_HW_PARAM_0: 32-bit words, TX FIFO depth 16
+    // run() on a real pthread (it ends sleeping on gStopping; the join below breaks it out)
+    pthread_t th;
+    CHECK(pthread_create(&th, nullptr, [](void *) -> void * { gWorkerFn(gWorkerArg, 0); return nullptr; }, nullptr) == 0);
+    for (int ms = 0; ms < 10000 && piano_ir_stage != 4; ++ms) usleep(1000);
+    CHECK(piano_ir_stage == 4);                 // bring-up completed: the survey ran, the engine is configured
+    CHECK(gSpi.info.fifo_disabled == 1);        // the mock engine reads as the tablet does
+    CHECK(!gBusUp);                             // THE GUARD: geniUp succeeded, IF_DISABLE=1, the bus stays down
+    char state[256];
+    stateLine(state, sizeof state);
+    CHECK(strstr(state, "survey only") != nullptr && strstr(state, "GPI-DMA") != nullptr);
+    CHECK(voteWord() == 0);                     // bring-up left no vote behind (geniUp's release, nothing stays on)
+    // The refused send: valid NEC in, -ENODEV out, and not one write to any mapped page (no GCC votes, no SE
+    // register - no M_CMD0, no FIFO word, no TRANS_LEN - no QUP, no SMMU, no pin).
+    uint32_t nec[IR_NEC_ENTRIES];
+    CHECK(ir_nec_frame(0x04, 0x08, nec) == IR_NEC_ENTRIES);
+    const std::vector<std::vector<uint8_t>> before = {
+        snap((const void *)gGcc.va, kGccBytes),  snap((const void *)gSe.va, kSe15Bytes),
+        snap((const void *)gQup.va, kQup2Bytes), snap((const void *)gSmmu.va, kSmmuBytes),
+        snap((const void *)pinVa(0), kTlmmStride), snap((const void *)pinVa(1), kTlmmStride),
+        snap((const void *)pinVa(2), kTlmmStride), snap((const void *)pinVa(3), kTlmmStride)};
+    PianoIrTxIn in;
+    PianoIrTxOut out;
+    memset(&in, 0, sizeof in);
+    memset(&out, 0, sizeof out);
+    in.count = IR_NEC_ENTRIES;
+    memcpy(in.durationsUs, nec, sizeof nec);
+    const int e = d->transmit(&in, &out);
+    CHECK(e == -19 && out.err == -19);          // kErrNodev from transmitLocked's gBusUp gate
+    CHECK(out.bytes == 0 && out.mode == 0);     // nothing ran
+    CHECK(gTransmits == 1);                     // the attempt was counted
+    CHECK(memcmp((const void *)gGcc.va, before[0].data(), kGccBytes) == 0);
+    CHECK(memcmp((const void *)gSe.va, before[1].data(), kSe15Bytes) == 0);
+    CHECK(memcmp((const void *)gQup.va, before[2].data(), kQup2Bytes) == 0);
+    CHECK(memcmp((const void *)gSmmu.va, before[3].data(), kSmmuBytes) == 0);
+    for (unsigned p = 0; p < kPins; ++p) CHECK(memcmp((const void *)pinVa(p), before[4 + p].data(), kTlmmStride) == 0);
+    stateLine(state, sizeof state);
+    CHECK(strstr(state, "survey only") != nullptr);   // the refusal reason survives the refused send
+    // Break run() out of its sleep loop: PianoIR::thread tears down (the votes released, the maps gone).
+    IOLockLock(gLock);
+    gStopping = true;
+    IOLockWakeup(gLock, &gStopping, false);
+    IOLockUnlock(gLock);
+    CHECK(pthread_join(th, nullptr) == 0);
+    CHECK(!gBusUp);
+    CHECK(gGcc.va == 0);                        // the worker's teardown unmapped (the mock pages are gone)
+    d->stop(nullptr);                           // frees gFifoStaging (geniUp's allocation)
+    d->free();
+    delete d;
+    gMockPianoIrArg = false;
+    gWorkerFn = nullptr;
   }
   printf("PianoIR setPowerState host: %d checks, %d failures\n", checks, failures);
   return failures != 0;
