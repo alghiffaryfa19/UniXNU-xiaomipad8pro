@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 host_job_limit() {
   local limit=${CI_SUBJOBS:-2} cpus
   case $limit in

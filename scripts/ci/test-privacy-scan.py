@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Known positives and negatives of scripts/ci/privacy-scan.py's pattern classes (the samples are assembled at run time, so this
 file itself stays clean for the scan)."""
 import importlib.util

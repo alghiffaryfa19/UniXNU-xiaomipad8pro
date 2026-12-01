@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Privacy scan for the public repository: generic pattern classes only.
 
     python3 scripts/ci/privacy-scan.py                 # every tracked text file

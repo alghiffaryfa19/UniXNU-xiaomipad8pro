@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Read the repository TOML manifests on hosts whose Python has no tomllib."""
 
 import json

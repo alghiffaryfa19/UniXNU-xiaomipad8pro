@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Fetch the checkouts UniXNU-piano pins, into $UNIXNU_RESEARCH (default ./unixnu-research).
 
 Reads unixnu.lock's [pin."name"] tables — the same list tooling/unixnu.sh expects under

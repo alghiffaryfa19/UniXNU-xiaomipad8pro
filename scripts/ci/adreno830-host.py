@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Stage the public GPU kits and run the Adreno830 host suite in the self-test's scratch directory."""
 import os
 import shutil
