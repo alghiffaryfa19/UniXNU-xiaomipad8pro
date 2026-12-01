@@ -8,11 +8,14 @@ the CI gate for that: tooling/k27/args-governed-defaults.txt carries one row per
 
     name|class|installed-value|reader[:line]|needle[|note]
 
-- class A (compiled default replaces the token) or E (the installed value already was the default; the row
-  pins it), with the reader file (optionally :line of the parse or the initializer) and NEEDLE, a regex that
-  must match within a window around the named reader line and whose FIRST GROUP is the default: a numeric
-  literal, or an identifier the checker resolves one hop (`#define ID n` / `constexpr ... ID = n` /
-  `enum { ... ID = n ... }`) and compares against the installed value;
+- class A (compiled default replaces the token), E (the installed value already was the default; the row
+  pins it), or P (the value comes from the GPU Android-curve preset, PianoGpuAndroidPreset.h; the row pins
+  the preset entry), with the reader file (optionally :line of the parse or the initializer) and NEEDLE, a
+  regex that must match within a window around the named reader line and whose FIRST GROUP is the default: a
+  numeric literal, or an identifier the checker resolves one hop (`#define ID n` / `constexpr ... ID = n` /
+  `enum { ... ID = n ... }`) and compares against the installed value. Class A rows must additionally carry
+  the argument's name literal near the reader (the parse site moved -> fix the row); E/P rows pin values at
+  initializers and preset tables, so only their needle must hold;
 - other rows (B/C/D: the token stays on the line) carry reader "-" and are not checked here.
 
   check-args-defaults.py [REPO]    default: this checkout; every governed row must hold
@@ -47,17 +50,18 @@ def rows(text):
         note = fields[5] if len(fields) > 5 else ''
         if not re.fullmatch(r'[a-z0-9-]+', name) or '=' in name:
             raise SystemExit(f'{GOVERNED.name}:{n}: bad name {name!r}')
-        if cls not in 'ABCDE' or len(cls) != 1:
-            raise SystemExit(f'{GOVERNED.name}:{n}: class {cls!r} is not one of A B C D E')
-        if cls in 'AE':
+        if cls not in 'ABCDEP' or len(cls) != 1:
+            raise SystemExit(f'{GOVERNED.name}:{n}: class {cls!r} is not one of A B C D E P')
+        if cls in 'AEP':
             if reader in ('', '-'):
                 raise SystemExit(f'{GOVERNED.name}:{n}: class {cls} needs reader:line')
             try:
                 re.compile(needle)
             except re.error as error:
                 raise SystemExit(f'{GOVERNED.name}:{n}: bad needle {needle!r}: {error}')
-            if not re.search(r'\(.*\)', needle):
-                raise SystemExit(f'{GOVERNED.name}:{n}: needle {needle!r} has no group to carry the default')
+            if re.compile(needle).groups < 1 and value != '-':
+                raise SystemExit(f'{GOVERNED.name}:{n}: needle {needle!r} has no capture group to carry the default '
+                                 '(a site-pin row declares value -)')
         elif reader not in ('', '-'):
             raise SystemExit(f'{GOVERNED.name}:{n}: class {cls} rows are not checked here: reader must be "-"')
         out.append((n, name, cls, value, reader, needle, note))
@@ -85,13 +89,19 @@ def check_row(repo, n, name, cls, value, reader, needle):
     lines = path.read_text(errors='replace').splitlines()
     lo, hi = max(0, at - 1 - WINDOW), min(len(lines), at + WINDOW)
     window_text = '\n'.join(lines[lo:hi])
-    if at and not re.search(rf'["\']{re.escape(name)}["\']', window_text):
+    if at and cls == 'A' and not re.search(rf'["\']?{re.escape(name)}["\']?', window_text):
         return f'{GOVERNED.name}:{n}: {name}: no "{name}" literal within {WINDOW} lines of {reader}'
     m = re.search(needle, window_text)
     if not m:
         return (f'{GOVERNED.name}:{n}: {name}: needle {needle!r} does not match near {reader} '
                 '(the compiled default moved: update the row, or the default is wrong)')
+    if value == '-':
+        return None   # a site-pin row: the default is symbolic (e.g. kGapDefault = kGapAll); the inventory carries the chain
     got = m.group(1)
+    if got == 'true':
+        got = '1'
+    elif got == 'false':
+        got = '0'
     if re.fullmatch(IDENT, got):
         resolved, where = resolve_ident(repo, got)
         if resolved is None:
@@ -146,10 +156,10 @@ def main():
     parsed = rows(GOVERNED.read_text())
     checked = failures = 0
     for row in parsed:
-        if row[2] not in 'AE':
+        if row[2] not in 'AEP':
             continue
         checked += 1
-        problem = check_row(a.repo.resolve(), *row)
+        problem = check_row(a.repo.resolve(), *row[:-1])
         if problem:
             print(problem, file=sys.stderr)
             failures += 1

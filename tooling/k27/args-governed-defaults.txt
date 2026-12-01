@@ -1,1 +1,136 @@
-# placeholder until the class-A rows land
+# args-governed-defaults.txt - the governed boot arguments (owner 2026-12-01, private/host-checks/20261201-args-governance/).
+# One row per token: name|class|installed-value|reader[:line]|needle[|note]
+#   class A: the compiled default replaces the token (needle's first group = the default at the reader; the row
+#            also needs the token's name literal within +-8 lines: a moved reader fails here, not on the tablet).
+#   class E: the installed value already was the default (no code change; the row pins it).
+#   class P: the value comes from the GPU Android-curve preset (PianoGpuAndroidPreset.h) - removed from the line
+#            with no per-knob code change; the row pins the preset entry (the preset getter also sets the presence
+#            flag bits, e.g. dcvs-max's maxGiven, which a bare field default would not).
+#   value '-': a SITE-PIN row - the default is symbolic (kGapDefault = kGapAll = 3, the piano-gpu-mem paged
+#            sentinel, piano_sleep_max_s's zero init, the PianoAdsp gKnobs init); only the needle must match.
+#   class B/C/D: the token STAYS on the line (per-unit data / occurrence-counted pool validation / kernel-tree
+#            or XNU reader / harness or presence-sensitive); reader "-"; not checked here.
+# check-args-defaults.py verifies every A/E/P row against the sources; build-k273-esp.py --drop-args-file drops
+# the same first fields. The installed line is wt-combined17/out/c172-dp.merged-args (the disk-proven c17.2).
+# Level selectors stay on the line on purpose: absence keeps a driver inert (the fastboot entry and the
+# minimal-line diagnostic RAM images rely on that), so the governed line keeps every piano-<driver>=N.
+# A token with two readers that both moved carries two rows (piano-power-delay).
+piano-gpu-r3b|P|1|package/include/PianoGpuAndroidPreset.h:18|\{"piano-gpu-r3b", (1)\}
+piano-gpu-daily|P|1|package/include/PianoGpuAndroidPreset.h:18|\{"piano-gpu-daily", (1)\}
+piano-gpu-fullopp|P|1|package/include/PianoGpuAndroidPreset.h:18|\{"piano-gpu-fullopp", (1)\}
+piano-gpu-governor|P|2|package/include/PianoGpuAndroidPreset.h:18|\{"piano-gpu-governor", (2)\}
+piano-gpu-profile|P|1|package/include/PianoGpuAndroidPreset.h:19|\{"piano-gpu-profile", (1)\}|field default A830Profile.h is 1 too
+piano-gpu-speedbin|P|1|package/include/PianoGpuAndroidPreset.h:19|\{"piano-gpu-speedbin", (1)\}
+piano-gpu-dcvs|P|1|package/include/PianoGpuAndroidPreset.h:19|\{"piano-gpu-dcvs", (1)\}|field default Adreno830Board.h is 1 too
+piano-gpu-maxlevel|P|14|package/include/PianoGpuAndroidPreset.h:19|\{"piano-gpu-maxlevel", (14)\}
+piano-gpu-dcvs-max|P|1100|package/include/PianoGpuAndroidPreset.h:20|\{"piano-gpu-dcvs-max", (1100)\}|the preset getter sets the flag bit the qualification needs (Adreno830Start.cpp maxGiven)
+piano-gpu-dcvs-min|P|222|package/include/PianoGpuAndroidPreset.h:20|\{"piano-gpu-dcvs-min", (222)\}
+piano-gpu-acd|P|1|package/include/PianoGpuAndroidPreset.h:20|\{"piano-gpu-acd", (1)\}
+piano-gpu-rails|P|1|package/include/PianoGpuAndroidPreset.h:21|\{"piano-gpu-rails", (1)\}|field default Adreno830Board.h is 1 too
+piano-gpu-ddr|P|11|package/include/PianoGpuAndroidPreset.h:21|\{"piano-gpu-ddr", (11)\}|field default Adreno830Board.h is 11 too
+piano-gpu-ddr-floor|P|11|package/include/PianoGpuAndroidPreset.h:21|\{"piano-gpu-ddr-floor", (11)\}|field default follows the boot level, the same 11
+
+# --- compiled defaults per kext (A; E = already the default; '-' value = site-pin of a symbolic default) ---
+piano-thermal-shutdown|A|1|package/PianoThermal/PianoThermal.cpp:190|gArgs\.shutdown = bootArg\("piano-thermal-shutdown", (1)\)
+piano-cpufreq-ac1|A|4320|package/PianoThermal/PianoThermal.cpp:217|gArgs\.ac\[1\] = bootArg\("piano-cpufreq-ac1", (4320)\)
+piano-cpufreq-perf|A|1|package/PianoThermal/PianoThermal.cpp:223|gArgs\.perf = clampU\(bootArg\("piano-cpufreq-perf", (1)\), 0, 2\)
+piano-cpufreq-burst-ms|A|400|package/PianoThermal/PianoThermal.cpp:235|gArgs\.burstMs = clampU\(bootArg\("piano-cpufreq-burst-ms", (400)\), 0, 10000\)
+piano-cpufreq-gpu-launch-cap-mhz|A|967|package/PianoThermal/PianoThermal.cpp:252|gArgs\.gpuLaunchCapMhz = clampU\(bootArg\("piano-cpufreq-gpu-launch-cap-mhz", (967)\), 0, 1100\)
+piano-cpufreq-hot|A|95|package/PianoThermal/PianoThermal.cpp:315|gArgs\.hotC = clampU\(bootArg\("piano-cpufreq-hot", (95)\), 0, 118\)
+piano-thermal-fast-ms|A|5|package/PianoThermal/PianoThermal.cpp:302|gArgs\.fastMs = clampU\(bootArg\("piano-thermal-fast-ms", (5)\), 5, 1000\)
+piano-thermal-adc|A|1|package/PianoThermal/PianoThermalAdc.cpp:426|bootArg\("piano-thermal-adc", (1)\)
+piano-thermal-adc-s|A|5|package/PianoThermal/PianoThermalAdc.cpp:449|bootArg\("piano-thermal-adc-s", (5)\)
+piano-cpufreq-boosts|E|1|package/PianoThermal/PianoThermal.cpp:239|bootArg\("piano-cpufreq-boosts", (1)\)
+piano-cpufreq-fullopp|E|1|package/PianoThermal/PianoThermal.cpp:267|bootArg\("piano-cpufreq-fullopp", (1)\)
+piano-audio-sleep|A|1|package/PianoAudio/PianoAudio.cpp:84|gArgs\.sleep = bootArg\("piano-audio-sleep", (1)\)
+piano-audio-gain|A|243|package/PianoAudio/PianoAudio.cpp:117|l\.liveGain = bootArg\("piano-audio-gain", (243)\)
+piano-audio-ceiling|A|1|package/PianoAudio/PianoAudio.cpp:118|l\.liveCeilingDb = bootArg\("piano-audio-ceiling", (1)\)
+piano-audio-idle|A|15000|package/PianoAudio/PianoAudio.cpp:119|l\.liveIdleMs = bootArg\("piano-audio-idle", (15000)\)
+piano-audio-spk|A|3|package/PianoAudio/PianoAudio.cpp:121|l\.spk = bootArg\("piano-audio-spk", (3)\)
+piano-audio-miplay|A|1|package/PianoAudio/PianoAudio.cpp:124|l\.miplay = bootArg\("piano-audio-miplay", (1)\)
+piano-audio-mic-late-recovery|A|1|package/PianoAudio/PianoAudio.cpp:130|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-late-recovery", (true)\)|l\.micLateRecovery = piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-late-recovery", (true)\)
+piano-audio-mic-gain-rt|A|1|package/PianoAudio/PianoAudio.cpp:131|l\.micGainRt = piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-gain-rt", (true)\)
+piano-audio-mic-route|A|4|package/PianoAudio/PianoAudio.cpp:133|l\.micRoute = (4);
+piano-bt-delay|A|60|package/PianoBluetooth/PianoBluetooth.cpp:132|gArgs\.level >= 2 && bootArg\("piano-wifi", 0\) >= 1 \? (60) : 0
+piano-camera-pattern|A|0|package/PianoCamera/PianoCamera.cpp:240|gArgs\.pattern = bootArg\("piano-camera-pattern", (0)\)
+piano-camera-pix|A|1|package/PianoCamera/PianoCamera.cpp:250|gArgs\.pix = bootArg\("piano-camera-pix", (1)\)
+piano-camera-af|A|1|package/PianoCamera/PianoCamera.cpp:254|gArgs\.af = bootArg\("piano-camera-af", (1)\)
+piano-camera-faststart|A|1|package/PianoCamera/PianoCamera.cpp:263|uint32_t v = (1);
+piano-touch-pinch|A|1|package/PianoTouch/PianoTouch.cpp:222|gArgs\.pinch = clampArg\(bootArg\("piano-touch-pinch", (1)\), 0, 2\)
+piano-touch-native|A|1|package/PianoTouch/PianoTouch.cpp:242|gArgs\.native = clampArg\(bootArg\("piano-touch-native", (1)\), 0, 2\)
+piano-backlight-android|A|1|package/PianoBacklight/PianoBacklight.cpp:124|gArgs\.android = gArgs\.native && bootArg\("piano-backlight-android", (1)\)
+piano-wifi-iova|A|1|package/PianoWifi/PianoWifi.cpp:198|gArgs\.iova = bootArg\("piano-wifi-iova", (1)\)
+piano-wifi-defer|A|3|package/PianoWifi/PianoWifi.cpp:236|gArgs\.defer = bootArg\("piano-wifi-defer", (3)\)
+piano-wifi-native-boot|A|1|package/PianoWifi/PianoWifi.cpp:267|gArgs\.nativeBoot = bootArg\("piano-wifi-native-boot", (1)\)
+piano-wifi-reg-snap|A|1|package/PianoWifi/PianoWifi.cpp:270|gArgs\.regSnap = bootArg\("piano-wifi-reg-snap", (1)\)
+piano-wifi-reg-set|A|1|package/PianoWifi/PianoWifi.cpp:271|countrySetEnabled\(gArgs\.regSnap, bootArg\("piano-wifi-reg-set", (1)\)\)
+piano-wifi-l8status|A|60000|package/PianoWifi/PianoWifi.cpp:283|gArgs\.l8status = bootArg\("piano-wifi-l8status", (60000)\)
+piano-wifi-ps|A|1|package/PianoWifi/PianoWifi.cpp:345|gArgs\.ps = bootArg\("piano-wifi-ps", (1)\)
+piano-wifi-deaf-restart|A|1|package/PianoWifi/PianoWifi.cpp:357|gArgs\.deafRestart = bootArg\("piano-wifi-deaf-restart", (1)\)
+piano-wifi-reg-11d|A|2|package/PianoWifi/PianoWifi.cpp:371|gArgs\.reg11d = bootArg\("piano-wifi-reg-11d", (2)\)
+piano-wifi-phy|A|2|package/PianoWifi/PianoWifi.cpp:384|gArgs\.phy = bootArg\("piano-wifi-phy", (2)\)
+piano-wifi-apple80211|A|1|package/PianoWifi/PianoWifi.cpp:416|gArgs\.apple80211 = bootArg\("piano-wifi-apple80211", (1)\)
+piano-wifi-l8|E|-|package/PianoWifi/PianoWifi.cpp:282|bootArg\("piano-wifi-l8", kL8Default\)|kL8Default = 0x37 = 55 (WifiDp.h:54, an OR of bit constants): site-pin
+piano-wifi-apple80211-gaps|E|-|package/PianoWifi/PianoWifi80211.h:399|\("piano-wifi-apple80211-gaps", &gaps, sizeof gaps\)\) fState->gaps = gaps & kGapAll
+piano-wifi-en0|E|1|package/PianoWifi/PianoWifiEthernet.cpp:522|takeEn0 = level >= 8 \? (1) : 0
+piano-usb-hid|A|1|package/PianoDwc3/PianoDwc3.cpp:174|gArgs\.hid = bootArg\("piano-usb-hid", (1)\)
+piano-usb-net|A|1|package/PianoDwc3/PianoDwc3.cpp:176|gArgs\.net = bootArg\("piano-usb-net", (1)\)
+piano-usb-net-txflow|A|1|package/PianoDwc3/PianoDwc3.cpp:177|gArgs\.netTxFlow = bootArg\("piano-usb-net-txflow", (1)\)
+piano-keyboard-gestures|A|1|package/PianoKeyboard/PianoKeyboard.cpp:196|gArgs\.gestures = bootArg\("piano-keyboard-gestures", (1)\)
+piano-keyboard-blank|A|1|package/PianoKeyboard/PianoKeyboard.cpp:206|gArgs\.blank = bootArg\("piano-keyboard-blank", (1)\)
+piano-keyboard-hall-active-low|E|1|package/PianoKeyboard/PianoKeyboard.cpp:188|bootArg\("piano-keyboard-hall-active-low", (1)\)
+piano-policy-lid|A|1|package/PianoPolicy/PianoPolicy.cpp:135|gArgs\.lid = bootArg\("piano-policy-lid", (1)\)
+piano-policy-profile|A|2|package/PianoPolicy/PianoPolicy.cpp:136|gArgs\.profile = bootArg\("piano-policy-profile", (2)\)
+piano-policy-lid-arm|E|1|package/PianoPolicy/PianoPolicy.cpp:435|bootArg\("piano-policy-lid-arm",\s?(1)\)
+native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1205|uint32_t builtin = (1);
+native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1335|unsigned nightShift = (1);
+native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1494|unsigned shot = (1);
+native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1397|unsigned lossless = (1);
+piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1119|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
+piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1138|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
+piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1149|bootArg\("piano-dpu-flip-ring", (1)\)
+piano-dpu-clean-skip|A|1|package/PianoDpu/DpuClean.h:12|bootArg\("piano-dpu-clean-skip", (1)\)
+piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:67|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
+piano-dpu-panel|A|1|package/PianoDpu/DpuSliceArgs.h:80|argNumber\("piano-dpu-panel", (1), 0, UINT32_MAX\)
+piano-power-hv|A|1|package/PianoPower/PianoPower.cpp:187|gArgs\.hv = bootArg\("piano-power-hv", (1)\)
+piano-power-policy|A|1|package/PianoPower/PianoPower.cpp:190|gArgs\.policy = bootArg\("piano-power-policy", (1)\)
+piano-power-pdo-mca|A|1|package/PianoPower/PianoPower.cpp:201|gArgs\.pdoMca = bootArg\("piano-power-pdo-mca", (1)\)
+piano-power-pdo-canon|A|1|package/PianoPower/PianoPower.cpp:205|gArgs\.pdoCanon = gArgs\.pdoMca && bootArg\("piano-power-pdo-canon", (1)\)
+piano-power-hv-order|A|1|package/PianoPower/PianoPower.cpp:208|gArgs\.hvOrder = bootArg\("piano-power-hv-order", (1)\)
+piano-power-hv-caps|A|1|package/PianoPower/PianoPower.cpp:209|gArgs\.hvCaps = bootArg\("piano-power-hv-caps", (1)\)
+piano-power-qc|A|1|package/PianoPower/PianoPower.cpp:210|gArgs\.qc = bootArg\("piano-power-qc", (1)\)
+piano-power-fv-hot|A|1|package/PianoPower/PianoPower.cpp:211|gArgs\.fvHot = bootArg\("piano-power-fv-hot", (1)\)
+piano-power-stock-table|A|1|package/PianoPower/PianoPower.cpp:216|gArgs\.stockTable = bootArg\("piano-power-stock-table", (1)\)
+piano-power-pause|A|1|package/PianoPower/PianoPower.cpp:224|gArgs\.pauseArmed = bootArg\("piano-power-pause", (1)\)
+piano-power-cp|A|1|package/PianoPower/PianoPower.cpp:231|gArgs\.cp = bootArg\("piano-power-cp", (1)\)
+piano-power-cp-mca|A|1|package/PianoPower/PianoPower.cpp:233|gArgs\.cpMca = gArgs\.cp && bootArg\("piano-power-cp-mca", (1)\)
+piano-power-cp-auto|A|1|package/PianoPower/PianoPower.cpp:234|gArgs\.cpAuto = gArgs\.cpMca && bootArg\("piano-power-cp-auto", (1)\)
+piano-power-cp-full|A|1|package/PianoPower/PianoPower.cpp:235|gArgs\.cpFull = gArgs\.cpMca && bootArg\("piano-power-cp-full", (1)\)
+piano-power-mipps|A|1|package/PianoPower/PianoPower.cpp:236|gArgs\.mipps = bootArg\("piano-power-mipps", (1)\)
+piano-power-ps|A|1|package/PianoPower/PianoPower.cpp:237|gArgs\.ps = bootArg\("piano-power-ps", (1)\)
+piano-power-ps-fields|A|1|package/PianoPower/PianoPower.cpp:238|gArgs\.psFields = gArgs\.ps && bootArg\("piano-power-ps-fields", (1)\)
+piano-power-ps-health|A|1|package/PianoPower/PianoPower.cpp:239|gArgs\.psHealth = gArgs\.psFields && bootArg\("piano-power-ps-health", (1)\)
+piano-power-crit|A|1|package/PianoPower/PianoPower.cpp:246|gArgs\.crit = bootArg\("piano-power-crit", (1)\)
+piano-power-rp|A|1|package/PianoPower/PianoPower.cpp:257|gArgs\.rp = bootArg\("piano-power-rp", (1)\)
+piano-power-ucsi|E|1|package/PianoPower/PianoPower.cpp:194|bootArg\("piano-power-ucsi", (1)\)
+piano-power-ramp|E|1|package/PianoPower/PianoPower.cpp:263|bootArg\("piano-power-ramp", (1)\)
+piano-power-write|E|1|package/PianoPower/PianoPower.cpp:186|bootArg\("piano-power-write", (1)\)
+piano-power-board|E|1|package/PianoPower/PianoPower.cpp:193|bootArg\("piano-power-board", (1)\)
+piano-power-delay|A|0|package/PianoPower/PianoPower.cpp:3052|bootArg\("piano-power-delay", (0)\)
+piano-power-delay|E|-|package/PianoPower/PianoAdsp.cpp:86|Knobs gKnobs = \{(0), 0, 1, 1, 1, 0, 0\}
+data-store-concurrent|A|2|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t requested = (2), cache = 1;
+data-store-write-back|A|1|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t requested = 2, cache = (1);
+data-store-batch-publish|A|1|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = (1), batchMib = 256, splitRequest = 8, queueRequest = 0;
+data-store-split|A|8|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = 1, batchMib = 256, splitRequest = (8), queueRequest = 0;
+piano-extra-ram|A|1|package/include/PianoExtraRamKernel.h:31|uint32_t master = (1), driver = 0, testArg = 1;
+piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:163|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
+piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:168|bootArg\("piano-video-extra-ram-hevc", (1)\)
+piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:173|clampArg\("piano-video-au-4m", (1), 1\)
+piano-gpu-hang-ms|A|10000|package/PianoA830/board/PianoA830.cpp:660|bootArg\("piano-gpu-hang-ms", (10000)\)
+piano-gpu-idle-votes|A|3|package/PianoA830/board/PianoA830.cpp:789|bootArg\("piano-gpu-idle-votes", (3)\)
+piano-gpu-user-vm|A|1|package/PianoA830/board/PianoA830.cpp:2722|bootArg\("piano-gpu-user-vm", (1)\)
+piano-gpu-boost|A|1|package/PianoA830/board/PianoA830.cpp:2880|gBoostArg = bootArg\("piano-gpu-boost", (1)\)
+piano-gpu-wire-workers|A|3|package/PianoA830/board/PianoA830.cpp:2731|bootArg\("piano-gpu-wire-workers", (3)\)
+piano-gpu-mem|A|-|package/PianoA830/board/PianoA830.cpp:1801|PE_parse_boot_argn\("piano-gpu-mem", value, sizeof value - 1\)\) return true
+piano-sleep-state|E|1|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:286|static uint32_t piano_sleep_state = (1);
+piano-sleep-max|E|-|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:289|static uint32_t piano_sleep_max_s;

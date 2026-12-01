@@ -8,6 +8,9 @@ D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
 # shellcheck source=tooling/k27/k27-tree.sh
 . "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
 mkdir -p out/k27
+# The governed boot-argument defaults (args governance 2026-12-01): every removed token's compiled default
+# must equal the removed value (tooling/k27/args-governed-defaults.txt; the ESP builder drops the same rows).
+python3 "$D/tooling/k27/check-args-defaults.py" "$D" >&2
 LIST=$(awk '{sub(/#.*/, ""); if (NF) print $1}' "${PIANO_KEXT_LIST:-configs/k27-native-kexts.txt}")
 LIST=${LIST//$'\n'/ }
 # PIANO_BASE_SEED / PIANO_BASE_TRUST: the OS line's Data seed and trust cache the stages start from (default out/inputs/: the 27.0.1
