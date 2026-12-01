@@ -28,6 +28,7 @@ for c in "$A" "$B"; do
   git merge-base --is-ancestor "$c" main && { echo "reword: $c is already on main; refusing (never touches main)"; exit 2; }
   git log -1 --format=%B "$c" | grep -qF "$OLD_PREFIX" || { echo "reword: $c does not carry $OLD_PREFIX any more (already reworded upstream?)"; exit 2; }
 done
+ORIGHEAD=$(git symbolic-ref --short -q HEAD)   # restore this checkout at the end (filter-branch needs a clean worktree)
 git checkout -q --detach "$TIP"
 git branch -f "$BRANCH" "$TIP"
 ORIG=$(git rev-list --reverse main.."$BRANCH")
@@ -76,4 +77,5 @@ if [ $fail = 0 ]; then
 else
   echo "reword: FAILED; the copy branch $BRANCH is left in place for inspection (main untouched)"
 fi
+[ -z "$ORIGHEAD" ] || git checkout -q "$ORIGHEAD"   # the caller's checkout is restored; the branch ref is untouched by the rewrite
 exit $fail
