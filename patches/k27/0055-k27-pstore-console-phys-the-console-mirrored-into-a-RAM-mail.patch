@@ -26,28 +26,30 @@ index 11d9eb4..f683e9f 100644
  kern_return_t console_serial_test(void);
  kern_return_t console_serial_parallel_log_tests(void);
  #endif
-@@ -529,9 +531,90 @@ console_resume()
+@@ -529,9 +531,96 @@ console_resume()
   * @param str The string of characters to print.
   * @param size The number of characters in `str` to print.
   */
 +
 +/*
-+ * piano (k27 0055): pstore-console=<phys> [pstore-console-size=<bytes>, default 2 MiB; piano runs use 7 MiB, the whole cvp region] mirrors every console byte into a
++ * piano (k27 0055): pstore-console=<phys> [pstore-console-size=<bytes>, the piano default 7 MiB, the whole cvp region] mirrors every console byte into a
 + * RAM mailbox that survives a reset (piano: cvp@9cb00000, read back from Ubuntu with /dev/mem): a 12-byte header
 + * ("DBGB" signature, start, size) and the ring 11 times over (bitwise majority against DRAM bit decay). Ubuntu's own
 + * ramoops zone does not work on piano (the firmware rewrites it each boot). A native boot leaves its log without a UART. Output before the mapping exists is kept in a static buffer
-+ * and copied in when console_pstore_init() runs (PE_init_platform, VM initialized). No boot arg: nothing changes.
++ * and copied in when console_pstore_init() runs (PE_init_platform, VM initialized). Args governance 2026-12-01: the cvp place and size are the compiled defaults; pstore-console=0 turns the mirror off.
 + */
 +#define PSTORE_SIG              0x42474244u     /* "DBGB": the DBGC layout with the ring stored PSTORE_COPIES (11) times */
 +#define PSTORE_COPIES           11u
 +#define PSTORE_EARLY_BYTES      (32u * 1024u)
++#define PSTORE_CVP_BASE         0x9cb00000ull   /* the cvp carve-out (patch 0071: PRR_CVP_BASE) */
++#define PSTORE_CVP_BYTES        0x700000ull     /* the whole region: the piano default since the first run */
 +static volatile uint32_t *console_pstore_hdr;   /* [0] sig, [1] start, [2] size, then data */
 +static volatile uint8_t *console_pstore_data;
 +static uint32_t console_pstore_cap;
 +static uint64_t console_pstore_total;
 +static uint8_t console_pstore_early[PSTORE_EARLY_BYTES];
 +static uint32_t console_pstore_early_len;
-+static bool console_pstore_wanted = true;       /* cleared when the boot arg is absent */
++static bool console_pstore_wanted = true;       /* cleared by pstore-console=0 or a refused region */
 +
 +static void
 +console_pstore_put(const char *str, int size)
@@ -81,9 +83,13 @@ index 11d9eb4..f683e9f 100644
 +void
 +console_pstore_init(void)
 +{
-+	uint64_t base = 0, bytes = 0x200000;
++	/* Args governance 2026-12-01: the mirror's place is SoC-fixed (the cvp region) and is the compiled default;
++	 * the arguments stay as overrides, an explicit pstore-console=0 turns the mirror off. */
++	uint64_t base = PSTORE_CVP_BASE, bytes = PSTORE_CVP_BYTES;
 +
-+	if (!PE_parse_boot_argn("pstore-console", &base, sizeof(base)) || base == 0) {
++	if (!PE_parse_boot_argn("pstore-console", &base, sizeof(base))) {
++		base = PSTORE_CVP_BASE;
++	} else if (base == 0) {
 +		console_pstore_wanted = false;
 +		return;
 +	}
