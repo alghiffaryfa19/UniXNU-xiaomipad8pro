@@ -10,6 +10,7 @@
 #include "../CompletionIrq.h"
 
 static UfsIrqCore gIrq;
+static volatile uint32_t gUicGen = 0;   // k11-ufs-irq: the UIC command's announce count (the port's uicDone kicks it)
 
 struct Pending { unsigned entry; uint32_t ocs; uint64_t due; };
 struct Sim {
@@ -22,6 +23,9 @@ struct Sim {
   bool canBlock = true;
   uint64_t fatalAt = 0;         // the controller reports a fatal status at this time
   std::function<void ()> beforeDoorbell;   // runs when the doorbell is written, before the controller sees it
+  uint64_t uicLatency = 0;      // k11-ufs-irq: the model completes a UIC command this many us after its submit (0: at once)
+  uint64_t uicDue = 0;          // the deferred UIC completion's time
+  unsigned uicBlocks = 0, uicPolls = 0, uicWakes = 0;   // the UIC waiter: sleeps, poll reads, announces that woke it
   unsigned services = 0, blocks = 0, spins = 0, strays = 0, strayLimit = 1000, naps = 0;
   bool lineDisabled = false, inService = false;
   std::vector<unsigned> announced;          // entries in the order the handler announced them
@@ -42,6 +46,11 @@ struct TestIrqPort {
     assert (gEntrySlot[entry] >= 0);
     sim.announced.push_back (entry);
     __atomic_add_fetch (&gSlotGen[gEntrySlot[entry]], 1, __ATOMIC_RELEASE);
+  }
+  void uicDone ()   // the UCCS announce (k11-ufs-irq): the UIC waiter's sleep ends
+  {
+    ++sim.uicWakes;
+    __atomic_add_fetch (&gUicGen, 1U, __ATOMIC_RELEASE);
   }
   bool stray () { if (++sim.strays > sim.strayLimit) sim.lineDisabled = true; return sim.lineDisabled; }
   bool canBlock () { return sim.canBlock; }
@@ -90,6 +99,31 @@ static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started, 
 {
   TestIrqPort port = { started };
   ufsIrqWait (port, gIrq, gSlotGeom[slot].entry, seen, started, bytes, slept, hostCommandsWaited ());
+}
+
+// RootQueue.h's UIC completion wait on the model (k11-ufs-irq, the port of NativeUfs.cpp's hostWaitUic): with the mode on
+// the waiter sleeps in model time until the handler's UCCS announce kicks gUicGen (one UIC command at a time, so the first
+// announce after hostUicSeen is this command's; the register keeps its bit where the mode never acknowledged it), the poll
+// of before otherwise. The line reaches the handler on every settle (an IODelay or a clock read).
+static uint32_t hostUicSeen (void) { return __atomic_load_n (&gUicGen, __ATOMIC_ACQUIRE); }
+static bool hostWaitUic (uint32_t seen, unsigned timeoutMs)
+{
+  for (uint64_t waited = 0; waited < uint64_t (timeoutMs) * 1000;) {
+    if ((reg (0x20) & (1U << 10)) || hostUicSeen () != seen) return true;
+    if (!ufsIrqOn (gIrq)) {
+      ++sim.uicPolls;
+      IODelay (2);
+      waited += 2;
+      continue;
+    }
+    ++sim.uicBlocks;
+    for (; waited < uint64_t (timeoutMs) * 1000; ++waited) {
+      if ((reg (0x20) & (1U << 10)) || hostUicSeen () != seen) break;
+      IODelay (1);
+      if (hostUicSeen () != seen) break;   // woken by the announce
+    }
+  }
+  return (reg (0x20) & (1U << 10)) != 0 || hostUicSeen () != seen;
 }
 
 // ufs-qos: the wait hooks with CpuQos.h against a model of the kernel's latency hold and a timer in model time.
@@ -151,6 +185,7 @@ static void settle ()
     if (entryAnnounces (p.entry)) reg (0x20) |= 1;
   }
   if (sim.fatalAt && m.now >= sim.fatalAt) { sim.fatalAt = 0; reg (0x20) |= 0x20000; }
+  if (sim.uicDue && m.now >= sim.uicDue) { sim.uicDue = 0; reg (0x20) |= 1U << 10; }   // the deferred UIC completion
   line ();
 }
 
@@ -174,6 +209,15 @@ static uint64_t simIo (unsigned op, uint64_t address, uint64_t value, void *byte
     settle ();
     return 0;
   }
+  if (op == 1 && address == 0x90 && sim.uicLatency) {   // a UIC command the model does not complete at once
+    const uint64_t result = io (op, address, value, bytes);
+    if (reg (0x20) & (1U << 10)) {
+      reg (0x20) &= ~(1U << 10);                        // deferred: UCCS when the controller's time for it has come
+      sim.uicDue = m.now + sim.uicLatency;
+    }
+    settle ();
+    return result;
+  }
   const uint64_t result = io (op, address, value, bytes);
   if (op == 4 || op == 5) settle ();
   return result;
@@ -188,6 +232,7 @@ static void start (bool arm, Fault fault = Fault::None)
   gIrq = UfsIrqCore {};
   gQos = UfsQos {};
   qm = QosModel {};
+  gUicGen = 0;
   for (unsigned s = 0; s < kSlots; ++s) gSlotGen[s] = 0;
   if (arm) {
     gIrq.armed = gIrq.wanted = true;
@@ -468,6 +513,53 @@ static void proof ()
         "disarms: IE 0, no I bit, polling");
 }
 
+// k11-ufs-irq: the UIC commands (DME_GET through RootQueue.h's hostLinkCommand) wait on the same line: the handler
+// acknowledges IS.UCCS, announces the command (counted in stats.uic, never in the proof's acks) and the waiter wakes at the
+// completion, zero poll reads; a UTP command beside it wakes at its own announce. With native-ufs-irq=0 the UIC wait is the
+// bounded poll of before (and the mode never arms), and a UIC command whose interrupt never comes still ends at its bounded
+// deadline, the link command refused, the mode and its IE untouched (the UTP misses rule is its own).
+static void uicCompletesByInterrupt ()
+{
+  const char *why = nullptr;
+  // The UTP completion 2 ms after submit: woken by the announce, no poll read between.
+  start (true);
+  sim.latency = [] (unsigned) { return 2000; };
+  const uint64_t t0 = m.now;
+  assert (hostNop () == 0);
+  assert (m.now - t0 >= 2000 && m.now - t0 < 4000);
+  assert (sim.spins == 0 && gIrq.stats.polls == 0 && gIrq.stats.wokeIrq == 1 && gIrq.stats.misses == 0);
+  // The UIC command 5 ms after submit: woken by its UCCS announce on the same line.
+  start (true);
+  sim.uicLatency = 5000;
+  const uint64_t t1 = m.now;
+  assert (hostLinkCommand (0x01, 0x00410000, &why) && !why);
+  assert (m.now - t1 >= 5000 && m.now - t1 < 6000);
+  assert (sim.uicBlocks == 1 && sim.uicPolls == 0 && sim.uicWakes == 1);
+  assert (gIrq.stats.entries == 1 && gIrq.stats.uic == 1 && gIrq.stats.acks == 0 && gIrq.stats.strays == 0);
+  assert (ufsIrqState (gIrq) == kUfsIrqOn && reg (0x24) == kUfsIrqSources);
+  // The mode the layers above read (native_ufs_irq_active): NativeRamBlock admits the full depth while completions sleep
+  // (ConcurrentDirect's directOpenStages, NativeRamBlock/Test/depth.cpp) and the polling depth while they do not.
+  assert (hostInterruptMode ());
+  // native-ufs-irq=0 (the A/B fallback): the mode never arms; the UIC wait is the bounded poll of before.
+  start (false);
+  sim.uicLatency = 300;
+  assert (hostLinkCommand (0x01, 0x00410000, &why) && !why);
+  assert (sim.uicPolls > 0 && sim.uicBlocks == 0 && sim.uicWakes == 0 && gIrq.stats.uic == 0);
+  assert (ufsIrqState (gIrq) == kUfsIrqNever && reg (0x24) == 0 && !hostInterruptMode ());
+  // The UIC interrupt never comes: the waiter ends at its bounded deadline (100 ms), the link command is refused, the mode
+  // still on (no miss counted: the UIC path keeps the bounded-timeout fallback).
+  start (true);
+  sim.uicLatency = 250000;
+  const uint64_t t2 = m.now;
+  assert (!hostLinkCommand (0x01, 0x00410000, &why) && why);
+  assert (m.now - t2 >= 100000 && m.now - t2 < 110000);
+  assert (sim.uicBlocks == 1 && sim.uicWakes == 0 && gIrq.stats.uic == 0 && gIrq.stats.misses == 0);
+  assert (ufsIrqState (gIrq) == kUfsIrqOn && reg (0x24) == kUfsIrqSources && !gHost.poisoned);
+  puts ("PASS: the UIC command on the completion line: a UTP command 2 ms late and a UIC command 5 ms late are both woken by "
+        "their announce with zero poll reads (UCCS counted apart from the UTP acks); native-ufs-irq=0 keeps the UIC wait the "
+        "bounded poll; a UIC interrupt that never comes ends at the 100 ms bound with the mode untouched");
+}
+
 static void power ()
 {
   // A system sleep: the source masked before the link command, the link commands and the wake's NOP OUT polled, unmasked when
@@ -718,6 +810,7 @@ int main ()
   lostInterrupts ();
   commandTimeoutAndFatal ();
   proof ();
+  uicCompletesByInterrupt ();
   power ();
   counters ();
   waitAccounting ();

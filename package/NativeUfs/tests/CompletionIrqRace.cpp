@@ -68,6 +68,7 @@ struct Port {
     { std::lock_guard<std::mutex> hold (w.waitLock); __atomic_add_fetch (&w.gen[entry], 1, __ATOMIC_RELEASE); }
     w.waitCv.notify_all ();
   }
+  void uicDone () {}   // no UIC command runs here (k11-ufs-irq: the UCCS announce has no waiter in this test)
   bool stray () { ++w.strays; return false; }
   bool canBlock () { return true; }
   uint64_t spinTicks () { return 0; }

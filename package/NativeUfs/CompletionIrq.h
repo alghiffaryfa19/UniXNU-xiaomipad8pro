@@ -17,6 +17,7 @@
 // The pure parts (the handler, the wait policy, the mode, the counters) take a Port, so the host tests run this file as it is:
 //   handler side   uint32_t status(); void ack(uint32_t bits); uint32_t doorbell(); void enable(uint32_t ie); uint64_t now();
 //                  void completed(unsigned entry);   bump the entry's completion count and wake its waiter
+//                  void uicDone();                   announce the UIC command's completion (UCCS): wake its waiter
 //                  bool stray();                     an entry with nothing to deassert; true once the line has been disabled
 //   waiter side    bool canBlock(); uint64_t spinTicks(); uint64_t micros(uint64_t ticks); void spin();
 //                  bool block(unsigned entry, uint32_t seen, uint32_t us);   true: the entry's completion count is not `seen`
@@ -28,7 +29,11 @@
 #include <stddef.h>
 
 static constexpr uint32_t kUfsIrqUtrcs = 1U;
-static constexpr uint32_t kUfsIrqSources = kUfsIrqUtrcs | kUfsFatalStatus;
+// UniXNU-piano 2026-12-01 (k11-ufs-irq): IS.UCCS (UIC command complete: DME_GET and the link commands, one at a time under the
+// host lock) on the same line: the handler acknowledges it and announces the completion to the UIC waiter; the waiter sleeps
+// on that announce instead of the yield-spin to the same bounded deadline (RootQueue.h's hostWaitRegister was its poll).
+static constexpr uint32_t kUfsIrqUccs = 1U << 10;
+static constexpr uint32_t kUfsIrqSources = kUfsIrqUtrcs | kUfsIrqUccs | kUfsFatalStatus;
 // A sleep ends after half the time the command has already run, at least 1 ms and at most 8 ms: a completion whose interrupt never
 // came is found then, and a command of seconds (SYNCHRONIZE CACHE) does not wake a thread every millisecond.
 static constexpr uint32_t kUfsIrqNapMinUs = 1000, kUfsIrqNapMaxUs = 8000;
@@ -85,6 +90,7 @@ struct UfsIrqStats {
   uint64_t autoSpins, autoSleeps;     // auto: polls spun by its choice / small waits that slept (past the budget or not eligible)
   uint64_t autoCapped;                // auto: polls that would have spun, but kUfsIrqSpinners waits were spinning: slept instead
   uint64_t autoNaps, autoDeep;        // auto with a lead: naps taken; small waits not spun because more than autoInflight were in flight
+  uint64_t uic;                       // handler entries that acknowledged a UCCS (a UIC command's completion, k11-ufs-irq)
 };
 
 struct UfsIrqCore {
@@ -166,11 +172,13 @@ static void ufsIrqService (Port &port, UfsIrqCore &c, const volatile uint32_t *o
     __atomic_store_n (&c.failed, uint32_t (kUfsIrqFatal), __ATOMIC_RELEASE);
     __atomic_store_n (&c.on, false, __ATOMIC_RELEASE);
     port.enable (0);
+    port.uicDone ();   // a UIC waiter rechecks at once and finds the fatal with its command's own checks
     for (uint32_t all = __atomic_load_n (outstanding, __ATOMIC_ACQUIRE); all; all &= all - 1)
       port.completed (static_cast<unsigned> (__builtin_ctz (all)));
     return;
   }
-  if (!(status & kUfsIrqUtrcs)) {
+  const uint32_t sources = status & (kUfsIrqUtrcs | kUfsIrqUccs);
+  if (!sources) {
     ufsIrqBump (c.stats.strays);
     if (port.stray ()) {
       __atomic_store_n (&c.failed, uint32_t (kUfsIrqStorm), __ATOMIC_RELEASE);
@@ -179,7 +187,14 @@ static void ufsIrqService (Port &port, UfsIrqCore &c, const volatile uint32_t *o
     }
     return;
   }
-  port.ack (kUfsIrqUtrcs);
+  port.ack (sources);
+  if (status & kUfsIrqUccs) {
+    // The UIC command's completion (one at a time under the host lock, so the announce is its waiter's): acknowledged,
+    // counted (stats.uic, not acks: the start's proof reads acks, and that proof is a UTP command's), waiter woken.
+    ufsIrqBump (c.stats.uic);
+    port.uicDone ();
+  }
+  if (!(status & kUfsIrqUtrcs)) return;
   ufsIrqBump (c.stats.acks);
   // The outstanding mask first, the doorbell register second (ufsIrqBeforeDoorbell).
   const uint32_t rung = __atomic_load_n (outstanding, __ATOMIC_ACQUIRE);
@@ -353,7 +368,8 @@ static int ufsIrqFormat (const UfsIrqCore &c, char *line, size_t size, uint32_t 
                    "polls=%llu sleeps=%llu slept_us=%llu woke_irq=%llu woke_timeout=%llu misses=%llu fallbacks=%llu "
                    "wake_us=%llu wake_mean_us=%llu wake_max_us=%llu line_count=%llu line_strays=%llu "
                    "auto=%u spun_us=%llu wake_ewma_us=%llu small_ewma_us=%llu auto_spin_polls=%llu auto_sleeps=%llu auto_capped=%llu "
-                   "auto_bytes=%u auto_inflight=%u auto_lead_us=%llu auto_naps=%llu auto_deep=%llu auto_alone_bytes=%u alone_ewma_us=%llu",
+                   "auto_bytes=%u auto_inflight=%u auto_lead_us=%llu auto_naps=%llu auto_deep=%llu auto_alone_bytes=%u alone_ewma_us=%llu "
+                   "uic=%llu",
                    ufsIrqStateName (ufsIrqState (c)), ufsIrqOn (c) ? 1U : 0U, spinUs, (unsigned long long) entries,
                    (unsigned long long) ufsIrqRead (s.acks), (unsigned long long) ufsIrqRead (s.strays),
                    (unsigned long long) ufsIrqRead (s.fatal), (unsigned long long) completions,
@@ -375,5 +391,6 @@ static int ufsIrqFormat (const UfsIrqCore &c, char *line, size_t size, uint32_t 
                    (unsigned long long) ufsIrqRead (s.autoCapped), c.autoBytes, c.autoInflight,
                    (unsigned long long) micros (__atomic_load_n (&c.autoLeadTicks, __ATOMIC_RELAXED)),
                    (unsigned long long) ufsIrqRead (s.autoNaps), (unsigned long long) ufsIrqRead (s.autoDeep), c.autoAloneBytes,
-                   (unsigned long long) micros (__atomic_load_n (&c.aloneEwma, __ATOMIC_RELAXED)));
+                   (unsigned long long) micros (__atomic_load_n (&c.aloneEwma, __ATOMIC_RELAXED)),
+                   (unsigned long long) ufsIrqRead (s.uic));
 }

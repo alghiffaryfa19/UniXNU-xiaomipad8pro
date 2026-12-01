@@ -69,6 +69,9 @@ static bool hostInterruptMode ();
 static bool hostIrqIssue (uint32_t bit);
 static void hostIrqQuiesce (bool quiesce);
 static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started, uint32_t bytes, uint64_t *slept);
+// k11-ufs-irq: the UIC command's completion wait (RootQueue.h's hostLinkCommand), the test's port of hostWaitUic.
+static uint32_t hostUicSeen (void);
+static bool hostWaitUic (uint32_t seen, unsigned timeoutMs);
 #else
 // Polling port: no completion interrupt.
 static uint32_t hostCompletionCount (unsigned) { return 0; }
@@ -76,6 +79,18 @@ static bool hostInterruptMode () { return false; }
 static bool hostIrqIssue (uint32_t) { return false; }
 static void hostIrqQuiesce (bool) {}
 static void hostWaitCompletion (unsigned, uint32_t, uint64_t, uint32_t, uint64_t *) { IODelay (2); }
+// The UCCS wait as the poll of before (the model's clock advances on every read): nothing is announced, the register's
+// bit decides, to the same bounded deadline as hostWaitRegister.
+static uint32_t hostUicSeen (void) { return 0; }
+static bool hostWaitUic (uint32_t, unsigned timeoutMs)
+{
+  uint64_t deadline;
+  clock_interval_to_deadline (timeoutMs, kMillisecondScale, &deadline);
+  do {
+    if (read32 (gHost.hc, 0x20) & (1U << 10)) return true;
+  } while (mach_absolute_time () < deadline);
+  return false;
+}
 #endif
 #ifdef UFS_TEST_WAIT_PORT
 // a test of the wait hooks defines them (ufs-qos: CpuQos.h, ufsIrqObserve)

@@ -73,11 +73,12 @@ static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **w
   const uint32_t linkBit = command == 0x18 ? 0x20 : command == 0x17 ? 0x40 : 0;
   const uint32_t completion = 0x400 | linkBit;
   hostWrite (0x20, completion); // Clear stale completion, preserving error bits.
+  const uint32_t seen = hostUicSeen ();   // k11-ufs-irq: the first announce from here is this command's
   hostWrite (0x94, argument);
   hostWrite (0x98, 0);
   hostWrite (0x9c, 0);
   hostWrite (0x90, command);
-  bool done = hostWaitRegister (0x20, 0x400, 0x400);
+  bool done = hostWaitUic (seen, 100);   // IS.UCCS by the completion interrupt; the bounded poll otherwise
   gRootDiagnostic.linkResult = read32 (gHost.hc, 0x98) & 0xff;
   // UHXS (UHES) may arrive after UCCS; allow the link transition its own bounded wait.
   if (done && !gRootDiagnostic.linkResult && linkBit &&
