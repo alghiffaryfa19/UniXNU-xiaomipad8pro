@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 
 P=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -39,11 +39,13 @@ sequence=("$P/AudioSequence.c" "${reach[@]}")
 amp_drivers=("$P/Fs19xx.c" "$P/AudioSha256.c")
 amps=("$P/AudioAmps.c" "${amp_drivers[@]}")
 session=("$P/AudioSession.c" "${amps[@]}" "${sequence[@]}" "$P/AudioSafety.c" "$P/AudioDspLink.c")
-live=("$P/AudioSpkProt.c" "${session[@]}")
+live=("$P/AudioSpkProt.c" "$P/AudioMicNs.c" "${session[@]}")
+micns=("$P/AudioMicNs.c" "$P/AudioSpkProt.c" "${sequence[@]}")
 
 run_test gpr_host "$P/PianoGpr.c"
 run_test audioreach_host "${reach[@]}"
 run_test sequence_host "${sequence[@]}"
+run_test micns_dsp_host "${micns[@]}"
 run_test spkprot_host "$P/AudioSpkProt.c" "${sequence[@]}"
 run_test fs19xx_host "${amp_drivers[@]}"
 run_test amps_host "${amps[@]}"
@@ -53,12 +55,28 @@ run_test timing_host
 run_test dsplink_host "$P/AudioDspLink.c" "$P/PianoGpr.c"
 run_test session_host "${session[@]}"
 run_test live_host "$P/AudioLive.c" "${live[@]}"
-# These three fixtures include AudioLive.c directly.
+run_test volfloor_host "$P/AudioLive.c" "${live[@]}"
+# These fixtures include AudioLive.c directly.
 run_test prime_host "${live[@]}"
 run_test mic_fifo_host "${live[@]}"
 run_test duplex_schedule_host "${live[@]}"
+run_test duplex_cold_open_host "${live[@]}"
 run_test va_host "$P/AudioVa.c"
+run_test txmacro_host "$P/AudioTxMacro.c" "$P/AudioVa.c"
+run_test micpath_host
 run_test tap_host
+
+# The timing and threaded GLINK suites reuse the live simulator against the real transport.
+stress_objects=()
+for source in "$P/AudioLive.c" "${live[@]}" "$P/../PianoPower/QcomGlink.c"; do
+  object="$temp_dir/$(basename "$source" .c).o"
+  "${C[@]}" -c "$source" -o "$object"
+  stress_objects+=("$object")
+done
+for test in duplex_timing_model_host audio_glink_spkprot_stress_host; do
+  "${CXX:-c++}" -std=c++20 "${checks[@]}" -pthread "$P/tests/$test.cpp" "${stress_objects[@]}" -lm -o "$build_dir/$test"
+  "$build_dir/$test"
+done
 
 # Match build-esp.py's FAT32 image with 4096-byte sectors, one per cluster.
 "${C[@]}" "$P/tests/preset_host.c" "$P/AudioPreset.c" "${amps[@]}" "$P/FatVolume.c" -o "$build_dir/preset_host"

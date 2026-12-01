@@ -5,9 +5,11 @@
 
 /* IOAudio2's range map is an array of ranges. Raw coordinates are 32-bit
  * integers; dB coordinates are signed 32.32 numbers, decoded by GetFixed64.
- * Keep publication shared with the host's CoreFoundation dictionary decoder. */
+ * The dB axis runs linearly from floor_db (negative, the output's floor is
+ * audio_volume_floor_db(); the input keeps its fixed -36) up to 0. Keep
+ * publication shared with the host's CoreFoundation dictionary decoder. */
 template <class Dictionary, class Array, class SetNumber>
-static bool piano_audio_level_dictionary(Dictionary *d, uint32_t value, SetNumber number, uint32_t channels = 2)
+static bool piano_audio_level_dictionary(Dictionary *d, uint32_t value, SetNumber number, uint32_t channels = 2, int32_t floor_db = -36)
 {
     Dictionary *range = Dictionary::withCapacity(4);
     Array *map = Array::withCapacity(1);
@@ -17,11 +19,11 @@ static bool piano_audio_level_dictionary(Dictionary *d, uint32_t value, SetNumbe
         return false;
     }
     number(range, "start int value", 0, 32);
-    number(range, "start db value", uint64_t(-36LL * (1LL << 32)), 64);
+    number(range, "start db value", uint64_t((int64_t)floor_db << 32), 64);
     number(range, "integer steps", 100, 32);
     /* Round down to 24 fractional bits: the HAL's subsequent Float32
      * interpolation must also stay below 0 dB (within 0.000005 dB). */
-    number(range, "db per step", ((36ULL << 24) / 100) << 8, 64);
+    number(range, "db per step", (((uint64_t)(uint32_t)-floor_db << 24) / 100) << 8, 64);
     map->setObject(range);
     d->setObject("range map", map);
     range->release();

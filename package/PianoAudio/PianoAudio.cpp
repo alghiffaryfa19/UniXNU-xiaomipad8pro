@@ -34,7 +34,9 @@
 // devices), piano-audio-ports=N (the GPR port set: 0 Ubuntu's, 1 sheng's, 2 SunUEFI's; AudioDspLink.h), piano-audio-ports-try=1
 // (walk the other sets while nobody answers), piano-audio-lpass-read=0, piano-audio-preset-any=1, piano-audio-i2c-swap=0|1|2 (2),
 // piano-audio-i2c-half=US (5), piano-audio-mic=0, piano-audio-silence=MS (2000), piano-audio-tone-mask=M (0xf),
-// piano-audio-tone-ms=MS (600), piano-audio-tone-gap=MS (150), piano-audio-tone-gain=G (160, never more), piano-audio-idle=MS (3000).
+// piano-audio-tone-ms=MS (600), piano-audio-tone-gap=MS (150), piano-audio-tone-gain=G (160, never more), piano-audio-idle=MS (3000),
+// piano-audio-vol-floor-db=DB (60: the master volume's floor in dB, 36..72 as -DB, -36 the old squared curve, 50% stays -9 dB;
+// machdep.piano_audio_vol_floor_db at run time, the Speaker's current volume re-applied).
 // docs/drivers/audio.md section 6 has them all. Without piano-audio the driver declines in probe() and maps nothing.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -51,6 +53,7 @@
 #include "AudioPcm.h"
 #include "AudioPower.h"
 #include "AudioSpkProt.h"
+#include "AudioLive.h"
 #include <PianoPowerContract.h>
 
 using namespace pianoaudio;
@@ -136,6 +139,12 @@ void readArgs()
     else if (diagArg[0] != '0' || diagArg[1]) piano_audio_log("mic-route1: invalid boot diag; using 0");
   }
   gArgs.volume = bootArg("piano-audio-volume", 100);
+  // vol-floor1 (AudioLive.h): the master volume's floor in dB; the boot argument carries the magnitude (60 and -60 both mean
+  // -60 dB). audio_volume_floor_select validates -36..-72 and rebuilds the curve before the devices or the live paths publish.
+  const uint32_t floorArg = bootArg("piano-audio-vol-floor-db", 60u);
+  const int32_t floorDb = floorArg <= 72u ? -(int32_t)floorArg : (int32_t)floorArg;   // two's-complement -36..-72 parses too
+  if (audio_volume_floor_select(floorDb))
+    piano_audio_log("vol-floor1: piano-audio-vol-floor-db=%u out of range (-36..-72); keeping %d", floorArg, audio_volume_floor_db());
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

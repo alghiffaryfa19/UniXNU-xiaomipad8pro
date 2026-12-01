@@ -54,6 +54,9 @@ int piano_audio_input_channels(void);
 int piano_audio_devices_attach(const PianoPcmTransport *transport);
 /* How far it got: 0 not tried, 1 transport set, 2 family loaded, 3 classes linked, 4 published; negative: failed there. */
 int piano_audio_devices_stage(void);
+/* PianoAudioDevice.cpp, vol-floor1: re-issues the Speaker device's current {volume, mute} on the transport's control (the live
+ * floor's sysctl calls it after the curve rebuilt). No device or no control: a no-op. */
+void piano_audio_device_reapply_volume(void);
 
 #ifdef __cplusplus
 }

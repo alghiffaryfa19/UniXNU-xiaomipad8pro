@@ -78,9 +78,11 @@ static float decibels(const Curve &c, int32_t raw) {
     return std::fma(float(clamped - c.first), slope, c.dbFirst);
 }
 int main() {
+    // vol-floor1: the Speaker's axis starts at the live floor (-60 the default, -36 the legacy A/B); the input stays at -36.
+    for (int32_t floor : {-36, -60})
     for (uint32_t channels : {1U, 2U}) for (uint32_t value : {0U, 25U, 50U, 60U, 100U}) {
         Dictionary *d = Dictionary::withCapacity(16);
-        CHECK((piano_audio_level_dictionary<Dictionary, Array>(d, value, number, channels)));
+        CHECK((piano_audio_level_dictionary<Dictionary, Array>(d, value, number, channels, floor)));
         number(d, "value", value, 32);
         // Round-trip a property list as IORegistry serialization does.
         CFDataRef bytes = CFPropertyListCreateData(nullptr, d->cf, kCFPropertyListXMLFormat_v1_0, 0, nullptr);
@@ -93,14 +95,15 @@ int main() {
         CHECK(raw32(dict, "left channel") == 1 && raw32(dict, "right channel") == int(channels));
         CHECK(!get(dict, "start db value") && !get(dict, "integer steps"));
         Curve c; CHECK(decode(dict, c));
-        CHECK(c.first == 0 && c.last == 100 && c.dbFirst == -36.0f && std::abs(c.dbLast) < 5e-6f && c.dbLast <= 0.0f);
+        CHECK(c.first == 0 && c.last == 100 && c.dbFirst == float(floor) && std::abs(c.dbLast) < 5e-6f && c.dbLast <= 0.0f);
         for (int raw = 0; raw <= 100; ++raw) {
             float s = scalar(c, raw), db = decibels(c, raw);
             CHECK(std::isfinite(s) && s >= 0 && s <= 1);
-            CHECK(std::isfinite(db) && db >= -36 && db <= 0);
+            CHECK(std::isfinite(db) && db >= floor && db <= 0);
             CHECK(std::abs(s - float(raw) / 100) < 1e-6f);
+            if (raw == 1) CHECK(std::abs(db - (floor + double(-floor) / 100)) < 1e-4);   // one step: |floor|/100 dB
         }
-        std::printf("level dictionary raw=%u scalar=%.2f dB=%.8g\n", value, scalar(c, value), decibels(c, value));
+        std::printf("level dictionary floor=%d raw=%u scalar=%.2f dB=%.8g\n", floor, value, scalar(c, value), decibels(c, value));
         // Historical map type must fail this exact decoder, even with valid
         // root-level origin/step numbers. An empty curve divides 0 by 0.
         put(d->cf, "range map", kCFBooleanTrue);

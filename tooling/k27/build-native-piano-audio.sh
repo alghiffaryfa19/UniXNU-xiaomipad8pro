@@ -16,7 +16,8 @@
 #   the DSP and amplifier models and both macOS devices' engines: the plans in order, one command at a time over both, speaker safety
 #   at every amplifier write and every buffer played, start at the first sound and down after silence, the clocks' drift, the master
 #   volume's ramp, every fault and plan failure, the Mic's capture plan with the VA macro's DMIC path), tests/control_host.c (the IOAudio2
-#   selector-2 scalar mappings), tests/va_host.c (the VA
+#   selector-2 scalar mappings), tests/volfloor_host.c (vol-floor1: the master volume's floor -36..-72, the pinned curve tables,
+#   the -9 dB-at-50% anchor, the A/B contract, the control and the MIPLAY pregain following the table), tests/va_host.c (the VA
 #   macro's DMIC path against a register model: values, order, waits), tests/tap_host.c (the microphone tap's ABI, AudioTap.h, shared
 #   with the "Mic (noise reduced)" plug-in: layout, wrap, lapped readers), tests/preset_host.c (the preset loader on an mtools FAT32
 #   image as build-esp.py makes the ESP, with a verdict-only fallback without mtools)
