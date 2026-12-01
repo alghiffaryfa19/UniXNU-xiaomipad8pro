@@ -84,3 +84,26 @@ For 120 presented, require both hardware scanout links within 1% of 120 Hz, the 
 Run a separate sustained 3D pass at a declared nonzero load, retaining all frame times, GPU completion counts, and the existing thermal guard and reset evidence. The appropriate load and 3D performance floor can be set after the first RAM qualification. Keep RAM and installed results distinct and repeat the desktop and 3D passes on the installed system for goal 12.
 
 The [installed Metal 3D sustain test](metal-sustain.md) provides the textured workload, ten-minute spec block, and frame-level grading.
+
+## Browser cadence (requestAnimationFrame page and the flip ring)
+
+`tooling/native/raf-cadence/` grades a browser's animation cadence without the probe's own scene. `rr.html` runs three phases (idle, a compositor CSS animation, a script-driven scroll) and posts every `requestAnimationFrame` interval; `grade_raf.py` grades them against the refresh rate; `grade_flip_ring.py` grades the panel side of the same windows from one dump of `machdep.piano_dpu_flip_ring`.
+
+```sh
+python3 tooling/native/raf-cadence/grade_raf.py result-rr2.json --hz 120
+python3 tooling/native/raf-cadence/grade_flip_ring.py ring.bin --raf result-rr2.json --dump-epoch "$(cat ring.epoch)"
+python3 -m unittest discover -s tooling/native/tests -p test_raf_cadence.py
+```
+
+Take the dump on the tablet right after the page title becomes `RRDONE` (the ring keeps 68 s at 120 Hz):
+
+```sh
+python3 -c 'import time; print(time.time())' > ring.epoch; sysctl -b machdep.piano_dpu_flip_ring > ring.bin
+```
+
+Reading the two reports:
+
+- A skipped refresh is an interval of two or more periods (1.5 periods and up after rounding to the grid). An interval that is late by less than half a period is callback jitter: the callback still ran once per refresh.
+- WebKit reports callback times in whole milliseconds, sampled when the rendering update starts. A steady 120 Hz train therefore reads 8 and 9 ms, and one whose callbacks start up to 2.5 ms late reads 7 to 11 ms with a 90th percentile of 10 ms. Chromium reports the display link's time base with sub-millisecond resolution. Compare the two browsers by `skipped_interval_share` and `callbacks_per_s`, never by the share of intervals above a fixed threshold. `legacy_share16` reproduces the first page version's "9.5 to 25 ms" bucket for old captures only; it is not a count of 16.7 ms frames.
+- A first-version summary (no intervals) is bounded from its percentiles and callback count and never passes.
+- The callback train says how often the page was asked to draw. What reached the panel is the flip ring: `single_period_share` is the share of consecutive new-surface latches one refresh apart, `two_period_share` the refreshes that showed the previous frame again. The ring counts every composed desktop frame, so with one animating window it is an upper bound for that window. A window the ring does not cover, or one with fewer than two latches, is invalid, not a result.

@@ -1,0 +1,37 @@
+<!doctype html><html><head><meta charset="utf-8"><title>rr2</title>
+<!-- SPDX-License-Identifier: MIT
+     requestAnimationFrame cadence page, version 2. It posts every callback interval; grade_raf.py does the statistics.
+     Version 1 bucketed intervals at 9.5 ms and called 9.5..25 ms "16.7 ms frames": with WebKit's 1 ms timestamps a
+     jittered 120 Hz callback train reads 8/9/10/11 ms and was reported as 15 % skipped refreshes. -->
+<style>#anim{width:100px;height:100px;background:#48f;animation:mv 1s linear infinite}@keyframes mv{from{transform:translateX(0)}to{transform:translateX(400px)}}</style>
+</head><body><h1>raf cadence v2</h1><div id="anim"></div><div id="st">running...</div>
+<script>
+"use strict";
+const PH = {idle:6000, css:7000, scroll:7000};
+const out = {version:2, ua:navigator.userAgent.slice(0,120), phases:{}};
+const anim = document.getElementById("anim");
+async function run(){
+  for(const ph of Object.keys(PH)){
+    const iv=[]; let last=performance.now(); const t0=last; const end=t0+PH[ph];
+    const wall0=Date.now();
+    document.title="RR "+ph;
+    anim.style.animationPlayState = ph==="css" ? "running" : "paused";
+    await new Promise(res=>{
+      function frame(now){
+        iv.push(Math.round((now-last)*1000)/1000); last=now;
+        if(ph==="scroll"){ window.scrollTo(0,(now-t0)*2%800); }
+        if(now>=end) res(); else requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    });
+    if(ph==="scroll"){ window.scrollTo(0,0); }
+    anim.style.animationPlayState="paused";
+    // The first interval is the wait for the first callback, not a frame interval.
+    out.phases[ph]={intervals:iv.slice(1), first:iv[0], wall:[wall0, Date.now()]};
+    document.getElementById("st").textContent=ph+" done: n="+iv.length;
+  }
+  document.title="RRDONE";
+  fetch("/result?n=rr2", {method:"POST", body:JSON.stringify(out)});
+}
+run();
+</script></body></html>
