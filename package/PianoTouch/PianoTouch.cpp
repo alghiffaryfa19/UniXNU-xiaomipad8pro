@@ -41,8 +41,8 @@
 //   piano-touch-scroll=PX    finger travel per wheel count (default 4; 1..64)
 //   piano-touch-scroll-res=N the scroll resolution the descriptor declares, counts per inch (default 45; 10..900)
 //   piano-touch-scroll-invert=1  scroll against macOS's natural direction setting (both axes)
-//   piano-touch-pinch=N      0 a pinch sends nothing (default); 1 Command + wheel; 2 Control + wheel (Accessibility Zoom); 1 and 2
-//                            add the keyboard modifiers to the descriptor (report IDs)
+//   piano-touch-pinch=N      0 a pinch sends nothing; 1 Command + wheel (default, the daily line); 2 Control + wheel
+//                            (Accessibility Zoom); 1 and 2 add the keyboard modifiers to the descriptor (report IDs)
 //   piano-touch-palm=N       a blob of N nodes or more is a palm (default 48; 0: no palm rejection by size)
 //   piano-touch-confirm=N    frames a new contact needs (default 2; 1..5); piano-touch-fast=P: a first peak of P counts at once
 //                            (default twice the threshold; 0: never)
@@ -82,8 +82,8 @@
 //   piano-touch-native=N     the panel as macOS's native touch screen (TouchScreenHid.h, TouchNative.h: a second HID device, a HID
 //                            multi-touch Touch Screen that IOHIDEventDriver takes and WindowServer turns into direct touches; private
 //                            host-checks 20261122-touch NATIVE-TOUCH.md): 1 every finger is a touch of it instead of the pointer
-//                            gestures; 2 published, the pointer gestures stay until root writes "on" to machdep.piano_touch_native
-//                            ("off" back; A/B on one boot). Default 0: nothing published, as before
+//                            gestures (default, the daily line); 2 published, the pointer gestures stay until root writes "on" to
+//                            machdep.piano_touch_native ("off" back; A/B on one boot); 0: nothing published, as before
 //   piano-touch-native-axes=0 its positions in the rotated desktop's axes (default 1: the panel's own; BackBoard applies the display's
 //                            rotation to a digitizer's positions itself, touch-native2's 90-degree taps; also "axes=panel|desktop" there)
 //   piano-touch-native-uuid=U the display UUID (8-4-4-4-12 hex) the touch screen's event service carries as "displayUUID"; default: the
@@ -219,7 +219,7 @@ void readArgs()
   gArgs.scrollPx = clampArg(bootArg("piano-touch-scroll", 4), 1, 64);
   gArgs.scrollRes = touchScrollResolution(bootArg("piano-touch-scroll-res", kTouchScrollResolution));
   gArgs.scrollInvert = bootArg("piano-touch-scroll-invert", 0);
-  gArgs.pinch = clampArg(bootArg("piano-touch-pinch", 0), 0, 2);
+  gArgs.pinch = clampArg(bootArg("piano-touch-pinch", 1), 0, 2);
   const uint32_t palm = bootArg("piano-touch-palm", 48);
   gArgs.palmNodes = palm ? clampArg(palm, 8, 2400) : 0;
   gArgs.confirm = clampArg(bootArg("piano-touch-confirm", 2), 1, 5);
@@ -239,7 +239,7 @@ void readArgs()
   gArgs.mtTrace = bootArg("piano-touch-mt-trace", 0);
   gArgs.inject = bootArg("piano-touch-inject", 0) ? 1 : 0;
   gArgs.injectMs = clampArg(bootArg("piano-touch-inject-ms", 8), 4, 50);
-  gArgs.native = clampArg(bootArg("piano-touch-native", 0), 0, 2);
+  gArgs.native = clampArg(bootArg("piano-touch-native", 1), 0, 2);
   gArgs.nativeAxes = bootArg("piano-touch-native-axes", 1) ? 1 : 0;
   // a string boot argument: the display UUID (checked before use: screenUuidValid)
   memset(gArgs.nativeUuid, 0, sizeof gArgs.nativeUuid);
