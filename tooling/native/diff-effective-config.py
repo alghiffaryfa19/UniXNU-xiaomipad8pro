@@ -7,7 +7,13 @@ line and a boot with the governed line (qualified arguments compiled into their 
 print the SAME effective values in every driver's "start:" / effective-config console line. Any difference
 is a token whose removal changed behavior: the governed default is wrong, or a presence rule bit the boot.
 
-  diff-effective-config.py OLD_CONSOLE NEW_CONSOLE [--include REGEX]... [--driver RE]...
+Args governance step 2 (2026-12-01, per-unit values): every moved value prints its effective value AND its
+source (source=adt|derived|arg|default) at start (NativeUfs's store/shared lines, NativeRamBlock's window
+line, PianoDwc3's log-source note, PianoA830's canary). The source may differ between the two boots by
+design (the installed line carries the token, the governed line derives it), so records compare with
+the source tag normalized to "source=*" (--raw keeps the texts as printed).
+
+  diff-effective-config.py OLD_CONSOLE NEW_CONSOLE [--include REGEX]... [--raw]
   diff-effective-config.py --self-test
 
 Extraction, per console:
@@ -36,6 +42,7 @@ OTHER_TAG_RE = re.compile(rf'\s(?P<tag>{TAG}): (?=\S)')
 # carries run-varying numbers: never a config line. The built-in --include rules cover the config lines
 # that live outside a start line.
 START_RE = re.compile(r'^start:')
+SOURCE_TAG = re.compile(r'source=\w+')   # args governance step 2: the value's source (adt/derived/arg/default)
 BUILTIN_INCLUDE = (('faststart:', re.compile(r'faststart: \S+')),       # PianoCamera: faststart: 1 (machdep...)
                    ('power-kick:', re.compile(r'piano-power-kick=\d+:')))  # PianoPower: piano-power-kick=1: ...
 
@@ -99,12 +106,15 @@ def include_records(lines, patterns, tags):
     return records
 
 
-def collect(path, patterns):
+def collect(path, patterns, raw=False):
     lines = read_lines(path)
     tags = driver_tags(lines)
     records = start_records(lines, tags) + include_records(lines, patterns, tags)
     if not records:
         raise SystemExit(f'{path}: no "start:" or --include records (wrong console?)')
+    if not raw:
+        # args governance step 2: the source tag may differ between the two boots by design; the values compare
+        records = [(tag, SOURCE_TAG.sub('source=*', text)) for tag, text in records]
     return records
 
 
@@ -156,6 +166,10 @@ def self_test():
     assert trim_partial('x 17 polls y 83436 bytes', tags) == 'x 17 polls y 83436 bytes'
     assert trim_partial('ambient PianoSe', tags) == 'ambient'
     assert trim_partial('ambient Sensor', tags) == 'ambient Sensor'   # not a tag prefix
+    # args governance step 2: source= normalization (the values compare, the sources may differ)
+    assert SOURCE_TAG.sub('source=*', 'store: store=macos_data source=derived') == 'store: store=macos_data source=*'
+    assert (SOURCE_TAG.sub('source=*', 'store window at LBA 90734586 (data-store-lba source=arg), store bound to it')
+            == 'store window at LBA 90734586 (data-store-lba source=*), store bound to it')
     print('diff-effective-config.py: self-test passed')
 
 
@@ -165,6 +179,7 @@ def main():
     p.add_argument('new_console', nargs='?')
     p.add_argument('--include', action='append', default=[], metavar='REGEX',
                    help='extra effective-config lines to compare (a regex; its groups joined, else the whole match)')
+    p.add_argument('--raw', action='store_true', help='compare the printed texts without normalizing source= tags')
     patterns_default = list(BUILTIN_INCLUDE)
     p.add_argument('--self-test', action='store_true')
     a = p.parse_args()
@@ -174,8 +189,8 @@ def main():
     if not a.old_console or not a.new_console:
         p.error('OLD_CONSOLE and NEW_CONSOLE, or --self-test')
     patterns = list(patterns_default) + [(r, re.compile(r)) for r in a.include]
-    old = collect(a.old_console, patterns)
-    new = collect(a.new_console, patterns)
+    old = collect(a.old_console, patterns, a.raw)
+    new = collect(a.new_console, patterns, a.raw)
     found = diff(old, new)
     if not found:
         print(f'identical: {len(old)} old / {len(new)} new records (start: + {len(patterns)} --include rules)')
