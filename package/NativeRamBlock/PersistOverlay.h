@@ -35,7 +35,8 @@
 // the window's absolute first LBA at bytes 88..95 of the extension) is resumed only by a kernel that opens it at that LBA and asks
 // for it (data-store-lba=N); a kernel asking for a binding keeps every valid store that is not bound to its LBA (Kept, as another
 // seed's), and makes its new stores bound. Without the request nothing changes: old stores, old kernels, byte for byte. A kernel
-// without the binding reads a bound store as an ordinary one of its seed (it ignores the flag).
+// without the argument can still resume a bound store at its recorded LBA
+// when the provider supplies the actual window start.
 namespace persist {
 constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kHeaderBytes = 64;
@@ -128,6 +129,7 @@ inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8
 // Resumed: a valid store (this seed's, or self-contained). Fresh: initialised now (blank, damaged, or replaced on request).
 // Blank: read-only open of a window that is not a valid store. Kept: another seed's store, left untouched (the caller runs volatile).
 enum class Open { Resumed, Fresh, Blank, Failed, Kept };
+enum class OpenPolicy { Normal, ResumeOnly };
 
 struct Overlay {
   uint64_t pages = 0, generation = 0, present = 0, flattened = 0;
@@ -149,18 +151,32 @@ struct Overlay {
   // (start over whatever the store holds: sheng-data-reset) or `replace` asks for it: 1 replaces any other seed's store, any other
   // nonzero value only the store whose seedTag it is (data-store-replace=0x<8 hex>).
   // `bindLba` (data-store-lba): this window's LBA; a valid store bound elsewhere or not bound is Kept (as header 3), a new store is
-  // bound to it. 0: no binding asked for, every store as before.
+  // bound to it. windowLba is the provider's actual start, even without a
+  // binding request. An existing binding takes precedence over reset/replace.
+  // Args governance 2026-12-01: with the token off the line the caller passes the DERIVED window (NativeRamBlock
+  // binds first = the window native_ufs_store_open computed); the ResumeOnly policy (pool-only) then keeps its
+  // exact-binding guarantee: a store whose header is not bound to exactly this window is refused, never applied.
+  // ResumeOnly requires the exact seed and binding, including for self-contained stores, and issues no writes.
   template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false,
-                                  uint32_t replace = 0, uint64_t bindLba = 0)
+                                  uint32_t replace = 0, uint64_t bindLba = 0, uint64_t windowLba = 0,
+                                  OpenPolicy policy = OpenPolicy::Normal)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
     flags = 0; flattened = 0; selfContained = sameSeed = replaced = boundElsewhere = false; generation = 0; boundLba = 0;
     memset (storeSeed, 0, sizeof storeSeed);
     uint64_t bb = bitmapBlocks (pages);
     uint8_t block[kBlock];
-    if (!pages || !ops.read (0, 1, block)) return Open::Failed;
+    const bool resumeOnly = policy == OpenPolicy::ResumeOnly;
+    if (!pages || (bindLba && windowLba && bindLba != windowLba) ||
+        (resumeOnly && (!bindLba || bindLba != windowLba || discard || replace)) ||
+        !ops.read (0, 1, block)) return Open::Failed;
     HeaderInfo info;
     header = parseHeader (block, &info);
+    const bool claimsBinding = windowLba && !memcmp (block + 64, "SHNGEXT1", 8) &&
+                               ((get32 (block + 72) & kBound) || get64 (block + 88));
+    // A recognizable binding or a damaged header at a requested LBA cannot
+    // be treated as a fresh window if its base header is unreadable.
+    if (header && (claimsBinding || (bindLba && header == 2))) return ro && !resumeOnly ? Open::Blank : Open::Failed;
     if (!header) {
       generation = info.generation;
       flags = info.flags;
@@ -169,14 +185,16 @@ struct Overlay {
       sameSeed = info.pages == pages && !memcmp (info.seed, seed, 32);
       header = checkHeader (block, pages, seed, nullptr);
       boundLba = info.boundLba;
-      if (bindLba && boundLba != bindLba) {   // another window's store (or one made without a binding): never used here
+      const bool damagedBinding = claimsBinding && !boundLba;
+      if ((bindLba && boundLba != bindLba) || (windowLba && boundLba && boundLba != windowLba) || damagedBinding) {
         boundElsewhere = true;
         header = 3;
       }
       selfContained = header == 0 && (flags & kSelfContained);
     }
+    if (resumeOnly && (header || !sameSeed)) return Open::Failed;
     const bool replaceIt = replace == 1 || (replace && replace == seedTag (storeSeed));
-    const bool startOver = !ro && header != 1 && header != 2 && (discard || (header == 3 && replaceIt));
+    const bool startOver = !ro && !boundElsewhere && header != 1 && header != 2 && (discard || (header == 3 && replaceIt));
     if (header == 0 && !startOver) {
       for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
       // Bits past the last page must be clear, or the loader would read blocks outside the window.

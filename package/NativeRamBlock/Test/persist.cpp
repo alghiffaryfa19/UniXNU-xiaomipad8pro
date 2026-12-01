@@ -88,5 +88,18 @@ int main() {
   { Medium t(windowBlocks(pages)); t.failSyncAt = 0; Overlay r; auto b2 = fresh();
     assert(r.open(t, pages, seedA, false, b2.data()) == Open::Failed); t.powerLoss();
     Overlay q; assert(q.open(t, pages, seedA, true, b2.data()) == Open::Blank && q.header == 1); }
-  puts("PASS: overlay header, bitmap, runs, write order, stale seed, reset, failed writes");
+  // Args governance 2026-12-01: the derived window binding (data-store-lba off the line). The caller binds
+  // first = the window native_ufs_store_open computed; pool-only's ResumeOnly then keeps its exact-binding
+  // guarantee: m's store was created unbound, so the derived ResumeOnly refuses it (never applied); a store
+  // bound to the window resumes; a store bound elsewhere does not; a fresh store binds to the derived window.
+  { constexpr uint64_t window = 37713919;   // pad2's store window
+    Overlay r; auto b2 = fresh();
+    assert(r.open(m, pages, seedA, true, b2.data(), false, 0, window, window, OpenPolicy::ResumeOnly) == Open::Failed);
+    Medium t(windowBlocks(pages)); Overlay nw; auto b4 = fresh();
+    assert(nw.open(t, pages, seedA, false, b4.data(), false, 0, window, window) == Open::Fresh && nw.boundLba == window);
+    Overlay rr; auto b5 = fresh();
+    assert(rr.open(t, pages, seedA, true, b5.data(), false, 0, window, window, OpenPolicy::ResumeOnly) == Open::Resumed);
+    Medium t2 = t; Overlay re; auto b6 = fresh();
+    assert(re.open(t2, pages, seedA, true, b6.data(), false, 0, window + 1, window + 1, OpenPolicy::ResumeOnly) == Open::Failed); }
+  puts("PASS: overlay header, bitmap, runs, write order, stale seed, reset, failed writes, derived binding");
 }
