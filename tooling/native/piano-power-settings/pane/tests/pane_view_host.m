@@ -30,6 +30,7 @@ static void setReply(int ok, const char *a, const char *b, const char *c, const 
   snprintf(gReply.value[1], sizeof gReply.value[1], "%s", b);
   snprintf(gReply.value[2], sizeof gReply.value[2], "%s", c);
   snprintf(gReply.value[3], sizeof gReply.value[3], "%s", ok ? "on" : "");
+  snprintf(gReply.value[4], sizeof gReply.value[4], "%s", ok ? "off" : "");
   snprintf(gReply.error, sizeof gReply.error, "%s", error);
 }
 
@@ -42,8 +43,8 @@ int main(void)
     c.synchronous = YES;
     c.transport = ^int(NSString *op, NSString *key, NSString *value, struct ps_client_result *r) { return transport(op, key, value, r); };
     NSView *view = [c buildView];
-    CHECK(view != nil && c.radios.count == 4 && c.radios[0].count == 2 && c.statusField != nil && c.lockScreenButton != nil);
-    for (int g = 0; g < 4; ++g)
+    CHECK(view != nil && c.radios.count == 5 && c.radios[0].count == 2 && c.statusField != nil && c.lockScreenButton != nil);
+    for (int g = 0; g < 5; ++g)
       for (int o = 0; o < 2; ++o) {
         CHECK(!c.radios[g][o].enabled);   // nothing can be clicked before the daemon answered
         CHECK([c.radios[g][o].title isEqualToString:@(pane_groups[g].opt[o].title)]);
@@ -58,7 +59,8 @@ int main(void)
     CHECK(on(c, 1, 0) && !on(c, 1, 1));    // power: display off (its first radio)
     CHECK(on(c, 2, 0) && !on(c, 2, 1));    // key: display off (its first radio)
     CHECK(on(c, 3, 0) && !on(c, 3, 1));    // brightness: automatic (its first radio)
-    for (int g = 0; g < 4; ++g) for (int o = 0; o < 2; ++o) CHECK(c.radios[g][o].enabled);
+    CHECK(!on(c, 4, 0) && on(c, 4, 1));    // charge limit: off (its second radio, every install's default)
+    for (int g = 0; g < 5; ++g) for (int o = 0; o < 2; ++o) CHECK(c.radios[g][o].enabled);
     CHECK([c.statusField.stringValue hasPrefix:@"Applied"]);
     // a click: a set request with the key and the value of that radio, and the radios follow the reply
     setReply(1, "displayOff", "displayOff", "displayOff", "");
@@ -76,6 +78,12 @@ int main(void)
     gReply.backlight = 0;
     [c.radios[3][1] performClick:nil];
     CHECK([gKey isEqualToString:@"AutomaticBrightness"] && [gValue isEqualToString:@"off"] && on(c, 3, 1) && !on(c, 3, 0));
+    setReply(1, "displayOff", "sleep", "sleep", "");
+    snprintf(gReply.value[4], sizeof gReply.value[4], "%s", "on");
+    [c.radios[4][0] performClick:nil];   // the charge limit on: 80 % hold, bypass
+    CHECK([gKey isEqualToString:@"ChargeLimit"] && [gValue isEqualToString:@"on"] && on(c, 4, 0) && !on(c, 4, 1));
+    snprintf(gReply.value[3], sizeof gReply.value[3], "%s", "off");   // the brightness back where the next checks left it
+    gReply.backlight = 0;
     CHECK([c.statusField.stringValue hasPrefix:@"Applied"]);
     gReply.backlight = -1;   // a boot without automatic brightness: off is saved, the status says it cannot apply
     [c refresh];
@@ -85,7 +93,7 @@ int main(void)
     [c.radios[0][0] performClick:nil];
     CHECK([gKey isEqualToString:@"LidCloseOnBattery"] && [gValue isEqualToString:@"sleep"]);
     CHECK([c.statusField.stringValue containsString:@"not allowed"] && [c.statusField.stringValue hasPrefix:@"Cannot change"]);
-    for (int g = 0; g < 4; ++g) for (int o = 0; o < 2; ++o) CHECK(!c.radios[g][o].enabled && !on(c, g, o));
+    for (int g = 0; g < 5; ++g) for (int o = 0; o < 2; ++o) CHECK(!c.radios[g][o].enabled && !on(c, g, o));
     // the daemon is gone
     setReply(0, "", "", "", "the piano-power-settings daemon is not running");
     [c refresh];
@@ -93,7 +101,7 @@ int main(void)
     // it comes back
     setReply(1, "sleep", "sleep", "displayOff", "");
     [c refresh];
-    CHECK(on(c, 0, 0) && on(c, 1, 1) && on(c, 2, 0) && on(c, 3, 0) && c.radios[0][0].enabled && c.radios[3][1].enabled);
+    CHECK(on(c, 0, 0) && on(c, 1, 1) && on(c, 2, 0) && on(c, 3, 0) && on(c, 4, 1) && c.radios[0][0].enabled && c.radios[3][1].enabled);
     // the kernel without the choices: saved, said so
     setReply(1, "sleep", "sleep", "displayOff", "");
     gReply.kernel = 0;

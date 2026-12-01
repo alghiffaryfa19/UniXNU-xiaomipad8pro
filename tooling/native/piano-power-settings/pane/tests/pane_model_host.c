@@ -9,8 +9,8 @@ static int failures, checks;
 
 int main(void)
 {
-  // the groups are the four keys, once each, in the design's order
-  CHECK(PS_NKEYS == 4);
+  // the groups are the five keys, once each, in the design's order
+  CHECK(PS_NKEYS == 5);
   for (int g = 0; g < PS_NKEYS; ++g) {
     CHECK(pane_groups[g].key == g && *pane_groups[g].heading && *pane_groups[g].note);
     CHECK(ps_key_index(ps_key_names[pane_groups[g].key]) == pane_groups[g].key);
@@ -34,13 +34,19 @@ int main(void)
   CHECK(strstr(pane_groups[PS_AUTO_BRIGHTNESS].heading, "Brightness") && !strcmp(pane_groups[PS_AUTO_BRIGHTNESS].opt[0].value, "on") &&
         !strcmp(pane_groups[PS_AUTO_BRIGHTNESS].opt[1].value, "off") && strstr(pane_groups[PS_AUTO_BRIGHTNESS].opt[0].title, "automatically"));
   CHECK(pane_option_for(PS_AUTO_BRIGHTNESS, "sleep") < 0 && pane_option_for(PS_POWER_KEY, "on") < 0);
+  // charge limit: the bilingual group the brief names, on first (the 80 % hold), off the default of every install
+  CHECK(strstr(pane_groups[PS_CHARGE_LIMIT].heading, "充电上限") && strstr(pane_groups[PS_CHARGE_LIMIT].heading, "Charge limit"));
+  CHECK(!strcmp(pane_groups[PS_CHARGE_LIMIT].opt[0].value, "on") && !strcmp(pane_groups[PS_CHARGE_LIMIT].opt[1].value, "off"));
+  CHECK(strstr(pane_groups[PS_CHARGE_LIMIT].opt[0].title, "80%") && strstr(pane_groups[PS_CHARGE_LIMIT].opt[0].title, "旁路"));
+  CHECK(strstr(pane_groups[PS_CHARGE_LIMIT].opt[1].title, "100%"));
+  CHECK(strstr(pane_groups[PS_CHARGE_LIMIT].note, "75") || strstr(pane_groups[PS_CHARGE_LIMIT].note, "100 %"));
   // out-of-range and unknown values
   CHECK(pane_option_for(-1, "sleep") < 0 && pane_option_for(PS_NKEYS, "sleep") < 0 && pane_option_for(0, NULL) < 0 && pane_option_for(0, "hibernate") < 0);
   CHECK(pane_value_for(-1, 0) == NULL && pane_value_for(0, 2) == NULL && pane_value_for(0, -1) == NULL && pane_value_for(PS_NKEYS, 0) == NULL);
   // replies
   struct ps_client_result r;
   int sel[PS_NKEYS];
-  for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) for (int d = 0; d < 2; ++d) {
+  for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) for (int d = 0; d < 2; ++d) for (int e = 0; e < 2; ++e) {
     memset(&r, 0, sizeof r);
     r.ok = 1;
     r.kernel = 1;
@@ -48,8 +54,10 @@ int main(void)
     snprintf(r.value[PS_LID_POWER], sizeof r.value[0], "%s", ps_value_names[b]);
     snprintf(r.value[PS_POWER_KEY], sizeof r.value[0], "%s", ps_value_names[c]);
     snprintf(r.value[PS_AUTO_BRIGHTNESS], sizeof r.value[0], "%s", ps_value_name(PS_AUTO_BRIGHTNESS, d));
+    snprintf(r.value[PS_CHARGE_LIMIT], sizeof r.value[0], "%s", ps_value_name(PS_CHARGE_LIMIT, e));
     pane_selection(&r, sel);
     CHECK(sel[PS_AUTO_BRIGHTNESS] == d && !strcmp(pane_value_for(PS_AUTO_BRIGHTNESS, d), ps_auto_names[d]));
+    CHECK(sel[PS_CHARGE_LIMIT] == e && !strcmp(pane_value_for(PS_CHARGE_LIMIT, e), ps_charge_names[e]));
     CHECK(!strcmp(pane_value_for(PS_LID_BATTERY, sel[PS_LID_BATTERY]), ps_value_names[a]) &&
           !strcmp(pane_value_for(PS_LID_POWER, sel[PS_LID_POWER]), ps_value_names[b]) &&
           !strcmp(pane_value_for(PS_POWER_KEY, sel[PS_POWER_KEY]), ps_value_names[c]));
@@ -58,13 +66,13 @@ int main(void)
   r.ok = 1;
   snprintf(r.value[0], sizeof r.value[0], "hibernate");   // a value from a newer daemon: nothing selected, no crash
   pane_selection(&r, sel);
-  CHECK(sel[0] == -1 && sel[1] == -1 && sel[2] == -1 && sel[3] == -1);
+  CHECK(sel[0] == -1 && sel[1] == -1 && sel[2] == -1 && sel[3] == -1 && sel[4] == -1);
   // an error reply: nothing selected whatever it carries; the status line names the reason
   memset(&r, 0, sizeof r);
   snprintf(r.error, sizeof r.error, "the piano-power-settings daemon is not running");
   snprintf(r.value[0], sizeof r.value[0], "sleep");
   pane_selection(&r, sel);
-  CHECK(sel[0] == -1 && sel[1] == -1 && sel[2] == -1);
+  CHECK(sel[0] == -1 && sel[1] == -1 && sel[2] == -1 && sel[3] == -1 && sel[4] == -1);
   char text[400];
   pane_status(&r, text, sizeof text);
   CHECK(strstr(text, "Cannot change") && strstr(text, "daemon is not running"));

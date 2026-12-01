@@ -14,6 +14,10 @@
 #   5. automatic brightness (a PianoBacklight stand-in file for piano-backlight-auto-requested): "on" against requested 1 writes nothing;
 #      "off" is written at once, again after a "boot" (the driver back at 1), waits and retries while the driver has no automatic mode,
 #      "on" again restores it; --check and the service show it.
+#   6. the charge limit (a PianoPower stand-in file for the PianoCharge state "enabled stop resume revision"): off (the default) writes
+#      nothing, even against a boot default with other thresholds; "on" sends the 6-key transaction once (the revision read, the stub
+#      stores revision+1 as applied), waits while PianoPower is absent, is brought back by the retry and by a new daemon (a boot);
+#      "off" sends enabled=0 once; a diverged kext is a --check MISMATCH.
 set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d /tmp/pps-host-XXXXXX)
@@ -43,6 +47,7 @@ for s in machdep.piano_policy_lid_sleep_batt machdep.piano_policy_lid_sleep_ac m
          machdep.piano_policy_display_sleep_served piano-policy-display-sleep-requests /usr/bin/pmset com.unixnu.piano.power-settings \
          /Library/Preferences/com.unixnu.piano.plist com.apple.screensaver askForPassword askForPasswordDelay /usr/bin/defaults \
          /bin/launchctl /usr/bin/sudo PianoBacklight piano-backlight-auto piano-backlight-auto-requested AutomaticBrightness \
+         ChargeLimit PianoPower PianoCharge ChargeLimitEnabled ChargeConfigRevision ChargeTestInhibitSeconds HealthEnabled ConfigRevision \
          machdep.piano_bootflag piano-bootflag-write=1 bootflag-set "reserved for the Windows tile (once-/default-Windows), not offered yet"; do
   strings "$out/piano-power-settings" | grep -qxF "$s" || fail "the installed build lacks $s"
 done
@@ -491,5 +496,66 @@ res=$(client bootflag-set 1 || true); printf '%s\n' "$res" | grep -qxF 'ok=0' &&
 [ "$(bval)" = 0 ] || fail 'a refused boot-flag write changed the byte'
 stop_daemon "$L9"
 echo '  ok    a peer that is neither root nor admin: the boot-flag read and write both refused, the byte untouched'
+
+# the charge limit -------------------------------------------------------------------------------------------------------------------
+echo '7. the charge limit (ChargeLimit on|off -> PianoPower'"'"'s 6-key setProperties transaction, only where the published state differs)'
+CH=$out/charge; CHC=$CH.calls
+chcalls() { if [ -f "$CHC" ]; then wc -l < "$CHC" | tr -d ' '; else echo 0; fi; }
+rm -f "$CH" "$CHC" "$PL"; : > "$LOG"
+EXTRA_ENV="<key>PIANO_PS_CHARGE_FILE</key><string>$CH</string>"
+L10=com.unixnu.test.pps10.$$
+start_daemon "$L10" "$SERVICE.cl" 80 "$out/pmset"
+SERVICE=$SERVICE.cl
+wait_for 'the charge-limit daemon answers' client get
+sleep 0.5
+[ "$(chcalls)" = 0 ] && ! [ -e "$CH" ] || fail 'the default (off) without PianoPower wrote a transaction'
+printf '%s\n' "$(client get)" | grep -qxF 'ChargeLimit=off' || fail 'get: ChargeLimit is not off'
+PIANO_PS_CHARGE_FILE=$CH cli --check > "$out/check8" || { cat "$out/check8"; fail '--check: off without PianoPower must be consistent'; }
+grep -qxF 'chargelimit.PianoCharge=absent wants off' "$out/check8" || { cat "$out/check8"; fail '--check: no chargelimit line'; }
+echo '  ok    the default off without PianoPower: nothing written, no retry, --check consistent'
+client set ChargeLimit on > "$out/set10" || { cat "$out/set10"; fail 'set ChargeLimit on'; }
+grep -qxF 'ChargeLimit=on' "$out/set10" || fail 'set: the reply does not show on'
+wait_for 'on without PianoPower: logged, waits' logged 'ChargeLimit = on, but PianoPower has no PianoCharge state yet'
+n=$(chcalls)
+printf '0 80 75 3\n' > "$CH"   # PianoPower appears (the kext's boot default: limit off, rev 3)
+wait_for 'PianoPower appears: the retry sends the transaction once (rev 3, the stub stores revision+1)' \
+  bash -c "[ \"\$(cat $CH)\" = '1 80 75 4' ]"
+[ "$(chcalls)" = $((n + 1)) ] && grep -qxF 'enabled=1 stop=80 resume=75 mode=0 inhibit=0 rev=3' "$CHC" || { cat "$CHC"; fail 'the on transaction'; }
+[ "$(/usr/libexec/PlistBuddy -c 'Print :ChargeLimit' "$PL")" = on ] || fail 'on: the plist value'
+logged 'retry: ChargeLimit = on: PianoCharge enabled 0 -> 1 (stop 80, resume 75, rev 3)' || fail 'no change line for on'
+sleep 0.6
+[ "$(chcalls)" = $((n + 1)) ] || fail 'the retry kept writing after PianoPower agreed'
+client set LidCloseOnBattery displayOff > /dev/null || fail 'set another key'
+sleep 0.5
+[ "$(chcalls)" = $((n + 1)) ] || fail 'another setting re-sent the charge transaction although PianoPower agreed'
+echo '  ok    on: one transaction (enabled=1 stop=80 resume=75 mode=0 inhibit=0), idempotent afterwards'
+client set ChargeLimit off > /dev/null || fail 'set ChargeLimit off'
+wait_for 'off: the enabled=0 transaction once' bash -c "[ \"\$(cat $CH)\" = '0 80 75 5' ]"
+[ "$(chcalls)" = $((n + 2)) ] && grep -qxF 'enabled=0 stop=80 resume=75 mode=0 inhibit=0 rev=4' "$CHC" || { cat "$CHC"; fail 'the off transaction'; }
+echo '  ok    off: enabled=0 with the same full configuration (the thresholds stay usable), revision bumped'
+# a kext boot default with other thresholds still matches off: no transaction for it
+printf '0 55 50 6\n' > "$CH"; n=$(chcalls); sleep 0.6
+[ "$(chcalls)" = "$n" ] || fail 'a boot default with other thresholds cost a transaction for off'
+PIANO_PS_CHARGE_FILE=$CH cli --check > "$out/check9" || { cat "$out/check9"; fail '--check: off against a foreign boot default'; }
+grep -qxF 'chargelimit.PianoCharge=enabled=0 stop=55 resume=50 rev=6 wants off' "$out/check9" || { cat "$out/check9"; fail '--check: the chargelimit state line'; }
+echo '  ok    off matches enabled=0 whatever the thresholds are (a boot default never costs a transaction)'
+# the kext loses the limit (a PianoPower reload or reboot) while the choice is on: --check says MISMATCH, a new daemon re-applies
+client set ChargeLimit on > /dev/null || fail 'set on again'
+printf '0 80 75 9\n' > "$CH"   # the kext back at its boot default, rev 9
+if PIANO_PS_CHARGE_FILE=$CH cli --check > "$out/check10"; then fail '--check passed with the kext off and the choice on'; fi
+grep -qxF 'chargelimit.PianoCharge=enabled=0 stop=80 resume=75 rev=9 wants on MISMATCH' "$out/check10" || { cat "$out/check10"; fail '--check: no charge MISMATCH'; }
+stop_daemon "$L10"
+wait_for 'the L10 daemon is gone' bash -c "! launchctl print gui/$UID_/$L10 > /dev/null 2>&1 && ! launchctl print user/$UID_/$L10 > /dev/null 2>&1"
+: > "$LOG"; n=$(chcalls)
+L11=com.unixnu.test.pps11.$$
+start_daemon "$L11" "$SERVICE.cl2" 80 "$out/pmset"
+SERVICE=$SERVICE.cl2
+wait_for 'a new daemon (a boot): the start apply sends the transaction against rev 9' bash -c "[ \"\$(cat $CH)\" = '1 80 75 10' ]"
+[ "$(chcalls)" = $((n + 1)) ] && grep -qxF 'enabled=1 stop=80 resume=75 mode=0 inhibit=0 rev=9' "$CHC" || { cat "$CHC"; fail 'the boot transaction'; }
+logged 'start: ChargeLimit = on: PianoCharge enabled 0 -> 1 (stop 80, resume 75, rev 9)' || fail 'no start line'
+sleep 0.6
+[ "$(chcalls)" = $((n + 1)) ] || fail 'the new daemon kept writing after PianoPower agreed'
+echo '  ok    a boot with the kext back at its default: the choice is applied once at start, then quiet'
+stop_daemon "$L11"
 
 echo 'run-power-settings-host: ok'

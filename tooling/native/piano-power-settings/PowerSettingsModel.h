@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // piano-power-settings' portable part: the three policy settings (cover close on battery, cover close on power, power key short
-// press) and automatic brightness, their plist keys and values, the sysctls PianoPolicy takes the first three through, the rule for
-// PianoBacklight's automatic mode, and the request rules of the daemon's Mach service. Pure C11
+// press), automatic brightness, and the charge limit, their plist keys and values, the sysctls PianoPolicy takes the first three
+// through, the rule for PianoBacklight's automatic mode, PianoPower's charge-limit transaction, and the request rules of the daemon's
+// Mach service. Pure C11
 // without CoreFoundation, XPC or IOKit, so tests/power_settings_model_host.c checks every rule on the host; the daemon
 // (piano-power-settings.c) and the settings pane (pane/) include it.
 //
@@ -22,19 +23,23 @@
 #define PS_ADMIN_GID 80   // the admin group
 
 // The first PS_NPOLICY keys are PianoPolicy's (a sysctl each, values sleep | displayOff); PS_AUTO_BRIGHTNESS is PianoBacklight's
-// automatic mode (values on | off, applied to its piano-backlight-auto property, see ps_backlight_decide).
-enum ps_key { PS_LID_BATTERY, PS_LID_POWER, PS_POWER_KEY, PS_AUTO_BRIGHTNESS, PS_NKEYS };
+// automatic mode (values on | off, applied to its piano-backlight-auto property, see ps_backlight_decide); PS_CHARGE_LIMIT is
+// PianoPower's charge limit (values on | off, applied through its 6-key setProperties transaction, see ps_charge_decide).
+enum ps_key { PS_LID_BATTERY, PS_LID_POWER, PS_POWER_KEY, PS_AUTO_BRIGHTNESS, PS_CHARGE_LIMIT, PS_NKEYS };
 #define PS_NPOLICY 3
 enum ps_value { PS_SLEEP = 0, PS_DISPLAY_OFF = 1, PS_NVALUES };
 enum ps_auto_value { PS_AUTO_ON = 0, PS_AUTO_OFF = 1 };   // the two values of PS_AUTO_BRIGHTNESS
+enum ps_charge_value { PS_CHG_ON = 0, PS_CHG_OFF = 1 };   // the two values of PS_CHARGE_LIMIT
 
 struct ps_settings {
-  int v[PS_NKEYS];   // PS_SLEEP or PS_DISPLAY_OFF; PS_AUTO_ON or PS_AUTO_OFF for PS_AUTO_BRIGHTNESS
+  int v[PS_NKEYS];   // PS_SLEEP or PS_DISPLAY_OFF; PS_AUTO_ON or PS_AUTO_OFF; PS_CHG_ON or PS_CHG_OFF
 };
 
-static const char *const ps_key_names[PS_NKEYS] = {"LidCloseOnBattery", "LidCloseOnPower", "PowerKeyShortPress", "AutomaticBrightness"};
+static const char *const ps_key_names[PS_NKEYS] = {"LidCloseOnBattery", "LidCloseOnPower", "PowerKeyShortPress", "AutomaticBrightness",
+                                                   "ChargeLimit"};
 static const char *const ps_value_names[PS_NVALUES] = {"sleep", "displayOff"};
 static const char *const ps_auto_names[2] = {"on", "off"};
+static const char *const ps_charge_names[2] = {"on", "off"};   // PS_CHARGE_LIMIT: the same words as the brightness
 // The sysctl behind each policy key, and what a value writes there (PianoPolicy.cpp): the battery and power sysctls say "sleeps" (1),
 // the key's says "display off" (1).
 static const char *const ps_sysctl_names[PS_NPOLICY] = {"machdep.piano_policy_lid_sleep_batt", "machdep.piano_policy_lid_sleep_ac",
@@ -49,7 +54,8 @@ static const char *const ps_sysctl_names[PS_NPOLICY] = {"machdep.piano_policy_li
 
 static inline struct ps_settings ps_defaults(void)
 {
-  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_DISPLAY_OFF, PS_AUTO_ON}};
+  // ChargeLimit defaults off: a missing key (every install before it existed) charges to 100 %, exactly the behaviour before.
+  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_DISPLAY_OFF, PS_AUTO_ON, PS_CHG_OFF}};
   return s;
 }
 
@@ -67,20 +73,22 @@ static inline int ps_value_parse(const char *name)
     if (!strcmp(name, ps_value_names[i])) return i;
   return -1;
 }
-// A value of KEY by name (sleep | displayOff for the policy keys, on | off for AutomaticBrightness), or -1.
+// A value of KEY by name (sleep | displayOff for the policy keys, on | off for AutomaticBrightness and ChargeLimit), or -1.
 static inline int ps_value_parse_for(int key, const char *name)
 {
   if (key < 0 || key >= PS_NKEYS || !name) return -1;
   if (key < PS_NPOLICY) return ps_value_parse(name);
+  const char *const *names = key == PS_CHARGE_LIMIT ? ps_charge_names : ps_auto_names;
   for (int i = 0; i < 2; ++i)
-    if (!strcmp(name, ps_auto_names[i])) return i;
+    if (!strcmp(name, names[i])) return i;
   return -1;
 }
 // The name of VALUE of KEY ("?" when out of range).
 static inline const char *ps_value_name(int key, int value)
 {
   if (key < 0 || key >= PS_NKEYS || value < 0 || value > 1) return "?";
-  return key < PS_NPOLICY ? ps_value_names[value] : ps_auto_names[value];
+  const char *const *names = key < PS_NPOLICY ? ps_value_names : key == PS_CHARGE_LIMIT ? ps_charge_names : ps_auto_names;
+  return names[value];
 }
 
 static inline int ps_sysctl_value(const struct ps_settings *s, int key)
@@ -128,6 +136,50 @@ static inline int ps_lock_parse(const char *text)
 
 // Whether a request may be served: root, or a member of admin.
 static inline int ps_peer_allowed(uid_t euid, int is_admin) { return euid == 0 || is_admin; }
+
+// ----------------------------------------------------------------------------------------------------------------- the charge limit
+// ChargeLimit (analysis 20261201-charge-limit): macOS 27.3's Battery Charge Limit, the policy; the mechanism is PianoPower's own
+// (ChargePolicy.c's hold writes 0x2003 = 0 while the input limit and the contract stay in force - the adapter powers the system,
+// the battery rests). on = the 80 % hold with bypass (stop 80, resume 75); off = charge to 100 %, every install's behaviour today.
+// The daemon issues PianoPower's ONE versioned 6-key setProperties transaction (PianoPower.cpp: ChargeLimitEnabled, ChargeLimitStop,
+// ChargeLimitResume, ChargeMode, ChargeTestInhibitSeconds, ChargeConfigRevision; the kext validates, applies on its worker and bumps
+// the revision itself, so the transaction carries the revision read just before). ChargeMode 0 (the 5 V contract) and an inhibit of
+// 0 seconds: the limit changes nothing else.
+#define PS_CHARGE_CLASS "PianoPower"
+#define PS_CHARGE_DICT "PianoCharge"          // the PianoPower registry dictionary that publishes the state
+#define PS_CHARGE_STOP 80u
+#define PS_CHARGE_RESUME 75u
+#define PS_CHARGE_MODE 0u
+#define PS_CHARGE_INHIBIT 0u
+
+// What PianoPower holds now (its PianoCharge dictionary's HealthEnabled, HealthStop, HealthResume, ConfigRevision; -1 = unknown:
+// no PianoPower, or a dictionary without the numbers).
+struct ps_charge_state { int enabled, stop, resume, revision; };
+
+// What is still to do for the ChargeLimit choice against the published state. off matches enabled == 0 whatever the thresholds are
+// (the kext keeps 80/75 with the limit off, and a boot default must not cost a transaction); on matches the exact hold.
+enum ps_charge_action { PS_CHG_NONE, PS_CHG_TX_ON, PS_CHG_TX_OFF, PS_CHG_UNAVAILABLE };
+static inline enum ps_charge_action ps_charge_decide(int value, const struct ps_charge_state *cur)
+{
+  if (cur->enabled < 0) return value == PS_CHG_OFF ? PS_CHG_NONE : PS_CHG_UNAVAILABLE;
+  if (value == PS_CHG_OFF) return cur->enabled != 0 ? PS_CHG_TX_OFF : PS_CHG_NONE;
+  return cur->enabled == 1 && cur->stop == (int)PS_CHARGE_STOP && cur->resume == (int)PS_CHARGE_RESUME ? PS_CHG_NONE : PS_CHG_TX_ON;
+}
+
+// The transaction's six values: the choice, the hold, and the revision read before it (the kext expects the current one and
+// increments on apply; a caller with an unknown revision waits for the next read).
+struct ps_charge_tx { uint32_t enabled, stop, resume, mode, inhibit, revision; };
+static inline int ps_charge_tx_build(int on, unsigned revision, struct ps_charge_tx *t)
+{
+  if (revision > 0xfffffffeu) return -1;
+  t->enabled = on ? 1u : 0u;
+  t->stop = PS_CHARGE_STOP;
+  t->resume = PS_CHARGE_RESUME;
+  t->mode = PS_CHARGE_MODE;
+  t->inhibit = PS_CHARGE_INHIBIT;
+  t->revision = revision;
+  return 0;
+}
 
 // ---------------------------------------------------------------------------------- the OS switch's boot flag (T-16 / impl-os-switch)
 // firmware/selector/bootflag.h (a READ-ONLY spec) stores one PMIC SDAM byte that picks the next or the default OS among macOS, Android
@@ -264,7 +316,7 @@ static inline const char *ps_status_text(enum ps_request_status s)
     case PS_REQ_OK: return "";
     case PS_REQ_BAD_OP: return "unknown operation (get or set)";
     case PS_REQ_BAD_KEY: return "unknown setting";
-    case PS_REQ_BAD_VALUE: return "unknown value (sleep or displayOff; on or off for AutomaticBrightness)";
+    case PS_REQ_BAD_VALUE: return "unknown value (sleep or displayOff; on or off for AutomaticBrightness and ChargeLimit)";
     case PS_REQ_DENIED: return "not allowed (administrator or root only)";
   }
   return "?";
@@ -278,6 +330,7 @@ static inline const char *ps_describe(int key, int value)
     case PS_LID_POWER: return value == PS_SLEEP ? "closing the cover on the charger sleeps the tablet (charging pauses)" : "closing the cover on the charger turns the display off and locks (charging goes on)";
     case PS_POWER_KEY: return value == PS_SLEEP ? "a short press of the power button sleeps the tablet" : "a short press of the power button turns the display off and locks";
     case PS_AUTO_BRIGHTNESS: return value == PS_AUTO_ON ? "the light sensor adjusts the brightness (the keys and the slider trim it)" : "the brightness stays where the keys and the slider put it";
+    case PS_CHARGE_LIMIT: return value == PS_CHG_ON ? "charging stops at 80 % and the adapter powers the system directly (charging resumes at 75 %)" : "the battery charges to 100 % (the default)";
   }
   return "";
 }

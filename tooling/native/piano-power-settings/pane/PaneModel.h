@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// The settings pane's portable part: the four radio groups (their texts, in display order, and the daemon values they stand for), the
+// The settings pane's portable part: the five radio groups (their texts, in display order, and the daemon values they stand for), the
 // mapping from the daemon's values to the selected radio, and the status text. Plain C so tests/pane_model_host.c checks it without AppKit.
 #ifndef PIANO_PANE_MODEL_H
 #define PIANO_PANE_MODEL_H
@@ -36,6 +36,12 @@ static const struct pane_group pane_groups[PS_NKEYS] = {
      {{"Adjust automatically with the light sensor", "on"}, {"Manual (the brightness keys and the slider only)", "off"}},
      "In automatic mode the brightness keys and the slider make it brighter or darker than the light sensor's level. Displays "
      "settings cannot offer macOS's own switch on this tablet."},
+    {PS_CHARGE_LIMIT,
+     "充电上限 · Charge limit",
+     {{"开启：80% 充电上限 / 旁路供电 (On: stop at 80 %, the adapter powers the system)", "on"},
+      {"关闭：充电到 100% (Off: charge to 100 %)", "off"}},
+     "对齐 macOS 的电池充电上限：开启后充电到 80 % 暂停，由充电器直接供电（75 % 恢复充电）。Off is every install's default: the "
+     "battery charges to 100 % as before."},
 };
 
 // The option of GROUP that stands for the daemon's VALUE, or -1.

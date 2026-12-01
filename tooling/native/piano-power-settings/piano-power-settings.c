@@ -9,6 +9,12 @@
 //                                                                            only when piano-backlight-auto-requested differs (so "on",
 //                                                                            the driver's own default, writes nothing); "off" is brought
 //                                                                            back after every boot (the driver keeps it for the boot)
+//   charge limit             on | off                ChargeLimit          -> PianoPower's 6-key setProperties transaction (enabled,
+//                                                                            stop 80, resume 75, mode 0, inhibit 0, the revision read
+//                                                                            before), issued only when the published PianoCharge state
+//                                                                            differs: on = the 80 % hold, the adapter powering the
+//                                                                            system (resume at 75); off = charge to 100 % (the default;
+//                                                                            a boot default never costs a transaction)
 // A root LaunchDaemon (com.unixnu.piano-power-settings: RunAtLoad, KeepAlive; Mach service com.unixnu.piano.power-settings):
 //   1. reads /Library/Preferences/com.unixnu.piano.plist at start and whenever it changes (a vnode watch; a slow retry while the file or
 //      the kernel's sysctls are absent, or PianoBacklight while the brightness choice is off), and writes the three sysctls PianoPolicy
@@ -70,6 +76,8 @@ static const char *gDefaultsStub;       // host tests: a stand-in for "defaults 
 static const char *gConsoleUidFile;     // host tests: the console user's uid in a file (0 = nobody)
 static const char *gBacklightFile;      // host tests: PianoBacklight's piano-backlight-auto-requested in a file (absent = no driver)
 static int gBacklightPending;           // the brightness choice is off and PianoBacklight (with automatic mode) is not there yet
+static const char *gChargeFile;         // host tests: PianoPower's PianoCharge state in a file (absent = no service)
+static int gChargePending;              // the charge-limit choice is not applied yet (PianoPower absent, or a failed transaction)
 static int gCli;                        // the command line modes print to stdout, the daemon logs
 #ifdef PIANO_PS_HOST_TEST
 static const char *gLogFile;
@@ -99,6 +107,7 @@ static void host_config(void)
   if ((v = getenv("PIANO_PS_DEFAULTS"))) gDefaultsStub = v;
   if ((v = getenv("PIANO_PS_CONSOLE_UID_FILE"))) gConsoleUidFile = v;
   if ((v = getenv("PIANO_PS_BACKLIGHT_FILE"))) gBacklightFile = v;
+  if ((v = getenv("PIANO_PS_CHARGE_FILE"))) gChargeFile = v;
   if ((v = getenv("PIANO_PS_ADMIN_GID"))) gAdminGid = (gid_t)atoi(v);
   if ((v = getenv("PIANO_PS_RETRY_MS")) && atoi(v) > 0) gRetryMs = (unsigned)atoi(v);
 }
@@ -288,6 +297,123 @@ static void backlight_apply(const char *why, const struct ps_settings *s)
       value == PS_AUTO_ON);
 }
 
+// ------------------------------------------------------------------------------------------------------------- PianoPower charge limit
+// The PianoCharge dictionary's numbers (host tests: the file holds "enabled stop resume revision", -1 when the state is unknown).
+static int charge_state_read(struct ps_charge_state *st)
+{
+  st->enabled = st->stop = st->resume = st->revision = -1;
+  if (gChargeFile) {
+    FILE *f = fopen(gChargeFile, "r");
+    if (!f) return ENOENT;
+    const int ok = fscanf(f, "%d %d %d %d", &st->enabled, &st->stop, &st->resume, &st->revision) == 4;
+    fclose(f);
+    return ok ? 0 : EINVAL;
+  }
+  const io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(PS_CHARGE_CLASS));
+  if (!svc) return ENOENT;
+  CFTypeRef p = IORegistryEntryCreateCFProperty(svc, CFSTR(PS_CHARGE_DICT), kCFAllocatorDefault, 0);
+  int r = ENOENT;
+  if (p && CFGetTypeID(p) == CFDictionaryGetTypeID()) {
+    CFDictionaryRef d = (CFDictionaryRef)p;
+    const char *const keys[4] = {"HealthEnabled", "HealthStop", "HealthResume", "ConfigRevision"};
+    int *const out[4] = {&st->enabled, &st->stop, &st->resume, &st->revision};
+    int got = 0;
+    for (int i = 0; i < 4; ++i) {
+      CFStringRef k = ps_cf(keys[i]);
+      CFNumberRef n = k ? (CFNumberRef)CFDictionaryGetValue(d, k) : NULL;   // borrowed; d stays for the loop
+      if (n && CFGetTypeID(n) == CFNumberGetTypeID()) {
+        int64_t v = 0;
+        if (CFNumberGetValue(n, kCFNumberSInt64Type, &v)) {
+          *out[i] = (int)v;
+          ++got;
+        }
+      }
+      if (k) CFRelease(k);
+    }
+    r = got == 4 ? 0 : ENOENT;
+  }
+  if (p) CFRelease(p);
+  IOObjectRelease(svc);
+  return r;
+}
+// Sends the 6-key transaction to PianoPower (administrator-gated in the kext; the daemon is root). Host tests: the applied state is
+// written to the file (the kext bumps the revision on apply) and the transaction is appended to CALLS.
+static int charge_tx_send(const struct ps_charge_tx *t)
+{
+  if (gChargeFile) {
+    FILE *f = fopen(gChargeFile, "w");
+    if (!f) return errno;
+    fprintf(f, "%u %u %u %u\n", t->enabled, t->stop, t->resume, t->revision + 1u);
+    if (fclose(f)) return errno;
+    char calls[1100];
+    snprintf(calls, sizeof calls, "%s.calls", gChargeFile);
+    if ((f = fopen(calls, "a"))) {
+      fprintf(f, "enabled=%u stop=%u resume=%u mode=%u inhibit=%u rev=%u\n", t->enabled, t->stop, t->resume, t->mode, t->inhibit,
+              t->revision);
+      fclose(f);
+    }
+    return 0;
+  }
+  const io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(PS_CHARGE_CLASS));
+  if (!svc) return ENOENT;
+  const uint32_t values[6] = {t->enabled, t->stop, t->resume, t->mode, t->inhibit, t->revision};
+  const char *const keys[6] = {"ChargeLimitEnabled", "ChargeLimitStop", "ChargeLimitResume", "ChargeMode", "ChargeTestInhibitSeconds",
+                               "ChargeConfigRevision"};
+  CFStringRef ckeys[6] = {0};
+  CFNumberRef cnums[6] = {0};
+  CFMutableDictionaryRef request = CFDictionaryCreateMutable(kCFAllocatorDefault, 6, &kCFTypeDictionaryKeyCallBacks,
+                                                             &kCFTypeDictionaryValueCallBacks);
+  for (int i = 0; i < 6 && request; ++i) {
+    ckeys[i] = CFStringCreateWithCString(kCFAllocatorDefault, keys[i], kCFStringEncodingUTF8);
+    cnums[i] = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &values[i]);
+    if (!ckeys[i] || !cnums[i]) { request = NULL; break; }   // the loop's creations are released below
+    CFDictionarySetValue(request, ckeys[i], cnums[i]);
+  }
+  const kern_return_t kr = request ? IORegistryEntrySetCFProperties(svc, request) : KERN_RESOURCE_SHORTAGE;
+  for (int i = 0; i < 6; ++i) {
+    if (ckeys[i]) CFRelease(ckeys[i]);
+    if (cnums[i]) CFRelease(cnums[i]);
+  }
+  if (request) CFRelease(request);
+  IOObjectRelease(svc);
+  return kr == KERN_SUCCESS ? 0 : (int)kr;
+}
+
+// Brings PianoPower's charge limit in line with the ChargeLimit choice (nothing when it already is). PianoPower absent while the
+// choice is on, a state without the numbers, or a transaction the kext refused: the slow retry (its next read has a fresh revision).
+static void charge_apply(const char *why, const struct ps_settings *s)
+{
+  const int value = s->v[PS_CHARGE_LIMIT];
+  struct ps_charge_state cur = {-1, -1, -1, -1};
+  (void)charge_state_read(&cur);
+  const enum ps_charge_action a = ps_charge_decide(value, &cur);
+  const int was = gChargePending;
+  gChargePending = a != PS_CHG_NONE;
+  if (a == PS_CHG_NONE) return;
+  if (a == PS_CHG_UNAVAILABLE) {
+    if (!was)
+      say("%s: ChargeLimit = on, but PianoPower has no %s state yet; asked again in %u s", why, PS_CHARGE_DICT, gRetryMs / 1000);
+    return;
+  }
+  if (cur.revision < 0) {   // a state that names no revision: the transaction cannot be versioned, wait for the next read
+    if (!was) say("%s: ChargeLimit = %s: PianoPower publishes no %s yet; asked again in %u s", why, ps_value_name(PS_CHARGE_LIMIT, value),
+                  "ConfigRevision", gRetryMs / 1000);
+    return;
+  }
+  struct ps_charge_tx t;
+  (void)ps_charge_tx_build(value == PS_CHG_ON, (unsigned)cur.revision, &t);
+  const int serr = charge_tx_send(&t);
+  if (serr) {
+    gChargePending = 1;
+    say("%s: ChargeLimit = %s: the PianoPower transaction failed (%#x); asked again in %u s", why,
+        ps_value_name(PS_CHARGE_LIMIT, value), (unsigned)serr, gRetryMs / 1000);
+    return;
+  }
+  gChargePending = 0;
+  say("%s: ChargeLimit = %s: PianoCharge enabled %d -> %d (stop %u, resume %u, rev %u)", why, ps_value_name(PS_CHARGE_LIMIT, value),
+      cur.enabled, t.enabled, t.stop, t.resume, t.revision);
+}
+
 // ---------------------------------------------------------------------------------------------------------------- the settings
 static struct ps_settings load_settings(enum ps_plist_state *state, int *bad)
 {
@@ -331,6 +457,7 @@ static int apply(const char *why)
     say("%s: the kernel has no %s (PianoPolicy absent or older: piano-policy=2 and the 2026-11-29 KC); asked again in %u s", why,
         absent == PS_NPOLICY ? "PianoPolicy choices" : "choice sysctl", gRetryMs / 1000);
   backlight_apply(why, &s);
+  charge_apply(why, &s);
   gSettings = s;
   gHaveSettings = 1;
   gKernelOk = !absent && !failed;
@@ -347,13 +474,13 @@ static void apply_soon(void)
   });
 }
 
-// A timer only while the kernel's sysctls are missing (PianoPolicy later, or an older KC) or the brightness choice "off" waits for
-// PianoBacklight. A plist that appears is noticed through
+// A timer only while the kernel's sysctls are missing (PianoPolicy later, or an older KC), the brightness choice "off" waits for
+// PianoBacklight, or the charge-limit choice waits for PianoPower. A plist that appears is noticed through
 // the change notification (--set and the Mach service post it); one already there through its vnode watch.
 static void watch_plist(void);
 static void arm_retry(void)
 {
-  if (gKernelOk && !gBacklightPending) {
+  if (gKernelOk && !gBacklightPending && !gChargePending) {
     if (gRetry) {
       dispatch_source_cancel(gRetry);
       gRetry = NULL;
@@ -368,7 +495,7 @@ static void arm_retry(void)
     if (!gWatch) watch_plist();
     apply("retry");
   });
-  // (arm_retry is called again by apply: it cancels this timer once the kernel has the sysctls and nothing waits for PianoBacklight)
+  // (arm_retry is called again by apply: it cancels this timer once the kernel has the sysctls and nothing waits for PianoBacklight or PianoPower)
   dispatch_resume(gRetry);
 }
 
@@ -821,6 +948,19 @@ static int cmd_check(void)
     else printf("backlight.%s=%d wants %d%s\n", PS_BACKLIGHT_REQUESTED, requested, want, a == PS_BL_WRITE ? " MISMATCH" : "");
     mismatch += a == PS_BL_WRITE;
   }
+  {
+    // PianoPower's charge limit: the published PianoCharge state against the choice (absent matches "off": the kext's boot default
+    // is the limit off, so a boot without PianoPower never makes --check inconsistent)
+    struct ps_charge_state cs = {-1, -1, -1, -1};
+    const int ce = charge_state_read(&cs);
+    const enum ps_charge_action a = ps_charge_decide(s.v[PS_CHARGE_LIMIT], &cs);
+    const char *want = ps_value_name(PS_CHARGE_LIMIT, s.v[PS_CHARGE_LIMIT]);
+    if (ce) printf("chargelimit.%s=absent wants %s%s\n", PS_CHARGE_DICT, want, a == PS_CHG_UNAVAILABLE ? " UNAVAILABLE" : "");
+    else
+      printf("chargelimit.%s=enabled=%d stop=%d resume=%d rev=%d wants %s%s\n", PS_CHARGE_DICT, cs.enabled, cs.stop, cs.resume, cs.revision,
+             want, a == PS_CHG_NONE ? "" : " MISMATCH");
+    mismatch += a != PS_CHG_NONE;
+  }
   int served = -1;
   uint32_t requests = 0;
   const int e1 = sysctl_get(PS_SYSCTL_SERVED, &served);
@@ -914,7 +1054,7 @@ int main(int argc, char **argv)
     }
     if (argc != 4) {
       fprintf(stderr, "usage: piano-power-settings --set KEY VALUE (KEY: LidCloseOnBattery, LidCloseOnPower, PowerKeyShortPress; VALUE: sleep, "
-                      "displayOff | KEY: AutomaticBrightness; VALUE: on, off)\n");
+                      "displayOff | KEY: AutomaticBrightness or ChargeLimit; VALUE: on, off)\n");
       return 64;
     }
     return cmd_set(argv[2], argv[3]);
