@@ -18,6 +18,9 @@
 //           returns -ENODEV having written NOTHING to any mapped page (the gate precedes every MMIO: no GCC
 //           votes, no SE register, no pin write), and the state line still carries the refusal reason after
 //           the refused send.
+//   case 7: foreign voters in the word (the board's `votes as found 00f1009f`): bring-up's release clears ONLY
+//           bit 17 and the owners' bits survive; then the EXACT old-CLI call sequence - newUserClient type 0 +
+//           selector 0 with the 4112-byte OOL descriptor PianoIrTxIn - refuses -ENODEV and touches nothing.
 //   c++ -std=c++20 -I tests/hostkit -I .. -I ../../PianoTouch -I ../../PianoDwc3 -I ../../include
 //       setpower_host.cpp geni_spi.host.o -o setpower_host   (GeniSpi.c compiled separately, same flags)
 #include <atomic>
@@ -274,21 +277,24 @@ int main()
     delete d;
   }
   // Case 3: the GCC map present: kOn brings the bus up (the votes, the s7 clock) - the working path unchanged.
+  // The owners hold the wrapper bits (BT is up): ours (bit 17) must be added on top of them, not ORed over a
+  // cleared word.
   {
     PianoIR *d = startedService();
     CHECK(mapRegion(gGcc, kGcc, kGccBytes));
     CHECK(gGcc.va != 0);
+    voteWord() = kVoteCore | kVoteSAhb | kVoteMAhb | kVoteCore2x;   // the owners hold the wrapper bits (BT is up)
     IOReturn r = d->setPowerState(pianopower::kOn, nullptr);
     CHECK(r == pianopower::kAckNow);
     CHECK(gBusUp);
     CHECK(gSourceHz == 19200000);
-    CHECK((voteWord() & kVoteBits) == kVoteBits);
+    CHECK((voteWord() & kVoteBits) == kVoteBits);   // ours (bit 17) added on top of the owners' four
     CHECK(sm8750_gcc_vote_owner == 0);
-    // Case 4: kOff while mapped: the votes are given back (nothing stays on), gBusUp off.
+    // Case 4: kOff while mapped: OUR vote is given back (nothing stays on), the owners' bits untouched, gBusUp off.
     r = d->setPowerState(pianopower::kOff, nullptr);
     CHECK(r == pianopower::kAckNow);
     CHECK(!gBusUp);
-    CHECK(voteWord() == 0);
+    CHECK(voteWord() == (kVoteCore | kVoteSAhb | kVoteMAhb | kVoteCore2x));   // only bit 17 went
     unmapRegion(gGcc);
     d->free();
     delete d;
@@ -318,9 +324,12 @@ int main()
     CHECK(d != nullptr);
     CHECK(gWorkerFn != nullptr);
     // The register pages, mapped before run() so the poked SE identity is what geniUp's read_info sees
-    // (mapRegion is idempotent: run()/geniUp() reuse these maps). GCC zeros: votes clear, branches reading on,
-    // the s7 RCG at XO 19.2 MHz. The SE reads as the tablet does: SPI firmware, IF_DISABLE=1, idle.
+    // (mapRegion is idempotent: run()/geniUp() reuse these maps). GCC zeros for the branches (reading on) and
+    // the s7 RCG (XO 19.2 MHz), but the vote word seeded with the board's `votes as found` (ANALYSIS-4): the
+    // owners' wrapper bits 0-3 + bits 4,7; our bit 17 clear until bring-up votes. The SE reads as the tablet
+    // does: SPI firmware, IF_DISABLE=1, idle.
     CHECK(mapRegion(gGcc, kGcc, kGccBytes));
+    voteWord() = 0x00f1009fu;   // the board's `votes as found`: the owners' wrapper bits 0-3 + bits 4,7; bit 17 clear
     for (unsigned p = 0; p < kPins; ++p)
       CHECK(mapRegion(gPin[p].page, kTlmm + uint64_t(kGpio[p]) * kTlmmStride, kTlmmStride));
     CHECK(mapRegion(gSe, kSe15, kSe15Bytes));
@@ -339,7 +348,9 @@ int main()
     char state[256];
     stateLine(state, sizeof state);
     CHECK(strstr(state, "survey only") != nullptr && strstr(state, "GPI-DMA") != nullptr);
-    CHECK(voteWord() == 0);                     // bring-up left no vote behind (geniUp's release, nothing stays on)
+    CHECK(voteWord() == 0x00f1009fu);           // bring-up left no vote behind: bit 17 round-tripped, the owners'
+                                                // bits untouched (pre-fix this reads 0x00f10090: the theft - the
+                                                // run-c173dp-1652 repro, ANALYSIS-4)
     // The refused send: valid NEC in, -ENODEV out, and not one write to any mapped page (no GCC votes, no SE
     // register - no M_CMD0, no FIFO word, no TRANS_LEN - no QUP, no SMMU, no pin).
     uint32_t nec[IR_NEC_ENTRIES];
@@ -375,6 +386,106 @@ int main()
     CHECK(!gBusUp);
     CHECK(gGcc.va == 0);                        // the worker's teardown unmapped (the mock pages are gone)
     d->stop(nullptr);                           // frees gFifoStaging (geniUp's allocation)
+    d->free();
+    delete d;
+    gMockPianoIrArg = false;
+    gWorkerFn = nullptr;
+  }
+  // Case 7: foreign voters + the EXACT old-CLI call sequence (the tablet's side-loaded piano-ir CLI, the
+  // 5c23951d-era build): IOServiceOpen is user-side; the kernel-visible calls are newUserClient(type 0) and
+  // ONE selector-0 IOConnectCallStructMethod whose 4112-byte input crosses as an OOL descriptor (over the
+  // inline size). The board's `votes as found` word is seeded before run()'s bring-up; bring-up's release
+  // must round-trip ONLY bit 17, and the refused send must leave every page and every owner's bit as found.
+  {
+    gMockPianoIrArg = true;
+    readArgs();                                 // gArgs.level = 1: the decision gate passes, as on the tablet
+    PianoIR *d = startedService();
+    CHECK(d != nullptr);
+    CHECK(gWorkerFn != nullptr);
+    // The same mock board as case 6: the SE reads SPI with IF_DISABLE=1, idle.
+    CHECK(mapRegion(gGcc, kGcc, kGccBytes));
+    for (unsigned p = 0; p < kPins; ++p)
+      CHECK(mapRegion(gPin[p].page, kTlmm + uint64_t(kGpio[p]) * kTlmmStride, kTlmmStride));
+    CHECK(mapRegion(gSe, kSe15, kSe15Bytes));
+    wr32(gSe.va + 0x004, 0x300a0000u);                    // QUPV3_HW_VER_REG: major 3, minor 10
+    wr32(gSe.va + 0x040, 0u);                             // SE_GENI_STATUS: idle
+    wr32(gSe.va + 0x064, 1u);                             // GENI_IF_DISABLE_RO: the FIFO interface disabled
+    wr32(gSe.va + 0x068, 0x00010100u);                    // GENI_FW_REVISION_RO: protocol 1 (SPI)
+    wr32(gSe.va + 0xe24, (32u << 24) | (16u << 16));      // SE_HW_PARAM_0: 32-bit words, TX FIFO depth 16
+    voteWord() = 0x00f1009fu;   // the board's `votes as found`, BEFORE bring-up: owners' bits 0-3 + bits 4,7
+    piano_ir_stage = 0;         // case 6 already left stage 4: re-arm the wait below
+    pthread_t th;
+    CHECK(pthread_create(&th, nullptr, [](void *) -> void * { gWorkerFn(gWorkerArg, 0); return nullptr; }, nullptr) == 0);
+    for (int ms = 0; ms < 10000 && piano_ir_stage != 4; ++ms) usleep(1000);
+    CHECK(piano_ir_stage == 4);                 // bring-up completed over the seeded word
+    CHECK(gSpi.info.fifo_disabled == 1);
+    CHECK(!gBusUp);                             // the survey-only guard again
+    char state[256];
+    stateLine(state, sizeof state);
+    CHECK(strstr(state, "survey only") != nullptr);
+    CHECK(voteWord() == 0x00f1009fu);           // THE FIX: bit 17 round-tripped, the owners' bits untouched
+                                                // (pre-fix: 0x00f10090 - the run-c173dp-1652 theft, ANALYSIS-4)
+    // The CLI's kernel-visible sequence.
+    {
+      class TestMemoryDescriptor : public IOMemoryDescriptor {
+        const uint8_t *data_;
+        IOByteCount len_;
+      public:
+        TestMemoryDescriptor(const uint8_t *data, IOByteCount len) : data_(data), len_(len) {}
+        IOByteCount getLength() override { return len_; }
+        size_t readBytes(IOByteCount offset, void *bytes, size_t length) override {
+          if (offset + length > len_) return 0;
+          memcpy(bytes, data_ + offset, length);
+          return length;
+        }
+        size_t writeBytes(IOByteCount, const void *, size_t) override { return 0; }
+      };
+      IOUserClient *conn = nullptr;
+      CHECK(d->newUserClient(reinterpret_cast<task_t>(static_cast<void *>(&conn)), nullptr, 0, nullptr, &conn) ==
+            kIOReturnSuccess);
+      CHECK(conn != nullptr);
+      uint32_t nec[IR_NEC_ENTRIES];
+      CHECK(ir_nec_frame(0x04, 0x08, nec) == IR_NEC_ENTRIES);
+      PianoIrTxIn in;
+      memset(&in, 0, sizeof in);
+      in.count = IR_NEC_ENTRIES;
+      memcpy(in.durationsUs, nec, sizeof nec);
+      TestMemoryDescriptor inDesc(reinterpret_cast<const uint8_t *>(&in), sizeof in);
+      PianoIrTxOut out;
+      memset(&out, 0, sizeof out);
+      IOExternalMethodArguments args = {};
+      args.selector = kPianoIrSelectorTransmit;
+      args.structureInputSize = sizeof in;      // 4112: over the inline size - the descriptor form, as the CLI's
+      args.structureInputDescriptor = &inDesc;
+      args.structureOutputSize = sizeof out;
+      args.structureOutput = &out;
+      const std::vector<std::vector<uint8_t>> before = {
+          snap((const void *)gGcc.va, kGccBytes),  snap((const void *)gSe.va, kSe15Bytes),
+          snap((const void *)gQup.va, kQup2Bytes), snap((const void *)gSmmu.va, kSmmuBytes),
+          snap((const void *)pinVa(0), kTlmmStride), snap((const void *)pinVa(1), kTlmmStride),
+          snap((const void *)pinVa(2), kTlmmStride), snap((const void *)pinVa(3), kTlmmStride)};
+      CHECK(conn->externalMethod(kPianoIrSelectorTransmit, &args, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+      CHECK(out.err == -19);                    // kErrNodev, the gBusUp gate - the CLI's "err -19 (not ready)"
+      CHECK(out.bytes == 0 && out.mode == 0);   // nothing ran
+      CHECK(memcmp((const void *)gGcc.va, before[0].data(), kGccBytes) == 0);   // not one word moved, ours or theirs
+      CHECK(memcmp((const void *)gSe.va, before[1].data(), kSe15Bytes) == 0);
+      CHECK(memcmp((const void *)gQup.va, before[2].data(), kQup2Bytes) == 0);
+      CHECK(memcmp((const void *)gSmmu.va, before[3].data(), kSmmuBytes) == 0);
+      for (unsigned p = 0; p < kPins; ++p) CHECK(memcmp((const void *)pinVa(p), before[4 + p].data(), kTlmmStride) == 0);
+      stateLine(state, sizeof state);
+      CHECK(strstr(state, "survey only") != nullptr);
+      CHECK(voteWord() == 0x00f1009fu);         // the owners' bits survived the whole old-CLI sequence
+    }
+    // Teardown as case 6: break run() out of its sleep loop; the worker releases the votes (none of ours are
+    // set: bit 17 went home at bring-up) and unmaps.
+    IOLockLock(gLock);
+    gStopping = true;
+    IOLockWakeup(gLock, &gStopping, false);
+    IOLockUnlock(gLock);
+    CHECK(pthread_join(th, nullptr) == 0);
+    CHECK(!gBusUp);
+    CHECK(gGcc.va == 0);
+    d->stop(nullptr);
     d->free();
     delete d;
     gMockPianoIrArg = false;

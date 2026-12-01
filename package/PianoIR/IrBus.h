@@ -31,6 +31,12 @@ constexpr uint16_t kQup2Stream = 0x423;
 constexpr uint32_t kGccVote = 0x52010;
 enum : uint32_t { kVoteCore = 1u << 0, kVoteSAhb = 1u << 1, kVoteMAhb = 1u << 2, kVoteCore2x = 1u << 3, kVoteS7 = 1u << 17 };
 constexpr uint32_t kVoteBits = kVoteCore | kVoteSAhb | kVoteMAhb | kVoteCore2x | kVoteS7;
+// PianoIR's OWN bit in the shared word: bit 17 (the s7 branch). The four wrapper bits belong to their owners
+// (PianoBluetooth's SE6 UART and the QUP2 users vote them in and out on their own schedule): PianoIR sets and
+// clears ONLY kOwnVoteBits. Clearing kVoteBits stole the owners' votes at bring-up (run-c173dp-1652: the word
+// went 00f3009f -> 00f10090 on-console, BT's SE6 froze mid-stream at that moment, and the machine froze at the
+// first wrapper bring-up that walked the long-gated state - ANALYSIS-4).
+constexpr uint32_t kOwnVoteBits = kVoteS7;
 constexpr uint32_t kGccVoteTag = 0x49523031;   // "IR01", PianoIR's tag in PianoA830's GCC lock word
 constexpr uint32_t kClockOff = 1u << 31, kHwCtl = 1u << 1;
 
