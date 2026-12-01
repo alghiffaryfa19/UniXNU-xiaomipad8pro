@@ -176,7 +176,7 @@ clears the latch as before; an LED report from IOHIDFamily ends the wait early. 
 and the first keystroke after a pause is read on its edge. A wait that timed out with the edge latched is a miss; three in a row,
 or the line's storm guard, and the loop polls again (logged once). The wake-up line reads `idle: N wakeups in 60 s, irq M (...)`.
 
-### 6c. The panel's brightness keys; state for other drivers; the wake rules for later (B2)
+### 6c. The panel's brightness keys and state for other drivers
 
 With PianoBacklight's `piano-backlight-keys=1` the cover's display-brightness usages (consumer 0x6F up, 0x70 down) and Right Ctrl +
 1 / 2 step the panel backlight (`package/PianoBacklight/PianoBacklightClient.h`'s KeyWatch, fed the report as the cover sent it,
@@ -186,13 +186,12 @@ backlight (§6b).
 Properties of the PianoKeyboard service, set on each change, with a `kIOMessageServicePropertyChange` to its interested clients
 and the counter `piano-keyboard-changes`: `piano-keyboard-attached` (0/1, the MCU's attach bit), `piano-keyboard-hall` (0 closed,
 1 open; PianoBacklight's `piano-backlight-lid=1` reads it), `piano-keyboard-status` (gpio95's level: the MCU's status / wake
-request line). gpio95 is read only; its transitions are logged (`status gpio95 now 1 (change N, attached)`).
+request line). Awake polling reads gpio95 and logs its transitions (`status gpio95 now 1 (change N, attached)`). The OSK
+watcher `piano-osk-watch` (attended-desktop.md "Login and the cover-aware on-screen keyboard") consumes `piano-keyboard-attached`
+the same way: it shows/hides the Accessibility Keyboard on the attach bit's property-change edges only, no polling.
 
-No wake is armed here. The suspend work (backlog B2, `docs/BACKLOG-hardware.md`) will route the wakes through the PDC, under
-Ubuntu's rules (`docs/ubuntu-history/kernel.md`): the keyboard wakes on gpio95 rising (PDC 128 → SPI 639) only while the screen is
-off and the lid open; never gpio97; the lid (gpio80, PDC 122 → SPI 633) wakes on opening only; the keyboard power sequence follows
-the panel's blank / unblank; check the PDC's SPI-interface bit for SPI 639 first (it caused Ubuntu's early wakes). Ubuntu also
-dropped the community 12 s keep-alive (`docs/power-irq.md` §6.11): a candidate once the cover's behaviour without it is measured.
+Native s2idle polls GPIO80 for lid wake and GPIO95 for a latched keyboard wake. GPIO97 serves frame reads. The separate Ubuntu
+PDC reference routes GPIO80 via PDC 122 → SPI 633 and GPIO95 via PDC 128 → SPI 639. [Ubuntu kernel history](../ubuntu-history/kernel.md)
 
 ### 6d. Power: the closed cover, the MCU following the display, system sleep (2026-11-11)
 
@@ -212,19 +211,21 @@ dropped the community 12 s keep-alive (`docs/power-irq.md` §6.11): a candidate 
   tier; on → the sleep line released, gpio97 high awaited (polled every 1 ms for at most 100 ms, 5 ms more if it had to wait), the
   pending frames drained (dispatched as always, so the key that woke it reaches macOS), then the attach set (`0x25 = 1`, Caps LED,
   touchpad, mic LED, backlight). gpio95 rising while blanked (the MCU's wake request) wakes the MCU early only when the display may
-  wake now: an acting PianoPolicy's `now` (`"piano-policy-keyboard-wake"`, param2), else the own rule (attached, the cover not read
-  closed); if the display is still off 10 s later, the MCU is blanked again. The display wake itself is PianoPolicy's (from the
+  wake now: an acting PianoPolicy's `now` after its display-off hold-off (`"piano-policy-keyboard-wake"`, param2), else the own rule (attached, the cover not read
+  closed); a cover close or 10 s with the display still off blanks the MCU again. The display wake itself is PianoPolicy's (from the
   `-status` message) or macOS's own (the drained key as HID input). Lines: `blank N (display off): keyboard power 0x25 = 0 sent, sleep
   line asserted; ...`, `unblank N (display on): sleep line released, gpio97 high at once, K frames drained, keyboard power 0x25 = 1
   sent (with the LEDs and the backlight)`, `status gpio95 rising while blanked: the MCU wakes (PianoPolicy's answer)`.
 - **System sleep** ([power.md](../power.md) §4): PianoKeyboard is in the power tree (`pianopower::join`). `setPowerState(off)`
-  asks the serving thread to park (at most 900 ms away: one wait; the gpio97 interrupt wait is kicked) and the thread, which owns the
+  asks the serving thread to park (the interrupt and polled waits are both kicked, with a 900 ms acknowledgement budget), and the thread, which owns the
   bus and the pins: with `piano-keyboard-blank=1` blanks the MCU (if the display had not); masks gpio97 when its interrupt is live
   (never a wake source); sets gpio95's INTR_CFG for k27 0062's keyboard wake (bit 16): armed (raw status, rising edge, polarity
   high, enable off, the other bits as found) only when an acting PianoPolicy says so (`"piano-policy-keyboard-wake"`, param1; at
   level 1 its answer is not taken), else by the own rule (attached, the cover not read closed); not armed = raw status off, so the
-  kernel leaves bit 16 out; INTR_STATUS cleared. Then no I2C until the wake. `on`: gpio95's latch read and cleared, its INTR_CFG put
-  back as found, the hall read again (a change while frozen is accepted at once, published, and given to the gate), the display read
+  kernel leaves bit 16 out. The worker clears INTR_STATUS before it arms the new latch, so an edge after arming survives to the
+  kernel's first poll. Then no I2C until the wake. `on`: gpio95's latch read and cleared, its INTR_CFG put
+  back as found, and its level sampled as the new awake baseline. The hall is read again (a change while frozen is accepted at once,
+  published, and given to the gate), the display read
   again, and with `piano-keyboard-blank=1` the MCU unblanked only when the display is on or not known (a resume without a display-on
   sends nothing; the display-on that follows the full wake unblanks it). Lines: `sleep N: scanning stopped, MCU running
   (piano-keyboard-blank=0) | blanked; gpio95 latch ARMED | off (<why>): INTR_CFG ... -> ...`, `wake N: serving again; gpio95 rose |
@@ -232,6 +233,12 @@ dropped the community 12 s keep-alive (`docs/power-irq.md` §6.11): a candidate 
   is on: `power at N s: input passed | DROPPED (...); MCU running | blanked (...); N system sleeps`.
 - Without these arguments and without a system sleep nothing changes: no lookup of PianoPolicy or NativeGopDisplay, no gpio95
   write; the power-tree join only answers.
+
+`piano-policy-lid-arm` controls whether a close can request sleep through clamshell policy. On an accepted sleep request the
+kernel independently arms lid wake from the raw GPIO80 level at entry. An already-open raw sample cancels a lid-triggered
+attempt even when driver vetoes are disabled. The keyboard worker's `kOn` recovery resamples Hall and restores the GPIO95
+configuration after either a wake or a cancellation.
+See the tested boundaries and the owner checklist in the [sleep/wake audit](sleep-wake-audit.md#b2-host-verification-2026-11-27).
 
 ### 7. Build, kernel collection, RAM image
 
@@ -361,3 +368,48 @@ volume/power keys (PianoInput). A hang is a reset (`piano-reset-after`, the Guny
 
 The Linux driver (GPL-2.0) is a specification only; nothing of it is in this repository. PianoKeyboard is BSD-2-Clause-Patent
 (`package/PianoKeyboard/LICENSE`); the MCU image is Xiaomi/Nanosic's, never committed.
+
+### 12. B2 host audit (2026-11-28)
+
+| Area | Finding and fix |
+|---|---|
+| AC lock, battery sleep, rapid reopen | PianoPolicy keeps the real AC state and disables clamshell sleep before reporting AC on the lock-only path. The policy agent asks `pmset displaysleepnow` when powerd reports a closed lid that does not cause system sleep. On battery the policy requires an observed open, the arm, system sleep and lid wake. A coalesced open and reclose still posts both clamshell transitions to invalidate the previous attempt. The explicit display wake now requires that the lid is still open. Matching notifications retain only the first publisher for each input so overlapping matches cannot overwrite the watched service. |
+| Physical power key | A short press that starts with the display off requests a display wake even if the framebuffer comes on before release. A fresh press on the lit display takes the usual sleep path. Long presses still use HID. A bad PON sample can release a stuck HID report, but cannot request policy sleep or turn a continuously held key into another press. The GPIO6 transaction no longer overrides a good PON sample. At resume the first valid sample with Power released arms the next press immediately. If that first sample is down, the key remains suppressed until a valid debounced release. |
+| Backlight | The 1 s display-property fallback now compares against the last state applied from either source. It recovers a missed display-on callout even when the last property poll also read on. The power worker samples the lid and display while both ICs are still blanked, applies queued brightness, then restores BL_EN only when both inputs allow it. It parks without a periodic timer during system sleep and stops polling ALS while dark. The optional closed-lid gate still holds the panel dark with the cover shut. |
+| Keyboard and GPIO95 | The serving loop samples Hall before reports and wake decisions, and ends an early MCU wake when the lid closes. Both wait modes accept a sleep kick, including the 1 s read-error backoff that could exceed the 900 ms PM budget. On resume a level already high on GPIO95 cannot become a new awake rise. The kernel accepts an edge latched after kOff armed GPIO95. PianoPolicy tags awake rises with the display generation so a prior cycle's edge cannot wake the current one. An on/off cycle coalesced into a single worker turn gets a fresh hold-off and wake allowance. Early MCU wake observes the same hold-off before it can drain HID reports. The shared display follower serializes its first property read with notifications, so the optional dark key-poll tier does not use an overwritten initial state. |
+| Kernel wake sources | A mapped PON observer with a failed first read is retried on the existing kernel poll. Its first successful sample establishes the level and only a subsequent rising edge wakes. A timed-out or cancelled CPU park clears the last-attempt duration. The 0064 veto still stays open through CPU park and closes atomically at freeze. |
+
+Display-off and system sleep have different power costs. PianoInput's awake polling remains 10 ms while busy and 40 ms idle by
+default. Its optional dark tier can miss a tap shorter than its sample interval plus debounce. The backlight still reads Hall
+when opted in and checks display power for missed callouts. The default keyboard MCU keeps running in display-only idle.
+`piano-keyboard-blank=1` stops frame reads and the 12 s keepalive while blanked. During system sleep the serving thread parks, and
+PianoTouch's system-off path releases contacts and its latency hold, masks gpio162 and parks. In display-only idle the touch
+fallback mutes and paces reads, while successful panel parking stops SPI. The frozen kernel's wake poll and watchdog are
+intentional. Actual residency, current draw, optical wake and Wi-Fi reassociation require hardware evidence. [Power contract](../power.md#4-the-driver-contract-packageincludepianopowercontracth)
+
+The host pass ran all 13 B2 C++ suites in optimized and ASan/UBSan builds with `-Wall -Wextra -Werror`, plus both C PM
+suites and the kernel header-mirror check. The arm64e build compiled the four kexts and the patched `piano_pm.c` object.
+Imports resolved against the existing 27.3 kernel and its collection libraries. The offline link reported zero problem
+slots for the PianoInput and PianoKeyboard HID vtables.
+
+## Fix-image gate
+
+- Path: Linux's `sm8750-xiaomi-piano.dts` GPIO80 and PMIC key wiring, Ubuntu's WN8030 `0x25` blank/unblank and sheng's dual-KTZ8866
+  sequence lead to PianoKeyboard and PianoInput, PianoPolicy, XNU `IOPMrootDomain`, macOS 27.3 powerd and WindowServer through the
+  clamshell notification, policy agent and framebuffer power messages, then the 0062/0064 PreSleep, park and PostResume path and
+  the driver `kOn` handoffs. [Policy trace](../policy.md) · [Sleep/wake source audit](sleep-wake-audit.md) · [Backlight sequence](backlight.md)
+- Checks: **ours-OK** for host-model AC lock and battery admission, reopen/reclose ordering, power-key classification and resume,
+  missed backlight callout recovery, cover MCU blank/unblank, GPIO95 and PON baselines, CPU park and cancellation. **ours-missing**
+  for interrupt-driven PON wake. **unknown** for this revision's physical lid and button timings, charging continuity, optical
+  wake, Wi-Fi recovery and measured idle/suspend drain.
+- Root cause: the old workers used stale display or pin observations across asynchronous PM callbacks. The wake loop also treated
+  a transient PON error or an early GPIO95 edge as reason to drop the source for the whole suspend. The findings above name the
+  affected state transitions and their host regressions.
+- ONE change: apply the B2 handoff fixes together with the existing boot-argument defaults. Hardware fix-image gate **HOLD**
+  under OWNER-1037. Host qualification covers the policy, input, backlight, keyboard and s2idle fixtures, the arm64e compile and
+  ABI checks.
+
+
+### Cover compatibility policy
+
+The one-byte `/chosen/piano-cover-auth` ADT property takes the value 1 for a unit pack that enables the cover authentication replies. Unset properties and other values use the standard attach policy. `piano-keyboard-auth=0|1` remains an explicit diagnostic override. The driver publishes the resolved value as `piano-cover-auth-effective`. Neither the unit serial nor the pad name selects an attach sequence. Retry and Android-compatible link recovery follow the bridge's reported attach state.

@@ -1,0 +1,32 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# A `defaults` stand-in for the piano-osk-setup host tests: the state file (PIANO_OSK_SHIM_STATE) instead of the real
+# preference domains, with one line per write in PIANO_OSK_SHIM_LOG for the tests to count. The script under test only
+# needs `read DOMAIN KEY` and `write DOMAIN KEY -bool VALUE`.
+set -eu
+state="${PIANO_OSK_SHIM_STATE:?}"
+[ $# -ge 3 ] || { echo "shim usage: defaults read DOMAIN KEY | defaults write DOMAIN KEY -bool VALUE" >&2; exit 64; }
+command=$1
+domain=$2
+key=$3
+case "$command" in
+  read)
+    if [ -f "$state" ]; then
+      line=$(grep -F "$domain $key=" "$state" | tail -1 || true)
+      if [ -n "$line" ]; then
+        printf '%s\n' "${line##*=}"
+        exit 0
+      fi
+    fi
+    exit 1
+    ;;
+  write)
+    [ "${4:-}" = "-bool" ] || { echo "shim: only -bool writes are supported" >&2; exit 64; }
+    printf '%s %s=%s\n' "$domain" "$key" "$5" >> "$state"
+    printf 'write %s %s=%s\n' "$domain" "$key" "$5" >> "${PIANO_OSK_SHIM_LOG:-/dev/null}"
+    ;;
+  *)
+    echo "shim: unsupported command $command" >&2
+    exit 64
+    ;;
+esac

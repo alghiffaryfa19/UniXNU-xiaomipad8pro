@@ -35,6 +35,52 @@ Daily Night Shift routing, native panel sleep and refresh switching stay off.
 [Pending checks](STATUS.md#known-gaps) · [Bluetooth preflight](results-2026-11-27.md#bluetooth-preflight) ·
 [Audio duplex baseline](results-2026-11-27.md#audio-duplex-baseline) · [RAM qualification](results-2026-11-27.md#ram-qualification)
 
+## Login and the cover-aware on-screen keyboard (2026-12-02)
+
+Owner P0 (2026-12-02 00:07): with the Pogo keyboard cover detached, the pad has no typing source at the login window
+and cannot be unlocked. The fix is entirely stock macOS, no kernel or driver change: macOS's Accessibility Keyboard
+(`Assistive Control.app`, `com.apple.inputmethod.AssistiveControl`) is designed to run in the login-window session
+(LaunchAgent `LimitLoadToSessionType: [Aqua, LoginWindow]`), types through HID event-dispatch entitlements into
+loginwindow's secure field, and works with a single `PianoTouch` tap. Analysis and binary evidence:
+the private evidence notes.
+
+### Provisioning (`piano-osk-setup`, configs/userland.toml's `piano-osk` unit)
+
+Run once as the tablet's user; idempotent (keys already at the wanted value are not rewritten):
+
+- `/usr/local/libexec/piano-osk-setup` — enable: `com.apple.universalaccess virtualKeyboardOnOff=1` and
+  `dwellEnabled=0` (single taps, no hover misfires), then `activateSettings -u` so universalaccessd applies it at
+  once. The login-window session copies the enabled user's Universal Access preferences
+  (`UALoginWindowFeatureManager` `WillCopyUserPrefs`), so the OSK is up at the cold-boot Login Window and Lock Screen.
+- `piano-osk-setup --check` — read-only verdict (exit 1 while disabled); `--disable` reverts
+  `virtualKeyboardOnOff=0`; `--dry-run` prints the commands instead of running them (host tests).
+- Manual recovery without the tool: `defaults write com.apple.universalaccess virtualKeyboardOnOff -bool true` as the
+  user, then `/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u`.
+- Panel size is per-user state (the panel's own ± size buttons or the bundled `Panel Editor.app`, persisted via
+  `virtualKeyboardUserPanelCollectionURL`): size it once in the session — **Large for 3200 × 2136**. There is no clean
+  defaults key for it, so the script prints the reminder instead.
+- Recommended companion: System Settings → Users & Groups → Login Window → Accessibility Options → "Accessibility
+  Keyboard" — the supported NVRAM-backed toggle (`UANVRAM`) that also covers the pre-boot/FileVault UI.
+
+### The watcher (`piano-osk-watch`, Aqua LaunchAgent)
+
+`/usr/local/libexec/piano-osk-watch --run` subscribes to `IOServiceAddInterestNotification` on the `PianoKeyboard`
+service and acts on `piano-keyboard-attached` property-change edges only — no polling. In the session: cover detaches
+→ `virtualKeyboardOnOff=1` + `activateSettings -u` (show; touch is the only typing source), cover attaches → 0 (hide;
+the physical keyboard owns typing), boot without the cover → first observation of 0 → show. At the login window no
+user agent runs by design, so the provisioned static state rules there — exactly what touch-only login wants.
+The owner's explicit choice always wins: `defaults write com.unixnu.piano oskAutoToggle -bool false` silences the
+watcher; a missing or malformed attach bit is never guessed on. Host tests: `tooling/native/piano-osk/tests/run-osk-host.sh`
+(state machine, daemon harness with faked preferences/attach bit/activateSettings, and the setup script against a
+`defaults` shim — nothing touches the real domains).
+
+### On-device checks still open (ANALYSIS.md §7)
+
+1. Reboot with the cover detached: tap-type the password at the login window.
+2. Lock (⌘⌃Q), detach the cover, unlock via the OSK.
+3. `activateSettings -u` toggle latency on 27.3 for the watcher's show/hide.
+4. Panel legibility at Panel Size Large and PianoTouch click-through into the panel.
+
 ## Historical desktop bring-up (2026-11-11 to 2026-11-12)
 
 Offline analysis of the attended runs with the owner on 2026-11-11/12 (attend1-4: `logs/usb-console/20261111-232732`,
