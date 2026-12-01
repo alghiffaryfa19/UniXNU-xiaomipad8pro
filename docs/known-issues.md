@@ -81,8 +81,10 @@ same day) are listed at the bottom.
 
 ## Hardware still unproven
 
-- **IR remote transmit does nothing** (verified 2026-12-01). Receive works on the installed line's RAM tests; the
-  transmit fix lands only with the release-candidate kernel collection, which is built but not yet installed.
+- **IR remote transmit does nothing** (verified 2026-12-01). The receive driver comes up clean and reports
+  ready, but no actual reception has been confirmed on the tablet yet (the dedicated receiver was never set up
+  for a capture); the transmit fix and its refusal guard land only with the release-candidate kernel
+  collection, which is built but not yet installed.
 - USB host devices, external displays (DisplayPort), stylus, VP9/AV1 decode and 10-bit encode: untested on the
   tablet. NPU/CDSP work is host-tested only and is excluded from this release.
 

@@ -77,8 +77,9 @@ Plug-in and charging work, with three known edge cases (all verified 2026-12-01)
 negotiate USB-PD at all. The old 80 % charge cap was retired — the battery charges to full now.
 
 **The IR blaster doesn't send anything?**
-Correct as of 2026-12-01: receiving works, transmit does not. The fix is in the release-candidate build, which is
-not yet installed on the reference unit.
+Correct as of 2026-12-01. The receive driver comes up clean and reports ready, but an actual reception has not
+been captured on hardware yet; transmit does nothing — its fix is in the release-candidate build, which is not
+yet installed on the reference unit.
 
 ## Release mechanics
 
