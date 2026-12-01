@@ -69,7 +69,13 @@ kext. Provenance, hashes and every changed file: `package/PianoA830/UPSTREAM`.
 macOS-27 deltas (compiled only with `-DADRENO830_MACOS`; host tests build both ways):
 - S9 without the iPadOS-only staged `IOAcceleratorES`: `native_adreno_publish` registers `NativeAdrenoGpuPublished`, the kext's
   `AGXAccelerator : IOAccelerator` personality matches it (MetalPluginName `NativeAdrenoMetal`, MetalPluginClassName
-  `NativeAdrenoMetalDevice`, the VM's contract).
+  `NativeAdrenoMetalDevice`, the VM's contract). The personality also carries `IOGLBundleName AppleMetalOpenGLRenderer` /
+  `IOGLESBundleName AppleMetalGLRenderer` (the 70dd32ea re-land, K15 VLC / K18 IINA: 27.3's libGFXShared skips accelerators
+  without `IOGLBundleName`, so without it CGL has zero renderers and every `vo=gpu`/`caopengllayer` client stalls; the named
+  bundles are Apple's own, gated on our device by frontend 0015's caller-scoped Apple7 answer).
+  `piano-gpu-gl=0` (compiled default 1, args-governed-defaults.txt) removes both keys again in `AGXAccelerator::start` — the
+  A/B switch if a CGL client trips the renderer's next gate (`gldCreateContext`); the VM path publishes the same pair in
+  `kMetalPrepare`, guarded the same way.
 - WindowServer is the render server (the six "backboardd" sites, as Adreno740 7487f72); macOS client lists (`NativeAdrenoPublish.h`).
 - The 128 KiB cmd-db snapshot and the 128 KiB BO-pool extent table on the heap (the KC's largest native `__DATA` gap is ~166 KiB).
 - k27 KPIs: none missing for this code (`check-kext-imports.py`: 425 kernel imports, 0 unresolved); `armcpu_spi_*` stay the driver's

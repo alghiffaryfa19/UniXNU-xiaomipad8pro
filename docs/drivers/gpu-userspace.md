@@ -180,6 +180,10 @@ Read from Turnip's darwin backend, the plugin and the frontend. The hostsim alre
    - Turnip finds it with `IOServiceMatching("AGXAccelerator")`, because the plugin sets `TU_DARWIN_SERVICE=AGXAccelerator`.
    - Its personality carries `MetalPluginName = NativeAdrenoMetal` and `MetalPluginClassName = NativeAdrenoMetalDevice`, as the VM-era GPU
      kext's descriptor does (`IOMatchCategory IOAccelerator`, vtable check against IOAccelerator's 272 slots).
+   - Beside the Metal pair it carries `IOGLBundleName = AppleMetalOpenGLRenderer` and `IOGLESBundleName = AppleMetalGLRenderer`
+     (the 70dd32ea re-land, K15/K18): CGL's renderer discovery (libGFXShared) skips accelerators without `IOGLBundleName`, so
+     without it there are zero GL renderers and VLC's `caopengllayer` / mpv's `vo=gpu` cannot make a context. `piano-gpu-gl=0`
+     (default 1) is the A/B switch that removes the pair again in `AGXAccelerator::start`.
    - It is registered only when the GPU is up: before then, WindowServer must find no accelerator, or a software one.
    - Only one accelerator may be in the KC.
 2. **Connections.** `newUserClient` with type **0x4147** gives one NativeAdreno client, whose user client class is

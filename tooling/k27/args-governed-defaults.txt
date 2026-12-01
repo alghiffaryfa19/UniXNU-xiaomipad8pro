@@ -138,6 +138,7 @@ native-ufs-irq|A|1|package/NativeUfs/NativeUfs.cpp:1660|uint32_t want = (1), spi
 native-ufs-fast|A|1|package/NativeUfs/NativeUfs.cpp:4366|uint32_t fast = (1), perf = 0, workers = 0
 piano-gpu-idle|E|1|package/PianoA830/board/PianoA830.cpp:781|bootArg\("piano-gpu-idle", (1)\)
 piano-gpu-skin-table|E|1|package/PianoA830/board/PianoA830.cpp:2890|bootArg\("piano-gpu-skin-table", (1)\)
+piano-gpu-gl|A|1|package/PianoA830/board/PianoA830.cpp:3099|publishGl = bootArg\("piano-gpu-gl", (1)\)|the CGL publication's A/B switch (K15/K18, the 70dd32ea re-land); a second reader (Adreno830Start.cpp, the VM path) shares the default
 piano-bt-spmi|E|1|package/PianoBluetooth/PianoBluetooth.cpp:139|gArgs\.level < 2 \? 0 : (1)|the conditional default already yields 1 at the installed context (wifi>=2)
 native-ufs-qd|A|-|package/NativeUfs/NativeUfs.cpp:1765|uint32_t want = 1;\n  if \(PE_parse_boot_argn \("native-ufs-qd", &want, sizeof \(want\)\) && want != 1\) return;|site-pin: the init-1 + explicit-refuse form IS the default (the installed 1)
 piano-extra-ram-any|A|-|package/include/PianoExtraRam.h:165|uint32_t anyOwner = UseVideo;|site-pin: UseVideo = 3 (PianoExtraRam.h:38), the installed 3
