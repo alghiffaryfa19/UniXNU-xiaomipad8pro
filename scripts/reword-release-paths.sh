@@ -20,7 +20,7 @@ B=3e3db8682e482422b9ad39fc4f734124c79966d4
 OLD_PREFIX="$HOME/scratch/"   # the maintainer's host scratch root; the scrub-table convention publishes it as out/
 NEW_PREFIX=out/
 git rev-parse --verify --quiet "$TIP^{commit}" >/dev/null || { echo "reword: no such commit: $TIP"; exit 2; }
-git merge-base --is-ancestor main "$TIP" || { echo "reword: $TIP is not ahead of main (nothing to rewrite)"; exit 2; }
+[ "$(git rev-list --count main.."$TIP")" -gt 0 ] || { echo "reword: empty range main..$TIP"; exit 2; }   # main and the RC have diverged (main is NOT an ancestor): the range excludes main's own side
 MAIN_BEFORE=$(git rev-parse main)
 # only these two commits may be reworded: check both are in the range and everything else about them is what we expect
 for c in "$A" "$B"; do
