@@ -110,6 +110,7 @@ static int findEntry(const char *name) {
 
 // Rename a GPT entry (UTF-16LE at byte 56), optionally adopting another entry's 16-byte type GUID, then re-seal.
 static void renameEntry(unsigned index, const char *name, const uint8_t *typeFrom = nullptr) {
+    assert(index != unsigned(-1));   // the callers check findEntry first (a capture variant without the entry skips)
     uint8_t *entry = entryAt(index);
     if (typeFrom) memcpy(entry, typeFrom, 16);
     memset(entry + 56, 0, 72);
@@ -134,6 +135,17 @@ static void unit(const char *tag, const std::string &dir, bool pad2) {
     const char *why = "";
     const uint64_t backup = le64(head.data() + 4096 + 32);
     const unsigned mi = storePartitionIndex("macos_data");
+    if (pad2 && findEntry("linux_rootfs") < 0) {
+        // the pad2 kit's post-downgrade capture (PIANO_UFS_GPT_PAD2 at .../20261130-pad2/gpt-303/.../gpt, sda:
+        // one giant userdata): neither linux_rootfs nor macos_data and no unique ESP — the pool boot refuses
+        // before the store resolution, exactly the no-guessing behavior the derivation wants. Prove the refusal.
+        memset(&layout, 0, sizeof layout);
+        CHECK(!findRootLayout(&layout, &why, "macos_data", nullptr, true, backup));
+        CHECK(strstr(why, "data-store-part") != nullptr || strstr(why, "unique ESP") != nullptr);
+        printf("  (no linux_rootfs in this capture: the pool boot refuses: %s)\n", why);
+        printf("  ok\n");
+        return;
+    }
     if (pad2) {
         CHECK(findRootLayout(&layout, &why, "macos_data", nullptr, true, backup));
         const GptPartition part = layout.storePart[mi];
@@ -156,19 +168,23 @@ static void unit(const char *tag, const std::string &dir, bool pad2) {
             CHECK(le64(headerBuf + 88) == 37713919);         // the binding is the derived window
         }
         // a duplicate macos_data refuses the root layout (no guessing)
+        const int rootfs = findEntry("linux_rootfs");
         const std::vector<uint8_t> keepHead(head);
-        renameEntry(unsigned(findEntry("linux_rootfs")), "macos_data");
+        renameEntry(unsigned(rootfs), "macos_data");
         memset(&layout, 0, sizeof layout);
         CHECK(!findRootLayout(&layout, &why, "macos_data", nullptr, true, backup));
         CHECK(strstr(why, "ambiguous") != nullptr);
         head = keepHead;
         // a duplicate shared_data refuses as well (the name with the existing entry's type)
-        renameEntry(unsigned(findEntry("linux_rootfs")), "shared_data", entryAt(unsigned(findEntry("shared_data"))));
-        memset(&layout, 0, sizeof layout);
-        CHECK(!findRootLayout(&layout, &why, "macos_data", nullptr, true, backup));
-        if (!strstr(why, "shared_data")) printf("  (duplicate shared_data refused as: %s)\n", why);
-        CHECK(strstr(why, "shared_data") != nullptr);
-        head = keepHead;
+        const int shared = findEntry("shared_data");
+        if (shared >= 0) {
+            renameEntry(unsigned(rootfs), "shared_data", entryAt(unsigned(shared)));
+            memset(&layout, 0, sizeof layout);
+            CHECK(!findRootLayout(&layout, &why, "macos_data", nullptr, true, backup));
+            if (!strstr(why, "shared_data")) printf("  (duplicate shared_data refused as: %s)\n", why);
+            CHECK(strstr(why, "shared_data") != nullptr);
+            head = keepHead;
+        }
     } else {
         // the capture predates pad1's rename: macos_data is absent, the derived store refuses
         CHECK(!findRootLayout(&layout, &why, "macos_data", nullptr, true, backup));
