@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* package/PianoPower/FatVolume.h of this repository, copied byte for byte but for this line (UPSTREAM has its sha256):
  * Kept identical to the shared owner by the build guard; ordinary mounts remain strict. */
 /* A read-only FAT16/FAT32 volume over a byte read callback: enough to find a file by its long or short (8.3) name in a directory path and read

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of k27 0061/0062's piano_pm_policy.h (the decisions piano_pm.c takes without hardware): the idle state choice with
 // its domains and latency holds, the PSCI and LLCC verdicts, the wake sources, the Type-C address and the wake calendar.
 // tooling/k27/test-piano-pm.sh builds and runs it and checks that the patch carries this header byte for byte.

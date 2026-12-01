@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of k27 0088's piano_sleep_sched_policy.h: piano-sleep-sched=1's table of scheduled wakes (the PM settings PianoPolicy
 // relays, PianoPower's battery check), the earliest as a suspend's timer with no 600 s cap, the kind that names the WakeType, the
 // calendar kinds used up when they fire and dropped when stale, the relative wake used up by the next suspend whatever its

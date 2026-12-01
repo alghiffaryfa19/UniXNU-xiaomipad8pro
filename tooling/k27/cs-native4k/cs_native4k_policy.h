@@ -1,5 +1,5 @@
 /*
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: BSD-2-Clause-Patent
  *
  * cs_native4k_policy.h: the work split of k27 patch 0067's cs_native4k_prepare (bsd/kern/ubc_subr.c), the authentication of a
  * 16 KiB-page code signature on the 4 KiB-page native kernel. Written for UniXNU-piano; the kernel carries this file unchanged as

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * k27 0083 (k27-volgrp-ids): the file ids of the paired boot volumes, as an APFS volume group reports and resolves them.
  * Pure decisions, no kernel types: the kernel includes this file as <vfs/k27_volgrp_ids.h>, the host test compiles the same
