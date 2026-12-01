@@ -19,11 +19,16 @@ namespace pianowifi {
 
 // What this station offers (the association request's elements): HT with LDPC, both short guard intervals, 20/40 MHz, SM power
 // save off, one receive STBC stream, MCS 0-15 (two streams), A-MPDUs up to 64 KiB; VHT with receive LDPC, the 80 MHz short guard
-// interval, one receive STBC stream, MCS 0-9 on two streams, A-MPDUs up to 64 KiB.
+// interval, one receive STBC stream, MCS 0-9 on two streams, A-MPDUs up to 64 KiB, and the supported-channel-width set 2 —
+// 160 MHz and 80+80 MHz — advertised unconditionally from the chip's own capability (20261201-wifi-160: the root cause was the
+// element's width set 0, "20 and 40 MHz only", which made the access point serve 20 MHz although the join asked 80 MHz;
+// the reference ath12k_create_vht_cap carries the firmware's width set verbatim, mac.c:8566-8574 + util.c:2571-2588 — this
+// station says what the chip can do, whatever the join chose).
 constexpr uint16_t kOwnHtCap = kDot11HtCapLdpc | kDot11HtCap40 | kDot11HtCapSmPsDisabled | kDot11HtCapSgi20 | kDot11HtCapSgi40 |
                                (1u << kDot11HtCapRxStbcShift);
 constexpr uint8_t kOwnAmpduParams = 0x03;   // the largest A-MPDU 2^(13+3)-1 bytes, no minimum spacing
-constexpr uint32_t kOwnVhtCap = kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 | (3u << kDot11VhtCapAmpduShift);
+constexpr uint32_t kOwnVhtCap = kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 | (3u << kDot11VhtCapAmpduShift) |
+                               (2u << kDot11VhtCapWidthShift);
 constexpr uint16_t kOwnVhtMcsMap = 0xfffa;  // streams 1 and 2: MCS 0-9; 3-8: none
 
 enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2 };
@@ -200,7 +205,8 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.ht40Above = c.bw40 && c.ht40Above;
   } else if (join160) {
     c.bw160 = true;
-    c.peerFlags |= kWmiPeerFlag80;   // the VHT peer's flag as before; the width itself is the mode (15) and the centre
+    c.peerFlags |= kWmiPeerFlag160;   // 20261201-wifi-160: the firmware's WMI_PEER_160MHZ for the 160 MHz join, as the
+                                      // reference sets it for bw_160 (wmi.c:2167-2168); the old code re-used the 80 MHz flag (rank 3).
     c.centerFreq = 5000 + 5 * seg0;
     c.ht40Above = c.bw40 && c.ht40Above;
   }

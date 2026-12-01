@@ -1341,10 +1341,11 @@ static void testWifiGap()
     CHECK(m.startMode == kWmiModeVht160 && m.startCenterFreq == 5250);
     CHECK((m.startInfo & kWmiChanInfoPassive) && !(m.startInfo & kWmiChanInfoDfs));
     CHECK(m.peerAssocMode == kWmiModeVht160);
-    // the association's own VHT capability advertises the 160 width set
+    // 20261201-wifi-160: the association's own VHT capability carries the supported-channel-width set 2 (160 MHz and 80+80)
+    // unconditionally — the join-dependent bit of wifi-gap is gone (root cause: the element said "20 and 40 MHz only").
     uint32_t at = 0;
     while (at + 1 < m.assocFrame.size() && m.assocFrame[at] != kDot11ElementVhtCap) ++at;
-    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && (m.assocFrame[at + 2] & 0x04) && !(m.assocFrame[at + 2] & 0x08));
+    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && ((m.assocFrame[at + 2] >> 2) & 3) == 2);
   }
   {   // with the switch off, today's join exactly: the mode of 80 at the 160 centre, never passive
     Model m = gapModel();
@@ -1355,6 +1356,11 @@ static void testWifiGap()
     CHECK(m.run() == kStaDone && m.startFreq == 5200);
     CHECK(m.startMode == kWmiModeVht80 && m.startCenterFreq == 5250 && !(m.startInfo & kWmiChanInfoPassive));
     CHECK(m.peerAssocMode == kWmiModeVht80);
+    // the A/B half: the same network joined as 80 MHz — the VHT capability element reads width set 2 as well, so the
+    // access point sees the same station capability in both halves of the comparison (macOS shows the width difference)
+    uint32_t at = 0;
+    while (at + 1 < m.assocFrame.size() && m.assocFrame[at] != kDot11ElementVhtCap) ++at;
+    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && ((m.assocFrame[at + 2] >> 2) & 3) == 2);
   }
 }
 

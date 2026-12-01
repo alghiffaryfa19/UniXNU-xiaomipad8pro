@@ -120,11 +120,14 @@ int main()
           wmm[6] == 0 && wmm[7] == 1);
     // too small a buffer: refused, not cut
     CHECK(dot11BuildAssocRequest(f, len - 1, r) == 0);
-    // wifi-gap: the VHT capability advertises the 160 MHz width set when the join takes one
-    r.vht160 = true;
-    CHECK(dot11BuildAssocRequest(f, sizeof f, r) == len);
-    CHECK((vht[2] & 0x04) && !(vht[2] & 0x08));   // the supported-channel-width set (bits 2:3) = 1: 160 MHz
-    r.vht160 = false;
+    // 20261201-wifi-160 (root cause, analysis §4): the VHT capability carries kOwnVhtCap's supported-channel-width set 2
+    // ("160 MHz and 80+80", reference ieee80211-vht.h:170) in every VHT association, whatever the join chose — the old
+    // wifi-gap bit set value 1, which the access point reads as 80 MHz only, and never set it for this 80 MHz join.
+    CHECK(((vht[2] >> 2) & 3) == 2);                        // the supported-channel-width set (bits 2:3) = 2
+    CHECK((vht[2] | vht[3] << 8) == uint16_t(kOwnVhtCap & 0xffff));
+    CHECK((vht[4] | vht[5] << 8) == uint16_t(kOwnVhtCap >> 16));
+    // the same frame with a switch-off (80 MHz) join choice: the bytes are identical (the element left the join's wish)
+    CHECK(dot11BuildAssocRequest(f, sizeof f, r) == len && std::memcmp(vht, f + legacyLen + 2 + kDot11HtCapBytes, 2 + kDot11VhtCapBytes) == 0);
   }
   // ---- the peer's association and the started channel, read back
   {
@@ -226,6 +229,8 @@ int main()
       const PhyChoice c = phyChoose(ap, kPhyVht, 2, true, f, on);
       CHECK(c.kind == kPhyVht && c.bw160 && !c.bw80 && c.phyMode == kWmiModeVht160 && c.centerFreq == 5250);
       CHECK(c.spanRadar);   // 52-64 are in every 36-64 span
+      // 20261201-wifi-160 (rank 3): the firmware is told 160 MHz with its own flag, not the 80 MHz one re-used
+      CHECK((c.peerFlags & kWmiPeerFlag160) && !(c.peerFlags & kWmiPeerFlag80));
     }
     // the switch off (the default wish): today's claim, a width 2 joined at the mode of 80 with the 160 centre
     ScanEntry ap160 = vhtAp();
@@ -233,6 +238,8 @@ int main()
     ap160.vhtOp[1] = 50;
     const PhyChoice off = phyChoose(ap160, kPhyVht, 2, true, 5180);
     CHECK(off.bw80 && !off.bw160 && off.phyMode == kWmiModeVht80 && off.centerFreq == 5250 && !off.spanRadar);
+    // the switch off (the A/B half): the peer keeps the 80 MHz flag and never gets the 160 one
+    CHECK((off.peerFlags & kWmiPeerFlag80) && !(off.peerFlags & kWmiPeerFlag160));
     // and a width 0 (a 20 MHz VHT operation that names its own segment) stays off the 80 MHz claim, as today: the fixture's
     // HT operation names a secondary above, so the choice is the 40 MHz below the VHT width, exactly the old path's
     ScanEntry ap20 = vhtAp();
@@ -272,6 +279,10 @@ int main()
     PeerAssoc a160;
     a160.phyMode = kWmiModeVht160;
     a160.vht = true;
+    a160.qos = true;
+    a160.htFlags = kWmiPeerFlagHt | kWmiPeerFlagVht | kWmiPeerFlag160;   // the flags of a VHT160 join (WifiHtVht.h)
+    for (uint32_t i = 0; i < 8; ++i) a160.htRates[i] = uint8_t(i);       // an HT peer without rates is refused
+    a160.htRateCount = 8;
     uint8_t buf[1024] = {};
     WmiWriter w;
     const uint32_t m160 = assocBuildVdevStart(w, buf, sizeof buf, v160);
@@ -282,6 +293,8 @@ int main()
     const uint32_t n160 = assocBuildPeerAssoc(w, buf, sizeof buf, a160);
     const uint8_t *cmd160 = wmiFind(buf + kWmiCmdHeaderBytes, n160 - kWmiCmdHeaderBytes, kWmiTagPeerAssocCmd, &size160);
     CHECK(cmd160 && wmiGet(cmd160, 14) == kWmiModeVht160);
+    // 20261201-wifi-160 (rank 3): the peer command carries WMI_PEER_160MHZ (0x40000000) and not the 80 MHz flag
+    CHECK(cmd160 && (wmiGet(cmd160, 5) & kWmiPeerFlag160) && !(wmiGet(cmd160, 5) & kWmiPeerFlag80));
   }
   std::printf(failures ? "phy_host: %d check(s) failed\n" : "phy_host: all passed\n", failures);
   return failures ? 1 : 0;

@@ -176,6 +176,10 @@ inline bool vht160Allowed(const RegDomain &reg, uint32_t primaryFreq, uint32_t c
 // ------------------------------------------------------------------------------------------------- 702: the channel list
 struct ChanListEntry {
   uint32_t freq = 0, info = 0, reg1 = 0, reg2 = 0;
+  // 20261201-wifi-160: the channel's centre frequencies, as the reference's wmi_channel carries them (wmi.c:2940-2962:
+  // band_center_freq1/2). A 20 MHz channel is its own centre (center1 = freq); center2 stands for the wide channels'
+  // second segment, which the reference's list does not use (its cfreq12 stays a TODO).
+  uint32_t center1 = 0, center2 = 0;
 };
 
 struct ChanList {
@@ -188,7 +192,11 @@ inline uint32_t chanInfoWord(const RegChannel &channel, uint32_t mode)
   uint32_t info = mode & kWmiChanInfoModeMask;
   if (channel.passive) info |= kWmiChanInfoPassive;
   if (channel.radar) info |= kWmiChanInfoDfs;
-  // No HT, VHT or HE at this level: the station associates as a legacy one, so the channel says nothing more than its mode.
+  // 20261201-wifi-160 (rank 4): the reference's reg.c:201-203 sets allow_ht/allow_vht/allow_he for every channel of the
+  // scan list — the pdev's PHY is capped from this list. This station's PHY is HT and VHT (WifiHtVht.h; HE is left for
+  // later, so the reference's allow_he stays ours for later too). Before, "No HT, VHT or HE at this level" said the
+  // channel list only ever carried the legacy mode.
+  info |= kWmiChanInfoAllowHt | kWmiChanInfoAllowVht;
   return info;
 }
 
@@ -217,6 +225,7 @@ inline void chanListBuild(ChanList &list, const RegDomain &reg, bool with5GHz)
       ChanListEntry &entry = list.entry[list.count++];
       entry.freq = channel.freq;
       entry.info = chanInfoWord(channel, band ? kWmiModeLegacy5 : kWmiModeLegacy24);
+      entry.center1 = channel.freq;   // the reference's cfreq1: a 20 MHz channel is its own centre (reg.c:210)
       const uint32_t halfDbm = uint32_t(uint8_t(channel.powerDbm * 2));
       entry.reg1 = halfDbm << 8 | halfDbm << 16;   // the largest and the regulatory power; the least stays zero
       entry.reg2 = halfDbm << 8;                   // the antenna gain stays zero, the largest transmit power is the same
@@ -245,10 +254,11 @@ inline uint32_t assocBuildChanList(WmiWriter &w, uint8_t *buffer, uint32_t capac
       const uint32_t header = kWmiChannelWords * 4 | (uint32_t(kWmiTagChannel) & 0xffffu) << kWmiTlvTagShift;
       for (unsigned k = 0; k < 4; ++k) at[k] = uint8_t(header >> (8 * k));
       uint8_t *fields = at + kWmiTlvHeaderBytes;
-      wmiPut(fields, 0, list.entry[i].freq);
-      wmiPut(fields, 1, list.entry[i].freq);   // the first centre frequency: a 20 MHz channel is its own
-      wmiPut(fields, 2, 0);
-      wmiPut(fields, 3, list.entry[i].info);
+      const ChanListEntry &entry = list.entry[i];
+      wmiPut(fields, 0, entry.freq);
+      wmiPut(fields, 1, entry.center1 ? entry.center1 : entry.freq);   // the first centre frequency (the reference's cfreq1)
+      wmiPut(fields, 2, entry.center2);                                // the second segment's centre (the reference's cfreq2)
+      wmiPut(fields, 3, entry.info);
       wmiPut(fields, 4, list.entry[i].reg1);
       wmiPut(fields, 5, list.entry[i].reg2);
     }
@@ -331,6 +341,7 @@ inline void chanListFallback(ChanList &list, bool with5GHz)
       ChanListEntry &entry = list.entry[list.count++];
       entry.freq = channel.freq;
       entry.info = chanInfoWord(channel, band ? kWmiModeLegacy5 : kWmiModeLegacy24);
+      entry.center1 = channel.freq;   // the reference's cfreq1: a 20 MHz channel is its own centre (reg.c:210)
       const uint32_t halfDbm = uint32_t(uint8_t(channel.powerDbm * 2));
       entry.reg1 = halfDbm << 8 | halfDbm << 16;
       entry.reg2 = halfDbm << 8;

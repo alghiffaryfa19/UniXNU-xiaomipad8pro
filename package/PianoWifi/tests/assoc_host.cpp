@@ -113,11 +113,16 @@ static void testRegulatory()
     CHECK(list.left24 == 0 && list.left5 == 1);                   // 5340 is in none of the rules... and so is 5340 alone
     CHECK(list.radar == 15 && list.passive == 20);
     bool found = false;
-    for (uint32_t i = 0; i < list.count; ++i)
+    for (uint32_t i = 0; i < list.count; ++i) {
       if (list.entry[i].freq == 5260) {
         found = (list.entry[i].info & kWmiChanInfoPassive) && (list.entry[i].info & kWmiChanInfoDfs);
         CHECK((list.entry[i].info & kWmiChanInfoModeMask) == kWmiModeLegacy5);
       }
+      // 20261201-wifi-160 (rank 4): every channel of the scan list carries the HT and VHT allowances (the reference's
+      // reg.c:201-203 sets allow_ht/allow_vht for each) and names its own centre, as the reference's cfreq1 does.
+      CHECK((list.entry[i].info & kWmiChanInfoAllowHt) && (list.entry[i].info & kWmiChanInfoAllowVht));
+      CHECK(list.entry[i].center1 == list.entry[i].freq && list.entry[i].center2 == 0);
+    }
     CHECK(found);
     // Only the lower band when the owner asks for it.
     ChanList lowerOnly;
@@ -194,8 +199,10 @@ static void testChanListCommand()
       CHECK((wmiGet(at, 0) >> kWmiTlvTagShift) == uint32_t(kWmiTagChannel));
       CHECK((wmiGet(at, 0) & kWmiTlvLenMask) == kWmiChannelWords * 4);
       const uint8_t *fields = at + kWmiTlvHeaderBytes;
-      CHECK(wmiGet(fields, 0) == list.entry[i].freq && wmiGet(fields, 1) == list.entry[i].freq);
-      CHECK(wmiGet(fields, 2) == 0 && wmiGet(fields, 3) == list.entry[i].info);
+      CHECK(wmiGet(fields, 0) == list.entry[i].freq && wmiGet(fields, 1) == list.entry[i].center1);
+      CHECK(wmiGet(fields, 2) == list.entry[i].center2 && wmiGet(fields, 3) == list.entry[i].info);
+      // 20261201-wifi-160: the command carries the allowances and the centres the reference's wmi_channel writes
+      CHECK((wmiGet(fields, 3) & kWmiChanInfoAllowHt) && (wmiGet(fields, 3) & kWmiChanInfoAllowVht));
     }
   // The append flag, for a list that goes out in more than one command.
   WmiWriter w2;

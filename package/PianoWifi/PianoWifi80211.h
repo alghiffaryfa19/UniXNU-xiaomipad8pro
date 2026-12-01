@@ -7,7 +7,7 @@
 //
 // What it adds, all of it public KPI or the families' own exported functions (no Apple class is subclassed, nothing is added to
 // the collection):
-//   - the identity airportd's enumeration and SystemConfiguration look for (private/host-checks/20261114-io80211/REPORT.md section
+//   - the identity airportd's enumeration and SystemConfiguration look for (the private evidence notes section
 //     4): the controller's class chain carries the name IO80211Controller (a class of ours by that name, between PianoWifiEthernet
 //     and this one: IO80211Family is not in our native collection, so the name is free; IOKit matching and IOObjectConformsTo
 //     compare class names), the interface carries IO80211InterfaceRole = "Infrastructure", and its ifnet the Wi-Fi subfamily
@@ -895,7 +895,7 @@ void PianoWifi80211::waitAssociationOutcome()
   while (!outcome) {
     IOSleep(kAssociateWaitStepMs);
     bzero(&raw, sizeof raw);
-    if (piano_wifi_assoc_snapshot_v3(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) { outcome = "no snapshot"; break; }
+    if (piano_wifi_assoc_snapshot_v4(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) { outcome = "no snapshot"; break; }
     clock_get_uptime(&now);
     absolutetime_to_nanoseconds(now - start, &elapsedNs);
     outcome = associateWaitOutcome(raw, generation, elapsedNs);
@@ -1093,7 +1093,7 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   if (!fState || !fSyncLock) return;
   IOLockLock(fSyncLock);
   struct piano_wifi_assoc_snapshot raw = {};
-  if (piano_wifi_assoc_snapshot_v3(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) {
+  if (piano_wifi_assoc_snapshot_v4(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) {
     IOLockUnlock(fSyncLock);
     return;
   }
