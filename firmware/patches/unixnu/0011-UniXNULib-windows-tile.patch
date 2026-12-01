@@ -1,0 +1,251 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index b048798..96b859e 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -263,6 +263,15 @@ typedef struct {
+   UNIXNU_KEXT          *Kexts;
+   UINTN            KextCount;
+   BOOLEAN          KextConfigError;
++  //
++  // UniXNU-piano: explicit Windows entry specifiers (type "windows"). The
++  // GUID holds the 16 GPT unique-partition bytes in memory order; the label
++  // is the volume's FAT label, compared case-insensitively. Both optional;
++  // an entry with neither stays on the config volume.
++  //
++  BOOLEAN          HasVolumeGuid;
++  UINT8            VolumeGuid[16];
++  CHAR16           *VolumeLabel;
+ } UNIXNU_ENTRY;
+ 
+ typedef enum {
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+index 7e6c29d..3491108 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -1118,6 +1118,7 @@ AddEntry (
+   TOML_NODE    *Item;
+   CHAR8        Origin[64];
+   UNIXNU_DT_PATCH  *Patch;
++  BOOLEAN       Windows;
+ 
+   if (!TomlGetBoolean (Table, "enabled", TRUE)) {
+     return;
+@@ -1128,6 +1129,7 @@ AddEntry (
+     return;
+   }
+ 
++  Windows       = FALSE;
+   Entry->Id     = AsciiDup (TomlGetString (Table, "id", NULL));
+   Entry->Title  = UniXNUAsciiToUnicode (TomlGetString (Table, "title", TomlGetString (Table, "id", "Untitled")));
+   Entry->Volume = Config->Volume;
+@@ -1140,6 +1142,24 @@ AddEntry (
+     Entry->Type = UniXNUEntryLinux;
+   } else if (AsciiStrCmp (Type, "xnu") == 0) {
+     Entry->Type = UniXNUEntryXnu;
++  } else if (AsciiStrCmp (Type, "windows") == 0) {
++    //
++    // UniXNU-piano: a Windows Boot Manager chainload. It launches through the
++    // same EFI path as every other EFI entry (Boot.c LoadImage/StartImage);
++    // the loader normally lives on another volume's \EFI\Microsoft\Boot, so
++    // the entry carries volume specifiers (partguid/label) instead of a
++    // config-relative path.
++    //
++    Entry->Type = UniXNUEntryEfi;
++    Windows     = TRUE;
++    if (Entry->Id == NULL) {
++      Entry->Id = AsciiDup ("windows");
++      if (Entry->Title != NULL) {
++        FreePool (Entry->Title);
++      }
++
++      Entry->Title = AllocateCopyPool (sizeof (L"Windows"), L"Windows");
++    }
+   } else if (AsciiStrCmp (Type, "action") == 0) {
+     Entry->Type = UniXNUEntryAction;
+     Action      = TomlGetString (Table, "action", "");
+@@ -1165,11 +1185,52 @@ AddEntry (
+   }
+ 
+   Path = TomlGetString (Table, "path", NULL);
+-  if ((Entry->Type != UniXNUEntryAction) && (Path == NULL)) {
++  if ((Entry->Type != UniXNUEntryAction) && (Path == NULL) && !Windows) {
+     ConfigError (Config, "%a: needs 'path'", Origin);
+   }
+ 
++  if ((Path == NULL) && Windows) {
++    Path = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
++  }
++
+   Entry->Path   = MakePath (UNIXNU_CONFIG_DIR, Path);
++  if (Windows) {
++    //
++    // UniXNU-piano: optional volume specifiers. The canonical GUID text is
++    // mixed-endian on the volume (the first three fields are little-endian
++    // there), so ParseHexBytes' sequential bytes are reordered into the GPT
++    // entry's memory order for uefi_picker_volume_match.
++    //
++    CONST CHAR8  *GuidText;
++    UINT8        *GuidBytes;
++    UINTN        GuidSize;
++
++    GuidBytes = NULL;
++    GuidText  = TomlGetString (Table, "partguid", NULL);
++    if ((GuidText != NULL) && ParseHexBytes (GuidText, &GuidBytes, &GuidSize)) {
++      if (GuidSize == 16) {
++        Entry->HasVolumeGuid = TRUE;
++        Entry->VolumeGuid[0] = GuidBytes[3];
++        Entry->VolumeGuid[1] = GuidBytes[2];
++        Entry->VolumeGuid[2] = GuidBytes[1];
++        Entry->VolumeGuid[3] = GuidBytes[0];
++        Entry->VolumeGuid[4] = GuidBytes[5];
++        Entry->VolumeGuid[5] = GuidBytes[4];
++        Entry->VolumeGuid[6] = GuidBytes[7];
++        Entry->VolumeGuid[7] = GuidBytes[6];
++        CopyMem (Entry->VolumeGuid + 8, GuidBytes + 8, 8);
++      } else {
++        ConfigError (Config, "%a: partguid must be the partition GUID (16 bytes)", Origin);
++      }
++
++      FreePool (GuidBytes);
++    } else if (GuidText != NULL) {
++      ConfigError (Config, "%a: partguid must be hex", Origin);
++    }
++
++    Entry->VolumeLabel = UniXNUAsciiToUnicode (TomlGetString (Table, "label", NULL));
++  }
++
+   Entry->Args   = UniXNUAsciiToUnicode (TomlGetString (Table, "args", NULL));
+   Entry->Confirm = UniXNUAsciiToUnicode (TomlGetString (Table, "confirm", NULL));
+   {
+@@ -1418,6 +1479,94 @@ AddUbuntuLoader (
+   }
+ }
+ 
++//
++// UniXNU-piano: a configured, usable Windows entry (type "windows") wins over
++// the scan; its partguid/label specifiers are resolved against every FAT
++// volume the firmware exposes. Otherwise the Windows Boot Manager on any
++// exposed volume (Windows' own ESP or ours) gets a tile, the way the stock
++// UEFI and GRUB's os-prober discover it. No Windows, no tile: layout and
++// timings are untouched.
++//
++STATIC
++VOID
++AddWindowsLoader (
++  IN OUT UNIXNU_CONFIG  *Config
++  )
++{
++  UINTN         Index;
++  UINTN         Count;
++  UINTN         Handle;
++  EFI_HANDLE    *Handles;
++  EFI_HANDLE    Volume;
++  CONST CHAR16  *Path;
++  UNIXNU_ENTRY  *Entry;
++
++  for (Index = 0; Index < Config->EntryCount; ++Index) {
++    Entry = &Config->Entries[Index];
++    if ((Entry->Id == NULL) || (Entry->Type != UniXNUEntryEfi) ||
++        (AsciiStrCmp (Entry->Id, "windows") != 0))
++    {
++      continue;
++    }
++
++    if (Entry->HasVolumeGuid || (Entry->VolumeLabel != NULL)) {
++      Volume = NULL;
++      if (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles) == EFI_SUCCESS) {
++        for (Handle = 0; Handle < Count; ++Handle) {
++          if (uefi_picker_volume_match (Handles[Handle],
++                                        Entry->HasVolumeGuid ? Entry->VolumeGuid : NULL,
++                                        Entry->VolumeLabel))
++          {
++            Volume = Handles[Handle];
++            break;
++          }
++        }
++
++        gBS->FreePool (Handles);
++      }
++
++      if (Volume == NULL) {
++        UniXNULog ("config: windows: volume not found");
++        continue;
++      }
++
++      Entry->Volume = Volume;
++    }
++
++    if (uefi_picker_has_file (Entry->Volume, Entry->Path)) {
++      return;
++    }
++
++    UniXNULog ("config: windows: explicit loader missing, scanning");
++  }
++
++  Path = uefi_picker_find_windows (Config->Volume, &Volume);
++  if (Path == NULL) {
++    return;
++  }
++
++  Entry = GrowArray ((VOID **)&Config->Entries, &Config->EntryCount, sizeof (UNIXNU_ENTRY));
++  if (Entry != NULL) {
++    Entry->Id     = AsciiDup ("windows");
++    Entry->Title  = AllocateCopyPool (sizeof (L"Windows"), L"Windows");
++    Entry->Type   = UniXNUEntryEfi;
++    Entry->Volume = Volume;
++    Entry->Path   = AllocateCopyPool (StrSize (Path), Path);
++    if ((Entry->Id == NULL) || (Entry->Title == NULL) || (Entry->Path == NULL)) {
++      if (Entry->Id != NULL) {
++        FreePool (Entry->Id);
++      }
++      if (Entry->Title != NULL) {
++        FreePool (Entry->Title);
++      }
++      if (Entry->Path != NULL) {
++        FreePool (Entry->Path);
++      }
++      Config->EntryCount--;
++    }
++  }
++}
++
+ // ---------------------------------------------------------------------------
+ // Top level
+ // ---------------------------------------------------------------------------
+@@ -1681,6 +1830,7 @@ UniXNUConfigLoad (
+   if (Loaded) {
+     if (Config->Error[0] == '\0') {
+       AddUbuntuLoader (Config);
++      AddWindowsLoader (Config);
+     }
+     UnicodeSPrint (Label, sizeof (Label), L"config: %s", (CONST CHAR16 *)PcdGetPtr (PcdUniXNUConfigPath));
+   } else {
+@@ -1704,6 +1854,7 @@ UniXNUConfigLoad (
+     Count = AddFallbackLoaders (Config, ImageHandle);
+     Index = Config->EntryCount;
+     AddUbuntuLoader (Config);
++    AddWindowsLoader (Config);
+     if ((Count == 0) && (Config->EntryCount == Index)) {
+       //
+       // Only the actions are left. Say so instead of showing a menu that
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index 775df57..fe7ae15 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -459,6 +459,16 @@ UniXNUPickerMenuRun (
+         if (uefi_picker_has_file (Entry->Volume, Entry->Path)) {
+           Action = PICKER_BOOT_UBUNTU;
+         }
++      } else if ((AsciiStrCmp (Entry->Id, "windows") == 0) && (Entry->Type == UniXNUEntryEfi)) {
++        //
++        // UniXNU-piano: the Windows tile chainloads bootmgfw.efi like any
++        // other EFI entry (Boot.c LoadImage/StartImage of its volume's device
++        // path). The pre-XNU bootloop guard never arms here: it exists for
++        // persistent XNU boots, and Windows brings its own recovery (WinRE).
++        //
++        if (uefi_picker_has_file (Entry->Volume, Entry->Path)) {
++          Action = PICKER_BOOT_WINDOWS;
++        }
+       } else if ((Entry->Type == UniXNUEntryXnu) &&
+                  ((AsciiStrCmp (Entry->Id, "macos") == 0) || (AsciiStrnCmp (Entry->Id, "macos-", 6) == 0)))
+       {
