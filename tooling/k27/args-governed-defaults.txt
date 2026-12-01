@@ -74,7 +74,6 @@ piano-wifi-l8|E|-|package/PianoWifi/PianoWifi.cpp:282|bootArg\("piano-wifi-l8", 
 piano-wifi-apple80211-gaps|E|-|package/PianoWifi/PianoWifi80211.h:399|\("piano-wifi-apple80211-gaps", &gaps, sizeof gaps\)\) fState->gaps = gaps & kGapAll
 piano-wifi-en0|E|1|package/PianoWifi/PianoWifiEthernet.cpp:522|takeEn0 = level >= 8 \? (1) : 0
 piano-usb-hid|A|1|package/PianoDwc3/PianoDwc3.cpp:174|gArgs\.hid = bootArg\("piano-usb-hid", (1)\)
-piano-usb-net|A|1|package/PianoDwc3/PianoDwc3.cpp:176|gArgs\.net = bootArg\("piano-usb-net", (1)\)
 piano-usb-net-txflow|A|1|package/PianoDwc3/PianoDwc3.cpp:177|gArgs\.netTxFlow = bootArg\("piano-usb-net-txflow", (1)\)
 piano-keyboard-gestures|A|1|package/PianoKeyboard/PianoKeyboard.cpp:196|gArgs\.gestures = bootArg\("piano-keyboard-gestures", (1)\)
 piano-keyboard-blank|A|1|package/PianoKeyboard/PianoKeyboard.cpp:206|gArgs\.blank = bootArg\("piano-keyboard-blank", (1)\)
