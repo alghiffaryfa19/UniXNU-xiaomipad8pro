@@ -90,10 +90,14 @@ def esp_args_of(layout):
                     f'(pad1: data-store-lba 90734586, ESP -H 90139648 x {common.ESP_BLOCKS} blocks, seed 128 GiB)'}
 
 
-def check_esp_record(layout, record_path):
+def check_esp_record(layout, record_path, kc=None):
     """The ESP build record against the M8 numbers: geometry (-H, blocks), the bound store (partition, first LBA == the
     computed data-store-lba, the window of its seed, the partition bounds), the seed identity, and the default entry's
-    command line through the pad1 pool gate with this table's numbers."""
+    command line through the pad1 pool gate with this table's numbers. The gate accepts BOTH the explicit pool line
+    (data-store-part= data-store-lba= on the line) and the args-governance step 2 derived line (the tokens off the line,
+    the kext re-derives them from the GPT): the record's store carries the effective values either way (pool_store's
+    record at build time), so they stand in for a dropped token — the same stand-in as common.check_pool_shared_esp.
+    KC, when given, must implement the derived binding for a derived line (common.kc_has_derived_store)."""
     record = json.loads(Path(record_path).read_text())
     problems = []
     partition = record.get('partition') or {}
@@ -113,8 +117,20 @@ def check_esp_record(layout, record_path):
                         f'{layout.table["seed_gib"]} GiB pool (window {layout.table["window_blocks"]})')
     line = (record.get('cmdlines') or {}).get(record.get('default'), '')
     if line:
+        words = line.split()
+        names = {w.split('=', 1)[0] for w in words if '=' in w}
+        derived = 'data-store-part' not in names and 'data-store-lba' not in names
+        if derived:
+            if kc is not None and not common.kc_has_derived_store(kc):
+                problems.append('the line is the derived one (no data-store-part / data-store-lba) and the KC does not '
+                                're-derive the store from the GPT (no kc_has_derived_store support): it never boots')
+            # the governed line's effective values are the record's store (the computed bound window: checked above)
+            if 'data-store-part' not in names and got_store.get('partition'):
+                words.append(f'data-store-part={got_store["partition"]}')
+            if 'data-store-lba' not in names and got_store.get('first_lba') is not None:
+                words.append(f'data-store-lba={got_store["first_lba"]}')
         try:
-            common.pool_store(line.split(), seed, bounds=(store['first'], store['last']), esp_first=layout.esp_first)
+            common.pool_store(words, seed, bounds=(store['first'], store['last']), esp_first=layout.esp_first)
         except ValueError as exc:
             problems.append(f'the default entry\'s line fails the pool gate: {exc}')
     else:
@@ -151,6 +167,8 @@ def main():
     p.add_argument('--gpt-record', type=Path, help='out/persistent/gpt.json (gpt-head.bin/gpt-tail.bin beside it): the built '
                    'tables\' sha256 pins')
     p.add_argument('--esp-record', type=Path, help='the pool ESP\'s build record (its image beside it)')
+    p.add_argument('--kc', type=Path, help='the ESP\'s kernel collection file: for a derived (args-governance step 2) '
+                   'default line, it must implement the derived store binding (common.kc_has_derived_store)')
     p.add_argument('--boot-record', type=Path, help='the selector\'s boot record (boot.json / boot-v*.json with the signed '
                    'entry and its fd_bound)')
     p.add_argument('--boot-image', help='the signed selector image name in the boot record')
@@ -297,7 +315,7 @@ def main():
                  'dd': common.esp_partition(layout.esp_first, layout.esp_blocks)['dd'],
                  'first_lba': esp_e['first'], 'blocks': esp_e['blocks'], 'args': esp_args, 'status': 'MISSING'}
     if a.esp_record:
-        record, problems = check_esp_record(layout, a.esp_record)
+        record, problems = check_esp_record(layout, a.esp_record, kc=a.kc)
         esp_entry.update({'record': str(a.esp_record), 'image': record.get('image'), 'sha256': record.get('sha256'),
                           'default': record.get('default')})
         if problems:
