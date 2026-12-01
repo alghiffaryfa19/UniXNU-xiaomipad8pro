@@ -144,6 +144,8 @@ void IOUserClient::free() {}
 IOByteCount IOBufferMemoryDescriptor::getPhysicalSegment(IOByteCount, IOByteCount *, IOOptionBits) { return 0; }
 void *IOBufferMemoryDescriptor::getBytesNoCopy() { return nullptr; }
 IOByteCount IOMemoryDescriptor::getLength() { return 0; }
+IOReturn IOMemoryDescriptor::prepare(IODirection) { return kIOReturnSuccess; }
+IOReturn IOMemoryDescriptor::complete(IODirection) { return kIOReturnSuccess; }
 size_t IOMemoryDescriptor::readBytes(IOByteCount, void *, size_t) { return 0; }
 size_t IOMemoryDescriptor::writeBytes(IOByteCount, const void *, size_t) { return 0; }
 
@@ -430,15 +432,31 @@ int main()
       class TestMemoryDescriptor : public IOMemoryDescriptor {
         const uint8_t *data_;
         IOByteCount len_;
+        int prepared_ = 0;
+        int prepareCalls_ = 0;
       public:
         TestMemoryDescriptor(const uint8_t *data, IOByteCount len) : data_(data), len_(len) {}
         IOByteCount getLength() override { return len_; }
+        IOReturn prepare(IODirection dir = kIODirectionNone) override {
+          if (dir != kIODirectionOut) return kIOReturnBadArgument;
+          ++prepared_;
+          ++prepareCalls_;
+          return kIOReturnSuccess;
+        }
+        IOReturn complete(IODirection dir = kIODirectionNone) override {
+          if (dir != kIODirectionOut || prepared_ <= 0) return kIOReturnBadArgument;
+          --prepared_;
+          return kIOReturnSuccess;
+        }
         size_t readBytes(IOByteCount offset, void *bytes, size_t length) override {
+          if (prepared_ <= 0) return 0;   // ANALYSIS-5: unprepared user-memory descriptor must be refused
           if (offset + length > len_) return 0;
           memcpy(bytes, data_ + offset, length);
           return length;
         }
         size_t writeBytes(IOByteCount, const void *, size_t) override { return 0; }
+        int prepared() const { return prepared_; }
+        int prepareCalls() const { return prepareCalls_; }
       };
       IOUserClient *conn = nullptr;
       CHECK(d->newUserClient(reinterpret_cast<task_t>(static_cast<void *>(&conn)), nullptr, 0, nullptr, &conn) ==
@@ -465,6 +483,7 @@ int main()
           snap((const void *)pinVa(0), kTlmmStride), snap((const void *)pinVa(1), kTlmmStride),
           snap((const void *)pinVa(2), kTlmmStride), snap((const void *)pinVa(3), kTlmmStride)};
       CHECK(conn->externalMethod(kPianoIrSelectorTransmit, &args, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+      CHECK(inDesc.prepareCalls() == 1 && inDesc.prepared() == 0);   // prepared(kIODirectionOut) + completed cleanly
       CHECK(out.err == -19);                    // kErrNodev, the gBusUp gate - the CLI's "err -19 (not ready)"
       CHECK(out.bytes == 0 && out.mode == 0);   // nothing ran
       CHECK(memcmp((const void *)gGcc.va, before[0].data(), kGccBytes) == 0);   // not one word moved, ours or theirs

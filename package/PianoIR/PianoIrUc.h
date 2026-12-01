@@ -67,20 +67,38 @@ IOReturn PianoIrUc::externalMethod(uint32_t selector, IOExternalMethodArguments 
   }
   // The in must be exactly a PianoIrTxIn: IOConnectCallStructMethod passes it as a pointer when it fits the inline buffer and
   // as an OOL memory descriptor when it does not (4112 bytes is over the inline size); both forms are read here, and a wrong
-  // size is refused.
-  PianoIrTxIn inBuf = {};
+  // size is refused. Never place PianoIrTxIn (4112 B) on the 16 KiB kernel stack (ANALYSIS-5), and always prepare()/complete()
+  // an OOL user-memory descriptor before readBytes()/writeBytes() (matching PianoWifi80211.h).
+  struct DescPrep {
+    IOMemoryDescriptor *desc = nullptr;
+    IODirection dir = kIODirectionNone;
+    bool prepared = false;
+    explicit DescPrep(IOMemoryDescriptor *d, IODirection direction) : desc(d), dir(direction)
+    {
+      if (desc && desc->prepare(dir) == kIOReturnSuccess) prepared = true;
+    }
+    ~DescPrep()
+    {
+      if (prepared && desc) desc->complete(dir);
+    }
+    bool ok() const { return !desc || prepared; }
+  };
+  PianoIrTxIn *stagedIn = nullptr;
   const PianoIrTxIn *in = nullptr;
   if (args->structureInput && args->structureInputSize == sizeof(PianoIrTxIn)) {
     in = static_cast<const PianoIrTxIn *>(args->structureInput);
   } else if (args->structureInputDescriptor && args->structureInputDescriptor->getLength() == sizeof(PianoIrTxIn)) {
+    DescPrep inPrep(args->structureInputDescriptor, kIODirectionOut);
+    stagedIn = inPrep.ok() ? static_cast<PianoIrTxIn *>(IOMallocData(sizeof(PianoIrTxIn))) : nullptr;
     // readBytes returns the number of bytes copied (the repo convention: NativeUfs.cpp, PianoWifiUcTransport.h): a short
     // read is the failure, a full read is success.
-    if (args->structureInputDescriptor->readBytes(0, &inBuf, sizeof inBuf) != sizeof inBuf) {
+    if (!stagedIn || args->structureInputDescriptor->readBytes(0, stagedIn, sizeof(PianoIrTxIn)) != sizeof(PianoIrTxIn)) {
+      if (stagedIn) IOFreeData(stagedIn, sizeof(PianoIrTxIn));
       fOwner->noteSelector(selector, args->structureInputSize, args->structureOutputSize, args->scalarInputCount, 0,
                            kIOReturnBadArgument, fCalls);
       return kIOReturnBadArgument;
     }
-    in = &inBuf;
+    in = stagedIn;
   } else {
     fOwner->noteSelector(selector, args->structureInputSize, args->structureOutputSize, args->scalarInputCount, 0,
                          kIOReturnBadArgument, fCalls);
@@ -88,6 +106,7 @@ IOReturn PianoIrUc::externalMethod(uint32_t selector, IOExternalMethodArguments 
   }
   PianoIrTxOut out = {};
   const int err = fOwner->transmit(in, &out);
+  if (stagedIn) IOFreeData(stagedIn, sizeof(PianoIrTxIn));
   const bool haveOut = args->structureOutput && args->structureOutputSize >= sizeof(PianoIrTxOut);
   const bool haveDesc = args->structureOutputDescriptor &&
                         args->structureOutputDescriptor->getLength() >= sizeof(PianoIrTxOut);
@@ -96,8 +115,16 @@ IOReturn PianoIrUc::externalMethod(uint32_t selector, IOExternalMethodArguments 
                          kIOReturnBadArgument, fCalls);
     return kIOReturnBadArgument;
   }
-  if (haveOut) bcopy(&out, args->structureOutput, sizeof(PianoIrTxOut));
-  else args->structureOutputDescriptor->writeBytes(0, &out, sizeof(PianoIrTxOut));
+  if (haveOut) {
+    bcopy(&out, args->structureOutput, sizeof(PianoIrTxOut));
+  } else {
+    DescPrep outPrep(args->structureOutputDescriptor, kIODirectionIn);
+    if (!outPrep.ok() || args->structureOutputDescriptor->writeBytes(0, &out, sizeof(PianoIrTxOut)) != sizeof(PianoIrTxOut)) {
+      fOwner->noteSelector(selector, args->structureInputSize, args->structureOutputSize, args->scalarInputCount, err,
+                           kIOReturnBadArgument, fCalls);
+      return kIOReturnBadArgument;
+    }
+  }
   fOwner->noteSelector(selector, args->structureInputSize, args->structureOutputSize, args->scalarInputCount, err,
                        kIOReturnSuccess, fCalls);
   return kIOReturnSuccess;   // the result is in out.err (documented deviation, see the header note)

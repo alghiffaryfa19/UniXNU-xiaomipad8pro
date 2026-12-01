@@ -15,10 +15,13 @@ enum : IOReturn {
 };
 
 #define kIOClientPrivilegeAdministrator 0
+typedef IOOptionBits IODirection;
 
 class IOMemoryDescriptor : public OSObject {
  public:
   virtual IOByteCount getLength();
+  virtual IOReturn prepare(IODirection forDirection = kIODirectionNone);
+  virtual IOReturn complete(IODirection forDirection = kIODirectionNone);
   virtual size_t readBytes(IOByteCount offset, void *bytes, size_t length);
   virtual size_t writeBytes(IOByteCount offset, const void *bytes, size_t length);
 };
