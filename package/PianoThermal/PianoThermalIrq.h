@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PianoThermal's uplow-interrupt hook (PianoThermalIrq.cpp, piano-thermal-irq=1): the calls PianoThermal.cpp makes. Every call is
-// today's behaviour unchanged while piano-thermal-irq is 0 (the default). docs/drivers/thermal.md section 13.
+// PianoThermal's uplow-interrupt hook (PianoThermalIrq.cpp, on unless piano-thermal-irq=0): the calls PianoThermal.cpp makes. Every
+// call is today's behaviour unchanged while piano-thermal-irq is 0. docs/drivers/thermal.md section 13.
 #ifndef PIANO_THERMAL_IRQ_HOOK_H
 #define PIANO_THERMAL_IRQ_HOOK_H
 #include <stdint.h>
@@ -9,7 +9,7 @@
 class IOService;
 
 namespace pianothermal::irq {
-// piano-thermal-irq (0 off, the default; 1 the TSENS upper/lower threshold interrupts).
+// piano-thermal-irq (0 off; otherwise — the default, no argument — the TSENS upper/lower threshold interrupts).
 uint32_t hookLevel();
 // From the poll thread once the TM windows are mapped (tm[c]: controller c's TM range, 0 when not mapped): the boot arguments, the
 // lock; the proof and the arming follow on the first poll. baseMs: the loop's base period; governing: that base is the governor's

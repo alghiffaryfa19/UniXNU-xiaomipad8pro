@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PianoThermal in the kernel: the TSENS upper/lower threshold ("uplow") interrupts, off unless piano-thermal-irq=1 (and PianoThermal
-// runs: piano-thermal >= 1). The design and its state machine are TsensIrq.h's (host-tested by tests/uplow_host.cpp); this file is
+// PianoThermal in the kernel: the TSENS upper/lower threshold ("uplow") interrupts, on unless piano-thermal-irq=0 (2026-12-01, K11
+// rank 8; and PianoThermal runs: piano-thermal >= 1). The design and its state machine are TsensIrq.h's (host-tested by
+// tests/uplow_host.cpp); this file is
 // the kernel's side of it: the four GIC SPIs 771-774 through ArmCpu (package/common/PianoIrq.h's SpiLine: level, the storm guard),
 // the handler (masks what is up and wakes the poll thread), the mask lock shared with it, the wait PianoThermal's pollWait hands
 // over to while the path is live (an interrupt or the system-sleep park request ends it), the wake-up line, the IORegistry
 // property UplowIrq. docs/drivers/thermal.md section 13.
-//   piano-thermal-irq=1            the path: a proof on each controller at the first poll, then the interrupts; any failure, a
+//   piano-thermal-irq=0            off for the boot: today's polling, nothing attached or written
+//   (default, no argument)         the path: a proof on each controller at the first poll, then the interrupts; any failure, a
 //                                  missed or stormy interrupt: off for the boot, logged once, today's polling
 //   piano-thermal-irq-up / -down   the window, C (85 / 70; up 50..104, down 30..up-5)
 //   piano-thermal-irq-poll-ms      the base poll at rest (5000; 1000..60000; 0: only the report's polls, piano-thermal-log-s)
@@ -188,7 +190,7 @@ void publish()
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------------- the hook
-uint32_t pianothermal::irq::hookLevel() { return arg("piano-thermal-irq", 0) ? 1u : 0u; }
+uint32_t pianothermal::irq::hookLevel() { return arg("piano-thermal-irq", 1) ? 1u : 0u; }
 
 void pianothermal::irq::hookStart(IOService *svc, const uintptr_t tm[kControllers], uint32_t baseMs, bool governing, uint32_t logS,
                                   uint64_t startNs)
@@ -220,7 +222,7 @@ void pianothermal::irq::hookStart(IOService *svc, const uintptr_t tm[kController
   cfg.governing = governing;
   gMachine.configure(cfg);
   gWakes = pianoirq::wakeStats(pianoirq::wakeLogMs());
-  note("uplow: piano-thermal-irq=1: the TSENS upper/lower threshold interrupts (SPI 771-774, level), upper %u C / lower %u C on every "
+  note("uplow: the TSENS upper/lower threshold interrupts (piano-thermal-irq; SPI 771-774, level), upper %u C / lower %u C on every "
        "sensor; at rest the base poll is %u ms (%s), the warm tier and the fast-clock rule stand down; an upper interrupt polls every "
        "10 ms for %u ms; a proof on each controller first%s",
        up, down, governing ? baseMs : cfg.restPollMs, governing ? "the governor's tick" : restMs ? "piano-thermal-irq-poll-ms" : "the report period",

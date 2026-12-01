@@ -93,9 +93,14 @@ piano), so there is no clock, firmware or vote, and no PianoA830 lock is needed.
 | `PianoBacklightStep` | key producers (`piano-backlight-keys=1`): PianoDwc3's HID port now; PianoKeyboard can call it the same way | signed steps, a source name |
 | `PianoBacklightAmbient` | a kernel light consumer (`piano-backlight-auto=1`, else `kIOReturnUnsupported`) | target permille of the code range (intptr_t; -1 leaves automatic mode), a source name, the lux (uintptr_t) |
 
-Watched properties: NativeGopDisplay's `piano-display-power` (boolean, set with each change; read every second, so a call missed while
-PianoBacklight was not yet published is caught up) and PianoKeyboard's `piano-keyboard-hall` (1 open, 0 closed; every 250 ms with
-`piano-backlight-lid=1`); with `piano-backlight-auto=1` also PianoSensors' immutable `piano-sensors-light` snapshot, read every 250 ms. Only a valid target from the current sensor session is consumed; an invalid/fault snapshot retires the old target. PianoSensors level 4 registers its service for class matching.
+Watched properties (2026-12-01, K11 rank 9: event-driven — each change wakes the worker through `registerInterest`, the 250 ms polls
+became a 1 s bounded safety fallback, so an edge without its message is still taken within a second): NativeGopDisplay's
+`piano-display-power` (boolean, set with each change; the power arrives as its platform-function call, the property read catches up
+a call missed while PianoBacklight was not yet published) and PianoKeyboard's `piano-keyboard-hall` (1 open, 0 closed, with
+`piano-backlight-lid=1`); with `piano-backlight-auto=1` also PianoSensors' immutable `piano-sensors-light` snapshot (its changes
+message). With `piano-brightness-hbm=1` PianoThermal's TSENS map and the battery's Temperature guard the HBM tier (the map's
+changes message; the gauge read on the 1 s fallback). Only a valid target from the current sensor session is consumed; an
+invalid/fault snapshot retires the old target. PianoSensors level 4 registers its service for class matching.
 Published: `piano-backlight-code`, `-percent`, `-lit`, `-found-code`; with `piano-backlight-auto=1` also `piano-backlight-auto`
 (automatic now), `-offset` (signed 32-bit, in steps), `-ambient-permille`, `-ambient-lux`. `setProperties` (administrator only):
 `piano-backlight-percent` (0-100), `piano-backlight-step` (signed) and, with `piano-backlight-auto=1`, `piano-backlight-auto` (0/1).
