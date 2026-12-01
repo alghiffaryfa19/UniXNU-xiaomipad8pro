@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host-only tests of tooling/k273/build-k273-esp.py on a base whose entry line is already split (k27 0066): the base line ends
 piano-boot-args=macos and the piano-* arguments live in the base ADT's /chosen/piano-boot-args-macos (the v5 shape,
-private/host-checks/20261114-v6). No tablet, no fastboot, and no file of out/: every fixture is made here, from the fixtures of
+the private evidence notes). No tablet, no fastboot, and no file of out/: every fixture is made here, from the fixtures of
 tooling/persist/test-k273-only.py.
 
 1. a split base rebuilt with no edit: the same entry line, the same tail, the same ADT bytes (reassembled and split again), and
@@ -39,6 +39,9 @@ spec.loader.exec_module(tk)
 spec = importlib.util.spec_from_file_location('boot_args', D / 'tooling/adt/boot_args.py')
 boot_args = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boot_args)
+spec = importlib.util.spec_from_file_location('adt_extra_ram', D / 'tooling/adt/adt_extra_ram.py')
+extra_ram = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(extra_ram)
 spec = importlib.util.spec_from_file_location('pool_esp', HERE / 'build-pool-esp.py')
 pool_esp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool_esp)
@@ -164,6 +167,106 @@ def test_edit_syntax():
                   f'{builder} rejects malformed --arg {value!r} before reading a base')
 
 
+ROUND2 = ['piano-extra-ram=1', 'piano-gpu-tier=2', 'piano-video-extra-ram=1', 'piano-video-extra-ram-hevc=1']
+
+
+def test_extra_ram(tmp, out, inputs):
+    """--extra-ram (v13.1y12w Round 2): off = nothing changes; on = the ADT must carry the zeroed placeholder, the four daily
+    args land in the ADT tail, the loader line (the legacy sysctl's clip) is the same as without them."""
+    print('== --extra-ram: the 384-byte placeholder and the four Round 2 args in the ADT tail')
+    for arg in ROUND2:
+        name = arg.split('=')[0]
+        check(boot_args.movable(arg) and boot_args.movable_long(arg) and name not in boot_args.LEGACY_KEYS,
+              f'{name} is a movable, non-legacy key: it belongs in the ADT tail')
+    tk.make_dual(out, 'esp-xr', tk.line_273(), inputs)
+    plain = tk.make_adt(tk.WINDOW13)
+    marked = extra_ram.add_extra_ram(plain)
+    (tmp / 'xr-plain.adt').write_bytes(plain)
+    (tmp / 'xr-marked.adt').write_bytes(marked)
+    args = [x for a in ROUND2 for x in ('--arg', a)]
+    kc = ['--kc', str(tmp / 'kc2.macho')]
+    if not (tmp / 'kc2.macho').exists():
+        (tmp / 'kc2.macho').write_bytes(inputs['kc273'])
+
+    # (a) default: no flag, an ADT without the placeholder, the same four args: no placeholder, no extra_ram record
+    rc, log = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-plain.adt'), '--split', '--name', 'xr-off')
+    off = json.loads((out / 'xr-off.json').read_text()) if rc == 0 else {}
+    off_adt = common.fat32_read(out / 'xr-off.img')['files'][ADT] if rc == 0 else b''
+    check(rc == 0 and 'extra_ram' not in off and not extra_ram.has_extra_ram(off_adt),
+          f'default: no placeholder, no extra_ram in the record ({log.strip()[-80:]})')
+    rc, log = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-plain.adt'), '--split', '--name', 'xr-off2')
+    check(rc == 0 and json.loads((out / 'xr-off2.json').read_text())['sha256'] == off.get('sha256'),
+          'default: the same inputs give the same image')
+    # a marked ADT without the flag is carried as it is (the flag only adds a check)
+    rc, log = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-marked.adt'), '--split', '--name', 'xr-carry')
+    carry = json.loads((out / 'xr-carry.json').read_text()) if rc == 0 else {}
+    check(rc == 0 and 'extra_ram' not in carry and extra_ram.has_extra_ram(common.fat32_read(out / 'xr-carry.img')['files'][ADT]),
+          'default with a marked ADT: carried, nothing recorded')
+
+    # (b) the flag: placeholder present, four args in the tail, loader line unchanged, merged < 4095
+    rc, log = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-marked.adt'), '--split', *args, '--extra-ram', '--name', 'xr-on')
+    on = json.loads((out / 'xr-on.json').read_text()) if rc == 0 else {}
+    files = common.fat32_read(out / 'xr-on.img')['files'] if rc == 0 else {ADT: b''}
+    value = extra_ram.extra_ram_property(files[ADT]) if rc == 0 else None
+    check(rc == 0 and on.get('extra_ram') is True and value == bytes(384) and len(value) == 384,
+          f'--extra-ram: record extra_ram true, /chosen/piano-extra-ram is 384 zero bytes ({log.strip()[-80:]})')
+    split = on.get('boot_args_split') or {}
+    tail = (split.get('tail') or '').split()
+    check(all(x in tail for x in ROUND2) and not any(x in on['cmdlines']['macos-27.3'].split() for x in ROUND2),
+          'the four Round 2 args are in the ADT tail, none on the loader line')
+    check(boot_args.sets(files[ADT]).get('piano-boot-args-macos') == split.get('tail'), 'the image\'s ADT carries that tail')
+    # control: the same build with the args dropped has the same loader line and diag entry
+    rc2, _ = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-marked.adt'), '--split', '--extra-ram', '--name', 'xr-on0')
+    on0 = json.loads((out / 'xr-on0.json').read_text()) if rc2 == 0 else {}
+    added = len(' '.join(ROUND2)) + 1
+    check(rc2 == 0 and on0['cmdlines'] == on['cmdlines'] and on0['line_bytes'] == on['line_bytes'] and
+          on['diag'] == on0['diag'] and split['line_bytes'] == on0['boot_args_split']['line_bytes'] and
+          split['tail_bytes'] == on0['boot_args_split']['tail_bytes'] + added,
+          f'loader and diag lines unchanged by the four args ({on.get("line_bytes")} B, diag {on.get("diag")}); '
+          f'tail grows by {added} B to {split.get("tail_bytes")} B')
+    merged = split.get('line_bytes', 0) + 1 + split.get('tail_bytes', 0)
+    check(0 < merged < boot_args.MERGED_MAX, f'merged line {merged} B < {boot_args.MERGED_MAX}')
+    check('piano-usb-shell=1' in on['cmdlines']['macos-27.3'].split() or 'piano-usb-shell=1' in tail,
+          'piano-usb-shell=1 still reaches the kernel')
+    # --drop-args-file: the governed defaults (check-args-defaults.py's input) drop base-line names, one bare
+    # name per row, # comments; --arg keeps winning over a drop (the file only removes base-line names)
+    dropfile = tmp / 'governed.txt'
+    dropfile.write_text('# the governed defaults (check-args-defaults.py reads the same rows)\n'
+                        'piano-gpu-delay|A|20|package/PianoA830/board/PianoA830.cpp:1|20\n'
+                        'piano-usb-shell|A|0|unused.cpp:1|test # compiled value differs, keep the explicit override\n'
+                        '\npiano-rtc-offset|B|1000000|patches/k27/none|none  # per-unit, kept\n')
+    rc3, log3 = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-marked.adt'), '--split', '--extra-ram',
+                         '--drop-args-file', str(dropfile), '--name', 'xr-gov')
+    gov = json.loads((out / 'xr-gov.json').read_text()) if rc3 == 0 else {}
+    gov_split = gov.get('boot_args_split') or {}
+    gov_line = gov['cmdlines']['macos-27.3'].split()
+    gov_tail = (gov_split.get('tail') or '').split()
+    check(rc3 == 0 and 'piano-gpu-delay=20' not in gov_line and 'piano-gpu-delay=20' not in gov_tail
+          and 'piano-rtc-offset=1000000' in gov_line + gov_tail
+          and 'piano-usb-shell=1' in gov_line + gov_tail
+          and sorted(gov.get('arg_edits', {}).get('drop', [])) == ['piano-gpu-delay'],
+          f'--drop-args-file: the named args are gone (line and tail), the others stay ({log3.strip()[-70:]})')
+    badfile = tmp / 'governed-bad.txt'
+    badfile.write_text('piano-gpu-delay=20\n')
+    rc4, log4 = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-marked.adt'), '--split', '--extra-ram',
+                         '--drop-args-file', str(badfile), '--name', 'xr-bad', expect=1)
+    check(rc4 != 0 and 'one bare name (the row\'s first field) per line' in log4,
+          f'--drop-args-file with a NAME=VALUE row: refused ({log4.strip()[-70:]})')
+    print(f'  measured: loader {on.get("line_bytes")} B, diag {(on.get("diag") or {}).get("bytes")} B, '
+          f'tail {split.get("tail_bytes")} B, merged {merged} B')
+
+    # (c) refusals
+    rc, log = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-plain.adt'), '--split', '--extra-ram', '--name', 'x', expect=1)
+    check(rc != 0 and 'no zeroed 384-byte /chosen/piano-extra-ram placeholder' in log, '--extra-ram over an ADT without it: refused')
+    bad = bytearray(marked)
+    bad[bad.index(b'piano-extra-ram\0') + 36] = 1
+    (tmp / 'xr-bad.adt').write_bytes(bytes(bad))
+    rc, log = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-bad.adt'), '--split', '--extra-ram', '--name', 'x', expect=1)
+    check(rc != 0 and 'placeholder' in log, '--extra-ram over a non-zero placeholder: refused')
+    for suffix in ('.img', '.json'):
+        (out / ('x' + suffix)).unlink(missing_ok=True)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--keep', type=Path)
@@ -254,7 +357,8 @@ def main():
               'piano-boot-args=macos' in diag['args'].split() and 'piano-reset-after=240' in diag['args'].split(),
               f'the menu {ids}: the -diag entry keeps the selector (its tail applies at boot)')
         check(all(not dup_names(e.get('args', '')) for e in menu['entry']) and
-              [x for x in fb['args'].split() if x.startswith('piano-')] == ['piano-reset-after=1', 'piano-reset-to=bootloader']
+              [x for x in fb['args'].split() if x.startswith('piano-')] ==
+              ['piano-reset-after=1', 'piano-reset-to=bootloader'] + boot_args.diagnostic_driver_args([])
               and 'cs-native4k-skip=1' in fb['args'].split(),
               'no entry repeats a name; fastboot: only its own piano-* arguments, the non-piano edit carried')
 
@@ -342,6 +446,7 @@ def main():
         fat = common.fat32_read(sector)
         check('sectors per cluster 0' in fat['problems'], 'FAT reader refuses zero sectors per cluster')
         test_base_refusals(out)
+        test_extra_ram(tmp, out, inputs)
         test_pool_readback(out, inputs)
     finally:
         if not a.keep:
