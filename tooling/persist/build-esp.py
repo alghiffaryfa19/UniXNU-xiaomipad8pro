@@ -39,10 +39,12 @@ one-time switch that starts the store over (the owner's Data changes are dropped
 store silently: refused then, unless --replace-data says so. --flatten-data adds data-store-flatten=1 (the store of this ESP's seed
 becomes self-contained at its next boot; a no-op once it is).
 
-The clock (docs/drivers/rtc.md, docs/k27-userland-args.md): droidvm-utc=<--utc> is always there, the OS image's settime.sh sets it
-when the calendar is still near 1970. --rtc-offset N (measured once: tooling/native/rtc-offset.py) adds piano-rtc=1
+The clock (docs/drivers/rtc.md, docs/k27-userland-args.md): --utc is the ADT's RTC-invalid clock floor
+(args governance 2026-12-01: no droidvm-utc on the line; k27 0060 stamps it into the staged ADT as /chosen
+piano-clock-floor and starts the calendar there when the PMIC RTC gives no date; the timezone is the OS image's
+own /etc/localtime). --rtc-offset N (measured once: tooling/native/rtc-offset.py) adds piano-rtc=1
 piano-rtc-offset=N, --rtc-offset sdam only piano-rtc=1 (the offset from the PMIC's SDAM cell): the kernel (k27 0060, checked in the collection) then starts the calendar from the
-PMIC RTC, settime.sh sees a set clock and leaves it, and droidvm-utc only matters when the RTC gives no date.
+PMIC RTC, and the floor only matters when the RTC gives no date.
 --deny-exec PATH (repeatable; docs/power.md 1.2, docs/boot-time.md section 4): k27-deny-exec for PATH too, in one argument with the
 kernel's default mobileactivationd and --fast-boot 2's watchdogd: launchd's spawn of that job then fails (retried, throttled), e.g.
 --deny-exec /usr/libexec/PerfPowerServices. Explicit, as --fast-boot: build-ram-images.py's PIANO_DENY_EXEC is never read here.
@@ -386,7 +388,9 @@ def args_of(a, profile, utc):
     # --deny-exec PATH: k27-deny-exec with the kernel's default (and --fast-boot 2's watchdogd) plus PATH, one argument
     base = ram.deny_exec(base, extra, getattr(a, 'deny_exec', None) or [])
     base = [x for x in base if x.split('=', 1)[0] not in names] + extra
-    base += ['data-persist=2', f'droidvm-utc={utc}']
+    # args governance 2026-12-01: no droidvm-utc on the line; --utc is the ADT's RTC-invalid clock floor
+    # (stamped into the staged ADT below, k27 0060 reads it when the PMIC RTC gives no date).
+    base += ['data-persist=2']
     store = store_args(a)
     macos = base + store + ['sheng-smp=1']
     diag = base + store + [f'piano-reset-after={a.diag_reset_after}', 'piano-reset-to=bootloader', 'sheng-smp=1']
@@ -404,11 +408,11 @@ def args_of(a, profile, utc):
 
 
 def clock_text(a):
-    utc = f'droidvm-utc {time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(a.utc))}'
+    floor = f"the ADT's clock floor {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(a.utc))} (RTC invalid only)"
     if a.rtc_offset is None:
-        return utc
+        return floor
     offset = 'its SDAM offset cell' if a.rtc_offset == 'sdam' else f'offset {a.rtc_offset}'
-    return f'the PMIC RTC + {offset} (k27 0060 piano-rtc=1), else {utc}'
+    return f'the PMIC RTC + {offset} (k27 0060 piano-rtc=1), else {floor}'
 
 
 def config_text(a, lines, prev, guard=0):
@@ -532,7 +536,7 @@ def main():
     p.add_argument('--default', default='macos-diag', help='the menu default (macos-diag for the test phase, macos for daily use)')
     p.add_argument('--diag-reset-after', type=int, default=240)
     p.add_argument('--timeout', type=int, default=3, help='menu seconds (the UEFI log can be read with oem dump meanwhile)')
-    p.add_argument('--utc', type=int, default=int(time.time()), help='droidvm-utc: the clock when the RTC gives none')
+    p.add_argument('--utc', type=int, default=int(time.time()), help='the RTC-invalid clock floor (the ADT piano-clock-floor, k27 0060)')
     p.add_argument('--rtc-offset', metavar='N|sdam', help='the calendar from the PMIC RTC (k27 0060): piano-rtc=1 and '
                    'piano-rtc-offset=N (tooling/native/rtc-offset.py), or "sdam" for the PMIC\'s own offset cell')
     p.add_argument('--fast-boot', type=int, choices=(0, 1, 2),
@@ -657,6 +661,9 @@ def main():
         (stage / 'EFI/UniXNU/unixnu.toml').write_text(config)
         shutil.copyfile(inputs['kc'], payloads / 'kernel.macho')
         shutil.copyfile(inputs['adt'], payloads / 'kernel.macho.adt')
+        # args governance 2026-12-01: the build time as the ADT's RTC-invalid clock floor (no droidvm-utc on the line)
+        (payloads / 'kernel.macho.adt').write_bytes(
+            boot_args.with_clock_floor((payloads / 'kernel.macho.adt').read_bytes(), a.utc))
         shutil.copyfile(inputs['trust'], payloads / 'kernel.macho.trustcache')
         shutil.copyfile(inputs['seed'], payloads / 'scratch-data.img')
         for pin, data in fw_found:   # EFI/UniXNU/firmware/<path>, long names (FAT keeps their case)

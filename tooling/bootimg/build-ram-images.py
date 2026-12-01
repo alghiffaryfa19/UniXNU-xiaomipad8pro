@@ -15,6 +15,8 @@ the FAT payload (UniXNU payload layout, written with UniXNU's payload.write_volu
   build-ram-images.py --fd FD --fd-name NAME --out DIR [--kc KC --trust T --seed S --adt ADT] [--utc SECONDS] [--extra-ram]
 
 --extra-ram adds the shared extra-RAM reservation placeholder to the payload ADT (docs/extra-ram.md).
+Add piano-efi-map-audit=1 to PIANO_EXTRA_ARGS to stage an EFI audit slot and enable capture with audit firmware.
+Use piano-efi-map-audit=0 to stage the same blank slot for a control.
 Add piano-long-boot-args=1 to PIANO_EXTRA_ARGS for the loader/ADT layout in docs/boot-args-length.md.
 
 The Data store (docs/data-store.md): a macOS image opens the tablet's store (data-persist=2) only when its seed is the installed one
@@ -94,8 +96,7 @@ EPOCH = 1262304000  # UniXNU payload timestamps (2010-01-01)
 K27_ARGS = ['-v', 'debug=0x14e', 'kt_fixed_zones=120', '-no_slto_panic', 'tlto_us=0',
             '-apfs_shared_datavolume', 'offline-apfs-load=1', 'owner-staged-apps=1',
             # droidvm-disable-jobs: the jobs without hardware here, but inert natively (its reader was the iPadOS line's kernel
-            # launch policy; k27 has none, and the listed jobs run: docs/boot-time.md). PIANO_FAST_BOOT drops it. The clock
-            # and time zone (droidvm-utc, droidvm-tz below) are the OS image's settime.sh boot job's.
+            # launch policy; k27 has none, and the listed jobs run: docs/boot-time.md). PIANO_FAST_BOOT drops it.
             'droidvm-disable-jobs=com.apple.watchdogd,com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,com.apple.bluetoothd',
             # arm64_maxoffset: the 47-bit user map end of k27 0075 (piano-uva47, docs: 128 TiB user VA); a 39-bit kernel (0074 and older, or
             # piano-uva47=0) refuses the value (above its MAX) and keeps its compiled 0x7FFE000000, so the line is safe on both.
@@ -103,7 +104,15 @@ K27_ARGS = ['-v', 'debug=0x14e', 'kt_fixed_zones=120', '-no_slto_panic', 'tlto_u
             # 0042: userspace sees 24 MHz over the architected counter (19.2 MHz on SM8750 as in the VM).
             'droidvm-timebase-hz=24000000',
             'exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no',
-            'rootauth=0', 'vm_compression_limit=1572864', 'droidvm-tz=Asia/Singapore',
+            'rootauth=0', 'vm_compression_limit=1572864',
+            # acm_fastsim: AppleCredentialManager (kept in the collection, tooling/kc/kc-keep.txt) runs its built-in software
+            # command dispatcher instead of waiting for AppleSEPManager (the stand-in in package/ARMPlatformStandIn), so
+            # LocalAuthentication creates the credential contexts every password sheet and authorization prompt goes through
+            # (onepluspad-2pro-macos b8a33ad; attended-desktop.md §1.1 recorded the 13 s authorizationhost timeout without it).
+            'acm_fastsim=1',
+            # args governance 2026-12-01: no droidvm-tz (the time zone is the OS image's own /etc/localtime) and no
+            # droidvm-utc (the build time rides in the ADT as /chosen piano-clock-floor, k27 0060's RTC-invalid floor;
+            # the ADT gets it in macos_payload below).
             # Unattended native runs (k27 0055/0056, docs/bringup-debugging.md): the console mirrored into cvp@9cb00000 (retained
             # across resets, unused by Ubuntu and the firmware; Ubuntu's ramoops zone is overwritten by the firmware's demura), a reset after PIANO_RESET_AFTER s (Gunyah watchdog as the backstop), and no panic-spin, so a panic restarts
             # (PSCI) and the tablet always comes back to Ubuntu with the log in /sys/fs/pstore/console-ramoops-0.
@@ -326,7 +335,34 @@ def data_store_args(seed, kc, extra=(), *, exact_mode=None):
             binding.append(f'data-persist={mode}')
         scratch = common.check_scratch_plan(plan, info, binding, kc)
     elif mode == '2':
-        common.check_store_size(info, extra)
+        # the caller's arguments come without data-persist (PIANO_EXACT_ARGS' is taken out and checked here): a pool-only line's
+        # check (common.pool_store) needs it
+        bounds, esp_first = None, None
+        if os.environ.get('PIANO_STORE_BOUNDS'):   # a pool-only line of another unit's layout (pad2: "37711872 105086975",
+            bounds = tuple(int(x, 0) for x in os.environ['PIANO_STORE_BOUNDS'].replace(':', ' ').split())   # esp -H 37187584)
+            if len(bounds) != 2:
+                raise SystemExit('PIANO_STORE_BOUNDS: "FIRST LAST" (inclusive LBAs of the pool Data partition)')
+            esp_first = int(os.environ['PIANO_ESP_FIRST'], 0) if os.environ.get('PIANO_ESP_FIRST') else None
+        check_args = [x for x in extra if not x.startswith('data-persist=')] + [f'data-persist={mode}']
+        # args governance step 2 (2026-12-01): a governed pool-only line omits BOTH data-store-part and data-store-lba
+        # because the kext re-derives macos_data and its window LBA from the GPT at boot (matching build-k273-esp.py
+        # 3d66ab9b and check_pool_shared_esp fb888a67). Stand them in for the geometry check ONLY when both are omitted
+        # together AND this KC actually implements the derived binding; an older KC or a half-omitted line still refuses.
+        # With PIANO_STORE_BOUNDS the partition ends at bounds[1] (the other unit's Data), not this tree's DATA_LAST.
+        if common.pool_only_args(check_args):
+            names = {x.split('=', 1)[0] for x in check_args if '=' in x}
+            if 'data-store-part' not in names and 'data-store-lba' not in names and common.kc_has_derived_store(kc):
+                named = dict(x.split('=', 1) for x in check_args if '=' in x)
+                try:
+                    reserve_mib = int(named.get('log-reserve', '1024'), 0)
+                except ValueError:
+                    reserve_mib = -1
+                if 0 <= reserve_mib <= 16384:
+                    part_last = bounds[1] if bounds is not None else common.DATA_LAST
+                    derived_lba = part_last + 1 - reserve_mib * 256 - info['store_blocks']
+                    check_args = check_args + [f'data-store-part={common.MACOS_DATA_PART}', f'data-store-lba={derived_lba}']
+        common.check_store_size(info, check_args,
+                                bounds=bounds, esp_first=esp_first if esp_first is not None else common.ESP_FIRST)
     if mode == '2' and not same and not guard and not replace:
         raise SystemExit(f'data-persist=2 with seed {this} and a kernel collection WITHOUT the store guard: its NativeRamBlock would '
                          f'replace a store of any other seed (installed: {theirs or "unknown"}, {source}), dropping the owner\'s Data. '
@@ -493,8 +529,12 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
     else:
         persist, store_record = data_store_args(seed, kc, extra)
         base = deny_exec(fast_boot(K27_ARGS, extra), extra, deny_exec_env())
-        base = [x for x in base if not x.startswith('data-persist=')] + persist + [f'droidvm-utc={utc}'] + extra
+        base = [x for x in base if not x.startswith('data-persist=')] + persist + extra
+        base += ba.diagnostic_driver_args(base, feature_controls=True)
     one, smp, tail = boot_entry_args(ba, base, force=os.environ.get('PIANO_BOOT_ARGS_SPLIT', '0') == '1')
+    if any(ba.name_of(arg) == ba.EFI_MAP_AUDIT for arg in base):
+        adt_file.write_bytes(ba.with_efi_map_audit_slot(adt_file.read_bytes()))
+    adt_file.write_bytes(ba.with_clock_floor(adt_file.read_bytes(), utc))   # the RTC-invalid floor (no droidvm-utc on the line)
     boot_args = None
     if tail:
         if not ba.kc_has_boot_args(kc):

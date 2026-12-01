@@ -16,7 +16,7 @@ Library (tooling/bootimg/build-ram-images.py):
   kc_has_boot_args(kc_path)                        the collection's kernel has 0066 (its console line's format)
 
 What moves: every piano-* argument but the ones the boot's safety rests on even under a kernel without 0066 (piano-reset-after,
-piano-reset-to, piano-boot-guard*, piano-extra-ram-stage, and the selector itself); everything else (the k27 arguments, native-ufs-*, data-*, pstore-*,
+piano-reset-to, piano-boot-guard*, piano-extra-ram-stage, piano-efi-map-audit, and the selector itself); everything else (the k27 arguments, native-ufs-*, data-*, pstore-*,
 droidvm-*, cpus, sheng-smp) stays on the line. static-if keys (validation_disables, serverperfmode, lcks, wdt) must stay on the
 line: static_if_init() reads it before the device tree is up. Order is kept within each part, and the kernel appends the tail after
 the line, so for one name the last value still wins as before.
@@ -47,7 +47,9 @@ SET_MAX = 15           # PIANO_BOOT_ARGS_SET_MAX
 KC_MARKER = b'piano-boot-args: /chosen/%s (%u bytes): %u bytes appended'
 MERGED_SYSCTL_MARKER = b'Piano merged boot arguments (0066 ADT tail)\0'
 READER_ABI = b'kern.piano_bootargs\0PianoBootArgs ABI 1\0'
-KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage', PROP)
+EFI_MAP_AUDIT = 'piano-efi-map-audit'  # DarwinBoot reads this before the kernel appends the tail.
+EFI_MAP_AUDIT_BYTES = 32768
+KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage', EFI_MAP_AUDIT, PROP)
 SET_RE = re.compile(r'[A-Za-z0-9._-]{1,%d}' % SET_MAX)
 
 MERGED_READERS = {
@@ -78,6 +80,29 @@ def name_of(arg):
     return arg.split('=', 1)[0]
 
 
+def diagnostic_driver_args(args, *, feature_controls=False):
+    """Fill in explicit levels for an opt-in driver profile."""
+    present = {name_of(arg) for arg in args}
+    manifest = DEVICE / 'tooling/k27/args-governed-defaults.txt'
+    overrides = {}
+    for row in manifest.read_text().splitlines():
+        if row.startswith('#') or not row:
+            continue
+        name, _, table = row.partition('|')
+        note = table.rsplit('|', 1)[-1]
+        if note == 'driver level':
+            overrides[name] = '0'
+        elif feature_controls and note.startswith('diagnostic default='):
+            overrides[name] = note.split('=', 1)[1]
+    return [f'{name}={value}' for name, value in overrides.items() if name not in present]
+
+
+def governed_driver_levels():
+    manifest = DEVICE / 'tooling/k27/args-governed-defaults.txt'
+    return {name: value for name, _, value, *_ in
+            (row.split('|') for row in manifest.read_text().splitlines() if row.endswith('|driver level'))}
+
+
 def movable(arg):
     n = name_of(arg)
     return n.startswith('piano-') and n not in KEEP and not n.startswith('piano-boot-guard-')
@@ -104,11 +129,18 @@ def prop_name(set_name):
     return f'{PROP}-{set_name}'
 
 
+def reject_legacy_prefix(args):
+    legacy = sorted({name_of(token) for token in args if token.lstrip('-').startswith('pagani-')})
+    if legacy:
+        raise SystemExit(f'legacy boot argument names: {", ".join(legacy)}; use the piano- prefix')
+
+
 def fit(args, set_name, reserve=0, force=False, *, extra_tail_keys=()):
     """(line args, tail args) for ARGS: unchanged with an empty tail when the line plus RESERVE fits (and
     not FORCE). Otherwise movable arguments and the caller's extra kernel-only keys go in the tail with
     piano-boot-args=SET_NAME in the line. SystemExit when either the loader or merged line would exceed its budget."""
     args = list(args)
+    reject_legacy_prefix(args)
     if any(name_of(x) == PROP for x in args):
         raise SystemExit(f'the arguments already have {PROP}=: give the whole (merged) arguments, the tools make the selector')
     line = ' '.join(args)
@@ -223,12 +255,48 @@ def sets(adt):
             for name, p in tail_props(chosen(load(adt))).items()}
 
 
+def with_efi_map_audit_slot(adt):
+    """Stage the same blank /chosen slot for enabled and control RAM images."""
+    root = load(adt)
+    props = chosen(root)[0]
+    size = EFI_MAP_AUDIT_BYTES
+    empty = bytes(size)
+    existing = [p for p in props if p[0] == EFI_MAP_AUDIT]
+    if existing:
+        if len(existing) != 1 or existing[0][1:3] != [size, empty]:
+            raise SystemExit(f'/chosen/{EFI_MAP_AUDIT}: expected a single {size}-byte zero-filled slot')
+        return adt
+    props.append([EFI_MAP_AUDIT, size, empty, None])
+    return serialize(root)
+
+
+CLOCK_FLOOR_PROP = 'piano-clock-floor'
+
+
+def with_clock_floor(adt, epoch):
+    """ADT bytes with /chosen/piano-clock-floor = the u32 LE epoch seconds (args governance 2026-12-01:
+    droidvm-utc leaves the command line; the boot image's build time rides in the ADT as the RTC-invalid floor
+    the k27 0060 kernel reads when the PMIC RTC gives no date)."""
+    value = struct.pack('<I', int(epoch))
+    root = load(adt)
+    props = chosen(root)[0]
+    for p in props:
+        if p[0] == CLOCK_FLOOR_PROP:
+            if p[1] & 0x80000000:
+                raise SystemExit(f'/chosen/{CLOCK_FLOOR_PROP}: a placeholder property (DarwinBoot fills it)')
+            p[1], p[2] = len(value), value
+            return serialize(root)
+    props.append([CLOCK_FLOOR_PROP, len(value), value, None])
+    return serialize(root)
+
+
 def with_set(adt, set_name, tail):
     """ADT bytes with /chosen/piano-boot-args-SET_NAME (or /chosen/piano-boot-args for None) = the arguments TAIL (a list or a
     string), added or replaced."""
     text = ' '.join(tail) if isinstance(tail, (list, tuple)) else tail
     if not text or text != text.strip(' ') or any(not 0x20 <= ord(c) <= 0x7e for c in text):
         raise SystemExit(f'{PROP}: the tail must be printable ASCII without outer spaces, not empty')
+    reject_legacy_prefix(text.split())
     if len(text) > MERGED_MAX:
         raise SystemExit(f'{PROP}: {len(text)} bytes, more than the kernel\'s {MERGED_MAX}')
     root = load(adt)

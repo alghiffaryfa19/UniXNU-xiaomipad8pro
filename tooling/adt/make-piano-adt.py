@@ -120,6 +120,11 @@ def main():
                    help='add the 384-byte /chosen/piano-extra-ram placeholder for DarwinBoot GPU and region0 pools')
     p.add_argument('--bt-address-file', type=Path, help='the unit Bluetooth address (default: private/bluetooth-address if present)')
     p.add_argument('--no-bt-address', action='store_true', help='no /arm-io/piano-bt node')
+    # The RTC-invalid clock floor (args governance 2026-12-01: droidvm-utc leaves the command line): /chosen
+    # piano-clock-floor (u32 seconds), the boot image's build time. k27 0060 falls back to it when the PMIC RTC
+    # gives no date (a drained battery cleared the SDAM cell), so settime.sh never sees a 1970 calendar; timed
+    # steps from there as before. Without the property that boot stays at 1970 until timed, as before.
+    p.add_argument('--clock-floor', type=int, help='seconds since the epoch (the builders pass their --utc value)')
     # The OS line's identity table (default configs/k27-adt.toml, or PIANO_ADT_IDENTITY): configs/k273-adt.toml is the 27.3 line's
     # (Mac17,11). Its root and SystemOS volume UUIDs can be given here for a root image other than the table's.
     p.add_argument('--identity', type=Path, default=Path(os.environ.get('PIANO_ADT_IDENTITY', DEVICE / 'configs/k27-adt.toml')))
@@ -145,6 +150,10 @@ def main():
         config['adt']['defaults']['u32']['vmm-present'] = a.vmm_present
     if a.ram_window is not None:
         config['payload']['adt']['owned_memory_size'] = hex(a.ram_window)
+    if a.clock_floor is not None:
+        if a.clock_floor < 0 or a.clock_floor > 0xffffffff:
+            raise SystemExit(f'--clock-floor {a.clock_floor}: not a u32 epoch second')
+        config['adt']['chosen']['u32']['piano-clock-floor'] = a.clock_floor
     extra = []
     if a.gop_display:
         nodes = load_toml(DEVICE / 'configs/k27-gop-display.toml').get('arm-io', {})
@@ -168,7 +177,8 @@ def main():
     print(f'{a.output}: {len(tree)} bytes (hardware {dtb}, identity {identity.name}){", with /arm-io/gop-display" if a.gop_display else ""}'
           f'{", with the GpuAddon slot" if a.addon else ""}'
           f'{", with /arm-io/piano-bt (a private Bluetooth address)" if address else ""}'
-          f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}')
+          f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
+          f'{f", with the RTC-invalid clock floor {a.clock_floor}" if a.clock_floor is not None else ""}')
 
 
 if __name__ == '__main__':

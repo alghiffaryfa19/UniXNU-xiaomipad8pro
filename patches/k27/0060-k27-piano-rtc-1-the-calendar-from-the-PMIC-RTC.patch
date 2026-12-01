@@ -50,7 +50,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index b839b2e..77739ff 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1113,6 +1113,152 @@ piano_reset_init(void)
+@@ -1113,6 +1113,183 @@ piano_reset_init(void)
  	piano_reset_tick(NULL, NULL);
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_init);
@@ -165,7 +165,29 @@ index b839b2e..77739ff 100644
 +
 +int piano_rtc_calendar(clock_sec_t *secs);
 +
-+/* 0 and *secs = the RTC's UTC; -1 (and *secs untouched) when piano-rtc is not 1 or the RTC gives no date. */
++/* Args governance 2026-12-01 (droidvm-utc off the command line): the RTC-invalid floor is /chosen/piano-clock-floor
++ * (u32 seconds, the boot image's build time, make-piano-adt --clock-floor). A count+offset outside [2026, 2100) —
++ * a drained battery cleared the SDAM cell — falls back to it, so settime.sh (which would have set droidvm-utc)
++ * never sees a 1970 calendar and timed steps from a plausible date as before. Absent or implausible: 0, the boot
++ * of a machine without the floor. */
++static uint32_t
++piano_rtc_floor(void)
++{
++	DTEntry chosen;
++	void const *value = NULL;
++	unsigned size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "piano-clock-floor", (void const **)&value, &size) != kSuccess ||
++	    size != 4 || value == NULL) {
++		return 0;
++	}
++	uint32_t floor;
++	memcpy(&floor, value, sizeof(floor));
++	return piano_rtc_plausible(floor) ? floor : 0;
++}
++
++/* 0 and *secs = the RTC's UTC (or, args governance 2026-12-01, the ADT's clock floor when the RTC gives no date);
++ * -1 (and *secs untouched) when piano-rtc is not 1 and the floor is not a date either. */
 +int
 +piano_rtc_calendar(clock_sec_t *secs)
 +{
@@ -195,7 +217,16 @@ index b839b2e..77739ff 100644
 +		}
 +	}
 +	if (!dated) {
-+		return -1;
++		uint32_t floor = piano_rtc_floor();
++		if (!floor) {
++			return -1;
++		}
++		struct piano_rtc_date f;
++		piano_rtc_civil(floor, &f);
++		printf("piano-rtc: the ADT's clock floor %u, %04u-%02u-%02u %02u:%02u:%02u UTC: the calendar starts there until timed\n",
++		    floor, f.year, f.month, f.day, f.hour, f.minute, f.second);
++		*secs = floor;
++		return 0;
 +	}
 +	*secs = utc;
 +	return 0;
