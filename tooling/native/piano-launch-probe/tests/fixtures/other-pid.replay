@@ -1,0 +1,4 @@
+# Windows of another process never count (the stale-instance / helper-process case).
+0.100 pid 779
+0.300 win 20 4242 0 1000 800
+5.000 end

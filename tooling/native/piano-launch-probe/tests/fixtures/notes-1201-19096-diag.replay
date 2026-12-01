@@ -1,0 +1,4 @@
+# Notes 12-01 16:04:39 diag launch (pid 19096): foreground (lsappinfo type="Foreground") but no window of the pid in 20 s of
+# 2 s polls, none at +40 s; Cmd+N at ~+46 s gave "19096|0|备忘录|550 299 500 500" at once. Cut at 40 s = the 12-01 verdict.
+0.164 pid 19096
+40.000 end

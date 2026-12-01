@@ -1,0 +1,6 @@
+# The same launch watched to 60 s: the layer-0 500x500 window only after Cmd+N (+46 s). The IME's marked-text window of the
+# 18324 run (layer 20, 397x28) is included to show it never counts.
+0.164 pid 19096
+44.000 win 2210 19096 20 397 28
+46.100 win 2211 19096 0 500 500
+46.150 end

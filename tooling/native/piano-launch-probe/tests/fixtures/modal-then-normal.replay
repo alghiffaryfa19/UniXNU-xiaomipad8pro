@@ -1,0 +1,4 @@
+# A first-run sheet as a modal panel (8), then the main window (0): ok, with both times.
+0.100 pid 778
+1.200 win 10 778 8 640 617
+3.400 win 11 778 0 1200 800

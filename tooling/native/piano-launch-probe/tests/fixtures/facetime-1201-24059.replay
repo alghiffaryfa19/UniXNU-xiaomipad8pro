@@ -1,0 +1,6 @@
+# FaceTime 12-01 16:14:33 (pid 24059): the 12-01 driver polled 25 s for a layer <= 4 window and found none ("no-window");
+# winlist at ~+27 s: "24059|8|FaceTime通话|480 127 640 617" (layer 8 = kCGModalPanelWindowLevel). The appearance time inside
+# the 27 s is unknown: this fixture places the only observation where it was made.
+0.260 pid 24059
+27.000 win 4101 24059 8 640 617
+27.050 end

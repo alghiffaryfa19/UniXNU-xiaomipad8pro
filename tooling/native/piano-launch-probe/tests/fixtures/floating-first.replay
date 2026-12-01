@@ -1,0 +1,4 @@
+# A floating-level (3) first window counts as normal; a smaller layer-0 window (150x150) does not count.
+0.100 pid 777
+0.500 win 1 777 0 150 150
+0.900 win 2 777 3 400 300
