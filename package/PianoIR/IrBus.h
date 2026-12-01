@@ -49,13 +49,16 @@ constexpr uint32_t kOwnVoteBits = kVoteS7;
 constexpr uint32_t kGccVoteTag = 0x49523031;   // "IR01", PianoIR's tag in PianoA830's GCC lock word
 constexpr uint32_t kClockOff = 1u << 31, kHwCtl = 1u << 1;
 
-// The transmit mode, a fact: spi-geni-qcom's table verbatim (spi_geni_init, spi-geni-qcom.c:716-737). A FIFO-disabled
-// engine runs GPI DMA (the owner mode: Linux, Android's ir_spi_tx_piano, and the pinned piano DT's irled@0); a FIFO-
-// capable engine runs FIFO PIO. The SE-internal DMA master is never armed on either path; the only SMMU entry the GPI
-// lane writes is the 0x436 bypass bank (ANALYSIS-GPI §3-§4: the engine's own fetch stream, the board-proven SmmuStream
-// pattern). irUseFifo keeps its name for the callers; irUseGpi is the GPI gate.
+// The transmit mode, a fact: spi-geni-qcom's table verbatim (spi_geni_init, spi-geni-qcom.c:716-737). A FIFO-
+// capable engine runs FIFO PIO. A FIFO-disabled engine (IF_DISABLE=1) selects the GPI DMA owner mode ONLY when the
+// boot argument piano-ir-gpi=1 opts in (absent or 0 keeps it off: the pad2 early-death, C175-EARLY-DEATH-RCA
+// 2026-12-02 - gpiUp's first-ever write into the gpi window reset the SoC, so the lane is default-OFF and even an
+// opted-in bring-up refuses a window that reads dead before storing anything). The SE-internal DMA master is never
+// armed on either path; the only SMMU entry the GPI lane writes is the 0x436 bypass bank (ANALYSIS-GPI §3-§4: the
+// engine's own fetch stream, the board-proven SmmuStream pattern). irUseFifo keeps its name for the callers;
+// irUseGpi is the GPI gate.
 inline bool irUseFifo(bool fifo_disabled) { return !fifo_disabled; }
-inline bool irUseGpi(bool fifo_disabled) { return fifo_disabled; }
+inline bool irUseGpi(bool fifo_disabled, bool gpi_arg) { return fifo_disabled && gpi_arg; }
 
 struct Branch {
   const char *name;

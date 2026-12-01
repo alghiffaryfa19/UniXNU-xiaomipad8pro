@@ -193,12 +193,21 @@ uint64_t mach_absolute_time() {
 }
 int absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *nanoseconds) { *nanoseconds = abstime; return 0; }
 
-// piano-ir=1 for the run()-driven case (case 6); unset for the rest (the kext's readArgs sees what this returns).
+// piano-ir=1 (and, for the GPI-lane cases 6/7, piano-ir-gpi=1: the opt-in that reaches gpiUp at all since the
+// default-off gate, C175-EARLY-DEATH-RCA §7) for the run()-driven cases; unset for the rest (the kext's readArgs
+// sees what this returns).
 static bool gMockPianoIrArg = false;
+static bool gMockPianoIrGpiArg = false;
 bool PE_parse_boot_argn(const char *name, void *buf, int size) {
-  if (gMockPianoIrArg && name && strcmp(name, "piano-ir") == 0 && buf && size == int(sizeof(uint64_t))) {
-    *static_cast<uint64_t *>(buf) = 1;
-    return true;
+  if (buf && size == int(sizeof(uint64_t))) {
+    if (gMockPianoIrArg && name && strcmp(name, "piano-ir") == 0) {
+      *static_cast<uint64_t *>(buf) = 1;
+      return true;
+    }
+    if (gMockPianoIrGpiArg && name && strcmp(name, "piano-ir-gpi") == 0) {
+      *static_cast<uint64_t *>(buf) = 1;
+      return true;
+    }
   }
   return false;
 }
@@ -324,6 +333,7 @@ int main()
   // survives the refused send.
   {
     gMockPianoIrArg = true;
+    gMockPianoIrGpiArg = true;                  // the GPI opt-in: gpiUp runs (the default-off lane would never)
     readArgs();                                 // gArgs.level = 1: sends may be attempted (the decision gate passes)
     PianoIR *d = startedService();
     CHECK(d != nullptr);
@@ -338,6 +348,10 @@ int main()
     for (unsigned p = 0; p < kPins; ++p)
       CHECK(mapRegion(gPin[p].page, kTlmm + uint64_t(kGpio[p]) * kTlmmStride, kTlmmStride));
     CHECK(mapRegion(gSe, kSe15, kSe15Bytes));
+    // the gpi window pre-mapped with a LIVE engine's topology word: gpiUp's read-only life check
+    // (GSI_HW_PARAM_0, gGpiBase + kHwParam0 = window + 0x30000) must pass so the case reaches the SMMU step
+    CHECK(mapRegion(gGpi, kGpi2, kGpi2Bytes));
+    wr32(gGpi.va + kGpiEeOffset + pianogpi::kHwParam0, 0x30);
     wr32(gSe.va + 0x004, 0x300a0000u);                    // QUPV3_HW_VER_REG: major 3, minor 10
     wr32(gSe.va + 0x040, 0u);                             // SE_GENI_STATUS: idle
     wr32(gSe.va + 0x064, 1u);                             // GENI_IF_DISABLE_RO: the FIFO interface disabled
@@ -398,6 +412,7 @@ int main()
     d->free();
     delete d;
     gMockPianoIrArg = false;
+    gMockPianoIrGpiArg = false;
     gWorkerFn = nullptr;
   }
   // Case 7: foreign voters + the EXACT old-CLI call sequence (the tablet's side-loaded piano-ir CLI, the
@@ -407,6 +422,7 @@ int main()
   // must round-trip ONLY bit 17, and the refused send must leave every page and every owner's bit as found.
   {
     gMockPianoIrArg = true;
+    gMockPianoIrGpiArg = true;                  // the GPI opt-in again (case 6's teardown unmapped the gpi window)
     readArgs();                                 // gArgs.level = 1: the decision gate passes, as on the tablet
     PianoIR *d = startedService();
     CHECK(d != nullptr);
@@ -416,6 +432,8 @@ int main()
     for (unsigned p = 0; p < kPins; ++p)
       CHECK(mapRegion(gPin[p].page, kTlmm + uint64_t(kGpio[p]) * kTlmmStride, kTlmmStride));
     CHECK(mapRegion(gSe, kSe15, kSe15Bytes));
+    CHECK(mapRegion(gGpi, kGpi2, kGpi2Bytes));            // a LIVE topology word again: the life check passes
+    wr32(gGpi.va + kGpiEeOffset + pianogpi::kHwParam0, 0x30);
     wr32(gSe.va + 0x004, 0x300a0000u);                    // QUPV3_HW_VER_REG: major 3, minor 10
     wr32(gSe.va + 0x040, 0u);                             // SE_GENI_STATUS: idle
     wr32(gSe.va + 0x064, 1u);                             // GENI_IF_DISABLE_RO: the FIFO interface disabled
@@ -515,6 +533,7 @@ int main()
     d->free();
     delete d;
     gMockPianoIrArg = false;
+    gMockPianoIrGpiArg = false;
     gWorkerFn = nullptr;
   }
   printf("PianoIR setPowerState host: %d checks, %d failures\n", checks, failures);

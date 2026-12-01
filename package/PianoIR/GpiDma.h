@@ -22,6 +22,11 @@ constexpr uint32_t evDoorbell(uint32_t n) { return 0x22100u + 0x4000u * n; }
 constexpr uint32_t chCmd(uint32_t n) { return 0x23008u + 0x4000u * n; }
 constexpr uint32_t evCmd(uint32_t n) { return 0x23010u + 0x4000u * n; }
 constexpr uint32_t errorLog(uint32_t n) { return 0x23200u + 0x4000u * n; }
+// GSI_EE_n_GSI_HW_PARAM_0 (ee 0: 0x20000 from the register top = PA 0x810000 on gpi_dma2; C175-EARLY-DEATH-RCA 2026-12-02
+// §7): the engine's topology word - a live engine reports its channel/GPII count (nonzero), an orphaned or clamped window
+// reads 0. gpiUp's read-only life check refuses on 0 BEFORE any store: the CHSTATE survey's zero reads cannot distinguish
+// a dead window from a genuinely-free one (orphaned reads return 0), this probe can.
+constexpr uint32_t kHwParam0 = 0x20000u;
 constexpr uint32_t chScratch0(uint32_t n, uint32_t k) { return 0x20060u + 0x4000u * n + 0x80u * k; }
 constexpr uint32_t chQos(uint32_t n, uint32_t k) { return 0x2005cu + 0x4000u * n + 0x80u * k; }
 // Context-register word offsets within a ring context block (gpi.c:121-136, enum CNTXT_OFFS).

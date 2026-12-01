@@ -278,9 +278,12 @@ static void testGate()
 static void testModePollLimit()
 {
   // the mode policy (IrBus.h): spi-geni-qcom's table verbatim - a FIFO-disabled engine runs GPI DMA (irUseGpi), a
-  // FIFO-capable one runs FIFO PIO (irUseFifo); the two answers are complements
-  CHECK(!irUseFifo(true) && irUseGpi(true));    // IF_DISABLE=1 (the tablet's SE15): GPI DMA
-  CHECK(irUseFifo(false) && !irUseGpi(false));  // FIFO-capable (BT's SE6 shape): FIFO untouched
+  // FIFO-capable one runs FIFO PIO (irUseFifo); the two answers are complements. Since the pad2 early-death
+  // (C175-EARLY-DEATH-RCA 2026-12-02) the GPI side is ALSO default-off: ONLY an explicit piano-ir-gpi=1 selects it.
+  CHECK(!irUseFifo(true) && irUseGpi(true, true));    // IF_DISABLE=1 + the opt-in: GPI DMA
+  CHECK(irUseFifo(false) && !irUseGpi(false, true));  // FIFO-capable (BT's SE6 shape): FIFO untouched
+  CHECK(!irUseGpi(true, false));                      // IF_DISABLE=1 WITHOUT the opt-in: the lane stays off
+  CHECK(!irUseGpi(false, false));
   // the 16 KiB NEC air frame: one segment, and its poll limit covers twice the wire time plus the 100 ms margin
   uint32_t nec[IR_NEC_ENTRIES];
   CHECK(ir_nec_frame(0x04, 0x08, nec) == IR_NEC_ENTRIES);

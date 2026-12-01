@@ -15,7 +15,12 @@
 //           EV RESET + DE_ALLOC and clears SE_GSI_EVENT_EN;
 //   case C (group 5, the R3 shape): a simulated engine that never completes ends the send bounded (-ETIMEDOUT, well
 //           under the boot guard's window) with the clean teardown (one STOP + one DE_ALLOC, SE_GSI_EVENT_EN 0, gBusUp
-//           false, the refusal in the state line) and every later send refusing -ENODEV.
+//           false, the refusal in the state line) and every later send refusing -ENODEV;
+//   case D (C175-EARLY-DEATH-RCA §7 fix 1, the DEFAULT-OFF gate): piano-ir-gpi ABSENT on the IF_DISABLE=1 engine -
+//           gpiUp never runs, the bring-up completes on the c17.4b config-only shape, the state line carries
+//           "disabled by default (set piano-ir-gpi=1 to opt in)", and a refused send writes NOTHING anywhere;
+//   case E (RCA §7 fix 2, the life check): piano-ir-gpi=1 but GSI_HW_PARAM_0 reads 0 - gpiUp refuses BEFORE any
+//           store (no survey/SMMU/ALLOCATE step runs), the reason lands in the state line, zero writes anywhere.
 //   c++ -std=c++20 -I tests/hostkit -I .. -I ../../PianoTouch -I ../../PianoDwc3 -I ../../include
 //       gpi_host.cpp geni_spi.host.o -o gpi_host   (GeniSpi.c compiled separately, same flags)
 #include <atomic>
@@ -206,12 +211,20 @@ uint64_t mach_absolute_time() {
 }
 int absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *nanoseconds) { *nanoseconds = abstime; return 0; }
 
-// piano-ir=1 for the run()-driven cases; unset resets the boot argument.
+// piano-ir=1 (and piano-ir-gpi=1) for the run()-driven cases; unset resets the boot arguments. gMockPianoIrGpiArg
+// left false makes piano-ir-gpi ABSENT - the default-off gate's own shape (C175-EARLY-DEATH-RCA §7 fix 1).
 static bool gMockPianoIrArg = false;
+static bool gMockPianoIrGpiArg = false;
 bool PE_parse_boot_argn(const char *name, void *buf, int size) {
-  if (gMockPianoIrArg && name && strcmp(name, "piano-ir") == 0 && buf && size == int(sizeof(uint64_t))) {
-    *static_cast<uint64_t *>(buf) = 1;
-    return true;
+  if (buf && size == int(sizeof(uint64_t))) {
+    if (gMockPianoIrArg && name && strcmp(name, "piano-ir") == 0) {
+      *static_cast<uint64_t *>(buf) = 1;
+      return true;
+    }
+    if (gMockPianoIrGpiArg && name && strcmp(name, "piano-ir-gpi") == 0) {
+      *static_cast<uint64_t *>(buf) = 1;
+      return true;
+    }
   }
   return false;
 }
@@ -412,7 +425,7 @@ struct Boot {
   PianoIR *d = nullptr;
   pthread_t th = {};
   bool joined = false;
-  bool start(bool redGpiSurvey)
+  bool start(bool redGpiSurvey, bool deadGpiWindow = false)
   {
     readArgs();   // piano-ir=1 (gMockPianoIrArg is the caller's)
     d = new PianoIR;
@@ -442,6 +455,9 @@ struct Boot {
     if (redGpiSurvey)
       for (uint32_t n = 1; n <= 4; ++n)
         for (uint32_t k = 0; k < 2; ++k) simWr(pianogpi::chCntxt0(n, k), pianogpi::stateStarted << 20);
+    // the engine's topology word (gpiUp's read-only life check): a live window reads nonzero; deadGpiWindow keeps
+    // the zero page (the orphaned-window refusal shape)
+    if (!deadGpiWindow) simWr(pianogpi::kHwParam0, 0x30);
     gSim.reset();
     piano_ir_stage = 0;
     CHECK(pthread_create(&th, nullptr, [](void *) -> void * { gWorkerFn(gWorkerArg, 0); return nullptr; }, nullptr) == 0);
@@ -497,6 +513,7 @@ int main()
   // ---- case A: the red GPII survey -> the survey-only refusal; the refused send writes NOTHING anywhere.
   {
     gMockPianoIrArg = true;
+    gMockPianoIrGpiArg = true;   // the opt-in: the red-survey refusal is the shape under test
     Boot boot;
     CHECK(boot.start(true));
     CHECK(!gBusUp && !gGpiUp && gGpii == ~0u);   // the claim is back: no free GPII, nothing written
@@ -521,11 +538,13 @@ int main()
     for (unsigned p = 0; p < kPins; ++p) CHECK(memcmp((const void *)pinVa(p), before[5 + p].data(), kTlmmStride) == 0);
     boot.finish();
     gMockPianoIrArg = false;
+    gMockPianoIrGpiArg = false;
   }
 
   // ---- case B: the mock-GPI full sequence - bring-up, two sends, teardown.
   {
     gMockPianoIrArg = true;
+    gMockPianoIrGpiArg = true;   // the GPI opt-in: the lane under test
     Boot boot;
     CHECK(boot.start(false));
     CHECK(gBusUp && gGpiUp && gGpii == 1);   // the GPI lane came up: the survey green, every read-back taken
@@ -599,11 +618,13 @@ int main()
     CHECK(!gBusUp && !gGpiUp && gGpii == ~0u && gGpi.va == 0 && gGpiBlock == nullptr);
     boot.finish();
     gMockPianoIrArg = false;
+    gMockPianoIrGpiArg = false;
   }
 
   // ---- case C: the engine never completes -> bounded -ETIMEDOUT, the clean teardown, later sends refuse.
   {
     gMockPianoIrArg = true;
+    gMockPianoIrGpiArg = true;   // the opt-in again (case B's reset cleared it)
     Boot boot;
     CHECK(boot.start(false));
     CHECK(gBusUp && gGpiUp);
@@ -628,6 +649,80 @@ int main()
     CHECK(out2.err == -19 && out2.mode == 0);   // every later send refuses -ENODEV
     boot.finish();
     gMockPianoIrArg = false;
+    gMockPianoIrGpiArg = false;
+  }
+
+  // ---- case D: the DEFAULT-OFF gate (C175-EARLY-DEATH-RCA §7 fix 1) - piano-ir=1 but piano-ir-gpi ABSENT on the
+  // IF_DISABLE=1 engine: the bring-up completes on the c17.4b-proven config-only shape, gpiUp() never runs (the
+  // window is not even touched: the mock pages stay zero), gBusUp stays down and a refused send writes NOTHING
+  // anywhere - the pad2 early-death instruction (the first gpi-window store) is unreachable by default.
+  {
+    gMockPianoIrArg = true;   // gMockPianoIrGpiArg stays false: piano-ir-gpi absent, the default
+    Boot boot;
+    CHECK(boot.start(false));
+    CHECK(!gGpiUp && gGpii == ~0u && !gBusUp);   // no GPI claim, no lane, the send gate closed
+    char state[256];
+    stateLine(state, sizeof state);
+    CHECK(strstr(state, "survey only") != nullptr);
+    CHECK(strstr(state, "disabled by default (set piano-ir-gpi=1 to opt in)") != nullptr);
+    // the refused send: valid NEC in, -ENODEV out, and not one write to any mapped page (no GCC votes, no SE
+    // register, no QUP, no SMMU, no pin, and not one gpi-window store - the window never mapped by the kext)
+    uint32_t nec[IR_NEC_ENTRIES];
+    CHECK(ir_nec_frame(0x04, 0x08, nec) == IR_NEC_ENTRIES);
+    const std::vector<std::vector<uint8_t>> before = {
+        snap((const void *)gGcc.va, kGccBytes),    snap((const void *)gSe.va, kSe15Bytes),
+        snap((const void *)gQup.va, kQup2Bytes),   snap((const void *)gSmmu.va, kSmmuBytes),
+        snap((const void *)gGpi.va, kGpi2Bytes),   snap((const void *)pinVa(0), kTlmmStride),
+        snap((const void *)pinVa(1), kTlmmStride), snap((const void *)pinVa(2), kTlmmStride),
+        snap((const void *)pinVa(3), kTlmmStride)};
+    PianoIrTxOut out;
+    boot.sendNec(out);
+    CHECK(out.err == -19 && out.mode == 0 && out.bytes == 0);   // -ENODEV at the gBusUp gate
+    CHECK(gTransmits == 1);
+    CHECK(memcmp((const void *)gGcc.va, before[0].data(), kGccBytes) == 0);
+    CHECK(memcmp((const void *)gSe.va, before[1].data(), kSe15Bytes) == 0);
+    CHECK(memcmp((const void *)gQup.va, before[2].data(), kQup2Bytes) == 0);
+    CHECK(memcmp((const void *)gSmmu.va, before[3].data(), kSmmuBytes) == 0);
+    CHECK(memcmp((const void *)gGpi.va, before[4].data(), kGpi2Bytes) == 0);   // the zeroed window, untouched
+    for (unsigned p = 0; p < kPins; ++p) CHECK(memcmp((const void *)pinVa(p), before[5 + p].data(), kTlmmStride) == 0);
+    boot.finish();
+    gMockPianoIrArg = false;
+  }
+
+  // ---- case E: the opted-in lane refuses a DEAD window before storing anything (C175-EARLY-DEATH-RCA §7 fix 2):
+  // piano-ir-gpi=1 but GSI_HW_PARAM_0 reads 0 (the mock pages stay zero) - gpiUp() refuses at the read-only life
+  // check, BEFORE the survey/SMMU/ALLOCATE steps: not one write anywhere, and the refusal reason is the state line.
+  {
+    gMockPianoIrArg = true;
+    gMockPianoIrGpiArg = true;
+    Boot boot;
+    CHECK(boot.start(false, true));   // deadGpiWindow: kHwParam0 stays 0
+    CHECK(!gGpiUp && gGpii == ~0u && !gBusUp);
+    char state[256];
+    stateLine(state, sizeof state);
+    CHECK(strstr(state, "survey only") != nullptr && strstr(state, "GPI bring-up refused") != nullptr);
+    CHECK(strstr(state, "GSI_HW_PARAM_0 reads 0") != nullptr);
+    uint32_t nec[IR_NEC_ENTRIES];
+    CHECK(ir_nec_frame(0x04, 0x08, nec) == IR_NEC_ENTRIES);
+    const std::vector<std::vector<uint8_t>> before = {
+        snap((const void *)gGcc.va, kGccBytes),    snap((const void *)gSe.va, kSe15Bytes),
+        snap((const void *)gQup.va, kQup2Bytes),   snap((const void *)gSmmu.va, kSmmuBytes),
+        snap((const void *)gGpi.va, kGpi2Bytes),   snap((const void *)pinVa(0), kTlmmStride),
+        snap((const void *)pinVa(1), kTlmmStride), snap((const void *)pinVa(2), kTlmmStride),
+        snap((const void *)pinVa(3), kTlmmStride)};
+    PianoIrTxOut out;
+    boot.sendNec(out);
+    CHECK(out.err == -19 && out.mode == 0 && out.bytes == 0);
+    CHECK(gTransmits == 1);
+    CHECK(memcmp((const void *)gGcc.va, before[0].data(), kGccBytes) == 0);
+    CHECK(memcmp((const void *)gSe.va, before[1].data(), kSe15Bytes) == 0);
+    CHECK(memcmp((const void *)gQup.va, before[2].data(), kQup2Bytes) == 0);
+    CHECK(memcmp((const void *)gSmmu.va, before[3].data(), kSmmuBytes) == 0);
+    CHECK(memcmp((const void *)gGpi.va, before[4].data(), kGpi2Bytes) == 0);   // not one gpi-window store
+    for (unsigned p = 0; p < kPins; ++p) CHECK(memcmp((const void *)pinVa(p), before[5 + p].data(), kTlmmStride) == 0);
+    boot.finish();
+    gMockPianoIrArg = false;
+    gMockPianoIrGpiArg = false;
   }
 
   gSimRun.store(false);
