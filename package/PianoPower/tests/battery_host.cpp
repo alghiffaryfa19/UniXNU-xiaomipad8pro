@@ -165,6 +165,29 @@ int main()
     const BatteryValues x = mapBattery(g, 2, p, &port, 0, &wild, 0);
     CHECK(x.adapterMv == 5000 && x.adapterMa == 3000 && !x.adapterPd);
   }
+  // The native 27.3 charge-limit read-back (20261201-smc-battery): the ShipChargeLimitData dictionary's state-dependent half
+  // (BatteryMap.h shipLimitPub; PianoBattery.cpp adds ShipChargeLimitSupported=true and ComplianceStatePending=false). It follows
+  // the applied transaction's state exactly: off -> status 1 / uiSoc 0 (on the SMC the 'BSEI' key is absent instead), engaged ->
+  // status 2 / uiSoc = stop, compliant only at the hold.
+  {
+    BatteryValues v;
+    ShipLimitPub p = shipLimitPub(v);
+    CHECK(!p.enabled && !p.compliant && p.status == 1 && p.uiSoc == 0);
+    v.healthEnabled = true;
+    v.healthStop = 80;
+    p = shipLimitPub(v);
+    CHECK(p.enabled && !p.compliant && p.status == 2 && p.uiSoc == 80);
+    v.healthHold = true;
+    p = shipLimitPub(v);
+    CHECK(p.enabled && p.compliant && p.status == 2 && p.uiSoc == 80);
+    v.healthStop = 95;
+    v.healthHold = false;
+    p = shipLimitPub(v);
+    CHECK(p.enabled && !p.compliant && p.status == 2 && p.uiSoc == 95);
+    v.healthEnabled = false;
+    p = shipLimitPub(v);
+    CHECK(!p.enabled && !p.compliant && p.status == 1 && p.uiSoc == 0);
+  }
   if (gFailures) {
     std::fprintf(stderr, "battery_host: %d failure(s)\n", gFailures);
     return 1;

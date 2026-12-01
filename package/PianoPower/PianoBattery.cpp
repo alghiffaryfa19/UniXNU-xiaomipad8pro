@@ -25,8 +25,24 @@
 
 using namespace pianopower;
 
+namespace {
+IOService *gOwner;   // PianoPower (PianoBattery.h): the native ShipChargeLimitData write is forwarded to its transaction
+}  // namespace
+
 class AppleSmartBattery : public IOPMPowerSource {
   OSDeclareDefaultStructors(AppleSmartBattery)
+
+  // The native 27.3 write surface (20261201-smc-battery): powerd's IORegistryEntrySetCFProperties carries exactly one number,
+  // ShipChargeLimitData (0 limit off, non-zero on at 80/75, 50..99 at that stop, ChargePolicy.h piano_charge_config_ship). It
+  // lands in PianoPower's validated, revision-checked transaction - the same one its own node's 6-key form and the AppleSMC
+  // stand-in's forwarded 'BSCL' write use. Anything else stays unsupported, as Apple's own handler reports unknown properties.
+  IOReturn setProperties(OSObject *properties) override
+  {
+    OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+    if (!d || d->getCount() != 1 || !OSDynamicCast(OSNumber, d->getObject("ShipChargeLimitData"))) return kIOReturnUnsupported;
+    IOService *owner = gOwner;
+    return owner ? owner->setProperties(properties) : kIOReturnUnsupported;
+  }
 
   void number(const char *key, int64_t value)
   {
@@ -67,6 +83,25 @@ class AppleSmartBattery : public IOPMPowerSource {
     flag("PianoChargeApplied", v.healthApplied);
     number("PianoChargeStop", v.healthStop); number("PianoChargeResume", v.healthResume);
     number("PianoChargeReason", v.healthReason); number("PianoChargeRevision", v.healthRevision);
+    {   // the native 27.3 read-back dictionary (20261201-smc-battery §3.4), the state-dependent half from BatteryMap.h
+        // (ShipChargeLimitSupported / ComplianceStatePending are constants); mirrors the SMC 'BSEC'/'BSCL'/'BSEI' view.
+      const ShipLimitPub ship = shipLimitPub(v);
+      OSDictionary *dict = OSDictionary::withCapacity(6);
+      OSNumber *status = OSNumber::withNumber(ship.status, 32), *soc = OSNumber::withNumber(ship.uiSoc, 32);
+      if (dict && status && soc) {
+        dict->setObject("ShipChargeLimitSupported", kOSBooleanTrue);
+        dict->setObject("ShipChargeLimitEnabled", ship.enabled ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("ShipChargeLimitCompliant", ship.compliant ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("ShipChargeLimitComplianceStatePending", kOSBooleanFalse);
+        dict->setObject("ShipChargeLimitStatus", status);
+        dict->setObject("ShipChargeLimitUiSoc", soc);
+        const OSSymbol *key = OSSymbol::withCString("ShipChargeLimitData");
+        if (key) {setPSProperty(key, dict); OSSafeReleaseNULL(key);}
+      }
+      OSSafeReleaseNULL(soc);
+      OSSafeReleaseNULL(status);
+      OSSafeReleaseNULL(dict);
+    }
     flag("PianoAdapterContractKnown", v.adapterContractKnown);
     text("PianoAdapterSource", v.adapterContractKnown ? "UCSI RDO" : "Rp/unknown");
     if (v.netValid) number("PianoNetPowerMW", v.netMw);   // charge-parity: the top bar's net battery power
@@ -205,6 +240,7 @@ bool pianoBatteryUpdate(IOService *owner, const BatteryValues &v)
       return false;
     }
     // The values are in the registry before anyone can find the service.
+    gOwner = owner;
     b->apply(v);
     b->updateStatus();
     if (!b->attach(owner)) {

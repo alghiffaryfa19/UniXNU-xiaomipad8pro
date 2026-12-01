@@ -4,8 +4,10 @@
 //
 // macOS shows the three-option Energy Mode (Automatic / Low Power / High Power) in System Settings > Battery only when
 // IOPMFeatureIsAvailable("HighPowerMode") is true; for Mac17,11 that needs an AppleSMC service whose user client answers the SMC
-// key 'MSHP' with 1 (Smc.h). This is that service and nothing more: 'MSHP' is the only key it knows; every other key and every
-// write is "not found" (Smc.h answer(), host-tested in tests/smc_host.cpp).
+// key 'MSHP' with 1 (Smc.h). This is that service and nothing more: 'MSHP' is the only key it answers from itself; the 27.3
+// charge-limit trio 'BSEC'/'BSCL'/'BSEI' mirrors PianoPower's applied state read-only through the registry, with the one 'BSCL'
+// write forwarded into PianoPower's transaction; every other key and every other write is "not found" (Smc.h answer(),
+// host-tested in tests/smc_host.cpp).
 //   AppleSMC        an IOService on IOResources, IOUserClientClass AppleSMCClient (the sandboxed Battery settings extension may open
 //                   exactly that user client class). Deliberately NOT an AppleSMCFamily: Apple's kexts cast to that metaclass
 //                   (IOUSBHostFamily's AppleUSBHostResourcesTypeC) and must keep failing; and it is not published at all on a device
@@ -20,6 +22,7 @@
 //   piano-smc=1        publish the stand-in; client type 1 only (the Energy Mode path)       piano-smc=0 (default): nothing at all
 //   piano-smc=2        also client type 0 (libSMC's users then see "an SMC without keys" instead of "no SMC")
 //   piano-smc-mshp=0   publish it but answer 'MSHP' "not found" too (the A/B for "an SMC is there" without High Power Mode)
+#include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOLib.h>
@@ -52,10 +55,11 @@ uint32_t smcBootArg(const char *name, uint32_t fallback)
 
 void readSmcArgs()
 {
-  gSmc.level = smcBootArg("piano-smc", 0);
+  gSmc.level = smcBootArg("piano-smc", pianoboot::kDefaultSmcLevel);
   if (gSmc.level > 2) gSmc.level = 2;
   gSmc.typeMask = typeMaskForLevel(gSmc.level);
   gSmc.config.mshp = smcBootArg("piano-smc-mshp", 1) != 0;
+  gSmc.config.shipLimit = smcBootArg("piano-smc-shiplimit", 1) != 0;
 }
 
 void smcNote(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -83,7 +87,7 @@ struct KeyRow {
   char first[33];
 };
 struct Counters {
-  uint32_t opens, refused, closes, calls, mshp, notFound, bad, otherSelectors, keysDropped, clientsDropped;
+  uint32_t opens, refused, closes, calls, mshp, ship, notFound, bad, otherSelectors, keysDropped, clientsDropped;
   ClientRow clients[kClients];
   unsigned nClients;
   KeyRow keys[kKeys];
@@ -128,10 +132,11 @@ int sysctlSmc(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (!buf) return ENOMEM;
   size_t at = 0;
   if (gSmcLock) IOLockLock(gSmcLock);
-  appendf(buf, at, "smc %u types 0x%x mshp %u u1 %s; opens %u refused %u closes %u calls %u mshp %u notfound %u bad %u other %u\n",
-          gSmc.level, gSmc.typeMask, gSmc.config.mshp ? 1 : 0, gCounters.u1Refused ? "REFUSED" : "ok", gCounters.opens,
-          gCounters.refused, gCounters.closes, gCounters.calls, gCounters.mshp, gCounters.notFound, gCounters.bad,
-          gCounters.otherSelectors);
+  appendf(buf, at,
+          "smc %u types 0x%x mshp %u shiplimit %u u1 %s; opens %u refused %u closes %u calls %u mshp %u ship %u notfound %u bad %u other %u\n",
+          gSmc.level, gSmc.typeMask, gSmc.config.mshp ? 1 : 0, gSmc.config.shipLimit ? 1 : 0, gCounters.u1Refused ? "REFUSED" : "ok",
+          gCounters.opens, gCounters.refused, gCounters.closes, gCounters.calls, gCounters.mshp, gCounters.ship, gCounters.notFound,
+          gCounters.bad, gCounters.otherSelectors);
   for (unsigned i = 0; i < gCounters.nClients; ++i) {
     const ClientRow &r = gCounters.clients[i];
     appendf(buf, at, "client %s types 0x%x opens %u refused %u calls %u mshp %u notfound %u bad %u\n", r.name, r.types, r.opens,
@@ -206,6 +211,51 @@ bool productCarriesUsbcSmcPower(char *where, size_t n)
   }
   return found;
 }
+
+// --------------------------------------------------------------------------- PianoPower's ship-limit contract (Smc.h)
+// The applied charge-limit state lives on PianoPower's registry node (PianoShipLimitEnabled/Stop/Hold, set from its applied,
+// revision-confirmed transaction) and the native ShipChargeLimitData write lands on the same node's setProperties - the very
+// transaction powerd's 6-key form uses. One lookup per trio call, no cached reference, no new user-client selectors.
+IOService *shipLimitPeer()
+{
+  if (OSDictionary *m = IOService::nameMatching("PianoPower")) {
+    IOService *s = IOService::copyMatchingService(m);
+    m->release();
+    return s;
+  }
+  return nullptr;
+}
+
+// Runs inside answer() in the SMC caller's thread (powerd writes as root), never under gSmcLock: the dictionary lands in
+// PianoPower::setProperties, which keeps its own privilege and revision gates. byte 1 is "off", anything else "on at 80/75".
+int shipLimitWrite(void *user, uint8_t byte)
+{
+  OSDictionary *d = OSDictionary::withCapacity(1);
+  OSNumber *n = OSNumber::withNumber(byte == kBSCLOff ? 0u : 1u, 32);
+  int err = 1;
+  if (d && n) {
+    d->setObject("ShipChargeLimitData", n);
+    err = static_cast<IOService *>(user)->setProperties(d) == kIOReturnSuccess ? 0 : 1;
+  }
+  OSSafeReleaseNULL(n);
+  OSSafeReleaseNULL(d);
+  return err;
+}
+
+bool shipLimitRead(IOService *power, ShipLimit *ship)
+{
+  const OSNumber *enabled = OSDynamicCast(OSNumber, power->getProperty("PianoShipLimitEnabled"));
+  if (!enabled) return false;   // the policy's scalars are not published: the trio stays "not found"
+  const OSNumber *stop = OSDynamicCast(OSNumber, power->getProperty("PianoShipLimitStop"));
+  const OSNumber *hold = OSDynamicCast(OSNumber, power->getProperty("PianoShipLimitHold"));
+  ship->present = true;
+  ship->enabled = enabled->unsigned32BitValue() != 0;
+  ship->hold = hold && hold->unsigned32BitValue() != 0;
+  ship->stop = stop ? uint8_t(stop->unsigned32BitValue()) : 80;
+  ship->user = power;
+  ship->write = shipLimitWrite;
+  return true;
+}
 }  // namespace
 
 bool AppleSMC::start(IOService *provider)
@@ -226,6 +276,7 @@ bool AppleSMC::start(IOService *provider)
   setProperty("IOUserClientClass", "AppleSMCClient");
   setProperty("piano-smc", gSmc.level, 32);
   setProperty("piano-smc-mshp", gSmc.config.mshp ? 1u : 0u, 32);
+  setProperty("piano-smc-shiplimit", gSmc.config.shipLimit ? 1u : 0u, 32);
   setProperty("piano-smc-client-types", gSmc.typeMask, 32);
   if (!gOidSmcRegistered) {
     bzero(&gOidSmc, sizeof gOidSmc);
@@ -243,8 +294,10 @@ bool AppleSMC::start(IOService *provider)
   registerService();
   char t[5];
   keyText(kKeyMSHP, t);
-  smcNote("start: AppleSMC stand-in published (piano-smc=%u: client types 0x%x; '%s' = %s; every other key and every write: not "
-          "found; machdep.piano_smc)", gSmc.level, gSmc.typeMask, t, gSmc.config.mshp ? "1 (High Power Mode supported)" : "not found");
+  smcNote("start: AppleSMC stand-in published (piano-smc=%u: client types 0x%x; '%s' = %s; shiplimit %u: 'BSEC'/'BSCL'/'BSEI' "
+          "mirror PianoPower's applied state, a 'BSCL' write is forwarded to its charge-limit transaction; every other key and "
+          "every other write: not found; machdep.piano_smc)", gSmc.level, gSmc.typeMask, t,
+          gSmc.config.mshp ? "1 (High Power Mode supported)" : "not found", gSmc.config.shipLimit ? 1u : 0u);
   return true;
 }
 
@@ -335,17 +388,25 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
   // The structure is inline (a few hundred bytes at most); a descriptor or a missing buffer is refused.
   Call c;
   c.ret = kBadSize;
-  uint8_t buf[kMaxBytes];
   size_t inBytes = 0, outBytes = 0;
+  // The trio is answered from PianoPower's applied state: one registry lookup, only for these keys, outside gSmcLock.
+  ShipLimit ship;
+  IOService *peer = nullptr;
+  if (gSmc.config.shipLimit && args && args->structureInput && args->structureInputSize >= kMinBytes &&
+      !args->structureInputDescriptor) {
+    const uint32_t key = getU32(static_cast<const uint8_t *>(args->structureInput) + kKeyAt);
+    if (key == kKeyBSEC || key == kKeyBSCL || key == kKeyBSEI) {
+      peer = shipLimitPeer();
+      if (peer) shipLimitRead(peer, &ship);
+    }
+  }
   if (args && args->structureInput && args->structureOutput && !args->structureInputDescriptor && !args->structureOutputDescriptor) {
     inBytes = args->structureInputSize;
     outBytes = args->structureOutputSize;
-    if (inBytes >= kMinBytes && inBytes <= kMaxBytes && outBytes >= kMinBytes && outBytes <= kMaxBytes) {
-      memcpy(buf, args->structureInput, inBytes);
-      c = answer(gSmc.config, buf, inBytes, buf, outBytes);
-      if (c.ret == 0) memcpy(args->structureOutput, buf, outBytes);
-    }
+    c = answer(gSmc.config, ship, static_cast<const uint8_t *>(args->structureInput), inBytes,
+               static_cast<uint8_t *>(args->structureOutput), outBytes);
   }
+  if (peer) peer->release();
   bool newKey = false, firstMshp = false;
   uint32_t badCount = 0;
   IOLockLock(gSmcLock);
@@ -362,6 +423,8 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
       firstMshp = !r->mshpLogged;
       r->mshpLogged = true;
     }
+  } else if (c.ship) {
+    ++gCounters.ship;
   } else {
     ++gCounters.notFound;
     if (r) ++r->notFound;

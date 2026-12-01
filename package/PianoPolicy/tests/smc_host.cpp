@@ -99,7 +99,7 @@ static void sizeBoundaries()
         putU32(in.data() + kKeyAt, kKeyMSHP);
         putU32(in.data() + kDataSizeAt, UINT32_MAX);
         in[kCommandAt] = command;
-        // Exercise both separate buffers and the kext's in-place staging buffer.
+        // Exercise both separate buffers and exact aliasing.
         auto staged = in;
         staged.resize(std::max(inBytes, outBytes) + 1, 0xee);
         const uint8_t guard = staged[outBytes];
@@ -128,9 +128,54 @@ static void sizeBoundaries()
   CHECK(std::all_of(out, out + sizeof out, [](uint8_t byte) { return byte == 0xee; }));
 }
 
+static void overlappingFrames()
+{
+  for (size_t inBytes : {kMinBytes, kMaxBytes}) {
+    for (size_t outBytes : {kMinBytes, kMaxBytes}) {
+      for (uint8_t command : {kCmdRead, kCmdWrite, kCmdKeyInfo}) {
+        for (int shift : {-47, -1, 1, 47}) {
+          std::vector<uint8_t> storage(kMaxBytes + 100, 0xee);
+          const size_t src = 50, dst = size_t(int(src) + shift);
+          for (size_t i = 0; i < inBytes; ++i) storage[src + i] = uint8_t(i ^ 0x5a);
+          putU32(storage.data() + src + kKeyAt, kKeyMSHP);
+          storage[src + kCommandAt] = command;
+          auto expected = storage;
+          const Call separate = answer(Config(), storage.data() + src, inBytes, expected.data() + dst, outBytes);
+          const Call overlap = answer(Config(), storage.data() + src, inBytes, storage.data() + dst, outBytes);
+          CHECK(overlap.ret == 0 && overlap.key == kKeyMSHP && overlap.command == command);
+          CHECK(overlap.mshp == separate.mshp && overlap.result == separate.result);
+          CHECK(storage == expected);   // Includes all bytes outside the output frame.
+        }
+      }
+    }
+  }
+}
+
+// The 27.3 charge-limit trio (20261201-smc-battery): IOKit's two-step read (key info, then read) and powerd's two-step write,
+// both through the state-aware answer(). 0 = answered, else the result byte.
+static uint32_t shipCall(const Config &config, const ShipLimit &ship, uint8_t command, uint32_t key, uint8_t byte, uint8_t *outByte)
+{
+  uint8_t in[kSmallBytes] = {}, out[kSmallBytes] = {};
+  if (outByte) *outByte = 0;   // a refused key never reaches the data step (iokitReadKey's zeroed destination)
+  putU32(in + kKeyAt, key);
+  in[kCommandAt] = kCmdKeyInfo;
+  answer(config, ship, in, sizeof in, out, sizeof out);
+  if (out[kResultAt]) return out[kResultAt];
+  std::memset(in, 0, sizeof in);
+  std::memset(out, 0, sizeof out);
+  putU32(in + kKeyAt, key);
+  in[kCommandAt] = command;
+  putU32(in + kDataSizeAt, 1);
+  in[kBytesAt] = byte;
+  answer(config, ship, in, sizeof in, out, sizeof out);
+  if (outByte) *outByte = out[kBytesAt];
+  return out[kResultAt];
+}
+
 int main()
 {
   sizeBoundaries();
+  overlappingFrames();
   // 1. The Energy Mode path: IOKit reads 'MSHP' and gets 1; smcSupportsHPM true, and stays true (cached).
   {
     Smc smc;
@@ -266,6 +311,158 @@ int main()
     CHECK(std::strcmp(t, "MSHP") == 0);
     keyText(0x01020304u, t);
     CHECK(std::strcmp(t, "????") == 0);
+  }
+  // 8. The 27.3 ship-limit trio (20261201-smc-battery): read-only 'BSEC'/'BSEI', 'BSCL' read and write, all against
+  //    PianoPower's applied state; without a state (present false) or with piano-smc-shiplimit=0 the trio is "not found".
+  {
+    const uint32_t trio[] = {kKeyBSEC, kKeyBSCL, kKeyBSEI};
+    // no state: nothing is advertised behind nothing (no PianoPower node, or the policy off)
+    {
+      ShipLimit none;
+      Smc smc;
+      for (const uint32_t key : trio) {
+        uint8_t byte = 0x5a;
+        CHECK(shipCall(smc.config, none, kCmdRead, key, 0, &byte) == kKeyNotFound && byte == 0);
+      }
+      CHECK(shipCall(smc.config, none, kCmdWrite, kKeyBSCL, 1, nullptr) == kKeyNotFound);
+    }
+    // 'MSHP' answers the same literal bytes with a ship state present (even engaged and held, with a wired sink) as without:
+    // the ship plumbing must not perturb the Energy Mode key, and the sink must never run for it.
+    {
+      int runs = 0;
+      ShipLimit on;
+      on.present = true;
+      on.enabled = true;
+      on.hold = true;
+      on.stop = 80;
+      on.user = &runs;
+      on.write = [](void *user, uint8_t) { ++*static_cast<int *>(user); return 0; };
+      for (const uint8_t command : {kCmdRead, kCmdWrite, kCmdKeyByIndex, kCmdKeyInfo}) {
+        const bool supported = command == kCmdKeyInfo || command == kCmdRead;
+        uint8_t in[kSmallBytes] = {}, out[kSmallBytes] = {};
+        putU32(in + kKeyAt, kKeyMSHP);
+        in[kCommandAt] = command;
+        putU32(in + kDataSizeAt, 4);
+        std::memset(in + kBytesAt, 0x33, 32);
+        const Call c = answer(Config(), on, in, sizeof in, out, sizeof out);
+        CHECK(c.ret == 0 && c.mshp == supported && !c.ship);
+        CHECK(out[kResultAt] == (supported ? kSuccess : kKeyNotFound));
+        CHECK(getU32(out + kDataSizeAt) == (supported ? 1u : 0u));
+        CHECK(getU32(out + kDataTypeAt) == (supported ? kTypeUi8 : 0u));
+        CHECK(out[kDataAttrAt] == (supported ? kAttrRead : 0));
+        CHECK(out[kBytesAt] == (command == kCmdRead ? 1 : 0));
+      }
+      CHECK(runs == 0);
+    }
+    // an in-place BSCL write (out == in) still forwards the caller's byte: the answer's echo zeroed the data area first
+    {
+      struct Ctx { uint8_t sent = 0; int count = 0; } ctx;
+      ShipLimit ship;
+      ship.present = true;
+      ship.enabled = true;
+      ship.user = &ctx;
+      ship.write = [](void *user, uint8_t byte) {
+        Ctx *c = static_cast<Ctx *>(user);
+        c->sent = byte;
+        return ++c->count, 0;
+      };
+      for (const uint8_t want : {kBSCLOff, kBSCLEngaged}) {
+        uint8_t buf[kSmallBytes] = {};
+        putU32(buf + kKeyAt, kKeyBSCL);
+        buf[kCommandAt] = kCmdWrite;
+        putU32(buf + kDataSizeAt, 1);
+        buf[kBytesAt] = want;
+        const Call c = answer(Config(), ship, buf, sizeof buf, buf, sizeof buf);
+        CHECK(c.ret == 0 && c.ship && c.result == kSuccess);
+        CHECK(ctx.sent == want && getU32(buf + kKeyAt) == kKeyBSCL && buf[kCommandAt] == kCmdWrite && buf[kResultAt] == kSuccess);
+      }
+      CHECK(ctx.count == 2);
+    }
+    // supported-off (the scalars published, the limit not engaged): BSEC 0x1, BSCL 1, 'BSEI' absent (never the byte 0);
+    // with piano-smc-shiplimit=0 the whole trio is "not found" again
+    for (const bool disabled : {false, true}) {
+      ShipLimit off;
+      off.present = true;
+      off.stop = 80;
+      Config config;
+      config.shipLimit = !disabled;
+      uint8_t byte = 0x5a;
+      const uint32_t want = disabled ? uint32_t(kKeyNotFound) : 0u;
+      CHECK(shipCall(config, off, kCmdRead, kKeyBSEC, 0, &byte) == want && (disabled || byte == kBSECSupported));
+      CHECK(shipCall(config, off, kCmdRead, kKeyBSCL, 0, &byte) == want && (disabled || byte == kBSCLOff));
+      CHECK(shipCall(config, off, kCmdRead, kKeyBSEI, 0, &byte) == kKeyNotFound && byte == 0);
+      CHECK(shipCall(config, off, kCmdKeyInfo, kKeyBSEC, 0, nullptr) == want);
+    }
+    // engaged (the hold not reached yet: compliant clear): BSEC 0x3, BSCL 2, BSEI = the applied stop
+    {
+      ShipLimit on;
+      on.present = true;
+      on.enabled = true;
+      on.stop = 80;
+      uint8_t byte = 0;
+      CHECK(shipCall(Config(), on, kCmdRead, kKeyBSEC, 0, &byte) == 0 && byte == (kBSECSupported | kBSECEnabled));
+      CHECK(shipCall(Config(), on, kCmdRead, kKeyBSCL, 0, &byte) == 0 && byte == kBSCLEngaged);
+      CHECK(shipCall(Config(), on, kCmdRead, kKeyBSEI, 0, &byte) == 0 && byte == 80);
+      on.stop = 95;
+      CHECK(shipCall(Config(), on, kCmdRead, kKeyBSEI, 0, &byte) == 0 && byte == 95);
+      // at the hold: compliant set -> 0x7, the engaged-hold shape Apple's bit layout names
+      on.hold = true;
+      CHECK(shipCall(Config(), on, kCmdRead, kKeyBSEC, 0, &byte) == 0 && byte == (kBSECSupported | kBSECEnabled | kBSECCompliant));
+      CHECK(shipCall(Config(), on, kCmdRead, kKeyBSCL, 0, &byte) == 0 && byte == kBSCLEngaged);
+    }
+    // 'BSEI' with the limit off stays absent even in the key-info step; writes to read-only keys never run the sink
+    {
+      ShipLimit off;
+      off.present = true;
+      int writes = 0;
+      ShipLimit counted = off;
+      counted.user = &writes;
+      counted.write = [](void *user, uint8_t) { ++*static_cast<int *>(user); return 0; };
+      CHECK(shipCall(Config(), counted, kCmdKeyInfo, kKeyBSEI, 0, nullptr) == kKeyNotFound);
+      for (const uint32_t key : {kKeyBSEC, kKeyBSEI}) {
+        uint8_t byte = 0x5a;
+        CHECK(shipCall(Config(), counted, kCmdWrite, key, 2, &byte) == kKeyNotFound && byte == 0);
+      }
+      CHECK(writes == 0);
+    }
+    // the one write: 'BSCL' 1 off, 2 (or any other byte) engaged; the sink's refusal is the stand-in's "not found"
+    {
+      struct Ctx { uint8_t sent = 0; int count = 0; } ctx;
+      ShipLimit ok;
+      ok.present = true;
+      ok.enabled = true;
+      ok.user = &ctx;
+      ok.write = [](void *user, uint8_t byte) {
+        Ctx *c = static_cast<Ctx *>(user);
+        c->sent = byte;
+        return ++c->count, 0;
+      };
+      uint8_t byte = 0;
+      CHECK(shipCall(Config(), ok, kCmdWrite, kKeyBSCL, kBSCLOff, &byte) == 0);
+      CHECK(ctx.sent == kBSCLOff && ctx.count == 1);
+      CHECK(shipCall(Config(), ok, kCmdWrite, kKeyBSCL, kBSCLEngaged, &byte) == 0);
+      CHECK(ctx.sent == kBSCLEngaged && ctx.count == 2);
+      CHECK(shipCall(Config(), ok, kCmdWrite, kKeyBSCL, 7, &byte) == 0);
+      CHECK(ctx.sent == 7 && ctx.count == 3);   // 2/other non-zero -> on: every byte but 1 reaches the transaction
+      ShipLimit refusing = ok;
+      refusing.write = [](void *, uint8_t) { return 1; };   // PianoPower would not queue it (busy/rev/not privileged)
+      CHECK(shipCall(Config(), refusing, kCmdWrite, kKeyBSCL, kBSCLOff, &byte) == kKeyNotFound && byte == 0);
+      CHECK(ctx.count == 3);
+      // no sink wired: the write is refused without one
+      ShipLimit sinkless = ok;
+      sinkless.write = nullptr;
+      CHECK(shipCall(Config(), sinkless, kCmdWrite, kKeyBSCL, kBSCLEngaged, &byte) == kKeyNotFound);
+    }
+    // sizes still refused around the trio exactly as for 'MSHP'
+    {
+      uint8_t in[kSmallBytes] = {}, out[kSmallBytes];
+      putU32(in + kKeyAt, kKeyBSEC);
+      in[kCommandAt] = kCmdKeyInfo;
+      ShipLimit ship;
+      ship.present = true;
+      CHECK(answer(Config(), ship, in, kBytesAt, out, kSmallBytes).ret == kBadSize);
+      CHECK(answer(Config(), ship, in, kSmallBytes, out, kBytesAt).ret == kBadSize);
+    }
   }
   std::printf("smc_host: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
