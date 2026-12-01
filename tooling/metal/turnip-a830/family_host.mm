@@ -13,8 +13,13 @@
 // function is made, and every kernel gets a compute pipeline: `metallib: N functions, F failed; K kernels, P pipelines failed`.
 // --as LIB: the families and the gates are asked through LIB's family_asker_supports (family_asker.m built under an image name: the
 // plugin answers by the calling image since frontend 0011), next to this program's own answers (`self family NAME = 0|1`).
-// --expect-mac2 / --expect-no-mac2: LIB must (must not) be told Mac2; this program itself, a caller of no browser image, must never
-// be told Mac2 (the answer every other client keeps). Exit 1 on a mismatch.
+// --expect-mac2 / --expect-no-mac2: LIB (without --as: this program) must (must not) be told Mac2. --self-mac2 / --self-no-mac2: with
+// --as, this program's own calls must (must not) be told Mac2. Since frontend 0016 an app's own image is told Mac2 (this program, run
+// from a build directory, is one), the system's images keep the device's answer (NMB_SYSTEM_IMAGE_ROOT makes a stand-in for one), and
+// NMB_APP_MAC2=0 restores the device's answer for apps. Exit 1 on a mismatch.
+// `gate blender-metal-supported` is Blender's MTLBackend::metal_is_supported (source/blender/gpu/metal/mtl_backend.mm, 5.3): argument
+// buffers tier 2, barycentric coordinates (or an AMD/Apple/Intel device name) and Mac2; refused, Blender runs its no-GPU backend and
+// dies at its first storage buffer.
 // Without --as the program's own calls are the caller: run a copy of it under an image's path (e.g. .../as-angle/libGLESv2.dylib, an
 // executable of that name) and the plugin answers it as that image. That is the pad's way: its AMFI refuses every ad hoc library in a
 // non-platform process (2026-11-24: plain, + disable-library-validation, + hardened runtime: "different Team IDs"), executables run.
@@ -116,7 +121,7 @@ static unsigned metallibCheck(id<MTLDevice> device, const char *path)
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        int expectMac2 = -1;   // -1: not checked
+        int expectMac2 = -1, expectSelfMac2 = -1;   // -1: not checked
         const char *asLib = nullptr;
         int a = 1;
         for (; a < argc; ++a) {
@@ -124,6 +129,10 @@ int main(int argc, char **argv)
                 expectMac2 = 1;
             else if (!strcmp(argv[a], "--expect-no-mac2"))
                 expectMac2 = 0;
+            else if (!strcmp(argv[a], "--self-mac2"))
+                expectSelfMac2 = 1;
+            else if (!strcmp(argv[a], "--self-no-mac2"))
+                expectSelfMac2 = 0;
             else if (!strcmp(argv[a], "--as") && a + 1 < argc)
                 asLib = argv[++a];
             else
@@ -177,7 +186,7 @@ int main(int argc, char **argv)
         SEL blockers = sel_registerName("droidvmFamilyBlockers:");
         // The rows of Apple's tables the plugin finds unmet, for the families browsers ask about; for a family it answers true these
         // are the rows its claim waives (Apple1-3 today), so the rows Mac2 would add are the Mac2 lines missing from the Apple3 ones.
-        for (NSInteger f : {(NSInteger)1003, (NSInteger)2002, (NSInteger)1004, (NSInteger)3003, (NSInteger)5001})
+        for (NSInteger f : {(NSInteger)1003, (NSInteger)2002, (NSInteger)1004, (NSInteger)1007, (NSInteger)3003, (NSInteger)5001})
             if ([device respondsToSelector:blockers]) {
                 NSString *text = ((NSString * (*)(id, SEL, NSInteger))objc_msgSend)(device, blockers, f);
                 for (NSString *line in [text componentsSeparatedByString:@"\n"])
@@ -189,6 +198,8 @@ int main(int argc, char **argv)
         printf("areRasterOrderGroupsSupported = %d\n", device.rasterOrderGroupsSupported);
         printf("depth24Stencil8PixelFormatSupported = %d\n", device.depth24Stencil8PixelFormatSupported);
         printf("supportsBCTextureCompression = %d\n", device.supportsBCTextureCompression);
+        printf("supportsShaderBarycentricCoordinates = %d\n", device.supportsShaderBarycentricCoordinates);
+        printf("barycentricCoordsSupported = %d\n", device.barycentricCoordsSupported);
         printf("supports32BitFloatFiltering = %d\n", device.supports32BitFloatFiltering);
         printf("supports32BitMSAA = %d\n", device.supports32BitMSAA);
         printf("supportsQueryTextureLOD = %d\n", device.supportsQueryTextureLOD);
@@ -216,6 +227,16 @@ int main(int argc, char **argv)
             if (family(device, f))
                 dawnRow = kFamilies[f - 1001].name;
         printf("dawn limits row = %s\n", dawnRow ?: "Mac1");
+        // Blender (MTLBackend::metal_is_supported): all three, or no GPU backend at all.
+        {
+            const char *name = device.name.UTF8String ?: "";
+            const BOOL listed = mac2 && (strstr(name, "AMD") || strstr(name, "Apple") || strstr(name, "APPLE") || strstr(name, "Intel") ||
+                                         strstr(name, "INTEL"));
+            const BOOL tier2 = device.argumentBuffersSupport == MTLArgumentBuffersTier2;
+            const BOOL barycentrics = device.supportsShaderBarycentricCoordinates || listed;
+            printf("gate blender-metal-supported (argument buffers tier 2 = %d, barycentrics = %d, Mac2 = %d) = %s\n", tier2, barycentrics,
+                   mac2, tier2 && barycentrics && mac2 ? "PASS" : "FAIL");
+        }
         // UniXNU-piano (0015): the OpenGL-on-Metal renderer's device init (GLDDeviceRec::initWithDisplayMask) accepts a non-x86-vendor
         // device only if supportsFamily: answers YES for MTLGPUFamilyApple7 (0x3ef, its first ask) or Apple5 (0x3ed), else it asserts
         // "Unknown GPU!!" (MTLReleaseAssertionFailure, line 405, process-fatal) in every CGL client (cgltest, Safari, IINA). Asked
@@ -242,8 +263,8 @@ int main(int argc, char **argv)
             printf("FAIL: Mac2 %s for %s\n", expectMac2 ? "expected" : "not expected", asLib ?: "this program");
             ++failures;
         }
-        if (expectMac2 >= 0 && gAsker && selfFamily(device, 2002)) {
-            printf("FAIL: Mac2 told to a caller of no browser image (this program)\n");
+        if (expectSelfMac2 >= 0 && selfFamily(device, 2002) != (BOOL)expectSelfMac2) {
+            printf("FAIL: Mac2 %s for this program's own calls\n", expectSelfMac2 ? "expected" : "not expected");
             ++failures;
         }
         printf("missing selectors: %u\n", gMissing);

@@ -1,0 +1,127 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026, Leo Zhang.
+
+frontend: MTLGPUFamilyMac2 for an app's own image; barycentric coordinates answered from the runtime's rows
+
+Blender 5.3 died with SIGSEGV about a second after every launch on the tablet (2026-11-30 and 2026-12-01), top frame
+blender::GPU_storagebuf_update at a null address. That function is three instructions (ldr x8,[x0]; ldr x2,[x8,#0x10]; br x2), so the
+storage buffer itself was null, and the only backend whose storagebuf_alloc answers null is Blender's DummyBackend, the one it runs
+with when no GPU backend is supported. MTLBackend::metal_is_supported requires three answers of the default device:
+argumentBuffersSupport tier 2 (this device: yes), supportsShaderBarycentricCoordinates (NO: the base class's unfilled feature table)
+and supportsFamily:MTLGPUFamilyMac2 (NO to every caller but the browsers' GPU images since 0011; the tablet's family_host run of
+2026-11-24 has "family Mac2 = 0" for a plain caller). Two of three failed, so Blender never made a Metal context.
+
+On macOS every Metal device is in Mac2 (each Apple silicon GPU answers it next to its Apple family), so Mac apps take a device outside
+it as no usable GPU. Hence the class answer instead of one more name on a list: an app's own image (code outside the system's paths
+and outside this plugin) is told Mac2; the system's own code keeps the device's answer, because Core Animation picks its composition
+path by family and that path is the qualified one (0011's constraint, unchanged for those callers). Barycentric coordinates are a
+capability, not a claim: both spellings answer from the runtime's own family rows.
+
+A/B: NMB_APP_MAC2=0 in an app's environment, or the file /private/var/ngpu/debug/no-app-mac2, restores the device's answer for app
+images. The first Mac2 answer to an app image is one line in the log: "metal: family Mac2 answered for an app image (NAME)".
+Host check: tooling/metal/turnip-a830/test-family-host.sh (as-other, as-system, exe-self, exe-self-off; gate blender-metal-supported).
+Context: UniXNU-turnip 527b8b7a31192df14b96d10a70c339845ed2cd12, native frontend after the earlier piano patches (0001-0015).
+
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -5281,6 +5281,8 @@
+ // MTLArchitecture's own property: this GPU's name.
+ - (NSString *)name {return gName;}
+ @end
++// UniXNU-piano (0016): whether this device draws a fragment function that reads [[barycentric_coord]] (with the family answers below).
++static BOOL deviceDoesBarycentrics();
+ @interface NBDeviceMethods : NSObject
+ @end
+ @implementation NBDeviceMethods
+@@ -5306,6 +5308,13 @@
+ - (BOOL)isLargeMRTSupported {return YES;}
+ - (BOOL)supportsComputeCompressedTextureWrite {return NO;}
+ - (BOOL)supportsConditionalLoadStore {return NO;}
++// UniXNU-piano (0016): barycentric coordinates in fragment functions. The base class reads a feature table this device never fills
++// (initFeatureQueries is empty), so both spellings answered NO, and an app that requires them (Blender's Metal backend: argument
++// buffers tier 2, barycentrics and MTLGPUFamilyMac2, or it runs with no GPU backend at all) refused the device. The runtime draws them:
++// VK_KHR_fragment_shader_barycentric where Turnip has it, else its generated geometry stage; its own family rows say so
++// (deviceDoesBarycentrics reads them), and that is the answer.
++- (BOOL)supportsShaderBarycentricCoordinates {return deviceDoesBarycentrics();}
++- (BOOL)areBarycentricCoordsSupported {return deviceDoesBarycentrics();}
+ // The non-nil object MTLLoader needs (NBArchitecture above); without it MTLAssetUpgraderD aborted on every new app's archive pass.
+ - (id)targetDeviceArchitecture {return [NBArchitecture new];}
+ // A texture over a buffer starts where a linear texture may: the texel-buffer alignment the runtime answers for the linear one.
+@@ -5943,7 +5952,47 @@
+  return [NSString stringWithUTF8String:text.c_str()];
+ }
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+-enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU,FamilyCallerGLD};
++enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU,FamilyCallerGLD,FamilyCallerApp};
++// UniXNU-piano (0016): the runtime's row for [[barycentric_coord]] ("Barycentric coordinates", in Apple's tables from Apple7) among the
++// rows it finds unmet for that family. The list is this device's own (nmb_device_family_blockers); it is trusted only when it holds a
++// row this device is known to refuse ("Tile shaders": no Vulkan device has them), so an empty or failed list answers NO.
++static BOOL deviceDoesBarycentrics() {
++ static const BOOL does=[]() -> BOOL {
++  if(!gDevice)return NO;
++  std::string text(nmb_device_family_blockers(gDevice,1007,nullptr,0)+1,'\0');
++  nmb_device_family_blockers(gDevice,1007,text.data(),text.size());
++  return text.find("Tile shaders")!=std::string::npos && text.find("Barycentric coordinates")==std::string::npos;
++ }();
++ return does;
++}
++// UniXNU-piano (0016): an app's own image: code that is neither the system's (the shared cache and everything under /System, /usr but
++// /usr/local, /bin, /sbin and Apple's /Library/Apple) nor this plugin's (its own image, and the addons under /private/var/ngpu). On macOS every Metal device of
++// the last years is in MTLGPUFamilyMac2 (each Apple silicon GPU answers Mac2 next to its Apple family), so Mac apps treat a device
++// outside it as no usable GPU: Blender's MTLBackend::metal_is_supported requires it and, refused, starts with its no-GPU backend,
++// whose first storage buffer is null (SIGSEGV in GPU_storagebuf_update on every launch); ANGLE and Dawn had the same gate (0011).
++// NMB_SYSTEM_IMAGE_ROOT (a path prefix taken off before the test) lets the host check place a stand-in for a system image; it can
++// only make more images the system's.
++static bool appImage(const Dl_info &caller) {
++ static const void *const own=[]() -> const void * {Dl_info me;return dladdr((const void *)&deviceDoesBarycentrics,&me)?me.dli_fbase:nullptr;}();
++ if(caller.dli_fbase==own)return false;
++ const char *path=caller.dli_fname;
++ static const char *const root=getenv("NMB_SYSTEM_IMAGE_ROOT");
++ if(root && *root && !strncmp(path,root,strlen(root)))path+=strlen(root);
++ if(path[0]!='/')return false;
++ if(!strncmp(path,"/usr/local/",11))return true;   // not the system's: what the user installed there
++ static const char *const system[]={"/System/","/usr/","/bin/","/sbin/","/Library/Apple/","/private/var/ngpu/","/var/ngpu/"};
++ for(const char *prefix:system)if(!strncmp(path,prefix,strlen(prefix)))return false;
++ return true;
++}
++// The A/B switch of the app answer: NMB_APP_MAC2=0 in the app's environment, or the file /private/var/ngpu/debug/no-app-mac2 (which a
++// sandboxed app may not see: its answer stays on), gives every app image the device's own answer again.
++static bool appMac2() {
++ static const bool on=[]() -> bool {
++  if(const char *e=getenv("NMB_APP_MAC2"))return atoi(e)!=0;
++  return access("/private/var/ngpu/debug/no-app-mac2",F_OK)!=0;
++ }();
++ return on;
++}
+ // UniXNU-piano (0015): Apple's OpenGL-on-Metal renderer (libGFXShared dlopens the bundle's on-disk main binary after IOGLBundleName
+ // publishes our accelerator entry): its device init (GLDDeviceRec::initWithDisplayMask) accepts a non-x86-vendor device only if
+ // supportsFamily: answers YES for MTLGPUFamilyApple7 (its first ask) or Apple5, else it asserts "Unknown GPU!!"
+@@ -5981,6 +6030,7 @@
+   else if(strstr(caller.dli_fname,"/WebGPU.framework/"))kind=FamilyCallerWebGPU;
+   else if(browserGpuImage(caller.dli_fname))kind=FamilyCallerBrowserGPU;
+   else if(gldRendererImage(caller.dli_fname))kind=FamilyCallerGLD;
++  else if(appImage(caller))kind=FamilyCallerApp;
+  }
+  std::lock_guard<std::mutex> hold(lock);
+  if(known.size()<4096)known.emplace(address,kind);
+@@ -6001,7 +6051,19 @@
+ static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
+  if((family>=1003 && family<2000) || family==2002) {   // MTLGPUFamilyApple3 to Apple10, MTLGPUFamilyMac2
+   const FamilyCaller kind=familyCaller(__builtin_return_address(0));
+-  if(family==2002)return kind==FamilyCallerBrowserGPU ? YES : gFamilyAnswer(self,_cmd,family);
++  // UniXNU-piano (0016): an app's own image is told Mac2 as well, as on every Mac (appImage above). The rows this device does not
++  // meet in it are the ones 0011 lists (mesh shading, tessellation, texture barriers, device notifications, some stencil resolves);
++  // an app that takes one of them gets that call's own refusal on the log instead of no GPU at all. The system's own code
++  // (WindowServer, QuartzCore, RenderBox, Core Image, the system apps) keeps the device's answer: Core Animation chooses its
++  // composition path by family, and that path is the one qualified on this device.
++  if(family==2002) {
++   if(kind==FamilyCallerBrowserGPU)return YES;
++   if(kind==FamilyCallerApp && appMac2()) {
++    static std::once_flag told;std::call_once(told,[](){NBNOTE(@"metal: family Mac2 answered for an app image (%s)",getprogname());});
++    return YES;
++   }
++   return gFamilyAnswer(self,_cmd,family);
++  }
+   if(kind==FamilyCallerRenderBox)return NO;
+   if(kind==FamilyCallerWebGPU && family==1004)return YES;   // MTLGPUFamilyApple4
+   // UniXNU-piano (0015): the renderer's gate (vendorName scan, then supportsFamily 0x3ef, else 0x3ed, else assert) - Apple7 YES, with
