@@ -13,10 +13,10 @@ Only when no candidate took the probe: a process with a writable directory (Wind
 cache exactly as before, and one whose open was refused in a writable directory is not opened again. The variable is cleared after the
 open (it is read only at device creation).
 
-Applied by tooling/metal/build-turnip-a830.sh to $PIANO_K27_TREE/overlay/metal/NativeAdrenoMetalPlugin.mm (sha256 6d59c5f2).
+Applied by tooling/metal/build-turnip-a830.sh to tooling/metal/turnip-a830/plugin/NativeAdrenoMetalPlugin.mm (sha256 5cc35407a928efacbe6136bbe7001051f5b0418f0f199f29c1880d69b2df637a, the A5 m2v/v1 probe depth; the hunks track it).
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
-@@ -369,6 +369,7 @@
+@@ -371,6 +371,7 @@
          if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[3], sizeof candidates[3] - 16))
              candidates[3][0] = 0;
          strlcpy(candidates[4], "/private/var/tmp/", sizeof candidates[4]);
@@ -24,15 +24,15 @@ Applied by tooling/metal/build-turnip-a830.sh to $PIANO_K27_TREE/overlay/metal/N
          for (unsigned i = 0; i < 5 && !device; i++) {
              if (!candidates[i][0])
                  continue;
-@@ -381,6 +382,7 @@
-                 continue;
+@@ -394,6 +395,7 @@
+             }
              close(fd);
              unlink(probe);
 +            writable++;
              @try {
                  device = native_bridge_metal_open(turnip, candidates[i], registryID, missingSelector);
              } @catch (NSException *exception) {
-@@ -390,7 +392,31 @@
+@@ -403,7 +405,31 @@
              if (!device) {   // the reason past the path, which the kernel's log line would cut off
                  const char *error = nmb_last_error(), *kind = error ? strstr(error, "kind") : nullptr;
                  fprintf(stderr, "NativeAdrenoMetal: %s: %s refused: %.160s\n", getprogname(), candidates[i], kind ? kind : error ? error : "");
