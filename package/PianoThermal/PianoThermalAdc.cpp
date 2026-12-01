@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoThermal B6 in the kernel: the PMIC ADC thread, its console lines and IORegistry properties, and the board temperatures for
-// charging safety (package/include/PianoBoardTemps.h). Off unless piano-thermal-adc is set. docs/drivers/thermal.md section 12.
+// charging safety (package/include/PianoBoardTemps.h). On (level 1) unless piano-thermal-adc=0 (c17.2 governance: absent = 1).
+// docs/drivers/thermal.md section 12.
 //   piano-thermal-adc=1  first, reads only: the SPMI arbiter, the APID and owner of the ADC's SDAM 0x9000, that SDAM's state, the
-//                        five thermistor pins (high-impedance?). Then every piano-thermal-adc-s (default piano-thermal-log-s, 30) a
+//                        five thermistor pins (high-impedance?). Then every piano-thermal-adc-s (default 5 s, c17.2) a
 //                        round: one conversion of each of the eleven board thermistors (AdcChannels.h, PmicAdc.h), the console
 //                        line "[Ns] board: batt 31.2 C, charger 33.0 C, ...", the properties BoardTemperaturesDeciC, BoardAdc and
 //                        BoardAdcState, and the snapshot piano_thermal_board_temps() answers from. The first round logs raw codes.
@@ -11,7 +12,7 @@
 //   piano-thermal-adc=2  the same, the raw codes every round.
 // Writes: PmicAdc.h's allowlist (SDAM 0's conversion bytes) through the read/write channel page of that SDAM's APID, mapped only
 // after the owner table gave that APID to EE 0. No other PMIC register and no arbiter core/cnfg register is ever stored to.
-// Its own thread ("piano-thermal-adc"): a slow conversion (up to 600 ms) never delays the TSENS polling (10 ms near a trip).
+// Its own thread ("piano-thermal-adc"): a slow conversion (up to 600 ms) never delays the TSENS polling (5 ms near a trip).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -422,7 +423,7 @@ namespace pianothermal::adc {
 
 uint32_t hookLevel()
 {
-  const uint32_t v = bootArg("piano-thermal-adc", 0);
+  const uint32_t v = bootArg("piano-thermal-adc", 1);   // c17.2 governance: absent = level 1; an explicit =0 stays off
   return v > 2 ? 2 : v;
 }
 
@@ -439,12 +440,13 @@ perf::Skin hookSkin(int32_t milliC[perf::kSkinInputs], uint32_t &validMask)
   return {t.virtual_valid != 0, t.virtual_milli_c, t.virtual_used};
 }
 
-void hookStart(IOService *svc, uint32_t level, uint32_t periodS, uint32_t delayS)
+void hookStart(IOService *svc, uint32_t level, uint32_t delayS)
 {
   gStartNs = nowNs();
   svc->setProperty("piano-thermal-adc", level, 32);
   if (!level) return;
-  uint32_t p = bootArg("piano-thermal-adc-s", periodS);
+  // c17.2 governance: the absent fallback is 5 s (the old one was the caller's piano-thermal-log-s); an explicit value still wins
+  uint32_t p = bootArg("piano-thermal-adc-s", 5);
   p = p < 5 ? 5 : p > 3600 ? 3600 : p;
   svc->retain();   // held for the boot by the thread
   gHook = {svc, level, p, delayS};

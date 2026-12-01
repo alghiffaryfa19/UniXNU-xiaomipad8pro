@@ -8,13 +8,14 @@ class IOService;
 namespace pianothermal::perf { struct Skin; }
 
 namespace pianothermal::adc {
-// piano-thermal-adc (0 off, the default; 1 the board thermistors; 2 the same with every round's raw codes).
+// piano-thermal-adc (absent 1, the board thermistors (c17.2 governance); an explicit 0 off; 2 the same with every round's raw codes).
 uint32_t hookLevel();
 // The stock virtual skin sensor's five inputs (Perf.h kSkinChannel order) from the last round, milli-C, each with its bit in
 // validMask when its channel is valid and at most three periods old. Returns the virtual reading and its validity.
 perf::Skin hookSkin(int32_t milliC[5], uint32_t &validMask);
-// Starts the ADC thread (level >= 1): its first round after delayS, then every periodS; svc gets the IORegistry properties.
-void hookStart(IOService *svc, uint32_t level, uint32_t periodS, uint32_t delayS);
+// Starts the ADC thread (level >= 1): its first round after delayS, then every piano-thermal-adc-s (absent 5 s, clamped 5..3600);
+// svc gets the IORegistry properties.
+void hookStart(IOService *svc, uint32_t level, uint32_t delayS);
 // callPlatformFunction("piano-thermal-board-temps", param1 = struct piano_board_temps *): true when filled.
 bool hookBoardTemps(void *param1);
 bool hookGpuTemps(void *param1);
