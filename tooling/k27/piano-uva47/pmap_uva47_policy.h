@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
 /*
  * piano (k27 0075): the user address width decisions of the 4 KiB k27 pmap (osfmk/arm/pmap/pmap.c), as plain inline C so that they
  * are host-tested (UniXNU-piano tooling/k27/piano-uva47: this file byte for byte, test_uva47_geometry.c, test_uva47_walk.c).

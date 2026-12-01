@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
 /*
  * piano (k27 0064): the decisions 0064 adds to osfmk/arm64/piano_pm.c that touch no hardware, as plain inline C so that they are
  * host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for byte, and test_piano_s2idle_policy.c). No kernel headers.

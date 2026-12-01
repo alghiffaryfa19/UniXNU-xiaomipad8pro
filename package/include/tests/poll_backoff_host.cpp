@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host test of PianoPollBackoff.h: the ladder, the resets, the holds, the switch changed mid-run, the counters.
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
 /*
  * piano (k27 0086, 0087): the DRV2 sleep / wake sets that osfmk/arm64/piano_pm.c writes at a suspend's freeze (piano-sleep-rpmh=1),
  * as plain inline C over a register callback so that it is host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for

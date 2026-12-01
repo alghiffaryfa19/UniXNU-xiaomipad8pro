@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
 // PianoDiskIdentity.h: what diskutil, Disk Utility and System Information show for piano's own disks (NativeUfs's root windows,
 // NativeRamBlock's Data disk).
 //

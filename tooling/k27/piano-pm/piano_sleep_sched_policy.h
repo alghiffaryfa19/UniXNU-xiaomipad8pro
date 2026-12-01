@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
 /*
  * piano (k27 0088): piano-sleep-sched=1, the scheduled wakes of macOS for the suspend-to-idle of k27 0062, as plain inline C so
  * that it is host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for byte, and test_piano_sleep_sched_policy.c).
