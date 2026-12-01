@@ -104,7 +104,7 @@ piano-power-pause|A|1|package/PianoPower/PianoPower.cpp:224|gArgs\.pauseArmed = 
 piano-power-cp|A|1|package/PianoPower/PianoPower.cpp:231|gArgs\.cp = bootArg\("piano-power-cp", (1)\)
 piano-power-cp-mca|A|1|package/PianoPower/PianoPower.cpp:233|gArgs\.cpMca = gArgs\.cp && bootArg\("piano-power-cp-mca", (1)\)
 piano-power-cp-auto|A|1|package/PianoPower/PianoPower.cpp:234|gArgs\.cpAuto = gArgs\.cpMca && bootArg\("piano-power-cp-auto", (1)\)
-piano-power-cp-full|A|1|package/PianoPower/PianoPower.cpp:235|gArgs\.cpFull = gArgs\.cpMca && bootArg\("piano-power-cp-full", (1)\)
+piano-power-cp-full|A|1|package/PianoPower/PianoPower.cpp:240|uint32_t cpFullRaw = (1);
 piano-power-mipps|A|1|package/PianoPower/PianoPower.cpp:236|gArgs\.mipps = bootArg\("piano-power-mipps", (1)\)
 piano-power-ps|A|1|package/PianoPower/PianoPower.cpp:237|gArgs\.ps = bootArg\("piano-power-ps", (1)\)
 piano-power-ps-fields|A|1|package/PianoPower/PianoPower.cpp:238|gArgs\.psFields = gArgs\.ps && bootArg\("piano-power-ps-fields", (1)\)
@@ -112,10 +112,10 @@ piano-power-ps-health|A|1|package/PianoPower/PianoPower.cpp:239|gArgs\.psHealth 
 piano-power-crit|A|1|package/PianoPower/PianoPower.cpp:246|gArgs\.crit = bootArg\("piano-power-crit", (1)\)
 piano-power-rp|A|1|package/PianoPower/PianoPower.cpp:257|gArgs\.rp = bootArg\("piano-power-rp", (1)\)
 piano-power-ucsi|E|1|package/PianoPower/PianoPower.cpp:194|bootArg\("piano-power-ucsi", (1)\)
-piano-power-ramp|E|1|package/PianoPower/PianoPower.cpp:263|bootArg\("piano-power-ramp", (1)\)
+piano-power-ramp|E|1|package/PianoPower/PianoPower.cpp:273|bootArg\("piano-power-ramp", (1)\)
 piano-power-write|E|1|package/PianoPower/PianoPower.cpp:186|bootArg\("piano-power-write", (1)\)
 piano-power-board|E|1|package/PianoPower/PianoPower.cpp:193|bootArg\("piano-power-board", (1)\)
-piano-power-delay|A|0|package/PianoPower/PianoPower.cpp:3052|bootArg\("piano-power-delay", (0)\)
+piano-power-delay|A|0|package/PianoPower/PianoPower.cpp:3089|bootArg\("piano-power-delay", (0)\)
 piano-power-delay|E|-|package/PianoPower/PianoAdsp.cpp:86|Knobs gKnobs = \{(0), 0, 1, 1, 1, 0, 0\}
 data-store-concurrent|A|2|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t requested = (2), cache = 1;
 data-store-write-back|A|1|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t requested = 2, cache = (1);
