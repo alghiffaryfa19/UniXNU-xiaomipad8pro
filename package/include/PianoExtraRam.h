@@ -162,7 +162,7 @@ inline uint64_t patternAt(uint64_t pa) { return (pa * 0x9e3779b97f4a7c15ull) ^ k
 
 struct Config {
   uint32_t use = UseNone;        // the caller's tag
-  uint32_t anyOwner = UseNone;   // piano-extra-ram-any: the one use served the use-0 runs
+  uint32_t anyOwner = UseVideo;  // piano-extra-ram-any: the one use served the use-0 runs (args-governed default: video, the installed 3)
   uint32_t stage = 1;            // piano-extra-ram-stage: the highest allowed-span stage served
   uint64_t xnuBase = 0, xnuSize = 0;
 };

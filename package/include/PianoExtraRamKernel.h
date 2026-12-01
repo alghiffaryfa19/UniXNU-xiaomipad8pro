@@ -7,9 +7,9 @@
 // machdep.piano_extra_ram_<use> is PianoExtraRamSysctl.h (apart, because <sys/sysctl.h> brings BSD names such as `struct session`
 // that collide with drivers' own namespaces: include it in a separate source file of the kext).
 // Boot arguments (all read here, so every user behaves the same):
-//   piano-extra-ram=0|1          the master switch (default 0: nothing is mapped, the drivers allocate from XNU as before)
+//   piano-extra-ram=0|1          the master switch (default 1, the installed value; =0 maps nothing and the drivers allocate from XNU as before)
 //   <the driver's own switch>    e.g. piano-video-extra-ram (default 0); both must be 1
-//   piano-extra-ram-any=<use>    the one use served the use-0 runs (default none)
+//   piano-extra-ram-any=<use>    the one use served the use-0 runs (default 3, video: the installed line ran piano-extra-ram-any=3)
 //   piano-extra-ram-stage=N      the highest allowed-span stage served (default 1; region0-allow.json "stage")
 //   piano-extra-ram-test=0       skip the CPU self-test (default 1; a skipped test hands nothing out: tested != 1)
 #pragma once
@@ -28,7 +28,7 @@ namespace pianoxram {
 class KernelPool {
  public:
   Pool pool;
-  uint32_t master = 0, driver = 0, testArg = 1;
+  uint32_t master = 1, driver = 0, testArg = 1;   // master 1: the args-governed default (the installed line ran piano-extra-ram=1)
   bool started = false;
   IOLock *lock = nullptr;
   char text[2048] = "not started";

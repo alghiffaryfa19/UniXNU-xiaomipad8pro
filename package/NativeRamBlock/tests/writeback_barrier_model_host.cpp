@@ -18,10 +18,12 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "../DirectAsync.h"
+#include "../PowerHold.h"
 #include "../VolatileDisk.h"
 #include "../VolatilePool.h"
 #include "../../NativeUfs/tests/UfsModel.h"
 #include "../../NativeUfs/RootWindowRead.h"
+#include "../../NativeUfs/StoreWindow.h"
 #pragma GCC diagnostic pop
 
 namespace {
@@ -116,7 +118,7 @@ struct Medium {
   }
 };
 
-enum class Persist { Ram = 0, Ufs = 2 };
+enum class Persist : unsigned { Ram = 0, ReadOnly = 1, Ufs = 2 };
 
 struct Store {
   Window window;
@@ -124,21 +126,24 @@ struct Store {
   DirectWriteState state{};
 
   bool open(Medium &medium) {
-    if (mode != Persist::Ufs || !hostStoreOpen(window.first, window.blocks)) return false;
-    medium.writable = window;
+    if (!StoreWindow::canOpen(unsigned(mode))) return false;
+    if (StoreWindow::canWrite(unsigned(mode))) {
+      if (!hostStoreOpen(window.first, window.blocks)) return false;
+      medium.writable = window;
+    }
     return true;
   }
 
   bool read(uint64_t rel, uint32_t count, void *data) {
-    return mode == Persist::Ufs && count && rel < window.blocks && count <= window.blocks - rel &&
+    return StoreWindow::canOpen(unsigned(mode)) && StoreWindow{window.first, window.blocks}.contains(rel, count) &&
            hostRead4k(0, window.first + rel, count, data) == kIOReturnSuccess;
   }
 
   // The transport accepts a block count. Validate byte lengths before converting
   // in the host adapter. Data disk requests can still cover partial 4 KiB pages.
   bool writeBytes(uint64_t rel, uint64_t bytes, const void *data, bool fua) {
-    if (mode != Persist::Ufs || state.failed() || !bytes || bytes % kBlock || rel >= window.blocks ||
-        bytes / kBlock > window.blocks - rel) return false;
+    if (!StoreWindow::canWrite(unsigned(mode)) || state.failed() || bytes % kBlock || bytes / kBlock > UINT32_MAX ||
+        !StoreWindow{window.first, window.blocks}.contains(rel, uint32_t(bytes / kBlock))) return false;
     if (!fua) state.markCached();
     if (hostWrite4k(0, window.first + rel, static_cast<uint32_t>(bytes / kBlock), data, fua) == kIOReturnSuccess)
       return true;
@@ -152,7 +157,7 @@ struct Store {
   bool writeCached(uint64_t rel, uint32_t count, const void *data) {
     return writeBytes(rel, uint64_t(count) * kBlock, data, false);
   }
-  bool sync() { return mode == Persist::Ufs && hostSyncCache() == kIOReturnSuccess; }
+  bool sync() { return StoreWindow::canWrite(unsigned(mode)) && hostSyncCache() == kIOReturnSuccess; }
   void published(uint64_t) {}
 };
 
@@ -204,7 +209,8 @@ struct Disk {
     if (!store.open(medium)) return persist::Open::Failed;
     assert(store.window.blocks == persist::windowBlocks(kPages));
     const uint8_t digest[32] = {0x35};
-    const auto result = overlay.open(store, kPages, digest, false, bits.data(), false, 0, store.window.first);
+    const auto result = overlay.open(store, kPages, digest, store.mode == Persist::ReadOnly, bits.data(),
+                                     false, 0, store.window.first, store.window.first);
     if (result == persist::Open::Fresh || result == persist::Open::Resumed) {
       admission.configure(2, startParallel);
       writeBack = requestWriteBack;
@@ -259,7 +265,8 @@ struct Disk {
   bool finishFence(Sync kind) {
     assert(admission.fenced && !admission.inflight && !admission.queued);
     medium.record(Event::Drained);
-    const bool ok = !store.state.failed() && (!writeBack || admission.held || store.state.flush(store));
+    const bool ok = writeBack ? store.state.fence(admission.held, [&] { return store.state.flush(store); })
+                              : !store.state.failed();
     admission.endFence(schedule);
     if (ok) medium.record(kind == Sync::Full ? Event::FullComplete : Event::BarrierComplete);
     return ok;
@@ -369,14 +376,100 @@ void checkSyncFailure(Sync kind)
   assert(!disk.synchronize(kind));
   assert(disk.store.state.dirty() && disk.store.state.failed() && medium.pending.size() == 1);
   assert(!disk.admission.fenced && m.syncs == syncs + 1);
+  medium.flushLimit = 0;
   const auto writes = medium.writes;
   assert(!disk.write(2, 0x30) && !disk.synchronize(kind));
-  assert(medium.writes == writes && m.syncs == syncs + 1);
+  assert(medium.writes == writes && m.syncs == syncs + 2 && disk.store.state.dirty());
   medium.reboot();
   Disk recovered(medium, kScratch);
   assert(recovered.open() == persist::Open::Resumed);
   assert(recovered.read(0) == block(0x20) && recovered.read(1) == block(0x11));
   assert(!recovered.overlay.has(2) && recovered.read(2) == block(0));
+}
+
+void checkPowerBarriers(bool sleeping, bool failFirstFlush, bool earlierWriteError)
+{
+  Medium medium;
+  medium.reboot();
+  Disk disk(medium, kScratch, true);
+  assert(disk.open() == persist::Open::Fresh && disk.write(0, 0x10));
+  auto &admission = disk.admission;
+  auto &schedule = disk.schedule;
+  DirectAdmission::Request pending(0, kBlock, true);
+  const int slot = admission.take(schedule, pending);
+  assert(slot >= 0);
+  const auto firstSync = m.syncs;
+  schedule.onWait = [&] {
+    assert(m.syncs == firstSync && admission.inflight == 1);
+    assert(sleeping ? admission.fenced : !admission.online);
+    Buffer newer{block(0x20)};
+    assert(disk.transfer(pending, newer));
+    admission.give(schedule, slot, false);
+    if (earlierWriteError) disk.store.state.fail();
+  };
+
+  unsigned flushes = 0;
+  auto flush = [&] {
+    ++flushes;
+    const bool inject = failFirstFlush && flushes == 1;
+    m.fault = inject ? Fault::SyncCheck : Fault::None;
+    medium.flushLimit = inject ? 0 : UINT32_MAX;
+    return disk.store.state.flush(disk.store);
+  };
+
+  if (sleeping) {
+    struct SleepStore {
+      Disk &disk;
+      decltype(flush) &flushCache;
+      bool sync() { return disk.store.state.fence(false, flushCache); }
+      void veto(const char *who) { gPowerVeto = who; }
+    } store{disk, flush};
+    DataPowerHold power;
+    assert(admission.beginFence(schedule));
+    admission.held = power.off(store, true);
+    admission.endFence(schedule);
+    assert(admission.held == !(failFirstFlush || earlierWriteError));
+    if (admission.held) {
+      assert(hostSuspend() && m.events.back() == "get");
+      const auto before = m.syncs;
+      assert(disk.synchronize(Sync::Full) && m.syncs == before); // never ring the asleep link
+      assert(disk.store.state.finish(true, flush) && m.syncs == before);
+      hostResume();
+      assert(!gHostHeld && !m.doorbellInHibern8 && power.on());
+      admission.held = false;
+    } else {
+      assert(!hostSuspend() && !gHostHeld && !m.enterCommands); // veto consumed before link changes
+      if (failFirstFlush) assert(disk.store.state.dirty() && medium.pending.size() == 1);
+      assert(!disk.write(0, 0x30));
+    }
+  }
+
+  admission.stop(schedule); // same close/drain used for reboot, power-off and stop
+  DirectAdmission::Request later(0, kBlock, true);
+  assert(admission.take(schedule, later) == DirectAdmission::kOffline);
+  assert(disk.store.state.finish(admission.held, flush));
+  assert(!disk.store.state.dirty() && medium.pending.empty());
+  assert(disk.store.state.failed() == (failFirstFlush || earlierWriteError));
+  assert(flushes == (failFirstFlush ? 2U : 1U));
+  medium.reboot();
+  Disk recovered(medium, kScratch);
+  assert(recovered.open() == persist::Open::Resumed && recovered.read(0) == block(0x20));
+}
+
+void checkUnconfirmedShutdown()
+{
+  Medium medium;
+  medium.reboot();
+  Disk disk(medium, kScratch, true);
+  assert(disk.open() == persist::Open::Fresh && disk.write(0, 0x10) && disk.write(0, 0x20));
+  disk.admission.stop(disk.schedule);
+  m.fault = Fault::SyncCheck;
+  medium.flushLimit = 0;
+  const auto syncs = m.syncs;
+  assert(!disk.store.state.finish(false, [&] { return disk.store.state.flush(disk.store); }));
+  assert(m.syncs == syncs + 2 && disk.store.state.failed() && disk.store.state.dirty());
+  const auto lba = kScratch.first + persist::pageBlock(kPages, 0);
+  assert(medium.stable.at(lba) == block(0x10) && medium.pending.at(lba) == block(0x20));
 }
 
 void checkDailyModeSwitch(bool failSync)
@@ -546,6 +639,12 @@ void checkVolatileAndPersistent()
   const auto ownerImage = medium.stable;
 
   medium.reboot();
+  Disk probe(medium, kOwner, false, Persist::ReadOnly);
+  assert(probe.open() == persist::Open::Resumed && probe.overlay.readOnly && !gStoreOpen);
+  const auto attempted = block(0x14);
+  assert(!probe.store.write(0, 1, attempted.data()) && !probe.store.sync() && medium.stable == ownerImage);
+
+  medium.reboot();
   Disk ram(medium, kOwner, true, Persist::Ram);  // Carry the disk flags into data-persist=0.
   assert(ram.open(false) == persist::Open::Failed && !gStoreOpen);
   assert(!ram.writeBack && !ram.enableConcurrent() && !ram.admission.parallel && !ram.admission.depth);
@@ -701,10 +800,19 @@ void checkBootDefaults()
   const auto setup = ram.substr(start, end - start);
   assert(setup.find("voidNativeRamBlock::configureDirect(){if(!direct)return;") == 0);
   assert(ram.find("if(commitGate)install(modeOid,") != std::string::npos);
-  assert(setup.find("cache=0;") != std::string::npos);
+  assert(setup.find("cache=1;") != std::string::npos);
   assert(setup.find(R"(PE_parse_boot_argn("data-store-write-back",&cache,sizeofcache);)") != std::string::npos);
   assert(setup.find("writeBack=cache==1;") != std::string::npos);
+  assert(setup.find(R"(large=1;PE_parse_boot_argn("data-store-large-io",&large,sizeoflarge);constboollargeIO=large==1;)") != std::string::npos);
   assert(setup.find(R"(queue=0;if(PE_parse_boot_argn("data-store-queue",&queue,sizeofqueue)&&queue==1)configureAsync();)") != std::string::npos);
+  // data-store-batch-publish and data-store-split: the args-governed compiled defaults arm them (the installed line);
+  // the batch only with write-back and without the queue, and never the write-through publisher next to it.
+  assert(setup.find("batchRequest=1,batchMib=256,splitRequest=8,queueRequest=0;") != std::string::npos);
+  assert(setup.find("if(batchRequest==1){") != std::string::npos);
+  assert(setup.find("dirty=writeBack&&queueRequest!=1?") != std::string::npos);
+  assert(setup.find("if(arm&&splitRequest>=2&&splitRequest<=DirectSplit::kMaxLanes){") != std::string::npos);
+  assert(ram.find("batchWrite=writeBack&&batch.armed()&&write&&!cachedWrite;") != std::string::npos);
+  assert(ram.find("constboolsplit=splitLanes>1&&slot>=0&&!request.exclusive&&(!write||cachedWrite||batchWrite)&&!asyncEnabled&&") != std::string::npos);
   const auto ufs = source(dir / "../../NativeUfs/NativeUfs.cpp");
   assert(ufs.find(R"(value=0;if(!PE_parse_boot_argn("data-persist",&value,sizeof(value))||value>2)value=0;)") != std::string::npos);
 }
@@ -721,9 +829,15 @@ int main()
   checkQueue();
   checkDailyModeSwitch(false);
   checkDailyModeSwitch(true);
+  for (bool sleeping : {false, true}) {
+    for (bool failFirstFlush : {false, true}) {
+      for (bool earlierWriteError : {false, true}) checkPowerBarriers(sleeping, failFirstFlush, earlierWriteError);
+    }
+  }
+  checkUnconfirmedShutdown();
   checkWindow(kOwner, kScratch);
   checkWindow(kScratch, kOwner);
   checkVolatileAndPersistent();
   checkVerifiedRead();
-  puts("PASS Disk M5 offline: provider barriers, crash recovery, queue completions, windows and volatile isolation");
+  puts("PASS Disk M5 offline: provider and power barriers, flush retry, crash recovery, windows and volatile isolation");
 }
