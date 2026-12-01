@@ -188,6 +188,9 @@ def main():
             raise SystemExit(f'{a.check.name}: its layout or esp_args differ from the profile\'s (rebuild the plan)')
         for kind, entry in (plan.get('writes') or {}).items():
             for w in entry:
+                if kind == 'gpt' or 'first_lba' not in w:
+                    continue   # the tables' own two regions (LBA 0-5 and the tail: outside every partition by design,
+                               # re-derived from this profile, validated on the tablet) and boot_a (LUN 4, not LUN 0)
                 guard_write(layout, w['first_lba'], w['blocks'], f'{kind}: {w.get("what", "")}')
         print(f'{a.check.name}: the plan matches the profile ({", ".join(sorted(plan.get("writes") or {}))})')
         return
