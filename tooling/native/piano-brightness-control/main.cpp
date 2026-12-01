@@ -113,9 +113,22 @@ bool registryRange(CFDictionaryRef properties, CFStringRef key, const char *name
   return valid;
 }
 
+// The service publishes as the native AppleARMBacklight since the A5 class rename (WindowServer's sandbox rule only
+// allows brightness/brightness-nits sets on that class); fall back to PianoBacklight for a kernel still running the
+// previous KC.
+static const char *serviceClass()
+{
+  const io_service_t previous = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
+  if (previous) {
+    IOObjectRelease(previous);
+    return "PianoBacklight";
+  }
+  return "AppleARMBacklight";
+}
+
 bool probeRegistry(RegistryRange &luminance)
 {
-  const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
+  const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(serviceClass()));
   if (!service) {
     std::fprintf(stderr, "PianoBacklight service unavailable\n");
     return false;
@@ -216,7 +229,7 @@ Exit setRegistry(const Command &command)
   case Action::automatic: name = "automatic"; key = CFSTR("piano-backlight-auto"); break;
   default: return usage;
   }
-  const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
+  const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(serviceClass()));
   if (!service) {
     std::fprintf(stderr, "PianoBacklight service unavailable\n");
     return unavailable;

@@ -26,7 +26,9 @@
 
 namespace pianobacklight {
 
-constexpr const char *kServiceClass = "PianoBacklight";
+// The IOKit class the service publishes as: the native AppleARMBacklight (WindowServer's sandbox rule,
+// com.apple.WindowServer.sb:161-164, only allows brightness/brightness-nits sets on that class).
+constexpr const char *kServiceClass = "AppleARMBacklight";
 constexpr const char *kFunctionDisplay = "PianoBacklightDisplay";
 constexpr const char *kFunctionStep = "PianoBacklightStep";
 constexpr const char *kFunctionAmbient = "PianoBacklightAmbient";   // = pianoauto::kFunctionAmbient (AmbientBacklight.h)

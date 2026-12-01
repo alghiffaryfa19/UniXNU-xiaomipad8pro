@@ -84,7 +84,16 @@ piano), so there is no clock, firmware or vote, and no PianoA830 lock is needed.
 
 ### 5. IOKit family / ABI, and macOS's own brightness path
 
-`PianoBacklight : IOService` on IOPlatformExpertDevice, registered (found by class). Interface (`PianoBacklightClient.h`), through
+`AppleARMBacklight : IOService` on IOPlatformExpertDevice, registered (found by class). The IOKit class is the native name since
+2026-12-01 (A5): WindowServer's sandbox profile allows `iokit-set-properties` of `brightness`/`brightness-nits` ONLY on
+`iokit-registry-entry-class "AppleARMBacklight"` (`com.apple.WindowServer.sb:161-164`), so publishing under `PianoBacklight`
+collected 588 `WindowServer | iokit-class:PianoBacklight property:brightness-nits` denials (~11.5/min) — the class rename
+(C++ class + OSMetaClass + personality `IOClass` + every class-matching caller, one image) makes the native nits write path
+legal with no sandbox edit. The kext/bundle (`com.unixnu.driver.PianoBacklight`), `IOMatchCategory`, the `PianoBacklight:`
+log prefix, the `piano-backlight-*`/`backlight-control` property names and the `PianoBacklight*` platform functions stay
+Piano-named (sandbox-invisible); the userland tools match `AppleARMBacklight` with a `PianoBacklight` fallback across KC
+upgrades (gate: `tooling/k27/check-backlight-class.py`). Tablet re-verification (no sheng int-236 recurrence) is the
+fix-image gate's item 3. Interface (`PianoBacklightClient.h`), through
 `IOService::callPlatformFunction` (no link dependency), each only recording a request and waking the driver's thread:
 
 | Function | Caller | Parameters |

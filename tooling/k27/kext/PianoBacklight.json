@@ -16,7 +16,7 @@
   "personalities": {
     "PianoBacklight": {
       "CFBundleIdentifier": "com.unixnu.driver.PianoBacklight",
-      "IOClass": "PianoBacklight",
+      "IOClass": "AppleARMBacklight",
       "IOProviderClass": "IOPlatformExpertDevice",
       "IOProbeScore": 100,
       "IOMatchCategory": "PianoBacklight"

@@ -273,9 +273,22 @@ static void matched(void *refcon, io_iterator_t it)
   }
 }
 
+// The service publishes as the native AppleARMBacklight since the A5 class rename (WindowServer's sandbox rule only
+// allows brightness-nits sets on that class); fall back to PianoBacklight for a kernel still running the previous KC.
+static const char *backlightClass(void)
+{
+  CFMutableDictionaryRef previous = IOServiceMatching("PianoBacklight");
+  io_service_t s = previous ? IOServiceGetMatchingService(kIOMainPortDefault, previous) : IO_OBJECT_NULL;
+  if (s != IO_OBJECT_NULL) {
+    IOObjectRelease(s);
+    return "PianoBacklight";
+  }
+  return "AppleARMBacklight";
+}
+
 static int check(void)
 {
-  CFMutableDictionaryRef matching = IOServiceMatching("PianoBacklight");
+  CFMutableDictionaryRef matching = IOServiceMatching(backlightClass());
   io_service_t s = matching ? IOServiceGetMatchingService(kIOMainPortDefault, matching) : IO_OBJECT_NULL;
   if (!s) {
     puts("backlight=missing");
@@ -334,7 +347,7 @@ static int runDaemon(void)
   gExitStatus = 69;
   gPort = IONotificationPortCreate(kIOMainPortDefault);
   CFRunLoopSourceRef notifications = gPort ? IONotificationPortGetRunLoopSource(gPort) : NULL;
-  CFMutableDictionaryRef matching = notifications ? IOServiceMatching("PianoBacklight") : NULL;
+  CFMutableDictionaryRef matching = notifications ? IOServiceMatching(backlightClass()) : NULL;
   io_iterator_t it = IO_OBJECT_NULL;
   if (matching && IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, matching, matched, NULL, &it) == KERN_SUCCESS) {
     gTimer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 30, 30, 0, 0,
