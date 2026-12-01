@@ -2225,6 +2225,85 @@ static void testSettle()
   CHECK(matrixSettle(m, 0));   // with a reference: true, nothing changes
 }
 
+// The at-rest interrupt branch (PianoTouch::serve's fPin.wait, piano-touch-irq now the default) against a synthetic edge: the
+// controller idles and announces a frame every 1.5 s. Delivered, the wait ends on the edge and the frame is read at once (no
+// idle-period quantization; the kernel's wake adds the sub-millisecond slice the host cannot model); not delivered, the wait
+// times out at the idle period with the edge latched -- that is a miss, and three in a row (fMiss) put the latch look per idle
+// period back, which is where the edge is taken then, up to one idle period late (what the polled form piano-touch-irq=0 does).
+static void testIrqIdleEdge()
+{
+  auto run = [](bool irq, bool deliver, uint64_t phase, uint64_t durationMs, uint64_t *maxLatency, uint64_t *wakes, uint64_t *reads,
+                bool *fellBack) {
+    const uint32_t idleMs = kIdleReadMs, periodMs = 1500;   // the quiet controller's announced frame
+    uint64_t t = 0, lastRead = 0, edgeAt = 0, nextPass = 0, steadyLatency = 0;
+    bool latched = false, pending = false, live = irq;
+    uint32_t missRun = 0;
+    *maxLatency = *wakes = *reads = 0;
+    *fellBack = false;
+    while (t < durationMs) {
+      if (t >= periodMs && t % periodMs == phase % periodMs) {   // announced (the first period is the loop's bring-up)
+        latched = true;
+        edgeAt = t;
+      }
+      if (t < nextPass) {
+        ++t;
+        continue;
+      }
+      ++*wakes;
+      if (latched) {
+        latched = false;
+        pending = true;
+      }
+      if (pending) {
+        pending = false;
+        ++*reads;
+        const uint64_t latency = t - edgeAt;
+        if (latency > *maxLatency) *maxLatency = latency;
+        if (*reads > 1) steadyLatency = latency;   // from the second frame on the interrupt wait is armed (fEdgeSeen)
+        lastRead = t;
+        if (irq && live) {
+          missRun = deliver ? 0 : missRun + 1;   // delivered: the edge woke the wait; else it latched under a timeout
+          if (missRun >= 3) {
+            live = false;   // fMiss's limit: the summary line is done for
+            *fellBack = true;
+          }
+        }
+      }
+      // The next wake, mirroring serve(): before the idle period's end sleep; after it the wait (interrupt) or the look (polled;
+      // also until the first edge is seen, and after the fallback).
+      const uint64_t due = lastRead + idleMs;
+      uint64_t next;
+      if (t < due) next = due;
+      else if (!irq || !live || *reads == 0) next = t + idleMs;
+      else {
+        uint64_t nextEdge = (t / periodMs) * periodMs + phase % periodMs;   // the next announcement after t
+        if (nextEdge <= t) nextEdge += periodMs;
+        next = deliver && nextEdge < t + idleMs ? nextEdge : t + idleMs;
+      }
+      nextPass = next;
+      ++t;
+    }
+    if (irq && deliver) CHECK(steadyLatency == 0);
+    if (irq && !deliver) CHECK(steadyLatency > 0 && steadyLatency <= idleMs);   // the fallback took it (checked by the caller too)
+  };
+  for (uint64_t phase = 1; phase < kIdleReadMs; phase += 7) {
+    uint64_t irqLat = 0, irqWakes = 0, irqReads = 0, pollLat = 0, pollWakes = 0, pollReads = 0;
+    bool fellBack = false;
+    run(true, true, phase, 60000, &irqLat, &irqWakes, &irqReads, &fellBack);
+    CHECK(!fellBack);
+    run(false, false, phase, 60000, &pollLat, &pollWakes, &pollReads, &fellBack);
+    CHECK(pollLat > 0 && pollLat <= kIdleReadMs);   // the polled edge waits for the next latch look, at most one idle period
+    CHECK(irqReads == pollReads && irqReads >= 38);   // the same frames are read either way (~39 a minute, desk-diag's pace)
+    CHECK(irqWakes <= pollWakes + 2 * irqReads);      // at rest 2 wakeups per idle read (AB-IRQ.md's expectation), never more
+  }
+  {   // the line live but never delivering: three latched edges under timeouts put the latch look back
+    uint64_t lat = 0, wakes = 0, reads = 0;
+    bool fellBack = false;
+    run(true, false, 5, 300000, &lat, &wakes, &reads, &fellBack);
+    CHECK(fellBack);
+  }
+}
+
 int main(int argc, char **argv)
 {
   testParse();
@@ -2248,6 +2327,7 @@ int main(int argc, char **argv)
   testCorruptFramesDuringContact();
   testClock();
   testPace();
+  testIrqIdleEdge();
   testSettle();
   if (failures) {
     std::printf("PianoTouch host tests: %d FAILED\n", failures);

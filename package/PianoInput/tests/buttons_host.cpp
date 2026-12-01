@@ -551,9 +551,134 @@ static void testKeySim()
   }
 }
 
+// The PMIC periph interrupt path (piano-input-irq=1, default 2026-12-01; PianoInput.cpp attachIrq/irqAudit): the handler's
+// entry over the accumulators, the idle wait's guard, and the whole loop against an injected press -- the accumulator asserts
+// at the press, the entry wakes the thread the same millisecond, the 10/40 ms idle polls are gone (a quiet minute is the 100 ms
+// guard's 600 wakes, not the 1500 of the 40 ms polls); a line that never delivers sees the press at the guard, and three latched
+// key edges it never answered put the old loop back.
+static void testInputIrq()
+{
+  // accEntry: the asserted word is cleared whatever it holds, only a key bit kicks, a zero word is a stray for the storm guard.
+  uint32_t clear = 0;
+  CHECK(!accEntry(0, kAccKeys[0], &clear) && clear == 0);
+  CHECK(accEntry(kPonPower, kAccKeys[0], &clear) && clear == kPonPower);              // KPDPWR: kicked
+  CHECK(accEntry(0x10, kAccKeys[0], &clear) == false && clear == 0x10);               // a non-key bit: cleared, not kicked
+  CHECK(accEntry(kGpioLevel, kAccKeys[1], &clear) && clear == kGpioLevel);            // GPIO6, vol+ (active low)
+  CHECK(accEntry(kPonPower | kPonVolumeDown, kAccKeys[0], &clear) && clear == (kPonPower | kPonVolumeDown));
+
+  // irqWaitPeriod: a busy key keeps the 10 ms PollPlan period, every idle tier gives way to the guard, polled periods unchanged.
+  CHECK(irqWaitPeriod(kPollMs, true) == kPollMs);
+  CHECK(irqWaitPeriod(kIdlePollMs, true) == kIrqGuardMs && irqWaitPeriod(kIdlePollMaxMs, true) == kIrqGuardMs &&
+        irqWaitPeriod(kDarkIdlePollMs, true) == kIrqGuardMs);
+  CHECK(irqWaitPeriod(kIdlePollMs, false) == kIdlePollMs && irqWaitPeriod(kPollMs, false) == kPollMs);
+
+  // irqSilentEdge: a latched edge with the entries unchanged since the last check is the miss; entries advancing resets it.
+  uint64_t atCheck = 7;
+  CHECK(!irqSilentEdge(false, 7, &atCheck) && atCheck == 7);   // no key latched: nothing counted
+  CHECK(!irqSilentEdge(true, 9, &atCheck) && atCheck == 9);    // the handler answered (7 -> 9): delivered
+  CHECK(irqSilentEdge(true, 9, &atCheck) && atCheck == 9);     // the same entries again: silent
+  CHECK(!irqSilentEdge(true, 10, &atCheck) && atCheck == 10);
+
+  // The loop: INT_RT_STS from a scenario, the PMIC latching the press's and the release's edges (EDGE_BOTH), the handler entry
+  // (when the line delivers) waking the thread at the press. One wake per pass: the guard at rest, the 10 ms PollPlan period
+  // while the debounce has a candidate or a held key, the kick in between.
+  struct Loop {
+    Debounce d;
+    bool irqLive = true, delivering = true;
+    uint64_t entries = 0, entriesAtCheck = 0;
+    uint32_t misses = 0;
+    uint8_t latch = 0;           // LATCHED_STS's key bits (cleared by the audit, as LATCHED_CLR does)
+    uint8_t raw = 0;             // INT_RT_STS now
+    bool reported = false, released = false;
+    uint64_t reportedAfter = 0;
+    unsigned wakes = 0;
+    void wake(uint64_t now, uint64_t pressAt, uint64_t length) {
+      if (delivering && pressAt && now == pressAt) ++entries;   // the handler: the accumulator asserted, the thread kicked
+      const uint8_t prev = raw;
+      raw = pressAt && now >= pressAt && now < pressAt + length ? kKeyPower : 0;
+      if (raw != prev) {   // the edge latched (EDGE_BOTH: down and up), the handler's entry clearing the accumulator and kicking
+        latch |= kKeyPower;
+        if (delivering) ++entries;
+      }
+      const uint8_t down = d.update(true, raw, now);
+      if ((down & kKeyPower) && !reported) {
+        reported = true;
+        reportedAfter = now - pressAt;
+      }
+      if (reported && !(down & kKeyPower)) released = true;
+      // irqAudit: the latch read and cleared, a silent edge a miss, three in a row -> polled.
+      if (irqLive) {
+        const uint64_t at = entries;
+        const bool wasLatched = latch != 0;
+        latch = 0;
+        if (wasLatched && irqSilentEdge(true, at, &entriesAtCheck)) {
+          if (++misses >= 3) irqLive = false;   // fMiss's limit; the note and fLine.disable are the kext's
+        } else if (wasLatched) {
+          misses = 0;
+        }
+      }
+    }
+  };
+  auto run = [](Loop &l, uint64_t until, uint64_t pressAt, uint64_t length) {
+    l.wake(0, pressAt, length);   // the start sample: the filter settles, nothing is latched
+    uint64_t t = 0;
+    while (t < until) {
+      ++l.wakes;
+      const uint32_t period = irqWaitPeriod(l.d.busy() ? kPollMs : kIdlePollMs, l.irqLive);
+      uint64_t next = t + period;
+      if (l.irqLive && l.delivering && pressAt && pressAt > t && pressAt < next) next = pressAt;   // the kick
+      t = next;
+      l.wake(t, pressAt, length);
+    }
+  };
+  {   // a press of the polled floor (82 ms) delivered on the edge: reported within the debounce, no quantization by a period
+    for (uint64_t phase = 0; phase < kIrqGuardMs; phase += 13) {
+      Loop l;
+      run(l, 10000 + phase + 82 + 2000, 10000 + phase, 82);
+      CHECK(l.reported && l.released);
+      CHECK(l.reportedAfter <= kDebounceMs + kPollMs);   // woken at the edge, so at most the debounce + a sample
+      CHECK(l.irqLive);
+    }
+  }
+  {   // a quiet minute on the interrupt: ~600 wakes at the 100 ms guard (the 40 ms polls were ~1500), none a press sample
+      // (the first samples settle the fresh filter at the 10 ms period, as the kext's start does)
+    Loop l;
+    run(l, 60000, 0, 0);
+    CHECK(l.wakes >= 595 && l.wakes <= 610);
+    CHECK(!l.reported);
+    CHECK(l.irqLive);   // no key latched: no miss counted
+  }
+  {   // the old polled loop's minute for the same quiet time: ~1500 wakes at the 40 ms idle period
+    Loop l;
+    l.irqLive = false;
+    run(l, 60000, 0, 0);
+    CHECK(l.wakes >= 1495 && l.wakes <= 1510);
+  }
+  {   // the line never delivers: the press is still seen (at most the guard + the debounce + a sample, then the 10 ms busy
+      // samples), but its two latched edges are misses; the second press's third one puts the old loop back
+    Loop l;
+    l.delivering = false;
+    run(l, 20000, 10000, 82);
+    CHECK(l.reported && l.reportedAfter <= kIrqGuardMs + kDebounceMs + kPollMs);
+    CHECK(l.irqLive);            // two misses: the run needs three
+    run(l, 40000, 30000, 82);
+    CHECK(!l.irqLive);
+    run(l, 80000, 0, 0);   // a quiet stretch of the polled loop again: the 40 ms period
+    CHECK(l.wakes >= 1800);      // ~1000 more wakes at the 40 ms period after the fallback (the runs' tails included)
+  }
+  {   // a delivered press keeps the interrupt live, however many guards passed without a key before it
+    Loop l;
+    run(l, 60000, 0, 0);
+    CHECK(l.irqLive);
+    run(l, 90000, 70000, 120);
+    CHECK(l.irqLive && l.reported && l.released);
+  }
+}
+
 int main()
 {
   testDarkPolling();
+  testInputIrq();
   testSpmi();
   testDecode();
   testDebounce();

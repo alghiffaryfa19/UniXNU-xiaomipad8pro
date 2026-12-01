@@ -17,6 +17,7 @@
 #include "HidDescriptors.h"
 #include "CoverPower.h"
 #include "HallSim.h"
+#include "../common/PianoIrq.h"
 #include "../PianoBacklight/PianoBacklightClient.h"
 #include <cstdio>
 #include <cstring>
@@ -1255,6 +1256,19 @@ static void testIrqWait()
   CHECK(waitEnd(true, false, true) == WaitEnd::kick && waitEnd(false, true, false) == WaitEnd::miss);
   CHECK(waitEnd(false, false, false) == WaitEnd::timeout && waitEnd(true, false, false) == WaitEnd::timeout);
   CHECK(waitEnd(false, true, true) == WaitEnd::miss);   // a kick that came too late does not hide a miss
+  // The first keystroke after a pause is read on its edge: a synthetic edge `in` ms into a live wait ends it there (the
+  // read runs in the same pass; the kernel's wake adds the sub-millisecond slice the host cannot model), at any phase. The
+  // fallback: three latched edges the wait never woke for are three misses (pianoirq::MissGuard, PianoKeyboard's fMiss)
+  // and the loop polls again; one delivered edge resets the run.
+  {
+    PollPlan p;
+    pianoirq::MissGuard miss = pianoirq::missGuard(3);
+    for (uint64_t in = 1; in < 500; in += 61) CHECK(in < p.waitMs(PollMode::idle, true, false, false));
+    CHECK(!miss.miss() && !miss.miss());
+    CHECK(miss.miss() && miss.dead);   // the third in a row: fIrqLive false, the polled waits from then on (dead is final)
+    miss.delivered();                  // a delivered interrupt resets the run -- but only before the limit said dead
+    CHECK(miss.run == 0 && miss.dead);
+  }
 }
 
 // The panel's brightness keys through PianoBacklightClient.h's KeyWatch, fed as the kext feeds it: the consumer usage, and the

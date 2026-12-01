@@ -141,7 +141,7 @@ rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge u
 | `piano-touch-flip=B` | auto | auto: this unit's Y from the build (`PIANO_TOUCH_INVERT_Y`, §7) if given, else by the panel (BOE none, CSOT Y reversed; the calibration's panel wins over gpio100 here, its `invert_y` over both); 0..3: bit 0 X, bit 1 Y flipped (wins over all of them) |
 | `piano-touch-poll=MS` | 1 | edge polling interval while the panel is busy |
 | `piano-touch-idle=MS` | 50 | at rest the latch looked at once per MS (20..200): an announced frame waits at most that long (§13); 0: every frame at once, never at rest |
-| `piano-touch-irq=1` | 0 | at rest the edge by the TLMM summary interrupt (waited for one idle period at a time) instead of a look per idle period (§13) |
+| `piano-touch-irq=0` | 1 | at rest the edge polled (a look per idle period) instead of by the TLMM summary interrupt, waited for one idle period at a time (§13); the default flipped to the interrupt 2026-12-01 (the private evidence notes), `=1` remains the explicit opt-in spelling |
 | `piano-wake-log=S` | 60 | the `idle: N wakeups in S s` line every S seconds (0 none; shared) |
 | `piano-touch-trace=1` | 0 | more frame headers; contact positions also at level 2 |
 | `piano-touch-rotate=1` | 0 | follow the display's rotation (§5): `PianoTouchRotation` and `piano-touch-rotation` taken, contacts mapped from their touch-down |

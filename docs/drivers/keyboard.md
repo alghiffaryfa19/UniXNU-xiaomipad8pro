@@ -111,7 +111,7 @@ which are unchanged.
 | `piano-keyboard-backlight=P` | 0 | keyboard backlight on attach, 0..100 (over 100: not sent) |
 | `piano-keyboard-backlight-idle=S` | 0 | backlight off after S s without a key or touch, back at the next |
 | `piano-keyboard-poll=MS` / `-idle-poll=MS` / `-slow-poll=MS` | 4 / 30 / 200 | latch poll while reports flow / idle / detached or closed |
-| `piano-keyboard-irq=1` | 0 | wait for gpio97 by the TLMM summary interrupt (§6b); polled again after 3 misses or a storm |
+| `piano-keyboard-irq=0` | 1 | wait for gpio97 polled (the 4/30/200 ms latch polls) instead of by the TLMM summary interrupt (§6b); with the interrupt live, polled again after 3 misses or a storm. Default flipped to the interrupt 2026-12-01 (the private evidence notes), behind the touch flag's TLMM delivery run |
 | `piano-keyboard-lid-drop=1` | 0 | key and touchpad reports dropped while the hall reads closed (§6d); only after the hall polarity is verified (§10.3) |
 | `piano-keyboard-blank=1` | 0 | the MCU's power follows the display and a system sleep (0x25 = 0 + the sleep line; §6d) |
 | `piano-backlight-keys=1` | 0 | (PianoBacklight's) the cover's 0x6F/0x70 and Right Ctrl + 1 / 2 also step the panel backlight |
@@ -168,8 +168,8 @@ seen low at the previous wakeup (a line that idles high made every 4 ms poll an 
 keyboard-brightness keys, if it sends consumer 0x79/0x7a/0x7c, step it by 10; `piano-keyboard-backlight-idle=S` turns it off when
 idle. Display sleep is not used (natively only NativeGopDisplay knows it). The mic-mute LED stays off (nothing in macOS drives it).
 
-**The interrupt** (`piano-keyboard-irq=1`, default 0 until a native interrupt run has shown delivery; `docs/power-irq.md` §6).
-gpio97 goes to the TLMM summary line (SPI 208, INTID 240) through `package/common/PianoIrq.h`'s `tlmm::Pin`, the table PianoTouch's
+**The interrupt** (`piano-keyboard-irq=1`; the default since 2026-12-01's `piano-keyboard-irq` flip, `=0` the polled form;
+`docs/power-irq.md` §6). gpio97 goes to the TLMM summary line (SPI 208, INTID 240) through `package/common/PianoIrq.h`'s `tlmm::Pin`, the table PianoTouch's
 gpio162 shares (the second opener takes slot 1); its INTR_CFG keeps the PDC wake bit clear, so gpio97 is never a wake source.
 `waitForEdge` arms the pin, waits for the handler (which masks it) or a timeout of min(read-every, 500 ms), masks, then reads and
 clears the latch as before; an LED report from IOHIDFamily ends the wait early. At rest that is 2 wakeups a second instead of 33,

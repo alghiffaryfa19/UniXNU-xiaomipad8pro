@@ -207,7 +207,7 @@ void readArgs()
   gArgs.pollMs = clampArg(bootArg("piano-touch-poll", 1), 1, 50);
   gArgs.trace = bootArg("piano-touch-trace", 0);
   gArgs.idleMs = TouchPace::clampIdle(bootArg("piano-touch-idle", kIdleReadMs));
-  gArgs.irq = bootArg("piano-touch-irq", 0);
+  gArgs.irq = bootArg("piano-touch-irq", 1);   // event-driven by default (2026-12-01, AUDIT.md rank 2); =0 the polled fallback
   gArgs.noEdgeMs = TouchPace::clampBlind(bootArg("piano-touch-noedge", 0));
   gArgs.rotate = bootArg("piano-touch-rotate", 0);
   // The gestures (TouchGesture.h) and the contacts (TouchTrack.h); 0 turns off what has an "off".

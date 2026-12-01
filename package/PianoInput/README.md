@@ -7,6 +7,15 @@ Battery (2026-11-11, not run yet): the poll adapts, 10 ms while a key is down or
 piano-input-idle ms otherwise (default 40; 0: the old 10 ms); presses of 82 ms or more are still caught (Buttons.h PollPlan,
 host-tested). Stage 3 also logs the PON and GPIO6 interrupt registers once, read only. Every minute: `PianoInput: idle: N
 wakeups in 60 s, irq 0 (...)`. The PMIC-arbiter interrupt path (SPI 746 through the PDC) is described in docs/power-irq.md 2.4.
+2026-12-01 (host-tested, not run; the private evidence notes rank 2): `piano-input-irq=1` is the default -- the
+keys are PMIC interrupts and the arbiter's summary line (PDC pin 1 -> SPI 746, level high) is attached: the PON/GPIO6 key
+interrupts enabled and the per-APID accumulators turned on over the owner channels (each write read back; the chnls window
+0x0c500000, the PianoPower write shape), the handler clears the asserted accumulator word and kicks the poll thread, which
+samples, clears the PMIC latch (LATCHED_CLR 0x14, Linux's pon_pwrkey ack) and runs the same debounce, power key and reports as
+polled. While the interrupt is live the 10/40 ms idle polling is retired: at rest the thread waits on it, at most 100 ms
+(Buttons.h kIrqGuardMs -- the guard is the poll that stands in if the line never delivers, and three latched key edges it never
+answered put the old loop back; a storm on the line does the same). `piano-input-irq=0` is the read-only polled form exactly as
+before. The wake-up line reads `idle: N wakeups in 60 s, irq M (the PMIC periph summary: ...)`.
 2026-11-12 (opt-in, host-tested, not run): `piano-input-dark=MS` (at most 200) stretches the idle period while the display is off
 (NativeGopDisplay's `piano-display-power`, followed through its messages); a press of MS + 42 ms is always caught then, a shorter
 tap can fall between two samples (buttons_host `testDarkPolling`), hence 0 by default until short presses in the dark are tested.

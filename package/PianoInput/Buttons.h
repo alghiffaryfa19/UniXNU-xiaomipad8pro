@@ -21,6 +21,7 @@ constexpr uint8_t kRegType = 0x04, kRegSubtype = 0x05, kRegRtStatus = 0x10, kReg
 // POLARITY_LOW, EN_SET (reads back the enables), LATCHED_STS, PENDING_STS.
 constexpr uint8_t kRegIntSetType = 0x11, kRegIntPolarityHigh = 0x12, kRegIntPolarityLow = 0x13, kRegIntEnable = 0x15,
                   kRegIntLatched = 0x18, kRegIntPending = 0x19;
+constexpr uint8_t kRegIntClear = 0x14;   // LATCHED_CLR: the latched key bits written here clear them (Linux's pon_pwrkey ack)
 constexpr uint8_t kPonPower = 0x80, kPonVolumeDown = 0x40, kGpioLevel = 0x01;
 constexpr uint32_t kPollMs = 10, kDebounceMs = 32;
 // Adaptive polling: the idle period's default, and how long after the last key activity the 10 ms polling continues. A press is
@@ -114,6 +115,40 @@ inline uint32_t darkIdlePeriod(uint32_t period, bool userDark, uint32_t userDark
 {
   if (userDark) return darkPeriod(period, true, userDarkMs);
   return darkPeriod(period, darkIdle, kDarkIdlePollMs);
+}
+
+// ------------------------------------------------------------------- the PMIC periph interrupt (piano-input-irq, 2026-12-01)
+// The keys' interrupts reach the CPU through the SPMI arbiter's summary line (PDC pin 1 -> SPI 746, level high; docs/power-irq.md
+// 2.4, Linux pm8941-pwrkey.c's request_irq on the PON periph): the arbiter accumulates each APID's periph interrupts in its owner
+// channel page (chnls 0x0c500000 + 0x1000 * APID) at these offsets, the summary asserts while any enabled accumulator word is set,
+// and the entry clears the word (the line drops). Pure parts host-tested with buttons_host.cpp.
+constexpr uint32_t kAccEnable = 0x100, kAccStatus = 0x104, kAccClear = 0x108;   // in the APID's chnls page
+constexpr uint32_t kAccEnableBit = 1u << 0;
+// The keys' interrupt bits per peripheral: PON KPDPWR (bit 7) and RESIN (bit 6), PM8550 GPIO6 (bit 0).
+constexpr uint32_t kAccKeys[2] = {kPonPower | kPonVolumeDown, kGpioLevel};
+// The wait with the interrupt live: the idle periods (piano-input-idle, the dark tiers) give way to kIrqGuardMs -- the poll
+// that stands in when the line never delivers (a press is then seen at kIrqGuardMs + kDebounceMs + one 10 ms sample at worst,
+// 142 ms, instead of the 40 ms polls' 82 ms; delivering, the thread wakes only on a key). A busy key keeps the 10 ms PollPlan
+// period either way (so does a simulated press's sample-soon period).
+constexpr uint32_t kIrqGuardMs = 100;
+inline uint32_t irqWaitPeriod(uint32_t period, bool irqLive) { return irqLive && period > kPollMs ? kIrqGuardMs : period; }
+// One handler entry over one APID's accumulator word: the whole word is cleared (only the keys' enables are ours, but any bit
+// left set would hold the level line); *cleared gets that word. True when a key bit was in it (the caller kicks the poll thread);
+// false means the entry found no key (a stray: the caller's storm-guard input).
+inline bool accEntry(uint32_t status, uint32_t keys, uint32_t *cleared)
+{
+  if (!status) return false;
+  *cleared = status;
+  return status & keys;
+}
+// The misses' check, thread side: the peripherals' LATCHED_STS still shows a key edge the handler never answered
+// (`entries` unchanged since the last latched check). `limit` silent edges in a row declare the line dead (polled from then on).
+inline bool irqSilentEdge(bool keyLatched, uint64_t entries, uint64_t *entriesAtCheck)
+{
+  if (!keyLatched) return false;
+  const bool silent = entries == *entriesAtCheck;
+  *entriesAtCheck = entries;
+  return silent;
 }
 
 }  // namespace pianoinput
