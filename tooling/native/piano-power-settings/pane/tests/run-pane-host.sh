@@ -58,4 +58,7 @@ launchctl bootout "gui/$(id -u)/$L" 2> /dev/null || launchctl bootout "user/$(id
 if PIANO_PS_SERVICE=$S "$out/app" --check > "$out/check2" 2>&1; then fail 'app --check succeeded without the daemon'; fi
 grep -q 'Cannot change these settings' "$out/check2" || { cat "$out/check2"; fail 'no reason without the daemon'; }
 echo '  ok    without the daemon: "Cannot change these settings", exit 1'
+
+echo '5. the c17-checks pane-log verdict (K23)'
+bash ./run-pane-check-host.sh | sed 's/^/  /'
 echo 'run-pane-host: ok'
