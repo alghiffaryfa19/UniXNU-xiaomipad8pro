@@ -526,7 +526,7 @@ static void defaults() {
   CHECK(source.is_open());
   const std::string code{std::istreambuf_iterator<char>(source), std::istreambuf_iterator<char>()};
   for (const char *setting : {"gArgs.b4pd = bootArg(\"piano-power-b4pd\", 0) == 1;",
-                              "gArgs.cp = bootArg(\"piano-power-cp\", 0) == 1;",
+                              "gArgs.cp = bootArg(\"piano-power-cp\", 1) == 1;",
                               "gArgs.healthStop = bootArg(\"piano-power-health-stop\", 80);",
                               "gArgs.healthResume = bootArg(\"piano-power-health-resume\", 75);"})
     CHECK(code.find(setting) != std::string::npos);

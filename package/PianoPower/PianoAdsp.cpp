@@ -27,8 +27,8 @@
 // Bring-up steps (PianoAdspStage 3..18) are announced with "step N (...): begin" before they touch anything and "step N done" after,
 // with a short sleep after the announcement so the console has the line before the access; every secure call and (with
 // piano-power-trace, default on) every RSC/IPCC register write has a line before and after it, so a hang names its access.
-// Boot arguments (read by piano_adsp_start): piano-power-delay=S (seconds before the bring-up, default 30: the root mount and the
-// other drivers' bring-up are done by then), piano-power-stop=N (stop before step N; what the earlier steps did stays),
+// Boot arguments (read by piano_adsp_start): piano-power-delay=S (seconds before the bring-up, default 0), piano-power-stop=N
+// (stop before step N; what the earlier steps did stays),
 // piano-power-qmp=0 (no AOSS load_state), piano-power-rpmh=0 (no lcx/lmx proxy votes), piano-power-trace=0, piano-power-map=N
 // (the carveout mapping: 0 write-combined = Normal non-cacheable as Linux's ioremap_wc, 1 Device-nGnRE, 2 Device-nGnRnE),
 // piano-power-load-first=1 (an image's segments are written before its init_image and mem_setup).
@@ -83,7 +83,7 @@ constexpr uint32_t kBringUpSliceMs = 2, kSteadySliceMs = 20;
 constexpr uint32_t kReplySliceMs = 1, kReplyFastMs = 100, kReplyTrackMs = 2000, kReplyReportMs = 30000;
 
 struct Knobs {uint32_t delay, stop, qmp, rpmh, trace, map, loadFirst;};
-Knobs gKnobs = {30, 0, 1, 1, 1, 0, 0};
+Knobs gKnobs = {0, 0, 1, 1, 1, 0, 0};
 int gCurrent;   // the step begun last
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
