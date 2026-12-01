@@ -6,7 +6,9 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
+import mmap
 import os
 import re
 import struct
@@ -33,6 +35,7 @@ def toml_loads(text):
 # 2026-11-08). Entry indexes are 0-based (index 34 is partition 35).
 LBA = 4096
 LUN0_BLOCKS = 124552192
+LUN0_FIRST_UNPROTECTED = 3632128
 GPT_PRIMARY_SHA256 = '90a9d3bb038bca211aa60a6ea28dc787f8b744c0d213da156a19ab6541cceb99'
 GPT_BACKUP_SHA256 = '21b04d671244d063d6eb6d8da618992a820dada5f81e9a1c093eb6e58e4455d3'
 ROOTFS_INDEX, ROOTFS_FIRST, ROOTFS_LAST = 34, 56060928, 71789567
@@ -40,6 +43,13 @@ DATA_INDEX, DATA_FIRST = 35, 71789568
 # linux_data's last LBA (the GPT's, out/persistent/gpt.json): the 27.3 line's root image from DATA_FIRST, its Data store window at the
 # end below the reserve (docs/k273-line.md), bound to its LBA with data-store-lba.
 DATA_LAST = 124552186
+LEGACY_ROOT_PART = 'linux_rootfs'
+LEGACY_DATA_PART = 'linux_data'
+MACOS_ROOT_PART = 'macos_root'
+MACOS_DATA_PART = 'macos_data'
+SHARED_PART = 'shared_data'
+XNU_ROOT_PARTS = (LEGACY_ROOT_PART, LEGACY_DATA_PART, MACOS_ROOT_PART)
+PARTITION_ARGS = ('native-ufs-root-part', 'data-store-part')
 ESP_INDEX = 36                                   # partition 37
 ESP_BLOCKS = 262144                              # 1 GiB
 ESP_FIRST = ROOTFS_LAST + 1 - ESP_BLOCKS         # 71527424 = bs=1M seek=279404
@@ -56,7 +66,7 @@ BOOT_A_SHA256 = '389d4271743bb4c69664bdb31c34440589978c8add3af0ce9190c46045259a8
 VENDOR_BOOT_A_SHA256 = '50f70e361b927945afa4adb5ddc9947e39a136cd2cd2e28a311a4c3d2163829a'  # 23-vendor_boot_a (Ubuntu)
 INIT_BOOT_A_SHA256 = 'bbebc3d156fa4bffbdf2fdf83940a71a1ec6d64dcddc60977ece057eb1147061'    # 28-init_boot_a (Ubuntu)
 BOOT_PARTITION_BYTES = 100663296
-# T-16 switcher (private/host-checks/20261123-switcher/DESIGN.md): stock Android's boot triplet (CRITICAL-BACKUP/android-set, THE
+# T-16 switcher (private evidence notes): stock Android's boot triplet (CRITICAL-BACKUP/android-set, THE
 # rollback set; boot = boot_b's backup) and the Magisk init_boot (CRITICAL-BACKUP/android-set-root). With the switcher's resting
 # state, vendor_boot_a/init_boot_a stay Android's and a switch writes boot_a only.
 ANDROID_BOOT_A_SHA256 = '17e890568cecb350a63429f3456ffe12fd15ac142178182e361a32054b282d75'         # android-set boot.img
@@ -154,9 +164,22 @@ def sha(path):
     return h.hexdigest()
 
 
+def hfsx_volume_header(vh):
+    """The HFS+ volume header (the volume's 512 bytes at offset 1024) is big-endian: return
+    (journalInfoBlock, blockSize, totalBlocks). journalInfoBlock != 0 is a journaled volume."""
+    jib, = struct.unpack_from('>I', vh, 12)
+    block_size, total_blocks = struct.unpack_from('>II', vh, 40)
+    return jib, block_size, total_blocks
+
+
 def ram_images():
     """tooling/bootimg/build-ram-images.py as a module (its name has dashes)."""
-    spec = importlib.util.spec_from_file_location('build_ram_images', DEVICE / 'tooling/bootimg/build-ram-images.py')
+    return by_path('build_ram_images', DEVICE / 'tooling/bootimg/build-ram-images.py')
+
+
+def by_path(name, path):
+    """A repository Python file as a module (the tools' dashed names cannot be imported directly)."""
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -174,19 +197,20 @@ def store_first(partition_last, window):
 def seed_info(path):
     """The packed Data seed (DBRDISK1, SparseDisk.h ramPackedLayout): logical size, pages, the store window W, and the seed identity
     NativeRamBlock records in the store header (SeedDisk.h seedIdentity for a disk above 2 GiB; SHA-256 of the whole disk below)."""
-    data = Path(path).read_bytes()
-    if data[:8] != b'DBRDISK1' or struct.unpack_from('<II', data, 8) != (1, 4096):
-        raise SystemExit(f'{path}: not a DBRDISK1 packed seed')
+    data = path if isinstance(path, bytes) else Path(path).read_bytes()
+    label = 'ESP seed payload' if isinstance(path, bytes) else path
+    if len(data) < 32 or data[:8] != b'DBRDISK1' or struct.unpack_from('<II', data, 8) != (1, 4096):
+        raise SystemExit(f'{label}: not a DBRDISK1 packed seed')
     size, count = struct.unpack_from('<QQ', data, 16)
     cursor, end, extents = 32 + count * 16, 0, []
     for i in range(count):
         at, length = struct.unpack_from('<QQ', data, 32 + i * 16)
         if not length or (at | length) & 4095 or at < end or at + length > size:
-            raise SystemExit(f'{path}: extent {i} is malformed')
+            raise SystemExit(f'{label}: extent {i} is malformed')
         extents.append((at, cursor, length))
         end, cursor = at + length, cursor + length
     if cursor != len(data):
-        raise SystemExit(f'{path}: extents do not cover the file')
+        raise SystemExit(f'{label}: extents do not cover the file')
     zero = bytes(4096)
     h = hashlib.sha256()
     if size > 0x80000000:
@@ -222,7 +246,7 @@ INSTALLED_STORE_PAGES = 3145728
 
 
 def k273_store_first(seed):
-    """The first LBA of the 27.3 line's store window for SEED (seed_info): the end of linux_data below the reserve."""
+    """First LBA of the 27.3 store window for SEED. The legacy and Phase A Data extents share their end LBA."""
     return store_first(DATA_LAST, seed['store_blocks'])
 
 
@@ -239,13 +263,103 @@ def store_args_of(args):
     2026-11-14: the store in another partition than the root image), else the root's (native-ufs-root-part, default linux_rootfs)."""
     named = dict(x.split('=', 1) for x in args if '=' in x)
     lba = named.get('data-store-lba')
-    part = named.get('data-store-part') or named.get('native-ufs-root-part', 'linux_rootfs')
+    part = named.get('data-store-part', named.get('native-ufs-root-part', LEGACY_ROOT_PART))
     return part, int(lba, 0) if lba else None
 
 
 def root_part_of(args):
-    """The partition NativeUfs mounts the root image from, for a kernel argument list: native-ufs-root-part, default linux_rootfs."""
-    return dict(x.split('=', 1) for x in args if '=' in x).get('native-ufs-root-part', 'linux_rootfs')
+    """The raw root GPT label, or None for pool-only."""
+    args = tuple(args)
+    named = dict(x.split('=', 1) for x in args if '=' in x)
+    return None if pool_only_args(args) else named.get('native-ufs-root-part', LEGACY_ROOT_PART)
+
+
+def pool_only_args(args):
+    return any(word.split('=', 1)[0] == 'native-ufs-pool-only' and word != 'native-ufs-pool-only=0' for word in args)
+
+
+def shared_part_of(args):
+    shared = [word for word in args if word.split('=', 1)[0] == 'native-ufs-shared-part']
+    if shared and shared != [f'native-ufs-shared-part={SHARED_PART}']:
+        raise ValueError('native-ufs-shared-part only accepts one shared_data argument')
+    return SHARED_PART if shared else None
+
+
+def pool_store(args, seed, *, bounds=None, esp_first=ESP_FIRST):
+    """Validate a pool-only entry and record its partition, reserve and bound SHNGDATA window."""
+    keys = {*PARTITION_ARGS, 'native-ufs-root', 'native-ufs-pool-only', 'native-ufs-probe', 'data-store-lba', 'data-persist',
+            'log-reserve', 'data-store-replace', 'data-store-flatten', 'sheng-data-reset'}
+    names = [word.split('=', 1)[0] for word in args if word.split('=', 1)[0] in keys]
+    if len(names) != len(set(names)):
+        raise ValueError('duplicate pool-only boot arguments')
+    shared_part_of(args)
+    named = dict(word.split('=', 1) for word in args if '=' in word)
+    part, lba = store_args_of(args)
+    if (named.get('native-ufs-pool-only') != '1' or named.get('native-ufs-root') != '1' or
+            'native-ufs-root-part' in names or named.get('native-ufs-probe', '0') != '0' or
+            named.get('data-store-part') not in (MACOS_DATA_PART, LEGACY_DATA_PART) or
+            named.get('data-persist') != '2' or not lba or lba < 0):
+        raise ValueError('pool-only requires native-ufs-root=1, an explicit bound macos_data or linux_data store, data-persist=2, '
+                         'and no native-ufs-root-part or probe')
+    if any(named.get(key, '0') != '0' for key in ('sheng-data-reset', 'data-store-replace', 'data-store-flatten')):
+        raise ValueError('pool-only requires an existing store and forbids reset, replace and flatten')
+    reserve_mib = int(named.get('log-reserve', '1024'), 0)
+    if not 0 <= reserve_mib <= 16384:
+        raise ValueError('pool-only log-reserve must be between 0 and 16384 MiB')
+    reserve = reserve_mib * 256
+    if type(esp_first) is not int or not LUN0_FIRST_UNPROTECTED <= esp_first <= DATA_LAST + 1 - ESP_BLOCKS:
+        raise ValueError('invalid ESP start LBA')
+    lo, hi = bounds if bounds is not None else (esp_first + ESP_BLOCKS, DATA_LAST)
+    if (type(lo) is not int or type(hi) is not int or not LUN0_FIRST_UNPROTECTED <= lo <= hi <= DATA_LAST or
+            (lo < esp_first + ESP_BLOCKS and esp_first <= hi)):
+        raise ValueError('invalid pool-only store partition bounds or overlap with ESP')
+    blocks = seed['store_blocks']
+    if type(blocks) is not int or blocks <= 0:
+        raise ValueError('invalid pool-only seed geometry')
+    expected = hi + 1 - reserve - blocks
+    if expected - lo < 1024:
+        raise ValueError('pool-only store and reserve do not fit inside the Data partition with its 4 MiB guard')
+    if lba != expected:
+        raise ValueError(f'{part} requires data-store-lba={expected} for the pool-only seed and partition bounds')
+    return {'partition': part, 'first_lba': lba, 'blocks': blocks, 'last_lba': lba + blocks - 1, 'bound': True,
+            'reserve_blocks': reserve, 'partition_first_lba': lo, 'partition_last_lba': hi, 'resume_only': True}
+
+
+def is_phase_a(record):
+    record = record or {}
+    store = record.get('store') or {}
+    if store.get('resume_only'):
+        return False
+    return (record.get('root_partition') == MACOS_ROOT_PART or
+            store.get('partition') == MACOS_DATA_PART or
+            any(phase_a_partition_args(line.split()) for line in (record.get('cmdlines') or {}).values() if isinstance(line, str)))
+
+
+def phase_a_partition_args(args):
+    args = tuple(args)
+    return not pool_only_args(args) and any(key in PARTITION_ARGS and value in (MACOS_ROOT_PART, MACOS_DATA_PART)
+                                            for key, _, value in (word.partition('=') for word in args))
+
+
+def check_phase_a_args(args, seed, *, boot_entry=True):
+    """Validate a persistent XNU entry's explicit Phase A partition names and store binding."""
+    keys = {*PARTITION_ARGS, 'native-ufs-root', 'data-store-lba', 'data-persist', 'log-reserve'}
+    names = [word.split('=', 1)[0] for word in args if word.split('=', 1)[0] in keys]
+    if len(names) != len(set(names)):
+        raise ValueError('duplicate Phase A root or Data store arguments')
+    named = dict(word.split('=', 1) for word in args if '=' in word)
+    required = {'native-ufs-root-part': MACOS_ROOT_PART, 'data-store-part': MACOS_DATA_PART}
+    if boot_entry:
+        required.update({'native-ufs-root': '1', 'data-persist': '2'})
+    if any(named.get(key) != value for key, value in required.items()):
+        raise ValueError('Phase A requires native-ufs-root=1 native-ufs-root-part=macos_root data-store-part=macos_data data-persist=2')
+    if any(named.get(key, '0') != '0' for key in ('native-ufs-pool-only', 'native-ufs-probe')):
+        raise ValueError('Phase A requires the standard NativeUfs root path')
+    _, lba = store_args_of(args)
+    expected = k273_store_first(seed)
+    if named.get('log-reserve', '1024') != '1024' or lba != expected:
+        raise ValueError(f'macos_data requires data-store-lba={expected} and a 1024 MiB log reserve')
+    return lba
 
 
 def bitmap_blocks(pages):
@@ -317,23 +431,38 @@ def entry_uses_rootfs(entry):
     mounts a UFS root or opens a store without native-ufs-root-part uses linux_rootfs as much as one that names it."""
     if entry.get('type') != 'xnu':
         return None
-    text = entry.get('args', '')
-    args = text.split()
+    args = entry.get('args', '').split()
     named = dict(x.split('=', 1) for x in args if '=' in x)
-    if 'linux_rootfs' in text:
+    if LEGACY_ROOT_PART in (named.get('native-ufs-root-part'), named.get('data-store-part')):
         return 'names linux_rootfs'
-    part, _ = store_args_of(args)
-    if named.get('native-ufs-root', '0') not in ('0', '') and part == 'linux_rootfs':
+    root = root_part_of(args)
+    if named.get('native-ufs-root', '0') not in ('0', '') and root == LEGACY_ROOT_PART:
         return 'mounts its UFS root from linux_rootfs (no native-ufs-root-part)'
-    if named.get('data-persist', '0') != '0' and part == 'linux_rootfs':
+    if named.get('data-persist', '0') != '0' and named.get('data-store-part', root) == LEGACY_ROOT_PART:
         return 'opens a Data store on linux_rootfs (no native-ufs-root-part)'
     return None
 
 
-def check_store_size(seed, args=()):
+def check_store_size(seed, args=(), *, bounds=None, esp_first=ESP_FIRST):
     """SystemExit when SEED (seed_info) would put its store window somewhere else than the installed store's. A store on linux_data
     (ARGS: native-ufs-root-part=linux_data, the 27.3 line) is not the installed one: any size, but only bound to its window
     (data-store-lba = k273_store_first(seed)), so it can never open another place."""
+    args = tuple(args)
+    try:
+        shared_part_of(args)
+        if pool_only_args(args):
+            pool_store(args, seed, bounds=bounds, esp_first=esp_first)
+            return
+        if bounds is not None:
+            raise ValueError('custom store partition bounds require pool-only')
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if phase_a_partition_args(args):
+        try:
+            check_phase_a_args(args, seed, boot_entry=False)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        return
     part, lba = store_args_of(args)
     if part == 'linux_data':
         if lba != k273_store_first(seed):
@@ -504,15 +633,22 @@ def store_usable(header, seed):
         (header.get('identity') == seed['identity_sha256'] or header.get('self_contained', False))
 
 
-def piano_env():
-    """~/.config/piano/env as a dict, the PIANO_* variables of the environment on top (they win)."""
+def piano_env(serial=None):
+    """~/.config/piano/env as a dict, with SERIAL also ~/.config/piano/<serial>/env (the unit's file wins over the shared
+    one; MULTICONFIG.md §4.3), and the PIANO_* variables of the environment on top (they win over both)."""
     env = {}
-    path = Path.home() / '.config/piano/env'
-    if path.is_file():
-        for line in path.read_text().splitlines():
-            if '=' in line and not line.lstrip().startswith('#'):
-                k, v = line.split('=', 1)
-                env[k.strip().removeprefix('export ').strip()] = v.strip().strip('"\'')
+    paths = [Path.home() / '.config/piano/env']
+    if serial:
+        paths.append(Path.home() / '.config/piano' / str(serial) / 'env')
+    for path in paths:
+        if path.is_file():
+            for line in path.read_text().splitlines():
+                if '=' in line and not line.lstrip().startswith('#'):
+                    k, v = line.split('=', 1)
+                    value = v.strip()
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                        value = value[1:-1]
+                    env[k.strip().removeprefix('export ').strip()] = value
     env.update({k: v for k, v in os.environ.items() if k.startswith('PIANO_')})
     return env
 
@@ -598,13 +734,13 @@ def pinned_base(identity=None):
 
 def trust_hashes(path):
     """The CDHashes of a trust cache bundle (count, offsets, version 2 modules: uuid, count, 20-byte hash + 4 bytes per entry)."""
-    data = Path(path).read_bytes()
+    data = path if isinstance(path, bytes) else Path(path).read_bytes()
     count, = struct.unpack_from('<I', data)
     hashes = set()
     for offset in struct.unpack_from(f'<{count}I', data, 4):
         version, = struct.unpack_from('<I', data, offset)
         if version != 2:
-            raise SystemExit(f'{path}: a version {version} trust cache module')
+            raise SystemExit(f'expected a version 2 trust cache module, found version {version}')
         entries, = struct.unpack_from('<I', data, offset + 20)
         hashes.update(data[offset + 24 + 24 * k:offset + 44 + 24 * k] for k in range(entries))
     return hashes
@@ -620,12 +756,260 @@ def kc_has_store_guard(kc):
     return b'data-store-replace' in Path(kc).read_bytes()
 
 
+def kc_has_derived_store(kc):
+    """Does this kernel collection derive macos_data and data-store-lba from the GPT (args governance step 2, 2026-12-01)?"""
+    data = Path(kc).read_bytes()
+    return b'(data-store-lba source=%s)' in data and b'macos_data' in data
+
+
+_kc_spec = importlib.util.spec_from_file_location('check_kc_output', DEVICE / 'tooling/kc/check-kc-output.py')
+_kc_checker = importlib.util.module_from_spec(_kc_spec)
+_kc_spec.loader.exec_module(_kc_checker)
+
+
+def check_kc(source, *, name=None):
+    """Apply the same Mach-O and XML checks to builder inputs and extracted payloads."""
+    try:
+        with (io.BytesIO(source) if isinstance(source, bytes) else Path(source).open('rb')) as stream:
+            _kc_checker.validate_kc(stream)
+    except (ValueError, OSError) as exc:
+        raise ValueError(f'{name or source}: KC validation failed: {exc}') from None
+
+
+def require_kc(path):
+    try:
+        check_kc(path)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def ubuntu_esp_payloads(entry, files, record=None):
+    """Validate and return the three payload paths for a configured Ubuntu EFI-stub entry."""
+    line = entry.get('args', '')
+    args = line.split()
+    if (entry.get('type') != 'linux' or [x for x in args if x.startswith('root=')] != ['root=PARTLABEL=linux_rootfs'] or
+            any(not ' ' <= char <= '~' or char in '"\\' for char in line) or
+            any(x.startswith(('native-ufs-', 'data-store-', 'data-persist', 'piano.boot=')) or x == 'bootconfig' for x in args)):
+        raise ValueError('Ubuntu requires a Linux entry with root=PARTLABEL=linux_rootfs and EFI boot arguments')
+    paths = {}
+    for role, key in (('kernel', 'path'), ('initrd', 'initrd'), ('dtb', 'dtb')):
+        path = entry.get(key, '')
+        if not re.fullmatch(r'Payloads/ubuntu(?:-[A-Za-z0-9_.-]+)?/[A-Za-z0-9_.-]+', path) or path.split('/')[-1] in ('.', '..'):
+            raise ValueError(f'Ubuntu has an invalid {role} payload path')
+        full = 'EFI/UniXNU/' + path
+        if not files.get(full):
+            raise ValueError(f'Ubuntu is missing {role} payload {path}')
+        if record is not None and (record.get('files') or {}).get(full) != hashlib.sha256(files[full]).hexdigest():
+            raise ValueError(f'Ubuntu {role} payload differs from the build record')
+        paths[role] = full
+    if len(set(paths.values())) != len(paths):
+        raise ValueError('Ubuntu payload paths must be distinct')
+    kernel = files[paths['kernel']]
+    pe = struct.unpack_from('<I', kernel, 0x3c)[0] if len(kernel) >= 0x40 else 0
+    if kernel[:2] != b'MZ' or pe < 0x40 or kernel[pe:pe + 6] != b'PE\0\0\x64\xaa':
+        raise ValueError('Ubuntu kernel is not an AArch64 PE/COFF image')
+    dtb = files[paths['dtb']]
+    if len(dtb) < 40 or dtb[:4] != b'\xd0\x0d\xfe\xed' or not 40 <= struct.unpack_from('>I', dtb, 4)[0] <= len(dtb):
+        raise ValueError('Ubuntu DTB has an invalid FDT header')
+    return paths
+
+
+def load_ubuntu_dir(src):
+    """Read the Ubuntu EFI-stub payload and its optional command line."""
+    entry = {'id': 'ubuntu', 'title': 'Ubuntu', 'type': 'linux'}
+    files = {}
+    for key, names in (('path', ('Image',)), ('initrd', ('initrd.zst', 'initrd.img')), ('dtb', ('piano-boot.dtb', 'piano.dtb'))):
+        name = next((name for name in names if (src / name).is_file()), names[0])
+        entry[key] = 'Payloads/ubuntu/' + name
+        files['EFI/UniXNU/' + entry[key]] = (src / name).read_bytes()
+    cmdline = src / 'cmdline.txt'
+    entry['args'] = cmdline.read_text().strip() if cmdline.is_file() else (
+        'root=PARTLABEL=linux_rootfs rootfstype=ext4 rw rootwait msm.separate_gpu_kms=0 systemd.gpt_auto=0')
+    ubuntu_esp_payloads(entry, files)
+    return entry, files
+
+
+def check_phase_a_esp(entries, default, files, record):
+    seed = (record or {}).get('seed') or {}
+    store = (record or {}).get('store') or {}
+    if (store.get('partition') != MACOS_DATA_PART or type(store.get('first_lba')) is not int or
+            type(seed.get('store_blocks')) is not int or seed['store_blocks'] <= 0 or store.get('blocks') != seed['store_blocks']):
+        raise ValueError('Phase A ESP requires a macos_data store record matching its seed')
+    ba = ram_images().boot_args_module()
+    for entry in entries.values():
+        if entry['type'] != 'xnu':
+            continue
+        path = 'EFI/UniXNU/' + entry['path']
+        line = entry.get('args', '')
+        merged, status = ba.merged(line, files[path + '.adt'])
+        if status not in ('appended', 'none', 'off'):
+            raise ValueError(f'{entry["id"]}: invalid ADT boot arguments ({status})')
+        args = merged.split()
+        if pool_only_args(args):
+            continue
+        active = any(key in (*PARTITION_ARGS, 'data-store-lba') or
+                     (key in ('native-ufs-root', 'data-persist', 'native-ufs-pool-only', 'native-ufs-probe') and value != '0')
+                     for key, _, value in (word.partition('=') for word in args))
+        if entry['id'] == 'fastboot' and active:
+            raise ValueError('Phase A fastboot entry has NativeUfs root or Data store arguments')
+        if entry['id'] in (default, 'macos-rollback') or active:
+            if check_phase_a_args(line.split(), seed) != store['first_lba'] or check_phase_a_args(args, seed) != store['first_lba']:
+                raise ValueError(f'{entry["id"]}: Phase A Data store LBA differs from the build record')
+            if b'macos_data\0' not in files[path]:
+                raise ValueError(f'{entry["id"]}: kernel collection lacks NativeUfs macos_data support')
+    if entries[default]['type'] != 'xnu':
+        raise ValueError('Phase A ESP requires an XNU default')
+
+
+def check_pool_shared_esp(entries, default, files, record):
+    """Validate pool-only and Shared selections in the loader line and effective ADT arguments."""
+    store = (record or {}).get('store') or {}
+    if store.get('resume_only') and entries[default]['type'] != 'xnu':
+        raise ValueError('pool-only store record requires a pool-only XNU default')
+    esp_first = ((record or {}).get('partition') or {}).get('first_lba', ESP_FIRST)
+    bounds = (store.get('partition_first_lba'), store.get('partition_last_lba'))
+    ba = None
+    for entry in entries.values():
+        if entry['type'] != 'xnu':
+            continue
+        path = 'EFI/UniXNU/' + entry['path']
+        line = entry.get('args', '')
+        adt = files.get(path + '.adt', b'')
+        markers = (b'native-ufs-pool-only', b'native-ufs-shared-part')
+        relevant = (store.get('resume_only') or any(m in adt or m.decode() in line for m in markers))
+        if not relevant:
+            continue
+        ba = ba or ram_images().boot_args_module()
+        merged, status = ba.merged(line, adt)
+        if status not in ('appended', 'none', 'off'):
+            raise ValueError(f'{entry["id"]}: invalid ADT boot arguments ({status})')
+        args = merged.split()
+        shared = shared_part_of(args)
+        if shared or pool_only_args(args):
+            if entry['id'] == 'fastboot':
+                raise ValueError('fastboot entry has pool-only or Shared boot arguments')
+            if shared != shared_part_of(line.split()):
+                raise ValueError(f'{entry["id"]}: Shared selection must be in the loader line')
+            named = dict(word.split('=', 1) for word in args if '=' in word)
+            if shared and (named.get('native-ufs-root') != '1' or named.get('native-ufs-probe', '0') != '0' or
+                           b'native-ufs-shared-part\0' not in files[path]):
+                raise ValueError(f'{entry["id"]}: Shared requires NativeUfs root mode and a KC with Shared support')
+        if pool_only_args(args):
+            if not store.get('resume_only'):
+                raise ValueError(f'{entry["id"]}: pool-only requires a resume-only store record')
+            if (b'native-ufs-pool-only\0' not in files[path] or
+                    b'NativeRamBlock: pool-only refused:' not in files[path]):
+                raise ValueError(f'{entry["id"]}: KC lacks NativeUfs pool-only or NativeRamBlock resume-only support')
+            payload = files.get('EFI/UniXNU/' + entry.get('initrd', ''))
+            if not payload:
+                raise ValueError(f'{entry["id"]}: pool-only requires a packed Data seed')
+            seed = seed_info(payload)
+            if seed['identity_sha256'] != ((record or {}).get('seed') or {}).get('identity_sha256'):
+                raise ValueError(f'{entry["id"]}: pool-only seed differs from the build record')
+            for selection in (line.split(), args):
+                # args governance step 2 (2026-12-01): the derived line omits data-store-part / data-store-lba
+                # (the kext re-derives them from the GPT). Their effective values are the build record's store
+                # (value-equality proven at build time): stand them in so the geometry check sees the same store.
+                words = list(selection)
+                names = {word.split('=', 1)[0] for word in words if '=' in word}
+                if 'data-store-part' not in names and store.get('partition'):
+                    words.append(f'data-store-part={store["partition"]}')
+                if 'data-store-lba' not in names and store.get('first_lba') is not None:
+                    words.append(f'data-store-lba={store["first_lba"]}')
+                selected = pool_store(words, seed, bounds=bounds, esp_first=esp_first)
+                if any(store.get(key) != value for key, value in selected.items()):
+                    raise ValueError(f'{entry["id"]}: pool-only Data geometry differs from the build record')
+        elif entry['id'] == default and store.get('resume_only'):
+            raise ValueError('pool-only store record requires a pool-only XNU default')
+
+
+def check_esp_payloads(files, record=None):
+    """Check every bootable KC and every packaged kernel.macho. Return the largest ADT window."""
+    root = 'EFI/UniXNU/'
+    menu = toml_loads(files[root + 'unixnu.toml'].decode())
+    entries = {entry['id']: entry for entry in menu['entry']}
+    if len(entries) != len(menu['entry']) or menu['boot']['default'] not in entries:
+        raise ValueError('ESP boot menu has duplicate IDs or an unknown default')
+    if record and (menu['boot']['default'] != record['default'] or any(
+            entries.get(name, {}).get('args') != line for name, line in (record.get('cmdlines') or {}).items())):
+        raise ValueError('ESP menu default or command lines differ from the build record')
+    default = entries[menu['boot']['default']]
+    phase_a = not pool_only_args(default.get('args', '').split()) and (is_phase_a(record) or any(
+        e['type'] == 'xnu' and phase_a_partition_args(e.get('args', '').split()) for e in entries.values()))
+    ubuntu = entries.get('ubuntu')
+    if ubuntu is not None and (phase_a or ubuntu.get('type') == 'linux'):
+        ubuntu_esp_payloads(ubuntu, files, record)
+    elif (record or {}).get('ubuntu'):
+        raise ValueError('ESP menu is missing the recorded Ubuntu Linux entry')
+    paths = {path for path in files if path.rsplit('/', 1)[-1].lower() == 'kernel.macho'}
+    adts = set()
+    for entry in entries.values():
+        if entry['type'] != 'xnu':
+            continue
+        path = root + entry['path']
+        if not path.startswith(root + 'Payloads/') or any(part in ('', '.', '..') for part in path.split('/')) or '\\' in path:
+            raise ValueError('invalid ESP kernel path')
+        paths.add(path)
+        adts.add(path + '.adt')
+    if not adts:
+        raise ValueError('ESP boot menu has no XNU entry')
+    for path in sorted(paths):
+        check_kc(files[path], name=path)
+    if phase_a:
+        check_phase_a_esp(entries, menu['boot']['default'], files, record)
+    check_pool_shared_esp(entries, menu['boot']['default'], files, record)
+    windows = [adt_ram_window(files[path]) if path in files else None for path in adts]
+    return max(window if window is not None else 256 * (1 << 20) for window in windows)
+
+
 # ---------------------------------------------------------------------------------------------------------------------------
 # FAT32 reader (independent of mtools, which wrote the image): BPB checks as EDK2's FatPkg (EnhancedFatDxe/Init.c FatCheckVolume)
 # makes them, then every file through its cluster chain.
 
-def fat32_read(image):
-    data = Path(image).read_bytes() if not isinstance(image, (bytes, bytearray)) else image
+def esp_hiddsec(value):
+    try:
+        first = int(value, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected an ESP start LBA') from None
+    if not LUN0_FIRST_UNPROTECTED <= first <= DATA_LAST + 1 - ESP_BLOCKS:
+        raise argparse.ArgumentTypeError('ESP must fit in LUN 0 after the protected partitions')
+    return first
+
+
+def esp_partition(first, blocks=ESP_BLOCKS):
+    dd = (f'bs=1M seek={first // 256} count={blocks // 256}' if first % 256 == 0 and blocks % 256 == 0 else
+          f'bs=4096 seek={first} count={blocks}')
+    return {'lun': 0, 'index': ESP_INDEX + 1, 'first_lba': first, 'blocks': blocks, 'dd': dd}
+
+
+def set_esp_hiddsec(image, first):
+    """Set BPB_HiddSec in the 4 KiB ESP's primary and alternate boot sectors."""
+    with Path(image).open('r+b') as stream:
+        for lba in (0, 6):
+            stream.seek(lba * LBA)
+            boot = stream.read(512)
+            if len(boot) != 512 or boot[510:512] != b'\x55\xaa' or struct.unpack_from('<H', boot, 11)[0] != LBA:
+                raise ValueError(f'ESP boot sector {lba} is invalid')
+            if lba == 0 and struct.unpack_from('<H', boot, 50)[0] != 6:
+                raise ValueError('ESP must record its backup boot sector at LBA 6')
+        for lba in (0, 6):
+            stream.seek(lba * LBA + 28)
+            stream.write(struct.pack('<I', first))
+
+
+def fat32_read(image, *, expected_sha=None):
+    if isinstance(image, (bytes, bytearray)):
+        return _fat32_read(image)
+    with Path(image).open('rb') as stream:
+        if os.fstat(stream.fileno()).st_size < 512:
+            return {'files': {}, 'problems': ['truncated FAT32 boot sector']}
+        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            if expected_sha is not None and hashlib.sha256(data).hexdigest() != expected_sha:
+                raise ValueError('ESP image SHA-256 differs from its record')
+            return _fat32_read(data)
+
+
+def _fat32_read(data):
     bs = data[:512]
     if len(bs) != 512:
         return {'files': {}, 'problems': ['truncated FAT32 boot sector']}
@@ -640,6 +1024,8 @@ def fat32_read(image):
         problems.append(f'sectors per cluster {spc}')
     if not reserved or not nfats or not fat_len:
         problems.append('missing reserved sectors or FAT')
+    if not 0 < fsinfo < reserved:
+        problems.append('FSInfo lies outside the reserved sectors')
     if fat16_len or root_entries or fs_version or ext_flags & 0x80 or media < 0xf8:
         problems.append('not a mirrored FAT32 EDK2 mounts (FsVersion 0, ExtendedFlags bit 7 clear, media >= 0xf8)')
     sectors = small or big
@@ -648,6 +1034,13 @@ def fat32_read(image):
         problems.append('FAT32 layout exceeds the image or leaves no data sectors')
     if problems:
         return {'files': {}, 'problems': problems}
+    if backup:
+        if backup >= reserved:
+            problems.append('backup boot sector lies outside the reserved sectors')
+        else:
+            boot_copy = data[backup * sector:backup * sector + 512]
+            if boot_copy[510:512] != b'\x55\xaa' or struct.unpack_from('<I', boot_copy, 28)[0] != hidden:
+                problems.append('backup boot sector signature or hidden sectors differ')
     clusters = (sectors - first_data) // spc
     if clusters < 65525:
         problems.append(f'{clusters} clusters: too few for FAT32')
@@ -666,10 +1059,12 @@ def fat32_read(image):
     fat = fats[0]
     csize = sector * spc
 
+    allocated = set()
+
     def chain(first):
         out, c, seen = [], first, set()
         while True:
-            if c in seen or not 2 <= c < min(clusters + 2, 0x0ffffff0):
+            if c in seen or c in allocated or not 2 <= c < min(clusters + 2, 0x0ffffff0):
                 problems.append(f'bad cluster chain at {c}')
                 break
             seen.add(c)
@@ -677,13 +1072,14 @@ def fat32_read(image):
             c = struct.unpack_from('<I', fat, c * 4)[0] & 0x0fffffff
             if c >= 0x0ffffff8:
                 break
+        allocated.update(seen)
         return out
 
     def read(first, size=None):
         blob = b''.join(data[(first_data + (c - 2) * spc) * sector:(first_data + (c - 1) * spc) * sector] for c in chain(first))
         return blob if size is None else blob[:size]
 
-    files, label, directories = {}, None, set()
+    files, label, directories, used_names = {}, None, set(), set()
 
     def walk(cluster, prefix, depth=0):
         nonlocal label
@@ -692,28 +1088,48 @@ def fat32_read(image):
             return
         directories.add(cluster)
         raw, lfn = read(cluster), []
+        aliases = set()
         for off in range(0, len(raw), 32):
             e = raw[off:off + 32]
             if e[0] == 0:
+                if lfn:
+                    problems.append(f'{prefix}orphaned FAT long name')
                 break
             if e[0] == 0xe5:
                 lfn = []
                 continue
             if e[11] == 0x0f:
-                lfn.insert(0, (e[1:11] + e[14:26] + e[28:32]).decode('utf-16le', 'replace'))
+                lfn.append(e)
                 continue
             # a short name's case flags (byte 12: 0x08 base, 0x10 extension in lower case), as EDK2 FatPkg's
             # FatGetFileNameViaCaseFlag reads them: mtools stores a lower-case 8.3 name ("firmware") so, without a long name
             base, ext = e[0:8].decode().rstrip(), e[8:11].decode().rstrip()
             base, ext = base.lower() if e[12] & 0x08 else base, ext.lower() if e[12] & 0x10 else ext
-            name = ''.join(lfn).split('\0')[0] if lfn else base + ('.' + ext if ext else '')
-            lfn = []
+            short = base + ('.' + ext if ext else '')
+            name = short
+            if lfn:
+                checksum = 0
+                for byte in e[:11]:
+                    checksum = (((checksum & 1) << 7) + (checksum >> 1) + byte) & 0xff
+                count = len(lfn)
+                if count > 20 or any(
+                        entry[0] != ((count - index) | (0x40 if index == 0 else 0)) or entry[12]
+                        or entry[13] != checksum or entry[26:28] != b'\0\0' for index, entry in enumerate(lfn)):
+                    problems.append(f'{prefix}{short}: invalid FAT long-name chain')
+                name = b''.join(entry[1:11] + entry[14:26] + entry[28:32] for entry in reversed(lfn)).decode('utf-16le').split('\0')[0]
+                lfn = []
             attr = e[11]
             if attr & 0x08:
                 label = e[0:11].decode().rstrip()
                 continue
             if name in ('.', '..'):
                 continue
+            names = {name.casefold(), short.casefold()}
+            if not name or '/' in name or '\\' in name or names & aliases or (prefix + name).casefold() in used_names:
+                problems.append(f'invalid or duplicate FAT name {prefix + name!r}')
+                continue
+            used_names.add((prefix + name).casefold())
+            aliases.update(names)
             first = struct.unpack_from('<H', e, 20)[0] << 16 | struct.unpack_from('<H', e, 26)[0]
             size = struct.unpack_from('<I', e, 28)[0]
             if attr & 0x10:
@@ -748,11 +1164,13 @@ def checked_esp_base(record_path, record):
 
 
 @contextlib.contextmanager
-def stage_esp_output(out, name, base_image, base_record):
+def stage_esp_output(out, name, base_image=None, base_record=None):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name):
         raise SystemExit('the output name must be a single file stem')
+    if name.casefold() == 'installed':
+        raise SystemExit('installed.json is reserved for read-back-verified installs')
     image, record = out / f'{name}.img', out / f'{name}.json'
-    inputs = {base_image.resolve(), base_record.resolve()}
+    inputs = {path.resolve() for path in (base_image, base_record) if path is not None}
     if image.resolve() in inputs or record.resolve() in inputs:
         raise SystemExit('the ESP output would overwrite the rollback base')
     if image.is_dir() or record.is_dir():
