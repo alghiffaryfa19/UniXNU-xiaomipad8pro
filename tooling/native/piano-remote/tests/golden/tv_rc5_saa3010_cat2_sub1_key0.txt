@@ -1,0 +1,2 @@
+# raw irext decode was 24 entries; wire list (odd rule: trailing space dropped)
+847 847 1694 847 847 847 847 847 847 847 847 847 847 847 847 847 847 1694 847 847 1694 847 847

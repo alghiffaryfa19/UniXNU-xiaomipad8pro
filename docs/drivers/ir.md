@@ -131,6 +131,34 @@ Host tests: `tooling/ir/test-build-irlib.py` (converter, fixture vectors, byte d
 round-trips, the IrEncoders.h cross-checks), `tooling/native/piano-remote/tests/run-app-host.sh` (the
 bundle builds from the mini container, arm64, ad hoc).
 
+## 7. Piano Remote (the app, 2026-12-01)
+
+`/Applications/PianoRemote.app` (unit `piano-remote-app` in `configs/userland.toml`): the SwiftUI IR-blaster
+app over PianoIR's user client. Chinese UI: pick a category (空调/电视机/机顶盒/…) → a brand (Chinese,
+English or pinyin search; Chinese brands first) → a code set (try-next-code stepping, 试下一个) or a
+button grid; a TV/STB-style layout, a state-based AC panel (power/mode/temperature/fan/swing, the frame
+composed by the decoder from the state with per-model capability masks), favourites ("我的遥控器") in
+defaults. Sends go through selector 0 (`PianoIrMsg.h`); the user client needs an administrator task, so
+an admin user works from Finder, everyone else gets -EPERM. Without `piano-ir=1` the app shows a banner
+and refuses to send. No network at runtime.
+
+Data: `irlib.bin` (a resource, ~2 MB) holds the IRext index and binaries (pinned snapshot 20260929, MIT)
+plus Flipper-IRDB files pre-expanded into commands (pinned commit d126fb1b, CC0). It is a build output:
+`python3 tooling/ir/build-irlib.py --full` writes `out/ir/irlib.bin` (+ `irlib.json` with sources,
+hashes, counts); `--mini` builds a small offline fixture container for tests. The IRext decoder
+(third_party/irext, MIT, pin 471f9688) and our Flipper parsed/raw encoders (NEC/NECext/Samsung32/SIRC/
+RC5/RC6 with Flipper-firmware wire semantics; NEC and RC5 match `package/PianoIR/IrEncoders.h`) are
+compiled into the app (tooling/native/piano-remote/engine). Licence texts ride as Resources/LICENCES.txt.
+
+Install/stage: build the data, then stage as usual — `python3 tooling/ir/build-irlib.py --full && python3
+tooling/userland/stage.py` (a fresh seed) or `--live` with the carry rules of docs/userland.md §7. The
+app exe's CDHash joins the trust cache (the Info.plist and Resources are not trusted).
+
+Host tests: `tooling/ir/test-build-irlib.py` (converter, fixture vectors, byte determinism),
+`tooling/native/piano-remote/tests/run-engine-host.sh` (engine goldens, analytic protocol vectors,
+round-trips, the IrEncoders.h cross-checks), `tooling/native/piano-remote/tests/run-app-host.sh` (the
+bundle builds from the mini container, arm64, ad hoc).
+
 ## Fix-image gate
 
 **HOLD — OWNER-1037.** The kext and CLI passed host checks for malformed and oversized frames and for the segment splits.

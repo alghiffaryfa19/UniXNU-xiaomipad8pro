@@ -1,0 +1,23 @@
+Vendored IRext decoder (C).
+
+repo:    https://github.com/irext/core
+commit:  471f9688a6639dab16b74c7be26e02a3dbd359b2 (2026-11-20 11:04:59 +0800) — the pin of tooling/ir/SPEC.md §0
+copied:  2026-12-01, shallow clone + file copy (no modification to any source)
+
+what was copied (see tooling/ir/SPEC.md §2):
+  decoder/src/*.c   except ir_decode_jni.c and ir_decode_test.c:
+    ir_ac_apply.c ir_ac_binary_parse.c ir_ac_build_frame.c ir_ac_control.c
+    ir_ac_parse_forbidden_info.c ir_ac_parse_frame_info.c ir_ac_parse_parameter.c
+    ir_decode.c ir_tv_control.c ir_utils.c
+  decoder/src/include/*.h   (all 13 headers, including the unused ir_decode_jni.h)
+  LICENSE.txt               verbatim (MIT)
+
+host build defines (verified by compiling all vendored .c and decoding fixtures):
+  NO special defines. ir_defs.h defines DEBUG itself, so -DDEBUG=0 would still satisfy
+  `defined DEBUG` in the ir_printf macro; the macro maps ir_printf to printf only when
+  BOARD_PC or BOARD_PC_JNI is defined. Without them ir_printf expands to noprint, which is
+  defined (no-op) in ir_decode.c:103 — all debug printf noise is silenced. BOARD_PC is not
+  needed by any file (it only gates IDE pragmas, the TV binary memcpy, and
+  ir_lib_free_inner_buffer, whose call sites are likewise BOARD_PC-guarded, so nothing
+  references an undefined symbol). The engine therefore keeps the blob alive across
+  ir_binary_open/ir_decode/ir_close (no copy is made without BOARD_PC).
