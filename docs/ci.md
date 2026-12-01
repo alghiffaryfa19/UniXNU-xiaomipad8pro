@@ -145,6 +145,13 @@ It never runs on a push to `main`. The `guard` job refuses a tag that is not `v*
 maintainer reviews the draft and publishes it. The root image and the kernel collection are built on the user's side by the install
 skill from the user's own IPSW.
 
+**Release binaries come only from the clean CI build.** Release-candidate builds made on the development host must never be
+published: the host kext build carries unit-pinned inputs (its logs mark them "never published"), so kext objects published as
+release assets must be the objects that the hosted `build.yml` job produced from the public pins — never a host build copied
+into `out/`. The `SHA256SUMS` and `BUILD-INFO.txt` in the release identify the CI run they came from; when in doubt, rebuild
+the assets by re-running the workflow on the tag rather than reusing local artifacts. The kernel Mach-Os, recipes tar, install
+skill and `FD-SHA256.txt` in a release are the complete whitelist — anything else in `out/` stays local.
+
 ## Open items
 
 1. **Kernel Debug Kit (owner decision).** The kernel build includes KDK headers (`KDKROOT`: Kernel.framework, KernelSupport; none of
