@@ -78,7 +78,7 @@ static void reset_attach(PianoMca *m)
 void piano_mca_link(PianoMca *m, int up)
 {
     m->cursor = NO_CYCLE;
-    m->in_flight = m->refresh_wanted = 0;
+    m->in_flight = m->refresh_wanted = m->refresh_restarts = 0;
     m->queued = m->sent_write = 0;
     m->pan_in_flight = m->pan_pending = m->pan_enabled = 0;
     m->ucsi = 0;
@@ -512,6 +512,7 @@ static int finish(PianoMca *m)
     if (m->cursor == NO_CYCLE || m->cursor < McaFields) return 0;
     m->cursor = NO_CYCLE;
     m->cycles++;
+    m->refresh_restarts = 0;
     policy(m);
     m->settled = !m->queued && !m->sent_write;
     if (m->refresh_wanted && !m->queued) {m->refresh_wanted = 0; piano_mca_refresh(m);}
@@ -747,13 +748,17 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
      * piano_mca_refresh defers to refresh_wanted while a cycle runs and finish() honors it only at the cycle end, so a type-2
      * "changed" notification waited a whole pass-through before the bus (field 0) was re-read; the policy's attach term is that
      * field. advance() is blind (cursor++ per answer), so the restart must happen at an answer boundary: the in-flight answer
-     * has landed and nothing is skipped. !queued keeps drop_write()'s write-then-readback order (the writes still go out first,
-     * the remembered refresh waits for them as before). finish() is unchanged: cycles++ only on a completed pass-through, and
-     * its own refresh_wanted handling stays as the fallback. */
-    if (m->refresh_wanted && !m->queued && m->cursor != NO_CYCLE && m->cursor < McaFields) {
+     * has landed and nothing is skipped (a mid-cycle read timeout defers the restart to the next answer). !queued keeps
+     * drop_write()'s write-then-readback order (the writes still go out first, the remembered refresh waits for them as before).
+     * finish() is unchanged: cycles++ only on a completed pass-through, and its own refresh_wanted handling stays as the
+     * fallback. The restart is capped at two in a row: a firmware that notifies between every answer would otherwise pin the
+     * cycle at field 0 forever (cycles, and with them the 5 s sweep's decisions and the cp capture, would stall); past the cap
+     * the notification goes back to the old wait-for-the-cycle-end path. */
+    if (m->refresh_wanted && !m->queued && m->cursor != NO_CYCLE && m->cursor < McaFields && m->refresh_restarts < 2) {
         m->refresh_wanted = 0;
         m->cursor = 0;
         skip_to_wanted(m);
+        m->refresh_restarts++;
     }
     return finish(m) ? McaCycleDone : McaAnswer;
 }
