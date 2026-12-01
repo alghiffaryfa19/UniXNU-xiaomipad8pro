@@ -13,22 +13,54 @@
 
 [Project hard rules](PROJECT-MAP.md#6-hard-rules) · [Data store and scratch tooling](data-store.md#6-tooling)
 
-## Installed daily profile (2026-11-27)
+## Data-loss risks and the never-copy list
 
-**v13.1y12q** reached the login window at **+32 s** on four consecutive November 27 disk boots, with the owner's Data store
-resumed and verified each time. `boot_a` holds the v5 BootShim and FD. The 27.3-only ESP defaults to `macos-27.3` and boots
-macOS 27.3 (26C5035r) as Mac17,11 at EL1, with Gunyah at EL2. The root is on `linux_rootfs` and the 200 GiB Data store is
-on `linux_data`. The v5 FD and ADT pair provides the 13 GiB XNU memory window.
-[November 27 installed results](results-2026-11-27.md#installed-boot) · [Project map](PROJECT-MAP.md) · [27.3 line](k273-line.md#current-line-2026-11-27)
+**Back up everything before any install or update.** The Ubuntu prerequisite's installer makes the full
+partition + GPT backup set — keep it on an external drive (ideally two); it is the factory path back. Every
+authorized write in the flows above records image SHA-256 hashes, reads the target back and keeps a verified
+rollback image. Even so, the loss vectors worth knowing about:
+
+- An ESP or store update that goes wrong is rolled back to the **state at its backup**: changes made between the
+  backup and the failure are lost. Take a `store-backup` when Data matters.
+- The old contents of a reused data partition are **not copied** by the root-placement step; an operator who
+  wants them must copy them first.
+- Android's **first boot after the repartition reformats its shrunk `userdata` — by design**. Keep an intact
+  Android side anyway: it is the charging fallback when the tablet is powered off.
+- Keep the **permanent stock-partition backups** and the unit's own AVB signing key safe; without them some
+  recovery paths close.
+
+**Never copy between units.** Each unit's artefacts are its own identity, proven to differ measurably between
+two units. Never carry any of these from one unit to another:
+
+| Never copy | Why |
+| --- | --- |
+| The kernel collection (KC) | carries the unit's touch calibration and speaker-protection tuning: wrong touch map, mistuned speakers on another unit |
+| The GPT pins / stock partition hashes | fingerprints of one unit's storage; another unit's pins do not match and the guard rails refuse |
+| The Data seed / store identity | the user-data overlay is bound to it; a foreign seed can strand or destroy data |
+| The ADT (identity record) | serial, Bluetooth address, RAM window, pool UUID pins |
+| The `android-set` / boot-record set | derived from that unit's own stock boot images |
+| Any ESP image or ESP record | carries all of the above |
+
+Installing on a unit other than the reference one is **not supported yet**: the write tooling is pinned to the
+reference unit and refuses another tablet by design. New-unit path: [quick-start.md](quick-start.md).
+
+## Installed daily profile (2026-12-01)
+
+The installed line is **c17.2 (pass-7)**, written to the disk on 2026-12-01 with per-write backup, SHA-256
+read-back and cold-boot verification, owner Data resumed, and proven by real disk boots. `boot_a` holds the
+BootShim and the quiet boot-selector FD (no-cover boot verified). The 27.3-only ESP boots macOS 27.3 (26C5035r)
+as Mac17,11 at EL1, with Gunyah at EL2. The system boots pool-only: root and the owner's Data volume share one
+APFS pool. The FD and ADT pair provides the 13 GiB XNU memory window.
+[December 1 results](results-2026-12-01.md) · [Project map](PROJECT-MAP.md) · [27.3 line](k273-line.md#current-line-2026-11-27)
 
 | Setting | Installed default |
 | --- | --- |
-| Kernel | Native k27 patches 0053–0076 and the 27.3 patches. Patch 0075 supplies a 47-bit user address space, verified by `machdep.virtual_address_size = 47`. Patch 0076 exports the full merged boot line, about 3.8 KB, through `kern.piano_bootargs` for the USB root shell and updated helpers. The daily boot uses `cs-native4k-skip=1`, confirmed by the code-signature pre-hash skip counters. |
-| Data | `data-store-concurrent=2` lets Data mount in single-gate mode. `piano-data-concurrent` enables M4 concurrent admission after confirming the mounted store has resumed (`store_state=2`). M5 write-back and queue modes stay off. |
-| USB debug | Console, root shell and SSH over USB. `piano-usb-net-txflow=1` enables TX flow control, confirmed active on the second recorded disk boot. |
-| Display | 60 Hz with neutral colours. Night Shift routing, native panel sleep and refresh switching stay off. Fixed 120 Hz and 144 Hz remain RAM-only. |
-| Network and audio | Built-in Wi-Fi on `en0`, speakers, and the raw and RNNoise microphone inputs. Bluetooth preflight passed on v13.1y12q. Pairing remains an attended check. |
-| Power and input | High Power Energy Mode, 5 V and 9 V PD buck charging, native touch, keyboard cover and trackpad. The cover and power-key sleep policy is armed. Physical checks remain pending. |
+| Kernel | Native k27 patches and the 27.3 patches; patch 0075 supplies a 47-bit user address space; patch 0076 exports the full merged boot line through `kern.piano_bootargs` for the USB root shell and updated helpers. |
+| Data | M4 concurrent admission plus Disk M5 write-back (`data-store-write-back=1`); queue mode stays off. |
+| USB debug | Console, root shell and SSH over USB. `piano-usb-net-txflow=1` enables TX flow control. |
+| Display | Fixed 120 Hz with Night Shift routing (`OWNER-0748`); 144 Hz opt-in; native panel sleep and refresh switching stay off. |
+| Network and audio | Built-in Wi-Fi on `en0`, speakers (volume-floor fix in c17.2), raw and RNNoise microphone inputs. Bluetooth HID input and A2DP work against a test peer; pairing the owner's own peripherals is an open check. |
+| Power and input | High Power Energy Mode, 5 V and 9 V PD buck charging to full (the 80 % hold is retired), native touch, keyboard cover and trackpad, auto-rotate. The cover and power-key sleep policy is armed; the physical checks remain open. |
 
 [Support status](STATUS.md) · [November 26 results](results-2026-11-26.md) ·
 [Concurrent Data mode](data-store.md#concurrent-mode-at-boot-piano-data-concurrent-2026-11-26)

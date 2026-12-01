@@ -19,18 +19,27 @@ for that boot. See the [boot-time measurements](boot-time.md).
 
 ## 2. The installed profile
 
-The installed daily build is **v13.1y12q** (2026-11-26) on the 27.3-only `macos-27.3` entry built by
-`tooling/k273/build-k273-esp.py`. Root is on `linux_rootfs` and the owner's 200 GiB Data store is on `linux_data`.
-The build inputs, RAM validation, install session and rollback are documented in §13 and §13.8 of the [install design](persistent-boot.md).
+The installed daily build is the **c17.2 line (pass-7, installed 2026-12-01)**. Updates go through
+`install-combined17.sh` (ESP delta with backup and read-back, userland layer, reboot, verify, checks, rollback
+ladder); the ESP is the 27.3-only entry built by `tooling/k273/build-k273-esp.py`. The system boots pool-only:
+root and the owner's Data volume share one APFS pool, and the daily update touches only the ESP and the Data-side
+userland layer. `boot_a` carries the quiet boot-selector firmware. The build inputs, RAM validation, install
+session and rollback are documented in the [install design](persistent-boot.md) (the `linux_rootfs`/`linux_data`
+root placement described there and in the install skill is the layout for a *new* unit; the reference unit's
+installed system predates it and runs the pool).
 
-- Data mounts in serial mode with `data-store-concurrent=2`. The daily startup job switches the resumed store to concurrent mode
-  after the mount. Write-back and queue modes stay off. [Data concurrency and durability](drivers/data-store-m4-m5.md)
+- Data runs **M4 concurrent mode with Disk M5 write-back** (`data-store-write-back=1`). Queue mode stays off.
+  [Data concurrency and durability](drivers/data-store-m4-m5.md)
 - USB debug network TX flow control is enabled with `piano-usb-net-txflow=1`. The transfer test passed 66/66 with exact data.
   Patch 0076 provides the full boot line through `kern.piano_bootargs` for the USB shell and updated helpers.
   [USB TX flow control](drivers/usb-net-reset.md)
-- Display defaults to 60 Hz with Night Shift routing, native panel sleep and refresh switching off. The opt-in fixed 120 Hz
-  and 144 Hz profiles (`piano-dpu-modes=120` and `piano-dpu-modes=144`) ran from RAM. App presentation at those rates remains
-  in qualification. [Refresh profiles](drivers/dpu-m3.md) · [November 26 evening results](results-2026-11-26.md#evening)
+- Display defaults to fixed **120 Hz** (`piano-dpu-modes=120`) with Night Shift routing; 144 Hz stays opt-in and
+  native panel sleep and refresh switching stay off. App presentation at high refresh rates is a known gap
+  (Safari video ~90 fps, 2026-12-01). [Refresh profiles](drivers/dpu-m3.md) · [Known issues](known-issues.md)
+
+This guide describes the reference unit. Installing on any other unit is **not supported yet** — the write
+tooling is pinned to the reference unit's geometry and identity records and refuses any other tablet on purpose.
+The human path for a new unit is [quick-start.md](quick-start.md).
 
 ## 3. From the Mac
 
@@ -100,6 +109,7 @@ The Metal plugin and our userland form the **system layer**, installed as files 
 
 ## 7. Open checks
 
-Hands-on checks remain for Bluetooth keyboard and mouse pairing, joining Wi-Fi from the menu, microphone and QuickTime
-recordings, charge-pump fast charging, closing the cover on battery and using the physical power key. The latest Night Shift
-off-state and visible panel-wake checks are tracked with the other [known gaps](STATUS.md#known-gaps).
+Hands-on checks remain for pairing the owner's own Bluetooth keyboard, mouse and headphones, joining Wi-Fi from the
+menu, microphone and QuickTime recordings, charge-pump fast charging, closing the cover on battery and using the
+physical power key. The open-problem list with each item's newest evidence date is
+[known-issues.md](known-issues.md); the feature table is [STATUS.md](STATUS.md).
