@@ -10,6 +10,13 @@ Per-directory details (what was taken, what was changed) live in each
 directory's `UPSTREAM` file; upstream licence texts are carried beside the
 code they cover.
 
+Owner decision (2026-12-01): Droid-VM/macOS-DroidVM is the owner's own
+project (Copyright (c) 2026 Leo Zhang), so every part derived from it —
+including the files whose upstream commit did not declare licence terms
+(`tooling/k27/` glue, `tooling/k273/systemos-shims/`,
+`tooling/metal/turnip-a830/plugin/`) — is distributed under
+BSD-2-Clause-Patent as recorded in the table below.
+
 ## Vendored and derived directories
 
 Every directory with an `UPSTREAM` provenance file:
