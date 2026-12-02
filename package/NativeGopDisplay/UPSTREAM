@@ -63,7 +63,7 @@ tests/gop_color_block_host.cpp; docs/drivers/native-gop-display.md piano-dpu-pcc
 piano-dpu-pcc the provider overrides the three block slots it inherited as Legacy stubs (0xE00002C7, kIOReturnUnsupported) -
 set_block (332), get_block (333), get_block_size (339) - and routes ColorSync's ICC profile blocks to the PianoDpu callouts it
 already has. The facts are the extracted macOS 27.3 (26C5035r) IOMobileFramebuffer framework's
-(the private evidence notes): block command 0x33 is the ICC matrix (a 0x40-byte
+(docs/drivers/native-gop-display.md): block command 0x33 is the ICC matrix (a 0x40-byte
 payload with 3 scalars, _IOMobileFramebufferSwapSetICCMatrix), 0x34 the ICC TRC curve (0x290 bytes with 4 scalars,
 _IOMobileFramebufferSwapSetICCCurve, whose body branches on the first payload word over the sub-types 8 9 b c d e f).
 0x33's 16 s15Fixed16 words (both negative conventions, +-4 refused) give their top-left 3x3 as nine S31.32 words to

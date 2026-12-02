@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of NativeGopDisplay's ColorSync ICC block transport (GopColorBlock.h; the REA of 2026-12-02,
-// the private evidence notes):
+// docs/drivers/native-gop-display.md):
 //   - the gate: piano-dpu-pcc=0 (the default; fDpuNightShift forces it too) answers the inherited stub's
 //     kIOReturnUnsupported for every argument, an unknown block command the same, a malformed scalar count or payload
 //     length (and a null buffer) kIOReturnBadArgument, only the exact envelopes pass;

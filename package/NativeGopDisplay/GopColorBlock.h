@@ -2,7 +2,7 @@
 // NativeGopDisplay's ColorSync ICC block transport on 27.3, portable (tests/gop_color_block_host.cpp). No floating point: the
 // kernel has none.
 //
-// The transport (the private evidence notes, facts from the extracted 27.3
+// The transport (docs/drivers/native-gop-display.md, facts from the extracted 27.3
 // IOMobileFramebuffer framework; the provider answered the inherited Legacy stub 0xE00002C7 before this):
 //   - set_block (slot 332, user client selector 78 / 0x4e), block command 0x33 = the ICC matrix: a 0x40-byte payload with
 //     3 scalars (_IOMobileFramebufferSwapSetICCMatrix, `mov w1,#0x33; mov w3,#0x40; mov w5,#3`);
