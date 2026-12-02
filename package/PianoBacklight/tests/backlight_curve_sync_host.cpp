@@ -413,7 +413,7 @@ void testControlsAndInvalidInput()
   const int32_t swap = nitsFixedFromDouble(std::bit_cast<uint64_t>(100.0));
   CHECK(swap == 100 << 16 && rig.native.decode(uint64_t(swap), code, &dbv));
   CHECK(dbv == pa_sdr_dbv(uint32_t(swap)) && code == pa_sdr_code_at_dbv(dbv));
-  CHECK(rig.ctl.userLevel(code, kSource) && rig.ctl.autoActive());
+  CHECK(rig.ctl.userLevel(code, kSource, true) && rig.ctl.autoActive());
   rig.checkLit(code);
   CHECK(rig.lux(82, 5) && rig.ctl.code() > code);
   rig.ctl.manualCode(code, kNativeRequest);

@@ -2148,7 +2148,8 @@ struct LinkRig {
   GaugeReading packs[2];
   PortState port;
   piano_board_temps board{};
-  bool havePort = true, haveBoard = false, pdUp = true, packsFresh = true, sleep = false, shutdown = false;
+  PianoChargeContract contract{};   // haveContract: the UCSI observer's snapshot (LinkView.contract)
+  bool havePort = true, haveBoard = false, haveContract = false, pdUp = true, packsFresh = true, sleep = false, shutdown = false;
   const GaugeAlerts *alerts = nullptr;
   uint32_t wakes = 0;
   uint64_t now = 0, pdUpMs = 0;       // pdUpMs: when charger_pd came up (LinkView.chargerPdUpMs)
@@ -2213,6 +2214,7 @@ struct LinkRig {
     v.packsFresh = packsFresh;
     v.port = havePort ? &port : nullptr;
     v.board = haveBoard ? &board : nullptr;
+    v.contract = haveContract ? &contract : nullptr;
     v.wakes = wakes;
     v.willSleep = sleep;
     v.shutdown = shutdown;
@@ -2454,6 +2456,74 @@ static void testGaugeReobserve()
   CHECK(r.link.st.pending == 3 && r.link.st.fcc_set == 500 && !r.m.value[McaChargeEnable]);
   r.settle(); CHECK(r.link.st.fcc_set == 1500 && r.m.value[McaChargeEnable] == 1 && !r.link.st.pending);
   CHECK(!r.d.count(PIANO_MCA_PD_FIXED) && !r.d.count(PIANO_MCA_PPS) && r.allAllowed());
+}
+
+// 2026-12-02 RCA A5 (pad1): the charger firmware's cached PD_PPS classification (0x2000c = 11) against the fresh live
+// truth — a UCSI status of a connected sink in a non-PD mode and the Type-C Rp on the PMIC's block. The live truth
+// governs the effective type: with Rp evidence the DCP class (row 1500, the AICL probe eligible), without any Type-C
+// reading the floating class (the 5 V row). The strict PD no-contract clamp (the 100 mA that drained the packs at
+// "5V 0.08A, AC attached; not charging") never runs for the stale classification.
+static void testLinkStalePd()
+{
+  LinkOptions o;
+  o.strictContract = true; o.hv = 1; o.rp = true; o.ramp = true; o.rpMax = 3000; o.health = true;
+  auto staleContract = [](LinkRig &r) {
+    piano_contract_init(&r.contract);
+    r.contract.initialized = 1;
+    r.contract.status_valid = 1; r.contract.connected = 1; r.contract.sink = 1; r.contract.pd = 0;
+    r.haveContract = true;
+  };
+  {
+    LinkRig r(o);
+    GaugeAlerts alerts;
+    alerts.sampled(0x1e);   // complete and inactive: LPD/DTPT clear
+    r.alerts = &alerts;
+    r.haveBoard = true;
+    r.d.props[PIANO_MCA_LPD_STATUS] = 0;
+    r.d.props[PIANO_MCA_REAL_TYPE] = PIANO_MCA_TYPE_PD_PPS;   // the stale cached classification
+    r.d.pdo = {5000, 5000, 3000, 9000, 9000, 2000};           // the cached adapter's list comes with it
+    r.port.rpBits = 0x8;                                      // the default Rp 500 mA, pad1's CC evidence
+    staleContract(r);
+    for (int i = 0; i < 5; ++i) {r.contract.updated_ms = r.now; r.period();}
+    CHECK(r.link.in.type == PIANO_CHG_T_DCP);
+    CHECK(r.link.plan.cls == PIANO_CHG_C_DCP && r.link.plan.icl_ma == 1500 && r.d.last(PIANO_MCA_ICL) == 1500);
+    CHECK(r.link.st.icl_set == 1500);   // in force; never the detach 100 mA while attached
+    CHECK(r.allAllowed() && r.refused == 0);
+  }
+  {
+    // No Type-C reading either: the floating class, its 5 V row (500) — still never 100 mA.
+    LinkRig r(o);
+    GaugeAlerts alerts;
+    alerts.sampled(0x1e);
+    r.alerts = &alerts;
+    r.haveBoard = true;
+    r.d.props[PIANO_MCA_LPD_STATUS] = 0;
+    r.havePort = false;
+    r.d.props[PIANO_MCA_REAL_TYPE] = PIANO_MCA_TYPE_PD_VERIFY;   // 12: the same stale family
+    staleContract(r);
+    for (int i = 0; i < 4; ++i) {r.contract.updated_ms = r.now; r.period();}
+    CHECK(r.link.in.type == PIANO_CHG_T_FLOAT);
+    CHECK(r.link.plan.cls == PIANO_CHG_C_FLOAT && r.link.plan.icl_ma == 500 && r.d.last(PIANO_MCA_ICL) == 500);
+    CHECK(r.allAllowed());
+  }
+  {
+    // A fresh status that does say PD (a genuine PD source the PPM reports but whose RDO never decodes): the cached type
+    // stands — no reclassification — and the tier-4 5 V row applies while attached, not 100 mA.
+    LinkRig r(o);
+    GaugeAlerts alerts;
+    alerts.sampled(0x1e);
+    r.alerts = &alerts;
+    r.haveBoard = true;
+    r.d.props[PIANO_MCA_LPD_STATUS] = 0;
+    r.d.props[PIANO_MCA_REAL_TYPE] = PIANO_MCA_TYPE_PD_PPS;
+    r.d.pdo = {5000, 5000, 3000, 9000, 9000, 2000};   // the source's own list: the tier-4 row follows its 5 V object
+    staleContract(r);
+    r.contract.pd = 1;
+    for (int i = 0; i < 4; ++i) {r.contract.updated_ms = r.now; r.period();}
+    CHECK(r.link.in.type == PIANO_MCA_TYPE_PD_PPS);
+    CHECK(r.link.plan.cls == PIANO_CHG_C_PD_PPS && r.d.last(PIANO_MCA_ICL) == 1500);
+    CHECK(r.allAllowed());
+  }
 }
 
 static void testLinkCdp()
@@ -3473,6 +3543,7 @@ int main()
   testPortOwners();
   testLinkCdp();
   testLinkRp();
+  testLinkStalePd();
   testMcaLate();
   testLinkRamp();
   testLinkKick();

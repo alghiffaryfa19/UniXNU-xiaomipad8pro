@@ -287,7 +287,10 @@ static void defaults() {
 }
 
 static void unmappedVendorRdo() {
-  for (const unsigned expectedIcl : {1500u, 900u, 500u, 100u}) {
+  // 2026-12-02: the tier-4 row always — with a list, its fixed vSafe5V row; without one, the class's 500 mA. The old
+  // "no list read: the firmware's 100 mA" clamp is gone for an attached charger.
+  const struct {unsigned icl; bool list;} cases[] = {{1500, true}, {900, true}, {500, true}, {500, false}};
+  for (const auto &k : cases) {
     Bench b;
     b.cfg.hv = 2;
     b.arm();
@@ -296,19 +299,19 @@ static void unmappedVendorRdo() {
     // cp-first2: object 7 appears after the initial 5 V snapshot, with the
     // firmware's four-entry list out of source order. The tablet's exact list was lost.
     std::swap(b.pdos[0], b.pdos[3]);
-    if (expectedIcl == 900) {
+    if (k.icl == 900) {
       b.pdos[3][2] = 900;
-    } else if (expectedIcl == 500) {
+    } else if (k.icl == 500 && k.list) {
       b.pdos[3][0] = b.pdos[3][1] = 15000;  // no fixed 5 V row
-    } else if (expectedIcl == 100) {
-      b.mca.pdos = 0;  // no current list read, so fallback is unavailable
+    } else if (!k.list) {
+      b.mca.pdos = 0;  // no current list read: the tier-4 class row (500) instead of the old 100 mA clamp
     }
     b.rdo = 0x7301f441u;
     for (unsigned i = 0; i < 200; ++i) {
       b.ticks(1);
       CHECK(b.contract.status_valid && !b.contract.valid && b.contract.last_error == PIANO_CONTRACT_RDO);
       CHECK(!(b.in.valid & PIANO_CHG_IN_CONTRACT));
-      if (expectedIcl > 100) {
+      if (k.list) {
         CHECK(b.in.pdos == 4 && (b.in.valid & PIANO_CHG_IN_PD_UNMAPPED) && b.in.rdo_object == 7);
       } else {
         CHECK(!(b.in.valid & PIANO_CHG_IN_PD_UNMAPPED));
@@ -316,7 +319,7 @@ static void unmappedVendorRdo() {
       CHECK(b.cp.state == PIANO_CPS_IDLE && !b.starts && !b.fetEnabled() && !b.plant.cp_writes);
       CHECK(b.plant.set_mv == 5000 && !b.ppsWrites && !b.fixed5Writes);
     }
-    CHECK(b.icl == expectedIcl && b.charge.icl_ma == expectedIcl && b.fcc <= 1500);
+    CHECK(b.icl == k.icl && b.charge.icl_ma == k.icl && b.fcc <= 1500);
     CHECK(b.buck.ladder == PIANO_CHG_LAD_5V);
   }
 }

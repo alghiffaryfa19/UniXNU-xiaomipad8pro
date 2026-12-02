@@ -253,20 +253,31 @@ static void test_keys_file()
     piano_mipps_keys_wipe(&k); CHECK(k.count == 0 && k.k[0].key[0] == 0, "wipe");
     // no key: never runs, 5 A
     PianoMippsKeys none{}; const uint32_t pdo[2] = {5000, 9000};
-    CHECK(!piano_mipps_eligible(1, &none, 10, pdo, 2, 1, 1, 0), "not eligible without a key");
+    CHECK(!piano_mipps_eligible(1, &none, 10, pdo, 2, 1, 1, 0, 1), "not eligible without a key");
     PianoMipps m{}; uint8_t ch[16] = {};
     CHECK(piano_mipps_start(&m, &none, 0, ch, 0) == PIANO_MIPPS_E_NOKEY && m.state == PIANO_MIPPS_DONE && piano_mipps_budget_ma(&m) == 5000, "start without key");
     struct piano_cp_in in{}; piano_mipps_fill_cp_in(nullptr, 0, &in);
     CHECK(in.mipps_done == 1 && in.mipps_verified == 0 && in.source_budget_ma == 5000, "cp_in not eligible");
     auto kk = parsed(test_keys(0));
-    CHECK(piano_mipps_eligible(1, &kk, 10, pdo, 2, 1, 1, 0), "eligible PD 9V");
+    CHECK(piano_mipps_eligible(1, &kk, 10, pdo, 2, 1, 1, 0, 1), "eligible PD 9V");
     const uint32_t pdo5[1] = {5000};
-    CHECK(!piano_mipps_eligible(1, &kk, 10, pdo5, 1, 1, 1, 0), "5 V only: not eligible");
-    CHECK(!piano_mipps_eligible(1, &kk, 4, pdo, 2, 1, 1, 0), "not a PD type");
-    CHECK(!piano_mipps_eligible(1, &kk, 10, pdo, 2, 0, 1, 0), "after a voltage step");
-    CHECK(!piano_mipps_eligible(1, &kk, 10, pdo, 2, 1, 0, 0), "with the pump on");
-    CHECK(!piano_mipps_eligible(1, &kk, 10, pdo, 2, 1, 1, 1), "tried on this attachment");
-    CHECK(!piano_mipps_eligible(0, &kk, 10, pdo, 2, 1, 1, 0), "MiPPS off");
+    CHECK(!piano_mipps_eligible(1, &kk, 10, pdo5, 1, 1, 1, 0, 1), "5 V only: not eligible");
+    CHECK(!piano_mipps_eligible(1, &kk, 4, pdo, 2, 1, 1, 0, 1), "not a PD type");
+    CHECK(!piano_mipps_eligible(1, &kk, 10, pdo, 2, 0, 1, 0, 1), "after a voltage step");
+    CHECK(!piano_mipps_eligible(1, &kk, 10, pdo, 2, 1, 0, 0, 1), "with the pump on");
+    CHECK(!piano_mipps_eligible(1, &kk, 10, pdo, 2, 1, 1, 1, 1), "tried on this attachment");
+    CHECK(!piano_mipps_eligible(0, &kk, 10, pdo, 2, 1, 1, 0, 1), "MiPPS off");
+    // 2026-12-02 RCA A6: the cached firmware type alone is no PD evidence — no live PD session (fresh UCSI non-PD), no MiPPS.
+    CHECK(!piano_mipps_eligible(1, &kk, 11, pdo, 2, 1, 1, 0, 0), "no live PD session: not eligible");
+    CHECK(piano_mipps_eligible(1, &kk, 11, pdo, 2, 1, 1, 0, 1), "live PD session: eligible");
+    // The attach-scoped attempt budget: at most 3 attempts per attach, a backoff between them, exhausted until a new attach.
+    CHECK(piano_mipps_rearm(0, 1000, 0), "the first attempt of an attach waits for nothing");
+    CHECK(!piano_mipps_rearm(1, 1000, 1500), "backing off after attempt 1 (2 s from its result)");
+    CHECK(piano_mipps_rearm(1, 4000, 1500), "attempt 2 after its backoff");
+    CHECK(!piano_mipps_rearm(2, 8000, 7500), "backing off after attempt 2 (4 s)");
+    CHECK(piano_mipps_rearm(2, 12000, 7500), "attempt 3 after its backoff");
+    CHECK(!piano_mipps_rearm(3, 100000, 0), "the budget is spent: exhausted until the next attach");
+    CHECK(!piano_mipps_rearm(PIANO_MIPPS_MAX_TRIES_PER_ATTACH + 5, 100000, 0), "far past the budget: still exhausted");
 }
 static void test_gone()
 {

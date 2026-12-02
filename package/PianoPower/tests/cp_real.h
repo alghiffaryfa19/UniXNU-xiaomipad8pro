@@ -120,7 +120,7 @@ struct RealController final : Controller {
     if (rc.mipps && s.attached && !s.sleep_request && s.attach_seq != mipps_attach && !mipps_running && !piano_mipps_cleanup_pending(&m)) {
       mipps_attach = s.attach_seq;
       const uint32_t pdo = s.pdo_above_5v ? 9000u : 5000u;
-      mipps_will_run = piano_mipps_eligible(1, &keys, s.real_type, &pdo, 1, 1, 1, 0) != 0;
+      mipps_will_run = piano_mipps_eligible(1, &keys, s.real_type, &pdo, 1, 1, 1, 0, 1) != 0;   // the plant's PD types are live sessions
       if (mipps_will_run) {
         uint8_t ch[16];
         for (auto &x : ch) x = uint8_t(rnd());

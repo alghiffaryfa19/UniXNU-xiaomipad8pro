@@ -183,9 +183,14 @@ class Ics {
   ~Ics() = default;
 };
 
+constexpr uint32_t kDefaultAutoFloorNits = 30;
+
 struct Config {
   uint16_t floor = 128;        // piano-backlight-min: the lowest code a step or a level may set (a lit panel stays visible)
-  uint32_t bootPercent = 45;   // piano-backlight-level: a found level above this share of the range is lowered to it; 0: as found
+  uint16_t autoFloor = 0;      // piano-backlight-auto-min: requested base-curve floor; zero uses the lit floor
+  uint32_t bootPercent = 75;   // piano-backlight-level: a found level above this share of the range is lowered to it; 0: as found.
+                               // 75 (code 1540, ~172 nits on the Android reference) is the readable boot band (RCA Part B:
+                               // the perceptual 45 % read only ~26 declared nits on the live scale)
   bool bootForce = false;      // piano-backlight-level given explicitly: set even when the found level is lower
   bool lidWatch = false;       // piano-backlight-lid=1: the cover's hall sensor closed -> backlight off
   bool readFlags = false;      // piano-backlight-flags=1: the survey reads FLAG (0x0f), which clears its latched faults
@@ -266,7 +271,9 @@ class Controller {
       }
     }
     steps_.build(cfg_.floor, exponential_, ceiling_);
-    ambient_.configure(cfg_.autoAllowed, cfg_.floor, exponential_, int(steps_.count()) - 1, ceiling_);
+    // Join the original curve at the code for its Android reference anchor at 30 lux / 97 nits.
+    ambient_.configure(cfg_.autoAllowed, cfg_.floor, exponential_, int(steps_.count()) - 1, ceiling_,
+                       cfg_.autoFloor, pa_sdr_code(97u << 16));
     code_ = p.foundCode;
     if (p.foundCode == q.foundCode) matchedCode_ = p.foundCode;
     if (p.foundCode != q.foundCode) note("the ICs hold different codes (%u, %u): both get the primary's", p.foundCode, q.foundCode);
@@ -289,6 +296,11 @@ class Controller {
     apply();
     return true;
   }
+
+  // Compare a fallback property sample against the last applied observation,
+  // which can be newer than the last property poll if a callout arrived.
+  bool displayChanged(bool on) const { return !rawSeen_ || on != rawOn_; }
+  bool displayWasOff() const { return rawSeen_ && !rawOn_; }
 
   // NativeGopDisplay's display power (the system's and WindowServer's power states, on = both). An "off" before the first "on" is the
   // display not yet taken by WindowServer during boot: ignored, so the boot screen stays lit.
@@ -385,8 +397,13 @@ class Controller {
   }
   // 2026-11-22 (AUTO-BRIGHT.md): the user's own level (the slider, reported by piano-brightness-sync). While automatic mode is
   // requested it stays on and the level becomes the curve's trim (AmbientBacklight.h adjust()); otherwise it is a manual level, as
-  // manualCode(). True when automatic mode took it.
-  bool userLevel(uint16_t next, const char *source)
+  // manualCode(). owns: the caller has real ownership of the level (the daemon reported the user's move); a stream request is
+  // only WindowServer carrying CoreBrightness's level. True when automatic mode took it.
+  // 2026-12-02 (RCA Part B): a stream level before this session's first valid ALS target and without real ownership is kept as
+  // the pending trim (ambient_'s pending_) and taken at the first target — the boot level is not overwritten by the restored
+  // preference, which used to land as a "user move" before any ALS target or daemon lease existed and re-persisted itself
+  // (the 3.76-nit self-locking boot). A daemon-reported move shows at once; the manual path is untouched.
+  bool userLevel(uint16_t next, const char *source, bool owns)
   {
     if (!control_ || next < cfg_.floor || next > ceiling_) return false;
     if (!cfg_.autoAllowed || !ambient_.requested() || ambient_.faulted()) {
@@ -399,7 +416,11 @@ class Controller {
       note("automatic brightness: the user's level from %s at %u lux: trim %d -> %d, code %u -> %u (%u %%; the curve's %u); "
            "automatic mode stays", source, ambient_.lastLux(), before, ambient_.trim(), code_, code, percentOf(code), ambient_.curveCode());
       code_ = code;
-    } else {   // no target of this session yet: shown now, the trim is taken at the next target
+    } else if (!owns) {   // no target of this session yet, no real ownership: held as the pending trim, shown at the first target
+      note("automatic brightness: the level from %s: code %u held, %u pending as its trim at the first target; automatic mode stays",
+           source, code_, next);
+      return true;
+    } else {   // a real ownership and no target yet: shown now, the trim is taken at the next target
       note("automatic brightness: the user's level from %s: code %u -> %u, its trim at the next target; automatic mode stays", source,
            code_, next);
       code_ = next;

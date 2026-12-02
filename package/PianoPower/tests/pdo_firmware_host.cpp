@@ -176,15 +176,17 @@ struct Bench {
   }
 };
 
-// Today's daily path on this PPM: a PD charger gets no contract, the strict policy holds the input at the firmware's 100 mA
-// and never asks for 9 V even with hv=1 (the owner's 67 W try-out: AC attached, not charging, packs about -3 A).
+// The daily path on this PPM since 2026-12-02: a PD charger whose RDO never decodes gets no contract; the strict
+// policy degrades one tier — the source's own 5 V row (500 here, nothing known of a list) — and never holds the input
+// at the firmware's power-on 100 mA while the charger is attached (it used to: "AC attached; not charging", packs
+// about -3 A). No 9 V is asked even with hv=1.
 static void baselineWithoutFallback() {
   for (unsigned hv : {0u, 1u, 2u}) {
     Bench b(false, hv, true);
     for (unsigned i = 0; i < 16; ++i) b.tick();
     CHECK(b.contract.status_valid && b.contract.pd && !b.contract.valid && !b.contract.pdos);
     CHECK(b.contract.last_error == PIANO_CONTRACT_RDO && !b.pdoQueries);
-    CHECK(!b.voltageRequests && b.bus == 5000 && b.icl <= 100);
+    CHECK(!b.voltageRequests && b.bus == 5000 && b.icl == 500);   // tier 4: the class's 5 V row, never the detach 100 mA
     CHECK(!(b.link.in.valid & PIANO_CHG_IN_CONTRACT) && !b.contract.offer_n && !b.contract.offers);
   }
 }
@@ -241,7 +243,7 @@ static void fiveVoltContract() {
   CHECK(b.icl >= 2000 && b.icl <= 3000 && !b.voltageRequests && b.bus == 5000);
   Bench off(false, 0, true);
   for (unsigned i = 0; i < 16; ++i) off.tick();
-  CHECK(off.icl <= 100);
+  CHECK(off.icl == 500);   // no list, no contract: still the tier-4 5 V row while attached, never the 100 mA clamp
 }
 
 static void withdrawal() {
@@ -256,7 +258,7 @@ static void withdrawal() {
   b.tick();
   CHECK(!b.contract.offer_n && b.contract.offer_withdrawals == 1);
   b.tick(); b.tick();
-  CHECK(!b.contract.valid && b.wrote(PIANO_CHG_PD_FIXED, 5000, start) && b.bus == 5000 && b.icl <= 100);
+  CHECK(!b.contract.valid && b.wrote(PIANO_CHG_PD_FIXED, 5000, start) && b.bus == 5000 && b.icl == 500);   // then the tier-4 5 V row (the codec no longer serves the list), never 100 mA
   // ready again: a new contract, 9 V only through the full barrier again
   b.fwReady = true;
   const auto asks = b.voltageRequests;
@@ -281,7 +283,7 @@ static void badLists() {
     b.fwN = sizes[k]; b.rdo = fixedRdo(1, 3000);
     for (unsigned i = 0; i < 8; ++i) b.tick();
     CHECK(!b.contract.valid && !b.contract.offer_n && b.contract.offer_rejects >= 4);
-    CHECK(!b.voltageRequests && b.bus == 5000 && b.icl <= 100);
+    CHECK(!b.voltageRequests && b.bus == 5000 && b.icl == 500);   // the rejected list never reaches the codec: the tier-4 row, never 100 mA
   }
   uint32_t raw[7];
   const uint32_t eight[8][3] = {{5000, 5000, 3000}, {9000, 9000, 2000}};
@@ -425,11 +427,11 @@ static void mippsVendorObject() {
     for (unsigned i = 0; i < 4; ++i) {b.tick(); b.bus = b.bus == 5000 ? 5000 : 6220; b.rdo = r;}
     CHECK(!b.wrote(PIANO_CHG_PD_FIXED, 9000) && !b.count(PIANO_CHG_PPS));
   }
-  // (b) no list read at all: still the firmware's 100 mA (nothing known of the source)
+  // (b) no list read at all: the tier-4 5 V row (500, nothing known of the source) — never the 100 mA clamp
   {
     Bench b(true, 1, true); b.fwN = 2; b.rdo = kVendorRdo7;
     for (unsigned i = 0; i < 12; ++i) b.tick();
-    CHECK(!(b.link.in.valid & PIANO_CHG_IN_PD_UNMAPPED) && b.icl <= 100);
+    CHECK(!(b.link.in.valid & PIANO_CHG_IN_PD_UNMAPPED) && b.icl == 500);
   }
   // (c) an RDO whose object is in the list but does not fit it (cp-first2: 0x21011 positions are not the source's objects): the
   //     same 5 V row as any undecodable RDO (Ubuntu's 5 V PD input never reads the RDO), still never a contract and no 9 V

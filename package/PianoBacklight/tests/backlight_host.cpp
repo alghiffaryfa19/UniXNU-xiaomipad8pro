@@ -10,6 +10,7 @@
 #include "Ktz8866Chip.h"
 #include "NativeBrightness.h"
 #include "PianoBacklightClient.h"
+#include "../../include/PianoWakeFrameSync.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -441,6 +442,35 @@ static void testLid()
 
 // A system sleep (setPowerState off / on, docs/power.md 4): dark whatever the display says, then back to what the display and the
 // lid want; the code kept or the newest one; a failed off retried; nothing but BL_EN and the code ever written.
+static void testResumeObservations()
+{
+  for (bool displayOn : {false, true}) {
+    for (int hall : {0, 1}) {
+      Model m;
+      m.setFound(0, 812, true);
+      m.setFound(1, 812, true);
+      Controller c(m);
+      c.configure(config(45, false, true));
+      c.survey();
+      CHECK(c.start());
+      c.display(true, 1, 1);     // last periodic property read
+      c.sleep(true);
+      c.display(false, 0, 0);   // only the callout saw the down transition
+      const size_t blankWrites = m.writes().size();
+      CHECK(c.displayChanged(displayOn) == displayOn && c.displayWasOff());
+      if (c.displayChanged(displayOn)) c.display(displayOn, 1, 1);
+      c.lid(hall);
+      c.manualCode(1200, "queued while asleep");
+      CHECK(m.writes().size() == blankWrites && c.bothDark());
+      c.sleep(false);
+      CHECK(c.bothLit() == (displayOn && hall == 1));
+      if (c.bothLit()) CHECK(m.code(0) == 1200 && m.code(1) == 1200);
+      else CHECK(m.writes().size() == blankWrites);
+      CHECK(!c.displayChanged(displayOn));
+    }
+  }
+}
+
 static void testSleep()
 {
   Model m;
@@ -936,6 +966,9 @@ static void testNativeBrightness()
       NativeIntent cold;   // never reset: a sync before any request still makes its echo a follow
       cold.expect(5 << 16, 50000);
       CHECK(cold.classify(5 << 16, 50010) == NativeIntent::kFollow && cold.echoes() == 1);
+      s.expect(80 << 16, 50000);
+      s.cancelSync();   // a power boundary invalidates an outstanding announcement
+      CHECK(s.classify(80 << 16, 50010) == NativeIntent::kUserMove && s.echoes() == 3 && s.missed() == 3);
       CHECK(std::strcmp(kNativeSync, "piano-backlight-sync") == 0);
     }
     {
@@ -1089,6 +1122,63 @@ static void testAndroidBrightness()
 
 static Model qualifiedPwmPair();
 
+static void testAutoFloor()
+{
+  using pianoauto::Ambient;
+  const uint16_t defaultFloor = pa_sdr_code(kDefaultAutoFloorNits << 16);
+  const uint16_t shoulder = pa_sdr_code(97u << 16);
+  constexpr uint32_t dark = 122;  // 0 lux in the reference curve
+  for (uint16_t floor : {defaultFloor, uint16_t(0), uint16_t(1200), kFullScale}) {
+    Model m = qualifiedPwmPair();
+    Controller ctl(m);
+    Config cfg = config(0);
+    cfg.android = cfg.autoAllowed = true;
+    cfg.autoFloor = floor;
+    ctl.configure(cfg);
+    CHECK(ctl.survey() && ctl.start());
+    CHECK(ctl.floor() == PA_SDR_MIN_CODE && ctl.ceiling() == PA_SDR_MAX_CODE);
+    ctl.display(true, 1, 1);
+    const NativeBrightness adapter(ctl.floor(), ctl.ceiling(), true);
+    const Ambient &ambient = ctl.ambientState();
+    const uint16_t expectedFloor = floor == 0 ? PA_SDR_MIN_CODE : floor > ctl.ceiling() ? ctl.ceiling() : floor;
+    CHECK(ambient.autoFloor() == expectedFloor);
+
+    CHECK(ctl.ambient(dark, 0, "PianoSensors") && ctl.autoActive());
+    CHECK(ambient.lastTarget() == int32_t(dark) && ambient.lastLux() == 0);
+    CHECK(m.code(0) == ambient.baseCode() && m.code(1) == m.code(0));
+    const uint16_t darkCode = ctl.code();
+    if (floor == defaultFloor) CHECK(darkCode == 989 && adapter.milliNits(darkCode) == 32127);
+    if (!floor) CHECK(darkCode == 250 && adapter.milliNits(darkCode) == 3319);  // restore the original curve
+    if (floor == kFullScale) CHECK(darkCode == PA_SDR_MAX_CODE);
+
+    uint16_t previous = 0;
+    for (uint32_t p = 0; p <= 1000; ++p) {
+      CHECK(ctl.ambient(int32_t(p), 0, "curve sweep") && ctl.autoActive());
+      const uint16_t raw = Ambient::codeForPermille(p, ctl.floor());
+      const uint16_t code = ctl.code();
+      CHECK(code >= expectedFloor && code >= previous && (p ? code - previous <= 3 : code == expectedFloor));
+      if (raw >= shoulder && raw >= expectedFloor)
+        CHECK(code == (raw > ctl.ceiling() ? ctl.ceiling() : raw));
+      previous = code;
+    }
+    CHECK(m.code(0) == PA_SDR_MAX_CODE && m.code(1) == PA_SDR_MAX_CODE);
+
+    CHECK(ctl.ambient(dark, 0, "PianoSensors") && ctl.code() == darkCode);
+    uint16_t minCode = 0;
+    CHECK(adapter.milliNits(ctl.floor()) == 2293 && adapter.decode(adapter.minFixed(), minCode) && minCode == ctl.floor());
+    CHECK(ctl.userLevel(minCode, "slider", true) && ctl.autoActive() && m.code(0) == minCode && m.code(1) == minCode);
+    CHECK(ctl.ambient(dark, 0, "PianoSensors") && ctl.code() == minCode);
+    ctl.display(false, 1, 0);
+    CHECK(ctl.bothDark());
+    ctl.display(true, 1, 1);
+    CHECK(ctl.ambient(dark, 0, "PianoSensors") && ctl.autoActive() && ctl.code() == minCode);
+    ctl.manualCode(ctl.ceiling(), "slider");
+    CHECK(!ctl.autoActive() && m.code(0) == ctl.ceiling() && m.code(1) == ctl.ceiling());
+    ctl.manualCode(minCode, "slider");
+    CHECK(m.code(0) == minCode && m.code(1) == minCode);
+  }
+}
+
 // 2026-11-22 (AUTO-BRIGHT.md): the owner's hands-on on the installed v13.1y3 (14:44-14:48). Automatic mode at 27 lux (651 permille,
 // code 1333 = 91.7 nits); at 14:47:32 Low Power Mode's eco factor took CoreBrightness from 91.575 to 64.103 nits, which the daemon
 // reported as a move, and automatic mode ended until the next display power-on, so covering the sensor did nothing. Now each reported
@@ -1118,23 +1208,23 @@ static void testUserLevel()
   // the 14:47:32 report (Low Power Mode): automatic mode stays, the panel at the reported level, the trim below the curve
   const uint16_t eco = codeOfNits(64.103);
   CHECK(eco < 1333 && eco > 1100);
-  CHECK(c.userLevel(eco, "piano-brightness-sync"));
+  CHECK(c.userLevel(eco, "piano-brightness-sync", true));
   CHECK(c.autoActive() && c.ambientState().requested() && m.code(0) == eco && m.code(1) == eco);
   CHECK(c.ambientState().trim() == int(eco) - 1333 && m.logged("automatic mode stays"));
   // covering the sensor (a darker room's target): the panel goes darker with the trim kept; uncovered: back to the user's level
   CHECK(c.ambient(450, 3, "PianoSensors") && c.autoActive() && m.code(0) == expected(450) && m.code(0) < eco);
   CHECK(c.ambient(651, 27, "PianoSensors") && m.code(0) == eco);
   // Low Power Mode off: CoreBrightness back at 91.575 nits, reported again: the trim back near zero
-  CHECK(c.userLevel(codeOfNits(91.575), "piano-brightness-sync") && c.autoActive());
+  CHECK(c.userLevel(codeOfNits(91.575), "piano-brightness-sync", true) && c.autoActive());
   CHECK(c.ambientState().trim() >= -2 && c.ambientState().trim() <= 2);
   // the slider to full in the dim room: full now, full in daylight, full again when the room is dim again
-  CHECK(c.userLevel(PA_SDR_MAX_CODE, "piano-brightness-sync") && m.code(0) == PA_SDR_MAX_CODE && c.ambientState().trim() == 1952 - 1333);
+  CHECK(c.userLevel(PA_SDR_MAX_CODE, "piano-brightness-sync", true) && m.code(0) == PA_SDR_MAX_CODE && c.ambientState().trim() == 1952 - 1333);
   CHECK(c.ambient(1000, 11165, "PianoSensors") && m.code(0) == PA_SDR_MAX_CODE);
   CHECK(c.ambient(651, 27, "PianoSensors") && m.code(0) == PA_SDR_MAX_CODE);
   CHECK(c.ambient(200, 1, "PianoSensors") && m.code(0) == expected(200) && m.code(0) < PA_SDR_MAX_CODE);
   // a darker preference: the slider at 20 nits; the display off/on keeps it (the first fresh target gets the trim)
   const uint16_t dim = codeOfNits(20.0);
-  CHECK(c.userLevel(dim, "piano-brightness-sync") && m.code(0) == dim && c.autoActive());
+  CHECK(c.userLevel(dim, "piano-brightness-sync", true) && m.code(0) == dim && c.autoActive());
   const int trim = c.ambientState().trim();
   c.display(false, 1, 0);
   CHECK(!m.lit(0) && c.ambientState().requested() && !c.ambientState().valid());
@@ -1143,18 +1233,18 @@ static void testUserLevel()
   // a level before the session's first target (right after a power-on): shown at once, its trim taken at the next target
   c.display(false, 1, 0);
   c.display(true, 1, 1);
-  CHECK(c.userLevel(900, "piano-brightness-sync") && m.code(0) == 900 && c.ambientState().pendingLevel() == 900);
+  CHECK(c.userLevel(900, "piano-brightness-sync", true) && m.code(0) == 900 && c.ambientState().pendingLevel() == 900);
   CHECK(m.logged("its trim at the next target"));
   CHECK(c.ambient(651, 27, "fresh wake sample") && c.autoActive() && m.code(0) == 900 && c.ambientState().trim() == 900 - 1333);
   CHECK(c.ambientState().pendingLevel() == 0);
   // the user's word: piano-backlight-auto=0 makes a reported level the manual level (the trim kept for later); =1 resumes with it
   CHECK(c.automatic(false, "setProperties") && !c.ambientState().requested());
-  CHECK(!c.userLevel(1500, "piano-brightness-sync") && m.code(0) == 1500 && c.ambientState().trim() == 900 - 1333);
+  CHECK(!c.userLevel(1500, "piano-brightness-sync", true) && m.code(0) == 1500 && c.ambientState().trim() == 900 - 1333);
   CHECK(c.ambient(651, 27, "PianoSensors") && m.code(0) == 1500);                           // manual: targets only recorded
   CHECK(c.automatic(true, "setProperties") && c.ambient(651, 27, "fresh auto sample") && c.autoActive() && m.code(0) == 900);
   // a latched sensor fault: no trim (the level is the manual one)
   c.invalidateAmbient(true);
-  CHECK(!c.userLevel(1200, "piano-brightness-sync") && m.code(0) == 1200 && c.ambientState().trim() == 900 - 1333);
+  CHECK(!c.userLevel(1200, "piano-brightness-sync", true) && m.code(0) == 1200 && c.ambientState().trim() == 900 - 1333);
   CHECK(!m.inBurst);
   checkWhitelist(m, PA_SDR_MIN_CODE);
   // the linear mapping: the trim is a ratio
@@ -1168,11 +1258,11 @@ static void testUserLevel()
   CHECK(lc.survey() && lc.start() && !lc.exponential());
   lc.display(true, 1, 1);
   CHECK(lc.ambient(500, 400, "test light") && l.code(0) == 1024);
-  CHECK(lc.userLevel(512, "piano-brightness-sync") && l.code(0) == 512 && lc.ambientState().trim() == -512 && lc.autoActive());
+  CHECK(lc.userLevel(512, "piano-brightness-sync", true) && l.code(0) == 512 && lc.ambientState().trim() == -512 && lc.autoActive());
   CHECK(lc.ambient(1000, 10000, "test light") && l.code(0) == 1024);                         // half of full scale
   CHECK(lc.ambient(250, 50, "test light") && l.code(0) == 256);
   CHECK(lc.ambient(1000, UINT32_MAX, "test light"));
-  CHECK(lc.userLevel(1001, "slider") && l.code(0) == 1001 && lc.autoActive());
+  CHECK(lc.userLevel(1001, "slider", true) && l.code(0) == 1001 && lc.autoActive());
   lc.display(false, 1, 0);
   lc.step(1, "keys during display sleep");
   CHECK(!lc.ambientState().valid() && lc.ambientState().requested() && !l.lit(0));
@@ -1189,8 +1279,56 @@ static void testUserLevel()
   checkWhitelist(l, 128);
 }
 
-static void setPwm(Model &m, unsigned ic, uint16_t duty)
+// 2026-12-02 (RCA Part B): the boot default must land on the readable band of the live Android scale (75 % = code 1535,
+// ~172 nits; the perceptual-mid 45 % read only ~26 declared nits), and a restored CoreBrightness preference arriving
+// before this session's first valid ALS target and without real ownership (the stream's trim, not the daemon's report)
+// must not overwrite it: it is held as the pending trim, taken at the first target. A daemon-reported move (real
+// ownership) still shows at once, and the manual path is untouched.
+static void testBootDefaultAndRestoreGuard()
 {
+  // The Config's own default (75): a found level above it (the qualified pair's full-scale leftover) is lowered onto the
+  // readable band; a found 1390 below it is kept (the found rule is unchanged). The default itself is the new value.
+  Model m = qualifiedPwmPair();
+  Controller c(m);
+  Config cf;
+  cf.android = cf.autoAllowed = true;
+  CHECK(cf.bootPercent == 75);
+  c.configure(cf);
+  CHECK(c.survey() && c.start());
+  const uint16_t boot = codeForPercent(75, PA_SDR_MIN_CODE);
+  CHECK(boot == 1535 && c.code() == boot && m.code(0) == boot && m.code(1) == boot);
+  CHECK(m.logged("boot level: found code 2047 (100 %), set 1535 (75 %, piano-backlight-level default"));
+  const NativeBrightness adapter(c.floor(), c.ceiling(), true);
+  const uint32_t bootMillinits = adapter.milliNits(boot);
+  CHECK(bootMillinits >= 150000 && bootMillinits <= 200000);   // the readable band (~172 nits)
+
+  Model k = qualifiedPwmPair();
+  k.setFound(0, 1390, true);
+  k.setFound(1, 1390, true);
+  Controller ck(k);
+  ck.configure(cf);
+  CHECK(ck.survey() && ck.start() && ck.code() == 1390);
+  CHECK(adapter.milliNits(1390) >= 90000);   // the U-Boot leftover kept: ~109 nits, readable, not the old ~26
+
+  c.display(true, 1, 1);
+  // The stale low restore (~3.9 nits via the swap, classified a user move) before any ALS target and without the daemon:
+  // held — the boot level stays on the panel, the level is the pending trim, nothing is written.
+  const unsigned transactions = m.trace.size();
+  uint16_t dim = 0;
+  CHECK(adapter.decode(4u << 16, dim) && dim < boot);
+  CHECK(c.userLevel(dim, "brightness-nits", false) && c.ambientState().requested());
+  CHECK(c.code() == boot && m.code(0) == boot && m.code(1) == boot);
+  CHECK(c.ambientState().pendingLevel() == dim);
+  CHECK(m.trace.size() == transactions && m.logged("pending as its trim at the first target"));
+
+  // A daemon-reported move before any target is real ownership: shown at once (the trim retaken at the next target).
+  CHECK(c.userLevel(900, "piano-brightness-sync", true) && m.code(0) == 900 && c.ambientState().pendingLevel() == 900);
+  CHECK(m.logged("its trim at the next target"));
+  CHECK(!m.inBurst);
+  checkWhitelist(m, PA_SDR_MIN_CODE);
+}
+
+static void setPwm(Model &m, unsigned ic, uint16_t duty) {
   m.reg[ic][kRegPwmLsb] = uint8_t(duty);
   m.reg[ic][kRegPwmMsb] = uint8_t(0xf8 | (duty >> 8));   // reserved high bits are outside PWM2DIG
 }
@@ -1528,7 +1666,7 @@ static void testHbm()
     // the user's slider at its top (600 nits): the panel drops to the SDR ceiling, the gate stays open
     c.thermal(28000, true);
     CHECK(c.ambient(1000, 12000, "PianoSensors") && c.hbmOpen() && c.code() == PA_HBM_MAX_CODE);
-    CHECK(c.userLevel(PA_SDR_MAX_CODE, "piano-brightness-sync") && c.hbmOpen() && m.code(0) == PA_SDR_MAX_CODE);
+    CHECK(c.userLevel(PA_SDR_MAX_CODE, "piano-brightness-sync", true) && c.hbmOpen() && m.code(0) == PA_SDR_MAX_CODE);
     CHECK(c.ambient(1000, 20000, "PianoSensors") && c.hbmOpen() && c.code() == PA_SDR_MAX_CODE);   // the trim keeps it
     // a percent level leaves automatic mode and the tier; a manual target does not re-arm it
     c.percent(100, "test");
@@ -1583,6 +1721,35 @@ static void testHbm()
   }
 }
 
+static void testFrameSyncWake()
+{
+  using pianowakeframe::Release;
+  using pianowakeframe::release;
+  Model m;
+  m.setFound(0, 812, true);
+  m.setFound(1, 812, true);
+  Controller c(m);
+  c.configure(config(0));
+  CHECK(c.survey() && c.start());
+  c.display(true, 1, 1);
+  c.sleep(true);
+  CHECK(c.bothDark());
+  CHECK(release(100, 1600, 110, 99) == Release::wait);
+  CHECK(release(100, 1600, 110, 100) == Release::wait);
+  c.manualCode(1024, "new brightness while waiting");
+  CHECK(c.bothDark());
+  CHECK(release(100, 1600, 125, 123) == Release::frame);
+  c.sleep(false);
+  CHECK(m.lit(0) && m.lit(1) && m.code(0) == 1024 && m.code(1) == 1024);
+
+  c.sleep(true);
+  CHECK(release(1800, 3300, 3299, 123) == Release::wait);
+  CHECK(release(1800, 3300, 3300, 0) == Release::timeout);
+  c.display(false, 0, 0);
+  c.sleep(false);
+  CHECK(c.bothDark());
+}
+
 int main()
 {
   testI2c();
@@ -1592,6 +1759,7 @@ int main()
   testDisplayAndSteps();
   testLid();
   testSleep();
+  testResumeObservations();
   testFailures();
   testPairRecovery();
   testStack();
@@ -1601,7 +1769,9 @@ int main()
   testAmbientSnapshots();
   testNativeBrightness();
   testAndroidBrightness();
+  testAutoFloor();
   testUserLevel();
+  testBootDefaultAndRestoreGuard();
   testHbm();
   testPwmContract();
   testPwmRefusal();
@@ -1610,5 +1780,7 @@ int main()
     return 1;
   }
   std::printf("backlight_host: all passed (%u I2C waits)\n", gDelays);
-  return 0;
+  testFrameSyncWake();
+  if (!failures) std::puts("backlight_host: frame gate and fallback passed");
+  return failures ? 1 : 0;
 }

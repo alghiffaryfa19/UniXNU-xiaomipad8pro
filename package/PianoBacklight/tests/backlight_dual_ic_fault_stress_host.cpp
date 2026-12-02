@@ -236,7 +236,7 @@ class Rig {
     const auto choice = streamChoice(intent.classify(fixed, bus.now), owns(), lease.active(bus.now));
     if (choice == StreamChoice::follow) return false;
     const uint16_t code = decode(fixed);
-    if (choice == StreamChoice::automaticTrim) CHECK(ctl.userLevel(code, kSwap));
+    if (choice == StreamChoice::automaticTrim) CHECK(ctl.userLevel(code, kSwap, false));
     else ctl.manualCode(code, kSwap);
     return true;
   }
@@ -250,7 +250,7 @@ class Rig {
       CHECK(!swap(nits) && bus.transactions == transactions);
       // The lease lets piano-brightness-sync report the user's SDR level.
       intent.moved(fixed);
-      CHECK(ctl.userLevel(code, "piano-brightness-sync"));
+      CHECK(ctl.userLevel(code, "piano-brightness-sync", true));
     } else {
       CHECK(swap(nits));
     }

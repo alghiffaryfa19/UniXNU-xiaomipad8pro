@@ -207,13 +207,21 @@ static void advance(PianoMipps *m)
 }
 
 int piano_mipps_eligible(int enabled, const PianoMippsKeys *keys, int real_type, const uint32_t *pdo_max_mv, unsigned pdos,
-                         int hv_off, int cp_off, int attempted_this_attach)
+                         int hv_off, int cp_off, int attempted_this_attach, int live_pd)
 {
-    if (!enabled || !keys || !keys->count || !hv_off || !cp_off || attempted_this_attach) return 0;
+    if (!enabled || !keys || !keys->count || !hv_off || !cp_off || attempted_this_attach || !live_pd) return 0;
     if (real_type != 10 && real_type != 11 && real_type != 12) return 0;
     for (unsigned i = 0; pdo_max_mv && i < pdos; i++)
         if (pdo_max_mv[i] > 5000) return 1;
     return 0;
+}
+
+int piano_mipps_rearm(unsigned attempts_this_attach, uint64_t now_ms, uint64_t last_result_ms)
+{
+    if (attempts_this_attach >= PIANO_MIPPS_MAX_TRIES_PER_ATTACH) return 0;
+    uint64_t backoff = (uint64_t)attempts_this_attach * 2000;
+    if (backoff > 30000) backoff = 30000;
+    return !last_result_ms || now_ms >= last_result_ms + backoff;
 }
 
 int piano_mipps_start(PianoMipps *m, const PianoMippsKeys *keys, uint32_t key_index, const uint8_t challenge[16], uint64_t now_ms)

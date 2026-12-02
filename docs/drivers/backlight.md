@@ -169,7 +169,7 @@ Steps: linear mapping: full scale divided by 2^(k/3) (three steps per doubling, 
 | Argument | Default | Meaning |
 |---|---|---|
 | `piano-backlight` | 0 | 1: survey (pins, both ICs read, the found level), writes nothing; 2: control (NativeGopDisplay calls out too) |
-| `piano-backlight-level=P` | 45 at level 2 | boot brightness, P % of the 11-bit range: given, it is set whatever was found; by default a found level above 45 % is lowered and a lower one kept; 0: as found |
+| `piano-backlight-level=P` | 75 at level 2 | boot brightness, P % of the 11-bit range: given, it is set whatever was found; by default a found level above 75 % is lowered and a lower one kept; 0: as found. 75 (code 1540) is ~172 nits on the Android reference, the readable boot band — the old perceptual-mid default (45) read only ~26 declared nits on the live scale |
 | `piano-backlight-min=CODE` | 128 | floor of every step and level while lit (32..1024); dark is BL_EN, never code 0 |
 | `piano-backlight-lid=1` | 0 | cover closed (PianoKeyboard's hall, `piano-keyboard>=1`) → backlight off; open → on (if the display is on). Until the hall polarity is verified (`keyboard.md` §10.3) |
 | `piano-backlight-keys=1` | 0 | read by the producers: brightness usages and Right Ctrl + 1/2 step the backlight |
