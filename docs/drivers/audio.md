@@ -182,9 +182,9 @@ is selectable. The Mic receives the mono mix (or, with mic-dual1, the DEC0/DEC1 
 | `piano-audio-mic-gain=G` | 124 | level 10: the VA decimators' gain, Ubuntu's UCM control (0..124, 84 = 0 dB, 124 = +40 dB) |
 | `piano-audio-mic-gain-rt=1` | 0 | level 10, mic-gain1 (section 16): this exact token registers `machdep.piano_audio_mic_gain` (root writes G = 1..124 for the NEXT Mic start; 0 back to `piano-audio-mic-gain`) and `machdep.piano_audio_mic_gain_state` (`boot B request R applied A (+D dB) starts N`). A running capture keeps its gain. Without the token neither oid exists |
 | `piano-audio-mic-late-recovery=1` | 0 | level 10, mic-late1 (section 16): three late Mic periods (READ_DONE over 250 ms) latch the Mic OFF for the boot however far apart they are; with this exact token, 60 s of on-time READ_DONEs inside one capture run expire the counted stops (`live: mic: cleared N late stops after 60000 ms of clean capture`). Three inside one minute still latch it OFF |
-| `piano-audio-mic-route=-1\|0\|2\|4\|6` | -1 | level 10: DEC0 DMIC and mono source. -1 selects legacy DMIC0/DMIC2 mean. 4 selects the main/top mic. |
+| `piano-audio-mic-route=-1\|0\|2\|4\|6` | 0 | level 10: DEC0 DMIC and mono source. mic-array1 (2026-12-02): 0 is the default — the Ubuntu/stock endfire pair DMIC0 (side-top) + the fixed DEC1 DMIC2 (side-bottom). -1 selects the legacy DMIC0/DMIC2 mean, 4 the main/top mic (the pre-mic-array1 default: the explicit rollback spelling, identical behavior), 2 and 6 the other DMIC pairs. |
 | `piano-audio-mic-route-diag=0\|1` | 0 | Allow a root operator to arm one bounded stereo window before the mono selection. |
-| `machdep.piano_audio_mic_dual=0\|1` (root sysctl, no boot arg) | 0 | level 10, mic-dual1 (registered only when the Mic runs): 1 = the Mic FIFO carries VA DEC0 (DMIC0, side-top) and DEC1 (DMIC2, side-bottom) as two channels — the Ubuntu UCM "Mic" pair, same decimators, clocks, pins, gain and 150 Hz HPF as the mono path — and the Mic device publishes a 2-channel input stream at its next HAL reconnect (coreaudiod restart); 0 = the mono mix in both channels, today exactly. Content-only: the tap ("Mic (noise reduced)") keeps the mono mean, the pre-mix window and every route/level/mute contract are unchanged, one `inpt` level/mute covers both channels. The flip takes effect from the next capture period; `piano-audio-probe snapshot input` must show `channels=2` after the reconnect |
+| `piano-audio-mic-dual=0\|1` (boot arg; `machdep.piano_audio_mic_dual` root sysctl at run time) | 1 | level 10, mic-dual1 + mic-array1 (registered only when the Mic runs): 1 = the Mic FIFO carries VA DEC0 (DMIC0, side-top) and DEC1 (DMIC2, side-bottom) as two channels — the Ubuntu UCM "Mic" pair, same decimators, clocks, pins, gain and 150 Hz HPF as the mono path — and the Mic device publishes a 2-channel input stream at its next HAL reconnect (coreaudiod restart); 0 = the mono mix in both channels (the explicit rollback: the pre-mic-array1 boot exactly). Content-only: the tap ("Mic (noise reduced)") carries the interleaved pair for the plug-in's two-mic spatial suppressor (mono mode: the mono mix, the single-channel path), the pre-mix window and every route/level/mute contract are unchanged, one `inpt` level/mute covers both channels. The flip takes effect from the next capture period; `piano-audio-probe snapshot input` must show `channels=2` after the reconnect |
 | `piano-audio-smmu=0` | 1 | skip the SMMU stream scan (global page only); level 6 then leaves the SMMU alone (stream 0x1001 must bypass already) |
 | `piano-audio-ports=N` | 0 | the GPR source ports (§10.10, `AudioDspLink.h`): 0 Ubuntu's (APM 1, PRM 2, data 0x10000000), 1 sheng's (APM and data 0x2001, PRM 2), 2 SunUEFI's (APM 3, PRM 7, data 0x10000000) |
 | `piano-audio-ports-try=1` | 0 | level 2's readiness query walks the other sets, each once, while nobody answers (10 unanswered queries a set); an answer of any kind keeps the set; every query is logged with its port |
@@ -804,14 +804,50 @@ coreaudiod) and witnessed by `piano-audio-probe snapshot input` (`channels=2`,
 `bytes_per_frame=4`) and the device's `piano-audio-input-channels` registry
 property. One `inpt` level/mute still covers every channel (the controls map
 channel 1 and 2; the delivery gain/mute multiplies both), mute stays exact zero
-on both. The tap behind "Mic (noise reduced)" keeps the mono mean (DEC0+DEC1)/2,
-the pre-mix window keeps raw DEC0/DEC1, and VPIO/RNNoise consumers are unchanged.
+on both. The tap behind "Mic (noise reduced)" carries the interleaved pair
+(DEC0, DEC1) when mic-dual1 is on — the plug-in's two-mic spatial suppressor
+runs on it (below) — and the mono mix when it is off; the pre-mix window keeps
+raw DEC0/DEC1, and VPIO consumers are unchanged.
 Host: live_host's dual scenario (mid-run flip through the real worker, per-channel
 decimator values on their own channels, no plan restart) and the direct
 two-channel delivery/level/mute/chunking checks; `va_host` already pins the pair
 itself (DEC0 mux per route, DEC1 <- DMIC2, 150 Hz HPF, gain register 124 = +40 dB,
 DIV4). A tablet check records 10 s from both mics with the speakers muted and
 compares the channels' levels (the study's `20261130-gap-audio-mic/ANALYSIS.md`).
+
+### mic-array1: the endfire pair by default, two-mic noise suppression (2026-12-02)
+
+The REA audit (`MIC-ARRAY-UBUNTU-ANDROID-REA.md`) found both references capturing the
+2-mic endfire pair by default — Ubuntu's UCM (`DEC0 <- DMIC0 + DEC1 <- DMIC2`, 2ch 48 kHz)
+and the stock ODM mixer (`handset-dmic-endfire`) — while this driver captured one DMIC
+(route 4) delivered mono, and "Mic (noise reduced)" suppressed that one channel with
+RNNoise alone. Three changes, no hardware-path delta:
+
+- the boot defaults: `piano-audio-mic-route` absent now means 0 (the endfire pair;
+  `piano-audio-mic-route=4` is the unchanged rollback spelling) and the mic-dual1
+  stereo delivery is on from the shared state's init (`piano-audio-mic-dual=0` or the
+  bare token is the rollback to the mono mix). The Mic publishes 2 channels at its next
+  HAL reconnect, as mic-dual1 already did.
+- the tap ABI (AudioTap.h version 2): the ring holds one or two interleaved samples per
+  frame; the header names the layout (`channels`), the writer publishes it before each
+  period's count, and a reader re-anchors when it changes (mic-dual1 flipped live).
+  Mono taps read exactly as before.
+- "Mic (noise reduced)" runs a two-mic spatial stage on the pair: per 10 ms block it
+  finds the endfire alignment (the lag in +-32 frames maximizing the channels'
+  correlation), takes the Wiener gain of the coherent hypothesis (aligned sum: speech
+  on the array axis) against the residual one (aligned difference: diffuse noise), and
+  applies it to RNNoise's output of the stronger channel — coherent speech passes at
+  ~unity (fast release), diffuse noise takes up to 12 dB beyond RNNoise (slow attack,
+  floored). A dead mic (smoothed energy far below the other's, hysteresis) falls back
+  to single-channel RNNoise on the live one at unity; the mono tap bypasses the stage
+  entirely, bit for bit today's path. The device stays 1-channel mono: no format,
+  latency or allocation change (the stage is one bounded pass per block).
+
+Host: micns_host's stereo suite (coherent speech preserved against the mono path,
+diffuse noise suppressed strictly more, each mic silent alone, the layout flip
+re-anchoring) and live_host's tap scenario against the stereo writer. Tablet: the
+mic-dual1 gates (`channels=2` at the probe, the continuity gates) plus one
+`mic_route_diag` window at route 0 showing DMIC0 populated.
 
 ### Capture V2 completion layout
 

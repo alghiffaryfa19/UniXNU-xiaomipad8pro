@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors (the AudioServerPlugIn skeleton: UniXNU-sheng hal/ShengAudioPlugIn.c) and Leo Zhang.
 // "Mic (noise reduced)": a Core Audio AudioServerPlugIn with one input device that runs RNNoise (third_party/rnnoise, BSD-3-Clause)
-// on the tablet's raw microphone (private/host-checks MIC-NS.md section 8). Any recording app can pick it as its input (QuickTime,
+// on the tablet's raw microphone (the private evidence notes MIC-NS.md section 8). Any recording app can pick it as its input (QuickTime,
 // Voice Memos through the default input, FaceTime-style VPIO apps on top of it); PianoAudio's own "Mic" stays raw and the default.
 // Objects: the plug-in (1), the device (2), its mono input stream (3); no controls (the Mic's own mute and level apply, see below).
 //   frames   PianoAudio's microphone tap (package/PianoAudio/AudioTap.h): the service "piano-mic-tap", opened at the first StartIO
 //            and closed at the last StopIO (an open tap holds the kernel's capture plan up, so the microphone runs only while
-//            someone records from this device), mapped read-only; MicNsCore.c takes its frames through RNNoise in 10 ms blocks
-//            into a FIFO held near a fixed fill (single raw frames slip against the DSP's clock), and applies the Mic's own mute
-//            and digital level.
+//            someone records from this device), mapped read-only; MicNsCore.c takes its frames — the mono mix, or the
+//            mic-dual1 endfire pair DEC0 (DMIC0) + DEC1 (DMIC2) interleaved — through RNNoise plus the two-mic spatial
+//            suppressor in 10 ms blocks into a FIFO held near a fixed fill (single raw frames slip against the DSP's clock),
+//            and applies the Mic's own mute and digital level. The device stays 1-channel mono: the pair's spatial gain
+//            sharpens the suppression, the output is the selected mic denoised.
 //   clock    the host clock at a nominal 48 kHz, as PianoAudio's Mic and Speaker run (so VPIO's aggregate of this device and the
 //            Speaker sees one rate); time stamps every kZeroPeriod frames from the first StartIO.
 //   IO       ReadInput is served from an output ring indexed by sample time: the frames past what was produced come from the core,
@@ -114,11 +116,11 @@ static void report(const char *event) {
     const double io_us = s->reads ? ticksToUs(s->read_ticks) / (double)s->reads : 0;
     const double nr = s->out_squares > 0 && s->in_squares > 0 ? 10.0 * __builtin_log10(s->in_squares / s->out_squares) : 0;
     os_log_error(gLog, "PianoMicNS: %{public}s: reads %llu delivered %llu startup %llu missing %llu muted %llu blocks %llu drops %llu "
-                 "repeats %llu anchors %llu runs %llu lapped %llu excess %llu fill %u first-sound %llu rnnoise-us %.1f max %.1f "
-                 "cpu %.2f%% read-us %.1f max %.1f vad %.3f in-over-out-db %.1f cycles %llu", event,
-                 s->reads, s->delivered, s->startup, s->missing, s->muted, s->blocks, s->drops, s->repeats, s->anchors, s->runs, s->lapped,
-                 s->excess, gTap ? micns_fill(&gCore) : 0, s->first_sound, us, ticksToUs(s->proc_max_ticks), cpu, io_us,
-                 ticksToUs(s->read_max_ticks), s->blocks ? s->vad_sum / (double)s->blocks : 0, nr, gIoCycles);
+                 "repeats %llu anchors %llu runs %llu changes %llu lapped %llu excess %llu fill %u first-sound %llu rnnoise-us %.1f max %.1f "
+                 "cpu %.2f%% read-us %.1f max %.1f vad %.3f in-over-out-db %.1f spatial %llu solo %llu lag %u cycles %llu", event,
+                 s->reads, s->delivered, s->startup, s->missing, s->muted, s->blocks, s->drops, s->repeats, s->anchors, s->runs, s->changes,
+                 s->lapped, s->excess, gTap ? micns_fill(&gCore) : 0, s->first_sound, us, ticksToUs(s->proc_max_ticks), cpu, io_us,
+                 ticksToUs(s->read_max_ticks), s->blocks ? s->vad_sum / (double)s->blocks : 0, nr, s->spatial, s->solo, s->lag, gIoCycles);
 }
 
 // ---- IUnknown --------------------------------------------------------------------------------------------------------------------

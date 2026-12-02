@@ -69,6 +69,7 @@ static int injection(uint64_t deadline)
 static Result run(unsigned batch, unsigned burst, unsigned delay, enum DelaySite site)
 {
     audio_live_shared_init(&sh, out, in, AUDIO_Q15_ONE);
+    audio_live_mic_dual_select(&sh, 0);   /* the mono mix (the rollback contract this suite pins) */
     const uint32_t origin = UINT32_MAX - 1023u;
     sh.in.head = sh.in.tail = origin;
     audio_live_running(&sh, 0, 1);
@@ -158,6 +159,7 @@ static void four_slot_refill(void)
     for (unsigned mode = 0; mode < 2; ++mode) {
         memset(&live, 0, sizeof live);
         audio_live_shared_init(&sh, out, in, AUDIO_Q15_ONE);
+        audio_live_mic_dual_select(&sh, 0);   /* the mono mix (the rollback contract this suite pins) */
         sh.output_frames = piano_audio_timing_profile(mode)->periodFrames;
         live.sh = &sh;
         /* This is the post-unmute prime_left selection in production. */

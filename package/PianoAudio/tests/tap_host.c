@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Leo Zhang.
 // Host tests of the microphone tap's ABI (AudioTap.h), shared by the kext (writer) and the "Mic (noise reduced)" plug-in (reader):
 // the header's offsets, the ring's wrap, a reader that keeps up, a reader that was lapped (refused), a reader whose copy the writer
-// overtook while it copied (refused by the second load), and the writer's metadata.
+// overtook while it copied (refused by the second load), the writer's metadata, and — version 2 (mic-array1) — the stereo layout:
+// the interleaved pair writer, its ring wrap and the layout switch a reader re-anchors on.
 //   cc -std=c11 -Wall -Wextra -Werror tap_host.c && ./a.out
 #include <stddef.h>
 #include <stdio.h>
@@ -19,14 +20,16 @@ int main(void)
 {
     CHECK(offsetof(PianoTapHeader, written) == 16 && offsetof(PianoTapHeader, run) == 24 && offsetof(PianoTapHeader, gain_q15) == 28);
     CHECK(offsetof(PianoTapHeader, muted) == 32 && offsetof(PianoTapHeader, clients) == 40 && offsetof(PianoTapHeader, periods) == 52);
-    CHECK(PIANO_TAP_BYTES == 64u + 32768u && (PIANO_TAP_FRAMES & PIANO_TAP_MASK) == 0);
+    CHECK(offsetof(PianoTapHeader, channels) == 56);
+    CHECK(PIANO_TAP_BYTES == 64u + 2u * 32768u && (PIANO_TAP_FRAMES & PIANO_TAP_MASK) == 0 && PIANO_TAP_SAMPLE_MASK == 2u * PIANO_TAP_MASK + 1u);
     PianoTapHeader *h = (PianoTapHeader *)(void *)mem;
     memset(mem, 0xa5, sizeof mem);
     audio_tap_init(h);
-    CHECK(h->magic == PIANO_TAP_MAGIC && h->version == 1 && h->frames == 16384 && h->rate == 48000 && h->gain_q15 == 32767);
+    CHECK(h->magic == PIANO_TAP_MAGIC && h->version == 2 && h->frames == 16384 && h->rate == 48000 && h->gain_q15 == 32767);
     CHECK(audio_tap_written(h) == 0 && !h->run && !h->muted && audio_tap_ring(h)[PIANO_TAP_FRAMES - 1] == 0);
+    CHECK(audio_tap_channels(h) == 0u);   // the init leaves it unset; a reader treats anything but 2 as mono
     // a reader keeping up across three wraps: every frame once, in order
-    int16_t period[480], got[2048];
+    int16_t period[480], pair[960], got[4096];
     uint64_t rd = 0, value = 0;
     uint32_t mismatches = 0;
     for (int p = 0; p < 3 * 16384 / 480 + 5; ++p) {
@@ -43,6 +46,7 @@ int main(void)
     CHECK(mismatches == 0 && rd > 3u * PIANO_TAP_FRAMES);
     CHECK(h->periods == 3 * 16384 / 480 + 5 && h->gain_q15 == 16000 && h->write_ms == (3 * 16384 / 480 + 4) * 10u);
     CHECK(h->muted == (uint32_t)((3 * 16384 / 480 + 4) & 1));
+    CHECK(audio_tap_channels(h) == 1u);
     // a reader that fell more than a ring behind: its oldest frames are gone
     const uint64_t behind = audio_tap_written(h) - PIANO_TAP_FRAMES - 1;
     CHECK(!audio_tap_read(h, behind, got, 16));
@@ -53,6 +57,36 @@ int main(void)
     CHECK(audio_tap_read(h, from, got, 100));
     for (int p = 0; p < (int)(PIANO_TAP_FRAMES / 480) + 1; ++p) audio_tap_write(h, period, 480, 32767, 0, 0);
     CHECK(!audio_tap_read(h, from, got, 100));
+    // ---- mic-array1: the stereo layout (the endfire pair interleaved), across wraps and back
+    CHECK(audio_tap_written(h) > PIANO_TAP_FRAMES);   // a wrapped cursor: the stereo indexing must hold across it
+    uint64_t srd = audio_tap_written(h), svalue = 0;
+    mismatches = 0;
+    for (int p = 0; p < 2 * 16384 / 480 + 3; ++p) {
+        for (int i = 0; i < 480; ++i) {
+            pair[2 * i] = (int16_t)((svalue & 0x3fff) + 1);
+            pair[2 * i + 1] = (int16_t)(-(int16_t)((svalue & 0x3fff) + 1));
+            ++svalue;
+        }
+        audio_tap_write2(h, pair, 480, 16000, 0, (uint32_t)p * 10);
+        if (p % 3 == 2) {
+            const uint64_t wr = audio_tap_written(h);
+            const uint32_t n = (uint32_t)(wr - srd);
+            CHECK(n <= 2048 && audio_tap_read(h, srd, got, n));
+            CHECK(audio_tap_channels(h) == 2u);
+            uint64_t v = svalue - n;
+            for (uint32_t i = 0; i < n; ++i, ++v) {
+                const int16_t s = (int16_t)((v & 0x3fff) + 1);
+                mismatches += got[2 * i] != s || got[2 * i + 1] != (int16_t)-s;
+            }
+            srd = wr;
+        }
+    }
+    CHECK(mismatches == 0 && srd > 2u * PIANO_TAP_FRAMES);
+    // the layout flips back: the reader must re-anchor (its old cursor's indexing is void)
+    audio_tap_write(h, period, 480, 32767, 0, 0);
+    CHECK(audio_tap_channels(h) == 1u);
+    CHECK(audio_tap_read(h, audio_tap_written(h) - 480, got, 480));
+    CHECK(!memcmp(got, period, sizeof period));
     printf("PASS tap: %u checks\n", checks);
     return 0;
 }

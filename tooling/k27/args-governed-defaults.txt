@@ -50,7 +50,8 @@ piano-audio-spk|A|3|package/PianoAudio/PianoAudio.cpp:121|l\.spk = bootArg\("pia
 piano-audio-miplay|A|1|package/PianoAudio/PianoAudio.cpp:124|l\.miplay = bootArg\("piano-audio-miplay", (1)\)
 piano-audio-mic-late-recovery|A|1|package/PianoAudio/PianoAudio.cpp:130|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-late-recovery", (true)\)|l\.micLateRecovery = piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-late-recovery", (true)\)
 piano-audio-mic-gain-rt|A|1|package/PianoAudio/PianoAudio.cpp:131|l\.micGainRt = piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-gain-rt", (true)\)
-piano-audio-mic-route|A|4|package/PianoAudio/PianoAudio.cpp:133|l\.micRoute = (4);
+piano-audio-mic-route|A|0|package/PianoAudio/PianoAudio.cpp:133|l\.micRoute = (0);|mic-array1 (owner 2026-12-02): the Ubuntu/stock endfire pair DMIC0+DMIC2 is the default capture; the old main-mic route stays available as piano-audio-mic-route=4 (the explicit rollback spelling, identical behavior)
+piano-audio-mic-dual|A|1|package/PianoAudio/PianoAudio.cpp:134|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-dual", (true)\)|mic-array1: the DEC0 (DMIC0) + DEC1 (DMIC2) stereo capture default-on (the governed default lives in AudioLive.c audio_live_shared_init; =0/bare token off rolls back to the mono mix)
 piano-bt-delay|A|60|package/PianoBluetooth/PianoBluetooth.cpp:132|gArgs\.level >= 2 && bootArg\("piano-wifi", 0\) >= 1 \? (60) : 0
 piano-camera-pattern|A|0|package/PianoCamera/PianoCamera.cpp:240|gArgs\.pattern = bootArg\("piano-camera-pattern", (0)\)
 piano-camera-pix|A|1|package/PianoCamera/PianoCamera.cpp:250|gArgs\.pix = bootArg\("piano-camera-pix", (1)\)

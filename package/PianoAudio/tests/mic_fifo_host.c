@@ -56,6 +56,7 @@ static void capacity_boundary(void)
 {
     memset(&live,0,sizeof live);
     audio_live_shared_init(&shared,output,input,AUDIO_Q15_ONE);
+    audio_live_mic_dual_select(&shared, 0);   /* the mono mix (the rollback contract this suite pins) */
     live.sh=&shared;live.ops.dma=dma;
     ArAnswer a={0};a.data_bytes=480*4;
     /* Above the old mean-relative cutoff, but the actual return fits. */
@@ -72,6 +73,7 @@ static void replay(unsigned batch, unsigned phase, int ppm)
 {
     memset(&live,0,sizeof live);
     audio_live_shared_init(&shared,output,input,AUDIO_Q15_ONE);
+    audio_live_mic_dual_select(&shared, 0);   /* the mono mix (the rollback contract this suite pins) */
     audio_live_running(&shared,0,1);
     shared.capturing=1;
     live.sh=&shared;live.ops.dma=dma;

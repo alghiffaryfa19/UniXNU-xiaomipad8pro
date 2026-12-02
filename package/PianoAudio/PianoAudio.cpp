@@ -129,7 +129,8 @@ void readArgs()
   l.micLateRecovery = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-late-recovery", true);   // mic-late1 (governed default on; =0/bare token off)
   l.micGainRt = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-gain-rt", true);   // mic-gain1 (governed default on: sysctl; =0/bare token off)
   l.tap = bootArg("piano-audio-tap", 1) ? 1 : 0;   // level 10: the microphone tap of "Mic (noise reduced)" (AudioTap.h); 0 none
-  l.micRoute = 4;   // governed default: absent = 4, the DMIC-pair route (AudioVa.h); an explicit valid spelling wins, an invalid one falls back to legacy
+  l.micRoute = 0;   // governed default (mic-array1, 2026-12-02): absent = 0, the Ubuntu/stock endfire pair DMIC0 + DMIC2 (AudioVa.h); an explicit valid spelling wins, an invalid one falls back to legacy (4 was the old default)
+  l.micDual = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-dual", true);   // mic-array1 (governed default on: the DEC0/DEC1 pair; =0/bare token off)
   l.micRouteDiag = 0;
   char routeArg[32], diagArg[32];
   if (PE_parse_boot_arg_str("piano-audio-mic-route", routeArg, sizeof routeArg) && !audio_mic_route_parse(routeArg, &l.micRoute)) {
@@ -364,7 +365,7 @@ bool PianoAudio::start(IOService *provider)
          gArgs.level >= 7 ? (gArgs.levels.tone == 1 ? ", 7 the TONE WALK (piano-audio-tone=1: attended)" : ", 7 not without piano-audio-tone=1") : "");
   if (gArgs.level >= 8)
     note("levels 8-%u: the Speaker%s on the DSP for the rest of the boot (SOUND from the speakers once levels 4-6 passed); %s", gArgs.levels.level,
-         gArgs.level >= 10 ? " and the Mic" : "", piano_audio_live_prepare(gArgs.volume) ? "no memory for the dsp transport: the devices stay silent" : "the dsp transport");
+         gArgs.level >= 10 ? " and the Mic" : "", piano_audio_live_prepare(gArgs.volume, gArgs.levels.micDual) ? "no memory for the dsp transport: the devices stay silent" : "the dsp transport");
   setProperty("piano-audio", gArgs.level, 32);
   gService = this;
   if (gArgs.sleep == 1 && gArgs.level >= 8) {

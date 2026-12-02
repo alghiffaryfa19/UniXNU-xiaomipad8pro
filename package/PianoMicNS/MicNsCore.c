@@ -11,6 +11,8 @@ _Static_assert((MICNS_FIFO & FIFO_MASK) == 0, "the FIFO is a power of two");
 _Static_assert(MICNS_MAX_READ + MICNS_RESERVE + MICNS_EXCESS + 2u * MICNS_BLOCK <= MICNS_FIFO, "the FIFO holds the largest target");
 
 static uint32_t fifo_fill(const MicNs *m) {return (uint32_t)(m->head - m->tail);}
+/* The tap's layout, normalized (an unset field reads as the mono mix). */
+static uint32_t tap_layout(const PianoTapHeader *tap) {return audio_tap_channels(tap) == 2u ? 2u : 1u;}
 static uint64_t now(const MicNs *m) {return m->ticks ? m->ticks() : 0;}
 
 static void prime_state(DenoiseState *st)
@@ -48,7 +50,12 @@ int micns_start(MicNs *m, const PianoTapHeader *tap)
     m->block_fill = 0;
     m->avg = m->setpoint = 0;
     m->samples = 0;
-    m->last = 0;
+    m->last = m->last1 = 0;
+    m->channels = tap ? tap_layout(tap) : 1u;
+    m->pick = 0;
+    m->e0 = m->e1 = 0.0f;
+    m->gain = 1.0f;
+    m->lag = 0;
     memset(&m->s, 0, sizeof m->s);
     return m->bypass || m->st ? 0 : -1;
 }
@@ -81,22 +88,84 @@ static void anchor(MicNs *m, uint64_t written)
     }
     m->cursor = written;
     m->run = __atomic_load_n(&m->tap->run, __ATOMIC_ACQUIRE);
+    m->channels = tap_layout(m->tap);
     m->anchored = 1;
     m->primed = 0;
     m->head = m->tail = 0;
     m->block_fill = 0;
-    m->last = 0;
+    m->last = m->last1 = 0;
+    m->pick = 0;
+    m->e0 = m->e1 = 0.0f;
+    m->gain = 1.0f;
+    m->lag = 0;
     m->avg = m->setpoint = 0;
     m->samples = 0;
     m->s.anchors++;
 }
 
+/* The two-mic spatial stage, one block: returns the gain for this block's RNNoise output (the source channel is m->block when
+ * pick != 2, else m->block1) and keeps the smoothed energies, the dead-mic fallback (pick) and the alignment current for the next
+ * one. Bounded: one correlation pass over the block's interior per searched lag, no allocation. The mono tap never gets here. */
+static float spatial_gain(MicNs *m)
+{
+    const float *x0 = m->block, *x1 = m->block1;
+    const uint32_t n = MICNS_BLOCK, lags = MICNS_SPATIAL_LAGS, i0 = lags, interior = n - 2u * lags;
+    double s0 = 0, s1 = 0;
+    for (uint32_t i = 0; i < n; ++i) {s0 += (double)x0[i] * x0[i]; s1 += (double)x1[i] * x1[i];}
+    m->e0 += ((float)(s0 / n) - m->e0) * (1.0f / 8.0f);
+    m->e1 += ((float)(s1 / n) - m->e1) * (1.0f / 8.0f);
+    /* one mic dead: its smoothed energy far below the other's (with hysteresis on the way back). RNNoise keeps the live one at
+     * unity gain — the single-channel suppressor, exactly. */
+    if (m->pick == 0) {
+        if (m->e1 < m->e0 * (1.0f / 100.0f)) m->pick = 1;
+        else if (m->e0 < m->e1 * (1.0f / 100.0f)) m->pick = 2;
+    } else if (m->pick == 1 && m->e1 > m->e0 * (1.0f / 20.0f)) m->pick = 0;
+    else if (m->pick == 2 && m->e0 > m->e1 * (1.0f / 20.0f)) m->pick = 0;
+    if (m->pick != 0) {   /* the fallback: unity, the spatial counters rest */
+        m->gain += (1.0f - m->gain) * 0.5f;
+        m->s.solo++;
+        return m->gain;
+    }
+    /* the endfire alignment: the lag +-lags maximizing the pair's correlation over the block's interior (an all-zero
+     * correlation keeps the previous lag; the gain's own smoothing absorbs the rest) */
+    double best = 0;
+    int32_t chosen = m->lag;
+    for (int32_t d = -(int32_t)lags; d <= (int32_t)lags; ++d) {
+        double c = 0;
+        for (uint32_t i = i0; i < i0 + interior; ++i) c += (double)x0[i] * x1[i - d];
+        if (fabs(c) > fabs(best)) {best = c; chosen = d;}
+    }
+    m->lag = chosen;
+    m->s.lag = (uint32_t)(chosen + (int32_t)lags);
+    /* the coherent hypothesis (the pair aligned sums: speech on the array axis) against the residual one (the aligned difference:
+     * diffuse noise stays, coherent cancels): the Wiener gain 1 - Pn/Pt */
+    double pt = 0, pn = 0;
+    for (uint32_t i = i0; i < i0 + interior; ++i) {
+        const double a = (double)x0[i] + (double)x1[i - chosen], b = (double)x0[i] - (double)x1[i - chosen];
+        pt += a * a;
+        pn += b * b;
+    }
+    pt /= 4.0 * interior;
+    pn /= 4.0 * interior;
+    double raw = pt > 1.0 ? 1.0 - pn / pt : 1.0;   /* below the silence epsilon the gain stays at unity */
+    if (raw < 0.0) raw = 0.0;
+    if (raw > 1.0) raw = 1.0;
+    /* fast release (speech returns at once), slow attack (suppression builds over about 100 ms): no pumping on speech onsets */
+    const float target = raw < MICNS_SPATIAL_FLOOR ? MICNS_SPATIAL_FLOOR : (float)raw;
+    m->gain += (target - m->gain) * (target > m->gain ? 0.5f : 0.125f);
+    m->s.spatial++;
+    return m->gain;
+}
+
 static void process_block(MicNs *m)
 {
     float out[MICNS_BLOCK];
+    const float *src = m->pick == 2 ? m->block1 : m->block;
+    const int stereo = m->channels == 2u && m->st != 0;   /* the spatial stage needs both channels and the denoiser */
+    const float gain = stereo ? spatial_gain(m) : 1.0f;
     const uint64_t t0 = now(m);
-    if (m->st) m->s.vad_sum += rnnoise_process_frame(m->st, out, m->block);
-    else memcpy(out, m->block, sizeof out);
+    if (m->st) m->s.vad_sum += rnnoise_process_frame(m->st, out, src);
+    else memcpy(out, src, sizeof out);
     if (m->ticks) {
         const uint64_t d = now(m) - t0;
         m->s.proc_ticks += d;
@@ -106,7 +175,8 @@ static void process_block(MicNs *m)
     if (fifo_fill(m) + MICNS_BLOCK > MICNS_FIFO) {m->tail += MICNS_BLOCK; m->s.excess++;}   /* never: the target fits; kept safe */
     for (uint32_t i = 0; i < MICNS_BLOCK; ++i) {
         if (!isfinite(out[i])) out[i] = 0.0f;
-        in2 += (double)m->block[i] * m->block[i];
+        out[i] *= gain;
+        in2 += (double)src[i] * src[i];
         out2 += (double)out[i] * out[i];
         float v = out[i] * (1.0f / 32768.0f);
         m->fifo[(uint32_t)(m->head + i) & FIFO_MASK] = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
@@ -118,10 +188,13 @@ static void process_block(MicNs *m)
     m->s.blocks++;
 }
 
-static void push(MicNs *m, int16_t v)
+static void push(MicNs *m, int16_t a, int16_t b)
 {
-    m->block[m->block_fill++] = (float)v;
-    m->last = v;
+    m->block[m->block_fill] = (float)a;
+    m->block1[m->block_fill] = (float)b;
+    m->block_fill++;
+    m->last = a;
+    m->last1 = b;
     if (m->block_fill == MICNS_BLOCK) process_block(m);
 }
 
@@ -129,14 +202,16 @@ static void push(MicNs *m, int16_t v)
 static int pull(MicNs *m)
 {
     int16_t chunk[1024];
+    const int stereo = m->channels == 2u;
     uint64_t pending = audio_tap_written(m->tap) - m->cursor;
     while (pending) {
-        const uint32_t capacity = sizeof chunk / sizeof chunk[0];
+        const uint32_t capacity = sizeof chunk / sizeof chunk[0] / (stereo ? 2u : 1u);
         const uint32_t n = pending > capacity ? capacity : (uint32_t)pending;
         if (!audio_tap_read(m->tap, m->cursor, chunk, n)) {m->s.lapped++; anchor(m, audio_tap_written(m->tap)); return -1;}
         m->cursor += n;
         pending -= n;
-        for (uint32_t i = 0; i < n; ++i) push(m, chunk[i]);
+        if (stereo) for (uint32_t i = 0; i < n; ++i) push(m, chunk[2 * i], chunk[2 * i + 1]);
+        else for (uint32_t i = 0; i < n; ++i) push(m, chunk[i], chunk[i]);
     }
     return 0;
 }
@@ -160,6 +235,7 @@ uint32_t micns_read(MicNs *m, float *out, uint32_t n)
     const uint32_t run = __atomic_load_n(&m->tap->run, __ATOMIC_ACQUIRE);
     if (!m->anchored) anchor(m, w);
     else if (run != m->run) {m->s.runs++; anchor(m, w);}
+    else if (tap_layout(m->tap) != m->channels) {m->s.changes++; anchor(m, w);}   /* mono mix <-> the pair: re-index */
     else if (w - m->cursor > PIANO_TAP_FRAMES - 2u * MICNS_BLOCK) {m->s.lapped++; anchor(m, w);}
     uint32_t total = micns_fill(m);
     const uint32_t target = served + MICNS_RESERVE;
@@ -182,7 +258,7 @@ uint32_t micns_read(MicNs *m, float *out, uint32_t n)
             slip = m->avg > m->setpoint + (int32_t)MICNS_BAND * 64 ? 1 : m->avg < m->setpoint - (int32_t)MICNS_BAND * 64 ? -1 : 0;
         }
         if (slip > 0 && audio_tap_written(m->tap) != m->cursor) {m->cursor++; m->s.drops++;}   /* the device reads slower: one less */
-        if (pull(m) == 0 && slip < 0) {push(m, m->last); m->s.repeats++;}                    /* it reads faster: one repeated */
+        if (pull(m) == 0 && slip < 0) {push(m, m->last, m->last1); m->s.repeats++;}          /* it reads faster: one repeated */
     } else {
         (void)pull(m);
         total = micns_fill(m);
