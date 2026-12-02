@@ -4,7 +4,9 @@
 // and runs the racing threads the kernel runs: a handler thread dispatching into a client's source while another thread
 // unregisters the client, removes the source from the work loop and releases it. Proved: no use-after-free (ASan poisons the
 // freed source: any trigger into it would abort this binary) and no dispatch into a torn-down source (the lateDispatches
-// counter stays zero with the gate; the pre-fix ungated shape makes the same race visible).
+// counter stays zero with the gate; the pre-fix ungated shape makes the same race visible). With the review 2026-12-02
+// P1 #4 fix also proved: an arm without a gate (the IOSimpleLockAlloc failed) is refused and publishes nothing, and the
+// handler's dispatch has no ungated fallback left.
 #include "vblank_client_model.h"
 #include "../PianoDpuFlipClient.h"   // the real TOP INTR vsync bits (kPianoDpuVsyncIntf0, kPianoDpuVsyncIntf1)
 
@@ -180,9 +182,30 @@ static void testStress()
   CHECK(clientBits(table) == 0);   // every client went with its cycle
 }
 
+// The alloc failure, fail-closed (Codex review 2026-12-02 P1 #4): vblankFunction's IOSimpleLockAlloc returned nullptr, the
+// arm is refused (kIOReturnNoResources in the kernel) and publishes nothing, so the handler — which lost its ungated
+// fallback with the same fix — dispatches into nothing, and the owner's disarm and release cannot race any dispatch.
+static void testAllocFailClosed()
+{
+  Client table[kClients];
+  FakeSource *source = new FakeSource();
+  source->addEventSource();
+  CHECK(!armEntry(table, source, kPianoDpuVsyncIntf1, nullptr));   // no gate: the arm is refused
+  CHECK(clientBits(table) == 0 && !table[0].source && !table[1].source);
+  fireClients(table, kPianoDpuVsyncIntf1, nullptr);                // the handler's shape on this boot: no gate, no dispatch
+  CHECK(source->fired == 0 && !source->pending);
+  disarmEntry(table, source, nullptr);                             // the disarm still runs: the table is empty, nothing to drain
+  CHECK(clientBits(table) == 0 && !source->tornDown);              // the never-published source was never in it
+  source->disable();
+  source->removeEventSource();
+  source->release();                                               // no dispatch can follow: ASan would poison any trigger
+  CHECK(gStats.lateDispatches == 0);
+}
+
 int main()
 {
   testArmDispatchDisarm();
+  testAllocFailClosed();
   testDrainDuringDispatch();
   testUngatedRace();
   testStress();

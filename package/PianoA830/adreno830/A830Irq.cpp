@@ -334,7 +334,9 @@ void A830Irq::primary()
 IOReturn A830Irq::attachCxHost(uint32_t intid)
 {
     if(!started_)return kIOReturnNotReady;
-    if(!config_.cx_misc.valid()) {adreno830_status_irq_off(A830IrqOffCxHost);return kIOReturnUnsupported;}
+    /* The polled daily default (cx_host_irq 0, 332 neither) routes no host line at all: the weak armcpu_spi_disable stub
+     * could not take 112 down for a suspend or a recovery quiesce, so it must never be attached (Codex C175R4B P1 #3). */
+    if(!config_.cx_host_irq || !config_.cx_misc.valid()) {adreno830_status_irq_off(A830IrqOffCxHost);return kIOReturnUnsupported;}
     /* KGSL gen8_gmu_irq_enable: clear everything pending, enable only the GPU_CC frequency-limit event. */
     config_.cx_misc.write32(config_.cx_misc.cookie,A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_CLEAR_CMD),0xFFFFFFFFu);
     config_.cx_misc.write32(config_.cx_misc.cookie,A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK),A8XX_CX_MISC_INT_GPU_CC_IRQ);
@@ -526,12 +528,21 @@ IOReturn A830Irq::quiesce(bool force)
     return kIOReturnSuccess;
 }
 
+/* The recovery's quiesce (host IRQs only, safe even when GX is unreachable): the GIC first (armcpu_spi_disable; the weak
+ * default answers Unsupported on a board without the export), then the device-side masks for whatever stayed enabled. Only
+ * once no live level line remains is recoveryQuiesced_ set: with it, the top halves return without acknowledging, so an
+ * unmasked live line would sit asserted and storm (Codex C175R4B P1 #3). 332: RBBM_INT_0_MASK = 0 while GX is on (maskGpu,
+ * the storm guard's own switch-off; with GX off the line cannot assert, and restore() clears what it left). 112:
+ * CX_MISC_INT_0_MASK = 0 (maskCx; an attached CX guard implies the CX_MISC window). The caller waits for
+ * recoveryUsersDrained() before it touches anything else. */
 IOReturn A830Irq::quiesceForRecovery()
 {
-    __atomic_store_n(&recoveryQuiesced_,true,__ATOMIC_SEQ_CST);
     const IOReturn gpu=gpu_guard_.suspend();
     const IOReturn cx=cx_guard_.suspend();
-    return gpu!=kIOReturnSuccess?gpu:cx;
+    if(gpu!=kIOReturnSuccess)maskGpu(this);
+    if(cx!=kIOReturnSuccess)maskCx(this);
+    __atomic_store_n(&recoveryQuiesced_,true,__ATOMIC_SEQ_CST);
+    return kIOReturnSuccess;
 }
 
 IOReturn A830Irq::restore()
@@ -553,12 +564,15 @@ IOReturn A830Irq::restore()
     __atomic_store_n(&recoveryQuiesced_,false,__ATOMIC_SEQ_CST);
     IOReturn result=polled?kIOReturnSuccess:gpu_guard_.off()?gpu_guard_.rearm():gpu_guard_.resume();
     if(cx_guard_.attached()) {
-        if(cx_guard_.off() && config_.cx_misc.valid()) {
+        /* The device side again (KGSL gen8_gmu_irq_enable), whether the storm guard tripped it (rearm) or the recovery's
+         * quiesce masked it because the GIC could not take the line (resume): clear what is pending, unmask the
+         * frequency-limit event. */
+        if(config_.cx_misc.valid()) {
             config_.cx_misc.write32(config_.cx_misc.cookie,A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_CLEAR_CMD),0xFFFFFFFFu);
             config_.cx_misc.write32(config_.cx_misc.cookie,A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK),
                                     A8XX_CX_MISC_INT_GPU_CC_IRQ);
-            cx_guard_.rearm();
-        } else cx_guard_.resume();
+        }
+        if(cx_guard_.off())cx_guard_.rearm(); else cx_guard_.resume();
     }
     return result;
 }

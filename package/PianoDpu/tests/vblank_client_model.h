@@ -89,9 +89,11 @@ uint32_t clientBits(Client *table)
   return m;
 }
 
-// vblankFunction's arm branch: publish a whole entry, source then bits, under the gate.
+// vblankFunction's arm branch: publish a whole entry, source then bits, under the gate. Fail-closed (Codex review
+// 2026-12-02 P1 #4): gate == nullptr — the kernel's IOSimpleLockAlloc failed — refuses the arm and publishes nothing.
 bool armEntry(Client *table, FakeSource *source, uint32_t bits, Gate *gate)
 {
+  if (!gate) return false;
   gate->m.lock();
   int slot = -1;
   for (unsigned i = 0; i < kClients && slot < 0; ++i)
@@ -105,10 +107,11 @@ bool armEntry(Client *table, FakeSource *source, uint32_t bits, Gate *gate)
 }
 
 // vblankFunction's disarm branch, the drain: it waits on the gate (the handler holds it across its trigger) before clearing
-// the entry and marking the source torn down; by the time this returns the handler cannot reach `source` any more.
+// the entry and marking the source torn down; by the time this returns the handler cannot reach `source` any more. Without
+// a gate the kernel still runs the loop (fail-closed arms keep the table empty, so there is nothing to wait for).
 void disarmEntry(Client *table, FakeSource *source, Gate *gate)
 {
-  gate->m.lock();
+  if (gate) gate->m.lock();
   for (unsigned i = 0; i < kClients; ++i)
     if (!source || table[i].source == source) {
       FakeSource *c = table[i].source;   // the entry this call takes out: marked as the owner is tearing it down
@@ -116,13 +119,15 @@ void disarmEntry(Client *table, FakeSource *source, Gate *gate)
       __atomic_store_n(&table[i].bits, 0u, __ATOMIC_RELEASE);
       if (c) c->tornDown = true;         // under the gate: after any dispatch into it has finished
     }
-  gate->m.unlock();
+  if (gate) gate->m.unlock();
 }
 
 // KernelHw::handler's dispatch under the gate: the load of an entry and the trigger of its source together, so no (dis)arm
-// tears a source down under this and it returns before a disarm can proceed.
+// tears a source down under this and it returns before a disarm can proceed. gate == nullptr (the alloc failed): nothing is
+// dispatched — the ungated fallback is gone with the fail-closed arm.
 void fireClients(Client *table, uint32_t bits, Gate *gate)
 {
+  if (!gate) return;
   gate->m.lock();
   for (unsigned i = 0; i < kClients; ++i)
     if (FakeSource *s = __atomic_load_n(&table[i].source, __ATOMIC_ACQUIRE))

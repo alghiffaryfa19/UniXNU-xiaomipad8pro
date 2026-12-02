@@ -183,6 +183,11 @@ struct A830IrqConfig {
      * profile's hw_init masks every GPU interrupt; with pagani-gpu-irq=1 the orchestrator sets A830_INT_MASK_FENCE_ONLY here,
      * so only the ring fence interrupts and the error bits stay with annibale's polled checks and the watchdog. */
     uint32_t own_mask;
+    /* 112 follows the host lines: the orchestrator sets this from the same switch 332's S8 attach follows (annibale:
+     * pagani-gpu-irq, the design: its self-test attaches 332 unconditionally). 0 (the polled daily default) keeps every host
+     * line off: attachCxHost() refuses, the GIC routes nothing, and a suspend or a recovery quiesce has no live line it
+     * cannot take down without the disable export. */
+    bool cx_host_irq=false;
     bool softwareFaultSnapshot=false; // R3b records only software state before its checked force-off
 };
 
@@ -259,7 +264,9 @@ public:
     void primary();
     static void primary(void *context) {static_cast<A830Irq *>(context)->primary();}
     /* Optional cx_host_irq 112 (only the GPU_CC frequency-limit events are counted): clears and unmasks
-     * CX_MISC_INT_0 bit31, attaches with the storm guard. Failure only sets irq_off bit5. */
+     * CX_MISC_INT_0 bit31, attaches with the storm guard. Refused without the host lines (A830IrqConfig::cx_host_irq, the
+     * polled daily default: no line is routed, nothing for a quiesce to take down) or the CX_MISC window; failure and the
+     * refusals only set irq_off bit5. */
     IOReturn attachCxHost(uint32_t intid);
     void cxHost();
     /* Bottom halves (thread calls, ARCHITECTURE 4.12.3): faultWork reads the CP fault state under the MMIO lock and raises a
@@ -284,6 +291,7 @@ public:
      * after fallBack() 332 stays off. */
     IOReturn quiesce(bool force);
     IOReturn quiesceForRecovery(); // host IRQs only, safe even when GX is unreachable
+    bool recoveryQuiesced() const {return __atomic_load_n(&recoveryQuiesced_,__ATOMIC_SEQ_CST);}
     bool recoveryUsersDrained() const {return !__atomic_load_n(&recoveryUsers_,__ATOMIC_SEQ_CST);}
     IOReturn restore();
     /* IFPC (P2, M13): the top half and the snapshot keep GX alive (GMU KEEPALIVE, AHB fence poll 100 x 1 us). */

@@ -3,7 +3,9 @@
 /* A830Irq over a fake GIC and a fake RBBM register file (ARCHITECTURE 4.12, PLAN M6/M10/M13): the 332 wiring, the top half's
  * register discipline (only 0x6A/0x61/0x62; no aperture), errors handed to faultWork, fatal masking, global losses through the
  * sink, the storm guard of 332 and of the other lines with and without armcpu_spi_disable, optional lines that only record,
- * cx_host_irq, quiesce/restore, IFPC keepalive and the AHB fence fault. Thread calls run manually for determinism. */
+ * cx_host_irq and its gate for the polled default, quiesce/restore, the recovery quiesce masking both lines before
+ * recoveryQuiesced_ when the disable export is missing, IFPC keepalive and the AHB fence fault. Thread calls run manually for
+ * determinism. */
 #include "A830FakeGpu.h"
 #include "A830Fence.h"
 #include "A830HostSched.h"
@@ -48,7 +50,7 @@ struct Rig {
 };
 
 Rig *fresh(bool with_hooks=true,const A830IrqPlatform *platform=nullptr,bool with_cx=false,bool with_gmu=false,
-           uint32_t own_mask=0)
+           uint32_t own_mask=0,bool host_lines=false)
 {
     a830HostRunCalls(true);
     gGic.reset();
@@ -75,6 +77,7 @@ Rig *fresh(bool with_hooks=true,const A830IrqPlatform *platform=nullptr,bool wit
     config.platform=platform;
     config.fence=&rig->fence;
     config.own_mask=own_mask;
+    config.cx_host_irq=host_lines;
     if(own_mask)rig->gpu.mask=0;   /* the annibale profile's hw_init leaves every RBBM interrupt masked */
     if(with_hooks)config.hooks=hooks();
     EXPECT(rig->irq.start(config)==kIOReturnSuccess);
@@ -96,7 +99,11 @@ bool touched(const std::vector<FakeAccess> &log,uint32_t dword,bool write)
 
 /* Platform tables for "export missing" and "attach refused". */
 IOReturn refuseAttach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *) {return kIOReturnNoResources;}
+IOReturn failDisable(uint32_t) {return kIOReturnUnsupported;}
 const A830IrqPlatform kNoDisable={armcpu_spi_attach,nullptr,nullptr,armcpu_spi_count};
+/* The k27 shape (6c407039): the kernel exports attach/count only, so disable/enable stay with the weak stubs, which answer
+ * Unsupported. */
+const A830IrqPlatform kNoDisableExport={armcpu_spi_attach,failDisable,armcpu_spi_enable,armcpu_spi_count};
 const A830IrqPlatform kRefuse={refuseAttach,armcpu_spi_disable,armcpu_spi_enable,armcpu_spi_count};
 const A830IrqPlatform kNoAttach={nullptr,nullptr,nullptr,nullptr};
 
@@ -366,7 +373,7 @@ void cxHost()
 {
     Rig *none=fresh();
     EXPECT(none->irq.attachCxHost(kCxIntid)==kIOReturnUnsupported && (adreno830_status.irq_off&A830IrqOffCxHost));
-    Rig *rig=fresh(true,nullptr,true);
+    Rig *rig=fresh(true,nullptr,true,false,0,true);
     const uint32_t status=A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_STATUS),mask=A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK);
     rig->cx.set(status,0x5);   /* stale */
     EXPECT(rig->irq.attachCxHost(kCxIntid)==kIOReturnSuccess);
@@ -378,6 +385,58 @@ void cxHost()
     rig->cx.set(status,A8XX_CX_MISC_INT_GPU_CC_IRQ);
     EXPECT(gGic.deliver(kCxIntid)==A830_IRQ_STORM_OTHER && rig->irq.cxGuard().off() && rig->cx.get(mask)==0);
     EXPECT(adreno830_status.irq_off&A830IrqOffCxHost);
+}
+
+/* The polled daily default (pagani-gpu-irq=0, A830IrqConfig::cx_host_irq 0): attachCxHost refuses with the window valid, no
+ * line is routed at the GIC (112 neither; 332 was never requested, the S8 self-test attaches it only with the knob), only
+ * irq_off bit 5, and no CX_MISC programming happened. The 6c407039 externalization made the attach succeed unconditionally,
+ * leaving a live line the weak armcpu_spi_disable stub could never take down (Codex C175R4B P1 #3). */
+void cxHostGateDefaultPolled()
+{
+    Rig *rig=fresh(true,nullptr,true);
+    const uint32_t mask=A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK);
+    EXPECT(rig->irq.attachCxHost(kCxIntid)==kIOReturnUnsupported);
+    EXPECT(gGic.attaches==0 && !rig->irq.cxGuard().attached() && !rig->irq.attached());
+    EXPECT(adreno830_status.irq_off&A830IrqOffCxHost);
+    EXPECT(rig->cx.get(mask)==0);   /* not even the event mask was programmed */
+}
+
+/* quiesceForRecovery with the k27 disable shape (weak armcpu_spi_disable stub answers Unsupported) on two attached level
+ * lines (332 own-mask, 112): the device-side masks come first (RBBM_INT_0_MASK = 0, CX_MISC_INT_0_MASK = 0, both lines
+ * deassert), and only then recoveryQuiesced_ closes the top halves — every later entry returns without one register access,
+ * so nothing is left unacknowledged on a live line. restore() brings both back: the CX event mask reprogrammed, the guards
+ * resumed, and a fence and a frequency-limit event arrive again. */
+void quiesceForRecoveryQuiet()
+{
+    Rig *rig=fresh(true,&kNoDisableExport,true,false,A830_INT_MASK_FENCE_ONLY,true);
+    const uint32_t cxStatus=A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_STATUS),cxMask=A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK);
+    EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnSuccess && rig->irq.attachCxHost(kCxIntid)==kIOReturnSuccess);
+    rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
+    rig->cx.set(cxStatus,A8XX_CX_MISC_INT_GPU_CC_IRQ);
+    EXPECT(gGic.level(kGpuIntid) && gGic.level(kCxIntid));   /* both level lines live */
+    EXPECT(rig->irq.quiesceForRecovery()==kIOReturnSuccess);
+    EXPECT(rig->gpu.maskNow()==0 && !gGic.level(kGpuIntid));       /* 332 masked off the wire */
+    EXPECT(rig->cx.get(cxMask)==0 && !gGic.level(kCxIntid));       /* 112 masked off the wire */
+    EXPECT(rig->irq.recoveryQuiesced() && rig->irq.recoveryUsersDrained());
+    const uint64_t accesses=rig->gpu.accessCount();
+    const A830IrqStats before=rig->irq.stats();
+    EXPECT(gGic.pulse(kGpuIntid) && gGic.pulse(kCxIntid));         /* entries while quiesced */
+    EXPECT(rig->gpu.accessCount()==accesses && rig->irq.stats().entries==before.entries &&
+           rig->irq.stats().cx_events==before.cx_events);          /* returned without acknowledging anything */
+    /* the recovery re-initialized the device side (annibale's hw_init left the mask 0): both lines back */
+    rig->gpu.mask=0;
+    EXPECT(rig->irq.restore()==kIOReturnSuccess && rig->gpu.maskNow()==A830_INT_MASK_FENCE_ONLY &&
+           rig->cx.get(cxMask)==A8XX_CX_MISC_INT_GPU_CC_IRQ && gGic.enabled(kGpuIntid) && gGic.enabled(kCxIntid));
+    rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
+    EXPECT(gGic.deliver(kGpuIntid)==1 && rig->irq.fenceIrqs()==1);
+    rig->cx.set(cxStatus,A8XX_CX_MISC_INT_GPU_CC_IRQ);
+    EXPECT(gGic.deliver(kCxIntid)==1 && rig->irq.stats().cx_freq_limits==1);
+    /* the null-disable shape (no export at all), design profile, GPU only: same masks, same quiet */
+    Rig *none=fresh(true,&kNoDisable);
+    EXPECT(none->irq.attach(kGpuIntid)==kIOReturnSuccess);
+    none->gpu.raise(A8XX_RBBM_INT_0_CP_RB_DONE_TS);
+    EXPECT(gGic.level(kGpuIntid) && none->irq.quiesceForRecovery()==kIOReturnSuccess &&
+           none->gpu.maskNow()==0 && !gGic.level(kGpuIntid) && none->irq.recoveryQuiesced());
 }
 
 void quiesceAndRestore()
@@ -550,15 +609,19 @@ int main()
     genericGuard();
     optionalLinesOnlyRecord();
     cxHost();
+    cxHostGateDefaultPolled();
     quiesceAndRestore();
+    quiesceForRecoveryQuiet();
     ifpcKeepalive();
     escalateFromElsewhere();
     ownMaskAndFallBack();
     a830HostRunCalls(true);
     a830HostShutdown();
     std::printf("PASS: A830Irq %u checks: 332 wiring and top half (0x6A/0x61/0x62 only), errors to faultWork, fatal masking "
-                "and global loss, storm guards with and without armcpu_spi_disable, optional lines, cx_host, quiesce/restore, "
-                "IFPC; pagani-gpu-irq (annibale): %u own-mask cases (fence-only mask after attach and restore, fallBack for the "
-                "boot, refused attach, stuck fence bit storm, design untouched)\n",checks,ownMaskCases);
+                "and global loss, storm guards with and without armcpu_spi_disable, optional lines, cx_host gate for the "
+                "polled default (no line routed), quiesce/restore, the recovery quiesce masking before recoveryQuiesced_ "
+                "without a disable export, IFPC; pagani-gpu-irq (annibale): %u own-mask cases (fence-only mask after attach "
+                "and restore, fallBack for the boot, refused attach, stuck fence bit storm, design untouched)\n",
+                checks,ownMaskCases);
     return 0;
 }
