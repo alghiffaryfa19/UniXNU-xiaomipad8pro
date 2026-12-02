@@ -517,24 +517,41 @@ static void noOutputTests() {
   Fixture f;f.start(81);CHECK(f.tx.retireNoOutput(81)==-22);
   CHECK(f.tx.beginDrain()==0);f.pump();CHECK(f.tx.r.decoded==0&&f.tx.outputCount==0&&f.tx.drainStatus()==2);
   CHECK(f.tx.retireNoOutput(999)==-22&&f.tx.retireNoOutput(81)==0&&f.tx.retireNoOutput(81)==-22);
-  CHECK(f.tx.drainStatus()==1&&f.tx.ledger.pending==0);f.close();
+  // the retired AU still owes its completion: the memory-less no-output record is published with the retire
+  CHECK(f.tx.outputCount==1);
+  SelfTest<Peer>::OutputFrame out;CHECK(f.tx.popOutput(out)&&out.token==81&&out.index==~0u&&out.bytes==0);
+  CHECK(f.tx.drainStatus()==1&&f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty());f.close();
 }
 static void corruptInfoTests() {
   // The Aerial lock-screen loop (IRIS-LARGE-IDR-AND-AERIAL-REA.md part 2): the firmware reports
   // HFI_INFO_DATA_CORRUPT (0x06000002, flags 2, port 2, no token) for one AU and no FBD follows.
-  // Upstream drops that one picture and keeps decoding; the session must retire the pending token,
-  // count the drop, stay healthy, and decode the next submitted AU normally.
+  // Upstream drops that one picture and keeps decoding. Every corrupt AU still gets a real completion
+  // the consumer retires: a bundled FBD publishes the NOSHOW shape (bytes==0), an info-only drop is
+  // attributed once exactly one Submitted AU can own it, and a late FBD for an already attributed
+  // token only returns its RAW slot — never a second completion, never a silent retirement.
   const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
-  { // the captured shape: an info-only packet, pending==1 at the drop
+  { // the captured shape: an info-only packet, pending==1 at the drop: attributed to the sole AU
     Fixture f;f.start(0x200000001ull);f.peer.output(0x200000001ull,2);f.pump();f.releaseAll();
     CHECK(f.tx.r.decoded==1&&f.tx.ledger.pending==0&&f.tx.r.corrupt==0);
     CHECK(f.tx.streamSubmit(au,sizeof au,0x200000002ull)==0&&f.tx.ledger.pending==1);
     f.peer.reply({Peer::packet(0x06000002,2,2,0)});
     f.pump();
-    CHECK(f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.ledger.pending==0&&f.tx.outputCount==0&&f.tx.r.decoded==1);
+    CHECK(f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.ledger.pending==0&&f.tx.outputCount==1&&f.tx.r.decoded==1);
     CHECK(f.tx.deadline==UINT64_MAX);   // the retired credit must not become a 5 s progress timeout
     CHECK(f.peer.hw.log.find("V6 corrupt-info session 56361234 header 2748 type 06000002 flags 00000002 port 2 packet 4660 per-picture 1")!=std::string::npos);
-    CHECK(f.peer.hw.log.find("V6 corrupt-drop session 56361234 token 8589934594 no-FBD type 06000002 flags 00000002 port 2 packet 4660 count 1")!=std::string::npos);
+    CHECK(f.peer.hw.log.find("V6 corrupt-drop session 56361234 token 8589934594 no-FBD type 06000002 flags 00000002 port 2 packet 4660 count 1 attributed-sole 1")!=std::string::npos);
+    // the completion reaches the consumer as the memory-less no-output record
+    SelfTest<Peer>::OutputFrame drop;CHECK(f.tx.popOutput(drop)&&drop.token==0x200000002ull&&drop.index==~0u&&drop.bytes==0);
+    CHECK(f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty());
+    // a late FBD for the attributed token only returns its RAW slot: no second completion, no failure
+    const unsigned index=f.peer.freeRaw();CHECK(index<64);
+    auto b=f.peer.raws[index];f.peer.rawPending[index]=false;
+    b[7]=kRawBytes;b[8]=uint32_t(0x200000002ull);b[9]=uint32_t(0x200000002ull>>32);b[10]=0;
+    f.peer.reply({Peer::packet(Buffers,0,2,5,b)});
+    f.pump();
+    CHECK(f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.outputCount==0&&f.tx.r.decoded==1);
+    CHECK(f.peer.hw.log.find("V6 late-FBD session 56361234 token 8589934594 index ")!=std::string::npos);
+    CHECK(f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty());
     // the next submitted AU decodes normally on the same, still-open session
     CHECK(f.tx.streamSubmit(au,sizeof au,0x200000003ull)==0);
     f.peer.output(0x200000003ull,2);f.pump();
@@ -553,14 +570,44 @@ static void corruptInfoTests() {
     b[7]=kRawBytes;b[8]=uint32_t(0x200000012ull);b[9]=uint32_t(0x200000012ull>>32);b[10]=0;
     f.peer.reply({Peer::packet(0x06000004,2,2,0),Peer::packet(Buffers,0,2,5,b)});
     f.pump();
-    CHECK(f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.ledger.pending==0&&f.tx.outputCount==0);
+    CHECK(f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.ledger.pending==1&&f.tx.outputCount==1&&f.tx.r.rawReturns==2);
     CHECK(f.peer.hw.log.find("V6 corrupt-drop session 56361234 token 8589934610 index ")!=std::string::npos);
-    CHECK(f.peer.hw.log.find("count 1 bundled-FBD 1")!=std::string::npos);
+    CHECK(f.peer.hw.log.find("count 1 bundled-FBD 1 no-output 1")!=std::string::npos);
+    // the no-output completion carries the returned slot: the consumer's release retires the ledger
+    // and requeues the RAW for the next picture
+    SelfTest<Peer>::OutputFrame out;CHECK(f.tx.popOutput(out)&&out.token==0x200000012ull&&out.bytes==0&&out.index==index);
+    const auto ftbs=f.peer.ftbs;
+    CHECK(f.tx.releaseOutput(out.index,out.token)==0);
+    CHECK(f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty()&&f.peer.ftbs==ftbs+1);
     // the requeued RAW serves the next picture; the session decodes normally
     CHECK(f.tx.streamSubmit(au,sizeof au,0x200000013ull)==0);
     f.peer.output(0x200000013ull,2);f.pump();f.releaseAll();
     CHECK(f.tx.r.decoded==2&&f.tx.r.corrupt==1&&f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty());
     f.drain();f.close();
+  }
+  { // several AUs in flight: an info-only event waits instead of guessing; the valid AU's FBD completes
+    // normally and the drop is attributed as soon as one Submitted AU remains
+    Fixture f;f.start(0x200000031ull);f.peer.output(0x200000031ull,2);f.pump();f.releaseAll();
+    CHECK(f.tx.streamSubmit(au,sizeof au,0x200000032ull)==0);
+    CHECK(f.tx.streamSubmit(au,sizeof au,0x200000033ull)==0);
+    CHECK(f.tx.ledger.pending==2);
+    f.peer.reply({Peer::packet(0x06000002,2,2,0)});
+    f.pump();
+    CHECK(f.tx.r.error==0&&f.tx.r.corrupt==0&&f.tx.outputCount==0&&f.tx.ledger.pending==2);   // waiting, not guessing
+    f.peer.output(0x200000033ull,4);f.pump();   // the other AU's real FBD completes normally...
+    CHECK(f.tx.r.decoded==2&&f.tx.outputCount==2&&f.tx.r.corrupt==1);   // ...and attribution fired behind it
+    SelfTest<Peer>::OutputFrame good;CHECK(f.tx.popOutput(good)&&good.token==0x200000033ull&&good.bytes>0);
+    CHECK(f.tx.releaseOutput(good.index,good.token)==0);
+    SelfTest<Peer>::OutputFrame drop;CHECK(f.tx.popOutput(drop)&&drop.token==0x200000032ull&&drop.index==~0u&&drop.bytes==0);
+    CHECK(f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty());
+    f.drain();f.close();
+  }
+  { // an info-only event with nothing in flight is unattributable and keeps the fatal reaction
+    Fixture f;f.start(0x200000041ull);f.peer.output(0x200000041ull,2);f.pump();f.releaseAll();
+    CHECK(f.tx.ledger.pending==0);
+    f.peer.reply({Peer::packet(0x06000002,2,2,0)});
+    CHECK(f.tx.pump()==kErrHfi&&f.tx.r.errorType==0x06000002&&f.tx.r.corrupt==0);
+    f.tx.shutdown();CHECK(f.peer.stops==2&&f.peer.closes==1);
   }
   { // a genuine fatal HFI error still fails the session: 0x06000007 is 0x06-range but not per-picture
     Fixture f;f.start(0x200000021ull);f.peer.output(0x200000021ull,2);f.pump();f.releaseAll();
