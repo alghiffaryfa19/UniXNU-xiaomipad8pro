@@ -32,6 +32,7 @@ extern "C" {
 #define AUDIO_SPK_SLOTS 8u
 #define AUDIO_SPK_DEPTH 6u                                         /* 60 ms queued at the DSP */
 #define AUDIO_MIC_PERIOD_BYTES (AUDIO_PERIOD_FRAMES * 2u * 2u)     /* two channels of S16: 1920 */
+#define AUDIO_MIC_PERIOD_BYTES_QUAD (AUDIO_PERIOD_FRAMES * 4u * 2u) /* mic-quad1: four channels of S16: 3840 */
 #define AUDIO_MIC_SLOTS 8u
 /* The buffers in PianoAudio's slice of the DSP-addressable memory (PianoDspMemory.h PIANO_DSP_MEMORY_AUDIO, 16 MiB at 0x9da00000):
  * the speaker periods at +0, the capture periods at +64 KiB; the kext maps the first AUDIO_DMA_BYTES of the slice. */
@@ -45,9 +46,30 @@ extern "C" {
 /* mic-ns1 (AudioMicNs.h): its out-of-band payloads (the device-pp GRAPH_OPEN, the Endfire model parameters too big for a packet) in
  * their own 32 KiB at +96 KiB, after the capture periods (they end at +80 KiB, so nothing between). Speaker protection and the
  * device-pp stage their payloads before their plans' first command names them: two disjoint areas, so a speaker start and a Mic
- * start in the same tick can never overwrite the other's pending payload. The capture plan maps [+0, +128 KiB) as one region. */
+ * start in the same tick can never overwrite the other's pending payload. The capture plan maps [+0, +128 KiB) as one region.
+ * mic-quad1 widens the capture periods to 3840 B (8 slots = 24 KiB, ending at +88 KiB): still below the device-pp area. */
 #define AUDIO_DMA_MIC_NS_PARAM 0x18000u
 #define AUDIO_DMA_MIC_NS_PARAM_BYTES 0x08000u
+#ifndef __cplusplus
+/* Both period widths keep the capture region disjoint from the mic-ns staging area, statically. */
+_Static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES <= AUDIO_DMA_MIC_NS_PARAM,
+               "the two-channel capture periods end below the mic-ns parameter area");
+_Static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES_QUAD <= AUDIO_DMA_MIC_NS_PARAM,
+               "the quad capture periods end below the mic-ns parameter area");
+_Static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES <= AUDIO_DMA_BYTES,
+               "the two-channel capture periods stay inside the mapped slice");
+_Static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES_QUAD <= AUDIO_DMA_BYTES,
+               "the quad capture periods stay inside the mapped slice");
+#else
+static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES <= AUDIO_DMA_MIC_NS_PARAM,
+              "the two-channel capture periods end below the mic-ns parameter area");
+static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES_QUAD <= AUDIO_DMA_MIC_NS_PARAM,
+              "the quad capture periods end below the mic-ns parameter area");
+static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES <= AUDIO_DMA_BYTES,
+              "the two-channel capture periods stay inside the mapped slice");
+static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES_QUAD <= AUDIO_DMA_BYTES,
+              "the quad capture periods stay inside the mapped slice");
+#endif
 #define AUDIO_LATE_MS 250u                 /* a period out longer than this stops the stream */
 #define AUDIO_ANSWER_MS 2000u              /* each DSP command's answer (sheng's) */
 #define AUDIO_SILENCE_MAX_MS 10000u

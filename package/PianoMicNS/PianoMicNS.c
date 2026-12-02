@@ -6,8 +6,9 @@
 // Objects: the plug-in (1), the device (2), its mono input stream (3); no controls (the Mic's own mute and level apply, see below).
 //   frames   PianoAudio's microphone tap (package/PianoAudio/AudioTap.h): the service "piano-mic-tap", opened at the first StartIO
 //            and closed at the last StopIO (an open tap holds the kernel's capture plan up, so the microphone runs only while
-//            someone records from this device), mapped read-only; MicNsCore.c takes its frames — the mono mix, or the
-//            mic-dual1 endfire pair DEC0 (DMIC0) + DEC1 (DMIC2) interleaved — through RNNoise plus the two-mic spatial
+//            someone records from this device), mapped read-only; MicNsCore.c takes its frames — the mono mix, the
+//            mic-dual1 endfire pair DEC0 (DMIC0) + DEC1 (DMIC2) interleaved, or mic-quad1's quad (its first two samples
+//            per frame are the pair) — through RNNoise plus the two-mic spatial
 //            suppressor in 10 ms blocks into a FIFO held near a fixed fill (single raw frames slip against the DSP's clock),
 //            and applies the Mic's own mute and digital level. The device stays 1-channel mono: the pair's spatial gain
 //            sharpens the suppression, the output is the selected mic denoised.

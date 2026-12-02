@@ -18,7 +18,10 @@
  *
  * Version 2 (the mic-array endfire work, 2026-12-02): the tap carries one or two channels per frame — 1 the legacy mono mix,
  * 2 the VA endfire pair DEC0 (DMIC0) + DEC1 (DMIC2) interleaved (mic-dual1), so "Mic (noise reduced)" can run the two-mic
- * spatial suppressor. The header's `channels` says which; the writer stores it (relaxed) before each period's `written` release,
+ * spatial suppressor.
+ * Version 3 (mic-quad1, 2026-12-02): 4 the TX macro's quad DEC0..3 <- DMIC0/2/4/6 interleaved (piano-audio-mic-quad=1), the
+ * Android-parity record surface; the plug-in keeps processing the endfire pair (samples 0 and 1 of each frame). The header's
+ * `channels` says which; the writer stores it (relaxed) before each period's `written` release,
  * and a reader that sees it change re-anchors (the ring's sample indexing changes with it: sample index = frame * channels).
  * The flip is guarded by `layout_gen`, a seqlock-style generation the writer bumps once before and once after a change: even
  * stable, odd a flip in flight, so a reader can prove the layout held before and after copying (audio_tap_read) and never takes
@@ -31,10 +34,10 @@ extern "C" {
 #endif
 
 #define PIANO_TAP_MAGIC 0x50415450u            /* "PTAP" */
-#define PIANO_TAP_VERSION 2u
+#define PIANO_TAP_VERSION 3u
 #define PIANO_TAP_RATE 48000u
 #define PIANO_TAP_FRAMES 16384u                /* 341 ms per channel of S16; a power of two */
-#define PIANO_TAP_CHANNELS 2u                  /* the ring holds up to this many interleaved samples per frame */
+#define PIANO_TAP_CHANNELS 4u                  /* the ring holds up to this many interleaved samples per frame */
 #define PIANO_TAP_MASK (PIANO_TAP_FRAMES - 1u)
 #define PIANO_TAP_SAMPLE_MASK (PIANO_TAP_FRAMES * PIANO_TAP_CHANNELS - 1u)
 #define PIANO_TAP_HEADER_BYTES 64u
@@ -55,7 +58,8 @@ typedef struct {
     uint32_t opens;                            /* +44 tap user clients opened since the tap was made */
     uint32_t refused;                          /* +48 opens refused (no entitlement) */
     uint32_t periods;                          /* +52 capture periods written */
-    uint32_t channels;                         /* +56 samples per frame in the ring now: 1 the mono mix, 2 the interleaved pair */
+    uint32_t channels;                         /* +56 samples per frame in the ring now: 1 the mono mix, 2 the interleaved pair,
+                                                * 4 the quad DEC0..3 <- DMIC0/2/4/6 (mic-quad1) */
     uint32_t layout_gen;                       /* +60 the layout flip's generation (audio_tap_layout): even stable, odd flipping */
 } PianoTapHeader;
 
@@ -121,6 +125,20 @@ static inline void audio_tap_write2(PianoTapHeader *h, const int16_t *pair, uint
     __atomic_store_n(&h->written, w + n, __ATOMIC_RELEASE);
 }
 
+/* The quad writer (mic-quad1): n interleaved frames (DEC0..3 <- DMIC0/2/4/6), same semantics. */
+static inline void audio_tap_write4(PianoTapHeader *h, const int16_t *quad, uint32_t n, uint32_t gain_q15, int muted, uint32_t now_ms)
+{
+    int16_t *ring = audio_tap_ring(h);
+    const uint64_t w = __atomic_load_n(&h->written, __ATOMIC_RELAXED);
+    audio_tap_layout(h, 4u);
+    for (uint32_t i = 0; i < 4u * n; ++i) ring[(uint32_t)(4u * w + i) & PIANO_TAP_SAMPLE_MASK] = quad[i];
+    __atomic_store_n(&h->gain_q15, gain_q15, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->muted, muted ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->write_ms, now_ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->periods, __atomic_load_n(&h->periods, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->written, w + n, __ATOMIC_RELEASE);
+}
+
 static inline uint64_t audio_tap_written(const PianoTapHeader *h) {return __atomic_load_n(&h->written, __ATOMIC_ACQUIRE);}
 static inline uint32_t audio_tap_channels(const PianoTapHeader *h) {return __atomic_load_n(&h->channels, __ATOMIC_ACQUIRE);}
 
@@ -134,14 +152,14 @@ static inline uint32_t audio_tap_channels(const PianoTapHeader *h) {return __ato
 static inline int audio_tap_read(const PianoTapHeader *h, uint64_t from, int16_t *out, uint32_t n,
                                  uint32_t channels, uint32_t dst_cap_samples)
 {
-    if ((channels != 1u && channels != 2u) || n > dst_cap_samples / channels) return 0;
+    if ((channels != 1u && channels != 2u && channels != 4u) || n > dst_cap_samples / channels) return 0;
     const uint32_t gen = __atomic_load_n(&h->layout_gen, __ATOMIC_ACQUIRE);
     if ((gen & 1u) || __atomic_load_n(&h->channels, __ATOMIC_ACQUIRE) != channels) return 0;
     const int16_t *ring = audio_tap_ring_ro(h);
-    if (channels == 2u)
-        for (uint32_t i = 0; i < 2u * n; ++i) out[i] = ring[(uint32_t)(2u * from + i) & PIANO_TAP_SAMPLE_MASK];
-    else
+    if (channels == 1u)
         for (uint32_t i = 0; i < n; ++i) out[i] = ring[(uint32_t)(from + i) & PIANO_TAP_MASK];
+    else
+        for (uint32_t i = 0; i < channels * n; ++i) out[i] = ring[(uint32_t)(channels * from + i) & PIANO_TAP_SAMPLE_MASK];
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const int whole = audio_tap_written(h) - from <= PIANO_TAP_FRAMES;
     const int held = __atomic_load_n(&h->layout_gen, __ATOMIC_ACQUIRE) == gen &&

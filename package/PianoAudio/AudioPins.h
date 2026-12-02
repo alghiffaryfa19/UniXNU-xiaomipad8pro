@@ -53,6 +53,7 @@ struct LpassRead {
   uint64_t pa;
 };
 constexpr uint64_t kVaMacro = 0x07660000, kLpiTlmm = 0x07760000;
+constexpr uint64_t kTxMacro = 0x06ae0000;   // mic-quad1: the TX macro's first page (enabled in the DT; AudioTxMacro.h)
 constexpr LpassRead kVaIds[] = {
   {"VA CORE_ID_0", kVaMacro + 0xc0}, {"VA CORE_ID_1", kVaMacro + 0xc4}, {"VA CORE_ID_2", kVaMacro + 0xc8}, {"VA CORE_ID_3", kVaMacro + 0xcc},
 };

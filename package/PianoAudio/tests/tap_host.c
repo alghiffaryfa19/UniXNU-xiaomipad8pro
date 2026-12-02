@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Leo Zhang.
 // Host tests of the microphone tap's ABI (AudioTap.h), shared by the kext (writer) and the "Mic (noise reduced)" plug-in (reader):
 // the header's offsets, the ring's wrap, a reader that keeps up, a reader that was lapped (refused), a reader whose copy the writer
-// overtook while it copied (refused by the second load), the writer's metadata, and — version 2 (mic-array1) — the stereo layout:
-// the interleaved pair writer, its ring wrap and the layout switch a reader re-anchors on; the layout flip's generation: a reader
+// overtook while it copied (refused by the second load), the writer's metadata, — version 2 (mic-array1) — the stereo layout:
+// the interleaved pair writer, its ring wrap and the layout switch a reader re-anchors on, and — version 3 (mic-quad1) — the quad
+// layout (four interleaved samples per frame), its wrap and the flip back to mono; the layout flip's generation: a reader
 // anchored on one layout is refused the other's samples and never written past its buffer (the pull's chunk, under ASan here).
 //   cc -std=c11 -Wall -Wextra -Werror tap_host.c && ./a.out
 #include <stddef.h>
@@ -22,15 +23,15 @@ int main(void)
     CHECK(offsetof(PianoTapHeader, written) == 16 && offsetof(PianoTapHeader, run) == 24 && offsetof(PianoTapHeader, gain_q15) == 28);
     CHECK(offsetof(PianoTapHeader, muted) == 32 && offsetof(PianoTapHeader, clients) == 40 && offsetof(PianoTapHeader, periods) == 52);
     CHECK(offsetof(PianoTapHeader, channels) == 56);
-    CHECK(PIANO_TAP_BYTES == 64u + 2u * 32768u && (PIANO_TAP_FRAMES & PIANO_TAP_MASK) == 0 && PIANO_TAP_SAMPLE_MASK == 2u * PIANO_TAP_MASK + 1u);
+    CHECK(PIANO_TAP_BYTES == 64u + 4u * 32768u && (PIANO_TAP_FRAMES & PIANO_TAP_MASK) == 0 && PIANO_TAP_SAMPLE_MASK == 4u * PIANO_TAP_MASK + 3u);
     PianoTapHeader *h = (PianoTapHeader *)(void *)mem;
     memset(mem, 0xa5, sizeof mem);
     audio_tap_init(h);
-    CHECK(h->magic == PIANO_TAP_MAGIC && h->version == 2 && h->frames == 16384 && h->rate == 48000 && h->gain_q15 == 32767);
+    CHECK(h->magic == PIANO_TAP_MAGIC && h->version == 3 && h->frames == 16384 && h->rate == 48000 && h->gain_q15 == 32767);
     CHECK(audio_tap_written(h) == 0 && !h->run && !h->muted && audio_tap_ring(h)[PIANO_TAP_FRAMES - 1] == 0);
     CHECK(audio_tap_channels(h) == 0u);   // the init leaves it unset; a reader treats anything but 2 as mono
     // a reader keeping up across three wraps: every frame once, in order
-    int16_t period[480], pair[960], got[4096];
+    int16_t period[480], pair[960], got[8192];
     uint64_t rd = 0, value = 0;
     uint32_t mismatches = 0;
     for (int p = 0; p < 3 * 16384 / 480 + 5; ++p) {
@@ -118,6 +119,50 @@ int main(void)
         audio_tap_write(h, period, 480, 32767, 0, 0);
         CHECK(audio_tap_channels(h) == 1u);
         CHECK(!audio_tap_read(h, audio_tap_written(h) - 480, tight, 480, 2u, sizeof tight / sizeof tight[0]));
+        CHECK(audio_tap_read(h, audio_tap_written(h) - 480, tight, 480, 1u, sizeof tight / sizeof tight[0]));
+        CHECK(!memcmp(tight, period, sizeof period));
+    }
+    // ---- mic-quad1 (version 3): the quad layout, four interleaved samples per frame, across wraps and back to mono
+    {
+        int16_t quad[4 * 480];
+        CHECK(audio_tap_channels(h) == 1u);   // the mono section left it there: the quad writer flips it
+        uint64_t qrd = audio_tap_written(h), qvalue = 0;
+        mismatches = 0;
+        for (int p = 0; p < 2 * 16384 / 480 + 3; ++p) {
+            for (int i = 0; i < 480; ++i) {
+                quad[4 * i] = (int16_t)((qvalue & 0x1fff) + 1);
+                quad[4 * i + 1] = (int16_t)-(int16_t)((qvalue & 0x1fff) + 1);
+                quad[4 * i + 2] = (int16_t)(2 * ((qvalue & 0x1fff) + 1));
+                quad[4 * i + 3] = (int16_t)-2 * (int16_t)((qvalue & 0x1fff) + 1);
+                ++qvalue;
+            }
+            audio_tap_write4(h, quad, 480, 16000, 0, (uint32_t)p * 10);
+            if (p % 3 == 2) {
+                const uint64_t wr = audio_tap_written(h);
+                const uint32_t n = (uint32_t)(wr - qrd);
+                CHECK(n <= 2048 && audio_tap_read(h, qrd, got, n, 4u, sizeof got / sizeof got[0]));
+                CHECK(audio_tap_channels(h) == 4u);
+                uint64_t v = qvalue - n;
+                for (uint32_t i = 0; i < n; ++i, ++v) {
+                    const int16_t s = (int16_t)((v & 0x1fff) + 1);
+                    mismatches += got[4 * i] != s || got[4 * i + 1] != (int16_t)-s ||
+                                  got[4 * i + 2] != (int16_t)(2 * s) || got[4 * i + 3] != (int16_t)(-2 * s);
+                }
+                qrd = wr;
+            }
+        }
+        CHECK(mismatches == 0 && qrd > 2u * PIANO_TAP_FRAMES);
+        // a 3-channel request is refused; the bound holds at four (256 frames fill the 1024-sample chunk exactly)
+        int16_t tight[1024];
+        const uint64_t qfrom = audio_tap_written(h) - 960;
+        CHECK(!audio_tap_read(h, qfrom, tight, 256, 3u, sizeof tight / sizeof tight[0]));
+        CHECK(audio_tap_read(h, qfrom, tight, 256, 4u, sizeof tight / sizeof tight[0]));
+        CHECK(tight[0] == (int16_t)((qvalue - 960 & 0x1fff) + 1));
+        CHECK(!audio_tap_read(h, qfrom, tight, 257, 4u, sizeof tight / sizeof tight[0]));
+        // the flip back to mono: the quad anchor is refused, the mono anchor is whole
+        audio_tap_write(h, period, 480, 32767, 0, 0);
+        CHECK(audio_tap_channels(h) == 1u);
+        CHECK(!audio_tap_read(h, audio_tap_written(h) - 480, tight, 480, 4u, sizeof tight / sizeof tight[0]));
         CHECK(audio_tap_read(h, audio_tap_written(h) - 480, tight, 480, 1u, sizeof tight / sizeof tight[0]));
         CHECK(!memcmp(tight, period, sizeof period));
     }

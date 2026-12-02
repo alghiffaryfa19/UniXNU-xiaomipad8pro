@@ -44,8 +44,8 @@ const PianoPcmTransport *piano_pcm_null(void);
 void piano_pcm_null_stats(PianoPcmNullStats *out);
 /* AudioDsp.cpp: the DSP transport (levels 8-10); null until piano_audio_live_prepare() made its shared state. */
 const PianoPcmTransport *piano_pcm_dsp(void);
-/* AudioDsp.cpp: the Mic device's published input channel count for the mode now set (1 mono, 2 mic-dual1; 1 before the
- * live worker exists). PianoAudioDevice.cpp latches it into the device at each HAL (re)connect. */
+/* AudioDsp.cpp: the Mic device's published input channel count for the mode now set (1 mono, 2 mic-dual1, 4 mic-quad1; 1
+ * before the live worker exists). PianoAudioDevice.cpp latches it into the device at each HAL (re)connect. */
 int piano_audio_input_channels(void);
 
 /* PianoAudioDevice.cpp: links its classes under IOAudio2Family's (IOAudio2Device, IOAudio2DeviceUserClient) and publishes the

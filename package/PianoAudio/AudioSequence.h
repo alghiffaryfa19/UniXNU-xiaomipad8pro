@@ -110,15 +110,16 @@ const ArStep *ar_va_hold_steps(unsigned mask, unsigned *count);
  * (logger, MFC, converter, encoder, RD_SH) opened and configured, the capture buffer mapped, both prepared, both started; undone in
  * reverse. Level 6 runs it up to `prepared` steps (open and prepare, no start); level 10 runs it all. */
 typedef struct {
-    ArFormat device;         /* VA TX0: 48000, 16, 2 (Ubuntu's topology) */
-    ArFormat stream;         /* what the kernel reads: 48000, 16, 2 */
-    uint32_t channel_mask;   /* VA TX0's codec DMA channels: 0x3 (DEC0, DEC1) */
+    ArFormat device;         /* VA TX0: 48000, 16, 2 (Ubuntu's topology); quad (mic-quad1): 48000, 16, 4 on the RXTX TX0 */
+    ArFormat stream;         /* what the kernel reads: 48000, 16, 2 (quad: 4) */
+    uint32_t channel_mask;   /* the codec DMA channels: 0x3 (DEC0, DEC1); quad: 0xf */
+    uint32_t lpaif_type;     /* the mic device's codec DMA interface: AR_LPAIF_VA (3, the default), AR_LPAIF_RXTX (1, quad) */
     uint64_t buffer_phys;    /* the capture buffer: below 4 GiB, 4 KiB aligned */
     uint32_t buffer_bytes;
     uint32_t stream_id;      /* 0x1001 */
     /* Level 10 (ar_mic_live_steps): the VA macro's DMIC path (the decimators, the DMIC clocks, the LPI DMIC pins) set up while the
      * PRM votes and the mclk hold, after both graphs are prepared and before they start; undone after they stopped. 0 or an
-     * error; null: nothing to do. */
+     * error; null: nothing to do. mic-quad1's plan runs the TX macro route here instead (the same callback slot). */
     void *owner;
     int (*va_on)(void *owner);
     int (*va_off)(void *owner);
@@ -131,6 +132,9 @@ const ArStep *ar_mic_live_steps(unsigned *count);
  * no PRM step at all (AR_HOLD_VOTES | AR_HOLD_MCLK); mask 0 is ar_mic_live_steps. Null and 0 steps for an invalid mask. */
 const ArStep *ar_mic_live_steps_held(unsigned mask, unsigned *count);
 void ar_mic_defaults(ArMicPlan *p);
+/* mic-quad1 (piano-audio-mic-quad=1): the same plan on the TX macro's quad surface — device and stream 48000/16/4, channel
+ * mask 0xf, the codec DMA interface RXTX TX0 (Android's CODEC_DMA-LPAIF_RXTX-TX-3). */
+void ar_mic_defaults_quad(ArMicPlan *p);
 
 /* ---- the period pump: a running stream keeps up to `depth` periods queued at the DSP, each slot of the mapped buffer written by the
  * owner before its WRITE goes out, refilled as WRITE_DONE returns it. A WRITE_DONE with an error, for an unknown slot, or a period out

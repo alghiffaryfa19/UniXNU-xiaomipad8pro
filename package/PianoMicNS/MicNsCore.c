@@ -11,8 +11,13 @@ _Static_assert((MICNS_FIFO & FIFO_MASK) == 0, "the FIFO is a power of two");
 _Static_assert(MICNS_MAX_READ + MICNS_RESERVE + MICNS_EXCESS + 2u * MICNS_BLOCK <= MICNS_FIFO, "the FIFO holds the largest target");
 
 static uint32_t fifo_fill(const MicNs *m) {return (uint32_t)(m->head - m->tail);}
-/* The tap's layout, normalized (an unset field reads as the mono mix). */
-static uint32_t tap_layout(const PianoTapHeader *tap) {return audio_tap_channels(tap) == 2u ? 2u : 1u;}
+/* The tap's layout, normalized (an unset or unknown field reads as the mono mix): 1 the mono mix, 2 the endfire pair,
+ * 4 the quad (mic-quad1; the suppressor keeps its pair, samples 0 and 1 of each frame: DEC0/DMIC0, DEC1/DMIC2). */
+static uint32_t tap_layout(const PianoTapHeader *tap)
+{
+    const uint32_t c = audio_tap_channels(tap);
+    return c == 2u || c == 4u ? c : 1u;
+}
 static uint64_t now(const MicNs *m) {return m->ticks ? m->ticks() : 0;}
 
 static void prime_state(DenoiseState *st)
@@ -163,7 +168,8 @@ static void process_block(MicNs *m)
 {
     float out[MICNS_BLOCK];
     const float *src = m->pick == 2 ? m->block1 : m->block;
-    const int stereo = m->channels == 2u && m->st != 0;   /* the spatial stage needs both channels and the denoiser */
+    /* the spatial stage needs the pair (stereo, or the quad's samples 0 and 1) and the denoiser */
+    const int stereo = (m->channels == 2u || m->channels == 4u) && m->st != 0;
     const float gain = stereo ? spatial_gain(m) : 1.0f;
     const uint64_t t0 = now(m);
     if (m->st) m->s.vad_sum += rnnoise_process_frame(m->st, out, src);
@@ -202,11 +208,12 @@ static void push(MicNs *m, int16_t a, int16_t b)
 
 /* Process the unread frames in one snapshot so a moving writer cannot prolong the read. The anchor's layout is fixed for the whole
  * pull: the chunk's frame capacity and the copy agree on it, and audio_tap_read refuses (and the pull re-anchors) when the writer
- * flipped the layout before or mid-copy — so no torn layout's samples are pushed and nothing is written past the chunk's end. */
+ * flipped the layout before or mid-copy — so no torn layout's samples are pushed and nothing is written past the chunk's end.
+ * The quad layout (mic-quad1) pushes its first two samples per frame: the endfire pair the suppressor runs on. */
 static int pull(MicNs *m)
 {
     int16_t chunk[1024];
-    const uint32_t channels = m->channels;   /* the anchor's layout: 1 the mono mix, 2 the pair */
+    const uint32_t channels = m->channels;   /* the anchor's layout: 1 the mono mix, 2 the pair, 4 the quad */
     const uint32_t frames = (uint32_t)(sizeof chunk / sizeof chunk[0]) / channels;
     uint64_t pending = audio_tap_written(m->tap) - m->cursor;
     while (pending) {
@@ -219,6 +226,7 @@ static int pull(MicNs *m)
         m->cursor += n;
         pending -= n;
         if (channels == 2u) for (uint32_t i = 0; i < n; ++i) push(m, chunk[2 * i], chunk[2 * i + 1]);
+        else if (channels == 4u) for (uint32_t i = 0; i < n; ++i) push(m, chunk[4 * i], chunk[4 * i + 1]);
         else for (uint32_t i = 0; i < n; ++i) push(m, chunk[i], chunk[i]);
     }
     return 0;

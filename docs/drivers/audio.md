@@ -186,6 +186,7 @@ is selectable. The Mic receives the mono mix (or, with mic-dual1, the DEC0/DEC1 
 | `piano-audio-mic-route-diag=0\|1` | 0 | Allow a root operator to arm one bounded stereo window before the mono selection. |
 | `piano-audio-mic-dual=0\|1` (boot arg; `machdep.piano_audio_mic_dual` root sysctl at run time) | 1 | level 10, mic-dual1 + mic-array1 (registered only when the Mic runs): 1 = the Mic FIFO carries VA DEC0 (DMIC0, side-top) and DEC1 (DMIC2, side-bottom) as two channels — the Ubuntu UCM "Mic" pair, same decimators, clocks, pins, gain and 150 Hz HPF as the mono path — and the Mic device publishes a 2-channel input stream at its next HAL reconnect (coreaudiod restart); 0 = the mono mix in both channels (the explicit rollback: the pre-mic-array1 boot exactly). Content-only: the tap ("Mic (noise reduced)") carries the interleaved pair for the plug-in's two-mic spatial suppressor (mono mode: the mono mix, the single-channel path), the pre-mix window and every route/level/mute contract are unchanged, one `inpt` level/mute covers both channels. The flip takes effect from the next capture period; `piano-audio-probe snapshot input` must show `channels=2` after the reconnect |
 | `piano-audio-mic-ns=0\|1` (boot arg; `machdep.piano_audio_mic_ns` root sysctl at run time) | 0 | level 10, mic-ns1 (section 17; registered only when the Mic runs; needs the private `mic-ns.bin` pin, without which =1 refuses ENOENT): 1 = the capture plan opens the stock ADSP Fluence Endfire device-pp `0xb000003c` (module `0x07001033`, the DMIC0+DMIC2 models from the owner's ACDB) between the mic device and the capture stream — hardware two-mic noise suppression on the plain "Mic" device, zero CPU; 0 = off, the capture plan byte for byte as without this module (the rollback). A device-pp error at a start never leaves the Mic dead: that start falls back to the direct passthrough plan, and no device-pp again until a new machdep request |
+| `piano-audio-mic-quad=0\|1` (boot arg; `machdep.piano_audio_mic_quad` root sysctl at run time) | 0 | level 10, mic-quad1 (registered only when the Mic runs): 1 = the Android-parity 4-mic capture from the next Mic start — the LPASS TX macro's DEC0..3 <- DMIC0/2/4/6 on the RXTX TX0 codec DMA (mask 0xf), 3840-byte capture periods, a four-channel Mic ring and tap (AudioTap.h version 3), and a 4-channel published input stream at the next HAL reconnect (`channels=4` at `piano-audio-probe snapshot input`); the VA macro keeps clocking all four DMIC pairs and the VA decimators stay off. 0 = the VA capture path byte for byte (the rollback). mic-ns1's Endfire device-pp is refused for quad starts (it is a two-channel model: the passthrough runs), and the speaker path/IV-sense are untouched in both states |
 | `piano-audio-smmu=0` | 1 | skip the SMMU stream scan (global page only); level 6 then leaves the SMMU alone (stream 0x1001 must bypass already) |
 | `piano-audio-ports=N` | 0 | the GPR source ports (§10.10, `AudioDspLink.h`): 0 Ubuntu's (APM 1, PRM 2, data 0x10000000), 1 sheng's (APM and data 0x2001, PRM 2), 2 SunUEFI's (APM 3, PRM 7, data 0x10000000) |
 | `piano-audio-ports-try=1` | 0 | level 2's readiness query walks the other sets, each once, while nobody answers (10 unanswered queries a set); an answer of any kind keeps the set; every query is logged with its port |
@@ -849,6 +850,54 @@ diffuse noise suppressed strictly more, each mic silent alone, the layout flip
 re-anchoring) and live_host's tap scenario against the stereo writer. Tablet: the
 mic-dual1 gates (`channels=2` at the probe, the continuity gates) plus one
 `mic_route_diag` window at route 0 showing DMIC0 populated.
+
+### mic-quad1: the Android-parity 4-mic capture on the TX macro (`piano-audio-mic-quad=1`; host-tested, not yet on the tablet)
+
+The stock Android record surface is not the VA macro's two decimators but the
+LPASS **TX macro** (`0x06ae0000`) with up to four: the piano ODM's quad device
+(`PAL_DEVICE_IN_HANDSET_MIC`, backend `CODEC_DMA-LPAIF_RXTX-TX-3`) captures
+`TX DEC0..DEC3 <- DMIC0/2/4/6` at 48 kHz/16-bit through the RXTX TX0 codec DMA
+(channel mask 0xf), and every stock DMIC line reaches both macros — the DT
+documents the fan-out, and the DMIC clock control sits in the VA macro for both.
+`piano-audio-mic-quad=1` (boot arg; `machdep.piano_audio_mic_quad` root sysctl at
+run time; default 0 = the VA capture path byte for byte, the rollback) switches
+the mic plan to that surface from the next Mic start:
+
+- the hardware route (`AudioTxMacro.h/.c`, mirroring the VA path): while the held
+  PRM votes and the 19.2 MHz TX core mclk stand, the VA macro clocks all four DMIC
+  pairs (VA `DMIC01/23/45/67_CTL` at DIV4, the DMIC reset released — the VA
+  decimators and their muxes are not touched) and the TX macro's first page is
+  brought up: mclk bit, FS counter (clear, then enable), FS broadcast, muxes
+  `DEC0..3 <- 0x10/0x30/0x50/0x70` (DMIC0/2/4/6, MSM-DMIC sources), each decimator
+  powered up with the same 150 Hz high-pass gate sequence as the VA path, at
+  Android's 0 dB (the UCM scale's 84 — the ADSP does the level management), then
+  unmuted last. The TX macro's soundwire `SWR_DMICn_CTL` dividers stay untouched
+  (they serve soundwire DMICs only), and the speaker path's secondary-TDM lanes
+  (IV-sense) are a different interface: nothing shared.
+- the AudioReach device graph (`ar_config_mic_device_intf`): the same mic device
+  subgraph on `lpaif_type=1` (RXTX), `intf_index=1` (TX0), channel mask 0xf, with
+  device and stream formats 48000/16/4 (`ar_mic_defaults_quad`). Capture periods
+  widen to 3840 bytes (8 slots = 24 KiB, still below the mic-ns staging area at
+  +96 KiB — pinned by `_Static_assert` in AudioSession.h for both widths).
+- the kernel delivery: the Mic ring re-inits to four channels at the Mic start
+  (the storage is always sized for it), `audio_live_capture` serves the 4-channel
+  layout (narrower callers compact the ring's first channels), the tap ABI bumps
+  to version 3 (ring up to four interleaved samples per frame, the seqlock layout
+  generation unchanged) and the Mic device publishes `channels=4` at its next HAL
+  reconnect ("Mic (noise reduced)" keeps processing the endfire pair — the quad's
+  first two samples; the beamforming follow-up uses all four). mic-ns1's Endfire
+  device-pp is a two-channel model: quad starts keep the direct passthrough
+  (logged), and a quad/sysctl flip takes effect at the next Mic start.
+
+Host: `txmacro_host` (the TX macro register model: values, order, the VA clock
+part writing no VA decimator registers, teardown), `audioreach_host` (the
+`1/1/0xf` codec-DMA triple and the 4-channel formats), `tap_host`/`micns_host`
+(the 4-channel layout read/flip and the plug-in's pair selection, ASan-clean) and
+`live_host` (the quad Mic run: 3840-byte READs, 4-channel ring delivery, and the
+default-off byte-identity regression). Tablet (one RAM boot with the arg): the
+console shows `mic-quad1: TX DEC0..3 <- DMIC0/2/4/6, RXTX TX0 mask 0xf`,
+`piano-audio-probe snapshot input` reports `channels=4`, and `spk-prot1`/MIPLAY
+behave unchanged while quad capture streams.
 
 ### Capture V2 completion layout
 

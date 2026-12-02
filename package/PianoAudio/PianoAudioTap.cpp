@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
-// The microphone tap (AudioTap.h; private/host-checks MIC-NS.md section 8): the service "piano-mic-tap" (class PianoMicTap, on
+// The microphone tap (AudioTap.h; the private evidence notes MIC-NS.md section 8): the service "piano-mic-tap" (class PianoMicTap, on
 // IOResources) and its user client PianoMicTapUserClient, through which the "Mic (noise reduced)" AudioServerPlugIn
 // (userland/piano-micns) maps the tap read-only. Published at level 10 with the capture path (AudioDsp.cpp liveRun, piano-audio-tap,
 // default 1).
@@ -144,7 +144,7 @@ extern "C" int piano_audio_tap_publish(void *shared, void (*wake)(void))
     PianoMicTap *service = OSTypeAlloc(PianoMicTap);
     if (!service || !service->init()) {OSSafeReleaseNULL(service); return -1;}
     service->setName(PIANO_TAP_SERVICE);
-    service->setProperty("piano-tap-contract", "tap1:mono-s16-48k:ring16384:read-only:entitlement-driver-host");
+    service->setProperty("piano-tap-contract", "tap1:s16-48k-layout-1|2|4:ring16384:read-only:entitlement-driver-host");
     service->setProperty("piano-tap-user-client", PIANO_TAP_USER_CLIENT);
     if (!service->attach(resources)) {service->release(); return -1;}
     if (!service->start(resources)) {service->detach(resources); service->release(); return -1;}

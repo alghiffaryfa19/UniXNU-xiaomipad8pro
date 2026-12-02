@@ -665,6 +665,30 @@ static void testHeldPlans(void)
     CHECK(s.state == ArSeqDown && !strcmp(lg[lines - 1], "PRM REL 0x30c") && !strcmp(lg[lines - 2], "CLOSE 0x4008"));
 }
 
+// mic-quad1: the quad defaults (four channels, mask 0xf, the RXTX TX0 codec DMA) and the same plan shape and traffic as the VA mic.
+static void testMicQuadPlan(void)
+{
+    ArMicPlan mp;
+    ar_mic_defaults(&mp);
+    CHECK(mp.device.channels == 2 && mp.channel_mask == 3 && mp.lpaif_type == AR_LPAIF_VA);
+    ar_mic_defaults_quad(&mp);
+    CHECK(mp.device.rate == 48000 && mp.device.bits == 16 && mp.device.channels == 4 && mp.stream.rate == 48000 &&
+          mp.stream.bits == 16 && mp.stream.channels == 4 && mp.channel_mask == 0xf && mp.lpaif_type == AR_LPAIF_RXTX &&
+          mp.stream_id == 0x1001);
+    mp.buffer_phys = 0x9da10000ull; mp.buffer_bytes = 8 * 3840;
+    unsigned count, prepared;
+    const ArStep *steps = ar_mic_steps(&count, &prepared);
+    CHECK(count == 14 && prepared == 12);
+    static const char *up[] = {"PRM VOTE 1", "PRM VOTE 2", "PRM REQ 0x30c 19200000", "OPEN 0x4008", "CFG 0x6080", "CFG 0x6081",
+                               "OPEN 0x4003", "CFG 0x6021", "CFG 0x6020", "MAP 0x19da10000", "PREPARE 0x4008", "PREPARE 0x4003",
+                               "START 0x4008", "START 0x4003"};
+    static const char *undo[] = {"PRM UNVOTE 1", "PRM UNVOTE 2", "PRM REL 0x30c", "CLOSE 0x4008", 0, 0, "CLOSE 0x4003", 0, 0,
+                                 "UNMAP 0x77", 0, 0, "STOP 0x4008", "STOP 0x4003"};
+    const struct PlanCase full = {up, undo, 14};
+    run_plan(steps, count, &mp, AR_PORT_APM, AR_PORT_PRM, &full);
+    check_ports(steps, count, &mp, 1, 2);
+}
+
 int main(void)
 {
     testUpAndStop();
@@ -682,6 +706,7 @@ int main(void)
     testCaptureValidation();
     testMicLivePlan();
     testHeldPlans();
+    testMicQuadPlan();
     printf("PASS sequence: %u checks\n", checks);
     return 0;
 }

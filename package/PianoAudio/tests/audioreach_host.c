@@ -146,6 +146,19 @@ int main(void)
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 4 && id[2] == 0x08001063 && le32(b + off[2]) == 3 && le32(b + off[2] + 4) == 1 &&
           le32(b + off[2] + 8) == 3 && id[3] == 0x08001176);
     CHECK(ar_config_mic_device(b, sizeof b, AR_PORT_APM, 17, &mic, 0) == 0);
+
+    /* ---- mic-quad1: the same device parameters on the RXTX TX0 codec DMA (lpaif type 1, intf index 1, channel mask 0xf) with
+     * the four-channel media format; the VA-spelling builder still produces the lpaif_type 3 packet byte for byte. */
+    n = ar_config_mic_device_intf(b, sizeof b, AR_PORT_APM, 19, &stream4, 0xf, AR_LPAIF_RXTX);
+    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 4 && id[2] == 0x08001063 && le32(b + off[2]) == 1 && le32(b + off[2] + 4) == 1 &&
+          le32(b + off[2] + 8) == 0xf && id[3] == 0x08001176);
+    CHECK(id[0] == 0x08001017 && sz[0] == 16 && le32(b + off[0]) == 48000 && le16(b + off[0] + 4) == 16 && le16(b + off[0] + 6) == 4);
+    CHECK(ar_config_mic_device_intf(b, sizeof b, AR_PORT_APM, 19, &stream4, 0xf, 2) == 0);          // an unknown lpaif type: refused
+    CHECK(ar_config_mic_device_intf(b, sizeof b, AR_PORT_APM, 19, &stream4, 0x3, AR_LPAIF_VA));      // the VA type through the wider builder too
+    uint8_t va_pkt[GPR_MAX_PACKET], quad_pkt[GPR_MAX_PACKET];
+    const uint32_t va_n = ar_config_mic_device(va_pkt, sizeof va_pkt, AR_PORT_APM, 20, &mic, 0x3);
+    const uint32_t quad_n = ar_config_mic_device_intf(quad_pkt, sizeof quad_pkt, AR_PORT_APM, 20, &mic, 0x3, AR_LPAIF_VA);
+    CHECK(va_n && va_n == quad_n && !memcmp(va_pkt, quad_pkt, va_n));
     n = ar_config_capture_stream(b, sizeof b, AR_PORT_APM, 18, &mic);
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 3 && iid[0] == AR_IID_CAP_MFC && sz[0] == 16 && iid[2] == AR_IID_CAP_ENC);
     CHECK(le16(b + off[0] + 6) == 2 && le16(b + off[0] + 8) == 1 && le16(b + off[0] + 10) == 2);

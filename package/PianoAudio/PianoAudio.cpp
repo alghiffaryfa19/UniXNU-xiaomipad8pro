@@ -26,7 +26,9 @@
 //   piano-audio=9  also the daily level: piano-audio-gain=G (absent: 243, applied only while speaker protection runs, capped to 231 otherwise; =0 the level's own),
 //                  piano-audio-ceiling=DB (full scale at -DB dBFS, 1..40; absent 1, =0 the level's own), piano-audio-volume=P (the kernel's master volume,
 //                  percent, default 100) and the Speaker device's properties piano-audio-volume / piano-audio-mute.
-//   piano-audio=10 also the Mic: the capture plan with the VA macro's DMIC path (piano-audio-mic-gain=G, 0..124, default 124 = +40 dB).
+//   piano-audio=10 also the Mic: the capture plan with the VA macro's DMIC path (piano-audio-mic-gain=G, 0..124, default 124 = +40 dB),
+//   or, with piano-audio-mic-quad=1, the Android-parity quad capture on the LPASS TX macro (TX DEC0..3 <- DMIC0/2/4/6 through the RXTX
+//   TX0 codec DMA, four-channel ring/tap/HAL input; machdep.piano_audio_mic_quad at run time).
 // Other arguments: piano-audio-delay=S (wait S seconds first, default 0), piano-audio-repeat=S with piano-audio-samples=N (resample
 // the pins every S s, N times, default 3, one summary line each), piano-audio-smmu=0 (skip the SMMU reads; level 6 leaves the SMMU
 // alone), piano-audio-dsp=0 (skip the DSP link), piano-audio-dsp-wait=S (give it up after S seconds, default 300),
@@ -132,6 +134,7 @@ void readArgs()
   l.micRoute = 0;   // governed default (mic-array1, 2026-12-02): absent = 0, the Ubuntu/stock endfire pair DMIC0 + DMIC2 (AudioVa.h); an explicit valid spelling wins, an invalid one falls back to legacy (4 was the old default)
   l.micDual = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-dual", true);   // mic-array1 (governed default on: the DEC0/DEC1 pair; =0/bare token off)
   l.micNs = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-ns", false);   // mic-ns1 (default 0 = off: the capture plan as without it; machdep.piano_audio_mic_ns at run time)
+  l.micQuad = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-quad", false);   // mic-quad1 (default 0 = off: today's VA path byte for byte; machdep.piano_audio_mic_quad at run time)
   l.micRouteDiag = 0;
   char routeArg[32], diagArg[32];
   if (PE_parse_boot_arg_str("piano-audio-mic-route", routeArg, sizeof routeArg) && !audio_mic_route_parse(routeArg, &l.micRoute)) {
@@ -366,7 +369,7 @@ bool PianoAudio::start(IOService *provider)
          gArgs.level >= 7 ? (gArgs.levels.tone == 1 ? ", 7 the TONE WALK (piano-audio-tone=1: attended)" : ", 7 not without piano-audio-tone=1") : "");
   if (gArgs.level >= 8)
     note("levels 8-%u: the Speaker%s on the DSP for the rest of the boot (SOUND from the speakers once levels 4-6 passed); %s", gArgs.levels.level,
-         gArgs.level >= 10 ? " and the Mic" : "", piano_audio_live_prepare(gArgs.volume, gArgs.levels.micDual) ? "no memory for the dsp transport: the devices stay silent" : "the dsp transport");
+         gArgs.level >= 10 ? " and the Mic" : "", piano_audio_live_prepare(gArgs.volume, gArgs.levels.micDual, gArgs.levels.micQuad) ? "no memory for the dsp transport: the devices stay silent" : "the dsp transport");
   setProperty("piano-audio", gArgs.level, 32);
   gService = this;
   if (gArgs.sleep == 1 && gArgs.level >= 8) {

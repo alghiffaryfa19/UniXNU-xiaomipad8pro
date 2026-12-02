@@ -127,8 +127,14 @@ uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t por
 uint32_t ar_config_playback_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
 uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-/* channel_mask: VA TX0's codec DMA channels in use (bit 0 first channel). */
+/* channel_mask: the codec DMA interface's channels in use (bit 0 first channel). */
 uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, uint32_t channel_mask);
+/* The same device parameters on another codec DMA interface: lpaif_type 3 = the VA macro's TX0 (today's mic device), 1 =
+ * the RXTX TX0 (mic-quad1's surface, Android's CODEC_DMA-LPAIF_RXTX-TX-3; intf_index 1 = TX0 for both). */
+#define AR_LPAIF_RXTX 1u
+#define AR_LPAIF_VA 3u
+uint32_t ar_config_mic_device_intf(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, uint32_t channel_mask,
+                                   uint32_t lpaif_type);
 uint32_t ar_config_mic_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 uint32_t ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 /* The same capture subgraph without its first link (the mic device LOG's): the ADSP hardware Fluence device-pp subgraph

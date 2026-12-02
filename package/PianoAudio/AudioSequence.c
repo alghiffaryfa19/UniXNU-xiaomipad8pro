@@ -261,7 +261,11 @@ const ArStep *ar_va_hold_steps(unsigned mask, unsigned *count)
 static const ArMicPlan *mic(const ArSeq *s) {return (const ArMicPlan *)s->context;}
 static uint32_t open_mic(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_mic_device(o, c, s->port, t);}
 static uint32_t close_mic(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_MIC);}
-static uint32_t mic_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_mic_device(o, c, s->port, t, &mic(s)->device, mic(s)->channel_mask);}
+static uint32_t mic_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
+{
+    return ar_config_mic_device_intf(o, c, s->port, t, &mic(s)->device, mic(s)->channel_mask,
+                                     mic(s)->lpaif_type ? mic(s)->lpaif_type : AR_LPAIF_VA);
+}
 static uint32_t mic_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_mic_logger(o, c, s->port, t);}
 static uint32_t open_cap(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_capture_stream(o, c, s->port, t);}
 static uint32_t close_cap(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_CAPTURE);}
@@ -340,7 +344,17 @@ void ar_mic_defaults(ArMicPlan *p)
     p->device.rate = 48000; p->device.bits = 16; p->device.channels = 2;
     p->stream.rate = 48000; p->stream.bits = 16; p->stream.channels = 2;
     p->channel_mask = 0x3;
+    p->lpaif_type = AR_LPAIF_VA;
     p->stream_id = 0x1001;
+}
+
+void ar_mic_defaults_quad(ArMicPlan *p)
+{
+    ar_mic_defaults(p);
+    p->device.channels = 4;
+    p->stream.channels = 4;
+    p->channel_mask = 0xf;
+    p->lpaif_type = AR_LPAIF_RXTX;
 }
 
 /* --------------------------------------------------------------------------------------------------------- the period pump */

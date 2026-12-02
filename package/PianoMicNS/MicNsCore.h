@@ -12,9 +12,10 @@
  *   start    a read delivers silence until the pipeline holds the read plus MICNS_RESERVE frames (the DSP returns its periods in
  *            batches of up to four: 40 ms), then the processed frames; an underrun delivers what there is, then silence, and primes
  *            again. A new capture run in the tap (`run` changed), a tap layout change (`channels` changed: the mono mix <-> the
- *            endfire pair, mic-dual1 flipped), a reader lapped by the writer, or a pipeline more than MICNS_EXCESS frames over its
- *            fill re-anchors at the newest frame.
- *   spatial  with both channels live (mic-dual1, tap channels = 2): each block the core searches the endfire alignment (the lag
+ *            endfire pair <-> the quad, mic-dual1 / mic-quad1 flipped), a reader lapped by the writer, or a pipeline more than
+ *            MICNS_EXCESS frames over its fill re-anchors at the newest frame.
+ *   spatial  with the pair live (mic-dual1, tap channels = 2, or the quad's first two samples, mic-quad1's channels = 4): each
+ *            block the core searches the endfire alignment (the lag
  *            +-MICNS_SPATIAL_LAGS frames maximizing the pair's positive correlation over the block's interior), then takes the Wiener gain of
  *            the coherent hypothesis (the pair aligned sums: speech on the array axis) against the residual one (the aligned
  *            difference: diffuse noise stays, coherent cancels), and applies that gain to RNNoise's output. Coherent speech passes
@@ -65,7 +66,7 @@ typedef struct {
     int bypass;
     uint64_t cursor;               /* next tap frame to take */
     uint32_t run;
-    uint32_t channels;             /* the tap's layout at the anchor (1 the mono mix, 2 the pair); a change re-anchors */
+    uint32_t channels;             /* the tap's layout at the anchor (1 the mono mix, 2 the pair, 4 the quad); a change re-anchors */
     int anchored, primed;
     int32_t avg, setpoint;         /* 64ths of a frame */
     uint32_t samples;

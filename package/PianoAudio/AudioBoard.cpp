@@ -6,7 +6,9 @@
 //   SMMU   the stream-match groups, S2CRs and bypass banks of the DSP's PCM streams 0x1001, 0x1081, 0x1041, 0x1061 (SmmuStream.h)
 //   DRAM   the first 128 KiB of PianoAudio's slice of the DSP-addressable memory (PianoDspMemory.h), mapped write-combined
 //   LPASS  level 10 only, while the DSP's PRM holds the VA votes and mclk: the VA macro's DMIC path (its first page) and the LPI
-//          TLMM's selected DMIC pins (input route while the Mic captures, then as found) (AudioVa.h)
+//          TLMM's selected DMIC pins (input route while the Mic captures, then as found) (AudioVa.h); mic-quad1 instead: the TX
+//          macro's first page (four decimators <- DMIC0/2/4/6) and all four DMIC pairs' LPI pins, the VA macro clocking them
+//          (AudioTxMacro.h)
 // and loads only of the VA macro's identity and the LPI DMIC pins (level 4, while the DSP's votes hold) and of the ESP (NativeUfs);
 // from level 8 the two private speaker-protection files through their pins, and the battery's voltage from PianoPower's power source
 // (AppleSmartBattery's "Voltage", a registry read).
@@ -29,6 +31,7 @@
 #include "AudioPreset.h"
 #include "AudioSha256.h"
 #include "AudioSurvey.h"
+#include "AudioTxMacro.h"
 #include "AudioVa.h"
 #include "BitI2c.h"
 #include "SmmuStream.h"
@@ -326,7 +329,7 @@ bool dmaSetup(AudioSessionOps &ops)
 
 // ------------------------------------------------------------------------------- level 10: the VA macro's DMIC path
 // Called by the capture plan's local step only while the PRM votes and the VA mclk hold (AudioSession.h va_mic).
-Region gVa, gLpi[AUDIO_VA_PINS];
+Region gVa, gTxMacro, gLpi[AUDIO_VA_PINS];   // gTxMacro: mic-quad1's TX macro page (AudioTxMacro.h)
 AudioVaPin gLpiPins[AUDIO_VA_PINS];
 AudioVaPinState gLpiState[AUDIO_VA_PINS];
 unsigned gLpiCount;
@@ -347,6 +350,7 @@ const AudioVaIo kVaIo = {nullptr, vaRead, vaWrite, vaSleep};
 
 void vaUnmap()
 {
+  unmapRegion(gTxMacro);   // mic-quad1's page, when that route mapped it
   unmapRegion(gVa);
   for (Region &r : gLpi) unmapRegion(r);
 }
@@ -358,6 +362,96 @@ void lpiWrite(void *, unsigned pin, unsigned off, uint32_t value)
   dsb();
 }
 const AudioVaPinIo kLpiIo = {nullptr, lpiRead, lpiWrite};
+
+// mic-quad1: the TX macro (0x06ae0000, AudioHw.h's "TX macro" block) and all four DMIC pairs' LPI pins. The VA macro keeps
+// clocking the shared DMIC bus (its page and the pins are mapped as the VA route maps them, all four pairs); the mic plan's
+// graphs then capture the TX macro's four decimators through the RXTX TX0 codec DMA. gTxMacro is declared with the VA
+// region above (vaUnmap gives it back whatever route mapped it).
+AudioVaPin gQuadLpiPins[AUDIO_TX_PINS];
+AudioVaPinState gQuadLpiState[AUDIO_TX_PINS];
+unsigned gQuadLpiCount;
+uint32_t txRead(void *, uint32_t off) { return rd32(gTxMacro.va + off); }
+void txWrite(void *, uint32_t off, uint32_t v)
+{
+  wr32(gTxMacro.va + off, v);
+  dsb();
+}
+const AudioTxMacroIo kTxIo = {nullptr, txRead, txWrite, vaSleep};
+
+void quadUnmap()
+{
+  unmapRegion(gTxMacro);
+  unmapRegion(gVa);
+  for (Region &r : gLpi) unmapRegion(r);
+}
+
+void quadLog(const char *event, const AudioVaReadback &v, const AudioTxReadback &r, int result)
+{
+  piano_audio_log("mic-quad1: %s gen %u TX DEC0..3 <- DMIC0/2/4/6 RXTX TX0 mask 0xf: tx-mclk %#x fs %#x bcast %#x, "
+                  "mux %#x/%#x/%#x/%#x src %#x/%#x/%#x/%#x, tx %#x/%#x/%#x/%#x cfg %#x/%#x/%#x/%#x vol %#x/%#x/%#x/%#x, "
+                  "va-mclk %#x fs %#x bcast %#x ctl %#x/%#x/%#x/%#x pins %u result %d",
+                  event, gMicRouteGeneration, r.mclk, r.fs_count, r.fs_broadcast, r.mux[0], r.mux[1], r.mux[2], r.mux[3],
+                  r.src[0], r.src[1], r.src[2], r.src[3], r.tx[0], r.tx[1], r.tx[2], r.tx[3], r.cfg[0], r.cfg[1], r.cfg[2],
+                  r.cfg[3], r.vol[0], r.vol[1], r.vol[2], r.vol[3], v.mclk, v.fs_count, v.fs_broadcast, v.ctl[0], v.ctl[1],
+                  v.ctl[2], v.ctl[3], gQuadLpiCount, result);
+}
+
+void quadLpiLog(const char *event)
+{
+  for (unsigned i = 0; i < gQuadLpiCount; ++i) {
+    const AudioVaPinState &p = gQuadLpiState[i];
+    piano_audio_log("mic-quad1: pin %s gen %u gpio%u cfg %#x value %#x saved-cfg %#x saved-value %#x",
+                    event, gMicRouteGeneration, gQuadLpiPins[i].gpio, p.cfg, p.value, p.old_cfg, p.old_value);
+  }
+}
+
+int vaQuadMic(int on)
+{
+  if (!on) {
+    if (!gVaOn) return 0;
+    AudioVaReadback vrb = {};
+    AudioTxReadback rb = {};
+    const int result = audio_txmacro_off(&kVaIo, &kTxIo, &vrb, &rb);
+    const unsigned pins = audio_txmacro_pin_restore(&kLpiIo, gQuadLpiState, gQuadLpiCount);
+    quadLog("off", vrb, rb, result);
+    quadLpiLog("restore");
+    piano_audio_log("mic-quad1: restore gen %u pin-errors %u", gMicRouteGeneration, pins);
+    quadUnmap();
+    gVaOn = false;
+    return result || pins ? -1 : 0;
+  }
+  gQuadLpiCount = audio_txmacro_pins(gQuadLpiPins);
+  if (!gQuadLpiCount) return -1;
+  if (!mapRegion(gVa, kVaMacro, 0x1000, kIOMapInhibitCache) || !mapRegion(gTxMacro, kTxMacro, 0x1000, kIOMapInhibitCache)) {
+    piano_audio_log("mic-quad1: map failed gen %u (VA or TX macro)", gMicRouteGeneration);
+    quadUnmap();
+    return -1;
+  }
+  for (unsigned i = 0; i < gQuadLpiCount; ++i) {
+    if (!mapRegion(gLpi[i], lpiPin(gQuadLpiPins[i].gpio), 0x1000, kIOMapInhibitCache)) {
+      piano_audio_log("mic-quad1: map failed gen %u gpio%u", gMicRouteGeneration, gQuadLpiPins[i].gpio);
+      quadUnmap();
+      return -1;
+    }
+  }
+  const unsigned pinErrors = audio_txmacro_pin_apply(&kLpiIo, gQuadLpiPins, gQuadLpiState, gQuadLpiCount);
+  quadLpiLog("claim");
+  AudioVaReadback vrb = {};
+  AudioTxReadback rb = {};
+  const int result = pinErrors ? -1 : audio_txmacro_on(&kVaIo, &kTxIo, AUDIO_TX_GAIN_DEFAULT, &vrb, &rb);
+  if (result) {
+    if (result < -1) quadLog("failed-readback", vrb, rb, result);
+    const unsigned restoreErrors = audio_txmacro_pin_restore(&kLpiIo, gQuadLpiState, gQuadLpiCount);
+    quadLpiLog("restore");
+    piano_audio_log("mic-quad1: setup failed gen %u pin-errors %u tx-result %d restore-errors %u",
+                    gMicRouteGeneration, pinErrors, result, restoreErrors);
+    quadUnmap();
+    return -1;
+  }
+  gVaOn = true;
+  quadLog("on", vrb, rb, 0);
+  return 0;
+}
 
 void vaRouteLog(const char *event, int route, const AudioVaReadback &r, int result)
 {
@@ -382,6 +476,7 @@ uint32_t gMicGainRequest, gMicGainApplied, gMicGainStarts;
 
 int vaMic(void *, int on)
 {
+  if (gArgs.micQuad) return vaQuadMic(on);   // mic-quad1: the TX macro's quad route instead of the VA decimators
   const int route = gArgs.micRoute;
   AudioVaReadback rb = {};
   if (!on) {
@@ -733,6 +828,13 @@ void boardSetMicRoute(int route, uint32_t generation)
 {
   gArgs.micRoute = route;
   gMicRouteGeneration = generation;
+}
+
+int boardSetMicQuad(int on)
+{
+  if (on != 0 && on != 1) return -1;
+  gArgs.micQuad = uint32_t(on);
+  return 0;
 }
 
 void boardTeardown()

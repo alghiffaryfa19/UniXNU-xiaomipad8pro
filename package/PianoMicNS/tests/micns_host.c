@@ -45,6 +45,8 @@ typedef struct {
     int muted;
     Source src1;                   /* mic-array1: the pair's second channel; 0 the same as src */
     int stereo;                    /* write the interleaved pair (audio_tap_write2) instead of the mono mix */
+    int quad;                      /* mic-quad1: write the interleaved quad (audio_tap_write4) instead */
+    Source src2;                   /* the quad's third/fourth channels; 0 the same as src */
 } Writer;
 static unsigned rnd(unsigned *s) {*s = *s * 1103515245u + 12345u; return (*s >> 16) & 0x7fff;}
 static void writer_step(Writer *w)
@@ -54,9 +56,18 @@ static void writer_step(Writer *w)
         w->pending++;
         w->next_us += 10000.0 / (1.0 + w->ppm * 1e-6);
         if (w->pending >= w->batch) {
-            int16_t p[480], pp[960];
+            int16_t p[480], pp[960], qq[1920];
             for (uint32_t k = 0; k < w->pending; ++k) {
-                if (w->stereo) {
+                if (w->quad) {
+                    for (int i = 0; i < 480; ++i) {
+                        qq[4 * i] = w->src(w->index);
+                        qq[4 * i + 1] = w->src1 ? w->src1(w->index) : w->src(w->index);
+                        qq[4 * i + 2] = w->src2 ? w->src2(w->index) : w->src(w->index);
+                        qq[4 * i + 3] = w->src2 ? w->src2(w->index) : w->src(w->index);
+                        ++w->index;
+                    }
+                    audio_tap_write4(tap, qq, 480, w->gain ? w->gain : 32767u, w->muted, (uint32_t)(sim_us / 1000));
+                } else if (w->stereo) {
                     for (int i = 0; i < 480; ++i) {
                         pp[2 * i] = w->src(w->index);
                         pp[2 * i + 1] = w->src1 ? w->src1(w->index) : w->src(w->index);
@@ -167,7 +178,7 @@ static void fresh(int bypass)
 static void testPassthrough(double ppm, uint32_t n, double seconds)
 {
     fresh(1);
-    Writer w = {ppm, (double)sim_us, 0, 1, 0, ramp, 0, 1, 0, 0, 0, 0};
+    Writer w = {ppm, (double)sim_us, 0, 1, 0, ramp, 0, 1, 0, 0, 0, 0, 0, 0};
     Result r = run(&w, n, seconds, 1, 0, 0);
     const MicNsStats *s = &core.s;
     if (getenv("MICNS_DEBUG")) fprintf(stderr, "ppm %+.0f n %u: anchors %llu missing %llu drops %llu repeats %llu bad %llu slips %llu lag %llu..%llu excess %llu\n",
@@ -194,7 +205,7 @@ static void testPassthrough(double ppm, uint32_t n, double seconds)
 static void testRnnoise(void)
 {
     fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, noise, 0, 3, 0, 0, 0, 0};
+    Writer w = {0, (double)sim_us, 0, 1, 0, noise, 0, 3, 0, 0, 0, 0, 0, 0};
     (void)run(&w, 512, 10.0, 0, 0, 0);
     const MicNsStats *s = &core.s;
     const double nr = 10.0 * log10(s->in_squares / s->out_squares);
@@ -202,7 +213,7 @@ static void testRnnoise(void)
            s->vad_sum / (double)s->blocks, (double)s->proc_ticks / (double)s->blocks);
     CHECK(s->blocks > 900 && nr >= 20.0 && s->missing == 0);   // offline on the tablet's recording: 32 dB
     fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, silence, 0, 3, 0, 0, 0, 0};
+    w = (Writer){0, (double)sim_us, 0, 1, 0, silence, 0, 3, 0, 0, 0, 0, 0, 0};
     Result r = run(&w, 512, 3.0, 0, 0, 0);
     CHECK(r.out2 == 0.0 && core.s.blocks > 250);
 }
@@ -215,13 +226,13 @@ static void testDualNs(void)
     // coherent speech, the same content on both channels: the pair passes like the mono path (gain ~unity)
     reset_noise();
     fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0};
+    Writer w = {0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0, 0, 0};
     w.src1 = speech;
     w.stereo = 1;
     Result a = run(&w, 512, 8.0, 0, 0, 0);
     CHECK(core.s.spatial > 400 && core.s.solo == 0 && core.s.lag == MICNS_SPATIAL_LAGS);   // lag 0 found and kept
     fresh(0);
-    Writer m = {0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0};
+    Writer m = {0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0, 0, 0};
     Result b = run(&m, 512, 8.0, 0, 0, 0);
     const double coherent_db = 10.0 * log10(a.out2 / b.out2);
     const Result b_speech = b;   // the mono speech baseline (the later blocks reassign b)
@@ -233,7 +244,7 @@ static void testDualNs(void)
     fresh(0);
     delayed_base = speech;
     delayed_lag = 8;
-    w = (Writer){0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0};
+    w = (Writer){0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0, 0, 0};
     w.src1 = delayed;
     w.stereo = 1;
     a = run(&w, 512, 8.0, 0, 0, 0);
@@ -245,7 +256,7 @@ static void testDualNs(void)
     // diffuse noise: independent channels are suppressed well beyond the mono NS
     reset_noise();
     fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0};
+    w = (Writer){0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0, 0, 0};
     w.src1 = noise2;
     w.stereo = 1;
     a = run(&w, 512, 10.0, 0, 0, 0);
@@ -253,7 +264,7 @@ static void testDualNs(void)
     CHECK(core.s.spatial > 900 && core.s.solo == 0);
     reset_noise();
     fresh(0);
-    m = (Writer){0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0};
+    m = (Writer){0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0, 0, 0};
     b = run(&m, 512, 10.0, 0, 0, 0);
     const double nr_mono = nr_of(&core.s);
     printf("dual: diffuse noise %.1f dB (mono NS %.1f dB, +%.1f dB spatial), lag %u\n", nr_dual, nr_mono, nr_dual - nr_mono, core.s.lag);
@@ -262,7 +273,7 @@ static void testDualNs(void)
     // one mic dead: single-channel RNNoise on the live one at unity, no muting
     reset_noise();
     fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0};
+    w = (Writer){0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0, 0, 0};
     w.src1 = silence;
     w.stereo = 1;
     a = run(&w, 512, 8.0, 0, 0, 0);
@@ -274,7 +285,7 @@ static void testDualNs(void)
     // the other mic dead: RNNoise moves to the live channel
     reset_noise();
     fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, silence, 0, 21, 0, 0, 0, 0};
+    w = (Writer){0, (double)sim_us, 0, 1, 0, silence, 0, 21, 0, 0, 0, 0, 0, 0};
     w.src1 = speech;
     w.stereo = 1;
     a = run(&w, 512, 8.0, 0, 0, 0);
@@ -286,7 +297,7 @@ static void testDualNs(void)
     // the layout flips mid-run (mic-dual1 flipped live): re-anchor, keep delivering
     reset_noise();
     fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0};
+    w = (Writer){0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0, 0, 0};
     (void)run(&w, 512, 3.0, 0, 0, 0);
     CHECK(core.s.changes == 0 && core.s.spatial == 0);
     w.stereo = 1;
@@ -306,7 +317,7 @@ static int16_t sine999(uint64_t i)
 static void testCoherentTone(void)
 {
     fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, sine999, 0, 5, 0, 0, 0, 0};
+    Writer w = {0, (double)sim_us, 0, 1, 0, sine999, 0, 5, 0, 0, 0, 0, 0, 0};
     w.src1 = sine999;
     w.stereo = 1;
     (void)run(&w, 512, 2.5, 0, 0, 0);
@@ -315,7 +326,7 @@ static void testCoherentTone(void)
     CHECK(core.s.solo == 0);
     const double kept_stereo = 10.0 * log10(core.s.out_squares / core.s.in_squares);
     fresh(0);
-    Writer m = {0, (double)sim_us, 0, 1, 0, sine999, 0, 5, 0, 0, 0, 0};
+    Writer m = {0, (double)sim_us, 0, 1, 0, sine999, 0, 5, 0, 0, 0, 0, 0, 0};
     (void)run(&m, 512, 2.5, 0, 0, 0);
     const double kept_mono = 10.0 * log10(core.s.out_squares / core.s.in_squares);
     printf("tone: identical 999 Hz on the pair over %llu blocks (%llu spatial): %.3f dB kept, the mono path %.3f dB (%+.3f dB)\n",
@@ -333,7 +344,7 @@ static void testLayoutFlipFull(void)
     struct {int stereo; uint64_t frames;} const burst[] = {{0, 1920}, {1, 1920}, {0, 1920}, {1, 1920}};
     reset_noise();
     fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0};
+    Writer w = {0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0, 0, 0};
     (void)run(&w, 512, 1.0, 0, 0, 0);   // anchored on the mono mix, primed, delivering
     CHECK(core.s.changes == 0 && core.s.anchors == 1 && core.primed);
     for (unsigned b = 0; b < sizeof burst / sizeof burst[0]; ++b) {
@@ -355,6 +366,45 @@ static void testLayoutFlipFull(void)
     Result r = run(&w, 512, 1.0, 0, 0, 0);
     CHECK(core.s.changes == 4 && core.s.anchors == 5 && core.primed && r.out2 > 0.0 && core.s.missing == 0);
     printf("flip: 960+ pending frames at every landing, both directions, missing %llu\n", (unsigned long long)core.s.missing);
+}
+
+// mic-quad1: the quad tap (four interleaved samples per frame). The core keeps running the endfire pair (samples 0 and 1
+// of each frame): its delivery is bit-identical to the stereo tap on the same pair with the same seeds — channels 2 and 3
+// never reach the suppressor — the spatial stage stays live, and the quad -> mono and mono -> quad flips re-anchor cleanly.
+// ASan watches pull's chunk[1024] with the quad layout's 256-frame chunks.
+static void testQuadTap(void)
+{
+    delayed_base = noise;
+    delayed_lag = 9;
+    reset_noise();
+    // the stereo reference: the pair (noise, the 9-frame delayed copy) through the two-mic suppressor
+    fresh(0);
+    Writer ref = {0, (double)sim_us, 0, 1, 0, noise, 0, 31, 0, 0, delayed, 1, 0, 0};
+    Result ra = run(&ref, 512, 4.0, 0, 0, 0);
+    CHECK(ra.out2 > 0.0 && core.s.spatial > 0 && core.s.missing == 0 && core.s.changes == 0);
+    // the quad tap: the same pair in samples 0/1, independent noise in samples 2/3
+    reset_noise();
+    fresh(0);
+    Writer w = {0, (double)sim_us, 0, 1, 0, noise, 0, 31, 0, 0, delayed, 0, 1, noise2};
+    Result rb = run(&w, 512, 4.0, 0, 0, 0);
+    CHECK(audio_tap_channels(tap) == 4u);
+    CHECK(rb.out2 > 0.0 && core.s.spatial > 0 && core.s.missing == 0 && core.s.changes == 0 && core.s.lapped == 0);
+    CHECK(rb.out2 == ra.out2);   // bit-identical: the quad's extra channels are ignored by the suppressor
+    // the flip to the mono mix: a re-anchor, delivery continues
+    const uint64_t changes = core.s.changes, anchors = core.s.anchors;
+    w.quad = 0;
+    w.src1 = 0;
+    w.src2 = 0;
+    Result rc = run(&w, 512, 1.0, 0, 0, 0);
+    CHECK(core.s.changes == changes + 1 && core.s.anchors == anchors + 1 && rc.out2 > 0.0 && core.s.missing == 0);
+    // and back to the quad: another re-anchor, the spatial stage live again
+    w.quad = 1;
+    w.src1 = delayed;
+    w.src2 = noise2;
+    Result rd = run(&w, 512, 1.0, 0, 0, 0);
+    CHECK(core.s.changes == changes + 2 && core.s.anchors == anchors + 2 && rd.out2 > 0.0 && core.s.missing == 0);
+    printf("quad: pair carried in samples 0/1 (out2 identical to stereo), flips re-anchor, missing %llu\n",
+           (unsigned long long)core.s.missing);
 }
 
 static void testBounds(void)
@@ -404,7 +454,7 @@ static void testAllocationFailure(void)
         alloc_calls = 0;
         fail_allocation = i;   // the main state, three recurrent layers and three FFT allocations
         CHECK(micns_start(&core, tap) == -1 && core.st == NULL);
-        Writer w = {0, (double)sim_us, 0, 1, 0, constant, 0, 11, 0, 0, 0, 0};
+        Writer w = {0, (double)sim_us, 0, 1, 0, constant, 0, 11, 0, 0, 0, 0, 0, 0};
         Result r = run(&w, 512, 0.2, 0, 0, 0);
         CHECK(r.out2 > 0.0 && core.s.blocks && core.s.missing == 0);
     }
@@ -416,7 +466,7 @@ static void testAllocationFailure(void)
 static void testEvents(void)
 {
     fresh(1);
-    Writer w = {0, (double)sim_us, 0, 1, 0, ramp, 0, 5, 0, 0, 0, 0};
+    Writer w = {0, (double)sim_us, 0, 1, 0, ramp, 0, 5, 0, 0, 0, 0, 0, 0};
     (void)run(&w, 512, 2.0, 1, 0, 0);
     CHECK(core.s.anchors == 1 && core.s.missing == 0);
     // a new capture run: re-anchored, primed again, no stale frame
@@ -530,7 +580,7 @@ static int wavMode(const char *in, const char *out_path, int bypass)
     }
     free(b);
     fresh(bypass);
-    Writer w = {0, (double)sim_us, 0, 1, 0, from_wav, 0, 11, 0, 0, 0, 0};
+    Writer w = {0, (double)sim_us, 0, 1, 0, from_wav, 0, 11, 0, 0, 0, 0, 0, 0};
     // the reader's output, aligned back to the input by the core's own delay (the first delivered frames follow the priming)
     float *outbuf = calloc(wav_frames + 48000, sizeof *outbuf);
     CHECK(outbuf);
@@ -600,6 +650,7 @@ int main(int argc, char **argv)
     testDualNs();
     testCoherentTone();
     testLayoutFlipFull();
+    testQuadTap();
     testEvents();
     testBounds();
     micns_free(&core);

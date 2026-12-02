@@ -285,14 +285,20 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
 
 uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, uint32_t channel_mask)
 {
-    if (!format_ok(f) || !channel_mask) return 0;
+    return ar_config_mic_device_intf(out, capacity, port, token, f, channel_mask, LPAIF_VA);
+}
+
+uint32_t ar_config_mic_device_intf(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, uint32_t channel_mask,
+                                   uint32_t lpaif_type)
+{
+    if (!format_ok(f) || !channel_mask || (lpaif_type != LPAIF_VA && lpaif_type != 1u)) return 0;   /* 1 = RXTX (mic-quad1) */
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     hw_ep_mf(&w, AR_IID_MIC_DMA, f);
     frame_size_factor(&w, AR_IID_MIC_DMA);
     uint32_t at = param_begin(&w, AR_IID_MIC_DMA, PARAM_CODEC_DMA_INTF);
-    put32(&w, LPAIF_VA); put32(&w, CODEC_TX0); put32(&w, channel_mask);
+    put32(&w, lpaif_type); put32(&w, CODEC_TX0); put32(&w, channel_mask);
     param_end(&w, at);
     at = param_begin(&w, AR_IID_MIC_DMA, PARAM_HW_EP_POWER_MODE);
     put32(&w, 0);
