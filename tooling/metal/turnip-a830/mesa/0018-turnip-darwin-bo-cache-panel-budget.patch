@@ -1,0 +1,55 @@
+turnip: size the full-screen BO cache budgets in panel surfaces
+
+The defaults of 0009 kept fixed MiB amounts sized for a smaller panel: on
+this board's 3200x2136 panel (configs/k27-gop-display.toml, 4 bytes a
+pixel, 26 MiB a full-screen surface) the render server's 96 MiB held
+about three surfaces and a small client's 16 MiB held none, so the
+surfaces a Settings, app-switcher or Spotlight pass needs were released
+while still wanted. The budgets now follow the surface: the render
+server (its window 2 GiB or more, or a VM's virtio GPU) keeps six
+full-screen surfaces (162 MiB), a large client three (81 MiB), a small
+one two (54 MiB); the small-BO budgets stay 16, 8 and 4 MiB. The surface
+size is TU_DARWIN_SURFACE_BYTES in bytes, which the build may define
+from the board description; the fallback is this panel. A BO past its
+budget is still released, and the age (TU_DARWIN_BO_CACHE_AGE_MS) still
+gives back whatever an idle process cached, so a budget costs wired
+memory only while its client allocates. TU_DARWIN_BO_CACHE_MB and
+TU_DARWIN_BO_CACHE_SMALL_MB remain the overrides.
+
+MIT, as the files. The budgets follow the panel-surface shape of
+onepluspad-2pro-macos userland/turnip/patches/0039 (MIT), reimplemented
+on this series' 0009 function, sized for this board's panel.
+
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -728,18 +728,26 @@
+  * 64 MiB blocks it frees took most of the shared budget, so the small BOs of command streams and descriptors went almost as soon
+  * as they were cached: 35 % of 20480 allocations reused, 11090 evictions, the misses' new BOs stalling Settings' opening, the app
+  * switcher and Spotlight 100-270 ms each. */
+ /* 0009: the defaults follow the connection's GPU window (piano's kernel gives the render server 3.5 GiB, a large client 768 MiB, a
+  * small one 320 MiB): the render server (2 GiB or more, or a VM's virtio GPU) keeps 96 MiB and 16 MiB of small BOs as before, a large
+  * client 32 and 8, a small one 16 and 4. Nineteen GPU processes at 112 MiB each could have held 2 GiB of wired memory cached. */
++/* 0018: the full-screen budgets follow the board's panel surface instead of fixed MiB (TU_DARWIN_SURFACE_BYTES, given by the
++ * build from the board description; the fallback is the piano panel at 4 bytes a pixel, 26 MiB on 3200x2136): the render server
++ * keeps six surfaces and 16 MiB of small BOs, a large client three and 8, a small one two and 4, where the fixed 96, 32 and 16
++ * MiB kept the render server about three surfaces and a small client none. The age (TU_DARWIN_BO_CACHE_AGE_MS) gives back
++ * whatever an idle process cached, so a budget costs wired memory only while its client allocates. */
++#ifndef TU_DARWIN_SURFACE_BYTES
++#define TU_DARWIN_SURFACE_BYTES (3200ull * 2136 * 4)
++#endif
+ static uint64_t
+ darwin_cache_default_mb(bool small)
+ {
+-   const uint64_t window = dw.info.va_size;
++   const uint64_t window = dw.info.va_size, surface_mb = ((uint64_t)TU_DARWIN_SURFACE_BYTES + (1u << 20) - 1) >> 20;
+    if (dw.virtgpu || !window || window >= ((uint64_t)2 << 30))
+-      return small ? 16 : 96;
++      return small ? 16 : 6 * surface_mb;
+    if (window >= ((uint64_t)512 << 20))
+-      return small ? 8 : 32;
+-   return small ? 4 : 16;
++      return small ? 8 : 3 * surface_mb;
++   return small ? 4 : 2 * surface_mb;
+ }
+ 
+ static uint64_t

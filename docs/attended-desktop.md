@@ -107,6 +107,13 @@ with a lit, non-grey frame):
   `aks:pid:-1,:_aks_verify_password:1956: aks connection failed`, and SecurityAgent `ACM ... err = -5`; launchd says `failed to find
   AppleKeyStore service` at boot. Inference: a fixed timeout around the absent AppleKeyStore / credential manager. The diag image's
   report prints authorizationhost's own log lines of that window (§3), which name the step; no fix is attempted without them.
+  Resolution (2026-12-02, after the onepluspad-2pro-macos audit, ref commit `b8a33ad` on the same 27.x line): the collection had
+  dropped AppleCredentialManager, so every LocalAuthentication context failed (`ACMContextCreate -5`) and authorizationhost burned
+  its fixed timeout. The KC keeps it again (`tooling/kc/kc-keep.txt`) and boots it in its software mode (`acm_fastsim=1`,
+  `tooling/bootimg/build-ram-images.py`; no Secure Enclave on this SoC), with ARMPlatformStandIn standing in for AppleSEPManager
+  (`package/ARMPlatformStandIn/SepManagerStandIn.cpp`, the three Enclave-wait symbols). Credential contexts (System Settings
+  unlock sheets, SecurityAgent prompts) should accept the password from the next image built of this tree; ref verified the
+  software mode on the tablet, this tree has not yet run it.
 - **Then 26-56 s in which WindowServer sends 2-4 frames** while the GPU is almost idle (`row0 GPU RUN 160M b2 ... 68C`, ~2 % busy,
   `row1 DCVS 160-160`), 0 frames dropped, 0 ticks stalled. In that window: every Metal process's precompiled pipelines are refused
   (`native-metal: binary archive refused ... RenderBox`: compiled from source, on the CPU), the wallpaper is the video Aerial, its

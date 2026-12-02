@@ -64,6 +64,12 @@ METHODS = (
     ("GetDeviceInfo", None, "DeviceInfo"),
     ("BoImport", "BoImport", "BoAllocReply"),
 )
+EXTENSION_METHODS = (
+    ("SetPriority", "Priority", None),
+    ("Note", "Note", None),
+    ("SubmitManifest", "SubmitManifest", "SubmitReply"),
+    ("GetSurfaceGen", "SurfaceGenQuery", "SurfaceGenReply"),
+)
 
 LIBRARIES = ("libANGLE-shared.dylib", "libGLESv2.dylib", "libwebgpu_dawn.dylib")
 FRAMEWORKS = tuple(f"/{name} Framework.framework/" for name in (
@@ -186,14 +192,15 @@ class TurnipContracts(unittest.TestCase):
             binary = fixture.with_suffix("")
             fixture.write_text(source, encoding="utf-8")
             for command in (["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(A830),
-                             "-I", str(HERE), str(fixture), "-o", str(binary)], [str(binary)]):
+                             "-I", str(HERE), "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                             str(fixture), "-o", str(binary)], [str(binary)]):
                 process = subprocess.run(command, capture_output=True, text=True, timeout=30)
                 self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
 
     def test_patch_series(self):
         provenance = read(HERE.parent / "UPSTREAM")
         names = re.findall(r"\b\d{4}-[\w-]+\.patch\b", provenance)
-        for series, first, last in (("mesa", 1, 15), ("frontend", 1, 11), ("plugin", 12, 12)):
+        for series, first, last in (("mesa", 1, 18), ("frontend", 1, 12), ("plugin", 12, 12)):
             patches = self.series[series]
             with self.subTest(series=series):
                 self.assertRegex(self.builder, rf'"\$P"/{series}/\*\.patch')
@@ -206,9 +213,109 @@ class TurnipContracts(unittest.TestCase):
                     self.assertTrue(parse_patch(path))
         self.assertCountEqual(names, [path.name for patches in self.series.values() for path in patches])
 
+    def test_bo_cache_panel_budget_contract(self):
+        prefix = "src/freedreno/vulkan/"
+        backend = self.patch("mesa", 18)[prefix + "tu_knl_darwin.cc"]
+        # The fallback surface is this board's panel (configs/k27-gop-display.toml: 3200x2136, 4 bytes a pixel).
+        self.assertIn("#define TU_DARWIN_SURFACE_BYTES (3200ull * 2136 * 4)", backend)
+        self.assertIn("surface_mb = ((uint64_t)TU_DARWIN_SURFACE_BYTES + (1u << 20) - 1) >> 20", backend)
+        self.assertEqual(re.findall(r"return small \? (\d+) : (\d+) \* surface_mb;", backend),
+                         [("16", "6"), ("8", "3"), ("4", "2")])
+        # 0009's window tiers and its overrides stay.
+        idle = self.patch("mesa", 9)[prefix + "tu_knl_darwin.cc"]
+        self.assertIn('getenv("TU_DARWIN_BO_CACHE_MB")', idle)
+        self.assertIn('getenv("TU_DARWIN_BO_CACHE_SMALL_MB")', idle)
+
+    def test_feedback_flag_contract(self):
+        prefix = "src/freedreno/vulkan/"
+        patch = self.patch("mesa", 17)
+        header = patch[prefix + "tu_util.h"]
+        options = patch[prefix + "tu_util.cc"]
+        for bit, flag, token in (
+            (38, "NO_FB_FLUSH", "nofbflush"), (39, "FB_FLUSH_ALL", "fbflushall"),
+            (40, "A830_FB_COHERENT", "a830fbcoherent"), (41, "A830_FB_TRACE", "a830fbtrace"),
+        ):
+            self.assertRegex(header, rf"TU_DEBUG_{flag}\s*= BITFIELD64_BIT\({bit}\)")
+            self.assertIn(f'{{ "{token}", TU_DEBUG_{flag} }}', options)
+        self.assertEqual(re.findall(r"if \(TU_DEBUG_START\((\w+)\)", header),
+                         ["NO_FB_FLUSH", "FB_FLUSH_ALL", "A830_FB_COHERENT"])
+        startup = self.patch("mesa", 5)[prefix + "tu_util.cc"]
+        self.assertLess(startup.index('!getenv("TU_DEBUG")'), startup.index('sysctlbyname("kern.bootargs"'))
+        self.assertLess(startup.index('sysctlbyname("kern.bootargs"'), startup.index('if (!from_boot)'))
+        self.assertIn('tu_env.start_debug = tu_env.debug = parse_debug_string', startup)
+
+        draw = patch[prefix + "tu_cmd_buffer.cc"]
+        self.assertRegex(draw, r"tu_emit_cache_flush_renderpass<CHIP>\(cmd\);\s+tu_draw_fb_drain<CHIP>\(cmd, cs\);")
+        self.assertRegex(draw, r"if \(!skip\) \{\s+tu_sysmem_feedback_flush<CHIP>\(cmd, cs, why\);\s+"
+                         r"cmd->state.rp.fb_drain_after_clear = false;")
+        self.assertIn("dst->fb_drain_after_clear |= src->fb_drain_after_clear;", draw)
+        self.assertRegex(patch[prefix + "tu_clear_blit.cc"], r"if \(resolve_group.pending_resolves && "
+                         r"\(clear_aspects & VK_IMAGE_ASPECT_COLOR_BIT\) &&\s+"
+                         r"tu_get_fb_drain_policy\(cmd->device->darwin_a830_fb_coherent\) == "
+                         r"TU_FB_DRAIN_A830_COHERENT\)\s+cmd->state.rp.fb_drain_after_clear = true;")
+        self.assertIn("static std::atomic<bool> told{false};", draw)
+        self.assertIn("told.exchange(true, std::memory_order_relaxed)", draw)
+        self.assertRegex(draw, r"pipeline_raster_order_color_access\s*=\s*pipeline->output.raster_order_attachment_access;")
+        classic = patch[prefix + "tu_pass.cc"]
+        self.assertRegex(classic, r"raster_order_color_access\s*=\s*desc->flags & "
+                         r"VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;")
+        self.assertRegex(classic, r"tu_render_pass_check_feedback_loop\(pass\);[\s\S]*"
+                         r"subpass->ordered_color_feedback =\s+"
+                         r"tu_subpass_has_ordered_color_feedback\(pass, subpass, pCreateInfo->pAttachments\);")
+
+    def test_feedback_native_query_contract(self):
+        prefix = "src/freedreno/vulkan/"
+        patch = self.patch("mesa", 17)
+        backend = patch[prefix + "tu_knl_darwin.cc"]
+        self.assertIn("darwin_a830_fb_coherent", patch[prefix + "tu_device.h"])
+        self.assertRegex(backend, r"if \(result != VK_SUCCESS\)\s+return result;\s+\}\s+"
+                         r"dev->darwin_a830_fb_coherent =")
+        classify = self.capture(r"(dev->darwin_a830_fb_coherent =\s+[^;]+;)", backend)
+        self.assertEqual(backend.count("dev->darwin_a830_fb_coherent ="), 1)
+        self.compile_and_run(f"""
+#include <cassert>
+#include <cstdint>
+#include <initializer_list>
+constexpr uint32_t a830 = 0x44050001, a740 = 0x43050a01;
+int main() {{
+    for (bool virtgpu : {{false, true}})
+      for (uint32_t chip : {{a830, a740, a830 + 1}})
+        for (uint32_t probe_chip : {{a830, a740}})
+          for (bool coherent : {{false, true}}) {{
+            const struct {{ bool virtgpu; struct {{ uint32_t chip_id; }} info; }} dw{{virtgpu, {{chip}}}};
+            const struct {{ struct {{ bool has_coherent_ubwc_flag_caches; }} props; }} gpu_info{{{{coherent}}}};
+            const struct {{ struct {{ uint32_t chip_id; }} dev_id; decltype(&gpu_info) info; }}
+               physical{{{{probe_chip}}, &gpu_info}};
+            struct {{ decltype(&physical) physical_device; bool darwin_a830_fb_coherent; }}
+               device{{&physical, false}}, *dev = &device;
+            {classify}
+            assert(dev->darwin_a830_fb_coherent == (!virtgpu && chip == a830 &&
+                                                   probe_chip == a830 && coherent));
+          }}
+}}
+""")
+
+    def test_builder_rejects_fuzzy_or_reversed_patch(self):
+        helper = self.capture(r"^(apply_patch_file\(\) \{[\s\S]*?^\})", self.builder)
+        with tempfile.TemporaryDirectory(prefix="turnip-patch-") as directory:
+            source = Path(directory) / "source.txt"
+            patch = Path(directory) / "fix.patch"
+            patch.write_text("--- a/source.txt\n+++ b/source.txt\n@@ -1,3 +1,3 @@\n first\n-old\n+new\n last\n")
+            command = ["bash", "-c", helper + '\napply_patch_file "$1" "$2"', "fixture", patch, source]
+            for contents, rc, result in (
+                ("first\nold\nlast\n", 0, "first\nnew\nlast\n"),
+                ("first\nnew\nlast\n", 1, "first\nnew\nlast\n"),
+                ("different\nold\nlast\n", 1, "different\nold\nlast\n"),
+            ):
+                with self.subTest(contents=contents):
+                    source.write_text(contents)
+                    proc = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
+                    self.assertEqual(source.read_text(), result)
+
     def test_wire_abi(self):
         header = "package/PianoA830/adreno830/NativeAdrenoABI.h"
-        self.assertIn(f'[ -f "$D/{header}" ] && ABI=$D/{header}', self.builder)
+        self.assertIn(f'ABI=$D/{header}', self.builder)
         self.assertIn('put "$ABI" "$O/abi/NativeAdrenoABI.v2.h"', self.builder)
         self.assertIn('#include "NativeAdrenoABI.v2.h"', self.builder)
         self.assertIn('#include "../adreno830/NativeAdrenoABI.h"', read(A830.parent / "abi/NativeAdrenoABI.h"))
@@ -218,7 +325,7 @@ class TurnipContracts(unittest.TestCase):
             "AbiMetadataBytes": 64, "AbiMaxQueues": 8, "ParamsHostImport": 1, "ParamsGpuPrivate": 4,
             "BoAllocGpuPrivate": 4, "DeviceClientIova": 1, "DeviceCachedCoherent": 2,
         }
-        constants.update({f"Method{name}": n for n, (name, _, _) in enumerate(METHODS, 1)})
+        constants.update({f"Method{name}": n for n, (name, _, _) in enumerate(METHODS + EXTENSION_METHODS, 1)})
         checks = "\n".join(f"static_assert(NativeAdreno{name} == {value});" for name, value in constants.items())
         selectors = self.patch("mesa", 3)["src/freedreno/vulkan/tu_knl_darwin.cc"]
         self.assertEqual(re.findall(r'case NativeAdrenoMethod(\w+): return "(\w+)";', selectors),
@@ -226,7 +333,7 @@ class TurnipContracts(unittest.TestCase):
         sizes = [self.capture(rf"(size_t NativeAdrenoUserClient::{name}Size\([^\n]*\n\{{[\s\S]*?^\}})",
                               self.client) for name in ("input", "output")]
         size_checks = []
-        for method, request, reply in METHODS:
+        for method, request, reply in METHODS + EXTENSION_METHODS:
             for direction, record in (("input", request), ("output", reply)):
                 size = f"sizeof(NativeAdrenoAbi{record})" if record else "0"
                 size_checks.append(f"assert(client.{direction}Size(NativeAdrenoMethod{method}) == {size});")
@@ -245,6 +352,9 @@ namespace fallback {{ {fallback} }}
 {layout_checks()}
 static_assert(std::endian::native == std::endian::little);
 static_assert(NativeAdrenoParamsOwnedCoherent == 2);
+static_assert(!(NativeAdrenoParamsHostImport & unsigned(NativeAdrenoParamsOwnedCoherent)));
+static_assert(!(NativeAdrenoParamsGpuPrivate & (NativeAdrenoParamsHostImport | unsigned(NativeAdrenoParamsOwnedCoherent))));
+static_assert(!(NativeAdrenoDeviceClientIova & NativeAdrenoDeviceCachedCoherent));
 static_assert(unsigned(kmd::NativeAdrenoParamsOwnedCoherent) == unsigned(NativeAdrenoParamsOwnedCoherent));
 static_assert(unsigned(fallback::NativeAdrenoParamsGpuPrivate) == unsigned(NativeAdrenoParamsGpuPrivate));
 static_assert(unsigned(fallback::NativeAdrenoBoAllocGpuPrivate) == unsigned(NativeAdrenoBoAllocGpuPrivate));
@@ -257,7 +367,7 @@ struct NativeAdrenoUserClient {{
 int main() {{
     NativeAdrenoUserClient client;
     {" ".join(size_checks)}
-    assert(client.inputSize(0) == SIZE_MAX && client.outputSize(17) == SIZE_MAX);
+    assert(client.inputSize(0) == SIZE_MAX && client.outputSize(21) == SIZE_MAX);
 }}
 """)
 
@@ -351,7 +461,13 @@ int main() {{
         token_lookup = self.capture(r"(NativeAdrenoMemory \*NativeAdrenoUserClient::memoryForToken\([\s\S]+?^\})", self.client)
         self.assertRegex(token_lookup, r"entry\.mapping_leases\s*&&\s*!entry\.memory\.tier\(\)\s*\?\s*&entry\.memory\s*:\s*nullptr")
         publish = read(A830 / "NativeAdrenoPublish.cpp")
-        self.assertRegex(publish, r"NativeAdrenoMemory \*backing\s*=\s*live_\?box_->core\.memoryForToken\(type\):nullptr;")
+        memory_for_type = self.capture(r"(IOReturn AGXDeviceUserClient::clientMemoryForType\([\s\S]+?^\})", publish)
+        guard = self.capture(r"(if\s*\(!live_\s*\|\|\s*closing\(\)\)\s*\{\s*IOLockUnlock\(lock_\);"
+                             r"\s*return kIOReturnNotReady;\s*\})", memory_for_type)
+        self.assertLess(memory_for_type.index(guard), memory_for_type.index("box_->core.memoryForToken(type)"))
+        self.assertRegex(memory_for_type, r"NativeAdrenoMemory \*backing\s*=\s*box_->core\.memoryForToken\(type\);")
+        self.assertRegex(publish, r"class NativeAdrenoTierView final\s*:\s*public IOGeneralMemoryDescriptor")
+        self.assertRegex(memory_for_type, r"view->pin\(\*backing\)")
         self.compile_and_run("""
 #include <cassert>
 #include "A830GpuTier.h"
