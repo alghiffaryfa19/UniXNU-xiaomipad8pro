@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 Leo Zhang.
 # piano-osk-setup: provision the on-screen keyboard for touch-only login (docs/attended-desktop.md "Login and the
-# cover-aware on-screen keyboard"; the private evidence notes and
-# LOGIN-OSK-AUTO-AND-BUTTON-REA.md). The OSK is stock macOS's Assistive Control; com.apple.universalaccess
+# cover-aware on-screen keyboard"). The OSK is stock macOS's Assistive Control; com.apple.universalaccess
 # virtualKeyboardOnOff=1 turns it on and the login-window session copies the enabled user's Universal Access
 # preferences (UALoginWindowFeatureManager WillCopyUserPrefs), so PianoTouch taps can type at the cold-boot Login
 # Window and the Lock Screen. Dwell stays off: single taps only, no hover misfires. The Aqua default alone is NOT the

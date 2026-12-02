@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // piano-osk-watch: the cover-aware on-screen keyboard, now in BOTH sessions and with a floating touch button
-// (docs/attended-desktop.md "Login and the cover-aware on-screen keyboard"; the private evidence notes
-// ANALYSIS.md and LOGIN-OSK-AUTO-AND-BUTTON-REA.md). The OSK is stock macOS's Assistive Control: the Aqua session shows
+// (docs/attended-desktop.md "Login and the cover-aware on-screen keyboard"). The OSK is stock macOS's Assistive Control: the Aqua session shows
 // it with com.apple.universalaccess virtualKeyboardOnOff + SystemAdministration's activateSettings -u; the login-window
 // session additionally flips the live state through UniversalAccessCore's UAVirtualKeyboardSetEnabled (dlopen + dlsym,
 // every lookup NULL-checked: the private symbol's absence degrades to the pref path, never crashes). The owner's ask
