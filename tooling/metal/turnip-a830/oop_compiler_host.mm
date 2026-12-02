@@ -25,6 +25,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 using Open = id (*)(const char *, const char *, uint64_t, void (*)(const char *, const char *));
@@ -109,6 +111,60 @@ static bool metalLib(const char *what, id library) {
 static id compileSource(id<MTLDevice> device, const char *source, NSError **error) {
     return [device newLibraryWithSource:@(source) options:nil error:error];
 }
+// (0021r2) The concurrent stress: 8 threads x 4 unique compiles = 32 exchanges through the live com.apple.MTLCompilerService.
+// Every metallib comes back with the MTLB magic; the exchanges serialize on the transport lock the event handler never takes,
+// so no compile deadlocks (this function returns - the suite runs it under timeout: a hang IS the deadlock finding); and no
+// compiler image maps into the client.
+static void runStress(id<MTLDevice> device, bool inproc) {
+    const unsigned kThreads = 8, kEach = 4, kTotal = kThreads * kEach;
+    std::atomic<unsigned> made{0}, failed{0};
+    {
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kThreads; t++) threads.emplace_back([&, t] {
+            for (unsigned i = 0; i < kEach; i++) {
+                NSError *error = nil;
+                NSString *source = [NSString stringWithFormat:@"// oop-compiler-host stress t%u i%u %f\n"
+                    "kernel void k(device float *a [[buffer(0)]]) { a[0] = %d.0f; }", t, i,
+                    [NSDate date].timeIntervalSince1970, (int)(t * kEach + i + 1)];
+                id<MTLLibrary> library = compileSource(device, source.UTF8String, &error);
+                std::vector<uint8_t> bytes;
+                const bool ok = library && error == nil && libraryBytes(library, bytes) &&
+                                bytes.size() >= 8 && !memcmp(bytes.data(), "MTLB", 4);
+                (ok ? made : failed).fetch_add(1);
+                if (!ok) printf("stress: t%u i%u FAILED: %s\n", t, i,
+                                error.localizedDescription.UTF8String ?: "no metallib");
+            }
+        });
+        for (std::thread &th : threads) th.join();
+    }
+    CHECK(failed == 0, "stress: %u of %u compiles failed", failed.load(), kTotal);
+    CHECK(made == kTotal, "stress: %u/%u valid MTLB metallibs", made.load(), kTotal);
+    printf("stress: %u/%u concurrent compiles (%u threads x %u) returned valid MTLB metallibs, no deadlock\n",
+           made.load(), kTotal, kThreads, kEach);
+    if (!inproc) {
+        CHECK(!compilerMapped(true), "stress: no compiler image is mapped after %u concurrent exchanges", kTotal);
+        printf("stress: compiler mapped NO after the concurrent run\n");
+    }
+}
+// (0021r2) The transport-failure refusal: with NATIVE_METAL_COMPILER_SERVICE naming a mach service launchd does not know, the
+// connection comes up XPC_ERROR_CONNECTION_INVALID - the compile refuses with an MTLLibraryErrorDomain error naming the
+// transport, and NO in-process fallback runs, with or without a first answer: MTLCompiler never maps.
+static void runTransportFailure(id<MTLDevice> device, bool inproc) {
+    (void)inproc;   // this mode is only meaningful on the XPC route; the script never sets the opt-in with it
+    for (unsigned i = 0; i < 2; i++) {
+        NSError *error = nil;
+        id<MTLLibrary> library = compileSource(device,
+            "kernel void t(device float *a [[buffer(0)]]) { a[0] = 1.0f; }", &error);
+        CHECK(library == nil, "transport: compile %u is refused when the service is unreachable", i);
+        CHECK(error != nil && [error.domain isEqualToString:MTLLibraryErrorDomain],
+              "transport: refusal %u is MTLLibraryErrorDomain (got %s)", i, error.domain.UTF8String ?: "none");
+        CHECK(error && [error.localizedDescription rangeOfString:@"transport failed"].location != NSNotFound,
+              "transport: refusal %u names the transport error: %s", i, error.localizedDescription.UTF8String ?: "?");
+        CHECK(!compilerMapped(true), "transport: no compiler image mapped after refusal %u (no in-process fallback)", i);
+        if (i == 0) printf("transport: %s\n", error.localizedDescription.UTF8String ?: "?");
+    }
+    printf("transport: refused twice (unknown mach service), no fallback, no compiler image mapped\n");
+}
 // The reply is cached in the user's Caches directory (~/Library/Caches/native-metal-shaders, the 0021 version-digest key; the
 // path Foundation resolves regardless of a HOME override). Recorded before the first compile, checked after it: a new .reply
 // is this compile's own.
@@ -130,13 +186,16 @@ static void cacheEntryWritten() {
     printf("cache: %u new .reply files under %s\n", fresh, cacheDir().UTF8String ?: "?");
 }
 
+static void runDefaultChecks(id<MTLDevice> device, bool inproc);
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
         if (argc < 4) {
-            fprintf(stderr, "usage: oop_compiler_host PLUGIN TURNIP CACHE\n");
+            fprintf(stderr, "usage: oop_compiler_host PLUGIN TURNIP CACHE [--stress|--transport-failure]\n");
             return 2;
         }
+        const char *mode = argc > 4 ? argv[4] : "";
         const bool inproc = [] { const char *v = getenv("NATIVE_METAL_INPROC_COMPILER"); return v && !strcmp(v, "1"); }();
         printf("route: %s\n", inproc ? "in-process (NATIVE_METAL_INPROC_COMPILER=1)" : "com.apple.MTLCompilerService XPC");
         void *plugin = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -162,6 +221,27 @@ int main(int argc, char **argv)
         CHECK(!mapped, "before the first compile, no compiler image is mapped");
         CHECK(scannerWorks(), "the dyld image scan finds Metal itself (the not-loaded proofs are not vacuous)");
         printf("pre-compile: compiler mapped %s\n", mapped ? "YES" : "NO");
+        if (!strcmp(mode, "--stress")) {
+            runStress(device, inproc);
+        } else if (!strcmp(mode, "--transport-failure")) {
+            runTransportFailure(device, inproc);
+        } else if (!mode[0]) {
+            runDefaultChecks(device, inproc);
+        } else {
+            printf("FAIL: unknown mode %s\n", mode);
+            ++gFailures;
+        }
+
+        if (gFailures) printf("FAILED: %u\n", gFailures);
+        else printf("PASS: oop compiler host\n");
+        return gFailures ? 1 : 0;
+    }
+}
+
+// The default checks A-F: the XPC route compiles, caches and refuses through the service with no compiler image mapped (or,
+// with NATIVE_METAL_INPROC_COMPILER=1, the legacy in-process route as the control).
+static void runDefaultChecks(id<MTLDevice> device, bool inproc) {
+    @autoreleasepool {
         cacheBaseline();
 
         // A. The brief's source, through the 0021 route (the request bytes over OS_xpc to com.apple.MTLCompilerService): a
@@ -221,9 +301,5 @@ int main(int argc, char **argv)
             // F. The legacy route (the control): MTLCompiler IS mapped here - this is what the XPC route keeps out of the client.
             CHECK(compilerMapped(true), "the legacy route maps MTLCompiler into the client (the control)");
         }
-
-        if (gFailures) printf("FAILED: %u\n", gFailures);
-        else printf("PASS: oop compiler host\n");
-        return gFailures ? 1 : 0;
     }
 }

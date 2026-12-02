@@ -34,20 +34,27 @@ version directory (a digest of the version string) instead of the loaded image's
 mapped - on this host the binary is in the dyld shared cache, not on disk - and loading it is the whole thing being undone.
 Entries keyed the old way recompile once; both routes share the same key scheme.
 
-Fallback, and only it: NATIVE_METAL_INPROC_COMPILER=1 (the legacy in-process route, logged) or com.apple.MTLCompilerService
-unreachable from the start (launchd knows no such mach service - a stripped host; falls back loudly, and stays in-process from
-then on). A compile error the service reports is a refusal with the compiler's own errorMessage - MTLLibraryErrorCompileFailure
-with the same texts as before - never a fallback, never masked: after the service has answered once, an unreachable service is a
-refusal too (the connection is re-made on the next request). gCompilerLoaded keeps its refusal-text role (the version directory
-now). Host check: tooling/metal/turnip-a830/oop_compiler_host.mm over the hostsim (test-oop-compiler-host.sh), on the staged
-plugin's own device, against the REAL service on this Mac: the source compile goes through the service (MTLB metallib, functions
-named, second source compiles), a deliberate syntax error refuses with MTLLibraryErrorCompileFailure and the compiler's text,
-and _dyld_image_count plus dlopen(RTLD_NOLOAD) prove MTLCompiler/libGPUCompiler*/libLLVM were never mapped in the client; the
-same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCompiler IS mapped there.
+Fallback, and only it: NATIVE_METAL_INPROC_COMPILER=1 (the legacy in-process route, logged). The XPC transport never falls back
+(r2, the Codex pre-flash review's P0 #2): a failed connection is retired by its own generation (a delayed failure never clears a
+newer replacement) and the exchange re-makes it once, cleanly; a transport failure after that - interrupted or invalid - refuses
+with an MTLLibraryErrorDomain error naming the transport error, logged loudly (rate-limited), never a silent in-process
+dlopen(MTLCompiler), which would reload the very LLVM this patch keeps out of the client. A compile error the service reports is
+a refusal with the compiler's own errorMessage - MTLLibraryErrorCompileFailure with the same texts as before - never a fallback,
+never masked. The XPC event handler waits on nothing (r2, P0 #1: it only sets its connection's own dead flag, no lock), and
+gXpcLock - which touches the connection state - is never held across xpc_connection_send_message_with_reply_sync: XPC's event
+barrier can never meet a lock the synchronous sender holds, so no interruption can deadlock a compile. gCompilerLoaded keeps its
+refusal-text role (the version directory now). Host check: tooling/metal/turnip-a830/oop_compiler_host.mm over the hostsim
+(test-oop-compiler-host.sh), on the staged plugin's own device, against the REAL service on this Mac: the source compile goes
+through the service (MTLB metallib, functions named, second source compiles), a deliberate syntax error refuses with
+MTLLibraryErrorCompileFailure and the compiler's text, and _dyld_image_count plus dlopen(RTLD_NOLOAD) prove
+MTLCompiler/libGPUCompiler*/libLLVM were never mapped in the client; an 8-thread x 4-compile stress drives 32 exchanges through
+the live service concurrently with no deadlock and no compiler image; a compile against NATIVE_METAL_COMPILER_SERVICE=<unknown>
+refuses with the transport error and still maps no compiler (no fallback), while the committed patch's handler body is checked
+to be lock-free; the same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCompiler IS mapped there.
 --- a/frontend.mm
 +++ b/frontend.mm
 --- frontend-0020.mm	2026-12-02 15:53:15
-+++ frontend-0021.mm	2026-12-02 16:20:01
++++ frontend-0021r2.mm	2026-12-02 17:10:52
 @@ -740,7 +740,8 @@
   if(gFormatCount<8)gFormats[gFormatCount++]=format;
  }
@@ -68,7 +75,7 @@ same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCo
  // app that compiles its shaders from source at every launch (GFXBench spends minutes of Clang and LLVM loading a test)
  // compiles each one once. A file is the magic, the warning and metallib lengths and the SHA-256 of both, then both; it is
  // written to a temporary name and renamed, and one that does not check out is compiled again. Failures are not kept.
-@@ -814,10 +816,102 @@
+@@ -814,10 +816,145 @@
  // and refused.
  static char gCompilerLoaded[16]="untried";
  static std::atomic<uint32_t> gStitchMade,gStitchFailed;
@@ -85,25 +92,40 @@ same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCo
 +// coalescing when it loads first, and Apple's compiler then executes the app's LLVM against its own struct layouts - Blender
 +// SIGSEGV'd at 0x0 inside llvm::AnalysisManager<llvm::Module>::getResultImpl on its first Metal shader (Pad1 2026-12-02 14:55).
 +// Two-level namespace and RTLD_LOCAL do not protect weak definitions, so the only universal fix keeps Apple's LLVM out of the
-+// client entirely: one connection per process (the service exits when idle; an interrupted connection is re-made on the next
-+// request), one request at a time (the serialization the in-process service kept), the request bytes as the data, and the reply's
-+// error/errorMessage/reply feeding the same header parse as before. The connectionId is an index, not a handle: the service
-+// keys its per-connection cancellation on a 64-slot table and dies on anything past 63 (found live on the build Mac), so the
-+// client rotates 0..63, seeded with its pid. The request's llvmVersion is the compiler version directory
-+// Metal itself names in its own __cstring (read without loading anything), and the shader cache keys on a digest of it - no image
-+// is loaded for an LC_UUID, which is the whole point. NATIVE_METAL_INPROC_COMPILER=1 asks for the legacy in-process route, and
-+// the legacy route also takes over - loudly, and only then - when the service cannot be reached at all. A compile error the
-+// service reports is a refusal, never a fallback.
++// client entirely: one connection per process (the service exits when idle; a failed connection is retired by its own failure
++// path and the next request re-makes it, one clean retry per exchange), one request at a time (the serialization the in-process
++// service kept, in gXpcExchangeLock - which the XPC event handler never takes), the request bytes as the data, and the reply's
++// error/errorMessage/reply feeding the same header parse as before. The lock discipline keeps XPC's event barrier from
++// deadlocking: the handler runs while XPC holds its own barrier, so it waits on nothing - it only sets its connection's own
++// dead flag (nonblocking, no lock); gXpcLock, which touches the connection state, is never held across the synchronous send.
++// The connectionId is an index, not a handle: the service keys its per-connection cancellation on a 64-slot table and dies on
++// anything past 63 (found live on the build Mac), so the client gives each connection one index, (pid + generation) % 64 - a
++// healthy connection keeps one server context instead of cycling all 64. The request's llvmVersion is the compiler version
++// directory Metal itself names in its own __cstring (read without loading anything), and the shader cache keys on a digest of
++// it - no image is loaded for an LC_UUID, which is the whole point. NATIVE_METAL_INPROC_COMPILER=1 is the ONLY way the legacy
++// in-process route runs: a transport failure - the connection interrupted or invalid, even after the clean reconnect - is a
++// refusal carrying the transport error, never a fallback, for an in-process dlopen(MTLCompiler) would reload the very LLVM
++// this patch keeps out of the client. A compile error the service reports is a refusal too, never a fallback.
 +#include <xpc/xpc.h>
++#include <memory>
 +static const uint64_t kDefaultLLVMVersion=0x7d17;   // 32023, the stock macOS compiler version directory
++// The compiler service's name; the host check names an unknown mach service with NATIVE_METAL_COMPILER_SERVICE to drive the
++// transport-failure refusal (launchd knows no such service, the connection comes up XPC_ERROR_CONNECTION_INVALID).
++static const char *xpcCompilerServiceName() {
++ const char *over=getenv("NATIVE_METAL_COMPILER_SERVICE");
++ return over && *over?over:"com.apple.MTLCompilerService";
++}
 +static dispatch_queue_t gXpcQueue;
-+static xpc_connection_t gXpcConnection;
-+static std::mutex gXpcLock;
-+static std::atomic<bool> gInProcCompiler{false};     // this process compiles in-process (the explicit opt-in or the fallback)
-+static std::atomic<bool> gXpcAnswered{false};        // the service answered once; after that its errors are refusals, not fallbacks
-+static std::atomic<uint64_t> gXpcConnectionId{(uint64_t)getpid()%64};    // the service's connection index, 0..63: it indexes its
-+                                                                         // connection table with it ("Invalid connection index") and
-+                                                                         // dies on anything larger (found live on the build Mac)
++// The lock discipline (see the 0021 note above): the XPC event handler never waits, so the event barrier can never deadlock.
++static std::mutex gXpcLock;                          // guards gXpcConn/gXpcConnGen/gXpcDead; taken briefly, NEVER held across the send
++static std::mutex gXpcExchangeLock;                  // one request at a time; held across the send; never taken in the event handler
++static xpc_connection_t gXpcConn;                    // the live connection (strong)
++static std::atomic<uint64_t> gXpcConnGen{0};         // monotonic, bumped at every connection creation: a failure names its connection
++static std::shared_ptr<std::atomic<bool>> gXpcDead;  // the live connection's dead flag - the only thing the event handler touches
++static std::atomic<bool> gInProcCompiler{false};     // this process compiles in-process: ONLY the explicit NATIVE_METAL_INPROC_COMPILER=1 opt-in
++static const uint64_t kConnectionIdSeed=(uint64_t)getpid()%64;    // the service's connection index base, 0..63: it indexes its
++                                                                  // connection table with it ("Invalid connection index") and
++                                                                  // dies on anything larger (found live on the build Mac)
 +static char gCompilerVersion[16];                    // the compiler version directory: the request's llvmVersion
 +static unsigned char compilerUuid[16];               // the shader cache key's compiler identity (the version digest)
 +// One exchange with the service. The request dictionary is requestType/data/llvmVersion/connectionId/client_name (the keys the
@@ -112,31 +134,42 @@ same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCo
 +// Returns true when the service answered - a metallib, or a compiler refusal in *failure; false when it was not reachable.
 +static bool xpcCodeGen(uint32_t type,const std::vector<uint8_t> &request,NSData **metallib,NSString **warnings,NSString **failure) {
 + *metallib=nil;*warnings=nil;*failure=nil;
-+ std::lock_guard<std::mutex> guard(gXpcLock);
++ std::lock_guard<std::mutex> exchange(gXpcExchangeLock);   // one request at a time; the event handler never takes this
++ NSString *transport=nil;
 + for(unsigned attempt=0;attempt<2;attempt++) {
-+  if(!gXpcConnection) {
-+   gXpcConnection=xpc_connection_create("com.apple.MTLCompilerService",gXpcQueue);
-+   if(!gXpcConnection)break;
-+   xpc_connection_set_event_handler(gXpcConnection,^(xpc_object_t event) {
-+    if(xpc_get_type(event)==XPC_TYPE_ERROR && event==XPC_ERROR_CONNECTION_INTERRUPTED) {
-+     // The service exited when idle: the next request makes a fresh connection.
-+     std::lock_guard<std::mutex> hold(gXpcLock);
-+     gXpcConnection=nullptr;
-+    }
-+   });
-+   xpc_connection_set_target_queue(gXpcConnection,gXpcQueue);
-+   xpc_connection_resume(gXpcConnection);
++  xpc_connection_t conn=nullptr;uint64_t connGen=0;std::shared_ptr<std::atomic<bool>> dead;
++  {
++   // gXpcLock, briefly: reuse the live connection or make one. Released before anything waits.
++   std::lock_guard<std::mutex> hold(gXpcLock);
++   if(gXpcConn) {
++    conn=gXpcConn;connGen=gXpcConnGen.load(std::memory_order_relaxed);dead=gXpcDead;
++   } else {
++    conn=xpc_connection_create(xpcCompilerServiceName(),gXpcQueue);
++    if(!conn){transport=@"xpc_connection_create failed";break;}
++    connGen=gXpcConnGen.fetch_add(1,std::memory_order_relaxed)+1;
++    dead=std::make_shared<std::atomic<bool>>(false);
++    gXpcConn=conn;gXpcConnGen.store(connGen,std::memory_order_relaxed);gXpcDead=dead;
++    xpc_connection_set_event_handler(conn,^(xpc_object_t event) {
++     // The service exited or the connection died. This handler takes NO lock and waits on NOTHING - XPC's event barrier
++     // means a handler that blocked on a lock the synchronous sender holds would deadlock the connection for good - it
++     // only sets its own connection's dead flag. Retiring the connection is the failure path's business, under gXpcLock.
++     if(xpc_get_type(event)==XPC_TYPE_ERROR)dead->store(true,std::memory_order_release);
++    });
++    xpc_connection_set_target_queue(conn,gXpcQueue);
++    xpc_connection_resume(conn);
++   }
 +  }
 +  xpc_object_t message=xpc_dictionary_create(nullptr,nullptr,0);
 +  xpc_dictionary_set_uint64(message,"requestType",type);
 +  xpc_object_t data=xpc_data_create(request.data(),request.size());
 +  xpc_dictionary_set_value(message,"data",data);
 +  xpc_dictionary_set_uint64(message,"llvmVersion",strtoul(gCompilerVersion,nullptr,10)?:kDefaultLLVMVersion);
-+  xpc_dictionary_set_uint64(message,"connectionId",gXpcConnectionId.fetch_add(1)%64);
++  // One connectionId per connection, not per request (0..63 - the service's 64-slot table): a healthy connection keeps one
++  // server context instead of cycling all 64.
++  xpc_dictionary_set_uint64(message,"connectionId",(kConnectionIdSeed+connGen-1)%64);
 +  xpc_dictionary_set_string(message,"client_name",getprogname()?:("native-metal"));
-+  xpc_object_t reply=xpc_connection_send_message_with_reply_sync(gXpcConnection,message);
++  xpc_object_t reply=xpc_connection_send_message_with_reply_sync(conn,message);   // NO lock is held across this send
 +  if(reply && xpc_get_type(reply)!=XPC_TYPE_ERROR) {
-+   gXpcAnswered=true;
 +   uint64_t status=xpc_dictionary_get_uint64(reply,"error");
 +   const char *why=xpc_dictionary_get_string(reply,"errorMessage");
 +   size_t length=0;const void *bytes=nullptr;
@@ -155,17 +188,34 @@ same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCo
 +   }
 +   return true;
 +  }
-+  const bool interrupted=reply && reply==XPC_ERROR_CONNECTION_INTERRUPTED;
-+  const bool invalid=reply && reply==XPC_ERROR_CONNECTION_INVALID;
-+  gXpcConnection=nullptr;   // dead or interrupted: re-made on the next request (the strong store releases)
-+  if(!invalid && interrupted && attempt==0)continue;
++  const bool interrupted=reply && xpc_equal(reply,XPC_ERROR_CONNECTION_INTERRUPTED);
++  const bool invalid=reply && xpc_equal(reply,XPC_ERROR_CONNECTION_INVALID);
++  transport=invalid?@"the connection is invalid (launchd may know no such mach service here)"
++          :interrupted?@"the connection was interrupted (the service exited)"
++          :dead && dead->load(std::memory_order_acquire)?@"the connection died"
++          :@"the service did not answer";
++  {
++   // Retire this exact connection - this pointer and this generation - and only it: a delayed failure from a connection a
++   // newer request replaced must never clear the replacement. (Its handler, if it still fires, only sets its dead flag.)
++   std::lock_guard<std::mutex> hold(gXpcLock);
++   if(gXpcConn==conn && gXpcConnGen.load(std::memory_order_relaxed)==connGen) {
++    xpc_connection_cancel(conn);
++    gXpcConn=nullptr;gXpcDead=nullptr;
++   }
++  }
++  if(!invalid && interrupted && attempt==0)continue;   // one clean reconnect: a fresh connection for the second attempt
 +  break;
 + }
-+ *failure=@"com.apple.MTLCompilerService did not answer";
++ // The transport failed (even after the one clean reconnect): a refusal naming the transport error, never an in-process
++ // fallback - that would reload Apple's LLVM into this client. Logged, rate-limited: a dead service refuses every compile.
++ static std::atomic<uint32_t> transportLogged;
++ if(transportLogged.fetch_add(1)<4)
++  NBLOG(@"native-metal: the Metal compiler service transport failed (%@); refusing - the in-process compiler (Apple's LLVM in this client) runs only with NATIVE_METAL_INPROC_COMPILER=1",transport);
++ *failure=[NSString stringWithFormat:@"the Metal compiler service transport failed (%@)",transport];
 + return false;
 +}
 +// The legacy in-process route: the whole system front end loads into the client (dlopen MTLCompiler), which is what collides with
-+// an app's own LLVM - only the NATIVE_METAL_INPROC_COMPILER=1 opt-in and the unreachable-service fallback get here.
++// an app's own LLVM - strictly opt-in: ONLY an explicit NATIVE_METAL_INPROC_COMPILER=1 gets here, never a transport failure.
 +static NSData *codeGenRequestInProc(uint32_t type,const std::vector<uint8_t> &request,NSString **warnings,NSString **failure) {
   static void *service;
   static void (*build)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply);
@@ -173,7 +223,7 @@ same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCo
   static dispatch_once_t once;
   static std::mutex lock;
   dispatch_once(&once,^{
-@@ -868,13 +962,6 @@
+@@ -868,13 +1005,6 @@
    void *(*create)(const char *)=library?(void *(*)(const char *))dlsym(library,"MTLCodeGenServiceCreate"):nullptr;
    build=library?(void (*)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply))dlsym(library,"MTLCodeGenServiceBuildRequest"):nullptr;
    service=create && build?create("native-metal"):nullptr;
@@ -187,7 +237,7 @@ same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCo
   });
   if(!service){*failure=@"the system's Metal compiler (MTLCompiler.framework) is not available";return nil;}
   NSString *cached=shaderCachePath(compilerUuid,type,request);
-@@ -908,6 +995,79 @@
+@@ -908,6 +1038,69 @@
   if(!message)shaderCacheWrite(cached,metallib,warned);
   return message?nil:metallib;
  }
@@ -247,27 +297,17 @@ same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCo
 + const uint64_t compileBegan=nowUs();
 + const bool answered=xpcCodeGen(type,request,&metallib,&warned,&message);
 + gTimeCompile.add(compileBegan);
-+ if(answered) {
-+  *warnings=warned;*failure=message;
-+  if(!message)shaderCacheWrite(cached,metallib,warned);
-+  return message?nil:metallib;
-+ }
-+ if(gXpcAnswered.load(std::memory_order_relaxed)) {
-+  // The service answered before and cannot be reached now: a refusal, never a silent in-process fallback - that would reload
-+  // the LLVM this patch keeps out of the client.
-+  *warnings=warned;*failure=message;
-+  return nil;
-+ }
-+ // The one fallback the XPC route takes: no com.apple.MTLCompilerService is reachable here (launchd knows no such mach service).
-+ // The legacy in-process compiler runs from now on, loudly; a compile error it hits is still its own refusal, not masked.
-+ gInProcCompiler=true;
-+ NBLOG(@"native-metal: com.apple.MTLCompilerService is unreachable (%@); compiling in-process (MTLCompiler and its LLVM load into this client)",message);
-+ return codeGenRequestInProc(type,request,warnings,failure);
++ // No fallback, ever: an answered service hands over its metallib or its own refusal text; a transport failure (even after
++ // the one clean reconnect) refuses with the transport error - the caller makes it an MTLLibraryErrorDomain NSError - and
++ // the legacy in-process route (Apple's LLVM in this client) runs ONLY when NATIVE_METAL_INPROC_COMPILER=1 asked for it.
++ *warnings=warned;*failure=message;
++ if(!message)shaderCacheWrite(cached,metallib,warned);
++ return message?nil:metallib;
 +}
  // Metal source, request 13: two little-endian u64 lengths, the source NUL-padded to a multiple of 4 bytes and the arguments
  // NUL-terminated.
  // DEBUG: NATIVE_METAL_DUMP_TESS=1 writes to standard error every Metal source with a patch function, and every tessellation
-@@ -918,7 +1078,18 @@
+@@ -918,7 +1111,18 @@
   if(gDumpTessellation && [source containsString:@"[[patch"])
    dumpText([NSString stringWithFormat:@"\n=== native-metal tessellation source (options %@) ===\n%@\n=== end ===\n",arguments,source]);
   NSData *text=[source dataUsingEncoding:NSUTF8StringEncoding];
@@ -276,7 +316,7 @@ same binary with NATIVE_METAL_INPROC_COMPILER=1 takes the legacy route and MTLCo
 + // UniXNU-piano (0021): the compiler service is sandboxed (com.apple.mtlcompilerservice.sb) and cannot touch the client's
 + // temporary directory, so the module-cache path the in-process route kept (a sandboxed client may write its own tmp) is
 + // dropped from what goes over the wire - the service keeps its own module cache; clang's default lands in the temp dir too,
-+ // so the legacy route losing the flag on a fallback compile changes nothing.
++ // so the legacy route (strictly the explicit opt-in) losing the flag changes nothing.
 + if(!gInProcCompiler.load(std::memory_order_relaxed) && [arguments rangeOfString:@"-fmodules-cache-path="].location!=NSNotFound) {
 +  NSMutableArray<NSString *> *kept=[NSMutableArray array];
 +  for(NSString *token in [arguments componentsSeparatedByString:@" "])
