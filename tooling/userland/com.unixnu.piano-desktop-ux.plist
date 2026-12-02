@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UniXNU-piano: piano-desktop-ux (docs/userland.md section 6d): once per boot it enables and loads the safe desktop-UX
+     daemons and agents (Game Mode's GamePolicyAgent, GameController.gamecontrollerd; gui/501's windowmanager, usernoted,
+     chronod). None of them was ever disabled by our policy - they were simply unlaunched; a missing job file is skipped.
+     Install as /Library/LaunchDaemons/com.unixnu.piano-desktop-ux.plist (root:wheel 644) with the script at
+     /usr/local/libexec/piano-desktop-ux (root:wheel 755): configs/userland.toml. One run a boot (no KeepAlive).
+     Kill switch: /private/var/db/piano-userland/desktop-ux/off. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.unixnu.piano-desktop-ux</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>/usr/local/libexec/piano-desktop-ux</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>LaunchOnlyOnce</key><true/>
+</dict>
+</plist>

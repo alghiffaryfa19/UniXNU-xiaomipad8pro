@@ -193,7 +193,9 @@ bound.
   exits from panicking.
 - What does work natively:
   - the seed's own `disabled.plist`: stage-piano.sh's `--disable-job` (AppSSODaemon, cryptexd, fskitd, mds index/scan, msrpc).
-    None of those run. It is an OS image (seed) change, and a new seed starts the store over;
+    None of those run. It is an OS image (seed) change, and a new seed starts the store over; (2026-12-02: the userland unit
+    `piano-spotlight-index` undoes the mds part of this on the installed system at every boot — userland.md §6c; the rest of
+    the list stays disabled);
   - `k27-deny-exec=PATH[,PATH...]` (k27 0035, in the native kernel: `k27-deny-exec` and `/usr/libexec/mobileactivationd` are in
     its strings, a 256-byte value). exec fails with EPERM, so launchd's spawn fails and the job's xpcproxy exits 78 (inferred: the
     `exit ... xpcproxy status 0x4e00` lines). mobileactivationd is denied by default and never runs. **Setting the argument

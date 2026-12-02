@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UniXNU-piano: piano-spotlight-index (docs/userland.md section 6c): once per boot it clears the VM-era seed's launchd
+     disable of the Spotlight indexers (launchctl enable) and loads them, then turns the per-volume indexing flag on where
+     it is off; on battery and while piano-battery-saver's pause is in force the volume flags are left to the saver.
+     Install as /Library/LaunchDaemons/com.unixnu.piano-spotlight-index.plist (root:wheel 644) with the script at
+     /usr/local/libexec/piano-spotlight-index (root:wheel 755): configs/userland.toml. One run a boot (no KeepAlive).
+     Kill switch: /private/var/db/piano-userland/spotlight-index/off. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.unixnu.piano-spotlight-index</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>/usr/local/libexec/piano-spotlight-index</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>LaunchOnlyOnce</key><true/>
+</dict>
+</plist>
