@@ -120,6 +120,50 @@ lock or retrying. [Pool install and rollback](../tooling/pool/pool-install.sh) �
 `hdiutil` and inspected by `diskutil` on the Mac. The default test uses simulated disk commands. Both cover valid captures
 and reject changed data, an unexpected volume UUID, wrong sizes and a missing APFS superblock. [Capture test](../tooling/pool/test-pool-capture-check.sh)
 
+## Live-unit probe (unit_probe.py)
+
+Installing or upgrading ANY unit of the family — a 16 GB/512 GiB BOE unit, a 24 GB/1 TB CSOT unit, a future SKU — is
+driven by what that unit reports, never by a hard-coded per-unit offset. The probe parses saved probe output into a
+validated `UnitProfile` and emits the exact layout overrides the install steps use. This is the gate against the
+`ESP_FIRST`-style staleness bug: `common.ESP_FIRST` still pins LBA 71527424, while the cutover pad1 unit's ESP has
+lived at LBA 90139648 since the A2 pool move — the probe reports 90139648 because that is what the unit says.
+(Adopted from `yzddmr6/onepluspad-2pro-macos`: the verify-before-write installer and the live DDR-map extraction,
+re-expressed for `tablet.sh` and our single-pool layouts.)
+
+Each input is a saved file; nothing touches a device.
+
+- `unit_probe.py --from-map-file MAP.txt` — a `tablet.sh map` capture from the maintenance RAM image. Add what the
+  map cannot see: `--serial`, `--panel-vendor BOE|CSOT`, `--panel-id`, `--seed-gib` (the pool's Data seed).
+- `unit_probe.py --from-json PROBE.json` — the full probe in one file: `map` (the map text), `fastboot`
+  (`fastboot getvar all` text; cross-checked against the map — a disagreement refuses), `dram` (`iomem_text` from
+  `/proc/iomem`, or `dt_reg` from the devicetree memory reg, or explicit `banks`/`carved_out`: the RAM size and the
+  carved-out DDR map), `panel`, `seed_gib`, and optionally `layout_spec` (a triple-os spec: the probed table must
+  be exactly what the spec builds today).
+- `unit_probe.py --from-json UNIT.json --check-plan PLAN.json` — verify a write plan against the *probed* unit:
+  every write sits inside one of this unit's own partitions, never at/below `userdata` (Android #1..#33 and its
+  data are never written), the GPT writes are exactly this unit's two GPT regions, and the plan's `esp_args`
+  (`esp_first`, `esp_blocks`, `store_bounds`, `data_store_lba`) equal the probed geometry. A plan built against
+  another unit's numbers refuses here, with the stale pin named.
+
+The profile records `layout_kind` (`stock` / `single-pool` / `phase-a`), the partitions with their GPT numbers and
+LBAs, and the overrides — `esp_first`, `esp_blocks`, `esp_number`, the pool bounds, and `data_store_lba` +
+`store_bounds` whenever the seed is known (a `phase-a` unit knows it from the size rule; a triple-os unit from its
+spec; otherwise pass `--seed-gib`). The profile JSON is deterministic (a round trip rebuilds it byte for byte), so
+it can be stored beside the unit's other facts and re-verified before any write.
+
+Safety refusals (exit 2): not 4 KiB-native, LUN 0 mounted, `userdata` no longer at the stock LBA 3632128 (the
+Android partitions #1..#33 are then not verifiably untouched), an installed partition overlapping another or
+outside the usable range, an ESP below 1 GiB or off a 4 MiB boundary (pad2's rule builds 8 MiB; pad1's cutover
+ESP sits on 4 MiB — both installed conventions pass, nothing looser), a `phase-a` table the size rule does not
+reproduce, or `fastboot` and `map` views that disagree. Non-fatal gaps (unknown panel vendor, RAM class or seed)
+land in the profile's `issues` instead of being guessed.
+简述（中文）：`unit_probe.py` 从保存的探测输出（`tablet.sh map`、`fastboot getvar all`、`/proc/iomem` 或设备树
+memory reg、面板 ID）构建并校验每台设备的 UnitProfile，输出安装步骤所需的精确布局覆盖值（ESP 的 `-H`/大小、
+分区号、`data-store-lba` 等），彻底取代硬编码偏移（如 `common.ESP_FIRST` 已与实机不符）。`--check-plan` 用实机
+探测值校验写计划：写入必须落在本机自己的分区内，绝不触碰 Android #1..#33 与 `userdata`，ESP 参数必须与实机
+一致；不一致即拒绝并指出过期的引脚。安全不变量（4096 字节 LBA、未挂载、userdata 仍在出厂 LBA、无重叠、
+ESP ≥ 1 GiB 且 4 MiB 对齐）不满足即拒绝退出码 2；面板/RAM/种子未知只记入 `issues`，绝不猜测。
+
 ## Historical install record (2026-11-11 to 2026-11-14)
 
 Sections 1–12 record the original install and the early FD revisions. Section 13 records the 27.3 migration and §13.8
