@@ -418,7 +418,7 @@ port's IN endpoint, e.g. a TX FIFO 5/6 of size 0: `--no-ack` still sends). The m
 
 ### 13. Licence note
 
-New code under GPL-2.0-or-later (`package/PianoDwc3/LICENSE`). Taken from BSD-2-Clause-Patent sources with attribution
+New code under BSD-2-Clause-Patent (`package/PianoDwc3/LICENSE`). Taken from BSD-2-Clause-Patent sources with attribution
 (`UPSTREAM`): Project-SunUEFI (takeover order, quirks, M31 init values), QcomDwc3's `QcomDwc3.cpp` (SPMI read and GDSC
 pattern), UniXNU-sm8750-common `SmmuTakeover.h` (bypass bank shape). Not used: QcomDwc3's GPL-2.0 PHY headers, any Linux code
 (Linux files were read as the specification only). The network function (§14) is written from the public USB CDC NCM 1.0 and
@@ -1039,7 +1039,12 @@ now derived from the unit's 8-hex ABL fastboot serial (`androidboot.serialno`):
 - **ADT.** `tooling/adt/make-piano-adt.py --hw-serial <hex>` (env `PIANO_HW_SERIAL`; 8 hex validated; absent or empty: no
   property) writes `/chosen` `piano-hw-serial` (a string, "<serial-1>\0" for pad1). Nothing else in the ADT changes.
 - **Kernel.** PianoDwc3 reads it at start (`IORegistryEntry::fromPath("/chosen")` + `getProperty`, the PianoBluetooth
-  pattern, value never logged) into `UsbDescriptors.h`'s `UnitIdentity`: USB `iSerialNumber` = `"PIANO" + <serial
+  pattern, value never logged) into `UsbDescriptors.h`'s `UnitIdentity` — the identity's storage is `UsbIdentity.cpp`'s,
+  one external definition every TU of the kext shares: the kernel recipe's `-fapple-kext` makes an inline function's
+  static TU-local, and `6f0b5a8e`'s header-only static split the kext (PianoDwc3.o took the per-unit serial while
+  PianoUsbNet.o had constant-folded the legacy MAC into `getHardwareAddress`: pad1 booted 2026-12-02 showing serial
+  `PIANO<serial-1>` beside `IOMACAddress 02:50:49:41:4e:02`; `build-native-piano-dwc3.sh` gates it with `nm`). USB
+  `iSerialNumber` = `"PIANO" + <serial
   uppercased>` (string 3, `PIANO<serial-1>` for pad1), tablet NCM MAC `02:50:49:41:<b2>:<b3 & 0xfe>`, Mac end
   `02:50:49:41:<b2>:<b3 | 0x01>` (string 8 `iMACAddress` and `GET_NET_ADDRESS` too), where `b2 b3` are the serial's third
   and fourth bytes. A serial that would derive the legacy pair (`b2=4e`, `b3&fe=02`) flips `b2`'s top bit instead

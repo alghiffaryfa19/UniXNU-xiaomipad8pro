@@ -64,6 +64,11 @@ def derived(ether):
     return f'10.80.{o[4]}.{(o[5] & 0xFC) + 2}'
 
 
+def host_end(ether):
+    o = [int(x, 16) for x in ether.split(':')]
+    return f'10.80.{o[4]}.{(o[5] & 0xFC) + 1}'
+
+
 def run_in(t, bootargs, inet, service=None, replace_after=None, guard=4, wait=4, merged=None, denied=False, ether=None, alias=False):
     stubs = t / 'bin'
     stubs.mkdir()
@@ -157,6 +162,12 @@ for ether in ('02:00:5e:00:53:10', '02:00:5e:00:53:14'):
     check(service == 'Piano USB' and manual == f'Piano USB {want} {want_mask}', f'{ether}: the service set Manual {want}/{want_mask[:-3]}')
     check(f'set to {want}/255.255.255.252 (after' in console and 'per unit' in console, f'{ether}: the console line names it per unit')
     check('lost' not in console, f'{ether}: nothing lost')
+
+# The two pads' table, end to end: pad1's 0a0b00c3 device MAC 02:00:5e:00:53:10 takes 192.0.2.194/30 (the Mac's end
+# 192.0.2.193), pad2's 0c0d0093 02:00:5e:00:53:14 takes 198.51.100.146/30 (the Mac 198.51.100.145).
+check(derived('02:00:5e:00:53:10') == '192.0.2.194' and host_end('02:00:5e:00:53:10') == '192.0.2.193' and
+      derived('02:00:5e:00:53:14') == '198.51.100.146' and host_end('02:00:5e:00:53:14') == '198.51.100.145',
+      "the pads' /30 table: 0a0b00c3 -> 192.0.2.194/30 (Mac 192.0.2.193), 0c0d0093 -> 198.51.100.146/30 (Mac 198.51.100.145)")
 
 # The prefix match: any 02:50:49:41: MAC is this gadget's, not just the legacy pair.
 rc, console, calls, manual, inet, service = run('piano-usb-net=1', '', ether='02:00:5e:00:53:16', wait=1)

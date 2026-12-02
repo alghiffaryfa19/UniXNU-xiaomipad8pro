@@ -69,31 +69,16 @@ inline void deriveUnitIdentity(const uint8_t serialBytes[4], UnitIdentity &out)
   }
 }
 
-// The identity in force (constant-initialized: no dynamic init in the kernel). PianoDwc3 sets it once at start from the ADT,
-// before the gadget binds and before PianoUsbNet publishes its interface.
-inline UnitIdentity &unitIdentityMutable() { static UnitIdentity current = legacyIdentity(); return current; }
+// The identity in force. PianoDwc3 sets it once at start from the ADT, before the gadget binds and before PianoUsbNet publishes
+// its interface. NOT a header-only static: the kernel recipe's -fapple-kext makes an inline function's static TU-local, so
+// PianoDwc3.o and PianoUsbNet.o would each hold (or fold) their own copy — the identity's storage is UsbIdentity.cpp's, one
+// external definition every TU shares (build-native-piano-dwc3.sh gates it).
+UnitIdentity &unitIdentityMutable();
 inline const UnitIdentity &unitIdentity() { return unitIdentityMutable(); }
 
 // From the ADT property's bytes (the 8 hex characters, optional trailing NULs): false when they are not a serial, and the legacy
-// identity stays. The only writer of the identity (PianoDwc3.cpp's start).
-inline bool setUnitHwSerial(const void *data, unsigned bytes)
-{
-  const char *s = static_cast<const char *>(data);
-  while (bytes && (s[bytes - 1] == 0)) --bytes;   // the generator's string encoding: NUL-ended
-  if (bytes != 8) return false;
-  uint8_t decoded[4];
-  for (unsigned i = 0; i < 8; ++i) {
-    const char c = s[i];
-    unsigned nibble;
-    if (c >= '0' && c <= '9') nibble = unsigned(c - '0');
-    else if (c >= 'a' && c <= 'f') nibble = unsigned(c - 'a') + 10;
-    else if (c >= 'A' && c <= 'F') nibble = unsigned(c - 'A') + 10;
-    else return false;
-    decoded[i / 2] = uint8_t(i % 2 ? decoded[i / 2] | nibble : nibble << 4);
-  }
-  deriveUnitIdentity(decoded, unitIdentityMutable());
-  return true;
-}
+// identity stays. The only writer of the identity (PianoDwc3.cpp's start; UsbIdentity.cpp's definition).
+bool setUnitHwSerial(const void *data, unsigned bytes);
 
 // Logical endpoints of port p: notification IN (1 + 2p), bulk IN/OUT (2 + 2p).
 constexpr uint8_t notifyEp(unsigned p) { return uint8_t(1 + 2 * p); }

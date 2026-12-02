@@ -18,10 +18,26 @@ HID=$K/out/x12377/inc-hid NET=$K/out/x12377/inc-net-piano
 "$D/package/common/tests/run.sh"      # PianoIrq.h: the interrupt helpers' facts and state machines
 "$D/package/PianoDwc3/tests/run.sh"   # host tests: gadget core (+ NCM), NTB16, TX FIFO plan, SMMU planner, input parser, wait tiers
 python3 "$D/tooling/k27/build-native-kext.py" PianoDwc3 "$D/package/PianoDwc3/PianoDwc3.cpp" "$D/package/PianoDwc3/PianoUsbNet.cpp" \
+  "$D/package/PianoDwc3/UsbIdentity.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" \
   -I "$D/package/PianoDwc3" -I "$D/package/PianoKeyboard" -I "$D/package/PianoBacklight" -I "$D/package/PianoBluetooth" -I "$D/package/PianoPower" \
   -I "$HID" -I "$NET" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" \
   -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 --obj "${K27_OBJ:-k27-native-obj}"
+# The unit identity's storage is UsbIdentity.cpp's, one external definition (its comment): the kernel recipe's -fapple-kext makes
+# an inline function's static TU-local, and 6f0b5a8e's header-only static split the kext — PianoDwc3.o took the per-unit serial
+# (the ADT read mutates it) while PianoUsbNet.o constant-folded the legacy MAC into getHardwareAddress (pad1, 2026-12-02: serial
+# PIANO0A0B00C3 beside IOMACAddress 02:50:49:41:4e:02). Gate: the old TU-local static back in no object, exactly one UsbIdentity.o,
+# and PianoUsbNet.o calling the identity externally (a folded constant would drop the reference).
+for o in "$D/out/native-kexts/PianoDwc3"/*.o; do
+  case ${o##*/} in UsbIdentity.o) continue ;; esac
+  if nm "$o" 2> /dev/null | grep -q "unitIdentityMutableEvE"; then
+    echo "Error: ${o##*/} holds a TU-local unit identity static (UsbIdentity.cpp must own the storage)" >&2; exit 1
+  fi
+done
+nm "$D/out/native-kexts/PianoDwc3/UsbIdentity.o" 2> /dev/null | grep -q "T __ZN8pianousb19unitIdentityMutableEv" ||
+  { echo "Error: UsbIdentity.o does not define pianousb::unitIdentityMutable()" >&2; exit 1; }
+nm "$D/out/native-kexts/PianoDwc3/PianoUsbNet.o" 2> /dev/null | grep -q "U __ZN8pianousb19unitIdentityMutableEv" ||
+  { echo "Error: PianoUsbNet.o does not call the unit identity (a folded constant? UsbDescriptors.h changed?)" >&2; exit 1; }
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # IOHIDDevice's and IONetworkingFamily's symbols come from IOHIDFamily and IONetworkingFamily (libraries of the descriptor), PianoA830's
 # lock words from PianoA830 (a library too), resolved by the KC link.
