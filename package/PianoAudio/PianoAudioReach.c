@@ -205,6 +205,17 @@ uint32_t ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, 
     return graph_open(out, capacity, port, token, &sg, &c, m, 5, l, 5, 0);
 }
 
+uint32_t ar_open_capture_stream_direct(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = {AR_SG_CAPTURE, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD};
+    static const Container c = {AR_SG_CAPTURE, POS_GLOBAL_DEV};
+    static const Module m[] = {{AR_MOD_LOG, AR_IID_CAP_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_CAP_MFC, 1, 1}, {AR_MOD_PCM_CNV, AR_IID_CAP_CNV, 1, 1},
+                               {AR_MOD_PCM_ENC, AR_IID_CAP_ENC, 1, 1}, {AR_MOD_RD_SHMEM, AR_IID_CAP_SHMEM, 1, 0}};
+    static const Link l[] = {{AR_IID_CAP_LOG, AR_IID_CAP_MFC}, {AR_IID_CAP_MFC, AR_IID_CAP_CNV},
+                             {AR_IID_CAP_CNV, AR_IID_CAP_ENC}, {AR_IID_CAP_ENC, AR_IID_CAP_SHMEM}};
+    return graph_open(out, capacity, port, token, &sg, &c, m, 5, l, 4, 0);
+}
+
 static void hw_ep_mf(W *w, uint32_t iid, const ArFormat *f)
 {
     const uint32_t at = param_begin(w, iid, PARAM_HW_EP_MF);

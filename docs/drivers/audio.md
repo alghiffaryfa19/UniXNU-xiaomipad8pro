@@ -185,6 +185,7 @@ is selectable. The Mic receives the mono mix (or, with mic-dual1, the DEC0/DEC1 
 | `piano-audio-mic-route=-1\|0\|2\|4\|6` | 0 | level 10: DEC0 DMIC and mono source. mic-array1 (2026-12-02): 0 is the default — the Ubuntu/stock endfire pair DMIC0 (side-top) + the fixed DEC1 DMIC2 (side-bottom). -1 selects the legacy DMIC0/DMIC2 mean, 4 the main/top mic (the pre-mic-array1 default: the explicit rollback spelling, identical behavior), 2 and 6 the other DMIC pairs. |
 | `piano-audio-mic-route-diag=0\|1` | 0 | Allow a root operator to arm one bounded stereo window before the mono selection. |
 | `piano-audio-mic-dual=0\|1` (boot arg; `machdep.piano_audio_mic_dual` root sysctl at run time) | 1 | level 10, mic-dual1 + mic-array1 (registered only when the Mic runs): 1 = the Mic FIFO carries VA DEC0 (DMIC0, side-top) and DEC1 (DMIC2, side-bottom) as two channels — the Ubuntu UCM "Mic" pair, same decimators, clocks, pins, gain and 150 Hz HPF as the mono path — and the Mic device publishes a 2-channel input stream at its next HAL reconnect (coreaudiod restart); 0 = the mono mix in both channels (the explicit rollback: the pre-mic-array1 boot exactly). Content-only: the tap ("Mic (noise reduced)") carries the interleaved pair for the plug-in's two-mic spatial suppressor (mono mode: the mono mix, the single-channel path), the pre-mix window and every route/level/mute contract are unchanged, one `inpt` level/mute covers both channels. The flip takes effect from the next capture period; `piano-audio-probe snapshot input` must show `channels=2` after the reconnect |
+| `piano-audio-mic-ns=0\|1` (boot arg; `machdep.piano_audio_mic_ns` root sysctl at run time) | 0 | level 10, mic-ns1 (section 17; registered only when the Mic runs; needs the private `mic-ns.bin` pin, without which =1 refuses ENOENT): 1 = the capture plan opens the stock ADSP Fluence Endfire device-pp `0xb000003c` (module `0x07001033`, the DMIC0+DMIC2 models from the owner's ACDB) between the mic device and the capture stream — hardware two-mic noise suppression on the plain "Mic" device, zero CPU; 0 = off, the capture plan byte for byte as without this module (the rollback). A device-pp error at a start never leaves the Mic dead: that start falls back to the direct passthrough plan, and no device-pp again until a new machdep request |
 | `piano-audio-smmu=0` | 1 | skip the SMMU stream scan (global page only); level 6 then leaves the SMMU alone (stream 0x1001 must bypass already) |
 | `piano-audio-ports=N` | 0 | the GPR source ports (§10.10, `AudioDspLink.h`): 0 Ubuntu's (APM 1, PRM 2, data 0x10000000), 1 sheng's (APM and data 0x2001, PRM 2), 2 SunUEFI's (APM 3, PRM 7, data 0x10000000) |
 | `piano-audio-ports-try=1` | 0 | level 2's readiness query walks the other sets, each once, while nobody answers (10 unanswered queries a set); an answer of any kind keeps the set; every query is logged with its port |
@@ -1128,3 +1129,53 @@ Both are default off and change nothing without their boot argument. Analysis an
   canceller. `machdep.piano_audio_mic_gain` lets one boot compare gains: the value is taken at the next VA bring-up (`vaMic`) through
   `audio_va_gain_pick` (tests/va_host.c), logged as `mic-gain1: VA decimators at G (+D dB) gen N (request R, boot B)`.
 
+
+### 17. mic-ns1: the ADSP hardware Fluence Endfire on the capture path (`piano-audio-mic-ns=1`; host-tested, not yet on the tablet)
+
+The Mic's noise suppression so far was CPU-side (RNNoise in the plug-in, on the tap of "Mic (noise reduced)"). The stock ADSP
+carries the same class of work in hardware: AudioReach device-pp subgraphs, calibrated like everything else through the ACDB —
+no PAL service, no `.pmd`, no NPU (only the neural-net Fluence_NN_SM needs an eAI/eNPU runtime our ADSP image does not load; the
+CPU/HVX Endfire does not). mic-ns1 opens the stock handset-mic **Fluence Endfire** subgraph `0xb000003c` (NS module
+`0x07001033`, calibrated for the DMIC0+DMIC2 pair the `mic-dual` capture decimates) between our mic device graph `0x4008` and
+our capture stream graph `0x4003`, so the plain "Mic" device gets vendor-grade two-mic noise suppression at zero CPU cost.
+Analysis: the device-pp subgraphs of the stock ACDB read with `tooling/audio/spk-prot-extract.py`'s reader (private audit,
+2026-12-02; gates 2/4 ours-OK, 3 ours-missing → this cut).
+
+- **The chain** (AudioMicNs.h/.c, mirrors of the speaker-protection pattern): the mic device LOG `0x6081:1` feeds the device-pp's
+  input MFC `0x417a:2`; through it the mic path runs [MFC → HPF → GAIN → HPF → mux], the mux fans the two references (LOG x2)
+  into the Endfire NS `0x4180` (ports 2 and 4), and the NS runs [HPF → WNR → AGC → LOG] into a SPLITTER `0x46fb`, whose port 1
+  feeds our capture stream LOG `0x6020:2` — the direct `MIC_LOG -> CAP_LOG` link is replaced by this two-hop chain (the capture
+  stream is opened with `ar_open_capture_stream_direct`, its payload carrying no MIC_LOG link; the device-pp's GRAPH_OPEN names
+  both cross-graph links, the second before the stream exists, as the stock control links are). The echo-reference MFC `0x417b`
+  is left unconnected (record NS, no hardware EC — the macOS VPIO substitutes, as without the device-pp). Fourteen modules in one
+  container `0xe0000048`, every id, port count and link verbatim from the stock ACDB's graph data (also its subgraph properties,
+  including two unnamed ones, and its perf mode 1).
+- **The tuning** is not in the kext: the private file `PianoAudio/mic-ns.bin` ('PMNS' format, the shape of `spk-prot.bin`) holds
+  every parameter of the subgraph's default calibration from the owner's own ACDB, made by
+  `tooling/audio/mic-ns-extract.py params ACDB OUT` (`check FILE`, `--self-test` against a synthetic device-pp ACDB; the real
+  file: 54 parameters, 8564 bytes, the two Endfire models — `0x800106f` 2956 B and `0x8001071` 4096 B — among them). Two entries
+  are never written: the input MFC's output media format (the ACDB's placeholder; the driver sends its own 48 kHz / 16 bit /
+  2 ch FL FR after the file's parameters, `mic_ns_mfc_config`) and the persistent parameter `0x80011d8` (the DSP serves it from
+  its PPTC store). The models ride out of band in the mapped parameter area (the MIPLAY way), the small tuning parameters go in
+  band, packed into SET_CFGs (`spk_set_entries` reused); like `spk-prot.bin`, the file is pinned as PRIVATE at build time, staged
+  by the image tools, never committed or printed.
+- **The plan**: the capture plan's shape with the device-pp inserted — map the audio slice (one MEM_MAP of the periods, the
+  parameter area and the capture periods; the sequence's single map handle stays the capture pump's), open mic device .. its
+  configuration and logger .. open device-pp (out of band) .. its parameters .. the MFC's format .. open capture stream (direct)
+  .. its configuration and logger .. prepare mic, prepare device-pp, prepare capture .. the VA macro's DMIC route .. start mic,
+  start device-pp, start capture; undone in exact reverse (the device-pp stopped and closed between the stream and the device).
+  The duplex-hold prefixes work unchanged (`ar_mic_ns_steps_held`).
+- **The switch**: `piano-audio-mic-ns=1` (boot arg; `machdep.piano_audio_mic_ns` root sysctl at run time, registered with the
+  other mic switches at level 10), **default 0 = off = the capture plan byte for byte as without this module** (the same static
+  `ar_mic_live_steps`); =1 without a valid `mic-ns.bin` refuses ENOENT at the sysctl and logs `mic-ns1: OFF: ...` at init. A
+  device-pp refusal at a start never leaves the Mic dead: the plan is undone exactly and the Mic retries on the direct passthrough
+  plan in the same tick (`mic-ns1: the device-pp plan failed at ...: the Mic retries on the direct passthrough plan`), and stays
+  there until a new machdep request (a fallback of this boot, cleared like the protection one).
+- **Checks**: host — `mic-ns-extract.py --self-test` green; `tests/micns_dsp_host.c` green (the file's accept/refuse table, the
+  GRAPH_OPEN payload decoded block by block, the direct capture open, the MFC configuration byte for byte, the plan against a DSP
+  model that reads every out-of-band payload: the order, every file parameter exactly once, the reverse stop, refusals at the
+  device-pp OPEN/START/first PRM undone exactly and retried, the passthrough control untouched); the audio host suite green.
+  Tablet — one RAM boot with `piano-audio-mic-ns=1`: the device-pp `0xb000003c` GRAPH_OPEN accepted and PREPARE/START succeed;
+  `piano-audio-probe snapshot input` after a coreaudiod reconnect shows the plain "Mic" cleaned; with the argument absent every
+  gate behaves as today. Live-checks registered: whether the DSP resolves the cross-graph links outside PAL (the MIPLAY-class
+  check), and the AGC/WNR headroom behind our +40 dB VA gain (A/B `machdep.piano_audio_mic_gain` while the speaker plays).

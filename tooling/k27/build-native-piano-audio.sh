@@ -107,13 +107,29 @@ else
   echo "PianoAudio: no speaker-protection private files ($(basename "$SPK_PARAMS"), $(basename "$SPK_RE25")): built without them" \
     "(passthrough only)" >&2
 fi
+# mic-ns1's private file (AudioMicNs.h; docs/drivers/audio.md section 17): the owner's ACDB parameters of the Endfire device-pp
+# subgraph 0xb000003c, made by tooling/audio/mic-ns-extract.py (PIANO_AUDIO_MIC_NS, else private/audio/mic-ns.bin;
+# PIANO_AUDIO_MIC_NS=0 builds without it), pinned and staged the same way as the protection files, independent of them. Without
+# it piano-audio-mic-ns=1 logs "mic-ns1: OFF" and the capture plan runs as the direct passthrough.
+MIC_NS=${PIANO_AUDIO_MIC_NS:-$D/private/audio/mic-ns.bin}
+if [ "${PIANO_AUDIO_MIC_NS:-1}" != 0 ] && [ -f "$MIC_NS" ]; then
+  mkdir -p "$O/spk"
+  cp "$MIC_NS" "$O/spk/mic-ns.bin"
+  SPK+=("$O/spk/mic-ns.bin")
+  printf '#define PIANO_AUDIO_MIC_NS_FILE 1\n' >> "$O/gen/PianoAudioSpkFiles.h"
+  echo "PianoAudio: mic-ns1's private file pinned and staged (private: this unit's kext, never published)" >&2
+else
+  printf '#define PIANO_AUDIO_MIC_NS_FILE 0\n' >> "$O/gen/PianoAudioSpkFiles.h"
+  rm -f "$D/out/firmware/PianoAudio/mic-ns.bin"
+  echo "PianoAudio: no mic-ns1 private file ($(basename "$MIC_NS")): built without it (passthrough capture)" >&2
+fi
 python3 "$D/tooling/persist/firmware.py" stage --kext PianoAudio --header "$O/gen/PianoAudioFirmwarePins.h" \
   --source "$O/gen/PianoAudioFirmware.c" "${PRESET:-$O/preset/fs19xx.fsm}=4348:$PRESET_SHA" ${SPK[@]+"${SPK[@]}"}
 rm -rf "$O/preset" "$O/spk"
 python3 "$D/tooling/k27/build-native-kext.py" PianoAudio "$P/PianoAudio.cpp" "$P/AudioDsp.cpp" "$P/AudioBoard.cpp" "$P/PianoAudioDevice.cpp" "$P/PianoAudioTap.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" "$P/PianoGpr.c" "$P/PianoAudioReach.c" "$P/AudioSequence.c" "$P/Fs19xx.c" "$P/AudioSha256.c" \
   "$P/AudioSafety.c" "$P/AudioDspLink.c" "$P/AudioPcm.c" "$P/AudioAmps.c" "$P/AudioSession.c" "$P/AudioPreset.c" "$P/FatVolume.c" \
-  "$P/AudioLive.c" "$P/AudioSpkProt.c" "$P/AudioVa.c" "$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" "$D/package/common/PianoFirmwareZlib.c" \
+  "$P/AudioLive.c" "$P/AudioSpkProt.c" "$P/AudioMicNs.c" "$P/AudioVa.c" "$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" "$D/package/common/PianoFirmwareZlib.c" \
   "$O/gen/PianoAudioFirmware.c" -I "$P" -I "$D/package/common" -I "$O/gen" \
   --obj "${K27_OBJ:-k27-native-obj}"
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}

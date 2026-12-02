@@ -107,6 +107,11 @@ typedef struct {
     const uint8_t *spk_dolby;
     uint32_t spk_dolby_bytes;
     const char *spk_dolby_why;
+    /* mic-ns1 (AudioMicNs.h, piano-audio-mic-ns=1): the Endfire device-pp's private file mic-ns.bin as the loader checked it
+     * against its pin (null: not there, mic_ns_why says why); without it the capture plan runs as the direct passthrough. */
+    const uint8_t *mic_ns;
+    uint32_t mic_ns_bytes;
+    const char *mic_ns_why;
 } AudioSessionOps;
 
 enum {AudioLevelNotRun = 0, AudioLevelPassed = 1, AudioLevelFailed = 2, AudioLevelSkipped = 3};
