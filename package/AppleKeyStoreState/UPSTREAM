@@ -1,0 +1,32 @@
+NativeKeyStoreEvents.cpp, LICENSE, tests/test_closed_boundary.py: UniXNU's AppleKeyStoreState component (UniXNU/AppleKeyStoreState
+58e5461ed3b751e4c91426b72d8686419abe9550, BSD-2-Clause-Patent, UniXNU's components.toml id AppleKeyStoreState, runtime classes
+AppleKeyStore and AppleKeyStoreUserClient): an AppleKeyStore service on IOResources and a user client that answers libaks's state
+queries (no keybag, no passcode, nothing locked) and wraps keys in software, keyed from the platform identity. This is NOT hardware
+data protection: the wrapping key is derived from /chosen unique-chip-id, which is not secret.
+
+PianoKeyStore.cpp: piano's board functions for it (switch, lock state, identity, census lines), following UniXNU-sheng's
+package/KeyStoreProbe.cpp (UniXNU-sheng 00ba909, BSD-2-Clause-Patent), as a kext of its own instead of kernel code.
+
+Changed here (marked "UniXNU-piano"):
+- The service starts only with piano-aks=1 (upstream: always published, opens refused without sheng-aks=1). Without the switch the
+  system has no AppleKeyStore at all, as before this driver.
+- The service keeps its class name AppleKeyStore, so libaks's first lookup, IOService:/IOResources/AppleKeyStore, finds it
+  (upstream renames it; libaks then falls back to class matching).
+- Only the handshake (0), the assertions (26, 27, 101), the state queries (7, 14, 17, 35), wrapping (10, 11), the bag UUID (23), the
+  generation (40) and the cache flow (160) are answered. Every other selector, including the upstream's bag/unlock bookkeeping
+  (4 unload_bag, 5 set_system, 9 unlock_device, 12 unlock_bag, 13 lock_bag, 55 unload_session_bags, 102), returns kAksError
+  (0xe00002bc), the code libaks returns by itself when it has no connection (upstream: success for those, 0xe00002c7 for the rest):
+  their callers see exactly a system without an AppleKeyStore, and no password can "unlock" anything through this service.
+- The fv multiplexer (84) answers only op 0x1a (aks_fv_sidp_status) with DER SEQUENCE{OCTET STRING(21 zero bytes)}, the
+  unprovisioned SIDP status (Setup Assistant's init gate maps every other rc than 0/0xe00002e6 to its NO_OWNERS alert); every
+  other fv op of 84 (0x11 owner-exists, 0x1c, the FileVault stash path 7/8/0xc/0xd) stays refused.
+- The test lives in tests/ and checks the above.
+
+Why piano needs it: macOS 27.3's widgets (WidgetRenderer through ChronoServices'
+DefaultKeybagStateProvider: MKBGetDeviceLockState, MKBDeviceUnlockedSinceBoot, MKBEventsRegister) show placeholders when libaks
+finds no AppleKeyStore ("failed to open connection to AppleKeyStore: 256"): the keybag counts as never unlocked, so only class D
+content may load. Selector numbers and the device-state DER keys were re-read from 27.3's AppleKeyStore.framework and match the
+upstream's.
+
+The wrapped-blob format and the identity (unique-chip-id, the ADT's) must not change once keychain items exist: a different identity
+or format makes every item wrapped before it unreadable.
