@@ -103,17 +103,26 @@ def _map_path(value):
     return value
 
 
-@contextmanager
-def linker(tools, output, image):
-    """Phase 2: run the pinned ld-classic inside the Darling container and answer link requests
-    from the Linux cross-compiler over a Unix socket (the socket test is in Phase 2, with the image)."""
-    runtime = subprocess.check_output([
+def runtime_command(tools, output, image):
+    """The docker run argv of the Darling linker container (pure, so build_linux can plan it on any host):
+    ld-classic and the Linux compiler share only the output tree, the project sources and the link-request
+    socket; the Docker daemon socket stays on the host."""
+    return [
         'docker', 'run', '--rm', '-d', '--platform', 'linux/amd64', '--network', 'none', '--memory', '4g',
         '--memory-swap', '6g', '--cpus', '3', '--cap-add', 'SYS_ADMIN', '--cap-add', 'SYS_PTRACE',
         '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined',
         '--ulimit', 'nofile=524288:524288', '--tmpfs', f'/home/builder:rw,uid={os.getuid()},size=768m',  # privacy-scan: ok (builder home inside the container)
-        '-v', f'{tools}:/opt/apple:ro', '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', image
-    ], text=True).strip()
+        '-v', f'{tools}:/opt/apple:ro', '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', str(image)
+    ]
+
+
+@contextmanager
+def linker(tools, output, image):
+    """Phase 2: run the pinned ld-classic inside the Darling container and answer link requests
+    from the Linux cross-compiler over a Unix socket. Yields the directory holding ld.sock; the
+    kit container mounts that directory and points UNIXNU_LD_SOCKET at the socket (tooling/linux-build/ld-client
+    is the client side)."""
+    runtime = subprocess.check_output(runtime_command(tools, output, image), text=True).strip()
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
@@ -146,7 +155,9 @@ def linker(tools, output, image):
 
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == 'extract':
-        clt_pin = PIN['cltools']
-        print(extract_cltools(Path(sys.argv[2]), None, Path('cltools')))
+        name = next((e for e in PIN.get('apple_input', []) if e.get('name') == 'cltools'), None)
+        if name is None:
+            sys.exit('pins/linux-build.lock.toml has no [[apple_input]] cltools entry')
+        print(extract_cltools(Path(sys.argv[2]), Path('cltools')))
     else:
         print(__doc__)

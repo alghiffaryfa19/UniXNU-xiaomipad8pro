@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Origin: the client side of yzddmr6/onepluspad-2pro-macos tools/build-support/darling.py's link-request
+# socket (BSD-2-Clause-Patent); piano keeps the same one-line JSON protocol.
+"""Send one link request to the pinned Apple ld-classic inside the Darling linker container.
+
+    UNIXNU_LD_SOCKET=/ldsock/ld.sock ld-client [LD-ARGS ...]
+
+The kit container mounts the socket directory (tooling/linux-build/darwin_ld.linker creates it on the
+host) and the Linux cross compiler invokes this as its linker (-B<dir> shim, tooling/kernel/native-make.sh):
+one request line "[cwd, argv]" in, one reply line "[returncode, combined-output]" out. Paths under the
+mounted /build and /project are rewritten by the host side (darwin_ld._map_path), so arguments are passed
+unchanged. Exit status is ld-classic's.
+"""
+import json
+import os
+import socket
+import sys
+
+
+def request(socket_path, cwd, args):
+    """One request/reply round trip: ([cwd, args]) in, (returncode, output) out."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.connect(socket_path)
+        with sock.makefile('rwb') as stream:
+            stream.write(json.dumps([cwd, list(args)]).encode() + b'\n')
+            stream.flush()
+            line = stream.readline()
+    if not line:
+        raise RuntimeError('the linker service closed the connection without a reply')
+    returncode, output = json.loads(line)
+    return int(returncode), str(output)
+
+
+def main(argv):
+    socket_path = os.environ.get('UNIXNU_LD_SOCKET')
+    if not socket_path:
+        print('ld-client: set UNIXNU_LD_SOCKET to the link-request socket', file=sys.stderr)
+        return 2
+    try:
+        returncode, output = request(socket_path, os.getcwd(), argv)
+    except OSError as error:
+        print(f'ld-client: {error}', file=sys.stderr)
+        return 127
+    sys.stdout.write(output)
+    sys.stdout.flush()
+    return returncode
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,10 +1,11 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 在 x86_64 Linux 上构建（Docker 管线）
 
-本文件给出把 27.3 线（`26C5035r`，`mac17j` 内核集合基座）移植到 x86_64 Linux + Docker 的完整架构，并划清
-Phase 1 与 Phase 2 的边界。架构与数值取自 `yzddmr6/onepluspad-2pro-macos`（同一 27.3 线已在 Linux 上构建成功），
-按 piano 的路径与输入重新组织；每个移植文件的头部保留其 SPDX 许可证与 `Origin:` 来源，汇总见
-[NOTICE](../tooling/linux-build/NOTICE.md)。macOS 主机的现有构建入口见[构建指南](building.md)，本移植不改变它。
+本文件给出把 27.3 线（`26C5035r`，`mac17j` 内核集合基座）移植到 x86_64 Linux + Docker 的完整架构与工具：
+Phase 1（输入、preflight、SDK 提取、AEA、信任门）与 Phase 2（容器管线编排、Darling 链接服务、APFS 辅助
+虚拟机、信任缓存生成、ESP 载荷）都已落地。架构与数值取自 `yzddmr6/onepluspad-2pro-macos`（同一 27.3 线已在
+Linux 上构建成功），按 piano 的路径与输入重新组织；每个移植文件的头部保留其 SPDX 许可证与 `Origin:` 来源，
+汇总见 [NOTICE](../tooling/linux-build/NOTICE.md)。macOS 主机的现有构建入口见[构建指南](building.md)，本移植不改变它。
 
 ## 目标与约束
 
@@ -53,13 +54,18 @@ Phase 1 与 Phase 2 的边界。架构与数值取自 `yzddmr6/onepluspad-2pro-m
 12. **镜像**：RAM 镜像与 ESP 载荷封装后用[镜像校验](../tooling/bootimg/verify-ram-images.py) 离线核对（保持
     250,000,000 字节镜像上限）。
 
-## Phase 1 与 Phase 2 的分界
+## Phase 1 与 Phase 2
 
-**Phase 1（本分支已可运行）**：输入、preflight、SDK 提取、AEA 解密与 KDK 检查、信任缓存门与 Mach-O 扫描器、
-Darling 链接封装（`.pkg` 提取可主机测试）与锁文件。全部有主机单元测试，不需要 Docker 镜像，不碰平板。
+**Phase 1**：输入、preflight、SDK 提取、AEA 解密与 KDK 检查、信任缓存门与 Mach-O 扫描器、Darling 链接封装
+（`.pkg` 提取可主机测试）与锁文件。全部有主机单元测试，不需要 Docker 镜像，不碰平板。
 
-**Phase 2（交接，见下节）**：Docker LLVM21 的 XNU + kext 构建器、APFS 的 QEMU 辅助虚拟机集成、`mac17j` KC
-重链、rcodesign 封装签名、最终镜像全扫描与信任缓存生成、`verify-ram-images.py` 对接。
+**Phase 2（本分支已可运行）**：kit 容器镜像（[Dockerfile](../tooling/linux-build/Dockerfile)，tag 为文件
+SHA-256 前 16 位，preflight 强制该校验）、[orchestrator](../tooling/linux-build/build_linux.py)
+（`preflight|sdk|kernel|kexts|kc|adt|apfs|trust|esp` 阶段图 + 内容哈希 stamp 跳过 + `--dry-run` 计划）、
+Darling 链接服务（`darwin_ld.linker()` 套接字 + [ld-client](../tooling/linux-build/ld-client) 作为
+`-B` shim）、单池 APFS（[apfs_vm.py](../tooling/linux-build/apfs_vm.py) 的 QEMU/KVM 辅助作业 + SHNGROOT
+清单）、信任缓存生成与覆盖门、ESP 载荷与记录。任何主机都能 `--dry-run` 出全部计划；真实执行在 x86_64
+Linux + Docker + KVM 上进行。
 
 ## 输入（用户自备，不随仓）
 
@@ -96,18 +102,48 @@ python3 scripts/ci/test-doc-links.py
 `scripts/ci/self-tests.py` 会把 `tooling/linux-build/tests/` 里的 `test_*.py` 收进独立运行；测试不需要
 cryptography、不需要 Docker、不碰平板。
 
-## Phase 2 交接
+## Phase 2 工具与用法
 
-1. `tooling/linux-build/Dockerfile`：以锁文件 `[kit]` 的 Ubuntu 26.04 摘要为基础镜像，按固定快照装
-   llvm-21/clang-21/lld-21 等（对齐 macOS-DroidVM 的 `configs/env.lock.json`）；镜像 tag 后缀必须是本文件
-   SHA-256 的前 16 位十六进制，preflight 已内置该检查（文件存在即生效）。
-2. Darling：锁文件 `[darling]` 的 deb 集合装入 Apple clang 容器镜像；`darwin_ld.linker()` 套接字封装直接可用。
-3. XNU 与 kext 在容器内用两套 SDK 与 KDK 头编译；`mac17j` 段地址表沿用参考实现（参考仓的 `[mac17j_segments]`），
-   与 [集合构建器](../tooling/kc/build-kc-k27.sh) 的布局校验对接。
-4. ADT：生成 `k114cap` 设备树与 BOE/CSOT 面板变体；rcodesign（锁文件 `[signer]`）做 bundle 签名。
-5. APFS：QEMU/KVM 辅助虚拟机 + 锁定内核头 + gcc-13 模块；`macho_inventory.c` 在容器内以 `-static` 编译，
-   对最终 root 与 Data 镜像做只读全扫描，`trust_gate.make_trust()` 生成自有模块并前置到基础包。
-6. 镜像：封装 RAM 镜像与 ESP 载荷；`verify-ram-images.py` 与 `test-privacy-scan.py` 一并回归。
+管线由 [build_linux.py](../tooling/linux-build/build_linux.py) 一个入口编排。先干查（任何主机，不执行），
+再在 x86_64 Linux 上真跑：
+
+```sh
+# 干查：计划每一个阶段（K27_*/PIANO_* 环境按 build-kernel.py 的钉住输入约定透传）
+python3 tooling/linux-build/build_linux.py build --stage all --dry-run \
+  --inputs /path/to/inputs --output /path/to/out --panel boe --hw-serial <8hex> \
+  --unique-chip-id <16hex> --trust-bundle /path/to/base.trustcache
+
+# 真跑（x86_64 Linux + Docker + /dev/kvm；stage 顺序 preflight→sdk→kernel→kexts→kc→adt→apfs→trust→esp）
+python3 tooling/linux-build/build_linux.py build --stage all \
+  --inputs /path/to/inputs --output /path/to/out --panel boe --hw-serial <8hex> \
+  --unique-chip-id <16hex> --trust-bundle /path/to/base.trustcache
+# 单阶段重跑：--stage kernel|kexts|kc|adt|apfs|trust|esp（stamp 新鲜即跳过，--force 强制重建）
+# 面板变体：--panel boe|csot（GPIO100 面板 ID；记入 stamp 并以 PIANO_PANEL 传给 ADT）
+# 机器可读计划：--json
+```
+
+各阶段做的事：
+
+1. **preflight**：原样调用 [preflight.py](../tooling/linux-build/preflight.py)（一次列出全部问题）。
+2. **sdk**：`apple-sdk` 从两个 Xcode `.xip` 提取两套 SDK（输入目录里放好 `.xip`）。
+3. **kernel**：构建 kit 镜像（tag 契约见上）；`darwin_ld.py extract` 取出 `ld-classic`；下载并校验锁文件
+   `[darling]` 的 deb 集合、装入 Darling 镜像；`darwin_ld.linker()` 起链接容器与套接字，kit 容器里的 XNU
+   构建（`build-kernel.py --line k273`，`-B` shim 是 [ld-client](../tooling/linux-build/ld-client)）经它链接。
+4. **kexts**：仓库自己的循环（`PIANO_STOP_AFTER=kexts`）在 kit 容器内编译全部原生 kext 可重定位对象
+   （纯编译，不需要链接服务）。
+5. **kc**：`configs/k27-native-kexts.txt` 的描述符按 `@OUT@` 规则落地后，[集合构建器](../tooling/kc/build-kc-k27.sh)
+   在 `mac17j` 段地址上重链（纯 Python），`compact-kc-linkedit.py` 压实 `__LINKEDIT`。
+6. **adt**：`make-piano-adt.py` 生成 `k114cap` 的 27.3 ADT（`--hw-serial`、`--systemos-uuid`、
+   `--root-volume-uuid`，面板变体记入 stamp）。
+7. **apfs**：[apfs_vm.py](../tooling/linux-build/apfs_vm.py) 计划并执行单池 APFS：`mkapfs` 造 SystemOS
+   窗口与 Data 种子容器，QEMU/KVM 一次性辅助虚拟机（锁文件 `[apfs_guest]` 的内核 + 头 + gcc-13 模块 +
+   静态 busybox）装填 SystemOS 与 Data，`apfsck` 校验，`make-root-manifest.py` 生成 SHNGROOT 清单，
+   `assemble-root` 写出 `root.img` 与写盘计划。任何主机都能出计划（`--dry-run`）；作业只能在 Linux KVM 上跑。
+8. **trust**：`macho_inventory.c` 在容器内以 `-static` 编译，对最终 root 镜像与 Data 种子做只读全扫描；
+   `make-trust` 把自有模块前置到私有基础包并跑覆盖门（任何无签名 ARM64 用户程序都失败）。
+9. **esp**：下载并校验锁文件 `[signer]` 的 rcodesign；`mtools` 把集合、面板变体 ADT 与信任包装入 ESP FAT
+   镜像；`esp-record` 记录载荷清单与摘要；`build_linux.py sign BUNDLE --key FILE` 用 rcodesign 做 bundle
+   签名（Linux 上的 codesign 替代）。RAM 镜像的离线核对仍用[镜像校验](../tooling/bootimg/verify-ram-images.py)。
 
 ## English summary
 
@@ -129,9 +165,22 @@ trust bundle (`make_trust` adds the own module; coverage fails on any unsigned A
 shaders, boot kernels and unselected x86 FAT slices are recorded separately). Host unit tests:
 `tooling/linux-build/tests/test_linux_build_phase1.py`.
 
-**Phase 2 handoff.** Docker LLVM21 XNU + kext builder (kit base digest + snapshot from `[kit]`; image tag suffix
-equals the first 16 hex digits of the Dockerfile SHA-256), `mac17j` kernel-collection relink, ADT generation for
-`k114cap` with BOE/CSOT panel variants, rcodesign bundle signing, a QEMU/KVM APFS helper VM (pinned kernel
-headers, gcc-13 module) that populates the single-pool root image (SHNGROOT manifest plus OS and SystemOS
-windows) and the Data seed, a full Mach-O scan (`macho_inventory.c`, static, in-container) whose coverage is
-gated by `trust_gate.py`, and `verify-ram-images.py` for the final RAM/ESP images.
+**Phase 2 (this branch, runnable, host-tested).** `tooling/linux-build/Dockerfile` builds the LLVM 21 kit
+image from the pinned Ubuntu 26.04 digest and archive snapshot; its local tag suffix is the first 16 hex
+digits of the file's SHA-256 and `preflight.py` enforces that contract. `build_linux.py` orchestrates the
+stage graph `preflight → sdk → kernel → kexts → kc → adt → apfs → trust → esp` with `--stage`, `--panel
+boe|csot`, `--hw-serial`, `--dry-run` (a complete plan on any host: every argv, the linker runtime, the
+stamps' freshness) and `--json`, and skips stages whose `tooling/build/content_hash.py` stamp is still
+fresh. The kernel stage builds the Darling linker image from the pinned debs and wires the link service:
+`darwin_ld.linker()` runs the pinned `ld-classic` in a Darling container and the XNU build in the kit
+container links through `ld-client`, the `-B` shim of `tooling/kernel/native-make.sh`. The native kexts
+compile as relocatable objects in the kit container (`PIANO_STOP_AFTER=kexts`); the `mac17j` collection
+relink (`build-kc-k27.sh` + `compact-kc-linkedit.py`) is pure Python. `make-piano-adt.py` makes the
+`k114cap` ADT with the per-unit hw serial; the panel variant is recorded in the stamps. `apfs_vm.py` plans
+and runs the single-pool APFS: `mkapfs` SystemOS/Data containers filled by one-shot KVM helper jobs (pinned
+guest kernel and headers, gcc-13 module, static busybox), `apfsck` verification, the SHNGROOT manifest
+(`make-root-manifest.py`) and the root image with its write plan. The trust stage scans the final root and
+Data images with the static `macho_inventory.c` and writes the trust bundle through `trust_gate.make_trust`
+with the coverage gate; the esp stage stages the pinned rcodesign (`build_linux.py sign`), assembles the
+ESP FAT payload (collection, panel ADT, trust cache) with mtools and records every digest. Host unit tests:
+`tooling/linux-build/tests/test_linux_build_phase2.py`.

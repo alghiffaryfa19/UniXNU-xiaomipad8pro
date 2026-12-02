@@ -19,10 +19,9 @@ llvm = "21"
 mirrors = ["https://archive.ubuntu.com/ubuntu/", "https://snapshot.ubuntu.com/ubuntu/20261119T000000Z/"]
 
 [container]
-# The local tag of tools/linux-build/Dockerfile (added in Phase 2). Its suffix must be the first 16 hex
-# digits of the file's SHA-256, so a changed recipe builds a new image; the preflight enforces this once
-# the Dockerfile exists. Until then the name carries no suffix.
-image = "unixnu-piano-appleclang"
+# The local tag of tooling/linux-build/Dockerfile. The suffix is the first 16 hex digits of the file's
+# SHA-256, so a changed recipe builds a new image; the preflight enforces this every run.
+image = "unixnu-piano-appleclang:0f61d2b0a3a4d40c"
 
 [rustup]
 # rustup for the dated nightly the Rust bridge needs (the toolchain itself goes to the workspace).
@@ -55,6 +54,43 @@ sha256 = "b2c1e8c86f18b6bda26408f92bfb9ec1a1e40bfdc41f1034600ccd68e82d2ed7"
 url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/libfdt1_1.7.0-2build1_amd64.deb"
 filename = "libfdt1_1.7.0-2build1_amd64.deb"
 sha256 = "274d20dfab9d6b216b5de85446a93f6ce5b2cd82c847b8dfdc508577f76eb96a"
+
+[apfsprogs]
+# mkapfs/apfsck run on the host (they only write/read a file); the commit the proven 27.3 line pins.
+git = "https://github.com/linux-apfs/apfsprogs"
+commit = "1bd1c1c2140d13d1b6d2e03379316572bee70aa3"
+archive_sha256 = "6055716b3c3f8a6db71b899a7b9340ecf801c24f06ba86e30c0a6129beb3e546"
+archive_env = "APFSPROGS_ARCHIVE"
+patches = ["patches/apfsprogs-root-owner.patch"]
+
+[linux-apfs-rw]
+# The out-of-tree APFS module of the helper VM (it never loads into the build host's kernel).
+git = "https://github.com/linux-apfs/linux-apfs-rw"
+commit = "03187127cd2e62cf78321cdb942eb3a7b17981f9"
+archive_sha256 = "8e320bddadcab2153cf4ab577953a35470384659d23a24719c0873b9894357c0"
+archive_env = "LINUX_APFS_RW_ARCHIVE"
+patches = ["patches/linux-apfs-rw-archive-flags.patch"]
+
+[apfs_guest]
+# The pinned helper-VM kernel: image and matching headers, user-supplied debs (verified digests),
+# compiled into the initramfs apfs.ko on the Linux host.
+release = "6.14.0-29-generic"
+url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-signed-hwe-6.14/"
+
+[[apfs_guest.deb]]
+filename = "linux-image-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-signed-hwe-6.14/linux-image-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+sha256 = "c93f66b8e84ba9bc71bc5eb5d3d4cc191b400a69855a7e72058d58dc0460c032"
+
+[[apfs_guest.deb]]
+filename = "linux-hwe-6.14-headers-6.14.0-29_6.14.0-29.29~24.04.1_all.deb"
+url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-hwe-6.14/linux-hwe-6.14-headers-6.14.0-29_6.14.0-29.29~24.04.1_all.deb"
+sha256 = "116ab8f92824f585791715feda9da3d889b391c17d147a8b3a3917f98fc29146"
+
+[[apfs_guest.deb]]
+filename = "linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-hwe-6.14/linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
+sha256 = "b495d267b3f9054349dc0ffaf71b783b09880188f124cb9f8e25ce1b00e8f520"
 
 # ---- user-supplied Apple inputs (downloaded by the user, verified against these digests) ----
 

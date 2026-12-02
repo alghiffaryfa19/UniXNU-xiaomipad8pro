@@ -1,0 +1,3 @@
+SPDX-License-Identifier: GPL-2.0-only
+Origin: https://github.com/linux-apfs/linux-apfs-rw 03187127cd2e62cf78321cdb942eb3a7b17981f9
+Carrier: yzddmr6/onepluspad-2pro-macos image/patches/linux-apfs-rw-archive-flags.patch (BSD-2-Clause-Patent project; patch itself GPL-2.0-only against linux-apfs-rw).
