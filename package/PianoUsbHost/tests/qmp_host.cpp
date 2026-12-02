@@ -13,7 +13,12 @@
 //     mux back to TCXO, UTMI-as-PIPE, SS_DISABLE set) within the 10 ms bound, and the session may go on on UTMI;
 //   - the teardown after a successful session puts the core back on the UTMI loan's footing (PianoDwc3's takeover stance);
 //   - the lease word's coexistence: a USB3 route excludes DP4 and the UTMI host, a DP2 dock pins the same-orientation route, and
-//     the release needs the DP holder gone first.
+//     the release needs the DP holder gone first;
+//   - the P1 closings' state machine and safety: the loan worker's single-claim bookkeeping with the orientation recorded at
+//     claim time and a refused release kept (QmpLoanLease), the teardown's admission (the xHCI's confirmed stop first, a DP2 pin
+//     deferring, only a confirmed power-down before the reclaim), the caller's xHCI gate (start only on a locked PHY or a
+//     verified UTMI unwind), and the gating of every MMIO read and every poll iteration (a clock dropped before a read or
+//     mid-poll stops the sequence before the access).
 //   The wiring itself (piano-usbhost-qmp-init, default 0) lives in PianoUsbHost.cpp: with the argument absent or 0 the bring-up is
 //   never called and the UTMI loan's register journal is byte-identical to 0336225a - the model here would see zero stores.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 qmp_host.cpp -o /tmp/qmp_host && /tmp/qmp_host
@@ -21,6 +26,7 @@
 #include "../../include/PianoUsbComboLease.h"
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <utility>
 #include <vector>
@@ -49,6 +55,8 @@ struct QmpModel {
   std::map<uint64_t, uint32_t> qmp;
   Journal stores;
   std::vector<std::string> violations;
+  std::map<uint64_t, unsigned> reads;            // every MMIO read, per address (the gated reads are visible here)
+  std::function<bool(uint64_t)> dropOnRead;      // the clocks drop right after this read returns (the value is still delivered)
   unsigned stores_ = 0;
   uint64_t timeUs = 0;
   bool started = false;          // the PCS start bits were written
@@ -69,20 +77,28 @@ struct QmpModel {
   uint32_t rd(uint64_t pa)
   {
     using pianohw::kGcc;
-    if (pa == kTcsrUsb3ClkRef) return ref ? 1u : 0u;
-    if (pa >= kGcc && pa < kGcc + 0x100000) return glue ? gccWord(uint32_t(pa - kGcc)) : (kCbcrClkOff);
-    if (pa == kQscratch + kQsGeneralCfg) return qsGeneral;
-    if (pa == kQscratch + kQscratchExtraInp) return extraInp;
-    if (pa >= kQmp && pa < kQmp + kQmpBytes) {
+    ++reads[pa];
+    uint32_t v = 0;
+    if (pa == kTcsrUsb3ClkRef) v = ref ? 1u : 0u;
+    else if (pa >= kGcc && pa < kGcc + 0x100000) v = glue ? gccWord(uint32_t(pa - kGcc)) : (kCbcrClkOff);
+    else if (pa == kQscratch + kQsGeneralCfg) v = qsGeneral;
+    else if (pa == kQscratch + kQscratchExtraInp) v = extraInp;
+    else if (pa >= kQmp && pa < kQmp + kQmpBytes) {
       const uint64_t off = pa - kQmp;
       if (off == kPcs + kPcsStatus1) {
         const bool ready = started && timeUs - startedAt >= lockAfterUs;
-        return ready ? 0 : kPcsPhyStatus;
+        v = ready ? 0 : kPcsPhyStatus;
+      } else {
+        const auto it = qmp.find(pa);
+        v = it == qmp.end() ? 0 : it->second;
       }
-      const auto it = qmp.find(pa);
-      return it == qmp.end() ? 0 : it->second;
     }
-    return 0;
+    // The hook fires after the value is delivered: this read still sees the real bus, the next gate check sees the drop.
+    if (dropOnRead && dropOnRead(pa)) {
+      dropOnRead = nullptr;
+      glue = false;
+    }
+    return v;
   }
   void wr(uint64_t pa, uint32_t v)
   {
@@ -348,10 +364,211 @@ void testLeaseCoexistence()
   lease.releaseDp(false);
   CHECK(lease.claimUsb3(true));
   CHECK(!lease.claimUsb2Host());
+  CHECK(!(lease.word() & PianoUsbComboLease::kUsb2Host));   // the refused claim left no bit: never both claims in sequence
   CHECK(lease.releaseUsb3(true));
   CHECK(lease.claimUsb2Host());
   CHECK(!lease.claimUsb3(false));        // the UTMI host locks the PIPE at UTMI
   lease.releaseUsb2Host();
+}
+
+// P1-1: the loan worker's bookkeeping (QmpLoanLease): exactly one claim per pass, the orientation recorded the moment the claim
+// lands, a refused release keeps the claim.
+void testSingleLeaseClaim()
+{
+  {
+    // A successful USB3 claim is never followed by a second claim on the word, and the recorded (normal) orientation releases.
+    PianoUsbComboLease word;
+    QmpLoanLease hold;
+    CHECK(hold.claimUsb3(word, false));
+    CHECK(word.word() == 1u);
+    CHECK(hold.claimUsb2Host(word));                          // the pass's next question: answered by the held route...
+    CHECK(!(word.word() & PianoUsbComboLease::kUsb2Host));    // ...without the word ever gaining the UTMI host bit
+    CHECK(hold.releaseUsb3(word));                            // the recorded orientation (normal) releases
+    CHECK(!hold.usb3 && !(word.word() & 3u));
+    hold.releaseUsb2Host(word);
+    CHECK(!word.word());
+  }
+  {
+    // The flipped claim: the recorded orientation (2, reverse) releases - releasing the other orientation would refuse and leak.
+    PianoUsbComboLease word;
+    QmpLoanLease hold;
+    CHECK(hold.claimUsb3(word, true));
+    CHECK(hold.flipped == 2 && hold.usb3 && word.word() == 2u);
+    CHECK(hold.releaseUsb3(word));
+    CHECK(!word.word());
+  }
+  {
+    // A claim that lands but whose loan never begins still releases with the recorded bit (no leak).
+    PianoUsbComboLease word;
+    QmpLoanLease hold;
+    CHECK(hold.claimUsb3(word, true));
+    CHECK(hold.claimUsb2Host(word));                          // the held route answers the pass without a second claim
+    CHECK(!(word.word() & PianoUsbComboLease::kUsb2Host));
+    CHECK(hold.releaseUsb3(word));
+    CHECK(!word.word());
+  }
+  {
+    // A DP2 dock pins the route: the release is refused and the worker's claim stays ours; when DP lets go, the recorded
+    // orientation releases.
+    PianoUsbComboLease word;
+    QmpLoanLease hold;
+    CHECK(hold.claimUsb3(word, true));
+    CHECK(word.claimDp(true, true));                          // the dock pins the same-orientation route
+    CHECK(!hold.releaseUsb3(word));                           // the word refuses the release
+    CHECK(hold.usb3 && (word.word() & 3u) == 2u);             // the local claim is kept, the route still ours
+    word.releaseDp(false);                                    // DP returns without the borrow
+    CHECK(hold.releaseUsb3(word));                            // the recorded (flipped) orientation releases
+    CHECK(!hold.usb3 && !word.word());
+  }
+  {
+    // The plain UTMI loan: one claim; the word refuses a USB3 route beside it, and a refused USB3 claim falls to the host bit.
+    PianoUsbComboLease word;
+    QmpLoanLease hold;
+    CHECK(hold.claimUsb2Host(word));
+    CHECK(word.word() == PianoUsbComboLease::kUsb2Host);
+    CHECK(!hold.claimUsb3(word, false));
+    CHECK(!hold.usb3 && !(word.word() & 3u));
+    hold.releaseUsb2Host(word);
+    word.claimDp(false, false);                               // DP4 holds the PHY: the USB3 claim refuses
+    CHECK(!hold.claimUsb3(word, false));
+    CHECK(hold.claimUsb2Host(word));                          // the fallback: the UTMI host claims the PIPE
+    CHECK(word.word() == (PianoUsbComboLease::kDp | PianoUsbComboLease::kUsb2Host));
+    hold.releaseUsb2Host(word);
+    word.releaseDp(false);
+    CHECK(!word.word());
+  }
+}
+
+// P1-2/P1-5a: the teardown's admission (qmpDownAdmission) and its gates; a failed qmpDown is retryable once the clocks return.
+void testTeardownAdmission()
+{
+  constexpr uint32_t kDp = PianoUsbComboLease::kDp, kUsb2Host = PianoUsbComboLease::kUsb2Host, kUsb3Mask = PianoUsbComboLease::kUsb3Mask;
+  CHECK(qmpDownAdmission(false, 0) == QmpDownAdmission::holdStop);          // an unconfirmed xHCI stop: no PHY store at all
+  CHECK(qmpDownAdmission(false, kDp | 1u) == QmpDownAdmission::holdStop);
+  CHECK(qmpDownAdmission(true, 0) == QmpDownAdmission::admit);
+  CHECK(qmpDownAdmission(true, kUsb2Host) == QmpDownAdmission::admit);      // the UTMI bit does not pin the route
+  CHECK(qmpDownAdmission(true, kDp) == QmpDownAdmission::admit);            // DP4 without a route: nothing pins
+  CHECK(qmpDownAdmission(true, kDp | 1u) == QmpDownAdmission::holdPin);     // DP2 pins the normal route
+  CHECK(qmpDownAdmission(true, kDp | 2u) == QmpDownAdmission::holdPin);     // ...and the flipped one
+  CHECK(qmpTeardownPinnedByDp(kDp | kUsb3Mask) && !qmpTeardownPinnedByDp(kUsb3Mask) && !qmpTeardownPinnedByDp(kDp));
+  // The reclaim gate after the power-down: only a confirmed teardown lets backToDevice run.
+  {
+    QmpModel m = fresh();
+    Hal h{m};
+    CHECK(qmpUp(h, false).ok);
+    m.glue = false;
+    m.stores.clear();
+    CHECK(!qmpDown(h).ok);                     // refused: the caller keeps tried and holds (no reclaim)
+    m.glue = true;
+    const QmpDownResult d = qmpDown(h);        // the clocks back: the owed teardown completes
+    CHECK(d.ok && m.violations.empty());
+    CHECK(m.pipeMux == kPipeMuxTcxo && utmiAsPipeBits(m.qsGeneral) && (m.extraInp & kQscratchSsDisable));
+  }
+}
+
+// P1-3: the caller's xHCI gate (qmpXhciAllowed) - the xHCI starts only on a locked PHY or a verified UTMI unwind.
+void testXhciGate()
+{
+  CHECK(!qmpXhciAllowed(QmpUpResult{}));   // a refused bring-up (nothing written, nothing verified) starts no xHCI either
+  {
+    QmpModel m = fresh();
+    Hal h{m};
+    const QmpUpResult r = qmpUp(h, false);
+    CHECK(r.ok && qmpXhciAllowed(r));
+  }
+  {
+    // A PHY that never locks, really unwound: the verified UTMI fallback lets the session go on at high speed.
+    QmpModel m = fresh();
+    m.lockAfterUs = 0xffffffffu;
+    Hal h{m};
+    const QmpUpResult r = qmpUp(h, false);
+    CHECK(r.fallback && !r.tried && qmpXhciAllowed(r));
+  }
+  {
+    // A refused bring-up (the clocks already off at the entry): nothing written, no fallback declared: the session aborts.
+    QmpModel m = fresh();
+    m.glue = false;
+    Hal h{m};
+    const QmpUpResult r = qmpUp(h, false);
+    CHECK(!r.ok && !r.fallback && !r.tried && m.stores.empty());
+    CHECK(!qmpXhciAllowed(r));
+  }
+  {
+    // A non-fallback init failure (the clocks dropped mid-sequence): programmed-but-unconfirmed, the xHCI must not start.
+    QmpModel m = fresh();
+    m.dropGlueAfterStores = 30;
+    Hal h{m};
+    const QmpUpResult r = qmpUp(h, false);
+    CHECK(!r.ok && !r.fallback && r.tried && m.violations.empty());
+    CHECK(!qmpXhciAllowed(r));
+  }
+  {
+    // A timeout whose unwind does not verify (the clocks drop on the unwind's first read): no fallback, tried stays, hold.
+    QmpModel m = fresh();
+    m.lockAfterUs = 0xffffffffu;
+    m.dropOnRead = [&m](uint64_t pa) { return pa == (kQmp + kPcs + kPcsSwReset) && m.reads.at(pa) == 2; };
+    Hal h{m};
+    const QmpUpResult r = qmpUp(h, false);
+    CHECK(!r.ok && !r.fallback && r.tried && m.violations.empty());
+    CHECK(!qmpXhciAllowed(r));
+    CHECK((m.qmp[kQmp + kPcs + kPcsStart] & (kPcsSerdesStart | kPcsStartBit)) == (kPcsSerdesStart | kPcsStartBit));  // not unwound
+    CHECK(!(m.qmp[kQmp + kPcs + kPcsSwReset] & 1u));                                                                 // the unwind's store refused
+  }
+}
+
+// P1-4: every MMIO read and every poll iteration behind the gates - a clock that drops before a read stops the sequence
+// before the access, a drop mid-poll stops the poll at once (no unwind attempted, no further QMP read).
+void testGatedReads()
+{
+  {
+    // The drop fires on the BCR read: the read is gated, the store never happens.
+    QmpModel m = fresh();
+    m.dropOnRead = [](uint64_t pa) { return pa == pianohw::kGcc + kGccUsb3PhyPrimBcr; };
+    Hal h{m};
+    const QmpUpResult r = qmpUp(h, false);
+    CHECK(!r.ok && !r.fallback && r.tried && !r.bcrPulsed && m.violations.empty());
+    CHECK(std::strstr(r.why, "BCR read") != nullptr);
+    CHECK(countStores(m.stores, pianohw::kGcc + kGccUsb3PhyPrimBcr, pianohw::kGcc + kGccUsb3PhyPrimBcr + 4) == 0);
+    CHECK(m.reads[kQmp + kDpComPowerDown] == 0);              // nothing past the refusal point was read
+    CHECK(m.reads[kQmp + kDpComTypec] == 0);
+  }
+  {
+    // The drop fires on the DP_COM power-down's RMW read: no power-down store, the rest of the chain never runs.
+    QmpModel m = fresh();
+    m.dropOnRead = [](uint64_t pa) { return pa == kQmp + kDpComPowerDown; };
+    Hal h{m};
+    const QmpUpResult r = qmpUp(h, false);
+    CHECK(!r.ok && !r.fallback && r.tried && m.violations.empty());
+    CHECK(countStores(m.stores, kQmp + kDpComPowerDown, kQmp + kDpComPowerDown + 4) == 0);
+    CHECK(stored(m.stores, kQmp + kDpComTypec) == 0);         // no store after the refused read
+    CHECK(countStores(m.stores, kQmp + kUsb3Serdes, kQmp + kUsb3Serdes + 0x200) == 0);   // no word list was started
+  }
+  {
+    // A PHY that never locks and a drop in the poll: the poll stops at once (clock-lost, before its bound), no unwind runs.
+    QmpModel m = fresh();
+    m.lockAfterUs = 0xffffffffu;
+    m.dropOnRead = [&m](uint64_t pa) { return pa == (kQmp + kPcs + kPcsStatus1) && m.reads.at(pa) == 2; };
+    Hal h{m};
+    const QmpUpResult r = qmpUp(h, false);
+    CHECK(!r.ok && !r.fallback && r.tried && m.violations.empty());
+    CHECK(std::strstr(r.why, "PHYSTATUS poll") != nullptr);
+    CHECK(r.lockUs < kQmpLockTimeoutUs);                      // the poll stopped early: the clock loss, not the bound
+    CHECK((m.qmp[kQmp + kPcs + kPcsStart] & (kPcsSerdesStart | kPcsStartBit)) == (kPcsSerdesStart | kPcsStartBit));  // no unwind ran
+    CHECK(m.reads[kQmp + kPcs + kPcsSwReset] == 1);           // only the bring-up's own RMW read: the unwind never read
+    CHECK(!(m.qmp[kQmp + kPcs + kPcsSwReset] & 1u));
+  }
+  {
+    // The teardown's reads are gated too: a drop on its first RMW read stores nothing.
+    QmpModel m = fresh();
+    Hal h{m};
+    CHECK(qmpUp(h, false).ok);
+    m.stores.clear();
+    m.dropOnRead = [](uint64_t pa) { return pa == kQmp + kPcs + kPcsSwReset; };
+    const QmpDownResult d = qmpDown(h);
+    CHECK(!d.ok && m.stores.empty() && m.violations.empty());
+    CHECK(std::strstr(d.why, "PCS power-down") != nullptr);
+    CHECK((m.qmp[kQmp + kPcs + kPcsStart] & (kPcsSerdesStart | kPcsStartBit)) != 0);   // nothing was powered down
+  }
 }
 
 }  // namespace
@@ -364,6 +581,10 @@ int main()
   testTimeoutFallback();
   testClockDrop();
   testLeaseCoexistence();
+  testSingleLeaseClaim();
+  testTeardownAdmission();
+  testXhciGate();
+  testGatedReads();
   if (failures) {
     std::printf("qmp_host: %d failure(s)\n", failures);
     return 1;
