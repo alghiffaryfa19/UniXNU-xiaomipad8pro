@@ -27,6 +27,7 @@
 #include "WifiCe.h"
 #include "WifiHtc.h"
 #include "WifiHtt.h"
+#include "WifiRegulatory.h"
 #include "WifiWmi.h"
 
 namespace pianowifi {
@@ -56,7 +57,7 @@ enum LinkError : int {
 enum LinkPending : uint32_t {
   kLinkSendNothing = 0, kLinkSendConnect, kLinkSendSetup, kLinkSendInit, kLinkSendVdev, kLinkSendScan, kLinkSendStopScan,
   kLinkSendDeleteVdev, kLinkSendHwMode, kLinkSendPdevParam, kLinkSendChanList, kLinkSendConnectHtt, kLinkSendStats,
-  kLinkSendHttVersion, kLinkSendSrng,
+  kLinkSendHttVersion, kLinkSendSrng, kLinkSendMacConfig,
 };
 
 inline const char *linkStepName(int step)
@@ -105,11 +106,34 @@ inline const char *linkErrorName(int error)
   }
 }
 
+struct WakeScanTarget {
+  uint32_t freq = 0;
+  uint8_t bssid[6] = {}, ssid[kSsidMax] = {}, ssidLength = 0;
+
+  uint32_t permittedChannel(const WmiScanRequest &request) const {
+    for (uint32_t i = 0; freq && i < request.channelCount; ++i)
+      if (request.channels[i] == freq) return freq;
+    return 0;
+  }
+
+  bool matches(const ScanEntry &entry) const {
+    if (entry.freq != freq || entry.heardFreq != freq || entry.hidden || entry.ssidLength != ssidLength) return false;
+    for (unsigned i = 0; i < sizeof bssid; ++i)
+      if (entry.bssid[i] != bssid[i]) return false;
+    for (unsigned i = 0; i < ssidLength; ++i)
+      if (entry.ssidRaw[i] != ssid[i]) return false;
+    return true;
+  }
+};
+
 struct LinkOptions {
   uint32_t timeoutMs = kWmiTimeoutMs;
   uint32_t scanWaitMs = kScanWaitMsDefault;
   uint32_t vdevId = 0;
   bool with5GHz = true;
+  // wifi6-he (opt-in piano-wifi-he): allow_he in the channel list's information words (WifiAssoc.h chanInfoWord) and the HE
+  // lane's channel rebuilds. Default off: the list's words are exactly today's.
+  bool he = false;
   bool passive = true;
   uint32_t settleMs = 100;        // between the virtual device and the scan, as this firmware's own host leaves it
   uint32_t extWaitMs = 500;       // after the chip's capability, for the extended ones that follow it (step 604)
@@ -128,10 +152,42 @@ struct LinkOptions {
   // A restart's fast join (level 8, piano-wifi-fastrestart): with the hand-off, no scan at all. The virtual device, the data
   // interface's version and the receive rings are as with the scans; level 7 then joins the network it joined last.
   bool noScan = false;
+  WakeScanTarget wakeScan;
+  uint64_t (*scanTimeNs)() = nullptr;
   // The station's own address when the join profile names one (set before the virtual device is created): it wins over every
   // other source, and en1 takes the same.
   bool ownMacSet = false;
   uint8_t ownMac[6] = {};
+  // Where ownMac came from when it is not the join profile's: the unit's en0 address (PianoUnitMac.h, piano-wifi-en0=1).
+  const char *ownMacFrom = nullptr;
+  bool regSnap = false;
+  uint64_t regulatoryGeneration = 0;
+  void (*regulatoryChanged)(uint64_t, const RegDomain &, const ChanList &) = nullptr;
+  RegulatoryPublication *countrySet = nullptr;
+  bool (*countryLock)() = nullptr;   // false when the owner has withdrawn the transport
+  void (*countryUnlock)() = nullptr;
+  // piano-wifi-sbs (WifiHw.h kSbsArg*): absent, nothing is sent after the hardware mode; 0 or 1, the MAC configuration follows it.
+  int32_t sbs = kSbsArgAbsent;
+};
+
+// What the firmware said about its MACs and what this driver told it (piano-wifi-sbs), always kept: the log's lines and the
+// read-only sysctl machdep.piano_wifi_macmode come from here. Plain words only (the sysctl reads them from another thread).
+enum MacModeNote : uint32_t {
+  kMacNoteDefaults = 1, kMacNoteSent, kMacNoteSkipped, kMacNoteResp, kMacNoteHwModeResp, kMacNoteTransition,
+  kMacNoteVdevStart,
+};
+struct MacMode {
+  WmiMacConfigDefaults defaults;
+  int32_t sbsArg = kSbsArgAbsent;
+  bool sent = false, skipped = false;
+  uint32_t sentScan = 0, sentFwMode = 0;
+  uint32_t macConfigResps = 0, macConfigStatus = 0;
+  uint32_t hwModeResps = 0, hwModeStatus = 0, hwModeIndex = 0, hwModeEntries = 0;
+  uint32_t transitions = 0, oldMode = 0, newMode = 0, transEntries = 0, transVdev = 0, transMac = 0;
+  uint32_t vdevStarts = 0, vdevStartType = 0, vdevStartStatus = 0, vdevChainMask = 0, vdevMacId = 0, vdevTxStreams = 0,
+           vdevRxStreams = 0;
+  bool vdevMacSeen = false;
+  WmiMacEvent last;                 // the last of the three events, raw, for the log
 };
 
 // One channel visit as the firmware's channel-information event ends it.
@@ -169,6 +225,7 @@ struct Link {
   LinkOptions options;
   WmiServiceReady caps;
   WmiReady ready;
+  WmiHeCaps he;                    // wifi6-he: the chip's own HE words from the service-ready-ext event (read-only)
   WmiScanRequest request;
   ScanList scan;
   int step = kLinkIdle, error = kLinkErrNone, failedStep = 0;
@@ -177,12 +234,15 @@ struct Link {
   uint64_t deadline = 0, settle = 0, extSettle = 0, began = 0;
   bool ext2Seen = false;          // the second extended capability event: the last the firmware sends before it waits
   bool scanStarted = false, scanCompleted = false, scanTimedOut = false, stopped = false, deleted = false;
+  bool wakeTargetSeen = false;
   uint32_t scanReason = 0, scanChannels = 0, scanEventsSeen = 0;
   // the radio's set-up (P22, §10.27)
   RegDomain reg;
   ChanList chanList;
   uint32_t paramsSent = 0, hwModeStatus = 0, chanListChannels = 0;
   bool hwModeSent = false, hwModeAnswered = false, chanListSent = false, chanListFromEvent = false;
+  bool chanListDirty = false;
+  bool countryReplayStarted = false;
   uint64_t pace = 0, hold = 0, regDeadline = 0;
   uint8_t vdevMac[6] = {};
   const char *vdevMacFrom = "the firmware's ready event";
@@ -209,9 +269,18 @@ struct Link {
   bool (*hook)(void *ctx, uint32_t id, const uint8_t *payload, uint32_t length, uint64_t nowMs) = nullptr;
   void *hookCtx = nullptr;
   uint32_t hooked = 0;
+  // The MACs (piano-wifi-sbs): seen before the hook, so that level 7's events are in it too; macNote is told what changed.
+  MacMode mac;
+  void (*macNote)(void *ctx, uint32_t what) = nullptr;
+  void *macNoteCtx = nullptr;
 };
 
 namespace linkdetail {
+
+constexpr uint32_t kWakeScanId = kWmiScanId + 3;
+constexpr uint32_t kWakeScanWaitMs = 1500;
+
+inline uint32_t fullScanId(const Link &link) { return kWmiScanId + 2 * link.round; }
 
 // The chain mask the resource configuration and a virtual device take, out of the chain count the firmware reported: a count
 // that is not between one and eight is not believed (it would shift a word off its end), and the chip's two chains are what
@@ -252,7 +321,7 @@ inline void chooseVdevMac(Link &link)
   const uint8_t *from = nullptr;
   if (link.options.ownMacSet && wmiMacUsable(link.options.ownMac)) {
     from = link.options.ownMac;
-    link.vdevMacFrom = "the join profile's address";
+    link.vdevMacFrom = link.options.ownMacFrom ? link.options.ownMacFrom : "the join profile's address";
   } else if (wmiMacUsable(link.ready.mac)) {
     from = link.ready.mac;
     link.vdevMacFrom = "the firmware's ready event";
@@ -272,6 +341,7 @@ inline void chooseVdevMac(Link &link)
 // virtual device when they ask for none.
 inline void afterReady(Link &link, uint64_t nowMs);
 inline void afterPre(Link &link, int from, uint64_t nowMs);
+inline void afterScan(Link &link, uint64_t nowMs);
 
 // The pipes a service uses are not negotiated: they are the entries level 5 sent the firmware (WifiHw.h kCeServices).
 inline bool pipesOf(uint32_t service, uint8_t &ulPipe, uint8_t &dlPipe)
@@ -325,6 +395,26 @@ inline int send(Link &link, uint8_t endpoint, Build build)
   if (endpoint == 0) ++link.controlMessages;
   else ++link.commands;
   return 1;
+}
+
+inline int sendChannelList(Link &link)
+{
+  const int rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+    WmiWriter w;
+    return assocBuildChanList(w, at, capacity, link.chanList, false);
+  });
+  if (rc == 1) {
+    link.chanListSent = true;
+    link.chanListDirty = false;
+  }
+  return rc;
+}
+
+inline void setScanChannels(Link &link)
+{
+  link.request.channelCount = 0;
+  for (uint32_t i = 0; i < link.chanList.count && i < sizeof link.request.channels / sizeof link.request.channels[0]; ++i)
+    link.request.channels[link.request.channelCount++] = link.chanList.entry[i].freq;
 }
 
 // The one command outstanding, if the turn can send it. Returns true when it went out.
@@ -423,8 +513,37 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     if (rc == 1) {
       link.hwModeSent = true;
       link.pace = nowMs + link.options.paceMs;
+      // piano-wifi-sbs=0|1: the MAC configuration right behind the hardware mode, as the Linux driver of this chip sends it
+      // (ath12k core.c, after ath12k_wmi_set_hw_mode: ath12k_wmi_disable_async_sbs). Without the firmware's defaults nothing
+      // is sent (zeros would clear more than the one bit).
+      const int32_t sbs = link.options.sbs;
+      if (sbs == kSbsArgOff || sbs == kSbsArgDefaults) {
+        if (link.mac.defaults.seen) {
+          link.pending = kLinkSendMacConfig;
+          link.lastCommandStep = link.step;
+          return true;
+        }
+        link.mac.skipped = true;
+        if (link.macNote) link.macNote(link.macNoteCtx, kMacNoteSkipped);
+      }
     }
     break;
+  case kLinkSendMacConfig: {
+    const uint32_t scan = link.mac.defaults.concScan;
+    const uint32_t fwMode = wmiMacConfigFwMode(link.mac.defaults, link.options.sbs);
+    rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+      WmiWriter w;
+      return wmiBuildPdevSetMacConfig(w, at, capacity, kWmiPdevIdSoc, scan, fwMode);
+    });
+    if (rc == 1) {
+      link.mac.sent = true;
+      link.mac.sentScan = scan;
+      link.mac.sentFwMode = fwMode;
+      link.pace = nowMs + link.options.paceMs;
+      if (link.macNote) link.macNote(link.macNoteCtx, kMacNoteSent);
+    }
+    break;
+  }
   case kLinkSendPdevParam: {
     PdevParam plan[kPdevParamCount];
     const uint32_t count = pdevParamPlan(plan, kPdevParamCount, chainMaskOf(link.caps.rfChains));
@@ -448,25 +567,33 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     }
     break;
   }
-  case kLinkSendChanList: {
-    const ChanList list = link.chanList;
+  case kLinkSendChanList:
+    rc = sendChannelList(link);
+    if (rc == 1) link.pace = nowMs + link.options.paceMs;
+    break;
+  case kLinkSendScan: {
+    if (link.options.regSnap && !request.channelCount) {
+      // A zero-channel scan can ask the firmware to scan its whole list.
+      link.rounds[link.round].ran = false;
+      afterScan(link, nowMs);
+      return false;
+    }
+    const uint32_t channel = link.options.wakeScan.permittedChannel(request);
+    if (link.options.wakeScan.freq)
+      link.request.scanId = channel ? kWakeScanId : fullScanId(link);
     rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
       WmiWriter w;
-      return assocBuildChanList(w, at, capacity, list, false);
+      return wmiBuildStartScan(w, at, capacity, request, channel);
     });
     if (rc == 1) {
-      link.chanListSent = true;
-      link.pace = nowMs + link.options.paceMs;
+      enter(link, kLinkScanning, nowMs);
+      if (channel) {
+        if (link.deadline > nowMs + kWakeScanWaitMs) link.deadline = nowMs + kWakeScanWaitMs;
+        if (link.note) link.note(link.noteCtx, link.step, "wifi-sleep-scans: scanning the last associated channel");
+      }
     }
     break;
   }
-  case kLinkSendScan:
-    rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
-      WmiWriter w;
-      return wmiBuildStartScan(w, at, capacity, request);
-    });
-    if (rc == 1) enter(link, kLinkScanning, nowMs);
-    break;
   case kLinkSendStopScan:
     rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
       WmiWriter w;
@@ -502,25 +629,21 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
     link.pending = kLinkSendPdevParam;
     return;
   }
-  if (from < kLinkRegWait && (pre & kPreChanList) && (pre & kPreRegWait) && !link.reg.seen) {
+  const bool waitForDomain = (pre & kPreChanList) && (pre & kPreRegWait) && !link.reg.seen;
+  if (from < kLinkRegWait && (waitForDomain || link.options.countrySet)) {
     enter(link, kLinkRegWait, nowMs);
-    link.regDeadline = nowMs + link.options.regWaitMs;
+    link.regDeadline = nowMs + (waitForDomain ? link.options.regWaitMs : 0);
     return;
   }
   if (from < kLinkChanList && (pre & kPreChanList)) {
-    // The firmware's own domain when its event arrived, and the static list of WifiHw.h when it did not.
-    if (link.reg.seen) chanListBuild(link.chanList, link.reg, link.options.with5GHz);
-    if (link.reg.seen && link.chanList.count) link.chanListFromEvent = true;
-    else chanListFallback(link.chanList, link.options.with5GHz);
-    link.chanListChannels = link.chanList.count;
-    // P23b: the scan visits every channel the firmware's own domain allows — its radar channels too, which a passive scan may
-    // listen on (the 10:40 boot missed a network the static 22 left out) — instead of the static table. Only a list that came
-    // from the regulatory event is used this way: the fallback names channels the domain may not allow.
-    if (link.chanListFromEvent && link.chanList.count) {
-      link.request.channelCount = 0;
-      for (uint32_t i = 0; i < link.chanList.count && i < sizeof link.request.channels / sizeof link.request.channels[0]; ++i)
-        link.request.channels[link.request.channelCount++] = link.chanList.entry[i].freq;
+    if (!link.options.regSnap) {
+      // Only the legacy path fills in a static list in the absence of usable rules.
+      if (link.reg.seen) chanListBuild(link.chanList, link.reg, link.options.with5GHz, false, link.options.he);
+      if (link.reg.seen && link.chanList.count) link.chanListFromEvent = true;
+      else chanListFallback(link.chanList, link.options.with5GHz, link.options.he);
+      if (link.chanListFromEvent && link.chanList.count) setScanChannels(link);
     }
+    link.chanListChannels = link.chanList.count;
     enter(link, kLinkChanList, nowMs);
     link.pending = kLinkSendChanList;
     return;
@@ -623,6 +746,18 @@ inline void startRound2(Link &link, uint64_t nowMs)
   link.pending = kLinkSendScan;
 }
 
+inline void wakeScanFallback(Link &link, uint64_t nowMs)
+{
+  // The targeted request has ended. Give the full scan a different ID so a late event cannot finish it.
+  link.options.wakeScan.freq = 0;
+  link.request.scanId = fullScanId(link);
+  link.scanStarted = link.scanCompleted = false;
+  link.scanReason = 0;
+  enter(link, kLinkScanStart, nowMs);
+  link.pending = kLinkSendScan;
+  if (link.note) link.note(link.noteCtx, link.step, "wifi-sleep-scans: target unavailable, scanning the full channel plan");
+}
+
 inline void onControl(Link &link, const HtcRx &rx, uint64_t nowMs)
 {
   switch (rx.message) {
@@ -692,6 +827,121 @@ inline void onControl(Link &link, const HtcRx &rx, uint64_t nowMs)
   }
 }
 
+// The owner serializes country requests and generation invalidation with the
+// worker's sends and publication. A host model drives these on one thread.
+class CountryLock {
+  const LinkOptions &options;
+  const bool held;
+
+public:
+  explicit CountryLock(const LinkOptions &o) : options(o), held(!o.countryLock || o.countryLock()) {}
+  ~CountryLock() { if (held && options.countryUnlock) options.countryUnlock(); }
+  explicit operator bool() const { return held; }
+};
+
+inline bool turnCountry(Link &link, uint64_t now, bool bringUp = false)
+{
+  auto *publication = link.options.countrySet;
+  if (!publication) return false;
+  CountryLock lock(link.options);
+  if (!lock) return false;
+  const uint64_t generation = link.options.regulatoryGeneration;
+  if (bringUp && !link.countryReplayStarted) {
+    link.countryReplayStarted = true;
+    publication->replayCountry(generation, now);
+  }
+  return publication->countryTurn(generation, now, [&](uint16_t country) {
+    return send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+      WmiWriter w;
+      return wmiBuildSetCurrentCountry(w, at, capacity, country);
+    });
+  });
+}
+
+inline void updateRegulatoryChannels(Link &link)
+{
+  chanListBuild(link.chanList, link.reg, link.options.with5GHz, true, link.options.he);
+  link.chanListFromEvent = true;
+  link.chanListChannels = link.chanList.count;
+  link.chanListDirty = true;
+  setScanChannels(link);
+}
+
+inline void onCountryEvent(Link &link, const uint8_t *payload, uint32_t length, bool extended, uint64_t now)
+{
+  RegDomain domain;
+  if (!regParseValidated(domain, payload, length, extended, true)) {
+    ++link.badMessages;
+    return;
+  }
+  CountryLock lock(link.options);
+  auto &publication = *link.options.countrySet;
+  const uint64_t generation = link.options.regulatoryGeneration;
+  if (!lock || !publication.acceptCountryEvent(generation, domain, now)) return;
+  link.reg = domain;
+  updateRegulatoryChannels(link);
+  publication.update(generation, link.reg, link.chanList);
+}
+
+// The MACs' events, read for the log and the sysctl whoever then takes the event (the ladder or level 7's hook); nothing here
+// changes a step.
+inline void observeMac(Link &link, uint32_t id, const uint8_t *payload, uint32_t length)
+{
+  MacMode &m = link.mac;
+  uint32_t what = 0;
+  switch (id) {
+  case kWmiEvtServiceReadyExt:
+    if (wmiParseMacConfigDefaults(m.defaults, payload, length)) what = kMacNoteDefaults;
+    wmiParseHeCaps(link.he, payload, length);   // wifi6-he: the chip's own HE words, read-only, every boot
+    break;
+  case kWmiEvtPdevSetHwModeResp:
+    if (wmiParseMacEvent(m.last, payload, length, kWmiTagPdevSetHwModeResp)) {
+      ++m.hwModeResps;
+      m.hwModeStatus = m.last.w0;
+      m.hwModeIndex = m.last.w1;
+      m.hwModeEntries = m.last.entries;
+      what = kMacNoteHwModeResp;
+    }
+    break;
+  case kWmiEvtPdevHwModeTransition:
+    if (wmiParseMacEvent(m.last, payload, length, kWmiTagPdevHwModeTransitionEvent)) {
+      ++m.transitions;
+      m.oldMode = m.last.w0;
+      m.newMode = m.last.w1;
+      m.transEntries = m.last.entries;
+      m.transVdev = m.last.vdevId;
+      m.transMac = m.last.macId;
+      what = kMacNoteTransition;
+    }
+    break;
+  case kWmiEvtPdevSetMacConfigResp:
+    if (wmiParseMacEvent(m.last, payload, length, kWmiTagPdevSetMacConfigRespEvent)) {
+      ++m.macConfigResps;
+      m.macConfigStatus = m.last.w0;
+      what = kMacNoteResp;
+    }
+    break;
+  case kWmiEvtVdevStartResp: {
+    VdevStartResp r;
+    if (assocParseVdevStartResp(r, payload, length)) {
+      ++m.vdevStarts;
+      m.vdevStartType = r.respType;
+      m.vdevStartStatus = r.status;
+      m.vdevChainMask = r.chainMask;
+      m.vdevMacSeen = r.macSeen;
+      m.vdevMacId = r.macId;
+      m.vdevTxStreams = r.txStreams;
+      m.vdevRxStreams = r.rxStreams;
+      what = kMacNoteVdevStart;
+    }
+    break;
+  }
+  default:
+    return;
+  }
+  if (what && link.macNote) link.macNote(link.macNoteCtx, what);
+}
+
 inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_t nowMs)
 {
   const uint32_t id = wmiEventId(message, length);
@@ -700,6 +950,7 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
   ++link.events;
   link.lastEvent = id;
   countEvent(link, id);
+  observeMac(link, id, payload, payloadLength);
   if (link.hook && link.hook(link.hookCtx, id, payload, payloadLength, nowMs)) {
     ++link.hooked;
     return;
@@ -746,6 +997,15 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
     ++link.scanEventsSeen;
     if (ev.type & kWmiScanEvStarted) link.scanStarted = true;
     if (ev.type & (kWmiScanEvForeignChannel | kWmiScanEvBssChannel)) ++link.scanChannels;
+    if (ev.scanId == kWakeScanId && link.step != kLinkScanning && link.step != kLinkTeardown) return;
+    if (ev.scanId == kWakeScanId && link.step == kLinkScanning &&
+        (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed))) {
+      if (!wmiScanCompleted(ev) || !link.wakeTargetSeen) {
+        wakeScanFallback(link, nowMs);
+        return;
+      }
+      if (link.note) link.note(link.noteCtx, link.step, "wifi-sleep-scans: target heard in a completed wake scan");
+    }
     if (ev.type & kWmiScanEvStartFailed) {
       link.scanReason = ev.reason;
       fail(link, kLinkErrScan);
@@ -816,7 +1076,10 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
       return;
     }
     ++link.mgmtFrames;
-    (void)scanAdd(link.scan, rx);
+    const ScanEntry *entry = scanAdd(link.scan, rx, link.options.scanTimeNs ? link.options.scanTimeNs() : 0);
+    if (link.request.scanId == kWakeScanId && link.step == kLinkScanning && link.scanStarted && entry &&
+        link.options.wakeScan.matches(*entry))
+      link.wakeTargetSeen = true;
     return;
   }
   case kWmiEvtServiceReadyExt:
@@ -825,11 +1088,25 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
     if (id == uint32_t(kWmiEvtServiceReadyExt2)) link.ext2Seen = true;
     return;
   case kWmiEvtRegChanListCc:
-  case kWmiEvtRegChanListCcExt:
-    // The firmware sends its regulatory domain by itself after the initialisation: it is what the channel list is built from
-    // (P22, §10.27). A second one replaces the first, as a domain change would.
-    if (!regParse(link.reg, payload, payloadLength, id == uint32_t(kWmiEvtRegChanListCcExt))) ++link.badMessages;
+  case kWmiEvtRegChanListCcExt: {
+    const bool extended = id == kWmiEvtRegChanListCcExt;
+    if (!link.options.regSnap) {
+      if (!regParse(link.reg, payload, payloadLength, extended)) ++link.badMessages;
+      return;
+    }
+    if (link.options.countrySet) {
+      onCountryEvent(link, payload, payloadLength, extended, nowMs);
+      return;
+    }
+    if (!regParseValidated(link.reg, payload, payloadLength, extended)) {
+      ++link.badMessages;
+      return;
+    }
+    updateRegulatoryChannels(link);
+    if (link.options.regulatoryChanged)
+      link.options.regulatoryChanged(link.options.regulatoryGeneration, link.reg, link.chanList);
     return;
+  }
   case kWmiEvtPdevSetHwModeResp: {
     link.hwModeAnswered = true;
     uint32_t size = 0;
@@ -837,6 +1114,9 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
     if (ev && size >= 4) link.hwModeStatus = wmiGet(ev, 0);
     return;
   }
+  case kWmiEvtPdevHwModeTransition:
+  case kWmiEvtPdevSetMacConfigResp:
+    return;                     // read by observeMac, acted on by no step
   case kWmiEvtServiceAvailable:
   case kWmiEvtVdevDeleteResp:
   case kWmiEvtDebugMessage:
@@ -855,6 +1135,28 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
 
 }  // namespace linkdetail
 
+// wifi6-he (P1 review): the runtime switch machdep.piano_wifi_he rides two states — the option level 6 built the channel
+// list from (its allow_he bit caps the firmware's PHY) and the list itself. A change at run time refreshes both and marks
+// the list dirty, which the next turn's resend (linkRun) takes out; the join that follows then reads both new. Where no
+// list of the asked kind exists yet (the validated event not in), only the option is turned: the list is built from it
+// when it arrives.
+inline void refreshHeChannelList(Link &link, bool he)
+{
+  if (link.options.he == he) return;
+  link.options.he = he;
+  if (link.chanListFromEvent) {
+    chanListBuild(link.chanList, link.reg, link.options.with5GHz, link.options.regSnap, he);
+    link.chanListFromEvent = true;
+    link.chanListChannels = link.chanList.count;
+    linkdetail::setScanChannels(link);
+  } else if (!link.options.regSnap) {
+    chanListFallback(link.chanList, link.options.with5GHz, he);
+    link.chanListChannels = link.chanList.count;
+    linkdetail::setScanChannels(link);
+  }
+  link.chanListDirty = true;
+}
+
 // The ladder begins: the copy engine's rings must already run (the owner planned and programmed them, and posted the receive
 // buffers), and the firmware speaks first, so this only sets the step and its deadline.
 inline void linkBegin(Link &link, Ce &ce, const ChipIo &io, const LinkOptions &options, uint64_t nowMs)
@@ -863,7 +1165,12 @@ inline void linkBegin(Link &link, Ce &ce, const ChipIo &io, const LinkOptions &o
   void *const ctx = link.noteCtx;
   const auto hook = link.hook;
   void *const hookCtx = link.hookCtx;
+  const auto macNote = link.macNote;
+  void *const macNoteCtx = link.macNoteCtx;
   renew(link);
+  link.macNote = macNote;
+  link.macNoteCtx = macNoteCtx;
+  link.mac.sbsArg = options.sbs;
   link.ce = &ce;
   link.io = io;
   link.options = options;
@@ -877,7 +1184,7 @@ inline void linkBegin(Link &link, Ce &ce, const ChipIo &io, const LinkOptions &o
   link.request.requestorId = kWmiScanRequestorId;
   link.request.vdevId = options.vdevId;
   link.request.passive = options.passive;
-  wmiScanChannels(link.request, options.with5GHz);
+  if (!options.regSnap) wmiScanChannels(link.request, options.with5GHz);
   linkdetail::enter(link, kLinkTransport, nowMs);
 }
 
@@ -959,8 +1266,12 @@ inline int linkRun(Link &link, uint64_t nowMs)
   using namespace linkdetail;
   if (!link.ce || link.step == kLinkDone || link.step == kLinkStopped) return link.step;
   linkPump(link, nowMs);
-  if (link.step == kLinkHandOff) return link.step;   // level 7's: the transport only
   if (link.step == kLinkDone || link.step == kLinkStopped) return link.step;
+  if (link.chanListSent && link.chanListDirty && sendChannelList(link) < 0) return link.step;
+  if (link.step == kLinkHandOff) {
+    if (link.options.regSnap) turnCountry(link, nowMs);
+    return link.step;
+  }
   if (link.pending != kLinkSendNothing) {
     sendPending(link, nowMs);
     if (link.step == kLinkStopped) return link.step;
@@ -1016,6 +1327,7 @@ inline int linkRun(Link &link, uint64_t nowMs)
   }
   // The regulatory event, or the wait for it running out.
   if (link.step == kLinkRegWait && link.pending == kLinkSendNothing && (link.reg.seen || nowMs >= link.regDeadline)) {
+    if (turnCountry(link, nowMs, true) || link.step == kLinkStopped) return link.step;
     afterPre(link, kLinkRegWait, nowMs);
     sendPending(link, nowMs);
     return link.step;
@@ -1024,7 +1336,8 @@ inline int linkRun(Link &link, uint64_t nowMs)
   // there instead, so that a firmware death after the virtual device cannot be blamed on the scan.
   if (link.step == kLinkVdev && link.pending == kLinkSendNothing && link.settle && nowMs >= link.settle) {
     link.settle = 0;
-    if (link.options.noScan && link.options.handOff) {
+    if (link.options.handOff && (link.options.noScan || (link.options.wakeScan.permittedChannel(link.request) &&
+        (link.options.pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0))) {
       // no first round: the data interface's version and the rings (as after it), or the hand-off at once
       if ((link.options.pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0) {
         enter(link, kLinkHttVersion, nowMs);

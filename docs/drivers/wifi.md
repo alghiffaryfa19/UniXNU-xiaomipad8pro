@@ -11,6 +11,208 @@ Remaining checks cover clicking a network row in the Wi-Fi menu, automatic rejoi
 network with multiple access points. A longer off/on sequence stalled on v13.1y12l and remains under analysis.
 [Wi-Fi menu](wifi-menu.md) · [Long-off rejoin analysis](wifi-toggle-rejoin.md)
 
+## The station's address is the unit's (2026-12-05)
+
+Until this change en0's address was one source constant, `02:50:49:41:4e:01`, on every tablet: PianoNullEthernet published
+en0 with it and the Wi-Fi station took the same one (`piano-wifi-en0=1`). Two tablets on one access point were therefore one
+station to it. Whichever ran the four-way handshake last held the pairwise key; the other stayed "associated" and deaf.
+
+**What the deaf tablet shows** (measured on the second unit, seven times in one evening; all from its own log):
+
+- at one instant the access point ends every block-ack session (DELBA, reason 39) and asks for new ones;
+- 2 to 30 unicast frames for our address arrive **unencrypted** in that minute (`RXDMA` error 5: the other tablet's
+  four-way handshake);
+- from then on the reorder ring (REO2SW1) delivers nothing and every unicast frame fails its decryption (`RXDMA` error 3,
+  up to 12 000 a minute: the other tablet's traffic); group frames keep arriving (one shared group key), so en0 stays
+  "active" with a lease while the gateway does not answer;
+- a Wi-Fi off/on on the deaf tablet brings its data back at once and makes the other one deaf.
+
+The release summary printed these as `RXDMA N (errors 3:… 5:…)` without names; the codes are ath12k's
+`enum hal_reo_entr_rxdma_ecode` (`hal.h`: 3 `DECRYPT_ERR`, 5 `UNECRYPTED_ERR`). The status line now carries
+`PianoWifiKeyV1 …: N frame(s) for our address failed decryption and M arrived unencrypted while the reorder ring delivered
+K`, with `KEY LOST` when at least 8 failed and none was delivered.
+
+**Where the address comes from now** (`package/include/PianoUnitMac.h`, used by PianoNullEthernet at its start and by
+PianoWifi's level 6; host test `package/include/tests/unit_mac_host.cpp`):
+
+| Step | The chip's Linux driver (ath12k, the Ubuntu tree) | Stock Android on this board | piano before | piano now |
+| --- | --- | --- | --- | --- |
+| The firmware's own address | `wmi.c:7138` copies WMI ready's `mac_addr`; `mac.c:14882` keeps it when valid | not set: `cnss_utils: WLAN MAC address is not set`, `cnss-daemon: Invalid mac address` | read and logged ("all zeros"), not used with `piano-wifi-en0=1` | **same**: zeros on this chip; logged when a firmware ever reports one (`PianoWifiUnitMacV1 the firmware reports an address of its own`) |
+| The platform's address | `mac.c:14885` `device_get_mac_address()` (the device tree of the PCI function) | `vendor.nv_mac` writes persist `wlan/wlan_mac.bin`; `hdd_initialize_mac_address: using MAC address from wlan_mac.bin` | **missing**: the ADT's `/chosen mac-address-wifi0` held the shared constant and no kext read it | `/chosen mac-address-wifi0` when it is a unit's address; the per-unit ADT build fills it with the same factory address Android reads (`tooling/adt/make-piano-adt.py --wifi-address-file`, `tooling/adt/set-wifi-address.py --from-wlan-mac` for a built ADT) |
+| No address anywhere | `mac.c:14888` `eth_random_addr()` | (not reached) | **different**: a constant shared by all units | an address made from `/chosen piano-hw-serial` (02:50:49 and 24 bits of the serial's hash): per unit and the same on every boot, because configd names en0 by its address and waits up to 240 s for an unknown one. The retired constant only when the device tree has no hardware serial (the VM), and the log says so |
+
+The one deliberate difference from ath12k's order: en0 is published (PianoNullEthernet, for TimeSync) before the Wi-Fi
+firmware runs, so the device tree's address stands for both interfaces even if a future firmware reports one of its own.
+
+**The first boot with a new address: en0 names itself** (`package/include/PianoIfSelfName.h`). configd's InterfaceNamer
+names an interface by its address (`/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist`). The second tablet's
+first boot with its own address (2026-12-05 04:34) showed what happens to an address the database does not know, in the
+namer's own log: `waiting for quiet`, then `en: 0 reserved units, next built-in unit 0`, `next built-in unit 1`, `New
+interface named`, `en3`. For an unknown built-in interface it reuses unit 0 only when the stored record's `IOPathMatch`
+equals the new interface's registry path (`ifnamer.c` `builtinAvailable`); the record said `…/PianoWifi80211/en0`, the
+placeholder before it is named is `…/PianoNullEthernet/IOEthernetInterface`, so it took the next free unit, the Wi-Fi
+interface then followed its address into en3, and nothing was en0. Writing the new address into the record before that boot
+did not hold: configd wrote its in-memory database back.
+
+So en0 no longer waits for the namer. PianoNullEthernet (from a kernel thread at its start) and the Wi-Fi hand-over (after
+en0 was freed) ask `IONetworkStack` for unit 0 the way xnu names a network root's interface before any namer runs
+(`iokit/bsddev/IOKitBSDInit.cpp` `IORegisterNetworkInterface`: `IOInterfaceUnit` 0 and the interface's `IOPathMatch` to
+`IONetworkStack::setProperties`, which accepts the kernel task). configd then finds the interface already named and replaces
+whatever its database held for that address and for that unit (`handleAlreadyNamedInterface`), so a first install, a restored
+Data volume or a changed address come up as en0 with no per-unit seed, and a database left wrong by an earlier boot heals on
+the next one. Fail open: without the stack in time, configd names the interface as before. The log:
+`PianoEn0SelfNameV1 named in the kernel: unit 0, 1 request(s), …` once from PianoNullEthernet and once from
+PianoWifiEthernet. A database that already says en3 can be repaired without this (the record of unit 0 given the address,
+the en3 record removed, the file held immutable across one reboot), as done on the second tablet on 2026-12-05.
+
+Also new with the address: the DHCP lease (the client identifier is the address) and anything that keys on en0's address.
+
+**Checks on a boot:** `PianoNullEthernet: en0 … MAC xx:xx:xx:..: the unit's address in the device tree`, `PianoWifiUnitMacV1
+source 1 … shared constant 0`, `ifconfig en0` not `02:50:49:41:4e:01`, and no `KEY LOST` line while another tablet is on the
+same network.
+
+## B4 driver audit (2026-11-28)
+
+The level 8 worker owns the WCN7860, the PCIe link and DMA throughout a physical transition. System sleep with
+`piano-wifi-sleepoff=2` and an accepted SET19 OFF stop scanning, drain the station and disable the copy-engine rings.
+The worker checks WLAN_EN and PERST# before reporting a park. It gives back the Wi-Fi NoC and rail votes when held.
+Wake or ON runs levels 2–8 again, including PCIe and MHI handoff. The DMA arena is rewound after power-down. The Ethernet
+attachment survives across passes, with link status and `IFF_RUNNING` following the authorized station. The boot-power
+guard and boot-argument defaults are unchanged.
+
+| Path | Findings and changes |
+| --- | --- |
+| Sleep, wake and rapid OFF/ON | Level 6 now observes user OFF directly. System sleep hides the old association, closes TX and cancels active scans. A queued OFF survives a quick ON until physical park. A newer stop serial cancels an older waiter. A single lock now orders packet admission and TX-queue purge, including the short post-join link grace. |
+| Apple80211 cache and events | Physical reset discards the provider scan cache. Result cursors and delayed scan completions track the radio pass. Old requests receive SCAN_DONE without a scan-cache update, and a scan on the new radio keeps its own deadline. Stopping the interface serializes thread-call entry with cancellation. SET20 waits on the generation returned by its own submission. GET21 and the current-join receipt use a worker-published station snapshot. |
+| Ethernet attachment | Output samples link state atomically and frees each mbuf after its copy or drop. A failed copy no longer logs the previous packet's header. Failed attachment releases the controller's retained medium references. |
+| Link loss, roaming and rekey | Deauth and beacon miss drain the old peer and vdev. The worker bounds teardown even when WMI stops granting credits. An unconfirmed teardown forces a fresh firmware pass before another join. Per-attempt scan IDs separate delayed completions from rejoin scans. Retained-profile mode scans after involuntary loss, and every newly authorized BSS updates the wake target. Native mode waits for airportd to select a saved network and send a fresh SET20. Key completions must match the outstanding vdev, peer and index. A timeout forces a new firmware pass. A rejected rekey on a live port ends that association so recovery can run a fresh handshake. |
+| SET51 | A station-only leave leaves an in-flight country transaction on the live firmware. A physical park cancels the caller and clears the published generation. An interrupted request survives further parks, and the worker replays it before the next pass scans. The last confirmed country remains the fallback. A request matching the boot country still reaches firmware before becoming host policy, and late events from an old generation cannot update the snapshot. |
+
+The existing supplicant handles WPA2-Personal, including group rekey; its WPA3-SAE half (the dragonfly group 19 crypto and
+the AKM 8 SHA-256 four-way with the IGTK) is built in user space and host-tested, and the kext's SAE lane relays the auth
+frames between the air and the 802.1X port (opt-in `piano-wifi-sae=1`: the exchange armed before the association, the
+98-byte group-19 commit and the confirm over AUTH_TX/AUTH_RX, the PMKID into the association request's RSN element, the
+IGTK accepted as a CMAC key, the association's end frames held to the PMF receive rule) — a WPA3-only join runs on the
+wire with both halves of the lane (§13.7). WPA3-Transition access points keep joining
+through the WPA2-PSK path. Fast-transition roaming has no implementation in this path.
+
+## Fix-image gate
+
+**HOLD under OWNER-1037.** The audit and checks are host-only. The sanitizer suites cover repeated modeled sleep and
+wake, rapid power toggles with pending scan timers, deauth and beacon-miss recovery, stalled teardown, WPA2 group-key
+handling, and delayed or interrupted SET51 replies. All 19 Wi-Fi host suites passed with ASan, UBSan and warnings
+treated as errors. Both arm64e builds passed their stack and 27.3 import checks. The host collection link reported
+zero problem slots for the PianoWifiEthernet vtable. A model supplies the native SET20 request after wake or link loss.
+
+For qualification after the hold is lifted, record repeated physical sleep/wake and short and long menu OFF/ON cycles.
+Check the park readback and fresh PCIe/MHI bring-up, the same `en0` interface, fresh scan results, airportd auto-join,
+authorization, DHCP and bidirectional traffic. Repeat with SET51 enabled and a country transaction in flight, then
+verify the resumed country and channel permissions. Use a real deauth or beacon-miss event, a multi-AP handoff and a
+WPA2 rekey to establish recovery with production firmware and airportd. [Owner Wi-Fi qualification checklist](wifi-toggle-rejoin.md#owner-hands-on-checklist)
+
+## MAC configuration: `piano-wifi-sbs` (2026-11-29)
+
+Bluetooth reception on the tablet is good only while the WLAN side works on 2.4 GHz. The leading inferred cause is the
+firmware's asynchronous SBS mode, which this driver never turned off: the firmware may then run a lower 5 GHz link on the MAC
+that shares the 2.4 GHz front end. The chip's vendor configuration disables SBS, and the Linux driver for this chip clears
+the asynchronous-SBS bit right after the hardware mode. `piano-wifi-sbs` reproduces that step as an A/B switch for one image.
+
+| `piano-wifi-sbs` | What PianoWifi sends after `WMI_PDEV_SET_HW_MODE` (DBS) |
+| --- | --- |
+| absent (default) | nothing: the firmware's defaults stand, as before |
+| `0` | `WMI_PDEV_SET_MAC_CONFIG` (0x401f, tag 0x204): `{pdev SOC, concurrent-scan bits, firmware-mode bits & ~BIT(26)}` |
+| `1` | the same command with the firmware's defaults unchanged (the control) |
+
+The two default words come from the first two words of the `WMI_SERVICE_READY_EXT` event's own structure (event 0x4009,
+tag 0x1ac). Without that event nothing is sent (`wifi: mac-config not sent: ...`). The command goes out before the radio's
+parameters.
+
+These log lines are always on, whatever the switch says:
+
+- `wifi: mac-config defaults 0xS 0xF (...; async SBS bit 26 set|clear); piano-wifi-sbs ...`, once per boot unless the
+  values change
+- `wifi: mac-config sent: WMI_PDEV_SET_MAC_CONFIG pdev 0 scan 0xS fw mode 0xF2 (default 0xF, ...)`, then
+  `wifi: mac-config response (0x4012): status N (...)`
+- `wifi: hw-mode response (0x4010): status N, mode M, ...`, and each `wifi: hw-mode transition N (0x4011): mode A -> B,
+  ... (first vdev V mac M ...)` (the first 200, then only counted)
+- `wifi: vdev start response N: type T status S, mac_id M, chain mask 0xC, streams tx X rx Y`: the MAC the
+  association runs on
+
+The events 0x4010-0x4012 have no Linux parser. Their fields are read with the vendor interface's layout, and the raw words
+are logged next to them. The read-only `sysctl machdep.piano_wifi_macmode` summarises the same state on one line: defaults,
+argument, what was sent, the responses, the last transition, and the last started device's `mac_id`, chain mask and streams.
+
+Host tests (`tests/wmi_host.cpp`, `testMacConfig`) check the command's bytes against the Linux layout, the defaults
+parse, the order (hardware mode, MAC configuration, parameters), that nothing new is sent without the argument, and the
+event parsing behind level 7's hook. Tablet status: not yet booted.
+
+## Cold-boot calibration and soft radio off: `piano-wifi-cal`, `piano-wifi-softoff` (2026-11-29)
+
+Two more differences from the Linux driver that may matter for Bluetooth reception (`package/PianoWifi/WifiCal.h`).
+Both switches are off by default. Without them the driver behaves exactly as before.
+
+**`piano-wifi-cal=1`: cold-boot calibration.** The Linux driver on this tablet and Android both calibrate the WLAN
+firmware before mission mode. PianoWifi always said `cal_done 0` and went straight to mission mode. With the switch, the
+boot's first pass runs this sequence:
+
+1. Host capability with `cal_done 0`.
+2. At the firmware's ready indication: WLFW `WLAN_MODE` 7 (calibration). No `WLAN_INI` or `WLAN_CFG` goes first,
+   matching Linux.
+3. Wait for `CAL_DONE_IND` (0x003e).
+4. `WLAN_MODE` OFF (4).
+5. Power the chip down (WLAN_EN low, PERST# asserted), reset every level's state, and run the ladder again.
+6. Every later pass (this restart, wakes, user ON) sends `cal_done 1` and goes to mission mode as usual. Calibration
+   runs at most once per boot.
+
+The calibration result lives in the firmware's calibration-database region (type 4). That region is carved once from
+the top of the DMA window, where a restart's allocations never reach. Every later pass gets it back at the same address
+with its contents. Fallbacks:
+
+- Mode 7 refused: today's exchange continues in the same pass.
+- No answer to mode 7, or no done indication within `piano-wifi-caltimeout` ms (default 30000): the restart runs
+  today's exchange (`cal_done 0`).
+- OFF refused or unanswered after the done indication: the restart still says `cal_done 1`.
+
+The switch is ignored without `piano-wifi-mode`. Log lines, all prefixed `wifi-cal:`:
+
+- `this pass calibrates ...`
+- `the calibration database: N KiB at 0x... carved from the window's top`
+- `mode 7 accepted N ms after ...`
+- `calibration done (indication 0x003e) N ms after ...`
+- `the calibration pass ended ...; outcome: ...`
+- `restart into mission mode: ... host capability cal_done 1 ...`
+- `the same region, its contents kept (cal_done 1)`
+- `cal done reported: ...`
+
+The `step 520`-`523` lines name the steps.
+
+**`piano-wifi-softoff=1|2`: radio off without the power-down.** Today the user's Wi-Fi off drops WLAN_EN and asserts
+PERST#, a state the Linux driver never enters at interface down. In that state Bluetooth receives only through a path
+about 40 dB too lossy.
+
+| `piano-wifi-softoff` | The user's radio off |
+| --- | --- |
+| absent / 0 (default) | as before: WLAN_EN low, PERST# asserted, the rails' WLAN owner bit given back |
+| `1` | Station torn down (scan stopped, virtual device deleted, rings disabled). Then WLFW `WLAN_MODE` OFF over QMI on level 5's link, the answer bounded by `piano-wifi-qmitimeout`. WLAN_EN stays high and the rails and NoC vote stay held |
+| `2` | the same teardown with no mode OFF: the firmware stays in mission mode without a virtual device (Linux interface down) |
+
+The next ON powers the chip down and runs today's clean restart. A system sleep, a shutdown, a dead firmware, or an off
+while the chip is not held (between levels) still takes the hard off. After a sleep and wake with Wi-Fi still off, the chip
+stays hard off. Log lines:
+
+- `PianoWifiPowerLifecycleV1 radio off (soft, piano-wifi-softoff=N): WLAN_EN high, ...`
+- `wifi-softoff: mode OFF accepted|refused|unanswered after N ms ...`
+- the property `piano-wifi-user-radio` = `off: soft (...)`
+
+Host tests (`tests/qmi_host.cpp`: `testCalibration`, `testCalDbRegion`, `testSoftOff`) cover:
+
+- the calibration sequence against the firmware model: modes 7 then 4, no configuration first, `cal_done` 0 then 1
+- the early done indication, the refusal, the three timeouts, a stop, and a stray 0x003e without the switch
+- the region's carve, address, contents kept or zeroed, and later allocations never reaching it
+- the mode OFF answered, refused and unanswered, and the soft-off decision table
+
+Tablet status: not yet booted.
+
 ## Historical Wi-Fi bring-up
 
 The boot ladder, interface designs, and register and firmware notes below describe the configurations and gates used in
@@ -315,10 +517,13 @@ PianoNullEthernet, after checking that the TimeSync clock ID stays stable. The M
 |---|---|---|
 | `piano-wifi=N` | 0 (probe() declines, nothing mapped) | 1: the read-only survey (loads only); 2: + the power sequence; 3: + the link, BAR0 and the SMMU stream; 4: + the firmware over MHI; 5: + the IPC router channels, QRTR and the firmware's QMI service; 6: + the copy engine, the host transport, the firmware's message interface and a passive scan (and `piano-wifi-mode` defaults to 1, since level 6 needs the firmware's radio running); 7: + the join on level 6's virtual device (§13.3); 8: + the data path and the 802.1X port (§13.6, §13.7); above 8: runs level 8 |
 | `piano-wifi-gen=N` | 2 | the root port's target link speed (1–3). Gen3 needs cx/mx at NOM, which nothing here votes |
+| `piano-wifi-after-adsp=0` | 1 | By default, level 4 waits for PianoPower's ADSP step 18 and a 200 ms grace. The gate opens with a warning if the wait reaches 20 s. Level 2 rails and the level 3 PCIe link come up before the wait. Set 0 for parallel bring-up. |
 | `piano-wifi-physeq=0` | 1 | apply only the PHY sequence's frame writes (power-down, reset release, start), not the 128-write table: tells "the table is wrong for piano" from "the PHY does not come up at all" |
 | `piano-wifi-rcg=0` | 1 | leave the aux / rchng RCG sources as the boot stages left them |
 | `piano-wifi-blind=1` | 0 | vote a rail whose PMIC state could not be read (by default level 2 refuses: a voltage sent blind could be below what another consumer holds) |
 | `piano-wifi-release=1` | 0 | on a failure, withdraw the enable of the rails this driver enabled itself (and nothing else); by default the votes stay, since a disable could cut a rail Bluetooth needs |
+| `piano-wifi-sleep-release=1` | 0 | With the level 8 restart ladder and `piano-wifi-sleepoff=2`, Wi-Fi may withdraw helper-added WCN enables during system sleep when it is the last owner and verifies WLAN_EN low, PERST# asserted and BT_EN sampled low under the PMU lock. Bluetooth's teardown leaves BT_EN driving low with its input buffer enabled for that sample. An active Bluetooth owner or unavailable BT_EN sample keeps the rails on. |
+| `piano-wcn-sleep-release=1` | 0 | Enables the checked system-sleep release in either callback order with the same Wi-Fi prerequisites. When Wi-Fi parks first, it records the park under the PMU lock. With `piano-bt-release=1`, Bluetooth can finish the release during system sleep after rechecking all three pins. A WLAN restart clears the park before raising either pin. A radio with an unconfirmed teardown retains its owner. Both sleep-release paths are host-tested and await attended qualification. |
 | `piano-wifi-stop=N` | 0 | return after step N (201–205 level 2, 301–311 level 3), so a boot can stop just before the step being studied |
 | `piano-wifi-dma=M` | 24 (64 at level 5) | the DMA window in MiB (12–96, rounded down to whole 2 MiB blocks). Level 5 also carries the firmware's regions, the two microcodes and the router's buffers in it |
 | `piano-wifi-fwtimeout=MS` | 20000 | the deadline of each MHI phase |
@@ -358,11 +563,15 @@ PianoNullEthernet, after checking that the TimeSync clock ID stays stable. The M
 | `piano-wifi-restarts=N` | 6 | at most N restarts in a row without the port opening in between; then the radio stays down until the next wake |
 | `piano-wifi-fastrestart=0` | 1 | every restart scans as the boot does (level 6's two passive scans, about 5 s). By default a restart at a wake or after the firmware died skips them and joins the network of the last open port directly (its access point and channel, the join's own copy; its name is never logged); a fast join that does not open the port ends the pass, and the next restart scans. 10 s after a fast join's port opens, one passive background scan of every channel runs beside the association and its list is published (`piano-wifi-scan`, the Wi-Fi menu's and every registry reader's source), so a fast pass never leaves the boot's list in place |
 | `piano-wifi-haltwatch=1` | 0 (since 10p; 1 in 10n-10p) | a probe of the shutdown: from this driver's shutdown notice a helper thread names at +8 s and +20 s the services whose shutdown is not acknowledged (the power manager's `PMShutdown` property) and the power-plane services with a power change in progress (`MachineState`). Boot 10o answered it (0 and 0 of 15): it is off by default, so that a default boot does not walk the registry during its halt; a later shutdown notice arms it again once a watch has ended |
-| `piano-wifi-ps=1`, `piano-wifi-psidle=MS` | 0, 200 | the station's power save once the port is open: the firmware dozes between beacons after MS without traffic (`WMI_STA_POWERSAVE_MODE` on after the inactivity time `WMI_STA_PS_PARAM_INACTIVITY_TIME`, the way the chip's own host turns it on). At run time: `sudo sysctl machdep.piano_wifi_ps=1` (or `=0`); every change is logged (`level 8: power save on (...)`), and level 7 turns it off at each join, so a new association starts from off and is told again |
+| `piano-wifi-ps=1`, `piano-wifi-psidle=MS` | 0, beacon interval | the station's power save once the port is open. Before enabling it, the driver sends the beacon interval, WMM power-save defaults, DTIM period and STICK policy, then the inactivity time. A positive `piano-wifi-psidle` up to 10000 overrides the inactivity time in ms. At run time use `sudo sysctl -w machdep.piano_wifi_ps=1` or `=0`. Each association starts off and replays the enable sequence if requested |
 | `piano-wifi-aspm=1` | 0 | ASPM L1 on PCIe0 once level 8 runs (`package/PianoWifi/WifiAspm.h`, host test `tests/aspm_host.cpp`): level 3 leaves both ends at ASPM control 0, so the link never leaves L0. Enabled on the root port first, then the endpoint (disabled the other way round), only when both link capabilities offer L1; L0s and the L1 substates stay off. Each write is read back and the endpoint's identity read again; an endpoint that stops answering gets L1 undone on both ends and the switch blocked for the boot. At run time: `sudo sysctl machdep.piano_wifi_aspm=1` (or `=0`), logged as `level 8: ASPM L1 asked: on (...)`; `sysctl machdep.piano_wifi_aspm_state` gives both ends' capability and control and how often the root port's LTSSM (PORT_DEBUG0, no link traffic) was seen in L1 (0x14) or L0 (0x11) since. Never ran on the tablet |
 | `piano-wifi-l8stats=0` | 1 | no firmware device counters with the status lines. By default each status asks for them (`WMI_REQUEST_STATS` of the device's kind; printed with the next status: SNR of the beacons and the data, frames out with their retries, failures and frames not acknowledged, RTS, frames in with errors and discards, the last transmit rate and beacon RSSI as the firmware gives them, and the record's measured size), and the rates in and out over the interval come from this host's own counts |
 | `piano-wifi-bgscan=S` | 120 with `piano-wifi-apple80211=1`, else 0 | a background scan every S s (at least 30) while associated, its list published for the Wi-Fi menu's snapshot; 0: only a fast pass's one. A list is published only from a scan that ran to its end, and on a fast pass only when it grew past the seeded entry: a refusal, a timeout or a stop keeps the list published before (`... not published: the list published before stays`) |
-| `piano-wifi-phy=N` | 0 | the most wanted PHY of a join (`package/PianoWifi/WifiHtVht.h`, host-tested in `phy_host`): 0 legacy (every level up to 10q: TCP about 24 Mbit/s, the 54 Mbit/s rate's ceiling), 1 HT, 2 HT and VHT. HT needs the network's HT capability and operation elements and WMM (QoS); VHT 5 GHz and its VHT elements; 40 MHz the HT operation's secondary channel, 80 MHz the VHT operation's width 1 and centre segment. The association request then carries this station's HT (LDPC, both short guard intervals, 20/40 MHz, SM power save off, MCS 0-15) and VHT (MCS 0-9 on two streams, 80 MHz short guard interval) capability elements and WMM's information element; the peer's association its flags, HT capabilities and rates, VHT capabilities and maps; the started channel its mode, centre and allowances. Each join logs `level 7: the PHY: ...`. At run time `sudo sysctl machdep.piano_wifi_phy=N`: the station leaves (our deauthentication) and joins again with it. Boot 10r: HT and VHT associate, but without the block-ack agreements (`piano-wifi-rxba`, 10s) TCP in fell to 4.3 Mbit/s; keep 0 until 10s shows the agreements' rate. Not yet: HE |
+| `piano-wifi-sbs=N` | absent | 0: send `WMI_PDEV_SET_MAC_CONFIG` with the firmware defaults minus asynchronous SBS (bit 26) right after the hardware mode; 1: the same with the defaults unchanged; absent: nothing sent. See "MAC configuration" at the top of this page; `machdep.piano_wifi_macmode` shows the state |
+| `piano-wifi-cal=1`, `piano-wifi-caltimeout=MS` | 0, 30000 | the cold-boot calibration on the boot's first pass (WLFW mode 7, `CAL_DONE_IND` 0x003e within MS, mode OFF, a restart with `cal_done 1`); needs `piano-wifi-mode`. See "Cold-boot calibration" at the top of this page |
+| `piano-wifi-softoff=N` | 0 | the user's radio off keeps WLAN_EN high: 1 with WLFW mode OFF, 2 with the firmware left in mission mode; 0 the hard off (WLAN_EN low). Sleep and shutdown stay hard. See the same section |
+| `piano-wifi-phy=N` | 0 | the most wanted PHY of a join (`package/PianoWifi/WifiHtVht.h`, host-tested in `phy_host`): 0 legacy (every level up to 10q: TCP about 24 Mbit/s, the 54 Mbit/s rate's ceiling), 1 HT, 2 HT and VHT. HT needs the network's HT capability and operation elements and WMM (QoS); VHT 5 GHz and its VHT elements; 40 MHz the HT operation's secondary channel, 80 MHz the VHT operation's width 1 and centre segment. The association request then carries this station's HT (LDPC, both short guard intervals, 20/40 MHz, SM power save off, MCS 0-15) and VHT (MCS 0-9 on two streams, 80 MHz short guard interval) capability elements and WMM's information element; the peer's association its flags, HT capabilities and rates, VHT capabilities and maps; the started channel its mode, centre and allowances. Each join logs `level 7: the PHY: ...`. At run time `sudo sysctl machdep.piano_wifi_phy=N`: the station leaves (our deauthentication) and joins again with it. Boot 10r: HT and VHT associate, but without the block-ack agreements (`piano-wifi-rxba`, 10s) TCP in fell to 4.3 Mbit/s; keep 0 until 10s shows the agreements' rate. HE is `piano-wifi-he`'s own lane, below |
+| `piano-wifi-he=1` | 0 | wifi6-he (20261202), the strictly opt-in HE (802.11ax) lane (`package/PianoWifi/WifiHtVht.h` `kPhyHe`, host-tested in `he_host`): **0 (default) keeps every command, management frame and Apple80211 answer of a join byte-identical to the image before it** — the chip's own HE words are parsed from every boot's service-ready-ext event but never acted on, the channel list keeps no allow_he, the association request carries no HE element, the peer association's HE words and HE rate sets stay empty. With 1 (and the network's beacon advertising element 255's extension identifiers 35 HE Capabilities and 36 HE Operation, and the chip's own HE words present): the join upgrades the VHT lane to HE — the association request gains the width-masked HE Capabilities element (80+80 never advertised, TWT ask, this radio's sound dimensions, the chip's words otherwise as the frame of the ext event carried them), the started channel and every channel-list word gain allow_he (bit 17), the peer association fills its HE capability words (the network's as read from the air), its PPE thresholds and the HE rate sets (the 80 MHz pair, a 160 pair behind it when both speak it), and the mode rides 16-23 (HE20/40/80/160 on 5 GHz, HE20/40 on 2.4 GHz). HE160 takes the `piano-wifi-160mhz` regulatory lane (`vht160Allowed`); 6 GHz stays out (the CN rule). The MCS maps are the intersection of the network's and this station's on the standard's two-bit codes. At run time `sudo sysctl machdep.piano_wifi_he=N` (the station joins again with it). While an HE association is up, Apple80211 GET 570 (HE_CAPABILITY) answers the chip's capability; without the lane it keeps the old zero answer |
 | `piano-wifi-rxba=N` | 1 | boot 10s (`package/PianoWifi/WifiBa.h`, host-tested in `ba_host`): what the access point's ADDBA requests get (it asks on an HT or VHT association, never on a legacy one): 0 not answered (10r), 1 accepted without A-MSDUs, 2 declined (status 37), 3 accepted with A-MSDUs as asked. Accepted: a fresh queue descriptor of the pool with the window (the asked one, at most 64) and the request's starting sequence, the firmware's reorder-queue command with the window, then our ADDBA response (`level 8: block-ack agreement on TID t: window ...`, its completion `our ADDBA response N (TID t): acknowledged`). A DELBA of the access point's sets the TID back to a window of one. The counters' third line: `block-ack agreements (piano-wifi-rxba=N): this association ...`. At run time `sudo sysctl machdep.piano_wifi_rxba=N` (the station joins again) |
 | `piano-wifi-reopool=0` | 1 | every join's 17 reorder queues alternate between two blocks of the window as up to 10r, rather than fresh memory of a 2 MiB pool that hands each address out once until the chip is powered down (and then starts again, `the reorder queues' pool started again`). Boot 10r's joins 4-7 reused the queue memory of an earlier QoS peer and never received the handshake's message 1 (reason 15 every 3.2 s; inferred: the reorder unit's cached descriptors, which only a reorder command flushes, and this driver runs no reorder command ring) |
 | `piano-wifi-txerr=0` | 1 | PianoWifiEthernet: an output refused returns `kIOReturnOutputDropped` as up to 10r rather than its errno. With no output queue the family's `if_output` hands `outputPacket`'s value to the stack as an errno, and `kIOReturnOutputDropped` is 2 (ENOENT): TCP gave it to the writer, and every upload ended when PianoWifi's transmit queue first filled (10q, 10r: `nc` ended after 0.1-0.6 s; 3627 refused). ENOBUFS is a full queue to TCP (it backs off and goes on). The transmit queue is 128 frames since 10s (32) |
@@ -1473,6 +1682,25 @@ write under the ladder's registers.
 **Every 10p check that ran passed on November 14** (en0 Wi-Fi's by default,
 the fast restarts, the review fixes); merged into main as `28d4591`.
 
+#### Station power-save WMI sequence
+
+The comparison uses the ath12k Wi-Fi 7 reference tree and a station with a known beacon. PianoWifi waits for port authorization to enable power save, including when the boot argument requests it. This defers the timing and WMM commands to the enable sequence, which also handles live enable. Linux issues the DTIM period during its beacon-information callback before the association callback sets STICK for the known-beacon case (`mac.c:4860–4866,4990–4992`).
+
+| ath12k file:line | ours file:line | same/different/missing |
+|---|---|---|
+| `mac.c:10577` | `WifiSta.h:608` | same — RX wake policy WAKE (0) |
+| `mac.c:10587` | `WifiSta.h:609` | same — TX wake threshold ALWAYS (1) |
+| `mac.c:10597` | `WifiSta.h:610` | same — PS-Poll count NO_MAX (0) |
+| `mac.c:10607` | `WifiSta.h:611` | same — initial station PS mode OFF (0) |
+| `mac.c:4796–4802`, `wmi.h:1095` | `WifiSta.h:364` | different — vdev beacon interval (0x03) before PS enable instead of the BSS timing callback |
+| `mac.c:11406–11407`, `wmi.c:1177–1179` | `WifiSta.h:851–852`, `WifiAssoc.h:425–426`, `WifiWmi.h:896` | same — beacon interval and DTIM in VDEV_START. PianoWifi gets them from the scan and defaults to 100 TU / DTIM 1 when absent |
+| `mac.c:2037,15039`, `wmi.c:2298`, mac80211 `main.c:1550` | `WifiDot11.h:166`, `WifiAssoc.h:718`, `WifiHw.h:1018` | same — listen interval defaults to 5 in both the association request and WMI peer association |
+| `mac.c:8300–8315`, `mac.c:8366` | `WifiSta.h:365–366` | different — U-APSD mask 0 followed by RX wake policy WAKE once per enable. ath12k runs this per access category and can negotiate other masks |
+| `mac.c:4860–4866`, `wmi.h:1105` | `WifiSta.h:367` | different — vdev DTIM period (0x0d) before PS enable instead of the beacon-information callback |
+| `mac.c:4024`, `mac.c:4063–4068`, `mac.c:4990–4992`, `wmi.h:1163`, `wmi.h:2337` | `WifiSta.h:368` | different — DTIM policy (0x47) STICK (3) before PS enable. ath12k sends it immediately after VDEV_UP and peer setup |
+| `mac.c:4539–4558`, `mac.c:5119–5122`, `wmi.h:4840` | `WifiSta.h:369–371` | same — inactivity time (3) from an override or the beacon interval converted from TU to ms |
+| `mac.c:4565–4571`, `wmi.h:3729–3730` | `WifiSta.h:372` | same — enable after inactivity is set, disable by sending OFF alone |
+
 **Boot 10q: daily use on battery** (built 2026-11-14 from branch commit `a003ea4` (main `28d4591` merged), the 0067 kernel, collection
 `fdb88631...`, the v5 recipe, 237281280 bytes, `verify-ram-images.py` PASS: `out/ram-k273-wifi-10q` sha256 `5bcca0163e105d11b7f1e3fb14af33332385a279564fbe4ae109b5d7cc62ef3b`). Arguments: the v5 line's
 (`piano-wifi-l8status=5000` for a probe), `piano-sleep=1 piano-sleep-test=960 piano-sleep-max=60 piano-wifi-bgscan=900`, `piano-reset-after=1500`;
@@ -1596,9 +1824,9 @@ network (§5.2 C).
    holds GPLL0 votes there, PianoTouch the QUP branches), the SPMI observer channel per APID (PianoWifi's APIDs are none of
    PianoInput's/PianoPower's/PianoDwc3's). The PMU is **shared with Bluetooth** through
    `package/include/PianoWcnRails.h` (`drivers/bluetooth.md` §7): its two words are PianoA830's, the PMU lock orders the two
-   radios' power changes, level 1's PMIC survey and level 2's rails run under it, and every path where this driver gives the
-   chip up (a level 2 to 6 failure, or the suspend hook) gives its owner bit back — with the enables withdrawn only at
-   `piano-wifi-release=1` and only when no owner is left. Every vote of ours still only ever adds.
+   radios' power changes, and level 2's rails run under it. `piano-wifi-release=1` allows Wi-Fi to withdraw the helper's enables
+   when it is the last owner and WLAN_EN, PERST# and BT_EN all read low. `piano-wifi-sleep-release=1` enables the same withdrawal
+   during a verified system-sleep park.
 8. Licensing of Ath12kWifi (GPL code compiled into an XNU kext, no LICENSE in its repository): an owner decision before levels 7 and 8
    use it; it would stay an external build input, never in this repository (§11).
 9. Heat and power: Wi-Fi at full power with no thermal driver; sessions stay attended.
@@ -2148,9 +2376,10 @@ The current state:
 2. **Built**: `tooling/native/piano-wifi` on the tablet — `piano-wifi` prints the table with every address masked to its first
    three bytes, `--full` prints them whole, `status` prints what the ladder reached and whether `en2` is there, `--raw` the
    property as `ioreg` gives it. It reads the registry and nothing else.
-3. The interface's address: reading this unit's own address from `persist` through the same read-only path levels 4 and 5
-   use for `modem_a` is **still design**. The station instead uses its own locally administered address `02:50:49:41:4e:04`
-   since the 10h fix (10i and the installed v4/v5 confirm it); `piano-wifi-en0=1` uses `...:4e:01`. A profile `mac=` or the
+3. The interface's address: since 2026-12-05 the unit's own ("The station's address is the unit's" at the top): the device
+   tree's `/chosen mac-address-wifi0`, else made from the hardware serial. Until then the station used the shared constants
+   `02:50:49:41:4e:04` (10h to 10i) and, with `piano-wifi-en0=1`, `...:4e:01` — on every unit, which made two tablets one
+   station to an access point. Reading `persist` in the kernel is not needed: the per-unit ADT build carries the address. A profile `mac=` or the
    firmware's ready event can supply the virtual device's address. Neither is ever logged whole or committed (section 11).
 4. **Built and tablet-tested — the association path.** The kext reads the root-only profile itself, chooses the access point and
    drives the join (§13.3). `piano-wifi-supplicant` reads the same profile and runs the WPA2 four-way handshake in user space;
@@ -2473,6 +2702,34 @@ profile), AA, SPA, ANonce and its SNonce; send `EAPOL_TX` message 2 (replay coun
 pairwise (the TK) and `KEY` group (the GTK, its index and the RSC); wait for both `RESULT`s with status 0; send `AUTHORIZE`.
 Group rekeys later come as `EAPOL_RX` group message 1; answer with group message 2 and a `KEY` group. Every request carries G;
 a request of another generation is refused with `ESTALE` (a late client never installs a key into the next association).
+
+**The WPA3-SAE exchange (AKM 8) as the client runs it (built 2026-12-02, host-tested; the kext's relay wired 2026-12-03):**
+the `LINK` message's `akm` 8 switches the four-way to the SHA-256 suite — the PTK is KDF-384 (the
+SHA-256 PRF, the same label and the same 48-byte KCK/KEK/TK layout), the MIC is AES-CMAC-128, and the
+key descriptor version is 0 (AKM-defined) — and message 3's key data may carry the IGTK KDE (`00-0F-AC` type 9: key id,
+IPN, the 16-byte BIP-CMAC-128 key), handed over as a third `KEY` (cipher 7, the IPN as the RSC). The SAE exchange itself
+(Dragonfly over NIST P-256 with hunting and pecking or Hash-to-Element, commit build and peer-commit validation with reflection refusal, K/KCK/PMK/PMKID per IEEE 802.11-2020 §12.4 with
+RFC 7664's formulas, constant-time confirm check) lives in the supplicant
+(`tooling/native/piano-wifi-supplicant/SaeP256.h` is the self-contained constant-time curve, `SaeCrypto.h` the protocol);
+its commit and confirm travel over SAE auth frames on the kext's relay (opt-in `piano-wifi-sae=1`): the exchange's LINK
+arms the generation before any association frame, the client's commit goes out as `AUTH_TX` (the 98-byte payload — the
+2-byte little-endian group id 19, the scalar, the element), the access point's commit comes back as `AUTH_RX` and is
+checked (the group, the curve, the reflection rule) before the keys derive, the client's confirm answers as `AUTH_TX`
+with the exchange's PMKID riding it (which the kext puts into the association request's RSN element, and the same
+association's later LINK reports so the four-way's message 2 carries exactly those bytes). An AP whose RSNXE advertises H2E selects H2E for group 19. The commit uses status 126, and the station sends its RSNXE in the association request and EAPOL message 2. Message 3 must repeat the AP's RSNXE from the scan. The station waits for the
+supplicant's local `AUTH_TX` verdict before it requests association. The kernel counts successful verifications and
+confirm MIC mismatches in `machdep.piano_wifi_sae_state`. The association's later deauthentications and disassociations are held to the PMF receive rule (`WifiBip.h`: an
+unprotected unicast end frame refused, a group-addressed one only through its MMIE's BIP-CMAC-128 MIC with the IGTK and a
+forward-moving IPN). An SAE profile takes an 8–64 byte password and keeps its bytes intact. A 64-digit hex PMK belongs
+in a WPA2-PSK profile, including on a WPA2/WPA3 transition network.
+
+With the same switch enabled, a WPA2-PSK profile can use PSK-SHA256 (AKM 6, descriptor 3) on a CCMP AP that offers
+BIP-CMAC-128 PMF and requires that fallback. Its PMK comes from the WPA2 credential. An otherwise usable AKM 2 profile
+keeps its normal negotiation.
+
+A wrong MIC on message 3
+after three tries, or no message 1 within 10 s, ends the association (LEAVE).
+H2E (hash-to-element) and anti-clogging tokens are not implemented.
 
 **What never crosses either interface:** the network's name, the passphrase and the PMK (the client has them); the log
 carries none of the addresses, frames or keys either.

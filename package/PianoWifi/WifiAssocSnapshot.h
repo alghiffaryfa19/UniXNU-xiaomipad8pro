@@ -47,6 +47,13 @@ struct piano_wifi_assoc_snapshot {
 // the larger snapshot into an older front end's buffer.
 int piano_wifi_assoc_snapshot_v4(struct piano_wifi_assoc_snapshot *out);
 
+// wifi6-he (opt-in piano-wifi-he): the radio's own HE capability as eight words — the MAC capability word and its extension,
+// the three PHY capability words, then the MCS supports of the 2.4 and 5 GHz bands (the service-ready-ext event's MAC/PHY
+// capabilities entry, WifiWmi.h WmiHeCaps). Returns 1 and fills `out` (9 words: version 1 first is the caller's), 0 when the
+// radio has no HE capability words (the argument off means the front end answers GET 570 exactly as before wifi6-he).
+#define PIANO_WIFI_ASSOC_HE_CAP_WORDS 8u
+int piano_wifi_assoc_he_capability_v1(uint32_t *out);   // out has room for PIANO_WIFI_ASSOC_HE_CAP_WORDS
+
 // How many times the published snapshot has changed (a publish whose record differs from the stored one; the radio kext's
 // publish runs on its ladder's thread). A waiter takes the serial, sleeps on piano_wifi_assoc_snapshot_wait, and knows a
 // change happened without polling the record.

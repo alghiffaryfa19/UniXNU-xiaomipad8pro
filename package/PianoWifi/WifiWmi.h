@@ -24,6 +24,8 @@
 //                                               its channel and its signal strength), then completed
 //   607 the teardown                         -> the scan stopped if it still runs, the vdev deleted
 #pragma once
+#include "PianoWifiNet.h"
+#include "WifiScanAge.h"
 #include <stdint.h>
 #include "WifiHw.h"
 
@@ -165,6 +167,166 @@ inline bool wmiParseServiceReady(WmiServiceReady &out, const uint8_t *payload, u
   if (bitmap && bitmapSize >= 16) {
     for (unsigned i = 0; i < 4; ++i) out.serviceBitmap[i] = wmiGet(bitmap, i);
     out.bitmapSeen = true;
+  }
+  return true;
+}
+
+// ------------------------------------------------------------------- the firmware's MAC configuration (piano-wifi-sbs)
+// The service-ready-ext event's own structure (tag 0x1ac) begins with the firmware's two default words: the concurrent-scan
+// configuration bits, then the firmware-mode configuration bits. That is where the Linux driver of this chip takes them from
+// (ath12k wmi.h struct wmi_service_ready_ext_event, its first two fields; read in wmi.c ath12k_pull_svc_ready_ext and kept by
+// ath12k_wmi_svc_rdy_ext_parse for its MAC-configuration command).
+struct WmiMacConfigDefaults {
+  bool seen = false;
+  uint32_t concScan = 0, fwMode = 0;
+};
+
+inline bool wmiParseMacConfigDefaults(WmiMacConfigDefaults &out, const uint8_t *payload, uint32_t length)
+{
+  uint32_t size = 0;
+  const uint8_t *ev = wmiFind(payload, length, kWmiTagServiceReadyExtEvent, &size);
+  if (!ev || size < 2 * 4) return false;
+  out.seen = true;
+  out.concScan = wmiGet(ev, 0);
+  out.fwMode = wmiGet(ev, 1);
+  return true;
+}
+
+// The firmware-mode bits piano-wifi-sbs asks for: 0 the defaults without asynchronous SBS, 1 the defaults as they are.
+inline uint32_t wmiMacConfigFwMode(const WmiMacConfigDefaults &defaults, int32_t sbsArg)
+{
+  return sbsArg == kSbsArgOff ? (defaults.fwMode & ~kWmiFwModeCfgAsyncSbs) : defaults.fwMode;
+}
+
+// WMI_PDEV_SET_MAC_CONFIG: one structure of three words (the radio, the concurrent-scan bits, the firmware-mode bits) and no
+// TLV behind it; the radio is the whole chip's (the layout of ath12k wmi.h struct ath12k_wmi_pdev_set_mac_config_cmd).
+inline uint32_t wmiBuildPdevSetMacConfig(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t pdevId, uint32_t concScan,
+                                         uint32_t fwMode)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdPdevSetMacConfig);
+  uint8_t *cmd = wmiStruct(w, kWmiTagPdevSetMacConfigCmd, kWmiMacConfigWords);
+  if (cmd) {
+    wmiPut(cmd, 0, pdevId);
+    wmiPut(cmd, 1, concScan);
+    wmiPut(cmd, 2, fwMode);
+  }
+  return wmiEnd(w);
+}
+
+// wifi6-he (opt-in piano-wifi-he): the chip's own HE capability, read from every boot's service-ready-ext event — its own
+// structure's HE words (12 the capability, 18 the extension, the ten-word PPE block between them; WifiHw.h) — and from the
+// event's MAC/PHY capabilities array (tag 0x210), whose per-band HE words the join needs (the 5 GHz ones for a 5 GHz network,
+// the 2.4 GHz ones for a 2.4 GHz one). Everything is read only when the structure is long enough: what is missing stays zero
+// and `seen` false, which is how the HE lane stays off a firmware that sends neither.
+struct WmiHePpe {
+  uint32_t numssM1 = 0, ruMask = 0, word[8] = {};
+};
+
+struct WmiHeCaps {
+  bool seen = false;                // the MAC/PHY capabilities entry with its HE fields arrived
+  uint32_t eventCap = 0, eventCapExt = 0;   // the ext event's own two words, read for the log and the 2 GHz fallback
+  uint32_t cap2g = 0, cap5g = 0;            // he_cap_info_2g/5g: the two MAC-capability words (48 bits) in one word each
+  uint32_t cap2gExt = 0, cap5gExt = 0;      // he_cap_info_2g_ext/5g_ext (the upper MAC capabilities)
+  uint32_t capInternal = 0;                 // he_cap_info_internal
+  uint32_t suppMcs2g = 0, suppMcs5g = 0;    // he_supp_mcs_2g/5g
+  uint32_t phy2g[3] = {}, phy5g[3] = {};    // he_cap_phy_info_2g/5g: the 11 PHY-capability bytes in three words
+  WmiHePpe ppet2g, ppet5g;
+};
+
+inline bool wmiParseHeCaps(WmiHeCaps &out, const uint8_t *payload, uint32_t length)
+{
+  uint32_t size = 0;
+  const uint8_t *ev = wmiFind(payload, length, kWmiTagServiceReadyExtEvent, &size);
+  if (ev && size >= (kWmiSvcRdyExtHeCapExtAt + 1) * 4) {
+    out.eventCap = wmiGet(ev, kWmiSvcRdyExtHeCapAt);
+    out.eventCapExt = wmiGet(ev, kWmiSvcRdyExtHeCapExtAt);
+  }
+  // The MAC/PHY capabilities. On this firmware the 0x210 entries ride inside an array-of-structures TLV (the reference's
+  // WMI_SERVICE_READY_EXT_EVENT carries them nested, one entry per MAC), not at the payload's top level — so after the
+  // top-level look (this repository's model form) the array containers are walked: each entry its own TLV header inside
+  // the container's value, the walk strict about the lengths. Of several entries the one whose HE words are not silent
+  // stands for the chip (a band-less MAC's entry is all zeros); entries are read whole or not at all.
+  const uint8_t *caps = wmiFind(payload, length, kWmiTagMacPhyCapabilities, &size);
+  if (!caps || size < kWmiMacPhyCapsWords * 4) {
+    const uint8_t *at = payload;
+    uint32_t left = length;
+    WmiTlvRef container;
+    while (!caps && wmiNext(at, left, container)) {
+      if (container.tag != kWmiTagArrayStruct) continue;
+      const uint8_t *in = container.value;
+      uint32_t inLeft = container.length;
+      WmiTlvRef entry;
+      while (wmiNext(in, inLeft, entry)) {
+        if (entry.tag != kWmiTagMacPhyCapabilities || entry.length < kWmiMacPhyCapsWords * 4) continue;
+        if (!caps) caps = entry.value;   // the first whole entry: the fallback
+        if (wmiGet(entry.value, kWmiMacPhyHeCap2gAt) || wmiGet(entry.value, kWmiMacPhyHeCap5gAt)) {
+          caps = entry.value;            // the first entry that actually speaks HE: the chip's
+          break;
+        }
+      }
+    }
+    if (caps) size = kWmiMacPhyCapsWords * 4;   // every accepted entry was length-checked above
+  }
+  if (!caps || size < kWmiMacPhyCapsWords * 4) return false;
+  out.seen = true;
+  out.cap2g = wmiGet(caps, kWmiMacPhyHeCap2gAt);
+  out.suppMcs2g = wmiGet(caps, kWmiMacPhyHeMcs2gAt);
+  out.cap5g = wmiGet(caps, kWmiMacPhyHeCap5gAt);
+  out.suppMcs5g = wmiGet(caps, kWmiMacPhyHeMcs5gAt);
+  for (unsigned i = 0; i < 3; ++i) {
+    out.phy2g[i] = wmiGet(caps, kWmiMacPhyHeCapPhy2gAt + i);
+    out.phy5g[i] = wmiGet(caps, kWmiMacPhyHeCapPhy5gAt + i);
+  }
+  auto ppe = [&](WmiHePpe &p, uint32_t at) {
+    p.numssM1 = wmiGet(caps, at);
+    p.ruMask = wmiGet(caps, at + 1);
+    for (unsigned i = 0; i < 8; ++i) p.word[i] = wmiGet(caps, at + 2 + i);
+  };
+  ppe(out.ppet2g, kWmiMacPhyHePpet2gAt);
+  ppe(out.ppet5g, kWmiMacPhyHePpet5gAt);
+  out.cap2gExt = wmiGet(caps, kWmiMacPhyHeCap2gExtAt);
+  out.cap5gExt = wmiGet(caps, kWmiMacPhyHeCap5gExtAt);
+  out.capInternal = wmiGet(caps, kWmiMacPhyHeCapInternalAt);
+  return true;
+}
+
+// The firmware's answers about its MACs. Linux parses none of them; the layouts are the vendor WMI interface's (the hardware
+// mode's response: status, configured mode index, vdev-to-MAC entries; the transition: old mode, new mode, vdev-to-MAC entries;
+// the MAC configuration's response: status), each followed by an array of {vdev, pdev/MAC} entries. Every field is read only
+// when the structure is long enough, and the log carries the raw words, so a layout that is not this firmware's shows.
+struct WmiMacEvent {
+  bool seen = false;
+  uint32_t words = 0;               // how many words the fixed structure carried
+  uint32_t w0 = 0, w1 = 0, w2 = 0;  // its first three
+  uint32_t entries = 0;             // vdev-to-MAC entries found behind it
+  uint32_t vdevId = 0, macId = 0;   // the first of them
+};
+
+inline bool wmiParseMacEvent(WmiMacEvent &out, const uint8_t *payload, uint32_t length, uint32_t tag)
+{
+  uint32_t size = 0;
+  const uint8_t *ev = wmiFind(payload, length, tag, &size);
+  if (!ev || size < 4) return false;
+  out = WmiMacEvent{};
+  out.seen = true;
+  out.words = size / 4;
+  out.w0 = wmiGet(ev, 0);
+  if (out.words >= 2) out.w1 = wmiGet(ev, 1);
+  if (out.words >= 3) out.w2 = wmiGet(ev, 2);
+  uint32_t arraySize = 0;
+  const uint8_t *array = wmiFind(payload, length, kWmiTagArrayStruct, &arraySize);
+  if (array) {
+    const uint8_t *at = array;
+    uint32_t left = arraySize;
+    WmiTlvRef entry;
+    while (wmiNext(at, left, entry)) {
+      if (entry.tag != kWmiTagPdevSetHwModeRespVdevMacEntry || entry.length < 8) continue;
+      if (!out.entries) {
+        out.vdevId = wmiGet(entry.value, 0);
+        out.macId = wmiGet(entry.value, 1);
+      }
+      ++out.entries;
+    }
   }
   return true;
 }
@@ -316,6 +478,7 @@ struct WmiScanRequest {
   uint32_t channelCount = 0;
   bool passive = true;
   uint32_t dwellActiveMs = kWmiScanDwellActiveMs, dwellPassiveMs = kWmiScanDwellPassiveMs;
+  uint32_t minRestMs = kWmiScanMinRestMs;
   uint32_t maxScanTimeMs = kWmiScanMaxTimeMs;
   // An active scan's directed probe (level 7, a network that does not say its name): the name the probe requests carry, and
   // the elements the firmware appends to them (the rates: a probe request must carry them). Empty: a wildcard probe, or none
@@ -335,12 +498,54 @@ inline void wmiScanChannels(WmiScanRequest &request, bool with5GHz)
   for (uint32_t f : kScanChannels5) request.channels[request.channelCount++] = f;
 }
 
+// Reuse the radio's full scan plan for a periodic or requested refresh.
+inline void wmiPrepareRefreshScan(WmiScanRequest &request, uint32_t id, uint32_t vdev, uint32_t limit, bool regulatory,
+                                  bool associated)
+{
+  request.scanId = id;
+  request.vdevId = vdev;
+  request.passive = true;
+  request.ssidLength = 0;
+  request.extraIe = nullptr;
+  request.extraIeLength = 0;
+  if (associated) {
+    request.dwellPassiveMs = 110; // enough for a common 100 TU beacon interval
+    request.minRestMs = 200;     // give traffic multiple beacon intervals on the home channel
+  }
+  if (request.maxScanTimeMs > limit) request.maxScanTimeMs = limit;
+  if (!request.channelCount && !regulatory) wmiScanChannels(request, true);
+}
+
+// Firmware can revisit a channel between home-channel rests. Count each
+// frequency once so a silent but fully swept band can still age the list.
+struct WmiScanCoverage {
+  uint32_t missing = 0;
+  bool visited[kAssocChannelCount] = {};
+
+  void begin(const WmiScanRequest &request) {
+    missing = request.channelCount;
+    for (uint32_t i = 0; i < request.channelCount; ++i) visited[i] = false;
+  }
+  void visit(const WmiScanRequest &request, uint32_t freq) {
+    for (uint32_t i = 0; i < request.channelCount; ++i) {
+      if (request.channels[i] != freq) continue;
+      if (!visited[i]) {
+        visited[i] = true;
+        --missing;
+      }
+      return;
+    }
+  }
+};
+
 // The start-scan command: the fixed structure (34 words, of which this level sets the identifiers, the dwell times and the
 // flags), then the channel list as an array of 32-bit frequencies, then two empty arrays (no identifier to look for, no address
 // to look for) and one empty array of extra elements — all four are written even when empty, as the firmware reads them by
 // position.
-inline uint32_t wmiBuildStartScan(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const WmiScanRequest &request)
+inline uint32_t wmiBuildStartScan(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const WmiScanRequest &request,
+                                 uint32_t singleChannel = 0)
 {
+  const uint32_t channelCount = singleChannel ? 1 : request.channelCount;
   wmiBegin(w, buffer, capacity, kWmiCmdStartScan);
   uint8_t *cmd = wmiStruct(w, kWmiTagStartScanCmd, kWmiStartScanWords);
   if (cmd) {
@@ -352,12 +557,12 @@ inline uint32_t wmiBuildStartScan(WmiWriter &w, uint8_t *buffer, uint32_t capaci
                        kWmiScanEvDequeued);
     wmiPut(cmd, 5, request.dwellActiveMs);
     wmiPut(cmd, 6, request.dwellPassiveMs);
-    wmiPut(cmd, 7, kWmiScanMinRestMs);
+    wmiPut(cmd, 7, request.minRestMs);
     wmiPut(cmd, 8, kWmiScanMaxRestMs);
-    wmiPut(cmd, 12, request.maxScanTimeMs);
+    wmiPut(cmd, 12, singleChannel && request.maxScanTimeMs > 1000 ? 1000 : request.maxScanTimeMs);
     wmiPut(cmd, 13, kWmiScanProbeDelayMs);
     wmiPut(cmd, 14, (request.passive ? kWmiScanFlagPassive : 0u) | kWmiScanFlagChanStatEvent);
-    wmiPut(cmd, 16, request.channelCount);
+    wmiPut(cmd, 16, channelCount);
     wmiPut(cmd, 17, 1);                        // one address to look for, the broadcast one below (this firmware's own host
                                                // always sends it, so that a later active scan's probes carry it)
     wmiPut(cmd, 18, request.ssidLength ? 1u : 0u);   // a network asked for by name (a directed probe), or none
@@ -367,9 +572,9 @@ inline uint32_t wmiBuildStartScan(WmiWriter &w, uint8_t *buffer, uint32_t capaci
     wmiPut(cmd, 36, kWmiScanDwell6GhzMs);         // and the 6 GHz band's two, which this scan never reaches
     wmiPut(cmd, 37, kWmiScanDwell6GhzMs);
   }
-  uint8_t *channels = wmiTlv(w, kWmiTagArrayUint32, request.channelCount * 4);
+  uint8_t *channels = wmiTlv(w, kWmiTagArrayUint32, channelCount * 4);
   if (channels)
-    for (uint32_t i = 0; i < request.channelCount; ++i) wmiPut(channels, i, request.channels[i]);
+    for (uint32_t i = 0; i < channelCount; ++i) wmiPut(channels, i, singleChannel ? singleChannel : request.channels[i]);
   // the names to look for: none, or one {length word, 32 bytes}
   uint8_t *names = wmiTlv(w, kWmiTagArrayFixedStruct, request.ssidLength ? 4u + kSsidMax : 0u);
   if (names && request.ssidLength) {
@@ -446,6 +651,7 @@ inline const char *wmiScanReasonName(uint32_t reason)
 // a suite of another organisation sets the "other" bit), whether it also speaks WPA1 or HT, its rates as it announces them.
 struct ScanSecurity {
   bool rsn = false, wpa1 = false;
+  uint8_t mgmtCipher = kRsnMgmtCipherBipCmac128;   // RSN default if omitted
   uint8_t groupCipher = 0;          // the 00-0F-AC type, 0 when none or another organisation's
   uint32_t pairwise = 0, akm = 0;   // bit N: 00-0F-AC type N; bit 31: a suite of another organisation
   uint16_t rsnCaps = 0;
@@ -475,15 +681,28 @@ struct ScanEntry {
   ScanSecurity security;
   uint8_t rsnElement[64] = {};      // the RSN element whole (identifier, length, body) for level 8's 802.1X port; 0 bytes when
   uint8_t rsnElementLength = 0;     // there is none or it is longer than this (the handshake's check then has nothing to compare)
+  uint8_t rsnxe[18] = {}, rsnxeLength = 0;   // RSNXE header and up to 16 capability bytes
+  bool rsnxeMalformed = false;
   // HT, VHT and WMM (level 7's piano-wifi-phy, boot 10r): the elements' bodies as the frame carried them (the HT operation's
   // first two bytes, the VHT operation's first three), and whether the network speaks WMM (QoS: HT needs it)
   uint8_t htCap[26] = {}, htOp[2] = {}, vhtCap[12] = {}, vhtOp[3] = {};
   bool htCapSeen = false, htOpSeen = false, vhtCapSeen = false, vhtOpSeen = false, wmm = false;
+  // wifi6-he (opt-in): the network's HE capability and operation elements, as the frames carried them. The capability's body
+  // (extension element 255, extension identifier 35): MAC 6, PHY 11, the MCS-NSS set of the width bits (4/8/12), then PPE
+  // when present (kept as far as it fits, believed only whole for its own content — heCapBodyComplete). The operation's body
+  // (extension identifier 36) in the standard's field order: the four-byte parameters word and the two-byte basic MCS-NSS
+  // set, then — each only when its present bit says so, in this order — the three-byte VHT-operation information (bit 14:
+  // the width a 5 GHz HE network names when it sends no VHT operation element of its own), a one-byte co-hosted indicator,
+  // and a five-byte 6 GHz information; the buffer keeps the first bytes the read needs (11).
+  uint8_t heCap[kDot11HeCapMaxBytes] = {}, heCapLength = 0;
+  uint8_t heOp[11] = {}, heOpLength = 0;
+  bool heCapSeen = false, heOpSeen = false;
   // The 802.11d Country element's alpha-2 (PianoWifiReg11dV1 mode 2, REG11D-HOST.md): the two letters the access point
   // advertises, the third body byte (the environment) ignored. Never logged, never published — only the mode-2 vote reads it.
   char country[2] = {};
   bool countrySeen = false;
   uint32_t heardRound = 0;          // the list's round when a frame of the network last came (scanExpire)
+  uint64_t heardNs = 0;             // continuous clock at RX, when wifi-sleep-scans=1
 };
 
 struct ScanList {
@@ -613,6 +832,41 @@ inline void wmiParseRsn(ScanSecurity &out, const uint8_t *body, uint32_t bytes)
   at += 2;
   const uint32_t pmkidBytes = pmkids * 16;
   out.truncated = bytes - at < pmkidBytes || (bytes - at != pmkidBytes && bytes - at != pmkidBytes + 4);
+  if (!out.truncated && bytes - at == pmkidBytes + 4) suite(at + pmkidBytes, out.mgmtCipher);
+}
+
+// The HE capability body's own lengths (the standard's rules, shared with the choice in WifiHtVht.h): the MCS-NSS set from
+// the width bits of PHY capability 0 (four bytes, four more when 160 is named, four more when 80+80 is); the PPE thresholds
+// from their own first byte — a header of **seven** bits (three of streams-minus-one, four of RU index bitmask), then six
+// bits per stream and set RU index, rounded up to whole bytes. Two streams and one RU: (7 + 12 + 7) / 8 = **3** bytes.
+inline uint32_t heMcsNssSetBytes(uint8_t widthBits)
+{
+  uint32_t count = kDot11HeMcsNssBytes;
+  if (widthBits & kDot11HeWidth160In5G) count += 4;
+  if (widthBits & kDot11HeWidth80p80In5G) count += 4;
+  return count;
+}
+
+inline uint32_t hePpeFieldBytes(uint8_t header)
+{
+  unsigned ru = 0;
+  for (unsigned i = 0; i < 4; ++i) ru += ((header & kDot11HePpeRuMask) >> kDot11HePpeRuShift) >> i & 1u;
+  const unsigned nss = (header & kDot11HePpeNssMask) + 1;
+  return uint32_t((7 + ru * nss * 6 + 7) >> 3);
+}
+
+// Whether a HE capability body is complete for its own content: MAC 6 + PHY 11, the MCS-NSS set its width bits ask for,
+// and the PPE thresholds of their own header when PHY capability 6 says they are there. A body cut short inside any of
+// them is a truncated element: the beacon parse does not believe it (and the lane stays off it).
+inline bool heCapBodyComplete(const uint8_t *cap, uint32_t bytes)
+{
+  if (!cap || bytes < kDot11HeCapMinBytes) return false;
+  uint32_t need = kDot11HeCapMacBytes + kDot11HeCapPhyBytes + heMcsNssSetBytes(cap[kDot11HeCapMacBytes]);
+  if (cap[kDot11HeCapMacBytes + 6] & kDot11HePhyCap6PpePresent) {
+    if (bytes < need + 1) return false;   // not even the PPE header byte is there
+    need += hePpeFieldBytes(cap[need]);
+  }
+  return bytes >= need;
 }
 
 inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe)
@@ -629,7 +883,10 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
   uint32_t at = kDot11HeaderBytes + kDot11BeaconFixedBytes;
   while (at + 2 <= length) {
     const uint32_t id = frame[at], bytes = frame[at + 1];
-    if (at + 2 + bytes > length) break;
+    if (at + 2 + bytes > length) {
+      if (id == PIANO_WIFI_RSNXE_ID) out.rsnxeMalformed = true;
+      break;
+    }
     const uint8_t *body = frame + at + 2;
     if (id == kDot11ElementSsid && bytes <= kSsidMax) {
       out.ssidLength = uint8_t(bytes);
@@ -655,6 +912,13 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
         for (uint32_t i = 0; i < 2 + bytes; ++i) out.rsnElement[i] = frame[at + i];
         out.rsnElementLength = uint8_t(2 + bytes);
       }
+    } else if (id == PIANO_WIFI_RSNXE_ID) {
+      if (out.rsnxeLength || !bytes || bytes > sizeof out.rsnxe - 2 || (body[0] & 15u) + 1 != bytes) {
+        out.rsnxeMalformed = true;
+      } else {
+        out.rsnxeLength = uint8_t(2 + bytes);
+        for (uint32_t i = 0; i < out.rsnxeLength; ++i) out.rsnxe[i] = frame[at + i];
+      }
     } else if (id == kDot11ElementHtCap) {
       out.ht = true;
       if (bytes >= kDot11HtCapBytes) {
@@ -674,6 +938,22 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
     } else if (id == kDot11ElementVhtOperation && bytes >= 3) {
       for (uint32_t i = 0; i < 3; ++i) out.vhtOp[i] = body[i];
       out.vhtOpSeen = true;
+    } else if (id == kDot11ElementExtension && bytes >= 1) {
+      // 802.11ax: element 255's first body byte names the extension. 35 the HE capabilities, 36 the HE operation; nothing
+      // else of the extension element is this level's business. The capability is believed only whole for its own content
+      // (P1 review: the width bits make the MCS-NSS set 8 or 12 bytes, and a PPE-present body carries the thresholds — a
+      // fixed minimum accepts a set cut short in the middle); it is still kept as far as it fits.
+      if (body[0] == kDot11ExtIdHeCap && heCapBodyComplete(body + 1, bytes - 1)) {
+        const uint32_t keep = bytes - 1 < sizeof out.heCap ? bytes - 1 : sizeof out.heCap;
+        for (uint32_t i = 0; i < keep; ++i) out.heCap[i] = body[1 + i];
+        out.heCapLength = uint8_t(keep);
+        out.heCapSeen = true;
+      } else if (body[0] == kDot11ExtIdHeOperation && bytes - 1 >= 6) {
+        const uint32_t keep = bytes - 1 < sizeof out.heOp ? bytes - 1 : sizeof out.heOp;
+        for (uint32_t i = 0; i < keep; ++i) out.heOp[i] = body[1 + i];
+        out.heOpLength = uint8_t(keep);
+        out.heOpSeen = true;
+      }
     } else if (id == kDot11ElementVendor && bytes >= 4 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 &&
                body[3] == 0x01) {
       out.security.wpa1 = true;
@@ -695,7 +975,7 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
 // A frame into the list: a network already there is updated (the strongest signal and the counters), a new one is added while
 // there is room. Returns the entry, or null when the list is full, the frame did not pass the firmware's own checks, or it is
 // not a scan result.
-inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
+inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx, uint64_t heardNs = 0)
 {
   ++list.frames;
   if (rx.status & kWmiRxStatusBad) {   // a frame whose check failed may carry any bytes at all: nothing of it is believed
@@ -721,6 +1001,7 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
   found.offChannel = named && rx.freq && rx.freq != named;
   found.rssi = rx.signalDbm;
   found.heardRound = list.round;
+  found.heardNs = heardNs;
   ++list.roundFrames;
   if (isProbe) ++list.probes;
   else ++list.beacons;
@@ -753,6 +1034,11 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
     have.capability = found.capability;
     have.ht = have.ht || found.ht;
     if (found.security.rsn || found.security.wpa1) have.security = found.security;
+    if (found.security.rsn || found.rsnxeLength || found.rsnxeMalformed) {
+      have.rsnxeLength = found.rsnxeLength;
+      have.rsnxeMalformed = found.rsnxeMalformed;
+      for (uint32_t i = 0; i < found.rsnxeLength; ++i) have.rsnxe[i] = found.rsnxe[i];
+    }
     if (found.rsnElementLength) {
       have.rsnElementLength = found.rsnElementLength;
       for (unsigned k = 0; k < sizeof have.rsnElement; ++k) have.rsnElement[k] = found.rsnElement[k];
@@ -774,6 +1060,16 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
       for (unsigned k = 0; k < sizeof have.vhtOp; ++k) have.vhtOp[k] = found.vhtOp[k];
       have.vhtOpSeen = true;
     }
+    if (found.heCapSeen) {
+      for (unsigned k = 0; k < sizeof have.heCap; ++k) have.heCap[k] = found.heCap[k];
+      have.heCapLength = found.heCapLength;
+      have.heCapSeen = true;
+    }
+    if (found.heOpSeen) {
+      for (unsigned k = 0; k < sizeof have.heOp; ++k) have.heOp[k] = found.heOp[k];
+      have.heOpLength = found.heOpLength;
+      have.heOpSeen = true;
+    }
     have.wmm = have.wmm || found.wmm;
     if (found.countrySeen) {
       have.country[0] = found.country[0];
@@ -781,6 +1077,7 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
       have.countrySeen = true;
     }
     have.heardRound = found.heardRound;
+    have.heardNs = found.heardNs;
     if (isProbe) ++have.probes;
     else ++have.beacons;
     return &have;
@@ -815,12 +1112,33 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
   return &entry;
 }
 
-// 2026-11-23 (private/host-checks/20261123-wifi-rejoin/ANALYSIS.md): the list forgets. Before it, a network stayed in the list,
+// A candidate newly visible to Apple can restart discovery even if the last
+// scan was empty. A known entry can miss a scan without leaving the cache.
+inline bool scanFoundCandidate(const ScanList &previous, const ScanList &current)
+{
+  for (uint32_t i = 0; i < current.count; ++i) {
+    const ScanEntry &entry = current.entries[i];
+    if (entry.heardRound != current.round || entry.hidden || !entry.ssidLength || !dot11ChannelOfFreq(entry.freq)) continue;
+    bool known = false;
+    for (uint32_t j = 0; j < previous.count && !known; ++j) {
+      const ScanEntry &old = previous.entries[j];
+      if (old.hidden || old.ssidLength != entry.ssidLength || old.freq != entry.freq)
+        continue;
+      known = true;
+      for (unsigned k = 0; k < sizeof entry.bssid && known; ++k) known = old.bssid[k] == entry.bssid[k];
+      for (unsigned k = 0; k < entry.ssidLength && known; ++k) known = old.ssidRaw[k] == entry.ssidRaw[k];
+    }
+    if (!known) return true;
+  }
+  return false;
+}
+
+// 2026-11-23 (private evidence notes): the list forgets. Before it, a network stayed in the list,
 // and in every SCAN_RESULT airportd read (stamped with the time of the read), long after it was gone: a hotspot switched off
 // was offered to auto-join again and again, every join of it failed, and the list's 32 places filled for good. A full scan
 // begins a round (scanRoundBegin); at its end scanExpire removes every entry not heard in the last `keep` rounds (two:
 // wpa_supplicant's bss_expiration_scan_count), and `suspect` (the access point an association just lost by itself) as soon as
-// one round has not heard it. A round that heard no frame at all removes nothing (a deaf radio is not an empty sky), and
+// one round has not heard it. A silent round removes nothing unless the worker verified a full channel sweep, and
 // `keepBssid` (the network the station is on) is never removed. Returns how many entries went.
 inline void scanRoundBegin(ScanList &list)
 {
@@ -838,9 +1156,11 @@ inline void scanRoundCancel(ScanList &list)
   list.roundFrames = 0;
 }
 
-inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect, const uint8_t *keepBssid)
+inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect, const uint8_t *keepBssid, bool swept = false,
+                           uint64_t nowNs = 0)
 {
-  if (!list.round || !list.roundFrames || !keep) return 0;
+  const bool expireRounds = list.round && (list.roundFrames || swept) && keep;
+  if (!expireRounds && !nowNs) return 0;
   auto same = [](const uint8_t *a, const uint8_t *b) {
     if (!a || !b) return false;
     for (unsigned k = 0; k < 6; ++k)
@@ -852,7 +1172,8 @@ inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect
     const ScanEntry &e = list.entries[i];
     // an entry stamped by an earlier list (a restart's seeded network) counts as heard now
     const uint32_t missed = e.heardRound <= list.round ? list.round - e.heardRound : 0;
-    const bool gone = !same(e.bssid, keepBssid) && (missed >= keep || (missed >= 1 && same(e.bssid, suspect)));
+    const bool gone = !same(e.bssid, keepBssid) && (scanExpired(e.heardNs, nowNs) ||
+                      (expireRounds && (missed >= keep || (missed >= 1 && same(e.bssid, suspect)))));
     if (gone) {
       ++removed;
       continue;
@@ -862,6 +1183,17 @@ inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect
   }
   list.count = kept;   // every reader stops at count; scanAdd writes a new entry whole
   return removed;
+}
+
+inline uint32_t scanFinishRefresh(ScanList &list, bool completed, const uint8_t *suspect, const uint8_t *keepBssid,
+                                  bool swept = false, uint64_t nowNs = 0)
+{
+  constexpr uint32_t kScanExpireRounds = 2;
+  if (!completed || (!list.roundFrames && !swept)) {
+    scanRoundCancel(list);
+    return completed && nowNs ? scanExpire(list, 0, nullptr, keepBssid, false, nowNs) : 0;
+  }
+  return scanExpire(list, kScanExpireRounds, suspect, keepBssid, swept, nowNs);
 }
 
 // The address of a network as a line may carry it: masked to its first three bytes unless the owner asked for all of it, so

@@ -100,30 +100,83 @@ inline bool regParse(RegDomain &out, const uint8_t *payload, uint32_t length, bo
   return true;
 }
 
+inline bool regCountryAlpha2(uint8_t a, uint8_t b)
+{
+  return a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z';
+}
+
+// Validate the complete event before calling the legacy decoder, which deliberately accepts partial domains.
+inline bool regParseValidated(RegDomain &out, const uint8_t *payload, uint32_t length, bool extended, bool allowRejection = false)
+{
+  const uint32_t fixedTag = extended ? kWmiTagRegChanListCcExtEvent : kWmiTagRegChanListCcEvent;
+  const uint32_t fixedWords = extended ? kRegExtEventWords : kRegEventWords;
+  const uint32_t ruleTag = extended ? kWmiTagRegRuleExt : kWmiTagRegRule;
+  const uint32_t ruleBytes = 4 * (extended ? kRegRuleExtWords : kRegRuleWords);
+  WmiTlvRef fixed, rules, tlv;
+  const uint8_t *at = payload;
+  uint32_t left = length;
+  while (left) {
+    if (!wmiNext(at, left, tlv)) return false;
+    if (tlv.tag == fixedTag) {
+      if (fixed.value || tlv.length < fixedWords * 4) return false;
+      fixed = tlv;
+    } else if (tlv.tag == kWmiTagArrayStruct) {
+      if (rules.value) return false;
+      rules = tlv;
+    }
+  }
+  // The event identifies the sole PHY by its zero-based ID.
+  if (!fixed.value || wmiGet(fixed.value, 1) != 0 || !wmiGet(fixed.value, 3)) return false;
+  const uint32_t status = wmiGet(fixed.value, 0);
+  if (status && (!allowRejection || status > 5)) return false;
+  const uint32_t alpha2 = wmiGet(fixed.value, 2);
+  const uint8_t a = uint8_t(alpha2), b = uint8_t(alpha2 >> 8);
+  if (!regCountryAlpha2(a, b) && (a != '0' || b != '0')) return false;
+  const uint32_t rules24 = wmiGet(fixed.value, 12), rules5 = wmiGet(fixed.value, 13);
+  if (rules24 > kRegRulesMax || rules5 > kRegRulesMax) return false;
+  uint64_t count = rules24 + rules5;
+  // The last 15 words of the extended header count the AP and client 6 GHz rule arrays.
+  if (extended)
+    for (uint32_t i = kRegExtEventWords - 15; i < kRegExtEventWords; ++i) count += wmiGet(fixed.value, i);
+  if (count * (kWmiTlvHeaderBytes + ruleBytes) != rules.length) return false;
+  at = rules.value;
+  left = rules.length;
+  while (left) {
+    if (!wmiNext(at, left, tlv) || tlv.tag != ruleTag || tlv.length != ruleBytes) return false;
+    const uint32_t freq = wmiGet(tlv.value, 0);
+    const uint32_t start = freq & 0xffffu, end = freq >> 16;
+    if (!start || start >= end) return false;
+  }
+  return regParse(out, payload, length, extended);
+}
+
 // A channel the regulatory event allows, and how: the rule that covers it (its whole 20 MHz, start to end) decides. Returns
 // false when no rule covers it, which is how a channel is left out of the list.
 struct RegChannel {
   uint32_t freq = 0;
-  bool passive = false, radar = false, allowed = false;
+  bool passive = false, radar = false, allowed = false, indoor = false;
   int32_t powerDbm = 20;
   uint32_t maxBwMhz = 20;
 };
 
-inline bool regChannel(const RegDomain &reg, uint32_t freq, RegChannel &out)
+inline bool regChannel(const RegDomain &reg, uint32_t freq, RegChannel &out, bool validated = false)
 {
   renew(out);
   out.freq = freq;
   if (freq < 10 || freq > UINT32_MAX - 10) return false;
   const uint32_t low = freq - 10, high = freq + 10;
   for (uint32_t i = 0; i < reg.ruleCount; ++i) {
+    if (validated && ((i < reg.rules24) != (freq < 4900))) continue;
     const RegRule &rule = reg.rule[i];
     if (low < rule.startKhz || high > rule.endKhz) continue;
-    if ((rule.flags & kRegRuleFlagDisabled) || rule.maxBwMhz < 20) return false;
+    const uint32_t disabled = kRegRuleFlagDisabled | (validated ? kRegRuleFlagNo20Mhz : 0u);
+    if ((rule.flags & disabled) || rule.maxBwMhz < 20) return false;
     out.allowed = true;
     out.radar = (rule.flags & kRegRuleFlagRadar) != 0;
     // A channel the domain forbids transmitting on first (no initiating radiation) is a passive one, and so is a radar
     // channel: a station may listen there but must not speak before it has heard a beacon.
     out.passive = out.radar || (rule.flags & kRegRuleFlagNoIr) != 0;
+    out.indoor = (rule.flags & kRegRuleFlagIndoorOnly) != 0;
     out.powerDbm = rule.powerDbm;
     out.maxBwMhz = rule.maxBwMhz;
     return true;
@@ -187,22 +240,23 @@ struct ChanList {
   uint32_t count = 0, left24 = 0, left5 = 0, passive = 0, radar = 0;
 };
 
-inline uint32_t chanInfoWord(const RegChannel &channel, uint32_t mode)
+inline uint32_t chanInfoWord(const RegChannel &channel, uint32_t mode, bool he = false)
 {
   uint32_t info = mode & kWmiChanInfoModeMask;
   if (channel.passive) info |= kWmiChanInfoPassive;
   if (channel.radar) info |= kWmiChanInfoDfs;
   // 20261201-wifi-160 (rank 4): the reference's reg.c:201-203 sets allow_ht/allow_vht/allow_he for every channel of the
-  // scan list — the pdev's PHY is capped from this list. This station's PHY is HT and VHT (WifiHtVht.h; HE is left for
-  // later, so the reference's allow_he stays ours for later too). Before, "No HT, VHT or HE at this level" said the
-  // channel list only ever carried the legacy mode.
+  // scan list — the pdev's PHY is capped from this list. This station's PHY is HT and VHT (WifiHtVht.h); wifi6-he adds
+  // allow_he (bit 17, WifiHw.h kWmiChanInfoAllowHe) only with the opt-in piano-wifi-he: default off keeps the word today's.
   info |= kWmiChanInfoAllowHt | kWmiChanInfoAllowVht;
+  if (he) info |= kWmiChanInfoAllowHe;
   return info;
 }
 
 // The regulatory event turned into the channel list: every channel of WifiHw.h its rules allow. The powers go in in half dBm,
-// which is the unit of this command (a started device's own are whole dBm).
-inline void chanListBuild(ChanList &list, const RegDomain &reg, bool with5GHz)
+// which is the unit of this command (a started device's own are whole dBm). `he` (wifi6-he, opt-in) sets allow_he in every
+// information word; default off keeps the list byte-identical.
+inline void chanListBuild(ChanList &list, const RegDomain &reg, bool with5GHz, bool validated = false, bool he = false)
 {
   renew(list);
   for (unsigned band = 0; band < 2; ++band) {
@@ -212,7 +266,7 @@ inline void chanListBuild(ChanList &list, const RegDomain &reg, bool with5GHz)
                                 : unsigned(sizeof kAssocChannels24 / sizeof kAssocChannels24[0]);
     for (unsigned i = 0; i < count; ++i) {
       RegChannel channel;
-      if (!regChannel(reg, channels[i], channel) || !channel.allowed) {
+      if (!regChannel(reg, channels[i], channel, validated) || !channel.allowed) {
         if (band) ++list.left5;
         else ++list.left24;
         continue;
@@ -224,7 +278,7 @@ inline void chanListBuild(ChanList &list, const RegDomain &reg, bool with5GHz)
       }
       ChanListEntry &entry = list.entry[list.count++];
       entry.freq = channel.freq;
-      entry.info = chanInfoWord(channel, band ? kWmiModeLegacy5 : kWmiModeLegacy24);
+      entry.info = chanInfoWord(channel, band ? kWmiModeLegacy5 : kWmiModeLegacy24, he);
       entry.center1 = channel.freq;   // the reference's cfreq1: a 20 MHz channel is its own centre (reg.c:210)
       const uint32_t halfDbm = uint32_t(uint8_t(channel.powerDbm * 2));
       entry.reg1 = halfDbm << 8 | halfDbm << 16;   // the largest and the regulatory power; the least stays zero
@@ -320,8 +374,8 @@ constexpr uint32_t kPdevParamCount = 6;
 
 // The channel list a chip with no usable regulatory event still takes: every channel of WifiHw.h, the 5 GHz band's radar
 // channels marked passive, which is what a host's own regulatory database would have said about them. Used only when the
-// firmware's event did not arrive (the event is always preferred: it is the chip's own domain).
-inline void chanListFallback(ChanList &list, bool with5GHz)
+// firmware's event did not arrive (the event is always preferred: it is the chip's own domain). `he`: allow_he (wifi6-he).
+inline void chanListFallback(ChanList &list, bool with5GHz, bool he = false)
 {
   renew(list);
   for (unsigned band = 0; band < 2; ++band) {
@@ -340,7 +394,7 @@ inline void chanListFallback(ChanList &list, bool with5GHz)
       channel.powerDbm = 20;
       ChanListEntry &entry = list.entry[list.count++];
       entry.freq = channel.freq;
-      entry.info = chanInfoWord(channel, band ? kWmiModeLegacy5 : kWmiModeLegacy24);
+      entry.info = chanInfoWord(channel, band ? kWmiModeLegacy5 : kWmiModeLegacy24, he);
       entry.center1 = channel.freq;   // the reference's cfreq1: a 20 MHz channel is its own centre (reg.c:210)
       const uint32_t halfDbm = uint32_t(uint8_t(channel.powerDbm * 2));
       entry.reg1 = halfDbm << 8 | halfDbm << 16;
@@ -355,7 +409,7 @@ inline void chanListFallback(ChanList &list, bool with5GHz)
 struct VdevStart {
   uint32_t vdevId = 0, freq = 0, mode = kWmiModeLegacy5;
   uint32_t centerFreq = 0;                 // boot 10r: the operating width's centre (0: the channel's own)
-  bool allowHt = false, allowVht = false, ht40Above = false;
+  bool allowHt = false, allowVht = false, allowHe = false, ht40Above = false;   // wifi6-he: allowHe, opt-in
   uint32_t beaconIntervalTu = 100, dtimPeriod = 1;
   uint32_t txStreams = 1, rxStreams = 1;
   int32_t maxPowerDbm = 20;
@@ -387,6 +441,7 @@ inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capa
     if (start.radar) info |= kWmiChanInfoDfs;
     if (start.allowHt) info |= kWmiChanInfoAllowHt;
     if (start.allowVht) info |= kWmiChanInfoAllowVht;
+    if (start.allowHe) info |= kWmiChanInfoAllowHe;   // wifi6-he, opt-in
     if (start.ht40Above && (start.mode == kWmiModeHt40 || start.mode == kWmiModeHt40G)) info |= kWmiChanInfoHt40Plus;
     const uint32_t power = uint32_t(uint8_t(start.maxPowerDbm));
     wmiPut(channel, 0, start.freq);
@@ -403,6 +458,9 @@ inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capa
 struct VdevStartResp {
   bool seen = false;
   uint32_t vdevId = 0, requestorId = 0, respType = 0, status = 0, chainMask = 0;
+  // words 5-8 (ath12k wmi.h struct wmi_vdev_start_resp_event): the SMPS mode, the MAC (pdev) the device runs on, the streams
+  bool macSeen = false;
+  uint32_t smpsMode = 0, macId = 0, txStreams = 0, rxStreams = 0;
 };
 
 inline bool assocParseVdevStartResp(VdevStartResp &out, const uint8_t *payload, uint32_t length)
@@ -416,6 +474,13 @@ inline bool assocParseVdevStartResp(VdevStartResp &out, const uint8_t *payload, 
   out.respType = wmiGet(ev, 2);
   out.status = wmiGet(ev, 3);
   if (size >= 5 * 4) out.chainMask = wmiGet(ev, 4);
+  if (size >= 9 * 4) {
+    out.macSeen = true;
+    out.smpsMode = wmiGet(ev, 5);
+    out.macId = wmiGet(ev, 6);
+    out.txStreams = wmiGet(ev, 7);
+    out.rxStreams = wmiGet(ev, 8);
+  }
   return true;
 }
 
@@ -522,6 +587,17 @@ inline void reoQueueInit(uint8_t *at, uint32_t tid, uint32_t baWindow, uint32_t 
     wmiPut(at + (kReoQueueWords + e * kReoQueueExtWords) * 4, 0, header(kReoDescTypeQueueExt, magic[e]));
 }
 
+// Update the QoS agreement in the descriptor that firmware will read for the existing binding.
+inline void reoQueuePatchAgreement(uint8_t *at, uint32_t baWindow, uint32_t ssn)
+{
+  if (!at) return;
+  const uint32_t window = baWindow > 1 ? baWindow : 2;
+  const uint32_t windowMask = kReoQueueBaWindowMask << kReoQueueBaWindowShift;
+  const uint32_t ssnMask = kReoQueueSsnMask << kReoQueueSsnShift;
+  wmiPut(at, 2, (wmiGet(at, 2) & ~windowMask) | (((window - 1) << kReoQueueBaWindowShift) & windowMask));
+  wmiPut(at, 3, (wmiGet(at, 3) & ~ssnMask) | ((ssn << kReoQueueSsnShift) & ssnMask));
+}
+
 // The command that hands the firmware one of them.
 inline uint32_t assocBuildReorderQueueSetup(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId,
                                             const uint8_t *peer, uint32_t tid, uint64_t queueBus, uint32_t baWindow)
@@ -603,6 +679,16 @@ struct PeerAssoc {
   uint32_t htRateCount = 0;
   bool vht = false;
   uint32_t vhtRxMaxRate = 0, vhtRxMcs = 0, vhtTxMaxRate = 0, vhtTxMcs = 0;
+  // wifi6-he (opt-in): `he` fills the fixed structure's HE words (30-39, WifiHw.h) and turns the first empty array of
+  // structures into the HE rate sets (one 80 MHz pair, a 160 pair behind it when the join is 160 wide). The peer's PPE
+  // thresholds go in the 10-word block at 20-29, which stays zero for a peer without them.
+  bool he = false;
+  uint32_t heCapInfo = 0, heCapInfoExt = 0, heCapInfoInternal = 0;
+  uint32_t heCapPhy[3] = {};
+  uint32_t heOps = 0;
+  uint32_t heMcsCount = 0;
+  uint32_t heMcsRx[kWmiHeRateSetsMax] = {}, heMcsTx[kWmiHeRateSetsMax] = {};
+  WmiHePpe hePpe;
 };
 
 // The command: the fixed structure, the legacy rates as bytes, an empty HT rate array, the VHT rate set structure (all zero
@@ -639,6 +725,21 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
     wmiPut(cmd, 14, assoc.phyMode);
     wmiPut(cmd, 17, assoc.legacyRateCount);
     wmiPut(cmd, 18, assoc.htRateCount);
+    // wifi6-he: the peer's HE capability words and its PPE thresholds (the block at 20-29: NSS-1, the RU mask, then the
+    // per-stream thresholds; all zero for a peer without them). The words at 30-39 stay zero without the HE lane.
+    if (assoc.he) {
+      wmiPut(cmd, 20, assoc.hePpe.numssM1);
+      wmiPut(cmd, 21, assoc.hePpe.ruMask);
+      for (unsigned i = 0; i < 8; ++i) wmiPut(cmd, 22 + i, assoc.hePpe.word[i]);
+      wmiPut(cmd, kWmiPeerAssocHeCapInfoAt, assoc.heCapInfo);
+      wmiPut(cmd, kWmiPeerAssocHeOpsAt, assoc.heOps);
+      for (unsigned i = 0; i < 3; ++i) wmiPut(cmd, kWmiPeerAssocHeCapPhyAt + i, assoc.heCapPhy[i]);
+      wmiPut(cmd, kWmiPeerAssocHeMcsAt, assoc.heMcsCount);
+      wmiPut(cmd, kWmiPeerAssocHeCapInfoExtAt, assoc.heCapInfoExt);
+      wmiPut(cmd, kWmiPeerAssocHeCapInfoInternalAt, assoc.heCapInfoInternal);
+      wmiPut(cmd, kWmiPeerAssocMinDataRateAt, 0);
+      wmiPut(cmd, kWmiPeerAssocHeCaps6GhzAt, 0);
+    }
   }
   const uint32_t padded = (assoc.legacyRateCount + 3u) & ~3u;
   uint8_t *rates = wmiTlv(w, kWmiTagArrayByte, padded);
@@ -654,7 +755,22 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
     wmiPut(vht, 2, assoc.vhtTxMaxRate);
     wmiPut(vht, 3, assoc.vhtTxMcs);
   }
-  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no HE rate sets
+  // wifi6-he: the HE rate sets (an array of structures; each entry its header and the two maps, receive first), count in the
+  // word 35 above. Empty array exactly as before without the HE lane.
+  {
+    const uint32_t count = assoc.he ? (assoc.heMcsCount < 1 ? 1u : assoc.heMcsCount > kWmiHeRateSetsMax ? kWmiHeRateSetsMax
+                                                                                                         : assoc.heMcsCount)
+                                    : 0u;
+    uint8_t *array = wmiTlv(w, kWmiTagArrayStruct, count * (kWmiTlvHeaderBytes + kWmiHeRateSetWords * 4));
+    if (array)
+      for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *at = array + i * (kWmiTlvHeaderBytes + kWmiHeRateSetWords * 4);
+        const uint32_t header = kWmiHeRateSetWords * 4 | (uint32_t(kWmiTagHeRateSet) & 0xffffu) << kWmiTlvTagShift;
+        for (unsigned k = 0; k < 4; ++k) at[k] = uint8_t(header >> (8 * k));
+        wmiPut(at + kWmiTlvHeaderBytes, 0, assoc.heMcsRx[i]);
+        wmiPut(at + kWmiTlvHeaderBytes, 1, assoc.heMcsTx[i]);
+      }
+  }
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link parameters
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no EHT rate sets
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link partners
@@ -776,20 +892,20 @@ inline uint32_t assocBuildInstallKey(WmiWriter &w, uint8_t *buffer, uint32_t cap
 struct KeyComplete {
   bool seen = false;
   uint32_t vdevId = 0, index = 0, flags = 0, status = 0;
+  uint8_t peer[6] = {};
 };
 
 inline bool assocParseKeyComplete(KeyComplete &out, const uint8_t *payload, uint32_t length)
 {
   uint32_t size = 0;
   const uint8_t *ev = wmiFind(payload, length, kWmiTagVdevInstallKeyCompleteEvent, &size);
-  if (!ev || size < 4 * 4) return false;
+  if (!ev || size < 6 * 4) return false;
   out.seen = true;
   out.vdevId = wmiGet(ev, 0);
-  // The event carries the peer's address, then the key's index, its flags and the status; the address is not kept (nothing
-  // logs it).
+  for (unsigned i = 0; i < 6; ++i) out.peer[i] = ev[4 + i];
   out.index = wmiGet(ev, 3);
-  if (size >= 5 * 4) out.flags = wmiGet(ev, 4);
-  if (size >= 6 * 4) out.status = wmiGet(ev, 5);
+  out.flags = wmiGet(ev, 4);
+  out.status = wmiGet(ev, 5);
   return true;
 }
 

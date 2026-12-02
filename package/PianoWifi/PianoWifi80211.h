@@ -1111,6 +1111,15 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   IOLockLock(fLock);
   powerChanged = powerEventRequired(*fState, raw.power != 0, powerSetAccepted);
   old = observeAssociation(*fState, raw, emit);
+  // wifi6-he: the radio's own HE capability words for GET 570, taken only when the association's PHY kind says HE (the
+  // boundary answers 0 without piano-wifi-he; the words then stay invalid and the GET keeps its old answer).
+  if (fState->association.he) {
+    uint32_t heWords[PIANO_WIFI_ASSOC_HE_CAP_WORDS] = {};
+    fState->heCapValid = piano_wifi_assoc_he_capability_v1(heWords) == 1;
+    for (unsigned i = 0; i < PIANO_WIFI_ASSOC_HE_CAP_WORDS; ++i) fState->heCapWords[i] = heWords[i];
+  } else {
+    fState->heCapValid = false;
+  }
   const Association next = fState->association;
   LinkEvent link = {};
   link.down = next.authorized ? 0 : 1;
