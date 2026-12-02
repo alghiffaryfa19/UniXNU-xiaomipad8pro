@@ -35,14 +35,17 @@ static uint32_t get16(const uint8_t *at) { return uint32_t(at[0] | at[1] << 8); 
 
 static const uint8_t kOwn[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x04};
 static const uint8_t kAp5[6] = {0x3c, 0x52, 0xa1, 0x10, 0x20, 0x30};
+static const uint8_t kAp2[6] = {0x3c, 0x52, 0xa1, 0x10, 0x20, 0x31};
 static const uint8_t kName[] = {'h', 'o', 'm', 'e', 0xe5, 0xae, 0xb6};
 
-// A commit payload of known bytes (the scalar, then the element), and a confirm's.
+// A commit payload of known bytes (the group's identifier first, then the scalar, then the element), and a confirm's.
 static std::vector<uint8_t> commitPayload(uint8_t seed = 0)
 {
   std::vector<uint8_t> p(kSaeCommitBytes);
-  for (uint32_t i = 0; i < kSaeScalarBytes; ++i) p[i] = uint8_t(seed + i + 1);
-  for (uint32_t i = 0; i < kSaeElementBytes; ++i) p[kSaeScalarBytes + i] = uint8_t(seed + 0x40 + i);
+  p[0] = uint8_t(kSaeGroupId);
+  p[1] = uint8_t(kSaeGroupId >> 8);
+  for (uint32_t i = 0; i < kSaeScalarBytes; ++i) p[kSaeGroupBytes + i] = uint8_t(seed + i + 1);
+  for (uint32_t i = 0; i < kSaeElementBytes; ++i) p[kSaeGroupBytes + kSaeScalarBytes + i] = uint8_t(seed + 0x40 + i);
   return p;
 }
 static std::vector<uint8_t> confirmPayload(uint16_t sendConfirm = 1)
@@ -56,15 +59,15 @@ static std::vector<uint8_t> confirmPayload(uint16_t sendConfirm = 1)
 static const uint8_t kPmkid[kSaePmkidBytes] = {0xc4, 0xc8, 0xcc, 0xd0, 0xd4, 0xd8, 0xdc, 0xe0,
                                                0xe4, 0xe8, 0xec, 0xf0, 0xf4, 0xf8, 0xfd, 0x01};
 
-// A management frame from the access point to us.
-static std::vector<uint8_t> apFrame(uint8_t subtype, std::vector<uint8_t> body)
+// A management frame from the access point (the first by default) to us.
+static std::vector<uint8_t> apFrame(uint8_t subtype, std::vector<uint8_t> body, const uint8_t *bssid = kAp5)
 {
   std::vector<uint8_t> f(kDot11HeaderBytes, 0);
   f[0] = subtype;
   for (unsigned i = 0; i < 6; ++i) {
     f[4 + i] = kOwn[i];
-    f[10 + i] = kAp5[i];
-    f[16 + i] = kAp5[i];
+    f[10 + i] = bssid[i];
+    f[16 + i] = bssid[i];
   }
   f.insert(f.end(), body.begin(), body.end());
   return f;
@@ -421,6 +424,13 @@ static void testRsnElements()
       wmiParseRsn(sec, e + 2, rsnLen);
       CHECK(sec.rsn && !sec.truncated && (sec.akm & (1u << kRsnAkmSae)) && sec.pairwise == (1u << kRsnCipherCcmp) &&
             sec.groupCipher == kRsnCipherCcmp && sec.rsnCaps == (kRsnCapMfpCapable | kRsnCapMfpRequired));
+      // the LINK message's element is exactly these bytes (the review's fourth P1: a LINK that kept the 22-byte form had
+      // the client answer message 2 with what the association request did not say, and the access point refused it)
+      uint8_t linkElement[64];
+      const uint32_t linkLen =
+          netRsnElementCaps(linkElement, sizeof linkElement, kRsnCipherCcmp, kRsnCipherCcmp, kRsnAkmSae,
+                            kRsnCapMfpCapable | kRsnCapMfpRequired, kPmkid);
+      CHECK(linkLen == 40 && linkLen == rsnLen + 2 && std::memcmp(linkElement, e, linkLen) == 0);
     }
     // without the PMKID (the client did not hand one over): today's 22 bytes with the capability field
     r.pmkid = nullptr;
@@ -569,11 +579,11 @@ static void testPortAuthMessages()
     netWipeRequest(rr);
   }
   // the static sizes are the boundary's (the supplicant's side pins the same numbers)
-  CHECK(sizeof(piano_wifi_8021x_auth) == 124);
+  CHECK(sizeof(piano_wifi_8021x_auth) == 126);
   CHECK(sizeof(piano_wifi_8021x_link) == 164);
   CHECK(sizeof(piano_wifi_8021x_key) == 48);
   CHECK(PIANO_WIFI_8021X_AUTH_TX == 21 && PIANO_WIFI_8021X_AUTH_RX == 5);
-  CHECK(PIANO_WIFI_8021X_AUTH_COMMIT_BYTES == 96 && PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES == 34);
+  CHECK(PIANO_WIFI_8021X_AUTH_COMMIT_BYTES == 98 && PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES == 34);
   CHECK(PIANO_WIFI_8021X_AUTH_PMKID_BYTES == 16);
 }
 
@@ -833,6 +843,13 @@ struct Model {
   std::vector<std::tuple<uint8_t, std::vector<uint8_t>, uint16_t>> relayedUp;   // transaction, payload, status
 
   static void note(void *, int, const char *) {}
+  // The ladder's own mirror of staReport's drain rule (the review's fifth P1): a fresh exchange's relay counter restarts
+  // from zero and an ended one keeps no frame, so the marker forgets — a marker left set would swallow the next
+  // exchange's first relayed frame for good.
+  void report(void *, uint32_t what, uint32_t a, uint32_t)
+  {
+    if (what == kStaRepSaeState && (a == kSaeWaitCommit || a == kSaeOff)) relayDrained = 0;
+  }
   void begin(StaOptions o, uint8_t security, uint32_t flags)
   {
     o.flags |= flags;
@@ -854,6 +871,9 @@ struct Model {
     env.reoq.bus = windowBus + 16384;
     env.reoq.bytes = stadetail::kStaReoqBytes;
     sta.note = &Model::note;
+    sta.report = [](void *ctx, uint32_t what, uint32_t a, uint32_t b) {
+      static_cast<Model *>(ctx)->report(nullptr, what, a, b);
+    };
     sta.ctx = this;
     staBegin(sta, o, env, now);
     CHECK(staSetProfile(sta, kName, sizeof kName, security, nullptr));
@@ -874,6 +894,19 @@ struct Model {
   {
     static const uint8_t pskBody[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0x0c, 0x00};
     addToList(list, beacon(kAp5, sizeof kName, true, kDot11CapEss | kDot11CapPrivacy, pskBody), 5180, -50);
+    reg.seen = true;
+    reg.ruleCount = 2;
+    reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
+    reg.rule[1] = RegRule{5170, 5250, 80, 23, 0};
+    chanListBuild(chanList, reg, true);
+  }
+  // The WPA3 network with a second, weaker access point of the same name: an exchange that fails on one of them is
+  // followed by the next candidate's own (the drain of the relayed frames has to survive that, the review's fifth P1).
+  void saeNetworks2()
+  {
+    static const uint8_t saeBody[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 8, 0xc0, 0x00};
+    addToList(list, beacon(kAp5, sizeof kName, true, kDot11CapEss | kDot11CapPrivacy, saeBody), 5180, -50);
+    addToList(list, beacon(kAp2, sizeof kName, true, kDot11CapEss | kDot11CapPrivacy, saeBody), 5180, -60);
     reg.seen = true;
     reg.ruleCount = 2;
     reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
@@ -1130,12 +1163,17 @@ static void testSaeJoin()
   CHECK(get16(m.authFrame.data() + kDot11HeaderBytes) == kDot11AuthSae);
   CHECK(get16(m.authFrame.data() + kDot11HeaderBytes + 2) == kDot11AuthTransactionCommit);
   CHECK(std::memcmp(m.authFrame.data() + kDot11HeaderBytes + kDot11AuthBodyBytes, commit.data(), commit.size()) == 0);
+  // the commit names its finite cyclic group first (the review's third P1: the 2-byte little-endian group id, then the
+  // 96 bytes of scalar and element — 98 whole, as the standard's peers read a commit)
+  CHECK(m.authFrame[kDot11HeaderBytes + kDot11AuthBodyBytes] == 19 &&
+        m.authFrame[kDot11HeaderBytes + kDot11AuthBodyBytes + 1] == 0);
   CHECK(m.sta.sae.state == kSaeWaitApCommit);
   CHECK(m.sta.sae.commitsTx == 1);
   // the access point's commit comes up to the client byte for byte
   m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionCommit, 0, commit)), m.startFreq);
   CHECK(m.sta.sae.seenCommit && m.sta.sae.state == kSaeOpen);
   CHECK(m.relayMatches(kDot11AuthTransactionCommit, commit));
+  CHECK(m.relayedUp.size() == 1 && std::get<1>(m.relayedUp[0])[0] == 19 && std::get<1>(m.relayedUp[0])[1] == 0);
   // the client's confirm, the exchange's PMKID riding it
   CHECK(m.portAuth(kDot11AuthTransactionConfirm, confirm, kPmkid) == uint32_t(kSaePortSend));
   m.turn();
@@ -1453,6 +1491,290 @@ static void testDefaultOffJoin()
   }
 }
 
+// ================================================================================================= the generation kept
+// The generation an association goes live with (the review's first P1): the exchange armed one for a WPA3 join and that
+// one is kept; a WPA2 join (default off included) and a stale arm take a fresh one — a generation left at zero is read by
+// the 802.1X client as an old association's LINK and ignored, which used to strand the four-way handshake.
+static void testAssociationGeneration()
+{
+  CHECK(staAssociationGeneration(0, 0) == 1);    // the WPA2 join with the switch off: no exchange ever armed
+  CHECK(staAssociationGeneration(0, 1) == 2);    // every association of the plain lane takes the next one
+  CHECK(staAssociationGeneration(7, 7) == 7);    // the SAE exchange's arm names this association's generation: kept
+  CHECK(staAssociationGeneration(7, 8) == 9);    // a stale arm is not kept
+}
+
+// ==================================================================================================== the BIP receive rule
+// The group-addressed ends of a PMF association (the review's sixth P1): the MMIE read, its BIP-CMAC-128 MIC verified
+// with the IGTK, the IPN's replay refused — and an unauthenticated teardown never through it. The primitive is pinned on
+// RFC 4493's own vectors first.
+static void testBipReceiveRule()
+{
+  const uint8_t rfcKey[16] = {0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c};
+  uint8_t tag[16];
+  bipCmac(rfcKey, nullptr, 0, tag);
+  static const uint8_t rfcEmpty[16] = {0xbb, 0x1d, 0x69, 0x29, 0xe9, 0x59, 0x37, 0x28, 0x7f, 0xa3, 0x7d, 0x12, 0x9b, 0x75, 0x67, 0x46};
+  CHECK(std::memcmp(tag, rfcEmpty, 16) == 0);   // RFC 4493 example 1: the empty message
+  const uint8_t m16[16] = {0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a};
+  bipCmac(rfcKey, m16, 16, tag);
+  static const uint8_t rfcFull[16] = {0x07, 0x0a, 0x16, 0xb4, 0x6b, 0x4d, 0x41, 0x44, 0xf7, 0x9b, 0xdd, 0x9d, 0xd0, 0x4a, 0x28, 0x7c};
+  CHECK(std::memcmp(tag, rfcFull, 16) == 0);    // RFC 4493 example 2: a whole block (the K1 subkey)
+  uint8_t m40[40];
+  std::memcpy(m40, m16, 16);
+  static const uint8_t rest[24] = {0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac,
+                                   0x45, 0xaf, 0x8e, 0x51, 0x30, 0xb8, 0x1a, 0xf2, 0x5d, 0xf4, 0x50, 0xb7};
+  std::memcpy(m40 + 16, rest, 24);
+  bipCmac(rfcKey, m40, 40, tag);
+  static const uint8_t rfcTail[16] = {0xfe, 0x79, 0x38, 0xd4, 0xb1, 0x40, 0xcf, 0x30, 0x88, 0xf3, 0xa2, 0xa8, 0xe7, 0x78, 0x51, 0xe2};
+  CHECK(std::memcmp(tag, rfcTail, 16) == 0);    // RFC 4493 example 3: a padded last block (the K2 subkey)
+
+  // the IPN rule: strictly newer, never a replay, never an older one
+  const uint8_t a[6] = {1, 0, 0, 0, 0, 0}, b[6] = {2, 0, 0, 0, 0, 0}, top[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  CHECK(bipIpnNewer(b, a) && !bipIpnNewer(a, a) && !bipIpnNewer(a, b) && !bipIpnNewer(a, top));
+
+  // a broadcast deauthentication's MMIE (element 76, 18 bytes: control, MIC, IPN), the MIC as BIP builds it
+  const uint8_t igtk[16] = {0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f};
+  auto groupEnd = [&](uint8_t subtype, uint16_t reason, uint8_t keyId, const uint8_t *ipn6, const uint8_t *micIn) {
+    std::vector<uint8_t> f(kBipFrameMin, 0);
+    f[0] = subtype;
+    for (unsigned i = 0; i < 6; ++i) {
+      f[4 + i] = 0xff;
+      f[10 + i] = kAp5[i];
+      f[16 + i] = kAp5[i];
+    }
+    f[24] = uint8_t(reason);
+    f[25] = uint8_t(reason >> 8);
+    f[26] = 76;
+    f[27] = 18;
+    f[28] = uint8_t(keyId & 7);   // the control: the key id in the low three bits of its first byte
+    f[29] = 0;
+    if (micIn) std::memcpy(f.data() + 30, micIn, kBipMicBytes);
+    if (ipn6) std::memcpy(f.data() + 38, ipn6, kBipIpnBytes);
+    return f;
+  };
+  auto micOf = [&](const std::vector<uint8_t> &f) {   // CMAC(IGTK, TA || frame as far as the MMIE, MIC zeroed), 8 bytes
+    std::vector<uint8_t> data(f.begin() + 10, f.begin() + 16);
+    std::vector<uint8_t> zeroed(f.begin(), f.begin() + kBipFrameMin);
+    std::fill(zeroed.begin() + 30, zeroed.begin() + 38, 0);
+    data.insert(data.end(), zeroed.begin(), zeroed.end());
+    uint8_t t[16];
+    bipCmac(igtk, data.data(), uint32_t(data.size()), t);
+    return std::vector<uint8_t>(t, t + kBipMicBytes);
+  };
+  auto armed = [&]() {
+    Sta s;
+    s.saeActive = true;
+    s.pmf.have = true;
+    s.pmf.keyId = 4;
+    std::memcpy(s.pmf.key, igtk, 16);
+    const uint8_t ipn[6] = {1, 0, 0, 0, 0, 0};
+    std::memcpy(s.pmf.ipn, ipn, 6);
+    return s;
+  };
+  // a whole frame of the access point's: the right MIC, a newer IPN — allowed, and the IPN moves with it
+  const uint8_t ipn2[6] = {2, 0, 0, 0, 0, 0};
+  std::vector<uint8_t> good = groupEnd(kDot11Deauth, 3, 4, ipn2, nullptr);
+  const std::vector<uint8_t> mic = micOf(good);
+  std::memcpy(good.data() + 30, mic.data(), kBipMicBytes);
+  {
+    Sta s = armed();
+    CHECK(staPmfEndAllowed(s, good.data(), uint32_t(good.size()), true));
+    CHECK(s.pmf.ipn[0] == 2);   // the accepted frame's IPN is the newest now
+  }
+  // a disassociation carries its MMIE the same way
+  {
+    std::vector<uint8_t> away = groupEnd(kDot11Disassoc, 8, 4, ipn2, nullptr);
+    const std::vector<uint8_t> m2 = micOf(away);
+    std::memcpy(away.data() + 30, m2.data(), kBipMicBytes);
+    Sta s = armed();
+    CHECK(staPmfEndAllowed(s, away.data(), uint32_t(away.size()), true));
+  }
+  // a replay of the accepted one is refused, whatever its MIC says
+  {
+    Sta s = armed();
+    CHECK(staPmfEndAllowed(s, good.data(), uint32_t(good.size()), true));
+    CHECK(!staPmfEndAllowed(s, good.data(), uint32_t(good.size()), true));
+  }
+  // the association without its IGTK yet refuses the group-addressed frame whole
+  {
+    Sta s = armed();
+    s.pmf.have = false;
+    CHECK(!staPmfEndAllowed(s, good.data(), uint32_t(good.size()), true));
+  }
+  // the wrong key's id, a MIC that is not the IGTK's, no MMIE at all, another element's id, a cut frame
+  {
+    Sta s = armed();
+    std::vector<uint8_t> otherId = groupEnd(kDot11Deauth, 3, 5, ipn2, mic.data());
+    CHECK(!staPmfEndAllowed(s, otherId.data(), uint32_t(otherId.size()), true));
+  }
+  {
+    Sta s = armed();
+    std::vector<uint8_t> tampered = groupEnd(kDot11Deauth, 3, 4, ipn2, mic.data());
+    tampered[33] ^= 0x40;
+    CHECK(!staPmfEndAllowed(s, tampered.data(), uint32_t(tampered.size()), true));
+  }
+  {
+    Sta s = armed();
+    const uint8_t none[2] = {3, 0};
+    std::vector<uint8_t> bare = apFrame(kDot11Deauth, std::vector<uint8_t>(none, none + 2));
+    CHECK(!staPmfEndAllowed(s, bare.data(), uint32_t(bare.size()), true));
+  }
+  {
+    Sta s = armed();
+    std::vector<uint8_t> wrongElement = groupEnd(kDot11Deauth, 3, 4, ipn2, mic.data());
+    wrongElement[26] = 77;
+    CHECK(!staPmfEndAllowed(s, wrongElement.data(), uint32_t(wrongElement.size()), true));
+  }
+  {
+    Sta s = armed();
+    std::vector<uint8_t> cut = good;
+    cut.resize(40);
+    CHECK(!staPmfEndAllowed(s, cut.data(), uint32_t(cut.size()), true));
+  }
+  // the individually addressed ends: the protected frame bit is the rule (CCMP is the firmware's), and an unprotected
+  // one is refused — the teardown never rides it
+  {
+    Sta s = armed();
+    const uint8_t reason[2] = {3, 0};
+    std::vector<uint8_t> plain = apFrame(kDot11Deauth, std::vector<uint8_t>(reason, reason + 2));
+    CHECK(!staPmfEndAllowed(s, plain.data(), uint32_t(plain.size()), false));
+    std::vector<uint8_t> protectedFrame = plain;
+    protectedFrame[1] = 0x40;
+    CHECK(staPmfEndAllowed(s, protectedFrame.data(), uint32_t(protectedFrame.size()), false));
+    // the receive status's MIC error is refused before the machine sees any of it (the mask the review asked widened)
+    CHECK((kWmiRxStatusBad & kWmiRxStatusErrMic) == kWmiRxStatusErrMic);
+  }
+}
+
+// ============================================================================== the receive rule, the join driven
+// The SAE join lands associated (as the loopback drive above does), the IGTK arms the machine's receive rule, and the
+// ends of the association behave: the unprotected and the unauthenticated ones are refused (the link stays up), the
+// authenticated one ends it. A WPA2 association keeps today's rule: the first deauthentication ends it, unprotected.
+static void testPmfJoinReceive()
+{
+  StaOptions o;
+  o.profileWaitMs = 2000;
+  o.holdMs = 30000;
+  o.stepMs = 500;
+  o.scanWaitMs = 1000;
+  const uint8_t igtk[16] = {0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f};
+  auto groupEnd = [&](uint16_t reason, uint8_t keyId, const uint8_t *ipn6, const uint8_t *micIn) {
+    std::vector<uint8_t> f(kBipFrameMin, 0);
+    f[0] = kDot11Deauth;
+    for (unsigned i = 0; i < 6; ++i) {
+      f[4 + i] = 0xff;
+      f[10 + i] = kAp5[i];
+      f[16 + i] = kAp5[i];
+    }
+    f[24] = uint8_t(reason);
+    f[25] = uint8_t(reason >> 8);
+    f[26] = 76;
+    f[27] = 18;
+    f[28] = uint8_t(keyId & 7);   // the control: the key id in the low three bits of its first byte
+    f[29] = 0;
+    if (micIn) std::memcpy(f.data() + 30, micIn, kBipMicBytes);
+    if (ipn6) std::memcpy(f.data() + 38, ipn6, kBipIpnBytes);
+    return f;
+  };
+  auto micOf = [&](const std::vector<uint8_t> &f) {
+    std::vector<uint8_t> data(f.begin() + 10, f.begin() + 16);
+    std::vector<uint8_t> zeroed(f.begin(), f.begin() + kBipFrameMin);
+    std::fill(zeroed.begin() + 30, zeroed.begin() + 38, 0);
+    data.insert(data.end(), zeroed.begin(), zeroed.end());
+    uint8_t t[16];
+    bipCmac(igtk, data.data(), uint32_t(data.size()), t);
+    return std::vector<uint8_t>(t, t + kBipMicBytes);
+  };
+  {
+    Model m;
+    m.saeNetworks();
+    m.begin(o, PianoWifiSecSae, kStaFlagSae);
+    const std::vector<uint8_t> commit = commitPayload(0x70);
+    const std::vector<uint8_t> confirm = confirmPayload(1);
+    for (unsigned t = 0; t < 800 && m.sta.step != kStaAuth; ++t) m.turn();
+    CHECK(m.portAuth(kDot11AuthTransactionCommit, commit, nullptr) == uint32_t(kSaePortSend));
+    m.turn();
+    m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionCommit, 0, commit)), m.startFreq);
+    CHECK(m.portAuth(kDot11AuthTransactionConfirm, confirm, kPmkid) == uint32_t(kSaePortSend));
+    m.turn();
+    m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionConfirm, 0, confirm)), m.startFreq);
+    for (unsigned t = 0; t < 800 && m.sta.step != kStaAssociated; ++t) m.turn();
+    CHECK(m.sta.step == kStaAssociated);
+    // the IGTK installs (the owner's hand at the key's completion): the receive rule is armed
+    m.sta.pmf.have = true;
+    m.sta.pmf.keyId = 4;
+    std::memcpy(m.sta.pmf.key, igtk, 16);
+    const uint8_t ipn1[6] = {1, 0, 0, 0, 0, 0};
+    std::memcpy(m.sta.pmf.ipn, ipn1, 6);
+    // the unprotected unicast deauthentication is refused: the link stays up
+    const uint8_t reason[2] = {3, 0};
+    m.deliver(apFrame(kDot11Deauth, std::vector<uint8_t>(reason, reason + 2)), m.startFreq);
+    CHECK(m.sta.disconnect == kStaDiscNone && m.sta.pmfDrops == 1 && m.sta.step == kStaAssociated);
+    // the group-addressed one without an MMIE is refused, as the one whose MIC is not the IGTK's
+    const uint8_t ipn2[6] = {2, 0, 0, 0, 0, 0};
+    m.deliver(groupEnd(3, 4, ipn2, nullptr), m.startFreq);
+    CHECK(m.sta.pmfDrops == 2);
+    std::vector<uint8_t> badMic = groupEnd(3, 4, ipn2, micOf(groupEnd(3, 4, ipn2, nullptr)).data());
+    badMic[34] ^= 0x01;
+    m.deliver(badMic, m.startFreq);
+    CHECK(m.sta.pmfDrops == 3);
+    // the authenticated one ends the association
+    std::vector<uint8_t> good = groupEnd(3, 4, ipn2, micOf(groupEnd(3, 4, ipn2, nullptr)).data());
+    m.deliver(good, m.startFreq);
+    CHECK(m.sta.disconnect == kStaDiscDeauth && m.sta.pmfDrops == 3);
+    m.run(6000);
+    CHECK(staFinished(m.sta));
+  }
+  {
+    // the WPA2 association keeps today's rule: the first deauthentication ends it, whatever its protection
+    Model m;
+    m.wpa2Networks();
+    m.begin(o, PianoWifiSecWpa2Psk, kStaFlagSae);
+    for (unsigned t = 0; t < 800 && m.sta.step != kStaAssociated; ++t) m.turn();
+    CHECK(m.sta.step == kStaAssociated && !m.sta.saeActive);
+    const uint8_t reason[2] = {3, 0};
+    m.deliver(apFrame(kDot11Deauth, std::vector<uint8_t>(reason, reason + 2)), m.startFreq);
+    CHECK(m.sta.disconnect == kStaDiscDeauth && m.sta.pmfDrops == 0);
+    m.run(6000);
+    CHECK(staFinished(m.sta));
+  }
+}
+
+// ============================================================================ the exchange again, the drain with it
+// An exchange that fails after its first relayed frame is followed by the next candidate's own (the review's fifth P1):
+// the relay counter restarts, so the drain's marker must have been forgotten — a marker left set would discard the next
+// exchange's every relayed frame (its ids repeat), and the duplicate rule would never let the client speak again.
+static void testSaeExchangeRestartDrain()
+{
+  Model m;
+  StaOptions o;
+  o.profileWaitMs = 2000;
+  o.holdMs = 5000;
+  o.stepMs = 500;
+  o.scanWaitMs = 1000;
+  m.saeNetworks2();
+  m.begin(o, PianoWifiSecSae, kStaFlagSae);
+  const std::vector<uint8_t> commitA = commitPayload(0x50);
+  const std::vector<uint8_t> commitB = commitPayload(0x60);
+  // the first candidate's exchange: the commit out, the access point's commit relayed up, then silence
+  for (unsigned t = 0; t < 800 && m.sta.step != kStaAuth; ++t) m.turn();
+  CHECK(m.sta.step == kStaAuth);
+  CHECK(m.portAuth(kDot11AuthTransactionCommit, commitA, nullptr) == uint32_t(kSaePortSend));
+  m.turn();
+  m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionCommit, 0, commitA)), m.startFreq);
+  CHECK(m.relayedUp.size() == 1 && m.relayDrained == 1);
+  // the access point never answers its commit: the exchange fails, the next candidate's own begins (the relay counter
+  // restarts at zero, the drain's marker forgotten with it)
+  for (unsigned t = 0; t < 4000 && !(m.sta.step == kStaAuth && m.sta.bssid[5] == kAp2[5]); ++t) m.turn();
+  CHECK(m.sta.step == kStaAuth);
+  CHECK(m.sta.bssid[5] == kAp2[5]);   // the second access point of the name
+  CHECK(m.relayDrained == 0);
+  // its first relayed frame reaches the client again (a stale marker would have discarded it, and every later one)
+  CHECK(m.portAuth(kDot11AuthTransactionCommit, commitB, nullptr) == uint32_t(kSaePortSend));
+  m.turn();
+  m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionCommit, 0, commitB), kAp2), m.startFreq);
+  CHECK(m.relayedUp.size() == 2 && m.relayMatches(kDot11AuthTransactionCommit, commitB));
+}
+
 int main()
 {
   printf("piano-wifi SAE host tests\n");
@@ -1463,8 +1785,12 @@ int main()
   testPortAuthMessages();
   testKeys();
   testRelayMachine();
+  testAssociationGeneration();
+  testBipReceiveRule();
   testSaeJoin();
   testSaeRefusals();
+  testPmfJoinReceive();
+  testSaeExchangeRestartDrain();
   testWireCompatB1();
   testDefaultOffJoin();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);

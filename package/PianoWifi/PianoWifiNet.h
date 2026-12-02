@@ -126,13 +126,14 @@ enum {
 
 /* The SAE lane (WPA3-SAE Personal, AKM 00-0F-AC:8 with management frame protection required): the SAE commit and confirm
  * travel over 802.11 authentication frames whose fixed body (auth_alg 3, transaction sequence, status) the kext builds; the
- * variable part is the exchange's own: a commit carries the sender's scalar (32 bytes, little endian) then its element (64:
- * the x then the y of the curve point, group 19), a confirm the send-confirm number (2, little endian) then the 32-byte
- * confirm. The dragonfly crypto itself (the passphrase never crosses this port, as the PMK never does) is the client's; the
- * kext only relays and drives the frames. AUTH_TX may carry the exchange's PMKID (16 bytes) once it is known, which the kext
- * puts into the association request's RSN element. Every field is checked against its bounds: a payload of any other length
- * than its transaction's, or a PMKID of any other length than 0 or 16, is refused (EINVAL), never trusted. */
-#define PIANO_WIFI_8021X_AUTH_COMMIT_BYTES 96u   /* scalar 32 + element 64 */
+ * variable part is the exchange's own: a commit carries the 2-byte little-endian finite cyclic group identifier (19, the
+ * P-256 this suite runs), the sender's scalar (32 bytes, little endian) then its element (64: the x then the y of the curve
+ * point), a confirm the send-confirm number (2, little endian) then the 32-byte confirm. The dragonfly crypto itself (the
+ * passphrase never crosses this port, as the PMK never does) is the client's; the kext only relays and drives the frames.
+ * AUTH_TX may carry the exchange's PMKID (16 bytes) once it is known, which the kext puts into the association request's
+ * RSN element. Every field is checked against its bounds: a payload of any other length than its transaction's, or a PMKID
+ * of any other length than 0 or 16, is refused (EINVAL), never trusted. */
+#define PIANO_WIFI_8021X_AUTH_COMMIT_BYTES 98u   /* group id 2 + scalar 32 + element 64 */
 #define PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES 34u  /* send-confirm 2 + confirm 32 */
 #define PIANO_WIFI_8021X_AUTH_PAYLOAD_MAX PIANO_WIFI_8021X_AUTH_COMMIT_BYTES
 #define PIANO_WIFI_8021X_AUTH_PMKID_BYTES 16u
@@ -142,7 +143,7 @@ enum {
 struct piano_wifi_8021x_auth {
   uint32_t generation;
   uint16_t transaction;   /* 1 commit, 2 confirm */
-  uint16_t payload_len;   /* commit: 96 (scalar, element); confirm: 34 (send-confirm, confirm) */
+  uint16_t payload_len;   /* commit: 98 (group, scalar, element); confirm: 34 (send-confirm, confirm) */
   uint16_t status;        /* the frame's own status field (0 in the frames a station sends) */
   uint8_t pmkid_len;      /* AUTH_TX only: 0 or 16 */
   uint8_t reserved;

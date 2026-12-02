@@ -23,7 +23,11 @@ namespace pianowifi {
 constexpr uint32_t kDot11AuthSae = 3;   // the authentication algorithm the SAE exchange speaks
 constexpr uint32_t kDot11AuthTransactionCommit = 1, kDot11AuthTransactionConfirm = 2;
 constexpr uint32_t kSaeScalarBytes = 32, kSaeElementBytes = 64;
-constexpr uint32_t kSaeCommitBytes = kSaeScalarBytes + kSaeElementBytes;      // 96
+// wifi-sae (P1 review): a commit's variable part names its finite cyclic group first — the 2-byte little-endian group
+// identifier (19, the P-256 this suite runs), then the 96 bytes of scalar and element. A commit without it is not one
+// the standard's peers accept (802.11-2020's SAE commit: status || group || scalar || element).
+constexpr uint32_t kSaeGroupBytes = 2, kSaeGroupId = 19;
+constexpr uint32_t kSaeCommitBytes = kSaeGroupBytes + kSaeScalarBytes + kSaeElementBytes;   // 98
 constexpr uint32_t kSaeSendConfirmBytes = 2, kSaeConfirmBytes = 32;
 constexpr uint32_t kSaeConfirmFrameBytes = kSaeSendConfirmBytes + kSaeConfirmBytes;   // 34
 constexpr uint32_t kSaePmkidBytes = 16;

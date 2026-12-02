@@ -13,12 +13,17 @@
 // hands the pairwise and the group key to the kext (KEY) and opens the port (AUTHORIZE). Group rekeys (group message 1) are
 // answered with group message 2 and a new KEY. On a WPA3-SAE association (AKM 00-0F-AC:8, the LINK message's akm 8) the
 // four-way runs with the SHA-256 suite -- PTK = KDF-384, MIC = HMAC-SHA256-128, key descriptor version 0 -- and message 3's
-// IGTK KDE (00-0F-AC type 9) is handed over as a BIP-CMAC-128 key (cipher 7) with its IPN as the RSC. The SAE commit and
-// confirm themselves (dragonfly, group 19, SaeCrypto.h) travel over auth frames, a lane the kext does not relay yet: until
-// it does, an SAE passphrase alone gives no PMK and the association ends after the 10 s (a raw 64-hex PMK runs the four-way
-// today, which is what the self-test drives). A wrong MIC on message 3 after three tries, or no message 1 within 10 s, ends
-// the association (LEAVE). Crypto: CommonCrypto (PBKDF2-HMAC-SHA1, HMAC-SHA1/SHA256, AES key wrap) and the self-contained
-// P-256 of SaeP256.h, the system's own library and this repository's only new math.
+// IGTK KDE (00-0F-AC type 9) is handed over as a BIP-CMAC-128 key (cipher 7) with its IPN as the RSC. The SAE exchange
+// itself (dragonfly, group 19, SaeCrypto.h) rides the kext's auth-frame relay (the review's second P1, wired both ways): on
+// the association's LINK the commit goes out as AUTH_TX (the 98-byte group-19 payload: the 2-byte little-endian group
+// identifier, the scalar, the element), the access point's commit comes back as AUTH_RX and is checked (the group, the
+// curve, the reflection rule) before the keys derive, and the client's confirm answers it as AUTH_TX with the exchange's
+// PMKID riding it; the peer's confirm arrives as AUTH_RX and is verified. The same association's later LINK refreshes the
+// cached RSN elements (the association request's 40-byte element carries the PMKID: message 2 must send exactly those
+// bytes). A raw 64-hex PMK runs the four-way directly -- that lane has no passphrase and no exchange, and is what the
+// self-test drives. A wrong MIC on message 3 after three tries, or no message 1 within 10 s, ends the association (LEAVE).
+// Crypto: CommonCrypto (PBKDF2-HMAC-SHA1, HMAC-SHA1/SHA256, AES key wrap) and the self-contained P-256 of SaeP256.h, the
+// system's own library and this repository's only new math.
 //
 // Logged (syslog, facility daemon, and stderr): states, message numbers, lengths and results only; never the network's name,
 // a passphrase, a key, a nonce or an address.
@@ -292,6 +297,73 @@ static int install_igtk(send_fn send, void *ctx, struct handshake *h, uint8_t id
     h->igtk_have = true;
   }
   return rc;
+}
+
+// --------------------------------------------------------------------------- the wifi-sae relay (AUTH_TX / AUTH_RX)
+#define SAE_GROUP 19
+
+// The commit's 98-byte payload as the wire wants it (PianoWifiNet.h's boundary): the finite cyclic group's identifier
+// (little endian 19, the P-256 this suite runs), then the scalar, then the element.
+static void sae_commit_payload(const struct sae *s, uint8_t out[PIANO_WIFI_8021X_AUTH_COMMIT_BYTES])
+{
+  out[0] = (uint8_t)SAE_GROUP;
+  out[1] = 0;
+  memcpy(out + 2, s->own_scalar, SAE_SCALAR_LEN);
+  memcpy(out + 2 + SAE_SCALAR_LEN, s->own_element, SAE_ELEMENT_LEN);
+}
+
+static int send_auth(send_fn send, void *ctx, const struct handshake *h, uint16_t transaction,
+                     const uint8_t *payload, uint16_t payload_len, const uint8_t pmkid[16])
+{
+  struct piano_wifi_8021x_auth a = { .generation = h->generation, .transaction = transaction, .payload_len = payload_len,
+                                     .status = 0, .pmkid_len = (uint8_t)(pmkid ? PIANO_WIFI_8021X_AUTH_PMKID_BYTES : 0) };
+  memcpy(a.payload, payload, payload_len);
+  if (pmkid) memcpy(a.pmkid, pmkid, PIANO_WIFI_8021X_AUTH_PMKID_BYTES);
+  int rc = send(ctx, PIANO_WIFI_8021X_AUTH_TX, &a, sizeof a, NULL, 0);
+  wipe(&a, sizeof a);
+  return rc;
+}
+
+// The client's commit, as AUTH_TX: the dragonfly commit prepared at the association's LINK goes out (the kext drives the
+// frame and waits for the access point's answer). 0 sent.
+static int sae_send_commit(send_fn send, void *ctx, struct handshake *h)
+{
+  if (!h->sae_commit) return -EINVAL;
+  uint8_t payload[PIANO_WIFI_8021X_AUTH_COMMIT_BYTES];
+  sae_commit_payload(&h->sae, payload);
+  int rc = send_auth(send, ctx, h, PIANO_WIFI_8021X_AUTH_TX_COMMIT, payload, (uint16_t)sizeof payload, NULL);
+  wipe(payload, sizeof payload);
+  return rc;
+}
+
+// One authentication frame of the access point's (AUTH_RX, every field bounds-checked by the kext): the peer's commit
+// checked (the group this suite runs, the scalar in range, the element on the curve, never a reflection of our own) and
+// processed — the client's confirm answers it as AUTH_TX, the exchange's PMKID riding it for the association request's
+// RSN element; the peer's confirm is verified with a constant-time compare. 0 ok, <0 to leave.
+static int on_auth_rx(struct handshake *h, const struct piano_wifi_8021x_auth *a, send_fn send, void *ctx)
+{
+  if (!h->sae_commit || a->generation != h->generation) return 0;   // not this association's exchange (a raw PMK's join)
+  if (a->status != 0) return -1;                                    // the access point refused the exchange
+  if (a->transaction == PIANO_WIFI_8021X_AUTH_TX_COMMIT) {
+    if (a->payload_len != PIANO_WIFI_8021X_AUTH_COMMIT_BYTES) return -1;
+    const uint16_t group = (uint16_t)(a->payload[0] | a->payload[1] << 8);
+    if (group != SAE_GROUP) { say("the access point's commit names group %u, not 19: refused", group); return -1; }
+    int rc = sae_commit_check(&h->sae, a->payload + 2, a->payload + 2 + SAE_SCALAR_LEN);
+    if (rc == -2) return 0;               // a reflection of our own commit: silently discarded
+    if (rc != 0) { say("the access point's commit is not a P-256 commit: refused"); return -1; }
+    if (sae_process_commit(&h->sae) != 0) { say("the SAE keys could not be derived: refused"); return -1; }
+    uint8_t payload[PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES];
+    if (sae_write_confirm(&h->sae, payload) != 0) return -1;
+    int rc2 = send_auth(send, ctx, h, PIANO_WIFI_8021X_AUTH_TX_CONFIRM, payload, (uint16_t)sizeof payload, h->sae.pmkid);
+    wipe(payload, sizeof payload);
+    say("the access point's commit taken: the client's confirm sent (%d)", rc2);
+    return rc2 == 0 ? 0 : -1;
+  }
+  if (a->transaction == PIANO_WIFI_8021X_AUTH_TX_CONFIRM) {
+    if (a->payload_len != PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES || h->sae.state < 2) return -1;
+    return sae_check_confirm(&h->sae, a->payload) != 0 ? -1 : 0;
+  }
+  return 0;
 }
 
 // One received EAPOL frame; returns 1 when the keys went to the kext (the caller then authorizes), 0 otherwise, <0 to leave.
@@ -689,14 +761,29 @@ static int run(const char *profile_path, bool once)
         } else if (!load_pmk(profile_path, &ps)) {
           say("no usable join profile: the four-way handshake cannot run (generation %u)", l.generation);
         }
-        if (h.akm == 8 && ps.sae && ps.sae_psk[0]) {   // the dragonfly PWE and commit, for the exchange to come
+        if (h.akm == 8 && ps.sae && ps.sae_psk[0]) {   // the dragonfly PWE and commit, and the exchange it starts
           if (sae_prepare_commit(&h.sae, h.aa, h.spa, (const uint8_t *)ps.sae_psk, strlen(ps.sae_psk)) == 0) {
             h.sae_commit = true;
-            say("SAE commit prepared (group 19, scalar %d bytes, element %d bytes): waiting for the auth-frame lane",
-                SAE_SCALAR_LEN, SAE_ELEMENT_LEN);
+            int rc = sae_send_commit(sock_send, NULL, &h);
+            say("SAE commit %s (group 19, %u bytes: the group id, the scalar, the element): %d",
+                rc == 0 ? "sent" : "NOT sent", PIANO_WIFI_8021X_AUTH_COMMIT_BYTES, rc);
           } else {
             say("the SAE commit could not be prepared (generation %u)", l.generation);
           }
+        }
+      } else if (l.state == PIANO_WIFI_8021X_STATE_ASSOCIATED && l.generation == h.generation && h.generation) {
+        // The same association's later LINK message (a WPA3-SAE join's exchange armed this generation first): the RSN
+        // elements it names now are the association request's own — the exchange's PMKID rides the element once the
+        // exchange produced one, and the four-way's message 2 must carry exactly those bytes, so the cached ones move.
+        size_t ap = l.ap_rsn_len <= sizeof h.ap_rsn ? l.ap_rsn_len : 0;
+        size_t own = l.own_rsn_len <= sizeof h.own_rsn ? l.own_rsn_len : 0;
+        if (ap != h.ap_rsn_len || own != h.own_rsn_len || memcmp(h.ap_rsn, l.ap_rsn, ap) != 0 ||
+            memcmp(h.own_rsn, l.own_rsn, own) != 0) {
+          h.ap_rsn_len = ap;
+          h.own_rsn_len = own;
+          memcpy(h.ap_rsn, l.ap_rsn, ap);
+          memcpy(h.own_rsn, l.own_rsn, own);
+          say("the association's RSN elements refreshed (%zu and %zu bytes)", ap, own);
         }
       } else if (l.state == PIANO_WIFI_8021X_STATE_AUTHORIZED) {
         say("the port is open (generation %u)", l.generation);
@@ -726,6 +813,16 @@ static int run(const char *profile_path, bool once)
       } else if (rc < 0) {
         send_request(sock_send, NULL, PIANO_WIFI_8021X_LEAVE, h.generation, 15);
         say("left the association (generation %u)", h.generation);
+        associated_at = 0;
+      }
+    } else if (hd.type == PIANO_WIFI_8021X_AUTH_RX && body_len == sizeof(struct piano_wifi_8021x_auth)) {
+      struct piano_wifi_8021x_auth a;
+      memcpy(&a, body, sizeof a);
+      int rc = on_auth_rx(&h, &a, sock_send, NULL);
+      wipe(&a, sizeof a);
+      if (rc < 0) {
+        send_request(sock_send, NULL, PIANO_WIFI_8021X_LEAVE, h.generation, 15);
+        say("the SAE exchange failed: left the association (generation %u)", h.generation);
         associated_at = 0;
       }
     } else if (hd.type == PIANO_WIFI_8021X_RESULT && body_len >= sizeof(struct piano_wifi_8021x_result)) {
@@ -763,12 +860,26 @@ struct model {
   uint64_t igtk_rsc;
   uint8_t igtk_got[16];
   int fail_igtk;                                // 1: refuse the IGTK install (the kext cannot take a cipher 7 key)
+  int auth_tx;                                  // the SAE relay lane's AUTH_TX (the kext drives the frames)
+  uint16_t auth_tx_transaction, auth_tx_pmkid_len;
+  uint8_t auth_tx_payload[PIANO_WIFI_8021X_AUTH_PAYLOAD_MAX];
+  size_t auth_tx_len;
+  uint8_t auth_tx_pmkid[PIANO_WIFI_8021X_AUTH_PMKID_BYTES];
 };
 
 static int model_send(void *ctx, uint16_t type, const void *body, size_t body_len, const void *tail, size_t tail_len)
 {
   struct model *m = ctx;
   if (type == PIANO_WIFI_8021X_EAPOL_TX) { memcpy(m->last, tail, tail_len); m->last_len = tail_len; m->eapol_tx++; }
+  if (type == PIANO_WIFI_8021X_AUTH_TX) {
+    const struct piano_wifi_8021x_auth *a = body;
+    m->auth_tx++;
+    m->auth_tx_transaction = a->transaction;
+    m->auth_tx_len = a->payload_len;
+    memcpy(m->auth_tx_payload, a->payload, a->payload_len);
+    m->auth_tx_pmkid_len = a->pmkid_len;
+    if (a->pmkid_len) memcpy(m->auth_tx_pmkid, a->pmkid, a->pmkid_len);
+  }
   if (type == PIANO_WIFI_8021X_KEY) {
     const struct piano_wifi_8021x_key *k = body;
     if (k->group && k->cipher == 7) {           // the IGTK: BIP-CMAC-128
@@ -1055,6 +1166,64 @@ static int self_test(void)
   }
   sae_clear(&sa);
   sae_clear(&sb);
+
+  // The auth-frame relay (the kext's AUTH_TX/AUTH_RX, driven both ways): the commit payload names the group first (little
+  // endian 19, 98 bytes whole), the peer's commit checked and processed answers with the client's confirm (the exchange's
+  // PMKID riding it), the peer's confirm verifies — and every other shape is refused, no frame of it sent, the link left.
+  {
+    struct handshake hr = {0};
+    hr.generation = 21;
+    hr.akm = 8;
+    check(sae_prepare_commit_seeded(&hr.sae, sta_mac, ap_mac, sae_pw, strlen((char *)sae_pw), rand_a, mask_a) == 0,
+          "the relay lane's client prepares its commit");
+    hr.sae_commit = true;
+    struct sae sp;
+    check(sae_prepare_commit_seeded(&sp, ap_mac, sta_mac, sae_pw, strlen((char *)sae_pw), rand_b, mask_b) == 0,
+          "the relay lane's model peer prepares its commit");
+    m.auth_tx = 0;
+    check(sae_send_commit(model_send, &m, &hr) == 0 && m.auth_tx == 1 &&
+          m.auth_tx_transaction == PIANO_WIFI_8021X_AUTH_TX_COMMIT,
+          "the client's commit goes out as AUTH_TX");
+    check(m.auth_tx_len == 98 && m.auth_tx_payload[0] == 19 && m.auth_tx_payload[1] == 0 &&
+          !memcmp(m.auth_tx_payload + 2, hr.sae.own_scalar, 32) && !memcmp(m.auth_tx_payload + 34, hr.sae.own_element, 64),
+          "the commit's payload is the 2-byte group id, then the scalar, then the element (98 bytes)");
+    check(sae_commit_check(&sp, m.auth_tx_payload + 2, m.auth_tx_payload + 34) == 0 && sae_process_commit(&sp) == 0,
+          "the model peer takes the client's commit from the wire and derives its keys");
+    struct piano_wifi_8021x_auth rx = { .generation = 21, .transaction = PIANO_WIFI_8021X_AUTH_TX_COMMIT, .payload_len = 98 };
+    rx.payload[0] = 19;
+    memcpy(rx.payload + 2, sp.own_scalar, 32);
+    memcpy(rx.payload + 34, sp.own_element, 64);
+    int before = m.auth_tx;
+    check(on_auth_rx(&hr, &rx, model_send, &m) == 0 && hr.sae.state == 2 && m.auth_tx == before + 1 &&
+          m.auth_tx_transaction == PIANO_WIFI_8021X_AUTH_TX_CONFIRM && m.auth_tx_len == 34 && m.auth_tx_pmkid_len == 16 &&
+          !memcmp(m.auth_tx_pmkid, hr.sae.pmkid, 16),
+          "the peer's commit taken: the client's confirm answers as AUTH_TX, the PMKID riding it");
+    uint8_t pc[34];
+    check(sae_write_confirm(&sp, pc) == 0, "the model peer writes its confirm");
+    struct piano_wifi_8021x_auth rx2 = { .generation = 21, .transaction = PIANO_WIFI_8021X_AUTH_TX_CONFIRM, .payload_len = 34 };
+    memcpy(rx2.payload, pc, 34);
+    check(on_auth_rx(&hr, &rx2, model_send, &m) == 0, "the peer's confirm verifies");
+    before = m.auth_tx;
+    rx2.payload[10] ^= 1;
+    check(on_auth_rx(&hr, &rx2, model_send, &m) < 0, "a tampered peer confirm leaves");
+    struct piano_wifi_8021x_auth rx3 = rx;
+    rx3.status = 13;
+    check(on_auth_rx(&hr, &rx3, model_send, &m) < 0, "a peer commit with a refusal status leaves");
+    struct piano_wifi_8021x_auth rx4 = rx;
+    rx4.payload[1] = 20;
+    check(on_auth_rx(&hr, &rx4, model_send, &m) < 0, "a peer commit of another group is refused");
+    struct piano_wifi_8021x_auth rx5 = rx;
+    rx5.payload_len = 96;
+    check(on_auth_rx(&hr, &rx5, model_send, &m) < 0, "a peer commit without the group field is refused");
+    struct piano_wifi_8021x_auth rx6 = rx;
+    rx6.generation = 20;
+    check(on_auth_rx(&hr, &rx6, model_send, &m) == 0 && m.auth_tx == before,
+          "another association's frame is not this exchange's, and nothing refused sends a frame");
+    sae_clear(&hr.sae);
+    sae_clear(&sp);
+    wipe(&hr, sizeof hr);
+    wipe(pc, sizeof pc);
+  }
 
   // The AKM 8 four-way: the golden PTK first (KDF-384 over fixed nonces), then the exchange against the model
   // authenticator, whose message 3 carries the RSN, the GTK KDE and the IGTK KDE.
