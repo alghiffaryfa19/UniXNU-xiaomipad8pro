@@ -10,7 +10,9 @@
 //   - mic-array1 (the stereo tap): the endfire pair through the two-mic suppressor — coherent speech (the same or an aligned
 //     copy on both channels) passes within 1 dB of the mono path at the found alignment; independent (diffuse) channels are
 //     suppressed at least 3 dB beyond the mono NS; either channel silent alone falls back to single-channel RNNoise on the live
-//     one at unity; a mono -> stereo layout flip re-anchors and keeps delivering.
+//     one at unity; a mono -> stereo layout flip re-anchors and keeps delivering; identical 999 Hz on the pair, 100 blocks, the
+//     spatial gain at unity (the positive-peak alignment regression); a layout flip landing with 960+ frames pending re-anchors
+//     cleanly both ways.
 //   micns_host --wav IN.wav OUT.wav [--bypass]: a recording (mono 16-bit, 48 kHz or 24 kHz, the latter upsampled x2 and the output
 //   decimated back) through the same tap/core path in simulated real time, for the offline measurement (piano-vpio-measure.py block).
 // clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wno-null-dereference -I../third_party/rnnoise/include -c ../third_party/rnnoise/src/rnn.c -o /tmp/micns_host.rnn.o && clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Dmalloc=micns_test_malloc -Dcalloc=micns_test_calloc -I../third_party/rnnoise/include -c ../third_party/rnnoise/src/denoise.c -o /tmp/micns_host.denoise.o && clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Dmalloc=micns_test_malloc -c ../third_party/rnnoise/src/kiss_fft.c -o /tmp/micns_host.fft.o && clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -DPIANO_MICNS_TEST_ALLOC -I.. -I../../PianoAudio -I../third_party/rnnoise/include micns_host.c ../MicNsCore.c ../third_party/rnnoise/src/{rnn_data,pitch,celt_lpc}.c /tmp/micns_host.{rnn,denoise,fft}.o -lm -o /tmp/micns_host && /tmp/micns_host
@@ -294,6 +296,67 @@ static void testDualNs(void)
     CHECK(audio_tap_channels(tap) == 2u);
 }
 
+// ---- the Codex P1 regression: identical 999 Hz on both channels, 100 consecutive blocks at unity — the old |peak| lag search
+// took the pair's negative correlation peak and floored 92 of 100 blocks (about 6.3 dB of valid speech lost).
+static int16_t sine999(uint64_t i)
+{
+    return (int16_t)lrint(sin(2.0 * M_PI * 999.0 * (double)i / 48000.0) * 4000.0);
+}
+
+static void testCoherentTone(void)
+{
+    fresh(0);
+    Writer w = {0, (double)sim_us, 0, 1, 0, sine999, 0, 5, 0, 0, 0, 0};
+    w.src1 = sine999;
+    w.stereo = 1;
+    (void)run(&w, 512, 2.5, 0, 0, 0);
+    const uint64_t blocks = core.s.blocks, spatial = core.s.spatial;
+    const uint32_t lag = core.s.lag;
+    CHECK(core.s.solo == 0);
+    const double kept_stereo = 10.0 * log10(core.s.out_squares / core.s.in_squares);
+    fresh(0);
+    Writer m = {0, (double)sim_us, 0, 1, 0, sine999, 0, 5, 0, 0, 0, 0};
+    (void)run(&m, 512, 2.5, 0, 0, 0);
+    const double kept_mono = 10.0 * log10(core.s.out_squares / core.s.in_squares);
+    printf("tone: identical 999 Hz on the pair over %llu blocks (%llu spatial): %.3f dB kept, the mono path %.3f dB (%+.3f dB)\n",
+           (unsigned long long)blocks, (unsigned long long)spatial, kept_stereo, kept_mono, kept_stereo - kept_mono);
+    CHECK(blocks >= 100 && spatial >= 100 && lag == MICNS_SPATIAL_LAGS);   // every block through the spatial stage, lag 0 kept
+    CHECK(fabs(kept_stereo - kept_mono) < 0.25);   // ~0.0 dB on the pair: not one block floored
+}
+
+// ---- the flip landing mid-read with a full batch pending (960+ frames): the pull's chunk bound holds (audio_tap_read refuses a
+// torn layout, and never writes past its chunk), the re-anchor is clean, both directions. ASan watches pull's chunk[1024].
+static void testLayoutFlipFull(void)
+{
+    static float out[512];
+    // each landing: a pile of frames written with the reader not running, then one period in the other layout (the flip lands)
+    struct {int stereo; uint64_t frames;} const burst[] = {{0, 1920}, {1, 1920}, {0, 1920}, {1, 1920}};
+    reset_noise();
+    fresh(0);
+    Writer w = {0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0};
+    (void)run(&w, 512, 1.0, 0, 0, 0);   // anchored on the mono mix, primed, delivering
+    CHECK(core.s.changes == 0 && core.s.anchors == 1 && core.primed);
+    for (unsigned b = 0; b < sizeof burst / sizeof burst[0]; ++b) {
+        const uint64_t changes = core.s.changes, anchors = core.s.anchors;
+        w.stereo = burst[b].stereo;   // the pile's layout
+        w.src1 = w.stereo ? noise2 : 0;
+        w.batch = 4;   // one completion: four periods at once
+        const uint64_t at = audio_tap_written(tap);
+        while (audio_tap_written(tap) - at < burst[b].frames) {sim_us += 250; writer_step(&w);}   // the reader never runs
+        CHECK(audio_tap_written(tap) - core.cursor >= burst[b].frames);   // the old layout's frames piled up unread
+        w.stereo = !w.stereo;   // the flip: the next period lands in the other layout
+        w.src1 = w.stereo ? noise2 : 0;
+        w.batch = 1;
+        while (audio_tap_written(tap) - at < burst[b].frames + 480) {sim_us += 250; writer_step(&w);}
+        CHECK(audio_tap_channels(tap) == (uint32_t)(w.stereo ? 2u : 1u));
+        (void)micns_read(&core, out, 512);   // sees the new layout: re-anchors at the newest frame, drops the torn pile
+        CHECK(core.s.changes == changes + 1 && core.s.anchors == anchors + 1 && !core.primed);
+    }
+    Result r = run(&w, 512, 1.0, 0, 0, 0);
+    CHECK(core.s.changes == 4 && core.s.anchors == 5 && core.primed && r.out2 > 0.0 && core.s.missing == 0);
+    printf("flip: 960+ pending frames at every landing, both directions, missing %llu\n", (unsigned long long)core.s.missing);
+}
+
 static void testBounds(void)
 {
     static float out[MICNS_MAX_READ + 2];
@@ -535,6 +598,8 @@ int main(int argc, char **argv)
     testPassthrough(-150, 4096, 150.0);
     testRnnoise();
     testDualNs();
+    testCoherentTone();
+    testLayoutFlipFull();
     testEvents();
     testBounds();
     micns_free(&core);

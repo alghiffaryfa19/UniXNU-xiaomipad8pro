@@ -126,14 +126,16 @@ static float spatial_gain(MicNs *m)
         m->s.solo++;
         return m->gain;
     }
-    /* the endfire alignment: the lag +-lags maximizing the pair's correlation over the block's interior (an all-zero
-     * correlation keeps the previous lag; the gain's own smoothing absorbs the rest) */
-    double best = 0;
+    /* the endfire alignment: the lag +-lags maximizing the pair's positive correlation over the block's interior (the two DMICs
+     * share one acoustic polarity, so the propagation lag shows a positive peak, and the Wiener step below assumes the aligned
+     * pair sums — taking a negative peak would read speech as the residual and floor it). An all-zero or never-positive block
+     * keeps the previous lag: the sum hypothesis then reads near-silence and the gain's own smoothing absorbs the rest. */
+    double best = 0.0;
     int32_t chosen = m->lag;
     for (int32_t d = -(int32_t)lags; d <= (int32_t)lags; ++d) {
         double c = 0;
         for (uint32_t i = i0; i < i0 + interior; ++i) c += (double)x0[i] * x1[i - d];
-        if (fabs(c) > fabs(best)) {best = c; chosen = d;}
+        if (c > best) {best = c; chosen = d;}
     }
     m->lag = chosen;
     m->s.lag = (uint32_t)(chosen + (int32_t)lags);
@@ -198,19 +200,25 @@ static void push(MicNs *m, int16_t a, int16_t b)
     if (m->block_fill == MICNS_BLOCK) process_block(m);
 }
 
-/* Process the unread frames in one snapshot so a moving writer cannot prolong the read. */
+/* Process the unread frames in one snapshot so a moving writer cannot prolong the read. The anchor's layout is fixed for the whole
+ * pull: the chunk's frame capacity and the copy agree on it, and audio_tap_read refuses (and the pull re-anchors) when the writer
+ * flipped the layout before or mid-copy — so no torn layout's samples are pushed and nothing is written past the chunk's end. */
 static int pull(MicNs *m)
 {
     int16_t chunk[1024];
-    const int stereo = m->channels == 2u;
+    const uint32_t channels = m->channels;   /* the anchor's layout: 1 the mono mix, 2 the pair */
+    const uint32_t frames = (uint32_t)(sizeof chunk / sizeof chunk[0]) / channels;
     uint64_t pending = audio_tap_written(m->tap) - m->cursor;
     while (pending) {
-        const uint32_t capacity = sizeof chunk / sizeof chunk[0] / (stereo ? 2u : 1u);
-        const uint32_t n = pending > capacity ? capacity : (uint32_t)pending;
-        if (!audio_tap_read(m->tap, m->cursor, chunk, n)) {m->s.lapped++; anchor(m, audio_tap_written(m->tap)); return -1;}
+        const uint32_t n = pending > frames ? frames : (uint32_t)pending;
+        if (!audio_tap_read(m->tap, m->cursor, chunk, n, channels, (uint32_t)(sizeof chunk / sizeof chunk[0]))) {
+            m->s.lapped++;
+            anchor(m, audio_tap_written(m->tap));
+            return -1;
+        }
         m->cursor += n;
         pending -= n;
-        if (stereo) for (uint32_t i = 0; i < n; ++i) push(m, chunk[2 * i], chunk[2 * i + 1]);
+        if (channels == 2u) for (uint32_t i = 0; i < n; ++i) push(m, chunk[2 * i], chunk[2 * i + 1]);
         else for (uint32_t i = 0; i < n; ++i) push(m, chunk[i], chunk[i]);
     }
     return 0;

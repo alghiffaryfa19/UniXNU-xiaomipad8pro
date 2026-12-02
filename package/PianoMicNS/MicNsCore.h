@@ -15,7 +15,7 @@
  *            endfire pair, mic-dual1 flipped), a reader lapped by the writer, or a pipeline more than MICNS_EXCESS frames over its
  *            fill re-anchors at the newest frame.
  *   spatial  with both channels live (mic-dual1, tap channels = 2): each block the core searches the endfire alignment (the lag
- *            +-MICNS_SPATIAL_LAGS frames maximizing the pair's correlation over the block's interior), then takes the Wiener gain of
+ *            +-MICNS_SPATIAL_LAGS frames maximizing the pair's positive correlation over the block's interior), then takes the Wiener gain of
  *            the coherent hypothesis (the pair aligned sums: speech on the array axis) against the residual one (the aligned
  *            difference: diffuse noise stays, coherent cancels), and applies that gain to RNNoise's output. Coherent speech passes
  *            at ~unity; diffuse noise takes up to MICNS_SPATIAL_FLOOR (about -12 dB) beyond RNNoise's own suppression. One mic dead

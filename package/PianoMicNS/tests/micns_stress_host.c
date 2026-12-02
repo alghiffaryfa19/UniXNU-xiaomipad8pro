@@ -24,7 +24,7 @@ static const char *scenario;
 static const uint32_t sizes[] = {64, 128, 240, 256, 333, 512, 960, 1024, 4096};
 typedef struct {
     PianoTapHeader header;
-    int16_t ring[PIANO_TAP_FRAMES];
+    int16_t ring[PIANO_TAP_FRAMES * PIANO_TAP_CHANNELS];   /* v2: up to the interleaved pair per frame */
 } TapMemory;
 _Static_assert(sizeof(TapMemory) == PIANO_TAP_BYTES, "tap layout");
 static TapMemory devices[2];
@@ -116,7 +116,7 @@ static void feed_mono(PianoTapHeader *tap, uint32_t n, Source source, uint32_t g
 
 static AudioLive live;
 static AudioLiveShared shared;
-static int16_t speaker_ring[AUDIO_LIVE_RING * 2], mic_ring[AUDIO_LIVE_MIC_RING];
+static int16_t speaker_ring[AUDIO_LIVE_RING * 2], mic_ring[AUDIO_LIVE_MIC_RING * 2];   /* the Mic ring is interleaved too */
 static uint8_t capture_dma[AUDIO_DMA_MIC + AUDIO_MIC_PERIOD_BYTES];
 
 static void open_stereo(PianoTapHeader *tap)
@@ -132,14 +132,18 @@ static void open_stereo(PianoTapHeader *tap)
     const AudioMicRouteStatus route = audio_live_mic_route_status(&shared);
     CHECK(route.applied == 4 && route.generation == 1);
     audio_live_running(&shared, 1, 1);
+    shared.capturing = 1;
     CHECK(audio_live_mic_request(&shared, 0, AUDIO_MIC_ROUTE_LEGACY) == EBUSY);
+    /* The reader opens on a capturing route-4 Mic: the pair's layout is already up (the writer publishes it with every period,
+     * and mic-dual1 is on from audio_live_shared_init). Anchoring on the unset header would re-anchor on the first period. */
+    __atomic_store_n(&tap->channels, 2u, __ATOMIC_RELAXED);
     CHECK(audio_live_tap_client(&shared, 1) == 1);
 }
 
 static void feed_stereo(PianoTapHeader *tap, uint32_t n)
 {
     const uint64_t first = audio_tap_written(tap);
-    int16_t raw[MICNS_BLOCK];
+    int16_t raw[2 * MICNS_BLOCK];   // the Mic ring always carries the interleaved pair: count frames = 2 * count samples
     uint8_t *dma = capture_dma + AUDIO_DMA_MIC;
     for (uint32_t offset = 0; offset < n;) {
         const uint32_t count = n - offset > MICNS_BLOCK ? MICNS_BLOCK : n - offset;
@@ -153,8 +157,13 @@ static void feed_stereo(PianoTapHeader *tap, uint32_t n)
         }
         const ArAnswer answer = {.data_bytes = count * 4u};
         capture_period(&live, &answer, AUDIO_LIVE_MIC_SETTLE_MS);
-        CHECK(audio_ring_read(&shared.in, raw, count) == count);
-        for (uint32_t i = 0; i < count; ++i) CHECK(raw[i] == tag(first + offset + i));
+        if (shared.want_in) {
+            CHECK(audio_ring_read(&shared.in, raw, count) == count);
+            for (uint32_t i = 0; i < count; ++i) {
+                const int16_t left = tag(first + offset + i);
+                CHECK(raw[2 * i] == left && raw[2 * i + 1] == (int16_t)~(uint16_t)left);
+            }
+        } else CHECK(!audio_ring_fill(&shared.in));
         offset += count;
     }
     CHECK(audio_tap_written(tap) == first + n);

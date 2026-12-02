@@ -3,7 +3,8 @@
 // Host tests of the microphone tap's ABI (AudioTap.h), shared by the kext (writer) and the "Mic (noise reduced)" plug-in (reader):
 // the header's offsets, the ring's wrap, a reader that keeps up, a reader that was lapped (refused), a reader whose copy the writer
 // overtook while it copied (refused by the second load), the writer's metadata, and — version 2 (mic-array1) — the stereo layout:
-// the interleaved pair writer, its ring wrap and the layout switch a reader re-anchors on.
+// the interleaved pair writer, its ring wrap and the layout switch a reader re-anchors on; the layout flip's generation: a reader
+// anchored on one layout is refused the other's samples and never written past its buffer (the pull's chunk, under ASan here).
 //   cc -std=c11 -Wall -Wextra -Werror tap_host.c && ./a.out
 #include <stddef.h>
 #include <stdio.h>
@@ -38,7 +39,7 @@ int main(void)
         if (p % 3 == 2) {   // the reader every 30 ms
             const uint64_t wr = audio_tap_written(h);
             const uint32_t n = (uint32_t)(wr - rd);
-            CHECK(n <= 2048 && audio_tap_read(h, rd, got, n));
+            CHECK(n <= 2048 && audio_tap_read(h, rd, got, n, 1u, sizeof got / sizeof got[0]));
             for (uint32_t i = 0; i < n; ++i, ++value) mismatches += got[i] != (int16_t)(value & 0x7fff);
             rd = wr;
         }
@@ -49,14 +50,14 @@ int main(void)
     CHECK(audio_tap_channels(h) == 1u);
     // a reader that fell more than a ring behind: its oldest frames are gone
     const uint64_t behind = audio_tap_written(h) - PIANO_TAP_FRAMES - 1;
-    CHECK(!audio_tap_read(h, behind, got, 16));
+    CHECK(!audio_tap_read(h, behind, got, 16, 1u, sizeof got / sizeof got[0]));
     // exactly a ring behind: still whole
-    CHECK(audio_tap_read(h, audio_tap_written(h) - PIANO_TAP_FRAMES, got, 16));
+    CHECK(audio_tap_read(h, audio_tap_written(h) - PIANO_TAP_FRAMES, got, 16, 1u, sizeof got / sizeof got[0]));
     // the writer overtakes a copy in progress: the second load refuses it
     const uint64_t from = audio_tap_written(h) - 100;
-    CHECK(audio_tap_read(h, from, got, 100));
+    CHECK(audio_tap_read(h, from, got, 100, 1u, sizeof got / sizeof got[0]));
     for (int p = 0; p < (int)(PIANO_TAP_FRAMES / 480) + 1; ++p) audio_tap_write(h, period, 480, 32767, 0, 0);
-    CHECK(!audio_tap_read(h, from, got, 100));
+    CHECK(!audio_tap_read(h, from, got, 100, 1u, sizeof got / sizeof got[0]));
     // ---- mic-array1: the stereo layout (the endfire pair interleaved), across wraps and back
     CHECK(audio_tap_written(h) > PIANO_TAP_FRAMES);   // a wrapped cursor: the stereo indexing must hold across it
     uint64_t srd = audio_tap_written(h), svalue = 0;
@@ -71,7 +72,7 @@ int main(void)
         if (p % 3 == 2) {
             const uint64_t wr = audio_tap_written(h);
             const uint32_t n = (uint32_t)(wr - srd);
-            CHECK(n <= 2048 && audio_tap_read(h, srd, got, n));
+            CHECK(n <= 2048 && audio_tap_read(h, srd, got, n, 2u, sizeof got / sizeof got[0]));
             CHECK(audio_tap_channels(h) == 2u);
             uint64_t v = svalue - n;
             for (uint32_t i = 0; i < n; ++i, ++v) {
@@ -85,8 +86,41 @@ int main(void)
     // the layout flips back: the reader must re-anchor (its old cursor's indexing is void)
     audio_tap_write(h, period, 480, 32767, 0, 0);
     CHECK(audio_tap_channels(h) == 1u);
-    CHECK(audio_tap_read(h, audio_tap_written(h) - 480, got, 480));
+    CHECK(audio_tap_read(h, audio_tap_written(h) - 480, got, 480, 1u, sizeof got / sizeof got[0]));
     CHECK(!memcmp(got, period, sizeof period));
+    // ---- the layout flip against a copying reader (the pull's chunk): a reader anchored on one layout never takes the other's
+    // samples and never writes past its buffer; the bound frames * channels <= dst_cap_samples is enforced before the first
+    // sample moves. tight is the pull's chunk[1024] exactly: the old bug wrote a stereo period's 2n samples into it.
+    {
+        int16_t tight[1024];
+        for (int p = 0; p < 2; ++p) {   // a full 960-frame batch of the pair pending
+            for (int i = 0; i < 480; ++i) {pair[2 * i] = 700; pair[2 * i + 1] = -700;}
+            audio_tap_write2(h, pair, 480, 32767, 0, 0);
+        }
+        CHECK(audio_tap_channels(h) == 2u);
+        const uint64_t sfrom = audio_tap_written(h) - 960;
+        CHECK(audio_tap_read(h, sfrom, tight, 512, 2u, sizeof tight / sizeof tight[0]));   // the cap exactly: 512 * 2
+        CHECK(tight[0] == 700 && tight[1] == -700 && tight[1022] == 700 && tight[1023] == -700);
+        // the mono anchor against a stereo tap (the overflow's exact shape: n at the mono cap, the copy 2n): refused, untouched
+        memset(tight, 0x55, sizeof tight);
+        CHECK(!audio_tap_read(h, sfrom, tight, 1024, 1u, sizeof tight / sizeof tight[0]));
+        CHECK(tight[0] == (int16_t)0x5555 && tight[511] == (int16_t)0x5555 && tight[1023] == (int16_t)0x5555);
+        // the strict bound: one frame past the destination holds, either layout: refused before the copy
+        CHECK(!audio_tap_read(h, sfrom, tight, 513, 2u, sizeof tight / sizeof tight[0]));
+        CHECK(!audio_tap_read(h, sfrom, tight, 1025, 1u, sizeof tight / sizeof tight[0]));
+        // a flip in flight (an odd generation): refused whatever the reader anchored on
+        __atomic_store_n(&h->layout_gen, __atomic_load_n(&h->layout_gen, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+        CHECK(!audio_tap_read(h, sfrom, tight, 512, 2u, sizeof tight / sizeof tight[0]));
+        CHECK(!audio_tap_read(h, sfrom, tight, 512, 1u, sizeof tight / sizeof tight[0]));
+        __atomic_store_n(&h->layout_gen, __atomic_load_n(&h->layout_gen, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+        // the writer's flip through the real API moved the generation: the stereo anchor's next read refuses and the mono
+        // anchor's first read is whole (a caller re-anchors on the 0, then takes the new layout)
+        audio_tap_write(h, period, 480, 32767, 0, 0);
+        CHECK(audio_tap_channels(h) == 1u);
+        CHECK(!audio_tap_read(h, audio_tap_written(h) - 480, tight, 480, 2u, sizeof tight / sizeof tight[0]));
+        CHECK(audio_tap_read(h, audio_tap_written(h) - 480, tight, 480, 1u, sizeof tight / sizeof tight[0]));
+        CHECK(!memcmp(tight, period, sizeof period));
+    }
     printf("PASS tap: %u checks\n", checks);
     return 0;
 }
