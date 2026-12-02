@@ -559,6 +559,89 @@ static void testMgmtTx()
   CHECK(assocParseMgmtTxComplete(complete, event, 4 + 5 * 4) && complete.status == 1);
 }
 
+// wifi6-he (P1 review, VHT kept beside HE): a peer that is both HE and VHT — a 5 GHz HE join's — carries **both** rate
+// sets in its association: the VHT rate set structure filled (the old `vht` flag dropped it for every HE peer) and the HE
+// rate sets behind it; the started device's channel carries allow_vht beside allow_he.
+static void testHeKeepsVhtWire()
+{
+  const uint8_t ap[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xff};
+  PeerAssoc assoc;
+  assoc.vdevId = 0;
+  assoc.aid = 3;
+  std::memcpy(assoc.peer, ap, 6);
+  assoc.phyMode = kWmiModeHe80;
+  assoc.qos = true;
+  assoc.htRateCount = 8;
+  assoc.htFlags = kWmiPeerFlagHt | kWmiPeerFlagVht | kWmiPeerFlagHe | kWmiPeerFlag80;   // the choice's peer flags
+  assoc.vht = true;                        // the 5 GHz HE join keeps the VHT lane's words (WifiSta.h P1)
+  assoc.vhtCaps = 0x00000832u;
+  assoc.vhtRxMaxRate = 3;
+  assoc.vhtRxMcs = 0xfffa;
+  assoc.vhtTxMaxRate = 2;
+  assoc.vhtTxMcs = 0xfff4;
+  assoc.he = true;
+  assoc.heCapInfo = 0x00030062u;
+  assoc.heCapInfoExt = 0x00000009u;
+  assoc.heOps = 0x2du;
+  assoc.heMcsCount = 1;
+  assoc.heMcsRx[0] = 0xfffa;
+  assoc.heMcsTx[0] = 0xfff4;
+  WmiWriter w;
+  uint8_t buffer[1024] = {};
+  const uint32_t length = assocBuildPeerAssoc(w, buffer, sizeof buffer, assoc);
+  CHECK(length && commandOf(buffer) == uint32_t(kWmiCmdPeerAssoc));
+  uint32_t size = 0;
+  const uint8_t *cmd = fixedOf(buffer, length, kWmiTagPeerAssocCmd, &size);
+  CHECK(cmd && size == kWmiPeerAssocWords * 4);
+  if (cmd) {
+    CHECK((wmiGet(cmd, 5) & kWmiPeerFlagHe) && (wmiGet(cmd, 5) & kWmiPeerFlagVht) && (wmiGet(cmd, 5) & kWmiPeerFlag80));
+    CHECK(wmiGet(cmd, 13) == assoc.vhtCaps);                 // the VHT capability word stands beside the HE ones
+    CHECK(wmiGet(cmd, 14) == kWmiModeHe80);
+    CHECK(wmiGet(cmd, kWmiPeerAssocHeCapInfoAt) == assoc.heCapInfo);
+    CHECK(wmiGet(cmd, kWmiPeerAssocHeCapInfoExtAt) == assoc.heCapInfoExt);
+    CHECK(wmiGet(cmd, kWmiPeerAssocHeOpsAt) == assoc.heOps);
+  }
+  // the VHT rate set: its structure filled, not the zeroed courtesy of a lane-off peer
+  const uint8_t *vht = fixedOf(buffer, length, kWmiTagVhtRateSet, &size);
+  CHECK(vht && size == kWmiVhtRateSetWords * 4);
+  if (vht) {
+    CHECK(wmiGet(vht, 0) == assoc.vhtRxMaxRate && wmiGet(vht, 1) == assoc.vhtRxMcs);
+    CHECK(wmiGet(vht, 2) == assoc.vhtTxMaxRate && wmiGet(vht, 3) == assoc.vhtTxMcs);
+  }
+  // the HE rate sets ride behind it: one entry of tag 0x285, receive map first
+  const uint8_t *at = buffer + kWmiCmdHeaderBytes;
+  uint32_t left = length - kWmiCmdHeaderBytes;
+  WmiTlvRef tlv;
+  const uint8_t *heSets = nullptr;
+  while (wmiNext(at, left, tlv))
+    if (tlv.tag == kWmiTagArrayStruct && tlv.length) heSets = tlv.value;
+  CHECK(heSets);
+  if (heSets) {
+    const uint32_t header = wmiGet(heSets, 0);
+    CHECK((header >> kWmiTlvTagShift) == kWmiTagHeRateSet && (header & 0xffffu) == kWmiHeRateSetWords * 4);
+    CHECK(wmiGet(heSets + kWmiTlvHeaderBytes, 0) == assoc.heMcsRx[0]);
+    CHECK(wmiGet(heSets + kWmiTlvHeaderBytes, 1) == assoc.heMcsTx[0]);
+  }
+  // the started device: allow_vht and allow_he together in the channel's information word
+  VdevStart start;
+  start.vdevId = 0;
+  start.freq = 5180;
+  start.mode = kWmiModeHe80;
+  start.allowHt = true;
+  start.allowVht = true;
+  start.allowHe = true;
+  start.centerFreq = 5210;
+  WmiWriter w2;
+  uint8_t startBuffer[512] = {};
+  const uint32_t startLength = assocBuildVdevStart(w2, startBuffer, sizeof startBuffer, start);
+  CHECK(startLength);
+  const uint8_t *channel = fixedOf(startBuffer, startLength, kWmiTagChannel, &size);
+  CHECK(channel && size == kWmiChannelWords * 4);
+  if (channel)
+    CHECK((wmiGet(channel, 3) & kWmiChanInfoAllowHt) && (wmiGet(channel, 3) & kWmiChanInfoAllowVht) &&
+          (wmiGet(channel, 3) & kWmiChanInfoAllowHe));
+}
+
 int main()
 {
   testRegulatory();
@@ -567,6 +650,7 @@ int main()
   testPeer();
   testKeys();
   testMgmtTx();
+  testHeKeepsVhtWire();
   std::printf(failures ? "assoc_host: %d check(s) failed\n" : "assoc_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

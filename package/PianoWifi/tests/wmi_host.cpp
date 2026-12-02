@@ -21,6 +21,8 @@
 //             event in the wrong step, and the teardown of a ladder that is given up on.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. wmi_host.cpp -o /tmp/wmi_host && /tmp/wmi_host
 #include "WifiLink.h"
+#include "WifiApple80211.h"
+#include "WifiSta.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +31,7 @@
 #include <vector>
 
 using namespace pianowifi;
+namespace apple = pianowifi::a80211;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
@@ -184,11 +187,22 @@ struct Firmware {
   // the radio's set-up (P22): the hardware mode, the parameters and the channel list
   bool hwModeSeen = false, chanListSeen = false, answerHwMode = true, sendReg = true, regExtended = false;
   uint32_t hwModeIndex = 0, hwModePdev = 0, hwModeBands = 0, hwModeStatus = 0;
+  // the MAC configuration (piano-wifi-sbs): the defaults its service-ready-ext event carries, and the command it saw
+  uint32_t extConcScan = 0, extFwMode = 0;
+  // wifi6-he (P1 review): the MAC/PHY capabilities **nested** in their array-of-structures TLV, one silent entry (the
+  // other MAC) then the one that speaks HE — the form the real firmware sends (the model's plain form keeps top-level).
+  bool nestedMacPhyCaps = false;
+  unsigned chanListCommands = 0;   // how many channel-list commands arrived (the runtime resend reads this)
+  bool macConfigSeen = false, answerMacConfig = true;
+  uint32_t macConfigPdev = 0xff, macConfigScan = 0, macConfigFw = 0, macConfigTlvLen = 0, macConfigLength = 0;
+  std::vector<uint8_t> macConfigBytes;
   uint32_t paramsSeen = 0, chanListCount = 0, chanListFlags = 0, chanListPdev = 0;
   std::vector<std::pair<uint32_t, uint32_t>> params;     // (parameter, value) in the order they arrived
   std::vector<std::pair<uint32_t, uint32_t>> chanEntries;   // (frequency, information word)
   std::vector<uint32_t> commandOrder;                    // every command identifier, in order
   std::vector<std::pair<uint32_t, uint32_t>> vdevParams;  // level 7's device parameters (the hand-off test)
+  std::vector<std::pair<uint32_t, uint32_t>> psParams;
+  std::vector<uint32_t> psModes;
   uint32_t initWords = 0, scanChannels = 0, scanFlags = 0, scanBssids = 0, scanSsids = 0, vdevStreams = 0, vdevType = 0;
   std::vector<uint32_t> channelList;
   uint8_t vdevMac[6] = {};
@@ -204,6 +218,8 @@ struct Firmware {
   uint8_t httEndpoint = 1;
   bool httConnectSeen = false, httVersionSeen = false, rxNeedsRings = true, answerStats = true, answerHtt = true;
   uint32_t scanIdSeen = kWmiScanId, scansSeen = 0;
+  uint32_t wakeScansSeen = 0;
+  bool refuseWakeScan = false;
   uint32_t httOption = 0, statsRequests = 0, framesDelivered = 0, framesDropped = 0, statusTaken = 0, chanInfoSent = 0;
   struct Ring {
     bool seen = false;
@@ -364,10 +380,46 @@ struct Firmware {
     at += 4 + 16;
     event(kWmiEvtServiceReady, buffer, uint32_t(at - buffer));
     if (!sendExtended) return;
+    // What the firmware really sends behind it, and what its own host waits for before the initialisation. With
+    // nestedMacPhyCaps the event carries the MAC/PHY capabilities nested in their array-of-structures TLV — the form of
+    // the real firmware (P1 review) — two entries: the other MAC's all-silent one, then the one that speaks HE.
+    if (nestedMacPhyCaps) {
+      std::vector<uint8_t> ext(4 + kWmiSvcRdyExtWords * 4, 0);   // the whole structure, its HE words included
+      put32(ext.data(), (kWmiSvcRdyExtWords * 4) | uint32_t(kWmiTagServiceReadyExtEvent) << kWmiTlvTagShift);
+      put32(ext.data() + 4, extConcScan);
+      put32(ext.data() + 8, extFwMode);
+      put32(ext.data() + 4 + 4 * 12, 0x00030062u);   // he_cap_info, as the ext event's own word 12
+      put32(ext.data() + 4 + 4 * 18, 0x00000009u);   // he_cap_info_ext at 18
+      const uint32_t entryBytes = 4 + kWmiMacPhyCapsWords * 4;
+      const uint32_t entryHeader = (kWmiMacPhyCapsWords * 4) | uint32_t(kWmiTagMacPhyCapabilities) << kWmiTlvTagShift;
+      std::vector<uint8_t> container(4 + 2 * entryBytes, 0);
+      put32(container.data(), (2 * entryBytes) | uint32_t(kWmiTagArrayStruct) << kWmiTlvTagShift);
+      uint8_t *second = container.data() + 4 + entryBytes;
+      put32(second, entryHeader);
+      auto put = [&](uint32_t word, uint32_t v) { put32(second + 4 + 4 * word, v); };
+      put(kWmiMacPhyHeCap2gAt, 0x00010011u);
+      put(kWmiMacPhyHeMcs2gAt, 0xfffa);
+      put(kWmiMacPhyHeCap5gAt, 0x00030062u);
+      put(kWmiMacPhyHeMcs5gAt, 0xfffc);
+      put(kWmiMacPhyHeCapPhy5gAt, 0x2c32263bu);
+      put(kWmiMacPhyHeCapPhy5gAt + 1, 0x0c1e1c0eu);
+      put(kWmiMacPhyHeCapPhy5gAt + 2, 0x000000c1u);
+      put(kWmiMacPhyHeCap5gExtAt, 0x00000009u);
+      put(kWmiMacPhyHeCapInternalAt, 0x000000aau);
+      ext.insert(ext.end(), container.begin(), container.end());
+      event(kWmiEvtServiceReadyExt, ext.data(), uint32_t(ext.size()));
+      std::vector<uint8_t> ext2(4 + 16, 0);
+      put32(ext2.data(), 16u | uint32_t(kWmiTagServiceReadyExt2Event) << kWmiTlvTagShift);
+      event(kWmiEvtServiceReadyExt2, ext2.data(), uint32_t(ext2.size()));
+      return;
+    }
     // What the firmware really sends behind it, and what its own host waits for before the initialisation.
     uint8_t ext[32] = {};
     put32(ext, 16u | uint32_t(kWmiTagServiceReadyExtEvent) << kWmiTlvTagShift);
+    put32(ext + 4, extConcScan);   // its first two words: the firmware's MAC-configuration defaults
+    put32(ext + 8, extFwMode);
     event(kWmiEvtServiceReadyExt, ext, 4 + 16);
+    std::memset(ext + 4, 0, 8);
     put32(ext, 16u | uint32_t(kWmiTagServiceReadyExt2Event) << kWmiTlvTagShift);
     event(kWmiEvtServiceReadyExt2, ext, 4 + 16);
   }
@@ -393,38 +445,43 @@ struct Firmware {
 
   // The firmware's regulatory domain, which it sends by itself after the initialisation: fourteen words and then its rules,
   // each an own-header structure of three words (four in the extended form).
-  void sendRegEvent()
+  std::vector<uint16_t> countryRequests;
+  void sendRegEvent(bool empty = false, uint16_t country = countryAlpha2Word('C', 'N'), uint32_t status = 0,
+                    uint32_t pdev = 0, bool malformed = false)
   {
     uint8_t buffer[512] = {};
     const uint32_t words = regExtended ? kRegExtEventWords : kRegEventWords;
     const uint32_t ruleWords = regExtended ? kRegRuleExtWords : kRegRuleWords;
     const uint32_t tag = regExtended ? uint32_t(kWmiTagRegChanListCcExtEvent) : uint32_t(kWmiTagRegChanListCcEvent);
     put32(buffer, (words * 4) | tag << kWmiTlvTagShift);
-    put32(buffer + 4 + 4 * 2, uint32_t('C') | uint32_t('N') << 8);   // the country, two characters
+    put32(buffer + 4, status);
+    put32(buffer + 4 + 4, pdev);
+    put32(buffer + 4 + 4 * 2, country);
     put32(buffer + 4 + 4 * 3, 1);                                    // one radio
     put32(buffer + 4 + 4 * 6, 2);                                    // its radar region
     put32(buffer + 4 + 4 * 8, 20);
     put32(buffer + 4 + 4 * 9, 40);
     put32(buffer + 4 + 4 * 10, 20);
     put32(buffer + 4 + 4 * 11, 80);
-    put32(buffer + 4 + 4 * 12, 1);                                   // one rule of the 2.4 GHz band
-    put32(buffer + 4 + 4 * 13, 2);                                   // two of the 5 GHz band
+    put32(buffer + 4 + 4 * 12, empty ? 0 : 1);                       // one rule of the 2.4 GHz band
+    put32(buffer + 4 + 4 * 13, empty ? 0 : 2);                       // two of the 5 GHz band
     uint32_t length = 4 + words * 4;
     const uint32_t stride = 4 + ruleWords * 4;
-    put32(buffer + length, (3 * stride) | uint32_t(kWmiTagArrayStruct) << kWmiTlvTagShift);
+    const uint32_t count = empty ? 0 : 3;
+    put32(buffer + length, (count * stride) | uint32_t(kWmiTagArrayStruct) << kWmiTlvTagShift);
     length += 4;
     struct Rule { uint32_t start, end, bw, power, flags; };
     // 2412-2472 the whole lower band; 5170-5250 of the upper one; 5250-5330 with radar detection (passive).
     const Rule rules[3] = {{2402, 2482, 40, 20, 0}, {5170, 5250, 80, 23, 0}, {5250, 5330, 80, 23, kRegRuleFlagRadar}};
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
       uint8_t *at = buffer + length + i * stride;
       put32(at, (ruleWords * 4) | uint32_t(regExtended ? kWmiTagRegRuleExt : kWmiTagRegRule) << kWmiTlvTagShift);
       put32(at + 4, rules[i].start | rules[i].end << 16);
       put32(at + 8, rules[i].bw | rules[i].power << 16);
       put32(at + 12, rules[i].flags);
     }
-    length += 3 * stride;
-    event(regExtended ? kWmiEvtRegChanListCcExt : kWmiEvtRegChanListCc, buffer, length);
+    length += count * stride;
+    event(regExtended ? kWmiEvtRegChanListCcExt : kWmiEvtRegChanListCc, buffer, length - (malformed ? 4 : 0));
   }
 
   void sendScanEvent(uint32_t type, uint32_t reason, uint32_t freq)
@@ -501,6 +558,11 @@ struct Firmware {
 
   void runScan()
   {
+    const bool targeted = scanIdSeen == linkdetail::kWakeScanId;
+    if (targeted && refuseWakeScan) {
+      sendScanEvent(kWmiScanEvStartFailed, kWmiScanReasonCancelled, 0);
+      return;
+    }
     if (answerScanStarted) sendScanEvent(kWmiScanEvStarted, 0, 2412);
     for (uint32_t freq : channelList) {
       sendChanInfo(freq, false);
@@ -512,10 +574,12 @@ struct Firmware {
       const uint8_t one[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
       const uint8_t two[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x66};
       const uint8_t three[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x77};
-      sendBeacon("piano-test", one, 2437, -42, 6, false, shortBeacon);
-      sendBeacon("piano-test", one, 2437, -30, 6, false, shortBeacon);   // the same network, a stronger signal
-      sendBeacon(nullptr, two, 5180, -70, 36, false);                    // a network that does not say its name
-      sendBeacon("piano-probe", three, 2462, -55, 11, true);             // a probe answer
+      if (!targeted || channelList[0] == 2437) {
+        sendBeacon("piano-test", one, 2437, -42, 6, false, shortBeacon);
+        sendBeacon("piano-test", one, 2437, -30, 6, false, shortBeacon);   // the same network, a stronger signal
+      }
+      if (!targeted || channelList[0] == 5180) sendBeacon(nullptr, two, 5180, -70, 36, false);
+      if (!targeted || channelList[0] == 2462) sendBeacon("piano-probe", three, 2462, -55, 11, true);
       if (manyNetworks)
         for (unsigned i = 0; i < kScanEntriesMax + 4; ++i) {
           const uint8_t other[6] = {0x02, 0x11, 0x22, 0x33, 0x55, uint8_t(i)};
@@ -534,6 +598,15 @@ struct Firmware {
     const uint32_t left = length - kWmiCmdHeaderBytes;
     commandOrder.push_back(id);
     switch (id) {
+    case 0x3a001: {  // WMI_SET_CURRENT_COUNTRY_CMDID, with two words after TLV header.
+      CHECK(length == 16 && left == 12);
+      if (left != 12) return;
+      CHECK(get32(tlvs) == 0x025f0008 && get32(tlvs + 4) == 0);
+      const uint32_t country = get32(tlvs + 8);
+      CHECK((country >> 16) == 0);
+      countryRequests.push_back(uint16_t(country));
+      return;
+    }
     case kWmiCmdPdevSetHwMode: {
       hwModeSeen = true;
       uint32_t size = 0;
@@ -548,6 +621,27 @@ struct Firmware {
       put32(buffer, (6 * 4) | uint32_t(kWmiTagPdevSetHwModeResp) << kWmiTlvTagShift);
       put32(buffer + 4, hwModeStatus);
       event(kWmiEvtPdevSetHwModeResp, buffer, 4 + 6 * 4);
+      return;
+    }
+    case kWmiCmdPdevSetMacConfig: {
+      macConfigSeen = true;
+      macConfigLength = length;
+      macConfigBytes.assign(payload, payload + length);
+      CHECK(left >= 4);
+      if (left < 4) return;
+      macConfigTlvLen = get32(tlvs) & kWmiTlvLenMask;
+      uint32_t size = 0;
+      const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagPdevSetMacConfigCmd, &size);
+      CHECK(cmd && size == 3 * 4);
+      if (!cmd) return;
+      macConfigPdev = wmiGet(cmd, 0);
+      macConfigScan = wmiGet(cmd, 1);
+      macConfigFw = wmiGet(cmd, 2);
+      if (!answerMacConfig) return;
+      uint8_t buffer[16] = {};
+      put32(buffer, 4u | uint32_t(kWmiTagPdevSetMacConfigRespEvent) << kWmiTlvTagShift);
+      put32(buffer + 4, 0);         // status: done
+      event(kWmiEvtPdevSetMacConfigResp, buffer, 8);
       return;
     }
     case kWmiCmdPdevSetParam: {
@@ -589,6 +683,7 @@ struct Firmware {
     }
     case kWmiCmdScanChanList: {
       chanListSeen = true;
+      ++chanListCommands;
       uint32_t size = 0;
       const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagScanChanListCmd, &size);
       CHECK(cmd && size == 3 * 4);
@@ -660,11 +755,14 @@ struct Firmware {
       if (!cmd) return;
       scanIdSeen = wmiGet(cmd, 0);
       ++scansSeen;
-      CHECK(scanIdSeen == kWmiScanId || scanIdSeen == kWmiScanId + 2);   // the second round has its own identifier (P23)
+      const bool targeted = scanIdSeen == linkdetail::kWakeScanId;
+      if (targeted) ++wakeScansSeen;
+      CHECK(targeted || scanIdSeen == kWmiScanId || scanIdSeen == kWmiScanId + 2);
       CHECK(wmiGet(cmd, 1) == kWmiScanRequestorId);
       CHECK(wmiGet(cmd, 2) == 0);
       CHECK(wmiGet(cmd, 5) == kWmiScanDwellActiveMs && wmiGet(cmd, 6) == kWmiScanDwellPassiveMs);
-      CHECK(wmiGet(cmd, 12) == kWmiScanMaxTimeMs);
+      CHECK(wmiGet(cmd, 12) == (targeted ? 1000u : kWmiScanMaxTimeMs));
+      if (targeted) CHECK(wmiGet(cmd, 16) == 1 && wmiGet(cmd, 14) & kWmiScanFlagPassive);
       CHECK(wmiGet(cmd, 3) == kWmiScanPriorityZero);
       CHECK(wmiGet(cmd, 35) == kWmiScanDwellActive2GhzMs && wmiGet(cmd, 36) == kWmiScanDwell6GhzMs);
       CHECK(wmiGet(cmd, 37) == kWmiScanDwell6GhzMs);
@@ -697,6 +795,18 @@ struct Firmware {
       const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagVdevSetParamCmd, &size);
       CHECK(cmd && size == 3 * 4);
       if (cmd) vdevParams.push_back({wmiGet(cmd, 1), wmiGet(cmd, 2)});
+      return;
+    }
+    case kWmiCmdStaPowersaveParam:
+    case kWmiCmdStaPowersaveMode: {
+      const bool parameter = id == kWmiCmdStaPowersaveParam;
+      uint32_t size = 0;
+      const uint8_t *cmd = wmiFind(tlvs, left, parameter ? kWmiTagStaPowersaveParamCmd : kWmiTagStaPowersaveModeCmd, &size);
+      CHECK(cmd && size == (parameter ? 12u : 8u) && wmiGet(cmd, 0) == 0);
+      if (cmd && size == (parameter ? 12u : 8u)) {
+        if (parameter) psParams.emplace_back(wmiGet(cmd, 1), wmiGet(cmd, 2));
+        else psModes.push_back(wmiGet(cmd, 1));
+      }
       return;
     }
     case kWmiCmdVdevDelete: {
@@ -1320,6 +1430,336 @@ static bool handOffHook(void *, uint32_t id, const uint8_t *, uint32_t, uint64_t
   return id == uint32_t(kWmiEvtVdevStartResp);   // the hook takes this one; everything else goes on to the ladder
 }
 
+static void testRegulatoryChannelList()
+{
+  for (bool haveBootEvent : {false, true}) {
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    options.regSnap = true;
+    options.handOff = true;
+    options.regWaitMs = 60;
+    h.firmware.sendReg = haveBootEvent;
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkHandOff);
+    CHECK(h.firmware.chanListSeen && h.firmware.chanListCount == (haveBootEvent ? 21 : 0));
+    CHECK(h.firmware.scansSeen == (haveBootEvent ? 2 : 0));
+    CHECK(h.link.reg.seen == haveBootEvent);
+
+    h.firmware.sendRegEvent(haveBootEvent);
+    for (unsigned i = 0; i < 4; ++i) h.turn();
+    CHECK(h.link.reg.seen && !h.link.chanListDirty);
+    CHECK(h.link.request.channelCount == (haveBootEvent ? 0 : 21));
+    CHECK(h.firmware.chanListCount == h.link.request.channelCount);
+  }
+}
+
+struct CountryIo {
+  apple::State state;
+  alignas(uint32_t) uint8_t scratch[apple::kScratchBytes];
+  const apple::Identity identity{"host", "host", "host"};
+  const apple::UserIo io{
+    nullptr,
+    [](void *, uint64_t from, void *to, uint32_t n) {
+      std::memcpy(to, reinterpret_cast<const void *>(from), n);
+      return 0;
+    },
+    [](void *, const void *from, uint64_t to, uint32_t n) {
+      std::memcpy(reinterpret_cast<void *>(to), from, n);
+      return 0;
+    },
+  };
+
+  apple::Answer ask(bool set, int32_t type, void *data, uint32_t size, const RegulatorySnapshot *snapshot, bool enabled)
+  {
+    apple::Req req{};
+    req.type = type;
+    req.length = size;
+    req.data = reinterpret_cast<uint64_t>(data);
+    return apple::handle(state, identity, set, req, io, scratch, snapshot, enabled);
+  }
+
+  apple::Answer set(uint16_t country, const RegulatorySnapshot *snapshot, bool enabled,
+                    uint8_t version = 1, uint8_t terminator = 0, uint8_t pad = 0, uint32_t size = 8)
+  {
+    uint8_t data[] = {version, 0, 0, 0, uint8_t(country), uint8_t(country >> 8), terminator, pad};
+    return ask(true, apple::kCountryCode, data, size, snapshot, enabled);
+  }
+
+  void check(const RegulatorySnapshot &snapshot, const char *expected, uint32_t channels)
+  {
+    char country[3]{};
+    CHECK(ask(false, apple::kCountryCode, country, sizeof country, &snapshot, false).wrote == sizeof country);
+    CHECK(std::memcmp(country, expected, sizeof country) == 0);
+    for (const auto type : {apple::kSupportedChannels, apple::kHwSupportedChannels}) {
+      apple::ChannelList list{};
+      CHECK(!ask(false, type, &list, sizeof list, &snapshot, false).error && list.count == channels);
+    }
+    uint8_t info[apple::kChannelsInfoBytes];
+    CHECK(!ask(false, apple::kChannelsInfo, info, sizeof info, &snapshot, false).error);
+    CHECK(get32(info + apple::kChannelsInfoCountAt) == channels);
+  }
+};
+
+constexpr auto kCn = countryAlpha2Word('C', 'N'), kJp = countryAlpha2Word('J', 'P');
+constexpr auto kGb = countryAlpha2Word('G', 'B'), kDe = countryAlpha2Word('D', 'E');
+
+static void beginCountryHost(Host &h, RegulatoryPublication &publication, bool snap = true, uint32_t set = 1)
+{
+  CHECK(h.start(false));
+  LinkOptions options;
+  options.regSnap = snap;
+  options.handOff = true;
+  if (snap) options.regulatoryGeneration = publication.begin();
+  if (countrySetEnabled(snap, set)) options.countrySet = &publication;
+  h.begin(options);
+  h.firmware.sendReady();
+}
+
+static void testCountrySet()
+{
+  RegulatoryPublication publication;
+  CountryIo appleIo;
+  Host h;
+  beginCountryHost(h, publication);
+  CHECK(h.run() == kLinkHandOff && h.firmware.countryRequests.empty());
+  const auto &snapshot = publication.snapshot();
+  const uint64_t before = snapshot.revision;
+  appleIo.check(snapshot, "CN", 21);
+
+  for (uint16_t invalid : {countryAlpha2Word('u', 'S'), countryAlpha2Word('U', 'K'), countryAlpha2Word('X', 'K'),
+                           countryAlpha2Word('Z', 'Z'), countryAlpha2Word('0', '0'), countryAlpha2Word('U', 0xff)}) {
+    const auto answer = appleIo.set(invalid, &snapshot, true);
+    CHECK(answer.error == apple::kErrInval && !answer.requestedCountry);
+    CountrySetResult direct{};
+    publication.requestCountry(invalid, h.now, direct);
+    CHECK(direct == CountrySetResult::Invalid);
+  }
+  CHECK(appleIo.set(kJp, &snapshot, true, 2).error == apple::kErrInval);
+  CHECK(appleIo.set(kJp, &snapshot, true, 1, 1).error == apple::kErrInval);
+  CHECK(appleIo.set(kJp, &snapshot, true, 1, 0, 1).error == apple::kErrInval);
+  CHECK(appleIo.set(kJp, &snapshot, true, 1, 0, 0, 7).error == apple::kErrInval);
+  h.turn();
+  CHECK(snapshot.revision == before && h.firmware.countryRequests.empty());
+
+  const auto answer = appleIo.set(kJp, &snapshot, true);
+  CHECK(!answer.error && answer.requestedCountry == kJp);
+  CountrySetResult result{};
+  publication.requestCountry(answer.requestedCountry, h.now, result);
+  CountrySetResult competing{};
+  publication.requestCountry(kGb, h.now, competing);
+  CHECK(competing == CountrySetResult::Busy);
+  h.firmware.sendRegEvent(true, kJp);   // this event was queued before the SET command
+  h.turn();
+  CHECK(result == CountrySetResult::Pending && snapshot.revision == before && h.firmware.countryRequests.empty());
+  h.turn();
+  CHECK(h.firmware.countryRequests == std::vector<uint16_t>{kJp});
+  h.firmware.sendRegEvent(true, kGb);
+  h.firmware.sendRegEvent(true, kJp, 0, 1);
+  h.firmware.sendRegEvent(false, kJp, 0, 0, true);
+  h.firmware.sendRegEvent(true, kGb, 3);
+  h.turn();
+  CHECK(result == CountrySetResult::Pending && snapshot.revision == before && h.link.badMessages == 2);
+  appleIo.check(snapshot, "CN", 21);
+  h.firmware.regExtended = true;
+  h.firmware.sendRegEvent(true, kJp);
+  h.turn();
+  h.turn();
+  CHECK(result == CountrySetResult::Applied && snapshot.changedSince(before));
+  CHECK(h.link.reg.extended && h.link.request.channelCount == 0 && h.firmware.chanListCount == 0);
+  appleIo.check(snapshot, "JP", 0);
+  const uint64_t applied = snapshot.revision;
+  publication.requestCountry(kJp, h.now, result);
+  CHECK(result == CountrySetResult::Applied && snapshot.revision == applied);
+  h.turn();
+  CHECK(h.firmware.countryRequests.size() == 1);
+
+  publication.requestCountry(kGb, h.now, result);
+  h.turn();
+  h.turn();
+  h.firmware.sendRegEvent(true, kGb, 3, 1);
+  h.turn();
+  CHECK(result == CountrySetResult::Pending && snapshot.revision == applied);
+  h.firmware.sendRegEvent(true, kGb, 3);
+  h.turn();
+  CHECK(result == CountrySetResult::Rejected && snapshot.revision == applied && h.link.reg.status == 0);
+  appleIo.check(snapshot, "JP", 0);
+
+  publication.requestCountry(kDe, h.now, result);
+  h.turn();
+  h.turn();
+  CHECK(result == CountrySetResult::Pending && h.firmware.countryRequests.back() == kDe);
+  h.firmware.sendRegEvent(false, kDe);
+  h.turn(kCountrySetTimeoutMs - 10);  // the event reaches the driver exactly at the deadline
+  CHECK(result == CountrySetResult::Timeout && snapshot.revision == applied);
+  publication.requestCountry(kDe, h.now, competing);
+  CHECK(competing == CountrySetResult::Busy);
+  h.firmware.sendRegEvent(false, kDe);
+  h.turn();
+  CHECK(snapshot.revision == applied && h.firmware.chanListCount == 0);
+  appleIo.check(snapshot, "JP", 0);
+
+  // Timeout waiting for HTC credits sends nothing and permits a fresh request.
+  auto &credits = h.link.htc.ep[h.link.endpoint].credits;
+  const auto savedCredits = credits;
+  credits = 0;
+  publication.requestCountry(kGb, h.now, result);
+  h.turn();
+  h.turn(kCountrySetTimeoutMs - 5);
+  CHECK(result == CountrySetResult::Timeout && snapshot.revision == applied && h.firmware.countryRequests.size() == 3);
+  credits = savedCredits;
+  publication.requestCountry(kGb, h.now, result);
+  h.turn();
+  h.turn();
+  CHECK(result == CountrySetResult::Pending && h.firmware.countryRequests.back() == kGb);
+  h.firmware.sendRegEvent(false, kGb);
+  h.turn();
+  CHECK(result == CountrySetResult::Applied);
+  appleIo.check(snapshot, "GB", 21);
+}
+
+static void testCountryGeneration()
+{
+  RegulatoryPublication publication;
+  CountryIo appleIo;
+  const auto &snapshot = publication.snapshot();
+  Host old;
+  beginCountryHost(old, publication);
+  CHECK(old.run() == kLinkHandOff);
+  CountrySetResult result{};
+  publication.requestCountry(kJp, old.now, result);
+  old.turn();
+  old.turn();
+  publication.interruptCountry();   // station disconnect, same firmware
+  CHECK(result == CountrySetResult::Cancelled);
+  const uint64_t beforeReset = snapshot.revision;
+  old.firmware.sendRegEvent(true, kJp);
+  old.turn();
+  CHECK(snapshot.revision == beforeReset);
+  appleIo.check(snapshot, "CN", 21);
+
+  publication.requestCountry(kGb, old.now, result);
+  old.turn();
+  old.turn();
+  publication.invalidate();       // radio stop with a newer request outstanding
+  CHECK(result == CountrySetResult::Cancelled && !snapshot.valid);
+  appleIo.check(snapshot, "XX", 0);
+  publication.requestCountry(kJp, old.now, result);
+  CHECK(result == CountrySetResult::Unavailable);
+
+  Host restarted;
+  beginCountryHost(restarted, publication);
+  CHECK(restarted.link.options.regulatoryGeneration != old.link.options.regulatoryGeneration);
+  for (unsigned i = 0; i < 200 && restarted.firmware.countryRequests.empty(); ++i) restarted.turn();
+  CHECK(restarted.link.step == kLinkRegWait && !restarted.firmware.chanListSeen && !restarted.firmware.vdevSeen);
+  CHECK(restarted.firmware.countryRequests == std::vector<uint16_t>{kGb});
+  const uint64_t initial = snapshot.revision;
+  old.firmware.sendRegEvent(true, kGb);
+  old.turn();
+  CHECK(snapshot.revision == initial);
+  appleIo.check(snapshot, "CN", 21);
+  restarted.firmware.sendRegEvent(true, kGb);
+  CHECK(restarted.run() == kLinkHandOff && restarted.firmware.chanListCount == 0);
+  appleIo.check(snapshot, "GB", 0);
+
+  // After confirmation the desired country is replayed on later generations.
+  Host later;
+  beginCountryHost(later, publication);
+  for (unsigned i = 0; i < 200 && later.firmware.countryRequests.empty(); ++i) later.turn();
+  CHECK(later.firmware.countryRequests == std::vector<uint16_t>{kGb});
+  later.turn(kCountrySetTimeoutMs);
+  CHECK(later.run() == kLinkHandOff && later.firmware.chanListCount == 21);
+  later.firmware.sendRegEvent(true, kGb);
+  later.turn();
+  appleIo.check(snapshot, "CN", 21);
+}
+
+static void testCountryDefaultOff()
+{
+  CHECK(!countrySetEnabled(false, 0) && !countrySetEnabled(false, 1));
+  CHECK(!countrySetEnabled(true, 0) && !countrySetEnabled(true, 2) && countrySetEnabled(true, 1));
+  for (bool snap : {false, true}) {
+    RegulatoryPublication publication;
+    Host h;
+    // Seed a replay intention to demonstrate that even retained state cannot
+    // send a command through a link started with SET51 disabled.
+    publication.begin();
+    CountrySetResult result{};
+    publication.requestCountry(kJp, h.now, result);
+    publication.invalidate();
+    beginCountryHost(h, publication, snap, snap ? 0 : 1);
+    CHECK(h.run() == kLinkHandOff && h.firmware.countryRequests.empty());
+    CountryIo appleIo;
+    const RegulatorySnapshot *snapshot = nullptr;
+    if (snap) {
+      publication.update(h.link.options.regulatoryGeneration, h.link.reg, h.link.chanList);
+      snapshot = &publication.snapshot();
+    } else {
+      apple::setRegulatoryCountry(appleIo.state.country, "CN", 2);
+    }
+    const auto current = appleIo.set(kCn, snapshot, false, 1, 0, 1);
+    const auto another = appleIo.set(kJp, snapshot, false);
+    CHECK(!current.error && !current.requestedCountry);
+    CHECK(another.error == apple::kErrUnsupported && !another.requestedCountry);
+    h.turn();
+    CHECK(h.firmware.countryRequests.empty() && h.firmware.chanListCount == 21);
+    h.firmware.sendRegEvent(true, kJp);
+    h.turn();
+    CHECK(std::string(h.link.reg.alpha2) == "JP" && h.firmware.countryRequests.empty());
+  }
+}
+
+static void testCountryReplayAcrossRapidResets()
+{
+  RegulatoryPublication publication;
+  Host original;
+  beginCountryHost(original, publication);
+  CHECK(original.run() == kLinkHandOff);
+  CountrySetResult result{};
+  // A SET matching the boot domain still establishes host ownership.
+  publication.requestCountry(kCn, original.now, result);
+  CHECK(result == CountrySetResult::Pending);
+  original.turn();
+  original.turn();
+  CHECK(original.firmware.countryRequests == std::vector<uint16_t>{kCn});
+  original.firmware.sendRegEvent(true, kCn);
+  original.turn();
+  CHECK(result == CountrySetResult::Applied);
+  original.firmware.sendRegEvent(true, kDe);
+  original.turn();
+  CHECK(publication.snapshot().country[0] == 'C');
+
+  publication.requestCountry(kJp, original.now, result);
+  original.turn();
+  publication.invalidate();
+  CHECK(result == CountrySetResult::Cancelled && !publication.snapshot().valid);
+  uint64_t revision = publication.snapshot().revision;
+  for (unsigned i = 0; i < 8; ++i) {
+    Host pass;
+    beginCountryHost(pass, publication);
+    for (unsigned turn = 0; turn < 200 && pass.firmware.countryRequests.empty(); ++turn) pass.turn();
+    CHECK(pass.link.step == kLinkRegWait && !pass.firmware.vdevSeen);
+    CHECK(pass.firmware.countryRequests == std::vector<uint16_t>{kJp});
+    CHECK(publication.snapshot().revision > revision);
+    original.firmware.sendRegEvent(true, kJp);
+    const uint64_t liveRevision = publication.snapshot().revision;
+    original.turn();
+    CHECK(publication.snapshot().revision == liveRevision);
+    if (i == 7) {
+      pass.firmware.sendRegEvent(true, kJp);
+      CHECK(pass.run() == kLinkHandOff && publication.snapshot().country[0] == 'J');
+    }
+    publication.invalidate();
+    CHECK(!publication.snapshot().valid);
+    revision = publication.snapshot().revision;
+  }
+  Host last;
+  beginCountryHost(last, publication);
+  for (unsigned i = 0; i < 200 && last.firmware.countryRequests.empty(); ++i) last.turn();
+  CHECK(last.firmware.countryRequests == std::vector<uint16_t>{kJp});
+}
+
 static void testHandOff()
 {
   Host h;
@@ -1356,6 +1796,33 @@ static void testHandOff()
   CHECK(h.firmware.vdevParams.size() == 1 && h.firmware.vdevParams[0].first == kWmiVdevParamNss &&
         h.firmware.vdevParams[0].second == 2);
   CHECK(h.link.step == kLinkHandOff);
+  Sta sta;
+  uint8_t beacon[kDot11HeaderBytes + kDot11BeaconFixedBytes + 6] = {};
+  beacon[0] = kDot11SubtypeBeacon;
+  const uint8_t tim[] = {kDot11ElementTim, 4, 0, 3, 0, 0};
+  std::memcpy(beacon + kDot11HeaderBytes + kDot11BeaconFixedBytes, tim, sizeof tim);
+  bool isProbe = false;
+  CHECK(wmiParseBeacon(sta.choice.net, beacon, sizeof beacon, isProbe) && !isProbe && sta.choice.net.dtimPeriod == 3);
+  StaPowerSave ps;
+  const size_t beforePs = h.firmware.commandOrder.size();
+  auto psTurn = [&](bool want) {
+    const int rc = ps.turn(want, sta, 0, msg, sizeof msg,
+                           [&](const uint8_t *out, uint32_t n) { return linkSendWmi(h.link, out, n); });
+    h.turn();
+    return rc;
+  };
+  CHECK(psTurn(false) == 0 && h.firmware.commandOrder.size() == beforePs);
+  for (unsigned i = 0; i < 32 && !ps.applied; ++i) psTurn(true);
+  CHECK(ps.applied);
+  for (unsigned i = 0; i < 32 && ps.applied; ++i) psTurn(false);
+  CHECK(!ps.applied);
+  for (unsigned i = 0; i < 4; ++i) h.turn();
+  const std::vector<uint32_t> psOrder = {kWmiCmdVdevSetParam, kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveParam,
+    kWmiCmdVdevSetParam, kWmiCmdVdevSetParam, kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveMode, kWmiCmdStaPowersaveMode};
+  CHECK(std::vector<uint32_t>(h.firmware.commandOrder.begin() + beforePs, h.firmware.commandOrder.end()) == psOrder);
+  CHECK((h.firmware.vdevParams == std::vector<std::pair<uint32_t, uint32_t>>{{kWmiVdevParamNss, 2}, {3, 100}, {13, 3}, {71, 3}}));
+  CHECK((h.firmware.psParams == std::vector<std::pair<uint32_t, uint32_t>>{{4, 0}, {0, 0}, {3, 102}}));
+  CHECK(h.firmware.psModes == std::vector<uint32_t>({1, 0}));
   // the owner's teardown after its join: the device deleted, the rings disabled
   bool idle = false;
   for (unsigned i = 0; i < 20 && !idle; ++i) {
@@ -1373,6 +1840,146 @@ static void testHandOff()
   plain.begin(LinkOptions{});
   plain.firmware.sendReady();
   CHECK(plain.run() == kLinkDone && plain.firmware.deleteSeen);
+}
+
+// piano-wifi-sbs (2026-11-29): the MAC configuration's bytes, the defaults read from the service-ready-ext event, the command
+// only with the boot argument, right behind the hardware mode, and the MACs' events read whoever takes them.
+static unsigned gMacNotes[8];
+static void countMacNote(void *, uint32_t what)
+{
+  if (what < 8) ++gMacNotes[what];
+}
+
+static void testMacConfig()
+{
+  {   // the bytes: the layout of the Linux driver's struct ath12k_wmi_pdev_set_mac_config_cmd behind the command identifier
+    uint8_t buffer[64] = {};
+    WmiWriter w;
+    const uint32_t length = wmiBuildPdevSetMacConfig(w, buffer, sizeof buffer, kWmiPdevIdSoc, 0x12345678u, 0x0400000fu);
+    const uint8_t fixture[] = {
+      0x1f, 0x40, 0x00, 0x00,   // WMI_PDEV_SET_MAC_CONFIG_CMDID 0x401f
+      0x0c, 0x00, 0x04, 0x02,   // TLV: length 12, tag 0x204 (WMI_TAG_PDEV_SET_MAC_CONFIG_CMD)
+      0x00, 0x00, 0x00, 0x00,   // pdev_id: WMI_PDEV_ID_SOC
+      0x78, 0x56, 0x34, 0x12,   // concurrent_scan_config_bits
+      0x0f, 0x00, 0x00, 0x04,   // fw_mode_config_bits
+    };
+    CHECK(length == sizeof fixture && std::memcmp(buffer, fixture, sizeof fixture) == 0);
+    CHECK(wmiBuildPdevSetMacConfig(w, buffer, 19, kWmiPdevIdSoc, 0, 0) == 0);   // does not fit: nothing
+    WmiMacConfigDefaults d;
+    d.seen = true;
+    d.fwMode = 0x0c000003u;
+    CHECK(wmiMacConfigFwMode(d, kSbsArgOff) == 0x08000003u);
+    CHECK(wmiMacConfigFwMode(d, kSbsArgDefaults) == 0x0c000003u);
+    d.fwMode = 0x3u;
+    CHECK(wmiMacConfigFwMode(d, kSbsArgOff) == 0x3u);   // a bit that is clear stays clear
+  }
+  {   // the defaults: the first two words of the service-ready-ext structure (tag 0x1ac)
+    uint8_t ext[4 + 16] = {};
+    put32(ext, 16u | uint32_t(kWmiTagServiceReadyExtEvent) << kWmiTlvTagShift);
+    put32(ext + 4, 0xa5u);
+    put32(ext + 8, 0x04000107u);
+    WmiMacConfigDefaults d;
+    CHECK(wmiParseMacConfigDefaults(d, ext, sizeof ext) && d.seen && d.concScan == 0xa5u && d.fwMode == 0x04000107u);
+    put32(ext, 4u | uint32_t(kWmiTagServiceReadyExtEvent) << kWmiTlvTagShift);   // one word only: not believed
+    WmiMacConfigDefaults shortOne;
+    CHECK(!wmiParseMacConfigDefaults(shortOne, ext, 8) && !shortOne.seen);
+  }
+  for (int sbs : {kSbsArgAbsent, kSbsArgOff, kSbsArgDefaults}) {   // the whole ladder, each value of the boot argument
+    Host h;
+    CHECK(h.start());
+    h.firmware.extConcScan = 0x1u;
+    h.firmware.extFwMode = 0x04000003u;
+    for (unsigned &n : gMacNotes) n = 0;
+    h.link.macNote = countMacNote;
+    LinkOptions options;
+    options.sbs = sbs;
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.link.mac.defaults.seen && h.link.mac.defaults.concScan == 0x1u && h.link.mac.defaults.fwMode == 0x04000003u);
+    CHECK(h.link.mac.sbsArg == sbs && gMacNotes[kMacNoteDefaults] == 1);
+    const std::vector<uint32_t> &order = h.firmware.commandOrder;
+    CHECK(order.size() >= 3 && order[1] == uint32_t(kWmiCmdPdevSetHwMode));
+    if (sbs == kSbsArgAbsent) {
+      // without the boot argument: nothing new on the wire, the order exactly as before
+      CHECK(!h.firmware.macConfigSeen && !h.link.mac.sent && !h.link.mac.skipped);
+      for (uint32_t id : order) CHECK(id != uint32_t(kWmiCmdPdevSetMacConfig));
+      CHECK(order[2] == uint32_t(kWmiCmdPdevSetParam));
+      CHECK(gMacNotes[kMacNoteSent] == 0 && gMacNotes[kMacNoteResp] == 0);
+    } else {
+      // right behind the hardware mode, before the radio's parameters
+      CHECK(order[2] == uint32_t(kWmiCmdPdevSetMacConfig) && order[3] == uint32_t(kWmiCmdPdevSetParam));
+      CHECK(h.firmware.macConfigSeen && h.firmware.macConfigLength == 20 && h.firmware.macConfigTlvLen == 12);
+      CHECK(h.firmware.macConfigPdev == kWmiPdevIdSoc && h.firmware.macConfigScan == 0x1u);
+      CHECK(h.firmware.macConfigFw == (sbs == kSbsArgOff ? 0x00000003u : 0x04000003u));
+      CHECK(h.link.mac.sent && h.link.mac.sentFwMode == h.firmware.macConfigFw && h.link.mac.sentScan == 0x1u);
+      CHECK(h.link.mac.macConfigResps == 1 && h.link.mac.macConfigStatus == 0);
+      CHECK(gMacNotes[kMacNoteSent] == 1 && gMacNotes[kMacNoteResp] == 1);
+    }
+    CHECK(h.link.mac.hwModeResps == 1 && gMacNotes[kMacNoteHwModeResp] == 1);
+    CHECK(h.link.paramsSent == kPdevParamCount && h.link.scan.count == 3);
+    CHECK(h.link.unexpected == 0 && h.link.unknownEvents == 0);
+  }
+  {   // the boot argument without the defaults (no service-ready-ext event): nothing is sent, the log says why
+    Host h;
+    CHECK(h.start());
+    h.firmware.sendExtended = false;
+    for (unsigned &n : gMacNotes) n = 0;
+    h.link.macNote = countMacNote;
+    LinkOptions options;
+    options.sbs = kSbsArgOff;
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkDone);
+    CHECK(!h.link.mac.defaults.seen && h.link.mac.skipped && !h.link.mac.sent && !h.firmware.macConfigSeen);
+    CHECK(gMacNotes[kMacNoteSkipped] == 1 && gMacNotes[kMacNoteSent] == 0);
+  }
+  {   // the MACs' events, also when level 7's hook takes them: a transition and a started device's MAC
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    options.handOff = true;
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run() == kLinkHandOff);
+    h.link.hook = &handOffHook;
+    gHooked = 0;
+    for (unsigned &n : gMacNotes) n = 0;
+    h.link.macNote = countMacNote;
+    const uint32_t unknownBefore = h.link.unknownEvents;
+    // the transition: old mode, new mode, one vdev-to-MAC entry in an array of structures
+    uint8_t trans[4 + 12 + 4 + 12] = {};
+    put32(trans, 12u | uint32_t(kWmiTagPdevHwModeTransitionEvent) << kWmiTlvTagShift);
+    put32(trans + 4, 1);
+    put32(trans + 8, 4);
+    put32(trans + 12, 1);
+    put32(trans + 16, 12u | uint32_t(kWmiTagArrayStruct) << kWmiTlvTagShift);
+    put32(trans + 20, 8u | uint32_t(kWmiTagPdevSetHwModeRespVdevMacEntry) << kWmiTlvTagShift);
+    put32(trans + 24, 0);   // vdev 0
+    put32(trans + 28, 2);   // on MAC 2
+    h.firmware.event(kWmiEvtPdevHwModeTransition, trans, sizeof trans);
+    // a started device: the response with its MAC and streams (words 6-8)
+    uint8_t resp[4 + 10 * 4] = {};
+    put32(resp, (10 * 4) | uint32_t(kWmiTagVdevStartRespEvent) << kWmiTlvTagShift);
+    put32(resp + 4 + 4 * 4, 0x3);
+    put32(resp + 4 + 6 * 4, 1);
+    put32(resp + 4 + 7 * 4, 2);
+    put32(resp + 4 + 8 * 4, 2);
+    h.firmware.event(kWmiEvtVdevStartResp, resp, sizeof resp);
+    for (unsigned i = 0; i < 6; ++i) h.turn();
+    const MacMode &m = h.link.mac;
+    CHECK(m.transitions == 1 && m.oldMode == 1 && m.newMode == 4 && m.transEntries == 1 && m.transVdev == 0 &&
+          m.transMac == 2);
+    CHECK(m.vdevStarts == 1 && m.vdevMacSeen && m.vdevMacId == 1 && m.vdevChainMask == 0x3 && m.vdevTxStreams == 2 &&
+          m.vdevRxStreams == 2);
+    CHECK(gMacNotes[kMacNoteTransition] == 1 && gMacNotes[kMacNoteVdevStart] == 1);
+    CHECK(gHooked == 2);                                   // the hook still took both
+    CHECK(h.link.unknownEvents == unknownBefore);
+    // a short start response (the six words the hand-off test sends) carries no MAC
+    VdevStartResp shortResp;
+    put32(resp, (6 * 4) | uint32_t(kWmiTagVdevStartRespEvent) << kWmiTlvTagShift);
+    CHECK(assocParseVdevStartResp(shortResp, resp, 4 + 6 * 4) && !shortResp.macSeen && shortResp.chainMask == 0x3);
+  }
 }
 
 static void testFaults()
@@ -1837,6 +2444,97 @@ static void testOffice()
   CHECK(scanAdd(full, strong.rx) && full.evicted == 2 && full.entries[7].bssid[4] == 3);
 }
 
+// ============================================================================ wifi6-he, the P1 reviews (the levels of 6)
+// P1 review (nested capabilities): the service-ready-ext event whose MAC/PHY capabilities ride **inside** their
+// array-of-structures TLV — the real firmware's form, one silent entry then the one that speaks HE — fills the chip's HE
+// words where only the model's top-level form was believed before. P1 review (runtime switch): refreshHeChannelList turns
+// the option and the list together, and the dirty list goes out again on the next turn, before anything else of it.
+static void testHeNestedCapsAndResend()
+{
+  {   // the nested form, end to end through the boot's own event
+    Host h;
+    CHECK(h.start());
+    h.firmware.nestedMacPhyCaps = true;
+    h.begin(LinkOptions{});
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.link.he.seen);
+    CHECK(h.link.he.cap2g == 0x00010011u && h.link.he.suppMcs2g == 0xfffa);
+    CHECK(h.link.he.cap5g == 0x00030062u && h.link.he.suppMcs5g == 0xfffc);
+    CHECK(h.link.he.phy5g[0] == 0x2c32263bu && h.link.he.phy5g[1] == 0x0c1e1c0eu && h.link.he.phy5g[2] == 0x000000c1u);
+    CHECK(h.link.he.cap5gExt == 0x00000009u && h.link.he.capInternal == 0x000000aau);
+    CHECK(h.link.he.eventCap == 0x00030062u && h.link.he.eventCapExt == 0x00000009u);
+    CHECK(h.link.unexpected == 0 && h.link.unknownEvents == 0);
+  }
+  {   // the runtime switch: allow_he only from the wish, the change resent before the join that follows
+    Host h;
+    CHECK(h.start());
+    h.begin(LinkOptions{});
+    h.firmware.sendReady();
+    for (unsigned i = 0; i < 400 && !h.firmware.chanListSeen; ++i) h.turn();
+    CHECK(h.firmware.chanListSeen && h.link.chanListSent && !h.link.chanListDirty);
+    CHECK(h.firmware.chanListCommands == 1);
+    CHECK(h.firmware.chanEntries.size() > 0);
+    for (const auto &entry : h.firmware.chanEntries) CHECK(!(entry.second & kWmiChanInfoAllowHe));
+    // the switch on — what machdep.piano_wifi_he's change does through refreshHeChannelList
+    refreshHeChannelList(h.link, true);
+    CHECK(h.link.options.he && h.link.chanListDirty);
+    for (unsigned i = 0; i < 20 && h.firmware.chanListCommands == 1; ++i) h.turn();
+    CHECK(h.firmware.chanListCommands == 2 && !h.link.chanListDirty);
+    CHECK(h.firmware.chanEntries.size() == h.link.chanList.count);
+    for (const auto &entry : h.firmware.chanEntries) CHECK((entry.second & kWmiChanInfoAllowHe) == kWmiChanInfoAllowHe);
+    // and back off: the resent list is the lane-off one again
+    refreshHeChannelList(h.link, false);
+    CHECK(!h.link.options.he && h.link.chanListDirty);
+    for (unsigned i = 0; i < 20 && h.firmware.chanListCommands == 2; ++i) h.turn();
+    CHECK(h.firmware.chanListCommands == 3 && !h.link.chanListDirty);
+    for (const auto &entry : h.firmware.chanEntries) CHECK(!(entry.second & kWmiChanInfoAllowHe));
+  }
+}
+
+static void testWakeScan()
+{
+  for (unsigned scenario = 0; scenario < 5; ++scenario) {
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    options.handOff = true;
+    options.scanTimeNs = []() -> uint64_t { return 42; };
+    options.wakeScan.freq = scenario == 3 ? 5500 : 2437;
+    const uint8_t ap[] = {0x02, 0x11, 0x22, 0x33, 0x44, uint8_t(scenario == 1 ? 0xff : 0x55)};
+    std::memcpy(options.wakeScan.bssid, ap, sizeof ap);
+    const char name[] = "piano-test";
+    options.wakeScan.ssidLength = sizeof name - 1;
+    std::memcpy(options.wakeScan.ssid, name, sizeof name - 1);
+    h.firmware.refuseWakeScan = scenario == 2;
+    h.firmware.answerScanCompleted = scenario != 4;
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run(1200) == (scenario == 4 ? kLinkDone : kLinkHandOff));
+    CHECK(h.firmware.wakeScansSeen == (scenario == 3 ? 0u : 1u));
+    CHECK(h.firmware.scansSeen == ((scenario == 0 || scenario == 4) ? 1u : 2u));
+    if (scenario == 0) {
+      CHECK(h.firmware.channelList == std::vector<uint32_t>{2437});
+      CHECK(h.link.request.channelCount > 1 && h.link.scan.count == 1 && h.link.scan.entries[0].heardNs == 42);
+    } else if (scenario == 4) {
+      CHECK(h.link.scanTimedOut && h.firmware.stopSeen);
+    } else {
+      CHECK(h.firmware.channelList.size() == h.link.request.channelCount && h.link.request.channelCount > 1);
+    }
+  }
+
+  ScanList list;
+  list.count = 3;
+  list.entries[0].heardNs = 1;
+  list.entries[1].heardNs = 2;
+  list.entries[2].heardNs = 1;
+  list.entries[2].bssid[5] = 1;
+  const uint8_t keep[6] = {0, 0, 0, 0, 0, 1};
+  CHECK(scanFinishRefresh(list, true, nullptr, keep, false, kBssRetentionNs + 2) == 1);
+  CHECK(list.count == 2 && list.entries[0].heardNs == 2 && list.entries[1].bssid[5] == 1);
+  CHECK(scanFinishRefresh(list, false, nullptr, keep, false, kBssRetentionNs + 3) == 0 && list.count == 2);
+}
+
 int main()
 {
   testCodec();
@@ -1844,12 +2542,20 @@ int main()
   testRings();
   testLadder();
   testRadioSetup();
+  testRegulatoryChannelList();
+  testCountrySet();
+  testCountryGeneration();
+  testCountryDefaultOff();
+  testCountryReplayAcrossRapidResets();
   testReceiveBuffers();
   testOneBand();
   testHandOff();
+  testMacConfig();
   testFaults();
   testExpire();
   testOffice();
+  testHeNestedCapsAndResend();
+  testWakeScan();
   std::printf(failures ? "wmi_host: %d check(s) failed\n" : "wmi_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

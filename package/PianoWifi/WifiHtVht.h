@@ -103,15 +103,9 @@ inline uint16_t vhtLimit(uint16_t theirs, uint16_t ours)
   }
   return out;
 }
-// The MCS-NSS set's length from the width bits of PHY capability 0 (the standard's rule, ieee80211-he.h
-// ieee80211_he_mcs_nss_size): four bytes, four more when 160 is named, four more when 80+80 is.
-inline uint32_t heMcsNssBytes(uint8_t widthBits)
-{
-  uint32_t count = kDot11HeMcsNssBytes;
-  if (widthBits & kDot11HeWidth160In5G) count += 4;
-  if (widthBits & kDot11HeWidth80p80In5G) count += 4;
-  return count;
-}
+// The MCS-NSS set's length from the width bits of PHY capability 0 and the PPE thresholds' length from their header byte
+// (the standard's rules): heMcsNssSetBytes and hePpeFieldBytes of WifiWmi.h, shared with the beacon parse's completeness
+// check — one copy of each formula, so the read side and the write side can never drift.
 // wifi6-he: the HE MCS-NSS maps are the same two-bits-per-stream discipline (0 0-7, 1 0-9, 2 0-11, 3 none), so the intersection
 // is the same function's.
 constexpr uint16_t heOwnMap(unsigned chains)
@@ -148,7 +142,7 @@ inline uint32_t hePpePack(const WmiHePpe &in, uint8_t *out)
       }
     }
   }
-  return hePpeBytes(out);
+  return uint8_t(hePpeFieldBytes(out[0]));
 }
 // The IE's PPE bytes back into the words the peer association carries (the reference's inverse of the above).
 inline WmiHePpe hePpeUnpack(const uint8_t *in, uint32_t bytes)
@@ -343,25 +337,31 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     return c;
   }
   // ---- the width: the VHT operation's (a HE network of 5 GHz usually sends it), else the HE operation's own VHT-operation
-  // information (its parameters' bit 14, bytes 6 width and 7 the centre segment), else 20 MHz
+  // information (P1 review: its body is the 6 fixed bytes then, when the parameters' bit 14 says so, 3 bytes — width, the
+  // centre segment, the second segment's — so the **9**-byte form carries it; the old 11-byte gate refused a perfectly good
+  // element. The co-hosted and 6 GHz informations sit behind it and are not this read's business). Bytes 6 and 7 are read
+  // only behind that bound; a shorter body (or the bit clear) leaves the width unnamed.
   c.why = "";   // the HE lane starts clean: a VHT-era note ("the rules do not allow 160 here") says nothing about the HE join
   uint32_t heWidth = 0, heSeg0 = 0;
   if (net.vhtOpSeen && net.vhtOp[1]) {
     heWidth = net.vhtOp[0];
     heSeg0 = net.vhtOp[1];
-  } else if (net.heOpLength >= 11 && (get32(net.heOp) & (1u << 14))) {
+  } else if (net.heOpLength >= kDot11HeOpVhtInfoBytes && (get32(net.heOp) & (1u << 14))) {
     heWidth = net.heOp[6];
     heSeg0 = net.heOp[7];
   } else if (five) {
     c.why = "the network names no operating width: HE joins at 20 MHz";
   }
+  // ---- the width (P1 review): the selection reads the **intersection** of this chip's width bits and the network's — the
+  // standard names them in PHY capability 0 of each side's capability element, and a width either side does not name is a
+  // width the join does not take (the 160 branch asked the chip's bit alone; the network's own element said nothing).
+  const uint8_t heWidths = uint8_t(uint8_t(phy[0]) & kDot11HeWidthMask & net.heCap[kDot11HeCapMacBytes]);
   bool heJoin80 = false, heJoin160 = false;
-  if (five && heSeg0 && heWidth >= 1 && (heWidth == 1 || !whe.he160)) {
+  if (five && heSeg0 && heWidth >= 1 && (heWidth == 1 || !whe.he160) && (heWidths & kDot11HeWidth4080In5G)) {
     heJoin80 = true;
-  } else if (five && whe.he160 && heWidth == 2 && heSeg0) {
-    const bool own160 = (uint8_t(phy[0]) & kDot11HeWidth160In5G) != 0;   // the chip's own PHY capability's width bit
+  } else if (five && whe.he160 && heWidth == 2 && heSeg0 && (heWidths & kDot11HeWidth160In5G)) {
     bool spanRadar = false;
-    if (own160 && whe.reg && vht160Allowed(*whe.reg, freq, 5000 + 5 * heSeg0, whe.validated, spanRadar)) {
+    if (whe.reg && vht160Allowed(*whe.reg, freq, 5000 + 5 * heSeg0, whe.validated, spanRadar)) {
       heJoin160 = true;
       c.spanRadar = spanRadar;
     } else {
@@ -369,6 +369,14 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     }
   } else if (five && whe.he160 && heWidth == 3) {
     c.why = "the network is 80+80 wide; this station takes the width below it";
+  }
+  // 2.4 GHz's 40 MHz: the HT lane's choice stands only when both HE width sets name 40 there too. And a width the bits
+  // refuse is a downgrade: nothing of the VHT lane's width survives into the HE join — its 80/160 peer flag and its centre
+  // are dropped and the standing width's own rebuilt (P1 review: a refused 160 kept the stale 80 MHz flag and centre the
+  // VHT lane had claimed while trying the network's width 2).
+  if (!five && c.bw40 && !(heWidths & kDot11HeWidth40In2G)) {
+    c.bw40 = false;
+    c.why = c.why[0] ? c.why : "the network and this station do not both name 40 MHz in HE on this band";
   }
   c.kind = kPhyHe;
   c.he = true;
@@ -382,7 +390,11 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.peerFlags |= kWmiPeerFlag160;
     c.centerFreq = 5000 + 5 * heSeg0;
     c.ht40Above = c.bw40 && c.ht40Above;
-  }   // neither: the HT40 choice stands (a refused 160 joins at the 40 MHz below it, as the VHT lane's does)
+  } else {
+    c.peerFlags &= ~(kWmiPeerFlag80 | kWmiPeerFlag160);
+    if (!c.bw40) c.peerFlags &= ~kWmiPeerFlag40;
+    c.centerFreq = c.bw40 ? (c.ht40Above ? freq + 10 : freq - 10) : 0;   // the 40 MHz below it, else the channel's own
+  }
   c.peerFlags |= kWmiPeerFlagHe;
   c.phyMode = !five ? (c.bw80 ? kWmiModeHe80G : c.bw40 ? kWmiModeHe40G : kWmiModeHe20G)
                     : c.bw160 ? kWmiModeHe160 : c.bw80 ? kWmiModeHe80 : c.bw40 ? kWmiModeHe40 : kWmiModeHe20;
@@ -391,7 +403,9 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   // it)
   c.nss = heStreams;
   c.heCapInfo = get32(net.heCap);
-  c.heCapInfoExt = get32(net.heCap + 4);
+  // P1 review: the MAC capability is **six** bytes (0..5), so its extension is the 16 bits at +4 — a get32 here read the
+  // first two PHY bytes into the upper half of the word the firmware takes as `peer_he_cap_info_ext`.
+  c.heCapInfoExt = get16(net.heCap + 4);
   for (unsigned i = 0; i < 3; ++i) c.heCapPhy[i] = get32(net.heCap + 6 + 4 * i) & (i == 2 ? 0x00ffffffu : 0xffffffffu);
   c.heOps = get32(net.heOp) & 0xffffffu;
   c.heMcsCount = 1;
@@ -402,7 +416,7 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.heMcsRx[1] = vhtLimit(apRx160, ownMap);
     c.heMcsTx[1] = vhtLimit(apTx160, ownMap);
   }
-  const uint32_t apMcs = heMcsNssBytes(net.heCap[kDot11HeCapMacBytes]);
+  const uint32_t apMcs = heMcsNssSetBytes(net.heCap[kDot11HeCapMacBytes]);
   if ((net.heCap[kDot11HeCapMacBytes + 6] & kDot11HePhyCap6PpePresent) &&
       net.heCapLength > kDot11HeCapMacBytes + kDot11HeCapPhyBytes + apMcs)
     c.hePeerPpe = hePpeUnpack(net.heCap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + apMcs,
@@ -420,7 +434,7 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   c.heAdvPhy[5] = uint8_t((c.heAdvPhy[5] & ~kDot11HePhyCap5SndDimMask) | (chains >= 2 ? 1u : 0u));
   // this station's own MCS-NSS set (its own maps, as the reference builds its advertisement from its chains): the pair under
   // 80 MHz, then the 160 pair only when the masked width set kept the 160 bit — the set is 4 or 8 bytes with it.
-  c.heAdvMcsBytes = heMcsNssBytes(c.heAdvPhy[0]);
+  c.heAdvMcsBytes = heMcsNssSetBytes(c.heAdvPhy[0]);
   const bool ownKeeps160 = (c.heAdvPhy[0] & kDot11HeWidth160In5G) != 0;
   for (unsigned i = 0; i < 2; ++i) {
     c.heAdvMcs[i] = uint8_t(ownMap >> (8 * i));

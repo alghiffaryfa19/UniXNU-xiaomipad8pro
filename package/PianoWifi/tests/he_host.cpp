@@ -333,7 +333,7 @@ static void testPhyChooseHe()
   CHECK(c.nss == 2);
   // the peer's words: the MAC and PHY capabilities as the frame carried them, the operation's low 24 bits (the colour's top
   // byte gone), the rate sets of the 80 MHz pair
-  CHECK(c.heCapInfo == rd32(cap) && c.heCapInfoExt == rd32(cap + 4));
+  CHECK(c.heCapInfo == rd32(cap) && c.heCapInfoExt == uint32_t(cap[4] | cap[5] << 8));   // the MAC extension: 16 bits only
   CHECK(c.heCapPhy[0] == rd32(cap + 6) && c.heCapPhy[1] == rd32(cap + 10) && c.heCapPhy[2] == (rd32(cap + 14) & 0x00ffffffu));
   CHECK(c.heOps == (rd32(op) & 0xffffffu));
   CHECK(c.heMcsCount == 1);
@@ -741,14 +741,277 @@ static void testAppleGet570()
   CHECK(idle.error == unknown.error && idle.accepted == unknown.accepted);
 }
 
+// ==================================================================================================== the P1 regression tests
+// P1-2: the real firmware nests its 0x210 MAC/PHY capabilities inside an array-of-structures TLV; the top-level form of the
+// model above was the only one believed before. The walk takes the entry that actually speaks HE, with strict bounds.
+static void testNestedMacPhyCapsParse()
+{
+  const uint32_t entryBytes = 4 + kWmiMacPhyCapsWords * 4;
+  auto nestedEvent = [](uint32_t containerBytes) {
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> ev(4 + 19 * 4, 0);
+    putTlv(ev.data(), kExtEventTag, 19 * 4);
+    wr32(ev.data() + 4 + 4 * kWmiSvcRdyExtHeCapAt, 0x00030062);
+    wr32(ev.data() + 4 + 4 * kWmiSvcRdyExtHeCapExtAt, 0x00000009);
+    payload.insert(payload.end(), ev.begin(), ev.end());
+    std::vector<uint8_t> container(4 + 2 * entryBytes, 0);
+    putTlv(container.data(), kWmiTagArrayStruct, containerBytes ? containerBytes : 2 * entryBytes);
+    uint8_t *first = container.data() + 4;                          // the other MAC's entry: all silent
+    uint8_t *second = container.data() + 4 + entryBytes;            // the one that speaks HE
+    putTlv(first, kMacPhyTag, kWmiMacPhyCapsWords * 4);
+    putTlv(second, kMacPhyTag, kWmiMacPhyCapsWords * 4);
+    auto put = [&](const uint8_t *at, uint32_t word, uint32_t v) { wr32(const_cast<uint8_t *>(at) + 4 + 4 * word, v); };
+    put(second, kWmiMacPhyHeCap2gAt, 0x00010011u);
+    put(second, kWmiMacPhyHeMcs2gAt, 0xfffa);
+    put(second, kWmiMacPhyHeCap5gAt, 0x00030062u);
+    put(second, kWmiMacPhyHeMcs5gAt, 0xfffc);
+    put(second, kWmiMacPhyHeCapPhy5gAt, 0x2c32263bu);
+    put(second, kWmiMacPhyHeCapPhy5gAt + 1, 0x0c1e1c0eu);
+    put(second, kWmiMacPhyHeCapPhy5gAt + 2, 0x000000c1u);
+    put(second, kWmiMacPhyHeCap5gExtAt, 0x00000009u);
+    put(second, kWmiMacPhyHeCapInternalAt, 0x000000aau);
+    payload.insert(payload.end(), container.begin(), container.end());
+    return payload;
+  };
+  {
+    const std::vector<uint8_t> payload = nestedEvent(0);
+    WmiHeCaps he;
+    CHECK(wmiParseHeCaps(he, payload.data(), uint32_t(payload.size())));
+    CHECK(he.seen);
+    CHECK(he.cap2g == 0x00010011u && he.suppMcs2g == 0xfffa);
+    CHECK(he.cap5g == 0x00030062u && he.suppMcs5g == 0xfffc);   // the speaker's words, not the silent first entry's
+    CHECK(he.cap5gExt == 0x00000009u && he.capInternal == 0x000000aau);
+    CHECK(he.phy5g[0] == 0x2c32263bu && he.phy5g[2] == 0x000000c1u);
+    CHECK(he.eventCap == 0x00030062u && he.eventCapExt == 0x00000009u);
+  }
+  {   // a nested entry cut one word short is no HE at all (nothing of it believed)
+    std::vector<uint8_t> cut = nestedEvent(2 * entryBytes);
+    cut.resize(cut.size() - 4);   // the container's last word gone: the speaker's entry no longer reaches its 59 words
+    WmiHeCaps he;
+    CHECK(!wmiParseHeCaps(he, cut.data(), uint32_t(cut.size())) && !he.seen);
+    CHECK(he.eventCap == 0x00030062u && he.eventCapExt == 0x00000009u);   // the event's own words were still read
+  }
+  {   // a container whose header claims more than the message carries ends the walk: no HE
+    std::vector<uint8_t> lying = nestedEvent(3 * entryBytes);   // the container claims three entries, carries two
+    WmiHeCaps he;
+    CHECK(!wmiParseHeCaps(he, lying.data(), uint32_t(lying.size())) && !he.seen);
+  }
+}
+
+// P1-5: the PPE thresholds' length from a **seven**-bit header (three of streams-minus-one, four of RU bitmask): two
+// streams and one RU are 19 bits, three bytes — the old four-bit header counted two.
+static void testPpeFormula()
+{
+  CHECK(hePpeFieldBytes(uint8_t(1) | uint8_t(1u << kDot11HePpeRuShift)) == 3);   // 2 NSS x 1 RU: ceil(19/8)
+  CHECK(hePpeFieldBytes(uint8_t(0) | uint8_t(1u << kDot11HePpeRuShift)) == 2);   // 1 NSS x 1 RU: ceil(13/8)
+  CHECK(hePpeFieldBytes(uint8_t(1) | uint8_t(0xfu << kDot11HePpeRuShift)) == 7); // 2 NSS x 4 RUs: ceil(55/8)
+  CHECK(hePpeFieldBytes(0) == 1);   // the header alone rounds to its byte
+  const uint32_t widest = hePpeFieldBytes(uint8_t(7) | uint8_t(0xfu << kDot11HePpeRuShift));   // 8 NSS x 4 RUs
+  CHECK(widest <= kDot11HePpeMaxBytes);
+  // the packer writes the same length and the unpacker reads it back (two streams, one RU)
+  WmiHePpe in;
+  in.numssM1 = 1;
+  in.ruMask = 1;
+  in.word[0] = 0x15;
+  in.word[1] = 0x2a;
+  uint8_t packed[kDot11HePpeMaxBytes] = {};
+  const uint32_t packedBytes = hePpePack(in, packed);
+  CHECK(packedBytes == 3);
+  const WmiHePpe back = hePpeUnpack(packed, packedBytes);
+  CHECK(back.numssM1 == 1 && back.ruMask == 1 && back.word[0] == 0x15 && back.word[1] == 0x2a);
+}
+
+// P1-6: a HE capability body is believed only whole for its own content — the width bits make the MCS-NSS set 8 or 12
+// bytes, and a PPE-present body carries the thresholds (the old fixed 21-byte gate took the cut ones).
+static void testHeCapCompleteness()
+{
+  uint8_t base[21] = {};   // 80 MHz only, no PPE: the old minimum, still whole
+  CHECK(heCapBodyComplete(base, sizeof base));
+  CHECK(!heCapBodyComplete(base, 20));
+  CHECK(!heCapBodyComplete(nullptr, 21));
+  uint8_t w160[25] = {};   // 160 named: the set is 8 bytes, the body 25
+  w160[6] = kDot11HeWidth160In5G;
+  CHECK(heCapBodyComplete(w160, sizeof w160));
+  CHECK(!heCapBodyComplete(w160, 24));   // the 160 pair cut off
+  uint8_t w8080[29] = {};   // 80+80 named: the set is 12 bytes, the body 29
+  w8080[6] = uint8_t(kDot11HeWidth160In5G | kDot11HeWidth80p80In5G);
+  CHECK(heCapBodyComplete(w8080, sizeof w8080));
+  CHECK(!heCapBodyComplete(w8080, 28));
+  uint8_t ppe[28] = {};   // 160 named and PPE present: 25 + the thresholds of two streams and one RU (3)
+  ppe[6] = kDot11HeWidth160In5G;
+  ppe[12] = kDot11HePhyCap6PpePresent;
+  ppe[25] = uint8_t(1) | uint8_t(1u << kDot11HePpeRuShift);
+  CHECK(heCapBodyComplete(ppe, sizeof ppe));
+  CHECK(!heCapBodyComplete(ppe, 27));   // the thresholds cut inside their bits
+  CHECK(!heCapBodyComplete(ppe, 26));   // not even the PPE header byte
+  // and through the beacon parse: the cut ones are not believed, the whole one is
+  uint8_t op[6] = {};
+  wr32(op, 0x2du);
+  wr16(op + 4, 0xfffb);
+  {
+    const std::vector<uint8_t> cut = beaconWithHe(w160, 24, op, sizeof op);
+    ScanEntry e;
+    bool isProbe = true;
+    CHECK(wmiParseBeacon(e, cut.data(), uint32_t(cut.size()), isProbe));
+    CHECK(!e.heCapSeen && e.heOpSeen);
+    const std::vector<uint8_t> whole = beaconWithHe(w160, sizeof w160, op, sizeof op);
+    ScanEntry ok;
+    CHECK(wmiParseBeacon(ok, whole.data(), uint32_t(whole.size()), isProbe));
+    CHECK(ok.heCapSeen && ok.heCapLength == sizeof w160);
+    const std::vector<uint8_t> cutPpe = beaconWithHe(ppe, 26, op, sizeof op);
+    ScanEntry p;
+    CHECK(wmiParseBeacon(p, cutPpe.data(), uint32_t(cutPpe.size()), isProbe));
+    CHECK(!p.heCapSeen);
+  }
+}
+
+// P1-7: the HE operation's optional VHT-operation information is **three** bytes behind the six fixed ones — the 9-byte
+// VHT-present form carries the width the choice reads; a body cut before it reads nothing past its end.
+static void testHeOpVhtInfoWidths()
+{
+  const WmiHeCaps own = ownCaps();
+  uint8_t cap[21] = {};   // 80 MHz only, no PPE
+  cap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+  const ScanEntry net = vhtNetwork(cap, sizeof cap, nullptr, 0);
+  ScanEntry nine = net;
+  uint8_t op9[9] = {};   // the fixed six, then the VHT information: width 1 at the segment 42 centre
+  wr32(op9, (1u << 14) | 0x2du);
+  wr16(op9 + 4, 0xfffb);
+  op9[6] = 1;
+  op9[7] = 42;
+  op9[8] = 0;
+  nine.heOpSeen = true;
+  nine.heOpLength = sizeof op9;
+  for (unsigned i = 0; i < sizeof op9; ++i) nine.heOp[i] = op9[i];
+  nine.vhtOpSeen = false;   // the width's only source is the HE operation now
+  nine.vhtOp[1] = 0;
+  const PhyChoice c = phyChoose(nine, kPhyVht, 2, true, nine.freq, PhyWish160{}, HeWish{true, false, false, &own, nullptr});
+  CHECK(c.kind == kPhyHe && c.bw80 && c.centerFreq == 5000 + 5 * 42 && c.phyMode == kWmiModeHe80);
+  // the same present bit with the information cut off (8 bytes): nothing is read past the body, the join is 20 MHz
+  ScanEntry cut = nine;
+  cut.heOpLength = 8;
+  const PhyChoice shortBody = phyChoose(cut, kPhyVht, 2, true, cut.freq, PhyWish160{}, HeWish{true, false, false, &own, nullptr});
+  CHECK(shortBody.kind == kPhyHe && !shortBody.bw80 && !shortBody.bw160);
+  CHECK(shortBody.centerFreq == 0 && shortBody.why[0]);
+}
+
+// P1-4: the width selection reads the intersection of the chip's and the network's width bits, and a downgrade rebuilds
+// the flags and the centre from the standing width — nothing of the VHT lane's attempt survives into the HE join.
+static void testHeWidthIntersection()
+{
+  const WmiHeCaps own = ownCaps();
+  RegDomain reg;
+  reg.seen = true;
+  reg.maxBw5 = 160;
+  reg.rules5 = 2;
+  reg.rule[0].startKhz = 5150; reg.rule[0].endKhz = 5250; reg.rule[0].maxBwMhz = 160; reg.rule[0].powerDbm = 20;
+  reg.rule[1].startKhz = 5250; reg.rule[1].endKhz = 5350; reg.rule[1].maxBwMhz = 160; reg.rule[1].powerDbm = 20;
+  reg.ruleCount = 2;
+  RegDomain narrow = reg;
+  narrow.maxBw5 = 80;
+  narrow.rule[0].maxBwMhz = 80;
+  narrow.rule[1].maxBwMhz = 80;
+  uint8_t op6[6] = {};   // the operation: its parameters only (no VHT information of its own)
+  wr32(op6, 0x2du);
+  wr16(op6 + 4, 0xfffb);
+  uint8_t capNo160[21] = {};   // the network claims 160 in its VHT operation but its HE capability names no 160
+  capNo160[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G);
+  wr16(capNo160 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+  wr16(capNo160 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+  ScanEntry n = vhtNetwork(capNo160, sizeof capNo160, op6, sizeof op6);
+  n.vhtOp[0] = 2;
+  n.vhtOp[1] = 50;
+  const PhyChoice noAp160 = phyChoose(n, kPhyVht, 2, true, n.freq, PhyWish160{}, HeWish{true, false, true, &own, &reg});
+  CHECK(noAp160.kind == kPhyHe && !noAp160.bw160 && !noAp160.bw80);
+  CHECK(!(noAp160.peerFlags & kWmiPeerFlag160) && !(noAp160.peerFlags & kWmiPeerFlag80));
+  CHECK(noAp160.centerFreq == 0 && noAp160.phyMode == kWmiModeHe20);
+  // the chip without its own 160 bit: the same refusal (the intersection's other half)
+  WmiHeCaps own80 = ownCaps();
+  own80.phy5g[0] &= ~uint32_t(kDot11HeWidth160In5G);
+  uint8_t cap160[25] = {};
+  cap160[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G);
+  wr16(cap160 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+  wr16(cap160 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+  wr16(cap160 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 4, 0xffaa);
+  wr16(cap160 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 6, 0xfff4);
+  ScanEntry wide = vhtNetwork(cap160, sizeof cap160, op6, sizeof op6);
+  wide.vhtOp[0] = 2;
+  wide.vhtOp[1] = 50;
+  const PhyChoice noOwn160 = phyChoose(wide, kPhyVht, 2, true, wide.freq, PhyWish160{}, HeWish{true, false, true, &own80, &reg});
+  CHECK(noOwn160.kind == kPhyHe && !noOwn160.bw160 && noOwn160.centerFreq == 0 && !(noOwn160.peerFlags & kWmiPeerFlag160));
+  // the downgrade rebuild: the VHT lane tried the width-2 network as 80 MHz at the 160 centre (the wish's 160 was on and
+  // the rules refuse) — the HE join keeps neither that flag nor that centre
+  const PhyChoice refused = phyChoose(wide, kPhyVht, 2, true, wide.freq, PhyWish160{}, HeWish{true, false, true, &own, &narrow});
+  CHECK(refused.kind == kPhyHe && !refused.bw160 && !refused.bw80);
+  CHECK(!(refused.peerFlags & kWmiPeerFlag80) && !(refused.peerFlags & kWmiPeerFlag160));
+  CHECK(refused.centerFreq == 0 && refused.phyMode == kWmiModeHe20 && refused.why[0]);
+  // 2.4 GHz: the HT lane's 40 MHz stands only when both HE width sets name 40 there too; without one, the HE join is 20
+  // MHz with its flag dropped and its centre rebuilt
+  uint8_t cap24[21] = {};
+  cap24[6] = kDot11HeWidth40In2G;
+  wr16(cap24 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+  wr16(cap24 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+  ScanEntry b24 = vhtNetwork(cap24, sizeof cap24, op6, sizeof op6);
+  b24.freq = 2412;
+  b24.channel = 1;
+  b24.vhtOpSeen = false;
+  b24.vhtOp[1] = 0;
+  b24.htOp[1] = 0x05;
+  b24.htCap[0] |= kDot11HtCap40;
+  WmiHeCaps own2g = ownCaps();
+  own2g.cap2g = (own2g.cap2g & ~0xffu) | 0x06u;
+  own2g.phy2g[0] = (own2g.phy2g[0] & ~0x1eu) | uint32_t(kDot11HeWidth40In2G);
+  const PhyChoice he24 = phyChoose(b24, kPhyVht, 2, false, b24.freq, PhyWish160{}, HeWish{true, false, false, &own2g, nullptr});
+  CHECK(he24.kind == kPhyHe && he24.bw40 && he24.phyMode == kWmiModeHe40G && he24.centerFreq == 2422);
+  uint8_t cap24_20[21] = {};
+  wr16(cap24_20 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+  wr16(cap24_20 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+  ScanEntry b20 = b24;
+  b20.heCapLength = sizeof cap24_20;
+  for (unsigned i = 0; i < sizeof cap24_20; ++i) b20.heCap[i] = cap24_20[i];
+  const PhyChoice he20 = phyChoose(b20, kPhyVht, 2, false, b20.freq, PhyWish160{}, HeWish{true, false, false, &own2g, nullptr});
+  CHECK(he20.kind == kPhyHe && !he20.bw40 && he20.phyMode == kWmiModeHe20G && he20.centerFreq == 0);
+  CHECK(!(he20.peerFlags & kWmiPeerFlag40));
+}
+
+// P1-8: the peer association's `peer_he_cap_info_ext` is the MAC capability's own extension — the 16 bits at +4 of the
+// 6-byte MAC capability, never the first two PHY bytes behind it.
+static void testHeMacCapExt16()
+{
+  const WmiHeCaps own = ownCaps();
+  uint8_t cap[29] = {};   // the 0xff width byte names 160 and 80+80: the set is 12, the body 29
+  cap[0] = 0x06;
+  cap[4] = 0x34;
+  cap[5] = 0x12;   // the MAC capability's extension word: 0x1234
+  cap[6] = 0xff;
+  cap[7] = 0xff;   // the first two PHY bytes, as hostile as they come
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+  uint8_t opX[6] = {};
+  wr32(opX, 0x2du);
+  const ScanEntry n = vhtNetwork(cap, sizeof cap, opX, sizeof opX);
+  const PhyChoice c = phyChoose(n, kPhyVht, 2, true, n.freq, PhyWish160{}, HeWish{true, false, false, &own, nullptr});
+  CHECK(c.kind == kPhyHe);
+  CHECK(c.heCapInfoExt == 0x1234u);   // the MAC extension only; the PHY bytes' 0xffff are not in it
+  CHECK(c.heCapInfoExt >> 16 == 0);
+}
+
 int main()
 {
   testConstants();
   testHeCapsParse();
+  testNestedMacPhyCapsParse();
   testBeaconHeParse();
+  testHeCapCompleteness();
+  testPpeFormula();
   testPhyChooseOff();
   testPhyChooseHe();
   testPhyChooseHe160();
+  testHeOpVhtInfoWidths();
+  testHeWidthIntersection();
+  testHeMacCapExt16();
   testAssocRequestHeIe();
   testPeerAssocHe();
   testChanInfoHe();
