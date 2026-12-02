@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Coalesce weak definitions across a native kext's objects, as a static link with ld would, before the k27 KC links them.
 
-    coalesce-weak.py IN/objects.json OUT_DIR [--report]
+    coalesce-weak.py IN/objects.json OUT_DIR [--externalize SYMBOL ...] [--report]
 
 The KC's native linker (the k27 tree's scripts/kc_native.py, read only here) knows no weak definitions: every object that defines a
 symbol resolves its own references to its own copy, and other objects get whichever definition came last. A driver written for a
@@ -12,7 +12,15 @@ dead hooks. This pass keeps one definition per symbol, as ld does: the strong on
 first weak one in objects.json order, and turns every other definition into an undefined external reference (n_type N_EXT, no
 section, no value, no N_WEAK_DEF), so all references go to the kept one. The bytes of the dropped copies stay in their sections,
 unused. Only the symbol table entries change; the objects are written to OUT_DIR with a new objects.json (same order).
---report lists what was coalesced (also written to OUT_DIR/coalesce-report.json).
+--externalize SYMBOL applies that same rewrite to every definition of SYMBOL even when it is the only one, so the KC binds the
+kernel's export instead of the kext's own copy: the native linker resolves same-kext references to same-kext definitions, and a
+single definition coalesces nothing, so a weak default that only exists for boards whose kernel lacks the export would shadow the
+kernel's symbol forever (PianoA830's armcpu_spi_attach/armcpu_spi_count: the k27 kernel exports both, docs/power-irq.md §2.1, and
+its own weak stubs answered kIOReturnUnsupported, so the GPU fence line INTID 332 never attached and every fence retire polled).
+SYMBOL is the C name; the object's symbol table spells it with the underscore prefix, and both spellings are looked up.
+A symbol the objects do not define is already external and left alone; a strong definition is refused (the kernel's symbol must
+not silently override a deliberate strong one). PianoA830 passes attach and count; disable/enable keep their weak copies, since
+the kernel exports neither. --report lists what was coalesced and externalized (also written to OUT_DIR/coalesce-report.json).
 """
 import argparse
 import json
@@ -53,6 +61,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('objects', type=Path)
     parser.add_argument('out', type=Path)
+    parser.add_argument('--externalize', action='append', default=[], metavar='SYMBOL')
     parser.add_argument('--report', action='store_true')
     args = parser.parse_args()
     paths = [Path(p) for p in json.loads(args.objects.read_text())]
@@ -63,7 +72,23 @@ def main():
             if n_type & N_STAB or not n_type & N_EXT or n_type & N_TYPE != N_SECT:
                 continue
             definitions.setdefault(name, []).append((index, at, bool(n_desc & N_WEAK_DEF)))
-    report, problems = {}, []
+    report, problems, refused = {}, [], []
+    for name in args.externalize:
+        where = definitions.pop(name, None)
+        if where is None:   # the C name's Mach-O spelling carries the underscore prefix
+            name = '_' + name
+            where = definitions.pop(name, [])
+        strong = [w for w in where if not w[2]]
+        if strong:
+            refused.append(f'--externalize {name}: strong in {", ".join(paths[w[0]].name for w in strong)}')
+            continue
+        dropped = []
+        for index, at, _ in where:
+            strx = struct.unpack_from('<I', datas[index], at)[0]
+            struct.pack_into('<IBBHQ', datas[index], at, strx, N_EXT, 0, 0, 0)
+            dropped.append(paths[index].name)
+        if where:
+            report[name] = {'kept': None, 'kind': 'externalized', 'dropped': dropped}
     for name, where in definitions.items():
         if len(where) < 2:
             continue
@@ -82,6 +107,8 @@ def main():
         report[name] = {'kept': paths[keep[0]].name, 'kind': 'weak' if keep[2] else 'strong', 'dropped': dropped}
     if problems:
         raise SystemExit('coalesce-weak: duplicate strong definitions:\n  ' + '\n  '.join(problems))
+    if refused:
+        raise SystemExit('coalesce-weak: refused:\n  ' + '\n  '.join(refused))
     args.out.mkdir(parents=True, exist_ok=True)
     written = []
     for path, data in zip(paths, datas):
@@ -96,8 +123,13 @@ def main():
     (args.out / 'coalesce-report.json').write_text(json.dumps(report, indent=1, sort_keys=True) + '\n')
     if args.report:
         for name, entry in sorted(report.items()):
-            print(f'  {name}: kept {entry["kind"]} in {entry["kept"]}, dropped {len(entry["dropped"])}')
-    print(f'coalesce-weak: {len(report)} symbols coalesced over {len(paths)} objects -> {args.out}/objects.json')
+            if entry['kind'] == 'externalized':
+                print(f'  {name}: externalized (was weak in {", ".join(entry["dropped"])})')
+            else:
+                print(f'  {name}: kept {entry["kind"]} in {entry["kept"]}, dropped {len(entry["dropped"])}')
+    print(f'coalesce-weak: {len(report) - sum(1 for e in report.values() if e["kind"] == "externalized")} symbols coalesced, '
+          f'{sum(1 for e in report.values() if e["kind"] == "externalized")} externalized over {len(paths)} objects '
+          f'-> {args.out}/objects.json')
 
 
 if __name__ == '__main__':

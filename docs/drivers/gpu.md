@@ -78,8 +78,11 @@ macOS-27 deltas (compiled only with `-DADRENO830_MACOS`; host tests build both w
   `kMetalPrepare`, guarded the same way.
 - WindowServer is the render server (the six "backboardd" sites, as Adreno740 7487f72); macOS client lists (`NativeAdrenoPublish.h`).
 - The 128 KiB cmd-db snapshot and the 128 KiB BO-pool extent table on the heap (the KC's largest native `__DATA` gap is ~166 KiB).
-- k27 KPIs: none missing for this code (`check-kext-imports.py`: 425 kernel imports, 0 unresolved); `armcpu_spi_*` stay the driver's
-  weak refusing defaults (k27 has no `armcpu_spi_enable/disable`): every interrupt attach is refused and recorded, every stage polls.
+- k27 KPIs: none missing for this code (`check-kext-imports.py`: 0 unresolved); `armcpu_spi_attach/count` bind the kernel's exports
+  — the k27 kernel defines both (docs/power-irq.md §2.1) and `build-native-piano-a830.sh` passes `coalesce-weak.py --externalize`
+  for them, since with one weak definition per symbol the native linker would bind `kArmCpu` to A830Irq.cpp's own refusing stubs
+  (the fence line INTID 332 never attached, every stage polled); `armcpu_spi_enable/disable` stay the driver's weak refusing
+  defaults (the kernel exports neither): the optional lines are refused and recorded, their owners poll.
 - Weak definitions: the KC's native linker has no weak coalescing (each object would keep its own `adreno830_profile_value`, the
   publish shell its no-op `adreno830_dcvs_submit`); `tooling/k27/coalesce-weak.py` gives the objects ld's semantics (17 symbols).
 - The BootProgress hooks are the kext's: the status rows, stage results and the register trace go through a line ring that a

@@ -36,8 +36,8 @@ reads stay on announced frames, `piano-touch-noedge=50` adds back the reads with
 | The handler runs in ArmCpu's IRQ loop in primary interrupt context, before the EOI; an SPI with no handler is disabled at the GIC and counted (`armcpu_spi_unhandled`) | verified (source) | ArmCpu.cpp `interrupt()` |
 | No SPI-level `IOInterruptController` is registered (only ArmCpu's per-CPU `IOCPUInterruptController`), so `registerInterrupt`/`IOInterruptSpecifiers` on a nub reach nothing; the Apple vma2 KC keeps no AIC/GIC kext | verified | `kc-keep.txt`; ArmDTPlatform publishes plain nubs |
 | The VM-era virtio kexts (input, Ethernet, virtio block) used no interrupts at all: they polled (NO_INTERRUPT rings) | verified | the VM-era kext sources (read only) |
-| No native SPI has been taken yet: PianoA830 links weak refusing `armcpu_spi_*` and polls; NativeUfs polled (`NATIVE_UFS_POLL_ONLY`; since 2026-11-29 `native-ufs-irq=1` takes SPI 265, `drivers/ufs.md` section 15). PianoDwc3 `piano-usb-irq=1` is the first | verified (source) / **needs-boot** | `A830Irq.cpp`, `build-native-ufs.sh` |
-| The KC links `_armcpu_spi_attach` from the kernel for our kexts (`resolve()` takes the kernel's symbol first; PianoA830's weak copy stays its own) | verified | `kc-build.py resolve()`; the KC link of this change |
+| No native SPI has been taken yet: PianoA830 links weak refusing `armcpu_spi_enable/disable` (no k27 export) and its `armcpu_spi_attach/count` weak copies are externalized in the k27 build (`coalesce-weak.py --externalize`; attaching the fence INTID 332 under `pagani-gpu-irq=1` is **needs-boot**); NativeUfs polled (`NATIVE_UFS_POLL_ONLY`; since 2026-11-29 `native-ufs-irq=1` takes SPI 265, `drivers/ufs.md` section 15). PianoDwc3 `piano-usb-irq=1` is the first | verified (source) / **needs-boot** | `A830Irq.cpp`, `build-native-piano-a830.sh`, `build-native-ufs.sh` |
+| The KC links `_armcpu_spi_attach` from the kernel for our kexts (`resolve()` takes the kernel's symbol first; PianoA830's weak copies are externalized in the k27 build, so its references bind here too) | verified | `kc-build.py resolve()`; the KC link of this change |
 
 ### 2.2 Lines
 
