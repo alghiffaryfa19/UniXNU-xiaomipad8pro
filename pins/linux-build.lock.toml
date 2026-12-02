@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Origin: architecture and pin values adapted from yzddmr6/onepluspad-2pro-macos
+# (pins/kernel-build.lock.toml, pins/linux-build.lock.toml and the kit build image); piano paths and the
+# mac17j kernel-collection base come from this repository (tooling/repro/pins.json, configs/k27-native-kexts.txt).
+# Pinned inputs for the Linux (x86_64 + Docker) build of the 27.3 line (docs/linux-build.md).
+# Apple payloads are never vendored here: the IPSW, the KDK and the Xcode SDKs stay user-supplied inputs.
+
+[builder]
+# The macOS kit builder repo: the Apple clang / ld-classic container image and the LLVM 21 environment
+# (macOS-DroidVM's configs/env.lock.json: LLVM 21, Python 3.14, meson 1.10) come from this checkout.
+url = "https://github.com/Droid-VM/macOS-DroidVM.git"
+commit = "854aac22da246ae8ddacf253e19ad9b04c37d2dd"
+
+[kit]
+# The LLVM 21 kit build container base: Ubuntu 26.04 by registry digest, packages from a fixed archive snapshot.
+image = "ubuntu@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944"
+snapshot = "20261119T000000Z"
+llvm = "21"
+mirrors = ["https://archive.ubuntu.com/ubuntu/", "https://snapshot.ubuntu.com/ubuntu/20261119T000000Z/"]
+
+[container]
+# The local tag of tools/linux-build/Dockerfile (added in Phase 2). Its suffix must be the first 16 hex
+# digits of the file's SHA-256, so a changed recipe builds a new image; the preflight enforces this once
+# the Dockerfile exists. Until then the name carries no suffix.
+image = "unixnu-piano-appleclang"
+
+[rustup]
+# rustup for the dated nightly the Rust bridge needs (the toolchain itself goes to the workspace).
+url = "https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init"
+version = "1.28.2"
+sha256 = "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c"
+
+[darling]
+# Darling release deb set: the Linux-side Apple runtime the pinned ld-classic runs inside (a local Docker
+# container with SYS_ADMIN and SYS_PTRACE; the Linux compiler calls it over a link-request socket).
+url = "https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip"
+filename = "debs_20260608.zip"
+sha256 = "27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd"
+image = "unixnu-piano-appleclang-darling:20260608"
+
+[signer]
+# rcodesign (apple-platform-rs): bundle signing and AEA/bundle inspection without macOS codesign.
+url = "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
+filename = "apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
+commit = "2312b1e5bd77322c019613e0ca624e222c6c6e08"
+sha256 = "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002"
+
+[dtc]
+# Device-tree compiler for piano's ADT (dts/piano.dts), from the Ubuntu archive (amd64).
+url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/device-tree-compiler_1.7.0-2build1_amd64.deb"
+filename = "device-tree-compiler_1.7.0-2build1_amd64.deb"
+sha256 = "b2c1e8c86f18b6bda26408f92bfb9ec1a1e40bfdc41f1034600ccd68e82d2ed7"
+
+[libfdt]
+url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/libfdt1_1.7.0-2build1_amd64.deb"
+filename = "libfdt1_1.7.0-2build1_amd64.deb"
+sha256 = "274d20dfab9d6b216b5de85446a93f6ce5b2cd82c847b8dfdc508577f76eb96a"
+
+# ---- user-supplied Apple inputs (downloaded by the user, verified against these digests) ----
+
+[[apple_input]]
+name = "kdk"
+filename = "Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+url = "https://download.developer.apple.com/Developer_Tools/Kernel_Debug_Kit_26.5.2_build_25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+sha256 = "faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab"
+note = "Apple Developer Downloads (sign-in). The proven reference combination: this KDK builds the xnu-12377.121.6 tree (tooling/kernel/xnu.json) together with the two SDKs below."
+
+[[apple_input]]
+name = "sdk"
+directory = "iPhoneOS26.5.sdk"
+url = "https://developer.apple.com/download/all/?q=Xcode%2026.5"
+settings_sha256 = "6d01ffc01efe09ccb1bbaf5e90a96a34b07bfe049ee77e7352303984193f83f0"
+note = "iPhoneOS SDK from the Xcode 26.5 .xip, extracted on Linux with tooling/linux-build/apple-sdk (no macOS xip)."
+
+[[apple_input]]
+name = "mac_sdk"
+directory = "MacOSX26.1.sdk"
+url = "https://developer.apple.com/download/all/?q=Xcode%2026.1"
+settings_sha256 = "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff"
+note = "macOS SDK from the Xcode 26.1 .xip; kexts and desktop programs link against it."
+
+[[apple_input]]
+name = "cltools"
+filename = "CLTools-052-59890.pkg"
+url = "https://swcdn.apple.com/content/downloads/14/48/052-59890-A_I0F5YGAY0Y/p9n40hio7892gou31o1v031ng6fnm9sb3c/CLTools_Executables.pkg"
+sha256 = "3812e6cce85d90f2a142440628a56ececd90d7fcb2ebfb35cc2faee3d81bd6ab"
+runtime = "Library/Developer/CommandLineTools/usr/lib/clang/15.0.0/lib/darwin/libclang_rt.cc_kext_ios.a"
+runtime_sha256 = "1260c6dccc23da20a68fcd3991f74e968e00063837900b1b5bb30a0092ad1406"
+note = "Optional. The pinned Apple Command Line Tools package: ld-classic and the kext runtime are extracted from it (xar/pbzx/cpio, no macOS pkgutil)."
+
+[[apple_input]]
+name = "kc_base"
+build = "26C5035r"
+member = "kernelcache.release.mac17j"
+sha256 = "66bbe2fa3edfae6fe7b479ce78a7e3935ea29ae2f155e0f4ef45cd5b03594720"
+note = "The 27.3 kernel-collection base relinked for piano (tooling/repro/pins.json [members], identity k114cap). From the 26C5035r IPSW; AEA members decrypt with tooling/linux-build/apple_aea.py."
+
+[[apple_input]]
+name = "kc_reference"
+build = "26A434"
+member = "kernelcache.release.vma2"
+sha256 = "ca55ea8c4c86170e870380ae5501b8b43adb2d2d3db28be4531b3040653be203"
+note = "The 27.0.1 reference kernelcache used for segment-address comparison (tooling/repro/pins.json [k27])."
+
+[[apple_input]]
+name = "device_tree"
+build = "26C5035r"
+member = "Firmware/all_flash/DeviceTree.k114cap.im4p"
+sha256 = "7810505c5da4894725aed79b21ba673d651fc9fddaf04aafce58ab6f8cd65797"
+note = "piano's Apple device tree (identity k114cap) from the 26C5035r IPSW; the panel-variant ADT (BOE vs CSOT, GPIO100 panel ID) is generated in this repository."

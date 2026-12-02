@@ -2,7 +2,7 @@
 
 The local image build targets macOS 27.3 (`26C5035r`) using the `mac17j` kernel collection base. Run the commands from the
 repository root on an Apple silicon Mac in a native arm64 shell. The build produces local files under `out/`. For the full
-input recovery procedure and installation prerequisites, see the [27.3 line](k273-line.md) and the [install guide](../skills/install-piano-macos/SKILL.md).
+input recovery procedure and installation prerequisites, see the [27.3 line](k273-line.md) and the [install guide](../skills/install-piano-macos/SKILL.md). The x86_64 Linux + Docker port (inputs, preflight, SDK/AEA tooling, trust gate) is planned and phased in [linux-build](linux-build.md).
 
 ## Host tools and inputs
 

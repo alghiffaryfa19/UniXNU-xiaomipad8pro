@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Origin: adapted from yzddmr6/onepluspad-2pro-macos tools/apple-sdk (BSD-2-Clause-Patent); the xar/pbzx/cpio
+# walk and the pinned-SDK selection follow that design, reading this repository's pins/linux-build.lock.toml.
+"""Extract the pinned Apple SDKs into an inputs directory on Linux, from the official archives — no macOS xip.
+
+An Xcode .xip and an installer .pkg are both xar archives. The member holding the files (Content in a
+.xip, Payload in a .pkg) is a pbzx stream: 16 MiB pieces of an odc cpio archive, each XZ-compressed or
+stored. The pieces are decompressed in parallel and streamed through GNU cpio, which keeps only the SDK
+directories. As in the build, an SDK is accepted by the SHA-256 of its SDKSettings.json
+(pins/linux-build.lock.toml); one that does not match is reported and discarded.
+
+  tooling/linux-build/apple-sdk --inputs /path/to/inputs Xcode_26.5.xip Xcode_26.1.xip
+"""
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import lzma
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+from xml.etree import ElementTree
+import zlib
+
+REPO = Path(__file__).resolve().parents[2]
+PIN = tomllib.loads((REPO / 'pins/linux-build.lock.toml').read_text())
+SDKS = [(e['name'], e['directory'], e['url']) for e in PIN['apple_input'] if 'settings_sha256' in e]
+
+
+def settings_digest(sdk):
+    with (sdk / 'SDKSettings.json').open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def streams(stream, path):
+    """(offset, length) of each pbzx member of a xar archive."""
+    head = stream.read(28)
+    if head[:4] != b'xar!':
+        sys.exit(f'{path}: not a xar archive (.xip or .pkg)')
+    size, _, packed, _, _ = struct.unpack('>HHQQI', head[4:28])
+    stream.seek(size)
+    toc = ElementTree.fromstring(zlib.decompress(stream.read(packed)))
+    heap = size + packed
+    found = []
+    for entry in toc.iter('file'):
+        data = entry.find('data')
+        if entry.findtext('name') not in ('Content', 'Payload') or data is None:
+            continue
+        style = data.find('encoding').get('style')
+        if style != 'application/octet-stream':
+            sys.exit(f'{path}: {entry.findtext("name")} is stored as {style}, expected a pbzx stream')
+        found.append((heap + int(data.findtext('offset')), int(data.findtext('length'))))
+    if not found:
+        sys.exit(f'{path}: no Content or Payload member')
+    return found
+
+
+def pieces(stream, offset, length):
+    stream.seek(offset)
+    if stream.read(4) != b'pbzx':
+        raise SystemExit('Expected a pbzx stream inside the archive')
+    stream.read(8)
+    remaining = length - 12
+    while remaining > 0:
+        _, size = struct.unpack('>QQ', stream.read(16))
+        data = stream.read(size)
+        if len(data) != size:
+            raise SystemExit('The archive is truncated')
+        remaining -= 16 + size
+        yield data
+
+
+def inflate(data):
+    return lzma.decompress(data) if data.startswith(b'\xfd7zXZ\x00') else data
+
+
+def extract(archive, patterns, directory):
+    workers = os.cpu_count() or 4
+    command = ['cpio', '-i', '-d', '--quiet', '--no-absolute-filenames', *patterns]
+    with archive.open('rb') as stream, ThreadPoolExecutor(workers) as pool, \
+            subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE) as cpio:
+        try:
+            for offset, length in streams(stream, archive):
+                window = deque()
+                for data in pieces(stream, offset, length):
+                    window.append(pool.submit(inflate, data))
+                    if len(window) > workers + 2:
+                        cpio.stdin.write(window.popleft().result())
+                while window:
+                    cpio.stdin.write(window.popleft().result())
+        finally:
+            cpio.stdin.close()
+        if cpio.wait():
+            sys.exit(f'{archive}: cpio failed')
+
+
+def describe(sdk):
+    try:
+        return json.loads((sdk / 'SDKSettings.json').read_text()).get('DisplayName', sdk.name)
+    except (OSError, ValueError):
+        return sdk.name
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--inputs', type=Path, required=True, help='inputs directory of the Linux build')
+    parser.add_argument('archives', type=Path, nargs='*', help='Xcode .xip or Command Line Tools .pkg')
+    args = parser.parse_args()
+    inputs = args.inputs.resolve()
+    inputs.mkdir(parents=True, exist_ok=True)
+    if not shutil.which('cpio'):
+        sys.exit('GNU cpio is needed (Debian/Ubuntu package cpio)')
+    wanted = {}
+    for name, directory, url in SDKS:
+        target = inputs / directory
+        if (target / 'SDKSettings.json').is_file():
+            entry = next(e for e in PIN['apple_input'] if e['name'] == name)
+            if settings_digest(target) == entry['settings_sha256']:
+                print(f'{target}: already present', flush=True)
+                continue
+            sys.exit(f'{target} holds another SDK ({describe(target)}); move it away first')
+        if target.is_symlink() or target.exists():
+            sys.exit(f'{target} exists but is not an SDK; move it away first')
+        wanted[name] = url
+    for archive in args.archives:
+        if not wanted:
+            break
+        platforms = {re.match(r'[A-Za-z]+', e['directory']).group()
+                     for name in wanted for e in PIN['apple_input'] if e['name'] == name}
+        # GNU cpio matches with fnmatch without FNM_PATHNAME: * also crosses '/'.
+        patterns = [p for platform in sorted(platforms) for p in (f'*/SDKs/{platform}*.sdk', f'*/SDKs/{platform}*.sdk/*')]
+        print(f'{archive}: reading', ', '.join(sorted(platforms)), 'SDKs', flush=True)
+        with tempfile.TemporaryDirectory(dir=inputs, prefix='.apple-sdk-') as temporary:
+            extract(archive.resolve(), patterns, temporary)
+            for sdk in sorted(Path(temporary).glob('**/SDKs/*.sdk')):
+                if sdk.is_symlink() or not (sdk / 'SDKSettings.json').is_file():
+                    continue
+                checksum = settings_digest(sdk)
+                entry = next((e for e in PIN['apple_input']
+                              if e['name'] in wanted and e['settings_sha256'] == checksum), None)
+                if entry is None:
+                    print(f'  {sdk.name} ({describe(sdk)}): not a pinned SDK, discarded', flush=True)
+                    continue
+                target = inputs / entry['directory']
+                sdk.rename(target)
+                print(f'  {describe(target)}: {target}', flush=True)
+                del wanted[entry['name']]
+    for name, url in wanted.items():
+        directory = next(e['directory'] for e in PIN['apple_input'] if e['name'] == name)
+        print(f'Still missing {directory}: download {url} (Apple Developer sign-in) and pass the .xip to this tool',
+              file=sys.stderr)
+    sys.exit(1 if wanted else 0)
+
+
+if __name__ == '__main__':
+    main()
