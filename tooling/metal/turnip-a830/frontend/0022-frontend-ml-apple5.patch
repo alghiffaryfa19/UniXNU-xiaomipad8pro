@@ -1,0 +1,61 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026, Leo Zhang.
+
+frontend: MTLGPUFamilyApple4/Apple5 for the machine-learning clients' images alone (MPS, MPSGraph, CoreML/Espresso, MetalFX, Vision)
+
+MPSGraph gates its bfloat16 matmul and its newer ops at MTLGPUFamilyApple5 (1005), CoreML's GPU executors and MetalFX's upscaling networks (the sBBRNet/tBBRNet DBFNet programs) run as MPS/MPSGraph graphs, Vision's requests ride Espresso - with the device's answers stuck at Apple1-Apple3 to the system's code, every one of these refused its GPU path and fell back to CPU (the CoreML-on-GPU + MetalFX gate, APPLE-SILICON-OS-FEATURES-REA.md 2026-12-02, Gate 4). So the machine-learning images alone are told Apple4 and Apple5, the ladder above the device's own Apple1-3, matched by framework directory of the image at the call's return address: MPS (MPSCore's MPSDevice, MPSNDArray, MPSImage, MPSMatrix, MPSCNN, under /MetalPerformanceShaders.framework/), MPSGraph (/MetalPerformanceShadersGraph.framework/), CoreML with its Espresso executor (/CoreML.framework/, /Espresso.framework/), MetalFX (/MetalFX.framework/) and Vision (/Vision.framework/). Their Apple6+ and Mac2 answers keep the device's own (the mesh-shading and tile-shader rows of those families are refused on this device, and an ML client that takes one runs its CPU path), and every other caller keeps exactly its prior answer: WindowServer and QuartzCore (the device's own, 0011's constraint), RenderBox (NO), the browsers' GPU images (Mac2, 0011), an app's own image (Mac2, 0016), WebGPU (Apple4, its known-positive) and the OpenGL-on-Metal renderer (Apple7/5/4, 0015). What the ML clients read apart from the family, frontend 0013 already answers truthfully for this Adreno 830 / Turnip device: gpuCoreCount 8 (the shader processors; MPSGraph's -[MPSGraphDevice gpuCoreCount] and MPSCore's MPSDevice read it), maxVertexAmplificationCount 8 (the runtime's MAX_VERTEX_AMPLIFICATION, Turnip multiview), maxComputeThreadgroupMemory 65536 (twice the public maxThreadgroupMemoryLength, freedreno a830 cs_shared_mem_size 32 KiB), isLargeMRTSupported yes (MAX_RTS 8), supportsComputeCompressedTextureWrite no and supportsConditionalLoadStore no (no Turnip feature provides either) - the exact selectors macOS 27.3's Metal.framework names (-[AGXG*FamilyDevice ...] implementations, _objc_msgSend$ stubs in the dyld cache) with the types MPS/Metal read (NSUInteger "Q", BOOL "B"). Host tests (family_host, test-family-host.sh): the as-mps run (the asker built under a MetalPerformanceShaders.framework path) is told Apple4 = 1 and Apple5 = 1 where as-other keeps 0, with the once-per-process line "metal: family Apple5 answered for the machine-learning clients" exactly once; as-mps-system (the asker under NMB_SYSTEM_IMAGE_ROOT's System/Library/Frameworks, a stand-in for the system's own ML code) keeps Mac2 = 0 - the system's code still holds the device's Mac2 answer through 0022 - and family_host prints the six SPI answers with their method-table types (the "spi ..." lines) for every run.
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -6294,7 +6294,7 @@
+  return [NSString stringWithUTF8String:text.c_str()];
+ }
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+-enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU,FamilyCallerGLD,FamilyCallerApp};
++enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU,FamilyCallerGLD,FamilyCallerApp,FamilyCallerML};
+ // UniXNU-piano (0016): the runtime's row for [[barycentric_coord]] ("Barycentric coordinates", in Apple's tables from Apple7) among the
+ // rows it finds unmet for that family. The list is this device's own (nmb_device_family_blockers); it is trusted only when it holds a
+ // row this device is known to refuse ("Tile shaders": no Vulkan device has them), so an empty or failed list answers NO.
+@@ -6344,6 +6344,18 @@
+ static bool gldRendererImage(const char *path) {
+  return strstr(path,"/AppleMetalOpenGLRenderer.bundle/")!=nullptr;
+ }
++// UniXNU-piano (0022): the machine-learning clients that gate their GPU paths on the device's family, matched by framework directory:
++// MPS (MPSCore's MPSDevice, MPSNDArray, MPSImage, MPSMatrix, MPSCNN), MPSGraph (CoreML's and MetalFX's graph runner; its bfloat16
++// matmul and its newer ops are gated at MTLGPUFamilyApple5), CoreML with its Espresso executor, MetalFX (its upscaling networks are
++// MPSGraph programs) and Vision (its requests ride Espresso). All of these are the system's own code, where 0016 leaves the device's
++// answer standing: these images alone take the Apple4/Apple5 ladder answered below.
++static bool mlImage(const char *path) {
++ static const char *const frameworks[]={
++  "/MetalPerformanceShaders.framework/","/MetalPerformanceShadersGraph.framework/","/CoreML.framework/","/Espresso.framework/",
++  "/espresso.framework/","/MetalFX.framework/","/Vision.framework/"};
++ for(const char *framework:frameworks)if(strstr(path,framework))return true;
++ return false;
++}
+ // UniXNU-piano (0011): the images that hold ANGLE's Metal display or Dawn's Metal backend (the browsers' GL, WebGL and WebGPU), matched
+ // by exact library basename or framework directory: WebKit's ANGLE, a standalone ANGLE or Dawn, and the Chromium frameworks
+ // that link both in (Chrome, Chromium, Edge, Brave, Electron apps).
+@@ -6372,6 +6384,7 @@
+   else if(strstr(caller.dli_fname,"/WebGPU.framework/"))kind=FamilyCallerWebGPU;
+   else if(browserGpuImage(caller.dli_fname))kind=FamilyCallerBrowserGPU;
+   else if(gldRendererImage(caller.dli_fname))kind=FamilyCallerGLD;
++  else if(mlImage(caller.dli_fname))kind=FamilyCallerML;
+   else if(appImage(caller))kind=FamilyCallerApp;
+  }
+  std::lock_guard<std::mutex> hold(lock);
+@@ -6414,6 +6427,16 @@
+   if(kind==FamilyCallerGLD){
+    if(family==1007){static std::once_flag told;std::call_once(told,[](){NBLOG(@"metal: family Apple7 answered for AppleMetalOpenGLRenderer");});return YES;}
+    if(family==1004||family==1005)return YES;   // MTLGPUFamilyApple4 / MTLGPUFamilyApple5
++  }
++  // UniXNU-piano (0022): the machine-learning clients (mlImage above) run on the families this device draws: Apple1-3 are already
++  // the device's YES, Apple4 and Apple5 are told YES so the ladder below the claimed family holds - MPSGraph gates its bfloat16
++  // matmul and its newer ops at Apple5, and CoreML's GPU executors, MetalFX's upscalers and Vision's requests ride MPS/MPSGraph.
++  // This caller's Apple6+ and Mac2 keep the device's answers (the mesh and tile rows of those families are refused; an ML client
++  // that takes one runs its CPU path), and every other caller - WindowServer, QuartzCore, RenderBox, the browsers, the GL
++  // renderer, apps - is untouched. The once-per-process line names the answer on the log.
++  if(kind==FamilyCallerML && (family==1004||family==1005)){
++   if(family==1005){static std::once_flag told;std::call_once(told,[](){NBLOG(@"metal: family Apple5 answered for the machine-learning clients (%s)",getprogname());});}
++   return YES;   // MTLGPUFamilyApple4 / MTLGPUFamilyApple5
+   }
+  }
+  return gFamilyAnswer(self,_cmd,family);

@@ -259,6 +259,41 @@ int main(int argc, char **argv)
         }
         if (metallib)
             failures += metallibCheck(device, metallib);
+        // UniXNU-piano (0022): the six SPI device properties MPS/MPSGraph/CoreML read, answered since frontend 0013 and checked here by
+        // the exact selectors of macOS 27.3's Metal.framework (the -[AGXG*FamilyDevice ...] implementations, MPSGraph's
+        // -[MPSGraphDevice gpuCoreCount], the _objc_msgSend$ stubs). Each: the selector is in the device class's method table with the
+        // type its readers use ("Q" is NSUInteger, "B" is BOOL, "c" a legacy BOOL), and the value is what this Adreno 830 / Turnip
+        // device truthfully does - nothing here advertises hardware the runtime does not draw.
+        {
+            struct SpiProperty {
+                const char *name;
+                char type;
+                NSUInteger value;
+            };
+            const SpiProperty spi[] = {
+                {"gpuCoreCount", 'Q', 8},                      // the eight shader processors; MPSCore's MPSDevice, MPSGraphDevice
+                {"maxVertexAmplificationCount", 'Q', 8},       // the runtime's MAX_VERTEX_AMPLIFICATION, Turnip multiview
+                {"maxComputeThreadgroupMemory", 'Q', 65536},   // twice maxThreadgroupMemoryLength, a830 cs_shared_mem_size 32 KiB
+                {"isLargeMRTSupported", 'B', 1},               // MAX_RTS 8, maxColorAttachments 8
+                {"supportsComputeCompressedTextureWrite", 'B', 0},  // Turnip makes no UBWC compute-write promise
+                {"supportsConditionalLoadStore", 'B', 0},      // no Metal document names it, nothing in Turnip provides it
+            };
+            for (const SpiProperty &p : spi) {
+                SEL selector = sel_registerName(p.name);
+                Method method = class_getInstanceMethod(object_getClass(device), selector);
+                char *type = method ? method_copyReturnType(method) : nullptr;
+                const BOOL typed = type && (p.type == 'Q' ? !strcmp(type, "Q") : !strcmp(type, "B") || !strcmp(type, "c"));
+                const NSUInteger value = !typed ? 0
+                    : p.type == 'Q' ? ((NSUInteger (*)(id, SEL))objc_msgSend)(device, selector)
+                                    : (NSUInteger)((BOOL (*)(id, SEL))objc_msgSend)(device, selector);
+                printf("spi %s = %s type %s value %lu\n", p.name, method ? "answered" : "missing", type ?: "?", (unsigned long)value);
+                if (!typed || value != p.value) {
+                    printf("FAIL: spi %s: want type %c value %lu\n", p.name, p.type, (unsigned long)p.value);
+                    ++failures;
+                }
+                free(type);
+            }
+        }
         if (expectMac2 >= 0 && mac2 != (BOOL)expectMac2) {
             printf("FAIL: Mac2 %s for %s\n", expectMac2 ? "expected" : "not expected", asLib ?: "this program");
             ++failures;
