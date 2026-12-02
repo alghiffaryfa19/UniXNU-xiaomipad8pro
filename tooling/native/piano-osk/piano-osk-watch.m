@@ -1,25 +1,38 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// piano-osk-watch: the cover-aware on-screen keyboard (docs/attended-desktop.md "Login and the cover-aware on-screen
-// keyboard"; the private evidence notes). The OSK is stock macOS's Assistive Control, shown by
-// com.apple.universalaccess virtualKeyboardOnOff and applied by universalaccessd when SystemAdministration's
-// activateSettings -u runs. At the login window and lock screen no user agent runs, so the provisioned static state
-// rules there — the OSK is always available to PianoTouch's taps (piano-osk-setup.sh provisions it). In the Aqua
-// session this agent keeps the panel out of the way while the Pogo cover owns typing (OskPolicy.h is the state machine):
-//   cover attaches -> piano-keyboard-attached 0->1 -> virtualKeyboardOnOff=0 -> activateSettings -u (hide)
-//   cover detaches -> 1->0 -> virtualKeyboardOnOff=1 -> activateSettings -u (show: touch is the only typing source)
-//   boot without the cover -> first observation 0 -> show
-// Strictly event driven (K11 rule): PianoKeyboard's kIOMessageServicePropertyChange on the attach bit only — no
-// polling; the one-shot timer is just the inert deadline when the driver never appears. The owner's explicit opt-out
-// wins over everything: com.unixnu.piano oskAutoToggle=false silences the agent so it never fights a manual choice
-// (System Settings -> Accessibility -> Keyboard or the menu-bar toggle).
+// piano-osk-watch: the cover-aware on-screen keyboard, now in BOTH sessions and with a floating touch button
+// (docs/attended-desktop.md "Login and the cover-aware on-screen keyboard"; the private evidence notes
+// ANALYSIS.md and LOGIN-OSK-AUTO-AND-BUTTON-REA.md). The OSK is stock macOS's Assistive Control: the Aqua session shows
+// it with com.apple.universalaccess virtualKeyboardOnOff + SystemAdministration's activateSettings -u; the login-window
+// session additionally flips the live state through UniversalAccessCore's UAVirtualKeyboardSetEnabled (dlopen + dlsym,
+// every lookup NULL-checked: the private symbol's absence degrades to the pref path, never crashes). The owner's ask
+// (2026-12-03 00:12): no physical keyboard -> the soft keyboard opens by itself; or an always-available touch button.
+// A physical keyboard is present when EITHER the Pogo cover's piano-keyboard-attached bit is 1 OR any external USB/BT
+// HID keyboard (IOHIDKeyboardDevice services, our own stand-ins excluded by product name) is enumerated (OskPolicy.h is
+// the state machine):
+//   keyboard attaches -> virtualKeyboardOnOff=0 -> activateSettings -u (hide; UAVirtualKeyboardSetEnabled(0) at login)
+//   keyboard detaches -> virtualKeyboardOnOff=1 -> activateSettings -u (show: touch is the only typing source)
+//   boot without one  -> first observation 0 -> show
+// The floating button (com.unixnu.piano oskFloatingButton, default on) is a translucent dark ⌨ pill at the
+// screen's bottom-right, assistive-tech-high, all-spaces/stationary, never key (a tap cannot steal focus from a
+// password field). A tap toggles the OSK and — when it turned the OSK on — pins it open for the session, so a later
+// attach edge does not yank the panel away. Strictly event driven (K11 rule): PianoKeyboard's
+// kIOMessageServicePropertyChange on the attach bit and IOHIDKeyboardDevice first-match/terminated notifications only —
+// no polling; the one-shot timer is just the inert log when the cover driver never appears. The owner's explicit
+// opt-out wins over everything: com.unixnu.piano oskAutoToggle=false silences the auto show/hide so it never fights a
+// manual choice (the button keeps working).
 //
-//   piano-osk-watch --run     the LaunchAgent (Aqua session); exits 0 once PianoKeyboard proves absent
-//   piano-osk-watch --check   read only: the attach bit, the opt-out, the UA preference, the next decision
+//   piano-osk-watch --run                     the LaunchAgent (Aqua AND LoginWindow sessions, plist LimitLoadToSessionType)
+//   piano-osk-watch --check                   read only: every input and the next decision
+//   piano-osk-watch --button                  the floating button alone (debugging at a real login window)
+//   piano-osk-watch --loginwindow on|off|status   the login-window feature store via UANVRAM (UniversalAccessCore)
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <dlfcn.h>
 #include <os/log.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,18 +43,27 @@
 
 enum { kKextWaitMs = 300000 };
 static const char *const kActivatePath = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings";
+static const char *const kUACPath = "/System/Library/PrivateFrameworks/UniversalAccessCore.framework/UniversalAccessCore";
 static NSString *const kUAKey = @"virtualKeyboardOnOff";
 static NSString *const kUADomain = @"com.apple.universalaccess";
 static NSString *const kOwnKey = @"oskAutoToggle";
+static NSString *const kButtonKey = @"oskFloatingButton";
 static NSString *const kOwnDomain = @"com.unixnu.piano";
+// The login-window feature id of the Accessibility Keyboard (libUAPreferences' feature.virtualKeyboard; the store
+// UANVRAM mirrors to NVRAM). Best-effort: absent private symbols degrade with a printed status, never a crash.
+static NSString *const kLoginwindowFeature = @"virtualKeyboard";
 
 static os_log_t gLog;
 static io_service_t gKeyboard;
 static io_object_t gInterest;
 static IONotificationPortRef gPort;
 static CFRunLoopTimerRef gInertTimer;
-static int gPrevAttached = -1;
+static int gPrevPhysical = -1;      // the combined presence last acted on, -1 before the first observation
+static int gExternal = -1;          // external HID keyboards counted, -1 until the first enumeration
+static int gLoginwindow = -1;       // 1 at the login window / lock screen, 0 in the Aqua session, -1 unresolved
+static int gPinned;                 // an explicit button tap turned the OSK on: keep it open this session
 static unsigned gToggles;
+static NSWindow *gButton;
 static uint64_t gStartMs;
 static int gExitStatus;
 
@@ -62,14 +84,20 @@ static int switchValue(CFTypeRef v)
 // -1 is the preference unset or unreadable: the agent leaves the owner's value alone until it has a reason of its own.
 static int uaPref(void) { return switchValue(CFPreferencesCopyAppValue((__bridge CFStringRef)kUAKey, (__bridge CFStringRef)kUADomain)); }
 
-// The opt-out defaults to on (the agent acts); any true value of oskAutoToggle=false turns it off.
-static int autoToggleEnabled(void)
+// A boolean preference of our own domain: on unless it is explicitly false.
+static int ownBoolPref(NSString *key)
 {
-  CFTypeRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)kOwnKey, (__bridge CFStringRef)kOwnDomain);
+  CFTypeRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key, (__bridge CFStringRef)kOwnDomain);
   const int value = switchValue(v);
   if (v) CFRelease(v);
   return value != 0;
 }
+
+// The opt-out defaults to on (the agent acts); any true value of oskAutoToggle=false turns it off.
+static int autoToggleEnabled(void) { return ownBoolPref(kOwnKey); }
+
+// The floating button defaults to on; com.unixnu.piano oskFloatingButton=false removes it.
+static int floatButtonEnabled(void) { return ownBoolPref(kButtonKey); }
 
 static void setUAPref(int on)
 {
@@ -90,6 +118,91 @@ static void activateSettings(void)
   if (rc != 0) os_log_error(gLog, "activateSettings -u exited %#x", rc);
 }
 
+// The live-state flip through UniversalAccessCore's UAVirtualKeyboardSetEnabled (REA 2b): at the login window the user
+// default alone does not reach the panel (Gate A), this does — once the login-window feature is provisioned. The symbol
+// may be absent on some builds: every lookup is NULL-checked and the failure only logs, never crashes.
+static void *gUAC;
+static int uaSetVirtualKeyboardEnabled(int on)
+{
+  if (!gUAC) {
+    gUAC = dlopen(kUACPath, RTLD_LAZY);
+    if (!gUAC) {
+      os_log_error(gLog, "UniversalAccessCore dlopen failed: %{public}s", dlerror() ?: "unknown");
+      return -1;
+    }
+  }
+  typedef void (*UAVkSetEnabled)(BOOL);
+  UAVkSetEnabled fn = (UAVkSetEnabled)dlsym(gUAC, "UAVirtualKeyboardSetEnabled");
+  if (!fn) {
+    os_log_error(gLog, "UAVirtualKeyboardSetEnabled absent in UniversalAccessCore");
+    return -1;
+  }
+  fn(on ? YES : NO);
+  os_log(gLog, "UAVirtualKeyboardSetEnabled(%{public}s) applied", on ? "YES" : "NO");
+  return 0;
+}
+
+// The login-window feature store through UANVRAM (REA 2b: what System Settings' Login Window Accessibility Options
+// writes, mirrored to NVRAM). The class and its selectors are private and may be absent: each step checks and reports.
+@interface UANVRAMShim : NSObject
+- (NSArray *)enabledLoginWindowFeatures;
+- (void)setEnabledLoginWindowFeatures:(NSArray *)features;
+@end
+
+// status: 0 set (or already so), 1 the class/symbol was absent, 2 the call failed. Feature list logged either way.
+// on -1 is a read-only status: the current list comes back through *featuresOut.
+static int loginwindowFeaturesSet(int on, NSArray **featuresOut)
+{
+  if (!gUAC) {
+    gUAC = dlopen(kUACPath, RTLD_LAZY);
+    if (!gUAC) {
+      os_log_error(gLog, "UniversalAccessCore dlopen failed: %{public}s", dlerror() ?: "unknown");
+      return 1;
+    }
+  }
+  Class cls = NSClassFromString(@"UANVRAM");
+  if (!cls || ![cls instancesRespondToSelector:@selector(enabledLoginWindowFeatures)] ||
+      (on >= 0 && ![cls instancesRespondToSelector:@selector(setEnabledLoginWindowFeatures:)])) {
+    os_log_error(gLog, "UANVRAM absent in UniversalAccessCore or lacks the login-window feature selectors");
+    return 1;
+  }
+  id store = [[cls alloc] init];
+  if (!store) {
+    os_log_error(gLog, "UANVRAM did not instantiate");
+    return 1;
+  }
+  UANVRAMShim *nvram = store;
+  NSMutableArray *want = [NSMutableArray arrayWithArray:nvram.enabledLoginWindowFeatures ?: @[]];
+  if (on >= 0) {
+    const BOOL has = [want containsObject:kLoginwindowFeature];
+    if (on && !has) [want addObject:kLoginwindowFeature];
+    if (!on && has) [want removeObject:kLoginwindowFeature];
+    @try {
+      [nvram setEnabledLoginWindowFeatures:want];
+    } @catch (NSException *e) {
+      os_log_error(gLog, "setEnabledLoginWindowFeatures failed: %{public}@", e);
+      return 2;
+    }
+    os_log(gLog, "login-window features %{public}@ -> %{public}@ (via UANVRAM)", has ? @"with virtualKeyboard" : @"without virtualKeyboard", want);
+  }
+  if (featuresOut) *featuresOut = want;
+  return 0;
+}
+
+// The console owner decides the store: at the login window the agent runs as root (loginwindow itself); in the Aqua
+// session as the user. osk_session_loginwindow treats an unresolved name as the login window (the conservative branch).
+static void resolveSession(void)
+{
+  char name[64];
+  if (getuid() == 0) strlcpy(name, "root", sizeof name);
+  else {
+    struct passwd *pw = getpwuid(getuid());
+    strlcpy(name, pw && pw->pw_name ? pw->pw_name : "", sizeof name);
+  }
+  gLoginwindow = osk_session_loginwindow(name);
+  os_log(gLog, "session %{public}s (%{public}s owner)", gLoginwindow ? "loginwindow" : "aqua", name);
+}
+
 static int attachedValue(io_service_t s)
 {
   CFTypeRef v = s ? IORegistryEntryCreateCFProperty(s, CFSTR("piano-keyboard-attached"), kCFAllocatorDefault, 0) : NULL;
@@ -104,28 +217,189 @@ static void stopDaemon(int status)
   CFRunLoopStop(CFRunLoopGetMain());
 }
 
+// ---- the floating touch button (REA 2c) -----------------------------------------------------------------------------------------------------
+
+static void buttonTapped(void);
+
+@interface OskButtonWindow : NSWindow
+@end
+@implementation OskButtonWindow
+// Never key: a PianoTouch tap must not steal focus from the login window's password field or an app's text field.
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+@interface OskPillView : NSView
+@end
+@implementation OskPillView
+- (void)drawRect:(NSRect)dirty
+{
+  (void)dirty;
+  NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:15 yRadius:15];
+  [[NSColor colorWithCalibratedWhite:0.07 alpha:0.60] setFill];
+  [pill fill];
+  [[NSColor colorWithCalibratedWhite:1.0 alpha:0.25] setStroke];
+  [pill setLineWidth:1];
+  [pill stroke];
+  NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+  style.alignment = NSTextAlignmentCenter;
+  NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:19 weight:NSFontWeightMedium],
+                          NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.96 alpha:0.92],
+                          NSParagraphStyleAttributeName: style};
+  NSString *glyph = @"⌨";
+  const NSSize sz = [glyph sizeWithAttributes:attrs];
+  [glyph drawAtPoint:NSMakePoint((self.bounds.size.width - sz.width) / 2, (self.bounds.size.height - sz.height) / 2) withAttributes:attrs];
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event
+{
+  (void)event;
+  return YES;   // the first click acts (a tap at the login window must not be swallowed by activation)
+}
+- (BOOL)isOpaque { return NO; }
+- (void)mouseDown:(NSEvent *)event
+{
+  (void)event;
+  buttonTapped();
+}
+@end
+
+// A tap toggles the OSK; turning it ON pins it open for the session (an attach edge then leaves the panel alone),
+// turning it OFF unpins. The manual choice wins over the auto policy this session.
+static void buttonTapped(void)
+{
+  const int next = uaPref() == 1 ? 0 : 1;
+  if (gLoginwindow < 0) resolveSession();
+  setUAPref(next);
+  activateSettings();
+  if (gLoginwindow && uaSetVirtualKeyboardEnabled(next) != 0) os_log_error(gLog, "button toggle degraded to the pref path");
+  gPinned = next;
+  os_log(gLog, "button tap: virtualKeyboardOnOff=%{public}s %{public}s", next ? "1" : "0", gPinned ? "(pinned this session)" : "(unpinned)");
+}
+
+static void updateButton(void)
+{
+  if (!gButton) return;
+  const int want = floatButtonEnabled() && (gPrevPhysical == 0 || gPinned);
+  if ((BOOL)want == [gButton isVisible]) return;
+  if (want) {
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    if (screen) {
+      const NSRect sf = screen.frame;
+      const NSRect f = gButton.frame;
+      [gButton setFrameTopLeftPoint:NSMakePoint(sf.origin.x + sf.size.width - f.size.width - 28, sf.origin.y + 28)];
+    }
+    [gButton orderFrontRegardless];   // above the login shield regardless of what is frontmost
+    os_log(gLog, "floating button shown (physical %{public}s, pinned %{public}s)", gPrevPhysical ? "yes" : "no", gPinned ? "yes" : "no");
+  } else {
+    [gButton orderOut:nil];
+    os_log(gLog, "floating button hidden (physical %{public}s, pinned %{public}s)", gPrevPhysical ? "yes" : "no", gPinned ? "yes" : "no");
+  }
+}
+
+static void createButton(void)
+{
+  const NSRect frame = NSMakeRect(0, 0, 64, 34);
+  OskButtonWindow *window = [[OskButtonWindow alloc] initWithContentRect:frame
+                                                               styleMask:NSWindowStyleMaskBorderless
+                                                                 backing:NSBackingStoreBuffered
+                                                                   defer:NO];
+  window.level = CGWindowLevelForKey(kCGAssistiveTechHighWindowLevelKey);
+  window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary |
+                              NSWindowCollectionBehaviorFullScreenAuxiliary;
+  window.opaque = NO;
+  window.backgroundColor = [NSColor clearColor];
+  window.hasShadow = NO;
+  window.releasedWhenClosed = NO;
+  window.contentView = [[OskPillView alloc] initWithFrame:frame];
+  gButton = window;
+}
+
+// ---- the decision and its application -------------------------------------------------------------------------------------------------------
+
+// The one place that changes the OSK: the Aqua store (the user default + the immediate apply) and, at the login window
+// or lock screen, the live-state flip (Gate A/B of the REA: the user default alone never reaches the login panel).
+static void applyOsk(int on)
+{
+  setUAPref(on);
+  activateSettings();
+  if (gLoginwindow < 0) resolveSession();
+  if (gLoginwindow && uaSetVirtualKeyboardEnabled(on) != 0)
+    os_log_error(gLog, "login-window apply degraded to the pref path (the feature must still be provisioned: see --loginwindow)");
+}
+
 static void evaluate(void)
 {
-  if (!gKeyboard) {
-    if (nowMs() - gStartMs > kKextWaitMs) {
-      os_log(gLog, "inert: no PianoKeyboard within %u s", kKextWaitMs / 1000);
-      stopDaemon(0);
-    }
-    return;
-  }
-  const int attached = attachedValue(gKeyboard);
+  if (gLoginwindow < 0) resolveSession();
+  const int pogo = gKeyboard ? attachedValue(gKeyboard) : -1;
+  const int physical = osk_physical_present(pogo, gExternal);
+  if (physical < 0) return;   // the HID enumeration has not completed: never guess
   const int enabled = autoToggleEnabled();
-  const int pref = uaPref();
-  const enum osk_action action = osk_decide(attached, gPrevAttached, enabled);
-  if (attached >= 0) gPrevAttached = attached;
-  if (action == OSK_NONE) return;
-  setUAPref(action == OSK_SHOW);
-  activateSettings();
-  ++gToggles;
-  os_log(gLog, "%{public}s: cover %{public}s -> virtualKeyboardOnOff=%d (preference was %{public}s, opt-out %{public}s, toggle %u)",
-         osk_action_name(action), attached ? "attached" : "detached", action == OSK_SHOW, pref < 0 ? "unset" : pref ? "on" : "off",
-         enabled ? "no" : "yes", gToggles);
+  const enum osk_action action = osk_decide_ex(physical, gPrevPhysical, enabled, gPinned);
+  if (physical != gPrevPhysical) {
+    if (action != OSK_NONE) {
+      applyOsk(action == OSK_SHOW);
+      ++gToggles;
+      os_log(gLog, "%{public}s: keyboard %{public}s -> virtualKeyboardOnOff=%d (physical %d->%d, pogo %{public}s, external %d, "
+                   "opt-out %{public}s, pinned %{public}s, session %{public}s, toggle %u)",
+             osk_action_name(action), action == OSK_SHOW ? "detached" : "attached", action == OSK_SHOW, gPrevPhysical, physical,
+             pogo < 0 ? "unknown" : pogo ? "attached" : "detached", gExternal, enabled ? "no" : "yes", gPinned ? "yes" : "no",
+             gLoginwindow ? "loginwindow" : "aqua", gToggles);
+    }
+    gPrevPhysical = physical;
+  }
+  updateButton();
 }
+
+// ---- external USB/BT HID keyboards (REA 2a) -------------------------------------------------------------------------------------------------
+
+// Count the keyboard-capable HID services in the IORegistry, our own stand-ins excluded by product name (OskPolicy.h).
+// "Product" is searched up the chain: IOHIDKeyboardDevice entries inherit it from their HID device provider.
+static int countKeyboardHIDs(void)
+{
+  CFMutableDictionaryRef matching = IOServiceMatching("IOHIDKeyboardDevice");
+  if (!matching) return -1;
+  io_iterator_t it = IO_OBJECT_NULL;
+  if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &it) != KERN_SUCCESS) return -1;   // matching is consumed either way
+  int count = 0;
+  for (io_service_t s; (s = IOIteratorNext(it)); IOObjectRelease(s)) {
+    CFTypeRef v = IORegistryEntrySearchCFProperty(s, kIOServicePlane, CFSTR("Product"), kCFAllocatorDefault,
+                                                  kIORegistryIterateRecursively | kIORegistryIterateParents);
+    char name[128];
+    const int named = v && CFGetTypeID(v) == CFStringGetTypeID() &&
+                      CFStringGetCString((CFStringRef)v, name, sizeof name, kCFStringEncodingUTF8);
+    if (v) CFRelease(v);
+    if (named && osk_hid_excluded(name)) {
+      os_log(gLog, "HID keyboard %{public}s excluded (our own stand-in)", name);
+      continue;
+    }
+    os_log(gLog, "HID keyboard counted: %{public}s", named ? name : "(no product name)");
+    ++count;
+  }
+  IOObjectRelease(it);
+  return count;
+}
+
+// Recount on every first-match or terminated notification only (no polling): a real attach/detach edge for the
+// combined presence. Unchanged counts are inert (a count equals its prev, osk_decide_ex returns OSK_NONE).
+static void hidChanged(void)
+{
+  const int count = countKeyboardHIDs();
+  if (count < 0) return;
+  if (count != gExternal) {
+    os_log(gLog, "external HID keyboards %d -> %d", gExternal, count);
+    gExternal = count;
+    evaluate();
+  }
+}
+
+static void hidNotification(void *refcon, io_iterator_t it)
+{
+  (void)refcon;
+  for (io_service_t s; (s = IOIteratorNext(it)); IOObjectRelease(s));   // drain to arm; the iterator stays for the next edge
+  hidChanged();
+}
+
+// ---- the Pogo cover (the PianoKeyboard attach bit) ------------------------------------------------------------------------------------------
 
 static void interest(void *refcon, io_service_t service, natural_t type, void *argument)
 {
@@ -135,7 +409,8 @@ static void interest(void *refcon, io_service_t service, natural_t type, void *a
   if (type == kIOMessageServicePropertyChange) evaluate();   // the attach bit was republished (a physical edge)
   else if (type == kIOMessageServiceIsTerminated) {
     gKeyboard = IO_OBJECT_NULL;
-    stopDaemon(69);   // the driver went away; launchd restarts the agent and it re-matches
+    gPrevPhysical = -1;   // without the driver the cover cannot be attached; the external count alone rules now
+    stopDaemon(69);       // the driver went away; launchd restarts the agent and it re-matches
   }
 }
 
@@ -161,12 +436,21 @@ static void matched(void *refcon, io_iterator_t it)
   }
 }
 
+// Without the cover driver within 5 min the agent stays anyway: the external keyboards and the button still rule (the
+// old behaviour exited 0, which made launchd leave nothing watching the touch-only desktop). One inert log, then done.
 static void inertDeadline(CFRunLoopTimerRef timer, void *context)
 {
   (void)timer;
   (void)context;
-  evaluate();
+  if (!gKeyboard) os_log(gLog, "inert: no PianoKeyboard within %u s (the external keyboards and the button carry on)", kKextWaitMs / 1000);
+  if (gInertTimer) {
+    CFRunLoopTimerInvalidate(gInertTimer);
+    CFRelease(gInertTimer);
+    gInertTimer = NULL;
+  }
 }
+
+// ---- the agent runloop ----------------------------------------------------------------------------------------------------------------------
 
 static dispatch_source_t watchSignal(int sig, struct sigaction *previous)
 {
@@ -189,15 +473,36 @@ static void unwatchSignal(dispatch_source_t source, int sig, const struct sigact
   sigaction(sig, previous, NULL);
 }
 
+// The AppKit side: an accessory application (no Dock icon, no menu bar) carrying the pill window. Without the button
+// preference the agent stays Foundation-only.
+static void setupApp(void)
+{
+  if (!floatButtonEnabled()) {
+    os_log(gLog, "floating button off (com.unixnu.piano %{public}@=false)", kButtonKey);
+    return;
+  }
+  [NSApplication sharedApplication];
+  NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
+  [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled
+                                                reason:@"the floating OSK button must respond to a tap at once"];
+  createButton();
+}
+
 static int runAgent(void)
 {
   gStartMs = nowMs();
   gExitStatus = 69;
   gPort = IONotificationPortCreate(kIOMainPortDefault);
   CFRunLoopSourceRef notifications = gPort ? IONotificationPortGetRunLoopSource(gPort) : NULL;
-  CFMutableDictionaryRef matching = notifications ? IOServiceMatching("PianoKeyboard") : NULL;
-  io_iterator_t it = IO_OBJECT_NULL;
-  if (matching && IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, matching, matched, NULL, &it) == KERN_SUCCESS) {
+  CFMutableDictionaryRef pianoMatching = notifications ? IOServiceMatching("PianoKeyboard") : NULL;
+  CFMutableDictionaryRef hidMatching = notifications ? IOServiceMatching("IOHIDKeyboardDevice") : NULL;
+  io_iterator_t pianoIt = IO_OBJECT_NULL, hidFirstIt = IO_OBJECT_NULL, hidTermIt = IO_OBJECT_NULL;
+  if (pianoMatching && hidMatching &&
+      IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, pianoMatching, matched, NULL, &pianoIt) == KERN_SUCCESS &&
+      IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, hidMatching, hidNotification, NULL, &hidFirstIt) == KERN_SUCCESS &&
+      IOServiceAddMatchingNotification(gPort, kIOTerminatedNotification, IOServiceMatching("IOHIDKeyboardDevice"), hidNotification, NULL,
+                                       &hidTermIt) == KERN_SUCCESS) {
+    setupApp();
     gInertTimer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + kKextWaitMs / 1000, 0, 0, 0,
                                                   ^(CFRunLoopTimerRef timer) {
                                                     @autoreleasepool { inertDeadline(timer, NULL); }
@@ -207,7 +512,9 @@ static int runAgent(void)
     dispatch_source_t interrupt = term ? watchSignal(SIGINT, &previousInt) : NULL;
     if (interrupt) {
       CFRunLoopAddSource(CFRunLoopGetCurrent(), notifications, kCFRunLoopDefaultMode);
-      matched(NULL, it);   // arms the matching notification and takes an already published PianoKeyboard
+      matched(NULL, pianoIt);        // arms the matching notification and takes an already published PianoKeyboard
+      hidNotification(NULL, hidFirstIt);   // arms and counts the keyboards already attached
+      hidNotification(NULL, hidTermIt);    // arms the terminated notification
       CFRunLoopRun();
     } else {
       os_log_error(gLog, "could not set up the agent's inert deadline or signal handlers");
@@ -215,7 +522,7 @@ static int runAgent(void)
     unwatchSignal(interrupt, SIGINT, &previousInt);
     unwatchSignal(term, SIGTERM, &previousTerm);
   } else {
-    os_log_error(gLog, "could not register for PianoKeyboard notifications");
+    os_log_error(gLog, "could not register for PianoKeyboard / IOHIDKeyboardDevice notifications");
   }
   if (gInertTimer) {
     CFRunLoopTimerInvalidate(gInertTimer);
@@ -224,26 +531,85 @@ static int runAgent(void)
   }
   if (gInterest) IOObjectRelease(gInterest);
   if (gKeyboard) IOObjectRelease(gKeyboard);
-  if (it) IOObjectRelease(it);
+  if (pianoIt) IOObjectRelease(pianoIt);
+  if (hidFirstIt) IOObjectRelease(hidFirstIt);
+  if (hidTermIt) IOObjectRelease(hidTermIt);
   if (gPort) IONotificationPortDestroy(gPort);
   gInterest = gKeyboard = IO_OBJECT_NULL;
   gPort = NULL;
   return gExitStatus;
 }
 
+// The button alone (debugging at a real login window): the pill reacts to taps, the keyboard watchers stay off.
+static int runButtonOnly(void)
+{
+  setupApp();
+  if (!gButton) {
+    fprintf(stderr, "piano-osk-watch --button: the floating button is off (com.unixnu.piano oskFloatingButton=false)\n");
+    return 69;
+  }
+  struct sigaction previousTerm, previousInt;
+  dispatch_source_t term = watchSignal(SIGTERM, &previousTerm);
+  dispatch_source_t interrupt = term ? watchSignal(SIGINT, &previousInt) : NULL;
+  if (interrupt) {
+    resolveSession();
+    gPinned = 0;
+    gPrevPhysical = countKeyboardHIDs() > 0;   // the button follows the same visibility rule as the agent's
+    updateButton();
+    CFRunLoopRun();
+  }
+  unwatchSignal(interrupt, SIGINT, &previousInt);
+  unwatchSignal(term, SIGTERM, &previousTerm);
+  return gExitStatus;
+}
+
+// The login-window feature store subcommand: what System Settings' Login Window Accessibility Options writes, attempted
+// programmatically (REA 2b). Degrades with a status line per stage; exit 0 only when the store accepted the value.
+static int loginwindowSubcommand(const char *mode)
+{
+  resolveSession();
+  NSArray *features = nil;
+  if (!strcmp(mode, "status")) {
+    const int rc = loginwindowFeaturesSet(-1, &features);
+    if (rc != 0) {
+      printf("uac_or_uanvram=absent (no crash: the private framework or class is missing on this build)\nloginwindow_features=unknown\n");
+      return 69;
+    }
+    printf("uac_dlopen=ok\nloginwindow_features=%s\n", features.description.UTF8String ?: "(empty)");
+    return 0;
+  }
+  const int on = strcmp(mode, "on") == 0;
+  const int rc = loginwindowFeaturesSet(on, NULL);
+  if (rc == 0) {
+    printf("loginwindow_feature=%s (UANVRAM accepted; reboot to see it at the pre-boot UI)\n", on ? "on" : "off");
+    return 0;
+  }
+  printf("loginwindow_feature=%s (%s)\n", on ? "on" : "off",
+         rc == 1 ? "UniversalAccessCore or UANVRAM absent on this build"
+                 : "the store rejected the write; use System Settings -> Users & Groups -> Login Window -> Accessibility Options");
+  return 69;
+}
+
 static int check(void)
 {
   CFMutableDictionaryRef matching = IOServiceMatching("PianoKeyboard");
   io_service_t s = matching ? IOServiceGetMatchingService(kIOMainPortDefault, matching) : IO_OBJECT_NULL;   // matching is consumed
-  const int attached = attachedValue(s);
+  const int pogo = attachedValue(s);
+  const int external = countKeyboardHIDs();
+  const int physical = osk_physical_present(pogo, external);
   const int enabled = autoToggleEnabled();
+  const int button = floatButtonEnabled();
   const int pref = uaPref();
-  printf("keyboard=%s\nattached=%s\nopt_out=%s\nvirtual_keyboard=%s\nactivate_settings=%s\ndecision_on_first_edge=%s\n",
-         s != IO_OBJECT_NULL ? "present" : "missing", attached < 0 ? "unknown" : attached ? "yes" : "no", enabled ? "no" : "yes",
-         pref < 0 ? "unset" : pref ? "on" : "off", access(kActivatePath, X_OK) == 0 ? "present" : "missing",
-         osk_action_name(osk_decide(attached, -1, enabled)));
+  if (gLoginwindow < 0) resolveSession();
+  printf("piano_keyboard=%s\npogo_attached=%s\nexternal_keyboards=%s\nphysical=%s\nsession=%s\nopt_out=%s\nfloating_button=%s\n"
+         "virtual_keyboard=%s\nactivate_settings=%s\nuac_framework=%s\ndecision_on_first_edge=%s\n",
+         s != IO_OBJECT_NULL ? "present" : "missing", pogo < 0 ? "unknown" : pogo ? "yes" : "no",
+         external < 0 ? "unknown" : external == 0 ? "none" : "present", physical < 0 ? "unknown" : physical ? "yes" : "no",
+         gLoginwindow ? "loginwindow" : "aqua", enabled ? "no" : "yes", button ? "on" : "off", pref < 0 ? "unset" : pref ? "on" : "off",
+         access(kActivatePath, X_OK) == 0 ? "present" : "missing", access(kUACPath, R_OK) == 0 ? "present" : "missing",
+         osk_action_name(osk_decide_ex(physical, -1, enabled, 0)));
   if (s != IO_OBJECT_NULL) IOObjectRelease(s);
-  return s != IO_OBJECT_NULL && attached >= 0 ? 0 : 69;
+  return physical >= 0 ? 0 : 69;
 }
 
 int main(int argc, const char **argv)
@@ -251,8 +617,14 @@ int main(int argc, const char **argv)
   @autoreleasepool {
     gLog = os_log_create("com.unixnu.piano", "osk-watch");
     if (argc == 2 && !strcmp(argv[1], "--check")) return check();
+    if (argc == 2 && !strcmp(argv[1], "--button")) return runButtonOnly();
+    if (argc == 3 && !strcmp(argv[1], "--loginwindow")) {
+      if (!strcmp(argv[2], "on") || !strcmp(argv[2], "off") || !strcmp(argv[2], "status")) return loginwindowSubcommand(argv[2]);
+      fprintf(stderr, "usage: piano-osk-watch --loginwindow on|off|status\n");
+      return 64;
+    }
     if (argc != 2 || strcmp(argv[1], "--run")) {
-      fprintf(stderr, "usage: piano-osk-watch --run | --check\n");
+      fprintf(stderr, "usage: piano-osk-watch --run | --check | --button | --loginwindow on|off|status\n");
       return 64;
     }
     return runAgent();

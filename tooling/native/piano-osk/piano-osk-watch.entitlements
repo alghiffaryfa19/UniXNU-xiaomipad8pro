@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- piano-osk-watch (configs/userland.toml unit piano-osk): com.apple.private.SkyLight.accessibility.ui keeps the
+     floating ⌨ button visible across the login window's secure-input transition (SkyLight refuses to keep a window
+     un-obscured without it: "Refused warp-and-keep-obscured" — LOGIN-OSK-AUTO-AND-BUTTON-REA.md 1 Gate C). Signed ad
+     hoc; AMFI runs the entitled file only once its CDHash is in the boot's trust cache (the piano-mic-probe
+     precedent). If the pad's AMFI refuses the entitlement to non-platform code the agent still works — the button
+     just does not stay visible during password entry (docs checks §4.3 decides on device). -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.private.SkyLight.accessibility.ui</key>
+	<true/>
+</dict>
+</plist>

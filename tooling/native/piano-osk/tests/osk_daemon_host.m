@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The piano-osk-watch harness: fake preferences, a fake attach-bit property and a fake activateSettings, so the full
-// evaluate()/matched() path is host-tested (attach -> hide, detach -> show, boot without the cover -> show, the
-// opt-out wins, unreadable properties are ignored) with no real IOKit or preference writes.
+// The piano-osk-watch harness: fake preferences, a fake attach-bit property, fake HID enumeration and a fake
+// activateSettings, so the full evaluate()/matched()/hidChanged() paths are host-tested (attach -> hide, detach ->
+// show, boot without any keyboard -> show, the opt-out wins, the button tap pins the panel, our stand-in HID devices
+// are excluded) with no real IOKit, AppKit or preference writes. The login-window branch is pinned to Aqua here: the
+// real one is dlopen-guarded and is verified on the tablet (REA section 4).
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #include <IOKit/IOKitLib.h>
 #include <assert.h>
 #include <sys/stat.h>
@@ -12,6 +15,8 @@ static void stubSetValue(CFStringRef key, CFTypeRef value, CFStringRef domain, C
 static void stubSync(CFStringRef domain);
 static int stubSystem(const char *command);
 static CFTypeRef stubProperty(io_registry_entry_t, CFStringRef, CFAllocatorRef, IOOptionBits);
+static CFTypeRef stubSearch(io_registry_entry_t, const char *, CFStringRef, CFAllocatorRef, IOOptionBits);
+static kern_return_t stubGetMatching(mach_port_t, CFMutableDictionaryRef, io_iterator_t *);
 static kern_return_t stubInterest(IONotificationPortRef, io_service_t, const char *, IOServiceInterestCallback, void *, io_object_t *);
 static io_object_t stubNext(io_iterator_t);
 static kern_return_t stubRelease(io_object_t);
@@ -22,6 +27,8 @@ static IONotificationPortRef stubPort(mach_port_t);
 #define CFPreferencesAppSynchronize stubSync
 #define system stubSystem
 #define IORegistryEntryCreateCFProperty stubProperty
+#define IORegistryEntrySearchCFProperty stubSearch
+#define IOServiceGetMatchingServices stubGetMatching
 #define IOServiceAddInterestNotification stubInterest
 #define IOIteratorNext stubNext
 #define IOObjectRelease stubRelease
@@ -31,17 +38,43 @@ static IONotificationPortRef stubPort(mach_port_t);
 #include "../piano-osk-watch.m"
 #undef main
 
-// The fakes: gPrefObject is com.apple.universalaccess virtualKeyboardOnOff (nil = unset), gOptOutObject is
-// com.unixnu.piano oskAutoToggle (nil = unset = the agent acts), gAttachedObject is the PianoKeyboard property.
-static id gPrefObject, gOptOutObject, gAttachedObject;
+// The fakes: gPrefObject is com.apple.universalaccess virtualKeyboardOnOff (nil = unset), gOptOutObject /
+// gButtonPrefObject are com.unixnu.piano oskAutoToggle / oskFloatingButton (nil = unset = on), gAttachedObject is the
+// PianoKeyboard property. The HID enumeration is a queue of services with a per-handle product-name table.
+static id gPrefObject, gOptOutObject, gButtonPrefObject, gAttachedObject;
 static unsigned prefWrites, activateCalls, interestAdds, matchedServices;
 static io_service_t gFakeKeyboard = (io_service_t)1;
 static bool failPort;
 static int prefValue(void) { return [gPrefObject boolValue]; }
 
+static io_object_t gQueue[8];
+static int gQueueLen;
+static struct { io_object_t handle; const char *name; } gHidNames[8];
+static int gHidNameCount;
+
+static void queueServices(const io_object_t *handles, int count)
+{
+  assert(count <= 8);
+  gQueueLen = count;
+  for (int i = 0; i < count; ++i) gQueue[i] = handles[i];
+}
+
+static void queueNames(const char *const *names, int count)
+{
+  gHidNameCount = count;
+  for (int i = 0; i < count; ++i) {
+    gHidNames[i].handle = (io_object_t)(10 + i);
+    gHidNames[i].name = names[i];
+  }
+}
+
 static CFTypeRef stubCopyValue(CFStringRef key, CFStringRef domain)
 {
-  if (CFEqual(domain, (__bridge CFStringRef)kOwnDomain)) return gOptOutObject ? CFRetain((__bridge CFTypeRef)gOptOutObject) : NULL;
+  if (CFEqual(domain, (__bridge CFStringRef)kOwnDomain)) {
+    if (CFEqual(key, (__bridge CFStringRef)kOwnKey)) return gOptOutObject ? CFRetain((__bridge CFTypeRef)gOptOutObject) : NULL;
+    assert(CFEqual(key, (__bridge CFStringRef)kButtonKey));
+    return gButtonPrefObject ? CFRetain((__bridge CFTypeRef)gButtonPrefObject) : NULL;
+  }
   assert(CFEqual(domain, (__bridge CFStringRef)kUADomain));
   assert(CFEqual(key, (__bridge CFStringRef)kUAKey));
   return gPrefObject ? CFRetain((__bridge CFTypeRef)gPrefObject) : NULL;
@@ -72,6 +105,25 @@ static CFTypeRef stubProperty(io_registry_entry_t service, CFStringRef key, CFAl
   return gAttachedObject ? CFRetain((__bridge CFTypeRef)gAttachedObject) : NULL;
 }
 
+static CFTypeRef stubSearch(io_registry_entry_t entry, const char *plane, CFStringRef key, CFAllocatorRef alloc, IOOptionBits options)
+{
+  (void)alloc;
+  assert(!strcmp(plane, "IOService") && CFEqual(key, CFSTR("Product")));
+  assert(options == (kIORegistryIterateRecursively | kIORegistryIterateParents));
+  for (int i = 0; i < gHidNameCount; ++i)
+    if (gHidNames[i].handle == (io_object_t)entry)
+      return CFStringCreateWithCString(NULL, gHidNames[i].name, kCFStringEncodingUTF8);
+  return NULL;   // a device without a product name counts (fail closed)
+}
+
+static kern_return_t stubGetMatching(mach_port_t port, CFMutableDictionaryRef matching, io_iterator_t *it)
+{
+  (void)port;
+  (void)matching;
+  *it = (io_iterator_t)7;
+  return KERN_SUCCESS;
+}
+
 static kern_return_t stubInterest(IONotificationPortRef port, io_service_t s, const char *interestType, IOServiceInterestCallback callback,
                                   void *refcon, io_object_t *out)
 {
@@ -86,18 +138,17 @@ static kern_return_t stubInterest(IONotificationPortRef port, io_service_t s, co
   return KERN_SUCCESS;
 }
 
-// The fake iterator delivers two services then ends: the first is taken, the second must be released untouched.
+// The fake iterators deliver whatever the test queued, then end: the PianoKeyboard matched() takes the first service
+// and releases the second untouched; the HID notification drains to arm. matchedServices counts every delivery.
 static io_object_t stubNext(io_iterator_t it)
 {
   (void)it;
-  return matchedServices++ < 2 ? gFakeKeyboard : IO_OBJECT_NULL;
+  if (!gQueueLen) return IO_OBJECT_NULL;
+  ++matchedServices;
+  return gQueue[--gQueueLen];
 }
 
-static kern_return_t stubRelease(io_object_t object)
-{
-  assert(object == gFakeKeyboard);
-  return KERN_SUCCESS;
-}
+static kern_return_t stubRelease(io_object_t object) { (void)object; return KERN_SUCCESS; }
 
 static kern_return_t stubAddMatching(IONotificationPortRef port, const char *type, CFMutableDictionaryRef matching, void *a, void *b,
                                      io_iterator_t *it)
@@ -113,14 +164,21 @@ static kern_return_t stubAddMatching(IONotificationPortRef port, const char *typ
 
 static IONotificationPortRef stubPort(mach_port_t port) { (void)port; return failPort ? NULL : (IONotificationPortRef)4; }
 
+// Aqua is pinned for the harness: the real session resolve would dlopen on a root test host (never do that here).
 static void reset(void)
 {
-  gPrefObject = gOptOutObject = gAttachedObject = nil;
+  gPrefObject = gOptOutObject = gButtonPrefObject = gAttachedObject = nil;
   prefWrites = activateCalls = interestAdds = matchedServices = 0;
   gKeyboard = IO_OBJECT_NULL;
   gInterest = IO_OBJECT_NULL;
-  gPrevAttached = -1;
+  gPrevPhysical = -1;
+  gExternal = -1;
+  gLoginwindow = 0;
+  gPinned = 0;
   gToggles = 0;
+  gButton = nil;
+  gQueueLen = 0;
+  gHidNameCount = 0;
 }
 
 static void setAttached(int value) { gAttachedObject = value < 0 ? nil : @(value); }
@@ -133,52 +191,115 @@ int main(void)
     for (id value in @[ @0, @1, @(1.0) ]) assert(switchValue((__bridge CFTypeRef)value) == [value intValue]);
     for (id value in @[ @2, @(-1), @((int64_t)INT64_MAX), @"1", [NSNull null] ]) assert(switchValue((__bridge CFTypeRef)value) == -1);
     assert(switchValue(NULL) == -1);
-    // The opt-out reader: unset or a true value leaves the agent on; false turns it off; malformed values act (default on).
-    for (id value in @[ @YES, @1 ]) { gOptOutObject = value; assert(autoToggleEnabled() == 1); }
-    for (id value in @[ @NO, @0 ]) { gOptOutObject = value; assert(autoToggleEnabled() == 0); }
-    gOptOutObject = nil;
-    assert(autoToggleEnabled() == 1);
+    // The opt-out and the button preference readers: unset or a true value means on; false turns it off.
+    for (id value in @[ @YES, @1 ]) { gOptOutObject = value; gButtonPrefObject = value; assert(autoToggleEnabled() == 1); assert(floatButtonEnabled() == 1); }
+    for (id value in @[ @NO, @0 ]) { gOptOutObject = value; gButtonPrefObject = value; assert(autoToggleEnabled() == 0); assert(floatButtonEnabled() == 0); }
+    gOptOutObject = gButtonPrefObject = nil;
+    assert(autoToggleEnabled() == 1 && floatButtonEnabled() == 1);
 
-    // Boot without the cover: the first observation of detached shows the OSK.
+    // Boot without any keyboard: the first observation of detached shows the OSK.
     reset();
     setAttached(0);
     gKeyboard = gFakeKeyboard;
+    gExternal = 0;
     evaluate();
-    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPrevAttached == 0 && gToggles == 1);
-    // Republished properties without an attach edge write nothing (no polling, no repeats).
+    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPrevPhysical == 0 && gToggles == 1);
+    // Republished properties and unchanged presence write nothing (no polling, no repeats).
     evaluate();
     assert(prefWrites == 1 && activateCalls == 1);
+    // An unfinished HID enumeration is unknown and acts never.
+    reset();
+    gExternal = -1;
+    evaluate();
+    assert(prefWrites == 0 && activateCalls == 0 && gPrevPhysical == -1);
+
     // Attach: the panel is hidden so the cover owns typing.
+    reset();
+    setAttached(0);
+    gKeyboard = gFakeKeyboard;
+    gExternal = 0;
+    evaluate();
     setAttached(1);
     evaluate();
-    assert(prefWrites == 2 && activateCalls == 2 && prefValue() == 0 && gPrevAttached == 1 && gToggles == 2);
+    assert(prefWrites == 2 && activateCalls == 2 && prefValue() == 0 && gPrevPhysical == 1 && gToggles == 2);
     // Detach: touch is the only typing source again.
     setAttached(0);
     evaluate();
     assert(prefWrites == 3 && activateCalls == 3 && prefValue() == 1 && gToggles == 3);
-    // A missing attach bit (a malformed or missing property) is ignored and keeps the previous observation.
+    // A missing attach bit with no externals: presence stays 0 (no driver means the cover cannot be attached).
     setAttached(-1);
     evaluate();
-    assert(prefWrites == 3 && activateCalls == 3 && gPrevAttached == 0);
+    assert(prefWrites == 3 && activateCalls == 3 && gPrevPhysical == 0);
+
     // The owner's opt-out silences every edge, and re-enabling resumes on the next edge.
     setAttached(1);
     gOptOutObject = @NO;
     evaluate();
-    assert(prefWrites == 3 && activateCalls == 3 && gPrevAttached == 1);
+    assert(prefWrites == 3 && activateCalls == 3 && gPrevPhysical == 1);
     gOptOutObject = nil;
     setAttached(0);
     evaluate();
     assert(prefWrites == 4 && activateCalls == 4 && prefValue() == 1);
 
+    // The button tap: on -> off (unpinned), off -> on (pinned this session).
+    reset();
+    gPrefObject = @YES;
+    gExternal = 0;
+    gKeyboard = gFakeKeyboard;
+    setAttached(-1);
+    buttonTapped();
+    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 0 && gPinned == 0);
+    buttonTapped();
+    assert(prefWrites == 2 && activateCalls == 2 && prefValue() == 1 && gPinned == 1);
+    // While pinned, an attach edge leaves the panel alone; a tap off unpins and the next edge hides again.
+    setAttached(1);
+    evaluate();
+    assert(prefWrites == 2 && activateCalls == 2 && prefValue() == 1 && gPrevPhysical == 1);
+    buttonTapped();
+    assert(gPinned == 0 && prefValue() == 0);
+
     // matched() wires the interest notification and evaluates the first observation.
     reset();
     setAttached(1);
+    gExternal = 0;
+    io_object_t pianoHandles[] = { gFakeKeyboard, gFakeKeyboard };
+    queueServices(pianoHandles, 2);
     io_iterator_t fakeIterator = (io_iterator_t)3;
     matched(NULL, fakeIterator);
-    assert(gKeyboard == gFakeKeyboard && interestAdds == 1 && prefWrites == 1 && prefValue() == 0 && matchedServices == 3);
+    assert(gKeyboard == gFakeKeyboard && interestAdds == 1 && prefWrites == 1 && prefValue() == 0 && matchedServices == 2);
     // The iterator is drained: a drained notification writes nothing new.
     matched(NULL, fakeIterator);
-    assert(gKeyboard == gFakeKeyboard && interestAdds == 1 && prefWrites == 1 && matchedServices == 4);
+    assert(gKeyboard == gFakeKeyboard && interestAdds == 1 && prefWrites == 1 && matchedServices == 2);
+
+    // hidChanged(): the stand-ins are excluded, a real USB keyboard counts, and its attach edge hides the panel.
+    reset();
+    setAttached(0);
+    gKeyboard = gFakeKeyboard;
+    gPrefObject = @YES;     // the baseline the agent already settled: shown, no keyboard anywhere
+    gPrevPhysical = 0;      // (settled by the boot observation, not acted on again here)
+    gExternal = 0;
+    evaluate();
+    assert(prefValue() == 1 && gPrevPhysical == 0 && prefWrites == 0);
+    const io_object_t hidHandles[] = { 10, 11, 12 };
+    const char *const oursFirst[] = { "Piano USB Keyboard", "Keychron K2", "PianoTouch" };
+    queueServices(hidHandles, 3);
+    queueNames(oursFirst, 3);
+    hidChanged();
+    assert(gExternal == 1 && gPrevPhysical == 1 && prefValue() == 0 && prefWrites == 1 && activateCalls == 1);
+    // The keyboard goes away: the OSK comes back.
+    const io_object_t oneHandle[] = { 10 };
+    const char *const none[] = { "Piano Keyboard Cover" };
+    queueServices(oneHandle, 1);
+    queueNames(none, 1);
+    hidChanged();
+    assert(gExternal == 0 && gPrevPhysical == 0 && prefValue() == 1 && prefWrites == 2 && activateCalls == 2);
+    // A second real keyboard arrives over Bluetooth: physical again, so the panel hides once more.
+    const io_object_t twoHandles[] = { 10, 11 };
+    const char *const twoReal[] = { "Logitech MX Keys", "Keychron K2" };
+    queueServices(twoHandles, 2);
+    queueNames(twoReal, 2);
+    hidChanged();
+    assert(gExternal == 2 && gPrevPhysical == 1 && prefValue() == 0 && prefWrites == 3 && activateCalls == 3);
 
     // --run without a notification port fails loudly (launchd restarts it); the usage line is 64; a root-free agent.
     reset();
@@ -190,7 +311,10 @@ int main(void)
     assert(oskWatchMain(2, badArgs) == 64);
     const char *noArgs[] = { "piano-osk-watch" };
     assert(oskWatchMain(1, noArgs) == 64);
-    puts("osk daemon harness: show/hide edges, boot observation, opt-out, unreadable property, matched() wiring and argument handling passed");
+    const char *badLw[] = { "piano-osk-watch", "--loginwindow", "maybe" };
+    assert(oskWatchMain(3, badLw) == 64);
+    puts("osk daemon harness: show/hide edges, boot observation, opt-out, button tap pin, HID enumeration with our "
+         "stand-ins excluded, matched() wiring and argument handling passed");
   }
   return 0;
 }

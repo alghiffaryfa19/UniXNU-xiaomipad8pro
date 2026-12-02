@@ -2,23 +2,28 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 Leo Zhang.
 # piano-osk-setup: provision the on-screen keyboard for touch-only login (docs/attended-desktop.md "Login and the
-# cover-aware on-screen keyboard"; the private evidence notes). The OSK is stock macOS's
-# Assistive Control; com.apple.universalaccess virtualKeyboardOnOff=1 turns it on and the login-window session copies
-# the enabled user's Universal Access preferences (UALoginWindowFeatureManager WillCopyUserPrefs), so PianoTouch taps
-# can type at the cold-boot Login Window and the Lock Screen. Dwell stays off: single taps only, no hover misfires.
-# Panel size is per-user state (the panel's +/- size buttons or Panel Editor.app, persisted via
+# cover-aware on-screen keyboard"; the private evidence notes and
+# LOGIN-OSK-AUTO-AND-BUTTON-REA.md). The OSK is stock macOS's Assistive Control; com.apple.universalaccess
+# virtualKeyboardOnOff=1 turns it on and the login-window session copies the enabled user's Universal Access
+# preferences (UALoginWindowFeatureManager WillCopyUserPrefs), so PianoTouch taps can type at the cold-boot Login
+# Window and the Lock Screen. Dwell stays off: single taps only, no hover misfires. The Aqua default alone is NOT the
+# login-window gate (REA 1 Gate A): --enable therefore also attempts the login-window feature store through
+# piano-osk-watch --loginwindow (UANVRAM in UniversalAccessCore); it degrades with a status line when the private
+# store is absent or refuses a non-root write — System Settings' Login Window Accessibility Options toggle remains the
+# supported fallback. Panel size is per-user state (the panel's +/- size buttons or Panel Editor.app, persisted via
 # virtualKeyboardUserPanelCollectionURL): size it once in the session to Large for 3200x2136; this script cannot write
 # that store, it prints the reminder instead.
 #
 # Idempotent: keys already at the wanted value are not rewritten. Run as the tablet's user.
 #
-#   piano-osk-setup.sh             enable (virtualKeyboardOnOff=1, dwellEnabled=0)
+#   piano-osk-setup.sh             enable (virtualKeyboardOnOff=1, dwellEnabled=0, then the login-window feature on)
 #   piano-osk-setup.sh --enable    the same, explicit
-#   piano-osk-setup.sh --disable   virtualKeyboardOnOff=0 (dwell untouched)
+#   piano-osk-setup.sh --disable   virtualKeyboardOnOff=0 (dwell untouched, then the login-window feature off)
 #   piano-osk-setup.sh --check     read only: the keys and a verdict (exit 1 when not enabled)
 #   piano-osk-setup.sh --dry-run   with --enable/--disable: print the commands instead of running them
 #
-# Host-test hooks (leave unset otherwise): PIANO_OSK_DEFAULTS_BIN and PIANO_OSK_ACTIVATE_BIN override the binaries.
+# Host-test hooks (leave unset otherwise): PIANO_OSK_DEFAULTS_BIN, PIANO_OSK_ACTIVATE_BIN and PIANO_OSK_WATCH_BIN
+# override the binaries.
 set -eu
 
 UA_DOMAIN=com.apple.universalaccess
@@ -26,6 +31,7 @@ UA_KEY=virtualKeyboardOnOff
 DWELL_KEY=dwellEnabled
 DEFAULTS_BIN="${PIANO_OSK_DEFAULTS_BIN:-/usr/bin/defaults}"
 ACTIVATE_BIN="${PIANO_OSK_ACTIVATE_BIN:-/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings}"
+WATCH_BIN="${PIANO_OSK_WATCH_BIN:-/usr/local/libexec/piano-osk-watch}"
 
 MODE=enable
 DRY_RUN=0
@@ -70,12 +76,28 @@ set_key() {
   fi
 }
 
+# the login-window feature store (best effort: the watcher prints its own degrade line and exits nonzero when the
+# private store is absent or refuses the write; that must never fail the provisioning)
+loginwindow_feature() {
+  value=$1
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "would: $WATCH_BIN --loginwindow $value"
+  elif [ -x "$WATCH_BIN" ]; then
+    "$WATCH_BIN" --loginwindow "$value" || echo "loginwindow_feature=skipped (see the watcher's status above)"
+  else
+    echo "loginwindow_feature=skipped ($WATCH_BIN not executable; use System Settings -> Users & Groups -> Login Window -> Accessibility Options)"
+  fi
+}
+
 case "$MODE" in
   check)
     vk=$(read_key "$UA_DOMAIN" "$UA_KEY")
     dwell=$(read_key "$UA_DOMAIN" "$DWELL_KEY")
     echo "$UA_DOMAIN $UA_KEY=${vk:-unset}"
     echo "$UA_DOMAIN $DWELL_KEY=${dwell:-unset}"
+    if [ -x "$WATCH_BIN" ] && [ "$DRY_RUN" != 1 ]; then
+      "$WATCH_BIN" --loginwindow status || true
+    fi
     if [ "$vk" = 1 ]; then
       echo "verdict=enabled (login window: the session copies these user prefs; System Settings -> Users & Groups ->"
       echo "Login Window -> Accessibility Options is the supported NVRAM-backed toggle, run it once for the pre-boot UI)"
@@ -96,6 +118,7 @@ case "$MODE" in
     else
       echo "would: $ACTIVATE_BIN -u"
     fi
+    loginwindow_feature on
     echo "enabled=1"
     ;;
   disable)
@@ -107,6 +130,7 @@ case "$MODE" in
     else
       echo "would: $ACTIVATE_BIN -u"
     fi
+    loginwindow_feature off
     echo "enabled=0"
     ;;
 esac

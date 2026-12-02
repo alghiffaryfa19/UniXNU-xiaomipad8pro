@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The pure cover-aware OSK state machine (OskPolicy.h): edges only, no polling, opt-out wins, never guess.
+// The pure cover-aware OSK state machine (OskPolicy.h): edges only, no polling, opt-out wins, never guess; the
+// multi-source presence (Pogo cover OR external USB/BT HID), the floating-button pin, our stand-in exclusion and the
+// session branch (loginwindow vs aqua).
 #include <assert.h>
 #include <stdio.h>
 #include "../OskPolicy.h"
@@ -24,6 +26,50 @@ int main(void)
   assert(osk_decide(0, 1, 0) == OSK_NONE);
   assert(osk_decide(0, -1, 0) == OSK_NONE);
   assert(osk_action_name(OSK_SHOW) && osk_action_name(OSK_HIDE) && osk_action_name(OSK_NONE));
-  puts("osk policy: edges, first observation, unreadable property and opt-out passed");
+
+  // Multi-source presence: the cover bit is positive evidence anywhere, an external count too; without the driver
+  // (-1) the cover carries no evidence; an unfinished HID enumeration (-1) is unknown unless the cover proves presence.
+  assert(osk_physical_present(1, 0) == 1);
+  assert(osk_physical_present(1, -1) == 1);
+  assert(osk_physical_present(0, 2) == 1);
+  assert(osk_physical_present(-1, 1) == 1);
+  assert(osk_physical_present(0, 0) == 0);
+  assert(osk_physical_present(-1, 0) == 0);   // driver missing and no externals: touch only, show
+  assert(osk_physical_present(0, -1) == -1);  // enumeration unfinished: unknown
+  assert(osk_physical_present(-1, -1) == -1);
+
+  // The multi-source decision follows the same edge rule; the pin keeps the panel open across an attach edge.
+  assert(osk_decide_ex(1, 0, 1, 0) == OSK_HIDE);
+  assert(osk_decide_ex(0, 1, 1, 0) == OSK_SHOW);
+  assert(osk_decide_ex(1, 0, 1, 1) == OSK_NONE);   // the owner tapped the button: the panel stays
+  assert(osk_decide_ex(0, 1, 1, 1) == OSK_SHOW);   // the pin never blocks a show
+  assert(osk_decide_ex(0, 0, 1, 1) == OSK_NONE);
+  assert(osk_decide_ex(-1, 1, 1, 0) == OSK_NONE);  // unknown presence is never guessed
+  assert(osk_decide_ex(0, -1, 1, 0) == OSK_SHOW);
+  assert(osk_decide_ex(1, -1, 1, 0) == OSK_HIDE);
+  assert(osk_decide_ex(1, 0, 0, 0) == OSK_NONE);   // opt-out silences the auto policy (the button still works)
+
+  // Our own stand-ins never count as physical keyboards; real ones do; a missing name fails closed.
+  assert(osk_hid_excluded("Piano USB Keyboard"));
+  assert(osk_hid_excluded("Piano Keyboard Cover"));
+  assert(osk_hid_excluded("Piano Buttons"));
+  assert(osk_hid_excluded("PianoTouch"));
+  assert(osk_hid_excluded("Assistive Control"));
+  assert(osk_hid_excluded("pianoTouch keyboard"));   // case-insensitive prefix
+  assert(!osk_hid_excluded("Apple Internal Keyboard"));
+  assert(!osk_hid_excluded("Keychron K2"));
+  assert(!osk_hid_excluded(""));
+  assert(!osk_hid_excluded(NULL));
+
+  // The session branch: the console owner at the login window is loginwindow itself (root), an unresolved name is
+  // treated as the login window (the conservative branch), a real user is Aqua.
+  assert(osk_session_loginwindow("root"));
+  assert(osk_session_loginwindow("loginwindow"));
+  assert(osk_session_loginwindow(""));
+  assert(osk_session_loginwindow(NULL));
+  assert(!osk_session_loginwindow("leo"));
+  assert(!osk_session_loginwindow("owner"));
+
+  puts("osk policy: edges, first observation, unreadable property, opt-out, multi-source presence, pin, exclusion and session passed");
   return 0;
 }
