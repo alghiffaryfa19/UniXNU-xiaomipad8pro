@@ -519,6 +519,58 @@ static void noOutputTests() {
   CHECK(f.tx.retireNoOutput(999)==-22&&f.tx.retireNoOutput(81)==0&&f.tx.retireNoOutput(81)==-22);
   CHECK(f.tx.drainStatus()==1&&f.tx.ledger.pending==0);f.close();
 }
+static void corruptInfoTests() {
+  // The Aerial lock-screen loop (IRIS-LARGE-IDR-AND-AERIAL-REA.md part 2): the firmware reports
+  // HFI_INFO_DATA_CORRUPT (0x06000002, flags 2, port 2, no token) for one AU and no FBD follows.
+  // Upstream drops that one picture and keeps decoding; the session must retire the pending token,
+  // count the drop, stay healthy, and decode the next submitted AU normally.
+  const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
+  { // the captured shape: an info-only packet, pending==1 at the drop
+    Fixture f;f.start(0x200000001ull);f.peer.output(0x200000001ull,2);f.pump();f.releaseAll();
+    CHECK(f.tx.r.decoded==1&&f.tx.ledger.pending==0&&f.tx.r.corrupt==0);
+    CHECK(f.tx.streamSubmit(au,sizeof au,0x200000002ull)==0&&f.tx.ledger.pending==1);
+    f.peer.reply({Peer::packet(0x06000002,2,2,0)});
+    f.pump();
+    CHECK(f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.ledger.pending==0&&f.tx.outputCount==0&&f.tx.r.decoded==1);
+    CHECK(f.tx.deadline==UINT64_MAX);   // the retired credit must not become a 5 s progress timeout
+    CHECK(f.peer.hw.log.find("V6 corrupt-info session 56361234 header 2748 type 06000002 flags 00000002 port 2 packet 4660 per-picture 1")!=std::string::npos);
+    CHECK(f.peer.hw.log.find("V6 corrupt-drop session 56361234 token 8589934594 no-FBD type 06000002 flags 00000002 port 2 packet 4660 count 1")!=std::string::npos);
+    // the next submitted AU decodes normally on the same, still-open session
+    CHECK(f.tx.streamSubmit(au,sizeof au,0x200000003ull)==0);
+    f.peer.output(0x200000003ull,2);f.pump();
+    CHECK(f.tx.r.decoded==2&&f.tx.outputCount==1&&f.tx.ledger.pending==1);
+    SelfTest<Peer>::OutputFrame out;CHECK(f.tx.popOutput(out)&&out.token==0x200000003ull);
+    CHECK(f.tx.releaseOutput(out.index,out.token)==0);
+    f.drain();f.close();
+    CHECK(f.tx.r.corrupt==1&&f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty()&&f.tx.r.closed);
+  }
+  { // the bundled variant: the info event and the corrupt picture's FBD share one packet
+    Fixture f;f.start(0x200000011ull);f.peer.output(0x200000011ull,2);f.pump();f.releaseAll();
+    CHECK(f.tx.streamSubmit(au,sizeof au,0x200000012ull)==0);
+    const unsigned index=f.peer.freeRaw();
+    auto b=f.peer.raws[index];
+    f.peer.rawPending[index]=false;   // the hand-built FBD returns the slot exactly like output() does
+    b[7]=kRawBytes;b[8]=uint32_t(0x200000012ull);b[9]=uint32_t(0x200000012ull>>32);b[10]=0;
+    f.peer.reply({Peer::packet(0x06000004,2,2,0),Peer::packet(Buffers,0,2,5,b)});
+    f.pump();
+    CHECK(f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.ledger.pending==0&&f.tx.outputCount==0);
+    CHECK(f.peer.hw.log.find("V6 corrupt-drop session 56361234 token 8589934610 index ")!=std::string::npos);
+    CHECK(f.peer.hw.log.find("count 1 bundled-FBD 1")!=std::string::npos);
+    // the requeued RAW serves the next picture; the session decodes normally
+    CHECK(f.tx.streamSubmit(au,sizeof au,0x200000013ull)==0);
+    f.peer.output(0x200000013ull,2);f.pump();f.releaseAll();
+    CHECK(f.tx.r.decoded==2&&f.tx.r.corrupt==1&&f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty());
+    f.drain();f.close();
+  }
+  { // a genuine fatal HFI error still fails the session: 0x06000007 is 0x06-range but not per-picture
+    Fixture f;f.start(0x200000021ull);f.peer.output(0x200000021ull,2);f.pump();f.releaseAll();
+    CHECK(f.tx.streamSubmit(au,sizeof au,0x200000022ull)==0&&f.tx.ledger.pending==1);
+    f.peer.reply({Peer::packet(0x06000007,0,2,0)});
+    CHECK(f.tx.pump()==kErrHfi&&f.tx.r.error==kErrHfi&&f.tx.r.errorType==0x06000007&&f.tx.r.corrupt==0);
+    CHECK(f.tx.ledger.pending==1);   // a failing session retires nothing silently
+    f.tx.shutdown();CHECK(f.peer.stops==2&&f.peer.closes==1);
+  }
+}
 static void capacityTests() {
   Fixture f;f.start(1);f.pump();const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
   for(unsigned token=2;token<=8;++token){CHECK(f.tx.streamSubmit(au,sizeof au,token)==0);f.pump();}
@@ -715,7 +767,7 @@ int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTest
   finishDispositionTests();
   admissionPublication();
   profileAbiTests();
-  ledgerTests();guestTests();ownerTests();leaseCloseTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();capacityTests();
+  ledgerTests();guestTests();ownerTests();leaseCloseTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();corruptInfoTests();capacityTests();
   for(unsigned i=0;i<16;++i)negativeTests(i);
   staleRetiredTests();outputCleanupTests();completionExtentTest();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;
