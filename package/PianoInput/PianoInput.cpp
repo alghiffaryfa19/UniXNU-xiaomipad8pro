@@ -132,7 +132,7 @@ void readArgs()
   gArgs.idle = PollPlan::clampIdle(bootArg("piano-input-idle", kIdlePollMs));
   gArgs.dark = clampDark(bootArg("piano-input-dark", 0));
   gArgs.sim = bootArg("piano-input-sim", 0) == 1 ? 1 : 0;
-  gArgs.irq = bootArg("piano-input-irq", 1) == 1 ? 1 : 0;   // =0: the polled loop as always (Buttons.h kIrqGuardMs for the rest)
+  gArgs.irq = bootArg("piano-input-irq", 0) == 1 ? 1 : 0;   // default 0: SPI 746 mirrors SPMI txn-done and self-rearms at ~14.7k/s (Buttons.h kIrqGuardMs for opt-in =1)
 }
 
 // machdep.piano_input_sim (piano-input-sim=1 only): KeySim.h under a lock (the sysctl writer and the poll thread).
