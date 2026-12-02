@@ -227,6 +227,33 @@ class Saver(unittest.TestCase):
         self.assertFalse((self.state / 'spotlight.volumes').exists())
         self.assertEqual(self.md('/System/Volumes/Data'), 'on')
 
+    def test_deferred_spotlight_init_finishes_on_ac(self):
+        # piano-spotlight-index's marker from a battery boot: / was never enabled (the md model has it off).
+        # The saver's external-power restore finishes the one-time init and drops the marker.
+        sdir = self.root / 'private/var/db/piano-userland/spotlight-index'
+        sdir.mkdir(parents=True)
+        (sdir / 'init.deferred').write_text('/\n')
+        self.power(AC)
+        self.run_agent('--event')
+        self.assertEqual(self.md('/'), 'on')
+        self.assertIn('mdutil -i on /', self.calls())
+        self.assertFalse((sdir / 'init.deferred').exists())
+        # a volume already indexing in the marker is skipped, not written again
+        (sdir / 'init.deferred').write_text('/System/Volumes/Data\n')
+        self.run_agent('--event')
+        self.assertNotIn('mdutil -i on /System/Volumes/Data', self.calls())
+        self.assertFalse((sdir / 'init.deferred').exists())
+        # a volume that still fails keeps the marker for the next restore or boot run
+        (self.model / 'md-fail-on').write_text('')
+        (self.model / 'md/_').write_text('off\n')          # phase 1 turned / on; make it disabled again
+        (sdir / 'init.deferred').write_text('/\n')
+        self.run_agent('--restore')
+        self.assertTrue((sdir / 'init.deferred').exists())
+        (self.model / 'md-fail-on').unlink()
+        self.run_agent('--restore')
+        self.assertFalse((sdir / 'init.deferred').exists())
+        self.assertEqual(self.md('/'), 'on')
+
     def test_unknown_source_keeps_what_is_in_force(self):
         self.run_agent('--event')
         self.power('')

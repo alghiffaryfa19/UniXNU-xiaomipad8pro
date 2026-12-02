@@ -16,6 +16,10 @@
 # keep the two units out of each other's way: on battery power (pmset -g batt) the volume flag is left as it is, and
 # while battery-saver's pause is in force (its spotlight.volumes state file exists) nothing is enabled either. The job
 # enables stay unconditional: an idle indexer with indexing paused does not crawl.
+# A battery boot never leaves the one-time init lost, though: the volumes whose indexing flag is still off are recorded
+# in the deferred-init marker $D/init.deferred, and the saver's external-power restore finishes the initialization there
+# (mdutil -i on, outside battery only) — or this unit's own next AC run does. The marker is dropped once every volume
+# answers "Indexing enabled", so a battery-saver pause on battery is always respected and never made permanent.
 # Kill switch: the file /private/var/db/piano-userland/spotlight-index/off makes a run change nothing.
 # Modes (root): no argument = the boot run; --status (the labels', jobs' and volumes' states, no change).
 # Installed by the userland pipeline (configs/userland.toml unit piano-spotlight-index) as
@@ -59,17 +63,45 @@ enable_jobs() {
   done
 }
 
+defer_init() {   # the volumes the one-time init has not turned on yet -> the deferred-init marker; none -> drop a stale one
+  left=''
+  for v in $VOLUMES; do
+    mdutil -s "$v" 2>/dev/null | grep -Fq 'Indexing enabled' || left="$left$v
+"
+  done
+  if [ -n "$left" ]; then
+    if printf '%s' "$left" > "$D/init.deferred.new" && mv -f "$D/init.deferred.new" "$D/init.deferred"; then
+      say "volumes: the one-time init deferred on battery ($D/init.deferred); the saver's external-power restore or the next AC run finishes it"
+    fi
+  else
+    rm -f "$D/init.deferred" 2>/dev/null
+  fi
+  return 0
+}
+
 enable_volumes() {
-  if on_battery; then say "volumes: on battery: the volume flags left to piano-battery-saver"; return 0; fi
+  if on_battery; then
+    say "volumes: on battery: the volume flags left to piano-battery-saver"
+    defer_init
+    return 0
+  fi
   if saver_paused; then say "volumes: battery-saver's pause is in force: nothing enabled"; return 0; fi
+  left=''
   for v in $VOLUMES; do
     mdutil -s "$v" 2>/dev/null | grep -Fq 'Indexing enabled' && continue
     if mdutil -i on "$v" > /dev/null 2>&1; then
       say "volumes: indexing on $v (mdutil -i on)"
     else
-      say "volumes: $v: mdutil -i on failed; tried again at the next boot"
+      say "volumes: $v: mdutil -i on failed; tried again at the next boot or on external power"
+      left="$left$v
+"
     fi
   done
+  if [ -n "$left" ]; then
+    printf '%s' "$left" > "$D/init.deferred.new" 2>/dev/null && mv -f "$D/init.deferred.new" "$D/init.deferred" 2>/dev/null
+  else
+    rm -f "$D/init.deferred" 2>/dev/null   # an AC run that finds everything enabled completes a deferred init too
+  fi
 }
 
 case "${1:-}" in
@@ -82,6 +114,7 @@ case "${1:-}" in
       echo "$l $state"
     done
     for v in $VOLUMES; do echo "$v: $(mdutil -s "$v" 2>/dev/null | head -n 1)"; done
+    [ -f "$D/init.deferred" ] && { echo "deferred init waiting for external power or the next AC run:"; cat "$D/init.deferred"; }
     echo "== log"; tail -n "${2:-20}" "$D/log" 2>/dev/null
     exit 0 ;;
   *) echo 'usage: piano-spotlight-index [--status [N]]' >&2; exit 2 ;;

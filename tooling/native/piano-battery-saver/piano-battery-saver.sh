@@ -15,7 +15,10 @@
 #                chose another wallpaper meanwhile (then the user's stays and the copy is dropped). A still choice is never
 #                touched. The wallpaper agent reads its store again through launchctl kickstart -k gui/UID/com.apple.wallpaper.agent.
 #   spotlight=1  Each of / and /System/Volumes/Data whose "mdutil -s" says indexing is enabled gets "mdutil -i off"; exactly
-#                those get "mdutil -i on" back. A volume found disabled is not ours and stays as it is.
+#                those get "mdutil -i on" back. A volume found disabled is not ours and stays as it is. The external-power
+#                restore also finishes the one-time Spotlight initialization piano-spotlight-index deferred at a battery
+#                boot (its init.deferred marker: the volumes whose flag was never turned on), so plugging the tablet in
+#                completes it; only ever outside battery, so the pause here is never made permanent.
 #   defer=1      Each process named in battery-saver/defer (one name a line; the file is absent by default: macOS's own
 #                scheduler already defers its background tasks on battery, so a name goes there only with a measured saving)
 #                gets "taskpolicy -b" (darwin background: CPU and I/O throttled, clients still answered) and "taskpolicy -B" back.
@@ -147,6 +150,26 @@ spotlight_back() {
   done < "$D/spotlight.volumes"
   if [ -n "$left" ]; then printf '%s' "$left" > "$D/spotlight.volumes"; else rm -f "$D/spotlight.volumes"; fi
 }
+# The one-time init piano-spotlight-index deferred at a battery boot (its init.deferred marker in its own state directory:
+# the volumes whose indexing flag it may not turn on while the tablet runs on battery). External power is when it finishes:
+# a volume already indexing (ours restored above, or someone else's) is skipped, a volume that still fails keeps the marker
+# for the next restore or the boot unit's next AC run, and a full pass removes the marker.
+spotlight_init_back() {
+  m=$R/private/var/db/piano-userland/spotlight-index/init.deferred
+  [ -f "$m" ] || return 0
+  while read -r v; do
+    [ -n "$v" ] || continue
+    mdutil -s "$v" 2>/dev/null | grep -Fq 'Indexing enabled' && continue
+    if mdutil -i on "$v" > /dev/null 2>&1; then
+      say "spotlight: the deferred init finished on $v (mdutil -i on)"
+    else
+      say "spotlight: $v: the deferred init failed (mdutil -i on); piano-spotlight-index retries at its next AC run"
+      return 0
+    fi
+  done < "$m"
+  rm -f "$m"
+  say "spotlight: the one-time init deferred at the battery boot is complete (marker removed)"
+}
 
 # ---- named processes (battery-saver/defer) --------------------------------------------------------------------------------------
 defer_apply() {
@@ -179,7 +202,7 @@ apply_battery() {
   if conf defer; then defer_apply; fi
   set_state battery
 }
-restore_all() { wallpaper_back; spotlight_back; defer_back; set_state ac; }
+restore_all() { wallpaper_back; spotlight_back; spotlight_init_back; defer_back; set_state ac; }
 applied() { [ -e "$D/spotlight.volumes" ] || [ -e "$D/deferred.pids" ] || ls "$D"/wallpaper.*.plist > /dev/null 2>&1; }
 
 evaluate() {   # $1 = wait: debounce and the first minutes of a boot; nowait: decide on this reading
@@ -189,7 +212,9 @@ evaluate() {   # $1 = wait: debounce and the first minutes of a boot; nowait: de
   fi
   src=$(source_now)
   case "$src" in
-    ac) if applied || [ "$(state)" != ac ]; then restore_all; say "external power: everything put back"; fi ;;
+    ac)
+      if applied || [ "$(state)" != ac ]; then restore_all; say "external power: everything put back"; fi
+      spotlight_init_back ;;   # a battery boot's deferred Spotlight init finishes on external power alone, marker or not
     battery)
       [ "$(state)" = battery ] && { if conf defer; then defer_apply; fi; return 0; }
       if [ "$1" = wait ]; then

@@ -68,6 +68,8 @@ if args[:1] == ["-s"]:
     print("Indexing enabled." if db["volumes"].get(v, False) else "Indexing disabled.")
     save(); sys.exit(0)
 if args[:2] == ["-i", "on"]:
+    if db.get("fail_i_on"):
+        save(); sys.exit(1)
     db["volumes"][args[2]] = True
     save(); sys.exit(0)
 if args[:2] == ["-i", "off"]:
@@ -133,6 +135,15 @@ class Harness:
         env["STUB_DB"] = str(self.db_path)
         return subprocess.run(["/bin/sh", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=45)
 
+    @property
+    def marker(self):
+        return self.root / "private/var/db/piano-userland/spotlight-index/init.deferred"
+
+    def fail_i_on(self, on=True):
+        db = self.db()
+        db["fail_i_on"] = on
+        self.db_path.write_text(json.dumps(db))
+
 
 def run_tests():
     r = subprocess.run(["/bin/sh", "-n", str(SCRIPT)], capture_output=True, text=True)
@@ -169,14 +180,16 @@ def run_tests():
         assert not [c for c in after[len(before):] if c.startswith("bootstrap")], after[len(before):]
         assert not [c for c in after[len(before):] if c.startswith("-i on")], after[len(before):]
 
-        # 3. On battery the volume flags are left alone (piano-battery-saver owns them there); jobs still enabled.
+        # 3. On battery the volume flags are left alone (piano-battery-saver owns them there); jobs still enabled,
+        #    and the one-time init is recorded in the deferred-init marker, never lost.
         h.reset_db(power="Now drawing from 'Battery Power'")
         r3 = h.run()
         assert r3.returncode == 0, r3.stdout + r3.stderr
         assert not [c for c in h.calls() if "-i on" in c], h.calls()
         assert h.db()["volumes"]["/"] is False
+        assert h.marker.read_text() == "/\n/System/Volumes/Data\n", h.marker.read_text()
 
-        # 4. Battery-saver's pause in force: no volume change even on AC.
+        # 4. Battery-saver's pause in force: no volume change even on AC (the saver's restore consumes the marker).
         saver = h.root / "private/var/db/piano-userland/battery-saver"
         saver.mkdir(parents=True)
         (saver / "spotlight.volumes").write_text("/\n")
@@ -216,8 +229,37 @@ def run_tests():
         assert r8.returncode == 0, r8.stdout + r8.stderr
         assert "kill switch" in (state / "log").read_text(), (state / "log").read_text()
         assert h.calls() == [], h.calls()
+        (state / "off").unlink()
 
-    print("ALL 8 HOST UNIT TESTS PASSED (piano-spotlight-index.sh)")
+        # 9. The battery boot's deferred init finishes on the next AC run: volumes enabled, marker removed.
+        h.reset_db(power="Now drawing from 'Battery Power'")
+        h.run()
+        assert h.marker.is_dir() is False and h.marker.read_text() == "/\n/System/Volumes/Data\n"
+        h.reset_db(power="Now drawing from 'AC Power'")   # the marker on disk survives a reset (it lives under root)
+        r9 = h.run()
+        assert r9.returncode == 0, r9.stdout + r9.stderr
+        assert sorted(c for c in h.calls() if c.startswith("-i on")) == ["-i on /", "-i on /System/Volumes/Data"], h.calls()
+        assert not h.marker.exists(), "the marker must be dropped once every volume is enabled"
+        # --status shows a pending marker without changing anything
+        h.marker.write_text("/\n")
+        calls_before = len(h.calls())
+        r9b = h.run("--status")
+        assert r9b.returncode == 0 and "deferred init" in r9b.stdout and "/" in r9b.stdout
+        assert len(h.calls()) == calls_before + 5
+
+        # 10. An AC run whose mdutil -i on fails records the volumes in the marker for the next attempt.
+        h.reset_db(power="Now drawing from 'AC Power'")
+        h.fail_i_on()
+        r10 = h.run()
+        assert r10.returncode == 0, r10.stdout + r10.stderr
+        assert len([c for c in h.calls() if c.startswith("-i on")]) == 2, h.calls()
+        assert h.db()["volumes"]["/"] is False
+        assert h.marker.read_text() == "/\n/System/Volumes/Data\n", h.marker.read_text()
+        h.fail_i_on(False)
+        r10b = h.run()
+        assert r10b.returncode == 0 and not h.marker.exists()
+
+    print("ALL 10 HOST UNIT TESTS PASSED (piano-spotlight-index.sh)")
 
 
 if __name__ == "__main__":
