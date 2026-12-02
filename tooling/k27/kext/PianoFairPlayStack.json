@@ -1,0 +1,13 @@
+{
+  "name": "PianoFairPlayStack",
+  "bundle": "com.unixnu.driver.PianoFairPlayStack",
+  "version": "1.0.0",
+  "comment": [
+    "Opt-in (PIANO_FAIRPLAY_STACK=1) codeless bundle that keeps macOS 27.3's FairPlayIOKit in the kernel collection",
+    "alongside SoftwareAES selector 0x899 for Apple ID / Anisette experiments. Off by default so daily images stay unchanged."
+  ],
+  "libraries": {
+    "com.apple.driver.FairPlayIOKit": "1.0.0"
+  },
+  "personalities": {}
+}

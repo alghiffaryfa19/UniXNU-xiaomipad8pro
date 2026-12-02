@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "OriginalAESABI.h"
+#include "FairPlayDiag.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/crypto/aes.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wextern-c-compat"
 #include <libkern/crypto/crypto_internal.h>
 #pragma clang diagnostic pop
 #include <corecrypto/cc.h>
+#include <corecrypto/ccmode.h>
 #include <kern/task.h>
+#include <libkern/crypto/sha2.h>
+#include <sys/sysctl.h>
+
+using namespace softwareaes;
 
 extern "C" {
 volatile uint32_t native_aes_kat_status = 0;
@@ -16,10 +23,84 @@ volatile uint32_t native_aes_registered = 0;
 volatile uint32_t native_aes_interface_status = 0;
 volatile uint32_t native_aes_completed = 0;
 volatile uint32_t native_aes_unsupported_key = 0;
+volatile uint32_t native_aes_last_unsupported_selector = 0;
+volatile uint32_t native_aes_nonce_key_uses = 0;
+volatile uint32_t native_aes_fairplay_key_uses = 0;
+// The bytes of the completed requests and the time spent in them (mach_absolute_time ticks), for a board's log: together with
+// native_aes_completed they show whether anything sends bulk data through this provider and at what rate it is served.
+volatile uint64_t native_aes_bytes = 0, native_aes_ticks = 0;
 }
 
-// The device key's selector (UPSTREAM; deviceKey below).
-static constexpr unsigned kDeviceKeySelector = 2212;
+// Per-device UID-parented selectors (0x8a4: AppleImage4 boot nonce entangling in _darwin_el2_entangle_nonce; 0x899: FairPlayIOKit
+// local state wrapping for adi and fpsd). On Apple hardware both descend from per-device UID1 (parent 2000), unknown to Apple
+// servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from /chosen/unique-chip-id
+// (NativeAESSoftwareKeysOnly = true). Shared GID selectors (such as 0x8a1, parent 1001) and raw hardware keys stay unsupported
+// and record native_aes_last_unsupported_selector.
+static bool readUniqueChipId(uint64_t *chipOut)
+{
+  uint64_t chip = 0;
+  if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+    OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+    if (id && id->getLength() >= sizeof(chip)) memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
+    chosen->release();
+  }
+  if (!chip) return false;
+  if (chipOut) *chipOut = chip;
+  return true;
+}
+
+static bool derivedDeviceKey(const char *label, size_t labelBytes, IOAESKeyData *out)
+{
+  uint64_t chip = 0;
+  if (!readUniqueChipId(&chip)) return false;
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  SHA256_CTX context;
+  SHA256_Init(&context);
+  SHA256_Update(&context, label, labelBytes);
+  SHA256_Update(&context, &chip, sizeof(chip));
+  SHA256_Final(digest, &context);
+  memset(out, 0, sizeof(*out));
+  out->bits = 128;
+  memcpy(out->bytes, digest, 16);
+  cc_clear(sizeof(digest), digest);
+  cc_clear(sizeof(context), &context);
+  cc_clear(sizeof(chip), &chip);
+  return true;
+}
+
+// UniXNU-piano: runtime sysctl machdep.piano_fairplay_diag (no static SYSCTL_* node macros in kexts).
+SYSCTL_DECL(_machdep);
+static struct sysctl_oid gFairPlayDiagOid;
+static volatile uint32_t gFairPlayDiagRegistered = 0;
+
+static int fairplayDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  char text[softwareaes::kFairPlayDiagCapacity];
+  const size_t length = softwareaes::formatFairPlayDiag(
+      __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED),
+      __atomic_load_n(&native_aes_fairplay_key_uses, __ATOMIC_RELAXED),
+      __atomic_load_n(&native_aes_nonce_key_uses, __ATOMIC_RELAXED),
+      __atomic_load_n(&native_aes_unsupported_key, __ATOMIC_RELAXED),
+      __atomic_load_n(&native_aes_last_unsupported_selector, __ATOMIC_RELAXED),
+      __atomic_load_n(&native_aes_completed, __ATOMIC_RELAXED),
+      text, sizeof(text));
+  return SYSCTL_OUT(req, text, length + 1);
+}
+
+static void registerFairPlayDiagSysctl()
+{
+  if (__atomic_exchange_n(&gFairPlayDiagRegistered, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+  bzero(&gFairPlayDiagOid, sizeof(gFairPlayDiagOid));
+  gFairPlayDiagOid.oid_parent = &sysctl__machdep_children;
+  gFairPlayDiagOid.oid_number = OID_AUTO;
+  gFairPlayDiagOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gFairPlayDiagOid.oid_name = "piano_fairplay_diag";
+  gFairPlayDiagOid.oid_handler = fairplayDiagSysctl;
+  gFairPlayDiagOid.oid_fmt = "A";
+  gFairPlayDiagOid.oid_descr = "SoftwareAES selector counters (0x899 FairPlay, 0x8a4 nonce, unsupported)";
+  gFairPlayDiagOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gFairPlayDiagOid);
+}
 
 class NativeAES : public IOAESAccelerator {
   OSDeclareDefaultStructors(NativeAES)
@@ -30,7 +111,9 @@ public:
     return IOService::callPlatformFunction(name, wait, a, b, c, d);
   }
   const char *getAlgorithmName() override { return "AES-CBC"; }
-  bool isKeySupported(unsigned selector) override { return selector == 0 || selector == kDeviceKeySelector; }
+  bool isKeySupported(unsigned selector) override {
+    return softwareaes::isSelectorSupported(selector, readUniqueChipId(nullptr));
+  }
   unsigned getSupportedOptions() override { return 1; }
   IOReturn performAES(void *, void *, task_t, unsigned long long, IOAESIV *,
                      IOAESOperation, IOAESKeyData *, IOAESCompletion, void *) override;
@@ -39,20 +122,6 @@ public:
                      unsigned long long, IOAESCompletion, void *) override;
 };
 OSDefineMetaClassAndStructors(NativeAES, IOAESAccelerator)
-
-// UniXNU-piano (UPSTREAM): macOS 27's AppleImage4 entangles the nonce slots it resets with the device key, selector 2212, and
-// panics when the accelerator refuses it. There is no UID key here (no SEP); 2212 is served with a fixed software key: no secret,
-// the nonce slots it protects exist only on this tablet. The key is a constant label repeated to the requested size.
-
-static bool deviceKey(const IOAESKeyData *key, IOAESKeyData *out)
-{
-  static const char label[] = "UniXNU-piano SoftwareAES device key";
-  if (key->selector != kDeviceKeySelector) return false;
-  out->bits = key->bits;
-  out->selector = 0;
-  for (unsigned i = 0; i < sizeof(out->bytes); i++) out->bytes[i] = static_cast<unsigned char>(label[i % (sizeof(label) - 1)]);
-  return true;
-}
 
 // No padding, hidden device keys, or change to the registered corecrypto modes.
 static int cbc(const unsigned char *input, unsigned char *output, size_t bytes,
@@ -135,6 +204,12 @@ static bool knownAnswerTest(NativeAES *provider)
   key.selector = 0;
   interface = interface && provider->performAES(source, destination, 64, &publicIV,
     IOAESEncrypt, &key, 16, 80, callback, &completion) == kIOReturnBadArgument && completion.count == 1;
+  interface = interface && provider->performAES(destination, destination, 64, &publicIV,
+    IOAESDecrypt, &key, 32, 48, callback, &completion) == kIOReturnBadArgument && completion.count == 1;
+  for (unsigned i = 0; i < 16; ++i) publicIV.bytes[i] = static_cast<unsigned char>(i);
+  interface = interface && !provider->performAES(destination, destination, 64, &publicIV,
+    IOAESDecrypt, &key, 32, 32, callback, &completion) && completion.count == 2 && completion.status == 0 &&
+    destination->readBytes(32, output, 64) == 64 && !memcmp(output, input, 64) && !memcmp(publicIV.bytes, expected + 48, 16);
   for (unsigned i = 0; i < 16; ++i) publicIV.bytes[i] = static_cast<unsigned char>(i);
   interface = interface && !provider->performAES(const_cast<unsigned char *>(input), output, kernel_task,
     64, &publicIV, IOAESEncrypt, &key, nullptr, nullptr) && !memcmp(output, expected, 64);
@@ -152,16 +227,25 @@ static bool knownAnswerTest(NativeAES *provider)
 
 bool NativeAES::start(IOService *provider)
 {
-  if (!g_crypto_funcs || !g_crypto_funcs->ccaes_cbc_encrypt || !g_crypto_funcs->ccaes_cbc_decrypt ||
+  if (!g_crypto_funcs) return false;
+  // The libkern wrappers use the registered corecrypto modes. Check their geometry
+  // here so incompatible context sizes fail startup before those wrappers can panic.
+  const ccmode_cbc *encrypt = g_crypto_funcs->ccaes_cbc_encrypt;
+  const ccmode_cbc *decrypt = g_crypto_funcs->ccaes_cbc_decrypt;
+  if (!encrypt || !decrypt || encrypt->block_size != kBlockBytes || decrypt->block_size != kBlockBytes ||
+      encrypt->size > sizeof(aes_encrypt_ctx) || decrypt->size > sizeof(aes_decrypt_ctx) ||
       !IOService::start(provider)) return false;
   native_aes_kat_status = knownAnswerTest(this) ? 1 : 2;
   if (native_aes_kat_status != 1) return false;
+  __atomic_store_n(&native_aes_last_unsupported_selector, 0, __ATOMIC_RELAXED);
   setProperty("NativeAESSoftwareKeysOnly", true);
   native_aes_registered = 1;
+  registerFairPlayDiagSysctl();
   registerService();
   // UniXNU-piano: the boot's evidence that AppleImage4's finalization (it waits for an IOAESAccelerator) can complete.
-  IOLog("SoftwareAES: NativeAES registered as the IOAESAccelerator (AES-CBC in software, known answers passed; device key %u "
-        "served with a fixed software key)\n", kDeviceKeySelector);
+  IOLog("SoftwareAES: NativeAES registered as the IOAESAccelerator (AES-CBC in software, known answers passed; "
+        "selectors 0x%x/0x%x software-derived from unique-chip-id)\n",
+        softwareaes::kNonceEntangleSelector, softwareaes::kFairPlayLocalKeySelector);
   return true;
 }
 
@@ -170,56 +254,71 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
                               IOAESKeyData *key, unsigned long long inputOffset,
                               unsigned long long outputOffset, IOAESCompletion callback, void *refcon)
 {
-  if (!input || !output || !key || !iv || !bytes || (bytes & 15) ||
-      (key->bits != 128 && key->bits != 192 && key->bits != 256)) return kIOReturnBadArgument;
-  IOAESKeyData device;
-  if (deviceKey(key, &device)) {
-    static volatile uint32_t told = 0;
-    if (__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED) == 0)
-      IOLog("SoftwareAES: device key %u asked for (AppleImage4's nonce entanglement)\n", kDeviceKeySelector);
-    key = &device;
+  if (!input || !output || !validShape(bytes, iv, key)) return kIOReturnBadArgument;
+  IOAESKeyData derived = {};
+  struct DerivedKeyScrubber {
+    IOAESKeyData *data;
+    ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
+  } derivedScrubber{&derived};
+  const softwareaes::KeyKind kind = softwareaes::classifySelector(key->selector, key->bits, readUniqueChipId(nullptr));
+  if (kind == softwareaes::KeyKind::Nonce0x8a4 &&
+      derivedDeviceKey(softwareaes::kNonceKeyLabel, sizeof(softwareaes::kNonceKeyLabel), &derived)) {
+    static volatile uint32_t toldNonce = 0;
+    if (__atomic_exchange_n(&toldNonce, 1, __ATOMIC_RELAXED) == 0)
+      IOLog("SoftwareAES: device key 0x%x (%u) asked for (AppleImage4's nonce entanglement)\n",
+            softwareaes::kNonceEntangleSelector, softwareaes::kNonceEntangleSelector);
+    __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
+    key = &derived;
+  } else if (kind == softwareaes::KeyKind::FairPlay0x899 &&
+             derivedDeviceKey(softwareaes::kFairPlayKeyLabel, sizeof(softwareaes::kFairPlayKeyLabel), &derived)) {
+    static volatile uint32_t toldFairPlay = 0;
+    if (__atomic_exchange_n(&toldFairPlay, 1, __ATOMIC_RELAXED) == 0)
+      IOLog("SoftwareAES: FairPlay local key 0x%x asked for (FairPlayIOKit local state wrapping)\n",
+            softwareaes::kFairPlayLocalKeySelector);
+    __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
+    key = &derived;
   }
   if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
+    if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
     return kIOReturnUnsupported;
   }
-  if (inputOffset > input->getLength() || bytes > input->getLength() - inputOffset ||
-      outputOffset > output->getLength() || bytes > output->getLength() - outputOffset) return kIOReturnBadArgument;
-  unsigned char *buffer = static_cast<unsigned char *>(IOMalloc(4096));
+  if (!fits(input->getLength(), inputOffset, bytes) || !fits(output->getLength(), outputOffset, bytes) ||
+      (input == output && !disjointOrInPlace(inputOffset, outputOffset, bytes))) return kIOReturnBadArgument;
+  const uint64_t entered = mach_absolute_time();
+  unsigned char *buffer = static_cast<unsigned char *>(IOMalloc(kBufferBytes));
   if (!buffer) return kIOReturnNoMemory;
   IOReturn result = input->prepare();
   if (result) {
-    IOFree(buffer, 4096);
+    IOFree(buffer, kBufferBytes);
     return result;
   }
-  result = output->prepare();
+  if (output != input) result = output->prepare();
   if (result) {
     input->complete();
-    IOFree(buffer, 4096);
+    IOFree(buffer, kBufferBytes);
     return result;
   }
-  unsigned char chaining[16];
-  memcpy(chaining, iv->bytes, 16);
-  for (unsigned long long done = 0; done < bytes; ) {
-    size_t count = static_cast<size_t>(bytes - done > 4096 ? 4096 : bytes - done);
-    if (input->readBytes(inputOffset + done, buffer, count) != count ||
-        cbc(buffer, buffer, count, chaining, *key, operation) ||
-        output->writeBytes(outputOffset + done, buffer, count) != count) {
-      result = kIOReturnIOError;
-      break;
-    }
-    done += count;
-  }
+  IOAESKeyData working = *key;   // selector 0x8a4/0x899 were already substituted above (selector 0 now).
+  alignas(kBlockBytes) unsigned char chaining[kBlockBytes];
+  memcpy(chaining, iv->bytes, sizeof chaining);
+  const bool transformed = transform(bytes, buffer, chaining,
+      [&](uint64_t offset, unsigned char *data, size_t count) { return input->readBytes(inputOffset + offset, data, count); },
+      [&](uint64_t offset, const unsigned char *data, size_t count) { return output->writeBytes(outputOffset + offset, data, count); },
+      [&](unsigned char *data, size_t count, unsigned char *chain) { return cbc(data, data, count, chain, working, operation); });
+  cc_clear(sizeof(working), &working);
+  cc_clear(kBufferBytes, buffer);
+  IOFree(buffer, kBufferBytes);
+  const IOReturn outputResult = output != input ? output->complete() : kIOReturnSuccess;
+  const IOReturn inputResult = input->complete();
+  result = transformed ? (outputResult ? outputResult : inputResult) : kIOReturnIOError;
   if (!result) {
-    memcpy(iv->bytes, chaining, 16);
+    memcpy(iv->bytes, chaining, sizeof chaining);
     __atomic_fetch_add(&native_aes_completed, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_aes_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_aes_ticks, mach_absolute_time() - entered, __ATOMIC_RELAXED);
   }
-  cc_clear(4096, buffer);
-  IOFree(buffer, 4096);
   cc_clear(sizeof(chaining), chaining);
-  cc_clear(sizeof(device), &device);
-  output->complete();
-  input->complete();
   if (callback) {
     callback(refcon, result);
     return kIOReturnSuccess;
@@ -231,18 +330,20 @@ IOReturn NativeAES::performAES(void *input, void *output, task_t task, unsigned 
                               IOAESIV *iv, IOAESOperation operation, IOAESKeyData *key,
                               IOAESCompletion callback, void *refcon)
 {
-  if (!task || !input || !output || !bytes) return kIOReturnBadArgument;
+  if (!task || !validShape(bytes, iv, key) || !validRawRanges(uintptr_t(input), uintptr_t(output), bytes))
+    return kIOReturnBadArgument;
+  const bool inPlace = input == output;
   IOMemoryDescriptor *source = IOMemoryDescriptor::withAddressRange(
-      reinterpret_cast<mach_vm_address_t>(input), bytes, kIODirectionOut, task);
-  IOMemoryDescriptor *destination = IOMemoryDescriptor::withAddressRange(
+      reinterpret_cast<mach_vm_address_t>(input), bytes, inPlace ? kIODirectionInOut : kIODirectionOut, task);
+  if (!source) return kIOReturnNoMemory;
+  IOMemoryDescriptor *destination = inPlace ? source : IOMemoryDescriptor::withAddressRange(
       reinterpret_cast<mach_vm_address_t>(output), bytes, kIODirectionIn, task);
-  if (!source || !destination) {
-    if (source) source->release();
-    if (destination) destination->release();
+  if (!destination) {
+    source->release();
     return kIOReturnNoMemory;
   }
   IOReturn result = performAES(source, destination, bytes, iv, operation, key, 0, 0, callback, refcon);
   source->release();
-  destination->release();
+  if (!inPlace) destination->release();
   return result;
 }
