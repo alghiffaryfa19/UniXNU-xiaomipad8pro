@@ -253,9 +253,11 @@ static void pt_dbl(sae_pt *r, const sae_pt *p)
   fe_sub(r->y, r->y, t);                  // Y3 = alpha*(4*beta - X3) - 8*gamma^2
 }
 
-// r = p + q (add-2007-bl, a = -3, distinct points). Degenerate inputs are handled by mask selects: when one side is the
-// point at infinity the other side is the sum; when the two x coordinates meet (H = 0: p = -q, the one case the ladder
-// can produce besides honest use) the sum is the point at infinity.
+// r = p + q (add-2007-bl, a = -3). Degenerate inputs are handled by mask selects: when one side is the point at
+// infinity the other side is the sum; when H = 0 both x coordinates meet, and the y coordinates decide which
+// degeneracy it is -- S1 == S2 means p == q and the sum is the doubling 2*p (a peer commit of scalar r-2 and element
+// -2*PWE lands here: scalar*PWE and the commit element are the same point), S1 != S2 means p == -q and the sum is
+// the point at infinity (the case the ladder can also produce besides honest use).
 static void pt_add(sae_pt *r, const sae_pt *p, const sae_pt *q)
 {
   fe z1z1, z2z2, u1, u2, s1, s2, h, i, j, rr, v, t, u, zero = { 0 };
@@ -288,13 +290,20 @@ static void pt_add(sae_pt *r, const sae_pt *p, const sae_pt *q)
   fe_sub(t, t, z1z1);
   fe_sub(t, t, z2z2);
   fe_mul(r->z, t, h);                     // Z3 = ((Z1+Z2)^2 - Z1Z1 - Z2Z2)*H
-  // fixups: H == 0 (p = -q: the sum is the point at infinity), q at infinity (the sum is p), p at infinity (the sum is
-  // q), both at infinity (the sum is the point at infinity again).
+  // fixups, each chosen by mask (the loop always runs through all of them): p == q (H == 0, S1 == S2) takes the
+  // doubling 2*p computed first so the doubling's cost does not depend on the inputs; p == -q (H == 0, S1 != S2)
+  // takes the point at infinity; q at infinity takes p; p at infinity takes q; both at infinity take infinity.
+  sae_pt d;
+  pt_dbl(&d, p);
   uint32_t h_zero = fe_eq(h, zero);
+  uint32_t s_eq = fe_eq(rr, zero);
   uint32_t q_inf = pt_is_inf(q);
   uint32_t p_inf = pt_is_inf(p);
   uint32_t both = p_inf & q_inf;
-  fe_cmov(r->x, zero, h_zero); fe_cmov(r->y, zero, h_zero); fe_cmov(r->z, zero, h_zero);
+  uint32_t dbl = h_zero & s_eq & ~p_inf & ~q_inf;
+  uint32_t negs = h_zero & ~s_eq;
+  sae_sel_fe(r->x, dbl, d.x, r->x); sae_sel_fe(r->y, dbl, d.y, r->y); sae_sel_fe(r->z, dbl, d.z, r->z);
+  fe_cmov(r->x, zero, negs); fe_cmov(r->y, zero, negs); fe_cmov(r->z, zero, negs);
   sae_sel_fe(r->x, q_inf, p->x, r->x); sae_sel_fe(r->y, q_inf, p->y, r->y); sae_sel_fe(r->z, q_inf, p->z, r->z);
   sae_sel_fe(r->x, p_inf, q->x, r->x); sae_sel_fe(r->y, p_inf, q->y, r->y); sae_sel_fe(r->z, p_inf, q->z, r->z);
   fe_cmov(r->z, zero, both);

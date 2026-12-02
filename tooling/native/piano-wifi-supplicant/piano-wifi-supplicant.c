@@ -186,7 +186,9 @@ static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, siz
         have_gtk = true;
       } else if (d[i + 5] == 9 && igtk) {
         if (len != 28) return -1;                         // key id (2) + IPN (6) + the 16-byte BIP-CMAC-128 key
-        *igtk_id = d[i + 7] & 7;                          // the key id's low octet (big endian key id field)
+        uint16_t kid = (uint16_t)(d[i + 6] | (d[i + 7] << 8));   // the key id is little endian on the wire
+        if (kid != 4 && kid != 5) return -1;              // PMF's group integrity keys are id 4 or 5, nothing else
+        *igtk_id = (uint8_t)kid;
         if (ipn) memcpy(ipn, d + i + 8, 6);
         memcpy(igtk, d + i + 14, 16);
         *igtk_len = 16;
@@ -214,6 +216,9 @@ struct handshake {
   size_t ap_rsn_len, own_rsn_len;
   uint8_t pairwise, group;
   int bad_mic;
+  bool igtk_have;                   // the IGTK this association has installed (its id and bytes), so an authenticated
+  uint8_t igtk_id;                  // retransmission cannot reinstall it and reset the BIP replay protection
+  uint8_t igtk_key[16];
 };
 
 // Sends one message to the kext (header + body + optional tail); returns 0 or -errno.
@@ -251,7 +256,7 @@ static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
   bool an_first = memcmp(h->anonce, h->snonce, 32) < 0;
   memcpy(data + 12, an_first ? h->anonce : h->snonce, 32);
   memcpy(data + 44, an_first ? h->snonce : h->anonce, 32);
-  if (h->akm == 8) sae_prf256(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);   // KDF-384 (SHA-256)
+  if (h->akm == 8) sae_kdf256(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);   // KDF-384 (SHA-256)
   else prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
   wipe(data, sizeof data);
 }
@@ -268,6 +273,25 @@ static uint64_t le64n_of(const uint8_t *p, size_t n)   // a short little-endian 
   uint64_t v = 0;
   for (size_t i = n; i > 0; i--) v = v << 8 | p[i - 1];
   return v;
+}
+
+// Hands the IGTK (a BIP-CMAC-128 key, cipher 7, its IPN as the RSC) to the kext -- unless the exact same key id and
+// key bytes are already installed: a retransmitted message 3 or group message 1 carries a higher EAPOL replay
+// counter but the same key, and reinstalling it would reset the kext's IPN state and reopen BIP replay. 0 on success.
+static int install_igtk(send_fn send, void *ctx, struct handshake *h, uint8_t id, const uint8_t key[16],
+                        const uint8_t ipn[6])
+{
+  if (h->igtk_have && h->igtk_id == id && memcmp(h->igtk_key, key, 16) == 0) {
+    say("the integrity group key (id %u) is the one already installed: not reinstalling it", id);
+    return 0;
+  }
+  int rc = send_key(send, ctx, h, 1, id, 7, key, 16, le64n_of(ipn, 6));
+  if (rc == 0) {
+    memcpy(h->igtk_key, key, 16);
+    h->igtk_id = id;
+    h->igtk_have = true;
+  }
+  return rc;
 }
 
 // One received EAPOL frame; returns 1 when the keys went to the kext (the caller then authorizes), 0 otherwise, <0 to leave.
@@ -313,6 +337,10 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     wipe(plain, sizeof plain);
     if (pr == -2) { say("four-way message 3: its RSN element differs from the beacon's (a downgrade?): leaving"); return -1; }
     if (pr != 0) { say("four-way message 3: no usable group key in its key data (%d)", pr); return -1; }
+    if (h->akm == 8 && !igtk_len) {          // PMF fail closed: an SAE association's message 3 carries the IGTK
+      say("four-way message 3: no integrity group key for the PMF association: leaving");
+      return -1;
+    }
     size_t n = build_key(out, h->key_ver, 2 | KI_PAIRWISE | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck, sha256);
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 3 (%zu bytes) checked, answered with message 4 (%zu bytes): %d", len, n, rc);
@@ -321,13 +349,13 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     wipe(gtk, sizeof gtk);
     int r3 = 0;
     if (igtk_len) {                                            // the IGTK: a BIP-CMAC-128 key (cipher 7), IPN as its RSC
-      r3 = send_key(send, ctx, h, 1, igtk_id, 7, igtk, 16, le64n_of(ipn, 6));
+      r3 = install_igtk(send, ctx, h, igtk_id, igtk, ipn);
       wipe(igtk, sizeof igtk);
     }
     say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d%s%d", r1, gtk_index, gtk_len, r2,
         igtk_len ? ", integrity group key (cipher 7) " : "", r3);
     h->state = 2;
-    return (r1 == 0 && r2 == 0) ? 1 : -1;
+    return (r1 == 0 && r2 == 0 && r3 == 0) ? 1 : -1;   // a failed IGTK install must not open the link
   }
   if (!(info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC)) {                      // group message 1 (a rekey)
     uint8_t mic[16];
@@ -343,17 +371,21 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
       return 0;
     }
     wipe(plain, sizeof plain);
+    if (h->akm == 8 && !igtk_len) {          // PMF fail closed: a PMF association's rekey carries the IGTK too
+      say("group message 1: no integrity group key for the PMF association: leaving");
+      return -1;
+    }
     size_t n = build_key(out, h->key_ver, 2 | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck, sha256);
     int rc = send_eapol(send, ctx, h, out, n);
     int r2 = send_key(send, ctx, h, 1, gtk_index, h->group ? h->group : 4, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC));
     wipe(gtk, sizeof gtk);
     int r3 = 0;
     if (igtk_len) {
-      r3 = send_key(send, ctx, h, 1, igtk_id, 7, igtk, 16, le64n_of(ipn, 6));
+      r3 = install_igtk(send, ctx, h, igtk_id, igtk, ipn);
       wipe(igtk, sizeof igtk);
     }
     say("group rekey (index %u): message 2 %d, key %d%s%d", gtk_index, rc, r2, igtk_len ? ", integrity key " : "", r3);
-    return 0;
+    return (r2 == 0 && r3 == 0) ? 0 : -1;
   }
   say("a key frame (information 0x%04x, %zu bytes) this side does not expect: ignored", info, len);
   return 0;
@@ -369,8 +401,10 @@ struct profile {
 };
 
 // A WPA3-SAE profile shares the whole grammar (and the psk rules) of the shared reader; only the security value's
-// spelling differs. "wpa3-sae" and "wpa2-psk" are the same length, so the value is rewritten in a copy of the text and
-// the shared parser validates everything else unchanged.
+// spelling differs. "wpa3-sae" and "wpa2-psk" are the same length, so the value is rewritten in a copy of the text
+// and the shared parser validates everything else unchanged. The security line is checked at its exact length first
+// (17 characters once the CR is stripped): a shorter trailing line must not read past the line -- at a profile's end,
+// past buf itself.
 static const char *parse_profile(const uint8_t *text, uint32_t length, struct profile *p)
 {
   uint8_t buf[4096];
@@ -382,8 +416,8 @@ static const char *parse_profile(const uint8_t *text, uint32_t length, struct pr
     while (end < length && buf[end] != '\n') end++;
     uint32_t n = end - at;
     if (n && buf[at + n - 1] == '\r') n--;
-    if (n > 9 && buf[at] != '#' && memcmp(buf + at, "security=", 9) == 0 &&
-        memcmp(buf + at + 9, "wpa3-sae", 8) == 0 && (n == 17 || buf[at + 17] == '\r')) {
+    if (n == 17 && buf[at] != '#' && memcmp(buf + at, "security=", 9) == 0 &&
+        memcmp(buf + at + 9, "wpa3-sae", 8) == 0) {
       memcpy(buf + at + 9, "wpa2-psk", 8);
       sae = true;
     }
@@ -728,6 +762,7 @@ struct model {
   int igtk_keys, igtk_key_index;
   uint64_t igtk_rsc;
   uint8_t igtk_got[16];
+  int fail_igtk;                                // 1: refuse the IGTK install (the kext cannot take a cipher 7 key)
 };
 
 static int model_send(void *ctx, uint16_t type, const void *body, size_t body_len, const void *tail, size_t tail_len)
@@ -737,6 +772,7 @@ static int model_send(void *ctx, uint16_t type, const void *body, size_t body_le
   if (type == PIANO_WIFI_8021X_KEY) {
     const struct piano_wifi_8021x_key *k = body;
     if (k->group && k->cipher == 7) {           // the IGTK: BIP-CMAC-128
+      if (m->fail_igtk) return -1;
       memcpy(m->igtk_got, k->key, 16);
       m->igtk_key_index = k->index;
       m->igtk_rsc = k->rsc;
@@ -769,6 +805,23 @@ static int self_test(void)
   check(parse_profile(text, sizeof text - 2, &parsed) != NULL &&
         parse_profile(text, 0, &parsed) != NULL, "truncated and empty profiles are refused");
   wipe(&parsed, sizeof parsed);
+  // A profile whose final line is a 16-byte truncated "security=w..." at the very end of the 4096-byte buffer: the
+  // exact-length check must skip it before the value comparison reads past the line (and past buf) -- this test is
+  // only meaningful under ASan, which the host run builds with. The full 17-byte line in the same place still works.
+  {
+    uint8_t big[4096];
+    memcpy(big, "ssid=fixture\r\npsk=fixture-only\r\n", 31);
+    memset(big + 31, '\n', sizeof big - 31);
+    memcpy(big + sizeof big - 16, "security=wpa3-sa", 16);
+    check(parse_profile(big, sizeof big, &parsed) != NULL, "a short trailing security= line is refused, not overread");
+    wipe(&parsed, sizeof parsed);
+    memcpy(big + sizeof big - 18, "security=wpa3-sae", 17);   // the same line, complete, with its final newline
+    big[sizeof big - 1] = '\n';                     // the truncated line above ate the newline: put it back
+    check(!parse_profile(big, sizeof big, &parsed) && parsed.sae,
+          "the exact 17-byte security line at the buffer's end still parses as SAE");
+    wipe(&parsed, sizeof parsed);
+    wipe(big, sizeof big);
+  }
   struct piano_wifi_8021x_profile wire = {.version = PIANO_WIFI_8021X_PROFILE_VERSION, .ssid_len = 1,
                                           .security = 1, .psk_len = 9, .psk = "fixture1"};
   check(!profile_from_wire(&wire, &parsed), "a wire passphrase with an embedded NUL is refused");
@@ -884,6 +937,16 @@ static int self_test(void)
   sae_hmac256((const uint8_t *)"Jefe", 4, (const uint8_t *)"what do ya want for nothing?", 28, mac);
   check(hexeq(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"), "HMAC-SHA256: RFC 4231 case 2");
 
+  // KDF-256: the IEEE 802.11-2020 12.7.1.2 framing (LE16 counter from 1, no separator, LE16 length in bits), pinned
+  // against an independent implementation of the same framing (hostap's hmac_sha256_kdf inputs for its first case).
+  sae_kdf256((const uint8_t *)"abc", 3, "KDF test", (const uint8_t *)"data", 4, mac, 32);
+  check(hexeq(mac, "9efd6eb02758cb7370a86f8a305375d41f8f21c2e47447f584f7d2291143d4d4"), "KDF-256: the 802.11-2020 framing");
+  uint8_t mac48[48];
+  sae_kdf256((const uint8_t *)"secret", 6, "label", (const uint8_t *)"seed", 4, mac48, 48);   // two blocks: counter 1, 2
+  check(hexeq(mac48, "f8c5308f1a50a6f61dfb557ffaec913055698a79c2d569b57c53d1c9d47e1d06223f820d65c3d102778d1e8a19fc139b"),
+        "KDF-256: a 384-bit output counts its blocks");
+  wipe(mac48, sizeof mac48);
+
   // The SAE exchange on fixed inputs, against values an independent implementation of the same 802.11 formulas
   // produced (the P-256 arithmetic itself is pinned by RFC 5903 in SaeP256's checks... through this exchange's use
   // of it: the commit's scalar and element, K, keyseed, KCK, PMK, PMKID and both confirms all match it).
@@ -904,26 +967,65 @@ static int self_test(void)
   check(sae_prepare_commit_seeded(&sa, ap_mac, sta_mac, sae_pw, strlen((char *)sae_pw), rand_a, mask_a) == 0, "the client prepares its SAE commit");
   check(sae_prepare_commit_seeded(&sb, sta_mac, ap_mac, sae_pw, strlen((char *)sae_pw), rand_b, mask_b) == 0, "the model peer prepares its commit");
   check(hexeq(sa.own_scalar, "222426282a2c2e30323436383a3c3e40424446484a4c4e50525456585a5c5e60") &&
-        hexeq(sa.own_element, "bf34418d67983954f08f15fa63fbe4c9dd956834dc6f8f3ff855468809a8f5a1"
-                              "6e62ef26a27d98480e73b9d6c9ffdfe651882f20cf43365f6a130a03980b0a49"),
+        hexeq(sa.own_element, "f14acb11acab764bad501623a12b68913fd8280db6af724438be402c8ca271ee8"
+                              "896d7dfa9b8d7c79acc519a22207a27449eb4ac4abe81290c961389a5e8b642"),
         "the client's commit (scalar, element) matches the golden vectors");
   check(sae_commit_check(&sa, sb.own_scalar, sb.own_element) == 0 && sae_commit_check(&sb, sa.own_scalar, sa.own_element) == 0,
         "each side accepts the other's commit (scalar in range, element on the curve)");
   check(sae_process_commit(&sa) == 0 && sae_process_commit(&sb) == 0, "K, keyseed, KCK, PMK and PMKID derive");
-  check(hexeq(sa.pmk, "1d9e5b1512ab5e170f20bf9e33d125c60add4df978c1a7636385f2eb44780eed") &&
-        hexeq(sa.pmkid, "364d24b741ea0db5a328a0b47bc02ab2") &&
-        hexeq(sa.keyseed, "209142950732e3b8eaeab164acfa2516fc6a7763af4351412ae9195a208291f7"),
-        "the golden keyseed, PMK and PMKID");
+  check(hexeq(sa.pmk, "463956a24ee61f66a87565d57551280c47b0a651c6b30215edcad25106aa1456") &&
+        hexeq(sa.pmkid, "c4c8ccd0d4d8dce0e4e8ecf0f4f8fd01") &&
+        hexeq(sa.keyseed, "f50532c73a217bf86e6cec5bafc1261d737eb0540e1112a3121fb0d0ababae49"),
+        "the golden keyseed, PMK and PMKID (the PMKID is the scalar-sum's first 16 bytes, 802.11-2020)");
   check(!memcmp(sa.kck, sb.kck, 32) && !memcmp(sa.pmk, sb.pmk, 32) && !memcmp(sa.pmkid, sb.pmkid, 16),
         "both peers hold the same KCK, PMK and PMKID");
   uint8_t sca[34], scb[34];
   check(sae_write_confirm(&sa, sca) == 0 && sca[0] == 1 && sca[1] == 0 &&
-        sae_check_confirm(&sb, sca) == 0, "the client's confirm (send-confirm 1) verifies at the peer");
+        hexeq(sca + 2, "9b4db59ca43aec3e84c082ff60646fa5cfc7dec359c34054349e8cf9401f0aa9") &&
+        sae_check_confirm(&sb, sca) == 0, "the client's confirm (send-confirm 1): the golden vector, verified at the peer");
   check(sae_write_confirm(&sb, scb) == 0 && sae_check_confirm(&sa, scb) == 0, "the peer's confirm verifies at the client");
   scb[10] ^= 1;
   check(sae_check_confirm(&sa, scb) != 0, "a tampered confirm is refused (constant time)");
   check(sae_write_confirm(&sb, scb) == 0 && scb[0] == 2, "the send-confirm counter counts");
   check(sae_commit_check(&sa, sa.own_scalar, sa.own_element) == -2, "a reflected commit is silently discarded");
+  // The point-addition degeneracies: P + P is the doubling (not infinity), P + (-P) is infinity, and a peer commit
+  // of scalar r-2 with element -2*PWE -- peer-scalar*PWE and the commit element being the same point -- goes through
+  // the doubling and still derives its keys.
+  {
+    fe px, py, ax, ay, bx, by, cx, cy, dx, dy;
+    pt_affine(px, py, &sa.pwe);
+    sae_pt pwe = sa.pwe, npwe, s, d, m2;
+    memcpy(npwe.x, px, sizeof px); fe_neg(npwe.y, py);   // -PWE: the same x, the negated y (Montgomery form kept)
+    memcpy(npwe.z, sae_one, sizeof npwe.z);
+    static const uint32_t two[8] = { 2, 0, 0, 0, 0, 0, 0, 0 };
+    pt_add(&s, &pwe, &pwe);                           // the S1 == S2 degeneracy: the sum is 2*P
+    pt_dbl(&d, &pwe);
+    pt_scalar_mult(&m2, two, &pwe);
+    pt_affine(ax, ay, &s); pt_affine(bx, by, &d); pt_affine(cx, cy, &m2);
+    check(!pt_is_inf(&s) && fe_eq(ax, bx) && fe_eq(ay, by) && fe_eq(ax, cx) && fe_eq(ay, cy),
+          "P + P is the doubling (2*P, also as the scalar 2 gives it), not infinity");
+    pt_add(&s, &pwe, &npwe);                          // the S1 != S2 degeneracy: the sum is the identity
+    check(pt_is_inf(&s), "P + (-P) is the point at infinity");
+    static const uint8_t edge_scalar[32] = {0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                            0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9,
+                                            0xca, 0xc2, 0xfc, 0x63, 0x25, 0x4f};
+    uint8_t edge_element[64];
+    pt_affine(dx, dy, &d);                            // 2*PWE, then its negation: the commit element -2*PWE
+    fe_neg(dy, dy);
+    fe_to_bytes(edge_element, dx);
+    fe_to_bytes(edge_element + 32, dy);
+    check(hexeq(edge_element, "a5098412689c614b63f4a60908eb71695e8df39d3b90ea000f704c5aad9026ee"
+                              "fb899df5a830cd97d5ea17d340e85165f553f3deaf6282d0367c6af12620ca10"),
+          "the -2*PWE element matches the reference");
+    struct sae se;
+    check(sae_prepare_commit_seeded(&se, ap_mac, sta_mac, sae_pw, strlen((char *)sae_pw), rand_a, mask_a) == 0 &&
+          sae_commit_check(&se, edge_scalar, edge_element) == 0, "a commit of scalar r-2 and element -2*PWE is accepted");
+    check(sae_process_commit(&se) == 0 &&
+          hexeq(se.keyseed, "8c123894404a7a0a93a3e06eb97573cf464fe4f9552f9f208a892281d10cd049") &&
+          hexeq(se.pmk, "27ff1fd226f663b39a6efd47aeff15629849b3754db3f254b0304b70700ab28c"),
+          "its K step (P + P) derives the reference's keyseed and PMK");
+    sae_clear(&se);
+  }
   {
     uint8_t badsc[32], belle[64];
     memset(badsc, 0, 32);
@@ -965,8 +1067,8 @@ static int self_test(void)
   memcpy(p8.spa, sta_mac, 6);
   for (int i = 0; i < 32; i++) { p8.anonce[i] = (uint8_t)(i + 1); p8.snonce[i] = (uint8_t)(i + 33); }
   derive_ptk(pmk8, &p8);
-  check(hexeq(p8.ptk, "68384a9d083111e524c2dfa1c7e0494cff10655f0a1af3d3bf7296c6f35f7c10"
-                      "1c19bac281bdb48ce47882d081a9f58b"), "the AKM 8 PTK (PRF-384): the golden vector");
+  check(hexeq(p8.ptk, "18f6c5ea5a5c33aff49cc492625709b0a1f238e4985c1f905b928d9ae80d2413"
+                      "ad3b7f7df0685aa83885ccf3806d5521"), "the AKM 8 PTK (KDF-384, 802.11-2020 framing): the golden vector");
   struct model m8 = {0};
   memcpy(m8.pmk, pmk8, 32);
   memcpy(m8.aa, ap_mac, 6);
@@ -1006,7 +1108,7 @@ static int self_test(void)
   memcpy(kd8 + kl8, m8.gtk, 16); kl8 += 16;
   static const uint8_t ipn[6] = {1, 2, 3, 4, 5, 6};
   kd8[kl8++] = 0xdd; kd8[kl8++] = 28; kd8[kl8++] = 0x00; kd8[kl8++] = 0x0f; kd8[kl8++] = 0xac; kd8[kl8++] = 9;
-  kd8[kl8++] = 0x00; kd8[kl8++] = 0x03;               // the IGTK KDE: key id 3, then the IPN, then the key
+  kd8[kl8++] = 0x04; kd8[kl8++] = 0x00;               // the IGTK KDE: key id 4 (little endian), the IPN, then the key
   memcpy(kd8 + kl8, ipn, 6); kl8 += 6;
   memcpy(kd8 + kl8, gtki, 16); kl8 += 16;
   kd8[kl8++] = 0xdd;
@@ -1021,8 +1123,76 @@ static int self_test(void)
   r3 = on_eapol(pmk8, &h8, f, n, model_send, &m8);
   check(r3 == 1 && h8.state == 2 && m8.eapol_tx == 2, "message 3 checked and answered with message 4");
   check(m8.keys == 3 && !memcmp(m8.tk, a8.ptk + 32, 16) && !memcmp(m8.gtk_got, m8.gtk, 16) && m8.key_group_index == 1 &&
-        m8.igtk_keys == 1 && m8.igtk_key_index == 3 && m8.igtk_rsc == 0x060504030201ull && !memcmp(m8.igtk_got, gtki, 16),
-        "three keys handed over: the pairwise, the group (index 1) and the IGTK (cipher 7, index 3, IPN as RSC)");
+        m8.igtk_keys == 1 && m8.igtk_key_index == 4 && m8.igtk_rsc == 0x060504030201ull && !memcmp(m8.igtk_got, gtki, 16),
+        "three keys handed over: the pairwise, the group (index 1) and the IGTK (cipher 7, LE16 id 4, IPN as RSC)");
+  // A retransmitted message 3 (a higher replay counter, the same IGTK) must not reinstall the key: the kext's BIP
+  // replay state (the IPN it holds) would be reset, reopening BIP replay. The pairwise and group keys go again.
+  replay[7] = 3;
+  n = build_key(f, 0, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wk8, (uint16_t)wkl8, a8.ptk, 1);
+  int igtk_before = m8.igtk_keys, keys_before = m8.keys;
+  check(on_eapol(pmk8, &h8, f, n, model_send, &m8) == 1 && m8.igtk_keys == igtk_before && m8.keys == keys_before + 2,
+        "a retransmitted message 3 does not reinstall the identical IGTK (the other keys go)");
+  // Message 3 without an IGTK KDE fails closed for AKM 8: the handshake is refused.
+  {
+    struct handshake h8c = h8;
+    h8c.state = 1;
+    h8c.replay_seen = false;
+    uint8_t kd_noigtk[64];
+    size_t kln = 0;
+    memcpy(kd_noigtk, rsn8, sizeof rsn8); kln = sizeof rsn8;
+    kd_noigtk[kln++] = 0xdd; kd_noigtk[kln++] = 22; kd_noigtk[kln++] = 0x00; kd_noigtk[kln++] = 0x0f; kd_noigtk[kln++] = 0xac;
+    kd_noigtk[kln++] = 1; kd_noigtk[kln++] = 1; kd_noigtk[kln++] = 0;
+    memcpy(kd_noigtk + kln, m8.gtk, 16); kln += 16;
+    kd_noigtk[kln++] = 0xdd;
+    while (kln % 8) kd_noigtk[kln++] = 0;
+    uint8_t wkn[96];
+    size_t wkln = sizeof wkn;
+    aes_wrap(a8.ptk + 16, 16, kd_noigtk, kln, wkn, &wkln);
+    replay[7] = 5;
+    n = build_key(f, 0, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wkn, (uint16_t)wkln, a8.ptk, 1);
+    check(on_eapol(pmk8, &h8c, f, n, model_send, &m8) < 0, "an AKM 8 message 3 with no IGTK KDE is refused (PMF fails closed)");
+    // A message 3 whose IGTK key id is out of range (wire bytes 06 00, or the big-endian 00 04) is refused.
+    uint8_t kd_badid[128];
+    size_t klb = 0;
+    memcpy(kd_badid, rsn8, sizeof rsn8); klb = sizeof rsn8;
+    kd_badid[klb++] = 0xdd; kd_badid[klb++] = 22; kd_badid[klb++] = 0x00; kd_badid[klb++] = 0x0f; kd_badid[klb++] = 0xac;
+    kd_badid[klb++] = 1; kd_badid[klb++] = 1; kd_badid[klb++] = 0;
+    memcpy(kd_badid + klb, m8.gtk, 16); klb += 16;
+    kd_badid[klb++] = 0xdd; kd_badid[klb++] = 28; kd_badid[klb++] = 0x00; kd_badid[klb++] = 0x0f; kd_badid[klb++] = 0xac;
+    kd_badid[klb++] = 9;
+    size_t kid_at = klb;
+    kd_badid[klb++] = 0x06; kd_badid[klb++] = 0x00;   // key id 6: out of range
+    memcpy(kd_badid + klb, ipn, 6); klb += 6;
+    memcpy(kd_badid + klb, gtki, 16); klb += 16;
+    kd_badid[klb++] = 0xdd;
+    while (klb % 8) kd_badid[klb++] = 0;
+    uint8_t wkb[160];
+    size_t wklb = sizeof wkb;
+    aes_wrap(a8.ptk + 16, 16, kd_badid, klb, wkb, &wklb);
+    replay[7] = 6;
+    n = build_key(f, 0, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wkb, (uint16_t)wklb, a8.ptk, 1);
+    check(on_eapol(pmk8, &h8c, f, n, model_send, &m8) < 0, "an AKM 8 message 3 with an out-of-range IGTK key id is refused");
+    kd_badid[kid_at] = 0x00; kd_badid[kid_at + 1] = 0x04;   // the big-endian spelling of 4: not a legal wire encoding
+    wklb = sizeof wkb;
+    aes_wrap(a8.ptk + 16, 16, kd_badid, klb, wkb, &wklb);
+    replay[7] = 8;
+    n = build_key(f, 0, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wkb, (uint16_t)wklb, a8.ptk, 1);
+    check(on_eapol(pmk8, &h8c, f, n, model_send, &m8) < 0, "an AKM 8 message 3 with a big-endian IGTK key id is refused");
+  }
+  // A failed IGTK install (the kext refuses the cipher 7 key) must not authorize the link.
+  {
+    struct handshake h8d = h8;
+    h8d.state = 1;
+    h8d.replay_seen = false;
+    h8d.igtk_have = false;
+    m8.fail_igtk = 1;
+    int keys_before2 = m8.keys;
+    replay[7] = 7;
+    n = build_key(f, 0, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wk8, (uint16_t)wkl8, a8.ptk, 1);
+    check(on_eapol(pmk8, &h8d, f, n, model_send, &m8) == -1 && m8.keys == keys_before2 + 2,
+          "a failed IGTK install propagates: the link is not authorized");
+    m8.fail_igtk = 0;
+  }
   mic_of(a8.ptk, m8.last, m8.last_len, mic, 1);
   check(!memcmp(mic, m8.last + K_MIC, 16) && be16(m8.last + K_INFO) == (0 | KI_PAIRWISE | KI_MIC | KI_SECURE),
         "message 4's MIC verifies");
@@ -1035,7 +1205,7 @@ static int self_test(void)
   kd8[kl8++] = 2; kd8[kl8++] = 0;
   memcpy(kd8 + kl8, gtk2_8, 16); kl8 += 16;
   kd8[kl8++] = 0xdd; kd8[kl8++] = 28; kd8[kl8++] = 0x00; kd8[kl8++] = 0x0f; kd8[kl8++] = 0xac; kd8[kl8++] = 9;
-  kd8[kl8++] = 0x00; kd8[kl8++] = 0x04;
+  kd8[kl8++] = 0x05; kd8[kl8++] = 0x00;
   static const uint8_t ipn2[6] = {9, 8, 7, 6, 5, 4};
   memcpy(kd8 + kl8, ipn2, 6); kl8 += 6;
   memcpy(kd8 + kl8, gtki2, 16); kl8 += 16;
@@ -1043,11 +1213,17 @@ static int self_test(void)
   while (kl8 % 8) kd8[kl8++] = 0;
   wkl8 = sizeof wk8;
   aes_wrap(a8.ptk + 16, 16, kd8, kl8, wk8, &wkl8);
-  replay[7] = 3;
+  replay[7] = 4;
   n = build_key(f, 0, 2 | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED, replay, NULL, wk8, (uint16_t)wkl8, a8.ptk, 1);
   check(on_eapol(pmk8, &h8, f, n, model_send, &m8) == 0 && !memcmp(m8.gtk_got, gtk2_8, 16) && m8.key_group_index == 2 &&
-        m8.igtk_keys == 2 && m8.igtk_key_index == 4 && m8.igtk_rsc == 0x040506070809ull && !memcmp(m8.igtk_got, gtki2, 16),
-        "an AKM 8 group rekey installs the new GTK (index 2) and IGTK (index 4, its IPN)");
+        m8.igtk_keys == 2 && m8.igtk_key_index == 5 && m8.igtk_rsc == 0x040506070809ull && !memcmp(m8.igtk_got, gtki2, 16),
+        "an AKM 8 group rekey installs the new GTK (index 2) and IGTK (LE16 id 5, its IPN)");
+  // A retransmitted group message 1 (a higher replay counter, the same IGTK) is answered but does not reinstall it.
+  replay[7] = 5;
+  n = build_key(f, 0, 2 | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED, replay, NULL, wk8, (uint16_t)wkl8, a8.ptk, 1);
+  igtk_before = m8.igtk_keys;
+  check(on_eapol(pmk8, &h8, f, n, model_send, &m8) == 0 && m8.igtk_keys == igtk_before,
+        "a retransmitted group message 1 does not reinstall the identical IGTK");
   // A wrong-MIC message 3 under AKM 8 is ignored.
   struct handshake h8b = h8;
   h8b.state = 1;

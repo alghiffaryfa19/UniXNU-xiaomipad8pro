@@ -6,7 +6,7 @@
 //   confirm  status(2) || send-confirm(2, little endian) || confirm(32)
 //
 //   PWE      hunting and pecking (12.4.4.2.2): pwd-seed = HMAC-SHA256(max||min of the two addresses,
-//            password || counter); pwd-value = PRF-256(pwd-seed, "SAE Hunting and Pecking", p); the first
+//            password || counter); pwd-value = KDF-256(pwd-seed, "SAE Hunting and Pecking", p); the first
 //            counter whose pwd-value is below p and whose y^2 = x^3 - 3x + b is a quadratic residue gives the
 //            element; the y with LSB(y) == LSB(pwd-seed) is taken. At least 40 counters are run (a random stub
 //            password fills the loop once the element is found, so the iteration count carries no password bit).
@@ -14,10 +14,10 @@
 //   K        K = rand * (peer-commit-scalar * PWE + PEER-COMMIT-ELEMENT); the point at infinity is refused;
 //            k = x(K).
 //   keys     keyseed = HMAC-SHA256(0x00*32, k); (commit-scalar + peer-commit-scalar) mod r is the PMKID's and
-//            KCK's context: KCK(32) || PMK(32) = KDF-256(keyseed, "SAE KCK and PMK", scalar-sum); PMKID =
-//            Truncate-128(HMAC-SHA256(0x00*32, k || scalar-sum)) (IEEE 802.11-2016 12.7.1.7.4; the REVme erratum
-//            replaced this with the first 128 bits of the scalar-sum itself -- re-check against a live peer when
-//            the auth-frame lane lands).
+//            KCK's context: KCK(32) || PMK(32) = KDF-256(keyseed, "SAE KCK and PMK", scalar-sum) (IEEE 802.11-2020
+//            12.7.1.7.4); PMKID = L((commit-scalar + peer-commit-scalar) mod r, 0, 128) -- the first 16 bytes of the
+//            big-endian scalar-sum itself, as 802.11-2020 (and iwd) take it; the 802.11-2016 HMAC form was an
+//            erratum the 2020 revision corrected.
 //   confirm  confirm = HMAC-SHA256(KCK, send-confirm || commit-scalar || COMMIT-ELEMENT || peer-commit-scalar ||
 //            PEER-COMMIT-ELEMENT) of the confirm's sender; the peer's is checked with a constant-time compare.
 //            A peer commit that repeats our own scalar and element is a reflection and is silently discarded.
@@ -56,23 +56,28 @@ static void sae_wipe(void *p, size_t n)
   while (n--) *v++ = 0;
 }
 
-// HMAC-SHA256 and the IEEE 802.11 KDF (PRF-n: HMAC(key, label || 0 || data || counter), first len bytes).
+// HMAC-SHA256 and the IEEE 802.11-2020 KDF-SHA256 (12.7.1.2: block i = HMAC(key, LE16(i) || label || context ||
+// LE16(length in bits)), i = 1, 2, ... -- no separator byte; the SHA-1 PRF's "label || 0 || data || counter" framing
+// is not what this KDF uses).
 static void sae_hmac256(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out[32])
 {
   CCHmac(kCCHmacAlgSHA256, key, key_len, data, data_len, out);
 }
-static void sae_prf256(const uint8_t *key, size_t key_len, const char *label, const uint8_t *data, size_t data_len,
+static void sae_kdf256(const uint8_t *key, size_t key_len, const char *label, const uint8_t *data, size_t data_len,
                        uint8_t *out, size_t len)
 {
   size_t label_len = strlen(label), done = 0;
+  uint16_t bits = (uint16_t)(len * 8);
   uint8_t buf[128];
-  if (label_len + 1 + data_len + 1 > sizeof buf) return;      // the labels and data used here fit with room
-  for (uint8_t counter = 0; done < len; counter++) {
+  if (2 + label_len + data_len + 2 > sizeof buf) return;      // the labels and data used here fit with room
+  for (uint16_t counter = 1; done < len; counter++) {
     size_t n = 0;
+    buf[n++] = (uint8_t)counter;
+    buf[n++] = (uint8_t)(counter >> 8);
     memcpy(buf + n, label, label_len); n += label_len;
-    buf[n++] = 0;
     memcpy(buf + n, data, data_len); n += data_len;
-    buf[n++] = counter;
+    buf[n++] = (uint8_t)bits;
+    buf[n++] = (uint8_t)(bits >> 8);
     uint8_t digest[32];
     sae_hmac256(key, key_len, buf, n, digest);
     size_t take = len - done < 32 ? len - done : 32;
@@ -150,16 +155,17 @@ static int sae_derive_pwe(struct sae *s, const uint8_t password[], size_t passwo
   uint8_t x_ok_total = 0;
   uint8_t seed_odd = 0;
   for (uint8_t counter = 1; counter <= SAE_MAX_HUNT_CYCLES && (counter <= SAE_MIN_HUNT_CYCLES || !x_ok_total); counter++) {
-    const uint8_t *pw = x_ok_total ? stub : password;
     uint8_t seed[32];
     uint8_t data[65];
     if (password_len + 1 > sizeof data) break;
-    memcpy(data, pw, password_len);
+    uint32_t m = sae_mask(x_ok_total);              // once the element is found the stub password fills the loop:
+    for (size_t j = 0; j < password_len; j++)       // every byte mask-selected, no password-dependent pointer
+      data[j] = (uint8_t)((stub[j] & m) | (password[j] & ~m));
     data[password_len] = counter;
     sae_hmac256(addrs, sizeof addrs, data, password_len + 1, seed);
     sae_wipe(data, sizeof data);
     uint8_t x_bytes[32];
-    sae_prf256(seed, 32, "SAE Hunting and Pecking", prime_bytes, 32, x_bytes, 32);
+    sae_kdf256(seed, 32, "SAE Hunting and Pecking", prime_bytes, 32, x_bytes, 32);
     fe_raw_from_bytes(x_raw, x_bytes);
     sae_wipe(x_bytes, sizeof x_bytes);
     uint32_t x_in_range = (uint32_t)sae_lt8(x_raw, sae_p);
@@ -176,13 +182,20 @@ static int sae_derive_pwe(struct sae *s, const uint8_t password[], size_t passwo
   }
   sae_wipe(stub, sizeof stub);
   if (!x_ok_total) return -1;
-  fe y;
-  fe_pow(y, ysqr_kept, sae_exp_sqrt);               // a square root (p = 3 mod 4)
-  uint32_t flip = (y[0] & 1u) ^ seed_odd;
-  if (flip) fe_neg(y, y);                           // take the root whose parity matches the seed's
+  fe y1, y2;
+  uint8_t y1_bytes[32], y2_bytes[32];
+  fe_pow(y1, ysqr_kept, sae_exp_sqrt);              // a square root (p = 3 mod 4), Montgomery form
+  fe_neg(y2, y1);                                   // the other root: p - y1 (parity flipped, y1 is not 0)
+  fe_to_bytes(y1_bytes, y1);                        // the seed's LSB selects on the DECODED y's parity: the low
+  fe_to_bytes(y2_bytes, y2);                        // limb of the Montgomery form carries a different parity
+  uint32_t flip = (uint32_t)(y1_bytes[31] & 1u) ^ seed_odd;
+  sae_sel_fe(s->pwe.y, flip, y2, y1);               // take the root whose parity matches, by mask (no branch)
   memcpy(s->pwe.x, x_kept, sizeof x_kept);
-  memcpy(s->pwe.y, y, sizeof y);
   memcpy(s->pwe.z, sae_one, sizeof s->pwe.z);
+  sae_wipe(y1_bytes, sizeof y1_bytes);
+  sae_wipe(y2_bytes, sizeof y2_bytes);
+  sae_wipe(y1, sizeof y1);
+  sae_wipe(y2, sizeof y2);
   sae_wipe(x_raw, sizeof x_raw);
   return 0;
 }
@@ -285,23 +298,22 @@ static int sae_process_commit(struct sae *s)
   // keyseed = HMAC-SHA256(0^32, k)
   uint8_t zero[32] = { 0 };
   sae_hmac256(zero, sizeof zero, s->k, sizeof s->k, s->keyseed);
-  // scalar-sum = (own + peer) mod r, kept big-endian; KCK || PMK = KDF-256(keyseed, "SAE KCK and PMK", scalar-sum)
+  // scalar-sum = (own + peer) mod r, kept big-endian; KCK || PMK = KDF-256(keyseed, "SAE KCK and PMK", scalar-sum),
+  // derived into a temporary that is wiped after the split
   uint32_t own_sc[8], peer_sc[8], sum[8];
   fe_raw_from_bytes(own_sc, s->own_scalar);
   fe_raw_from_bytes(peer_sc, s->peer_scalar);
   sae_sc_add(sum, own_sc, peer_sc);
   uint8_t sum_bytes[32];
   fe_raw_to_bytes(sum_bytes, sum);
-  sae_prf256(s->keyseed, 32, "SAE KCK and PMK", sum_bytes, 32, s->kck, 64);
-  memcpy(s->pmk, s->kck + 32, 32);
-  // PMKID = Truncate-128(HMAC-SHA256(0^32, k || scalar-sum))
-  uint8_t ksum[64], mac[32];
-  memcpy(ksum, s->k, 32);
-  memcpy(ksum + 32, sum_bytes, 32);
-  sae_hmac256(zero, sizeof zero, ksum, sizeof ksum, mac);
-  memcpy(s->pmkid, mac, 16);
-  sae_wipe(mac, sizeof mac);
-  sae_wipe(ksum, sizeof ksum);
+  uint8_t kck_pmk[64];
+  sae_kdf256(s->keyseed, 32, "SAE KCK and PMK", sum_bytes, 32, kck_pmk, 64);
+  memcpy(s->kck, kck_pmk, 32);
+  memcpy(s->pmk, kck_pmk + 32, 32);
+  sae_wipe(kck_pmk, sizeof kck_pmk);
+  // PMKID = L((commit-scalar + peer-commit-scalar) mod r, 0, 128): the big-endian scalar-sum's first 16 bytes
+  // (IEEE 802.11-2020 12.7.1.7.4, as iwd takes it)
+  memcpy(s->pmkid, sum_bytes, 16);
   s->send_confirm = 0;
   s->state = 2;
   return 0;
