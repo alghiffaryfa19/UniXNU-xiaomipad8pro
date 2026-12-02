@@ -62,6 +62,12 @@ MODEL_GETTER = 0x100404a04
 MODEL_VTABLE = 0x100b42d78
 MODEL_CAPABILITIES = dict(ios.MODEL_CAPABILITIES, adv_sets=0x1170)
 H4_PRESTOP = 0x10016d644
+H4_SELECT_LOOP = 0x1000d67ec
+H4_READ_GATE = 0x1000d684c
+H4_READ_FAILED = 0x1000d6880
+H4_RX_STOPPING = 0x100bace40
+DARWIN_EAGAIN = 35
+DARWIN_ESTALE = 70
 ROOT_KEY_STORE_CHECK = 0x100824864
 ROOT_KEY_FAILURE = 0x100824930
 ROOT_KEY_LOAD_RESULT = 0x1008249b4
@@ -81,6 +87,8 @@ FEATURE_CALLBACKS = ((0, 0x100195fa4, 0x100196090, 0x1001960a0, 1), (1, 0x100195
 ADVANCE = 0x100191ff0
 LEGACY_STEP = 0x1009a914b
 ALL_STEP = 0x1009a90db
+WBS_HOST_GATE = 0x1003ddb24       # and w0, w8, #1: merge point of every model capability path (product ranges, feature gate, tail)
+WBS_FIRMWARE_GATE = 0x1000f7ed0   # cbz w8: the SRS codec-mask getter on the WBS-enable dword only the Broadcom USB/BCSP open path stores
 CAP_OFFSETS = ios.CAP_OFFSETS
 NATIVE_BINDINGS = dict(STATE=NATIVE_STATE, STATE_BYTES=NATIVE_STATE_BYTES,
     DESCRIPTORS=DESCRIPTORS, DESCRIPTOR_COUNT=DESCRIPTOR_COUNT,
@@ -292,6 +300,68 @@ class NativeImage(ios.NativeImage):
         self.put(H4_PRESTOP, [branch(H4_PRESTOP, entry)], expected[:1])
         return self
 
+    def h4_wake_reopen(self):
+        # RxLoop returns on a failed read without closing the UART. A retired
+        # PianoBluetooth session reports ESTALE after wake or a recoverable H4
+        # fault. Exit nonzero so the stock launch job starts a fresh HCI client.
+        # EAGAIN covers select racing a flush or sleep. Go back to select
+        # with the parser's next read limit still in w20. A native shutdown
+        # still takes its own path.
+        gate = H4_READ_GATE
+        compare = 0x7100069f  # cmp w20,#1
+        failed = 0x5400000b | relative(gate + 8, H4_READ_FAILED, 19) << 5  # b.lt
+        original = 0xaa0003f4  # mov x20,x0
+        if self.here(gate - 4, 4) != [branch(gate - 4, self.stubs['_read'], True), original, compare, failed]:
+            raise ValueError('native H4 read-result site differs')
+        fallback = self.cursor + 18 * 4
+        retry = fallback + 12
+        entry = self.emit('h4_wake_reopen', [
+            0x7100041f,  # cmp w0,#1
+            0x5400006b,  # b.lt to the error path below
+            original,
+            lambda pc: branch(pc, gate + 4),
+            lambda pc: 0x34000000 | relative(pc, fallback, 19) << 5,  # cbz w0 (EOF has no errno)
+            lambda pc: adrp(pc, 8, H4_RX_STOPPING),
+            memory(0xb9400000, 8, 8, H4_RX_STOPPING & 4095, 4),
+            lambda pc: cbnz(pc, 8, fallback),
+            0xf81f0fe0,  # str x0,[sp,#-16]! (save read result across ___error)
+            lambda pc: branch(pc, self.stubs['___error'], True),
+            0xb9400008,  # ldr w8,[x0]
+            0xf84107e0,  # ldr x0,[sp],#16
+            0x7100011f | DARWIN_EAGAIN << 10,  # cmp w8,#EAGAIN
+            lambda pc: 0x54000000 | relative(pc, retry, 19) << 5,  # b.eq
+            0x7100011f | DARWIN_ESTALE << 10,  # cmp w8,#ESTALE
+            lambda pc: 0x54000001 | relative(pc, fallback, 19) << 5,  # b.ne
+            mov_w(0, 1),
+            lambda pc: branch(pc, self.stubs['__exit']),  # _exit(1)
+            original,
+            compare,
+            lambda pc: branch(pc, H4_READ_FAILED),
+            lambda pc: branch(pc, H4_SELECT_LOOP),
+        ])
+        self.put(gate, [branch(gate, entry)], [original])
+        return self
+
+    def wbs_gates(self):
+        """Opt-in wideband speech arm: force the model capability read to supported and un-gate the SRS codec mask.
+
+        The daemon only offers WBS/mSBC through Broadcom reads: the model capability read ranges over the
+        product IDs of Broadcom parts, and the codec-mask getter requires a WBS-enable dword that only the
+        Broadcom USB/BCSP open path ever stores (it lives in __common, so it cannot be seeded statically).
+        Type zero never runs either, so both gates would stay shut. With `--wbs` the two words are patched;
+        without it this method is not called and the image stays byte-identical to the default build. Both
+        guards are checked before the first write, so a refusal leaves the image untouched.
+        """
+        host, firmware = self.here(WBS_HOST_GATE), self.word(WBS_FIRMWARE_GATE)
+        if host != [0x12000100]:                     # and w0, w8, #1
+            raise ValueError('WBS host gate differs')
+        if firmware != 0x34000088:                   # cbz w8, <+16> (a null session still takes its own cbz)
+            raise ValueError('WBS firmware gate differs')
+        self.put(WBS_HOST_GATE, [0x52800020], host)            # mov w0, #1: the read reports UWBS supported
+        self.put(WBS_FIRMWARE_GATE, [0xd503201f], [firmware])  # nop: return the session mask (bit 9 negotiation)
+        self.entries['wbs_gates'] = f'{WBS_HOST_GATE:#x} + {WBS_FIRMWARE_GATE:#x}'
+        return self
+
     def capability_adapter(self):
         segment = next(s for s in self.segments if s[0] == '__DATA')
         if not segment[1] <= NATIVE_STATE or NATIVE_STATE + NATIVE_STATE_BYTES > segment[1] + segment[2]:
@@ -375,8 +445,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('image', type=Path, help='arm64e slice of the original bluetoothd')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--wbs', action='store_true',
+                        help='arm the WBS/mSBC gates (host 0x1003ddb24, firmware 0x1000f7ed0); default keeps the image byte-identical')
     args = parser.parse_args()
-    image = NativeImage(args.image).vendor_routing().volatile_root_keys().h4_shutdown().capability_adapter()
+    image = NativeImage(args.image).vendor_routing().volatile_root_keys().h4_shutdown().h4_wake_reopen().capability_adapter()
+    if args.wbs:
+        image = image.wbs_gates()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(image.data)
     report = args.output.with_suffix(args.output.suffix + '.json')
