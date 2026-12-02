@@ -72,15 +72,43 @@ static void suspendAndWake ()
   for (unsigned k = 0; k < 3; ++k) { assert (hostSuspend () && hostResume ()); assertUp (); }
   assert (gPower.suspends == 4 && gPower.resumes == 4 && gPower.aborts == 0 && m.enterCommands == 4 && m.exitCommands == 4);
 
-  // A writable window (the Data store): the sync after the drain, before the link.
-  reset ();
-  assert (hostStoreOpen (100, 64));
-  { std::vector<uint8_t> data (4096, 0x42); assert (hostWrite4k (0, 100, 1, data.data ()) == 0); }
-  m.events.clear ();
-  assert (hostSuspend ());
-  assert (m.syncs == 1 && (m.events == Events { "sync", "get", "uic17", "get" }) && linesContain ("cache synced"));
-  assert (hostResume ());
+  // ufs-iacr: the wake re-arms UTRIACR with the takeover's word before the queue is released, but only while the
+  // aggregation is active (gUfsIacrActive: verified at the takeover; RootQueue.h; Hibern8 leaves the register alone, a
+  // host reset on the way here would clear it). The sleeps above (off, the default) wrote nothing. IAPWEN is write-only:
+  // the model reads the word back without it (0x80001f02), which is what real silicon gives.
+  reset (); reg (0x4c) = 0x81001f20;
+  gUfsIacr = gUfsIacrActive = true;
+  gPowerLines.clear ();
+  assert (hostSuspend () && hostResume ());
   assertUp ();
+  assert (reg (0x4c) == kUfsIacrReadback && kUfsIacrWord == 0x81001f02U && kUfsIacrReadback == 0x80001f02U);
+  assert (gUfsIacrActive && !linesContain ("interrupt aggregation"));
+  // Fallen back: the wake writes nothing (the boot keeps the normal unaggregated IRQ mode).
+  reset (); reg (0x4c) = 0;
+  gUfsIacr = true; gUfsIacrActive = false;
+  assert (hostSuspend () && hostResume () && reg (0x4c) == 0 && !gUfsIacrActive);
+  // The re-arm no longer sticks after a wake (the register swallows the write): aggregation off for good (IAEN verified
+  // 0), logged, the queue released as ever.
+  reset (Fault::Aggregation); reg (0x4c) = 0;
+  gUfsIacr = gUfsIacrActive = true;
+  gPowerLines.clear ();
+  assert (hostSuspend () && hostResume ());
+  assertUp ();
+  assert (!gUfsIacrActive && !(reg (0x4c) & kUtriacrIaen) && linesContain ("UTRIACR does not stick after the wake"));
+  gUfsIacr = false;
+
+  // Either writable child requires the sync after the drain and before the link.
+  for (bool shared : {false, true}) {
+    reset ();
+    assert (shared ? hostSharedOpen ({100, 64}) : hostStoreOpen (100, 64));
+    std::vector<uint8_t> data (4096, 0x42);
+    assert (hostWrite4k (0, 100, 1, data.data (), shared, nullptr, shared) == 0);
+    m.events.clear ();
+    assert (hostSuspend ());
+    assert (m.syncs == 1 && (m.events == Events { "sync", "get", "uic17", "get" }) && linesContain ("cache synced"));
+    assert (hostResume ());
+    assertUp ();
+  }
 
   // Auto-hibernate on: AHIT 0 for the sleep (before any UIC command), back after the NOP.
   reset ();

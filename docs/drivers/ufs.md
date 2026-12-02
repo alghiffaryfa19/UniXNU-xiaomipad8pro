@@ -629,3 +629,23 @@ Counters: `machdep.native_ufs_slots_stats` adds `qos qos_us qos_linger_ms qos_he
 `machdep.native_ufs_irq_stats` adds `auto_bytes auto_inflight auto_lead_us auto_naps auto_deep`. Host tests: `CompletionIrq.cpp`
 (auto, the CPU hold), `LargeStore.cpp` (the zero-copy command halves).
 
+## 18. Interrupt aggregation on the legacy doorbell (`native-ufs-iacr=1`, 2026-12-02)
+
+Built, host-tested, linked into the KC; **not run on the tablet** (the perf audit's Quick Win Q4,
+the private evidence notes §4). Strictly opt-in: absent `native-ufs-iacr`
+(or `=0`) the takeover keeps disabling UTRIACR, byte-identical to section 15's qualified behaviour; `=1` arms it with Linux
+ufshcd's SDB defaults (`ufshcd.c:91-92` `INT_AGGR_DEF_TO 0x02`, "unit: 40us"; `ufshcd_make_hba_operational`
+`ufshcd_config_intr_aggr(hba, hba->nutrs - 1, INT_AGGR_DEF_TO)`).
+
+| Fact | State |
+|---|---|
+| UTRIACR 0x4c: IAEN bit 31, IAPWEN bit 24 (the parameters take on this write), CTRST bit 16 (counter and timer reset), IACTH bits 12:8, IATOVAL bits 7:0 | Linux ufshci.h (`INT_AGGR_ENABLE 0x80000000`, `INT_AGGR_PARAM_WRITE 0x1000000`, `INT_AGGR_COUNTER_AND_TIMER_RESET 0x10000`, `INT_AGGR_COUNTER_THLD_VAL (c) << 8`, `INT_AGGR_TIMEOUT_VAL (t)`); `kUfsIacrWord = 0x81001f02` static-asserted |
+| The word the takeover writes: IAEN + IAPWEN + IACTH 31 (of CAP.NUTRS's 32 entries) + IATOVAL 2 = 80 us; the bring-up refuses unless the controller reads every field back (`PATH ... iacr=%x->%x` diagnostic shows before/after) | ours |
+| The handler resets the counter and timer before reading the doorbell, once per handled UTRCS batch: Linux's word `IAEN + CTRST` (0x80010000, parameters untouched — IAPWEN clear), placed before the doorbell read as `ufshcd_transfer_req_compl`'s comment prescribes | ours |
+| Re-armed after a host reset (a tier-2 recovery goes through `hostStartQueue`) and on the wake (`RootPower.h`, a host reset on that path clears the register; Hibern8 leaves it alone) | ours |
+| Effect: at QD32 the controller raises one UTRCS for up to 31 completions or after 80 us, whichever first — the 2-5 us handler entries at ~50k/s drop toward ~1.6k/s (Linux `ufshcd.c:91`'s default); a single command stays bounded by the 80 us timer; polling (`native-ufs-irq=0`) is unaffected (no I bit, UTRCS never asserts) | analysis, needs-boot A/B (`per_irq_x1000` and the hist* columns of `machdep.native_ufs_irq_stats` decide; the REA's gate) |
+
+Host tests (`tests/run-tests.sh`): `RootCommands.cpp` (the exact words 0x81001f02 / 0x80010000, the enable path and its read-back
+refusal, the default's disable unchanged), `CompletionIrq.cpp` (one reset per handled UTRCS batch, none for a stray or a
+UCCS-only entry, nothing written at the default), `RootPower.cpp` (the wake re-arms the word).
+

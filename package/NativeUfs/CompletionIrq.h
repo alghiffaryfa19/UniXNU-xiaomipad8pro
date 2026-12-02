@@ -16,6 +16,7 @@
 //
 // The pure parts (the handler, the wait policy, the mode, the counters) take a Port, so the host tests run this file as it is:
 //   handler side   uint32_t status(); void ack(uint32_t bits); uint32_t doorbell(); void enable(uint32_t ie); uint64_t now();
+//                  void aggrReset();                 reset the aggregation counter and timer (ufs-iacr, only when armed)
 //                  void completed(unsigned entry);   bump the entry's completion count and wake its waiter
 //                  void uicDone();                   announce the UIC command's completion (UCCS): wake its waiter
 //                  bool stray();                     an entry with nothing to deassert; true once the line has been disabled
@@ -196,6 +197,10 @@ static void ufsIrqService (Port &port, UfsIrqCore &c, const volatile uint32_t *o
   }
   if (!(status & kUfsIrqUtrcs)) return;
   ufsIrqBump (c.stats.acks);
+  // ufs-iacr: the aggregation counter and timer reset before the doorbell is read, so every completion already finished
+  // is counted in this batch (Linux ufshcd_reset_intr_aggr ahead of ufshcd_poll). The port writes only when aggregation
+  // is armed (native-ufs-iacr=1).
+  port.aggrReset ();
   // The outstanding mask first, the doorbell register second (ufsIrqBeforeDoorbell).
   const uint32_t rung = __atomic_load_n (outstanding, __ATOMIC_ACQUIRE);
   const uint32_t done = rung & ~port.doorbell ();

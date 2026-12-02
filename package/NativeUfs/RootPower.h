@@ -353,6 +353,10 @@ static bool hostResume (void)
   }
   ++gPower.resumes;
   gPower.state = UfsPower::On;
+  // ufs-iacr (RootQueue.h): the wake re-arms the aggregation before the queue is released (a host reset on the way here
+  // cleared it — hostRecoverResumeReset; Hibern8 leaves it alone) and starts its counter empty. Nothing without
+  // native-ufs-iacr=1.
+  if (gUfsIacr) hostWrite (0x4c, kUfsIacrWord);
   hostIrqQuiesce (false);
   hostHoldSet (false);
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "

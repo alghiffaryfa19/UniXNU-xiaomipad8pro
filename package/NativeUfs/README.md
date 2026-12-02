@@ -91,6 +91,12 @@ ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 nativ
   the auto-hibernate / UIC error rule at every poll, a link tier (Hibern8 exit) and a host reset (HCE, link start-up, power mode,
   device init) behind a doorbell gate, the commands in flight rung again; `native-ufs-recover=N` / `machdep.native_ufs_recover`,
   `_recover_test`, `_ah8_clk`, `_ahit_stats`. Host tests: `tests/RootRecover.cpp`. [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §12.10.
+- Interrupt aggregation (`RootQueue.h`/`CompletionIrq.h`, 2026-12-02; off by default): `native-ufs-iacr=1` writes UTRIACR (0x4c)
+  with Linux ufshcd's legacy doorbell parameters — 31 completions or 2 x 40 us = 80 us per batch, whichever first — where the
+  takeover otherwise keeps the hard disable; the counter and timer reset before every handled batch, the word is re-written after
+  a host reset (RootRecover.h's tier 2) and on the wake (RootPower.h). Only meaningful with `native-ufs-irq=1` (the entries' I bit).
+  Host tests: `tests/RootCommands.cpp` (the encoding and the refusals), `tests/CompletionIrq.cpp` (the per-batch reset),
+  `tests/RootPower.cpp` (the wake). [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §18.
 - Read path speed (opt-in, all off by default): `native-ufs-perf=1` (per-second timing with `native-ufs-iolog`),
   `native-ufs-async=N` (read workers), `native-ufs-bounce=KiB` (up to 1 MiB per command), `native-ufs-maxio=KiB`,
   `native-ufs-nap=US`, `native-ufs-direct=1` (DMA into the client's pages), `native-ufs-fast=1`.

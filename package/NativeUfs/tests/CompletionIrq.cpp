@@ -27,6 +27,7 @@ struct Sim {
   uint64_t uicDue = 0;          // the deferred UIC completion's time
   unsigned uicBlocks = 0, uicPolls = 0, uicWakes = 0;   // the UIC waiter: sleeps, poll reads, announces that woke it
   unsigned services = 0, blocks = 0, spins = 0, strays = 0, strayLimit = 1000, naps = 0;
+  unsigned aggrResets = 0;      // ufs-iacr: port.aggrReset calls (one per handled UTRCS batch, none for strays or UCCS-only)
   bool lineDisabled = false, inService = false;
   std::vector<unsigned> announced;          // entries in the order the handler announced them
   std::vector<uint32_t> enables;            // every IE write
@@ -38,6 +39,8 @@ struct TestIrqPort {
   uint64_t started;
   uint32_t status () { return reg (0x20); }
   void ack (uint32_t bits) { reg (0x20) &= ~bits; }
+  // ufs-iacr (CompletionIrq.h): counted always, written only with the switch armed.
+  void aggrReset () { ++sim.aggrResets; if (gUfsIacr) reg (0x4c) = kUfsIacrResetWord; }
   uint32_t doorbell () { return reg (0x58); }
   void enable (uint32_t ie) { reg (0x24) = ie; sim.enables.push_back (ie); m.events.push_back ("ie=" + hex (ie)); }
   uint64_t now () { return m.now; }
@@ -560,6 +563,35 @@ static void uicCompletesByInterrupt ()
         "bounded poll; a UIC interrupt that never comes ends at the 100 ms bound with the mode untouched");
 }
 
+// ufs-iacr: every handled UTRCS batch resets the aggregation counter and timer before the doorbell is read (Linux
+// ufshcd_reset_intr_aggr's word, IAEN kept set); a stray or UCCS-only entry does not; the register is written only with
+// native-ufs-iacr=1 and stays untouched at the default.
+static void aggrResetBatches ()
+{
+  const UfsIrqStats &s = gIrq.stats;
+  // The default (the switch off): counted, 0x4c untouched.
+  start (true);
+  sim.latency = [] (unsigned) { return 300; };
+  assert (hostNop () == 0 && s.acks == 1 && sim.aggrResets == 1 && reg (0x4c) == 0);
+  // Armed: the exact reset word. A duplicate handler entry (a stray) adds no reset.
+  start (true);
+  gUfsIacr = true;
+  sim.latency = [] (unsigned) { return 300; };
+  sim.duplicates = 1;
+  assert (hostNop () == 0 && s.entries == 2 && s.acks == 1 && s.strays == 1 && sim.aggrResets == 1 &&
+          reg (0x4c) == kUfsIacrResetWord && kUfsIacrResetWord == 0x80010000U);
+  // A UCCS-only entry (a UIC command, no UTP completion) adds no reset either; the next UTP batch does.
+  sim.duplicates = 0;
+  sim.uicLatency = 300;
+  const char *why = nullptr;
+  assert (hostLinkCommand (0x01, 0x00410000, &why) && !why && s.uic == 1 && s.acks == 1 && sim.aggrResets == 1);
+  sim.latency = [] (unsigned) { return 300; };
+  assert (hostNop () == 0 && s.acks == 2 && sim.aggrResets == 2 && reg (0x4c) == kUfsIacrResetWord);
+  gUfsIacr = false;
+  puts ("PASS: ufs-iacr: the aggregation counter and timer reset once per handled UTRCS batch (Linux ufshcd_reset_intr_aggr's "
+        "0x80010000, before the doorbell read), never for a stray or a UCCS-only entry; nothing written at the default");
+}
+
 static void power ()
 {
   // A system sleep: the source masked before the link command, the link commands and the wake's NOP OUT polled, unmasked when
@@ -811,6 +843,7 @@ int main ()
   commandTimeoutAndFatal ();
   proof ();
   uicCompletesByInterrupt ();
+  aggrResetBatches ();
   power ();
   counters ();
   waitAccounting ();

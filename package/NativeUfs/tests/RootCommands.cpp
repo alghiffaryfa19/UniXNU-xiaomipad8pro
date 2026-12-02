@@ -96,6 +96,22 @@ int main ()
   reset (Fault::Aggregation); m.bringUp = true; reg (0x4c) = 0x81001f20;
   assert (ufs_test_stop_queue () && !ufs_test_start_queue ());
   assert (reg (0x50) == 0 && reg (0x60) == 0 && m.releases == 0);
+  // ufs-iacr: the exact UTRIACR words (Linux ufshcd's config INT_AGGR_ENABLE | INT_AGGR_PARAM_WRITE | 31 << 8 |
+  // INT_AGGR_DEF_TO 0x02 = 0x81001f02, the 40 us unit making 2 = 80 us; the reset IAEN | CTRST = 0x80010000) written at
+  // the takeover when native-ufs-iacr=1, refused when the controller does not read the parameters back; the default kept
+  // the disable above.
+  assert (kUfsIacrWord == 0x81001f02U && kUfsIacrResetWord == 0x80010000U && kUtriacrIapwen == 0x01000000U &&
+          kUfsIacrCthWord == (31U << 8));
+  reset (); m.bringUp = true; reg (0x4c) = 0x81001f20;
+  gUfsIacr = true;
+  assert (ufs_test_stop_queue () && ufs_test_start_queue ());
+  assert (reg (0x4c) == 0x81001f02 && gRootDiagnostic.iacrBefore == 0x81001f20 && gRootDiagnostic.iacr == 0x81001f02);
+  gUfsIacr = false; m.bringUp = false;
+  reset (Fault::Aggregation); m.bringUp = true; reg (0x4c) = 0x81001f20;
+  gUfsIacr = true;
+  assert (ufs_test_stop_queue () && !ufs_test_start_queue ());   // the write swallowed: IATOVAL reads 0x20, not 0x02
+  assert (reg (0x50) == 0 && reg (0x60) == 0 && m.releases == 0);
+  gUfsIacr = false; m.bringUp = false;
   // Command slots: each slot's entry, descriptor, tag and data area; the pool; busy retries; the panic slot; one-slot fallback.
   for (unsigned slot = 0; slot < kRegionSlots; ++slot) {
     reset ();

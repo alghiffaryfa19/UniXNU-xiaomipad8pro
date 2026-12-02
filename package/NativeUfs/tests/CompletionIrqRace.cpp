@@ -69,6 +69,7 @@ struct Port {
     w.waitCv.notify_all ();
   }
   void uicDone () {}   // no UIC command runs here (k11-ufs-irq: the UCCS announce has no waiter in this test)
+  void aggrReset () {}   // no aggregation register here (ufs-iacr: the handler's per-batch reset call has nothing to write)
   bool stray () { ++w.strays; return false; }
   bool canBlock () { return true; }
   uint64_t spinTicks () { return 0; }

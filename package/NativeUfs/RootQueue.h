@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Root queue takeover; shared with the host fault-injection harness.
-// UniXNU-piano: the SM8750 link handling (MCQ guard, auto-hibernate off, Hibern8 exit, no interrupt aggregation) is UniXNU-Odin3's
+// UniXNU-piano: the SM8750 link handling (MCQ guard, auto-hibernate off, Hibern8 exit, aggregation off unless
+// native-ufs-iacr=1) is UniXNU-Odin3's
 // (modules/Pagani/drivers/NativeUfs, BSD-2, blu-sharky); the request list address keeps ShengUfs b11de87's gUtrlPhys.
 static bool hostWaitRegister (unsigned offset, uint32_t mask, uint32_t value, unsigned timeoutMs = 100)
 {
@@ -56,6 +57,30 @@ static bool hostStopQueue (const char **why)
 
 // The request list's physical address: its own page when the port gave it one (RootTransportLayout.h), else region A's offset 0.
 static uint64_t gUtrlPhys = 0;
+
+// ---- Completion interrupt aggregation (UniXNU-piano 2026-12-02, native-ufs-iacr; the perf audit's Quick Win Q4) ------
+// UTRIACR 0x4c, the layout JEDEC UFSHCI and Linux ufshcd.h (ufshci.h) agree on: IAEN bit 31 (aggregation on), IAPWEN
+// bit 24 (the parameters take on this write), CTRST bit 16 (the aggregation counter and timer reset), IACTH bits 12:8
+// (completed commands per batch, 5 bits), IATOVAL bits 7:0 (the batch timeout in 40 us units). Linux ufshcd's legacy
+// doorbell defaults: IACTH = nutrs - 1 (31 of this controller's 32 entries) and IATOVAL 2 = 80 us (ufshcd.c:91-92,
+// INT_AGGR_DEF_TO 0x02, "unit: 40us"), so a QD32 burst raises one UTRCS for up to 31 completions or after 80 us,
+// whichever first: fewer handler entries, any single command still bounded by the 80 us timer. Strictly opt-in:
+// absent native-ufs-iacr (or =0) hostStartQueue keeps the hard disable the takeover was qualified with, byte-identical;
+// =1 writes the parameters there (and refuses the bring-up when the controller does not read them back), resets the
+// counter before every handled batch (CompletionIrq.h, Linux ufshcd_reset_intr_aggr), re-writes the word after a host
+// reset (RootRecover.h's tier 2 calls hostStartQueue) and on the wake (RootPower.h). Only the I-bit entries of
+// native-ufs-irq=1 raise UTRCS; with polling the flags sit unused. The reset write is Linux's own: IAEN kept set,
+// IAPWEN clear, so the parameters stay and only the counter and timer start over.
+static constexpr uint32_t kUtriacrIaen = 1U << 31, kUtriacrIapwen = 1U << 24, kUtriacrCtrst = 1U << 16;
+static constexpr uint32_t kUtriacrCthShift = 8, kUtriacrCthMask = 0x1f, kUtriacrTmoMask = 0xff;
+static constexpr uint32_t kUfsIacrCth = 31;                    // CAP.NUTRS 32 entries: one UTRCS per full batch
+static constexpr uint32_t kUfsIacrTmo = 2;                     // 2 x 40 us = 80 us
+static constexpr uint32_t kUfsIacrCthWord = (kUfsIacrCth & kUtriacrCthMask) << kUtriacrCthShift;
+static constexpr uint32_t kUfsIacrWord = kUtriacrIaen | kUtriacrIapwen | kUfsIacrCthWord | (kUfsIacrTmo & kUtriacrTmoMask);
+static constexpr uint32_t kUfsIacrResetWord = kUtriacrIaen | kUtriacrCtrst;
+static_assert (kUfsIacrWord == 0x81001f02U && kUfsIacrResetWord == 0x80010000U,
+               "UTRIACR layout: IAEN bit 31, IAPWEN 24, CTRST 16, IACTH 12:8, IATOVAL 7:0");
+static bool gUfsIacr = false;   // set once from native-ufs-iacr at the bring-up (NativeUfs.cpp); the tests set it directly
 
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
 // UniXNU-piano: DME_HIBERNATE_ENTER (0x17, RootPower.h's system sleep) completes as DME_HIBERNATE_EXIT (0x18) does, with UHES (IS
@@ -128,13 +153,18 @@ static bool hostStartQueue (const char **why)
 {
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
   if (!hostWakeLink (why)) return false;
-  // Single-slot polling must not inherit firmware's completion aggregation policy.
+  // The takeover must not inherit the firmware's completion aggregation policy: the default keeps the hard disable that
+  // single-slot polling was qualified with; native-ufs-iacr=1 writes Linux ufshcd's SDB parameters instead (kUfsIacrWord)
+  // and refuses the bring-up unless the controller reads them all back.
   gRootDiagnostic.iacrBefore = read32 (gHost.hc, 0x4c);
-  hostWrite (0x4c, 0);
+  hostWrite (0x4c, gUfsIacr ? kUfsIacrWord : 0);
   gRootDiagnostic.iacr = read32 (gHost.hc, 0x4c);
-  if (gRootDiagnostic.iacr & 0x80000000U) {
+  if (gUfsIacr ? (gRootDiagnostic.iacr & (kUtriacrIaen | kUtriacrIapwen)) != (kUtriacrIaen | kUtriacrIapwen) ||
+                (gRootDiagnostic.iacr & (kUtriacrCthMask << kUtriacrCthShift)) != kUfsIacrCthWord ||
+                (gRootDiagnostic.iacr & kUtriacrTmoMask) != (kUfsIacrTmo & kUtriacrTmoMask)
+               : (gRootDiagnostic.iacr & kUtriacrIaen)) {
     recordTransport (kIOReturnIOError, 15);
-    *why = "interrupt aggregation disable";
+    *why = gUfsIacr ? "interrupt aggregation enable" : "interrupt aggregation disable";
     return false;
   }
 #endif
