@@ -57,3 +57,22 @@ with the panel after each such frame (one that differs turns damage off for the 
 native-gop-display-damage-full seconds. The VBL tick stops while the display is on and nothing moves (native-gop-display-vbl=2, flip
 mode's rule; the family calls swap_begin_gated when a swap becomes ready, swap_queue_finalize_gated); the periodic lines are timed by
 the clock instead of by tick counts.
+
+UniXNU-piano (2026-12-02): ColorSync's ICC block transport (new code, GopColorBlock.h, host-tested in
+tests/gop_color_block_host.cpp; docs/drivers/native-gop-display.md piano-dpu-pcc row), off without its boot argument: with
+piano-dpu-pcc the provider overrides the three block slots it inherited as Legacy stubs (0xE00002C7, kIOReturnUnsupported) -
+set_block (332), get_block (333), get_block_size (339) - and routes ColorSync's ICC profile blocks to the PianoDpu callouts it
+already has. The facts are the extracted macOS 27.3 (26C5035r) IOMobileFramebuffer framework's
+(the private evidence notes): block command 0x33 is the ICC matrix (a 0x40-byte
+payload with 3 scalars, _IOMobileFramebufferSwapSetICCMatrix), 0x34 the ICC TRC curve (0x290 bytes with 4 scalars,
+_IOMobileFramebufferSwapSetICCCurve, whose body branches on the first payload word over the sub-types 8 9 b c d e f).
+0x33's 16 s15Fixed16 words (both negative conventions, +-4 refused) give their top-left 3x3 as nine S31.32 words to
+PianoDpuColorMatrix in the ICC's own function slot 15 (a swap-path slot is never overwritten; fDpuNightShift forces
+fDpuPcc 0, so Night Shift's location-9 set_matrix path cannot both feed the PCC), 0x34's 163 s15Fixed16 samples are
+interpolated into the 771-word IOMFBGammaTable and handed to PianoDpuGammaTable exactly as set_gamma_table hands its table
+(only piano-dpu-pcc=2 fits it, and only three scaled-copy ramps become a PCC diagonal - a real tone curve is refused there,
+the DPU's gamma block is not built). get_block reads the last accepted payload back, get_block_size its fixed size
+(0x40 / 0x290). Off, an unknown block command, a malformed length or scalar count and an undecodable payload answer as the
+stub did (Unsupported) or kIOReturnBadArgument; lengths are exact, nothing reads or writes out of bounds. Needs-live-check
+(read-only, before a tablet run): which of set_block/get_block's two unsigned arguments is the block command (blockOf
+accepts it in either), and the 4x4 / single-ramp payload reading (a wrong reading fails closed, refused, never applied).
