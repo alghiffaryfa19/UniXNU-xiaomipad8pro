@@ -110,6 +110,10 @@ struct AssocRequest {
   const ScanEntry *net = nullptr;   // the network's capability, rates and RSN element decide what is offered
   bool rsn = false;                 // WPA2: an RSN element of our choice goes in
   uint8_t groupCipher = kRsnCipherCcmp, pairwise = kRsnCipherCcmp, akm = kRsnAkmPsk;
+  // wifi-sae (opt-in): the element's capability field (management frame protection: capable, required) and the SAE exchange's
+  // PMKID (16 bytes, its count 1). Both default to today's bytes: capabilities 0, no PMKID (the element's 22 bytes whole).
+  uint16_t rsnCaps = 0;
+  const uint8_t *pmkid = nullptr;
   // the spectrum-management pair (5 GHz, when the network sets capability bit 8): our power range and the channels we have
   int8_t minPowerDbm = 0, maxPowerDbm = 20;
   uint8_t firstChannel = 36, channelCount = 0;
@@ -149,8 +153,11 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
   const bool he = r.he && r.heAdvMac && r.heAdvPhy && r.heAdvMcs && r.heAdvMcsBytes >= kDot11HeMcsNssBytes;
   // the element body: the extension identifier byte, then MAC, PHY, the MCS-NSS set, the PPE thresholds
   const uint32_t heBytes = he ? 1 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + r.heAdvMcsBytes + r.heAdvPpeBytes : 0;
+  // the RSN element's body: today's 20 bytes (capabilities 0), the capability field written and the SAE PMKID (count 1) when
+  // the wifi-sae lane carries them
+  const uint32_t rsnBodyBytes = r.rsn ? (r.pmkid ? 38u : 20u) : 0u;
   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
-                   (r.rsn ? 2 + 20 : 0) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
+                   (r.rsn ? 2 + rsnBodyBytes : 0) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
                    (r.vht ? 2 + kDot11VhtCapBytes : 0) + (he ? 2 + heBytes : 0) + (r.wmm ? 2 + 7 : 0);
   if (capacity < bytes) return 0;
   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
@@ -181,10 +188,10 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = r.channelCount;
   }
   if (r.rsn) {
-    // version 1, the group suite, one pairwise suite, one key-management suite, no capabilities (no management frame
-    // protection in the first version)
+    // version 1, the group suite, one pairwise suite, one key-management suite, the capability field (management frame
+    // protection: 0 today, capable|required on the wifi-sae lane), and the SAE PMKID (count 1) when the exchange gave one
     f[at++] = kDot11ElementRsn;
-    f[at++] = 20;
+    f[at++] = uint8_t(rsnBodyBytes);
     put16(f + at, 1);
     at += 2;
     const uint8_t oui[3] = {0x00, 0x0f, 0xac};
@@ -199,8 +206,13 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     put16(f + at, 1);
     at += 2;
     suite(r.akm);
-    put16(f + at, 0);
+    put16(f + at, r.rsnCaps);
     at += 2;
+    if (r.pmkid) {
+      put16(f + at, 1);
+      at += 2;
+      for (uint32_t i = 0; i < 16; ++i) f[at++] = r.pmkid[i];
+    }
   }
   // HT's capability (after RSN, in the standard's order), then VHT's, then WMM's information element (a vendor element, last)
   if (r.ht) {

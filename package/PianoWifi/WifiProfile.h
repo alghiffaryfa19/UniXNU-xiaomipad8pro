@@ -20,7 +20,7 @@
 #define PIANO_WIFI_CURRENT_JOIN_SYSCTL "machdep." PIANO_WIFI_CURRENT_JOIN_OID
 #define PIANO_WIFI_PROFILE_PATH "/private/var/db/piano-wifi/profile"
 
-enum { PianoWifiSecOpen = 0, PianoWifiSecWpa2Psk = 1 };
+enum { PianoWifiSecOpen = 0, PianoWifiSecWpa2Psk = 1, PianoWifiSecSae = 2 };
 enum { PianoWifiProfileBssid = 1u << 0, PianoWifiProfileMac = 1u << 1 };
 
 struct piano_wifi_profile {
@@ -60,8 +60,9 @@ static inline int piano_wifi_profile_stamp_same(const struct piano_wifi_profile_
 }
 
 // What is wrong with a profile, or 0. The checks are the ones a supplicant makes: a name of 1 to 32 bytes, a passphrase of 8
-// to 63 printable characters or 64 hex digits for WPA2-PSK and none for an open network, an address of the station that is
-// locally administered and not a group address. Nothing else of the profile is looked at.
+// to 63 printable characters or 64 hex digits for WPA2-PSK (and for WPA3-SAE, where the passphrase is the SAE exchange's
+// input, not a PBKDF's) and none for an open network, an address of the station that is locally administered and not a group
+// address. Nothing else of the profile is looked at.
 static inline const char *piano_wifi_profile_problem(const struct piano_wifi_profile *p, uint32_t size)
 {
   uint32_t i;
@@ -70,7 +71,7 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
   if (p->ssid_len < 1 || p->ssid_len > 32) return "a network name that is not 1 to 32 bytes";
   if (p->security == PianoWifiSecOpen) {
     if (p->psk_len) return "a passphrase for an open network";
-  } else if (p->security == PianoWifiSecWpa2Psk) {
+  } else if (p->security == PianoWifiSecWpa2Psk || p->security == PianoWifiSecSae) {
     if (p->psk_len == 64) {
       for (i = 0; i < 64; ++i) {
         const uint8_t c = p->psk[i];
@@ -96,7 +97,10 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
 
 static inline const char *piano_wifi_security_name(uint8_t security)
 {
-  return security == PianoWifiSecOpen ? "open" : security == PianoWifiSecWpa2Psk ? "WPA2-PSK" : "unknown";
+  return security == PianoWifiSecOpen ? "open"
+         : security == PianoWifiSecWpa2Psk ? "WPA2-PSK"
+         : security == PianoWifiSecSae ? "WPA3-SAE"
+                                       : "unknown";
 }
 
 // The profile file's text (the owner's file, root:wheel 600 in a root 700 directory) into the structure: lines `key=value`,
@@ -167,6 +171,7 @@ static inline const char *piano_wifi_profile_parse(const uint8_t *text, uint32_t
       } else if (piano_wifi_profile_key(key, eq, "security")) {
         if (piano_wifi_profile_key(value, vn, "open")) p->security = PianoWifiSecOpen;
         else if (piano_wifi_profile_key(value, vn, "wpa2-psk")) p->security = PianoWifiSecWpa2Psk;
+        else if (piano_wifi_profile_key(value, vn, "wpa3-sae")) p->security = PianoWifiSecSae;
         else bad = 2;
       } else if (piano_wifi_profile_key(key, eq, "psk")) {
         if (vn > 64) bad = 3;
@@ -187,7 +192,7 @@ static inline const char *piano_wifi_profile_parse(const uint8_t *text, uint32_t
     at = end + 1;
   }
   if (bad) return "a line the profile does not allow (its key or the form of its value)";
-  if (p->security == 0xff) return "no security line (security=open or security=wpa2-psk)";
+  if (p->security == 0xff) return "no security line (security=open, wpa2-psk or wpa3-sae)";
   return piano_wifi_profile_problem(p, sizeof *p);
 }
 

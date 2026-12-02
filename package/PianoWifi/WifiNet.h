@@ -6,7 +6,7 @@
 #pragma once
 #include <stdint.h>
 #include "PianoWifiNet.h"
-#include "WifiHw.h"
+#include "WifiAssoc.h"
 
 namespace pianowifi {
 
@@ -45,9 +45,12 @@ static_assert(sizeof(piano_wifi_8021x_key) == 48, "the key message's size is par
 static_assert(sizeof(piano_wifi_8021x_request) == 8, "the request's size is part of the boundary");
 static_assert(sizeof(piano_wifi_8021x_result) == 12, "the result's size is part of the boundary");
 static_assert(sizeof(piano_wifi_8021x_profile) == 108, "the profile message's size is part of the boundary");
+static_assert(sizeof(piano_wifi_8021x_auth) == 126, "the auth message's size is part of the boundary");
 
 // ---------------------------------------------------------------------------------------------- the client's requests
-enum NetRequestKind : uint32_t { kNetReqNone = 0, kNetReqEapol, kNetReqKey, kNetReqAuthorize, kNetReqLinkQuery, kNetReqLeave };
+enum NetRequestKind : uint32_t {
+  kNetReqNone = 0, kNetReqEapol, kNetReqKey, kNetReqAuthorize, kNetReqLinkQuery, kNetReqLeave, kNetReqAuthTx
+};
 
 struct NetRequest {
   uint32_t kind = kNetReqNone;
@@ -57,6 +60,8 @@ struct NetRequest {
   uint32_t pduLength = 0;
   // KEY
   piano_wifi_8021x_key key = {};
+  // AUTH_TX (the wifi-sae lane: the SAE frame's variable part, its fields bounds-checked)
+  piano_wifi_8021x_auth auth = {};
   // LEAVE
   uint16_t reason = 0;
   int error = 0;   // why the message was refused (an errno), 0 when it was read
@@ -90,11 +95,34 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
     if (bodyLength != sizeof(piano_wifi_8021x_key)) break;
     copy(reinterpret_cast<uint8_t *>(&r.key), body, sizeof r.key);
     r.generation = r.key.generation;
-    const bool ccmp = r.key.cipher == kRsnCipherCcmp, tkip = r.key.cipher == kRsnCipherTkip;
-    if (r.key.group > 1 || (!ccmp && !tkip) || (tkip && !r.key.group)) break;
-    if ((ccmp && r.key.key_len != 16) || (tkip && r.key.key_len != 32)) break;
-    if ((!r.key.group && r.key.index != 0) || (r.key.group && (r.key.index < 1 || r.key.index > 3))) break;
+    // The boundary's cipher field carries the firmware's own cipher words (as the client's KEY messages always have): 4
+    // CCMP-128, 2 TKIP, and 7 the BIP-CMAC-128 of a PMF association's IGTK (wifi-sae; the IGTK's key ids are 4 and 5).
+    const bool ccmp = r.key.cipher == kWmiCipherCcmp, tkip = r.key.cipher == kWmiCipherTkip,
+               cmac = r.key.cipher == kWmiCipherCmac;
+    if (r.key.group > 1 || (!ccmp && !tkip && !cmac) || ((tkip || cmac) && !r.key.group)) break;
+    if ((ccmp && r.key.key_len != 16) || (tkip && r.key.key_len != 32) || (cmac && r.key.key_len != 16)) break;
+    if (!r.key.group && r.key.index != 0) break;
+    if (r.key.group && cmac && (r.key.index < 4 || r.key.index > 5)) break;   // the IGTK's ids are PMF's 4 and 5, nothing else
+    if (r.key.group && !cmac && (r.key.index < 1 || r.key.index > 3)) break;
     r.kind = kNetReqKey;
+    return r;
+  }
+  case PIANO_WIFI_8021X_AUTH_TX: {
+    if (bodyLength != sizeof(piano_wifi_8021x_auth)) break;
+    copy(reinterpret_cast<uint8_t *>(&r.auth), body, sizeof r.auth);
+    r.generation = r.auth.generation;
+    const bool commit = r.auth.transaction == PIANO_WIFI_8021X_AUTH_TX_COMMIT,
+               confirm = r.auth.transaction == PIANO_WIFI_8021X_AUTH_TX_CONFIRM;
+    const bool verdict = r.auth.transaction == PIANO_WIFI_8021X_AUTH_TX_VERIFIED ||
+                         r.auth.transaction == PIANO_WIFI_8021X_AUTH_TX_MISMATCH;
+    if (verdict) {
+      if (r.auth.status || r.auth.payload_len || r.auth.pmkid_len) break;
+    } else {
+      if (!commit && !confirm) break;
+      if (r.auth.payload_len != (commit ? PIANO_WIFI_8021X_AUTH_COMMIT_BYTES : PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES)) break;
+      if (r.auth.pmkid_len && r.auth.pmkid_len != PIANO_WIFI_8021X_AUTH_PMKID_BYTES) break;
+    }
+    r.kind = kNetReqAuthTx;
     return r;
   }
   case PIANO_WIFI_8021X_AUTHORIZE:
@@ -118,6 +146,7 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
 inline void netWipeRequest(NetRequest &r)
 {
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&r.key), sizeof r.key);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&r.auth), sizeof r.auth);
   r.pdu = nullptr;
 }
 
@@ -178,7 +207,37 @@ inline uint32_t netBuildResult(uint8_t *m, uint32_t capacity, uint32_t seq, uint
   return length;
 }
 
+// AUTH_RX (the wifi-sae lane): the access point's authentication frame's variable part, relayed up for the client's SAE
+// crypto. `payloadBytes` is its transaction's exact length (98 commit, 34 confirm); the PMKID never rides this direction.
+inline uint32_t netBuildAuthRx(uint8_t *m, uint32_t capacity, uint32_t seq, uint32_t generation, uint32_t transaction,
+                               uint16_t status, const uint8_t *payload, uint32_t payloadBytes)
+{
+  using namespace netdetail;
+  const bool commit = transaction == PIANO_WIFI_8021X_AUTH_TX_COMMIT, confirm = transaction == PIANO_WIFI_8021X_AUTH_TX_CONFIRM;
+  if (!commit && !confirm) return 0;
+  if (!payload || payloadBytes != (commit ? PIANO_WIFI_8021X_AUTH_COMMIT_BYTES : PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES)) return 0;
+  const uint32_t length = kNetHdrBytes + sizeof(piano_wifi_8021x_auth);
+  if (!m || capacity < length) return 0;
+  netHeader(m, PIANO_WIFI_8021X_AUTH_RX, length, seq);
+  uint8_t *body = m + kNetHdrBytes;
+  put32(body, generation);
+  put16(body + 4, uint32_t(uint16_t(transaction)));
+  put16(body + 6, uint32_t(uint16_t(payloadBytes)));
+  put16(body + 8, status);
+  body[10] = 0;   // pmkid_len: this direction carries none
+  body[11] = 0;   // reserved
+  copy(body + 12, payload, payloadBytes);
+  return length;
+}
+
 // ------------------------------------------------------------------------------------------------ EAPOL frames
+// Our RSN element as the association request carries it (WifiDot11.h builds the same bytes): 22 bytes with no capability and
+// no PMKID; the wifi-sae lane's form carries the capability field (management frame protection) and, when the SAE exchange
+// gave one, the PMKID (count 1, 16 bytes; the element's 40 bytes whole). WifiDot11.h's association request builds the same
+// bytes for the same fields.
+inline uint32_t netRsnElementCaps(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm,
+                                  uint16_t caps, const uint8_t *pmkid);
+
 // Our RSN element as the association request carries it (WifiDot11.h builds the same bytes): 22 bytes.
 inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm)
 {
@@ -187,6 +246,34 @@ inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, ui
                          0x0f, 0xac, akm, 0, 0};
   netdetail::copy(out, e, 22);
   return 22;
+}
+
+inline uint32_t netRsnElementCaps(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm,
+                                  uint16_t caps, const uint8_t *pmkid)
+{
+  if (!out || capacity < (pmkid ? 40u : 22u)) return 0;
+  const uint32_t at = netRsnElement(out, capacity, group, pairwise, akm);
+  if (!at) return 0;
+  out[20] = uint8_t(caps);
+  out[21] = uint8_t(caps >> 8);
+  if (!pmkid) return at;
+  out[1] = 38;
+  out[22] = 1;   // one PMKID
+  out[23] = 0;
+  for (uint32_t i = 0; i < 16; ++i) out[24 + i] = pmkid[i];
+  return 40;
+}
+
+// The firmware's cipher word of a client key (WifiAssoc.h's KeyInstall): the boundary's cipher value is already the
+// firmware's word (4 CCMP-128, 2 TKIP), mapped with the association's own rules. A BIP-CMAC-128 key (the IGTK, 7) is only
+// ever a group key of a PMF association (AKM 8, the wifi-sae lane): without one it maps to 0, which the caller refuses — a
+// PMF key must not be installed into a plain association, however well-formed the message was.
+inline uint32_t netKeyCipherOf(const piano_wifi_8021x_key &key, bool pmfActive)
+{
+  if (key.cipher == kWmiCipherTkip) return key.group ? kWmiCipherTkip : 0;
+  if (key.cipher == kWmiCipherCmac) return key.group && pmfActive ? kWmiCipherCmac : 0;
+  if (key.cipher == kWmiCipherCcmp) return kWmiCipherCcmp;
+  return 0;
 }
 
 // An EAPOL PDU into an Ethernet frame: to the access point, from the station, type 0x888e.
@@ -264,14 +351,31 @@ struct NetQueue {
   NetFrame slot[kNetQueueSlots];
   uint32_t head = 0, tail = 0;   // head: the next slot written; tail: the next one sent
   uint32_t queued = 0, full = 0, sent = 0, dropped = 0;
+  uint64_t reservation = 0;     // one credit held by the family's output thread, under the queue lock
 };
 
 inline uint32_t netQueueCount(const NetQueue &q) { return (q.head + kNetQueueSlots - q.tail) % kNetQueueSlots; }
+inline uint32_t netQueueRoom(const NetQueue &q) { return kNetQueueSlots - 1 - netQueueCount(q) - (q.reservation != 0); }
+
+inline bool netQueueReserve(NetQueue &q, uint64_t ticket)
+{
+  // Leave an unreserved slot for 802.1X while the pull thread dequeues.
+  if (!ticket || q.reservation || netQueueRoom(q) <= 1) return false;
+  q.reservation = ticket;
+  return true;
+}
+
+inline bool netQueueRelease(NetQueue &q, uint64_t ticket)
+{
+  if (!ticket || q.reservation != ticket) return false;
+  q.reservation = 0;
+  return true;
+}
 
 inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool eapol)
 {
   if (!frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return false;
-  if ((q.head + 1) % kNetQueueSlots == q.tail) {
+  if (!netQueueRoom(q)) {
     ++q.full;
     return false;
   }
@@ -297,42 +401,65 @@ inline void netQueuePop(NetQueue &q, bool sent)
 
 inline void netQueueClear(NetQueue &q)
 {
+  q.reservation = 0;
   while (q.head != q.tail) netQueuePop(q, false);
 }
 
 // ----------------------------------------------------------------------------------------------------- the keys
 // The firmware of this chip family installs a group key only after the pairwise one: a group key that comes first waits here
-// until the pairwise key's completion. One key is in flight at a time (its completion event names it).
+// until the pairwise key's completion. One key is in flight at a time (its completion event names it). A PMF association's
+// client (wifi-sae) hands over two group keys back to back — the GTK and then the IGTK — so a second group key waits beside
+// the first instead of being refused (the client does not repeat a refused KEY: it would leave the association).
 struct NetKeys {
-  piano_wifi_8021x_key pairwise = {}, group = {};
-  uint32_t pairwiseSeq = 0, groupSeq = 0;
-  bool pairwiseWaiting = false, groupWaiting = false;   // given by the client, not sent yet
-  bool inFlight = false, inFlightGroup = false;
-  uint32_t inFlightSeq = 0;
+  piano_wifi_8021x_key pairwise = {}, group = {}, igtk = {};
+  uint32_t pairwiseSeq = 0, groupSeq = 0, igtkSeq = 0;
+  bool pairwiseWaiting = false, groupWaiting = false, igtkWaiting = false;   // given by the client, not sent yet
+  bool inFlight = false, inFlightGroup = false, inFlightOrphaned = false;
+  uint32_t inFlightSeq = 0, inFlightIndex = 0;
   uint64_t inFlightAt = 0;
-  bool pairwiseDone = false;
+  bool pairwiseDone = false, groupDone = false;
   uint32_t installed = 0, refused = 0;
 };
 
-inline void netKeysReset(NetKeys &k)
+// Losing the socket drops its queued keys and receipt. The firmware still
+// owns a submitted install until its completion or the radio is reset.
+inline void netKeysDiscardClient(NetKeys &k)
 {
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
+  k.pairwiseWaiting = k.groupWaiting = k.igtkWaiting = false;
+  k.pairwiseSeq = k.groupSeq = k.igtkSeq = 0;
+  k.inFlightOrphaned = k.inFlight;
+}
+
+inline void netKeysReset(NetKeys &k)
+{
+  netKeysDiscardClient(k);
   const uint32_t installed = k.installed, refused = k.refused;
   renew(k);
   k.installed = installed;
   k.refused = refused;
 }
 
-// A key of the client's. False (EBUSY) when one of the same kind is already waiting.
+// A key of the client's. False (EBUSY) when one of the same kind is already waiting (a group key may wait beside another
+// group key: the GTK and the IGTK of a PMF association).
 inline bool netKeysOffer(NetKeys &k, const piano_wifi_8021x_key &key, uint32_t seq)
 {
   if (key.group) {
-    if (k.groupWaiting) return false;
-    netdetail::copy(reinterpret_cast<uint8_t *>(&k.group), reinterpret_cast<const uint8_t *>(&key), sizeof key);
-    k.groupSeq = seq;
-    k.groupWaiting = true;
-    return true;
+    if (!k.groupWaiting) {
+      netdetail::copy(reinterpret_cast<uint8_t *>(&k.group), reinterpret_cast<const uint8_t *>(&key), sizeof key);
+      k.groupSeq = seq;
+      k.groupWaiting = true;
+      return true;
+    }
+    if (!k.igtkWaiting) {
+      netdetail::copy(reinterpret_cast<uint8_t *>(&k.igtk), reinterpret_cast<const uint8_t *>(&key), sizeof key);
+      k.igtkSeq = seq;
+      k.igtkWaiting = true;
+      return true;
+    }
+    return false;
   }
   if (k.pairwiseWaiting) return false;
   netdetail::copy(reinterpret_cast<uint8_t *>(&k.pairwise), reinterpret_cast<const uint8_t *>(&key), sizeof key);
@@ -342,7 +469,7 @@ inline bool netKeysOffer(NetKeys &k, const piano_wifi_8021x_key &key, uint32_t s
 }
 
 // The key to send now, if any: the pairwise one first, a group one only after the pairwise key's completion (or when the
-// pairwise key of this association was installed before). Null when nothing may go out.
+// pairwise key of this association was installed before), the GTK before the IGTK. Null when nothing may go out.
 inline const piano_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq)
 {
   if (k.inFlight) return nullptr;
@@ -354,6 +481,10 @@ inline const piano_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq)
     if (seq) *seq = k.groupSeq;
     return &k.group;
   }
+  if (k.igtkWaiting && k.pairwiseDone) {
+    if (seq) *seq = k.igtkSeq;
+    return &k.igtk;
+  }
   return nullptr;
 }
 
@@ -362,26 +493,55 @@ inline void netKeysSent(NetKeys &k, bool group, uint64_t nowMs)
 {
   k.inFlight = true;
   k.inFlightGroup = group;
+  k.inFlightOrphaned = false;
   k.inFlightAt = nowMs;
   if (group) {
-    k.inFlightSeq = k.groupSeq;
-    k.groupWaiting = false;
-    netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
+    k.groupDone = false;
+    if (k.groupWaiting) {
+      k.inFlightSeq = k.groupSeq;
+      k.inFlightIndex = k.group.index;
+      k.groupWaiting = false;
+      netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
+    } else {
+      k.inFlightSeq = k.igtkSeq;
+      k.inFlightIndex = k.igtk.index;
+      k.igtkWaiting = false;
+      netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
+    }
   } else {
+    // A new pairwise exchange needs a group install of its own.
+    k.pairwiseDone = k.groupDone = false;
     k.inFlightSeq = k.pairwiseSeq;
+    k.inFlightIndex = k.pairwise.index;
     k.pairwiseWaiting = false;
     netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
   }
 }
 
-// Its completion (status 0: installed). Returns the client's seq of the key it answers.
-inline uint32_t netKeysDone(NetKeys &k, bool ok)
+inline bool netKeysMatches(const NetKeys &k, const KeyComplete &event, uint32_t vdev, const uint8_t *peer)
 {
+  if (!k.inFlight || !event.seen || event.vdevId != vdev || event.index != k.inFlightIndex) return false;
+  for (unsigned i = 0; i < 6; ++i)
+    if (peer[i] != event.peer[i]) return false;
+  return true;
+}
+
+inline bool netKeysReady(const NetKeys &k)
+{
+  return k.pairwiseDone && k.groupDone && !k.inFlight && !k.pairwiseWaiting && !k.groupWaiting && !k.igtkWaiting;
+}
+
+// Its completion (status 0: installed). Returns the client's seq of the key it answers.
+inline uint32_t netKeysDone(NetKeys &k, bool ok, bool *reply = nullptr)
+{
+  if (reply) *reply = k.inFlight && !k.inFlightOrphaned;
   if (!k.inFlight) return 0;
   k.inFlight = false;
+  k.inFlightOrphaned = false;
   if (ok) {
     ++k.installed;
-    if (!k.inFlightGroup) k.pairwiseDone = true;
+    if (k.inFlightGroup) k.groupDone = true;
+    else k.pairwiseDone = true;
   } else {
     ++k.refused;
   }

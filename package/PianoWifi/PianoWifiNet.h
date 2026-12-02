@@ -85,6 +85,10 @@ uint32_t piano_wifi_net_tx_room(void);
  * Open networks need none of it: the kext authorizes by itself and the client only sees LINK messages.
  * Every request names the generation of the LINK message it answers; a request of an older association is refused (ESTALE),
  * so a slow client can never install a key into the next association.
+ * WPA3-SAE: the exchange's authentication frames drive the join's authentication step, before the association's frames
+ * exist — so on a WPA3-SAE join the LINK message (state ASSOCIATED, the association's addresses and generation) goes out
+ * when the exchange is armed, before the commit is waited for, and AUTH_TX/AUTH_RX carry the exchange until the four-way
+ * takes over. The association's own turn later keeps that same generation.
  *
  * Order rules the firmware imposes (the kext enforces them): the pairwise key before the group key (a group key that comes
  * first is held and installed right after the pairwise key's completion); EAPOL_TX only while the state is ASSOCIATED or
@@ -107,14 +111,44 @@ enum {
   PIANO_WIFI_8021X_EAPOL_RX = 2,    /* struct piano_wifi_8021x_eapol, then the PDU */
   PIANO_WIFI_8021X_RESULT = 3,      /* struct piano_wifi_8021x_result */
   PIANO_WIFI_8021X_PROFILE = 4,     /* struct piano_wifi_8021x_profile; ephemeral menu credential */
+  PIANO_WIFI_8021X_AUTH_RX = 5,     /* struct piano_wifi_8021x_auth: an 802.11 authentication frame of the access point
+                                       (WPA3-SAE, auth_alg 3), its body beyond the fixed fields in payload */
   /* client -> kext */
   PIANO_WIFI_8021X_EAPOL_TX = 16,   /* struct piano_wifi_8021x_eapol (src ignored), then the PDU */
   PIANO_WIFI_8021X_KEY = 17,        /* struct piano_wifi_8021x_key */
   PIANO_WIFI_8021X_AUTHORIZE = 18,  /* struct piano_wifi_8021x_request */
   PIANO_WIFI_8021X_LINK_QUERY = 19, /* struct piano_wifi_8021x_request (generation ignored): a LINK message comes back */
-  PIANO_WIFI_8021X_LEAVE = 20       /* struct piano_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
+  PIANO_WIFI_8021X_LEAVE = 20,      /* struct piano_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
                                        kext deauthenticates and the association ends (the LINK message says so) */
+  PIANO_WIFI_8021X_AUTH_TX = 21     /* struct piano_wifi_8021x_auth: the authentication frame to send to the access point
+                                       (WPA3-SAE commit and confirm, the client's SAE crypto's words) */
 };
+
+/* The SAE lane (WPA3-SAE Personal, AKM 00-0F-AC:8 with management frame protection required): the SAE commit and confirm
+ * travel over 802.11 authentication frames whose fixed body (auth_alg 3, transaction sequence, status) the kext builds; the
+ * variable part is the exchange's own: a commit carries the sender's scalar (32 bytes, little endian) then its element (64:
+ * the x then the y of the curve point, group 19), a confirm the send-confirm number (2, little endian) then the 32-byte
+ * confirm. The dragonfly crypto itself (the passphrase never crosses this port, as the PMK never does) is the client's; the
+ * kext only relays and drives the frames. AUTH_TX may carry the exchange's PMKID (16 bytes) once it is known, which the kext
+ * puts into the association request's RSN element. Every field is checked against its bounds: a payload of any other length
+ * than its transaction's, or a PMKID of any other length than 0 or 16, is refused (EINVAL), never trusted. */
+#define PIANO_WIFI_8021X_AUTH_COMMIT_BYTES 96u   /* scalar 32 + element 64 */
+#define PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES 34u  /* send-confirm 2 + confirm 32 */
+#define PIANO_WIFI_8021X_AUTH_PAYLOAD_MAX PIANO_WIFI_8021X_AUTH_COMMIT_BYTES
+#define PIANO_WIFI_8021X_AUTH_PMKID_BYTES 16u
+#define PIANO_WIFI_8021X_AUTH_TX_COMMIT 1u
+#define PIANO_WIFI_8021X_AUTH_TX_CONFIRM 2u
+
+struct piano_wifi_8021x_auth {
+  uint32_t generation;
+  uint16_t transaction;   /* 1 commit, 2 confirm */
+  uint16_t payload_len;   /* commit: 96 (scalar, element); confirm: 34 (send-confirm, confirm) */
+  uint16_t status;        /* the frame's own status field (0 in the frames a station sends) */
+  uint8_t pmkid_len;      /* AUTH_TX only: 0 or 16 */
+  uint8_t reserved;
+  uint8_t payload[PIANO_WIFI_8021X_AUTH_PAYLOAD_MAX];
+  uint8_t pmkid[PIANO_WIFI_8021X_AUTH_PMKID_BYTES];
+} __attribute__((packed));
 
 /* A menu SET 20 has no root-only file for the supplicant to read.  The kext sends
  * this short-lived profile over the privileged control socket before LINK/EAPOL;
@@ -152,7 +186,7 @@ static inline int piano_wifi_post_join_disconnect_grace(uint64_t now_ms, uint64_
 
 /* What the client needs of the association. ap_rsn / own_rsn are whole elements (identifier 48, length, body) as the access
  * point's beacon or probe response carried its own and as the association request carried ours; 0 bytes for an open network.
- * ciphers and AKM are the 00-0F-AC suite types (4 CCMP-128, 2 TKIP; AKM 2 PSK). */
+ * ciphers and AKM are the 00-0F-AC suite types (4 CCMP-128, 2 TKIP; AKM 2 PSK, AKM 8 SAE). */
 struct piano_wifi_8021x_link {
   uint32_t version;        /* PIANO_WIFI_8021X_VERSION */
   uint32_t state;          /* PIANO_WIFI_8021X_STATE_* */
@@ -161,7 +195,7 @@ struct piano_wifi_8021x_link {
   uint8_t bssid[6];        /* the access point's (the authenticator's AA) */
   uint16_t aid;
   uint16_t freq;           /* MHz */
-  uint8_t security;        /* 0 open, 1 WPA2-PSK (the join profile's) */
+  uint8_t security;        /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE (the join profile's) */
   uint8_t pairwise;        /* the pairwise cipher's suite type */
   uint8_t group;           /* the group cipher's suite type */
   uint8_t akm;             /* the key management suite type */
@@ -183,8 +217,9 @@ struct piano_wifi_8021x_eapol {
 /* KEY: one key. Pairwise (`group` 0): index 0, the TK of the PTK (16 bytes for CCMP-128). Group (`group` 1): the GTK's index
  * (1-3) from the KDE, its bytes (16 for CCMP-128; 32 for TKIP: exactly as the GTK KDE carries them, the key, then the
  * authenticator's transmit Michael key, then its receive one; the kext puts them in the station's order for the firmware),
- * and its receive sequence counter (the RSC of message 3, the low 6 bytes used). The kext copies the bytes into the firmware's
- * command and wipes every copy of its own as soon as the command is sent. */
+ * and its receive sequence counter (the RSC of message 3, the low 6 bytes used). On a WPA3-SAE association (AKM 8, PMF) the
+ * group key may also be the IGTK: cipher 7 (BIP-CMAC-128), key id 4 or 5, 16 bytes, the KDE's IPN as its RSC. The kext copies
+ * the bytes into the firmware's command and wipes every copy of its own as soon as the command is sent. */
 struct piano_wifi_8021x_key {
   uint32_t generation;
   uint8_t group;           /* 0 pairwise, 1 group */

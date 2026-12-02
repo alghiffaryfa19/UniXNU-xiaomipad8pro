@@ -64,21 +64,21 @@ piano-touch-pinch|A|1|package/PianoTouch/PianoTouch.cpp:223|gArgs\.pinch = clamp
 piano-touch-native|A|1|package/PianoTouch/PianoTouch.cpp:244|gArgs\.native = clampArg\(bootArg\("piano-touch-native", (1)\), 0, 2\)
 piano-touch-mt|A|1|package/PianoTouch/PianoTouch.cpp:237|gArgs\.mt = bootArg\("piano-touch-mt", (1)\)|the multitouch trackpad default-on (owner 2026-12-02; the takeover takes >=2 fingers ahead of the native screen); piano-touch-mt=0 is the explicit rollback
 piano-backlight-android|A|1|package/PianoBacklight/PianoBacklight.cpp:124|gArgs\.android = gArgs\.native && bootArg\("piano-backlight-android", (1)\)
-piano-wifi-iova|A|1|package/PianoWifi/PianoWifi.cpp:198|gArgs\.iova = bootArg\("piano-wifi-iova", (1)\)
-piano-wifi-defer|A|3|package/PianoWifi/PianoWifi.cpp:247|gArgs\.defer = bootArg\("piano-wifi-defer", (3)\)
-piano-wifi-native-boot|A|1|package/PianoWifi/PianoWifi.cpp:278|gArgs\.nativeBoot = bootArg\("piano-wifi-native-boot", (1)\)
-piano-wifi-reg-snap|A|1|package/PianoWifi/PianoWifi.cpp:281|gArgs\.regSnap = bootArg\("piano-wifi-reg-snap", (1)\)
-piano-wifi-reg-set|A|1|package/PianoWifi/PianoWifi.cpp:282|countrySetEnabled\(gArgs\.regSnap, bootArg\("piano-wifi-reg-set", (1)\)\)
-piano-wifi-l8status|A|60000|package/PianoWifi/PianoWifi.cpp:294|gArgs\.l8status = bootArg\("piano-wifi-l8status", (60000)\)
-piano-wifi-ps|A|1|package/PianoWifi/PianoWifi.cpp:356|gArgs\.ps = bootArg\("piano-wifi-ps", (1)\)
-piano-wifi-deaf-restart|A|1|package/PianoWifi/PianoWifi.cpp:368|gArgs\.deafRestart = bootArg\("piano-wifi-deaf-restart", (1)\)
-piano-wifi-reg-11d|A|2|package/PianoWifi/PianoWifi.cpp:382|gArgs\.reg11d = bootArg\("piano-wifi-reg-11d", (2)\)
-piano-wifi-phy|A|2|package/PianoWifi/PianoWifi.cpp:395|gArgs\.phy = bootArg\("piano-wifi-phy", (2)\)
-piano-wifi-apple80211|A|1|package/PianoWifi/PianoWifi.cpp:433|gArgs\.apple80211 = bootArg\("piano-wifi-apple80211", (1)\)
-piano-wifi-l8|E|-|package/PianoWifi/PianoWifi.cpp:293|bootArg\("piano-wifi-l8", kL8Default\)|kL8Default = 0x37 = 55 (WifiDp.h:54, an OR of bit constants): site-pin
+piano-wifi-iova|A|1|package/PianoWifi/PianoWifi.cpp:215|gArgs\.iova = bootArg\("piano-wifi-iova", (1)\)
+piano-wifi-defer|A|3|package/PianoWifi/PianoWifi.cpp:259|gArgs\.defer = bootArg\("piano-wifi-defer", (3)\)
+piano-wifi-native-boot|A|1|package/PianoWifi/PianoWifi.cpp:290|gArgs\.nativeBoot = bootArg\("piano-wifi-native-boot", (1)\)
+piano-wifi-reg-snap|A|1|package/PianoWifi/PianoWifi.cpp:293|gArgs\.regSnap = bootArg\("piano-wifi-reg-snap", (1)\)
+piano-wifi-reg-set|A|1|package/PianoWifi/PianoWifi.cpp:294|countrySetEnabled\(gArgs\.regSnap, bootArg\("piano-wifi-reg-set", (1)\)\)
+piano-wifi-l8status|A|60000|package/PianoWifi/PianoWifi.cpp:306|gArgs\.l8status = bootArg\("piano-wifi-l8status", (60000)\)
+piano-wifi-ps|A|1|package/PianoWifi/PianoWifi.cpp:368|gArgs\.ps = bootArg\("piano-wifi-ps", (1)\)
+piano-wifi-deaf-restart|A|1|package/PianoWifi/PianoWifi.cpp:380|gArgs\.deafRestart = bootArg\("piano-wifi-deaf-restart", (1)\)
+piano-wifi-reg-11d|A|2|package/PianoWifi/PianoWifi.cpp:394|gArgs\.reg11d = bootArg\("piano-wifi-reg-11d", (2)\)
+piano-wifi-phy|A|2|package/PianoWifi/PianoWifi.cpp:407|gArgs\.phy = bootArg\("piano-wifi-phy", (2)\)
+piano-wifi-apple80211|A|1|package/PianoWifi/PianoWifi.cpp:453|gArgs\.apple80211 = bootArg\("piano-wifi-apple80211", (1)\)
+piano-wifi-l8|E|-|package/PianoWifi/PianoWifi.cpp:305|bootArg\("piano-wifi-l8", kL8Default\)|kL8Default = 0x37 = 55 (WifiDp.h:54, an OR of bit constants): site-pin
 piano-wifi-apple80211-gaps|E|-|package/PianoWifi/PianoWifi80211.h:399|\("piano-wifi-apple80211-gaps", &gaps, sizeof gaps\)\) fState->gaps = gaps & kGapAll
 piano-wifi-en0|E|1|package/PianoWifi/PianoWifiEthernet.cpp:522|takeEn0 = level >= 8 \? (1) : 0
-piano-wifi-msix|E|1|package/PianoWifi/PianoWifi.cpp:233|gArgs\.msix = bootArg\("piano-wifi-msix", (1)\)|the MSI wake default-on (k11 #3); 0 is the polled ladder fallback
+piano-wifi-msix|E|1|package/PianoWifi/PianoWifi.cpp:248|gArgs\.msix = bootArg\("piano-wifi-msix", (1)\)|the MSI wake default-on (k11 #3); 0 is the polled ladder fallback
 piano-usb-hid|A|1|package/PianoDwc3/PianoDwc3.cpp:174|gArgs\.hid = bootArg\("piano-usb-hid", (1)\)
 piano-usb-net-txflow|A|1|package/PianoDwc3/PianoDwc3.cpp:177|gArgs\.netTxFlow = bootArg\("piano-usb-net-txflow", (1)\)
 piano-keyboard-gestures|A|1|package/PianoKeyboard/PianoKeyboard.cpp:197|gArgs\.gestures = bootArg\("piano-keyboard-gestures", (1)\)
@@ -171,4 +171,5 @@ native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:
 piano-rsc-irq|E|1|package/PianoPower/PianoAdsp.cpp:675|uint32_t gRscIrqArg = (1);|the RSC TCS-done wake between the polls (K11 #7, PianoRscIrq.h; PianoKeyboard/PianoCamera/PianoVideo read the same default); 0 keeps the 1 ms sleeps, and the no-sleep readers (Wifi/Bt/A830) stay polled either way
 # wifi6-he (20261202): HE (802.11ax) joins, strictly opt-in — the switch absent or 0 keeps every join's commands, frames and
 # Apple80211 answers byte-identical to the image before it; machdep.piano_wifi_he flips it at run time (a rejoin).
-piano-wifi-he|A|0|package/PianoWifi/PianoWifi.cpp:418|gArgs\.wifiHe = bootArg\("piano-wifi-he", (0)\)
+piano-wifi-he|A|0|package/PianoWifi/PianoWifi.cpp:433|gArgs\.wifiHe = bootArg\("piano-wifi-he", (0)\)
+piano-wifi-sae|A|0|package/PianoWifi/PianoWifi.cpp:441|gArgs\.wifiSae = bootArg\("piano-wifi-sae", (0)\)

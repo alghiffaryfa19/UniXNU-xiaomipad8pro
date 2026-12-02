@@ -245,7 +245,9 @@ int main()
     gk.key[0] = 0x22;
     uint32_t seq = 0;
     CHECK(netKeysOffer(k, gk, 31));                 // the group key first: held
-    CHECK(!netKeysOffer(k, gk, 32));                // a second one while it waits: EBUSY
+    CHECK(netKeysOffer(k, gk, 32));                 // a second group key beside it (a PMF association's IGTK)
+    piano_wifi_8021x_key gk2 = gk;
+    CHECK(!netKeysOffer(k, gk2, 33));               // a third one while both wait: EBUSY
     CHECK(netKeysNext(k, &seq) == nullptr);
     CHECK(netKeysOffer(k, pk, 30));
     const piano_wifi_8021x_key *next = netKeysNext(k, &seq);
