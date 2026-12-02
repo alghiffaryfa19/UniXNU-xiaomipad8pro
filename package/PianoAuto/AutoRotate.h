@@ -11,8 +11,8 @@
  *     to 60 s) and give_up failures in a row end automatic rotation for the session; a rotation made by someone else (System Settings)
  *     is adopted, and automatic rotation then waits until the tablet is turned to another edge;
  *   - touch: PianoTouch is told the rotation shown, never one only asked for, again after every change (TouchRotation.h);
- *   - audio: the speakers' stereo orientation (PianoAudio's machdep.piano_audio_miplay, taken at its next speaker start) follows
- *     the rotation shown, through par_audio_rotation and par_audio_request.
+ *   - audio: the speakers' stereo orientation (PianoAudio's machdep.piano_audio_miplay_rot, taken at its next speaker start)
+ *     follows the rotation shown, through par_audio_rotation.
  * Rotations are CGDisplayRotation's degrees (clockwise; 90 = the panel's left edge up). Portable C, integer only, no C library;
  * host-tested (tests/auto_host.c). */
 #ifndef PIANO_AUTO_ROTATE_H
@@ -86,17 +86,14 @@ uint64_t par_deadline(const ParAgent *a, uint64_t now_ms, int can_apply);
 /* The edge a rotation corresponds to under the map (PS_EDGE_NONE when none does). */
 int par_edge_of_degrees(const ParConfig *c, int degrees);
 int par_valid_degrees(int degrees);
-/* The MiSound rotation r (machdep.piano_audio_miplay's +16 x (r + 1), package/PianoAudio/AudioSpkProt.h) that matches the degrees
- * shown. The panel's 0 is the landscape the cover is held at, Android's ROTATION_90 (its TKV 1 = our stock default rotation 1);
- * the four MiSound rows are Android's ROTATION_0..3 compensations over the same amp positions Ubuntu's route table permutes
- * (device/audio/speaker-rotation/config.json), whose transform degrees are ours: 90 gives r 0, 180 r 3, 270 r 2 (r = (5 - d/90) % 4).
- * -1 when degrees is not one of the four. */
+/* The MiSound rotation r (machdep.piano_audio_miplay_rot's value, the +16 x (r + 1) field of PianoAudio's MIPLAY request,
+ * package/PianoAudio/AudioSpkProt.h) that matches the degrees shown. The panel's 0 is the landscape the cover is held at,
+ * Android's ROTATION_90 (its TKV 1 = our stock default rotation 1); the four MiSound rows are Android's ROTATION_0..3
+ * compensations over the same amp positions Ubuntu's route table permutes (device/audio/speaker-rotation/config.json), whose
+ * transform degrees are ours: 90 gives r 0, 180 r 3, 270 r 2 (r = (5 - d/90) % 4). -1 when degrees is not one of the four.
+ * The agent writes r alone (the sysctl takes it from any user); the kext keeps the request's perf and pregain bits
+ * (AudioLive.c audio_live_miplay_rotation_request). */
 int par_audio_rotation(int degrees);
-/* The machdep.piano_audio_miplay request to write when the rotation should become rotation, keeping the perf and pregain bits of
- * the request in force (current, as read from the sysctl). -1 when the caller must not write at all (MIPLAY is off there, or the
- * value is not a request the kext could have accepted); 0 when the rotation in force already is rotation (nothing to send); else
- * the new request, one spk_miplay_valid accepts. */
-int par_audio_request(int current, int rotation);
 
 #ifdef __cplusplus
 }

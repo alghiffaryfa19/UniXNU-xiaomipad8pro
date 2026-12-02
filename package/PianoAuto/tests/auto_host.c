@@ -7,9 +7,9 @@
 //   rotate   AutoRotate.c over SensorsPolicy's ps_rotation_step: settle and interval, the cover (forced 0, held, at attach only,
 //            ignored, unknown), the detach hold and contact bounce, confirmation by reading back, refusal and backoff, giving up,
 //            rotations made by hand, the user's lock, observing only, touch retries, deadlines
-//   audio    AutoRotate.c's speaker orientation (machdep.piano_audio_miplay's rotation): the four degrees against Android's
-//            MiSound rows and Ubuntu's speaker-rotation route table, the request kept's perf/pregain bits, the idempotent no-op,
-//            and the fail-safe refusals (MIPLAY off, an unusable request in force)
+//   audio    AutoRotate.c's speaker orientation (machdep.piano_audio_miplay_rot's rotation): the four degrees against Android's
+//            MiSound rows and Ubuntu's speaker-rotation route table (the agent writes the rotation alone; the kext keeps the
+//            request's perf/pregain bits, pinned by PianoAudio's tests/live_host.c)
 //   stream, light (stream_tests.h): AutoStream.c and AutoLight.c, the sensor streams' off/on lifecycle and the ambient light chain
 #include "check.h"
 #include "TouchRotation.h"
@@ -443,11 +443,11 @@ static void test_android_als(void)
 
 static void test_audio_miplay(void)
 {
-    // The kext's request spelling (package/PianoAudio/AudioSpkProt.c spk_miplay_valid / spk_miplay_rotation, mirrored here from
-    // AudioSpkProt.h's documented encoding: perf 1 or 2, bit 3 reserved, +16 x (r + 1) the rotation r with r 1 Android's default).
-    // PianoAudio's own suite (tests/spkprot_host.c) pins the decode side of the same requests.
-    #define VALID_MIPLAY(v) ((v) == 0 || ((v) > 0 && (v) < 128 && ((v) & 3) >= 1 && ((v) & 3) <= 2 && !((v) & 8) && ((v) >> 4) <= 4))
-    #define ROTATION_OF(v) ((v) >> 4 ? (int)(((v) >> 4) - 1u) & 3 : 1)
+    // The kext's rotation decode (package/PianoAudio/AudioSpkProt.c spk_miplay_rotation, mirrored here from AudioSpkProt.h's
+    // documented encoding: +16 x (r + 1) the rotation r, r 1 Android's default). The agent writes r alone through
+    // machdep.piano_audio_miplay_rot (CTLFLAG_ANYBODY, so a user session steers it); keeping the request in force's perf and
+    // pregain bits, refusing MIPLAY-off/unusable requests, and the idempotent no-op are the kext side
+    // (AudioLive.c audio_live_miplay_rotation_request/select, pinned by PianoAudio's tests/live_host.c).
     // Ubuntu's route table (device/audio/speaker-rotation/config.json, transform degrees = ours): mixer_nodes outFL outFR outRL
     // outRR are the amp slots top-left top-right bottom-left bottom-right, and the stereo up-mix carries L on inputs FL and RL.
     static const int route[4][4] = {{0, 1, 2, 3}, {1, 3, 0, 2}, {3, 2, 1, 0}, {2, 0, 3, 1}};
@@ -461,32 +461,9 @@ static void test_audio_miplay(void)
         for (int slot = 0; slot < 4; ++slot)
             if (route[t][slot] == 0 || route[t][slot] == 2) lpair |= 1 << slot;   // Ubuntu: the slots L lands on
         CHECK(lpair == (t == 0 ? 0x5 : t == 1 ? 0xc : t == 2 ? 0xa : 0x3));   // landscape's left column, bottom, right, top edge
-        // the request written over the request in force keeps its perf and pregain bits and steers the rotation asked for
-        for (int perf = 1; perf <= 2; ++perf)
-            for (int preg = 0; preg <= 4; preg += 4) {
-                const int in_force = perf | preg;   // a request with no rotation field yet (Android's default r 1)
-                const int request = par_audio_request(in_force, rotation);
-                if (rotation == 1) {
-                    CHECK(request == 0);            // Android's default already is the landscape's: nothing to send
-                    CHECK(VALID_MIPLAY(in_force) && ROTATION_OF(in_force) == 1);
-                } else {
-                    CHECK(request == (perf | preg | (16 * (rotation + 1))));
-                    CHECK(VALID_MIPLAY(request) && ROTATION_OF(request) == rotation);
-                    CHECK(par_audio_request(request, rotation) == 0);   // idempotent: written once, the next pass asks nothing
-                }
-                CHECK(par_audio_request(perf | preg | (16 * (rotation + 1)), rotation) == 0);
-            }
     }
-    // the exact requests over the stock default (1), perf 2 and pregain-tracked spellings
-    CHECK(par_audio_request(1, 0) == 17 && par_audio_request(1, 3) == 65 && par_audio_request(1, 2) == 49);
-    CHECK(par_audio_request(2, 0) == 18 && par_audio_request(2 + 4, 3) == 70);
-    // fail-safe: MIPLAY off is never turned on, an unusable request in force is left alone, a bad rotation is refused
-    CHECK(par_audio_request(0, 1) == -1);
-    CHECK(par_audio_request(-1, 1) == -1 && par_audio_request(128, 1) == -1 && par_audio_request(1 << 20, 1) == -1);
-    CHECK(par_audio_request(3, 1) == -1 && par_audio_request(1 | 8, 1) == -1 && par_audio_request(1 | 12, 1) == -1);
-    CHECK(par_audio_request(1, -1) == -1 && par_audio_request(1, 4) == -1);
-    printf("PASS audio: the four degrees' MiSound rotations over Ubuntu's route table (0/90/180/270 -> 1/0/3/2), the perf and "
-           "pregain bits kept, the idempotent no-op, MIPLAY off and unusable requests refused\n");
+    printf("PASS audio: the four degrees' MiSound rotations over Ubuntu's route table (0/90/180/270 -> 1/0/3/2), the "
+           "rotation-only sysctl the agent steers\n");
 }
 
 int main(void)

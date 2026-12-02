@@ -67,16 +67,6 @@ int par_audio_rotation(int degrees)
     return (int)((5u - (uint32_t)degrees / 90u) & 3u);
 }
 
-int par_audio_request(int current, int rotation)
-{
-    if (rotation < 0 || rotation > 3 || current <= 0 || current > 127) return -1;
-    const int perf = current & 3, preg = current & 4;
-    if ((perf != 1 && perf != 2) || (current & 8)) return -1;      /* not a request spk_miplay_valid accepts */
-    const int k = current >> 4;                                    /* the rotation in force: k ? (k - 1) & 3 : Android's 1 */
-    if ((k ? (k - 1) & 3 : 1) == rotation) return 0;               /* already there: the request stays as it is */
-    return perf | preg | (16 * (rotation + 1));
-}
-
 /* The cover now: 1 attached (0 degrees wanted), 2 detached a moment ago (the sensor does not count yet), 0 not in the way. */
 static int cover_now(const ParAgent *a, uint64_t now)
 {
