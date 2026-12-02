@@ -42,6 +42,12 @@ extern "C" {
  * GET) at +32 KiB, after the speaker periods; that plan maps [+0, +64 KiB) as one region, the periods at its start. */
 #define AUDIO_DMA_PARAM 0x08000u
 #define AUDIO_DMA_PARAM_BYTES 0x08000u
+/* mic-ns1 (AudioMicNs.h): its out-of-band payloads (the device-pp GRAPH_OPEN, the Endfire model parameters too big for a packet) in
+ * their own 32 KiB at +96 KiB, after the capture periods (they end at +80 KiB, so nothing between). Speaker protection and the
+ * device-pp stage their payloads before their plans' first command names them: two disjoint areas, so a speaker start and a Mic
+ * start in the same tick can never overwrite the other's pending payload. The capture plan maps [+0, +128 KiB) as one region. */
+#define AUDIO_DMA_MIC_NS_PARAM 0x18000u
+#define AUDIO_DMA_MIC_NS_PARAM_BYTES 0x08000u
 #define AUDIO_LATE_MS 250u                 /* a period out longer than this stops the stream */
 #define AUDIO_ANSWER_MS 2000u              /* each DSP command's answer (sheng's) */
 #define AUDIO_SILENCE_MAX_MS 10000u

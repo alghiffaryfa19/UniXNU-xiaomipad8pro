@@ -17,7 +17,9 @@
  * (AudioSpkProt.h). The models (the NS's parameters 0x800106f 2956 B and 0x8001071 4096 B) ride in the mapped parameter area
  * (out of band, as MIPLAY's 6180-byte configuration does); the small tuning parameters go in band, packed into SET_CFGs
  * (spk_set_entries, reused). After them the driver sends its own: the input MFC 0x417a's output media format (the VA
- * DMIC0+DMIC2 capture: 48 kHz / 16 bit / 2 ch, FL FR), which the ACDB holds only as a placeholder.
+ * DMIC0+DMIC2 capture: 48 kHz / 16 bit / 2 ch, FL FR), which the ACDB holds only as a placeholder. The out-of-band payloads stage in
+ * the slice's mic-ns area AUDIO_DMA_MIC_NS_PARAM (AudioSession.h) — the speaker protection's AUDIO_DMA_PARAM is never touched, so a
+ * speaker start and a Mic start in the same tick cannot overwrite each other's pending payloads.
  * The echo-ref MFC 0x417b's input is left unconnected (its ACDB calibration runs muted): record noise suppression, no hardware
  * echo cancellation (the macOS side's VPIO substitutes, as without the device-pp).
  * Boot arg piano-audio-mic-ns (machdep.piano_audio_mic_ns), default 0 = off = the capture plan exactly as without this module

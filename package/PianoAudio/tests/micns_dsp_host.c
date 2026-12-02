@@ -15,7 +15,10 @@
 //     device-pp stopped and closed between the stream and the device); a refusal at the device-pp OPEN and at its START (and at
 //     the first PRM request) undoes exactly what was done, after which a fresh plan builds and runs (the Mic's fallback retry);
 //   - the passthrough control: ar_mic_live_steps untouched by this module (the same fourteen steps, no device-pp among them);
-//     the plan refused without a valid file; the duplex-hold prefixes of the device-pp plan.
+//     the plan refused without a valid file; the duplex-hold prefixes of the device-pp plan, EXECUTED (skip 2 and skip 3 PRM
+//     steps: every parameter still sent exactly once, no out-of-bounds chunk index — the held steps shift, the chunk table does not);
+//   - the out-of-band payloads stage in the mic-ns area (AUDIO_DMA_MIC_NS_PARAM), disjoint from the speaker protection's
+//     AUDIO_DMA_PARAM (a simultaneous speaker + Mic start must not overwrite the other's pending payload).
 //   cc -std=c11 -Wall -Wextra -Werror micns_dsp_host.c ../AudioMicNs.c ../AudioSpkProt.c ../AudioSequence.c \
 //        ../PianoAudioReach.c ../PianoGpr.c && ./a.out
 #include <stdio.h>
@@ -254,7 +257,7 @@ static void testDirect(void)
 #define REGION_PHYS 0x10000000u
 #define STREAM_ID 1u
 #define HANDLE 0x55u
-static uint8_t g_area[AUDIO_DMA_PARAM_BYTES];
+static uint8_t g_area[AUDIO_DMA_MIC_NS_PARAM_BYTES];
 static MicNsState g_st;
 static int g_va_calls;
 static int va_on_stub(void *o) {(void)o; ++g_va_calls; return 0;}
@@ -294,7 +297,7 @@ static uint32_t answer(const uint8_t *q, uint32_t n, uint8_t *out, uint32_t stat
         // out of band: the payload lives in the mapped parameter area; the device-pp's open must be there byte for byte
         const uint64_t at = le32(p.payload) | (uint64_t)le32(p.payload + 4) << 32;
         const uint32_t handle = le32(p.payload + 8), bytes = le32(p.payload + 12);
-        CHECK(at == g_dsp_base + AUDIO_DMA_PARAM && handle == HANDLE);
+        CHECK(at == g_dsp_base + AUDIO_DMA_MIC_NS_PARAM && handle == HANDLE);
         uint8_t want[2048];
         const uint32_t want_n = mic_ns_open_payload(want, sizeof want);
         CHECK(bytes == want_n && g_area_checked == 0 && !memcmp(g_area, want, want_n));
@@ -305,9 +308,9 @@ static uint32_t answer(const uint8_t *q, uint32_t n, uint8_t *out, uint32_t stat
         if (le32(d) || le32(d + 4)) {   // out of band: address + handle, then the size
             const uint64_t at = le32(d) | (uint64_t)le32(d + 4) << 32;
             const uint32_t bytes = le32(d + 12);
-            CHECK(at > g_dsp_base + AUDIO_DMA_PARAM && le32(d + 8) == HANDLE);
+            CHECK(at > g_dsp_base + AUDIO_DMA_MIC_NS_PARAM && le32(d + 8) == HANDLE);
             uint32_t pids[64], ats[64], sizes[64];
-            const uint32_t off = (uint32_t)(at - g_dsp_base - AUDIO_DMA_PARAM);
+            const uint32_t off = (uint32_t)(at - g_dsp_base - AUDIO_DMA_MIC_NS_PARAM);
             const unsigned nb = blocks(g_area + off, bytes, pids, ats, sizes);
             CHECK(nb == 1);
             mark_seen(le32(g_area + off + ats[0]), le32(g_area + off + ats[0] + 4), g_area + off + ats[0] + 16, sizes[0]);
@@ -421,9 +424,10 @@ static void testPlan(void)
     CHECK(make_plan() == 0);
     g_dsp_base = dsp_base();
     CHECK(g_p.step_count == g_p.chunks + 19 && g_p.chunks == 9 && g_p.oob_chunks == 2);   // the stock file's 54 entries: 7 in-band batches, 2 models out of band
-    CHECK(g_p.open_offset == 0 && g_p.open_bytes && g_p.staged <= AUDIO_DMA_PARAM_BYTES);
+    CHECK(g_p.open_offset == 0 && g_p.open_bytes && g_p.staged <= AUDIO_DMA_MIC_NS_PARAM_BYTES);
     CHECK(g_p.chunk[0].oob == 0 && g_p.chunk[g_p.chunks - 1].first < N(kStock));
-    CHECK(ar_mic_ns_address(&g_p, 0) == g_dsp_base + AUDIO_DMA_PARAM);
+    CHECK(ar_mic_ns_address(&g_p, 0) == g_dsp_base + AUDIO_DMA_MIC_NS_PARAM);   // mic-ns1's own area, never the speaker protection's
+    CHECK(g_dsp_base + AUDIO_DMA_MIC_NS_PARAM >= g_dsp_base + AUDIO_DMA_PARAM + AUDIO_DMA_PARAM_BYTES);   // disjoint from it
     char names[48][128];
     unsigned want;
     expected_up(names, &want);
@@ -456,6 +460,36 @@ static void testPlan(void)
     for (unsigned i = 0; i < undo_want; ++i) CHECK(!strcmp(g_lines[up_at + i], undo_lines[i]));
     CHECK(g_va_calls == 0);   // the VA route's local undone too
     printf("plan up/down: %u checks\n", checks);
+}
+
+// The duplex-hold prefixes of the device-pp plan, EXECUTED (a held plan's steps start at steps + skip: its sequence's step index
+// is into the shifted array while the chunk table indexes the full plan — regression for the chunk[-1] read of the held plans).
+static void testHeld(void)
+{
+    make_ns(kStock, N(kStock));
+    CHECK(make_plan() == 0);
+    g_dsp_base = dsp_base();
+    const unsigned masks[2] = {AR_HOLD_VOTES, AR_HOLD_VOTES | AR_HOLD_MCLK};
+    for (unsigned m = 0; m < N(masks); ++m) {
+        const unsigned mask = masks[m];
+        unsigned count;
+        const ArStep *steps = ar_mic_ns_steps_held(&g_p, mask, &count);
+        CHECK(steps && count == g_p.step_count - (mask == AR_HOLD_VOTES ? 2u : 3u));
+        ArSeq s;
+        reset_seen();
+        ar_seq_init(&s, steps, count, AR_PORT_APM, AR_PORT_PRM, 0x8000, &g_p);
+        struct Dsp d = {-1, -1, 0, 0};
+        drive(&s, &d);
+        CHECK(s.state == ArSeqUp && s.handle == HANDLE && s.undo_errors == 0);
+        // every file parameter arrived exactly once (in band or out of band), the MFC's format, both models out of band
+        CHECK(g_seen_sum == N(kStock) && g_mfc_cfg == 1 && g_oob_ok == 2 && g_area_checked == 1 && g_va_calls == 1);
+        // and the held plan stops clean again (the undo of a held plan indexes the full plan's steps in reverse)
+        ar_seq_stop(&s);
+        drive(&s, &d);
+        CHECK(s.state == ArSeqDown && s.undo_errors == 0 && g_va_calls == 0);
+    }
+    CHECK(!ar_mic_ns_steps_held(&g_p, 4, &(unsigned){0}));
+    printf("held plans: %u checks\n", checks);
 }
 
 // The steps [0, fail) done before the refusal at `fail`: the undone ones are those of them that have an undo, in reverse.
@@ -550,6 +584,7 @@ int main(void)
     testMfc();
     testDirect();
     testPlan();
+    testHeld();
     testFail(7);    // the device-pp GRAPH_OPEN refused
     unsigned start_ns = 0;
     for (unsigned i = 0; i < g_p.step_count && strcmp(g_p.steps[i].name, "start device-pp"); ++i)

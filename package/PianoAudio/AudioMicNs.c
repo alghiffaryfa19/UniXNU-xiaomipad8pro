@@ -198,7 +198,7 @@ uint64_t ar_mic_ns_address(const MicNsPlan *p, uint32_t offset)
 {
     uint64_t base;
     if (ar_dsp_address(p->dma_phys, p->mic.stream_id, &base)) return 0;
-    return base + AUDIO_DMA_PARAM + offset;
+    return base + AUDIO_DMA_MIC_NS_PARAM + offset;
 }
 
 /* the three PRM steps of ar_va_steps (AudioSequence.c), voted by this plan unless a duplex hold holds them */
@@ -214,7 +214,7 @@ static uint32_t slice_map(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
 {
     const MicNsPlan *p = planp(s);
     uint64_t address;
-    if (p->dma_phys % 4096u || p->dma_bytes < AUDIO_DMA_PARAM + AUDIO_DMA_PARAM_BYTES ||
+    if (p->dma_phys % 4096u || p->dma_bytes < AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES ||
         ar_dsp_address(p->dma_phys, p->mic.stream_id, &address)) return 0;
     return ar_map(o, c, s->port, t, address, p->dma_bytes);
 }
@@ -251,12 +251,18 @@ static uint32_t ns_mfc(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
 {
     return mic_ns_mfc_config(o, c, s->port, t, &planp(s)->mic.device);
 }
-/* a parameter chunk: in band (a batch of the file's entries) or out of band (the mapped parameter area) */
+/* a parameter chunk: in band (a batch of the file's entries) or out of band (the mapped parameter area). A duplex-hold plan runs
+ * this plan's steps from p->steps + skip on (ar_mic_ns_steps_held): the sequence's done counts that shifted array, while
+ * step_chunk indexes the full plan — translated through the running array's offset, bounds-checked before every index. */
 static uint32_t ns_chunk(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
 {
     const MicNsPlan *p = planp(s);
-    if (s->done >= p->step_count || !p->ns) return 0;
-    const SpkChunk *k = &p->chunk[p->step_chunk[s->done]];
+    if (!p->ns || s->steps < p->steps || s->steps >= p->steps + p->step_count) return 0;
+    const unsigned base = (unsigned)(s->steps - p->steps);
+    if (s->done >= p->step_count || base + s->done >= p->step_count) return 0;
+    const int8_t which = p->step_chunk[base + s->done];
+    if (which < 0 || (unsigned)which >= p->chunks || (unsigned)which >= MIC_NS_MAX_CHUNKS) return 0;
+    const SpkChunk *k = &p->chunk[which];
     if (k->oob) return spk_oob(o, c, s->port, t, AR_OP_SET_CFG, ar_mic_ns_address(p, k->offset), s->handle, k->bytes);
     return spk_set_entries(o, c, s->port, t, p->ns->e, p->ns->count, p->order, k->first, k->count);
 }
@@ -280,9 +286,9 @@ int ar_mic_ns_plan_init(MicNsPlan *p, uint8_t *area, uint32_t area_bytes, const 
 {
     uint64_t address;
     if (!p->ns || !p->ns->have) return fail(why, "the private file is not valid");
-    if (!area || area_bytes < AUDIO_DMA_PARAM_BYTES) return fail(why, "no parameter area");
+    if (!area || area_bytes < AUDIO_DMA_MIC_NS_PARAM_BYTES) return fail(why, "no parameter area");
     if (p->mic.buffer_phys % 4096u || p->dma_phys % 4096u ||
-        (uint64_t)p->dma_phys + AUDIO_DMA_PARAM > 0x100000000ull ||
+        (uint64_t)p->dma_phys + AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES > 0x100000000ull ||
         ar_dsp_address(p->dma_phys, p->mic.stream_id, &address)) return fail(why, "the slice is not DSP-addressable");
     mem_zero(p->chunk, sizeof p->chunk);
     p->chunks = p->oob_chunks = p->staged = 0;
