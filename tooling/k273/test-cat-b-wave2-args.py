@@ -11,8 +11,10 @@ boot argument into ONE boot). Checked here, on the generated profile only - no t
 - the M2 stack preserved: all nine stage-2 tokens exactly once with the exact value (state 3), the
   KEEP pins intact, and every governed name m2-sleep-args.py prunes stays off this line;
 - the Category A set: the six daily-cat-a-args.py flags exactly once with the promoted value;
-- the Wave 2 Category B set: all fifteen tokens exactly once with the exact value, INCLUDING the one
-  replace (piano-policy-lid-sleep-ac 0 -> 1, the reader PianoPolicy.cpp:133 takes 0/1);
+- the Wave 2 Category B set: all sixteen tokens exactly once with the exact value, INCLUDING the one
+  replace (piano-policy-lid-sleep-ac 0 -> 1, the reader PianoPolicy.cpp:133 takes 0/1) and the
+  0061 pairing (piano-cpuidle-pd=1 never without piano-cpuidle=1: piano_cpuidle_init returns before
+  the pd read when piano-cpuidle is absent, so pd alone tests nothing);
 - the readers: every token's exact reader needle (spelling and value range) is present in this
   checkout's package/* or patches/k27 - a typo or a drifted reader refuses here;
 - the conflicts: no duplicated name anywhere; piano-dpu-smmu only as =3 (no =2 pair with the
@@ -63,6 +65,7 @@ READERS = (
     ('piano-dpu-smmu', 'package/PianoDpu/PianoDpu.cpp', 'bootArg("piano-dpu-smmu", 2)'),
     ('piano-wifi-cal', 'package/PianoWifi/PianoWifi.cpp', 'bootArg("piano-wifi-cal", 0) == 1'),
     ('piano-thermal-sleep-mask', 'package/PianoThermal/PianoThermal.cpp', 'bootArg("piano-thermal-sleep-mask", 0)'),
+    ('piano-cpuidle', 'patches/k27/0061-*.patch', 'PE_parse_boot_argn("piano-cpuidle", &level, sizeof(level))'),
     ('piano-cpuidle-pd', 'patches/k27/0061-*.patch', 'PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd))'),
     ('native-ufs-suspend', 'package/NativeUfs/NativeUfs.cpp',
      'PE_parse_boot_argn ("native-ufs-suspend", &gPowerArg, sizeof (gPowerArg)) || gPowerArg != 1'),
@@ -146,6 +149,21 @@ class CatBWave2Args(unittest.TestCase):
                          'the 10-bit lane is machdep.piano_video_enc_10bit (a sysctl, default 0): never a line token')
         self.assertIn('piano-video-vt', self.names, 'the VT transport (piano-video-vt=1) must stay for the encoder')
         self.assertEqual(self.names.get('piano-video'), ['6'], 'the encoder readiness gate (piano-video=6) must stay')
+
+    def test_cpuidle_pd_pairing(self):
+        # Codex P1 2026-12-02: piano-cpuidle-pd=1 was on the line without piano-cpuidle. 0061's
+        # piano_cpuidle_init returns at `level == 0 && probe == 0` BEFORE the pd read, and the pd
+        # request applies at level 1: pd alone never initializes the idle loop, so nothing ran.
+        self.assertEqual(self.names.get('piano-cpuidle'), ['1'],
+                         'piano-cpuidle-pd=1 requires piano-cpuidle=1 on the line (the 0061 gate)')
+        self.assertEqual(self.names.get('piano-cpuidle-pd'), ['1'], 'the pd pin exactly once as =1')
+        patch = next((REPO / 'patches/k27').glob('0061-*.patch')).read_text()
+        gate = patch.find('if (level == 0 && probe == 0)')
+        pd_read = patch.find('PE_parse_boot_argn("piano-cpuidle-pd"')
+        level_read = patch.find('PE_parse_boot_argn("piano-cpuidle"')
+        self.assertGreater(pd_read, gate, 'the pd read must sit after the level-0 early return')
+        self.assertGreater(pd_read, level_read, 'the pd read must sit after the piano-cpuidle read')
+        self.assertIn('piano_cpuidle_pd = pd == 1', patch, 'the pd value range is ==1')
 
     def test_forbidden_absent(self):
         for name in w2.FORBIDDEN:

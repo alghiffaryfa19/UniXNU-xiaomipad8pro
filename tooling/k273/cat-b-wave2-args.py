@@ -42,7 +42,12 @@ The Wave 2 Category B set (every reader verified in this checkout; exact spellin
   piano-wifi-cal=1                  cold-boot WLAN calibration (PianoWifi.cpp:431, ==1)
   piano-thermal-sleep-mask=1        a system sleep also masks the thermal threshold interrupts
                                     (PianoThermal.cpp:198, 0/1)
-  piano-cpuidle-pd=1                ret as a PSCI power-down while suspended (patches/k27 0061, ==1)
+  piano-cpuidle=1                   the idle loop's ret through PSCI CPU_SUSPEND (patches/k27 0061, 1..3;
+                                    REQUIRED with -pd: 0061's piano_cpuidle_init reads piano-cpuidle-pd
+                                    only after its piano-cpuidle gate - without it the init returns
+                                    before the pd read and the pd token is dead)
+  piano-cpuidle-pd=1                ret as a PSCI power-down while suspended (patches/k27 0061, ==1;
+                                    applies at level 1, exactly what piano-cpuidle=1 gives)
   native-ufs-suspend=1              UFS joins the power tree, Hibern8 at the sleep (NativeUfs.cpp:4285,
                                     ==1; completes the M2 sleep stack with wcn-release/sleep-usb=0)
   piano-sensors-persist=1           the sensor pack's read-only snapshot across attach
@@ -99,7 +104,7 @@ CAT_B_WAVE2 = (
     'data-store-large-io=1',
     'piano-policy-powerkey-action=1', 'piano-policy-lid-sleep-ac=1',
     'piano-audio-duplex-hold=1', 'piano-dpu-smmu=3', 'piano-wifi-cal=1',
-    'piano-thermal-sleep-mask=1', 'piano-cpuidle-pd=1', 'native-ufs-suspend=1',
+    'piano-thermal-sleep-mask=1', 'piano-cpuidle=1', 'piano-cpuidle-pd=1', 'native-ufs-suspend=1',
     'piano-sensors-persist=1',
 )
 # The names this profile re-values on the M2 line (name -> (installed value, wave-2 value)); the
