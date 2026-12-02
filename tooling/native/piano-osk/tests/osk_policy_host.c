@@ -53,6 +53,8 @@ int main(void)
   assert(osk_hid_excluded("Piano USB Keyboard"));
   assert(osk_hid_excluded("Piano Keyboard Cover"));
   assert(osk_hid_excluded("Piano Buttons"));
+  assert(osk_hid_excluded("Piano Touch Screen"));
+  assert(osk_hid_excluded("Piano Touch Screen (native)"));
   assert(osk_hid_excluded("PianoTouch"));
   assert(osk_hid_excluded("Assistive Control"));
   assert(osk_hid_excluded("pianoTouch keyboard"));   // case-insensitive prefix

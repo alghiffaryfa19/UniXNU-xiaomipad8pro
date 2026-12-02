@@ -47,8 +47,8 @@ static inline enum osk_action osk_decide_ex(int physical, int prevPhysical, int 
 static inline int osk_hid_excluded(const char *name)
 {
   if (!name || !*name) return 0;
-  static const char *const kExcluded[] = {"Piano USB Keyboard", "Piano Keyboard Cover", "Piano Buttons", "PianoTouch",
-                                          "Assistive Control"};
+  static const char *const kExcluded[] = {"Piano USB Keyboard", "Piano Keyboard Cover", "Piano Buttons", "Piano Touch",
+                                          "PianoTouch", "Assistive Control"};
   for (unsigned i = 0; i < sizeof kExcluded / sizeof kExcluded[0]; ++i) {
     const char *n = name;
     const char *e = kExcluded[i];
