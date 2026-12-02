@@ -77,7 +77,8 @@ piano-wifi-en0|E|1|package/PianoWifi/PianoWifiEthernet.cpp:522|takeEn0 = level >
 piano-wifi-msix|E|1|package/PianoWifi/PianoWifi.cpp:233|gArgs\.msix = bootArg\("piano-wifi-msix", (1)\)|the MSI wake default-on (k11 #3); 0 is the polled ladder fallback
 piano-usb-hid|A|1|package/PianoDwc3/PianoDwc3.cpp:174|gArgs\.hid = bootArg\("piano-usb-hid", (1)\)
 piano-usb-net-txflow|A|1|package/PianoDwc3/PianoDwc3.cpp:177|gArgs\.netTxFlow = bootArg\("piano-usb-net-txflow", (1)\)
-piano-keyboard-gestures|A|1|package/PianoKeyboard/PianoKeyboard.cpp:196|gArgs\.gestures = bootArg\("piano-keyboard-gestures", (1)\)
+piano-keyboard-gestures|A|1|package/PianoKeyboard/PianoKeyboard.cpp:197|gArgs\.gestures = bootArg\("piano-keyboard-gestures", (1)\)
+piano-keyboard-mt|A|1|package/PianoKeyboard/PianoKeyboard.cpp:198|gArgs\.mt = bootArg\("piano-keyboard-mt", (1)\)|the cover's Apple-multitouch route (CoverMt, 2026-12-02, closing B2); 0 is the byte-identical plain wheel fallback
 piano-keyboard-blank|A|1|package/PianoKeyboard/PianoKeyboard.cpp:206|gArgs\.blank = bootArg\("piano-keyboard-blank", (1)\)
 piano-keyboard-hall-active-low|E|1|package/PianoKeyboard/PianoKeyboard.cpp:188|bootArg\("piano-keyboard-hall-active-low", (1)\)
 piano-policy-lid|A|1|package/PianoPolicy/PianoPolicy.cpp:135|gArgs\.lid = bootArg\("piano-policy-lid", (1)\)

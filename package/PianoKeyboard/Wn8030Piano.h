@@ -33,6 +33,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../PianoTouch/MtHid.h"   // the multitouch frame and feature-answer model (piano-keyboard-mt=1; the same relative
+                                   // cross-package include as PianoKeyboard.cpp's PianoTouchClient.h)
+
 namespace pianokeyboard {
 
 constexpr uint8_t kAddress = 0x4c, kRegBoot = 0x5c, kRegRuntime = 0x4c;
@@ -45,7 +48,8 @@ enum : uint8_t { kStateIdle = 0, kStateHeader = 1, kStateVerified = 3 };
 constexpr uint32_t kImageHeader = 0x7fc0, kImageCode = 0x8000, kImageMaxCode = 0x10000;
 constexpr unsigned kHeaderWire = 66, kDataWire = 513, kDataChunk = 503, kCommandWire = 67;   // the register byte included
 
-enum : uint8_t { kCmdTouchpad = 0x21, kCmdBacklight = 0x23, kCmdKeyboardPower = 0x25, kCmdIndicator = 0x2e };
+enum : uint8_t { kCmdQueryVersion = 0x01, kCmdTouchpad = 0x21, kCmdBacklight = 0x23, kCmdKeyboardPower = 0x25,
+                 kCmdIndicator = 0x2e, kCmdEdgeFilter = 0x52, kCmdQueryAttach = 0xa1 };
 enum : uint8_t { kLedCapsOn = 0xfd, kLedCapsOff = 0xfc, kLedMicOn = 0xf7, kLedMicOff = 0xf3 };
 
 enum : uint8_t { kIdMouse = 0x02, kIdKeyboard = 0x05, kIdConsumer = 0x06, kIdTouchpad = 0x19 };
@@ -122,17 +126,18 @@ inline unsigned dataCommand(uint8_t out[kDataWire], const uint8_t *image, uint32
   return n;
 }
 
-// A runtime message with its register byte, 67 bytes to write: {0x32, 0, channel, 0x31, 0x80, 0x38, cmd, length, payload, the byte
+// A runtime message with its register byte, 67 bytes to write: {0x32, 0, channel, source, 0x80, destination, cmd, length, payload, the byte
 // sum of bytes 2.. up to the payload's end}. Channel 0x4e carries the control commands, 0x4f the authentication messages. Returns
 // false for a payload over 57 bytes.
 constexpr uint8_t kChannelControl = 0x4e, kChannelAuth = 0x4f;
-inline bool message(uint8_t out[kCommandWire], uint8_t channel, uint8_t cmd, const uint8_t *payload, unsigned length)
+inline bool message(uint8_t out[kCommandWire], uint8_t channel, uint8_t cmd, const uint8_t *payload, unsigned length,
+                    uint8_t source = 0x31, uint8_t destination = 0x38)
 {
   if (length > kCommandWire - 10) return false;
   zero(out, kCommandWire);
   out[0] = kRegRuntime;
   uint8_t *f = out + 1;
-  f[0] = 0x32; f[2] = channel; f[3] = 0x31; f[4] = 0x80; f[5] = 0x38;
+  f[0] = 0x32; f[2] = channel; f[3] = source; f[4] = 0x80; f[5] = destination;
   f[6] = cmd; f[7] = uint8_t(length);
   for (unsigned i = 0; i < length; ++i) f[8 + i] = payload[i];
   f[8 + length] = sum8(f + 2, 6 + length);
@@ -158,20 +163,51 @@ inline void authS3t1(uint8_t out[kCommandWire])
   message(out, kChannelAuth, kAuthS3t1, payload, sizeof payload);
 }
 
-// The control commands sent when the cover attaches, in order: keyboard power (as every 12 s after), the Caps Lock LED as macOS
-// has it, the touchpad on (value; 2: not sent), the mic LED off, the backlight 0..100 (over 100: not sent). The v1.1.0 module's
-// attach and input-state work send the same set (touchpad, Caps, mic, backlight; keyboard power from its 12 s worker); keyboard
-// power first is what piano ran on 2026-11-11 (each acknowledged, kind 0xf0).
 struct Command {
   uint8_t cmd, value;
   const char *what;
+  uint8_t destination = 0x38;
+
+  void encode(uint8_t wire[kCommandWire]) const
+  {
+    switch (cmd) {
+    case kCmdQueryVersion:
+      message(wire, kChannelControl, cmd, &value, 1, 0x30, destination);
+      break;
+    case kCmdEdgeFilter: {
+      static constexpr uint8_t params[] = {0x20, 0x34, 0x62, 0xa0, 0x09, 0xbe};
+      message(wire, kChannelControl, cmd, params, sizeof params);
+      break;
+    }
+    case kAuthInit: authInit(wire); break;
+    default: command(wire, cmd, value); break;
+    }
+  }
 };
-inline unsigned attachCommands(bool caps, uint32_t touchpad, uint32_t backlight, Command out[5])
+
+// Keep the power-on and attach refresh first for 0x43, then use the additional steps from the stock Android attach capture
+// (android-ref-20261120, 01-dmesg.txt:11138-11161). Other states keep the usual LED, touchpad and backlight order.
+constexpr uint8_t kAndroidAttachState = 0x43;
+constexpr unsigned kMaxAttachCommands = 10;
+inline unsigned attachCommands(bool caps, uint32_t touchpad, uint32_t backlight, Command (&out)[kMaxAttachCommands],
+                               uint8_t attachState = 0)
 {
+  const bool android = attachState == kAndroidAttachState;
   unsigned n = 0;
   out[n++] = {kCmdKeyboardPower, 1, "keyboard power"};
+  if (android) {
+    out[n++] = {kCmdQueryAttach, 1, "refresh cover attach state (0x43)"};
+    out[n++] = {kCmdQueryVersion, 0, "MCU version query", 0x18};
+    if (touchpad != 2) out[n++] = {kCmdTouchpad, uint8_t(touchpad), "touchpad"};
+    out[n++] = {kCmdEdgeFilter, 0, "edge-filter parameters"};
+  }
   out[n++] = {kCmdIndicator, caps ? kLedCapsOn : kLedCapsOff, "caps lock LED"};
-  if (touchpad != 2) out[n++] = {kCmdTouchpad, uint8_t(touchpad), "touchpad"};
+  if (android) {
+    out[n++] = {kAuthInit, 0, "proactive MIAUTH init"};
+    out[n++] = {kCmdQueryVersion, 0, "keyboard identity query"};
+  } else if (touchpad != 2) {
+    out[n++] = {kCmdTouchpad, uint8_t(touchpad), "touchpad"};
+  }
   out[n++] = {kCmdIndicator, kLedMicOff, "mic LED"};
   if (backlight <= 100) out[n++] = {kCmdBacklight, uint8_t(backlight), "backlight"};
   return n;
@@ -254,11 +290,34 @@ inline const char *vendorName(Vendor v)
 // without the 0x38 0x80 route it is "other" (Linux ignores those). Ubuntu's WN8030 driver calls byte 9 bit 0 the MCU connected
 // bit; SW_TABLET_MODE is its inverse.
 inline bool connectedBit(uint8_t state) { return (state & 1u) != 0; }
+// Only a2 carries the attach verdict. 0x03 is still probing and the 0x28 hello
+// alone says nothing about whether this cover remains usable.
+enum class KeyboardLink : uint8_t { detached, ok, failed };
+inline KeyboardLink keyboardLink(uint8_t state)
+{
+  if (!connectedBit(state)) return KeyboardLink::detached;
+  if (state & 0x30) return KeyboardLink::ok;
+  return state & 0x40 ? KeyboardLink::failed : KeyboardLink::detached;
+}
+inline const char *linkName(KeyboardLink link)
+{
+  return link == KeyboardLink::ok ? "ok" : link == KeyboardLink::failed ? "failed" : "detached";
+}
 inline bool tabletMode(uint8_t state) { return !connectedBit(state); }
 // The Ubuntu DT describes the folio switch as GPIO_ACTIVE_LOW: the idle/open level is high.
 // Keep this conversion in the portable header so the host tests cover the polarity used by the
 // MMIO driver as well as the WN8030 report decoder.
 inline bool hallOpenFromRaw(uint32_t raw, bool activeLow) { return activeLow ? (raw & 1u) != 0 : (raw & 1u) == 0; }
+// The Android queries come back with the same 0x30 route and kind 0x01.
+inline const char *versionReply(const Report &r)
+{
+  if (r.id != 0x22 && r.id != 0x23 && r.id != 0x24 && r.id != 0x26) return nullptr;
+  if (r.length < 7 || r.bytes[1] != 0x30 || r.bytes[3] != 0x80 || r.bytes[4] != kCmdQueryVersion) return nullptr;
+  if (r.bytes[2] == 0x18) return "MCU version";
+  if (r.bytes[2] == 0x38) return "keyboard identity";
+  return nullptr;
+}
+
 inline Vendor vendorKind(const Report &r, int *attached)
 {
   *attached = -1;
@@ -386,6 +445,287 @@ class Keys {
   uint32_t rollovers_ = 0;
 };
 
+// ----------------------------------------------------------------------------------------------- the multitouch route
+// The cover trackpad's Apple-multitouch publication (piano-keyboard-mt=1, the default; =0 the byte-identical plain wheel
+// + Control+arrow fallback): what the counted contacts become on MtHid.h's trackpad device (PianoKeyboard.cpp publishes
+// it with an Apple identity at our location 0x504b4d00 'PKM' and the 94 x 42 mm surface answers, and PianoKeyboard.json's
+// codeless "PianoCoverMultitouch" personality lets AppleMultitouchDriver's plug-in take it), so momentum scrolling,
+// pinch, rotate, secondary click and three-finger swipes are native. The split mirrors the RAM-proven TouchMt.h:
+//   - only counted contacts (Wn8030Piano.h Pointer: palms, the resting thumb and a typing-ignored touch are out before
+//     this sees them, so the 250 ms disable-while-typing guard gates the MT frames too - the plugin does no
+//     disable-while-typing for an external trackpad);
+//   - two or more counted fingers claim the frame: every counted finger is tracked start -> touching, a missing one is
+//     lifted once and left out, and when fewer than two remain the gesture ends (the end sequence: everything tracked
+//     lifts, gone 10 ms later with the type undefined, empty 20 ms later - TouchMt's mtEnd); a finger still counted
+//     afterwards moves nothing until every finger is up (no cursor jump);
+//   - the frames carry the left-press bit in the header (a press with two fingers down is the plugin's secondary click),
+//     and a claimed touch's tap is a header pulse (the fingers touching with the button, then lifting with it clear)
+//     instead of the plain device's tap reports;
+//   - one finger plus taps and presses of a touch that was never claimed stay the plain pointer: no double cursor move.
+// The coordinate map (Part 2 of COVER-TRACKPAD-APPLE-MT-REA.md): the pad is X 0..3199 over 94 mm, Y 0..2135 over 42 mm;
+// the MT frame is fixed X -4067..4067, Y -2603..2603 with y UP (the pad's y points down), so per axis, centred, clamped:
+//   xUnit = (x - 1599) * 8134 / 3199  and  yUnit = (1067 - y) * 5206 / 2135;
+// the surface answers (9400 x 4200, 0.01 mm) are what the plugin converts the units back with.
+constexpr uint32_t kMtCoverLocationId = 0x504b4d00;                              // 'PKM' (the touchscreen's MT is 'PTM')
+constexpr uint32_t kMtCoverSurfaceWidth = 9400, kMtCoverSurfaceHeight = 4200;    // 0.01 mm
+constexpr unsigned kCoverMtFrames = 4;   // a claimed tap's pulse and lift, then gone and empty
+constexpr unsigned kMtFrameFingers = 2 * kFingers;   // a transition frame: kFingers lifts + kFingers starts
+                                                     // (MtHid.h's mtFrame takes up to 10 fingers a frame)
+
+struct CoverMtFrame {
+  pianotouch::MtFinger f[kMtFrameFingers] = {};
+  unsigned n = 0;
+  uint8_t button = 0;   // the header's left-press bit (mtFrame carries bit 0 only)
+  uint32_t dtMs = 0;    // after the frame that triggered it (the end sequence's later frames)
+};
+struct CoverMtOut {
+  bool claimed = false;   // the frame is the multitouch path's: the plain pointer engine emits nothing
+  CoverMtFrame frames[kCoverMtFrames];
+  unsigned frameCount = 0;
+};
+
+inline int32_t mtCoverX(int32_t x)
+{
+  const int64_t v = (int64_t(x) - int64_t(kTouchXMax) / 2) * (pianotouch::kMtMaxX - pianotouch::kMtMinX) / int64_t(kTouchXMax);
+  return v < pianotouch::kMtMinX ? pianotouch::kMtMinX : v > pianotouch::kMtMaxX ? pianotouch::kMtMaxX : int32_t(v);
+}
+inline int32_t mtCoverY(int32_t y)   // the pad's y points down, the MT surface's up
+{
+  const int64_t v = (int64_t(kTouchYMax) / 2 - int64_t(y)) * (pianotouch::kMtMaxY - pianotouch::kMtMinY) / int64_t(kTouchYMax);
+  return v < pianotouch::kMtMinY ? pianotouch::kMtMinY : v > pianotouch::kMtMaxY ? pianotouch::kMtMaxY : int32_t(v);
+}
+
+// One multitouch tracker (Pointer owns one, gated by PointerConfig::mt). Integer only, no allocation, no I/O:
+// tests/cover_mt_host.cpp runs it with the frame encoding on the host.
+class CoverMt {
+ public:
+  bool active() const { return mode_ != Mode::idle; }
+  unsigned gestures() const { return gestures_; }
+  unsigned frames() const { return framesSent_; }
+
+  // This frame's counted contacts (ids with their pad positions, desktop orientation), the left-press bit and the
+  // typing verdict: what to send into `o`. A touch the typing guard ignored claims nothing.
+  void update(const uint8_t *ids, const int32_t *xs, const int32_t *ys, unsigned fingers, bool press, bool ignored, CoverMtOut *o)
+  {
+    o->claimed = false;
+    o->frameCount = 0;
+    switch (mode_) {
+    case Mode::idle:
+      if (ignored || fingers < 2) return;
+      count_ = 0;
+      ++gestures_;
+      mode_ = Mode::multi;
+      refresh(ids, xs, ys, fingers);
+      emit(o, press);
+      o->claimed = true;
+      return;
+    case Mode::multi: {
+      pianotouch::MtFinger before[kFingers];
+      const unsigned beforeN = count_;
+      for (unsigned i = 0; i < count_; ++i) before[i] = tracked_[i];
+      refresh(ids, xs, ys, fingers);
+      if (count_ >= 2) {
+        emit(o, press);
+        o->claimed = true;
+        return;
+      }
+      // Fewer than two left: the gesture ends. The end covers what was tracked before this frame's refresh (TouchMt's
+      // mtEnd lifts the still-down finger too); it waits for the tap decision in finalize(), in this same touch().
+      pendingN_ = beforeN;
+      for (unsigned i = 0; i < beforeN; ++i) pending_[i] = before[i];
+      count_ = 0;
+      mode_ = Mode::pending;
+      o->claimed = true;
+      return;
+    }
+    case Mode::pending:   // finalize() resolves it within the same touch(); a stray one just stays held
+    case Mode::inert:
+      o->claimed = true;
+      if (mode_ == Mode::inert && !fingers) mode_ = Mode::idle;   // the hold ends when every finger is up
+      return;
+    }
+  }
+
+  // The pending end of a claimed gesture, once the tap decision is in: a tap is the header's pulse (the fingers touching
+  // with the button down, then lifting with it clear), gone 10 ms later, empty 20 ms later. A finger still counted keeps
+  // the hold (inert) until every finger is up. At most kCoverMtFrames frames (4: pulse, lift, gone, empty). Returns
+  // whether the tap's pulse went out: false when a finger had already ended the gesture before the last one lifted
+  // (the staggered lift, whose tap the plain device then sends), so the caller never double-sends a tap.
+  bool finalize(uint8_t tap, bool anyDown, CoverMtOut *o)
+  {
+    if (mode_ != Mode::pending) return false;
+    unsigned at = o->frameCount;   // update() put nothing there while pending
+    bool pulsed = false;
+    if (tap && at < kCoverMtFrames) {
+      CoverMtFrame &fr = o->frames[at++];
+      fr.button = 1;
+      for (unsigned i = 0; i < pendingN_; ++i) {
+        pianotouch::MtFinger f = pending_[i];
+        f.state = pianotouch::kMtStateTouching;
+        fr.f[fr.n++] = f;
+      }
+      ++framesSent_;
+      pulsed = true;
+    }
+    if (at < kCoverMtFrames) {
+      CoverMtFrame &fr = o->frames[at++];
+      for (unsigned i = 0; i < pendingN_; ++i) {
+        pianotouch::MtFinger f = pending_[i];
+        lifted(f);
+        fr.f[fr.n++] = f;
+      }
+      ++framesSent_;
+    }
+    if (at < kCoverMtFrames) {
+      CoverMtFrame &fr = o->frames[at++];
+      fr.dtMs = 10;
+      for (unsigned i = 0; i < pendingN_; ++i) {
+        pianotouch::MtFinger f = pending_[i];
+        lifted(f);
+        f.state = pianotouch::kMtStateGone;
+        f.type = pianotouch::kMtTypeUndefined;
+        fr.f[fr.n++] = f;
+      }
+      ++framesSent_;
+    }
+    if (at < kCoverMtFrames) o->frames[at++].dtMs = 20;   // empty: no fingers, the gesture is over
+    o->frameCount = at;
+    o->claimed = true;
+    mode_ = anyDown ? Mode::inert : Mode::idle;
+    pendingN_ = 0;
+    return pulsed;
+  }
+
+  // A detach or a blank: everything tracked lifts, gone, empty; nothing is claimed.
+  void release(CoverMtOut *o)
+  {
+    o->claimed = false;
+    o->frameCount = 0;
+    const pianotouch::MtFinger *set = mode_ == Mode::pending ? pending_ : tracked_;
+    const unsigned n = mode_ == Mode::pending ? pendingN_ : count_;
+    const bool had = mode_ == Mode::multi || mode_ == Mode::pending;
+    mode_ = Mode::idle;
+    count_ = pendingN_ = 0;
+    if (!had || !n) return;
+    unsigned at = 0;
+    {
+      CoverMtFrame &fr = o->frames[at++];
+      for (unsigned i = 0; i < n; ++i) {
+        pianotouch::MtFinger f = set[i];
+        lifted(f);
+        fr.f[fr.n++] = f;
+      }
+    }
+    {
+      CoverMtFrame &fr = o->frames[at++];
+      fr.dtMs = 10;
+      for (unsigned i = 0; i < n; ++i) {
+        pianotouch::MtFinger f = set[i];
+        lifted(f);
+        f.state = pianotouch::kMtStateGone;
+        f.type = pianotouch::kMtTypeUndefined;
+        fr.f[fr.n++] = f;
+      }
+    }
+    o->frames[at++].dtMs = 20;   // empty
+    o->frameCount = at;
+    framesSent_ += 3;
+  }
+
+ private:
+  enum class Mode : uint8_t { idle, multi, pending, inert };
+
+  static void lifted(pianotouch::MtFinger &f)
+  {
+    f.state = pianotouch::kMtStateLift;
+    f.major = f.minor = f.size = f.pressure = 0;
+  }
+  // This frame's counted contacts against the tracked ones: the missing ones kept (their last state, for emit's lift,
+  // which heads the frame), the rest touching at their new place, new ones started (the lowest finger number and the
+  // first finger type not in use, as TouchMt assigns).
+  void refresh(const uint8_t *ids, const int32_t *xs, const int32_t *ys, unsigned fingers)
+  {
+    bool missing[kFingers] = {};
+    liftedN_ = 0;
+    for (unsigned i = 0; i < count_; ++i) {
+      bool present = false;
+      for (unsigned j = 0; j < fingers; ++j) present = present || ids[j] == trackedIds_[i];
+      if (!present) lifted_[liftedN_++] = tracked_[i];
+      missing[i] = !present;
+    }
+    pianotouch::MtFinger next[kFingers];
+    uint8_t nextIds[kFingers] = {};
+    unsigned nn = 0;
+    for (unsigned j = 0; j < fingers && nn < kFingers; ++j) {
+      int at = -1;
+      for (unsigned i = 0; i < count_; ++i)
+        if (!missing[i] && trackedIds_[i] == ids[j]) { at = int(i); break; }
+      if (at >= 0) {
+        next[nn] = tracked_[at];
+        next[nn].state = pianotouch::kMtStateTouching;
+      } else {
+        next[nn] = newFinger(next, nn);
+      }
+      next[nn].x = mtCoverX(xs[j]);
+      next[nn].y = mtCoverY(ys[j]);
+      nextIds[nn] = ids[j];
+      ++nn;
+    }
+    count_ = nn;
+    for (unsigned i = 0; i < nn; ++i) {
+      trackedIds_[i] = nextIds[i];
+      tracked_[i] = next[i];
+    }
+  }
+  pianotouch::MtFinger newFinger(const pianotouch::MtFinger *sent, unsigned sentN) const
+  {
+    pianotouch::MtFinger f = {};
+    for (uint8_t s = 1; s <= 15; ++s) {
+      bool used = false;
+      for (unsigned i = 0; i < count_; ++i) used = used || tracked_[i].id == s;
+      for (unsigned i = 0; i < sentN; ++i) used = used || sent[i].id == s;
+      if (!used) { f.id = s; break; }
+    }
+    static const uint8_t kTypes[5] = {pianotouch::kMtTypeIndex, pianotouch::kMtTypeMiddle, pianotouch::kMtTypeRing,
+                                      pianotouch::kMtTypeLittle, pianotouch::kMtTypeThumb};
+    f.type = pianotouch::kMtTypeUndefined;
+    for (uint8_t t : kTypes) {
+      bool used = false;
+      for (unsigned i = 0; i < count_; ++i) used = used || tracked_[i].type == t;
+      for (unsigned i = 0; i < sentN; ++i) used = used || sent[i].type == t;
+      if (!used) { f.type = t; break; }
+    }
+    f.state = pianotouch::kMtStateStart;
+    f.major = pianotouch::kMtMajor;
+    f.minor = pianotouch::kMtMinor;
+    f.size = pianotouch::kMtSize;
+    f.pressure = pianotouch::kMtPressure;
+    return f;
+  }
+  // One frame: the tracked ones missing from this frame's list lifted first, then the tracked ones (start or touching).
+  // Every record fits: kFingers lifts + kFingers starts is what kMtFrameFingers reserves, so a replaced finger's
+  // start is never dropped off its first frame (it would surface as touching without a start).
+  void emit(CoverMtOut *o, bool press)
+  {
+    if (o->frameCount >= kCoverMtFrames) return;
+    CoverMtFrame &fr = o->frames[o->frameCount++];
+    fr.button = press ? 1 : 0;
+    for (unsigned i = 0; i < liftedN_ && fr.n < kMtFrameFingers; ++i) {
+      pianotouch::MtFinger f = lifted_[i];
+      lifted(f);
+      fr.f[fr.n++] = f;
+    }
+    for (unsigned i = 0; i < count_ && fr.n < kMtFrameFingers; ++i) fr.f[fr.n++] = tracked_[i];
+    ++framesSent_;
+  }
+
+  Mode mode_ = Mode::idle;
+  uint8_t trackedIds_[kFingers] = {};
+  pianotouch::MtFinger tracked_[kFingers] = {}, pending_[kFingers] = {}, lifted_[kFingers] = {};
+  unsigned count_ = 0, pendingN_ = 0, liftedN_ = 0;
+  unsigned gestures_ = 0, framesSent_ = 0;
+};
+
 // ------------------------------------------------------------------------------------------------------- the pointer for macOS
 // macOS's HID event driver makes no pointer events of a touchpad's finger collections (UniXNU-sheng KeyboardCover.cpp: only Apple's
 // own trackpads have a driver), so the touchpad becomes a relative mouse (HidDescriptors.h makeTouchpadDescriptor, 7 bytes, no
@@ -418,6 +758,13 @@ class Keys {
 //   - gestures (`gestures`): three fingers moving 9 mm, mostly along one axis, once per three-finger touch: up = Mission Control,
 //     down = App Exposé, left = the Space to the right, right = the Space to the left (a Mac trackpad's three-finger swipes; the
 //     kext sends Control + arrow through the keyboard device). Off: three fingers scroll; the swipe is still recognised for the log.
+//   - multitouch (`mt`, piano-keyboard-mt=1): two or more counted fingers are the multitouch device's (CoverMt below): momentum
+//     scrolling, pinch, rotate, secondary click and three-finger swipes from macOS's own stack. While a touch is claimed the plain
+//     engine is silent (no wheel, no Control+arrow; presses travel as the frame header's bit, a claimed tap as a header pulse), one
+//     finger plus unclaimed taps and presses keep this device, and a finger left over from a claimed gesture moves nothing until
+//     every finger is up (it would jump). A button the plain device holds when a claim starts is released on it once (the frames
+//     carry the press from there), and a claimed tap whose gesture an earlier lift already ended is the plain device's tap (never
+//     lost, never doubled). mt=0 is byte-identical legacy behavior.
 constexpr unsigned kPointerBytes = 7;
 constexpr int32_t kYNum = 2, kYDen = 3;
 constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb lies
@@ -426,6 +773,7 @@ struct PointerConfig {
   int32_t scrollCounts = 5;    // X counts of finger travel per wheel / AC Pan count
   bool tap = true;
   bool invertX = false, invertY = false, scrollInvert = false, axisLock = true, gestures = false;
+  bool mt = false;             // piano-keyboard-mt: two or more counted fingers are the multitouch device's (CoverMt below)
   bool restingThumb = true;    // a contact in the bottom fifth with another above it is not counted
   uint32_t typingMs = 250, pressSettleMs = 50;
   uint32_t tapMs = 220;        // a tap: at most this long ...
@@ -473,12 +821,21 @@ class Pointer {
  public:
   explicit Pointer(const PointerConfig &c = PointerConfig()) : cfg_(c) {}
   void configure(const PointerConfig &c) { cfg_ = c; }
+  // The multitouch route (piano-keyboard-mt): the detach/blank end sequence for whatever is still tracked, and its counters.
+  void mtRelease(CoverMtOut *o) { mt_.release(o); }
+  unsigned mtFrames() const { return mt_.frames(); }
+  unsigned mtGestures() const { return mt_.gestures(); }
   // A key went down (not a modifier alone): touches starting within typingMs are ignored.
   void keyTyped(uint64_t ms) { lastKeyMs_ = ms; typed_ = true; }
   // A touchpad report: up to two pointer reports (a tap: press, then release) into out; returns how many. A recognised
-  // three-finger swipe (gestures on) is left for takeSwipe().
-  unsigned touch(const uint8_t *tp, uint64_t ms, uint8_t out[2][kPointerBytes])
+  // three-finger swipe (gestures on) is left for takeSwipe(). With `mt` (and mt on in the config) the multitouch path's
+  // frames of this frame are put there: a claimed frame (two or more counted fingers, until the end sequence is done)
+  // emits nothing on the plain pointer device.
+  unsigned touch(const uint8_t *tp, uint64_t ms, uint8_t out[2][kPointerBytes], CoverMtOut *mt = nullptr)
   {
+    CoverMtOut mo;
+    const bool claimedBefore = mt_.active();   // the claim as the previous frame left it (a finishing touch's verdict)
+    bool claimedTap = false;                   // the tap of a claimed touch: the MT header pulses it, the plain device is silent
     const uint8_t count = tp[26];
     if (!count && continuation_) {
       continuation_ = false;
@@ -493,9 +850,16 @@ class Pointer {
     uint8_t ids[kFingers] = {};
     int32_t xs[kFingers] = {}, ys[kFingers] = {};
     bool palmFollowed = false;
+    unsigned lifted = 0;
     for (unsigned f = 0; f < slots; ++f) {
       const uint8_t *p = tp + 2 + 8 * f;
-      if ((p[0] & 1) == 0) continue;   // lifted
+      if ((p[0] & 1) == 0) {
+        // With no count, an empty slot is padding, even when its ID matches.
+        if (count || (p[0] & 4))
+          for (unsigned i = 0; i < fingers_; ++i)
+            if (contacts_[i] == p[1]) lifted |= 1u << i;
+        continue;
+      }
       if ((p[0] & 4) == 0) {   // a palm: if it was a finger, its disappearance cannot finish a tap
         for (unsigned i = 0; i < fingers_; ++i) palmFollowed = palmFollowed || contacts_[i] == p[1];
         continue;
@@ -506,42 +870,67 @@ class Pointer {
       ++seen;
     }
     // A resting thumb: in the bottom fifth while another contact is above it; left out of everything below.
-    bool keep[kFingers] = {true, true, true};
     bool above = false;
     for (unsigned f = 0; f < seen; ++f) above = above || ys[f] < kRestY;
-    bool rested = false;
-    if (cfg_.restingThumb && above)
-      for (unsigned f = 0; f < seen; ++f)
-        if (ys[f] >= kRestY) { keep[f] = false; rested = true; }
-    unsigned fingers = 0;
-    int32_t x = 0, y = 0, fx[2] = {}, fy[2] = {};
+    uint8_t resting[kFingers];
+    unsigned fingers = 0, restCount = 0, continued = 0;
+    bool restoredThumb = false;
+    int32_t x = 0, y = 0, fx[2] = {}, fy[2] = {}, mtx[kFingers] = {}, mty[kFingers] = {};
     for (unsigned f = 0; f < seen; ++f) {
-      if (!keep[f]) continue;
-      ids[fingers] = ids[f];
+      const uint8_t id = ids[f];
+      if (cfg_.restingThumb && above && ys[f] >= kRestY) {
+        resting[restCount++] = id;
+        continue;
+      }
+      ids[fingers] = id;
+      bool known = false;
+      for (unsigned i = 0; i < fingers_; ++i) known = known || contacts_[i] == id;
+      continued += known;
+      for (unsigned i = 0; i < restCount_; ++i) restoredThumb = restoredThumb || restingIds_[i] == id;
       if (fingers < 2) { fx[fingers] = xs[f]; fy[fingers] = ys[f]; }
+      if (fingers < kFingers) { mtx[fingers] = xs[f]; mty[fingers] = ys[f]; }   // the MT path's copy (CoverMt::update)
       x += xs[f];
       y += ys[f];
       ++fingers;
     }
     if (fingers) { x /= int32_t(fingers); y /= int32_t(fingers); }
-    // A touch begins: a fresh gesture; one that starts right after typing is ignored to its end.
-    if (fingers && !fingers_ && !touching_) {
+    const bool replaced = continued < fingers && continued < fingers_;
+    uint8_t tapButton = 0;
+    // A new set starts its own gesture. An explicit lift can also finish the outgoing tap.
+    if (fingers && !continued) {
+      if (touching_ && !palmFollowed && lifted == (1u << fingers_) - 1) {
+        tapButton = finishTouch(ms, tp[1] & 3);
+        if (tapButton && claimedBefore) claimedTap = true;   // the outgoing touch was claimed: the MT header pulses its tap
+      }
       touching_ = true;
       downMs_ = ms;
       travel_ = 0;
       most_ = 0;
-      pressed_ = false;
-      palm_ = false;
+      pressed_ = pressing_ || second_;
+      tapDisqualified_ = restoredThumb;
+      swipeDone_ = false;
       ignored_ = cfg_.typingMs && typed_ && ms - lastKeyMs_ < cfg_.typingMs;
+      claimedTouch_ = false;
       g_ = Gesture();
       g_.x0 = x;
       g_.y0 = y;
+      g_.pressButton = pressing_ ? pressButton_ : 0;
       g_.typing = ignored_;
+    } else if (palmFollowed || replaced) {
+      tapDisqualified_ = true;
     }
-    if (palmFollowed) palm_ = true;
+    // The multitouch route (piano-keyboard-mt=1) at the counted-contact stage: palms, the resting thumb and a
+    // typing-ignored touch never reach it, so the 250 ms guard gates the MT frames too. A claim (two or more counted
+    // fingers, through the end sequence) silences the plain engine below: the wheel, the Control+arrow swipes and the
+    // buttons included - the frames carry the left-press bit, and the plugin scrolls, swipes and secondary-clicks.
+    if (cfg_.mt) {
+      mt_.update(ids, mtx, mty, fingers, (tp[1] & 1) != 0, ignored_, &mo);
+      frameClaim_ = mo.claimed;
+      if (frameClaim_) claimedTouch_ = true;
+    }
     if (fingers) { g_.x1 = x; g_.y1 = y; }
     if (fingers > most_) most_ = uint8_t(fingers);
-    if (rested && touching_) g_.rested = true;
+    if (restCount && touching_) g_.rested = true;
     if (tp[1] & 3) pressed_ = true;
     // The press (button 1): which button it is is decided when it starts; motion settles after each change. Two fingers far
     // apart (millimetres: 34 X counts, 51 Y counts each) are one finger pressing and one resting.
@@ -559,23 +948,25 @@ class Pointer {
     uint8_t buttons = press ? pressButton_ : 0;
     if (tp[1] & 2) buttons |= 2;
     const bool threeSwipe = fingers >= 3;
-    // A finger that came, went or changed places starts from where it is: no jump.
-    if (fingers != fingers_) {
+    // Rebase when membership changes. Slot reordering alone preserves motion.
+    if (fingers != fingers_ || replaced) {
       moveX_ = moveY_ = scrollX_ = scrollY_ = 0;
       lockX_ = lockY_ = 0;
       lock_ = 0;
       swipeX0_ = x;
       swipeY0_ = y;
-    } else if (fingers && (fingers > 1 || ids[0] == contacts_[0])) {
+    } else if (fingers) {
       const int32_t dx = x - x_, dy = y - y_;
       travel_ += uint32_t((dx < 0 ? -dx : dx) + ((dy < 0 ? -dy : dy) * kYNum + kYDen / 2) / kYDen);
       if (!ignored_ && ms >= settleUntil_) {
         if (threeSwipe) swipe(x, y);   // recognised either way; with gestures on three fingers do nothing else
         if (threeSwipe && cfg_.gestures) {
         } else if (fingers == 1) {
-          moveX_ += dx;
-          moveY_ += kYNum * dy;
-        } else {
+          if (!frameClaim_) {   // claimed: a remaining finger after a gesture moves nothing until every finger is up
+            moveX_ += dx;
+            moveY_ += kYNum * dy;
+          }
+        } else if (!frameClaim_) {   // claimed: the plugin scrolls, the plain wheel is off
           const int32_t sign = cfg_.scrollInvert ? -1 : 1;
           scrollX_ += sign * dx;
           scrollY_ -= sign * kYNum * dy;
@@ -583,27 +974,14 @@ class Pointer {
         }
       }
     }
-    bool tapped = !fingers && touching_ && cfg_.tap && !pressed_ && !ignored_ && !palm_ && ms - downMs_ <= cfg_.tapMs &&
-                  travel_ <= cfg_.tapTravel;
-    if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(ms - downMs_))) {
-      tapped = false;
-      g_.vetoed = true;
-      ++vetoes_;
-    }
-    const uint8_t tapButton = most_ >= 3 ? 4 : most_ == 2 ? 2 : 1;
     if (!fingers && touching_) {
-      touching_ = false;
-      swipeDone_ = false;
-      g_.ms = uint32_t(ms - downMs_);
-      g_.travel = travel_;
-      g_.most = most_;
-      g_.pressed = pressed_;
-      g_.tap = tapped && !buttons ? tapButton : 0;
-      ++gestures_;
-      gestureDone_ = true;
+      tapButton = finishTouch(ms, buttons != 0);
+      if (tapButton && claimedTouch_) claimedTap = true;   // a claimed touch's tap: the MT header pulses it
     }
     fingers_ = uint8_t(fingers);
     for (unsigned f = 0; f < fingers; ++f) contacts_[f] = ids[f];
+    restCount_ = uint8_t(restCount);
+    for (unsigned f = 0; f < restCount; ++f) restingIds_[f] = resting[f];
     x_ = x;
     y_ = y;
     // Until the scroll axis is decided nothing scrolls; then only the locked axis (a free one: both).
@@ -614,18 +992,33 @@ class Pointer {
     const bool scrolling = !cfg_.axisLock || lock_;
     const int32_t sy = scrolling ? take(&scrollY_, kYDen * cfg_.scrollCounts, 127) : 0;
     const int32_t sx = scrolling ? take(&scrollX_, cfg_.scrollCounts, 127) : 0;
-    if (mx || my || sy || sx || buttons != buttons_) {
-      buttons_ = buttons;
+    // The claim silences the plain engine - its buttons included. A button the plain device holds when the claim
+    // starts would strand (the report that releases it is suppressed while buttons_ still advances): hand it over,
+    // one plain release (buttons 0, no motion), and the plain device holds nothing for the whole claim.
+    const bool claimRelease = frameClaim_ && buttons_ != 0;
+    const bool emit = !frameClaim_ && (mx || my || sy || sx || buttons != buttons_);
+    buttons_ = frameClaim_ ? 0 : buttons;   // claimed: the plain mouse holds nothing, the frames carry the press
+    if (emit) {
       put(out[n++], buttons, mx, my, sy, sx);
       if (mx || my) ++g_.moves;
       if (sx || sy) ++g_.scrolls;
+    } else if (claimRelease) {
+      put(out[n++], 0, 0, 0, 0, 0);   // the plain mouse lets go as the multitouch frames take the press
     }
-    if (tapped && !buttons) {
-      n = 0;   // nothing moves at a lift: the tap's two reports are all
-      put(out[n++], tapButton, 0, 0, 0, 0);
-      put(out[n++], 0, 0, 0, 0, 0);
+    // A claimed gesture that this frame ended: its pending end sequence (the tap's header pulse first, then the lift,
+    // gone 10 ms later, empty 20 ms later), with the remaining-finger hold kept when a finger is still counted. The
+    // return says whether that pulse carried the tap - a finger lifting earlier already ended the gesture, and then
+    // this tap (still within it) is the plain device's, not a lost one.
+    const bool mtTapPulsed = mt_.finalize(tapButton, fingers != 0, &mo);
+    if (tapButton) {
       ++taps_;
+      if (!claimedTap || !mtTapPulsed) {
+        n = 0;   // at a lift or replacement, the tap's two reports are all
+        put(out[n++], tapButton, 0, 0, 0, 0);
+        put(out[n++], 0, 0, 0, 0, 0);
+      }
     }
+    if (mt) *mt = mo;
     return n;
   }
   // The touch that just ended (once per touch), for the log.
@@ -633,7 +1026,7 @@ class Pointer {
   {
     if (!gestureDone_) return false;
     gestureDone_ = false;
-    *g = g_;
+    *g = finished_;
     return true;
   }
   // A three-finger swipe to send (gestures on), once.
@@ -650,7 +1043,7 @@ class Pointer {
     put(out, m[1] & 7, int16_t(le16(m + 2)), int16_t(le16(m + 4)), wheel > 127 ? 127 : wheel < -127 ? -127 : wheel, 0);
   }
   static void release(uint8_t out[kPointerBytes]) { put(out, 0, 0, 0, 0, 0); }
-  // A detach: nothing held, nothing pending; the counters stay.
+  // A detach: nothing held, nothing pending; the counters stay (the MT tracker's restart, the kext counts its own).
   void reset()
   {
     const uint32_t taps = taps_, gestures = gestures_, continuations = continuations_, swipes = swipes_, vetoes = vetoes_;
@@ -670,6 +1063,29 @@ class Pointer {
   uint32_t swipes() const { return swipes_; }
 
  private:
+  uint8_t finishTouch(uint64_t ms, bool buttonsDown)
+  {
+    const uint64_t duration = ms - downMs_;
+    bool tapped = cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ &&
+                  duration <= cfg_.tapMs && travel_ <= cfg_.tapTravel;
+    if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(duration))) {
+      tapped = false;
+      g_.vetoed = true;
+      ++vetoes_;
+    }
+    touching_ = false;
+    swipeDone_ = false;
+    g_.ms = uint32_t(duration);
+    g_.travel = travel_;
+    g_.most = most_;
+    g_.pressed = pressed_;
+    g_.tap = tapped ? (most_ >= 3 ? 4 : most_ == 2 ? 2 : 1) : 0;
+    finished_ = g_;
+    ++gestures_;
+    gestureDone_ = true;
+    return g_.tap;
+  }
+
   // Three fingers: 300 X counts (~9 mm) from where three were first down, along an axis at least twice the other.
   void swipe(int32_t x, int32_t y)
   {
@@ -683,7 +1099,7 @@ class Pointer {
     swipeDone_ = true;
     g_.swipe = s;
     ++swipes_;
-    if (cfg_.gestures) pendingSwipe_ = s;
+    if (cfg_.gestures && !frameClaim_) pendingSwipe_ = s;   // claimed: the plugin's three-finger swipe is the native one
   }
   // The scroll axis: decided after 40 X counts (~1.2 mm) of travel; 1 vertical, 2 horizontal, 3 free.
   void lock(int32_t dx, int32_t dy)
@@ -711,16 +1127,18 @@ class Pointer {
     o[6] = uint8_t(int8_t(pan));
   }
   PointerConfig cfg_;
-  uint8_t contacts_[kFingers] = {};
+  CoverMt mt_;
+  uint8_t contacts_[kFingers] = {}, restingIds_[kFingers] = {}, restCount_ = 0;
   uint8_t fingers_ = 0, buttons_ = 0, most_ = 0, pressButton_ = 1, lock_ = 0;
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;
-  bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, palm_ = false;
+  bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;
+  bool frameClaim_ = false, claimedTouch_ = false;   // this frame's MT claim; the touch has been claimed at all
   int32_t x_ = 0, y_ = 0, moveX_ = 0, moveY_ = 0, scrollX_ = 0, scrollY_ = 0, swipeX0_ = 0, swipeY0_ = 0;
   uint32_t travel_ = 0, lockX_ = 0, lockY_ = 0;
   uint64_t downMs_ = 0, lastKeyMs_ = 0, settleUntil_ = 0;
   uint32_t taps_ = 0, gestures_ = 0, continuations_ = 0, swipes_ = 0, vetoes_ = 0;
   Swipe pendingSwipe_ = Swipe::none;
-  Gesture g_ = {};
+  Gesture g_ = {}, finished_ = {};
 };
 
 // ------------------------------------------------------------------------------------------------- the cover's backlight

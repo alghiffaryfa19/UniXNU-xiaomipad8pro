@@ -47,6 +47,7 @@ class CoverFixture {
     gate_.configure(lidDrop);
     power_.configure(blank);
     filter_.fnRow = fnRow;
+    mt_ = config.mt;
   }
 
   bool i2cRead(Bytes bytes, uint64_t ms)
@@ -131,6 +132,7 @@ class CoverFixture {
   std::vector<KeyReport> keys;
   std::vector<ConsumerReport> consumer;
   std::vector<PointerReport> pointer;
+  std::vector<CoverMtOut> mt;
   std::vector<Gesture> gestures;
   std::vector<int> brightnessSteps;
   std::vector<CommandWire> commands;
@@ -156,6 +158,11 @@ class CoverFixture {
     consumer.push_back(kConsumerUp);
     auto &report = pointer.emplace_back();
     Pointer::release(report.data());
+    if (mt_) {   // the multitouch device's end sequence for whatever stays tracked (PianoKeyboard::releaseAll)
+      CoverMtOut mo;
+      pointer_.mtRelease(&mo);
+      mt.push_back(mo);
+    }
     pointer_.reset();
     filter_.reset();
     lastKeys_ = kKeysUp;
@@ -200,8 +207,10 @@ class CoverFixture {
       putLe16(contact + 6, std::min<unsigned>(le16(contact + 6), kTouchYMax));
     }
     uint8_t out[2][kPointerBytes];
-    const unsigned n = pointer_.touch(report.data(), ms, out);
+    CoverMtOut mo;
+    const unsigned n = pointer_.touch(report.data(), ms, out, mt_ ? &mo : nullptr);
     CHECK(n <= std::size(out));
+    if (mt_) mt.push_back(mo);
     for (unsigned i = 0; i < n; ++i) std::copy_n(out[i], kPointerBytes, pointer.emplace_back().begin());
     const Swipe swipe = pointer_.takeSwipe();
     if (swipe != Swipe::none) {
@@ -252,6 +261,7 @@ class CoverFixture {
   HallDebounce hallDebounce_;
   Pointer pointer_;
   Keys filter_;
+  bool mt_ = false;
   pianobacklight::KeyWatch brightness_;
   KeyReport lastKeys_ = kKeysUp;
   bool attached_ = false, caps_ = false;
