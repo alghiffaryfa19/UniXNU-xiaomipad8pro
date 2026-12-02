@@ -44,7 +44,10 @@
 
 enum { kKextWaitMs = 300000 };
 static const char *const kActivatePath = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings";
-static const char *const kUACPath = "/System/Library/PrivateFrameworks/UniversalAccessCore.framework/UniversalAccessCore";
+static const char *const kUACPath =
+    "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Frameworks/UniversalAccessCore.framework/UniversalAccessCore";
+static const char *const kUACFallbackPath =
+    "/System/Library/PrivateFrameworks/UniversalAccessCore.framework/UniversalAccessCore";
 static NSString *const kUAKey = @"virtualKeyboardOnOff";
 static NSString *const kUADomain = @"com.apple.universalaccess";
 static NSString *const kOwnKey = @"oskAutoToggle";
@@ -123,14 +126,18 @@ static void activateSettings(void)
 // default alone does not reach the panel (Gate A), this does — once the login-window feature is provisioned. The symbol
 // may be absent on some builds: every lookup is NULL-checked and the failure only logs, never crashes.
 static void *gUAC;
+static void *openUAC(void)
+{
+  if (!gUAC) gUAC = dlopen(kUACPath, RTLD_LAZY);
+  if (!gUAC) gUAC = dlopen(kUACFallbackPath, RTLD_LAZY);
+  return gUAC;
+}
+
 static int uaSetVirtualKeyboardEnabled(int on)
 {
-  if (!gUAC) {
-    gUAC = dlopen(kUACPath, RTLD_LAZY);
-    if (!gUAC) {
-      os_log_error(gLog, "UniversalAccessCore dlopen failed: %{public}s", dlerror() ?: "unknown");
-      return -1;
-    }
+  if (!openUAC()) {
+    os_log_error(gLog, "UniversalAccessCore dlopen failed: %{public}s", dlerror() ?: "unknown");
+    return -1;
   }
   typedef void (*UAVkSetEnabled)(BOOL);
   UAVkSetEnabled fn = (UAVkSetEnabled)dlsym(gUAC, "UAVirtualKeyboardSetEnabled");
@@ -154,12 +161,9 @@ static int uaSetVirtualKeyboardEnabled(int on)
 // on -1 is a read-only status: the current list comes back through *featuresOut.
 static int loginwindowFeaturesSet(int on, NSArray **featuresOut)
 {
-  if (!gUAC) {
-    gUAC = dlopen(kUACPath, RTLD_LAZY);
-    if (!gUAC) {
-      os_log_error(gLog, "UniversalAccessCore dlopen failed: %{public}s", dlerror() ?: "unknown");
-      return 1;
-    }
+  if (!openUAC()) {
+    os_log_error(gLog, "UniversalAccessCore dlopen failed: %{public}s", dlerror() ?: "unknown");
+    return 1;
   }
   Class cls = NSClassFromString(@"UANVRAM");
   if (!cls || ![cls instancesRespondToSelector:@selector(enabledLoginWindowFeatures)] ||
@@ -295,7 +299,7 @@ static void updateButton(void)
     if (screen) {
       const NSRect sf = screen.frame;
       const NSRect f = gButton.frame;
-      [gButton setFrameTopLeftPoint:NSMakePoint(sf.origin.x + sf.size.width - f.size.width - 28, sf.origin.y + 28)];
+      [gButton setFrameOrigin:NSMakePoint(sf.origin.x + sf.size.width - f.size.width - 28, sf.origin.y + 28)];
     }
     [gButton orderFrontRegardless];   // above the login shield regardless of what is frontmost
     os_log(gLog, "floating button shown (physical %{public}s, pinned %{public}s)", gPrevPhysical ? "yes" : "no", gPinned ? "yes" : "no");
@@ -336,8 +340,18 @@ static void applyOsk(int on)
   setUAPref(on);
   activateSettings();
   if (gLoginwindow < 0) resolveSession();
-  if (gLoginwindow && uaSetVirtualKeyboardEnabled(on) != 0)
-    os_log_error(gLog, "login-window apply degraded to the pref path (the feature must still be provisioned: see --loginwindow)");
+  // On macOS 27.3, activateSettings -u alone does not spawn/terminate Assistive Control in Aqua either:
+  // call UAVirtualKeyboardSetEnabled in BOTH sessions, falling back to launchctl kickstart/kill if absent.
+  if (uaSetVirtualKeyboardEnabled(on) != 0) {
+    if (gLoginwindow) {
+      os_log_error(gLog, "login-window apply degraded to the pref path (the feature must still be provisioned: see --loginwindow)");
+    } else {
+      char cmd[160];
+      if (on) snprintf(cmd, sizeof cmd, "/bin/launchctl kickstart gui/%u/com.apple.AssistiveControl >/dev/null 2>&1", (unsigned)getuid());
+      else snprintf(cmd, sizeof cmd, "/bin/launchctl kill SIGTERM gui/%u/com.apple.AssistiveControl >/dev/null 2>&1", (unsigned)getuid());
+      (void)system(cmd);
+    }
+  }
 }
 
 static void evaluate(void)
@@ -641,7 +655,7 @@ static int check(void)
          s != IO_OBJECT_NULL ? "present" : "missing", pogo < 0 ? "unknown" : pogo ? "yes" : "no",
          external < 0 ? "unknown" : external == 0 ? "none" : "present", physical < 0 ? "unknown" : physical ? "yes" : "no",
          gLoginwindow ? "loginwindow" : "aqua", enabled ? "no" : "yes", button ? "on" : "off", pref < 0 ? "unset" : pref ? "on" : "off",
-         access(kActivatePath, X_OK) == 0 ? "present" : "missing", access(kUACPath, R_OK) == 0 ? "present" : "missing",
+         access(kActivatePath, X_OK) == 0 ? "present" : "missing", openUAC() != NULL ? "present" : "missing",
          osk_action_name(osk_decide_ex(physical, -1, enabled, 0)));
   if (s != IO_OBJECT_NULL) IOObjectRelease(s);
   return physical >= 0 ? 0 : 69;
