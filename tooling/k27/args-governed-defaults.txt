@@ -56,8 +56,9 @@ piano-camera-pattern|A|0|package/PianoCamera/PianoCamera.cpp:240|gArgs\.pattern 
 piano-camera-pix|A|1|package/PianoCamera/PianoCamera.cpp:250|gArgs\.pix = bootArg\("piano-camera-pix", (1)\)
 piano-camera-af|A|1|package/PianoCamera/PianoCamera.cpp:254|gArgs\.af = bootArg\("piano-camera-af", (1)\)
 piano-camera-faststart|A|1|package/PianoCamera/PianoCamera.cpp:263|uint32_t v = (1);
-piano-touch-pinch|A|1|package/PianoTouch/PianoTouch.cpp:222|gArgs\.pinch = clampArg\(bootArg\("piano-touch-pinch", (1)\), 0, 2\)
-piano-touch-native|A|1|package/PianoTouch/PianoTouch.cpp:242|gArgs\.native = clampArg\(bootArg\("piano-touch-native", (1)\), 0, 2\)
+piano-touch-pinch|A|1|package/PianoTouch/PianoTouch.cpp:223|gArgs\.pinch = clampArg\(bootArg\("piano-touch-pinch", (1)\), 0, 2\)
+piano-touch-native|A|1|package/PianoTouch/PianoTouch.cpp:244|gArgs\.native = clampArg\(bootArg\("piano-touch-native", (1)\), 0, 2\)
+piano-touch-mt|A|1|package/PianoTouch/PianoTouch.cpp:237|gArgs\.mt = bootArg\("piano-touch-mt", (1)\)|the multitouch trackpad default-on (owner 2026-12-02; the takeover takes >=2 fingers ahead of the native screen); piano-touch-mt=0 is the explicit rollback
 piano-backlight-android|A|1|package/PianoBacklight/PianoBacklight.cpp:124|gArgs\.android = gArgs\.native && bootArg\("piano-backlight-android", (1)\)
 piano-wifi-iova|A|1|package/PianoWifi/PianoWifi.cpp:198|gArgs\.iova = bootArg\("piano-wifi-iova", (1)\)
 piano-wifi-defer|A|3|package/PianoWifi/PianoWifi.cpp:236|gArgs\.defer = bootArg\("piano-wifi-defer", (3)\)

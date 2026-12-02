@@ -10,10 +10,14 @@
 //     empty), the pointer engine abandoned without a click; 1:1 millimetres (a 100 px spread = 7.4 mm = the same on the surface);
 //     the right edge; a finger joining and one leaving; palms (a palm at the start, a finger turning palm mid-gesture); the two-finger
 //     tap's right click; one finger untouched by the path (tap and drag as before); disabled = no claim; the rotation's axes;
+//   - the default-on routing (2026-12-02) with the native touch screen published too: a lone finger stays a touch of the screen,
+//     two counted fingers are the trackpad's takeover and the screen's touches are cancelled, the screen gets nothing while the
+//     gesture runs and takes a lone finger again after it; piano-touch-mt=0: no claim ever, both fingers the screen's;
 //   - TouchInject.h: scripts parsed (errors at the right character), interpolation, palm areas, the bounding box.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. touch_mt_host.cpp -o /tmp/touch_mt_host && /tmp/touch_mt_host
 #include "TouchMt.h"
 #include "TouchInject.h"
+#include "TouchNative.h"
 #include "TouchTrack.h"
 #include "TouchPower.h"
 #include "../PianoAuto/TouchRotation.h"
@@ -514,6 +518,102 @@ static void testRotation90()
   rig.lift();
 }
 
+// The default-on routing (owner 2026-12-02): PianoTouch::gestures with both HID devices published — the native touch screen (§18,
+// piano-touch-native=1 the default) and the multitouch trackpad (§17, piano-touch-mt=1 the default). A lone finger stays a touch of
+// the screen; two counted fingers are the trackpad's takeover, the screen's touches cancelled; while the gesture runs the screen gets
+// nothing; after every finger lifts the screen takes a lone finger again. piano-touch-mt=0: no claim ever, both fingers the screen's.
+static void testNativeHandoff()
+{
+  Tracker tr;
+  Gesture g;
+  MtRouter r;
+  NativeRouter nat;
+  GestureContact c[kMaxTracks];
+  uint64_t now = 1000;
+  unsigned claimed = 0, nativeReports = 0;
+  auto route = [&](bool nativeOn, bool mtDevice) {   // PianoTouch::gestures, the frame thread's routing
+    unsigned k = 0;
+    for (const Track &t : tr.t) {
+      if (t.state != TrackState::active) continue;
+      c[k++] = GestureContact{t.id, t.palm, t.x, t.y, t.frames};
+    }
+    if (mtDevice) {
+      MtOut mo;
+      mtUpdate(r, g, c, k, kPanelW, kPanelH, now, mo);
+      if (mo.abandon) gestureAbandon(g);
+      if (mo.claimed) {
+        ++claimed;
+        NativeOut no;   // the takeover: the screen's touches cancelled (its two reports), then nothing native
+        nativeCancel(nat, no);
+        nativeReports += no.count;
+        return;
+      }
+    }
+    if (nativeOn) {
+      NativeContact nc[kMaxTracks];
+      unsigned nn = 0;
+      for (unsigned i = 0; i < k; ++i) nc[nn++] = NativeContact{c[i].id, c[i].palm, c[i].x, c[i].y, c[i].x, c[i].y};
+      NativeOut no;
+      nativeUpdate(nat, nc, nn, kPanelW, kPanelH, kPanelW, kPanelH, no);
+      nativeReports += no.count;
+      return;
+    }
+    GestureOut go;
+    gestureUpdate(g, c, k, now, go);
+  };
+  auto frame = [&](std::vector<InjectContact> pts) {   // a panel frame through the tracker, then the routing
+    MatrixPoint p[kMaxPoints] = {};
+    unsigned n = 0;
+    InjectScript sc;
+    sc.count = 1;
+    sc.s[0].ms = 0;
+    sc.s[0].n = uint8_t(pts.size());
+    for (unsigned i = 0; i < pts.size(); ++i) sc.s[0].c[i] = pts[i];
+    n = injectAt(sc, 0, 200, p);
+    trackerUpdate(tr, p, n, now);
+    route(true, true);
+    now += 8;
+  };
+  {  // the defaults: one finger is the screen's, a second counted finger the trackpad's takeover
+    trackerReset(tr, TrackConfig());
+    gestureReset(g, GestureConfig());
+    MtConfig mc;
+    mc.enabled = true;   // the compiled default (piano-touch-mt=1; args-governed-defaults.txt pins the reader)
+    mtReset(r, mc);
+    nativeReset(nat, false);
+    claimed = nativeReports = 0;
+    for (int i = 0; i < 6; ++i) frame({{800, 600, kFingerNodes}});
+    CHECK(claimed == 0 && nat.downs == 1 && nat.slot[0].state == NativeSlotState::touching && !nativeIdle(nat));
+    for (int i = 0; i < 3; ++i) frame({{800, 600, kFingerNodes}, {1300, 600, kFingerNodes}});
+    CHECK(r.mode == MtMode::multi && claimed >= 1 && nat.cancels == 1);
+    for (const NativeSlotRec &s : nat.slot) CHECK(s.state == NativeSlotState::free);
+    CHECK(nativeReports >= 2);   // the screen's touches went out as a cancel: tip + Untouch, then released
+    const unsigned atClaim = nativeReports;
+    for (int i = 0; i < 10; ++i) frame({{900 + 5 * i, 600, kFingerNodes}, {1400 + 5 * i, 600, kFingerNodes}});
+    CHECK(r.mode == MtMode::multi && nativeReports == atClaim);   // the screen gets nothing while the gesture runs
+    for (int i = 0; i < 8; ++i) frame({});
+    CHECK(mtIdle(r));
+    for (int i = 0; i < 5; ++i) frame({{1800, 900, kFingerNodes}});
+    // a lone finger: the screen's again. The second finger of the gesture never took a slot (the tracker's confirm and the router's
+    // minFrames are both 2 frames), so only the first finger's slot was cancelled: two downs, one cancel in total.
+    CHECK(nat.downs == 2 && nat.cancels == 1 && nat.slot[0].state == NativeSlotState::touching);
+  }
+  {  // piano-touch-mt=0 (the rollback): no device, no claim; both fingers stay touches of the screen
+    trackerReset(tr, TrackConfig());
+    gestureReset(g, GestureConfig());
+    MtConfig off;
+    off.enabled = false;
+    mtReset(r, off);
+    nativeReset(nat, false);
+    claimed = nativeReports = 0;
+    for (int i = 0; i < 8; ++i) frame({{800, 600, kFingerNodes}, {1300, 600, kFingerNodes}});
+    CHECK(claimed == 0 && nat.downs == 2 && nat.cancels == 0);
+    CHECK(nat.slot[0].state == NativeSlotState::touching && nat.slot[1].state == NativeSlotState::touching);
+    for (int i = 0; i < 6; ++i) frame({});
+    CHECK(nativeIdle(nat));
+  }
+}
+
 static void testInjectParse()
 {
   InjectScript s;
@@ -561,6 +661,7 @@ int main()
   testPalms();
   testTwoTapAndOneFinger();
   testRotation90();
+  testNativeHandoff();
   testInjectParse();
   if (failures) {
     std::printf("touch_mt_host: %d FAILED\n", failures);

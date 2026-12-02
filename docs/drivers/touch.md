@@ -145,7 +145,7 @@ rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge u
 | `piano-wake-log=S` | 60 | the `idle: N wakeups in S s` line every S seconds (0 none; shared) |
 | `piano-touch-trace=1` | 0 | more frame headers; contact positions also at level 2 |
 | `piano-touch-rotate=1` | 0 | follow the display's rotation (§5): `PianoTouchRotation` and `piano-touch-rotation` taken, contacts mapped from their touch-down |
-| `piano-touch-mt=1` | 0 | the multitouch path (§17): two or more fingers to macOS's multitouch stack through a second HID device; one finger unchanged |
+| `piano-touch-mt=1` | 1 | the multitouch path (§17): two or more fingers to macOS's multitouch stack through a second HID device, ahead of the native touch screen too (its touches are cancelled on the takeover); one finger unchanged; `piano-touch-mt=0` is the explicit rollback (nothing published, as lead/v131y8) |
 | `piano-touch-mt-scale=PCT` | 100 | the size the multitouch surface declares, percent of the panel's (25..400; 100 = 1:1 in millimetres) |
 | `piano-touch-mt-tap=0` | 1 | no right click from a two-finger tap on the multitouch path |
 | `piano-touch-mt-trace=1` | 0 | every multitouch frame in the log (default: the first 40) |
@@ -678,23 +678,23 @@ The touch part of the driver contract (`package/include/PianoPowerContract.h`, `
   panel is re-downloaded at each display return (~1 s without touch); NativeGopDisplay publishes the display's state only with
   `piano-backlight=2` (a one-line change in its owner's package would publish it always).
 
-### 17. The multitouch path (`piano-touch-mt=1`, 2026-11-22, host-tested, not run)
+### 17. The multitouch path (`piano-touch-mt`, default on since 2026-12-02, `piano-touch-mt=0` the rollback; host-tested, RAM-measured)
 
-Left out of the daily line (lead/v131y8, 2026-11-23): `piano-touch-mt` is refused at start and `PianoTouch.json` carries no
-`PianoTouchMultitouch` personality, so no multitouch device is published; the cover touchpad comes later. The native touch
-screen (section 18) does not use this path; the test-only injection (17.4) stays behind `piano-touch-inject=1`, never in a daily
-profile.
+On by default (the owner's call, 2026-12-02): PianoTouch publishes the trackpad and PianoTouch.json carries the `PianoTouchMultitouch`
+personality, so two or more fingers go to macOS's multitouch stack out of the box. `piano-touch-mt=0` is the explicit rollback: nothing
+is published and the router stays idle, exactly as lead/v131y8 (2026-11-23), which refused the token at start. The test-only injection
+(17.4) stays behind `piano-touch-inject=1`, never in a daily profile.
 
 Until now the screen was a HID mouse: macOS made no magnify, rotate or swipe event and no `NSTouch` from it, and a pinch was Command +
-Wheel. With `piano-touch-mt=1` PianoTouch publishes a second HID device, a trackpad of Apple's multitouch family (`MtHid.h`), which
+Wheel. With the multitouch path PianoTouch publishes a second HID device, a trackpad of Apple's multitouch family (`MtHid.h`), which
 macOS's own AppleMultitouchDriver (already in the native kext collection) drives with `AppleMultitouchHIDEventDriverV2` through
 PianoTouch.json's personality `PianoTouchMultitouch`; its MultitouchHID plug-in recognises the gestures, and AppKit gets magnify,
-rotate, swipe, phased scrolling with momentum and indirect touches, as from a trackpad. Default off: without the argument nothing is
-published and every report is as before.
+rotate, swipe, phased scrolling with momentum and indirect touches, as from a trackpad.
 
 #### 17.1 What a touch does (`TouchMt.h`)
-- One finger: unchanged (§14.1: tap, hold, drag through the absolute pointer).
-- Two counted fingers while no button is held: the pointer engine lets go (no click), the pointer goes to the fingers' middle (macOS
+- One finger: unchanged — the native touch screen's touch (§18; the default), or the pointer without it (§14.1: tap, hold, drag).
+- Two counted fingers while no button is held: the takeover. The screen's touches (or the pointer engine's finger) are let go — the
+  screen gets a cancel, the pointer engine an abandon with no click — the pointer goes to the fingers' middle (macOS
   zooms and rotates about the pointer and scrolls the window under it), and every finger goes to the multitouch device at its place: the
   rotated desktop centred on a square surface of the panel's long side (236.8 mm at 74 um a pixel), 1:1 in millimetres in either
   orientation; the screen's right edge is the surface's.
@@ -729,7 +729,9 @@ multitouch path; refused while a finger, a gesture or a muted display is on. Exa
 The descriptor parsed; every feature answer and size answer, the 0xDB bundle; the frame bit packing against an independent decoder;
 pinch, rotation, three-finger swipe, a finger joining and leaving, palms (resting, grown mid-gesture, counted at the start), the
 two-finger tap, one finger untouched, a drag holding its button, disabled, 90-degree rotation, all through the tracker; script parsing,
-interpolation and palm areas.
+interpolation and palm areas. Since 2026-12-02 also the default-on routing with the native screen published (§18): a lone finger the
+screen's, two counted fingers the takeover with the screen's touches cancelled, nothing native while the gesture runs, the screen back
+after it, and `piano-touch-mt=0` keeping both fingers the screen's.
 
 #### 17.6 Not yet
 The run (`touch-mt1`: the AMD built? gestures in AppKit? Preview and Maps?); scroll speed against the trackpad acceleration defaults; the
@@ -757,7 +759,9 @@ manufacturer (AppleMultitouchDriver's touch-screen personality would take it for
 Every followed finger keeps a slot from its first frame to its lift (Contact Identifier = slot + 1: the path index); a report per frame
 while a finger is down, the lift as one report, nothing at rest; palms never; a finger that turns palm cancels every touch (tip + Untouch,
 then released) and nothing follows until every contact is up; frames lost cancel the same way. Positions in the rotated desktop
-(pat_rotate), or the panel's axes (`piano-touch-native-axes=1`). In native mode the pointer gestures and the multitouch path get nothing.
+(pat_rotate), or the panel's axes (`piano-touch-native-axes=1`). In native mode the pointer gestures get nothing; the multitouch path
+(§17, default on) still takes two or more counted fingers ahead of the screen and cancels its touches on the takeover, a lone finger
+staying a touch of the screen.
 
 #### 18.3 Boot arguments and the switch
 `piano-touch-native=1` publishes the device and starts native; `=2` publishes it and keeps the pointer gestures until root writes `on` to

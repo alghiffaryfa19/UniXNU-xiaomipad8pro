@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoTouch's multitouch path (piano-touch-mt=1, default off; docs/drivers/touch.md §16; private analysis host-checks/20261122-touch):
+// PianoTouch's multitouch path (piano-touch-mt=1, the default since 2026-12-02, piano-touch-mt=0 the rollback; docs/drivers/touch.md
+// §17; private analysis host-checks/20261122-touch):
 // two or more fingers go to macOS's own multitouch stack through MtHid.h's trackpad device, as a trackpad's do, instead of
 // TouchGesture.h's Wheel and Command + Wheel. One finger stays TouchHid.h's absolute pointer (tap = click, hold = right click, drag).
 // The touch screen is direct, macOS's multitouch stack indirect (it acts where the pointer is), so the two meet like this:
