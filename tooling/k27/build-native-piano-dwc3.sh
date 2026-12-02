@@ -60,6 +60,18 @@ elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K/out/kc/kc27.bin}" ]; then
   sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$A830"
   C=$D/out/k27/kext-check
   mkdir -p "$C"
+  # The mini-link keeps every stock kext the keep list pulls in. Since a83a3fc8 keep AppleCredentialManager,
+  # that closure includes AppleSEPManager, whose chained pointer to _gIOPlatformRootUnmountActionKey cannot
+  # resolve (the k273 kernel does not export it: "no unique kernel symbol"). The real link drops AppleSEPManager
+  # (ARMPlatformStandIn's stands_in_for): give the mini-link the same stand-in, so the closure matches. Built
+  # before this kext (configs/k27-native-kexts.txt order); its absence would fail the link as before.
+  STANDIN=""
+  if [ -f "$D/out/native-kexts/ARMPlatformStandIn/objects.json" ]; then
+    sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/ARMPlatformStandIn.json" > "$C/ARMPlatformStandIn.json"
+    STANDIN="$C/ARMPlatformStandIn.json"
+  else
+    echo "extra vtable check without ARMPlatformStandIn (no objects yet: the keep closure may pull AppleSEPManager)" >&2
+  fi
   for cls in $(python3 - "$D" "$C" <<'EOF'
 import json, sys
 from pathlib import Path
@@ -70,7 +82,7 @@ for extra in spec.get('extra_vtables', []):
     print(extra['class'])
 EOF
   ); do
-    NATIVE="$A830 $C/PianoDwc3-$cls.json" "$D/tooling/kc/build-kc-k27.sh" "$KERNEL" "$C/kc-$cls.bin" > "$C/kc-$cls.out" 2>&1 || { tail -5 "$C/kc-$cls.out"; exit 1; }
+    NATIVE="$A830 $STANDIN $C/PianoDwc3-$cls.json" "$D/tooling/kc/build-kc-k27.sh" "$KERNEL" "$C/kc-$cls.bin" > "$C/kc-$cls.out" 2>&1 || { tail -5 "$C/kc-$cls.out"; exit 1; }
     line=$(grep -h "vtable check $cls vs" "$C/kc-$cls.log" "$C/kc-$cls.out" | head -1)
     rm -f "$C/kc-$cls.bin" "$C/kc-$cls.nm"
     echo "${line:-vtable check $cls: no result}"
