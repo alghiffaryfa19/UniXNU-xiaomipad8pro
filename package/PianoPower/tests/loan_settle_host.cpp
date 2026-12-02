@@ -184,11 +184,101 @@ static void loanVsCleanupAndHealth()
   }
 }
 
+// (b) weekly review 2026-12-02 #1: a genuine hardware fault in the same decision as a loan is evaluated before
+// the clean LOAN exit, so finish() records the fault strike, the terminal latch and the fault retry delay — the
+// driver faults are consumed through takeFaults() either way, and an unconditional loan exit would swallow them.
+// A loan-only shutdown (no fault present) stays completely strike-free (loanStandDown above).
+static void loanNeverMasksFaults()
+{
+  // the watchdog: KICK_LATE with the loan live, a one-fault latch -> WATCHDOG, strike, latch (not a clean LOAN)
+  {
+    Bench b;
+    b.c.latch_faults = 1;   // one fault exit ends the pump for this attach
+    CHECK(b.toCC(), "the session charges");
+    b.y.source_loan = 1;
+    b.d.faults = PIANO_CP_FAULT_KICK_LATE;
+    b.tick(100);
+    CHECK(b.s.exit_reason == PIANO_CPS_EXIT_WATCHDOG, "the loan does not mask the watchdog");
+    CHECK(b.s.state == PIANO_CPS_STOPPING && b.p.out.action == PIANO_CP_ACT_STOP, "the pump stops first");
+    b.tick(600);   // the stop proof + the 500 ms guard: finish() strikes and latches
+    CHECK(b.s.faults_this_attach == 1, "the fault strike is recorded");
+    CHECK((b.p.events & PIANO_CPS_EV_LATCHED) && b.s.state == PIANO_CPS_LATCHED, "the terminal latch is recorded");
+  }
+  // the daily profile's own latch (LATCH_MCA_DEFAULT: 5 strikes/attach): every loan+fault round strikes; the
+  // fifth latches; the fault retry delay is in force (not the loan's 0), and a plain loan in between never adds one
+  {
+    Bench b;
+    CHECK(b.toCC());
+    for (unsigned round = 0; round < 5; ++round) {
+      b.y.source_loan = 1;
+      b.d.faults = PIANO_CP_FAULT_KICK_LATE;
+      b.tick(100);
+      CHECK(b.s.exit_reason == PIANO_CPS_EXIT_WATCHDOG, "round %u: the watchdog wins over the loan", round);
+      b.tick(600);   // the stop proof + the guard: finish() strikes
+      CHECK(b.s.faults_this_attach == round + 1, "round %u: the strike is recorded", round);
+      if (round < 4) {
+        CHECK(b.s.state == PIANO_CPS_IDLE && b.s.retry_ms > b.now, "round %u: the fault retry delay is in force", round);
+        b.y.source_loan = 0;
+        CHECK(b.until(PIANO_CPS_CC), "round %u: charging re-arms after its fault retry", round);
+      } else {
+        CHECK((b.p.events & PIANO_CPS_EV_LATCHED) && b.s.state == PIANO_CPS_LATCHED, "the fifth strike latches");
+      }
+    }
+    // once latched, a further loan-only poll changes nothing (the session is over for this attach)
+    b.y.source_loan = 1;
+    b.tick(100);
+    CHECK(b.s.state == PIANO_CPS_LATCHED && b.s.faults_this_attach == 5);
+  }
+  // cell OCP: the gauges' absolute limit with the loan live -> CELL_OCP, not LOAN (decided directly: the bench's
+  // bus model would overwrite the pack currents on its own)
+  {
+    Bench b;
+    CHECK(b.toCC());
+    b.y.source_loan = 1;
+    b.y.ibat_a_ma = b.y.ibat_b_ma = PIANO_CPS_CELL_OCP_MA;
+    b.y.now_ms = b.now;
+    piano_cp_decide(&b.c, &b.y, &b.d, &b.s, &b.p);
+    CHECK(b.s.exit_reason == PIANO_CPS_EXIT_CELL_OCP, "the loan does not mask the cell overcurrent");
+    if (b.p.out.action == PIANO_CP_ACT_STOP) { b.d.switching = 0; b.d.stop_proven = 1; }
+    b.tick(600);   // the stop proof + the guard: the strike is recorded
+    CHECK(b.s.faults_this_attach == 1 && b.s.state != PIANO_CPS_LATCHED, "the strike, not yet the latch (1 of 5)");
+    CHECK(b.s.retry_ms > b.now, "the fault retry delay is in force");
+  }
+  // bus high: the pump's own VBUS above 2 x VBAT + 2000 with the loan live -> BUS_HIGH, not LOAN
+  {
+    Bench b;
+    CHECK(b.toCC());
+    b.y.source_loan = 1;
+    b.d.adc.valid |= 1u << PIANO_CP_ADC_VBUS;
+    b.d.adc.vbus_mv = 2 * b.y.vbat_max_mv + 2000 + 1;
+    b.y.now_ms = b.now;
+    piano_cp_decide(&b.c, &b.y, &b.d, &b.s, &b.p);
+    CHECK(b.s.exit_reason == PIANO_CPS_EXIT_BUS_HIGH, "the loan does not mask the bus overvoltage");
+    if (b.p.out.action == PIANO_CP_ACT_STOP) { b.d.switching = 0; b.d.stop_proven = 1; }
+    b.tick(600);
+    CHECK(b.s.faults_this_attach == 1 && b.s.retry_ms > b.now, "the strike and the fault retry delay");
+  }
+  // and the clean loan is still the exit when only prohibitions stand beside it (no fault anywhere)
+  {
+    Bench b;
+    CHECK(b.toCC());
+    b.y.source_loan = 1;
+    b.y.mipps_cleanup_pending = 1;
+    b.y.health_hold = 1;
+    b.tick(100);
+    CHECK(b.s.exit_reason == PIANO_CPS_EXIT_LOAN, "the loan exit wins over the hold and the drain (not faults)");
+    b.tick(600);
+    CHECK(b.s.state == PIANO_CPS_IDLE && !b.s.faults_this_attach, "completely strike-free");
+    CHECK(b.s.retry_ms <= b.now, "no fault-retry delay");
+  }
+}
+
 int main()
 {
   loanStandDown();
   loanNeverLatches();
   loanVsCleanupAndHealth();
+  loanNeverMasksFaults();
   std::printf("%u checks, %u failures\n", checks, failures);
   return failures ? 1 : 0;
 }
