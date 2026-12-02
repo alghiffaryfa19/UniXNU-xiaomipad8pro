@@ -88,16 +88,25 @@ def unpack(path):
     return cmdline, files
 
 
-# The derivation table (MULTI-UNIT-USB-ID-IP.md section 3.2).
+# The derivation table (MULTI-UNIT-USB-ID-IP.md section 3.2). The MACs are six octets: locally administered 02,
+# unicast (the weekly-review P1 #4 regression: the formatter once emitted five-octet addresses like 02:00:5e:00:53:26).
 t = {s: maint.unit_maint_identity(s) for s in ('0a0b00c3', '0c0d0093', 'PIANO0A0B00C3', 'zz', '1234567', '123456789')}
 check(t['0a0b00c3'] == {'serial': '0a0b00c3', 'device_ip': '192.0.2.194', 'host_ip': '192.0.2.193',
-                        'device_mac': '02:00:5e:00:53:26', 'host_mac': '02:00:5e:00:53:21', 'gadget_serial': 'piano-0a0b00c3'},
+                        'device_mac': '02:00:5e:00:53:20', 'host_mac': '02:00:5e:00:53:21', 'gadget_serial': 'piano-0a0b00c3'},
       f'pad1 0a0b00c3: {t["0a0b00c3"]}')
 check(t['0c0d0093'] == {'serial': '0c0d0093', 'device_ip': '198.51.100.146', 'host_ip': '198.51.100.145',
                         'device_mac': '02:00:5e:00:53:22', 'host_mac': '02:00:5e:00:53:23', 'gadget_serial': 'piano-0c0d0093'},
       f'pad2 0c0d0093: {t["0c0d0093"]}')
 check(t['PIANO0A0B00C3'] == t['0a0b00c3'], 'PIANO<hex> pasted whole: the same identity')
 check(t['zz'] is None and t['1234567'] is None and t['123456789'] is None, 'junk lengths and non-hex: no identity')
+for unit in (t['0a0b00c3'], t['0c0d0093']):
+    check(all(maint.valid_maint_mac(unit[k]) for k in ('device_mac', 'host_mac')),
+          f'{unit["serial"]}: both derived MACs are strict six-octet locally administered unicast addresses')
+check(not any(maint.valid_maint_mac(m) for m in ('02:00:5e:00:53:26', '02:00:5e:00:53:27', '02:00:5e:00:53:28',
+                                                 '02:00:00:00:65:ef:aa:01', '02:00:5e:00:53:2a', '02:00:5e:00:53:2b',
+                                                 '02:00:5e:00:53:2c', '')),
+      'valid_maint_mac refuses five octets, seven octets, multicast (03/08...) and globally administered '
+      'prefixes, other syntax and non-hex')
 
 with tempfile.TemporaryDirectory(prefix='prepared-maint-') as directory:
     d = Path(directory)
@@ -122,8 +131,10 @@ with tempfile.TemporaryDirectory(prefix='prepared-maint-') as directory:
           f'the header command line: {cmdline}')
     network = files['etc/piano-network'].decode()
     check('PIANO_DEVICE_IP=192.0.2.194' in network and 'PIANO_HOST_IP=192.0.2.193' in network and
-          'PIANO_DEVICE_MAC=02:00:5e:00:53:26' in network and 'PIANO_HOST_MAC=02:00:5e:00:53:21' in network,
+          'PIANO_DEVICE_MAC=02:00:5e:00:53:20' in network and 'PIANO_HOST_MAC=02:00:5e:00:53:21' in network,
           f'/etc/piano-network rewritten ({network.replace(chr(10), " ")[:80]}...)')
+    check(all(maint.valid_maint_mac(line.split('=')[1]) for line in network.splitlines() if '_MAC=' in line),
+          'every MAC baked into the image is a strict six-octet locally administered unicast address')
     check('192.168.88.' not in network and '02:00:00:88:' not in network, 'no legacy network value left in piano-network')
     init = files['init'].decode()
     check('"$PIANO_DEVICE_IP/30"' in init and 'option subnet 255.255.255.252' in init, 'usb-diag: the /30 and the udhcpd subnet')

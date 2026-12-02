@@ -131,9 +131,18 @@ def validate_manifest(manifest):
     expected = {}
     for path, value in rollback.items():
         need(valid_esp_path(path), f'rollback_expect path must be under {ESP_ROOT}, got {path!r}')
+        key = path.casefold()
+        need(key not in expected, f'rollback_expect names {path!r} twice (case-insensitively: the set must hold '
+             f'exactly one entry per payload path)')
         if value is not None:
             normalize_sha(value, f'rollback_expect {path}')
-        expected[path] = value
+        expected[key] = value
+    payload_keys = {entry['path'].casefold() for entry in entries}
+    missing = sorted(payload_keys - expected.keys())
+    unrelated = sorted(expected.keys() - payload_keys)
+    need(not missing and not unrelated, f'{MANIFEST_NAME} rollback_expect must hold exactly one case-normalized '
+         f'entry for every payload path and nothing else'
+         + (f'; missing: {missing}' if missing else '') + (f'; unrelated: {unrelated}' if unrelated else ''))
     return entries, compat, expected
 
 
@@ -541,7 +550,7 @@ class Fat32Image:
                 continue
             path = prefix + name
             entry = {'path': path, 'name': name, 'attr': attr, 'first': first, 'size': size, 'off': abs_off,
-                     'short': short, 'chain': None}
+                     'short': short, 'raw_short': bytes(e[0:11]), 'chain': None}
             entries[path[len(prefix):].casefold()] = entry
             if attr & ATTR_DIRECTORY:
                 entry['chain'] = self.chain(first)
@@ -610,7 +619,10 @@ class Fat32Image:
                                 checksum) for chunk_number in range(len(chunks), 0, -1)]
 
     def _short_name(self, name, taken):
-        """An 11-byte 8.3 short name: the natural uppercase one when it fits, else UXNU + 4 hex of the name."""
+        """An 11-byte 8.3 short name: the natural uppercase one when it fits and is free, else FAT's numeric tail
+        (the stem cut to 6 and ~1, ~2, ... appended) and only then UXNU + 4 hex of the name. TAKEN holds the raw
+        11-byte short names already in the directory: both sides compare as bytes (the weekly-review P1 #7
+        regression: decoded strings on one side never matched, so every collision aliased)."""
         stem, dot, ext = name.rpartition('.')
         if not dot:
             stem, ext = name, ''
@@ -621,17 +633,24 @@ class Fat32Image:
                  all(32 < byte < 127 and bytes([byte]) not in forbidden for byte in natural.rstrip(b' ')))
         if plain and natural not in taken:
             return natural
+        if plain:
+            for n in range(1, 10):                       # FAT's own collision convention: FIRMWA~1.BIN, FIRMWA~2.BIN, ...
+                candidate = (upper[0][:6] + f'~{n}'.encode()).ljust(8) + upper[1][:3].ljust(3)
+                if candidate not in taken:
+                    return candidate
         digest = hashlib.sha256(name.encode()).hexdigest()[:4].upper().encode()
         short = b'UXNU' + digest + upper[1][:3].ljust(3)
-        while short in taken:
-            digest = hashlib.sha256((name + str(len(taken))).encode()).hexdigest()[:4].upper().encode()
+        for salt in range(len(taken) + 1, len(taken) + 101):   # a progressing salt: never the same digest twice
+            if short not in taken:
+                return short
+            digest = hashlib.sha256((name + str(salt)).encode()).hexdigest()[:4].upper().encode()
             short = b'UXNU' + digest + short[8:]
-        return short
+        raise Refused(f'{name}: no free 8.3 short name in {sorted(taken)!r}')
 
     def _insert_entry(self, dir_path, name, attr, first, size, *, _retry=True):
         """Add a directory entry (with an LFN chain when NAME is not a plain 8.3 name) into DIR_PATH's consecutive
         free slots, growing the directory and rescanning when they do not add up."""
-        taken = {entry['short'] for entry in self._dirs[dir_path]['entries'].values()}
+        taken = {entry['raw_short'] for entry in self._dirs[dir_path]['entries'].values()}
         short = self._short_name(name, taken)
         lfn = self._lfn_entries(name, short)
         need_slots = len(lfn) + 1
@@ -706,7 +725,9 @@ class Fat32Image:
                 need(entry['attr'] & ATTR_DIRECTORY, f'{here}: the target holds a file with that name')
                 continue
             cluster = self._alloc(1)[0]
-            start, _end = self.cluster_bytes(cluster)
+            start, end = self.cluster_bytes(cluster)
+            self.data[start:end] = bytes(end - start)   # a fresh directory starts empty: the cluster may sit over
+            # freed flash whose stale entries beyond . and .. would come back as live children (P2 #18)
             dot = bytearray(32)
             dot[0:11], dot[11] = b'.          ', ATTR_DIRECTORY
             struct.pack_into('<H', dot, 26, cluster & 0xffff)
@@ -759,6 +780,12 @@ def apply_image(bundle, esp, output, *, record=None, panel=None, hw_serial=None,
     for path, data in untouched.items():
         if after['files'].get(path) != data:
             problems.append(path)
+    replaced_keys = {entry['path'].casefold() for entry in manifest['files']}
+    want_keys = {path.casefold() for path in untouched} | replaced_keys
+    got_keys = {path.casefold() for path in after['files']}
+    if got_keys != want_keys:
+        problems.append(f'file set: the written image holds {sorted(got_keys - want_keys)} the source does not have '
+                        f'and misses {sorted(want_keys - got_keys)} (no stale or lost files allowed)')
     geometry = {k: v for k, v in after.items() if k not in ('files', 'problems')}
     if problems or geometry != report.get('geometry', geometry):
         output.unlink(missing_ok=True)

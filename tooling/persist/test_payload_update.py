@@ -249,6 +249,46 @@ class TestPackAndVerify(Fixture):
         self.assertIn('rollback-base', str(caught.exception))
 
 
+class TestRollbackExpectStrict(Fixture):
+    """The weekly-review P1 #6 regression: validation once accepted a rollback_expect that did not cover every
+    payload, so verification never checked those files' old hashes and a bundle could overwrite them on an
+    incompatible base."""
+
+    def patched(self, name, patch):
+        return self.manifest_patch(self.bundle, lambda m: patch(m['rollback_expect']), self.tmp / name)
+
+    def test_missing_entry_refused(self):
+        """One payload without its rollback expectation: refused (it would be overwritten unchecked)."""
+        patched = self.patched('b-rb-missing', lambda rb: rb.pop('EFI/UniXNU/Payloads/kernel.macho'))
+        self.refuse(lambda: pu.verify_bundle(patched, esp=self.esp, panel='boe', hw_serial=SERIAL),
+                    'exactly one case-normalized entry', 'missing')
+
+    def test_empty_refused(self):
+        """An empty rollback_expect with replacement payloads: refused, never a free pass."""
+        patched = self.patched('b-rb-empty', lambda rb: rb.clear())
+        self.refuse(lambda: pu.verify_bundle(patched, esp=self.esp, panel='boe', hw_serial=SERIAL),
+                    'exactly one case-normalized entry', 'missing')
+
+    def test_duplicate_case_variant_refused(self):
+        """The same payload named twice through letter case: refused."""
+        patched = self.patched('b-rb-dup', lambda rb: rb.update(
+            {'EFI/UniXNU/payloads/kernel.macho': rb['EFI/UniXNU/Payloads/kernel.macho']}))
+        self.refuse(lambda: pu.verify_bundle(patched, esp=self.esp, panel='boe', hw_serial=SERIAL), 'twice')
+
+    def test_unrelated_entry_refused(self):
+        """An expectation for a file the bundle does not replace: refused."""
+        patched = self.patched('b-rb-extra', lambda rb: rb.update({'EFI/UniXNU/Payloads/unrelated.bin': '0' * 64}))
+        self.refuse(lambda: pu.verify_bundle(patched, esp=self.esp, panel='boe', hw_serial=SERIAL), 'unrelated')
+
+    def test_case_normalized_covering_set_passes(self):
+        """One entry per payload, one path spelled in another letter case: accepted (case-normalized match)."""
+        patched = self.manifest_patch(self.bundle, lambda m: m['rollback_expect'].update(
+            {'EFI/UniXNU/payloads/kernel.macho.adt': m['rollback_expect'].pop('EFI/UniXNU/Payloads/kernel.macho.adt')}),
+            self.tmp / 'b-rb-case')
+        report = pu.verify_bundle(patched, esp=self.esp, panel='boe', hw_serial=SERIAL)
+        self.assertTrue(report['changed'])
+
+
 class TestCompatibilityRefusals(Fixture):
     def test_seed_mismatch_refused(self):
         patched = self.manifest_patch(self.bundle, lambda m: m['compatibility'].update(
@@ -482,6 +522,68 @@ class TestFat32Writer(unittest.TestCase):
         for index in (0, 41, 199):
             self.assertEqual(after['files'][f'EFI/UniXNU/many/file-{index:03d}.bin'], f'content-{index}'.encode())
         self.assertEqual(len(after['files']), 200)
+
+    def test_short_name_collisions_get_distinct_8_3_aliases(self):
+        """The weekly-review P1 #7 regression: taken names were decoded strings while generated aliases were
+        bytes, so firmware-a.bin and firmware-b.bin both landed on FIRMWARE.BIN. TAKEN is raw 11-byte values
+        now and the collision walks FAT's numeric tail ~1, ~2, ..."""
+        path = self.tmp / 'shortnames.img'
+        shutil.copyfile(self.tmp / 'blank.img', path)
+        image = pu.Fat32Image(path)
+        for name, fill in (('firmware-a.bin', b'A'), ('firmware-b.bin', b'B'), ('firmware-c.bin', b'C')):
+            image.replace_file(f'EFI/{name}', fill * 300)
+        image.flush()
+        after = common.fat32_read(path)
+        self.assertEqual(after['problems'], [])
+        for name, fill in (('firmware-a.bin', b'A'), ('firmware-b.bin', b'B'), ('firmware-c.bin', b'C')):
+            self.assertEqual(after['files'][f'EFI/{name}'], fill * 300, f'{name} readable through its LFN')
+        image = pu.Fat32Image(path)
+        image.scan()
+        entries = image._dirs['EFI/']['entries']
+        shorts = {entry['raw_short'] for entry in entries.values()}
+        self.assertEqual(len(shorts), len(entries), 'two files aliased to one 8.3 short name')
+        self.assertEqual(b'FIRMWAREBIN' in shorts, True, 'the natural 8.3 name still wins for the first file')
+        self.assertIn(b'FIRMWA~1BIN', shorts)
+        self.assertIn(b'FIRMWA~2BIN', shorts)
+        for short in shorts:
+            self.assertEqual(len(short), 11, f'{short!r} is not a raw 11-byte 8.3 name')
+        self.assertEqual({entry['name'] for entry in entries.values()},
+                         {'firmware-a.bin', 'firmware-b.bin', 'firmware-c.bin'}, 'the LFN names survive')
+
+    def test_short_name_tail_and_alias_progression(self):
+        """_short_name against a raw-bytes taken set: the natural name, then ~1..~9, then a distinct UXNU alias."""
+        image = pu.Fat32Image(self.tmp / 'blank.img')
+        self.assertEqual(image._short_name('firmware-a.bin', set()), b'FIRMWAREBIN')
+        self.assertEqual(image._short_name('firmware-b.bin', {b'FIRMWAREBIN'}), b'FIRMWA~1BIN')
+        taken = {b'FIRMWAREBIN'} | {b'FIRMWA~%dBIN' % n for n in range(1, 10)}
+        alias = image._short_name('firmware-k.bin', taken)
+        self.assertEqual(len(alias), 11)
+        self.assertNotIn(alias, taken)
+        self.assertNotEqual(image._short_name('firmware-k.bin', taken | {alias}), alias, 'the suffix progresses')
+        self.assertNotEqual(image._short_name('firmware-l.bin', taken), alias)
+        short_stem = image._short_name('kernel.img', set())      # a stem under 8 chars is not plain: the UXNU alias
+        self.assertEqual(len(short_stem), 11)
+        self.assertTrue(short_stem.startswith(b'UXNU'))
+
+    def test_new_directory_cluster_starts_zeroed(self):
+        """The weekly-review P2 #18 regression: a fresh directory reused a freed cluster and only the first 64
+        bytes were rewritten, so stale bytes beyond . and .. came back as live children. The whole cluster is
+        zeroed now and the complete resulting file set has no extras."""
+        path = self.tmp / 'staledir.img'
+        shutil.copyfile(self.tmp / 'blank.img', path)
+        image = pu.Fat32Image(path)
+        image.replace_file('EFI/UniXNU/stale.bin', b'S' * 8192)        # two clusters of 0x53 bytes
+        image.replace_file('EFI/UniXNU/stale.bin', b'small')           # frees one cluster still full of 0x53
+        image.make_dir('EFI/UniXNU/fresh')                             # lands on that stale cluster
+        image.flush()
+        after = common.fat32_read(path)
+        self.assertEqual(after['problems'], [])
+        self.assertEqual(after['files']['EFI/UniXNU/stale.bin'], b'small')
+        self.assertEqual(sorted(after['files']), ['EFI/UniXNU/stale.bin'],
+                         f'stale entries came back as live children: {sorted(after["files"])}')
+        image = pu.Fat32Image(path)
+        image.scan()
+        self.assertEqual(image._dirs['EFI/UniXNU/fresh/']['entries'], {}, 'the new directory is empty')
 
 
 if __name__ == '__main__':

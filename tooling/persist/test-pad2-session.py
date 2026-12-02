@@ -358,7 +358,8 @@ def test_session(tmp, stock):
     log = run('store-fresh', *profile, *esp_args, *fresh, '--store-bitmap-only')
     got_bits = int.from_bytes(read_at(lun0, (table['data_store_lba'] + 1) * B, bitmap_blocks * B), 'little')
     check(got_bits == want_bits, '--store-bitmap-only rewrites the header + bitmap (the runs\' bits) without the pages')
-    check('restore-list' not in log and '--store-bitmap-only: rewriting' in log, 'the pages are never served again')
+    check('restore-list' not in log and 'rewriting the header + presence bitmap' in log,
+          'the exact broken present-0 state with matching pages succeeds; the pages are never served again')
     state = json.loads((tmp / 'session/state.json').read_text())
     check((state.get('store_fresh') or {}).get('bitmap_only') and (state.get('store_fresh') or {}).get('present_pages') == 4,
           'store_fresh recorded the bitmap-only repair lane')
@@ -380,17 +381,39 @@ def test_session(tmp, stock):
         packer_bm[p >> 3] |= 1 << (p & 7)
     packer_head = tmp / 'store-head.img'
     packer_head.write_bytes(header_bin.read_bytes() + bytes(packer_bm))
-    log = run('store-fresh', *profile, *esp_args, *fresh, '--store-head', str(packer_head), '--store-bitmap-only')
+    # --store-bitmap-only refuses a blank window: it repairs the metadata of an already bound store only
+    log = run('store-fresh', *profile, *esp_args, *fresh, '--store-head', str(packer_head), '--store-bitmap-only', expect=3)
+    check('holds no store header' in log, '--store-bitmap-only refuses a blank window (a fresh store writes pages first)')
+    log = run('store-fresh', *profile, *esp_args, *fresh, '--store-head', str(packer_head))
     got = read_at(lun0, (table['data_store_lba'] + 1) * B, bitmap_blocks * B)
     check(got == bytes(packer_bm), "--store-head: the packer's bitmap is served byte for byte (page 40 stays absent)")
     check("the packer head's bytes" in log, 'the info line names the packer head as the bitmap source')
     state = json.loads((tmp / 'session/state.json').read_text())
     check((state.get('store_fresh') or {}).get('present_pages') == 3 and
           (state.get('store_fresh') or {}).get('bitmap') == "the packer head's bytes", 'the packer-head lane is recorded')
+    # --store-bitmap-only refuses a store in use: its bitmap already marks pages present (live mutations)
+    log = run('store-fresh', *profile, *esp_args, *fresh, '--store-head', str(packer_head), '--store-bitmap-only', expect=3)
+    check('not the broken all-absent one' in log and 'already marks pages present' in log,
+          '--store-bitmap-only refuses a used store (its bitmap already marks pages present)')
+    # --store-bitmap-only re-proves the on-disk runs against the pages file: a mutated page is refused first
+    write_at(lun0, (page_first + 6) * B, b'\xff' * B)                             # mutate run 1's middle page on flash
+    write_at(lun0, (table['data_store_lba'] + 1) * B, bytes(bitmap_blocks * B))   # the broken all-absent bitmap
+    log = run('store-fresh', *profile, *esp_args, *fresh, '--store-head', str(packer_head), '--store-bitmap-only', expect=3)
+    check('read back through the runs' in log and 'store-pages' in log,
+          '--store-bitmap-only refuses when the on-disk pages no longer match --store-pages')
+    write_at(lun0, (page_first + 6) * B, bytes([0x40]) * B)                       # the pages file's byte again
+    log = run('store-fresh', *profile, *esp_args, *fresh, '--store-head', str(packer_head), '--store-bitmap-only')
+    got = read_at(lun0, (table['data_store_lba'] + 1) * B, bitmap_blocks * B)
+    check(got == bytes(packer_bm), '--store-bitmap-only rewrote the packer bitmap over the exact broken present-0 state')
+    check('restore-list' not in log and 'rewriting the header + presence bitmap' in log, 'the pages are never served again')
+    state = json.loads((tmp / 'session/state.json').read_text())
+    check((state.get('store_fresh') or {}).get('bitmap_only') and
+          (state.get('store_fresh') or {}).get('present_pages') == 3, 'the bitmap-only repair lane is recorded')
     stray = bytearray(packer_bm)
     stray[9 >> 3] |= 1 << (9 & 7)             # page 9: inside no run
     stray_head = tmp / 'store-head-stray.img'
     stray_head.write_bytes(header_bin.read_bytes() + bytes(stray))
+    write_at(lun0, (table['data_store_lba'] + 1) * B, bytes(bitmap_blocks * B))   # break the bitmap again
     log = run('store-fresh', *profile, *esp_args, *fresh, '--store-head', str(stray_head), '--store-bitmap-only', expect=3)
     check('the runs never wrote it' in log, 'a packer head with a bit outside the runs is refused')
     run('rollback', 'store-fresh', *profile)

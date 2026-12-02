@@ -743,7 +743,7 @@ def main():
         check(repair.returncode == 0, f'the --store-bitmap-only repair session -> rc {repair.returncode}')
         if repair.returncode != 0:
             print(rlog[-2500:])
-        check('restore-list' not in rlog and '--store-bitmap-only: rewriting' in rlog,
+        check('restore-list' not in rlog and 'rewriting the header + presence bitmap' in rlog,
               'the repair never serves the pages again')
         check(read_at(lun0, (table['data_store_lba'] + 1) * B, bitmap_blocks * B) == bytes(packer_bm),
               'the packer bitmap is back, byte for byte (the pages were never re-written)')

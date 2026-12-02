@@ -278,18 +278,26 @@ def classify(parts, blocks, lp):
 
 def validate_geometry(parts, blocks, kind):
     """The safety invariants every layout must satisfy, from the live numbers alone: the Android partitions
-    #1..#33 untouched (userdata still starts at the stock LBA 3632128 — it is partition #34; anything below
-    it moved would mean a rewritten prefix), every installed partition after userdata's end and inside the
+    #1..#33 untouched — userdata's whole geometry is checked BEFORE the stock early return (it still starts at
+    the stock LBA 3632128 on whole 4 KiB LBAs, and a stock unit runs it through the last usable LBA; a shifted
+    prefix, e.g. userdata moved to LBA 4096, is refused for every kind) — then every installed partition after
+    userdata's end and inside the
     usable range (first_usable 6 .. LastUsable blocks-6, the GPT's two regions excepted), no overlap, and
     the ESP at least 1 GiB on a 4 MiB boundary (the pad2 rule builds 8 MiB-aligned; pad1's cutover ESP sits
     on a 4 MiB one — the probe accepts both installed conventions, nothing looser)."""
-    if kind == 'stock':
-        return
-    user_start, user_size = parts['userdata'][1], parts['userdata'][2]
+    node, user_start, user_size = parts['userdata']
+    if user_size <= 0 or user_start % 8 or user_size % 8:
+        raise Refused(f'userdata ({node}): start {user_start} / size {user_size} is not whole 4 KiB LBAs')
     if user_start // 8 != USERDATA_FIRST:
         raise Refused(f'userdata starts at LBA {user_start // 8}, not the stock {USERDATA_FIRST}: the Android '
                       f'partitions #1..#33 are not verifiably untouched — refuse, never guess')
     last_usable = blocks - 6
+    if kind == 'stock' and (user_start + user_size) // 8 - 1 != last_usable:
+        raise Refused(f'userdata spans LBA {user_start // 8}-{(user_start + user_size) // 8 - 1}: a stock unit '
+                      f'runs it through the last usable LBA {last_usable} — a truncated or oversized Android '
+                      'prefix is not stock: refuse, never guess')
+    if kind == 'stock':
+        return
     spans = []
     for name, row in sorted(parts.items()):
         if name not in POOL_NAMES:

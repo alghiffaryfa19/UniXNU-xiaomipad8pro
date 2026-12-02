@@ -267,6 +267,28 @@ class TestStockUnit(unittest.TestCase):
         with self.assertRaises(up.Refused):
             probe_of(text)
 
+    def test_shifted_android_prefix_refused_even_when_stock(self):
+        """The weekly-review P2 #16 regression: stock classification checked only userdata's end and geometry
+        validation returned before its required start, so a stock map with userdata at LBA 4096 was accepted.
+        Start, alignment and full extent are validated BEFORE the stock early return now."""
+        text = stock_map()
+        user = [line for line in text.splitlines() if line.startswith('userdata=')][0]
+        shifted = text.replace(user, f'userdata=sda34 {4096 * 8} {(124552192 - 6 - 4096 + 1) * 8}')
+        self.assertIn('not the stock 3632128', refused(shifted))
+        misaligned = text.replace(user, f'userdata=sda34 {3632128 * 8 + 4} {(124552192 - 6 - 3632128) * 8}')
+        self.assertIn('not whole 4 KiB LBAs', refused(misaligned))
+
+    def test_stock_userdata_must_run_through_last_usable(self):
+        """Direct validate_geometry check: a stock map whose userdata stops short of (or passes) the last
+        usable LBA is refused even though its start is the stock one."""
+        blocks = 124552192
+        exact = ('sda34', 3632128 * 8, (blocks - 6 - 3632128 + 1) * 8)
+        up.validate_geometry({'userdata': exact}, blocks, 'stock')                 # the true stock extent passes
+        for size in ((blocks - 6 - 3632128) * 8, (blocks - 6 - 3632128 + 2) * 8):
+            with self.assertRaises(up.Refused) as cm:
+                up.validate_geometry({'userdata': ('sda34', 3632128 * 8, size)}, blocks, 'stock')
+            self.assertIn('through the last usable LBA', str(cm.exception))
+
 
 # --- the safety invariants ---------------------------------------------------------------------------------------------------------------
 class TestSafetyRefusals(unittest.TestCase):

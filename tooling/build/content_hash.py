@@ -139,7 +139,9 @@ def record(target, root='.', inputs=(), globs=(), use_git=False, env=(), args=()
 
 
 def explain(stamp, current):
-    """Lines naming every input that changed since the stamp (files, globs, git, env, args, tools)."""
+    """Lines naming every input that changed since the stamp (files, globs, git, env, args, tools). Missing
+    inputs are recorded as None entries, so a declared-missing input swapped for another declared-missing one
+    changes the state hash without any present-file diff: the missing list itself is compared too."""
     lines = []
     old_files, new_files = stamp['state'].get('files', {}), current.get('files', {})
     for path in sorted(set(old_files) | set(new_files)):
@@ -150,6 +152,10 @@ def explain(stamp, current):
             lines.append(f'added    {path}')
         elif old is not None and new is not None and old != new:
             lines.append(f'changed  {path}')
+    old_missing = {path for path, v in old_files.items() if v is None}
+    new_missing = {path for path, v in new_files.items() if v is None}
+    if old_missing != new_missing:
+        lines.append(f'missing inputs changed: {sorted(old_missing)} -> {sorted(new_missing)}')
     for key in ('globs', 'args'):
         if stamp['state'].get(key) != current.get(key):
             lines.append(f'{key} changed: {stamp["state"].get(key)!r} -> {current.get(key)!r}')
@@ -175,20 +181,23 @@ def explain(stamp, current):
 
 
 def is_fresh(target, root='.', inputs=(), globs=(), use_git=False, env=(), args=(), tools=()):
-    """(fresh, reasons): the stamp matches the recomputed input state AND the output digest matches the stamp."""
+    """(fresh, reasons): the recomputed input state hash EQUALS the stamp's hash AND the output digest matches
+    the stamp. Hash equality is the verdict's direct prerequisite — explanations are help text, never the
+    test (the weekly-review P2 #17 regression: a state change no explanation covered returned fresh)."""
     target = Path(target)
     stamp = read_stamp(target)
     if stamp is None:
         return False, [f'no stamp recorded for {target}']
     reasons = []
     current = compute_state(root, inputs, globs, use_git, env, args, tools)
-    if state_hash(current) != stamp['state_hash']:
+    hash_equal = state_hash(current) == stamp['state_hash']
+    if not hash_equal:
         reasons.extend(explain(stamp, current))
     if not target.is_file():
         reasons.append(f'output missing: {target}')
     elif sha256_file(target) != stamp['target_sha256']:
         reasons.append(f'output tampered: {target} digest does not match the recorded stamp')
-    return not reasons, reasons
+    return hash_equal and not reasons, reasons
 
 
 def _add_input_flags(p):

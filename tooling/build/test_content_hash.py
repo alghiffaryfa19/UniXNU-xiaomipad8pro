@@ -193,6 +193,20 @@ class ContentHash(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 1.0, 'check must stay far under the 200 ms budget')
         self.assertEqual(r.returncode, 0)
 
+    def test_missing_input_swap_is_never_fresh(self):
+        """The weekly-review P2 #17 regression: one declared-missing input swapped for another declared-missing
+        input changes the state hash but produced no explanation, and freshness was derived from the empty
+        explanation list — a changed input set reported (True, []). Hash equality is the verdict now, and the
+        missing-input swap is named."""
+        self.record('--input', 'src/gone-a.c')
+        r = run_cli('check', *self.flags('--input', 'src/gone-b.c'))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('stale:', r.stdout)
+        self.assertIn('missing inputs changed', r.stdout)
+        fresh, reasons = content_hash.is_fresh(self.target, self.root, ('src/gone-b.c',))
+        self.assertFalse(fresh, reasons)
+        self.assertTrue(any('missing inputs changed' in line for line in reasons), reasons)
+
     def test_module_api(self):
         content_hash.record(self.target, self.root, ('src/a.c',), ('src/*.c',))
         fresh, reasons = content_hash.is_fresh(self.target, self.root, ('src/a.c',), ('src/*.c',))
