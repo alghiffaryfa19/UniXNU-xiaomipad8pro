@@ -241,6 +241,95 @@ static void testMtReleaseAllEndSequence()
   CHECK(cover.mt.back().claimed);   // tracking again after the wake
 }
 
+// Codex P1 (the stuck plain button): a press the plain device holds when the multitouch route claims is released on
+// the plain device once - the frames carry the press from there - so no later button-up is suppressed into a hold the
+// plain mouse never lets go of.
+static void testMtClaimReleasesPlainButton()
+{
+  CoverFixture cover({.mt = true});
+  CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+  CHECK(cover.i2cRead(packet({contacts(1, 1, {{1, 1600, 1000}})}), 100));   // a press with one finger: the plain left button
+  CHECK((cover.pointer == std::vector<PointerReport>{{1, 0, 0, 0, 0, 0, 0}}));
+  CHECK(!cover.mt.back().claimed && cover.mt.back().frameCount == 0);
+
+  CHECK(cover.i2cRead(packet({contacts(1, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 200));   // a second finger: the route claims
+  CHECK(cover.mt.back().claimed && cover.mt.back().frames[0].button == 1);   // the frames carry the press
+  CHECK((cover.pointer == std::vector<PointerReport>{{1, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0}}));   // the handover release
+
+  CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 300));   // the press ends while claimed
+  CHECK(cover.mt.back().claimed && cover.mt.back().frames[0].button == 0);
+  CHECK(cover.pointer.size() == 2);   // nothing plain: the plain mouse already let go
+
+  CHECK(cover.i2cRead(packet({kLift}), 400));   // both fingers up: no stranded hold, no stray press
+  CHECK(cover.pointer.size() == 2 && cover.pointer.back() == kPointerUp);
+  CHECK(cover.mt.back().frameCount == 3);   // the end sequence (the press disqualified the tap)
+
+  // The plain device stays healthy: a fresh one-finger touch moves the cursor again.
+  CHECK(cover.i2cRead(packet({contacts(0, 1, {{1, 1600, 1000}})}), 600));
+  const size_t before = cover.pointer.size();
+  CHECK(cover.i2cRead(packet({contacts(0, 1, {{1, 1660, 1000}})}), 700));
+  CHECK((cover.pointer.size() == before + 1 && cover.pointer.back() == PointerReport{0, 60, 0, 0, 0, 0, 0}));
+}
+
+// Codex P1 (the staggered two-finger tap): finger 1 lifting a few ms before finger 2 (2 -> 1 -> 0) ends the gesture's
+// MT frames at the first lift, so the tap is decided when the MT path can no longer pulse it - the plain device then
+// taps (two fingers: the right click), and the tap is neither lost nor sent twice.
+static void testMtStaggeredTwoFingerTap()
+{
+  CoverFixture cover({.mt = true});
+  CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+  CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 1000));   // two fingers
+  CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
+
+  CHECK(cover.i2cRead(packet({contacts(0, 1, {{2, 1700, 1000}})}), 1080));   // finger 1 lifts first: the gesture's MT end
+  expectEndSequence(cover.mt.back(), 3, 0);   // lift, gone, empty - no pulse (the tap is not decided yet)
+  CHECK(cover.pointer.empty());   // the remaining finger's hold keeps the plain engine silent
+
+  CHECK(cover.i2cRead(packet({kLift}), 1090));   // finger 2 follows 10 ms later: 90 ms, no travel - a two-finger tap
+  CHECK((cover.pointer == std::vector<PointerReport>{{2, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0}}));   // the right click
+  CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 0);   // the MT device is done: no second tap there
+
+  // The simultaneous lift keeps the MT pulse and stays the only tap (no plain tap on top of it).
+  CoverFixture together({.mt = true});
+  CHECK(together.i2cRead(packet({coverState(0x23)}), 0));
+  CHECK(together.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 2000));
+  CHECK(together.i2cRead(packet({kLift}), 2100));   // both up at once, 100 ms: a two-finger tap
+  expectEndSequence(together.mt.back(), 4, 1);   // the header's pulse, then lift, gone, empty
+  CHECK(together.pointer.empty());
+}
+
+// Codex P1 (the dropped start): replacing one of three tracked fingers ({1,2,3} -> {1,2,4}) needs four records in the
+// transition frame (3's lift + 1, 2 touching + 4's start); the frame carries all of them, so 4 is never touching
+// without its start.
+static void testMtReplacementCarriesLiftAndStart()
+{
+  CoverFixture cover({.mt = true});
+  CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+  CHECK(cover.i2cRead(packet({contacts(0, 3, {{1, 1000, 800}, {2, 1600, 800}, {3, 2200, 800}})}), 100));
+  CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
+  const CoverMtFrame &start = cover.mt.back().frames[0];
+  CHECK(start.n == 3);
+  for (unsigned i = 0; i < 3; ++i) CHECK(finger(start, i).id == i + 1 && finger(start, i).state == pianotouch::kMtStateStart);
+
+  CHECK(cover.i2cRead(packet({contacts(0, 3, {{1, 1000, 800}, {2, 1600, 800}, {4, 2200, 800}})}), 200));   // 3 out, 4 in, one frame
+  CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
+  const CoverMtFrame &swap = cover.mt.back().frames[0];
+  CHECK(swap.n == 4);   // the lift and the start both fit the frame
+  CHECK(finger(swap, 0).id == 3 && finger(swap, 0).state == pianotouch::kMtStateLift);
+  CHECK(finger(swap, 1).id == 1 && finger(swap, 1).state == pianotouch::kMtStateTouching);
+  CHECK(finger(swap, 2).id == 2 && finger(swap, 2).state == pianotouch::kMtStateTouching);
+  CHECK(finger(swap, 3).id == 4 && finger(swap, 3).state == pianotouch::kMtStateStart);
+  CHECK(finger(swap, 3).x == mtCoverX(2200) && finger(swap, 3).type == pianotouch::kMtTypeLittle);
+
+  CHECK(cover.i2cRead(packet({contacts(0, 3, {{1, 1000, 800}, {2, 1600, 800}, {4, 2200, 800}})}), 300));
+  const CoverMtFrame &on = cover.mt.back().frames[0];   // the frame after: 4 touching, its start seen before this
+  CHECK(on.n == 3);
+  CHECK(finger(on, 2).id == 4 && finger(on, 2).state == pianotouch::kMtStateTouching);
+
+  CHECK(cover.i2cRead(packet({kLift}), 1000));
+  expectEndSequence(cover.mt.back(), 3, 0);   // the three tracked fingers lift together at the end
+}
+
 // The device's answers (the cover's 9400 x 4200 surface) and the frame encoding, as MtHid.h gives them.
 static void testMtFeatureAnswersAndFrameEncoding()
 {
@@ -291,7 +380,10 @@ int main()
   testMtTapPulseAndPressBit();
   testMtTypingPalmResting();
   testMtReleaseAllEndSequence();
+  testMtClaimReleasesPlainButton();
+  testMtStaggeredTwoFingerTap();
+  testMtReplacementCarriesLiftAndStart();
   testMtFeatureAnswersAndFrameEncoding();
   std::puts("cover_mt_host: fallback byte-identity, split, coordinate map, lifecycle, tap pulse, typing guard, "
-            "release and feature answers passed");
+            "release, claim button handover, staggered tap, replacement start and feature answers passed");
 }
