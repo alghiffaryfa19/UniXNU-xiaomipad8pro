@@ -134,6 +134,11 @@ static void hostPowerPanic (const char *text)
   gPanicText = text;
   if (getenv ("UFS_TEST_VERBOSE")) printf ("  panic: NativeUfs: %s\n", text);
 }
+// RootQueue.h's aggregation notices (ufs-iacr), as the kernel's hostPowerLog lines.
+static void hostIacrNotice (const char *detail)
+{
+  hostPowerLog ("interrupt aggregation: %s", detail);
+}
 #include "../RootPower.h"
 // RootRecover.h's port: one thread (the recovery's own commands are this thread's), no interrupt, the hold's linger noted.
 static IOLock *gRecoverLock = nullptr;
@@ -177,6 +182,7 @@ static void ufs_test_reset (Callback cb, uint64_t physical)
   for (unsigned i = 0; i < kSlots; ++i) { gSlotEpoch[i] = 0; gSlotTimeoutUs[i] = 0; }
   gSlotCold = 0;
   gLunsAnswered = 0;
+  gUfsIacr = gUfsIacrActive = false;
   gTestAhitIdleUs = 0;
   gTestIrqRestores = 0;
   gPowerVeto = nullptr;

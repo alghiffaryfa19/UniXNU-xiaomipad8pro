@@ -12,11 +12,11 @@
 #include <functional>
 #include <map>
 
-enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow, Oversize, SenseLength, CheckCondition, Timeout,
-  StuckWithReply, Fatal, Stop, Start, HighBase, Busy, TaskSetFull, Aggregation,
+enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow, Oversize, SenseLength, CheckCondition, Ocs, Timeout,
+  StuckWithReply, Fatal, Stop, Start, HighBase, Busy, TaskSetFull, Aggregation, AggregationEnable,
   UicTimeout, UicResult, UicFatal, ExitTimeout, ExitDelayed, ExitStatus, StillHibern8, AutoHibernate,
   // UniXNU-piano: the power sequence
-  EnterResult, EnterTimeout, EnterStatus, EnterNoChange, ExitFailOnce, ExitFailAlways, SyncCheck, SyncTimeout, NopTimeout,
+  EnterResult, EnterTimeout, EnterStatus, EnterNoChange, ExitFailOnce, ExitFailAlways, SyncCheck, SyncTimeout, PowerDownTimeout, NopTimeout,
   // UniXNU-piano 2026-11-29 (ufs-ahit, RootRecover.h): faults of a running link, each `faultLeft` times (0: every time)
   AutoExitUe,      // the controller's own Hibern8 exit at a doorbell fails: IS.UE + UHXS, UPMCRS PWR_FATAL_ERROR, the link stays in
                    // HIBERN8 and the command stays the controller's (its doorbell bit set)
@@ -31,6 +31,7 @@ enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow, Over
 struct Model {
   Fault fault = Fault::None;
   std::array<uint8_t, kDmaBytes> device {};
+  std::vector<uint8_t> stageDevice;            // optional DMA memory mapped by gTestDmaMap
   std::array<uint32_t, 256> registers {};
   uint64_t now = 0;
   unsigned writes = 0, releases = 0, sleeps = 0;
@@ -41,9 +42,11 @@ struct Model {
   uint64_t exitAt = 0;
   unsigned busyLeft = 0, lastSlot = 0;
   std::vector<uint8_t> written;
+  std::vector<UfsPrd> lastPrds;
   std::vector<std::string> events;             // "get", "uic17", "uic18", "ahit=<hex>", "nop", "sync", "read", "write"
   std::function<void (uintptr_t)> onSleep;     // a thread would sleep on this event: the test plays the other thread
-  // Optional backing media for READ(10), WRITE(10) and SYNCHRONIZE CACHE. Data uses the slot's bounce buffer.
+  std::function<void (bool clean, uint64_t address, uint64_t bytes)> onCache;
+  // Optional backing media for READ(10), WRITE(10) and SYNCHRONIZE CACHE, with payload gathered or scattered by the PRDT.
   std::function<void (uint8_t lun, const uint8_t *cdb, uint8_t *data)> onBlockCommand;
   // UniXNU-piano 2026-11-25 (RootDevice.h): the device's query state. Flags and attributes by IDN (index 0); a set bit of
   // queryRefused answers that IDN with response code 0xF5 (invalid IDN); flagSticky: SET FLAG answers success but the flag stays 0.
@@ -65,6 +68,19 @@ struct Model {
   std::map<unsigned, uint32_t> vendorBoot;
 };
 static Model m;
+
+static uint8_t *dmaData (uint64_t address, uint64_t bytes)
+{
+  assert (address >= gHost.phys);
+  uint64_t offset = address - gHost.phys;
+  if (offset < m.device.size ()) {
+    assert (bytes <= m.device.size () - offset);
+    return m.device.data () + offset;
+  }
+  offset -= m.device.size ();
+  assert (offset <= m.stageDevice.size () && bytes <= m.stageDevice.size () - offset);
+  return m.stageDevice.data () + offset;
+}
 
 static std::string hex (uint32_t value) { char text[16]; snprintf (text, sizeof (text), "%x", value); return text; }
 static uint32_t &reg (unsigned offset) { return m.registers.at (offset / 4); }
@@ -242,21 +258,55 @@ static void doorbell (uint32_t value)
     if (m.fault == Fault::NopTimeout) { reg (0x58) |= value; return; }
   }
   if (sync) {
+    assert (cmd[2] == 0 && cmd[1] == 0);
     ++m.syncs;
     m.events.push_back ("sync");
     if (m.fault == Fault::SyncTimeout) { reg (0x58) |= value; return; }
   }
-  if (read) m.events.push_back ("read");
-  if (write) {                                  // WRITE(10): keep what the data area held
-    m.events.push_back ("write");
-    const uint32_t n = uint32_t (cmd[23]) << 8 | cmd[24];
-    m.written.assign (m.device.data () + ufsSlotDataOffset (slot), m.device.data () + ufsSlotDataOffset (slot) + n * 4096);
-  } else {
-    memset (m.device.data () + ufsSlotDataOffset (slot), 0x7b + slot, kDataMax);   // a write leaves its buffer
+  if (scsi && cmd[16] == 0x1b && cmd[20] == 0x30) {
+    assert (cmd[2] == 0xd0 && cmd[1] == 0 && !(cmd[17] | cmd[18] | cmd[19] | cmd[21]));
+    m.events.push_back ("power-down");
+    if (m.fault == Fault::PowerDownTimeout) { reg (0x58) |= value; return; }
   }
-  if (m.onBlockCommand && (read || write || sync))
-    m.onBlockCommand (cmd[2], cmd + 16, m.device.data () + ufsSlotDataOffset (slot));
-  *reinterpret_cast<uint32_t *> (m.device.data () + ufsSlotUtrdOffset (slot) + 8) = 0;
+  if (read || write) {
+    m.events.push_back (read ? "read" : "write");
+    const uint32_t bytes = loadBe32 (cmd + 12);
+    assert (bytes == (uint32_t (cmd[23]) << 8 | cmd[24]) * 4096 && bytes <= kXferMax);
+    const uint32_t geometry = reinterpret_cast<const uint32_t *> (utrd)[7];
+    const unsigned entries = geometry & 0xffff;
+    assert ((geometry >> 16) == kPrdtOffset / 4 && entries && entries <= kMaxPrds);
+    auto &payload = m.written;
+    std::vector<uint8_t> incoming;
+    auto &data = write ? payload : incoming;
+    data.resize (bytes);
+    if (read) std::fill (data.begin (), data.end (), 0x7b + slot);
+    m.lastPrds.clear ();
+    const auto *prd = reinterpret_cast<const uint32_t *> (cmd + kPrdtOffset);
+    uint32_t at = 0;
+    for (unsigned i = 0; i < entries; ++i, prd += 4) {
+      const uint64_t address = uint64_t (prd[1]) << 32 | prd[0];
+      const uint32_t size = prd[3] + 1;
+      assert (!prd[2] && size && size <= kPrdMax && !(size & 4095) && !(address & 4095) && size <= bytes - at);
+      m.lastPrds.push_back ({address, size});
+      if (write) memcpy (data.data () + at, dmaData (address, size), size);
+      at += size;
+    }
+    assert (at == bytes);
+    const bool busy = m.busyLeft && (m.fault == Fault::Busy || m.fault == Fault::TaskSetFull);
+    if (m.onBlockCommand && !busy) m.onBlockCommand (cmd[2], cmd + 16, data.data ());
+    if (read) {
+      at = 0;
+      for (auto piece : m.lastPrds) {
+        memcpy (dmaData (piece.addr, piece.bytes), data.data () + at, piece.bytes);
+        at += piece.bytes;
+      }
+    }
+  } else {
+    auto *data = m.device.data () + ufsSlotDataOffset (slot);
+    memset (data, 0x7b + slot, kDataMax);
+    if (sync && m.onBlockCommand) m.onBlockCommand (cmd[2], cmd + 16, data);
+  }
+  *reinterpret_cast<uint32_t *> (m.device.data () + ufsSlotUtrdOffset (slot) + 8) = m.fault == Fault::Ocs ? 2 : 0;
   if (m.fault == Fault::Empty) return;
   memcpy (rsp, cmd, 32);
   rsp[0] = cmd[0] + 0x20;
@@ -322,7 +372,9 @@ static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *bytes)
       return 0;
     }
     if ((address == 0x60 && ((m.fault == Fault::Stop && !value) || (m.fault == Fault::Start && value))) ||
-        (address == 0x54 && m.fault == Fault::HighBase) || (address == 0x4c && m.fault == Fault::Aggregation)) return 0;
+        (address == 0x54 && m.fault == Fault::HighBase) ||
+        (address == 0x4c && (m.fault == Fault::Aggregation ||
+                             (m.fault == Fault::AggregationEnable && (value & kUtriacrIaen))))) return 0;
     if (address == 0x58) { reg (0x58) |= uint32_t (value); doorbell (uint32_t (value)); return 0; }
     if (address == 0x5c) { ++m.clears; reg (0x58) &= uint32_t (value); m.stuck &= uint32_t (value); return 0; }
     if (address == 0x34) {
@@ -344,15 +396,39 @@ static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *bytes)
       reg (0x34) = uint32_t (value & 1);
       return 0;
     }
+    if (address == 0x4c) {
+      // UTRIACR as real UFSHCI silicon: IAPWEN (bit 24) is WRITE-ONLY and never reads back; a write carrying it latches
+      // IAEN and the parameters (IACTH, IATOVAL), a write without it leaves the parameters as they were (Linux's per-batch
+      // reset: IAEN | CTRST only). CTRST's own read-back value is not checked anywhere, so it is stored as written.
+      const uint32_t previous = reg (0x4c);
+      uint32_t stored = value & ~kUtriacrIapwen;
+      if (!(value & kUtriacrIapwen))
+        stored |= previous & ((kUtriacrCthMask << kUtriacrCthShift) | kUtriacrTmoMask);
+      reg (0x4c) = stored;
+      return 0;
+    }
     m.registers.at (address / 4) = uint32_t (value);
     if (address == 0x90) uic (uint32_t (value));
     return 0;
   }
   if (op == 2 || op == 3) {
     assert (address >= gHost.phys && address - gHost.phys + value <= m.device.size ());
-    uint8_t *at = m.device.data () + (address - gHost.phys);
-    if (op == 2) { ++m.releases; memcpy (at, bytes, value); m.released = true; }
-    else memcpy (bytes, at, value);
+    if (m.onCache) m.onCache (op == 2, address, value);
+    auto *cpu = static_cast<uint8_t *> (bytes);
+    const uint64_t stage = gTestDmaMap ? gTestDmaMap (cpu) : 0;
+    if (op == 2) { ++m.releases; m.released = true; }
+    if (stage) {
+      assert (!(value & 4095));
+      for (uint64_t offset = 0; offset < value; offset += 4096) {
+        auto *at = dmaData (gTestDmaMap (cpu + offset), 4096);
+        if (op == 2) memcpy (at, cpu + offset, 4096);
+        else memcpy (cpu + offset, at, 4096);
+      }
+    } else {
+      auto *at = dmaData (address, value);
+      if (op == 2) memcpy (at, bytes, value);
+      else memcpy (bytes, at, value);
+    }
     return 0;
   }
   if (op == 4) return m.now++;

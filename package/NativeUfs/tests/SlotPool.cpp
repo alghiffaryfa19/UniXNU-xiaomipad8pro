@@ -73,6 +73,9 @@ void cacheCivac (const void *, size_t) {}
 void cacheInvalidate (const void *, size_t) {}
 uint32_t read32 (uintptr_t, unsigned) { return 0; }
 void hostWrite (unsigned, uint32_t) {}
+// RootQueue.h owns this in the kernel and in the full-model harnesses; this pool-only harness has no aggregation (and
+// hostIrqIssue is false, so RootCommands.h's I-bit rule never consults it).
+bool gUfsIacrActive = false;
 }  // namespace
 
 #pragma clang diagnostic push

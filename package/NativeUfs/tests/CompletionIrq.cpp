@@ -39,8 +39,9 @@ struct TestIrqPort {
   uint64_t started;
   uint32_t status () { return reg (0x20); }
   void ack (uint32_t bits) { reg (0x20) &= ~bits; }
-  // ufs-iacr (CompletionIrq.h): counted always, written only with the switch armed.
-  void aggrReset () { ++sim.aggrResets; if (gUfsIacr) reg (0x4c) = kUfsIacrResetWord; }
+  // ufs-iacr (CompletionIrq.h): counted always, written only while the aggregation is active on the controller
+  // (gUfsIacrActive: native-ufs-iacr=1 AND the parameters verified — a write after a fallback would re-enable IAEN).
+  void aggrReset () { ++sim.aggrResets; if (gUfsIacrActive) reg (0x4c) = kUfsIacrResetWord; }
   uint32_t doorbell () { return reg (0x58); }
   void enable (uint32_t ie) { reg (0x24) = ie; sim.enables.push_back (ie); m.events.push_back ("ie=" + hex (ie)); }
   uint64_t now () { return m.now; }
@@ -161,6 +162,13 @@ static bool entryAnnounces (unsigned entry)
 {
   return (*reinterpret_cast<const uint32_t *> (m.device.data () + ufsSlotUtrdOffset (entry / 2)) >> 24) & 1;
 }
+// ufs-iacr: with the aggregation active the controller raises UTRCS for the completions of entries WITHOUT the I bit too
+// (the batch: IACTH completions or the IATOVAL timer, whichever first — here the batch is one completion and the timer is
+// instantaneous). Without it only the I bit does.
+static bool entryInterrupts (unsigned entry)
+{
+  return entryAnnounces (entry) || gUfsIacrActive;
+}
 
 // The line: while (IS & IE) is not zero and it reaches the CPU, the handler runs (a level line: again until it is deasserted).
 static void line ()
@@ -185,7 +193,7 @@ static void settle ()
     sim.pending.erase (sim.pending.begin () + long (i));
     *reinterpret_cast<uint32_t *> (m.device.data () + ufsSlotUtrdOffset (p.entry / 2) + 8) = p.ocs;
     reg (0x58) &= ~(1U << p.entry);
-    if (entryAnnounces (p.entry)) reg (0x20) |= 1;
+    if (entryInterrupts (p.entry)) reg (0x20) |= 1;
   }
   if (sim.fatalAt && m.now >= sim.fatalAt) { sim.fatalAt = 0; reg (0x20) |= 0x20000; }
   if (sim.uicDue && m.now >= sim.uicDue) { sim.uicDue = 0; reg (0x20) |= 1U << 10; }   // the deferred UIC completion
@@ -206,7 +214,7 @@ static uint64_t simIo (unsigned op, uint64_t address, uint64_t value, void *byte
       sim.pending.push_back ({ entry, *ocs, m.now + sim.latency (entry) });
       *ocs = 0x0f;
       reg (0x58) |= bit;
-    } else if (completed && entryAnnounces (entry)) {
+    } else if (completed && entryInterrupts (entry)) {
       reg (0x20) |= 1;
     }
     settle ();
@@ -564,8 +572,9 @@ static void uicCompletesByInterrupt ()
 }
 
 // ufs-iacr: every handled UTRCS batch resets the aggregation counter and timer before the doorbell is read (Linux
-// ufshcd_reset_intr_aggr's word, IAEN kept set); a stray or UCCS-only entry does not; the register is written only with
-// native-ufs-iacr=1 and stays untouched at the default.
+// ufshcd_reset_intr_aggr's word, IAEN kept set); a stray or UCCS-only entry does not; the register is written only while
+// the aggregation is active (native-ufs-iacr=1 and the parameters verified) and stays untouched at the default and after
+// a fallback.
 static void aggrResetBatches ()
 {
   const UfsIrqStats &s = gIrq.stats;
@@ -573,9 +582,9 @@ static void aggrResetBatches ()
   start (true);
   sim.latency = [] (unsigned) { return 300; };
   assert (hostNop () == 0 && s.acks == 1 && sim.aggrResets == 1 && reg (0x4c) == 0);
-  // Armed: the exact reset word. A duplicate handler entry (a stray) adds no reset.
+  // Armed and active: the exact reset word. A duplicate handler entry (a stray) adds no reset.
   start (true);
-  gUfsIacr = true;
+  gUfsIacrActive = true;
   sim.latency = [] (unsigned) { return 300; };
   sim.duplicates = 1;
   assert (hostNop () == 0 && s.entries == 2 && s.acks == 1 && s.strays == 1 && sim.aggrResets == 1 &&
@@ -587,9 +596,56 @@ static void aggrResetBatches ()
   assert (hostLinkCommand (0x01, 0x00410000, &why) && !why && s.uic == 1 && s.acks == 1 && sim.aggrResets == 1);
   sim.latency = [] (unsigned) { return 300; };
   assert (hostNop () == 0 && s.acks == 2 && sim.aggrResets == 2 && reg (0x4c) == kUfsIacrResetWord);
+  // Fallen back: the write stays away (it carries IAEN and would re-enable the aggregation) — the handler still counts
+  // its per-batch reset call, but the register is untouched.
+  gUfsIacrActive = false;
+  assert (hostNop () == 0 && s.acks == 3 && sim.aggrResets == 3 && reg (0x4c) == kUfsIacrResetWord);
   gUfsIacr = false;
   puts ("PASS: ufs-iacr: the aggregation counter and timer reset once per handled UTRCS batch (Linux ufshcd_reset_intr_aggr's "
-        "0x80010000, before the doorbell read), never for a stray or a UCCS-only entry; nothing written at the default");
+        "0x80010000, before the doorbell read), never for a stray or a UCCS-only entry; nothing written at the default or "
+        "after a fallback");
+}
+
+// ufs-iacr (Codex P1): with the aggregation active a SCSI entry carries NO I bit — the I bit fires UTRCS at once and
+// would bypass UTRIACR's coalescing — while the announce bookkeeping still completes it (the model raises UTRCS for the
+// batch: entryInterrupts above). Admin commands (NOP OUT, query) keep the I bit, as does every command once the
+// aggregation is off or fell back.
+static void aggregatedCommands ()
+{
+  const auto iBit = [&] (unsigned slot) { return entryAnnounces (unsigned (gSlotGeom[slot].entry)); };
+  uint8_t tur[6] = {};
+  uint64_t deadline;
+  uint32_t scsi;
+  // Aggregation off (the default): every entry keeps its I bit.
+  start (true);
+  sim.latency = [] (unsigned) { return 300; };
+  assert (hostScsiIssue (ufsSlot (1), 0, tur, 6, 0, 0, 200000, &deadline, &scsi) == 0);
+  assert (iBit (1));
+  assert (hostScsiAwait (ufsSlot (1), 0, 0, 0, deadline, &scsi) == 0);
+  // Active: the SCSI entry has no I bit, its batch's UTRCS announces it still (woken, not timed out), and a slot used
+  // again (the announce forgotten) gets no I bit either.
+  start (true);
+  gUfsIacr = gUfsIacrActive = true;
+  sim.latency = [] (unsigned) { return 300; };
+  const unsigned before = unsigned (gIrq.stats.wokeIrq);
+  assert (hostScsiIssue (ufsSlot (1), 0, tur, 6, 0, 0, 200000, &deadline, &scsi) == 0 && !iBit (1));
+  assert (hostScsiAwait (ufsSlot (1), 0, 0, 0, deadline, &scsi) == 0 && !gHost.poisoned);
+  assert (gIrq.stats.wokeIrq == before + 1 && gIrq.stats.wokeTimeout == 0 && gIrq.stats.misses == 0);
+  assert (hostScsiIssue (ufsSlot (1), 0, tur, 6, 0, 0, 200000, &deadline, &scsi) == 0 && !iBit (1));
+  assert (hostScsiAwait (ufsSlot (1), 0, 0, 0, deadline, &scsi) == 0 && gIrq.stats.misses == 0);
+  // The admin commands keep the I bit: NOP OUT, then a query (both on slot 0).
+  assert (hostNop () == 0 && iBit (0));
+  uint32_t value = 0;
+  assert (hostQueryRead (3, 2, &value) == kIOReturnSuccess && value == 0x11 && iBit (0));
+  // Fallen back: the SCSI entries carry the I bit again (immediate UTRCS per completion, as qualified).
+  gUfsIacrActive = false;
+  assert (hostScsiIssue (ufsSlot (2), 0, tur, 6, 0, 0, 200000, &deadline, &scsi) == 0 && iBit (2));
+  assert (hostScsiAwait (ufsSlot (2), 0, 0, 0, deadline, &scsi) == 0);
+  assert (!gHost.poisoned);
+  gUfsIacr = gUfsIacrActive = false;
+  puts ("PASS: ufs-iacr UTRD.I: an active aggregation clears the SCSI entries' I bit (their batch still announces them, "
+        "zero misses, slots reused announced again), NOP OUT and query keep theirs, aggregation off or fallen back sets "
+        "it on every entry again");
 }
 
 static void power ()
@@ -844,6 +900,7 @@ int main ()
   proof ();
   uicCompletesByInterrupt ();
   aggrResetBatches ();
+  aggregatedCommands ();
   power ();
   counters ();
   waitAccounting ();

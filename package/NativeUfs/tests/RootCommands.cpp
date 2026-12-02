@@ -90,27 +90,45 @@ int main ()
   assert (!ufs_test_start_queue () && m.getCommands == 0 && m.exitCommands == 0 && m.releases == 0);
   reset (); m.bringUp = true; reg (0x4c) = 0x81001f20;
   assert (ufs_test_stop_queue () && ufs_test_start_queue ());
-  assert (gRootDiagnostic.iacrBefore == 0x81001f20 && gRootDiagnostic.iacr == 0);
+  assert (gRootDiagnostic.iacrBefore == 0x81001f20);
+  assert (!(gRootDiagnostic.iacr & kUtriacrIaen) && !(reg (0x4c) & kUtriacrIaen) && !gUfsIacrActive);   // IAEN 0; the firmware's parameters may remain
   m.bringUp = false;
-  assert (reg (0x4c) == 0 && hostNop () == 0);
+  assert (hostNop () == 0);
   reset (Fault::Aggregation); m.bringUp = true; reg (0x4c) = 0x81001f20;
   assert (ufs_test_stop_queue () && !ufs_test_start_queue ());
   assert (reg (0x50) == 0 && reg (0x60) == 0 && m.releases == 0);
   // ufs-iacr: the exact UTRIACR words (Linux ufshcd's config INT_AGGR_ENABLE | INT_AGGR_PARAM_WRITE | 31 << 8 |
   // INT_AGGR_DEF_TO 0x02 = 0x81001f02, the 40 us unit making 2 = 80 us; the reset IAEN | CTRST = 0x80010000) written at
-  // the takeover when native-ufs-iacr=1, refused when the controller does not read the parameters back; the default kept
-  // the disable above.
+  // the takeover when native-ufs-iacr=1. The read-back verifies IAEN and the parameters only — IAPWEN (bit 24) is
+  // write-only and reads 0 on real silicon — and a genuine mismatch disables aggregation again and falls back for this
+  // boot instead of refusing the takeover (the model keeps the firmware's latched parameters on the disable: 0x1f20).
   assert (kUfsIacrWord == 0x81001f02U && kUfsIacrResetWord == 0x80010000U && kUtriacrIapwen == 0x01000000U &&
-          kUfsIacrCthWord == (31U << 8));
+          kUfsIacrCthWord == (31U << 8) && kUfsIacrReadback == 0x80001f02U);
   reset (); m.bringUp = true; reg (0x4c) = 0x81001f20;
   gUfsIacr = true;
+  gPowerLines.clear ();
   assert (ufs_test_stop_queue () && ufs_test_start_queue ());
-  assert (reg (0x4c) == 0x81001f02 && gRootDiagnostic.iacrBefore == 0x81001f20 && gRootDiagnostic.iacr == 0x81001f02);
+  assert (reg (0x4c) == 0x80001f02 && gRootDiagnostic.iacrBefore == 0x81001f20 && gRootDiagnostic.iacr == 0x80001f02);
+  assert (gUfsIacrActive && gPowerLines.empty ());               // the parameters stick: active, no notice
   gUfsIacr = false; m.bringUp = false;
+  // A genuine mismatch (the enable's write swallowed: IATOVAL reads 0x20, not 0x02) falls back cleanly: aggregation
+  // disabled again (IAEN 0 verified), bring-up continues, the boot log says so. Nothing quarantined, nothing refused.
+  reset (Fault::AggregationEnable); m.bringUp = true; reg (0x4c) = 0x81001f20;
+  gUfsIacr = true;
+  gPowerLines.clear ();
+  assert (ufs_test_stop_queue () && ufs_test_start_queue ());
+  assert (!gUfsIacrActive && !(reg (0x4c) & kUtriacrIaen));
+  assert (linesContain ("read-back mismatch") && linesContain ("disabled again"));
+  gUfsIacr = false; m.bringUp = false;
+  // Even the disable swallowed (the register ignores every UTRIACR write): the boot still goes on in the normal
+  // unaggregated IRQ mode (every entry keeps its I bit), the log names the IAEN that stayed set.
   reset (Fault::Aggregation); m.bringUp = true; reg (0x4c) = 0x81001f20;
   gUfsIacr = true;
-  assert (ufs_test_stop_queue () && !ufs_test_start_queue ());   // the write swallowed: IATOVAL reads 0x20, not 0x02
-  assert (reg (0x50) == 0 && reg (0x60) == 0 && m.releases == 0);
+  gPowerLines.clear ();
+  assert (ufs_test_stop_queue () && ufs_test_start_queue ());
+  assert (!gUfsIacrActive && (reg (0x4c) & kUtriacrIaen));
+  assert (linesContain ("IAEN") && linesContain ("bring-up goes on"));
+  assert (hostNop () == 0 && !gHost.poisoned);
   gUfsIacr = false; m.bringUp = false;
   // Command slots: each slot's entry, descriptor, tag and data area; the pool; busy retries; the panic slot; one-slot fallback.
   for (unsigned slot = 0; slot < kRegionSlots; ++slot) {

@@ -354,9 +354,19 @@ static bool hostResume (void)
   ++gPower.resumes;
   gPower.state = UfsPower::On;
   // ufs-iacr (RootQueue.h): the wake re-arms the aggregation before the queue is released (a host reset on the way here
-  // cleared it — hostRecoverResumeReset; Hibern8 leaves it alone) and starts its counter empty. Nothing without
-  // native-ufs-iacr=1.
-  if (gUfsIacr) hostWrite (0x4c, kUfsIacrWord);
+  // cleared it — hostRecoverResumeReset; Hibern8 leaves it alone) and starts its counter empty. Only when it was verified
+  // active at the takeover (gUfsIacrActive): after a fallback the register stays 0 (the boot is in the normal unaggregated
+  // IRQ mode), and IAPWEN is write-only — the read-back verifies IAEN and the parameters only. A word that no longer sticks
+  // falls back for good (gUfsIacrActive false): every entry keeps its I bit, no notice-worthy state changes silently.
+  if (gUfsIacrActive) {
+    hostWrite (0x4c, kUfsIacrWord);
+    if ((read32 (gHost.hc, 0x4c) & (kUtriacrIaen | (kUtriacrCthMask << kUtriacrCthShift) | kUtriacrTmoMask)) != kUfsIacrReadback) {
+      hostWrite (0x4c, 0);
+      gUfsIacrActive = false;
+      hostPowerLog ("resume %u: UTRIACR does not stick after the wake (read-back %08x): aggregation off, normal unaggregated "
+                    "IRQ mode for this boot", number, read32 (gHost.hc, 0x4c));
+    }
+  }
   hostIrqQuiesce (false);
   hostHoldSet (false);
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "

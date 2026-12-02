@@ -116,6 +116,9 @@ void cacheInvalidate(const void *buffer, size_t bytes)
 }
 uint32_t read32(uintptr_t, unsigned reg);
 void hostWrite(unsigned reg, uint32_t value);
+// RootQueue.h owns this in the kernel and in the full-model harnesses; this quarantine harness has no aggregation (and
+// hostIrqIssue is false, so RootCommands.h's I-bit rule never consults it).
+bool gUfsIacrActive = false;
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"

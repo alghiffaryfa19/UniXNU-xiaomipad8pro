@@ -138,7 +138,7 @@ piano-gpu-mem|A|-|package/PianoA830/board/PianoA830.cpp:1816|PE_parse_boot_argn\
 piano-sleep-state|E|1|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:286|static uint32_t piano_sleep_state = (1);
 piano-sleep-max|E|-|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:289|static uint32_t piano_sleep_max_s;
 native-ufs-irq|A|1|package/NativeUfs/NativeUfs.cpp:1663|uint32_t want = (1), spin = 0;
-native-ufs-fast|A|1|package/NativeUfs/NativeUfs.cpp:4376|uint32_t fast = (1), perf = 0, workers = 0
+native-ufs-fast|A|1|package/NativeUfs/NativeUfs.cpp:4385|uint32_t fast = (1), perf = 0, workers = 0
 piano-gpu-idle|E|1|package/PianoA830/board/PianoA830.cpp:796|bootArg\("piano-gpu-idle", (1)\)
 piano-gpu-skin-table|E|1|package/PianoA830/board/PianoA830.cpp:2905|bootArg\("piano-gpu-skin-table", (1)\)
 piano-bt-spmi|E|1|package/PianoBluetooth/PianoBluetooth.cpp:139|gArgs\.level < 2 \? 0 : (1)|the conditional default already yields 1 at the installed context (wifi>=2)
@@ -155,9 +155,9 @@ pstore-console|V|-|patches/k27/0055-k27-pstore-console-phys-the-console-mirrored
 pstore-console-size|V|-|patches/k27/0055-k27-pstore-console-phys-the-console-mirrored-into-a-RAM-mail.patch:88|uint64_t base = (PSTORE_CVP_BASE), bytes = (PSTORE_CVP_BYTES);|site-pin: the kernel's mirror size
 # data-store-part / data-store-lba / native-ufs-shared-part: derived from the GPT (the PARTLABEL rule), the
 # window from partition end - reserve - seed window; duplicate names refuse at the layout; explicit args win.
-data-store-part|V|macos_data|package/NativeUfs/NativeUfs.cpp:4318|strlcpy \(gStorePartition, "(macos_data)", sizeof \(gStorePartition\)\)|the derived store name (NativeUfs::start); pool-only accepts the derived binding (poolBootArgumentsValid)
-data-store-lba|V|-|package/NativeUfs/NativeUfs.cpp:2433|uint64_t first = (storeWindowFirst) \(part, reserve, blocks\);|site-pin: the window binding derives from the store partition's end minus the log reserve minus the seed's window (StoreDerived: pad1 90734586, pad2 37713919)
-native-ufs-shared-part|V|-|package/NativeUfs/NativeUfs.cpp:4588|(gWantShared = gSharedArgs != 0)|site-pin: the shared window derives from the always-on shared_data GPT scan (invalid or duplicate names refuse)
+data-store-part|V|macos_data|package/NativeUfs/NativeUfs.cpp:4327|strlcpy \(gStorePartition, "(macos_data)", sizeof \(gStorePartition\)\)|the derived store name (NativeUfs::start); pool-only accepts the derived binding (poolBootArgumentsValid)
+data-store-lba|V|-|package/NativeUfs/NativeUfs.cpp:2442|uint64_t first = (storeWindowFirst) \(part, reserve, blocks\);|site-pin: the window binding derives from the store partition's end minus the log reserve minus the seed's window (StoreDerived: pad1 90734586, pad2 37713919)
+native-ufs-shared-part|V|-|package/NativeUfs/NativeUfs.cpp:4597|(gWantShared = gSharedArgs != 0)|site-pin: the shared window derives from the always-on shared_data GPT scan (invalid or duplicate names refuse)
 # droidvm-utc / droidvm-tz: the calendar already starts from the PMIC RTC (piano-rtc=1, k27 0060); the build
 # time is the ADT's /chosen piano-clock-floor (the RTC-invalid floor); the timezone is the OS's /etc/localtime.
 droidvm-utc|V|-|patches/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch:168|[(]droidvm-utc off the command line[)]: the RTC-invalid floor is /chosen/(piano-clock-floor)|site-pin: the RTC-invalid floor is the ADT property (make-piano-adt --clock-floor; the builders stamp it)
