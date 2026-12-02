@@ -59,7 +59,7 @@ template <class Load> Pins surveyPins(Load &&load)
 // ---------------------------------------------------------------------------------------------------------- clocks (GCC)
 struct Clocks {
   uint32_t usb30Gdsc = 0, master = 0, sleep = 0, mockUtmi = 0, cfgNoc = 0, aggre = 0;
-  uint32_t phyGdsc = 0, aux = 0, comAux = 0, pipe = 0, clkrefUsb2 = 0, clkrefUsb3 = 0;
+  uint32_t phyGdsc = 0, aux = 0, comAux = 0, pipe = 0, pipeMux = 0, clkrefUsb2 = 0, clkrefUsb3 = 0;
   bool coreOn = false, phyOn = false;
 };
 inline bool gdscOn(uint32_t v) { return (v & pianohw::kGdscPwrOn) != 0; }
@@ -78,6 +78,7 @@ template <class Load> Clocks surveyClocks(Load &&load)
   c.aux = load(kGcc + kGccUsb3PhyAux);
   c.comAux = load(kGcc + kGccUsb3PhyComAux);
   c.pipe = load(kGcc + kGccUsb3PhyPipe);
+  c.pipeMux = load(kGcc + kGccUsb3PhyPipeMux);
   c.clkrefUsb2 = load(kTcsrUsb2ClkRef);
   c.clkrefUsb3 = load(kTcsrUsb3ClkRef);
   // PianoDwc3's rule for its own probe (clocksOn()): the power domain and the three clocks of the register interface.
@@ -85,12 +86,22 @@ template <class Load> Clocks surveyClocks(Load &&load)
   c.phyOn = gdscOn(c.phyGdsc) && branchOn(c.aux) && branchOn(c.comAux);
   return c;
 }
+// The pipe clock's parent (gcc_usb3_prim_phy_pipe_clk_src, 2 bits): 0 the QMP PHY's wrapper pipe (SuperSpeed possible), 2 TCXO
+// (the UTMI loan's stance, or the fallback/teardown), anything else unknown.
+inline uint32_t pipeMuxParent(uint32_t mux) { return mux & 3u; }
+inline const char *pipeMuxName(uint32_t mux)
+{
+  const uint32_t p = pipeMuxParent(mux);
+  return p == kPipeMuxPhy ? "the QMP PHY's pipe (SuperSpeed possible)" : p == kPipeMuxTcxo ? "TCXO (UTMI loan)" : "?";
+}
+// QSCRATCH_EXTRA_INP_REG bit 5: set while SuperSpeed training is stopped (the PIPE is UTMI or DP-only; dwc3-qcom).
+inline bool ssDisabled(uint32_t extraInp) { return (extraInp & kQscratchSsDisable) != 0; }
 
 // ------------------------------------------------------------------------------------------------------------- DWC3 core
 struct Core {
   bool read = false;
   uint32_t gsnpsid = 0, gversion = 0, gctl = 0, gsts = 0, guctl = 0, gsbuscfg0 = 0, gusb2phycfg = 0, gusb3pipectl = 0;
-  uint32_t dctl = 0, dsts = 0, qsGeneral = 0, qsHsPhy = 0, qsSsPhy = 0;
+  uint32_t dctl = 0, dsts = 0, qsGeneral = 0, qsHsPhy = 0, qsSsPhy = 0, qsExtraInp = 0;
 };
 template <class Load> Core surveyCore(const Clocks &c, Load &&load)
 {
@@ -112,6 +123,7 @@ template <class Load> Core surveyCore(const Clocks &c, Load &&load)
   k.qsGeneral = load(kQscratch + kQsGeneralCfg);
   k.qsHsPhy = load(kQscratch + kQsHsPhyCtrl);
   k.qsSsPhy = load(kQscratch + kQsSsPhyCtrl);
+  k.qsExtraInp = load(kQscratch + kQscratchExtraInp);
   return k;
 }
 inline uint32_t prtcap(uint32_t gctl) { return (gctl & kGctlPrtcapMask) >> kGctlPrtcapShift; }
@@ -140,10 +152,38 @@ inline bool utmiAsPipe(const Core &k)
 }
 
 // ------------------------------------------------------------------------------------------------------------------ xHCI
+// One Protocol Speed ID entry of a Supported Protocol capability (PSID 3:0, PSIV 15:8, exponent 19:16, mantissa 31:20, the
+// mantissa BCD): what the capability advertises instead of the five default speed IDs.
+struct SpeedId {
+  uint8_t psid = 0, psiv = 0, exponent = 0;
+  uint32_t mantissa = 0;
+};
+constexpr unsigned kMaxSpeedIds = 8;
 struct Protocol {
   uint8_t major = 0, minor = 0, portOffset = 0, portCount = 0;
   uint32_t name = 0;   // "USB " = 0x20425355
+  uint8_t speedIdCount = 0;
+  SpeedId speedIds[kMaxSpeedIds];
 };
+// The mantissa is BCD (0x105 = 105). Exponent: 0 none, 1 k(10^3), 2 M(10^6), 3 G(10^9). The entry's rate in Mb/s (0: not decodable).
+inline uint32_t speedIdMbps(const SpeedId &s)
+{
+  unsigned value = 0;
+  for (uint32_t m = s.mantissa; m; m /= 16) {
+    const unsigned digit = unsigned(m & 0xfu);
+    if (digit > 9) return 0;
+    value = value * 10 + digit;
+  }
+  uint64_t bps = value;
+  for (unsigned e = 0; e < s.exponent; ++e) bps *= 1000;
+  return uint32_t(bps / 1000000);   // 5 Gb/s: mantissa 05, exponent 3 -> 5000
+}
+inline const SpeedId *findSpeedId(const Protocol &p, unsigned id)
+{
+  for (unsigned i = 0; i < p.speedIdCount; ++i)
+    if (p.speedIds[i].psid == id) return &p.speedIds[i];
+  return nullptr;
+}
 struct Xhci {
   bool caps = false, sane = false, walked = false;
   uint32_t cap[8] = {};
@@ -226,6 +266,20 @@ template <class Load> Xhci surveyXhci(const Clocks &c, const Core &k, unsigned l
       const uint32_t ports = load(kXhci + at + 8);
       p.portOffset = uint8_t(ports & 0xffu);
       p.portCount = uint8_t((ports >> 8) & 0xffu);
+      // The optional speed-ID entries follow the ports dword (a PSID of 0 ends them, as does the capability's span: a chain
+      // whose next pointer is 0 has no readable end, so it is not probed).
+      const uint32_t next = (head >> 8) & 0xffu;
+      if (next && 12 + 4 <= next * 4 && at + 12 + 4 <= kXhciBytes) {
+        for (unsigned e = 0; e < kMaxSpeedIds && 12 + 4 * (e + 1) <= next * 4 && at + 12 + 4 * (e + 1) <= kXhciBytes; ++e) {
+          const uint32_t entry = load(kXhci + at + 12 + 4 * e);
+          if (!(entry & 0xfu)) break;
+          SpeedId &s = p.speedIds[p.speedIdCount++];
+          s.psid = uint8_t(entry & 0xfu);
+          s.psiv = uint8_t(entry >> 8);
+          s.exponent = uint8_t((entry >> 16) & 0xfu);
+          s.mantissa = entry >> 20;
+        }
+      }
     }
     const uint32_t next = (head >> 8) & 0xffu;
     if (!next) break;

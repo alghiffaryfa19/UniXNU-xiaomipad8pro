@@ -394,8 +394,40 @@ mid-switch and the switch stops before the glue store). Order:
     selection stays (PianoDwc3 selects it too). Else the core stays in the host role until the next boot.
 
 Not done at level 5 (on purpose): the eUSB2 repeater's host clock force (an SPMI write: owner check first; Linux's workaround for L2
-entry, not needed for a connection), the QMP PHY (H7), SUN's other stock host values, GCTL.DSBLCLKGTNG (left as found), any
-interrupt, any role lock shared with other kexts (level 5 is the only writer: PianoDwc3 off or time-separated, §7).
+entry, not needed for a connection), the QMP PHY (H7; §6.2b brings it up behind its opt-in argument), SUN's other stock host values,
+GCTL.DSBLCLKGTNG (left as found), any interrupt, any role lock shared with other kexts (level 5 is the only writer: PianoDwc3 off or
+time-separated, §7).
+
+#### 6.2b The opt-in SuperSpeed bring-up (`QmpPhy.h`, host-tested by `tests/qmp_host.cpp`, 2026-12-02)
+
+`piano-usbhost-qmp-init=1` (default **0**) brings the QMP USB3 PHY up natively for a host session (5 Gbit/s; the ceiling is Gen 1,
+§2.2 — nothing on this port demonstrates 10). With the argument absent or 0 the bring-up is never called and the UTMI-as-PIPE loan
+is byte-identical to before it existed (zero QMP/mux/EXTRA_INP writes). The sequence (the Linux `phy-qcom-qmp-combo.c`
+sm8750/v8 configuration and `dwc3-qcom.c`'s pipe selection, read as behaviour; the word lists live in `UsbHostHw.h`):
+
+1. **Power/clocks** — GDSC `0x50018` on (SW_COLLAPSE off, the 2/2/2 waits, RETAIN_FF, PWR_ON polled 10 ms), aux `0x39064` and
+   com_aux `0x39068` branches, TCSR USB3 clkref (enable bit 0); both BCRs `0x50000`/`0x50008` pulsed (assert, 20 µs, deassert).
+2. **DP_COM** (USB3-only mode) — `POWER_DOWN_CTRL` SW_PWRDN; `RESET_OVRD` both PHYs to software; `TYPEC_CTRL` = port-select mux |
+   (reverse ? value) from the Type-C witness (gpio61 at levels 5/6, the loan route at levels 3/4); `PHY_MODE_CTRL` = USB3; the USB3
+   reset back to hardware (the DP one stays in software); `SWI_CTRL`/`SW_RESET` clear; PCS `POWER_DOWN_CONTROL` SW_PWRDN (the v8
+   layout has no AON toggle; sm8750 inverts no CC polarity and has no power-down delay).
+3. **Word lists** — serdes 48 → `0x1000`, tx 11 (PI_QEC_CTRL per lane) → `0x1400`/`0x1800`, rx 40 → `0x1600`/`0x1a00`, pcs 14 →
+   `0x1e00`, pcs-usb 4 → `0x2100`; PCS `SW_RESET` clear, `START_CONTROL` bits 1:0, `PCS_STATUS1.PHYSTATUS` polled (200 µs steps,
+   10 ms bound).
+4. **The real PIPE** — pipe mux `0x39070` → 0 (the PHY's wrapper pipe) with its branch on; QSCRATCH `GENERAL_CFG` back to the
+   hardware pipe (`dwc3-qcom`'s `select_utmi_clk(false)` order: UTMI clock off, both selects clear, clock on); `EXTRA_INP_REG`
+   (`0x1e4`) bit 5 `SS_DISABLE` clear.
+5. **The way back** (before `backToDevice`, the xHCI stopped first) — PCS power-off (SW_RESET set, start bits clear, PWRDN clear),
+   the pipe mux → TCXO (2), UTMI-as-PIPE re-selected, SS_DISABLE set: PianoDwc3's takeover stance.
+
+Every store is behind the clock rule (the five-clock gate re-read on right before it, a PHY-window store also behind the PHY's own
+GDSC+aux+com_aux gate); a clock that drops mid-bring-up stops the sequence before the store (the K:7dffd78b342d pattern, tested).
+A PHY that never clears PHYSTATUS **unwinds to the plain UTMI loan** within the bound — the session goes on at high speed, never on
+a dead SuperSpeed port. The session holds the lease word's USB3 route (`claimUsb3(flipped)`) instead of `USB2HOST`: DP4 excludes it
+(structurally), a DP2 dock pins the same-orientation route (the existing coexistence model, "Dock concurrency" above), and the UTMI
+loan stays mutually exclusive. The survey gained the two observation words (`EXTRA_INP_REG`, the pipe mux) and the
+Supported-Protocol speed-ID parse (port 2's ID 4 = SuperSpeed from the capability, the five default IDs otherwise). The
+gadget/debug console, charging and `PianoDwc3` are untouched in both states; 10 Gbit/s is not claimed (G11).
 
 #### 6.3 Orientation and lanes
 
@@ -553,6 +585,7 @@ our probe or Apple's xHCI first (the switch is default off; do not combine it wi
 | `piano-usbhost-back=S` | 0 | levels 5/6: the host session lasts S s, then back to device mode; 0 stays in the host role until the next boot |
 | `piano-usbhost-csr=0/1/2` | 2 | GCTL.CORESOFTRESET on the role change: never, always, Linux's rule |
 | `piano-usbhost-utmi=0/1` | 1 | the UTMI clock as PIPE clock (high speed only) |
+| `piano-usbhost-qmp-init=0/1` | 0 | **strictly opt-in** (§6.2b): 1 brings the QMP USB3 PHY up for a host session (SuperSpeed, both orientations, the real PIPE; a failed ready poll unwinds to UTMI); 0 keeps the UTMI loan byte-identical |
 | `piano-usbhost-reset=0/1` | 0 | level 5: reset a connected USB 2 port (enabled + speed); 0 connection only |
 | `piano-usbhost-smmu=0/1/2` | 1 at level 5, 2 at 6 | stream 0x40: untouched, bypass bank, identity-mapped write-back bank; a failure refuses host mode |
 | `piano-usbhost-slots=N` | 8 | MaxSlotsEn of our probe |

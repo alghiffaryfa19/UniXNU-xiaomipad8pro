@@ -65,6 +65,7 @@ struct Soc {
     regs[x + 0x890] = 0x03100402;   // protocol 3.1, next 4 dwords
     regs[x + 0x894] = 0x20425355;
     regs[x + 0x898] = 0x00000102;   // port 2
+    regs[x + 0x89c] = 0x00530104;   // speed ID PSID 4: PSIV 1, exponent 3 (G), mantissa 05 -> 5000 Mb/s
     regs[x + 0x8a0] = 0x000000c0;   // vendor, last
     regs[x + 0x20 + 0x04] = 0x1;    // USBSTS halted
     regs[x + 0x20 + 0x400] = 0x00000e03;   // port 1: connected, enabled, power, high speed
@@ -87,7 +88,7 @@ static bool allowed(uint64_t pa)
   if (pa == kGcc + kGccUsb3PhyGdsc || pa == kTcsrUsb2ClkRef || pa == kTcsrUsb3ClkRef) return true;
   if (pa >= kXhci && pa < kXhci + kXhciBytes) return true;
   if (pa >= kDwc3 + 0xc100 && pa < kDwc3 + 0xd000) return true;
-  if (pa >= kQscratch && pa < kQscratch + 0x40) return true;
+  if (pa >= kQscratch && pa < kQscratch + 0x200) return true;   // GENERAL_CFG..EXTRA_INP_REG (0x1e4)
   if (pa >= kQmp && pa < kQmp + kQmpBytes) return true;
   return false;
 }
@@ -118,7 +119,7 @@ static void testGates()
   const Xhci x = surveyXhci(c, k, 2, loader(s));
   const Qmp q = surveyQmp(c, true, loader(s));
   CHECK(!k.read && !x.caps && !q.read);
-  CHECK(s.loads.size() == 6 + 12);
+  CHECK(s.loads.size() == 6 + 13);   // the pins, then the clocks (the pipe mux word included)
   CHECK(s.in(pianohw::kDwc3, 0x100000) == 0 && s.in(kQmp, kQmpBytes) == 0);
   CHECK(allAllowed(s));
   (void)p;
@@ -143,7 +144,7 @@ static void testGates()
   d.clear();
   const Core kd = surveyCore(cd, loader(d));
   CHECK(kd.read && prtcap(kd.gctl) == kPrtcapDevice);
-  CHECK(d.loads.size() == 13);
+  CHECK(d.loads.size() == 14);   // the globals, the glue words and EXTRA_INP_REG
   d.clear();
   const Xhci xd = surveyXhci(cd, kd, 1, loader(d));
   CHECK(xd.caps && xd.sane && !xd.walked);
@@ -181,6 +182,15 @@ static void testXhci()
   CHECK(x.protocols[0].major == 2 && x.protocols[0].minor == 0 && x.protocols[0].portOffset == 1 && x.protocols[0].portCount == 1);
   CHECK(x.protocols[1].major == 3 && x.protocols[1].minor == 0x10 && x.protocols[1].portOffset == 2);
   CHECK(x.protocols[0].name == 0x20425355);
+  // The speed IDs: USB 3.1 advertises PSID 4 (5 Gb/s), USB 2.0 keeps the five default IDs (PSID 0 entry = none).
+  CHECK(x.protocols[0].speedIdCount == 0);
+  CHECK(x.protocols[1].speedIdCount == 1);
+  const SpeedId *ss = findSpeedId(x.protocols[1], 4);
+  CHECK(ss && ss->psiv == 1 && ss->exponent == 3 && speedIdMbps(*ss) == 5000);
+  CHECK(findSpeedId(x.protocols[1], 3) == nullptr);
+  CHECK(std::strcmp(pipeMuxName(0), "the QMP PHY's pipe (SuperSpeed possible)") == 0 &&
+        std::strcmp(pipeMuxName(2), "TCXO (UTMI loan)") == 0);
+  CHECK(ssDisabled(0) == false && ssDisabled(kQscratchSsDisable));
   CHECK(x.portCount == 2);
   CHECK((x.portsc[0] & kPortCcs) && (x.portsc[0] & kPortPed) && portSpeed(x.portsc[0]) == 3);
   CHECK(std::strcmp(speedName(portSpeed(x.portsc[0])), "high") == 0);

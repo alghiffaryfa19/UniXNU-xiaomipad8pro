@@ -48,6 +48,8 @@ struct Model {
   uint32_t portsc[2] = {0, 0};
   bool deviceOnPort1 = true;
   int prReads = 0;
+  unsigned resetSpeed = 3;
+  bool ignorePortReset = false, unplugOnReset = false;
   uint32_t completionCode = kCcSuccess;
   bool silent = false;   // the controller never answers a doorbell
   // command ring consumer and event ring producer
@@ -165,6 +167,7 @@ struct Model {
       postEvent(1u << 24, 0, kCcSuccess << 24, trbTypeField(kTrbPortStatusChange));
     }
   }
+  uint32_t stuckErstsz = 0;
   void hcrst()
   {
     if (!(usbsts & kUsbStsHalted)) violation("HCRST while running");
@@ -177,7 +180,7 @@ struct Model {
     cmdDeq = 0;
     config = 0;
     iman = 0;
-    erstsz = 0;
+    erstsz = stuckErstsz;
     portsc[0] = deviceOnPort1 ? 0 : 0;
     portsc[1] = 0;
   }
@@ -236,7 +239,8 @@ struct Model {
     for (unsigned i = 0; i < 2; ++i)
       if (pa == o + kOpPortBase + kOpPortStride * i) {
         if ((portsc[i] & kPortPr) && --prReads <= 0) {
-          portsc[i] = (portsc[i] & ~kPortPr & ~kPortSpeedMask) | kPortPrc | kPortPed | 3u << 10;
+          if (unplugOnReset) portsc[i] = kPortPp | kPortCsc;
+          else portsc[i] = (portsc[i] & ~kPortPr & ~kPortSpeedMask) | kPortPrc | kPortPed | resetSpeed << 10;
           postEvent((i + 1) << 24, 0, kCcSuccess << 24, trbTypeField(kTrbPortStatusChange));
         }
         return portsc[i];
@@ -317,7 +321,7 @@ struct Model {
           if (v & kPortPed) violation("PORTSC stored with PED (disables the port)");
           portsc[i] &= ~(v & kPortChangeBits);
           if (v & kPortPp) portsc[i] |= kPortPp;
-          if (v & kPortPr) {
+          if ((v & kPortPr) && !ignorePortReset) {
             portsc[i] |= kPortPr;
             prReads = 3;
           }
@@ -607,8 +611,8 @@ void testXhci()
   TestHal h{m};
   Xhci x = r.x;
   x.protocolCount = 2;
-  x.protocols[0] = {2, 0, 1, 1, 0x20425355};
-  x.protocols[1] = {3, 0x10, 2, 1, 0x20425355};
+  x.protocols[0] = {2, 0, 1, 1, 0x20425355, 0, {}};
+  x.protocols[1] = {3, 0x10, 2, 1, 0x20425355, 0, {}};
   CHECK(m.portsc[0] & kPortCcs);
   const PortResetResult pr = portReset(h, x, 1);
   CHECK(pr.ok && (pr.after & kPortPed) && portSpeed(pr.after) == 3);
@@ -631,6 +635,17 @@ void testXhci()
 
 void testXhciEdges()
 {
+  Model liveRings;
+  const Run live = bringUp(liveRings);
+  liveRings.stuckErstsz = 1;
+  TestHal ringsHal{liveRings};
+  CHECK(!xhciStop(ringsHal, live.x).ok);
+  Model clockLoss;
+  const Run powered = bringUp(clockLoss);
+  TestHal clockHal{clockLoss};
+  clockLoss.dropClockAfterStores = int(clockLoss.stores.size()) + 1;
+  CHECK(!xhciStop(clockHal, powered.x).ok && !(clockLoss.usbcmd & kUsbCmdHcrst));
+  CHECK(clean(clockLoss));
   // Scratchpads: the array and the pages handed over through DCBAA[0].
   Model s;
   s.cap[2] = 2u << 27;   // two scratchpad buffers (Lo)
@@ -692,6 +707,38 @@ void testXhciEdges()
   CHECK(rz.sw.ok && !rz.x.sane && rz.l.error && z.xhciStores == 0);
 }
 
+void testPortResetBoundaries()
+{
+  Model m;
+  TestHal h{m};
+  Xhci x = bringUp(m).x;
+  x.protocolCount = 2;
+  x.protocols[0] = {2, 0, 1, 1, 0x20425355, 0, {}};
+  x.protocols[1] = {3, 0x10, 2, 1, 0x20425355, 0, {}};
+  const size_t before = m.stores.size();
+  for (unsigned port : {0u, 2u, 3u}) CHECK(!portReset(h, x, port).ok);
+  m.portsc[0] = kPortCcs | kPortPp | kPortOca;
+  CHECK(!portReset(h, x, 1).ok && m.stores.size() == before);
+
+  m.portsc[0] = kPortCcs | kPortPp | kPortPed | kPortPrc | kPortCsc | 3u << 10;
+  m.ignorePortReset = true;
+  const auto timeout = portReset(h, x, 1, 17);
+  CHECK(!timeout.ok && timeout.waitedMs == 17);
+  CHECK((m.portsc[0] & kPortCsc) && !(m.portsc[0] & kPortPrc));
+  m.ignorePortReset = false;
+  m.unplugOnReset = true;
+  CHECK(!portReset(h, x, 1).ok && (m.portsc[0] & kPortCsc));
+  m.unplugOnReset = false;
+
+  for (unsigned speed : {0u, 1u, 2u, 3u}) {
+    m.portsc[0] = kPortCcs | kPortPp;
+    m.resetSpeed = speed;
+    const auto r = portReset(h, x, 1);
+    CHECK(r.ok == (speed != 0) && portSpeed(r.after) == speed);
+  }
+  CHECK(clean(m));
+}
+
 void testRings()
 {
   // 70 No-Ops: the command ring wraps through its link TRB (63 usable entries), the consumer follows; the event ring's dequeue
@@ -741,23 +788,34 @@ void testAppleDmaReadback()
   AppleDmaReadback dma = appleDmaReadback(h, r.x);
   CHECK(dma.dcbaap == m.dcbaap && dma.erstba == m.erstba && dma.erdp == m.erdp);
   CHECK((dma.crcr & ~0x3full) == 0 && !identityRange(dma.crcr & ~0x3full, 64));
-  CHECK(dma.failure() == nullptr);
+  CHECK(dma.failure(r.x) == nullptr);
   m.crcr |= kCrcrCrr;
   CHECK(appleDmaReadback(h, r.x).crcr == kCrcrCrr);
-  CHECK(appleDmaReadback(h, r.x).failure() == nullptr);
+  CHECK(appleDmaReadback(h, r.x).failure(r.x) == nullptr);
   const uint64_t good = m.dcbaap;
   for (uint64_t bad : {0ull, (2ull << 30) - 64, 1ull << 36}) {
     m.dcbaap = bad;
-    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(), "apple-dma-dcbaap") == 0);
+    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(r.x), "apple-dma-dcbaap") == 0);
     m.dcbaap = good;
     m.erstba = bad;
-    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(), "apple-dma-erstba") == 0);
+    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(r.x), "apple-dma-erstba") == 0);
     m.erstba = dma.erstba;
     m.erdp = bad;
-    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(), "apple-dma-erdp") == 0);
+    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(r.x), "apple-dma-erdp") == 0);
     m.erdp = dma.erdp;
   }
-  CHECK(appleDmaReadback(h, r.x).failure() == nullptr && clean(m));
+  CHECK(appleDmaReadback(h, r.x).failure(r.x) == nullptr && clean(m));
+  // The first 64 bytes fit, but the complete 9-entry DCBAA straddles the aperture.
+  m.dcbaap = (1ull << 36) - 64;
+  CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(r.x), "apple-dma-dcbaap") == 0);
+  m.dcbaap = good;
+  Xhci multiSegment = r.x;
+  multiSegment.cap[2] |= 0x30; // eight ERST entries supported
+  m.erstba = (1ull << 36) - 64;
+  m.erstsz = 4;
+  CHECK(appleDmaReadback(h, multiSegment).failure(multiSegment) == nullptr);
+  m.erstsz = 5;
+  CHECK(std::strcmp(appleDmaReadback(h, multiSegment).failure(multiSegment), "apple-dma-erstba") == 0);
 }
 
 }  // namespace
@@ -777,6 +835,7 @@ int main()
   testGates();
   testXhci();
   testXhciEdges();
+  testPortResetBoundaries();
   testRings();
   testNeutral();
   testAppleDmaReadback();
