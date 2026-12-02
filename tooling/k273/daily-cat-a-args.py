@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The daily ESP line's Category A additions (the private evidence notes
-HIDDEN-IMPLEMENTED-FEATURES-AUDIT.md, the Fix-image gate): six implemented-but-off boot arguments promoted
-onto the daily profile's boot-args line, with the fit and the A/B rollback kept explicit.
+"""The daily ESP line's Category A additions (the 2026-12-02 hidden-features audit,
+HIDDEN-IMPLEMENTED-FEATURES-AUDIT.md, its Fix-image gate): six implemented-but-off boot arguments
+promoted onto the daily profile's boot-args line, with the fit and the A/B rollback kept explicit.
 
   piano-usbhost=4                  read-only UCSI role observation (U1/U2/Phase-U Arm 1/2/U3b proven; +1 wake/s idle)
   piano-dp=2                       DP survey: DPCD + EDID read, one status line (proven, stays device)
