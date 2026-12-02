@@ -1,0 +1,52 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026, Leo Zhang.
+
+frontend: the command queue the OpenGL-on-Metal renderer asks with a descriptor, newCommandQueueWithDescriptor:
+
+CGLChoosePixelFormat passes and the renderer's device init accepts the device (0015's Apple7 answer), but every CGLCreateContext
+still failed with 10016 kCGLBadAlloc on the tablet (the 2026-12-02 REA, CGL-CREATECONTEXT-10016-REA.md; /tmp/cgltest 14:44:
+CGLChoosePixelFormat err=0 with 2 formats, then CGLCreateContext err=10016, ctx 0x0). 10016 is not one of the constants
+CGLCreateContext mints (0x2712/0x2714/0x2719 and its helper's 0x271f): it can only be the renderer's own answer, and the bundle's
+gldCreateContext (arm64e, 0x2c898) mints 0x2720 exactly once - reached only when GLDContextRec::initWithShareGroup (0x2b8d8)
+returns NO, whose only path to NO is its one NULL-checked allocation: the command queue. The renderer makes a real
+MTLCommandQueueDescriptor (objc_opt_new of Metal's own class, GOT 0x67a10), sets isOpenGLQueue=YES and maxCommandBufferCount=32
+on it (0x2b944-0x2b968, Apple's own object throughout), then asks the device newCommandQueueWithDescriptor: (0x2bbbc) and returns
+YES only when the queue is non-nil (`cset w0, ne` @ 0x2bc64). Our device did not implement the selector - the method list has
+newCommandQueue and newCommandQueueWithMaxCommandBufferCount:, never the descriptor form (it appears only as an MTLDevice
+protocol method) - so the missing-selector forwarder answered it (methodSignatureForSelector: 0x31668 -> synthesized 0x4898 ->
+forwardInvocation: 0x31700 -> zero-filled setReturnValue: 0x4c34): nil, no exception, init NO, gldCreateContext 0x2720,
+CGLCreateContext 10016. Every other allocation in that init is unchecked (a nil only degrades a later feature), so this one
+selector was the whole gate.
+
+The selector is now answered with the queue newCommandQueue already makes - the bridge multiplexes every command buffer onto its
+one Vulkan graphics queue, the same queue the share group holds (its [device newCommandQueue] @ 0x15e64 succeeded: the run
+reached context creation and returned 10016, not 10009) - so forwarding is faithful; the descriptor's fields are advisory on
+this device, as the count already was where 0003's askers came through newCommandQueueWithMaxCommandBufferCount: (ignored,
+forwarded to the same queue). A nil descriptor answers the same queue. OpenGL/CGL (VLC's caopengllayer, mpv/IINA, legacy
+Blender, every CGLCreateContext client) unlocks with it: expect /tmp/cgltest err=0 and ctx != 0x0 on the first boot after.
+
+Host check: tooling/metal/turnip-a830/cmdq_host.mm over the hostsim (test-cmdq-host.sh), on the staged plugin's own device: the
+selector is in the method table and respondsToSelector:/instancesRespondToSelector: answer YES for it; a descriptor shaped as
+the renderer's (maxCommandBufferCount 32) and a nil descriptor each return a non-nil queue - and not a forwarder's stub, a
+working NBQueue: a command buffer made on it commits and completes. newCommandQueue and newCommandQueueWithMaxCommandBufferCount:
+keep their answers.
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -5475,6 +5475,17 @@
+  return layout;
+ }
+ - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {(void)count;return [(id<MTLDevice>)self newCommandQueue];}
++// UniXNU-piano (0020): Apple's OpenGL-on-Metal renderer makes every context's queue through the SPI selector newCommandQueueWithDescriptor:
++// (GLDContextRec::initWithShareGroup: a real MTLCommandQueueDescriptor, isOpenGLQueue=YES, maxCommandBufferCount=32, made on Metal's own
++// class) and its init returns YES only when that queue comes back non-nil - the one NULL-checked allocation in the whole function - so
++// the missing-selector forwarder's nil made gldCreateContext answer kCGLBadAlloc 10016 and every CGLCreateContext fail (the 2026-12-02
++// REA, CGL-CREATECONTEXT-10016-REA.md). The descriptor is advisory on this device: the bridge multiplexes every command buffer onto the
++// one Vulkan graphics queue, the same queue newCommandQueue makes and the share group already holds (its count was ignored the same way
++// when 0003's askers came through newCommandQueueWithMaxCommandBufferCount:). Answered with that queue; a nil descriptor answers it too,
++// and the queue is nil only where newCommandQueue's is (the bridge's queue refused, logged there).
++- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d {
++ (void)d;return [(id<MTLDevice>)self newCommandQueue];
++}
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+  NmbBuffer *handle=allocationWithReclaim("buffer",[&]{return nmb_buffer_new(gDevice,length,options,nullptr);});
+  // UniXNU-piano (0003): the length and the limit with a refusal; a large buffer on the console.
