@@ -7,10 +7,15 @@
 // registers at zero (piano-wifi-msix=0 is the polled path of before).
 //   The mission-mode MSI-X route (2026-12-02 REA): the endpoint capability walk (WifiBringup.h endpointCaps) finding the
 // MSI (0x05) and MSI-X (0x11) capabilities in any order and stopping on a broken list; the capability decode and the
-// table's BAR0 bounds (a wild table word never sends a write out of the mapped BAR); the entry words (address kConfig,
-// data = the vector index, unmasked); the route program's order (entries first and verified, then legacy MSI off, then
-// MSI-X on with the function mask clear) and its fail-safes (a word that does not stick leaves the enables alone); and the
-// MSI capability re-armed after a clobber (the MSI-only endpoint).
+// table's BAR0 bounds (a wild table word never sends a write out of the mapped BAR; a table at or above the chip window's
+// 0x80000 goes through the BAR accessors at its physical offsets — no window-register write, no remap, which is why the
+// caller must hand the route bounded direct barRd/barWr and never the windowed chipRead/chipWrite); the entry words
+// (address kConfig, data = the vector index, unmasked); the route program's order and its fail-safes (a firmware-preenabled
+// MSI-X is function-masked and the mask's read back confirmed before the first table word and cleared only by the final
+// enable after every entry verified; each entry's address low AND high, data and vector control read back; legacy MSI's
+// enable off and confirmed before the MSI-X enable word — never both on); and the MSI capability re-armed after a clobber
+// (the MSI-only endpoint). The rollback (msixRestoreRoute): MSI-X off and confirmed before the peer's re-arm step runs, a
+// stuck enable aborts it — never both enables live.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../include msix_host.cpp
 #include "WifiMsix.h"
 #include "WifiBringup.h"
@@ -365,6 +370,7 @@ void routeProgram()
     }
     CHECK(bus.journal[32].cfgSpace && bus.journal[32].off == 0x50);   // legacy MSI first
     CHECK(bus.journal[33].cfgSpace && bus.journal[33].off == 0x60);   // then MSI-X
+    CHECK((bus.journal[32].value >> 16 & kMsiCtlEnable) == 0);        // the MSI-off word itself carries enable 0
     CHECK((bus.cfgRd(0x50) >> 16 & kMsiCtlEnable) == 0);              // the MSI enable cleared
     CHECK((bus.cfgRd(0x50) & 0xffffu) == 0x0005u);                    // id and next untouched
     const uint32_t mxCtl = bus.cfgRd(0x60) >> 16;
@@ -459,6 +465,152 @@ void routeProgram()
     CHECK(bus.journal.size() == 8 * 4 + 1);
     CHECK((bus.cfgRd(0x60) >> 16 & kMsixCtlEnable) != 0);
   }
+  {   // P1 regression: a table at or above the chip window's 0x80000 goes through the BAR accessors at its physical
+      // offsets — no window-register write and no remapped alias, which is why the caller hands the route bounded
+      // direct barRd/barWr and never the windowed chipRead/chipWrite.
+    FakeBus bus;
+    bus.endpoint();
+    bus.cfg.set(0x64, 0x00180000u);   // table bir 0 at 0x180000 (>= 0x80000), 8-byte aligned, 8 entries * 16 B inside
+    const MsixCapInfo mx = pianowifi::msixCapInfo(uint16_t(bus.cfgRd(0x60) >> 16), bus.cfgRd(0x64), bus.cfgRd(0x68));
+    CHECK(msixTableInBar0(mx, msixProgramCount(mx.tableSize), FakeBus::kBarBytes));
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                       [&](uint32_t off) { return bus.barRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(!why);
+    unsigned barWrites = 0;
+    for (const auto &w : bus.journal) {
+      if (w.cfgSpace) continue;
+      ++barWrites;
+      CHECK(w.off >= 0x180000 && w.off < 0x180000 + 8 * kMsixEntryBytes);   // the physical offsets, un-remapped
+      CHECK(w.off != pianowifi::kChipWindowReg);                            // no window-register write
+    }
+    CHECK(barWrites == 8 * 4);                                              // nothing landed on a windowed alias either
+    CHECK(bus.barRd(0x180000) == uint32_t(kMsixTargetAddr) && bus.barRd(0x180008) == 0 &&
+          bus.barRd(0x18000c) == 0 && bus.barRd(0x180018) == 1);            // entry 0's words and entry 1's data, in the BAR
+  }
+  {   // P1 regression: the firmware left MSI-X enabled — the function mask goes out first and is confirmed before the
+      // first table word, and the only word that clears it is the final enable after every entry verified.
+    FakeBus bus;
+    bus.endpoint();
+    bus.cfg.set(0x60, capWord(0, 0x11, 0x8007));   // MSI-X enabled, function mask clear, as the firmware left it
+    const MsixCapInfo mx = bus.mx();
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                       [&](uint32_t off) { return bus.barRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(!why);
+    CHECK(bus.journal.size() == 8 * 4 + 3);                           // the quiesce word joins the table and the two enables
+    CHECK(bus.journal[0].cfgSpace && bus.journal[0].off == 0x60);     // the mask first
+    CHECK(bus.journal[0].value >> 16 & kMsixCtlFuncMask);
+    CHECK(!bus.journal[1].cfgSpace);                                  // then the table words
+    CHECK(bus.journal[33].cfgSpace && bus.journal[33].off == 0x50);   // MSI off
+    CHECK(bus.journal[34].cfgSpace && bus.journal[34].off == 0x60);   // the final enable, mask clear
+    CHECK(!(bus.journal[34].value >> 16 & kMsixCtlFuncMask) && (bus.journal[34].value >> 16 & kMsixCtlEnable));
+  }
+  {   // P1 regression: a firmware that ignores control writes while enabled — the mask cannot be confirmed, the route
+      // refuses before any table word, and both enables are exactly as the firmware left them.
+    FakeBus bus;
+    bus.endpoint();
+    bus.cfg.set(0x60, capWord(0, 0x11, 0x8007));
+    auto blindWr = [&](uint32_t off, uint32_t v) {
+      bus.cfgWr(off, off == 0x60 ? (v & 0xffffu) | (bus.cfg(0x60) & 0xffff0000u) : v);   // the control half never takes
+    };
+    const MsixCapInfo mx = bus.mx();
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { blindWr(off, v); },
+                                       [&](uint32_t off) { return bus.barRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(why);
+    CHECK(bus.cfgWrites() == 1 && bus.journal[0].cfgSpace && bus.journal[0].off == 0x60);   // the mask attempt alone
+    CHECK((bus.cfgRd(0x50) >> 16 & kMsiCtlEnable) != 0);             // MSI as the firmware left it
+    CHECK(bus.cfgRd(0x60) >> 16 & kMsixCtlEnable);                   // MSI-X still the firmware's, its mask never confirmed
+  }
+  {   // P1 regression: the entry's upper address word does not stick (a failed zero write leaves non-zero upper bits) —
+      // the entry is rejected and no enable moves, so no message can be routed to a wrong 64-bit address.
+    FakeBus bus;
+    bus.endpoint();
+    auto stuckHi = [&](uint32_t off) { return (off & 0xf) == 4 ? 0x00010000u : bus.barRd(off); };
+    const MsixCapInfo mx = bus.mx();
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                       [&](uint32_t off) { return stuckHi(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(why);
+    CHECK(bus.cfgWrites() == 0);                                     // neither enable touched
+    CHECK((bus.cfgRd(0x50) >> 16 & kMsiCtlEnable) != 0);             // MSI as it was
+    CHECK(!(bus.cfgRd(0x60) >> 16 & kMsixCtlEnable));                // MSI-X still off
+  }
+  {   // P1 regression (the forward transition): the legacy MSI enable will not clear — the route aborts before the
+      // MSI-X enable word goes out, so the two are never both on.
+    FakeBus bus;
+    bus.endpoint();
+    auto stickyMsi = [&](uint32_t off, uint32_t v) {
+      bus.cfgWr(off, off == 0x50 ? (v & 0xffffu) | (bus.cfg(0x50) & 0xffff0000u) : v);   // 0x50's control half never takes
+    };
+    const MsixCapInfo mx = bus.mx();
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { stickyMsi(off, v); },
+                                       [&](uint32_t off) { return bus.barRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(why);
+    CHECK(bus.cfgWrites() == 1 && bus.journal[32].cfgSpace && bus.journal[32].off == 0x50);   // the MSI-off write only
+    CHECK((bus.cfgRd(0x50) >> 16 & kMsiCtlEnable) != 0);             // stuck as it was
+    CHECK(!(bus.cfgRd(0x60) >> 16 & kMsixCtlEnable));                // and MSI-X was never enabled
+  }
+}
+
+// ---- the rollback (WifiMsix.h msixRestoreRoute): MSI-X off and CONFIRMED before the peer's re-arm step ----
+void routeRollback()
+{
+  using namespace pianowifi;
+  {   // the order: the MSI-X enable word first, its read back confirmed, and only then the re-arm step runs
+    FakeBus bus;
+    bus.endpoint();
+    bus.cfg.set(0x60, capWord(0, 0x11, 0x8007));   // MSI-X enabled (the failure came after the route's enable)
+    unsigned msiCalls = 0;
+    const bool on = msixRestoreRoute(0x60,
+                                     [&](uint32_t off) { return bus.cfgRd(off); },
+                                     [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                     [&] { ++msiCalls; return true; });
+    CHECK(on && msiCalls == 1);
+    CHECK(bus.cfgWrites() == 1);
+    CHECK(bus.journal[0].cfgSpace && bus.journal[0].off == 0x60);
+    CHECK((bus.journal[0].value >> 16 & kMsixCtlEnable) == 0);       // the disable went out first
+    CHECK(!(bus.cfgRd(0x60) >> 16 & kMsixCtlEnable));                // and it took
+  }
+  {   // the stuck enable: the peer's re-arm step is never called — never both enables live at once
+    FakeBus bus;
+    bus.endpoint();
+    bus.cfg.set(0x60, capWord(0, 0x11, 0x8007));
+    auto blindWr = [&](uint32_t off, uint32_t v) {
+      bus.cfgWr(off, off == 0x60 ? (v & 0xffffu) | (bus.cfg(0x60) & 0xffff0000u) : v);   // the control half never takes
+    };
+    unsigned msiCalls = 0;
+    const bool on = msixRestoreRoute(0x60,
+                                     [&](uint32_t off) { return bus.cfgRd(off); },
+                                     [&](uint32_t off, uint32_t v) { blindWr(off, v); },
+                                     [&] { ++msiCalls; return true; });
+    CHECK(!on && msiCalls == 0);
+    CHECK(bus.cfgRd(0x60) >> 16 & kMsixCtlEnable);                   // MSI-X stuck as it was
+    CHECK((bus.cfgRd(0x50) >> 16 & kMsiCtlEnable) != 0);             // and the peer untouched: no dual enable
+  }
+  {   // no MSI capability beside the MSI-X one: the disable still runs, the re-arm step's refusal comes back as false
+    FakeBus bus;
+    bus.endpoint();
+    unsigned msiCalls = 0;
+    const bool on = msixRestoreRoute(0x60,
+                                     [&](uint32_t off) { return bus.cfgRd(off); },
+                                     [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                     [&] { ++msiCalls; return false; });
+    CHECK(!on && msiCalls == 1);
+    CHECK(!(bus.cfgRd(0x60) >> 16 & kMsixCtlEnable));                // MSI-X off regardless
+  }
 }
 
 // ---- the MSI-only endpoint: the capability re-armed after the EE switch clobbered it (WifiPbl.h msiEnable) ----
@@ -508,6 +660,7 @@ int main()
   msixCapDecodeAndBounds();
   entryWords();
   routeProgram();
+  routeRollback();
   msiReArm();
 
   {

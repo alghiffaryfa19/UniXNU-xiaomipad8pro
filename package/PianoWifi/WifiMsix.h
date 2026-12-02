@@ -115,12 +115,19 @@ inline MsixEntryWords msixEntryWords(uint64_t targetAddr, uint32_t vector)
   w.ctrl = 0;
   return w;
 }
-// The route programmed in Linux's order and read back, as one pure piece: the entries first (each entry's address low, data
-// and vector control read back; a failure here leaves both enables alone), then legacy MSI's enable off (per PCIe the two
-// are mutually exclusive), then MSI-X on with the function mask clear. The caller gives the config-space accessors (dword
-// offsets), the BAR0 accessors (byte offsets, bounds-checked by the owner), the capability offsets, the message control as
-// it reads now, the decoded capability, the target address and the mapped BAR0's size. Returns 0, or why it gave up — the
-// caller then puts the level-4 route back (MSI-X off, MSI re-armed) and lets the probe and its miss machine judge.
+// The route programmed in Linux's order and read back, as one pure piece. The table is quiesced first: with MSI-X
+// enabled (a firmware that left it on), the function mask is set and its read back confirmed before any entry word
+// moves — the endpoint never sees a half written entry — and that mask is cleared only by the final enable word after
+// every entry verified (with MSI-X off nothing can be delivered, and the mask write is skipped). Then the entries,
+// each one's address low AND high, data and vector control read back (a failed zero on the high word would route the
+// messages to a wrong 64-bit address); a failure here leaves the enables as the quiesce left them. Then legacy MSI's
+// enable off, read back and confirmed (per PCIe the two are mutually exclusive) before MSI-X is enabled at all; then
+// MSI-X on with the function mask clear, both enables re-checked. The caller gives the config-space accessors (dword
+// offsets), the BAR0 accessors (byte offsets, BOUNDED DIRECT reads and writes of the mapped BAR0 — never the windowed
+// chipRead/chipWrite, whose remap at or above 0x80000 would land a table write on an unrelated register), the
+// capability offsets, the message control as it reads now, the decoded capability, the target address and the mapped
+// BAR0's size. Returns 0, or why it gave up — the caller then puts the level-4 route back (msixRestoreRoute: MSI-X off
+// and confirmed, MSI re-armed) and lets the probe and its miss machine judge.
 template <class CfgRd, class CfgWr, class BarRd, class BarWr>
 inline const char *msixProgramRoute(uint32_t msiCap, uint32_t msixCap, uint16_t mxCtl, const MsixCapInfo &mx,
                                     uint64_t targetAddr, uint32_t barBytes, CfgRd cfgRd, CfgWr cfgWr, BarRd barRd, BarWr barWr)
@@ -130,6 +137,13 @@ inline const char *msixProgramRoute(uint32_t msiCap, uint32_t msixCap, uint16_t 
   // The two capabilities are still themselves before anything is written: a config space that moved is not one to program.
   if (msiCap && (cfgRd(msiCap) & 0xffu) != kCapIdMsi) return "the MSI capability is gone";
   if ((cfgRd(msixCap) & 0xffu) != kCapIdMsix) return "the MSI-X capability is gone";
+  // The quiesce: the function mask covers every entry at once, and its read back is confirmed before the first table
+  // word is written.
+  if (mx.enabled) {
+    const uint32_t head = cfgRd(msixCap);
+    cfgWr(msixCap, (head & 0xffffu) | ((uint32_t(uint16_t(head >> 16)) | kMsixCtlFuncMask) << 16));
+    if (!(cfgRd(msixCap) >> 16 & kMsixCtlFuncMask)) return "the MSI-X function mask did not set";
+  }
   for (uint32_t i = 0; i < entries; ++i) {
     const MsixEntryWords w = msixEntryWords(targetAddr, i);
     const uint32_t at = mx.tableOffset + i * kMsixEntryBytes;
@@ -137,12 +151,13 @@ inline const char *msixProgramRoute(uint32_t msiCap, uint32_t msixCap, uint16_t 
     barWr(at + 4, w.addrHi);
     barWr(at + 8, w.data);
     barWr(at + 12, w.ctrl);
-    if (barRd(at + 0) != w.addrLo || barRd(at + 8) != w.data || barRd(at + 12) != w.ctrl)
+    if (barRd(at + 0) != w.addrLo || barRd(at + 4) != w.addrHi || barRd(at + 8) != w.data || barRd(at + 12) != w.ctrl)
       return "an MSI-X table entry did not read back";
   }
   if (msiCap) {
     const uint32_t head = cfgRd(msiCap);
     cfgWr(msiCap, (head & 0xffffu) | ((head & 0xffff0000u) & ~(kMsiCtlEnable << 16)));   // legacy MSI off
+    if (cfgRd(msiCap) >> 16 & kMsiCtlEnable) return "the MSI enable did not clear";      // confirmed before MSI-X on
   }
   const uint32_t mxHead = cfgRd(msixCap);
   cfgWr(msixCap, (mxHead & 0xffffu) | (((uint32_t(mxCtl) & ~uint32_t(kMsixCtlFuncMask)) | kMsixCtlEnable) << 16));
@@ -150,6 +165,20 @@ inline const char *msixProgramRoute(uint32_t msiCap, uint32_t msixCap, uint16_t 
   if (!(mxBack >> 16 & kMsixCtlEnable) || (mxBack >> 16 & kMsixCtlFuncMask)) return "the MSI-X control did not read back";
   if (msiCap && (cfgRd(msiCap) >> 16 & kMsiCtlEnable)) return "the MSI enable did not clear";
   return nullptr;
+}
+// The route put back after a failed program (the caller's restore): MSI-X's enable is written off and its read back
+// CONFIRMED before the peer is touched — per PCIe the two enables are mutually exclusive, and re-arming legacy MSI
+// beside an MSI-X enable that would not clear would leave both live at once. The caller's re-arm step (msiEnable on
+// the receiver's address) runs only on a confirmed quiescence, and this returns what it returned; on a stuck MSI-X
+// enable it returns false without calling it, and the caller logs why and leaves the endpoint quiescent — the ladder
+// keeps its poll, the next boot tries the route again. The re-arm step owns the MSI capability's offset (msiEnable's).
+template <class CfgRd, class CfgWr, class MsiOn>
+inline bool msixRestoreRoute(uint32_t msixCap, CfgRd cfgRd, CfgWr cfgWr, MsiOn msiOn)
+{
+  const uint32_t head = cfgRd(msixCap);
+  cfgWr(msixCap, (head & 0xffffu) | (((head >> 16) & ~uint32_t(kMsixCtlEnable)) << 16));
+  if (cfgRd(msixCap) >> 16 & kMsixCtlEnable) return false;
+  return bool(msiOn());
 }
 
 // ---- the words a ring gets when the MSI wake is asked for (block-relative offsets, both ring directions) ----
