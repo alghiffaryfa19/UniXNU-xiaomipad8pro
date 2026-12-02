@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Host test of desk-ssh.sh's -n dry run (no tablet needed; ifconfig via PATH stubs): the per-unit MAC -> its own /30 target
-(the same table as the kernel and piano-usbnet-address.sh), -s SERIAL -> the derived host MAC and target, the legacy MAC ->
-169.254.80.2 with the -B bind, one attached tablet chosen without flags, two refused with exit 2, and -a / fe80 overrides."""
+(the same table as the kernel and piano-usbnet-address.sh), -s SERIAL -> the derived host MAC and target with the shared
+derivation contract's escape (UsbDescriptors.h kFixedMacs: 4e:01/4e:02/4e:03/4e:04 are reserved, a serial ending 4e00..4e05
+flips b2's top bit and never derives a fixed MAC), the legacy MAC -> 169.254.80.2 with the -B bind, one attached tablet chosen
+without flags, two refused with exit 2, two cables sharing one derived /30 (serials ...0090/...0092) refused naming both,
+and -a / fe80 overrides."""
 import os
 import re
 import subprocess
@@ -102,6 +105,36 @@ rc, out, err = run('en7', 'en7=02:00:5e:00:53:11', ['-n', '-a', '192.0.2.9'])
 check(rc == 0 and f'{u}192.0.2.9' in out and '-B' not in out, '-a overrides the derived /30')
 rc, out, err = run('en0', 'en0=02:00:5e:00:53:2d', ['-n'], inet169='169.254.9.9', mac_env='02:00:5e:00:53:2d')
 check(rc == 0 and f'{u}169.254.80.2' in out, 'a foreign interface: the default target stands (no derivation)')
+
+# The shared derivation contract's escape (UsbDescriptors.h kFixedMacs, reserved 4e:01/4e:02/4e:03/4e:04): b2 = 4e with b3's
+# pair 00/02/04 flips b2's top bit, so a serial ending 4e0x never names a fixed MAC (ce = 0xce = 206).
+rc, out, err = run('en7', 'en7=02:00:5e:00:53:1a', ['-n', '-s', '00004e02'])
+check(rc == 0 and f'{u}198.51.100.2' in out, f'escape of the legacy pair: -s 00004e02 -> ce:03, target 198.51.100.2 ({out})')
+rc, out, err = run('en7', 'en7=02:00:5e:00:53:19', ['-n', '-s', '00004e01'])
+check(rc == 0 and f'{u}198.51.100.2' in out, f'escape of Wi-Fi 4e:01: -s 00004e01 -> ce:01 ({out})')
+rc, out, err = run('en7', 'en7=02:00:5e:00:53:1b', ['-n', '-s', '00004e04'])
+check(rc == 0 and f'{u}198.51.100.6' in out, f'escape of Wi-Fi 4e:04: -s 00004e04 -> ce:05 ({out})')
+rc, out, err = run('en0', 'en0=02:50:49:41:4e:01', ['-n', '-s', '00004e01'])
+check(rc == 1 and 'no interface with MAC 02:00:5e:00:53:19' in err,
+      f'the Wi-Fi fixed MAC is never derived (and never a cable): {err.strip()[:80]}')
+
+# Isolation (finding 15): serials ...0090 and ...0092 derive different host MACs (02:00:5e:00:53:13, 02:00:5e:00:53:15) but the same /30 and the same
+# tablet address 198.51.100.146; two attached cables must be refused naming both, each alone keeps working (single-cable untouched).
+rc, out, err = run('en7 en8', 'en7=02:00:5e:00:53:13 en8=02:00:5e:00:53:15', ['-n', '-s', '0c0d0090'])
+check(rc != 0 and '198.51.100.146' in err and 'en7' in err and 'en8' in err and '02:00:5e:00:53:13' in err and '02:00:5e:00:53:15' in err,
+      f'two cables on one /30: refused naming both ({err.strip()[:120]})')
+rc, out, err = run('en7 en8', 'en7=02:00:5e:00:53:13 en8=02:00:5e:00:53:15', ['-n', '-s', '0c0d0092'])
+check(rc != 0 and '198.51.100.146' in err and 'en7' in err and 'en8' in err, 'the other serial sees the same collision')
+rc, out, err = run('en7', 'en7=02:00:5e:00:53:13', ['-n', '-s', '0c0d0090'])
+check(rc == 0 and f'{u}198.51.100.146' in out, f'single cable, no collision: -s 0c0d0090 -> 198.51.100.146 ({out})')
+rc, out, err = run('en8', 'en8=02:00:5e:00:53:15', ['-n', '-s', '0c0d0092'])
+check(rc == 0 and f'{u}198.51.100.146' in out, f'single cable, other serial: -s 0c0d0092 -> 198.51.100.146 ({out})')
+rc, out, err = run('en7 en8', 'en7=02:00:5e:00:53:11 en8=02:00:5e:00:53:15', ['-n', '-s', '0a0b00c3'])
+check(rc == 0 and f'{u}192.0.2.194' in out, 'two cables, distinct /30s: no collision, target chosen')
+# The invariant serials again (the mapping is unchanged by the escape): 0a0b00c3 -> 02:00:5e:00:53:11 / 192.0.2.194, 0c0d0093 -> 02:00:5e:00:53:15 /
+# 198.51.100.146, and a 4e-prefixed collision must not touch the reserved set (a legacy cable beside a per-unit one is no collision).
+rc, out, err = run('en7 en5', 'en7=02:00:5e:00:53:15 en5=02:50:49:41:4e:03', ['-n', '-s', '0c0d0093'], inet169='169.254.80.7')
+check(rc == 0 and f'{u}198.51.100.146' in out, 'a legacy cable beside the target: the reserved fixed MACs are not collisions')
 
 print(f'\n{"PASS" if not failures else "FAIL"}: {len(failures)} failure(s)')
 sys.exit(1 if failures else 0)

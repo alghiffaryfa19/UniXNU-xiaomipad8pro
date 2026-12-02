@@ -28,6 +28,11 @@ constexpr uint8_t kStrNet = 7, kStrNetMac = 8;
 // The legacy NCM MACs (locally administered, "PIAN" as PianoNullEthernet's en0 02:50:49:41:4e:01, no unit serial in the ADT):
 // the tablet's interface (PianoUsbNet) and the Mac's end (the NCM function's iMACAddress, also GET_NET_ADDRESS).
 constexpr uint8_t kNetDeviceMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x02}, kNetHostMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x03};
+// The OUI's fixed identities the derivation must never produce and the Mac-side interface scans (piano-usbnet-address.sh,
+// desk-ssh.sh) must never treat as USB cables: PianoNullEthernet's en0 4e:01, the legacy USB pair 4e:02/4e:03 (above) and the
+// Wi-Fi station 4e:04 (PianoWifi's kLocalMac, WifiHw.h). One reserved set, shared byte for byte with those two shell copies.
+constexpr uint8_t kFixedMacs[4][6] = {{0x02, 0x50, 0x49, 0x41, 0x4e, 0x01}, {0x02, 0x50, 0x49, 0x41, 0x4e, 0x02},
+                                      {0x02, 0x50, 0x49, 0x41, 0x4e, 0x03}, {0x02, 0x50, 0x49, 0x41, 0x4e, 0x04}};
 
 // The per-unit identity of one tablet (docs/drivers/usb-device-debug.md multi-unit section): everything the gadget shows two
 // plugged-in tablets differently, derived from the 8-hex ABL fastboot serial (ADT /chosen piano-hw-serial, bytes b0 b1 b2 b3).
@@ -39,9 +44,14 @@ struct UnitIdentity {
   char netMacHex[13];     // iMACAddress: the 12 uppercase hex digits of netHostMac
 };
 
-// One pure derivation, the same table in the kernel, piano-usbnet-address.sh, desk-ssh.sh and the host tests. The legacy escape:
-// a serial whose pair would come out as the legacy pair (b2 = 0x4e with (b3 & 0xfe) = 0x02) flips b2's top bit instead, so a
-// plugged-in unit never enumerates with the shared identity another unit without the property shows.
+// One pure derivation, one shared contract: the same table in the kernel (here),
+// tooling/native/piano-usbnet-address/piano-usbnet-address.sh, tooling/native/desk-ssh.sh and the host tests
+// (tests/usb_gadget_host.cpp) — identical escape rule and identical reserved/fixed MAC set kFixedMacs in all of them; the
+// shells derive addresses from a MAC, this derives the identity from the serial bytes.
+// The escape: a serial whose pair would come out as ANY fixed identity of this OUI (b2 = 0x4e with (b3 & 0xfe) in {0x00: the Mac's
+// end is PianoNullEthernet's 4e:01, 0x02: the legacy USB pair, 0x04: the tablet's end is the Wi-Fi station's 4e:04}) flips b2's
+// top bit instead, so a derived identity never equals a fixed MAC and a plugged-in unit never enumerates with the shared identity
+// another unit without the property shows.
 constexpr UnitIdentity legacyIdentity()
 {
   UnitIdentity u{};
@@ -60,7 +70,11 @@ inline void deriveUnitIdentity(const uint8_t serialBytes[4], UnitIdentity &out)
   out.serial[0] = 'P'; out.serial[1] = 'I'; out.serial[2] = 'A'; out.serial[3] = 'N'; out.serial[4] = 'O';
   for (unsigned i = 0; i < 4; ++i) { out.serial[5 + 2 * i] = hex[serialBytes[i] >> 4]; out.serial[6 + 2 * i] = hex[serialBytes[i] & 0xf]; }
   uint8_t b2 = serialBytes[2], b3 = serialBytes[3];
-  if (b2 == kNetDeviceMac[4] && uint8_t(b3 & 0xfe) == kNetDeviceMac[5]) b2 = uint8_t(b2 ^ 0x80);
+  // The escape (the shared contract above): b2 = 0x4e and the tablet's end b3 & 0xfe one of {0x00 (the Mac's end would be the
+  // reserved 4e:01), 0x02 (the legacy pair), 0x04 (the tablet's end would be the Wi-Fi's reserved 4e:04)} flips b2's top bit.
+  // The Mac's end is always odd and the tablet's always even, so these three cover every way a derivation could hit kFixedMacs.
+  const uint8_t pair = uint8_t(b3 & 0xfe);
+  if (b2 == kNetDeviceMac[4] && (pair == 0x00 || pair == kNetDeviceMac[5] || pair == 0x04)) b2 = uint8_t(b2 ^ 0x80);
   out.netDeviceMac[4] = b2; out.netDeviceMac[5] = uint8_t(b3 & 0xfe);
   out.netHostMac[4] = b2; out.netHostMac[5] = uint8_t(b3 | 0x01);
   for (unsigned i = 0; i < 6; ++i) {

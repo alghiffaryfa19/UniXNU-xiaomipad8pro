@@ -1041,8 +1041,10 @@ static void hostRoleRefused()
 }
 
 // The per-unit identity (UsbDescriptors.h UnitIdentity, docs/drivers/usb-device-debug.md multi-unit section): the derivation
-// table for the two pads against its documented values, the legacy escape, the ADT property's parser, and an enumerated core
-// serving string 3, string 8 and GET_NET_ADDRESS from it — then the missing property's legacy fallback, byte for byte.
+// table for the two pads against its documented values, the escape over the whole reserved fixed-MAC set kFixedMacs (the shared
+// contract with tooling/native/piano-usbnet-address/piano-usbnet-address.sh and tooling/native/desk-ssh.sh), the ADT property's
+// parser, and an enumerated core serving string 3, string 8 and GET_NET_ADDRESS from it — then the missing property's legacy
+// fallback, byte for byte.
 static std::string utf16Of(const char *s)
 {
   std::string r;
@@ -1076,15 +1078,40 @@ static void unitIdentityTests(bool quiet)
         std::memcmp(p2.netDeviceMac, kNetDeviceMac, 6) && std::memcmp(p2.netHostMac, kNetHostMac, 6) &&
         std::memcmp(p2.netDeviceMac, nullEthernet, 6) && std::memcmp(p2.netHostMac, nullEthernet, 6));
   CHECK((p1.netHostMac[0] & 3) == 2 && (p1.netDeviceMac[0] & 3) == 2 && (p2.netHostMac[0] & 3) == 2);
-  // The escape: a serial whose pair would come out as the legacy pair flips b2's top bit instead.
-  const uint8_t escape1[4] = {0x00, 0x00, 0x4e, 0x02}, escape2[4] = {0xde, 0xad, 0x4e, 0x03}, near4e[4] = {0x00, 0x00, 0x4e, 0x04};
+  // The escape: a serial whose pair would come out as a fixed identity flips b2's top bit instead. The reserved set kFixedMacs
+  // (4e:01 PianoNullEthernet's en0, 4e:02/4e:03 the legacy USB pair, 4e:04 the Wi-Fi station) is the one shared contract also
+  // stated by tooling/native/piano-usbnet-address/piano-usbnet-address.sh and tooling/native/desk-ssh.sh.
+  const uint8_t escape1[4] = {0x00, 0x00, 0x4e, 0x02}, escape2[4] = {0xde, 0xad, 0x4e, 0x03},
+              wifi04[4] = {0x00, 0x00, 0x4e, 0x04}, wifi01[4] = {0x00, 0x00, 0x4e, 0x01}, b3zero[4] = {0x00, 0x00, 0x4e, 0x00};
   deriveUnitIdentity(escape1, u);
   CHECK(!std::strcmp(u.serial, "PIANO00004E02") && u.netDeviceMac[4] == 0xce && u.netHostMac[4] == 0xce);
   CHECK(std::memcmp(u.netDeviceMac, kNetDeviceMac, 6) && std::memcmp(u.netHostMac, kNetHostMac, 6));
   deriveUnitIdentity(escape2, u);
   CHECK(u.netDeviceMac[4] == 0xce && u.netDeviceMac[5] == 0x02 && u.netHostMac[5] == 0x03);
-  deriveUnitIdentity(near4e, u);   // 4e without the legacy pair: no escape
-  CHECK(u.netDeviceMac[4] == 0x4e && u.netDeviceMac[5] == 0x04 && u.netHostMac[5] == 0x05);
+  deriveUnitIdentity(wifi04, u);   // 4e04: the tablet's end would be the Wi-Fi station's fixed 4e:04 -> escaped too (finding 15)
+  CHECK(u.netDeviceMac[4] == 0xce && u.netDeviceMac[5] == 0x04 && u.netHostMac[4] == 0xce && u.netHostMac[5] == 0x05);
+  deriveUnitIdentity(wifi01, u);   // 4e01: the Mac's end would be PianoNullEthernet's fixed 4e:01 -> escaped too
+  CHECK(u.netDeviceMac[4] == 0xce && u.netDeviceMac[5] == 0x00 && u.netHostMac[4] == 0xce && u.netHostMac[5] == 0x01);
+  deriveUnitIdentity(b3zero, u);   // 4e00 escapes with it (same Mac end 4e:01)
+  CHECK(u.netDeviceMac[4] == 0xce && u.netHostMac[4] == 0xce);
+  // The reservation, exhaustively: for every b3 a b2 = 0x4e serial derives, neither end equals any fixed MAC; the escape flips
+  // b2's top bit exactly when b3 & 0xfe is 0x00 (Mac end 4e:01), 0x02 (legacy pair) or 0x04 (tablet end 4e:04); every other
+  // pair keeps b2 = 4e with byte-identical low bits (the invariant serials' mapping is untouched).
+  bool escSeen[3] = {};
+  for (unsigned b3 = 0; b3 <= 0xff; ++b3) {
+    const uint8_t s4e[4] = {0x00, 0x00, 0x4e, uint8_t(b3)};
+    deriveUnitIdentity(s4e, u);
+    bool hitsFixed = false;
+    for (unsigned f = 0; f < 4 && !hitsFixed; ++f)
+      hitsFixed = !std::memcmp(u.netDeviceMac, kFixedMacs[f], 6) || !std::memcmp(u.netHostMac, kFixedMacs[f], 6);
+    CHECK(!hitsFixed);
+    const uint8_t pair = uint8_t(b3 & 0xfe);
+    const bool esc = pair == 0x00 || pair == 0x02 || pair == 0x04;
+    CHECK(u.netDeviceMac[4] == (esc ? 0xce : 0x4e) && u.netHostMac[4] == (esc ? 0xce : 0x4e) &&
+          u.netDeviceMac[5] == uint8_t(b3 & 0xfe) && u.netHostMac[5] == uint8_t(b3 | 0x01));
+    if (esc) escSeen[pair / 2] = true;
+  }
+  CHECK(escSeen[0] && escSeen[1] && escSeen[2]);   // all three reserved pairs exercised
 
   // An enumerated core serves the identity: string 3 (bLength 28: 2 + 2 x 13, UTF-16LE), string 8, GET_NET_ADDRESS.
   auto enumerate = [](FakeHal &h, G &g) {
@@ -1132,7 +1159,8 @@ static void unitIdentityTests(bool quiet)
   uint8_t buf[64];
   CHECK(stringDescriptor(buf, sizeof buf, kStrSerial, kStringCount) == 2 + 2 * 8 &&
         !std::memcmp(buf + 2, utf16Of("PIANODBG").data(), 16));
-  std::printf("unit identity: the two pads' table, the legacy escape, the parser, an enumerated core, the legacy fallback\n");
+  std::printf("unit identity: the two pads' table, the escape over the whole fixed-MAC set (kFixedMacs, the shared contract), "
+              "the parser, an enumerated core, the legacy fallback\n");
 }
 
 int main(int argc, char **argv)

@@ -12,6 +12,11 @@
 # /30 from the USB debug address pool instead (network 10.80.<b2>.<b3&fc>, the Mac .1, the tablet .2): two tablets then share no address, no
 # MAC and no route. The interface is found by the 02:50:49:41: prefix; the legacy MAC keeps the legacy behavior byte for byte
 # (desk-dev.sh sets the address, this keeps it).
+# ONE shared derivation contract with package/PianoDwc3/UsbDescriptors.h's deriveUnitIdentity (the kernel: serial -> identity,
+# with the escape that reserves every fixed MAC) and tooling/native/desk-ssh.sh (the Mac: serial -> host MAC, same escape, then
+# MAC -> address): the address table 10.80.<b2>.<(b3&fc)+2> and the reserved/fixed MAC set 4e:01 (PianoNullEthernet's en0),
+# 4e:02/4e:03 (the legacy USB pair) and 4e:04 (the Wi-Fi station) are byte-identical across the three; a per-unit MAC never
+# equals a fixed one because the kernel's derivation escapes it.
 #   1. waits (300 s) for the interface. Legacy MAC: also for desk-dev's fixed address on it; a DHCP lease (Internet Sharing on
 #      the Mac) or no address by then: nothing to keep, it exits. Per-unit MAC: the /30 is set here at once (ipconfig MANUAL).
 #   2. in the background: the interface's SystemConfiguration service (the one configd made for it, else a new "Piano USB" on its
@@ -53,7 +58,9 @@ detect() {
   for i in $(ifconfig -l 2> /dev/null); do
     m=$(mac_of "$i")
     case $m in
-      "${prefix}4e:01" | "${prefix}4e:02" | "${prefix}4e:03" | "${prefix}4e:04") ;;   # the OUI's fixed set: PianoNullEthernet's
+      "${prefix}4e:01" | "${prefix}4e:02" | "${prefix}4e:03" | "${prefix}4e:04") ;;   # the OUI's fixed set (kFixedMacs in
+                                                                                      # package/PianoDwc3/UsbDescriptors.h, the
+                                                                                      # shared contract above): PianoNullEthernet's
                                                                                       # en0 (01), the legacy pair (02/03), the
                                                                                       # Wi-Fi station (04): never a per-unit link
       "$prefix"*)

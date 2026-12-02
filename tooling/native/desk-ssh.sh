@@ -10,7 +10,9 @@
 #          desk-dev.sh's fixed link-local; its console line "desk-dev: usb net: en1 inet ..." says which it took; fe80::...: the
 #          interface is added as its scope)
 # SERIAL   which tablet, when two are plugged in at once: the 8-hex hardware serial whose per-unit identity PianoDwc3 derives
-#          (ADT /chosen piano-hw-serial); the Mac's end of that cable is 02:50:49:41:<b2>:<b3|1>. One tablet attached: not needed.
+#          (ADT /chosen piano-hw-serial); the Mac's end of that cable is 02:50:49:41:<b2>:<b3|1> with the shared derivation
+#          contract's escape (below at the -s branch: b2 = 4e with b3&fe in {00,02,04} flips b2's top bit, so the derived MAC
+#          is never one of the reserved fixed MACs 4e:01/4e:02/4e:03/4e:04). One tablet attached: not needed.
 #          DESK_SSH_MAC pins the interface's MAC instead (or in tests, any interface's MAC: the target derives from it).
 # ACCOUNT  the tablet's account: DESK_SSH_USER, else this Mac's user name
 # -n       print the ssh command instead of running it (DESK_SSH_MAC=<another interface's MAC> with it: a test without the tablet)
@@ -41,6 +43,13 @@ elif [ -n "$serial" ]; then
     *) echo "desk-ssh: -s $serial: the hardware serial is 8 hex characters (usb-console.py --list names them)" >&2; exit 2 ;;
   esac
   b2=$(( 16#$(printf '%s' "$hex" | cut -c 5-6) )) b3=$(( 16#$(printf '%s' "$hex" | cut -c 7-8) ))   # the serial's b2 b3
+  # The shared derivation contract with package/PianoDwc3/UsbDescriptors.h's deriveUnitIdentity and
+  # tooling/native/piano-usbnet-address/piano-usbnet-address.sh (same table, same escape, same reserved fixed MACs
+  # 4e:01 PianoNullEthernet's en0, 4e:02/4e:03 the legacy USB pair, 4e:04 the Wi-Fi station — kFixedMacs there): the escape
+  # flips b2's top bit when b2 = 4e and b3's pair 00/02/04 would derive one of them (4e:01/4e:02/4e:03/4e:04), so a serial
+  # ending 4e00..4e05 never names a fixed MAC.
+  pair=$(( b3 & 254 ))
+  if [ "$b2" -eq $(( 16#4e )) ] && { [ "$pair" -eq 0 ] || [ "$pair" -eq 2 ] || [ "$pair" -eq 4 ]; }; then b2=$(( b2 ^ 128 )); fi
   ether=$(printf '02:50:49:41:%02x:%02x' "$b2" "$(( b3 | 1 ))")
 else
   ether=02:50:49:41:4e:03
@@ -55,7 +64,10 @@ if [ "$nfound" -eq 0 ]; then
   for i in $(ifconfig -l); do
     m=$(ifconfig "$i" 2> /dev/null | sed -n 's/^[[:space:]]*ether \(02:50:49:41:[0-9a-f:]*\).*/\1/p')
     case $m in
-      02:50:49:41:4e:01 | 02:50:49:41:4e:04) ;;   # not USB cables: PianoNullEthernet's en0, the Wi-Fi station
+      02:50:49:41:4e:01 | 02:50:49:41:4e:04) ;;   # not USB cables, from the shared reserved fixed set (kFixedMacs in
+                                                  # package/PianoDwc3/UsbDescriptors.h, the contract named at the -s branch):
+                                                  # PianoNullEthernet's en0 (4e:01), the Wi-Fi station (4e:04); the legacy pair
+                                                  # 4e:02/4e:03 stays a cable: 4e:03 is the legacy link's own Mac end
       02:50:49:41:*) family="$family$i $m; " nfamily=$((nfamily + 1)) one=$i onemac=$m ;;
     esac
   done
@@ -76,14 +88,32 @@ if [ "$nfound" -gt 1 ]; then
   exit 2
 fi
 mac=${found% }
-# The tablet's address from the cable interface's MAC (the same table as piano-usbnet-address.sh and the kernel).
+# The tablet's address from the cable interface's MAC (the same table as piano-usbnet-address.sh and the kernel, the shared
+# derivation contract named at the -s branch).
 if [ -z "$addr" ]; then
   case $ether in
     02:50:49:41:4e:03) addr=169.254.80.2 ;;   # legacy: desk-dev's fixed link-local, as always
     02:50:49:41:??*)
       pair=${ether#02:50:49:41:}
       b2=$(( 16#${pair%%:*} )) b3=$(( 16#${pair#*:} ))
-      addr=$(printf '10.80.%d.%d' "$b2" "$(( (b3 & 252) + 2 ))") ;;
+      addr=$(printf '10.80.%d.%d' "$b2" "$(( (b3 & 252) + 2 ))")
+      # Isolation (the shared contract): serials whose b3 differs only in its low two bits derive different host MACs but the
+      # same /30 and the same tablet address (e.g. ...0090 and ...0092 -> both 198.51.100.146). If another attached piano-family
+      # cable (a 02:50:49:41:* MAC other than the reserved fixed ones) maps to this same address, the two units share the
+      # address and routing breaks: name both interfaces and refuse.
+      for i in $(ifconfig -l); do
+        [ "$i" = "$mac" ] && continue
+        m2=$(ifconfig "$i" 2> /dev/null | sed -n 's/^[[:space:]]*ether \(02:50:49:41:[0-9a-f:]*\).*/\1/p')
+        case $m2 in
+          "" | 02:50:49:41:4e:01 | 02:50:49:41:4e:02 | 02:50:49:41:4e:03 | 02:50:49:41:4e:04) continue ;;
+          02:50:49:41:*)
+            tail2=${m2#02:50:49:41:}
+            a2=$(printf '10.80.%d.%d' "$(( 16#${tail2%%:*} ))" "$(( (16#${tail2#*:} & 252) + 2 ))")
+            [ "$a2" = "$addr" ] &&
+              { echo "desk-ssh: $mac (MAC $ether) and $i (MAC $m2) both derive $addr: two tablets share this /30, routing \
+breaks; unplug one or pass -a" >&2; exit 2; } ;;
+        esac
+      done ;;
     *) addr=169.254.80.2 ;;
   esac
 fi

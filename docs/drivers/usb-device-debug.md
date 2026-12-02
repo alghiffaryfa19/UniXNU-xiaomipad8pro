@@ -1047,9 +1047,13 @@ now derived from the unit's 8-hex ABL fastboot serial (`androidboot.serialno`):
   `iSerialNumber` = `"PIANO" + <serial
   uppercased>` (string 3, `PIANO<serial-1>` for pad1), tablet NCM MAC `02:50:49:41:<b2>:<b3 & 0xfe>`, Mac end
   `02:50:49:41:<b2>:<b3 | 0x01>` (string 8 `iMACAddress` and `GET_NET_ADDRESS` too), where `b2 b3` are the serial's third
-  and fourth bytes. A serial that would derive the legacy pair (`b2=4e`, `b3&fe=02`) flips `b2`'s top bit instead
-  (`^0x80`). Without the property (VM, older ADT) every value is the legacy constant, byte for byte as before;
-  `package/PianoDwc3/tests/usb_gadget_host.cpp` holds the goldens and the per-unit table.
+  and fourth bytes. One derivation contract shared with `tooling/native/piano-usbnet-address/piano-usbnet-address.sh` and
+  `tooling/native/desk-ssh.sh` (same table, same escape, same reserved set): a serial that would derive ANY fixed identity of
+  the OUI (`b2=4e` with `b3&fe` in `00`/`02`/`04` — the Mac end `4e:01` PianoNullEthernet's en0, the legacy pair `4e:02`/`4e:03`,
+  the tablet end `4e:04` the Wi-Fi station; `kFixedMacs` in `UsbDescriptors.h`) flips `b2`'s top bit instead (`^0x80`), so a
+  derived identity never equals a fixed MAC. Without the property (VM, older ADT) every value is the legacy constant, byte for
+  byte as before; `package/PianoDwc3/tests/usb_gadget_host.cpp` holds the goldens, the per-unit table and the exhaustive
+  reservation check.
 - **Addresses.** With a per-unit MAC the link gets its own `/30` of `the USB debug address pool` instead of the shared
   `169.254.80.2/16`: network `10.80.<b2>.<b3 & 0xfc>`, Mac `.1`, tablet `.2` — distinct connected routes, so plain
   `ssh`/`ping` work unscoped. `configs/userland.toml`'s `piano-usbnet-address` finds the interface by the
@@ -1058,8 +1062,11 @@ now derived from the unit's 8-hex ABL fastboot serial (`androidboot.serialno`):
   `PIANO_USBNET_COMPAT_ALIAS=1` additionally aliases `169.254.80.2/16` on a per-unit interface (single tablet only).
 - **Mac side.** `usb-console.py --serial <hex>` (also `PIANO<hex>` or `PIANODBG`, case-insensitive) names the tablet when
   two are attached: one attached is chosen as always, more than one without `--serial` is refused with their list (exit 2);
-  `--list` prints each gadget's serial. `desk-ssh.sh -s <hex>` (or `DESK_SSH_MAC`) pins the cable; the target address
-  derives from the cable interface's MAC (`/30`), the legacy MAC keeps `169.254.80.2` + the `-B` bind.
+  `--list` prints each gadget's serial. `desk-ssh.sh -s <hex>` (or `DESK_SSH_MAC`) pins the cable — the serial's host MAC
+  derives with the kernel's escape, so it never names a reserved fixed MAC; the target address derives from the cable
+  interface's MAC (`/30`), the legacy MAC keeps `169.254.80.2` + the `-B` bind, and two attached cables deriving the same
+  `/30` (serials whose `b3` differs only in its low two bits, e.g. `...0090`/`...0092` -> both `198.51.100.146`) are refused
+  naming both interfaces, their MACs and the address (exit 2).
 
 | Value | pad1 `<serial-1>` | pad2 `<serial-2>` | legacy (no property) |
 |---|---|---|---|
