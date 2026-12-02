@@ -9,14 +9,19 @@
 # value the boot trust cache needs (configs/userland.toml's unit piano-monitor-app stages the
 # binary and the Info.plist through tooling/userland/stage.py, which computes the same).
 set -euo pipefail
-cd "$(dirname "$0")"
+# Location-independent: cd to the repo root from this script's own directory, as the manifest's
+# command runs there (stage.py builds with cwd = the repo root and reads DIR's output relative to
+# it; build-piano-remote.sh is the pattern).
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"   # piano-monitor-app -> native -> tooling -> root
+cd "$ROOT" || exit 1
 out=${1:?usage: build-app.sh DIR}
 app=$out/PianoMonitor.app
 bin=$app/Contents/MacOS
 mkdir -p "$bin"
 xcrun swiftc -O -target arm64-apple-macos14.0 \
-  PianoMonitorApp.swift MonitorCore.swift -o "$bin/PianoMonitor"
-cp Info-app.plist "$app/Contents/Info.plist"
+  tooling/native/piano-monitor-app/PianoMonitorApp.swift tooling/native/piano-monitor-app/MonitorCore.swift \
+  -o "$bin/PianoMonitor"
+cp tooling/native/piano-monitor-app/Info-app.plist "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 codesign --force --sign - "$app" 2> /dev/null
 codesign --verify --strict "$app" && echo "bundle seal: PianoMonitor.app verifies"
