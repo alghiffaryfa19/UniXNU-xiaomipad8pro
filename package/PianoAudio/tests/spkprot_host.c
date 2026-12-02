@@ -870,6 +870,15 @@ static void testMipPackets(void)
     for (unsigned i = 0; i < N(kValid); ++i) CHECK(spk_miplay_valid(kValid[i]));
     for (unsigned i = 0; i < N(kInvalid); ++i) CHECK(!spk_miplay_valid(kInvalid[i]));
     CHECK(spk_miplay_perf(6) == 2 && spk_miplay_rotation(1) == 1 && spk_miplay_rotation(17) == 0 && spk_miplay_rotation(65) == 3);
+    /* The rotation agent's table (package/PianoAuto/AutoRotate.c par_audio_rotation): the panel's 0 degrees (the cover-held
+     * landscape, Android's ROTATION_90) is r 1, and 90/180/270 follow over Ubuntu's route table as r 0/3/2; every request the
+     * agent writes (perf 1 or 2, the pregain bit kept) must decode back to the rotation it steered. */
+    for (int perf = 1; perf <= 2; ++perf)
+        for (int preg = 0; preg <= 4; preg += 4)
+            for (int degrees = 0; degrees < 360; degrees += 90) {
+                const int rotation = (5 - degrees / 90) & 3, request = perf | preg | (16 * (rotation + 1));
+                CHECK(spk_miplay_valid(request) && spk_miplay_rotation(request) == (unsigned)rotation);
+            }
     char text[96];
     CHECK(!strcmp(spk_miplay_text(1, text, sizeof text), "perf 1, pregain fixed 0 dB, rotation 1 (Android's)"));
     CHECK(!strcmp(spk_miplay_text(2 + 4 + 48, text, sizeof text), "perf 2, pregain following the master volume, rotation 2"));

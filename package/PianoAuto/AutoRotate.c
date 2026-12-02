@@ -54,6 +54,29 @@ int par_edge_of_degrees(const ParConfig *c, int degrees)
     return PS_EDGE_NONE;
 }
 
+/* The speakers' rotation for the degrees shown (AutoRotate.h). Anchors, each confirmed: Android's audio HAL sends the MiSound
+ * rotation TKV 1 = ROTATION_90 at every stream start while docked ("landscape with the keyboard", our 0 degrees, where our
+ * stock default SPK_MIP_ROTATION_DEFAULT is 1 too), and Ubuntu's speaker-rotation route table permutes the same four amp
+ * positions (top-left top-right bottom-left bottom-right) per transform whose degrees are ours: 0 keeps the landscape's
+ * left/right pairs, 90 puts the landscape bottom pair on the user's left, 180 the right pair, 270 the top pair. Android's
+ * ROTATION_r rows compensate the tablet held r quarter turns from its natural portrait, the same poses in reverse order:
+ * 0 degrees (Android's ROTATION_90) is row 1, 90 row 0, 180 row 3, 270 row 2, i.e. r = (5 - degrees / 90) mod 4. */
+int par_audio_rotation(int degrees)
+{
+    if (!par_valid_degrees(degrees)) return -1;
+    return (int)((5u - (uint32_t)degrees / 90u) & 3u);
+}
+
+int par_audio_request(int current, int rotation)
+{
+    if (rotation < 0 || rotation > 3 || current <= 0 || current > 127) return -1;
+    const int perf = current & 3, preg = current & 4;
+    if ((perf != 1 && perf != 2) || (current & 8)) return -1;      /* not a request spk_miplay_valid accepts */
+    const int k = current >> 4;                                    /* the rotation in force: k ? (k - 1) & 3 : Android's 1 */
+    if ((k ? (k - 1) & 3 : 1) == rotation) return 0;               /* already there: the request stays as it is */
+    return perf | preg | (16 * (rotation + 1));
+}
+
 /* The cover now: 1 attached (0 degrees wanted), 2 detached a moment ago (the sensor does not count yet), 0 not in the way. */
 static int cover_now(const ParAgent *a, uint64_t now)
 {
