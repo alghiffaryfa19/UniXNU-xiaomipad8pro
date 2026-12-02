@@ -23,6 +23,10 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../../.." && pwd)
 BUNDLE=${1:?bundle}; SHIM=${2:?hostsim shim}; METALLIB=${3:-}
 OUT=${OUT:-/tmp/family-host-$$}
+# The 0016 system-image stand-in prefix-matches the asker's dladdr path against NMB_SYSTEM_IMAGE_ROOT, and dyld reports
+# images' canonical paths (/tmp is /private/tmp): the root has to be the canonical form, or as-system's asker reads as an app
+# image again (dladdrtest: dlopen("/tmp/x") reports "/private/tmp/x").
+OUT=$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$OUT")
 mkdir -p "$OUT/as-angle" "$OUT/as-other" "$OUT/cache" "$OUT/as-gld/AppleMetalOpenGLRenderer.bundle/Contents/MacOS"
 mkdir -p "$OUT/sysroot/System/Library/Frameworks/FamilySystem.framework"
 S=$D/tooling/metal/turnip-a830

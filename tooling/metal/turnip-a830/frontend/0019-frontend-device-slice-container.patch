@@ -1,0 +1,207 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026, Leo Zhang.
+
+frontend: MTLTargetDeviceArchitecture as the device's own answer, and the 0xCAFEBABE device-slice containers walked in the library path
+
+Two shapes two kinds of clients both died on, one mechanism (the 2026-12-02 REA, METALLIB-UNIVERSAL-REA.md):
+
+- MTLAssetUpgraderD (the com.apple.metalassetupgrader daemon; every app's install/first-launch archive pass - Telegram and Zoom's
+  .ips reports, two aborts per app) asks the device `targetDeviceArchitecture` and 27.3's +[MTLLoader
+  sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] asserts through _MTLReportFailure(nil, ..., 700, "Target device
+  architecture is nil") on the answer. 0012 gave the daemon an own NBArchitecture object (CPU_TYPE_ARM64 0x0100000C, subType 0,
+  driverVersion an NSNumber, versionCombined 0): the assert stopped, but the object was still not the thing the readers read - the
+  real one is Metal's own MTLTargetDeviceArchitecture class (27.3 cache: ivars _cpuType(I)/_subType(I)/_version({unsigned short
+  major, unsigned char minor, unsigned char update})/_driverVersion(Q), the four setters, versionCombined computed
+  major<<16|minor<<8|update), whose cpuType+subType compose the slice id the daemon holds against every device-slice archive's fat
+  entries, a (cputype, cpusubtype) equality match (host probe, M5 Pro: {0x01000013, 0x163, 0x30000, 0x30000} matches RenderBox's
+  fat_arch[9] exactly). This device now builds that class by name (no layout guessed) with cpuType 0x01000013 (ARM64_E, the cputype
+  every device-slice fat_arch carries, so the comparison is well-formed), the A830's own slice id 0x130 as subType (no Apple slice
+  uses it: theirs run 0x53..0x252) and zero versions: the daemon's slice match finds nothing - the truth, the slices hold Apple GPU
+  machine code - and completes instead of asserting; the own class remains the answer where Metal has no such class.
+- RenderBox's archive.metallib (18.8 MB, 20 fat slices) and IconRendering's binary.metallib (430 KB, 20 slices) begin
+  CA FE BA BE, and every slice is a Mach-O MH_BUNDLE (cputype 0x01000013, one per Apple GPU generation; its __TEXT,__metallib
+  section holds an MTLB of the binary-archive kind, file_type 128, bitcode size 0). The bridge's container parser knows four magics
+  (MTLB, CB FE BA BE universal, the bitcode wrapper, raw bitcode) and refused these at BadMagic@0 - the `library refused` /
+  InvalidFile noise every client that loads a system or app archive got (SecurityAgent, Dock, NotificationCenter, ControlCenter,
+  iconservicesagent, Zoom, IINA) - while Metal itself refuses the very files through newLibraryWithURL with MTLLibraryErrorDomain
+  Code=1 "This library does not have a compatible AIR slice for this device" (host probe on both system archives). The library path
+  now walks the fat table the bounded way the bridge's air_slice() does (big-endian u32 quintuples from the 8-byte header, the
+  slice count held against the file length, every slice's offset+size against it again): a slice of the AIR pseudo-architecture
+  (cputype 0x01000017, MTLDynamicLibrary.serializeToURL:'s slice kind) loads - raw-MTLB slices as they are, Mach-O slices unwrapped
+  to their __TEXT,__metallib section (the walk stops at the first load command that overruns its slice) - and a fat without one,
+  like a table that overruns its file, is refused with Metal's own exact error instead of the bridge's generic one, so clients see
+  Apple's behavior and keep whatever fallback they branch on the domain for. An app archive that does carry an AIR slice
+  (the Zoom/IINA/Telegram shape) now loads its AIR for real.
+
+Host check: tooling/metal/turnip-a830/targetarch_host.mm, run by tooling/metal/turnip-a830/test-targetarch-host.sh over the
+hostsim: the device answers targetDeviceArchitecture with a real MTLTargetDeviceArchitecture (cpuType 0x01000013, subType 0x130
+outside Apple's 0x53..0x252, driverVersion 0, versionCombined 0), a fat built around a real metallib (made by the device's own
+compiler from source, read back off the library) with the AIR slice raw loads, the same slice wrapped as a Mach-O
+__TEXT,__metallib is unwrapped and loads, a GPU-ISA slice (0x01000013/0x163) ahead of the AIR slice is skipped, twenty
+GPU-ISA-only slices (Apple's own subtype set, the system archives' shape) are refused with the exact error (domain MTLLibraryErrorDomain,
+code 1, the byte-exact string), and a truncated table, a forged count, a slice named beyond the file and a Mach-O slice without a
+__metallib section are refused without a crash, each with the same error. Context: UniXNU-turnip 527b8b7a31192df14b96d10a70c339845ed2cd12,
+native frontend after the earlier piano patches (0001-0018).
+
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -5281,6 +5281,31 @@
+ // MTLArchitecture's own property: this GPU's name.
+ - (NSString *)name {return gName;}
+ @end
++// UniXNU-piano (0019): the real object when Metal offers the class to build it, the own class above only when it does not. 27.3's
++// MTLTargetDeviceArchitecture (ivars _cpuType/_subType/_version/_driverVersion and their four setters, constructed here by name,
++// no layout guessed) is what the archive readers answer: +sliceIDForDevice composes the slice id cpuType | subType << 32 from it and
++// holds it against every device-slice archive's fat entries, a (cputype, cpusubtype) equality match. So cpuType is the archives' own
++// cputype (0x01000013, ARM64_E, which every device-slice fat_arch carries - the comparison is well-formed), the subType an Adreno
++// slice id of this GPU (0x130, the A830's) that no Apple slice uses (theirs run 0x53..0x252), the versions 0 (no Apple driver runs
++// here). The daemon's slice match then finds nothing - the truth: the slices hold Apple machine code - and completes instead of
++// asserting; 0012's own class (CPU_TYPE_ARM64, subType 0) stays the answer where Metal has no such class, so nothing regresses.
++static id nbTargetDeviceArchitecture() {
++ Class cls=NSClassFromString(@"MTLTargetDeviceArchitecture");
++ if(!cls || !class_respondsToSelector(cls,sel_registerName("setCpuType:")) ||
++    !class_respondsToSelector(cls,sel_registerName("setSubType:")) ||
++    !class_respondsToSelector(cls,sel_registerName("setDriverVersion:")) ||
++    !class_respondsToSelector(cls,sel_registerName("setVersion:")))return [NBArchitecture new];
++ id arch=[[cls alloc] init];
++ if(!arch)return [NBArchitecture new];
++ struct NBArchVersion {unsigned short major;unsigned char minor;unsigned char update;} version={0,0,0};
++ ((void (*)(id,SEL,int))objc_msgSend)(arch,sel_registerName("setCpuType:"),0x01000013);
++ ((void (*)(id,SEL,int))objc_msgSend)(arch,sel_registerName("setSubType:"),0x130);
++ ((void (*)(id,SEL,unsigned long long))objc_msgSend)(arch,sel_registerName("setDriverVersion:"),(unsigned long long)0);
++ ((void (*)(id,SEL,struct NBArchVersion))objc_msgSend)(arch,sel_registerName("setVersion:"),version);
++ static std::atomic<int> told{0};
++ if(told.fetch_add(1)<1)NBLOG(@"native-metal: target device architecture: cpuType %x subType %x, no archive slice claims it",0x01000013,0x130);
++ return arch;
++}
+ // UniXNU-piano (0016): whether this device draws a fragment function that reads [[barycentric_coord]] (with the family answers below).
+ static BOOL deviceDoesBarycentrics();
+ @interface NBDeviceMethods : NSObject
+@@ -5315,8 +5340,9 @@
+ // (deviceDoesBarycentrics reads them), and that is the answer.
+ - (BOOL)supportsShaderBarycentricCoordinates {return deviceDoesBarycentrics();}
+ - (BOOL)areBarycentricCoordsSupported {return deviceDoesBarycentrics();}
+-// The non-nil object MTLLoader needs (NBArchitecture above); without it MTLAssetUpgraderD aborted on every new app's archive pass.
+-- (id)targetDeviceArchitecture {return [NBArchitecture new];}
++// The non-nil object MTLLoader needs; without it MTLAssetUpgraderD aborted on every new app's archive pass (0012), and since 0019 the
++// object is Metal's own MTLTargetDeviceArchitecture when Metal has the class (nbTargetDeviceArchitecture above), the own class otherwise.
++- (id)targetDeviceArchitecture {return nbTargetDeviceArchitecture();}
+ // A texture over a buffer starts where a linear texture may: the texel-buffer alignment the runtime answers for the linear one.
+ - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format {
+  return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),format);
+@@ -5599,14 +5625,92 @@
+   if(access(file.c_str(),F_OK)!=0)if(FILE *f=fopen(file.c_str(),"w")){fwrite(bytes,1,size,f);fclose(f);line+=" dumped="+file;}
+  }
+  journal(line);
++}
++// UniXNU-piano (0019): 0xCAFEBABE device-slice containers in the library path (RenderBox's archive.metallib, IconRendering's
++// binary.metallib, the app-shipped archives of the same shape - Zoom, IINA, Telegram). The bridge's container parser knows four
++// magics (MTLB, CBFEBABE universal, the bitcode wrapper, raw bitcode) and refused these with BadMagic@0, where Metal itself refuses
++// the very files with MTLLibraryErrorDomain Code=1 "This library does not have a compatible AIR slice for this device" (host probe,
++// an M5 Pro, 27.2: both system archives answer so through newLibraryWithURL). A slice of the AIR pseudo-architecture (cputype
++// 0x01000017, MTLDynamicLibrary.serializeToURL:'s slice kind) is a library the bridge can parse: a raw-MTLB slice goes over as it
++// is, a Mach-O slice - every slice of these archives is one, an MH_BUNDLE whose __TEXT,__metallib section holds the MTLB - is
++// unwrapped to that section here. Without an AIR slice, or over a table that overruns the file, the load is refused with Metal's
++// own error, so every client sees Apple's own answer and whatever fallback it keeps for it.
++static uint32_t nbBe32(const uint8_t *p) {return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3];}
++static uint32_t nbLe32(const uint8_t *p) {return p[0]|p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
++static uint64_t nbLe64(const uint8_t *p) {return (uint64_t)nbLe32(p)|(uint64_t)nbLe32(p+4)<<32;}
++static NSError *nbNoAirSliceError() {
++ return [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
++                 userInfo:@{NSLocalizedDescriptionKey:@"This library does not have a compatible AIR slice for this device"}];
++}
++// The bytes of the library to load: the input itself for every container but the 0xCAFEBABE fat, the AIR slice (unwrapped from its
++// Mach-O when it is one) for the fat. nullptr only when the input was empty (nothing was mapped; the bridge refuses it below, as it
++// always has) or when the fat is refused (*error set to Metal's own error). The walk is the bridge's air_slice()'s, bounded: the
++// big-endian u32 quintuples counted against the file length, every slice's offset and size held against it again; the Mach-O walk
++// stops at the first load command that overruns its slice. A slice that is neither MTLB nor Mach-O goes over as it is, the bridge's
++// own refusal for it, as for raw input of no known shape.
++static const uint8_t *nbAirSliceBytes(const uint8_t *bytes,size_t size,size_t *loaded,NSError **error) {
++ *loaded=size;
++ if(!bytes || size<8 || bytes[0]!=0xca || bytes[1]!=0xfe || bytes[2]!=0xba || bytes[3]!=0xbe)return bytes;
++ static std::atomic<int> told{0};
++ const uint32_t count=nbBe32(bytes+4);
++ if(count>(size-8)/20) {   // more slice entries than the file holds words for: truncated or forged, never parsed by Metal either
++  if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib: %u slice entries beyond %zu bytes, refused",count,size);
++  if(error)*error=nbNoAirSliceError();return nullptr;
++ }
++ for(uint32_t k=0;k<count;k++) {
++  const uint8_t *arch=bytes+8+(size_t)k*20;
++  if(nbBe32(arch)!=0x01000017)continue;   // the AIR pseudo-arch; the device-slice entries (0x01000013, a GPU's subType) hold machine code
++  const uint64_t offset=nbBe32(arch+8),length=nbBe32(arch+12);
++  if(offset>size || length>size-offset) {   // a slice named beyond the file: refuse, nothing is read out of it
++   if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib: AIR slice at %llu+%llu of %zu bytes, refused",(unsigned long long)offset,(unsigned long long)length,size);
++   if(error)*error=nbNoAirSliceError();return nullptr;
++  }
++  const uint8_t *slice=bytes+offset;
++  if(length>=4 && nbLe32(slice)==MH_MAGIC_64) {   // a Mach-O slice: its __TEXT,__metallib section is the metallib (these archives' shape)
++   if(length<sizeof(mach_header_64)) {if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib: AIR slice shorter than a Mach-O header, refused");if(error)*error=nbNoAirSliceError();return nullptr;}
++   uint32_t at=sizeof(mach_header_64);
++   for(uint32_t seen=0;seen<nbLe32(slice+16) && (uint64_t)length-at>=8;seen++) {   // the load commands follow the 32-byte header
++    const uint32_t cmdSize=nbLe32(slice+at+4);
++    if(cmdSize<8 || cmdSize>length-at)break;   // a command that overruns its slice: stop, no section is read out of it
++    if(nbLe32(slice+at)==LC_SEGMENT_64 && cmdSize>=sizeof(segment_command_64)) {
++     const uint32_t nsects=nbLe32(slice+at+64);
++     for(uint32_t s=0;s<nsects;s++) {
++      const uint32_t sectionAt=at+(uint32_t)sizeof(segment_command_64)+s*(uint32_t)sizeof(section_64);
++      if(cmdSize-(uint32_t)sizeof(segment_command_64)<(s+1)*(uint32_t)sizeof(section_64) || length-sectionAt<sizeof(section_64))break;
++      // The names are NUL-padded fields; strncmp so the compare stops at the literals' own ends (a 16-byte memcmp would read past them).
++      if(!strncmp((const char *)slice+sectionAt,"__metallib",16) && !strncmp((const char *)slice+sectionAt+16,"__TEXT",16)) {
++       const uint64_t sectionOffset=nbLe32(slice+sectionAt+48),sectionLength=nbLe64(slice+sectionAt+40);   // addr +32, size +40, offset +48
++       if(sectionOffset>length || sectionLength>length-sectionOffset || !sectionLength) {
++        if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib: __metallib section %llu+%llu of the %llu-byte slice, refused",(unsigned long long)sectionOffset,(unsigned long long)sectionLength,(unsigned long long)length);
++        if(error)*error=nbNoAirSliceError();return nullptr;
++       }
++       if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib: the AIR slice's __metallib section (%llu bytes) loads",(unsigned long long)sectionLength);
++       *loaded=(size_t)sectionLength;return slice+sectionOffset;
++      }
++     }
++    }
++    at+=cmdSize;
++   }
++   if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib: the AIR slice is a Mach-O without a __metallib section, refused");
++   if(error)*error=nbNoAirSliceError();return nullptr;
++  }
++  if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib: the AIR slice (%llu bytes) loads as it is",(unsigned long long)length);
++  *loaded=(size_t)length;return slice;
++ }
++ if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib: %u slice(s), none an AIR slice: refused as Metal refuses the system's archives",count);
++ if(error)*error=nbNoAirSliceError();return nullptr;
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
++ size_t loaded=0;NSError *fatError=nil;
++ const uint8_t *load=nbAirSliceBytes((const uint8_t *)bytes,size,&loaded,&fatError);
++ if(!load && fatError){if(error)*error=fatError;return nil;}   // a 0xCAFEBABE container Metal itself refuses, with Metal's own error
++ if(!load){load=(const uint8_t *)bytes;loaded=size;}   // nothing mapped: the bridge refuses the empty input below, as it always has
+  const uint64_t libraryBegan=nowUs();
+- NmbLibrary *handle=nmb_library_new(gDevice,bytes,size,false);gTimeLibrary.add(libraryBegan);
++ NmbLibrary *handle=nmb_library_new(gDevice,load,loaded,false);gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- journalLibrary(handle,"data",bytes,size);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=mapped;library.bytes=(const uint8_t *)bytes;library.length=size;
++ journalLibrary(handle,"data",load,loaded);
++ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=mapped;library.bytes=load;library.length=loaded;
+  if(error)*error=nil;return (id<MTLLibrary>)library;
+ }
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+@@ -5618,11 +5722,15 @@
+   if(told.fetch_add(1)<64)NBLOG(@"native-metal: library file %@ did not open: %@",path,error&&*error?(*error).localizedDescription:@"?");
+   return nil;
+  }
+- const uint64_t libraryBegan=nowUs();
+- NmbLibrary *handle=nmb_library_new(gDevice,bytes.bytes,bytes.length,false);gTimeLibrary.add(libraryBegan);
++ size_t loaded=0;NSError *fatError=nil;
++ const uint8_t *load=nbAirSliceBytes((const uint8_t *)bytes.bytes,bytes.length,&loaded,&fatError);
++ if(!load && fatError){if(error)*error=fatError;return nil;}   // a 0xCAFEBABE container Metal itself refuses, with Metal's own error
++ if(!load){load=(const uint8_t *)bytes.bytes;loaded=bytes.length;}
++ const uint64_t libraryBegan=nowUs();
++ NmbLibrary *handle=nmb_library_new(gDevice,load,loaded,false);gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- journalLibrary(handle,(std::string("file:")+path.UTF8String).c_str(),nullptr,bytes.length);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;library.bytes=(const uint8_t *)bytes.bytes;library.length=bytes.length;
++ journalLibrary(handle,(std::string("file:")+path.UTF8String).c_str(),nullptr,loaded);
++ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;library.bytes=load;library.length=loaded;
+  if(error)*error=nil;return (id<MTLLibrary>)library;
+ }
+ // _MTLDevice's limits (private, iPadOS 27): a pointer to the device's limits struct, whose layout is not published. IconRendering reads
