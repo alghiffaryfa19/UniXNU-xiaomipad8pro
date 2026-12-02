@@ -169,11 +169,12 @@ TAR_OPTIONS = ("--xattrs --xattrs-include=trusted.apfs.archive_flags --xattrs-in
                "--xattrs-exclude=osx.com.apple.fs.firmlink --xattrs-exclude=osx.com.apple.ResourceFork")
 
 
-def systemos_script():
+def systemos_script(overlay=False):
     """The SystemOS guest job: the volume the k27 kernel union-mounts read-only over / (the Linux
     counterpart of tooling/k273/make-systemos.sh). Disk order: writable SystemOS, read-only OS, read-only
-    SystemOS cryptex, read-only App cryptex, read-only shims tar (tooling/k273/systemos-shims), read-only
-    overlay tar."""
+    SystemOS cryptex, read-only App cryptex, read-only shims tar (tooling/k273/systemos-shims), then the
+    read-only overlay tar only when OVERLAY is attached (the script references only attached disks)."""
+    overlay_tar = '/usr/bin/tar -C /m -xpf /dev/vdf' if overlay else ': no overlay attached'
     return f"""# Disk order: writable SystemOS, read-only OS, SystemOS cryptex, App cryptex, shims tar, overlay tar.
 set -eu
 set -o pipefail
@@ -210,7 +211,7 @@ mv sbin/mount sbin/mount.real
 for name in var etc tmp; do mkdir -p "private/$name"; ln -s "private/$name" "$name"; done
 test -x sbin/fsck
 test -x sbin/mount
-/usr/bin/tar -C /m -xpf /dev/vdf
+{overlay_tar}
 cd /
 umount /os /cx /app
 umount /m
@@ -235,10 +236,11 @@ umount /m
 """
 
 
-def data_script(seed_user='', premounted_uuids=''):
+def data_script(seed_user='', premounted_uuids='', overlay=False):
     """The Data seed guest job (the from-scratch counterpart of the installed system's compacted Data:
-    tooling/k273/make-root-image.sh's scratch-data.img). Disk order: writable Data, read-only OS,
-    read-only overlay tar."""
+    tooling/k273/make-root-image.sh's scratch-data.img). Disk order: writable Data, read-only OS, then
+    the read-only overlay tar only when OVERLAY is attached."""
+    overlay_extract = '/usr/bin/tar -C /m -xpf /dev/vdc' if overlay else ': no overlay attached'
     return f"""# Disk order: writable Data, read-only OS, read-only overlay tar.
 set -eu
 set -o pipefail
@@ -278,21 +280,40 @@ if test -n "$PREMOUNTED_UUIDS" && ! test -e private/etc/fstab; then
     done > private/etc/fstab
     chmod 644 private/etc/fstab
 fi
-/usr/bin/tar -C /m -xpf /dev/vdc
+{overlay_extract}
 cd /
 umount /os
 umount /m
 """
 
 
-def data_verify_script():
-    return """mount -t apfs -o ro /dev/vda /m
+def data_verify_script(overlay=False):
+    """The Data seed's verification: the seed mounted read-only, plus the overlay tar only when it is
+    attached as the second disk (the script references only the disks its job attaches)."""
+    overlay_check = '/usr/bin/tar -df /dev/vdb' if overlay else ': no overlay attached'
+    return f"""mount -t apfs -o ro /dev/vda /m
 cd /m
 test -d private/var/db/dslocal/nodes/Default
 ls -l Library/Apple System/Cryptexes
-/usr/bin/tar -df /dev/vdc
+{overlay_check}
 cd /
 umount /m
+"""
+
+
+def inventory_script():
+    """The Mach-O inventory guest job (the trust stage's input): the mounted trees scanned with the
+    static scanner, the expected /image/... path prefixes preserved. Disk order: SystemOS window, OS
+    window, Data seed (read-only), then the raw MACHINV1 stream disk (writable, the host reads it back)."""
+    return """# Disk order: SystemOS window, OS window, Data seed, raw MACHINV1 stream.
+set -eu
+set -o pipefail
+mkdir -p /image/SystemOS /image/OS /image/Data
+mount -t apfs -o ro /dev/vda /image/SystemOS
+mount -t apfs -o ro /dev/vdb /image/OS
+mount -t apfs -o ro /dev/vdc /image/Data
+/macho_inventory /image/SystemOS /image/OS /image/Data > /dev/vdd
+sync
 """
 
 
@@ -337,22 +358,23 @@ def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=6144, dat
          '--uuid', data_uuid, '--size-mib', str(data_size_mib), str(data)],
     ]
     premounted_uuids = ' '.join(premounted or ())
+    has_overlay = overlay is not None
     systemos_disks = [[str(systemos), True], [str(inputs['os']), False], [str(inputs['cryptex']), False],
                       [str(inputs['app']), False], [str(shims_tar), False]]
     data_disks = [[str(data), True], [str(inputs['os']), False]]
-    if overlay is not None:
+    if has_overlay:
         systemos_disks.append([str(inputs['overlay']), False])
         data_disks.append([str(inputs['overlay']), False])
     jobs = [
-        dict(name='systemos', script=systemos_script(),
+        dict(name='systemos', script=systemos_script(overlay=has_overlay),
              disks=systemos_disks, log=str(output / 'logs' / 'systemos.log')),
         dict(name='systemos-verify', script=systemos_verify_script(),
              disks=[[str(systemos), False], [str(inputs['os']), False]],
              log=str(output / 'logs' / 'systemos-verify.log')),
-        dict(name='data', script=data_script(seed_user, premounted_uuids),
+        dict(name='data', script=data_script(seed_user, premounted_uuids, overlay=has_overlay),
              disks=data_disks, log=str(output / 'logs' / 'data.log')),
-        dict(name='data-verify', script=data_verify_script(),
-             disks=[[str(data), False]],
+        dict(name='data-verify', script=data_verify_script(overlay=has_overlay),
+             disks=data_disks[:1] + ([[str(inputs['overlay']), False]] if has_overlay else []),
              log=str(output / 'logs' / 'data-verify.log')),
     ]
     manifest = output / 'manifest'
@@ -376,7 +398,7 @@ def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=6144, dat
 def check_plan(record):
     """The safety guards of a plan record (also re-checked by `run`): at most one writable disk per job
     (verify jobs have none), every writable disk inside the output directory, no disk attached twice in
-    one job, the single pool's two windows only."""
+    one job; plans that carry windows carry exactly the single pool's two."""
     problems = []
     output = Path(record['output']).resolve()
     for entry in record['jobs']:
@@ -389,9 +411,31 @@ def check_plan(record):
         for path in writable:
             if not Path(path).resolve().is_relative_to(output):
                 problems.append(f"{entry['name']}: writable disk outside the output directory: {path}")
-    if record.get('windows') != ['OS', 'SystemOS']:
+    if 'windows' in record and record['windows'] != ['OS', 'SystemOS']:
         problems.append(f"windows are {record.get('windows')}, expected the single pool's ['OS', 'SystemOS']")
     return problems
+
+
+def plan_inventory(output, systemos, os_image, data, scanner):
+    """The Mach-O inventory plan (the trust stage's input, checkable on any host): one KVM job mounts the
+    SystemOS window, the OS window and the Data seed read-only and scans their mounted trees with the
+    static scanner (SCANNER, compiled in the kit container; injected into the job's initramfs at run
+    time), writing the raw MACHINV1 stream to a writable disk the host reads back."""
+    output = Path(output).resolve()
+    inputs = {'systemos': Path(systemos), 'os': Path(os_image), 'data': Path(data), 'scanner': Path(scanner)}
+    problems = [f'{name} input path required' for name, path in inputs.items() if str(path) == '']
+    output.mkdir(parents=True, exist_ok=True)
+    if problems:
+        raise PlanError('; '.join(problems))
+    stream = output / 'inventory.bin'
+    host_commands = [['truncate', '-s', str(256 * MIB), str(stream)]]
+    jobs = [dict(name='macho-inventory', script=inventory_script(),
+                 tools=[str(inputs['scanner'])],
+                 disks=[[str(inputs['systemos']), False], [str(inputs['os']), False],
+                        [str(inputs['data']), False], [str(stream), True]],
+                 log=str(output / 'logs' / 'macho-inventory.log'))]
+    return dict(schema=1, release=PIN['apfs_guest']['release'], output=str(output),
+                host_commands=host_commands, jobs=jobs)
 
 
 def run_plan(record, work, kernel=None, headers=None):
@@ -411,7 +455,8 @@ def run_plan(record, work, kernel=None, headers=None):
     tools = Tools(work, release, kernel, headers)
     for entry in record['jobs']:
         disks = [(disk, writable) for disk, writable in entry['disks']]
-        job(tools, entry['name'], entry['script'], disks, entry['log'])
+        extra = [Path(p) for p in entry.get('tools', ())]
+        job(tools, entry['name'], entry['script'], disks, entry['log'], extra=extra)
 
 
 def cmd_mkapfs(label, uuid, size_mib, path):
@@ -507,8 +552,9 @@ poweroff -f
 """
 
 
-def initramfs(tools, script, path):
-    """The job initramfs: static busybox, GNU tar and its libraries, apfs.ko, init, the job script."""
+def initramfs(tools, script, path, extra=()):
+    """The job initramfs: static busybox, GNU tar and its libraries, apfs.ko, init, the job script, and
+    the job's EXTRA binaries (e.g. the trust stage's static scanner) at the initramfs root."""
     root = path.with_suffix('.d')
     if root.exists():
         shutil.rmtree(root)
@@ -518,6 +564,12 @@ def initramfs(tools, script, path):
     if not busybox or 'statically linked' not in subprocess.check_output(['file', '-L', busybox], text=True):
         raise Failed('a static busybox is needed (Debian/Ubuntu: busybox-static)')
     shutil.copy2(busybox, root / 'bin/busybox')
+    for binary in extra:
+        binary = Path(binary)
+        if not binary.is_file():
+            raise Failed(f'job tool missing: {binary} (the trust stage compiles it first)')
+        shutil.copy2(binary, root / binary.name)
+        os.chmod(root / binary.name, 0o755)
     for binary in _binaries():
         target = root / str(binary).lstrip('/')
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -534,13 +586,14 @@ def initramfs(tools, script, path):
     return path
 
 
-def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, ranges=None):
+def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, ranges=None, extra=()):
     """Run SCRIPT with DISKS [(path, writable)] as /dev/vda...; console goes to LOG.
 
-    RANGES optionally maps a disk index to an (offset, size) byte window.
+    RANGES optionally maps a disk index to an (offset, size) byte window; EXTRA are binaries copied
+    into the initramfs root (the job's tools).
     """
     work = tools.work.parent
-    image = initramfs(tools, script, work / f'{name}.initramfs')
+    image = initramfs(tools, script, work / f'{name}.initramfs', extra)
     command = ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', str(memory_mib), '-smp', str(cpus),
                '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyS0 panic=-1 loglevel=3',
                '-nographic', '-no-reboot', '-nodefaults', '-serial', 'stdio']

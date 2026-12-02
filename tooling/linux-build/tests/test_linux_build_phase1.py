@@ -6,6 +6,7 @@ no tablet and no build output are needed; run them with unittest from the reposi
 
     python3 -m unittest tooling/linux-build/tests/test_linux_build_phase1.py -v
 """
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -275,6 +276,57 @@ class AppleAeaTests(unittest.TestCase):
         path = self.write(b'AEA1' + struct.pack('<II', 3, len(auth)) + auth)
         with self.assertRaises(apple_aea.Invalid):
             apple_aea.decrypt(path, self.write(b''), b'k' * 32)
+
+    def test_zero_blocks_zero_a_reused_output_window(self):
+        """Regression (weekly review #8, c5308cbb): a zero plaintext block over a pre-populated nonzero
+        output file must zero that range (never skip over stale bytes)."""
+        window = apple_aea.ZERO_BLOCK * 2
+        offset = 4096
+        target = self.write(b'\xff' * (offset + window))
+        zero_block = bytes(apple_aea.ZERO_BLOCK)
+        plain = zero_block + b'\xab' * apple_aea.ZERO_BLOCK
+        future = concurrent.futures.Future()
+        future.set_result(plain)
+        with open(target, 'r+b') as out:
+            done = apple_aea._drain([(future, len(plain))], out, offset, 0)
+        self.assertEqual(done, len(plain))
+        raw = target.read_bytes()
+        self.assertEqual(raw[:offset], b'\xff' * offset)      # outside the window untouched
+        self.assertEqual(raw[offset:], zero_block + plain[apple_aea.ZERO_BLOCK:])
+        # The same replay with the old skip-the-zero-block drain kept the stale 0xff block.
+
+    def test_reported_digest_is_of_the_actual_file_window(self):
+        """Regression (weekly review #8): the digest must be read back from the written file window,
+        so it matches the file bytes even when stale data was overwritten."""
+        window = 4096
+        offset = 1024
+        data = bytes(range(256)) * 16
+        target = self.write(b'\xee' * (offset + window))
+        with open(target, 'r+b') as out:
+            out.seek(offset)
+            out.write(data)
+            out.flush()
+            digest = apple_aea._window_digest(out, offset, window)
+        self.assertEqual(digest.hexdigest(), hashlib.sha256(data).hexdigest())
+        with open(target, 'rb') as stream:
+            stream.seek(offset)
+            self.assertEqual(hashlib.sha256(stream.read(window)).hexdigest(), digest.hexdigest())
+
+    def test_window_digest_refuses_a_short_window(self):
+        target = self.write(b'\x01' * 16)
+        with open(target, 'r+b') as out:
+            with self.assertRaises(apple_aea.Invalid):
+                apple_aea._window_digest(out, 0, 32)
+
+    def test_output_open_allows_the_digest_readback(self):
+        """Regression (weekly review #8 follow-up): decrypt's output fd must be read-write — the digest
+        readback reads the written window through the same fd (an O_WRONLY open dies with EBADF)."""
+        target = self.write(b'payload')
+        with apple_aea._open_output(target) as out:
+            self.assertEqual(out.read(7), b'payload')
+            out.seek(0)
+            self.assertEqual(apple_aea._window_digest(out, 0, 7).hexdigest(),
+                             hashlib.sha256(b'payload').hexdigest())
 
     def test_koly_trailer(self):
         xml = (b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'

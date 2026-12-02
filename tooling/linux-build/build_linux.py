@@ -56,6 +56,9 @@ DEPENDS = {
 PANELS = ('boe', 'csot')
 # Environment prefixes passed through to every container (the pinned-input contract lives there).
 ENV_PASS = ('K27_', 'PIANO_', 'JOBS')
+# The explicit toolchain variables passed through beside them: the builder needs LD_CLASSIC pointed at
+# the socket shim (its digest is verified against LD_CLASSIC_SHA256) and the Apple tool discovery env.
+TOOLCHAIN_ENV = ('DEVELOPER_DIR', 'SDKROOT', 'LLVM_BIN', 'LD_CLASSIC', 'LD_CLASSIC_SHA256')
 KIT_TAG = PIN['container']['image']
 DARLING_TAG = PIN['darling']['image']
 SOCK_MARK = '@LDSOCK@'
@@ -68,11 +71,13 @@ class PlanError(Exception):
 
 @dataclass
 class Step:
-    """One command of a stage plan: argv with optional @LDSOCK@ placeholders, extra env, working dir."""
+    """One command of a stage plan: argv with optional @LDSOCK@ placeholders, extra env, working dir;
+    sock marks the steps that need the link-request socket (they run inside darwin_ld.linker)."""
     argv: list
     desc: str = ''
     env: dict = field(default_factory=dict)
     cwd: Path = None
+    sock: bool = False
 
     def display(self, sockdir=None):
         argv = [str(a).replace(SOCK_MARK, sockdir or SOCK_MARK) for a in self.argv]
@@ -158,11 +163,20 @@ def stamp_args(settings, stage):
     if stage in ('adt', 'esp'):
         parts += [f'panel={settings.panel}' if settings.panel else 'panel=',
                   f'hw-serial={settings.hw_serial}' if settings.hw_serial else 'hw-serial=']
+    if stage == 'adt':
+        parts += [f'unique-chip-id={settings.unique_chip_id}' if settings.unique_chip_id
+                  else 'unique-chip-id=']
     if stage in ('adt', 'apfs', 'esp'):
         parts += [f'systemos-uuid={settings.systemos_uuid}' if settings.systemos_uuid else 'systemos-uuid=',
                   f'root-uuid={settings.root_volume_uuid}' if settings.root_volume_uuid else 'root-uuid=']
     parts.append(f'container={KIT_TAG}')
     return parts
+
+
+def stamp_env(settings, stage):
+    """The passed-through environment values that participate in the stage's freshness: every effective
+    K27_*/PIANO_*/JOBS and toolchain variable (a changed LD_CLASSIC or JOBS stales the stages)."""
+    return sorted(pass_env())
 
 
 def stage_target(settings, stage):
@@ -184,16 +198,59 @@ STAMP_INPUTS = {
     'kernel': lambda s: ['pins/linux-build.lock.toml', 'tooling/linux-build/Dockerfile',
                          'tooling/linux-build/darwin_ld.py', 'tooling/kernel/build-kernel.py',
                          'tooling/kernel/k27-source.py', 'tooling/kernel/native-make.sh'],
-    'kexts': lambda s: ['configs/k27-native-kexts.txt', 'tooling/k27/build-native-kext.py',
-                        'tooling/k27/build-native-image.sh'],
-    'kc': lambda s: ['pins/linux-build.lock.toml', 'tooling/kc', 'tooling/k273/compact-kc-linkedit.py'],
+    'kexts': lambda s: ['configs/k27-native-kexts.txt', *kext_source_specs()],
+    'kc': lambda s: ['pins/linux-build.lock.toml', 'tooling/kc', 'tooling/k273/compact-kc-linkedit.py',
+                     *kc_product_specs(s)],
     'adt': lambda s: ['dts/piano.dts', 'configs/k273-adt.toml', 'tooling/adt/make-piano-adt.py'],
     'apfs': lambda s: ['pins/linux-build.lock.toml', 'tooling/linux-build/apfs_vm.py',
                        'tooling/linux-build/patches', 'tooling/native/make-root-manifest.py',
-                       'tooling/k273/systemos-shims'],
-    'trust': lambda s: ['tooling/linux-build/trust_gate.py', 'tooling/linux-build/macho_inventory.c'],
-    'esp': lambda s: ['tooling/bootimg'],
+                       'tooling/k273/systemos-shims', *apfs_artifact_specs(s)],
+    'trust': lambda s: ['tooling/linux-build/trust_gate.py', 'tooling/linux-build/macho_inventory.c',
+                        *trust_artifact_specs(s)],
+    'esp': lambda s: ['tooling/bootimg', *esp_artifact_specs(s)],
 }
+
+
+def kext_source_specs():
+    """The kexts stage's actual driver sources: the whole tooling/k27 build tree (the per-driver
+    build-native-*.sh scripts and the descriptors) and the package/ driver sources it compiles."""
+    return ['tooling/k27', 'package']
+
+
+def kc_product_specs(settings):
+    """The KC stage's consumed products: the linked kernel, the kext objects and the pinned base
+    collection (a rebuilt kernel, a rebuilt kext set or a different base must stale the KC)."""
+    return [str(settings.output / 'kernel' / 'kernel.macho'), str(settings.output / 'native-kexts'),
+            str(settings.inputs / 'apple/26C5035r/kernelcache.release.mac17j')]
+
+
+def apfs_artifact_specs(settings):
+    """The apfs stage's consumed artifacts: the collection, the Apple images and the private Data seed
+    when one is given."""
+    specs = [str(settings.output / 'kc' / 'kc.bin')]
+    for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
+        specs.append(str(settings.inputs / 'apple/26C5035r' / name))
+    if settings.data_seed is not None:
+        specs.append(str(settings.data_seed))
+    return specs
+
+
+def trust_artifact_specs(settings):
+    """The trust stage's consumed artifacts: the scanned images (the SystemOS window, the OS window and
+    the Data seed) and the private base bundle."""
+    specs = [str(settings.output / 'apfs' / 'systemos.img'),
+             str(settings.inputs / 'apple/26C5035r/OS.dmg'),
+             str(settings.output / 'apfs' / 'data.img')]
+    if settings.trust_bundle is not None:
+        specs.append(str(settings.trust_bundle))
+    return specs
+
+
+def esp_artifact_specs(settings):
+    """The esp stage's consumed artifacts: the collection, the trust cache and the ADT."""
+    return [str(settings.output / 'kc' / 'kc.bin'),
+            str(settings.output / 'trust' / 'kernel.macho.trustcache'),
+            str(stage_target(settings, 'adt'))]
 
 
 def extra_inputs(settings, stage):
@@ -208,7 +265,7 @@ def is_fresh(settings, stage):
     if target is None or not content_hash.read_stamp(target):
         return False, ['no stamp recorded']
     return content_hash.is_fresh(target, root=REPO, inputs=STAMP_INPUTS[stage](settings) + extra_inputs(settings, stage),
-                                 args=stamp_args(settings, stage))
+                                 args=stamp_args(settings, stage), env=stamp_env(settings, stage))
 
 
 def record_stamp(settings, stage):
@@ -216,7 +273,7 @@ def record_stamp(settings, stage):
     if target is None:
         return
     content_hash.record(target, root=REPO, inputs=STAMP_INPUTS[stage](settings) + extra_inputs(settings, stage),
-                        args=stamp_args(settings, stage))
+                        args=stamp_args(settings, stage), env=stamp_env(settings, stage))
 
 
 def container_tag():
@@ -230,9 +287,11 @@ def container_tag():
 
 
 def pass_env():
-    """The K27_*/PIANO_*/JOBS variables the containers inherit (the pinned-input contract)."""
+    """The K27_*/PIANO_*/JOBS variables the containers inherit (the pinned-input contract), plus the
+    explicit toolchain variables (LD_CLASSIC, DEVELOPER_DIR, LLVM_BIN, SDKROOT)."""
     return {k: v for k, v in os.environ.items()
-            if k.startswith(ENV_PASS) and v is not None and k != 'PIANO_HW_SERIAL'}
+            if (k.startswith(ENV_PASS) or k in TOOLCHAIN_ENV) and v is not None
+            and k != 'PIANO_HW_SERIAL'}
 
 
 def darling_dockerfile(tag):
@@ -327,16 +386,20 @@ def stage_kernel(settings):
     ]
     build = [container_run(
         ['bash', '-c',
-         'mkdir -p /build/out/kernel-root/linker && cp /project/tooling/linux-build/ld-client '
-         '/build/out/kernel-root/linker/ld && chmod 755 /build/out/kernel-root/linker/ld && '
+         'mkdir -p /build/out/kernel && cp /project/tooling/linux-build/ld-client /build/out/ld && '
+         'chmod 755 /build/out/ld && '
          'K27_BUILD_ROOT=/build/out/kernel-root K27_GNU_SED_BIN=/usr/bin '
+         'LD_CLASSIC=/build/out/ld LD_CLASSIC_SHA256=$(sha256sum /build/out/ld | cut -d" " -f1) '
          'python3 /project/tooling/kernel/build-kernel.py --line k273'],
         settings, 'the XNU build in the kit container: the -B linker shim (native-make.sh) is ld-client, '
                   'the link requests go to the Darling container over /ldsock', linker_socket=True)]
+    build[-1].sock = True
     build.append(container_run(
-        ['bash', '-c', 'cp /build/out/kernel-root/obj/DEVELOPMENT_ARM64_BCM2837/'
-         'mach.development.bcm2837.unstripped.noctf /build/out/kernel/kernel.macho'],
-        settings, 'the linked kernel as the stage target'))
+        ['bash', '-c',
+         'kernel=$(K27_BUILD_ROOT=/build/out/kernel-root K27_GNU_SED_BIN=/usr/bin '
+         'python3 /project/tooling/kernel/build-kernel.py --line k273 --kernel-path) && '
+         'mkdir -p /build/out/kernel && cp "$kernel" /build/out/kernel/kernel.macho'],
+        settings, 'the linked kernel as the stage target (the builder --kernel-path, the versioned root)'))
     return steps + build, True
 
 
@@ -474,11 +537,15 @@ def cmd_assemble_root(manifest_dir, out):
 
 def cmd_make_trust(streams, base, out):
     """The trust bundle from Mach-O inventory streams: trust_gate.make_trust (the own module prepended to
-    the base), then the coverage gate; an unsigned signable record fails the stage."""
+    the base), then the coverage gate; an unsigned signable record fails the stage, and an unexpectedly
+    empty inventory (a mounted-tree scan that found nothing) fails it too."""
     import trust_gate
     records = []
     for stream in streams:
         records += trust_gate.inventory_records(stream)
+    if not records:
+        sys.exit('the inventory streams hold no Mach-O records: refusing an empty trust bundle '
+                 '(the mounted-tree scan found nothing)')
     try:
         bundle = trust_gate.make_trust(records, Path(base).read_bytes())
     except ValueError as error:
@@ -548,33 +615,62 @@ def stage_apfs(settings):
         steps.append(Step(argv, 'mkapfs / shims staging on the Linux host'))
     steps.append(Step([sys.executable, TOOLING / 'apfs_vm.py', 'run', plan_path, '--work', work / 'vm-work'],
                       'the KVM helper jobs: SystemOS window and Data seed (plan anywhere, run on Linux)'))
+    steps.append(root_command_step(record, work))
     steps.append(Step([sys.executable, TOOLING / 'build_linux.py', 'assemble-root', work / 'manifest',
                        work / 'root.img'], 'the SHNGROOT manifest and its two windows as the root image'))
     return steps, False
 
 
+def root_command_step(record, work):
+    """The plan's root_command as a step: the SHNGROOT manifest generation executed after the guest jobs,
+    validated (layout.json and manifest.bin must exist) before assemble-root reads them."""
+    manifest = Path(work) / 'manifest'
+    command = ' '.join(shlex.quote(str(c)) for c in record['root_command'])
+    validate = f'test -f {shlex.quote(str(manifest / "layout.json"))} && ' \
+               f'test -f {shlex.quote(str(manifest / "manifest.bin"))}'
+    return Step(['bash', '-c', f'{command} && {validate}'],
+                'the plan root_command: the SHNGROOT manifest generation (layout.json + manifest.bin)')
+
+
 def stage_trust(settings):
-    """The full Mach-O scan of the final images (the static scanner in the container) and the trust cache:
-    the own module prepended to the private base bundle, then the coverage gate (any unsigned ARM64
+    """The full Mach-O scan of the final images and the trust cache: the static scanner compiled in the
+    kit container, run inside the isolated APFS helper VM over the mounted SystemOS, OS and Data trees
+    (the expected /image/... path prefixes preserved; the raw image files are never directory-walked),
+    then the own module prepended to the private base bundle and the coverage gate (any unsigned ARM64
     userspace slice fails the stage)."""
-    images = []
-    for name in ('root.img', 'data.img'):
-        path = settings.output / 'apfs' / name
+    base = settings.inputs / 'apple/26C5035r/OS.dmg'
+    images = [settings.output / 'apfs' / 'systemos.img', base, settings.output / 'apfs' / 'data.img']
+    for path in images:
         if not path.is_file():
             raise PlanError(f'{path} missing: the apfs stage provides it')
-        images.append(path)
-    steps = [container_run(['bash', '-c',
-                            'cc -O2 -static -std=c11 /project/tooling/linux-build/macho_inventory.c '
-                            '-o /build/out/trust/macho_inventory && '
-                            '/build/out/trust/macho_inventory /build/out/apfs/root.img > /build/out/trust/root.machinv && '
-                            '/build/out/trust/macho_inventory /build/out/apfs/data.img > /build/out/trust/data.machinv'],
-                           settings, 'the static Mach-O inventory of the root image and the Data seed')]
     if not settings.trust_bundle:
         raise PlanError('--trust-bundle is required for the trust stage (the private 27.0.1 base bundle)')
-    argv = [sys.executable, TOOLING / 'build_linux.py', 'make-trust',
-            settings.output / 'trust' / 'root.machinv', settings.output / 'trust' / 'data.machinv',
-            '--base', settings.trust_bundle, '--out', stage_target(settings, 'trust')]
-    steps.append(Step(argv, 'the trust bundle: own module + base, then the coverage gate'))
+    work = settings.output / 'trust'
+    scanner = work / 'macho_inventory'
+    stream = work / 'inventory.bin'
+    try:
+        record = apfs_vm.plan_inventory(work, images[0], images[1], images[2], scanner)
+    except apfs_vm.PlanError as error:
+        raise PlanError(str(error)) from None
+    problems = apfs_vm.check_plan(record)
+    if problems:
+        raise PlanError('; '.join(problems))
+    plan_path = work / 'inventory-plan.json'
+    plan_path.write_text(json.dumps(record, indent=2, default=str) + '\n')
+    steps = [Step(argv, 'stage the raw MACHINV1 stream disk on the Linux host')
+             for argv in record['host_commands']]
+    steps += [
+        container_run(['bash', '-c',
+                       'mkdir -p /build/out/trust && '
+                       'cc -O2 -static -std=c11 /project/tooling/linux-build/macho_inventory.c '
+                       '-o /build/out/trust/macho_inventory'],
+                      settings, 'the static Mach-O inventory scanner compiled in the kit container'),
+        Step([sys.executable, TOOLING / 'apfs_vm.py', 'run', plan_path, '--work', work / 'vm-work'],
+              'the KVM inventory job: the mounted SystemOS, OS and Data trees scanned in the helper VM'),
+        Step([sys.executable, TOOLING / 'build_linux.py', 'make-trust', stream,
+              '--base', settings.trust_bundle, '--out', stage_target(settings, 'trust')],
+             'the trust bundle: own module + base, then the coverage gate'),
+    ]
     return steps, False
 
 
@@ -641,7 +737,8 @@ def plan_text(stage, steps, settings, fresh, reasons):
     if any(SOCK_MARK in str(a) for step in steps for a in step.argv):
         lines.append('  linker runtime (darwin_ld.linker, the ld-classic Darling container):')
         lines.append('    ' + shlex.join(darwin_ld.runtime_command(settings.output / 'cltools',
-                                                                settings.output, DARLING_TAG)))
+                                                                   settings.output, DARLING_TAG,
+                                                                   inputs=settings.inputs)))
         lines.append('    UNIXNU_LD_SOCKET=<the generated socket>/ld.sock (tooling/linux-build/ld-client answers)')
         for line in darling_dockerfile(KIT_TAG).splitlines():
             lines.append('    | ' + line)
@@ -672,11 +769,17 @@ def run_stage(settings, stage, want_json=False):
         tools = darwin_ld.extract_cltools(apple_clt(settings), settings.output / 'cltools')
         (settings.output / 'darling' / 'debs').mkdir(parents=True, exist_ok=True)
         (settings.output / 'darling' / 'Dockerfile').write_text(darling_dockerfile(KIT_TAG))
-        pending = [s for s in steps if not any(SOCK_MARK in str(a) for a in s.argv)]
-        execute(pending, settings)
-        with darwin_ld.linker(tools, settings.output, DARLING_TAG) as sockdir:
-            linked = [s for s in steps if any(SOCK_MARK in str(a) for a in s.argv)]
-            execute(linked, settings, sockdir=sockdir)
+        # Exact stage order preserved: the preparation runs before the linker service exists, then every
+        # step from the first socket-marked one onward (compilation, then the result collection) runs
+        # inside the linker context, in plan order.
+        first = next((index for index, step in enumerate(steps) if step.sock), None)
+        if first is None:
+            execute(steps, settings)
+        else:
+            execute(steps[:first], settings)
+            with darwin_ld.linker(tools, settings.output, DARLING_TAG,
+                                  inputs=settings.inputs) as sockdir:
+                execute(steps[first:], settings, sockdir=sockdir)
     else:
         execute(steps, settings)
     if target is not None and Path(target).is_file():

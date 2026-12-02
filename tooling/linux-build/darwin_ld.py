@@ -103,26 +103,32 @@ def _map_path(value):
     return value
 
 
-def runtime_command(tools, output, image):
+def runtime_command(tools, output, image, inputs=None):
     """The docker run argv of the Darling linker container (pure, so build_linux can plan it on any host):
-    ld-classic and the Linux compiler share only the output tree, the project sources and the link-request
-    socket; the Docker daemon socket stays on the host."""
+    ld-classic and the Linux compiler share the same mount points (the output tree at /build/out, the
+    inputs at /build/inputs, the project sources at /project), so a rewritten link-request path names
+    the exact same file in both containers; the link-request socket and the Docker daemon socket stay
+    on the host."""
+    mounts = [f'{tools}:/opt/apple:ro', f'{output}:/build/out']
+    if inputs is not None:
+        mounts.append(f'{inputs}:/build/inputs:ro')
+    mounts.append(f'{REPO}:/project:ro')
     return [
         'docker', 'run', '--rm', '-d', '--platform', 'linux/amd64', '--network', 'none', '--memory', '4g',
         '--memory-swap', '6g', '--cpus', '3', '--cap-add', 'SYS_ADMIN', '--cap-add', 'SYS_PTRACE',
         '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined',
         '--ulimit', 'nofile=524288:524288', '--tmpfs', f'/home/builder:rw,uid={os.getuid()},size=768m',  # privacy-scan: ok (builder home inside the container)
-        '-v', f'{tools}:/opt/apple:ro', '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', str(image)
+        *[arg for mount in mounts for arg in ('-v', mount)], str(image)
     ]
 
 
 @contextmanager
-def linker(tools, output, image):
+def linker(tools, output, image, inputs=None):
     """Phase 2: run the pinned ld-classic inside the Darling container and answer link requests
     from the Linux cross-compiler over a Unix socket. Yields the directory holding ld.sock; the
     kit container mounts that directory and points UNIXNU_LD_SOCKET at the socket (tooling/linux-build/ld-client
     is the client side)."""
-    runtime = subprocess.check_output(runtime_command(tools, output, image), text=True).strip()
+    runtime = subprocess.check_output(runtime_command(tools, output, image, inputs), text=True).strip()
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):

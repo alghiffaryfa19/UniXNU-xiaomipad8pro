@@ -139,8 +139,9 @@ python3 tooling/linux-build/build_linux.py build --stage all \
    窗口与 Data 种子容器，QEMU/KVM 一次性辅助虚拟机（锁文件 `[apfs_guest]` 的内核 + 头 + gcc-13 模块 +
    静态 busybox）装填 SystemOS 与 Data，`apfsck` 校验，`make-root-manifest.py` 生成 SHNGROOT 清单，
    `assemble-root` 写出 `root.img` 与写盘计划。任何主机都能出计划（`--dry-run`）；作业只能在 Linux KVM 上跑。
-8. **trust**：`macho_inventory.c` 在容器内以 `-static` 编译，对最终 root 镜像与 Data 种子做只读全扫描；
-   `make-trust` 把自有模块前置到私有基础包并跑覆盖门（任何无签名 ARM64 用户程序都失败）。
+8. **trust**：`macho_inventory.c` 在容器内以 `-static` 编译，然后在隔离 APFS 辅助虚拟机里挂载 SystemOS、
+   OS 与 Data 的文件系统树（保留 `/image/...` 路径前缀）做只读全扫描；原始镜像文件绝不作为目录遍历。
+   `make-trust` 把自有模块前置到私有基础包并跑覆盖门（任何无签名 ARM64 用户程序都失败；空清单直接拒绝）。
 9. **esp**：下载并校验锁文件 `[signer]` 的 rcodesign；`mtools` 把集合、面板变体 ADT 与信任包装入 ESP FAT
    镜像；`esp-record` 记录载荷清单与摘要；`build_linux.py sign BUNDLE --key FILE` 用 rcodesign 做 bundle
    签名（Linux 上的 codesign 替代）。RAM 镜像的离线核对仍用[镜像校验](../tooling/bootimg/verify-ram-images.py)。
@@ -179,8 +180,10 @@ relink (`build-kc-k27.sh` + `compact-kc-linkedit.py`) is pure Python. `make-pian
 `k114cap` ADT with the per-unit hw serial; the panel variant is recorded in the stamps. `apfs_vm.py` plans
 and runs the single-pool APFS: `mkapfs` SystemOS/Data containers filled by one-shot KVM helper jobs (pinned
 guest kernel and headers, gcc-13 module, static busybox), `apfsck` verification, the SHNGROOT manifest
-(`make-root-manifest.py`) and the root image with its write plan. The trust stage scans the final root and
-Data images with the static `macho_inventory.c` and writes the trust bundle through `trust_gate.make_trust`
+(`make-root-manifest.py`, executed and validated before assembly) and the root image with its write plan.
+The trust stage compiles the static `macho_inventory.c` in the kit container and scans the mounted
+SystemOS, OS and Data trees inside the isolated helper VM (the raw image files are never directory-walked),
+then writes the trust bundle through `trust_gate.make_trust`
 with the coverage gate; the esp stage stages the pinned rcodesign (`build_linux.py sign`), assembles the
 ESP FAT payload (collection, panel ADT, trust cache) with mtools and records every digest. Host unit tests:
 `tooling/linux-build/tests/test_linux_build_phase2.py`.
