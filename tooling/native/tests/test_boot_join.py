@@ -20,6 +20,7 @@ class BootJoinTests(unittest.TestCase):
             marker = path / 'marker'
             scripts = {
                 'sysctl': f"""case "$2" in
+  kern.bootargs) echo 'piano-wifi-native-boot=1 fixture' ;;
   machdep.piano_wifi_native_boot) test -e '{path / 'diagnostic'}' && echo 0 || echo 1 ;;
   machdep.*) echo 1 ;;
   *) echo fixture-boot ;;
@@ -334,6 +335,84 @@ int main(int argc,char **argv) {
             subprocess.run([str(path/'test'),str(profile),str(path/'missing'),str(path/'link'),str(path/'fifo')],check=True,timeout=15,capture_output=True)
 
     def test_fallback_receipt_sequences(self):
+        # The sysctl fixture reads the real driver reducers. Model only the
+        # station/worker inputs and transport around them.
+        driver = r'''
+#include "package/PianoWifi/WifiAssoc.h"
+#include "package/PianoWifi/WifiUserControl.h"
+#include <cassert>
+
+using namespace pianowifi;
+static WifiUserControl owner;
+static WifiJoinRequest request;
+static uint32_t restart, stationGeneration;
+static uint64_t now;
+static bool usable = true, sleeping, authorized;
+
+extern "C" uint64_t driver_current(void)
+{
+  const uint32_t user = owner.read();
+  if (!owner.canReportJoinReceipt(user, usable, sleeping)) return 0;
+  return request.currentReceipt(now, restart, stationGeneration, authorized, authorized && owner.allowed(user));
+}
+
+extern "C" uint32_t driver_accept(int authorize)
+{
+  assert(usable && !sleeping && owner.join());
+  const uint32_t gen = request.generation + 1;
+  request.accept(gen, now, restart);
+  if (authorize) {
+    stationGeneration = gen;
+    request.consume(now);
+    authorized = true;
+    assert(request.finish(gen, 1, now, restart));
+  }
+  return gen;
+}
+
+extern "C" void driver_off(void)
+{
+  const uint32_t stop = owner.setPower(false);
+  request.cancel();
+  assert(!driver_current());
+  usable = false;
+  owner.radioOff(stop);
+  assert(owner.radioOffConfirmed(stop));
+}
+
+extern "C" void driver_on(void)
+{
+  owner.setPower(true);
+  assert(!driver_current());
+  ++restart;
+  usable = true;
+}
+
+extern "C" void driver_link_loss(void) { authorized = false; }
+extern "C" void driver_ps(int enabled)
+{
+  assert(authorized);
+  WmiWriter writer;
+  uint8_t command[32];
+  if (enabled) assert(assocBuildStaPsParam(writer, command, sizeof command, 0, kWmiStaPsParamInactivityTime, 100));
+  assert(assocBuildPowersaveMode(writer, command, sizeof command, 0, enabled ? kWmiStaPsOn : kWmiStaPsOff));
+}
+
+extern "C" void driver_sleep(int park)
+{
+  sleeping = park != 0;
+  if (sleeping) usable = false;
+}
+extern "C" void driver_wake(void)
+{
+  if (!sleeping) return;
+  sleeping = false;
+  assert(!driver_current());
+  ++restart;
+  usable = true;
+}
+extern "C" void driver_expire_pending(void) { now = request.deadline; }
+'''
         source = r'''
 #import <Foundation/Foundation.h>
 #import <CoreWLAN/CoreWLAN.h>
@@ -342,15 +421,19 @@ int main(int argc,char **argv) {
 #include <sys/sysctl.h>
 #include <time.h>
 #include "package/PianoWifi/WifiProfile.h"
+uint64_t driver_current(void);
+uint32_t driver_accept(int authorize);
+void driver_off(void), driver_on(void), driver_link_loss(void);
+void driver_ps(int enabled), driver_sleep(int park), driver_wake(void), driver_expire_pending(void);
 static uint64_t seconds;
 static unsigned accesses, scans, associations, pauses, rawGeneration;
 static const char *rawReply;
 static size_t rawSize;
-static uint64_t currentGeneration;
-static size_t currentSize = sizeof currentGeneration;
+static uint64_t invalidCurrent;
+static size_t currentSize = sizeof(uint64_t);
 static int currentError = ENOENT;
 static BOOL powered = YES, cachedName, scanMatch, requestedDuringScan;
-static BOOL powerOffDuringScan, publishRawOnAssociate = YES, publishCurrentOnAssociate = YES;
+static BOOL powerOffDuringScan, publishRawOnAssociate = YES, loseLinkAfterAssociate;
 static const uint8_t fixtureName[7];
 
 @interface FixtureNetwork : NSObject
@@ -376,7 +459,7 @@ static const uint8_t fixtureName[7];
 - (NSSet<CWNetwork *> *)scanForNetworksWithSSID:(NSData *)ssid error:(NSError **)error {
   assert(ssid.length == sizeof fixtureName && error);
   ++scans;
-  if (requestedDuringScan) currentGeneration = ++rawGeneration;
+  if (requestedDuringScan) rawGeneration = driver_accept(0);
   if (powerOffDuringScan) powered = NO;
   if (scanMatch) return [NSSet setWithObject:(CWNetwork *)[FixtureNetwork new]];
   return [NSSet set];
@@ -384,8 +467,9 @@ static const uint8_t fixtureName[7];
 - (BOOL)associateToNetwork:(CWNetwork *)network password:(NSString *)password error:(NSError **)error {
   assert(network && !password && error);
   ++associations;
-  if (publishRawOnAssociate) ++rawGeneration;
-  if (publishCurrentOnAssociate) currentGeneration = rawGeneration;
+  const uint32_t gen = driver_accept(1);
+  if (publishRawOnAssociate) rawGeneration = gen;
+  if (loseLinkAfterAssociate) driver_link_loss();
   return YES;
 }
 @end
@@ -397,8 +481,9 @@ static int fixture_sysctl(const char *name, void *old, size_t *len, void *new, s
   assert(!new && !newlen);
   if (!strcmp(name, PIANO_WIFI_CURRENT_JOIN_SYSCTL)) {
     if (currentError) { errno = currentError; return -1; }
-    assert(*len == sizeof currentGeneration);
-    memcpy(old, &currentGeneration, *len);
+    const uint64_t current = invalidCurrent ? invalidCurrent : driver_current();
+    assert(*len == sizeof current);
+    memcpy(old, &current, *len);
     *len = currentSize;
     return 0;
   }
@@ -459,29 +544,49 @@ int main(void) {
     powered = YES;
     scanMatch = YES;
     assert(piano_boot_join(&transport, 1) == 0 && associations == 1 && rawGeneration == 1); // boot
-    assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && associations == 1); // live duplicate
+    const unsigned liveScans = scans;
+    assert(driver_current() == 1);
+    assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && associations == 1 && scans == liveScans);
 
     // The raw generation survives the power cycle. A lagging CoreWLAN view
     // also keeps reporting an association until the next join.
-    currentGeneration = 0;
+    driver_off();
+    assert(driver_current() == 0 && receipt(NULL) == 1);
     cachedName = YES;
     powered = NO;
     assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && associations == 1);
     powered = YES;
+    driver_on();
+    assert(driver_current() == 0 && receipt(NULL) == 1);
     assert(piano_boot_join(&transport, 1) == 0 && associations == 2 && rawGeneration == 2);
 
-    currentGeneration = 0; // reported link loss on the same radio pass
+    driver_link_loss();
+    assert(driver_current() == 0 && receipt(NULL) == 2);
     assert(piano_boot_join(&transport, 1) == 0 && associations == 3 && rawGeneration == 3);
-    assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && associations == 3); // PS-only write
-    assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && associations == 3); // radio retained across sleep
-    currentGeneration = 0; // wake after sleep parked the radio
+    // Time and station PS writes preserve the authorized receipt.
+    driver_expire_pending();
+    for (int ps = 1; ps >= 0; --ps) {
+      driver_ps(ps);
+      assert(driver_current() == 3 && receipt(NULL) == 3);
+      assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && associations == 3);
+    }
+    driver_sleep(0);
+    driver_wake();
+    assert(driver_current() == 3);
+    assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && associations == 3);
+    driver_sleep(1);
+    assert(driver_current() == 0 && receipt(NULL) == 3);
+    driver_wake();
+    assert(driver_current() == 0 && receipt(NULL) == 3);
     assert(piano_boot_join(&transport, 1) == 0 && associations == 4 && rawGeneration == 4);
 
-    currentGeneration = 0;
+    driver_link_loss();
     requestedDuringScan = YES; // airportd publishes SET20 during the helper's scan
     assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && associations == 4 && rawGeneration == 5);
     requestedDuringScan = NO;
-    currentGeneration = 0;
+    assert(driver_current() == 5);
+    driver_expire_pending();
+    assert(driver_current() == 0 && receipt(NULL) == 5);
     powerOffDuringScan = YES;
     assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && associations == 4 && rawGeneration == 5);
     powerOffDuringScan = NO;
@@ -492,22 +597,22 @@ int main(void) {
     // request uses a fresh raw generation, even if the receipt expired again.
     publishRawOnAssociate = NO;
     assert(piano_boot_join(&transport, 1) == 3 && associations == 5 && rawGeneration == 5);
-    assert(currentGeneration == 5 && pauses == 30);
+    assert(driver_current() == 6 && pauses == 30);
     publishRawOnAssociate = YES;
-    publishCurrentOnAssociate = NO;
-    currentGeneration = 0;
-    assert(piano_boot_join(&transport, 1) == 0 && associations == 6 && rawGeneration == 6);
-    assert(currentGeneration == 0 && pauses == 30);
+    loseLinkAfterAssociate = YES;
+    driver_link_loss();
+    assert(piano_boot_join(&transport, 1) == 0 && associations == 6 && rawGeneration == 7);
+    assert(driver_current() == 0 && pauses == 30);
 
     const unsigned previousAccesses = accesses;
     rawGeneration = 0;
     cachedName = NO;
     currentSize = sizeof(uint32_t);
     assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && accesses == previousAccesses);
-    currentSize = sizeof currentGeneration;
-    currentGeneration = (uint64_t)UINT32_MAX + 1;
+    currentSize = sizeof(uint64_t);
+    invalidCurrent = (uint64_t)UINT32_MAX + 1;
     assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && accesses == previousAccesses);
-    currentGeneration = 0;
+    invalidCurrent = 0;
     currentError = EIO;
     assert(piano_boot_join(&transport, 1) == PianoBootJoinSkipped && accesses == previousAccesses);
     assert(associations == 6 && pauses == 30);
@@ -516,9 +621,12 @@ int main(void) {
 '''
         with tempfile.TemporaryDirectory() as d:
             path = Path(d)
+            (path / 'driver.cpp').write_text(driver)
+            subprocess.run(['xcrun', 'clang++', '-std=c++20', *HOST_FLAGS, '-I', str(W), '-c',
+                            str(path / 'driver.cpp'), '-o', str(path / 'driver.o')], check=True, capture_output=True)
             (path / 'test.m').write_text(source)
             subprocess.run(['xcrun', 'clang', *HOST_FLAGS, '-fobjc-arc', '-I', str(W),
-                            str(path / 'test.m'), '-framework', 'Foundation', '-framework', 'CoreWLAN',
+                            str(path / 'test.m'), str(path / 'driver.o'), '-framework', 'Foundation', '-framework', 'CoreWLAN',
                             '-framework', 'Security', '-framework', 'CoreLocation', '-o', str(path / 'test')],
                            check=True, capture_output=True)
             subprocess.run([str(path / 'test')], check=True, capture_output=True)

@@ -9,8 +9,15 @@
 namespace pianowifi {
 // Serialized with the profile store. Native control is sticky across radio
 // restarts, while every accepted SET20 grants exactly one station attempt.
+// The deadline has two phases: accepting a SET20 arms the long accept phase
+// (a cold radio's startup and its first scan fit inside it), and the worker
+// re-arms the short attempt phase when it actually takes the profile. A wake
+// restart or an involuntary link loss may re-open the retained menu profile's
+// generation (rearm) at most a few times, so the driver rejoins without
+// waiting for another SET20; a user stop or leave never does.
 struct WifiJoinRequest {
-  static constexpr uint64_t kTimeoutMs = 9500; // before IO80211's ~10 s poll ends
+  static constexpr uint64_t kTimeoutMs = 9500;       // attempt phase: before IO80211's ~10 s poll ends
+  static constexpr uint64_t kAcceptTimeoutMs = 22000; // accept phase: cold radio startup and scan
   bool nativeOwner = false;
   uint32_t generation = 0;
   uint32_t radioRestart = 0;
@@ -22,17 +29,44 @@ struct WifiJoinRequest {
     nativeOwner = true;
     generation = gen;
     radioRestart = restart;
-    deadline = now + kTimeoutMs;
+    deadline = now + kAcceptTimeoutMs;
     consumed = false;
     terminal = 0;
   }
   void cancel() { nativeOwner = true; terminal = 2; }
+  // Re-open the retained generation (erhai OP2 Pro study, 2026-12-02: K2/K3).
+  // The caller gates this on the profile being set and from the menu, user
+  // control allowing a join, and canStart() being false: a user OFF, a user
+  // leave or a cleared profile never re-opens a request through this gate.
+  void rearm(uint64_t now, uint32_t restart) {
+    if (!nativeOwner || !generation) return;
+    radioRestart = restart;   // the re-armed attempt belongs to the pass that runs it
+    deadline = now + kAcceptTimeoutMs;
+    consumed = false;
+    terminal = 0;
+  }
   uint32_t result(uint64_t now) const { return !terminal && now >= deadline ? 9u : terminal; }
   bool canStart(uint64_t now) const { return !nativeOwner || (!consumed && !result(now)); }
-  void consume() { if (nativeOwner) consumed = true; }
+  bool matchesStation(uint32_t stationGeneration, uint64_t now) const {
+    return !nativeOwner || (consumed && generation == stationGeneration && result(now) <= 1);
+  }
+  bool permitsScanNotice(uint64_t now) const { return !nativeOwner || result(now) != 0; }
+  bool permitsRefresh(uint32_t stationGeneration, bool idle, uint64_t now) const {
+    if (!nativeOwner) return true;
+    return idle ? permitsScanNotice(now) : consumed && generation == stationGeneration && result(now) == 1;
+  }
+  void consume(uint64_t now) {
+    if (nativeOwner) {
+      consumed = true;
+      deadline = now + kTimeoutMs;   // the attempt phase begins when the worker takes the profile
+    }
+  }
   bool finish(uint32_t gen, uint32_t status, uint64_t now, uint32_t restart) {
     if (!gen || gen != generation || terminal) return false;
-    terminal = now >= deadline ? 9u : status;
+    // An authorization always wins, even past the deadline: a slow but
+    // complete handshake must not become airportd's false timeout verdict
+    // (erhai OP2 Pro study, 2026-12-02: K1).
+    terminal = (status == 1u) ? 1u : (now >= deadline ? 9u : status);
     // A request queued during a restart belongs to the new pass once it authorizes there.
     if (terminal == 1) radioRestart = restart;
     return terminal != 0;

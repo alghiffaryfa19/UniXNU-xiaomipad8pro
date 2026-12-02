@@ -213,7 +213,7 @@ void testDenseScan()
     front.publish(list);
     const auto request = front.ask(true, apple::kScanReq);
     assert(!request.error && request.effects == apple::kDoScanStarted);
-    assert(completions.start() == (burst == 0));
+    assert(completions.start(1, 2) == (burst == 0));
     // A missing output buffer must leave the first result available for a retry.
     assert(front.ask(false, apple::kScanResult).error == apple::kErrInval && front.state.cursor == 0);
     for (unsigned i = 0; i < list.count; ++i) checkBss(front.readBss(apple::kScanResult), list.entries[i]);
@@ -224,11 +224,10 @@ void testDenseScan()
   assert(front.state.resultsServed == total && front.state.scanRequests == bursts);
   std::vector<uint32_t> events;
   const auto post = [&](uint32_t code) { events.push_back(code); };
-  apple::postScanCompletions(completions.take(), front.state.power, post);
-  assert(events.size() == 2 * bursts && completions.take() == 0);
-  for (unsigned i = 0; i < bursts; ++i) {
-    assert(events[2 * i] == 15 && events[2 * i + 1] == 10);
-  }
+  uint64_t retryAt = 0;
+  apple::postScanCompletions(completions.take(1, 2, retryAt).current, post);
+  assert(events == std::vector<uint32_t>(bursts, apple::kEvScanDone));
+  assert(!completions.take(1, 2, retryAt).current && !retryAt);
   assert(!hear(list, total, kChannels[0], -95, false, kName));
   assert(list.dropped == 1 && list.count == kScanEntriesMax);
 
@@ -245,12 +244,12 @@ void testDenseScan()
   assert(list.count == 2 && equal(list.entries[0].bssid, pinned) && list.entries[1].rssi == -80);
   front.publish(list);
   assert(front.ask(true, apple::kScanReqMultiple).effects == apple::kDoScanStarted);
-  assert(completions.start());
+  assert(completions.start(1, 2));
   checkBss(front.readBss(apple::kScanResult), list.entries[0]);
   checkBss(front.readBss(apple::kScanResult), list.entries[1]);
   events.clear();
-  apple::postScanCompletions(completions.take(), true, post);
-  assert((events == std::vector<uint32_t>{15, 10}));
+  apple::postScanCompletions(completions.take(1, 2, retryAt).current, post);
+  assert((events == std::vector<uint32_t>{apple::kEvScanDone}));
 }
 
 void testSsidAndFraming()
@@ -523,10 +522,10 @@ void testRapidRequests()
   for (unsigned i = 0; i < rounds; ++i) {
     const uint64_t now = 100 * i;
     front.publish(list);
-    assert(front.ask(true, kScanReq).effects == kDoScanStarted && scans.start());
+    assert(front.ask(true, kScanReq).effects == kDoScanStarted && scans.start(restart + 1, now + 2000));
     const uint32_t stale = set20(now);
     assert(intent.allowed(intent.read()) && native.canStart(now));
-    native.consume();
+    native.consume(now);
     assert(publish(radioSnapshot(stale), true).empty());
     assert(!associateWaitOutcome(radioSnapshot(stale), stale, 20000000));
 
@@ -549,7 +548,7 @@ void testRapidRequests()
     assert(front.ask(false, kCurrentNetwork).error == kErrNotAssociated);
     intent.stopped(stop);
     assert(intent.allowed(intent.read()) && native.canStart(now + 4));
-    native.consume();
+    native.consume(now + 4);
     assert(native.currentReceipt(now + 4, restart, stale, true, true) == 0);
     assert(native.currentReceipt(now + 4, restart, active, true, false) == active);
 
@@ -592,8 +591,11 @@ void testRapidRequests()
       assert(front.ask(true, kAssociate, &saved, sizeof saved).error == kErrPowerOff);
     }
     std::vector<uint32_t> completed;
-    postScanCompletions(scans.take(), front.state.power, [&](uint32_t code) { completed.push_back(code); });
-    assert(completed == (off ? std::vector<uint32_t>{10} : std::vector<uint32_t>{15, 10}));
+    uint64_t retryAt = 0;
+    const auto batch = scans.take(0, now + 2000, retryAt);
+    assert(batch.expired == 1 && batch.current == 0 && retryAt == 0);
+    postScanCompletions(batch.expired, [&](uint32_t code) { completed.push_back(code); });
+    assert(completed == std::vector<uint32_t>{10});
 
     ++restart;
     if (off) assert(intent.allowed(set19(true)));
@@ -605,8 +607,530 @@ void testRapidRequests()
     assert(!native.finish(active, 1, now + 8, restart));
     assert(front.ask(false, kCurrentNetwork).error == kErrNotAssociated);
   }
-  assert(generation == 2 * rounds && front.state.scanRequests == rounds && scans.take() == 0);
+  uint64_t retryAt = 0;
+  const auto remaining = scans.take(0, 0, retryAt);
+  assert(generation == 2 * rounds && front.state.scanRequests == rounds && !remaining.current && !remaining.expired);
   checkDefaults(front);
+}
+
+void testScanTimerCrossesPowerCycle()
+{
+  using namespace apple;
+  ScanCompletions scans;
+  uint64_t retryAt = 0;
+  for (uint64_t epoch = 1; epoch < 64; epoch += 2) {
+    const uint64_t now = epoch * 10000;
+    assert(scans.start(epoch, now + 2000));
+    assert(!scans.start(epoch, now + 2010));
+    // A new scan is accepted after restart but before the old call runs.
+    assert(!scans.start(epoch + 1, now + 2500));
+    auto batch = scans.take(epoch + 1, now + 2000, retryAt);
+    assert(batch.expired == 2 && !batch.current && retryAt == now + 2500);
+    std::vector<uint32_t> events;
+    postScanCompletions(batch.expired, [&](uint32_t code) { events.push_back(code); });
+    assert((events == std::vector<uint32_t>{10, 10}));
+    batch = scans.take(epoch + 1, retryAt, retryAt);
+    assert(!batch.expired && batch.current == 1 && !retryAt);
+    postScanCompletions(batch.current, [&](uint32_t code) { events.push_back(code); });
+    assert((events == std::vector<uint32_t>{10, 10, 10}));
+  }
+}
+
+struct ScanRefreshModel {
+  FrontEnd front;
+  WifiScanRefresh radio;
+  WifiUserControl power;
+  apple::ScanCompletions completions;
+  ScanList list{};
+  ScanList round{};
+  std::vector<uint32_t> events;
+  uint64_t notified = 0;
+  unsigned sent = 0;
+  bool joining = false;
+
+  uint64_t ask(uint64_t now, int type = apple::kScanReq)
+  {
+    const auto answer = front.ask(true, type);
+    if (power.radioStop() && !WifiUserControl::power(power.read())) {
+      assert(answer.error == apple::kErrPowerOff && !answer.effects);
+      return 0;
+    }
+    assert(!answer.error && answer.effects == apple::kDoScanStarted);
+    const auto ticket = radio.request(now, !power.radioStop());
+    const auto wait = ticket ? WifiScanRefresh::kWaitMs : WifiScanRefresh::kCacheReplyMs;
+    completions.start(power.radioStop() ? 0 : radio.epoch, now + wait, ticket);
+    return ticket;
+  }
+
+  bool turn(uint64_t now, bool periodic = false)
+  {
+    if (!radio.due(now, !power.radioStop() && !joining, periodic)) return false;
+    WmiScanRequest request;
+    request.channels[0] = 5180;
+    request.channelCount = 1;
+    request.ssidLength = sizeof kName;
+    const uint32_t id = kBgScanId + sent;
+    wmiPrepareRefreshScan(request, id, 3, 15000, true, true);
+    uint8_t command[256];
+    WmiWriter writer;
+    const uint32_t n = wmiBuildStartScan(writer, command, sizeof command, request);
+    assert(n > kWmiCmdHeaderBytes && wmiEventId(command, n) == kWmiCmdStartScan);
+    uint32_t size = 0;
+    const auto *payload = command + kWmiCmdHeaderBytes;
+    const auto *fixed = wmiFind(payload, n - kWmiCmdHeaderBytes, kWmiTagStartScanCmd, &size);
+    assert(fixed && size >= 20 * 4 && wmiGet(fixed, 0) == id && wmiGet(fixed, 2) == 3);
+    assert(wmiGet(fixed, 6) == 110 && wmiGet(fixed, 7) == 200 && (wmiGet(fixed, 14) & kWmiScanFlagPassive));
+    assert(wmiGet(fixed, 12) == 15000 && wmiGet(fixed, 18) == 0);
+    const auto *channels = wmiFind(payload, n - kWmiCmdHeaderBytes, kWmiTagArrayUint32, &size);
+    assert(channels && size == 4 && wmiGet(channels, 0) == 5180);
+    ++sent;
+    radio.started();
+    round = list;
+    scanRoundBegin(round);
+    return true;
+  }
+
+  void complete(uint64_t now, WmiScanEvent event, bool commit = true, bool idle = false,
+                const uint8_t *suspect = nullptr, bool swept = false)
+  {
+    assert(sent && event.scanId == kBgScanId + sent - 1);
+    const bool completed = wmiScanCompleted(event);
+    scanFinishRefresh(round, completed, suspect, nullptr, swept);
+    const bool foundCandidate = idle && scanFoundCandidate(list, round);
+    if (completed && commit) {
+      list = round;
+      front.publish(list);
+    }
+    radio.finished(now, completed && commit, foundCandidate);
+  }
+
+  void postPublication()
+  {
+    if (!front.state.power || power.radioStop() || joining || !radio.published || radio.published == notified)
+      return;
+    notified = radio.published;
+    events.push_back(apple::kEvScanCacheUpdated);
+  }
+
+  void pollPublication() { if (!completions.pending()) postPublication(); }
+
+  uint64_t poll(uint64_t now)
+  {
+    uint64_t retryAt = 0;
+    const auto batch = completions.take(power.radioStop() ? 0 : radio.epoch, now, retryAt, radio.settled);
+    const auto post = [&](uint32_t code) { events.push_back(code); };
+    apple::postScanCompletions(batch.expired, post);
+    if (batch.current) {
+      front.state.cursor = 0;
+      postPublication();
+    }
+    apple::postScanCompletions(batch.current, post);
+    return retryAt;
+  }
+};
+
+WmiScanEvent scanEnd(unsigned sent, uint32_t reason = kWmiScanReasonCompleted)
+{
+  WmiScanEvent event;
+  event.type = kWmiScanEvCompleted;
+  event.reason = reason;
+  event.scanId = kBgScanId + sent - 1;
+  return event;
+}
+
+void testMenuRefreshPublishesBeforeDone()
+{
+  ScanRefreshModel m;
+  const auto ticket = m.ask(1);
+  assert(ticket && m.turn(20) && m.sent == 1);
+  assert(hear(m.round, 8, kChannels[1], -48, false, kName));
+  assert(m.poll(100) == 200 && m.events.empty());
+  assert(!m.front.state.scan.count && wmiScanCompleted(scanEnd(m.sent)));
+  assert(m.poll(500) == 600 && m.events.empty()); // firmware completion still has to commit the cache
+  m.complete(550, scanEnd(m.sent));
+  assert(m.radio.published == ticket && m.radio.settled == ticket);
+  assert(m.poll(600) == 0 && (m.events == std::vector<uint32_t>{15, 10}));
+  assert(equal(m.front.readBss(apple::kScanResult).bssid, bssid(8)));
+}
+
+void testDuplicatesAndCooldown()
+{
+  ScanRefreshModel m;
+  const auto ticket = m.ask(20, apple::kScanReqMultiple);
+  assert(ticket && m.turn(21));
+  for (unsigned i = 0; i < 128; ++i) {
+    assert(m.ask(22 + i, i % 2 ? apple::kScanReq : apple::kScanReqMultiple) == ticket);
+    assert(!m.turn(22 + i, true));
+  }
+  m.complete(300, scanEnd(m.sent));
+  assert(m.poll(320) == 0 && m.sent == 1 && m.events.size() == 130 && m.events.front() == apple::kEvScanCacheUpdated);
+  for (size_t i = 1; i < m.events.size(); ++i) assert(m.events[i] == apple::kEvScanDone);
+  assert(!m.ask(400) && !m.turn(400, true));
+  assert(m.poll(2399) == 2400 && m.poll(2400) == 0 && m.sent == 1);
+  assert(m.events.size() == 131 && m.events.back() == apple::kEvScanDone);
+  assert(!m.ask(8299) && !m.turn(8299, true));
+  assert(m.ask(8300) > ticket && m.turn(8300));
+}
+
+void testRequestJoinsPeriodicScan()
+{
+  ScanRefreshModel m;
+  assert(m.turn(1, true));
+  const auto ticket = m.ask(250);
+  assert(ticket && !m.turn(250) && m.poll(300) == 400);
+  m.complete(350, scanEnd(m.sent));
+  assert(m.radio.published == ticket && m.poll(400) == 0 && m.sent == 1);
+}
+
+void testActiveJoinDefersUntilSafe()
+{
+  ScanRefreshModel m;
+  m.joining = true;
+  const auto ticket = m.ask(100);
+  assert(ticket && !m.turn(100, true) && m.poll(4500) == 4600 && m.events.empty());
+  assert(m.ask(4599) == ticket && !m.turn(4600));
+  assert(m.poll(4600) == 0 && (m.events == std::vector<uint32_t>{10, 10}));
+  m.joining = false;
+  assert(!m.turn(4601) && m.sent == 0); // the expired request cannot launch later
+  assert(m.ask(4700) > ticket && m.turn(4700));
+}
+
+void testPublicationOvertakenByJoinAndPower()
+{
+  ScanRefreshModel m;
+  const auto first = m.ask(10);
+  assert(first && m.turn(20));
+  m.complete(30, scanEnd(m.sent));
+  const uint64_t epoch = m.radio.epoch;
+  assert(m.radio.isPublication(epoch, first));
+  WifiJoinRequest join;
+  assert(join.permitsScanNotice(31));
+  join.accept(1, 31, 0);
+  m.joining = !join.permitsScanNotice(32);
+  assert(m.joining && m.poll(32) == 0 && (m.events == std::vector<uint32_t>{10}));
+  join.consume(32);
+  assert(!join.permitsScanNotice(33));
+  join.accept(2, 34, 0);
+  assert(!join.finish(1, 1, 35, 0) && !join.permitsScanNotice(35));
+  assert(join.finish(2, 2, 36, 0) && join.permitsScanNotice(36));
+  m.joining = false;
+
+  // OFF arrives after the publication was observed but before it is posted.
+  const auto off = m.power.setPower(false);
+  m.pollPublication();
+  assert(m.events.size() == 1);
+  m.radio.invalidate();
+  m.power.setPower(true);
+  m.power.radioOff(off);
+  assert(!m.radio.isPublication(epoch, first));
+  assert(!m.radio.isPublication(m.radio.epoch, 0));
+  m.pollPublication();
+  assert(m.events.size() == 1);
+}
+
+void testPowerCycleAndRecovery()
+{
+  ScanRefreshModel m;
+  const auto old = m.radio.epoch;
+  assert(hear(m.list, 1, kChannels[0], -50, false, kName));
+  m.front.publish(m.list);
+  assert(m.ask(10) && m.turn(20));
+  const auto off = m.power.setPower(false);
+  m.front.state.power = false;
+  assert(!m.ask(30) && !m.turn(30, true));
+  m.power.setPower(true);
+  assert(!m.turn(35, true)); // quick ON keeps the pending physical stop
+  m.radio.invalidate();
+  m.list = {};
+  m.front.publish(m.list);
+  m.power.radioOff(off);
+  m.front.state.power = true;
+  assert(m.radio.epoch == old + 1 && !m.radio.published && !m.front.state.scan.count);
+  assert(m.poll(40) == 0 && (m.events == std::vector<uint32_t>{10}));
+  // A normal restart's level 6 publication is visible without another request.
+  assert(hear(m.list, 2, kChannels[1], -55, false, kName));
+  m.front.publish(m.list);
+  m.radio.initialScan(60, true);
+  assert(m.radio.published && !m.ask(61));
+  assert(equal(m.front.readBss(apple::kScanResult).bssid, bssid(2)));
+}
+
+void testFastAndRetainedRadioRecovery()
+{
+  ScanRefreshModel m;
+  m.radio.recover(); // fast pass, no periodic scan due
+  assert(m.turn(1));
+  m.complete(100, scanEnd(m.sent));
+  const auto old = m.radio.epoch;
+  assert(m.radio.published);
+  m.radio.invalidate(true); // retained radio wakes while still joining
+  assert(m.radio.epoch != old && !m.radio.published);
+  m.joining = true;
+  assert(!m.turn(200));
+  m.joining = false;
+  assert(!m.turn(8099)); // retained-radio recovery observes the previous scan's cooldown
+  assert(m.turn(8100) && m.sent == 2);
+  m.complete(8200, scanEnd(m.sent));
+  assert(m.radio.published);
+}
+
+void testLatePublicationAfterTimeout()
+{
+  ScanRefreshModel m;
+  const auto ticket = m.ask(1);
+  assert(ticket && m.turn(50));
+  assert(m.poll(4500) == 4501 && m.events.empty());
+  assert(m.poll(4501) == 0 && (m.events == std::vector<uint32_t>{10}));
+  assert(m.radio.settled < ticket && !m.radio.published);
+  m.complete(5000, scanEnd(m.sent));
+  assert(m.radio.published == ticket); // observable by the unsolicited publication poll
+  m.pollPublication();
+  assert(m.poll(5001) == 0 && (m.events == std::vector<uint32_t>{10, 15}));
+}
+
+void testIdleDiscoveryAfterEmptyWake()
+{
+  ScanRefreshModel m;
+  m.radio.invalidate();
+  m.radio.initialScan(100, true);
+  m.pollPublication();
+  assert((m.events == std::vector<uint32_t>{apple::kEvScanCacheUpdated}));
+  m.events.clear();
+  assert(m.turn(8100, true));
+  m.complete(8200, scanEnd(m.sent), true, true);
+  m.pollPublication();
+  assert(m.events.empty() && !m.list.count);
+
+  assert(m.turn(38200, true));
+  assert(hear(m.round, 1, kChannels[1], -53, false, kName));
+  m.complete(38300, scanEnd(m.sent), true, true);
+  m.pollPublication();
+  m.pollPublication();
+  assert((m.events == std::vector<uint32_t>{apple::kEvScanCacheUpdated}));
+  assert(equal(m.front.readBss(apple::kScanResult).bssid, bssid(1)));
+
+  assert(m.turn(68300, true));
+  assert(hear(m.round, 1, kChannels[1], -68, false, kName));
+  m.complete(68400, scanEnd(m.sent), true, true);
+  m.pollPublication();
+  assert(m.events.size() == 1); // RSSI changes alone do not notify.
+}
+
+void testIdleDiscoveryAfterLoss()
+{
+  ScanRefreshModel m;
+  const auto lost = bssid(1);
+  assert(hear(m.list, 1, kChannels[0], -53, false, kName));
+  assert(m.turn(100, true));
+  m.complete(200, scanEnd(m.sent), true, true, lost.data(), true);
+  m.pollPublication();
+  assert(m.events.empty() && !m.list.count);
+
+  for (unsigned attempt = 0; attempt < 3; ++attempt) {
+    const uint64_t now = 10000 + attempt * 30000;
+    assert(m.turn(now, true));
+    assert(hear(m.round, 1, kChannels[1], -53, false, kName));
+    const auto reason = attempt == 0 ? kWmiScanReasonPreempted : kWmiScanReasonCompleted;
+    m.complete(now + 100, scanEnd(m.sent, reason), attempt != 1, true);
+    m.pollPublication();
+    assert(m.events.size() == (attempt == 2 ? 1 : 0));
+  }
+  assert(m.front.readBss(apple::kScanResult).channel.channel == kChannels[1].number);
+}
+
+void testNewScanCandidate()
+{
+  ScanList previous{};
+  assert(hear(previous, 1, kChannels[0], -50, false, kName));
+  assert(hear(previous, 2, kChannels[0], -60, false, {}));
+  ScanList current = previous;
+  scanRoundBegin(current);
+  assert(!scanFoundCandidate(previous, current));
+  assert(hear(current, 1, kChannels[0], -65, false, kName));
+  assert(!scanFoundCandidate(previous, current));
+  assert(hear(current, 1, kChannels[1], -65, false, kName));
+  assert(scanFoundCandidate(previous, current));
+  current = previous;
+  scanRoundBegin(current);
+  assert(hear(current, 2, kChannels[0], -60, true, kName));
+  assert(scanFoundCandidate(previous, current));
+
+  current = previous;
+  scanRoundBegin(current);
+  assert(hear(current, 3, kChannels[0], -60, false, {}));
+  assert(hear(current, 4, kChannels[2], -60, false, kName)); // No station join support on this band.
+  assert(!scanFoundCandidate(previous, current));
+  assert(!scanFinishRefresh(current, true, nullptr, nullptr));
+  previous = current; // A known candidate was absent in the last informative round.
+  scanRoundBegin(current);
+  assert(hear(current, 1, kChannels[0], -65, false, kName));
+  assert(!scanFoundCandidate(previous, current)); // The cached entry survived one miss.
+  const auto missed = bssid(1);
+  assert(scanFinishRefresh(previous, true, missed.data(), nullptr) == 1);
+  assert(scanFoundCandidate(previous, current));
+}
+
+void testIdleScanMissingTerminal()
+{
+  ScanRefreshModel m;
+  assert(m.turn(1, true) && !m.completions.pending());
+  WifiScanFlight flight;
+  flight.begin(1000);
+  flight.started = true;
+  assert(!flight.needsCancel(999, true));
+  assert(flight.needsCancel(1000, true));
+  flight.cancel(1000);
+  m.radio.finished(1000, false);
+  assert(!m.radio.published && !flight.collecting() && flight.shouldStop(1000));
+  assert(!flight.unconfirmed(1499) && flight.unconfirmed(1500));
+  // The worker can now restart even if airportd never asked to associate.
+  m.radio.invalidate();
+  m.radio.initialScan(2000, true);
+  assert(!m.turn(9999, true) && m.turn(10000, true));
+  assert(hear(m.round, 1, kChannels[1], -53, false, kName));
+  m.complete(10100, scanEnd(m.sent), true, true);
+  m.pollPublication();
+  assert((m.events == std::vector<uint32_t>{apple::kEvScanCacheUpdated}));
+}
+
+void testIdleScanRestartBound()
+{
+  WifiScanFlight flight;
+  WifiScanRecovery recovery;
+  WifiUserControl power;
+  flight.begin(1000);
+  flight.cancel(1000);
+  const auto off = power.setPower(false);
+  assert(!flight.needsRestart(1500, !power.radioStop()) && !recovery.takeRestart(!power.radioStop()));
+  power.setPower(true);
+  assert(!flight.needsRestart(1501, !power.radioStop())); // quick ON awaits physical OFF
+  power.radioOff(off);
+  const uint32_t sleep = 1, parkedWake = 0;
+  assert(!flight.needsRestart(1502, parkedWake == sleep) && !recovery.takeRestart(parkedWake == sleep));
+  assert(flight.needsRestart(1503, true) && recovery.takeRestart(true));
+  for (unsigned i = 0; i < 20; ++i) {
+    flight.begin(2000);
+    flight.cancel(2000);
+    assert(flight.needsRestart(2500, true) && !recovery.takeRestart(true));
+  }
+  recovery.reset(); // real power-on, wake, or a completed refresh
+  flight.begin(3000);
+  flight.cancel(3000);
+  flight.done = true; // menu-driven scan returned a terminal response
+  assert(!flight.needsRestart(3500, true) && !recovery.spent);
+}
+
+void testFailedScanAndPublicationPreserveCache()
+{
+  for (bool complete : {false, true}) {
+    ScanRefreshModel m;
+    assert(hear(m.list, 1, kChannels[0], -60, false, kName));
+    m.front.publish(m.list);
+    const auto ticket = m.ask(1);
+    assert(ticket && m.turn(2));
+    assert(hear(m.round, 2, kChannels[1], -50, false, kName));
+    m.complete(100, scanEnd(m.sent, complete ? kWmiScanReasonCompleted : kWmiScanReasonPreempted), false);
+    assert(m.radio.settled == ticket && !m.radio.published);
+    assert(m.poll(101) == 0 && (m.events == std::vector<uint32_t>{10}));
+    assert(m.front.state.scan.count == 1 && equal(m.front.readBss(apple::kScanResult).bssid, bssid(1)));
+    assert(!m.ask(102) && !m.turn(102));
+    assert(m.ask(8100) && m.turn(8100));
+    m.complete(8300, scanEnd(m.sent));
+    assert(m.front.state.scan.count == 1 && equal(m.front.readBss(apple::kScanResult).bssid, bssid(1)));
+  }
+}
+
+void testCompletionBatchesKeepTheirTickets()
+{
+  apple::ScanCompletions scans;
+  uint64_t retryAt = 0;
+  assert(scans.start(6, 2100));
+  assert(!scans.start(6, 4601, 10));
+  auto batch = scans.take(6, 2100, retryAt, 9);
+  assert(batch.current == 1 && !batch.expired && retryAt == 2200);
+  // The old ticket settled between polls. The next request needs its own result.
+  assert(!scans.start(6, 6701, 11));
+  batch = scans.take(6, 2300, retryAt, 10);
+  assert(batch.current == 1 && !batch.expired && retryAt == 2400);
+  batch = scans.take(6, 2400, retryAt, 11);
+  assert(batch.current == 1 && !batch.expired && !retryAt);
+  batch = scans.take(6, 2500, retryAt, 11);
+  assert(!batch.current && !batch.expired && !retryAt && !scans.pending());
+}
+
+void testJoinWaitsForScanTerminal()
+{
+  WifiJoinRequest join;
+  assert(join.permitsRefresh(0, true, 100));
+  join.accept(1, 100, 0);
+  assert(!join.permitsRefresh(0, true, 101));
+  join.consume(101);
+  assert(!join.permitsRefresh(1, false, 102));
+  assert(join.finish(1, 1, 103, 0) && join.permitsRefresh(1, false, 104));
+
+  WifiScanFlight scan;
+  scan.begin(1000);
+  assert(!scan.collecting());
+  scan.started = true;
+  assert(scan.collecting());
+  join.accept(2, 200, 0);
+  assert(!join.permitsRefresh(1, false, 200));
+  scan.cancel(200);
+  assert(scan.shouldStop(200) && !scan.collecting());
+  scan.stopSent = true;
+  assert(!scan.shouldStop(201) && !scan.done && !scan.unconfirmed(699));
+  assert(scan.unconfirmed(700) && !scan.done);
+  scan.done = scan.completed = true; // a matching terminal event raced cancellation
+  assert(!scan.unconfirmed(701) && !scan.succeeded());
+}
+
+void testExpiryNeedsTwoInformativeRounds()
+{
+  ScanList list{};
+  const auto connected = bssid(1), missing = bssid(2), suspect = bssid(3), present = bssid(4);
+  for (unsigned id = 1; id <= 4; ++id) assert(hear(list, id, kChannels[0], -50, false, kName));
+  scanRoundBegin(list);
+  assert(hear(list, 4, kChannels[0], -58, false, kName));
+  assert(scanFinishRefresh(list, true, suspect.data(), connected.data()) == 1 && list.count == 3);
+  assert(equal(list.entries[1].bssid, missing));
+  scanRoundBegin(list);
+  assert(scanFinishRefresh(list, true, nullptr, connected.data()) == 0 && list.round == 1);
+  scanRoundBegin(list);
+  assert(hear(list, 4, kChannels[0], -56, false, kName));
+  assert(scanFinishRefresh(list, false, nullptr, connected.data()) == 0 && list.round == 1);
+  scanRoundBegin(list);
+  assert(hear(list, 4, kChannels[0], -54, false, kName));
+  assert(scanFinishRefresh(list, true, nullptr, connected.data()) == 1 && list.count == 2);
+  assert(equal(list.entries[0].bssid, connected) && equal(list.entries[1].bssid, present));
+}
+
+void testSilentSweepCanExpireLastAp()
+{
+  WmiScanRequest request;
+  request.channelCount = 2;
+  request.channels[0] = 2412;
+  request.channels[1] = 5180;
+  WmiScanCoverage coverage;
+  ScanList list{};
+  assert(hear(list, 1, kChannels[0], -50, false, kName));
+
+  scanRoundBegin(list);
+  coverage.begin(request);
+  coverage.visit(request, 2412);
+  coverage.visit(request, 2412);
+  coverage.visit(request, 5200);
+  assert(coverage.missing == 1);
+  assert(scanFinishRefresh(list, true, nullptr, nullptr, coverage.missing == 0) == 0 && list.round == 0);
+
+  for (uint32_t round = 1; round <= 2; ++round) {
+    scanRoundBegin(list);
+    coverage.begin(request);
+    coverage.visit(request, 5180);
+    coverage.visit(request, 2412);
+    assert(coverage.missing == 0);
+    assert(scanFinishRefresh(list, true, nullptr, nullptr, coverage.missing == 0) == round - 1);
+    assert(list.round == round && list.count == 2 - round);
+  }
 }
 } // namespace
 
@@ -618,5 +1142,25 @@ int main()
   testCurrentNetwork();
   testAssociateDeadline();
   testRapidRequests();
+  testScanTimerCrossesPowerCycle();
+  testMenuRefreshPublishesBeforeDone();
+  testDuplicatesAndCooldown();
+  testRequestJoinsPeriodicScan();
+  testActiveJoinDefersUntilSafe();
+  testPublicationOvertakenByJoinAndPower();
+  testPowerCycleAndRecovery();
+  testFastAndRetainedRadioRecovery();
+  testLatePublicationAfterTimeout();
+  testIdleDiscoveryAfterEmptyWake();
+  testIdleDiscoveryAfterLoss();
+  testNewScanCandidate();
+  testIdleScanMissingTerminal();
+  testIdleScanRestartBound();
+  testFailedScanAndPublicationPreserveCache();
+  testCompletionBatchesKeepTheirTickets();
+  testJoinWaitsForScanTerminal();
+  testExpiryNeedsTwoInformativeRounds();
+  testSilentSweepCanExpireLastAp();
+  std::puts("wifi_apple80211_scan_stress_host: 18 on-demand and recovery scenarios passed");
   std::puts("wifi_apple80211_scan_stress_host: all passed (320 BSS, 256 SET20 generations)");
 }

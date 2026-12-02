@@ -476,6 +476,8 @@ struct Model {
   std::vector<uint32_t> tids;
   uint32_t startFreq = 0, startMode = 0xff, startInfo = 0, startBi = 0, startDtim = 0, startCenterFreq = 0;
   uint32_t peerAssocAid = 0, peerAssocFlags = 0, peerAssocMode = 0xff, peerAssocRates = 0;
+  uint32_t peerAssocVhtCaps = 0, peerAssocHeCapInfoExt = 0;
+  uint32_t vhtRateSet[4] = {}, vhtRateSetWords = 0;   // the peer association's VHT rate set structure, when it is filled
   std::vector<uint8_t> rates;
   uint32_t upAid = 0;
   uint8_t upBssid[6] = {};
@@ -513,6 +515,11 @@ struct Model {
     return false;
   }
 
+  // the join's environment beyond the default: the chip's HE words (wifi6-he) and the regulatory snapshot's flag
+  // (P1 review: level 7 keeps `env.regSnap = gArgs.regSnap` — these members let a model prove it reaches the wishes)
+  const WmiHeCaps *heCaps = nullptr;
+  bool regSnap = false;
+
   void begin(StaOptions o, bool withProfile = true, uint8_t security = PianoWifiSecWpa2Psk)
   {
     StaEnv env;
@@ -521,6 +528,8 @@ struct Model {
     env.reg = &reg;
     env.chanList = &chanList;
     env.htt = &htt;
+    env.he = heCaps;
+    env.regSnap = regSnap;
     uint32_t off = 0;
     for (unsigned i = 0; i < kAssocFrameBuffers; ++i) {
       env.frame[i].va = window.data() + off;
@@ -690,6 +699,12 @@ struct Model {
       peerAssocFlags = wmiGet(c, 5);
       peerAssocMode = wmiGet(c, 14);
       peerAssocRates = wmiGet(c, 17);
+      peerAssocVhtCaps = wmiGet(c, 13);
+      peerAssocHeCapInfoExt = wmiGet(c, kWmiPeerAssocHeCapInfoExtAt);
+      const uint8_t *vhtSet = wmiFind(tlvs, left, kWmiTagVhtRateSet, &size);
+      vhtRateSetWords = size / 4;
+      if (vhtSet)
+        for (unsigned i = 0; i < 4 && i < kWmiVhtRateSetWords; ++i) vhtRateSet[i] = wmiGet(vhtSet, i);
       const uint8_t *r = wmiFind(tlvs, left, kWmiTagArrayByte, &size);
       if (r) rates.assign(r, r + peerAssocRates);
       if (confirmAssoc) {
@@ -895,6 +910,70 @@ static void testJoinWpa2()
                                   kStaVdevStart, kStaAuth, kStaAssoc, kStaPeerAssoc, kStaVdevUp, kStaAssociated,
                                   kStaTeardown, kStaDone};
   CHECK(m.steps == steps);
+}
+
+static void testLivePowerSave()
+{
+  Model m;
+  addToList(m.list, beacon(kAp5, kName, sizeof kName, false, true, kDot11CapEss), 5200, -50);
+  m.begin(fastOptions(), true, PianoWifiSecOpen);
+  for (unsigned i = 0; i < 5000 && !m.sta.authorized; ++i) m.turn();
+  CHECK(m.sta.authorized && m.startDtim == 2);
+
+  StaPowerSave ps;
+  uint8_t out[32] = {};
+  std::vector<std::vector<uint32_t>> commands;
+  int transport = 1;
+  auto turn = [&](bool wanted, uint32_t idleMs = 0) {
+    return ps.turn(wanted, m.sta, idleMs, out, sizeof out, [&](const uint8_t *msg, uint32_t length) {
+      if (transport == 1) {
+        std::vector<uint32_t> words{get32(msg), get32(msg + 8), get32(msg + 12)};
+        if (length == 20) words.push_back(get32(msg + 16));
+        commands.push_back(words);
+      }
+      return transport;
+    });
+  };
+  CHECK(turn(false) == 0 && commands.empty());
+  transport = 0;
+  CHECK(turn(true) == 0 && commands.empty());
+  transport = 1;
+  for (unsigned i = 0; i < 6; ++i) CHECK(turn(true) == 0 && !ps.applied);
+  CHECK(turn(true) == 1 && ps.applied);
+  CHECK(turn(true) == 0);
+  CHECK(turn(false) == 1 && !ps.applied);
+  CHECK(turn(false) == 0);
+  const uint32_t vdev = m.sta.options.vdevId;
+  const std::vector<std::vector<uint32_t>> expected = {
+    {kWmiCmdVdevSetParam, vdev, 0x03, 100},
+    {kWmiCmdStaPowersaveParam, vdev, 4, 0},
+    {kWmiCmdStaPowersaveParam, vdev, 0, 0},
+    {kWmiCmdVdevSetParam, vdev, 0x0d, 2},
+    {kWmiCmdVdevSetParam, vdev, 0x47, 3},
+    {kWmiCmdStaPowersaveParam, vdev, 3, 102},
+    {kWmiCmdStaPowersaveMode, vdev, 1},
+    {kWmiCmdStaPowersaveMode, vdev, 0},
+  };
+  CHECK(commands == expected);
+
+  commands.clear();
+  CHECK(turn(true) == 0 && commands.size() == 1);
+  CHECK(turn(false) == 0 && commands.size() == 1 && !ps.applied);
+  commands.clear();
+  CHECK(turn(true) == 0 && commands.size() == 1 && commands.front() == expected.front());
+  transport = -1;
+  CHECK(turn(true) == -1 && !ps.applied);
+  transport = 1;
+  CHECK(turn(true) == 0 && commands.size() == 1 && !ps.applied);
+  CHECK(turn(false) == 0);
+  commands.clear();
+  m.sta.choice.net.dtimPeriod = 0;
+  for (unsigned i = 0; i < 6; ++i) CHECK(turn(true, 275) == 0);
+  CHECK(turn(true, 275) == 1 && ps.applied && commands.size() == 7);
+  if (commands.size() == 7) {
+    CHECK(commands[3] == std::vector<uint32_t>({kWmiCmdVdevSetParam, vdev, 0x0d, 1}));
+    CHECK(commands[5] == std::vector<uint32_t>({kWmiCmdStaPowersaveParam, vdev, 3, 275}));
+  }
 }
 
 static void testJoinOpen()
@@ -1184,11 +1263,22 @@ static void testUserStopCycles()
   wpa.assocAnswered = true;
   wpa.assocStatus = kDot11StatusSuccess;
   wpa.vdevUp = true;
-  CHECK(staAppleAssociateResult(wpa) == 0);
+  CHECK(staLinkLive(wpa) && staAppleAssociateResult(wpa) == 0);
   wpa.authorized = true; // the worker supplies this after the four-way handshake
   CHECK(staAppleAssociateResult(wpa) == 1);
   wpa.disconnect = kStaDiscDeauth;
-  CHECK(staAppleAssociateResult(wpa) == 2);
+  CHECK(!staLinkLive(wpa) && staAppleAssociateResult(wpa) == 2);
+
+  for (bool authorized : {false, true}) {
+    // The same bounded station stop handles refused initial installs and
+    // refused rekeys. TX loses eligibility before tearing down the vdev.
+    wpa.disconnect = kStaDiscNone;
+    wpa.step = kStaAssociated;
+    wpa.authorized = authorized;
+    CHECK(staLinkLive(wpa));
+    staStop(wpa, 100, 300);
+    CHECK(!staLinkLive(wpa) && staAppleAssociateResult(wpa) == 2);
+  }
 
   WifiUserControl user;
   for (unsigned i = 0; i < 3; ++i) {
@@ -1197,11 +1287,12 @@ static void testUserStopCycles()
     StaOptions o = fastOptions(); o.holdMs = 0;
     m.begin(o, true, PianoWifiSecOpen);
     for (unsigned n = 0; n < 5000 && m.sta.step != kStaAssociated; ++n) m.turn();
-    CHECK(m.sta.authorized && m.sta.vdevUp);
+    CHECK(m.sta.authorized && m.sta.vdevUp && staLinkLive(m.sta));
     CHECK(staAppleAssociateResult(m.sta) == 1);
     const uint32_t stop = user.disconnect();
     CHECK(user.join() && !user.allowed(user.read()));
     staStop(m.sta, m.now, 300);
+    CHECK(!staLinkLive(m.sta));
     CHECK(m.run() == kStaStopped);
     CHECK(staAppleAssociateResult(m.sta) == 2); // old synchronous join must terminate on cancel
     CHECK(staAppleAssociateResult(m.sta, true) == 0); // a new accepted generation cannot inherit old success/failure
@@ -1230,6 +1321,151 @@ static void testUserStopCycles()
   CHECK(starts == 1 && staAppleAssociateResult(m.sta) == 2);
 }
 
+static void testDeauthDuringRejoin()
+{
+  constexpr uint8_t oldAp[] = {2, 0, 0, 0, 0, 0x11};
+  constexpr uint8_t targetAp[] = {2, 0, 0, 0, 0, 0x12};
+  constexpr uint8_t fallbackAp[] = {2, 0, 0, 0, 0, 0x13};
+  constexpr uint16_t cap = kDot11CapEss | kDot11CapPrivacy;
+  StaOptions options = fastOptions();
+  options.holdMs = 0;
+  options.flags |= kStaFlagNextAp;
+  Model old;
+  old.networks(); // use the model's regulatory channel list
+  old.list = {};
+  addToList(old.list, beacon(oldAp, kName, sizeof kName, true, true, cap), 5180, -30);
+  old.begin(options);
+  for (unsigned i = 0; i < 5000 && old.sta.step != kStaAssociated; ++i) old.turn();
+  CHECK(old.sta.step == kStaAssociated && std::memcmp(old.upBssid, oldAp, sizeof oldAp) == 0);
+  old.event(1, kWmiEvtRoam, Model::fixed(kWmiTagRoamEvent, {0, kWmiRoamReasonBeaconMiss, 0}));
+  CHECK(old.run() == kStaDone && old.sta.disconnect == kStaDiscBeaconMiss);
+  CHECK(old.down && old.sta.peerDeleted && old.sta.vdevStopped && old.deauthFrame.empty());
+
+  Model rejoin;
+  rejoin.reg = old.reg;
+  rejoin.chanList = old.chanList;
+  rejoin.list = old.list;
+  scanRoundBegin(rejoin.list);
+  scanRoundCancel(rejoin.list);
+  CHECK(rejoin.list.round == old.list.round && rejoin.list.count == 1);
+  scanRoundBegin(rejoin.list);
+  addToList(rejoin.list, beacon(targetAp, kName, sizeof kName, true, true, cap), 5200, -40);
+  addToList(rejoin.list, beacon(fallbackAp, kName, sizeof kName, true, true, cap), 5220, -55);
+  CHECK(scanExpire(rejoin.list, 2, oldAp, nullptr) == 1 && rejoin.list.count == 2);
+
+  options.scanFirst = true;
+  rejoin.begin(options);
+  for (unsigned i = 0; i < 5000 && rejoin.assocFrame.empty(); ++i) rejoin.turn();
+  CHECK(rejoin.sta.step == kStaAssoc && !rejoin.assocFrame.empty() && rejoin.scans == 1 && rejoin.startFreq == 5200);
+  CHECK(std::memcmp(rejoin.sta.bssid, targetAp, sizeof targetAp) == 0);
+
+  // A queued frame from the old AP is foreign to this candidate. A deauth
+  // from the candidate itself while the association is mid-join re-enters
+  // the authentication (the mid-join retry): no disconnect, and the target's
+  // queued success, already superseded, is ignored. With the target gone
+  // silent the frame tries run out and the next candidate takes over.
+  rejoin.frameUp(1, answerFrame(kDot11Deauth, kOwn, oldAp, {3, 0}), 5180);
+  rejoin.turn();
+  CHECK(rejoin.sta.step == kStaAssoc && rejoin.sta.disconnect == kStaDiscNone);
+  rejoin.frameUp(1, answerFrame(kDot11Deauth, kOwn, targetAp, {15, 0}), 5200);
+  rejoin.turn();
+  CHECK(rejoin.sta.step == kStaAuth && rejoin.sta.disconnect == kStaDiscNone && !rejoin.sta.authAnswered);
+  rejoin.turn(8); // the target's queued association success arrives during the retried authentication
+  CHECK(rejoin.sta.step == kStaAuth && !rejoin.sta.assocAnswered && staAppleAssociateResult(rejoin.sta) == 0);
+  rejoin.silentAuth.push_back(std::vector<uint8_t>(targetAp, targetAp + 6));
+
+  for (unsigned i = 0; i < 5000 && rejoin.sta.step != kStaAssociated; ++i) rejoin.turn();
+  CHECK(rejoin.sta.step == kStaAssociated && rejoin.sta.candAt == 1 && rejoin.sta.candResult[0] == kStaErrNoAnswer);
+  CHECK(rejoin.sta.disconnect == kStaDiscNone && std::memcmp(rejoin.upBssid, fallbackAp, sizeof fallbackAp) == 0);
+  CHECK(rejoin.deauthFrame.empty());
+  std::vector<uint32_t> lifecycle;
+  for (uint32_t cmd : rejoin.commands) {
+    if (cmd == kWmiCmdVdevStart || cmd == kWmiCmdVdevDown || cmd == kWmiCmdPeerDelete ||
+        cmd == kWmiCmdVdevStop || cmd == kWmiCmdVdevUp)
+      lifecycle.push_back(cmd);
+  }
+  const std::vector<uint32_t> expected{kWmiCmdVdevStart, kWmiCmdPeerDelete, kWmiCmdVdevStop, kWmiCmdVdevStart, kWmiCmdVdevUp};
+  CHECK(lifecycle == expected);
+}
+
+// A deauthentication or disassociation while the join is still negotiating
+// (the authentication or the association step) is a noisy answer, not the
+// link's end: the machine resets the frame state, paces briefly and tries
+// again while the frame tries last (erhai OP2 Pro study, 2026-12-02: K4).
+static void testMidJoinDeauthRetry()
+{
+  constexpr uint32_t freq = 2437;
+  // During the authentication: the retry re-posts the frame when the access
+  // point stays silent after its deauthentication, and the tries run out
+  // into the candidate's failure.
+  {
+    Model m;
+    addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss), freq, -45);
+    StaOptions options = fastOptions();
+    options.holdMs = 0;
+    options.frameTries = 3;
+    m.begin(options, true, PianoWifiSecOpen);
+    for (unsigned n = 0; n < 5000 && !m.sta.frameOut; ++n) m.turn();
+    CHECK(m.sta.step == kStaAuth && m.sta.frameOut && m.sta.tries == 1);
+    m.frameUp(1, answerFrame(kDot11Deauth, kOwn, kAp24, {15, 0}), freq);
+    m.turn();
+    CHECK(m.sta.step == kStaAuth && m.sta.disconnect == kStaDiscNone && !m.sta.authAnswered);
+    for (unsigned n = 0; n < 5000 && m.sta.step != kStaAssociated; ++n) m.turn();
+    CHECK(m.sta.step == kStaAssociated && m.sta.authorized && m.sta.disconnect == kStaDiscNone);
+    CHECK(m.authFreqs.size() >= 1); // the model's first answer completed the retried authentication
+  }
+  {
+    Model m;
+    addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss), freq, -45);
+    StaOptions options = fastOptions();
+    options.holdMs = 0;
+    options.frameTries = 3;
+    m.begin(options, true, PianoWifiSecOpen);
+    m.answerAuth = false;   // the access point answers nothing after its deauthentication
+    for (unsigned n = 0; n < 5000 && !m.sta.frameOut; ++n) m.turn();
+    CHECK(m.sta.step == kStaAuth && m.sta.frameOut && m.sta.tries == 1);
+    m.frameUp(1, answerFrame(kDot11Deauth, kOwn, kAp24, {15, 0}), freq);
+    m.turn();
+    CHECK(m.sta.step == kStaAuth && m.sta.disconnect == kStaDiscNone);
+    for (unsigned n = 0; n < 5000 && !staFinished(m.sta); ++n) m.turn();
+    CHECK(m.sta.step == kStaStopped && m.sta.error == kStaErrNoAnswer && m.authFreqs.size() == 3);
+    CHECK(m.sta.disconnect == kStaDiscNone); // the retries, not the deauth, ended the join
+  }
+  // During the association: back to the authentication, whose re-posted
+  // frame is answered, and the join completes.
+  {
+    Model m;
+    addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss), freq, -45);
+    StaOptions options = fastOptions();
+    options.holdMs = 0;
+    m.begin(options, true, PianoWifiSecOpen);
+    for (unsigned n = 0; n < 5000 && !(m.sta.step == kStaAssoc && m.sta.frameOut); ++n) m.turn();
+    CHECK(m.sta.step == kStaAssoc && m.sta.frameOut && m.sta.authAnswered);
+    m.frameUp(1, answerFrame(kDot11Deauth, kOwn, kAp24, {15, 0}), freq);
+    m.turn();
+    CHECK(m.sta.step == kStaAuth && !m.sta.authAnswered && m.sta.disconnect == kStaDiscNone);
+    for (unsigned n = 0; n < 5000 && m.sta.step != kStaAssociated; ++n) m.turn();
+    CHECK(m.sta.step == kStaAssociated && m.sta.authorized && m.authFreqs.size() == 2);
+    CHECK(m.deauthFrame.empty()); // nothing of ours went out before it
+  }
+  // With the tries spent, a deauthentication mid-join still ends the join.
+  {
+    Model m;
+    addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss), freq, -45);
+    StaOptions options = fastOptions();
+    options.holdMs = 0;
+    options.frameTries = 1;
+    m.begin(options, true, PianoWifiSecOpen);
+    for (unsigned n = 0; n < 5000 && !m.sta.frameOut; ++n) m.turn();
+    CHECK(m.sta.step == kStaAuth && m.sta.frameOut && m.sta.tries == 1);
+    m.frameUp(1, answerFrame(kDot11Deauth, kOwn, kAp24, {15, 0}), freq);
+    m.turn();
+    CHECK(m.sta.step == kStaTeardown && m.sta.disconnect == kStaDiscDeauth && m.sta.disconnectReason == 15);
+    CHECK(m.run() == kStaStopped && m.sta.error == kStaErrDisconnected);
+    CHECK(m.authFreqs.size() == 1); // no retry once the tries are spent
+  }
+}
+
 static void testPowerSaveOffRace()
 {
   WifiUserControl user;
@@ -1243,7 +1479,7 @@ static void testPowerSaveOffRace()
     options.holdMs = 0;
     CHECK(user.join() && user.allowed(user.read()));
     join.accept(generation, m.now, restart);
-    join.consume();
+    join.consume(m.now);
     m.begin(options, true, PianoWifiSecOpen);
     for (unsigned n = 0; n < 5000 && m.sta.step != kStaAssociated; ++n) m.turn();
     CHECK(staAppleAssociateResult(m.sta) == 1 && m.psMode == kWmiStaPsOff);
@@ -1364,9 +1600,171 @@ static void testWifiGap()
   }
 }
 
+// ============================================================================================ wifi6-he, the P1 reviews
+static void wr16(uint8_t *at, uint32_t v)
+{
+  at[0] = uint8_t(v);
+  at[1] = uint8_t(v >> 8);
+}
+
+// An HE access point of 5 GHz: HT, WMM, VHT and the two HE extension elements — capability with the width set whole (160
+// named, the set then 8 bytes) and a six-byte operation. `width`/`seg` are the VHT operation's (2 at 50 = a 160 MHz claim).
+static std::vector<uint8_t> heApElements(uint8_t width = 1, uint8_t seg = 42, uint8_t htSecondary = 0x04)
+{
+  std::vector<uint8_t> e;
+  auto ie = [&](uint8_t id, std::initializer_list<uint8_t> body) {
+    e.push_back(id);
+    e.push_back(uint8_t(body.size()));
+    for (uint8_t b : body) e.push_back(b);
+  };
+  auto ext = [&](uint8_t id, const uint8_t *body, uint32_t bytes) {
+    e.push_back(kDot11ElementExtension);
+    e.push_back(uint8_t(bytes + 1));
+    e.push_back(id);
+    for (uint32_t i = 0; i < bytes; ++i) e.push_back(body[i]);
+  };
+  ie(kDot11ElementHtOperation, {40, htSecondary});
+  ie(kDot11ElementVendor, {0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00});
+  // the VHT capability: some bits, MCS 0-9 on two streams both ways, the highest rate 2 each way (the rate set is asserted)
+  ie(kDot11ElementVhtCap, {0x32, 0, 0, 0, 0xfa, 0xff, 0x02, 0, 0xf4, 0xff, 0x02, 0});
+  ie(kDot11ElementVhtOperation, {width, seg, 0});
+  uint8_t cap[25] = {};   // MAC 6 + PHY 11 + the 8-byte set (160 named)
+  cap[0] = 0x06;
+  cap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 4, 0xffaa);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 6, 0xfff4);
+  ext(kDot11ExtIdHeCap, cap, sizeof cap);
+  uint8_t op[6] = {};
+  put32(op, 0x2du);
+  wr16(op + 4, 0xfffb);
+  ext(kDot11ExtIdHeOperation, op, sizeof op);
+  return e;
+}
+
+// The chip's own HE words (5 GHz): every width bit but 80+80, two chains of MCS 0-11 — the lane's minimum.
+static WmiHeCaps heOwnCaps()
+{
+  WmiHeCaps own;
+  own.seen = true;
+  own.cap5g = 0x00000006u;
+  own.phy5g[0] = kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G;
+  own.ppet5g.numssM1 = 1;
+  own.ppet5g.ruMask = 0xf;
+  return own;
+}
+
+// P1 review (VHT kept beside HE): a 5 GHz HE join's association request keeps the VHT capability element, the peer's
+// association keeps the VHT capability word and rate set, and the started device's channel keeps allow_vht beside
+// allow_he. The switch off: today's join, no HE anywhere. P1 review (regSnap): the environment's snapshot flag reaches the
+// wishes — a rule whose "no 20 MHz" flag the validated read refuses stops the 160 lane; the flag unset rides past it.
+static void testWifi6HeKeepsVht()
+{
+  static const WmiHeCaps own = heOwnCaps();
+  auto heModel = [&] {
+    Model m;
+    m.networks();
+    addToList(m.list, beacon(kAp5, kName, sizeof kName, true, true, kDot11CapEss | kDot11CapPrivacy, {}, heApElements()),
+              5200, -50);
+    m.heCaps = &own;
+    m.regSnap = true;
+    return m;
+  };
+  {   // the HE join keeps the VHT lane's words beside the HE ones
+    Model m = heModel();
+    StaOptions o = fastOptions();
+    o.phy = kPhyVht;
+    o.flags |= kStaFlagHe;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.error == kStaErrNone);
+    CHECK(m.startMode == kWmiModeHe80 && m.startCenterFreq == 5000 + 5 * 42);
+    CHECK((m.startInfo & kWmiChanInfoAllowHe) == kWmiChanInfoAllowHe);
+    CHECK((m.startInfo & kWmiChanInfoAllowVht) == kWmiChanInfoAllowVht);
+    CHECK(m.peerAssocMode == kWmiModeHe80);
+    CHECK((m.peerAssocFlags & kWmiPeerFlagHe) && (m.peerAssocFlags & kWmiPeerFlagVht));
+    CHECK(m.peerAssocVhtCaps != 0 && m.vhtRateSetWords == kWmiVhtRateSetWords);
+    CHECK(m.vhtRateSet[0] != 0 && m.vhtRateSet[1] != 0 && m.vhtRateSet[2] != 0 && m.vhtRateSet[3] != 0);
+    CHECK(m.peerAssocHeCapInfoExt >> 16 == 0);   // the MAC extension is 16 bits (the PHY bytes are not in it)
+    uint32_t at = 0;
+    while (at + 1 < m.assocFrame.size() && m.assocFrame[at] != kDot11ElementVhtCap) ++at;
+    CHECK(at + 1 < m.assocFrame.size() && m.assocFrame[at] == kDot11ElementVhtCap);
+    bool heElement = false;
+    for (uint32_t i = 0; i + 2 < m.assocFrame.size(); ++i)
+      heElement = heElement || (m.assocFrame[i] == kDot11ElementExtension && m.assocFrame[i + 2] == kDot11ExtIdHeCap);
+    CHECK(heElement);
+  }
+  {   // the switch off: exactly today's VHT join — no HE anywhere, VHT as before
+    Model m = heModel();
+    StaOptions o = fastOptions();
+    o.phy = kPhyVht;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.error == kStaErrNone);
+    CHECK(m.startMode == kWmiModeVht80 && m.startCenterFreq == 5000 + 5 * 42);
+    CHECK((m.startInfo & kWmiChanInfoAllowHe) == 0);
+    CHECK((m.startInfo & kWmiChanInfoAllowVht) == kWmiChanInfoAllowVht);
+    CHECK(!(m.peerAssocFlags & kWmiPeerFlagHe) && m.peerAssocMode == kWmiModeVht80);
+    CHECK(m.peerAssocVhtCaps != 0 && m.vhtRateSet[0] != 0);
+    bool heElement = false;
+    for (uint32_t i = 0; i + 2 < m.assocFrame.size(); ++i)
+      heElement = heElement || (m.assocFrame[i] == kDot11ElementExtension && m.assocFrame[i + 2] == kDot11ExtIdHeCap);
+    CHECK(!heElement);
+  }
+  // the regSnap halves: the same 160 MHz domain, its upper rule flagged no-20-MHz (which the validated read counts as a
+  // refusal), the HE and 160 switches on. With env.regSnap set the 160 lane is refused; without it, it rides.
+  auto gap160Model = [&](bool snap) {
+    Model m;
+    m.networks();
+    m.reg.maxBw5 = 160;
+    m.reg.rule[1] = RegRule{5170, 5250, 160, 23, 0};
+    m.reg.rule[2] = RegRule{5250, 5330, 160, 23, kRegRuleFlagRadar | kRegRuleFlagNo20Mhz};
+    m.heCaps = &own;
+    m.regSnap = snap;
+    addToList(m.list, beacon(kAp5, kName, sizeof kName, true, true, kDot11CapEss | kDot11CapPrivacy, {}, heApElements(2, 50)),
+              5200, -50);
+    return m;
+  };
+  {   // the snapshot validated: the 160 MHz lane refused, the join at the channel's own width, its flags and centre clean
+    Model m = gap160Model(true);
+    StaOptions o = fastOptions();
+    o.phy = kPhyVht;
+    o.flags |= kStaFlag160Mhz | kStaFlagHe;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.error == kStaErrNone);
+    CHECK(m.startMode == kWmiModeHe20);
+    CHECK(m.startCenterFreq == 5200);   // the 20 MHz channel is its own centre (the builder's zero-centre convention)
+    CHECK(!(m.peerAssocFlags & kWmiPeerFlag160) && !(m.peerAssocFlags & kWmiPeerFlag80));
+  }
+  {   // no snapshot: the unvalidated read lets the span through — HE160 at its centre, passive (the span holds radar)
+    Model m = gap160Model(false);
+    StaOptions o = fastOptions();
+    o.phy = kPhyVht;
+    o.flags |= kStaFlag160Mhz | kStaFlagHe;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.error == kStaErrNone);
+    CHECK(m.startMode == kWmiModeHe160 && m.startCenterFreq == 5250);
+    CHECK((m.startInfo & kWmiChanInfoPassive) && (m.peerAssocFlags & kWmiPeerFlag160));
+  }
+  {   // the same halves with the HE switch off: the snapshot's flag reaches the VHT160 wish just the same
+    StaOptions o = fastOptions();
+    o.phy = kPhyVht;
+    o.flags |= kStaFlag160Mhz;
+    Model m = gap160Model(true);
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.error == kStaErrNone);
+    CHECK(m.startMode != kWmiModeVht160);
+    Model m2 = gap160Model(false);
+    m2.begin(o);
+    CHECK(m2.run() == kStaDone && m2.sta.error == kStaErrNone);
+    CHECK(m2.startMode == kWmiModeVht160 && m2.startCenterFreq == 5250);
+  }
+}
+
 int main()
 {
   testUserStopCycles();
+  testDeauthDuringRejoin();
+  testMidJoinDeauthRetry();
   testPowerSaveOffRace();
   testFrames();
   testAnswers();
@@ -1375,9 +1773,11 @@ int main()
   testPeerMap();
   testChoice();
   testJoinWpa2();
+  testLivePowerSave();
   testJoinOpen();
   testFailures();
   testWifiGap();
+  testWifi6HeKeepsVht();
   std::printf(failures ? "sta_host: %d check(s) failed\n" : "sta_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

@@ -8,11 +8,15 @@ say() {
   echo "piano-airportd-kick: $(/bin/date +%T) $*" > /dev/console 2> /dev/null
   echo "piano-airportd-kick: $(/bin/date +%T) $*"
 }
-case "$(/usr/sbin/sysctl -n machdep.piano_wifi_apple80211 2> /dev/null)" in
-[1-9]*) ;;
-*) exit 0 ;;
+# The boot arguments are the boot's stable selector: without the native-boot
+# flag this boot never joins natively, so leave at once instead of waiting.
+# The kext's own sysctls may not be published yet when the job starts, so
+# their check runs only after the driver answers (erhai OP2 Pro study,
+# 2026-12-02: U2) — an early exit here once cost the whole boot's kick.
+case " $(/usr/sbin/sysctl -n kern.bootargs 2> /dev/null) " in
+  *" piano-wifi-native-boot=1 "*) ;;
+  *) exit 0 ;;
 esac
-[ "$(/usr/sbin/sysctl -n machdep.piano_wifi_native_boot 2>/dev/null)" = 1 ] || exit 0
 boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid) || exit 1
 [ -n "$boot" ] || exit 1
 marker=/var/run/piano-airportd-kick
@@ -30,6 +34,13 @@ while [ $i -lt 600 ]; do
   i=$((i + 1))
 done
 [ -n "$bsd" ] || exit 0
+# The driver is up: now its gates are trustworthy. A lost race at job start
+# must not end the job before the kext has had its say.
+case "$(/usr/sbin/sysctl -n machdep.piano_wifi_apple80211 2> /dev/null)" in
+[1-9]*) ;;
+*) exit 0 ;;
+esac
+[ "$(/usr/sbin/sysctl -n machdep.piano_wifi_native_boot 2>/dev/null)" = 1 ] || exit 0
 airportd_pid() {
   /bin/launchctl print system/com.apple.airportd 2>/dev/null |
     /usr/bin/awk '$1 == "pid" && $2 == "=" && $3 ~ /^[1-9][0-9]*$/ { print $3; exit }'

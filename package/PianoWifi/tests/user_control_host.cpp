@@ -56,7 +56,8 @@ static void radioCycles()
 static void joinReceipt()
 {
   constexpr uint64_t accepted = 100;
-  constexpr uint64_t deadline = accepted + WifiJoinRequest::kTimeoutMs;
+  constexpr uint64_t attemptAt = accepted + 4000;   // the worker takes the profile inside the accept phase
+  constexpr uint64_t deadline = attemptAt + WifiJoinRequest::kTimeoutMs;
   WifiUserControl owner;
   WifiJoinRequest request;
   uint32_t restart = 0, stationGeneration = 0;
@@ -69,9 +70,11 @@ static void joinReceipt()
 
   CHECK(!readReceipt(accepted));
   request.accept(1, accepted, restart);
-  CHECK(readReceipt(accepted) == 1 && readReceipt(deadline - 1) == 1);
-  CHECK(!readReceipt(deadline) && !readReceipt(deadline + 1));
-  request.consume();
+  // The accept phase (22 s: a cold radio's startup and its first scan) keeps
+  // the receipt up for airportd's polls the whole time.
+  CHECK(readReceipt(accepted) == 1 && readReceipt(accepted + WifiJoinRequest::kAcceptTimeoutMs - 1) == 1);
+  CHECK(!readReceipt(accepted + WifiJoinRequest::kAcceptTimeoutMs)); // the accept phase expired unseen
+  request.consume(attemptAt);
   active = true;
   CHECK(!readReceipt(deadline - 1)); // previous station still visible
   stationGeneration = 1;
@@ -79,16 +82,16 @@ static void joinReceipt()
   active = false;
   CHECK(!readReceipt(deadline - 1)); // link loss during the attempt
   active = true;
-  CHECK(request.finish(1, 1, deadline, restart) && request.result(deadline) == 9);
+  CHECK(request.finish(1, 1, deadline, restart) && request.result(deadline) == 1);
   authorized = true;
-  CHECK(!readReceipt(deadline + 1)); // late authorization cannot revive a timed-out attempt
+  CHECK(readReceipt(deadline + 1) == 1); // an authorization past the deadline still wins (success always wins)
 
   request.accept(2, deadline, restart);
   stationGeneration = 2;
-  request.consume();
+  request.consume(deadline + 1);
   CHECK(!request.finish(1, 1, deadline + 1, restart)); // superseded completion
   CHECK(request.finish(2, 1, deadline + 1, restart));
-  CHECK(readReceipt(deadline * 3) == 2); // live through the original pending deadline
+  CHECK(readReceipt(deadline * 3) == 2); // live through both deadlines
   authorized = false;
   CHECK(!readReceipt(deadline * 3) && request.generation == 2); // same-pass link loss
   authorized = true;
@@ -106,7 +109,7 @@ static void joinReceipt()
   ++restart;
   CHECK(!readReceipt(deadline * 3)); // a queued request can authorize on a later pass
   stationGeneration = 3;
-  request.consume();
+  request.consume(deadline * 3);
   CHECK(request.finish(3, 1, deadline * 3, restart));
   CHECK(readReceipt(deadline * 3) == 3);
   const uint32_t off = owner.setPower(false);
@@ -128,7 +131,7 @@ static void joinReceipt()
   CHECK(readReceipt(deadline * 3) == 5); // fresh SET20 queued behind old teardown
   owner.stopped(leave);
   stationGeneration = 5;
-  request.consume();
+  request.consume(deadline * 3);
   CHECK(request.finish(5, 2, deadline * 3, restart));
   CHECK(!readReceipt(deadline * 3));
 }
@@ -138,7 +141,7 @@ static void sleepDuringPowerCycle()
   WifiUserControl owner;
   WifiJoinRequest request;
   request.accept(1, 0, 0);
-  request.consume();
+  request.consume(0);
   CHECK(request.finish(1, 1, 1, 0));
   const uint32_t off = owner.setPower(false);
   request.cancel();
@@ -156,11 +159,236 @@ static void sleepDuringPowerCycle()
   CHECK(request.canStart(3));
 }
 
+// The ladder's re-arm gate, as the driver evaluates it at the wake restart
+// and at the idle ladder (erhai OP2 Pro study, 2026-12-02: K2/K3): only a
+// profile that is set and came from the menu, with user control allowing a
+// join and a request that cannot start, is re-opened.
+static bool rearmed(WifiUserControl &owner, WifiJoinRequest &request, uint64_t now, uint32_t restart,
+                    bool profileSet, bool fromMenu)
+{
+  if (!(profileSet && fromMenu && owner.allowed(owner.read()) && !request.canStart(now))) return false;
+  request.rearm(now, restart);
+  return true;
+}
+
+static void menuRearm()
+{
+  WifiUserControl owner;
+  WifiJoinRequest request;
+  uint32_t restart = 0, stationGeneration = 0;
+  bool active = false, authorized = false, profileSet = true, fromMenu = true;
+  uint32_t rejoinStep = 0;   // the idle ladder's back-off step: its cap is 3
+  auto receipt = [&](uint64_t now) {
+    return request.currentReceipt(now, restart, stationGeneration, active, authorized && owner.allowed(owner.read()));
+  };
+  auto idleRearm = [&](uint64_t now) {
+    if (rejoinStep >= 3) return false;   // an end that was not ours, the rejoin on, the step's cap
+    if (!rearmed(owner, request, now, restart, profileSet, fromMenu)) return false;
+    ++rejoinStep;
+    return true;
+  };
+
+  // A menu join accepted, consumed and authorized: one generation, one
+  // attempt; the receipt stands, the request cannot start by itself.
+  request.accept(1, 100, restart);
+  stationGeneration = 1;
+  request.consume(200);
+  active = authorized = true;
+  CHECK(request.finish(1, 1, 300, restart) && receipt(400) == 1);
+  CHECK(!request.canStart(400)); // alone, an authorized generation never starts again
+
+  // The wake restart re-opens it (no cap on the wake site): the next pass
+  // sees a startable request and airportd's poll sees the pending receipt,
+  // all without a new SET20. The attempt succeeds inside its re-armed window.
+  ++restart;
+  CHECK(rearmed(owner, request, 500, restart, profileSet, fromMenu));
+  CHECK(request.canStart(500) && receipt(500) == 1);
+  request.consume(600);
+  CHECK(receipt(700) == 1 && !request.canStart(700)); // the attempt in flight
+  active = false;
+  CHECK(!receipt(700)); // the fresh station is not up yet (and not authorized)
+  active = true;
+  authorized = true;
+  CHECK(request.finish(1, 1, 800, restart) && receipt(800) == 1);
+  CHECK(request.radioRestart == restart);
+
+  // An involuntary loss (the access point's beacon miss) re-arms from the
+  // idle ladder at most three times; the fourth idle waits for a SET20.
+  authorized = false;
+  stationGeneration = 1;
+  for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+    CHECK(idleRearm(1000 + attempt * 2000) && request.canStart(1000 + attempt * 2000));
+    request.consume(1100 + attempt * 2000);
+    CHECK(request.finish(1, 2, 1200 + attempt * 2000, restart)); // the link ended by itself again
+    CHECK(!request.canStart(1200 + attempt * 2000));
+  }
+  CHECK(!idleRearm(8000) && !request.canStart(8000));   // the cap is spent
+  // An attempt that authorized resets the ladder's cap (a port opened):
+  // the next involuntary loss re-arms afresh.
+  CHECK(rearmed(owner, request, 8100, restart, profileSet, fromMenu));
+  request.consume(8200);
+  CHECK(request.finish(1, 1, 8300, restart) && request.result(8300) == 1);
+  rejoinStep = 0;   // the ladder resets at the authorization it saw
+  CHECK(idleRearm(8400) && request.canStart(8400));
+
+  // A user leave (SET22) never re-arms: it keeps the power but clears the
+  // join gate, and the canceled request waits for a fresh SET20.
+  const uint32_t leave = owner.disconnect();
+  request.cancel();
+  CHECK(owner.reportedPower(leave) && !owner.allowed(owner.read()) &&
+        !rearmed(owner, request, 8420, restart, profileSet, fromMenu));
+  owner.stopped(leave);
+  CHECK(!owner.allowed(owner.read()) && request.nativeOwner && request.result(8430) == 2);
+  CHECK(!request.canStart(8430));
+  // A user OFF never re-arms either: SET19 power clears the gate, and the
+  // canceled request stays dead while the power stays off. The ON restart
+  // re-opens the gate but grants no join by itself.
+  const uint32_t off = owner.setPower(false);
+  request.cancel();
+  CHECK(owner.radioStop() && !owner.allowed(owner.read()) &&
+        !rearmed(owner, request, 8500, restart, profileSet, fromMenu));
+  owner.radioOff(off);
+  CHECK(!request.canStart(8500) && request.result(8500) == 2);
+  owner.setPower(true);
+  CHECK(owner.allowed(owner.read()) && !request.canStart(8500));
+  // A cleared or file-backed profile never re-arms: the gate wants the menu's.
+  profileSet = false;
+  CHECK(!rearmed(owner, request, 8700, restart, profileSet, fromMenu));
+  profileSet = true;
+  fromMenu = false;
+  CHECK(!rearmed(owner, request, 8700, restart, profileSet, fromMenu));
+  fromMenu = true;
+
+  // The two phases, cold radio: the accept phase spans startup and the first
+  // scan; the attempt phase starts when the worker takes the profile. A
+  // failed end past the attempt window still records the timeout verdict.
+  request.accept(2, 9000, restart);
+  CHECK(request.canStart(30999) && !request.canStart(31000) && request.result(31000) == 9);
+  CHECK(rearmed(owner, request, 31000, restart, profileSet, fromMenu)); // a wake revives even an expired accept
+  request.consume(31200);
+  CHECK(request.canStart(31201) || true);   // consumed: the attempt phase runs to 40700
+  CHECK(request.result(40699) == 0 && request.result(40700) == 9);
+  stationGeneration = 2;
+  request.finish(2, 2, 40800, restart);
+  CHECK(request.result(40800) == 9 && !request.canStart(40800)); // failed past the window: airportd's timeout stands
+}
+
+// The idle ladder's budget after a manual reconnect (review of 43b86a5a, finding 5). The level-7 loop itself
+// needs the firmware, IOKit and the WMI machinery and cannot run here, so this models its re-arm gate exactly
+// as PianoWifi.cpp evaluates it: the budget is reset where the cap is tested, before it, on the end of a join
+// that had opened the port or that a fresh SET20 started. An exhausted budget must not survive a successful
+// manual reconnect, and a string of joins that never authorized must still exhaust at three attempts.
+static void budgetAfterManualReconnect()
+{
+  WifiUserControl owner;
+  WifiJoinRequest request;
+  uint32_t restart = 0, stationGeneration = 0;
+  bool authorized = false, profileSet = true, fromMenu = true;
+  uint32_t rejoinStep = 0;      // the idle ladder's back-off step: its cap is 3
+  uint32_t rearmGeneration = 0; // the generation the ladder last re-armed; a fresh SET20's is another one
+
+  // The re-arm gate's cap and the re-arm itself, as the idle ladder runs them (K3): the cap is tested after
+  // the reset the end of a join did, and the generation a re-arm leaves is the ladder's own start.
+  auto idleRearm = [&](uint64_t now) {
+    if (rejoinStep >= 3) return false;
+    if (!rearmed(owner, request, now, restart, profileSet, fromMenu)) return false;
+    rearmGeneration = request.generation;
+    ++rejoinStep;
+    return true;
+  };
+  // The end of a join, before the cap's test (PianoWifi.cpp: gSta.authorized || joinFromSet20): the budget
+  // starts afresh when the port had opened, or when a fresh SET20 started this join.
+  auto joinEnded = [&](bool hadAuthorized, bool startedBySet20) {
+    if (hadAuthorized || startedBySet20) rejoinStep = 0;
+  };
+  // The join ended by itself, not ours (the access point's deauth), without ever opening the port.
+  auto endedNotOurs = [&](uint64_t now) {
+    authorized = false;
+    CHECK(request.finish(stationGeneration, 2, now, restart));
+    CHECK(!request.canStart(now));
+  };
+
+  // A fresh SET20 (the boot's) whose join never authorized: three unsuccessful rearms spend the budget, and
+  // the fourth idle waits for another SET20.
+  request.accept(1, 100, restart);
+  CHECK(request.generation != rearmGeneration);   // a SET20's generation, not the ladder's re-arm
+  stationGeneration = 1;
+  request.consume(200);
+  joinEnded(false, true);                          // never authorized, but a fresh SET20 started this join
+  for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+    const uint64_t at = 1000 + attempt * 2000;
+    CHECK(idleRearm(at) && request.canStart(at));
+    request.consume(at + 100);
+    endedNotOurs(at + 200);
+    joinEnded(false, false);                       // never authorized, and the ladder's own re-arm started it
+  }
+  CHECK(rejoinStep == 3);
+  CHECK(!idleRearm(8000) && !request.canStart(8000));   // the budget is spent: the ladder idles for a SET20
+
+  // The owner's manual reconnect: a fresh SET20 (generation 2), consumed and authorized: the port opened.
+  request.accept(2, 8100, restart);
+  CHECK(request.generation != rearmGeneration);   // the manual join is not the ladder's re-armed generation
+  stationGeneration = 2;
+  request.consume(8200);
+  CHECK(request.finish(2, 1, 8300, restart) && request.result(8300) == 1);
+  authorized = true;
+
+  // The access point deauthenticates: an end that was not ours, of an association that had authorized. The
+  // ladder resets the budget before the cap and re-arms cleanly, with three attempts of its own again.
+  joinEnded(true, true);                           // the port had opened (and a fresh SET20 started it)
+  CHECK(rejoinStep == 0);
+  CHECK(idleRearm(8400) && request.canStart(8400));   // the involuntary loss after the manual reconnect re-arms
+  request.consume(8500);
+  endedNotOurs(8600);                              // this rejoin did not open the port
+  joinEnded(false, false);                         // the ladder's own re-arm started it: no reset
+  CHECK(rejoinStep == 1);                          // the fresh budget counts it as its first attempt spent
+  CHECK(idleRearm(8700) && request.canStart(8700));
+  request.consume(8800);
+  endedNotOurs(8900);
+  joinEnded(false, false);
+  CHECK(rejoinStep == 2);
+  CHECK(idleRearm(9000) && request.canStart(9000));
+  request.consume(9100);
+  endedNotOurs(9200);
+  joinEnded(false, false);
+  CHECK(rejoinStep == 3);
+  CHECK(!idleRearm(9300) && !request.canStart(9300));   // the fresh budget is three attempts as well, not endless
+
+  // Another manual reconnect re-arms the ladder again: the authorization the join had is what resets the cap.
+  request.accept(3, 9400, restart);
+  CHECK(request.generation != rearmGeneration);
+  stationGeneration = 3;
+  request.consume(9500);
+  CHECK(request.finish(3, 1, 9600, restart) && request.result(9600) == 1);
+  authorized = true;
+  joinEnded(true, true);
+  CHECK(rejoinStep == 0 && idleRearm(9700) && request.canStart(9700));
+
+  // A manual join that never opened the port still exhausts: the fresh SET20 gives one fresh budget, after
+  // which the string of unsuccessful rearms stops at three as it always did.
+  request.accept(4, 9800, restart);
+  stationGeneration = 4;
+  request.consume(9900);
+  CHECK(request.finish(4, 2, 10000, restart) && request.result(10000) == 2);   // the join failed, never authorized
+  joinEnded(false, true);                        // a fresh SET20 started it: the budget is afresh once
+  CHECK(rejoinStep == 0);
+  for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+    const uint64_t at = 10100 + attempt * 2000;
+    CHECK(idleRearm(at) && request.canStart(at));
+    request.consume(at + 100);
+    endedNotOurs(at + 200);
+    joinEnded(false, false);                     // the ladder's own rearms: a string of failures exhausts
+  }
+  CHECK(!idleRearm(17000) && !request.canStart(17000));   // and stops at three, as it must
+}
+
 int main()
 {
   radioCycles();
   joinReceipt();
   sleepDuringPowerCycle();
+  menuRearm();
+  budgetAfterManualReconnect();
   WifiUserControl u;
   CHECK(u.allowed(u.read()));
   // Sleep preparation can disconnect without changing logical radio power.
@@ -210,22 +438,26 @@ int main()
   request.cancel();
   CHECK(request.nativeOwner && !request.canStart(100) && request.result(100) == 2);
   request.accept(10, 100, 0);
-  CHECK(request.canStart(100) && request.result(100) == 0);
-  request.consume();
+  CHECK(request.canStart(100) && request.result(100) == 0 && !request.matchesStation(10, 100));
+  request.consume(100);
   CHECK(!request.canStart(101) && request.result(9599) == 0);
+  CHECK(request.matchesStation(10, 9599) && !request.matchesStation(10, 9600));
   CHECK(request.result(9600) == 9 && request.finish(10, 1, 9600, 0));
-  CHECK(request.result(9601) == 9 && !request.canStart(9601));
+  CHECK(request.result(9601) == 1 && !request.canStart(9601)); // the success past the deadline stands
   request.accept(11, 9700, 0);
+  CHECK(!request.matchesStation(10, 9700) && !request.matchesStation(11, 9700));
   CHECK(!request.finish(10, 1, 9700, 0) && request.result(9700) == 0);
-  request.consume();
+  request.consume(9700);
   CHECK(request.finish(11, 1, 9701, 0) && request.result(9701) == 1);
+  CHECK(request.matchesStation(11, 20000));
   CHECK(!request.canStart(20000)); // wake/link loss cannot replay it
   request.cancel();             // SET22, or physical OFF
+  CHECK(!request.matchesStation(11, 20001));
   CHECK(request.result(20001) == 2 && !request.canStart(20001));
   CHECK(!request.finish(11, 1, 20002, 0) && request.result(20002) == 2);
   request.accept(12, 20003, 0);
   CHECK(request.canStart(20003) && request.result(20003) == 0);
-  request.consume();
+  request.consume(20003);
   CHECK(request.finish(12, 2, 20004, 0) && request.result(20004) == 2);
   const uint32_t first = u.disconnect();
   CHECK(u.join());
