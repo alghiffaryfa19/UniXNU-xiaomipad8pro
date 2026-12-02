@@ -4,8 +4,9 @@
 // on-screen keyboard"). The OSK itself is stock macOS's Assistive Control (private evidence notes):
 // com.apple.universalaccess virtualKeyboardOnOff shows/hides it and activateSettings -u makes universalaccessd apply the
 // change at once. The watcher (piano-osk-watch) acts only on physical-keyboard edges — PianoKeyboard's
-// piano-keyboard-attached property changes and IOHIDKeyboardDevice first-match/terminated notifications — no polling — and
-// never acts when the owner opted out (com.unixnu.piano oskAutoToggle=false).
+// piano-keyboard-attached property changes and the external keyboards' first-match/terminated notifications — no polling
+// — and never acts when the owner opted out (com.unixnu.piano oskAutoToggle=false). The external keyboards are real
+// IOHIDDevice services with the GenericDesktop/Keyboard primary usage (0x01/0x06), first-match/terminated only.
 //
 // Attached values: 1 = the Pogo cover is attached (the physical keyboard owns typing, hide the OSK), 0 = detached (touch
 // only: show the OSK), -1 = the property is missing or unreadable (do nothing: never guess). prev is the last attached

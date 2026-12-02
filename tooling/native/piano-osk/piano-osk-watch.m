@@ -8,8 +8,8 @@
 // every lookup NULL-checked: the private symbol's absence degrades to the pref path, never crashes). The owner's ask
 // (2026-12-03 00:12): no physical keyboard -> the soft keyboard opens by itself; or an always-available touch button.
 // A physical keyboard is present when EITHER the Pogo cover's piano-keyboard-attached bit is 1 OR any external USB/BT
-// HID keyboard (IOHIDKeyboardDevice services, our own stand-ins excluded by product name) is enumerated (OskPolicy.h is
-// the state machine):
+// HID keyboard (IOHIDDevice services with the GenericDesktop/Keyboard primary usage 0x01/0x06, our own stand-ins
+// excluded by product name) is enumerated (OskPolicy.h is the state machine):
 //   keyboard attaches -> virtualKeyboardOnOff=0 -> activateSettings -u (hide; UAVirtualKeyboardSetEnabled(0) at login)
 //   keyboard detaches -> virtualKeyboardOnOff=1 -> activateSettings -u (show: touch is the only typing source)
 //   boot without one  -> first observation 0 -> show
@@ -17,7 +17,7 @@
 // screen's bottom-right, assistive-tech-high, all-spaces/stationary, never key (a tap cannot steal focus from a
 // password field). A tap toggles the OSK and — when it turned the OSK on — pins it open for the session, so a later
 // attach edge does not yank the panel away. Strictly event driven (K11 rule): PianoKeyboard's
-// kIOMessageServicePropertyChange on the attach bit and IOHIDKeyboardDevice first-match/terminated notifications only —
+// kIOMessageServicePropertyChange on the attach bit and IOHIDDevice first-match/terminated notifications only —
 // no polling; the one-shot timer is just the inert log when the cover driver never appears. The owner's explicit
 // opt-out wins over everything: com.unixnu.piano oskAutoToggle=false silences the auto show/hide so it never fights a
 // manual choice (the button keeps working).
@@ -30,6 +30,8 @@
 #import <AppKit/AppKit.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/hid/IOHIDKeys.h>
+#include <IOKit/hid/IOHIDUsageTables.h>
 #include <dlfcn.h>
 #include <os/log.h>
 #include <pwd.h>
@@ -214,6 +216,12 @@ static int attachedValue(io_service_t s)
 static void stopDaemon(int status)
 {
   gExitStatus = status;
+  if (NSApp) {   // the AppKit event loop ([NSApp run]) only leaves after an explicit stop plus a wake event it can dispatch
+    [NSApp stop:nil];
+    NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                   windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+    [NSApp postEvent:wake atStart:YES];
+  }
   CFRunLoopStop(CFRunLoopGetMain());
 }
 
@@ -221,10 +229,12 @@ static void stopDaemon(int status)
 
 static void buttonTapped(void);
 
-@interface OskButtonWindow : NSWindow
+@interface OskButtonPanel : NSPanel
 @end
-@implementation OskButtonWindow
-// Never key: a PianoTouch tap must not steal focus from the login window's password field or an app's text field.
+@implementation OskButtonPanel
+// Never key, never main: a PianoTouch tap must not steal focus from the login window's password field or an app's text
+// field. The panel is also constructed with NSWindowStyleMaskNonactivatingPanel (createButton) so the click never even
+// activates this agent — canBecomeKeyWindow=NO alone does not prevent application activation.
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
@@ -299,10 +309,14 @@ static void updateButton(void)
 static void createButton(void)
 {
   const NSRect frame = NSMakeRect(0, 0, 64, 34);
-  OskButtonWindow *window = [[OskButtonWindow alloc] initWithContentRect:frame
-                                                               styleMask:NSWindowStyleMaskBorderless
+  // NSPanel + NSWindowStyleMaskNonactivatingPanel: the tap must not activate piano-osk-watch or take the typing focus
+  // from SecurityAgent / a password field, and the pill must survive the login shield taking key status.
+  OskButtonPanel *window = [[OskButtonPanel alloc] initWithContentRect:frame
+                                                               styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                                                  backing:NSBackingStoreBuffered
                                                                    defer:NO];
+  window.becomesKeyOnlyIfNeeded = YES;
+  window.hidesOnDeactivate = NO;   // the login shield deactivating this accessory app must not take the pill away
   window.level = CGWindowLevelForKey(kCGAssistiveTechHighWindowLevelKey);
   window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary |
                               NSWindowCollectionBehaviorFullScreenAuxiliary;
@@ -352,11 +366,32 @@ static void evaluate(void)
 
 // ---- external USB/BT HID keyboards (REA 2a) -------------------------------------------------------------------------------------------------
 
+// The keyboard-capable HID matching dictionary: real IOHIDDevice services whose primary usage is GenericDesktop/
+// Keyboard (0x01/0x06), the same match IOHIDManager's device matching uses. IOHIDKeyboardDevice (the old class) is a
+// compatibility shim whose constructor rejects entries with IOHIDDevice ancestry, so ordinary USB/BT keyboards never
+// appeared in its enumeration or notifications at all. The caller's IOServiceGetMatchingServices /
+// IOServiceAddMatchingNotification consume the dictionary's reference either way.
+static CFMutableDictionaryRef hidKeyboardMatching(void)
+{
+  CFMutableDictionaryRef matching = IOServiceMatching("IOHIDDevice");
+  if (!matching) return NULL;
+  const int32_t page = kHIDPage_GenericDesktop, usage = kHIDUsage_GD_Keyboard;
+  CFNumberRef pageN = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &page);
+  CFNumberRef usageN = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &usage);
+  if (pageN && usageN) {
+    CFDictionarySetValue(matching, CFSTR(kIOHIDDeviceUsagePageKey), pageN);
+    CFDictionarySetValue(matching, CFSTR(kIOHIDDeviceUsageKey), usageN);
+  }
+  if (pageN) CFRelease(pageN);
+  if (usageN) CFRelease(usageN);
+  return matching;
+}
+
 // Count the keyboard-capable HID services in the IORegistry, our own stand-ins excluded by product name (OskPolicy.h).
-// "Product" is searched up the chain: IOHIDKeyboardDevice entries inherit it from their HID device provider.
+// "Product" is searched up the chain: HID entries inherit it from their HID device provider.
 static int countKeyboardHIDs(void)
 {
-  CFMutableDictionaryRef matching = IOServiceMatching("IOHIDKeyboardDevice");
+  CFMutableDictionaryRef matching = hidKeyboardMatching();
   if (!matching) return -1;
   io_iterator_t it = IO_OBJECT_NULL;
   if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &it) != KERN_SUCCESS) return -1;   // matching is consumed either way
@@ -495,12 +530,12 @@ static int runAgent(void)
   gPort = IONotificationPortCreate(kIOMainPortDefault);
   CFRunLoopSourceRef notifications = gPort ? IONotificationPortGetRunLoopSource(gPort) : NULL;
   CFMutableDictionaryRef pianoMatching = notifications ? IOServiceMatching("PianoKeyboard") : NULL;
-  CFMutableDictionaryRef hidMatching = notifications ? IOServiceMatching("IOHIDKeyboardDevice") : NULL;
+  CFMutableDictionaryRef hidMatching = notifications ? hidKeyboardMatching() : NULL;
   io_iterator_t pianoIt = IO_OBJECT_NULL, hidFirstIt = IO_OBJECT_NULL, hidTermIt = IO_OBJECT_NULL;
   if (pianoMatching && hidMatching &&
       IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, pianoMatching, matched, NULL, &pianoIt) == KERN_SUCCESS &&
       IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, hidMatching, hidNotification, NULL, &hidFirstIt) == KERN_SUCCESS &&
-      IOServiceAddMatchingNotification(gPort, kIOTerminatedNotification, IOServiceMatching("IOHIDKeyboardDevice"), hidNotification, NULL,
+      IOServiceAddMatchingNotification(gPort, kIOTerminatedNotification, hidKeyboardMatching(), hidNotification, NULL,
                                        &hidTermIt) == KERN_SUCCESS) {
     setupApp();
     gInertTimer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + kKextWaitMs / 1000, 0, 0, 0,
@@ -511,18 +546,19 @@ static int runAgent(void)
     dispatch_source_t term = gInertTimer ? watchSignal(SIGTERM, &previousTerm) : NULL;
     dispatch_source_t interrupt = term ? watchSignal(SIGINT, &previousInt) : NULL;
     if (interrupt) {
-      CFRunLoopAddSource(CFRunLoopGetCurrent(), notifications, kCFRunLoopDefaultMode);
+      CFRunLoopAddSource(CFRunLoopGetMain(), notifications, kCFRunLoopDefaultMode);
       matched(NULL, pianoIt);        // arms the matching notification and takes an already published PianoKeyboard
       hidNotification(NULL, hidFirstIt);   // arms and counts the keyboards already attached
       hidNotification(NULL, hidTermIt);    // arms the terminated notification
-      CFRunLoopRun();
+      if (NSApp) [NSApp run];   // GUI mode: the AppKit event loop is what delivers the pill's mouseDown
+      else CFRunLoopRun();      // the button is off: the Foundation-only loop carries the IOKit notifications
     } else {
       os_log_error(gLog, "could not set up the agent's inert deadline or signal handlers");
     }
     unwatchSignal(interrupt, SIGINT, &previousInt);
     unwatchSignal(term, SIGTERM, &previousTerm);
   } else {
-    os_log_error(gLog, "could not register for PianoKeyboard / IOHIDKeyboardDevice notifications");
+    os_log_error(gLog, "could not register for PianoKeyboard / IOHIDDevice keyboard notifications");
   }
   if (gInertTimer) {
     CFRunLoopTimerInvalidate(gInertTimer);
@@ -556,7 +592,7 @@ static int runButtonOnly(void)
     gPinned = 0;
     gPrevPhysical = countKeyboardHIDs() > 0;   // the button follows the same visibility rule as the agent's
     updateButton();
-    CFRunLoopRun();
+    [NSApp run];   // the button alone: the AppKit event loop is what delivers the pill's mouseDown
   }
   unwatchSignal(interrupt, SIGINT, &previousInt);
   unwatchSignal(term, SIGTERM, &previousTerm);

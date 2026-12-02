@@ -116,10 +116,13 @@ static CFTypeRef stubSearch(io_registry_entry_t entry, const char *plane, CFStri
   return NULL;   // a device without a product name counts (fail closed)
 }
 
+static CFMutableDictionaryRef gCapturedMatching;   // what countKeyboardHIDs() asked the registry for, retained
+
 static kern_return_t stubGetMatching(mach_port_t port, CFMutableDictionaryRef matching, io_iterator_t *it)
 {
   (void)port;
-  (void)matching;
+  if (gCapturedMatching) CFRelease(gCapturedMatching);
+  gCapturedMatching = (CFMutableDictionaryRef)CFRetain(matching);
   *it = (io_iterator_t)7;
   return KERN_SUCCESS;
 }
@@ -179,6 +182,8 @@ static void reset(void)
   gButton = nil;
   gQueueLen = 0;
   gHidNameCount = 0;
+  if (gCapturedMatching) CFRelease(gCapturedMatching);
+  gCapturedMatching = NULL;
 }
 
 static void setAttached(int value) { gAttachedObject = value < 0 ? nil : @(value); }
@@ -301,6 +306,60 @@ int main(void)
     hidChanged();
     assert(gExternal == 2 && gPrevPhysical == 1 && prefValue() == 0 && prefWrites == 3 && activateCalls == 3);
 
+    // The P1 matching fix: the enumeration asks for real IOHIDDevice services by primary usage GenericDesktop/Keyboard
+    // (0x01/0x06), not the IOHIDKeyboardDevice shim that rejects real keyboards, and our stand-ins drop out by name.
+    reset();
+    assert(countKeyboardHIDs() == 0);   // an empty queue: nothing matches
+    CFStringRef matchedClass = CFDictionaryGetValue(gCapturedMatching, CFSTR("IOProviderClass"));
+    assert(matchedClass && CFEqual(matchedClass, CFSTR("IOHIDDevice")));
+    int32_t page = 0, usage = 0;
+    CFNumberRef pageN = CFDictionaryGetValue(gCapturedMatching, CFSTR(kIOHIDDeviceUsagePageKey));
+    CFNumberRef usageN = CFDictionaryGetValue(gCapturedMatching, CFSTR(kIOHIDDeviceUsageKey));
+    assert(pageN && usageN);
+    assert(CFNumberGetValue(pageN, kCFNumberSInt32Type, &page) && page == 0x01);
+    assert(CFNumberGetValue(usageN, kCFNumberSInt32Type, &usage) && usage == 0x06);
+    const io_object_t mixedHandles[] = { 10, 11, 12, 13 };
+    const char *const mixedNames[] = { "Piano USB Keyboard", "Keychron K2", "Assistive Control", "Logitech MX Keys" };
+    queueServices(mixedHandles, 4);
+    queueNames(mixedNames, 4);
+    assert(countKeyboardHIDs() == 2);   // the two real keyboards count, the two stand-ins do not
+    // Fail closed: an unnamed IOHIDDevice still counts (it might be a real keyboard); an empty name never excludes.
+    const io_object_t unnamedHandles[] = { 10, 11 };
+    const char *const unnamedNames[] = { "", "" };
+    queueServices(unnamedHandles, 2);
+    queueNames(unnamedNames, 2);
+    assert(countKeyboardHIDs() == 2);
+
+    // The P1 panel fix: the pill is a nonactivating NSPanel that can never become key or main.
+    reset();
+    createButton();
+    assert(gButton && [gButton isKindOfClass:[NSPanel class]]);
+    assert([gButton isKindOfClass:[OskButtonPanel class]]);
+    const NSWindowStyleMask mask = gButton.styleMask;
+    assert(mask & NSWindowStyleMaskNonactivatingPanel);
+    assert(!(mask & NSWindowStyleMaskTitled));
+    assert([gButton canBecomeKeyWindow] == NO);
+    assert([gButton canBecomeMainWindow] == NO);
+    assert(((NSPanel *)gButton).becomesKeyOnlyIfNeeded == YES);
+    assert(((NSPanel *)gButton).hidesOnDeactivate == NO);
+
+    // The P1 tap fix: a mouseDown on the pill view toggles the OSK cleanly (on -> off unpinned, off -> on pinned).
+    reset();
+    gPrefObject = @YES;     // the OSK is shown; the tap turns it off
+    gExternal = 0;
+    gKeyboard = gFakeKeyboard;
+    setAttached(-1);
+    createButton();
+    OskPillView *pill = (OskPillView *)gButton.contentView;
+    assert([pill isKindOfClass:[OskPillView class]]);
+    NSEvent *tap = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:pill.bounds.origin modifierFlags:0 timestamp:0
+                                  windowNumber:gButton.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+    [pill mouseDown:tap];
+    assert(prefValue() == 0 && gPinned == 0 && prefWrites == 1 && activateCalls == 1);
+    [pill mouseDown:tap];
+    assert(prefValue() == 1 && gPinned == 1 && prefWrites == 2 && activateCalls == 2);
+    assert(gButton.contentView == pill);   // the window survived the taps (releasedWhenClosed = NO)
+
     // --run without a notification port fails loudly (launchd restarts it); the usage line is 64; a root-free agent.
     reset();
     failPort = true;
@@ -314,7 +373,8 @@ int main(void)
     const char *badLw[] = { "piano-osk-watch", "--loginwindow", "maybe" };
     assert(oskWatchMain(3, badLw) == 64);
     puts("osk daemon harness: show/hide edges, boot observation, opt-out, button tap pin, HID enumeration with our "
-         "stand-ins excluded, matched() wiring and argument handling passed");
+         "stand-ins excluded, IOHIDDevice/usage matching, nonactivating NSPanel, mouseDown toggle, matched() wiring "
+         "and argument handling passed");
   }
   return 0;
 }
