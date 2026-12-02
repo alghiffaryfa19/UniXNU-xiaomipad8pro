@@ -55,6 +55,7 @@ piano-bt-delay|A|60|package/PianoBluetooth/PianoBluetooth.cpp:132|gArgs\.level >
 piano-camera-pattern|A|0|package/PianoCamera/PianoCamera.cpp:240|gArgs\.pattern = bootArg\("piano-camera-pattern", (0)\)
 piano-camera-pix|A|1|package/PianoCamera/PianoCamera.cpp:250|gArgs\.pix = bootArg\("piano-camera-pix", (1)\)
 piano-camera-af|A|1|package/PianoCamera/PianoCamera.cpp:254|gArgs\.af = bootArg\("piano-camera-af", (1)\)
+piano-camera-ae-v2|A|1|package/PianoCamera/PianoCamera.cpp:246|gArgs\.aeV2 = bootArg\("piano-camera-ae-v2", (1)\)|the finite-capture AE default-on (owner 2026-12-02; clipped-fraction EV cut + damping, camera_host tests green); piano-camera-ae-v2=0 is the explicit rollback
 piano-camera-faststart|A|1|package/PianoCamera/PianoCamera.cpp:263|uint32_t v = (1);
 piano-touch-pinch|A|1|package/PianoTouch/PianoTouch.cpp:223|gArgs\.pinch = clampArg\(bootArg\("piano-touch-pinch", (1)\), 0, 2\)
 piano-touch-native|A|1|package/PianoTouch/PianoTouch.cpp:244|gArgs\.native = clampArg\(bootArg\("piano-touch-native", (1)\), 0, 2\)
