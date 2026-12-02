@@ -1104,7 +1104,7 @@ private:
       return in || length || value ? stall : none;
     case GET_NET_ADDRESS:
       if (!in) return stall;
-      for (unsigned i = 0; i < 6; ++i) data[i] = kNetHostMac[i];
+      for (unsigned i = 0; i < 6; ++i) data[i] = unitIdentity().netHostMac[i];
       return {kIn, 6};
     case SET_ETHERNET_PACKET_FILTER:
       if (in || length) return stall;

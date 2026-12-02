@@ -4,14 +4,19 @@
   usb-console.py                 wait for the tablet, open port 0 (kernel console + monitor), type commands; Ctrl-] quits
   usb-console.py --port 1        the user pipe (/dev/pianousb on the tablet: pianousb-shell, log stream)
   usb-console.py --capture 300   no keyboard: save what arrives for 300 s (reconnects across reboots), then exit
-  usb-console.py --list          what is attached (also the Mac's network interface of piano-usb-net=1, by its fixed MAC)
+  usb-console.py --list          what is attached (also the Mac's network interface(s) of piano-usb-net=1)
   usb-console.py --send 'usb'    send one monitor command after opening (repeatable), e.g. with --capture
+  usb-console.py --serial HEX    which tablet, when two are plugged in at once (their gadget serial is "PIANO<HEX>",
+                                 PianoDwc3's per-unit identity); one tablet attached: not needed. "PIANODBG" is the legacy
+                                 serial of a kernel without the per-unit identity (the VM, an older ADT).
 
 Every byte received is also written to logs/usb-console/<time>-port<N>.txt (gitignored), and every complete line once more to
 <time>-port<N>.times.txt behind the Mac's clock when it arrived (UTC seconds, 3 decimals, a tab): the reference for the PMIC
 RTC's offset (tooling/native/rtc-offset.py, docs/drivers/rtc.md). Only the Python standard library;
 no root needed (the cu.* nodes are world-accessible). The device is found by its USB product string ("piano macOS debug",
-via ioreg) and the interface names "piano kernel console" / "piano user pipe"; --device overrides.
+via ioreg) and the interface names "piano kernel console" / "piano user pipe"; --device overrides. Two gadgets with the same
+product string need --serial: the choice is by the gadget's USB serial string (case-insensitive); more than one attached
+without --serial is refused with their list instead of silently taking one.
 """
 import argparse
 import datetime
@@ -30,9 +35,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 PRODUCT = 'piano macOS debug'
 INTERFACES = {0: 'piano kernel console', 1: 'piano user pipe', 2: 'piano input'}   # 2: piano-usb-hid=1 (tooling/native/piano-input.py)
-# piano-usb-net=1: the MAC of the Mac's end of the CDC-NCM link (the function's iMACAddress, package/PianoDwc3/UsbDescriptors.h
-# kNetHostMac); the tablet's end is 02:50:49:41:4e:02. Both fixed per build, locally administered.
+# piano-usb-net=1: the MAC of the Mac's end of the CDC-NCM link (the function's iMACAddress, package/PianoDwc3/UsbDescriptors.h).
+# Legacy: the shared 02:50:49:41:4e:03, the tablet's end 02:50:49:41:4e:02. Per unit: 02:50:49:41:<b2>:<b3|1> derived from the
+# unit's hardware serial, with this link's own /30 from the USB debug address pool (the Mac .1, the tablet .2) — docs/drivers/usb-device-debug.md.
 HOST_MAC = '02:50:49:41:4e:03'
+NET_MAC_PREFIX = '02:50:49:41:'
 TIOCMBIS = getattr(termios, 'TIOCMBIS', 0x8004746c)
 TIOCM_DTR = getattr(termios, 'TIOCM_DTR', 0x2)
 TIOCM_RTS = getattr(termios, 'TIOCM_RTS', 0x4)
@@ -44,35 +51,80 @@ def walk(node, parents=()):
         yield from walk(child, parents + (node,))
 
 
-def find_ports():
-    """{port: /dev/cu.*} of the attached piano gadget, from the IOService plane (ioreg -a)."""
-    try:
-        out = subprocess.run(['ioreg', '-a', '-l', '-r', '-c', 'IOUSBHostDevice'], capture_output=True, check=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return {}
-    if not out.strip():
-        return {}
-    # The gadget may sit behind hubs: every IOUSBHostDevice in the tree, not only the roots ioreg -r returns.
-    gadgets = [node for root in plistlib.loads(out) for node, _ in walk(root)
-               if node.get('IOObjectClass') == 'IOUSBHostDevice' and node.get('kUSBProductString', node.get('USB Product Name')) == PRODUCT]
+def gadget_serial(node):
+    """The gadget's USB serial string ("PIANODBG" or "PIANO<8 hex>"), or ''."""
+    return node.get('kUSBSerialNumberString', node.get('USB Serial Number', '')) or ''
+
+
+def serial_matches(node, serial):
+    """The --serial choice: a per-unit gadget answers to its "PIANO<HEX>", the legacy one to "PIANODBG" (case-insensitive)."""
+    want = serial.upper()
+    got = gadget_serial(node).upper()
+    if want == 'PIANODBG' or want == 'DBG':
+        return got == 'PIANODBG'
+    if want.startswith('PIANO'):
+        return got == want
+    return got == 'PIANO' + want
+
+
+def select_gadget(gadgets, serial):
+    """The gadget to talk to (argparse-style (gadget, message, exit_code): a message means the choice cannot be made)."""
+    if serial:
+        hits = [g for g in gadgets if serial_matches(g, serial)]
+        if not hits:
+            return None, f'no gadget with serial {serial} (attached: ' + (', '.join(gadget_serial(g) or '<none>' for g in gadgets) or 'none') + ')', 1
+        if len(hits) > 1:
+            return None, f'{len(hits)} gadgets match serial {serial}: attach one or use --device', 2
+        return hits[0], None, 0
+    if not gadgets:
+        return None, None, 0   # nothing attached: the caller waits (as always)
+    if len(gadgets) == 1:
+        return gadgets[0], None, 0
+    return None, 'pianos attached: ' + (', '.join(gadget_serial(g) or '<none>' for g in gadgets) or 'none') + \
+        '; name one with --serial <hex>', 2
+
+
+def ports_of(gadget):
+    """{port: /dev/cu.*} of one gadget, from its IOService subtree."""
     found, nodes = {}, []
-    for gadget in gadgets:
-        for node, parents in walk(gadget):
-            callout = node.get('IOCalloutDevice')
-            if not callout:
-                continue
-            nodes.append(callout)
-            names = [p.get('kUSBString', p.get('IORegistryEntryName', '')) for p in parents + (node,)]
-            for port, name in INTERFACES.items():
-                if name in names:
-                    found[port] = callout
+    for node, parents in walk(gadget):
+        callout = node.get('IOCalloutDevice')
+        if not callout:
+            continue
+        nodes.append(callout)
+        names = [p.get('kUSBString', p.get('IORegistryEntryName', '')) for p in parents + (node,)]
+        for port, name in INTERFACES.items():
+            if name in names:
+                found[port] = callout
     if not found and nodes:   # interface names not visible: the order of the nodes
         found = dict(enumerate(sorted(nodes)))
     return found
 
 
+def find_gadgets():
+    """Every attached IOUSBHostDevice with the piano product string (the gadget may sit behind hubs)."""
+    try:
+        out = subprocess.run(['ioreg', '-a', '-l', '-r', '-c', 'IOUSBHostDevice'], capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    if not out.strip():
+        return []
+    return [node for root in plistlib.loads(out) for node, _ in walk(root)
+            if node.get('IOObjectClass') == 'IOUSBHostDevice' and node.get('kUSBProductString', node.get('USB Product Name')) == PRODUCT]
+
+
+def find_ports(serial=None):
+    """{port: /dev/cu.*} of the attached piano gadget, from the IOService plane (ioreg -a); None when the choice needs --serial."""
+    gadgets = find_gadgets()
+    gadget, message, code = select_gadget(gadgets, serial)
+    if message:
+        print(f'[usb-console] {message}', file=sys.stderr)
+        sys.exit(code)
+    return ports_of(gadget) if gadget else {}
+
+
 def describe_gadgets():
-    """What macOS made of the gadget: one line per IOUSBHostDevice "piano macOS debug" (configuration, drivers, interfaces)."""
+    """What macOS made of the gadget: one line per IOUSBHostDevice "piano macOS debug" (serial, configuration, drivers, interfaces)."""
     try:
         out = subprocess.run(['ioreg', '-a', '-l', '-r', '-c', 'IOUSBHostDevice'], capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
@@ -86,7 +138,8 @@ def describe_gadgets():
             drivers = sorted({k.get('IOObjectClass', '?') for k in kids if k.get('IOObjectClass') != 'IOUSBHostInterface'})
             interfaces = [k.get('kUSBString', '-') + '/' + ','.join(sorted({c.get('IOObjectClass', '?') for c in k.get('IORegistryEntryChildren', [])}) or 'no driver')
                           for k in kids if k.get('IOObjectClass') == 'IOUSBHostInterface']
-            lines.append(f'gadget {node.get("idVendor", 0):04x}:{node.get("idProduct", 0):04x} at {node.get("locationID", 0):#x}, speed '
+            lines.append(f'gadget {node.get("idVendor", 0):04x}:{node.get("idProduct", 0):04x} at {node.get("locationID", 0):#x}, serial '
+                         f'{gadget_serial(node) or "none"}, speed '
                          f'{node.get("USBSpeed", node.get("Device Speed", "?"))}, configuration '
                          f'{node.get("kUSBCurrentConfiguration", "none")}; drivers {drivers or "none"}; interfaces {interfaces or "none"}')
     return lines
@@ -114,6 +167,31 @@ def find_network():
         return parse_ifconfig(subprocess.run(['ifconfig', '-a'], capture_output=True, text=True, check=True).stdout)
     except (OSError, subprocess.CalledProcessError):
         return None
+
+
+def find_networks(text=None):
+    """Every Mac interface of the 02:50:49:41: family (legacy 02:50:49:41:4e:03, per-unit 02:50:49:41:<b2>:<b3|1>): (name, mac,
+    status, [inet ...]). One, with the legacy MAC: exactly what find_network returns."""
+    if text is None:
+        try:
+            text = subprocess.run(['ifconfig', '-a'], capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            return []
+    blocks, name = {}, None
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            name = line.split(':', 1)[0]
+            blocks[name] = []
+        elif name:
+            blocks[name].append(line.strip())
+    found = []
+    for name, lines in blocks.items():
+        mac = next((entry.split()[1] for entry in lines if entry.startswith('ether ') and entry.startswith(f'ether {NET_MAC_PREFIX}')), None)
+        if not mac:
+            continue
+        status = next((entry.split(':', 1)[1].strip() for entry in lines if entry.startswith('status:')), '?')
+        found.append((name, mac, status, [entry.split()[1] for entry in lines if entry.startswith('inet ')]))
+    return found
 
 
 def open_port(path):
@@ -148,6 +226,8 @@ class Stamper:
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('--port', type=int, default=0, choices=(0, 1, 2))
+    a.add_argument('--serial', help='which tablet, when two are attached at once (the gadget serial "PIANO<HEX>", or "PIANODBG" '
+                                    'for a legacy kernel); one tablet: not needed')
     a.add_argument('--device', help='a /dev/cu.* node instead of the ioreg lookup')
     a.add_argument('--capture', type=float, metavar='SECONDS', help='save for this long, no keyboard')
     a.add_argument('--send', action='append', default=[], help='a line to send once the port is open')
@@ -155,17 +235,20 @@ def main():
     a.add_argument('--log-dir', type=Path, default=REPO / 'logs/usb-console')
     args = a.parse_args()
     if args.list:
-        ports = find_ports()
+        ports = find_ports(args.serial)
         print('\n'.join(describe_gadgets()) or 'no piano gadget in the USB tree')
         print('\n'.join(f'port {p}: {d}' for p, d in sorted(ports.items())) or 'no serial ports of the gadget')
         others = sorted(str(p) for p in Path('/dev').glob('cu.usbmodem*'))
         if others:
             print('all /dev/cu.usbmodem*:', ' '.join(others))
-        net = find_network()
-        if net:
-            print(f'network: {net[0]} (MAC {HOST_MAC}), status {net[1]}, inet {" ".join(net[2]) or "none"}')
+        nets = find_networks()
+        if len(nets) == 1 and nets[0][1] == HOST_MAC:
+            print(f'network: {nets[0][0]} (MAC {HOST_MAC}), status {nets[0][2]}, inet {" ".join(nets[0][3]) or "none"}')
+        elif nets:
+            for name, mac, status, inets in nets:
+                print(f'network: {name} (MAC {mac}), status {status}, inet {" ".join(inets) or "none"}')
         else:
-            print(f'network: no interface with MAC {HOST_MAC} (piano-usb-net=1 on the tablet, and the Mac allowed the accessory?)')
+            print(f'network: no interface with MAC {NET_MAC_PREFIX}... (piano-usb-net=1 on the tablet, and the Mac allowed the accessory?)')
         return 0
     args.log_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
@@ -184,7 +267,7 @@ def main():
             termios.tcsetattr(sys.stdin, termios.TCSANOW, attrs)
         waiting = False
         while deadline is None or time.monotonic() < deadline:
-            path = args.device or find_ports().get(args.port)
+            path = args.device or find_ports(args.serial).get(args.port)
             if not path or not os.path.exists(path):
                 if not waiting:
                     print('[usb-console] waiting for the tablet ...', file=sys.stderr)

@@ -91,6 +91,9 @@ Use these headings for a driver design page.
   from UniXNU components under their own licences (check each repo's `LICENSE` before copying). The user's own
   userspace (for example `device/piano-thp`) is checked for its SPDX header before reuse.
 - **Privacy.** Keep credentials, keys, device identifiers, network details and per-unit calibration out of published pages.
+  (The debug gadget's USB serial string is the deliberate exception of the multi-unit work: the per-unit
+  `PIANO<8-hex hardware serial>` is only visible on a plugged-in cable and is the same identifier `fastboot getvar serialno`
+  already exposes; the ADT property's value itself stays out of the pages.)
 - **Qualification.** Start with read-only or output-only checks on a RAM image. Document the fallback and the changes to the
   profile required for each level.
 - **Boot-arg gates.** Driver pages document the arguments and test levels. The daily profile enables qualified paths and

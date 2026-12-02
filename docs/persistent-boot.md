@@ -1015,3 +1015,22 @@ rollback).
 
 The 2026-11-11 configuration had no `piano-reset-after` and no USB console. To get back to ABL fastboot for RAM boots, hold
 power + volume-down. Rollback: `maint-session.py rollback boot-a|esp-final|gpt` from the verified backups, or RAM-boot any image.
+
+## Multi-unit maintenance: two tablets at once (2026-12-02)
+
+`maint-session.py --serial <8-hex>` now also gives the maintenance RAM image a per-unit identity (docs/drivers/usb-device-debug.md
+§19 has the derivation table and the debug-mode half). `maint-boot` prepares, once, `out/persistent/<serial>/maint/prepared.img`
+from the pinned stock image (sha256 `54001a50…` verified first) and prefers it on later runs; without `--serial` nothing changes —
+the stock image boots as always.
+
+- The v2 header's command line gains `androidboot.serialno=<serial>` (at most 511 bytes; upstream `usb-diag` rewrites the gadget
+  serial from it, so the Mac sees `piano-<serial-1>` and `piano-<serial-2>`, never two `piano-diag`s).
+- The initramfs' baked network identity is rewritten to the unit's table: `/etc/piano-network`
+  (`PIANO_DEVICE_IP=10.80.<b2>.<(b3&fc)+2>`, `PIANO_HOST_IP=…+1`, MACs `02:00:00:<b2>:<b3&fe>`/`<b3|1>`) and usb-diag's own
+  `/24`/subnet lines to the `/30`. `prepared.json` records the stock and prepared sha256; the gate refuses a tampered image or
+  another serial's record and re-prepares from the pinned stock instead.
+- Two concurrent maintenance sessions then share no IP, no MAC and no TCP: each host binds its HTTP server (default port 8000)
+  on its own `/30` address. Per-unit env (`~/.config/piano/<serial>/env`) sets `PIANO_MAINT_HOST=<the unit's .2>`; the tablet's
+  DHCP lease is the `.1`, and `--http-port`/`--nc-port` stay as escape hatches.
+- Host test: `tooling/persist/test-prepared-maint-image.py` (the table, the header command line, the rewritten initramfs, the
+  gate, determinism, the stock pin).

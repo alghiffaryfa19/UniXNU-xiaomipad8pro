@@ -7,7 +7,7 @@ configs/k27-adt.toml's /chosen embedded-panic-log-size (0xbffe00000 + 1 MiB, the
 RAM window).
 
   make-piano-adt.py OUTPUT.adt --unique-chip-id HEX [--data] [--trust] [--addon] [--dtb-out FILE] [--psci-method smc|hvc] [--no-gop-display]
-                    [--bt-address-file FILE | --no-bt-address]
+                    [--bt-address-file FILE | --no-bt-address] [--hw-serial HEX]
 
 --data / --trust: the payload carries a Data seed / trust cache (their /chosen/memory-map slots).
 --addon: the payload carries Payloads/kernel.macho.gpuaddon (the /chosen/memory-map GpuAddon slot DarwinBoot fills): a RAM test image
@@ -20,6 +20,10 @@ The [arm-io.*] nodes of configs/k27-gop-display.toml go under /arm-io: /arm-io/g
   by default private/bluetooth-address when that file exists (never committed: .gitignore), --no-bt-address none. It goes into
   /arm-io/piano-bt as the six-byte property bt-address, which PianoBluetooth's level 4 writes to the controller
   (docs/drivers/bluetooth.md section 8.3). No driver matches that node; the value is never printed.
+--hw-serial HEX: the unit's 8-hex ABL fastboot serial (androidboot.serialno, per-unit PIANO_SERIAL), as ADT /chosen
+  piano-hw-serial (default env PIANO_HW_SERIAL; absent or empty: no property, PianoDwc3 keeps its legacy shared identity). PianoDwc3
+  derives the gadget's USB serial "PIANO<serial>", the per-unit NCM MACs and (with the host tools) the /30 IPv4 from it
+  (docs/drivers/usb-device-debug.md multi-unit section).
 Environment: UNIXNU_RESEARCH (default ~/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research).
 """
 import argparse
@@ -135,6 +139,11 @@ def main():
     p.add_argument('--serial-number', default=os.environ.get('PIANO_MACOS_SERIAL'),
                    help='the unit macOS serial for / (the identity table holds the line\'s shared make-up one; '
                         'PIANO_MACOS_SERIAL is the per-serial env override, MULTICONFIG.md section 4.1)')
+    # The unit's ABL fastboot serial (the per-unit hardware id): /chosen piano-hw-serial, read by PianoDwc3 for its per-unit
+    # USB serial and NCM MACs (docs/drivers/usb-device-debug.md multi-unit section). Empty or absent (PIANO_HW_SERIAL unset):
+    # no property, the legacy shared identity, as always in the VM.
+    p.add_argument('--hw-serial', default=os.environ.get('PIANO_HW_SERIAL'),
+                   help="the unit's 8-hex ABL fastboot serial (env PIANO_HW_SERIAL; empty: no property)")
     a = p.parse_args()
     dtb = a.dtb_out or a.output.with_suffix('.hw.dtb')
     dtb.parent.mkdir(parents=True, exist_ok=True)
@@ -155,6 +164,12 @@ def main():
         if not (len(a.serial_number) == 11 and a.serial_number.isalnum()):
             raise SystemExit(f'--serial-number {a.serial_number!r}: an IOPlatformSerialNumber is 11 alphanumeric characters')
         config['adt']['root']['string']['serial-number'] = a.serial_number
+    if a.hw_serial is not None:
+        a.hw_serial = a.hw_serial.strip().lower()
+        if a.hw_serial:
+            if len(a.hw_serial) != 8 or any(c not in '0123456789abcdef' for c in a.hw_serial):
+                raise SystemExit(f'--hw-serial {a.hw_serial!r}: the ABL fastboot serial is 8 hex characters')
+            config['adt']['chosen']['string']['piano-hw-serial'] = a.hw_serial
     if a.vmm_present is not None:
         config['adt']['defaults']['u32']['vmm-present'] = a.vmm_present
     if a.ram_window is not None:
@@ -187,6 +202,7 @@ def main():
           f'{", with the GpuAddon slot" if a.addon else ""}'
           f'{", with /arm-io/piano-bt (a private Bluetooth address)" if address else ""}'
           f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
+          f'{f", with /chosen piano-hw-serial {a.hw_serial}" if a.hw_serial else ""}'
           f'{f", with the RTC-invalid clock floor {a.clock_floor}" if a.clock_floor is not None else ""}')
 
 

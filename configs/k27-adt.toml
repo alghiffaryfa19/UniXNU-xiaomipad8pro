@@ -36,6 +36,8 @@
 "crypto-hash-method" = "sha2-384"
 # The SystemOS volume k27 mounts as the shared-cache carrier (the VM's systemos.img).
 "owner-systemos-uuid" = "8846FE78-2910-4297-AF97-D59BB6F8FC16"
+# Per-unit entries are no table rows: make-piano-adt.py --hw-serial (env PIANO_HW_SERIAL) adds /chosen piano-hw-serial, the
+# unit's 8-hex ABL fastboot serial PianoDwc3 derives its USB serial and NCM MACs from (docs/drivers/usb-device-debug.md).
 
 ["adt"."chosen"."u32"]
 "amfi-only-platform-code" = 1

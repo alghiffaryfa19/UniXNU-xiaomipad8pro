@@ -15,16 +15,85 @@ namespace pianousb {
 constexpr unsigned kPorts = 3, kPortConsole = 0, kPortPipe = 1, kPortInput = 2;
 // pid.codes test VID/PID (1209:0001, "for private testing"); piano-usb-pid=<n> overrides the PID.
 constexpr uint16_t kVendor = 0x1209, kProduct = 0x0001, kRelease = 0x0100;
-// Fixed strings only: no unit serial (docs/drivers/README.md privacy rule). Port p's functions are named by string 4 + p. Strings 7
-// and 8 exist only with the network function (the ACM-only device has exactly the strings it always had): its name and the MAC
-// address of the Mac's end of the link (iMACAddress: 12 hex digits, the first the high nibble of the first byte).
+// The constexpr strings are the legacy identity (no unit serial; docs/drivers/README.md privacy rule): a unit's own serial arrives
+// as ADT /chosen piano-hw-serial (make-piano-adt.py --hw-serial) and replaces strings 3 and 8 at runtime (setUnitHwSerial, below).
+// Port p's functions are named by string 4 + p. Strings 7 and 8 exist only with the network function (the ACM-only device has
+// exactly the strings it always had): its name and the MAC address of the Mac's end of the link (iMACAddress: 12 hex digits, the
+// first the high nibble of the first byte).
 constexpr const char *kStrings[] = {nullptr, "UniXNU", "piano macOS debug", "PIANODBG", "piano kernel console", "piano user pipe",
                                     "piano input", "piano network", "025049414E03"};
 constexpr unsigned kStringCount = sizeof kStrings / sizeof kStrings[0], kStringCountAcm = 7;
+constexpr unsigned kStrSerial = 3;
 constexpr uint8_t kStrNet = 7, kStrNetMac = 8;
-// Locally administered, fixed per build, derived from nothing on the tablet ("PIAN" as PianoNullEthernet's en0 02:50:49:41:4e:01):
+// The legacy NCM MACs (locally administered, "PIAN" as PianoNullEthernet's en0 02:50:49:41:4e:01, no unit serial in the ADT):
 // the tablet's interface (PianoUsbNet) and the Mac's end (the NCM function's iMACAddress, also GET_NET_ADDRESS).
 constexpr uint8_t kNetDeviceMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x02}, kNetHostMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x03};
+
+// The per-unit identity of one tablet (docs/drivers/usb-device-debug.md multi-unit section): everything the gadget shows two
+// plugged-in tablets differently, derived from the 8-hex ABL fastboot serial (ADT /chosen piano-hw-serial, bytes b0 b1 b2 b3).
+// Without it every field is the legacy constant above (the VM, an older ADT: byte for byte what the gadget always showed).
+struct UnitIdentity {
+  char serial[14];        // iSerialNumber: "PIANODBG" or "PIANO" + the serial uppercased ("PIANO0A0B00C3"), NUL-ended
+  uint8_t netDeviceMac[6];   // the tablet's end (PianoUsbNet): 02:50:49:41:<b2>:<b3 & 0xfe>
+  uint8_t netHostMac[6];     // the Mac's end (iMACAddress string 8 and GET_NET_ADDRESS): 02:50:49:41:<b2>:<b3 | 0x01>
+  char netMacHex[13];     // iMACAddress: the 12 uppercase hex digits of netHostMac
+};
+
+// One pure derivation, the same table in the kernel, piano-usbnet-address.sh, desk-ssh.sh and the host tests. The legacy escape:
+// a serial whose pair would come out as the legacy pair (b2 = 0x4e with (b3 & 0xfe) = 0x02) flips b2's top bit instead, so a
+// plugged-in unit never enumerates with the shared identity another unit without the property shows.
+constexpr UnitIdentity legacyIdentity()
+{
+  UnitIdentity u{};
+  u.serial[0] = 'P'; u.serial[1] = 'I'; u.serial[2] = 'A'; u.serial[3] = 'N'; u.serial[4] = 'O'; u.serial[5] = 'D'; u.serial[6] = 'B';
+  u.serial[7] = 'G';
+  for (unsigned i = 0; i < 6; ++i) { u.netDeviceMac[i] = kNetDeviceMac[i]; u.netHostMac[i] = kNetHostMac[i]; }
+  const char *hex = "025049414E03";
+  for (unsigned i = 0; i < 12; ++i) u.netMacHex[i] = hex[i];
+  return u;
+}
+
+inline void deriveUnitIdentity(const uint8_t serialBytes[4], UnitIdentity &out)
+{
+  out = legacyIdentity();
+  static const char hex[] = "0123456789ABCDEF";
+  out.serial[0] = 'P'; out.serial[1] = 'I'; out.serial[2] = 'A'; out.serial[3] = 'N'; out.serial[4] = 'O';
+  for (unsigned i = 0; i < 4; ++i) { out.serial[5 + 2 * i] = hex[serialBytes[i] >> 4]; out.serial[6 + 2 * i] = hex[serialBytes[i] & 0xf]; }
+  uint8_t b2 = serialBytes[2], b3 = serialBytes[3];
+  if (b2 == kNetDeviceMac[4] && uint8_t(b3 & 0xfe) == kNetDeviceMac[5]) b2 = uint8_t(b2 ^ 0x80);
+  out.netDeviceMac[4] = b2; out.netDeviceMac[5] = uint8_t(b3 & 0xfe);
+  out.netHostMac[4] = b2; out.netHostMac[5] = uint8_t(b3 | 0x01);
+  for (unsigned i = 0; i < 6; ++i) {
+    out.netMacHex[2 * i] = hex[out.netHostMac[i] >> 4];
+    out.netMacHex[2 * i + 1] = hex[out.netHostMac[i] & 0xf];
+  }
+}
+
+// The identity in force (constant-initialized: no dynamic init in the kernel). PianoDwc3 sets it once at start from the ADT,
+// before the gadget binds and before PianoUsbNet publishes its interface.
+inline UnitIdentity &unitIdentityMutable() { static UnitIdentity current = legacyIdentity(); return current; }
+inline const UnitIdentity &unitIdentity() { return unitIdentityMutable(); }
+
+// From the ADT property's bytes (the 8 hex characters, optional trailing NULs): false when they are not a serial, and the legacy
+// identity stays. The only writer of the identity (PianoDwc3.cpp's start).
+inline bool setUnitHwSerial(const void *data, unsigned bytes)
+{
+  const char *s = static_cast<const char *>(data);
+  while (bytes && (s[bytes - 1] == 0)) --bytes;   // the generator's string encoding: NUL-ended
+  if (bytes != 8) return false;
+  uint8_t decoded[4];
+  for (unsigned i = 0; i < 8; ++i) {
+    const char c = s[i];
+    unsigned nibble;
+    if (c >= '0' && c <= '9') nibble = unsigned(c - '0');
+    else if (c >= 'a' && c <= 'f') nibble = unsigned(c - 'a') + 10;
+    else if (c >= 'A' && c <= 'F') nibble = unsigned(c - 'A') + 10;
+    else return false;
+    decoded[i / 2] = uint8_t(i % 2 ? decoded[i / 2] | nibble : nibble << 4);
+  }
+  deriveUnitIdentity(decoded, unitIdentityMutable());
+  return true;
+}
 
 // Logical endpoints of port p: notification IN (1 + 2p), bulk IN/OUT (2 + 2p).
 constexpr uint8_t notifyEp(unsigned p) { return uint8_t(1 + 2 * p); }
@@ -109,13 +178,15 @@ inline unsigned configDescriptor(uint8_t *out, unsigned cap, uint8_t type, bool 
   return d.len;
 }
 
-// count: kStringCountAcm for the ACM-only device, kStringCount with the network function.
+// count: kStringCountAcm for the ACM-only device, kStringCount with the network function. Strings 3 (iSerialNumber) and 8
+// (iMACAddress) come from the unit identity (setUnitHwSerial); kStrings holds the legacy values they start as.
 inline unsigned stringDescriptor(uint8_t *out, unsigned cap, unsigned index, unsigned count = kStringCountAcm)
 {
   DescWriter d{out, cap, 0};
   if (index == 0) { d.b(4); d.b(3); d.w(0x0409); return d.len; }
   if (index >= count || index >= kStringCount) return 0;
-  const char *s = kStrings[index];
+  const UnitIdentity &id = unitIdentity();
+  const char *s = index == kStrSerial ? id.serial : index == kStrNetMac ? id.netMacHex : kStrings[index];
   unsigned n = 0;
   while (s[n]) ++n;
   d.b(uint8_t(2 + 2 * n)); d.b(3);

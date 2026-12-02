@@ -1040,6 +1040,101 @@ static void hostRoleRefused()
   }
 }
 
+// The per-unit identity (UsbDescriptors.h UnitIdentity, docs/drivers/usb-device-debug.md multi-unit section): the derivation
+// table for the two pads against its documented values, the legacy escape, the ADT property's parser, and an enumerated core
+// serving string 3, string 8 and GET_NET_ADDRESS from it — then the missing property's legacy fallback, byte for byte.
+static std::string utf16Of(const char *s)
+{
+  std::string r;
+  for (; *s; ++s) { r.push_back(*s); r.push_back('\0'); }
+  return r;
+}
+static void sameMacs(const UnitIdentity &u, const char *device, const char *host, const char *hostHex)
+{
+  CHECK(!std::memcmp(u.netDeviceMac, device, 6) && !std::memcmp(u.netHostMac, host, 6));
+  CHECK(!std::memcmp(u.netMacHex, hostHex, 13));   // iMACAddress: the Mac's end as 12 uppercase hex digits, NUL-ended
+}
+static void unitIdentityTests(bool quiet)
+{
+  (void)quiet;
+  const uint8_t nullEthernet[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x01};
+  UnitIdentity u;
+  const uint8_t pad1[4] = {0x0a, 0x0b, 0x00, 0xc3}, pad2[4] = {0x0c, 0x0d, 0x00, 0x93};
+  deriveUnitIdentity(pad1, u);   // pad1
+  CHECK(!std::strcmp(u.serial, "PIANO0A0B00C3"));
+  sameMacs(u, "\x02\x50\x49\x41\x00\xc2", "\x02\x50\x49\x41\x00\xc3", "0250494100C3");
+  deriveUnitIdentity(pad2, u);   // pad2
+  CHECK(!std::strcmp(u.serial, "PIANO0C0D0093"));
+  sameMacs(u, "\x02\x50\x49\x41\x00\x92", "\x02\x50\x49\x41\x00\x93", "025049410093");
+  // Zero collision with the legacy set (4e:01 PianoNullEthernet, 4e:02, 4e:03), both ends locally administered unicast.
+  const UnitIdentity p1 = [] { UnitIdentity v; const uint8_t s[4] = {0x0a, 0x0b, 0x00, 0xc3}; deriveUnitIdentity(s, v); return v; }();
+  const UnitIdentity p2 = [] { UnitIdentity v; const uint8_t s[4] = {0x0c, 0x0d, 0x00, 0x93}; deriveUnitIdentity(s, v); return v; }();
+  CHECK(std::memcmp(p1.netDeviceMac, kNetDeviceMac, 6) && std::memcmp(p1.netDeviceMac, kNetHostMac, 6) &&
+        std::memcmp(p1.netHostMac, kNetDeviceMac, 6) && std::memcmp(p1.netHostMac, kNetHostMac, 6) &&
+        std::memcmp(p1.netHostMac, nullEthernet, 6) && std::memcmp(p1.netDeviceMac, nullEthernet, 6) &&
+        std::memcmp(p1.netDeviceMac, p2.netDeviceMac, 6) && std::memcmp(p1.netHostMac, p2.netHostMac, 6) &&
+        std::memcmp(p2.netDeviceMac, kNetDeviceMac, 6) && std::memcmp(p2.netHostMac, kNetHostMac, 6) &&
+        std::memcmp(p2.netDeviceMac, nullEthernet, 6) && std::memcmp(p2.netHostMac, nullEthernet, 6));
+  CHECK((p1.netHostMac[0] & 3) == 2 && (p1.netDeviceMac[0] & 3) == 2 && (p2.netHostMac[0] & 3) == 2);
+  // The escape: a serial whose pair would come out as the legacy pair flips b2's top bit instead.
+  const uint8_t escape1[4] = {0x00, 0x00, 0x4e, 0x02}, escape2[4] = {0xde, 0xad, 0x4e, 0x03}, near4e[4] = {0x00, 0x00, 0x4e, 0x04};
+  deriveUnitIdentity(escape1, u);
+  CHECK(!std::strcmp(u.serial, "PIANO00004E02") && u.netDeviceMac[4] == 0xce && u.netHostMac[4] == 0xce);
+  CHECK(std::memcmp(u.netDeviceMac, kNetDeviceMac, 6) && std::memcmp(u.netHostMac, kNetHostMac, 6));
+  deriveUnitIdentity(escape2, u);
+  CHECK(u.netDeviceMac[4] == 0xce && u.netDeviceMac[5] == 0x02 && u.netHostMac[5] == 0x03);
+  deriveUnitIdentity(near4e, u);   // 4e without the legacy pair: no escape
+  CHECK(u.netDeviceMac[4] == 0x4e && u.netDeviceMac[5] == 0x04 && u.netHostMac[5] == 0x05);
+
+  // An enumerated core serves the identity: string 3 (bLength 28: 2 + 2 x 13, UTF-16LE), string 8, GET_NET_ADDRESS.
+  auto enumerate = [](FakeHal &h, G &g) {
+    h.hostReset();
+    h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+    h.devEvent(DEVT_CONNECT_DONE);
+    step(g);
+    controlNoData(h, g, setupBytes(0x00, 5, 7, 0, 0));
+    controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
+  };
+  const unsigned comm = 2 * 2;
+  std::string serial[2], macHex[2], address[2];
+  for (unsigned which = 0; which < 2; ++which) {
+    FakeHal h;
+    G g{};
+    g.bind(&h, 2, kProduct, 0, true);
+    h.regs[DSTS] = DSTS_DEVCTRLHLT;
+    CHECK(g.init() && g.run(10));
+    unitIdentityMutable() = legacyIdentity();
+    CHECK(setUnitHwSerial(which ? "0c0d0093" : "0a0b00c3", 9));
+    enumerate(h, g);
+    serial[which] = controlIn(h, g, setupBytes(0x80, 6, 0x0300 + kStrSerial, 0x0409, 255));
+    macHex[which] = controlIn(h, g, setupBytes(0x80, 6, 0x0300 + kStrNetMac, 0x0409, 255));
+    address[which] = controlIn(h, g, setupBytes(0xa1, ncm::GET_NET_ADDRESS, 0, comm, 6));
+    CHECK(serial[which] == std::string("\x1c\x03", 2) + utf16Of(which ? "PIANO0C0D0093" : "PIANO0A0B00C3"));
+    CHECK(macHex[which] == std::string("\x1a\x03", 2) + utf16Of(which ? "025049410093" : "0250494100C3"));
+    CHECK(address[which].size() == 6 && std::memcmp(address[which].data(), which ? "\x02\x50\x49\x41\x00\x93" : "\x02\x50\x49\x41\x00\xc3", 6) == 0);
+    // The device descriptor is untouched (its iSerialNumber stays index 3, bcdUSB..iProduct as ever).
+    std::string dev = controlIn(h, g, setupBytes(0x80, 6, 0x0100, 0, 18));
+    CHECK(fnv(dev) == 0x12889be8 && uint8_t(dev[16]) == kStrSerial);
+  }
+  CHECK(serial[0] != serial[1] && macHex[0] != macHex[1] && address[0] != address[1]);   // pairwise distinct
+
+  // The parser: the generator's NUL-ended string, uppercase input, junk and wrong lengths refused (the identity stands).
+  unitIdentityMutable() = legacyIdentity();
+  CHECK(!setUnitHwSerial("0a0b00c", 8) && !std::strcmp(unitIdentity().serial, "PIANODBG"));
+  CHECK(!setUnitHwSerial("0a0b00c30", 9) && !setUnitHwSerial("0a0b00cg", 8) && !setUnitHwSerial("0A0B00C3 ", 9));
+  CHECK(setUnitHwSerial("0A0B00C3", 8));
+  CHECK(!std::strcmp(unitIdentity().serial, "PIANO0A0B00C3") && unitIdentity().netHostMac[5] == 0xc3);
+  // Missing property: the legacy identity everywhere, byte for byte (the golden tests hold it, said again here).
+  unitIdentityMutable() = legacyIdentity();
+  CHECK(!std::strcmp(unitIdentity().serial, kStrings[kStrSerial]));
+  CHECK(!std::memcmp(unitIdentity().netDeviceMac, kNetDeviceMac, 6) && !std::memcmp(unitIdentity().netHostMac, kNetHostMac, 6));
+  CHECK(!std::strcmp(unitIdentity().netMacHex, kStrings[kStrNetMac]));
+  uint8_t buf[64];
+  CHECK(stringDescriptor(buf, sizeof buf, kStrSerial, kStringCount) == 2 + 2 * 8 &&
+        !std::memcmp(buf + 2, utf16Of("PIANODBG").data(), 16));
+  std::printf("unit identity: the two pads' table, the legacy escape, the parser, an enumerated core, the legacy fallback\n");
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
@@ -1048,6 +1143,7 @@ int main(int argc, char **argv)
   sleepCycle(true, argc < 2);
   wedgeScenarios(argc < 2);
   goldenDescriptors();
+  unitIdentityTests(argc < 2);
   scenario(2, false, argc < 2);
   scenario(3, false, argc < 2);
   scenario(2, true, argc < 2);

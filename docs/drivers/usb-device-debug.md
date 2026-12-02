@@ -1028,3 +1028,40 @@ received the open's first bytes. That is host side and harmless now: a later ope
 
 To check the resume, unplug and replug the cable once: the banner says `session 2: the log resumes ...`, and the capture goes on
 without a second replay.
+
+### 19. Per-unit identity: two tablets at once (multi-unit, 2026-12-02)
+
+Two `piano` tablets plugged into the same Mac used to enumerate identically: the same USB serial `PIANODBG`
+(`/dev/cu.usbmodemPIANODBG{1,3,5}` twice), the same NCM MACs (`02:50:49:41:4e:02`/`03`), the same fixed `169.254.80.2` —
+every host-side lookup by serial, MAC or address then resolved to whichever unit the kernel listed first. All identity is
+now derived from the unit's 8-hex ABL fastboot serial (`androidboot.serialno`):
+
+- **ADT.** `tooling/adt/make-piano-adt.py --hw-serial <hex>` (env `PIANO_HW_SERIAL`; 8 hex validated; absent or empty: no
+  property) writes `/chosen` `piano-hw-serial` (a string, "<serial-1>\0" for pad1). Nothing else in the ADT changes.
+- **Kernel.** PianoDwc3 reads it at start (`IORegistryEntry::fromPath("/chosen")` + `getProperty`, the PianoBluetooth
+  pattern, value never logged) into `UsbDescriptors.h`'s `UnitIdentity`: USB `iSerialNumber` = `"PIANO" + <serial
+  uppercased>` (string 3, `PIANO<serial-1>` for pad1), tablet NCM MAC `02:50:49:41:<b2>:<b3 & 0xfe>`, Mac end
+  `02:50:49:41:<b2>:<b3 | 0x01>` (string 8 `iMACAddress` and `GET_NET_ADDRESS` too), where `b2 b3` are the serial's third
+  and fourth bytes. A serial that would derive the legacy pair (`b2=4e`, `b3&fe=02`) flips `b2`'s top bit instead
+  (`^0x80`). Without the property (VM, older ADT) every value is the legacy constant, byte for byte as before;
+  `package/PianoDwc3/tests/usb_gadget_host.cpp` holds the goldens and the per-unit table.
+- **Addresses.** With a per-unit MAC the link gets its own `/30` of `the USB debug address pool` instead of the shared
+  `169.254.80.2/16`: network `10.80.<b2>.<b3 & 0xfc>`, Mac `.1`, tablet `.2` — distinct connected routes, so plain
+  `ssh`/`ping` work unscoped. `configs/userland.toml`'s `piano-usbnet-address` finds the interface by the
+  `02:50:49:41:` prefix (never `4e:01` PianoNullEthernet or `4e:04` the Wi-Fi station) and sets and guards the `/30`
+  itself; the legacy MAC keeps the old behavior (desk-dev.sh sets `169.254.80.2`, the helper keeps it).
+  `PIANO_USBNET_COMPAT_ALIAS=1` additionally aliases `169.254.80.2/16` on a per-unit interface (single tablet only).
+- **Mac side.** `usb-console.py --serial <hex>` (also `PIANO<hex>` or `PIANODBG`, case-insensitive) names the tablet when
+  two are attached: one attached is chosen as always, more than one without `--serial` is refused with their list (exit 2);
+  `--list` prints each gadget's serial. `desk-ssh.sh -s <hex>` (or `DESK_SSH_MAC`) pins the cable; the target address
+  derives from the cable interface's MAC (`/30`), the legacy MAC keeps `169.254.80.2` + the `-B` bind.
+
+| Value | pad1 `<serial-1>` | pad2 `<serial-2>` | legacy (no property) |
+|---|---|---|---|
+| USB serial | `PIANO<serial-1>` | `PIANO<serial-2>` | `PIANODBG` |
+| tablet / Mac NCM MAC | `02:00:5e:00:53:10` / `02:00:5e:00:53:11` | `02:00:5e:00:53:14` / `02:00:5e:00:53:15` | `02:50:49:41:4e:02` / `:4e:03` |
+| tablet / Mac IPv4 | `192.0.2.194` / `192.0.2.193` | `198.51.100.146` / `198.51.100.145` | `169.254.80.2` / self-assigned |
+
+Maintenance Linux (a `--serial` run of `tooling/persist/maint-session.py`) uses the same table: gadget serial
+`piano-<serial>` — see docs/persistent-boot.md's multi-unit section. Old kernel + new tools still work (the tools see the
+legacy MAC and keep the legacy addresses); new kernel + old tools need `DESK_SSH_MAC=<per-unit host MAC>` once.

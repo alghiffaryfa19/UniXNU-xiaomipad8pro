@@ -95,7 +95,7 @@ public:
   IOWorkLoop *getWorkLoop() const override { return fWorkLoop; }
   IOReturn getHardwareAddress(IOEthernetAddress *address) override
   {
-    for (unsigned i = 0; i < 6; ++i) address->bytes[i] = kNetDeviceMac[i];
+    for (unsigned i = 0; i < 6; ++i) address->bytes[i] = unitIdentity().netDeviceMac[i];
     return kIOReturnSuccess;
   }
   IOReturn enable(IONetworkInterface *) override
@@ -275,7 +275,7 @@ PianoUsbNet *publish(IOService *owner)
     IOLog("PianoDwc3: net: the controller: start failed\n");
     return nullptr;
   }
-  const uint8_t *m = kNetDeviceMac;
+  const uint8_t *m = unitIdentity().netDeviceMac;
   IOLog("PianoDwc3: net: interface published (MAC %02x:%02x:%02x:%02x:%02x:%02x, not built-in; configd names it), registry ID %#llx\n",
         m[0], m[1], m[2], m[3], m[4], m[5], net->getRegistryEntryID());
   return net;
