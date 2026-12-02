@@ -36,6 +36,12 @@ The Wave 2 Category B set (every reader verified in this checkout; exact spellin
   piano-policy-lid-sleep-ac=1       clamshell close sleeps on AC too (PianoPolicy.cpp:133, 0/1; the
                                     kLidSleepNow opt-in of k27 0064; replaces the installed =0)
   piano-audio-duplex-hold=1         the LPASS duplex-hold votes, mask 1 (PianoAudio.cpp:126, 0/1/3)
+  piano-bt-esco-hci=1               the HFP voice path (PianoBluetooth.cpp, 0/1): the legacy synchronous set-up sent as the
+                                    enhanced command with HCI data paths 00/00 (HciH4.h H4SyncEnhancer) and the coalesced rx
+                                    SCO packet of exactly 2 x rx-len re-framed as two rx-len packets (HciH4.h H4ScoSplitter);
+                                    the 2026-11-30 call shipped 120 B at ~133/s while bluetoothd expects 60 B at ~266/s and
+                                    the uplink take was 96 % zeros with the splitter off. The code is merged since a25d7f2c;
+                                    this is the daily switch, plus piano-bt-wbs=1's opt-in wideband detection beside it.
   piano-dpu-smmu=3                  the DPU SMMU also walks the boot loader's splash translation
                                     (PianoDpu.cpp:79, 0..3, compiled default 2; absent from the
                                     installed line, so a clean add - no =2/=3 duplicate)
@@ -103,7 +109,7 @@ CAT_B_WAVE2 = (
     'piano-video-enc=1', 'piano-video-vt-enc=1', 'piano-video-enc-hevc=1',
     'data-store-large-io=1',
     'piano-policy-powerkey-action=1', 'piano-policy-lid-sleep-ac=1',
-    'piano-audio-duplex-hold=1', 'piano-dpu-smmu=3', 'piano-wifi-cal=1',
+    'piano-audio-duplex-hold=1', 'piano-bt-esco-hci=1', 'piano-dpu-smmu=3', 'piano-wifi-cal=1',
     'piano-thermal-sleep-mask=1', 'piano-cpuidle=1', 'piano-cpuidle-pd=1', 'native-ufs-suspend=1',
     'piano-sensors-persist=1',
 )
