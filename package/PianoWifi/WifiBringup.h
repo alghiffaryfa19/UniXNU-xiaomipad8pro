@@ -138,6 +138,10 @@ struct LinkState {
   uint32_t perstLowMs = 0, linkMs = 0, debug0 = 0, debug1 = 0, linkStatus = 0;
   uint32_t atuCtrl2[2] = {0, 0};
   uint32_t endpointId = 0, endpointClass = 0, endpointSubsys = 0, endpointCap = 0, endpointMsiCap = 0;
+  // the MSI-X capability (0x11) as the walk found it: its message control word (bit 15 enable, bit 14 function mask,
+  // 10:0 the table size - 1) and the table / PBA offset-BIR dwords (31:3 offset, 2:0 BAR index) — all zero without one
+  uint16_t endpointMsixCtrl = 0;
+  uint32_t endpointMsixCap = 0, endpointMsixTable = 0, endpointMsixPba = 0;
   unsigned endpointPolls = 0;
   uint32_t barMask = 0, barValue = 0, command = 0, memBaseLimit = 0;
   uint64_t barAddress = 0;
@@ -193,6 +197,30 @@ inline uint32_t memBaseLimit(uint64_t base, uint64_t bytes)
 // A configuration dword 0 that means "the endpoint has not answered yet": all ones, or the retry status's vendor 0x0001.
 inline bool idPending(uint32_t id) { return id == 0xffffffffu || (id & 0xffffu) == 0x0001u; }
 inline bool idIsEndpoint(uint32_t id) { return id == (uint32_t(kEndpointDevice) << 16 | kEndpointVendor); }
+
+// The endpoint's first-level capability walk (the list at 0x34), as level 3 runs it: the PCIe capability (0x10) for the link
+// status, the MSI capability (0x05) for msiEnable, and the MSI-X capability (0x11) with its three words — the message control,
+// the table's offset and BAR index, the PBA's. Bounds: next pointers are followed only within [0x40, 0x100) at most 16 hops, so
+// a broken list cannot loop or run away; the MSI-X words are read only at a capability whose id says it is one. Host tests:
+// tests/msix_host.cpp walks fake config spaces.
+template <class Read>
+inline void endpointCaps(LinkState &l, Read rd)
+{
+  uint32_t ecap = rd(0x34) & 0xfcu;
+  for (unsigned guard = 0; ecap >= 0x40 && ecap < 0x100 && guard < 16; ++guard) {
+    const uint32_t w = rd(ecap);
+    const uint8_t id = w & 0xffu;
+    if (id == kCapIdPcie) l.endpointCap = ecap;
+    if (id == kCapIdMsi) l.endpointMsiCap = ecap;
+    if (id == kCapIdMsix) {
+      l.endpointMsixCap = ecap;
+      l.endpointMsixCtrl = uint16_t(w >> 16);
+      l.endpointMsixTable = rd(ecap + 4);
+      l.endpointMsixPba = rd(ecap + 8);
+    }
+    ecap = (w >> 8) & 0xfcu;
+  }
+}
 
 // ------------------------------------------------------------------------------------------------------------ the sequence
 namespace detail {
@@ -647,13 +675,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   if (!idIsEndpoint(l.endpointId)) return failed(kStepEndpoint, kErrEndpoint);
   l.endpointClass = rd(hw, kWinCfg, 0x08);
   l.endpointSubsys = rd(hw, kWinCfg, 0x2c);
-  uint32_t ecap = rd(hw, kWinCfg, 0x34) & 0xfcu;
-  for (unsigned guard = 0; ecap >= 0x40 && ecap < 0x100 && guard < 16; ++guard) {
-    const uint32_t w = rd(hw, kWinCfg, ecap);
-    if ((w & 0xffu) == 0x10) l.endpointCap = ecap;
-    if ((w & 0xffu) == 0x05) l.endpointMsiCap = ecap;
-    ecap = (w >> 8) & 0xfcu;
-  }
+  endpointCaps(l, [&](uint32_t off) { return rd(hw, kWinCfg, off); });
   if (stop(kStepEndpoint)) return kErrStopped;
 
   // The memory window (iATU region 1, CPU = PCI addresses), then BAR0: sized by the all-ones probe, placed at the first address of

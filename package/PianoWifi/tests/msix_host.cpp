@@ -5,9 +5,16 @@
 // ladder inside its slice; the poll interval is not slept while live; a queued frame's kick wakes at once); the miss run
 // that falls back and the interrupt that resets it; the strays; and the rings written without the wake keep their
 // registers at zero (piano-wifi-msix=0 is the polled path of before).
+//   The mission-mode MSI-X route (2026-12-02 REA): the endpoint capability walk (WifiBringup.h endpointCaps) finding the
+// MSI (0x05) and MSI-X (0x11) capabilities in any order and stopping on a broken list; the capability decode and the
+// table's BAR0 bounds (a wild table word never sends a write out of the mapped BAR); the entry words (address kConfig,
+// data = the vector index, unmasked); the route program's order (entries first and verified, then legacy MSI off, then
+// MSI-X on with the function mask clear) and its fail-safes (a word that does not stick leaves the enables alone); and the
+// MSI capability re-armed after a clobber (the MSI-only endpoint).
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../include msix_host.cpp
 #include "WifiMsix.h"
-#include "WifiCe.h"
+#include "WifiBringup.h"
+#include "WifiPbl.h"
 #include <cstdio>
 #include <utility>
 #include <vector>
@@ -166,6 +173,330 @@ struct LadderModel {
   }
 };
 
+// ---- the endpoint's capability walk (WifiBringup.h endpointCaps) over fake config spaces ----
+// 1 KiB of dwords; unwritten words read 0, whose next-pointer 0 ends every walk.
+struct FakeCfg {
+  uint32_t space[256] = {};
+  void set(uint32_t off, uint32_t v) { space[off / 4] = v; }
+  uint32_t operator()(uint32_t off) const { return space[off / 4]; }
+};
+constexpr uint32_t capWord(uint8_t next, uint8_t id, uint16_t ctrl) { return uint32_t(next) << 8 | id | uint32_t(ctrl) << 16; }
+
+void walkCaps()
+{
+  using pianowifi::endpointCaps;
+  {   // MSI only (the pre-2026-12-02 walk's finding)
+    FakeCfg c;
+    c.set(0x34, 0x50);
+    c.set(0x50, capWord(0, 0x05, 0x0081));   // enabled, 64-bit, one vector
+    pianowifi::LinkState l;
+    endpointCaps(l, c);
+    CHECK(l.endpointMsiCap == 0x50 && l.endpointCap == 0);
+    CHECK(l.endpointMsixCap == 0 && l.endpointMsixCtrl == 0 && l.endpointMsixTable == 0 && l.endpointMsixPba == 0);
+  }
+  {   // MSI-X only: the three words recorded
+    FakeCfg c;
+    c.set(0x34, 0x60);
+    c.set(0x60, capWord(0, 0x11, 0x8007));   // enabled, function mask clear, 8 entries
+    c.set(0x64, 0x00002000u);                // table in BAR0 at 0x2000
+    c.set(0x68, 0x00003000u);                // PBA in BAR0 at 0x3000
+    pianowifi::LinkState l;
+    endpointCaps(l, c);
+    CHECK(l.endpointMsiCap == 0 && l.endpointCap == 0);
+    CHECK(l.endpointMsixCap == 0x60 && l.endpointMsixCtrl == 0x8007);
+    CHECK(l.endpointMsixTable == 0x2000 && l.endpointMsixPba == 0x3000);
+  }
+  {   // both, plus the PCIe capability first: the list's order is the walk's order, every id recorded
+    FakeCfg c;
+    c.set(0x34, 0x40);
+    c.set(0x40, capWord(0x50, 0x10, 0));     // PCI Express
+    c.set(0x50, capWord(0x60, 0x05, 0x0000));   // MSI, not enabled
+    c.set(0x60, capWord(0, 0x11, 0x0010));   // MSI-X, not enabled, 17 entries
+    c.set(0x64, 0x00000041u);                // table bir 1 at 0x40
+    c.set(0x68, 0x00000081u);                // PBA bir 1 at 0x80
+    pianowifi::LinkState l;
+    endpointCaps(l, c);
+    CHECK(l.endpointCap == 0x40 && l.endpointMsiCap == 0x50 && l.endpointMsixCap == 0x60);
+    CHECK(l.endpointMsixCtrl == 0x0010 && l.endpointMsixTable == 0x41 && l.endpointMsixPba == 0x81);
+  }
+  {   // a list that loops must end on the guard, and a next pointer out of [0x40, 0x100) stops the walk
+    FakeCfg c;
+    c.set(0x34, 0x50);
+    c.set(0x50, capWord(0x50, 0x05, 0));   // next: itself
+    pianowifi::LinkState l;
+    endpointCaps(l, c);                    // returns: 16 hops at most
+    CHECK(l.endpointMsiCap == 0x50);
+    c.set(0x50, capWord(0xfe, 0x05, 0));   // next 0xfc: the last legal hop, whose word is unwritten (0)
+    endpointCaps(l, c);
+    CHECK(l.endpointMsiCap == 0x50);
+    c.set(0x50, capWord(0x12, 0x05, 0));   // next 0x10: below the capability area
+    endpointCaps(l, c);
+    CHECK(l.endpointMsiCap == 0x50);
+  }
+}
+
+// ---- the MSI-X capability decode and the table's bounds ----
+void msixCapDecodeAndBounds()
+{
+  using namespace pianowifi;
+  const MsixCapInfo on = msixCapInfo(0x8007, 0x00002000u, 0x00003001u);
+  CHECK(on.present && on.enabled && !on.funcMask && on.tableSize == 8);
+  CHECK(on.tableBir == 0 && on.tableOffset == 0x2000 && on.pbaBir == 1 && on.pbaOffset == 0x3000);
+  const MsixCapInfo masked = msixCapInfo(0xc7ff, 0x00000007u, 0);
+  CHECK(masked.enabled && masked.funcMask && masked.tableSize == 2048);   // the full 10:0 field
+  const MsixCapInfo off = msixCapInfo(0x0014, 0x41, 0);
+  CHECK(!off.enabled && !off.funcMask && off.tableSize == 21 && off.tableBir == 1 && off.tableOffset == 0x40);
+  CHECK(!MsixCapInfo{}.present);
+
+  const uint64_t bar0 = 0x200000;   // the WCN7850's 2 MiB BAR0 (WifiHw.h kBar0BytesExpected)
+  CHECK(msixTableInBar0(on, msixProgramCount(on.tableSize), bar0));
+  CHECK(msixTableInBar0(on, 5, bar0));
+  CHECK(msixTableInBar0(on, 1, bar0));
+  {   // the last byte of the BAR: offset 0x1fff00 + 16 entries * 16 bytes == bar0 exactly
+    MsixCapInfo edge = on;
+    edge.tableOffset = uint32_t(bar0) - kMsixTableMaxEntries * kMsixEntryBytes;
+    CHECK(msixTableInBar0(edge, kMsixTableMaxEntries, bar0));
+    edge.tableOffset += kMsixEntryBytes;   // one entry past the end
+    CHECK(!msixTableInBar0(edge, kMsixTableMaxEntries, bar0));
+  }
+  {   // rejections: another BAR, no entries, nothing found, a wild offset, a misaligned table
+    MsixCapInfo bad = on;
+    bad.tableBir = 1;
+    CHECK(!msixTableInBar0(bad, 8, bar0));
+    bad = on;
+    CHECK(!msixTableInBar0(bad, 0, bar0));
+    CHECK(!msixTableInBar0(MsixCapInfo{}, 4, bar0));
+    bad = on;
+    bad.tableOffset = 0xffffff00u;   // beyond the BAR without overflowing the sum
+    CHECK(!msixTableInBar0(bad, 16, bar0));
+    bad = on;
+    bad.tableOffset = 0x2003u;       // not 8-byte aligned
+    CHECK(!msixTableInBar0(bad, 8, bar0));
+  }
+  CHECK(msixProgramCount(1) == 1 && msixProgramCount(5) == 5 && msixProgramCount(16) == 16);
+  CHECK(msixProgramCount(17) == 16 && msixProgramCount(2048) == 16);
+}
+
+// ---- the entry words: the receiver's address, data = the entry's index, unmasked ----
+void entryWords()
+{
+  using namespace pianowifi;
+  for (uint32_t vec = 0; vec < 16; ++vec) {
+    const MsixEntryWords w = msixEntryWords(kMsixTargetAddr, vec);
+    CHECK(w.addrLo == uint32_t(kMsixTargetAddr) && w.addrLo == 0x40100000u);
+    CHECK(w.addrHi == uint32_t(kMsixTargetAddr >> 32) && w.addrHi == 0);
+    CHECK(w.data == vec && w.ctrl == 0);
+  }
+}
+
+// ---- the route program (WifiMsix.h msixProgramRoute) over a fake BAR0 and config space ----
+// Every write is journalled in order (BAR or config, offset, value); reads come from the memories, so a readback is what a
+// write left — except where a test breaks the device on purpose (a word that does not stick).
+struct FakeBus {
+  static constexpr uint32_t kBarBytes = 0x200000;
+  std::vector<uint32_t> bar = std::vector<uint32_t>(kBarBytes / 4, 0);
+  FakeCfg cfg;
+  struct Write { bool cfgSpace; uint32_t off, value; };
+  std::vector<Write> journal;
+  bool stickCfg = true;        // config-space writes take
+  uint32_t barRd(uint32_t off) const { return bar[off / 4]; }
+  void barWr(uint32_t off, uint32_t v)
+  {
+    CHECK(off < kBarBytes && (off & 3) == 0);   // the owner bounds-checks; the fake must never see an out-of-BAR offset
+    bar[off / 4] = v;
+    journal.push_back({false, off, v});
+  }
+  uint32_t cfgRd(uint32_t off) const { return cfg(off); }
+  void cfgWr(uint32_t off, uint32_t v)
+  {
+    journal.push_back({true, off, v});
+    if (stickCfg) cfg.set(off, v);
+  }
+  // The endpoint after the walk: an MSI capability (0x50) enabled for one vector at a clobbered address, an MSI-X capability
+  // (0x60) not enabled, its table in BAR0 at 0x2000, 8 entries.
+  void endpoint()
+  {
+    cfg.set(0x04, 0x0007);                 // command: memory, master, no INTx disable yet
+    cfg.set(0x50, capWord(0, 0x05, 0x0081));   // MSI enabled, 64-bit, one vector
+    cfg.set(0x54, 0xdeadbeef);             // the address as the firmware's PCIe init clobbered it
+    cfg.set(0x58, 0);
+    cfg.set(0x5c, 0x1234);                 // its data
+    cfg.set(0x60, capWord(0, 0x11, 0x0007));   // MSI-X off, no function mask, 8 entries
+    cfg.set(0x64, 0x00002000u);
+    cfg.set(0x68, 0x00003000u);
+  }
+  pianowifi::MsixCapInfo mx() const
+  {
+    return pianowifi::msixCapInfo(uint16_t(cfg(0x60) >> 16), cfg(0x64), cfg(0x68));
+  }
+  unsigned cfgWrites() const
+  {
+    unsigned n = 0;
+    for (const Write &w : journal) n += w.cfgSpace;
+    return n;
+  }
+};
+
+void routeProgram()
+{
+  using namespace pianowifi;
+  {
+    // The boot's route: 8 entries programmed and read back, legacy MSI off, MSI-X on, in that order.
+    FakeBus bus;
+    bus.endpoint();
+    const MsixCapInfo mx = bus.mx();
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                       [&](uint32_t off) { return bus.barRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(!why);
+    CHECK(bus.cfg(0x64) == 0x00002000u);   // the walk's words unchanged
+    // The first 8 * 4 journal writes are the table, in offset order, then the two control words.
+    CHECK(bus.journal.size() == 8 * 4 + 2);
+    for (uint32_t i = 0; i < 8; ++i) {
+      const uint32_t at = 0x2000 + i * kMsixEntryBytes;
+      const MsixEntryWords w = msixEntryWords(kMsixTargetAddr, i);
+      CHECK(bus.journal[i * 4 + 0].off == at + 0 && bus.journal[i * 4 + 0].value == w.addrLo);
+      CHECK(bus.journal[i * 4 + 1].off == at + 4 && bus.journal[i * 4 + 1].value == w.addrHi);
+      CHECK(bus.journal[i * 4 + 2].off == at + 8 && bus.journal[i * 4 + 2].value == w.data);
+      CHECK(bus.journal[i * 4 + 3].off == at + 12 && bus.journal[i * 4 + 3].value == w.ctrl);
+      CHECK(bus.barRd(at + 0) == w.addrLo && bus.barRd(at + 8) == w.data && bus.barRd(at + 12) == w.ctrl);
+    }
+    CHECK(bus.journal[32].cfgSpace && bus.journal[32].off == 0x50);   // legacy MSI first
+    CHECK(bus.journal[33].cfgSpace && bus.journal[33].off == 0x60);   // then MSI-X
+    CHECK((bus.cfgRd(0x50) >> 16 & kMsiCtlEnable) == 0);              // the MSI enable cleared
+    CHECK((bus.cfgRd(0x50) & 0xffffu) == 0x0005u);                    // id and next untouched
+    const uint32_t mxCtl = bus.cfgRd(0x60) >> 16;
+    CHECK((mxCtl & kMsixCtlEnable) && !(mxCtl & kMsixCtlFuncMask));   // on, nothing masked
+    CHECK(bus.cfgRd(0x60) == (0x00000011u | (0x8007u << 16)));
+  }
+  {
+    // An entry whose data does not stick: no control word written, both enables as they were.
+    FakeBus bus;
+    bus.endpoint();
+    auto brokenRd = [&](uint32_t off) { return (off & 0xf) == 8 ? 0xbaad5a5au : bus.barRd(off); };
+    const MsixCapInfo mx = bus.mx();
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                       [&](uint32_t off) { return brokenRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(why);
+    CHECK(bus.cfgWrites() == 0);                                      // neither enable touched
+    CHECK((bus.cfgRd(0x50) >> 16 & kMsiCtlEnable) != 0);              // MSI as it was
+    CHECK(!(bus.cfgRd(0x60) >> 16 & kMsixCtlEnable));                 // MSI-X still off
+  }
+  {
+    // The MSI-X control does not read back (the device ignores control-word writes, its id stays): the fail-safe why, after
+    // the entries and the MSI word.
+    FakeBus bus;
+    bus.endpoint();
+    auto blindWr = [&](uint32_t off, uint32_t v) {
+      bus.cfgWr(off, off == 0x60 ? (v & 0xffffu) | (bus.cfg(0x60) & 0xffff0000u) : v);   // the control half never takes
+    };
+    const uint32_t mxSave = bus.cfg(0x60);
+    const MsixCapInfo mx = pianowifi::msixCapInfo(uint16_t(mxSave >> 16), bus.cfgRd(0x64), bus.cfgRd(0x68));
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(mxSave >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { blindWr(off, v); },
+                                       [&](uint32_t off) { return bus.barRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(why);
+    CHECK((bus.cfgRd(0x50) >> 16 & kMsiCtlEnable) == 0);              // the MSI word went out first and took
+    CHECK(bus.cfgWrites() == 2 && bus.journal[32].off == 0x50);       // then the MSI-X word, whose control never took
+  }
+  {
+    // The capabilities gone under the route: the why comes before any BAR write.
+    FakeBus bus;
+    bus.endpoint();
+    bus.cfg.set(0x50, capWord(0, 0x0a, 0));   // the MSI capability became something else
+    const MsixCapInfo mx = bus.mx();
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                       [&](uint32_t off) { return bus.barRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(why);
+    CHECK(bus.journal.empty());
+    bus = FakeBus();
+    bus.endpoint();
+    bus.cfg.set(0x60, capWord(0, 0x12, 0x0014));   // the MSI-X capability became something else
+    const MsixCapInfo mx2 = pianowifi::msixCapInfo(0x0014, bus.cfgRd(0x64), bus.cfgRd(0x68));
+    const char *why2 = msixProgramRoute(0x50, 0x60, 0x0014, mx2, kMsixTargetAddr, FakeBus::kBarBytes,
+                                        [&](uint32_t off) { return bus.cfgRd(off); },
+                                        [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                        [&](uint32_t off) { return bus.barRd(off); },
+                                        [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(why2);
+    CHECK(bus.journal.empty());
+  }
+  {
+    // A table outside the mapped BAR0: refused before any write (the fail-safe bounds of msixTableInBar0).
+    FakeBus bus;
+    bus.endpoint();
+    bus.cfg.set(0x64, 0x00000041u);   // bir 1
+    const MsixCapInfo mx = pianowifi::msixCapInfo(uint16_t(bus.cfgRd(0x60) >> 16), 0x41, bus.cfgRd(0x68));
+    const char *why = msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                       [&](uint32_t off) { return bus.barRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(why);
+    CHECK(bus.journal.empty());
+  }
+  {
+    // No MSI capability beside the MSI-X one: the entries and the MSI-X word only.
+    FakeBus bus;
+    bus.endpoint();
+    const MsixCapInfo mx = bus.mx();
+    const char *why = msixProgramRoute(0, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), mx, kMsixTargetAddr, FakeBus::kBarBytes,
+                                       [&](uint32_t off) { return bus.cfgRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                                       [&](uint32_t off) { return bus.barRd(off); },
+                                       [&](uint32_t off, uint32_t v) { bus.barWr(off, v); });
+    CHECK(!why);
+    CHECK(bus.journal.size() == 8 * 4 + 1);
+    CHECK((bus.cfgRd(0x60) >> 16 & kMsixCtlEnable) != 0);
+  }
+}
+
+// ---- the MSI-only endpoint: the capability re-armed after the EE switch clobbered it (WifiPbl.h msiEnable) ----
+void msiReArm()
+{
+  using namespace pianowifi;
+  {   // 64-bit capability, as the walk's word says
+    FakeCfg c;
+    c.set(0x04, 0x0007);
+    c.set(0x50, capWord(0, 0x05, 0x0081));   // enabled, 64-bit, one vector
+    c.set(0x54, 0xdeadbeef);                 // the address the firmware left
+    c.set(0x58, 0);
+    c.set(0x5c, 0x1234);                     // its data
+    MsiSetup m;
+    const bool on = msiEnable(m, [&](uint32_t off) { return c(off); }, [&](uint32_t off, uint32_t v) { c.set(off, v); }, 0x50, kMsixTargetAddr, 0, 32);
+    CHECK(on);
+    CHECK(m.enabled && m.is64);
+    CHECK(c(0x54) == uint32_t(kMsixTargetAddr) && c(0x58) == 0);   // the receiver's address back
+    CHECK((c(0x5c) & 0xffffu) == 0);                               // data base 0
+    CHECK((c(0x50) >> 16 & kMsiCtlEnable) != 0 && (c(0x50) >> 16 & kMsiCtlMmeMask) == 5u << 4);   // 32 vectors on
+    CHECK(c(0x04) & kCommandIntxDisable);                          // INTx off with it
+    CHECK((c(0x04) & 0x3u) == 0x3u);                               // memory and master kept
+  }
+  {   // a 32-bit capability takes the receiver's address too; one too wide for it, or no capability, fails with a why
+    FakeCfg c;
+    c.set(0x50, capWord(0, 0x05, 0x0001));   // 32-bit, off
+    MsiSetup m;
+    CHECK(msiEnable(m, [&](uint32_t off) { return c(off); }, [&](uint32_t off, uint32_t v) { c.set(off, v); }, 0x50, kMsixTargetAddr, 0, 32));
+    CHECK(m.enabled && !m.is64 && c(0x54) == uint32_t(kMsixTargetAddr));
+    MsiSetup bad;
+    CHECK(!msiEnable(bad, [&](uint32_t off) { return c(off); }, [&](uint32_t off, uint32_t v) { c.set(off, v); }, 0x50, 0x140000000ull, 0, 32));
+    CHECK(bad.why && !bad.enabled);
+    MsiSetup none;
+    CHECK(!msiEnable(none, [&](uint32_t off) { return c(off); }, [&](uint32_t off, uint32_t v) { c.set(off, v); }, 0, kMsixTargetAddr, 0, 32));
+    CHECK(none.why && !none.enabled);
+  }
+}
+
 }  // namespace
 
 int main()
@@ -173,6 +504,11 @@ int main()
   receiverFacts();
   ringWords();
   ringProgram();
+  walkCaps();
+  msixCapDecodeAndBounds();
+  entryWords();
+  routeProgram();
+  msiReArm();
 
   {
     // piano-wifi-msix=0: off, the polled path of before

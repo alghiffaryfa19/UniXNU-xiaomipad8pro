@@ -2498,6 +2498,16 @@ sleeps on them (`package/PianoWifi/WifiMsix.h`):
   by the receiver and never reaches memory — which is why the sink page diagnostic does not apply to it. The receiver's
   group-0 status word (DBI `+0x830`) is read and cleared write-one-to-clear by the handler, and the handler wakes the
   ladder on `PianoIrq.h`'s wake word; the line is the controller's `msi0` (GIC SPI 141).
+- **The mission-mode MSI-X route** (2026-12-02: after the firmware's PCIe init at the EE switch the completions stopped
+  arriving as interrupts — 8 misses, the polled fallback, ~400 wake-ups/s; Linux's host delivers them through the
+  endpoint's MSI-X table, which level 4 never wrote). At level 6's start, before the first CE traffic, `msixMissionRoute`
+  re-reads both capabilities through the config window and logs the post-mission state (the `PianoWifiMsixRouteV1` line).
+  With an MSI-X capability whose table sits inside the mapped BAR0, its first 16 entries at most are written (the
+  receiver's address, data = the entry's index, unmasked), MSI-X is enabled with the function mask clear and legacy MSI is
+  disabled (the two enables are mutually exclusive per PCIe); without one, the MSI capability is re-armed on the
+  receiver's address, in case the firmware's PCIe init clobbered it. Every word is read back, and anything that does not
+  match puts level 4's route back (MSI-X off, MSI re-armed) — the probe, the miss machine and the polled fallback keep
+  their judge exactly as below, and `piano-wifi-msix=0` skips the whole leg (`piano-wifi-msi=0` only observes).
 - **The hardware gate, honestly.** Linux on piano delivers these messages through the GIC ITS, which XNU does not drive;
   this path uses the controller's own receiver and its msi0 line instead, the route sheng (SM8550) takes. Whether the
   SM8750's receiver is wired to its line cannot be verified from the host, so level 4 **probes**: everything is

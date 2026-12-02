@@ -64,6 +64,94 @@ constexpr uint32_t kMsixVecData(unsigned bit) { return bit; }   // this driver's
 // This driver's vectors (INTR0 bits): WifiMhi.h owns 0..2, the rings here get the next two.
 constexpr uint32_t kMsixVecBhi = 0, kMsixVecMhiCtrl = 1, kMsixVecMhiData = 2, kMsixVecCe = 3, kMsixVecDp = 4;
 
+// ---- the endpoint's MSI-X capability (PCI cap 0x11), decoded; its table as this driver programs it ----
+// The one thing Linux's ITS does for this chip that the MSI capability alone never did (the 2026-12-02 REA): the endpoint's
+// table entries name the receiver's address with data = the entry's index, MSI-X is enabled and legacy MSI off — then the
+// firmware's post-mission messages match the receiver whatever route its PCIe init picked. Pure decode and words here; the
+// config-space and BAR0 accesses live in PianoWifi.cpp (msixMissionRoute). Host tests: tests/msix_host.cpp.
+constexpr uint32_t kMsixEntryBytes = 16;      // four dwords: addr low, addr high, data, vector control
+constexpr uint32_t kMsixTableMaxEntries = 16; // this driver's five vectors need entries 0..4; 16 bounds the writes
+struct MsixCapInfo {
+  bool present = false;
+  bool enabled = false, funcMask = false;
+  uint32_t tableSize = 0;   // entries, from the control's 10:0 (which is the size - 1); 1..2048 per spec
+  uint32_t tableBir = 0, tableOffset = 0, pbaBir = 0, pbaOffset = 0;
+};
+inline MsixCapInfo msixCapInfo(uint16_t ctrl, uint32_t tableDword, uint32_t pbaDword)
+{
+  MsixCapInfo i;
+  i.present = true;
+  i.enabled = (ctrl & kMsixCtlEnable) != 0;
+  i.funcMask = (ctrl & kMsixCtlFuncMask) != 0;
+  i.tableSize = (ctrl & 0x7ffu) + 1;
+  i.tableBir = tableDword & 7u;
+  i.tableOffset = tableDword & ~7u;
+  i.pbaBir = pbaDword & 7u;
+  i.pbaOffset = pbaDword & ~7u;
+  return i;
+}
+// The table sits where this driver can write it: BAR0 (BIR 0), the offset 8-byte aligned, and every entry inside the mapped
+// BAR — `offset + entries * 16` without overflowing, so a wild table word can never send a write out of the window.
+inline bool msixTableInBar0(const MsixCapInfo &i, uint32_t entries, uint64_t barBytes)
+{
+  if (!i.present || !entries || i.tableBir || (i.tableOffset & 7u)) return false;
+  const uint64_t span = uint64_t(entries) * kMsixEntryBytes;
+  return i.tableOffset <= barBytes && span <= barBytes - i.tableOffset;
+}
+// How many entries this driver programs: the table's own size, bounded (a table smaller than the five vectors is taken as it
+// is — the probe's miss machine stays the judge of the route).
+inline uint32_t msixProgramCount(uint32_t tableSize)
+{
+  return tableSize < kMsixTableMaxEntries ? tableSize : kMsixTableMaxEntries;
+}
+// One entry's four words: the receiver's target address (kConfig, 32-bit: high 0), data = the vector index, entry unmasked.
+struct MsixEntryWords { uint32_t addrLo = 0, addrHi = 0, data = 0, ctrl = 0; };
+inline MsixEntryWords msixEntryWords(uint64_t targetAddr, uint32_t vector)
+{
+  MsixEntryWords w;
+  w.addrLo = uint32_t(targetAddr & 0xffffffffu);
+  w.addrHi = uint32_t(targetAddr >> 32);
+  w.data = vector;
+  w.ctrl = 0;
+  return w;
+}
+// The route programmed in Linux's order and read back, as one pure piece: the entries first (each entry's address low, data
+// and vector control read back; a failure here leaves both enables alone), then legacy MSI's enable off (per PCIe the two
+// are mutually exclusive), then MSI-X on with the function mask clear. The caller gives the config-space accessors (dword
+// offsets), the BAR0 accessors (byte offsets, bounds-checked by the owner), the capability offsets, the message control as
+// it reads now, the decoded capability, the target address and the mapped BAR0's size. Returns 0, or why it gave up — the
+// caller then puts the level-4 route back (MSI-X off, MSI re-armed) and lets the probe and its miss machine judge.
+template <class CfgRd, class CfgWr, class BarRd, class BarWr>
+inline const char *msixProgramRoute(uint32_t msiCap, uint32_t msixCap, uint16_t mxCtl, const MsixCapInfo &mx,
+                                    uint64_t targetAddr, uint32_t barBytes, CfgRd cfgRd, CfgWr cfgWr, BarRd barRd, BarWr barWr)
+{
+  const uint32_t entries = msixProgramCount(mx.tableSize);
+  if (!msixTableInBar0(mx, entries, barBytes)) return "the table is not inside the mapped BAR0";
+  // The two capabilities are still themselves before anything is written: a config space that moved is not one to program.
+  if (msiCap && (cfgRd(msiCap) & 0xffu) != kCapIdMsi) return "the MSI capability is gone";
+  if ((cfgRd(msixCap) & 0xffu) != kCapIdMsix) return "the MSI-X capability is gone";
+  for (uint32_t i = 0; i < entries; ++i) {
+    const MsixEntryWords w = msixEntryWords(targetAddr, i);
+    const uint32_t at = mx.tableOffset + i * kMsixEntryBytes;
+    barWr(at + 0, w.addrLo);
+    barWr(at + 4, w.addrHi);
+    barWr(at + 8, w.data);
+    barWr(at + 12, w.ctrl);
+    if (barRd(at + 0) != w.addrLo || barRd(at + 8) != w.data || barRd(at + 12) != w.ctrl)
+      return "an MSI-X table entry did not read back";
+  }
+  if (msiCap) {
+    const uint32_t head = cfgRd(msiCap);
+    cfgWr(msiCap, (head & 0xffffu) | ((head & 0xffff0000u) & ~(kMsiCtlEnable << 16)));   // legacy MSI off
+  }
+  const uint32_t mxHead = cfgRd(msixCap);
+  cfgWr(msixCap, (mxHead & 0xffffu) | (((uint32_t(mxCtl) & ~uint32_t(kMsixCtlFuncMask)) | kMsixCtlEnable) << 16));
+  const uint32_t mxBack = cfgRd(msixCap);
+  if (!(mxBack >> 16 & kMsixCtlEnable) || (mxBack >> 16 & kMsixCtlFuncMask)) return "the MSI-X control did not read back";
+  if (msiCap && (cfgRd(msiCap) >> 16 & kMsiCtlEnable)) return "the MSI enable did not clear";
+  return nullptr;
+}
+
 // ---- the words a ring gets when the MSI wake is asked for (block-relative offsets, both ring directions) ----
 constexpr uint32_t kRingMsiBaseLo = 0x48, kRingMsiBaseHi = 0x4c, kRingMsiData = 0x50;
 constexpr uint32_t kRingMsiBaseHiAddrShift = 32, kRingMsiBaseHiAddrMask = 0xffu, kRingMsiEnable = 1u << 8;
