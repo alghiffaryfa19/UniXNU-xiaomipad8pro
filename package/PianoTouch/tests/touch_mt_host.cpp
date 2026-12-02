@@ -13,6 +13,9 @@
 //   - the default-on routing (2026-12-02) with the native touch screen published too: a lone finger stays a touch of the screen,
 //     two counted fingers are the trackpad's takeover and the screen's touches are cancelled, the screen gets nothing while the
 //     gesture runs and takes a lone finger again after it; piano-touch-mt=0: no claim ever, both fingers the screen's;
+//   - gestures()'s fScreenLock discipline (the P1 fix): a strict non-recursive mock lock (a recursive acquire, a double unlock
+//     or a frame that ends holding it flags at once) over every route — the cancel and the native frame under the lock, the
+//     reports to macOS never under it, one acquire and one release on each of them;
 //   - TouchInject.h: scripts parsed (errors at the right character), interpolation, palm areas, the bounding box.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. touch_mt_host.cpp -o /tmp/touch_mt_host && /tmp/touch_mt_host
 #include "TouchMt.h"
@@ -614,6 +617,189 @@ static void testNativeHandoff()
   }
 }
 
+// The frame's fScreenLock discipline (the P1 fix of 2026-12-02, PianoTouch.cpp gestures): the lock is not recursive, so the
+// function holds it one acquire and one release on every route — the takeover's cancel and the native frame go out under it,
+// the reports to macOS (deliverMt, deliver) never under it, and no route returns (or falls off the end) holding it. The mock
+// here flags a recursive acquire, a double unlock and a frame that ends with the lock held; the delivery hooks pin which side
+// of the lock each report belongs on. The mirror is PianoTouch.cpp's gestures() verbatim modulo the stubbed delivery (the
+// rotation latch and the switch run inside the same hold but can neither lock nor return early, so they are not in it).
+struct ScreenLock {
+  unsigned depth = 0, acquires = 0, releases = 0;
+  void lock()
+  {
+    CHECK(depth == 0);   // a recursive acquire is the P1's deadlock on the very first frame
+    ++depth;
+    ++acquires;
+  }
+  void unlock()
+  {
+    CHECK(depth == 1);   // a double unlock, or an unlock of a lock never taken
+    --depth;
+    ++releases;
+  }
+  bool held() const { return depth != 0; }
+  bool balanced() const { return depth == 0 && acquires == releases; }
+};
+
+struct ScreenRig {
+  Tracker tr;
+  Gesture g;
+  MtRouter r;
+  NativeRouter nat;
+  ScreenLock lock;
+  bool haveLock = true;   // fScreenLock != nullptr (it is null only when the allocation failed, before any publish)
+  bool mtHid = true;      // fMtHid != nullptr
+  bool nativeOn = true;   // fNativeOn
+  bool screen = true;     // fScreen != nullptr
+  bool replacing = false; // fScreenReplacing
+  bool busy = false;      // fScreenInputBusy, set under the lock
+  uint32_t degrees = 0;
+  uint64_t now = 1000;
+  unsigned nativeReports = 0, mtFrames = 0, pointerReports = 0;
+  ScreenRig()
+  {
+    trackerReset(tr, TrackConfig());
+    gestureReset(g, GestureConfig());
+    MtConfig mc;
+    mc.enabled = true;   // the compiled default (piano-touch-mt=1); a test turns the device off with mtHid = false
+    mtReset(r, mc);
+    nativeReset(nat, false);
+  }
+  // one frame of panel points through the tracker, then gestures()'s routing and its lock steps
+  void frame(std::vector<InjectContact> pts)
+  {
+    MatrixPoint p[kMaxPoints] = {};
+    unsigned n = 0;
+    InjectScript sc;
+    sc.count = 1;
+    sc.s[0].ms = 0;
+    sc.s[0].n = uint8_t(pts.size());
+    for (unsigned i = 0; i < pts.size(); ++i) sc.s[0].c[i] = pts[i];
+    n = injectAt(sc, 0, 200, p);
+    trackerUpdate(tr, p, n, now);
+    if (haveLock) {   // the frame's single acquire; the busy flag and the switch under it
+      lock.lock();
+      busy = trackerLive(tr) != 0;
+    }
+    GestureContact c[kMaxTracks];
+    unsigned k = 0;
+    for (const Track &t : tr.t) {
+      if (t.state != TrackState::active) continue;
+      const PatPoint q = pat_rotate(degrees, t.x, t.y, kPanelW, kPanelH);
+      c[k++] = GestureContact{t.id, t.palm, q.x, q.y, t.frames};
+    }
+    MtOut mo;
+    const bool mt = mtHid;
+    if (mt) {
+      const PatPoint desk = pat_rotate(degrees, 0, 0, kPanelW, kPanelH);
+      mtUpdate(r, g, c, k, desk.width, desk.height, now, mo);
+      if (mo.abandon) gestureAbandon(g);
+    }
+    if (mo.claimed) {   // the trackpad's takeover: the screen's touches cancelled under the lock, macOS's frames after it
+      NativeOut no;
+      nativeCancel(nat, no);
+      if (screen) nativeReports += no.count;
+      CHECK(!haveLock || lock.held());   // the cancel's delivery belongs under the lock
+      if (haveLock) lock.unlock();
+      mtFrames += mo.frameCount;
+      CHECK(!haveLock || !lock.held());  // deliverMt belongs outside it
+      now += 8;
+      return;
+    }
+    bool nativeRouted = false;
+    if (nativeOn && (screen || replacing)) {
+      if (screen) {
+        NativeOut no;
+        nativeTrackFrame(nat, tr, degrees, no);
+        nativeReports += no.count;
+        CHECK(!haveLock || lock.held());   // the native frame under the lock
+      } else if (busy) nat.blocked = true;
+      nativeRouted = true;
+    }
+    if (haveLock) lock.unlock();   // the frame's single release, on every route that goes on or returns
+    mtFrames += mo.frameCount;
+    if (nativeRouted) {
+      CHECK(!haveLock || !lock.held());
+      now += 8;
+      return;
+    }
+    GestureOut go;
+    gestureUpdate(g, c, k, now, go);
+    pointerReports += unsigned(go.n);
+    CHECK(!haveLock || !lock.held());   // deliver belongs outside it
+    now += 8;
+  }
+};
+
+static void testGesturesLockFlow()
+{
+  const std::vector<InjectContact> one{{800, 600, kFingerNodes}}, two{{800, 600, kFingerNodes}, {1300, 600, kFingerNodes}};
+  {  // the defaults, the lock present: a lone finger the screen's — one acquire and one release a frame, both ends clean
+    ScreenRig s;
+    for (int i = 0; i < 6; ++i) s.frame(one);
+    CHECK(s.lock.acquires == 6 && s.lock.releases == 6 && s.lock.balanced());
+    CHECK(s.nat.downs == 1 && s.nativeReports >= 2 && s.mtFrames == 0 && s.pointerReports == 0);
+  }
+  {  // the takeover: the claim cancels the screen's touches under the lock, then macOS's frames outside it
+    ScreenRig s;
+    for (int i = 0; i < 6; ++i) s.frame(one);
+    const unsigned lone = s.nativeReports;
+    for (int i = 0; i < 4; ++i) s.frame(two);
+    CHECK(s.r.mode == MtMode::multi && s.nat.cancels == 1);
+    CHECK(s.nativeReports > lone);   // the cancel's reports went out (under the lock)
+    CHECK(s.mtFrames >= 2);          // the trackpad's frames went out too (outside the lock)
+    for (const NativeSlotRec &slot : s.nat.slot) CHECK(slot.state == NativeSlotState::free);
+    CHECK(s.lock.acquires == 10 && s.lock.releases == 10 && s.lock.balanced());
+  }
+  {  // the screen's idle while the gesture runs: native gets nothing, the lock still one acquire one release a frame
+    ScreenRig s;
+    for (int i = 0; i < 6; ++i) s.frame(one);
+    for (int i = 0; i < 3; ++i) s.frame(two);
+    const unsigned atClaim = s.nativeReports;
+    for (int i = 0; i < 8; ++i) s.frame(two);
+    CHECK(s.r.mode == MtMode::multi && s.nativeReports == atClaim);
+    CHECK(s.lock.acquires == 17 && s.lock.releases == 17 && s.lock.balanced());
+  }
+  {  // piano-touch-mt=0 (no mt device) with the screen on: two fingers both the screen's, the native route only
+    ScreenRig s;
+    s.mtHid = false;
+    for (int i = 0; i < 6; ++i) s.frame(two);
+    CHECK(s.nat.downs == 2 && s.nat.cancels == 0 && s.mtFrames == 0 && s.pointerReports == 0);
+    CHECK(s.lock.acquires == 6 && s.lock.releases == 6 && s.lock.balanced());
+  }
+  {  // the pointer's fallback (native off, no screen): every frame ends unlocked, the engine fed
+    ScreenRig s;
+    s.nativeOn = false;
+    s.screen = false;
+    for (int i = 0; i < 5; ++i) s.frame(one);
+    CHECK(s.pointerReports > 0 && s.nativeReports == 0 && s.lock.balanced());
+  }
+  {  // the screen being replaced while a finger is on the glass: routed native, nothing delivered, the slots paused
+    ScreenRig s;
+    s.screen = false;
+    s.replacing = true;
+    for (int i = 0; i < 4; ++i) s.frame(one);
+    CHECK(s.nat.blocked && s.nativeReports == 0 && s.pointerReports == 0);
+    CHECK(s.lock.acquires == 4 && s.lock.releases == 4 && s.lock.balanced());
+  }
+  {  // no fScreenLock (the allocation failed, nothing published): the same routes without the lock, never locked
+    ScreenRig s;
+    s.haveLock = false;
+    s.mtHid = false;
+    s.nativeOn = false;
+    s.screen = false;
+    for (int i = 0; i < 5; ++i) s.frame(one);
+    CHECK(s.pointerReports > 0 && s.lock.acquires == 0 && s.lock.releases == 0);
+    ScreenRig c;
+    c.haveLock = false;
+    c.screen = false;
+    for (int i = 0; i < 3; ++i) c.frame(one);
+    for (int i = 0; i < 3; ++i) c.frame(two);   // the takeover's cancel without a lock: nothing to deliver (no screen was
+                                                // ever published, the cancel takes no touches back), the route still runs
+    CHECK(c.r.mode == MtMode::multi && c.mtFrames >= 1 && c.lock.acquires == 0 && c.lock.releases == 0);
+  }
+}
+
 static void testInjectParse()
 {
   InjectScript s;
@@ -662,6 +848,7 @@ int main()
   testTwoTapAndOneFinger();
   testRotation90();
   testNativeHandoff();
+  testGesturesLockFlow();
   testInjectParse();
   if (failures) {
     std::printf("touch_mt_host: %d FAILED\n", failures);
