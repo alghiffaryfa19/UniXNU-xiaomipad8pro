@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Offline Pen/Stylus HID, synthetic HOGP and NT36532E, and touch handoff.
+// Offline Pen/Stylus HID, Focus Pen BLE reports 5/2, NT36532E type-29 frames,
+// and touch handoff.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. stylus_hid_host.cpp -o /tmp/stylus_hid_host && /tmp/stylus_hid_host
 #include "StylusHidModel.h"
 #include "TouchNative.h"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <limits>
@@ -12,7 +14,7 @@
 #include <IOKit/hid/IOHIDUsageTables.h>
 #else
 enum {
-  kHIDPage_Digitizer = 0x0d, kHIDPage_GenericDesktop = 0x01,
+  kHIDPage_Button = 0x09, kHIDPage_Digitizer = 0x0d, kHIDPage_GenericDesktop = 0x01,
   kHIDUsage_Dig_Pen = 0x02, kHIDUsage_Dig_Stylus = 0x20, kHIDUsage_Dig_TipSwitch = 0x42,
   kHIDUsage_Dig_BarrelSwitch = 0x44, kHIDUsage_Dig_Eraser = 0x45, kHIDUsage_Dig_Invert = 0x3c,
   kHIDUsage_Dig_InRange = 0x32, kHIDUsage_Dig_TipPressure = 0x30, kHIDUsage_Dig_XTilt = 0x3d,
@@ -28,7 +30,8 @@ static unsigned checks, failures;
 
 static bool sameAxes(const PenAxes &a, const PenAxes &b)
 {
-  return a.flags == b.flags && a.pressure == b.pressure && a.tiltX == b.tiltX && a.tiltY == b.tiltY;
+  return a.flags == b.flags && a.buttons == b.buttons && a.pressure == b.pressure && a.tiltX == b.tiltX &&
+         a.tiltY == b.tiltY;
 }
 
 static bool samePoint(PanelPoint a, PanelPoint b)
@@ -38,8 +41,10 @@ static bool samePoint(PanelPoint a, PanelPoint b)
 
 static void testDescriptor()
 {
-  // Independent HID 1.11 fixture for the input layout. Check usage IDs
-  // against Apple's SDK on macOS and fixed HID Usage Tables values elsewhere.
+  // Independent HID 1.11 fixture for the input layout: the reference contract's
+  // field set (pressure 8191, tilt +-60, Button-page second barrel). Check
+  // usage IDs against Apple's SDK on macOS and fixed HID Usage Tables values
+  // elsewhere.
   constexpr uint8_t expected[] = {
     0x05, kHIDPage_Digitizer, 0x09, kHIDUsage_Dig_Pen, 0xa1, 1, 0x85, 1,
     0x09, kHIDUsage_Dig_Stylus, 0xa1, 2,
@@ -52,9 +57,12 @@ static void testDescriptor()
     0x09, kHIDUsage_GD_Y,
     0x15, 0, 0x26, 0x57, 0x08, 0x65, 0, 0x75, 16, 0x95, 1, 0x81, 2,
     0x05, kHIDPage_Digitizer, 0x09, kHIDUsage_Dig_TipPressure,
-    0x15, 0, 0x26, 0xff, 0x0f, 0x65, 0, 0x75, 16, 0x95, 1, 0x81, 2,
+    0x15, 0, 0x26, 0xff, 0x1f, 0x65, 0, 0x75, 16, 0x95, 1, 0x81, 2,
     0x09, kHIDUsage_Dig_XTilt, 0x09, kHIDUsage_Dig_YTilt,
-    0x15, 0xa6, 0x25, 90, 0x65, 0x14, 0x75, 8, 0x95, 2, 0x81, 2,
+    0x15, 0xc4, 0x25, 60, 0x65, 0x14, 0x75, 8, 0x95, 2, 0x81, 2,
+    0x05, kHIDPage_Button, 0x09, 2,
+    0x15, 0, 0x25, 2, 0x65, 0, 0x75, 1, 0x95, 2, 0x81, 2,
+    0x15, 0, 0x25, 1, 0x65, 0, 0x75, 1, 0x95, 6, 0x81, 3,
     0xc0, 0xc0,
   };
   const auto d = makePenDescriptor();
@@ -79,7 +87,8 @@ static void testDescriptor()
   bytes.insert(size + 2, 0);
   CHECK(validatePenDescriptor(bytes.data(), bytes.size()));
   // Corrupt page, collection types, ID, usage, count, flags, logical bounds or unit.
-  constexpr size_t offsets[] = {1, 5, 7, 9, 11, 15, 31, 33, 43, 45, 49, 64, 79, 97, 99, 101};
+  constexpr size_t offsets[] = {1, 5, 7, 9, 11, 13, 31, 33, 54, 85, 100, 102, 114, 136, 140};
+  static_assert(sizeof expected == 141);
   for (size_t i : offsets) {
     auto malformed = d;
     malformed.bytes[i] ^= 0x04;
@@ -100,12 +109,12 @@ static void testDescriptor()
   }
 }
 
-using HidBytes = std::array<uint8_t, 10>;
+using HidBytes = std::array<uint8_t, kPenReportBytes>;
 
 static void testPenReports()
 {
-  const PenSample sample{{3199, 2135}, {0x1f, 4095, -90, 90}};
-  constexpr HidBytes expected{1, 0x1f, 0x7f, 0x0c, 0x57, 0x08, 0xff, 0x0f, 0xa6, 0x5a};
+  const PenSample sample{{3199, 2135}, {0x1f, 1, 8191, -60, 60}};
+  constexpr HidBytes expected{1, 0x1f, 0x7f, 0x0c, 0x57, 0x08, 0xff, 0x1f, 0xc4, 0x3c, 1};
   HidBytes packed{};
   CHECK(packPenReport(sample, 0, packed.data(), packed.size()));
   CHECK(packed == expected);
@@ -115,7 +124,7 @@ static void testPenReports()
   CHECK(!packPenReport(sample, 0, nullptr, sizeof packed));
   CHECK(!decodePenReport(nullptr, sizeof packed, decoded));
   constexpr uint8_t guard = 0xee;
-  std::array<uint8_t, 12> buffer;
+  std::array<uint8_t, 13> buffer;
   buffer.fill(guard);
   for (size_t len = 0; len < expected.size(); ++len) {
     CHECK(!packPenReport(sample, 0, buffer.data() + 1, len));
@@ -128,27 +137,29 @@ static void testPenReports()
   CHECK(!decodePenReport(buffer.data() + 1, buffer.size() - 1, decoded));
   // Reject bad ID, nonzero padding, out-of-range bounds and inconsistent switches.
   const HidBytes invalid[] = {
-    {0, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0},
-    {1, 0x30, 0, 0, 0, 0, 0, 0, 0, 0},
-    {1, 0x10, 0x80, 0x0c, 0, 0, 0, 0, 0, 0},
-    {1, 0x10, 0, 0, 0x58, 0x08, 0, 0, 0, 0},
-    {1, 0x11, 0, 0, 0, 0, 0, 0x10, 0, 0},
-    {1, 0x10, 0, 0, 0, 0, 1, 0, 0, 0},
-    {1, 0x10, 0, 0, 0, 0, 0, 0, 0xa5, 0},
-    {1, 0x10, 0, 0, 0, 0, 0, 0, 0, 91},
-    {1, 0x01, 0, 0, 0, 0, 0, 0, 0, 0},
-    {1, 0x00, 0, 0, 0, 0, 0, 0, 1, 0},
+    {0, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0x10, 0x80, 0x0c, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0x10, 0, 0, 0x58, 0x08, 0, 0, 0, 0, 0},
+    {1, 0x11, 0, 0, 0, 0, 0, 0x20, 0, 0, 0},
+    {1, 0x10, 0, 0, 0, 0, 1, 0, 0, 0, 0},
+    {1, 0x10, 0, 0, 0, 0, 0, 0, 0x3d, 0, 0},
+    {1, 0x10, 0, 0, 0, 0, 0, 0, 0, 0xc3, 0},
+    {1, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 2},
+    {1, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 0x00, 0, 0, 0, 0, 0, 0, 1, 0, 0},
   };
   for (const auto &bad : invalid) {
     CHECK(!decodePenReport(bad.data(), bad.size(), decoded));
     CHECK(samePoint(decoded.point, sample.point) && sameAxes(decoded.axes, sample.axes));
   }
   for (unsigned flags = 0; flags <= 255; ++flags) {
-    const PenSample raw{{0, 0}, {uint8_t(flags), 123, -1, 45}};
+    const PenSample raw{{0, 0}, {uint8_t(flags), 0, 123, -1, 45}};
     CHECK(packPenReport(raw, 0, packed.data(), packed.size()));
     CHECK(decodePenReport(packed.data(), packed.size(), decoded));
     const unsigned activeFlags = flags & 16 ? flags & 31 : 0;
     CHECK(decoded.axes.flags == activeFlags);
+    CHECK(decoded.axes.buttons == 0);
     CHECK(decoded.axes.pressure == (activeFlags & 5 ? 123 : 0));
     CHECK(decoded.axes.tiltX == (activeFlags ? -1 : 0) && decoded.axes.tiltY == (activeFlags ? 45 : 0));
   }
@@ -164,136 +175,150 @@ static void testRotation()
     {{3199, 2135}, {0, 2135}, {0, 0}, {3199, 0}, {2399, 1635}},
     {{0, 2135}, {0, 0}, {3199, 0}, {3199, 2135}, {749, 1601}},
   };
-  constexpr int32_t tilt[][2]{{-33, 90}, {-90, -33}, {33, -90}, {90, 33}};
+  constexpr int32_t tilt[][2]{{-33, 60}, {-60, -33}, {33, -60}, {60, 33}};
   for (unsigned r = 0; r < 4; ++r) {
     for (unsigned i = 0; i < 5; ++i) {
       HidBytes packet{};
-      CHECK(packPenReport({inputs[i], {0x11, high, -33, high}}, r * 90, packet.data(), packet.size()));
+      CHECK(packPenReport({inputs[i], {0x11, 0, high, -33, high}}, r * 90, packet.data(), packet.size()));
       PenSample out;
       CHECK(decodePenReport(packet.data(), packet.size(), out));
       CHECK(samePoint(out.point, expected[r][i]));
-      CHECK(sameAxes(out.axes, {0x11, 4095, tilt[r][0], tilt[r][1]}));
+      CHECK(sameAxes(out.axes, {0x11, 0, 8191, tilt[r][0], tilt[r][1]}));
     }
   }
-  const auto fallback = mapPen({inputs[4], {0x11, low, low, high}}, 45);
+  const auto fallback = mapPen({inputs[4], {0x11, 0, low, low, high}}, 45);
   CHECK(samePoint(fallback.point, inputs[4]));
-  CHECK(sameAxes(fallback.axes, {0x11, 0, -90, 90}));
+  CHECK(sameAxes(fallback.axes, {0x11, 0, 0, -60, 60}));
 }
 
-using BleBytes = std::array<uint8_t, 8>;
-constexpr HogpReport report{0x3412, 2, 1};
-constexpr BleBytes down{0x1b, 0x12, 0x34, 0x13, 0x34, 0x02, 0xe2, 0x5a};
-constexpr BleBytes hover{0x1b, 0x12, 0x34, 0x12, 0, 0, 0xe2, 0x5a};
-constexpr BleBytes exitRange{0x1b, 0x12, 0x34, 0, 0, 0, 0, 0};
-
-static void testHogp()
-{
-  PenAxes axes;
-  CHECK(decodeHogpNotification(report, down.data(), down.size(), axes));
-  CHECK(sameAxes(axes, {0x13, 564, -30, 90}));
-  const PenAxes accepted = axes;
-  for (size_t len = 0; len < down.size(); ++len) {
-    const std::vector<uint8_t> truncated(down.data(), down.data() + len);
-    CHECK(!decodeHogpNotification(report, truncated.data(), truncated.size(), axes));
-  }
-  CHECK(!decodeHogpNotification(report, nullptr, down.size(), axes));
-  const uint8_t extraId[] = {0x1b, 0x12, 0x34, 2, 0x13, 0x34, 0x02, 0xe2, 0x5a};
-  CHECK(!decodeHogpNotification(report, extraId, sizeof extraId, axes));
-  for (const HogpReport wrong : {HogpReport{0x1234, 2, 1}, {0, 2, 1}, {0x3412, 1, 1}, {0x3412, 2, 2}})
-    CHECK(!decodeHogpNotification(wrong, down.data(), down.size(), axes));
-  const BleBytes invalid[] = {
-    {0x1d, 0x12, 0x34, 0x11, 0, 0, 0, 0},
-    {0x1b, 0x34, 0x12, 0x11, 0, 0, 0, 0},
-    {0x1b, 0x12, 0x34, 0x31, 0, 0, 0, 0},
-    {0x1b, 0x12, 0x34, 0x11, 0, 16, 0, 0},
-    {0x1b, 0x12, 0x34, 0x10, 1, 0, 0, 0},
-    {0x1b, 0x12, 0x34, 0x10, 0, 0, 91, 0},
-    {0x1b, 0x12, 0x34, 0x10, 0, 0, 0, 0xa5},
-    {0x1b, 0x12, 0x34, 0x01, 0, 0, 0, 0},
-    {0x1b, 0x12, 0x34, 0, 0, 0, 1, 0},
-  };
-  for (const auto &bad : invalid) CHECK(!decodeHogpNotification(report, bad.data(), bad.size(), axes));
-  CHECK(sameAxes(axes, accepted));
-  CHECK(decodeHogpNotification(report, hover.data(), hover.size(), axes) && sameAxes(axes, {0x12, 0, -30, 90}));
-  const BleBytes eraser{0x1b, 0x12, 0x34, 0x1c, 0xff, 0x0f, 0xa6, 0x5a};
-  CHECK(decodeHogpNotification(report, eraser.data(), eraser.size(), axes) && sameAxes(axes, {0x1c, 4095, -90, 90}));
-  CHECK(decodeHogpNotification(report, exitRange.data(), exitRange.size(), axes) && sameAxes(axes, {}));
-}
-
-constexpr unsigned payloadBytes = 5160, prefixBytes = 257, matrixEnd = 64 + 60 * 40 * 2;
+constexpr uint16_t kHandle = 0x3412;
+constexpr HogpReport pressureReport{kHandle, kPressureReportId, kInputReport},
+    buttonsReport{kHandle, kButtonsReportId, kInputReport};
+constexpr size_t kPressureBytes = kAttHeaderBytes + kPressureReportBytes;
+constexpr size_t kButtonsBytes = kAttHeaderBytes + kButtonsReportBytes;
 
 static void writeLe(uint8_t *bytes, uint32_t value, unsigned count)
 {
   for (unsigned i = 0; i < count; ++i) bytes[i] = uint8_t(value >> (8 * i));
 }
 
-static void checksum(uint8_t *p, unsigned end)
+static std::vector<uint8_t> pressurePacket(int32_t force, uint8_t fill = 0)
 {
-  uint16_t sum = 0;
-  for (unsigned i = 20; i < end; i += 2) sum = uint16_t(sum + p[i] + (p[i + 1] << 8));
-  const unsigned words = (end - 20) / 4;
-  writeLe(p + 4, uint16_t(0 - sum), 2);
-  writeLe(p + 8, words, 4);
-  writeLe(p + 12, uint16_t(sum - 1), 2);
-  writeLe(p + 16, ~words, 4);
-}
-
-using MatrixBytes = std::array<uint8_t, prefixBytes + payloadBytes>;
-
-static MatrixBytes matrixFrame()
-{
-  MatrixBytes bytes{};
-  auto *p = bytes.data() + prefixBytes;
-  p[0] = 0xa5;
-  p[48] = 60;
-  p[49] = 40;
-  for (unsigned i = 64; i < matrixEnd; ++i) p[i] = uint8_t(i);
-  checksum(p, matrixEnd);  // legal trailing payload after the checksum region
+  std::vector<uint8_t> bytes(kPressureBytes, fill);
+  bytes[0] = kAttNotification;
+  writeLe(bytes.data() + 1, kHandle, 2);
+  bytes[3] = kPressureReportId;
+  writeLe(bytes.data() + 4, uint32_t(force), 2);
   return bytes;
 }
 
-static void testMatrix()
+static std::vector<uint8_t> buttonsPacket(uint8_t usage)
 {
-  const MatrixBytes good = matrixFrame();
-  CHECK(validateMatrixFrame(good.data(), good.size(), payloadBytes));
-  CHECK(!validateMatrixFrame(good.data(), good.size(), 0));
-  CHECK(!validateMatrixFrame(good.data(), good.size(), std::numeric_limits<uint32_t>::max()));
-  CHECK(!validateMatrixFrame(nullptr, good.size(), payloadBytes));
-  for (size_t len = 0; len < good.size(); ++len) {
-    const std::vector<uint8_t> truncated(good.data(), good.data() + len);
-    CHECK(!validateMatrixFrame(truncated.data(), truncated.size(), payloadBytes));
-    if (len >= prefixBytes && len < prefixBytes + matrixEnd)
-      CHECK(!validateMatrixFrame(truncated.data(), truncated.size(), uint32_t(len - prefixBytes)));
+  return {kAttNotification, uint8_t(kHandle), uint8_t(kHandle >> 8), kButtonsReportId, usage};
+}
+
+static void testBle()
+{
+  // The Focus Pen Report Map: report 5 is the pressure (LE16, 0..8191; the
+  // other 12 bytes are reserved), report 2 the barrel usage byte.
+  int32_t pressure = -1;
+  uint8_t barrels = 0xff;
+  const auto down = pressurePacket(564, 0xa5);
+  CHECK(decodePressureNotification(pressureReport, down.data(), down.size(), pressure));
+  CHECK(pressure == 564);
+  CHECK(decodePressureNotification(pressureReport, pressurePacket(0).data(), kPressureBytes, pressure) && pressure == 0);
+  CHECK(decodePressureNotification(pressureReport, pressurePacket(kPressureMax).data(), kPressureBytes, pressure) &&
+        pressure == kPressureMax);
+  CHECK(!decodePressureNotification(pressureReport, pressurePacket(kPressureMax + 1).data(), kPressureBytes, pressure));
+  CHECK(decodePressureNotification(pressureReport, pressurePacket(10, 0xee).data(), kPressureBytes, pressure) &&
+        pressure == 10);   // the reserved bytes carry anything
+  CHECK(!decodePressureNotification(pressureReport, nullptr, kPressureBytes, pressure));
+  for (size_t len = 0; len < down.size(); ++len) {
+    const std::vector<uint8_t> truncated(down.data(), down.data() + len);
+    CHECK(!decodePressureNotification(pressureReport, truncated.data(), truncated.size(), pressure));
   }
-  std::vector<uint8_t> oversized(good.begin(), good.end());
-  oversized.push_back(0);
-  CHECK(!validateMatrixFrame(oversized.data(), oversized.size(), payloadBytes));
-  for (const unsigned offset : {0u, prefixBytes, prefixBytes + 4, prefixBytes + 8,
-                               prefixBytes + 12, prefixBytes + 16, prefixBytes + matrixEnd - 1}) {
-    auto bad = good;
-    bad[offset] ^= 0x80;
-    CHECK(!validateMatrixFrame(bad.data(), bad.size(), payloadBytes));
+  std::vector<uint8_t> extra(down);
+  extra.push_back(0);
+  CHECK(!decodePressureNotification(pressureReport, extra.data(), extra.size(), pressure));
+  CHECK(pressure == 10);
+  const HogpReport wrongReports[] = {{0x1234, kPressureReportId, kInputReport}, {0, kPressureReportId, kInputReport},
+                                     {kHandle, kInputReport, kInputReport}, {kHandle, kPressureReportId, 2}};
+  for (const HogpReport &wrong : wrongReports)
+    CHECK(!decodePressureNotification(wrong, down.data(), down.size(), pressure));
+  const auto lower = buttonsPacket(kBarrelLowerUsage), upper = buttonsPacket(kBarrelUpperUsage),
+             none = buttonsPacket(0);
+  CHECK(decodeButtonsNotification(buttonsReport, lower.data(), kButtonsBytes, barrels) && barrels == kBarrelLower);
+  CHECK(decodeButtonsNotification(buttonsReport, upper.data(), kButtonsBytes, barrels) && barrels == kBarrelUpper);
+  CHECK(decodeButtonsNotification(buttonsReport, none.data(), kButtonsBytes, barrels) && barrels == 0);
+  CHECK(!decodeButtonsNotification(buttonsReport, buttonsPacket(0x6e).data(), kButtonsBytes, barrels));   // P81c squeeze
+  for (unsigned usage = 1; usage <= 255; ++usage) {
+    if (usage == kBarrelLowerUsage || usage == kBarrelUpperUsage) continue;
+    const auto packet = buttonsPacket(uint8_t(usage));
+    CHECK(!decodeButtonsNotification(buttonsReport, packet.data(), packet.size(), barrels));
   }
-  for (const uint8_t prefix : {0x77, 0xfd, 0xfe}) {
-    auto bad = good;
-    std::fill_n(bad.begin() + 1, 6, prefix);
-    CHECK(!validateMatrixFrame(bad.data(), bad.size(), payloadBytes));
+  CHECK(barrels == 0);
+  for (size_t len = 0; len < kButtonsBytes; ++len) {
+    CHECK(!decodeButtonsNotification(buttonsReport, lower.data(), len, barrels));
+    CHECK(!decodePressureNotification(pressureReport, lower.data(), len, pressure));
   }
-  for (const auto geometry : {std::array<uint8_t, 2>{0, 0}, {40, 60}, {59, 40}, {255, 255}}) {
-    auto bad = good;
-    auto *p = bad.data() + prefixBytes;
-    p[48] = geometry[0];
-    p[49] = geometry[1];
-    checksum(p, matrixEnd);
-    CHECK(!validateMatrixFrame(bad.data(), bad.size(), payloadBytes));
-  }
-  auto bad = good;
-  auto *p = bad.data() + prefixBytes;
-  checksum(p, matrixEnd - 4);
-  CHECK(!validateMatrixFrame(bad.data(), bad.size(), payloadBytes));
-  writeLe(p + 8, 0xffffffff, 4);
-  writeLe(p + 16, 0, 4);
-  CHECK(!validateMatrixFrame(bad.data(), bad.size(), payloadBytes));
+  for (const HogpReport &wrong : wrongReports)
+    CHECK(!decodeButtonsNotification(wrong, lower.data(), lower.size(), barrels));
+  CHECK(!decodeButtonsNotification(buttonsReport, nullptr, kButtonsBytes, barrels));
+  CHECK(!decodeButtonsNotification(buttonsReport, down.data(), down.size(), barrels));   // report 5 is not report 2
+}
+
+// --- NT36532E type-29 packets --------------------------------------------------------------
+
+constexpr size_t payloadBytes = kStylusPacketMin;
+using PacketBytes = std::array<uint8_t, payloadBytes>;
+using FrameBytes = std::array<uint8_t, kTransportBytes + payloadBytes>;
+
+// The additive checksum's fields for a covered region ending at limit.
+static void putChecksum(uint8_t *p, size_t header, size_t limit)
+{
+  uint32_t sum = 0;
+  for (size_t i = 20; i < limit; i += 2) sum += le16(p + i);
+  const uint16_t expected = uint16_t(0u - sum);
+  const uint32_t words = uint32_t((limit - 20) / 4);
+  writeLe(p + header + 4, expected, 2);
+  writeLe(p + header + 8, words, 4);
+  writeLe(p + header + 12, uint16_t(~expected), 2);
+  writeLe(p + header + 16, ~words, 4);
+}
+
+static PacketBytes stylusPacket(uint8_t quarter = 1, uint16_t frameNo = 7, uint16_t rawPressure = 1234,
+                                uint8_t distance = 0, uint8_t rate = 2, uint8_t scan = 4, uint8_t freq = 0)
+{
+  PacketBytes p{};
+  p[0] = 0xa5;
+  p[24] = scan;
+  p[48] = 60;
+  p[49] = 40;
+  p[56] = kStylusFrameType;
+  p[61] = rate;
+  writeLe(p.data() + 66, frameNo, 2);
+  writeLe(p.data() + 68, rawPressure, 2);
+  p[71] = 12;
+  p[72] = 40;
+  p[73] = 60;
+  p[74] = 8;
+  p[75] = quarter;
+  writeLe(p.data() + 76, kStylusQuarterBytes, 2);
+  p[80] = distance;
+  p[81] = freq;
+  for (size_t i = 100; i < kStylusTrailerOffset; ++i) p[i] = uint8_t(i ^ 0x35);   // the four arrays
+  putChecksum(p.data(), kStylusTrailerOffset, kStylusTrailerOffset);   // the pen trailer covers the arrays
+  for (size_t i = kStylusTrailerOffset + 20; i < payloadBytes; ++i) p[i] = uint8_t(i);   // the hand quarter
+  putChecksum(p.data(), 0, payloadBytes);   // the outer checksum covers everything
+  return p;
+}
+
+static FrameBytes stylusFrame()
+{
+  FrameBytes f{};
+  const PacketBytes packet = stylusPacket();
+  std::copy(packet.begin(), packet.end(), f.begin() + ptrdiff_t(kTransportBytes));
+  return f;
 }
 
 static void expectPen(const PenUpdate &update, PanelPoint point, const PenAxes &axes, bool cancel = false)
@@ -304,14 +329,11 @@ static void expectPen(const PenUpdate &update, PanelPoint point, const PenAxes &
   CHECK(samePoint(out.point, point) && sameAxes(out.axes, axes));
 }
 
-static void expectQuiet(const PenUpdate &update)
-{
-  CHECK(!update.hasReport && !update.cancelTouches);
-}
+static void expectQuiet(const PenUpdate &update) { CHECK(!update.hasReport && !update.cancelTouches); }
 
 static void testHandoff()
 {
-  const auto matrix = matrixFrame();
+  const auto frame = stylusFrame();
   const NativeContact fingers[]{{9, false, 20, 30, 20, 30}, {43, false, 35, 60, 35, 60}};
   PenFusion model(40);
   NativeRouter touch;
@@ -322,9 +344,10 @@ static void testHandoff()
     return out;
   };
   CHECK(touchFrame(2).count == 1 && touch.downs == 2);
-  expectQuiet(model.panelFrame(10, matrix.data(), matrix.size(), payloadBytes, {14, 95}));
-  const auto entry = model.notification(11, report, down.data(), down.size());
-  expectPen(entry, {14, 95}, {0x13, 564, -30, 90}, true);
+  // Proximity is the SPI half of the contract: the first valid type-29 frame
+  // starts the range (hover: tip up, pressure 0) and cancels the touches.
+  const auto entry = model.panelFrame(10, frame.data(), frame.size(), payloadBytes, {14, 95});
+  expectPen(entry, {14, 95}, {kInRange, 0, 0, 0, 0}, true);
   NativeOut cancelled{};
   if (entry.cancelTouches) nativeCancel(touch, cancelled);
   CHECK(touch.cancels == 1 && nativeIdle(touch) && cancelled.count == 2);
@@ -333,69 +356,176 @@ static void testHandoff()
     CHECK(cancelled.report[1][offset] == kSlotValid);
   }
   CHECK(touchFrame(2).count == 0);
-  expectPen(model.panelFrame(12, matrix.data(), matrix.size(), payloadBytes, {15, 96}), {15, 96}, {0x13, 564, -30, 90});
-  expectPen(model.notification(13, report, hover.data(), hover.size()), {15, 96}, {0x12, 0, -30, 90});
-  CHECK(touchFrame(0).count == 0 && touchFrame(2).count == 0);
-  expectPen(model.notification(14, report, exitRange.data(), exitRange.size()), {15, 96}, {});
-  expectQuiet(model.notification(15, report, exitRange.data(), exitRange.size()));
+  // Report 5 joins the queue; the next matrix frame consumes it (tip down).
+  const auto force = pressurePacket(564);
+  expectQuiet(model.pressure(11, pressureReport, force.data(), force.size()));
+  expectPen(model.panelFrame(12, frame.data(), frame.size(), payloadBytes, {15, 96}), {15, 96},
+            {kTip | kInRange, 0, 564, 0, 0});
+  // Report 2 publishes immediately with the still-fresh pressure. The lower
+  // usage is the first barrel (the digitizer BarrelSwitch), the upper one rides
+  // the Button-page bit.
+  const auto barrelDown = buttonsPacket(kBarrelLowerUsage), barrelUp = buttonsPacket(kBarrelUpperUsage);
+  expectPen(model.buttons(13, buttonsReport, barrelDown.data(), barrelDown.size()), {15, 96},
+            {kTip | kBarrel | kInRange, 0, 564, 0, 0});
+  expectPen(model.buttons(14, buttonsReport, barrelUp.data(), barrelUp.size()), {15, 96},
+            {kTip | kInRange, 1, 564, 0, 0});
+  // Touches stay blocked while the pen is in range; the range ends when the
+  // coordinates go stale, and the release zeroes tip, barrels and pressure.
+  CHECK(touchFrame(2).count == 0 && touchFrame(0).count == 0 && touchFrame(2).count == 0);
+  expectPen(model.poll(55), {15, 96}, {});
   CHECK(touchFrame(2).count == 0 && touchFrame(1).count == 0);
   CHECK(touchFrame(0).count == 0 && touchFrame(1).count == 1 && touch.downs == 3);
   CHECK(touchFrame(0).count == 1 && touch.ups == 1 && nativeIdle(touch));
-  // A second hover cannot reuse the old coordinate and emits a range entry
-  // when the new panel sample arrives, even though no touches are active.
-  expectQuiet(model.notification(16, report, hover.data(), hover.size()));
-  expectPen(model.panelFrame(17, matrix.data(), matrix.size(), payloadBytes, {16, 97}), {16, 97}, {0x12, 0, -30, 90}, true);
+  // A second session re-cancels whatever touched in between.
+  expectPen(model.panelFrame(56, frame.data(), frame.size(), payloadBytes, {16, 97}), {16, 97},
+            {kInRange, 0, 0, 0, 0}, true);
+  // Barrels arriving out of range ride the next matrix frame instead.
+  PenFusion other(40);
+  const auto held = buttonsPacket(kBarrelLowerUsage);
+  expectQuiet(other.buttons(1, buttonsReport, held.data(), held.size()));
+  expectPen(other.panelFrame(2, frame.data(), frame.size(), payloadBytes, {5, 5}), {5, 5},
+            {kBarrel | kInRange, 0, 0, 0, 0}, true);
+  // The pressure queue is bounded: the oldest report is dropped, one consumed per frame.
+  PenFusion queue(100);
+  for (int32_t v = 1; v <= 11; ++v) {
+    const auto packet = pressurePacket(v);
+    expectQuiet(queue.pressure(uint64_t(v), pressureReport, packet.data(), packet.size()));
+  }
+  expectPen(queue.panelFrame(12, frame.data(), frame.size(), payloadBytes, {1, 1}), {1, 1},
+            {kTip | kInRange, 0, 2, 0, 0}, true);
+  expectPen(queue.panelFrame(13, frame.data(), frame.size(), payloadBytes, {1, 1}), {1, 1},
+            {kTip | kInRange, 0, 3, 0, 0});
+  const auto tooBig = pressurePacket(kPressureMax + 1);
+  expectQuiet(queue.pressure(14, pressureReport, tooBig.data(), tooBig.size()));
+  expectPen(queue.panelFrame(15, frame.data(), frame.size(), payloadBytes, {1, 1}), {1, 1},
+            {kTip | kInRange, 0, 4, 0, 0});
 }
 
 static void testExpiry()
 {
-  const auto matrix = matrixFrame();
-  const auto panel = [&](PenFusion &model, uint64_t now) {
-    return model.panelFrame(now, matrix.data(), matrix.size(), payloadBytes, {0, 0});
+  const auto frame = stylusFrame();
+  const auto panel = [&](PenFusion &m, uint64_t now) {
+    return m.panelFrame(now, frame.data(), frame.size(), payloadBytes, {0, 0});
   };
-  const auto ble = [&](PenFusion &model, uint64_t now) {
-    return model.notification(now, report, down.data(), down.size());
+  const auto force = [&](PenFusion &m, uint64_t now, int32_t v) {
+    const auto packet = pressurePacket(v);
+    return m.pressure(now, pressureReport, packet.data(), packet.size());
   };
   constexpr PanelPoint rotated{3199, 0};
-  constexpr PenAxes axes{0x13, 564, -90, -30};
-  // The BLE sample arrives first and starts the timeout even as the panel refreshes.
+  constexpr PenAxes tipDown{kTip | kInRange, 0, 564, 0, 0};
+  constexpr PenAxes hover{kInRange, 0, 0, 0, 0};
+  // The BLE sample arrives first and starts nothing until a matrix frame consumes it.
   PenFusion model(20, 90);
-  expectQuiet(ble(model, 7));
-  expectPen(panel(model, 8), rotated, axes, true);
-  expectPen(panel(model, 26), rotated, axes);
-  expectQuiet(ble(model, 25));
-  expectQuiet(model.notification(26, report, down.data(), down.size() - 1));
-  expectPen(model.poll(27), rotated, {});
-  CHECK(!model.forwardTouches(1));
-  CHECK(!model.forwardTouches(0));
-  CHECK(model.forwardTouches(1));
-  expectQuiet(model.poll(28));
-  // Both caches are cleared on expiry. A late packet cannot pair with the panel sample.
-  expectQuiet(ble(model, 29));
-  expectPen(panel(model, 30), rotated, axes, true);
-  expectPen(ble(model, 48), rotated, axes);
-  expectQuiet(model.panelFrame(49, matrix.data(), matrix.size() - 1, payloadBytes, {10, 10}));
-  expectPen(ble(model, 50), rotated, {});  // panel expiry while BLE still arrives
-  expectQuiet(model.poll(51));
-  expectPen(panel(model, 52), rotated, axes, true);
-  expectPen(model.disconnect(53), rotated, {});
-  expectQuiet(model.disconnect(54));
+  expectQuiet(force(model, 7, 564));
+  expectPen(panel(model, 8), rotated, tipDown, true);
+  expectPen(panel(model, 26), rotated, tipDown);   // the pressure's own receipt time keeps it fresh
+  expectQuiet(force(model, 25, 564));   // older than the last call: ignored
+  {
+    const auto malformed = pressurePacket(564);
+    expectQuiet(model.pressure(26, pressureReport, malformed.data(), malformed.size() - 1));
+  }
+  expectPen(model.poll(27), rotated, hover);   // the force's freshness cap releases the tip
+  expectPen(panel(model, 28), rotated, hover);
+  // Still in range: every touch snapshot stays blocked.
+  CHECK(!model.forwardTouches(1) && !model.forwardTouches(0) && !model.forwardTouches(1));
+  // Point staleness ends the range even while BLE keeps arriving.
+  expectQuiet(force(model, 29, 564));
+  expectPen(panel(model, 30), rotated, tipDown);
+  expectPen(model.poll(50), rotated, {});   // 30 + 20: the coordinates expire
   CHECK(!model.forwardTouches(1) && !model.forwardTouches(0) && model.forwardTouches(1));
-  expectQuiet(panel(model, 55));
-  expectQuiet(model.notification(57, report, exitRange.data(), exitRange.size()));
-  expectQuiet(ble(model, 58));  // explicit range exit cleared a pending panel sample
-  expectQuiet(panel(model, 78));  // pending BLE expires at the exact boundary
-  expectPen(ble(model, 78), rotated, axes, true);
-  expectPen(model.notification(98, report, exitRange.data(), exitRange.size()), rotated, {});
-  expectQuiet(model.poll(99));
+  expectPen(panel(model, 51), rotated, hover, true);   // re-entry on the next valid frame
+  // A late packet pairs with the next frame only, and a truncated frame is skipped.
+  {
+    const auto late = pressurePacket(564);
+    expectQuiet(model.pressure(52, pressureReport, late.data(), late.size()));
+  }
+  {
+    const std::vector<uint8_t> truncated(frame.data(), frame.data() + ptrdiff_t(frame.size() - 1));
+    expectQuiet(model.panelFrame(53, truncated.data(), truncated.size(), payloadBytes - 1, {9, 9}));
+  }
+  expectPen(panel(model, 54), rotated, tipDown);
+  // Disconnect releases and clears everything; a later valid frame re-enters.
+  expectPen(model.disconnect(60), rotated, {});
+  expectQuiet(model.disconnect(61));
+  expectQuiet(model.poll(70));
+  expectPen(panel(model, 90), rotated, hover, true);
+  {
+    const auto stale = pressurePacket(564);
+    expectQuiet(model.pressure(91, pressureReport, stale.data(), stale.size()));
+  }
+  expectPen(panel(model, 92), rotated, tipDown);
 
   // Elapsed arithmetic must work through the largest monotonic timestamp.
   PenFusion edge(1);
   constexpr uint64_t last = std::numeric_limits<uint64_t>::max();
-  expectQuiet(panel(edge, last - 1));
-  expectPen(ble(edge, last - 1), {}, {0x13, 564, -30, 90}, true);
+  expectPen(panel(edge, last - 1), {}, hover, true);
+  {
+    const auto packet = pressurePacket(564);
+    expectQuiet(edge.pressure(last - 1, pressureReport, packet.data(), packet.size()));
+  }
   expectPen(edge.poll(last), {}, {});
   expectQuiet(edge.poll(0));
+}
+
+static void testStylusFrame()
+{
+  StylusFrameInfo info;
+  const PacketBytes good = stylusPacket(2, 770, 1234, 1, 4, 4, 0x21);
+  CHECK(parseStylusFrame(good.data(), good.size(), info));
+  CHECK(info.valid());
+  CHECK(info.quarter == 2 && info.frameNo == 770 && info.rawPressure == 1234);
+  CHECK(info.scanMode == 4 && info.rateMode == 4 && kStylusRateHz[4] == 60 && info.rawDistance == 1);
+  CHECK(info.frequencyRequest == 0x21);   // bounded: <= 63 with low nibble <= 3
+  CHECK(!parseStylusFrame(good.data(), good.size() - 1, info) && info.reject == StylusReject::length);
+  std::vector<uint8_t> shortPacket(good.begin(), good.end() - 1);
+  CHECK(!parseStylusFrame(shortPacket.data(), shortPacket.size(), info) && info.reject == StylusReject::length);
+  CHECK(!parseStylusFrame(nullptr, payloadBytes, info) && info.reject == StylusReject::length);
+  {
+    auto bad = good;
+    bad[56] = 17;   // type 17 is explicitly not converted
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::type);
+    bad[56] = 28;
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::type);
+  }
+  for (const unsigned offset : {48u, 49u, 71u, 72u, 73u, 74u}) {
+    auto bad = good;
+    bad[offset] = uint8_t(bad[offset] ^ 4);
+    putChecksum(bad.data(), 0, payloadBytes);
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::geometry);
+  }
+  for (const uint8_t quarter : {0u, 5u, 200u}) {
+    auto bad = stylusPacket(quarter);
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::quarter);
+  }
+  {
+    auto bad = stylusPacket();
+    writeLe(bad.data() + 76, kStylusQuarterBytes - 1, 2);   // a short quarter cannot fill the hand matrix
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::quarter);
+  }
+  for (const size_t offset : {4u, 12u, 16u, 200u, 3000u, 4500u}) {   // corrupt inside the outer region
+    auto bad = good;
+    bad[offset] ^= 0x80;
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::outerChecksum);
+  }
+  {
+    auto bad = good;
+    bad[0] ^= 0x80;   // the framing byte sits outside both checksums
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::marker);
+  }
+  {
+    auto bad = good;
+    bad[3000] ^= 0x40;   // the outer accepts the new sum, the stale trailer does not
+    putChecksum(bad.data(), 0, payloadBytes);
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::trailerChecksum);
+    bad = good;
+    writeLe(bad.data() + kStylusTrailerOffset + 8, (kStylusTrailerOffset - 20) / 4 + 1, 4);   // one word over
+    putChecksum(bad.data(), 0, payloadBytes);
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::trailerChecksum);
+    bad = good;
+    writeLe(bad.data() + kStylusTrailerOffset + 8, (kStylusTrailerOffset - 20) / 4 - 1, 4);   // one word short
+    putChecksum(bad.data(), 0, payloadBytes);
+    CHECK(!parseStylusFrame(bad.data(), bad.size(), info) && info.reject == StylusReject::trailerChecksum);
+  }
 }
 
 int main()
@@ -403,8 +533,8 @@ int main()
   testDescriptor();
   testPenReports();
   testRotation();
-  testHogp();
-  testMatrix();
+  testBle();
+  testStylusFrame();
   testHandoff();
   testExpiry();
   std::printf("stylus_hid_host: %u passed, %u failed\n", checks - failures, failures);

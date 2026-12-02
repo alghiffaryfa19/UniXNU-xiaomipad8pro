@@ -86,9 +86,9 @@ native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:122
 native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1354|unsigned nightShift = (1);
 native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1513|unsigned shot = (1);
 native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1416|unsigned lossless = (1);
-piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1257|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
-piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1276|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
-piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1287|bootArg\("piano-dpu-flip-ring", (1)\)
+piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1266|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
+piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1285|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
+piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1296|bootArg\("piano-dpu-flip-ring", (1)\)
 piano-dpu-clean-skip|A|1|package/PianoDpu/DpuClean.h:12|bootArg\("piano-dpu-clean-skip", (1)\)
 piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:67|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
 piano-dpu-panel|A|1|package/PianoDpu/DpuSliceArgs.h:80|argNumber\("piano-dpu-panel", (1), 0, UINT32_MAX\)
