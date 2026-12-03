@@ -275,29 +275,36 @@ static inline void piano_contract_allow_canon(PianoChargeContract *c, int allow)
  * offer at once and asks for a fresh status; a missing one withdraws it
  * after two cycles (a renegotiation can pass through a non-ready state).
  * The published snapshot only changes at the next agreeing status pair. */
-static inline void piano_contract_offer_pdos(PianoChargeContract *c, const uint32_t pdo[][3], unsigned n, int ready) {
+static inline void piano_contract_sample_pdos(PianoChargeContract *c, const uint32_t pdo[][3], unsigned n,
+                                              int ready, int cycle_complete) {
     uint32_t raw[7]; unsigned i, k; int same; uint8_t canon = 0;
     if (!c->pdo_fallback) return;
     if (ready && n && !piano_contract_firmware_pdos(pdo, n, raw)) {
         if (c->pdo_canon && piano_contract_firmware_canon(pdo, n, raw)) canon = 1;
         else {
+            if (!cycle_complete) return;
             if (c->offer_rejects < 255) ++c->offer_rejects;
             ready = 0;
         }
     }
     if (!ready || !n) {
+        if (!cycle_complete) return;
         if (c->offer_misses < 255) ++c->offer_misses;
         if (c->offer_misses >= 2) piano_contract_drop_offer(c);
         return;
     }
-    c->offer_misses = 0; if (c->offers < 65535) ++c->offers;
-    if (canon && c->offer_canons < 65535) ++c->offer_canons;
+    c->offer_misses = 0;
+    if (cycle_complete && c->offers < 65535) ++c->offers;
+    if (cycle_complete && canon && c->offer_canons < 65535) ++c->offer_canons;
     same = c->offer_n == n && c->offer_canon == canon;
     for (i = 0; same && i != n; ++i) for (k = 0; k != 3; ++k) if (c->offer_pdo[i][k] != pdo[i][k]) same = 0;
     if (same) return;
     for (i = 0; i != 7; ++i) for (k = 0; k != 3; ++k) c->offer_pdo[i][k] = (uint16_t)(i < n ? pdo[i][k] : 0);
     c->offer_n = (uint8_t)n; c->offer_canon = canon;
     c->wanted = 1;
+}
+static inline void piano_contract_offer_pdos(PianoChargeContract *c, const uint32_t pdo[][3], unsigned n, int ready) {
+    piano_contract_sample_pdos(c, pdo, n, ready, 1);
 }
 static inline int piano_contract_fresh(const PianoChargeContract *c, uint64_t now_ms) {
     return c->valid && !c->quarantined && !c->notify_pending &&

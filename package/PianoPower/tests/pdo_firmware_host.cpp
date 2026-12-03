@@ -224,10 +224,15 @@ static void pad1FixedPd() {
   pad.tick();
   CHECK(!pad.contract.valid && pad.contract.last_error == PIANO_CONTRACT_NO_PDOS);
   pad.fwReady = true;
-  pad.mcaCycle();
+  piano_contract_sample_pdos(&pad.contract, pad.fw, pad.fwN, true, false);
   CHECK(pad.contract.wanted);
   pad.observe();
   CHECK(!pad.pdoQueries && pad.contract.pdo_origin == PIANO_CONTRACT_PDO_FIRMWARE && pad.contract.ma == 3000);
+  const uint32_t malformed[][3] = {{9000, 9000, 3000}, {5000, 5000, 3000}};
+  piano_contract_sample_pdos(&pad.contract, malformed, 2, true, false);
+  CHECK(pad.contract.offer_n == 2 && !pad.contract.offer_rejects && !pad.contract.offer_misses);
+  piano_contract_offer_pdos(&pad.contract, malformed, 2, true);
+  CHECK(pad.contract.offer_n == 2 && pad.contract.offer_rejects == 1 && pad.contract.offer_misses == 1);
 }
 
 // The daily path on this PPM since 2026-12-02: a PD charger whose RDO never decodes gets no contract; the strict
