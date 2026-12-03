@@ -112,7 +112,8 @@ piano-power-qc|A|1|package/PianoPower/PianoPower.cpp:210|gArgs\.qc = bootArg\("p
 piano-power-fv-hot|A|1|package/PianoPower/PianoPower.cpp:211|gArgs\.fvHot = bootArg\("piano-power-fv-hot", (1)\)
 piano-power-stock-table|A|1|package/PianoPower/PianoPower.cpp:216|gArgs\.stockTable = bootArg\("piano-power-stock-table", (1)\)
 piano-power-pause|A|1|package/PianoPower/PianoPower.cpp:224|gArgs\.pauseArmed = bootArg\("piano-power-pause", (1)\)
-piano-power-cp|A|1|package/PianoPower/PianoPower.cpp:231|gArgs\.cp = bootArg\("piano-power-cp", (1)\)
+piano-power-cp|A|0|package/PianoPower/PianoPower.cpp:231|gArgs\.cp = bootArg\("piano-power-cp", (0)\)
+piano-power-cp-parity|A|1|package/PianoPower/PianoPower.cpp:227|gArgs\.cpParity = bootArg\("piano-power-cp-parity", (1)\)
 piano-power-cp-mca|A|1|package/PianoPower/PianoPower.cpp:233|gArgs\.cpMca = gArgs\.cp && bootArg\("piano-power-cp-mca", (1)\)
 piano-power-cp-auto|A|0|package/PianoPower/PianoPower.cpp:240|gArgs\.cpAuto = gArgs\.cpMca && bootArg\("piano-power-cp-auto", (0)\)
 piano-power-cp-auto|E|0|package/PianoPower/PianoPower.cpp:470|int gCpArm = (0);|Initial value of machdep.piano_power_cp_arm
@@ -127,7 +128,7 @@ piano-power-ucsi|E|1|package/PianoPower/PianoPower.cpp:194|bootArg\("piano-power
 piano-power-ramp|E|1|package/PianoPower/PianoPower.cpp:273|bootArg\("piano-power-ramp", (1)\)
 piano-power-write|E|1|package/PianoPower/PianoPower.cpp:186|bootArg\("piano-power-write", (1)\)
 piano-power-board|E|1|package/PianoPower/PianoPower.cpp:193|bootArg\("piano-power-board", (1)\)
-piano-power-delay|A|0|package/PianoPower/PianoPower.cpp:3171|bootArg\("piano-power-delay", (0)\)
+piano-power-delay|A|0|package/PianoPower/PianoPower.cpp:3202|bootArg\("piano-power-delay", (0)\)
 piano-power-delay|E|-|package/PianoPower/PianoAdsp.cpp:99|Knobs gKnobs = \{(0), 0, 1, 1, 1, 0, 0, 1\}
 data-store-concurrent|A|2|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t requested = (2), cache = 1;
 data-store-write-back|A|1|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t requested = 2, cache = (1);

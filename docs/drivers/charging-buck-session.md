@@ -1,5 +1,8 @@
 # Contract-bounded buck charging
 
+See [Pad1 charging comparison with stock Android](charging-android-parity.md)
+for the current daily buck limits, MiPPS ordering and the attended pump profile.
+
 The `piano-power=2 piano-power-policy=1` path now observes UCSI through the existing
 charger GLINK client. A source advertisement and a voltage-request ACK do not
 prove a contract. A current, connected PD sink snapshot must include the selected

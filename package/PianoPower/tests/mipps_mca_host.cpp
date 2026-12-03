@@ -80,7 +80,9 @@ static void test_channel()
 struct Fw {
     uint8_t key[32], seed[16];
     uint32_t real_id = 0x2468, pending = 0, uvdm = 0, verify = 0, pdv = 0; uint64_t at = 0;
-    uint8_t ans[16] = {}; bool sent8 = false;
+    uint8_t ans[16] = {};
+    uint32_t vbus_uv = 5000000;
+    std::vector<uint32_t> commands;
     std::vector<uint8_t> handle(const uint8_t *req, uint64_t now)
     {
         const uint32_t op = rd(req + 8), prop = rd(req + 12);
@@ -88,7 +90,7 @@ struct Fw {
         if (op == PIANO_MCA_OP_WRITE) {
             if (prop >= 0x21003 && prop <= 0x2100a) {
                 const uint32_t cmd = prop - 0x21003 + 1;
-                if (cmd == 8) sent8 = true;
+                commands.push_back(cmd);
                 if (cmd == 5) {   // challenge: groups byte-swapped on the wire
                     uint8_t c[16], msg[20], d[32];
                     for (int g = 0; g < 4; g++) for (int b = 0; b < 4; b++) c[4 * g + b] = req[20 + 4 * g + 3 - b];
@@ -102,7 +104,7 @@ struct Fw {
             return answer(req, 0, nullptr, 0);
         }
         switch (prop) {
-        case 0x20002: wr(pl, 9000000); break;
+        case 0x20002: wr(pl, vbus_uv); break;
         case 0x21012: if (pending && now >= at) { uvdm = pending; pending = 0; } wr(pl, uvdm); break;
         case 0x21003: wr(pl, 0x10003); break;
         case 0x21007: for (int g = 0; g < 4; g++) for (int b = 0; b < 4; b++) pl[4 * g + b] = ans[4 * g + 3 - b]; return answer(req, 0, pl, 16);
@@ -113,12 +115,13 @@ struct Fw {
     }
 };
 
-static void test_end_to_end()
+static void test_end_to_end(uint32_t bus_uv)
 {
     PianoMippsKeys keys{}; keys.count = 1;
     for (int i = 0; i < 16; i++) keys.k[0].seed[i] = (uint8_t)(i * 5 + 1);
     for (int i = 0; i < 32; i++) keys.k[0].key[i] = (uint8_t)(0x99 ^ (i * 3));
     Fw fw; std::memcpy(fw.key, keys.k[0].key, 32); std::memcpy(fw.seed, keys.k[0].seed, 16);
+    fw.vbus_uv = bus_uv;
     PianoMca mca; piano_mca_init(&mca, 1, 1); PianoMcaAux aux; piano_mca_allow_mipps(&mca, &aux);
     PianoMipps e{}; uint8_t ch[16]; for (int i = 0; i < 16; i++) ch[i] = (uint8_t)(0x40 + i);
     piano_mipps_start(&e, &keys, 0, ch, 0);
@@ -138,9 +141,14 @@ static void test_end_to_end()
         CHECK(piano_mca_aux_take(&mca, &rc, data, &len) == 1, "answer taken");
         piano_mipps_reply(&e, now, rc, data, len);
     }
-    CHECK(e.state == PIANO_MIPPS_DONE && e.verified && e.adapter_id == 0x2468 && e.cleared, "end to end: verified %u id %x err %d", e.verified, e.adapter_id, e.error);
-    CHECK(fw.verify == 0 && fw.pdv == 1 && !fw.sent8, "firmware state after: verify %u pdv %u", fw.verify, fw.pdv);
-    CHECK(piano_mipps_budget_ma(&e) == 6000, "budget 6 A");
+    const bool verified = bus_uv < 6000000;
+    CHECK(e.state == PIANO_MIPPS_DONE && bool(e.verified) == verified && e.adapter_id == (verified ? 0x2468u : 0u) && e.cleared,
+          "VBUS %u: verified %u id %x err %d", bus_uv, e.verified, e.adapter_id, e.error);
+    CHECK(fw.verify == 0 && fw.pdv == unsigned(verified), "firmware state: verify %u pdv %u", fw.verify, fw.pdv);
+    const std::vector<uint32_t> expected = verified ? std::vector<uint32_t>{1, 2, 3, 4, 5, 7, 6} :
+                                                     std::vector<uint32_t>{1};
+    CHECK(fw.commands == expected, "stock VDM command order and failure cleanup");
+    CHECK(piano_mipps_budget_ma(&e) == (verified ? 6000u : 5000u), "budget follows 5 V verification");
     std::printf("end to end: %llu ms of firmware time, %u aux requests\n", (unsigned long long)now, aux.sent);
 }
 
@@ -148,7 +156,8 @@ int main()
 {
     test_allowlist();
     test_channel();
-    test_end_to_end();
+    test_end_to_end(5000000);
+    test_end_to_end(6000000);
     std::printf("mipps_mca_host: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

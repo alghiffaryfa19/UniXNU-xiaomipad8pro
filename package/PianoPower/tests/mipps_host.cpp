@@ -124,7 +124,7 @@ struct Model {
         }
         if (r.kind == PIANO_MIPPS_REQ_READ) {
             switch (r.prop) {
-            case PIANO_MIPPS_PROP_VBUS: wr(out, now >= vbus_drop_at ? 0 : 9000000); *len = 4; return 0;
+            case PIANO_MIPPS_PROP_VBUS: wr(out, now >= vbus_drop_at ? 0 : 5000000); *len = 4; return 0;
             case PIANO_MIPPS_PROP_UVDM_STATE: if (pending && now >= answer_at) { uvdm = pending; pending = 0; } wr(out, uvdm); *len = 4; return 0;
             case PIANO_MIPPS_PROP_VERSION: wr(out, mipps ? version : 0); *len = 4; return 0;
             case PIANO_MIPPS_PROP_AUTH: swap4(out, answer); *len = 16; return 0;

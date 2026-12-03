@@ -7,13 +7,13 @@
  *   - Eligible: a PD source (real type PD, PD verified or PD PPS) with an object above 5 V, MiPPS on (piano-power-mipps), the key file
  *     loaded, no voltage step and no pump yet, not tried on this attachment.
  *   - 0x21002 (VERIFY_PROCESS) = 1, then VDM command n through property 0x21003 + n - 1; after each write the engine waits 10 ms and
- *     polls VBUS (0x20002, >= 4 V or the source is gone) and the UVDM state (0x21012) every 10 ms until it reads n, within the
+ *     polls VBUS (0x20002, 4 V up to 6 V exclusive) and the UVDM state (0x21012) every 10 ms until it reads n, within the
  *     command's deadline (1: 500 ms, 2: 500, 3: 1000, 4: 1500, 5: 2500, 6: 1000 (500 when its flag is 1), 7: 1000); one resend.
  *   - Command 1, the version at 0x21003 (0 or all ones: no MiPPS adapter), 0x21010 (PD_VERIFIED) = 0, commands 2 and 3, command 4
  *     with one key's 16-byte seed, command 5 with a fresh 16-byte random challenge, the answer at 0x21007 (16 bytes), the adapter ID
  *     at 0x2100e. HMAC-SHA256(key, challenge || adapter ID big endian): its first 16 bytes must be the answer. An ID of 0 or a stale
  *     one: the IDs 0..65535 are tried against this answer only.
- *   - Then command 7 and command 6, both with flag 1 (command 8 stalls this firmware: never sent), VBUS still online, 0x21010 = 1.
+ *   - Then command 7 and command 6, both with flag 1 (command 8 stalls this firmware: never sent), VBUS still at 5 V, 0x21010 = 1.
  *   - Any failure after the version: 0x21010 = 0 and command 7 with flag 0. In EVERY case 0x21002 = 0 last; until that write is
  *     acknowledged no voltage may be asked (piano_mipps_cleanup_pending).
  *   - Verified: the pump's source budget is 6000 mA; else (no key, not eligible, failed) 5000 mA, standard PD/PPS.

@@ -338,11 +338,6 @@ static void pumpParity()
             CHECK(piano_cp_may_start(&c, &y, &d, &s) == (int)parity, "tbat 9.5 degC entry (parity %u)", parity);
         }
     }
-    {   // the stock start-vbat bound as data (4550): it binds only above the session's own CV ceiling (4473 less the 40 mV
-        // CV entry), which our conservative full-charge float keeps at 4473 mV — v1.6.5's 4550 comes with its 4550 mV FFC
-        // float, which this session does not run. The constant is the carried change; no battery-side observable.
-        CHECK(PIANO_CPS_PARITY_VBAT_START_MAX_MV == 4550u && PIANO_CPS_VBAT_START_MAX_MV == 4473);
-    }
     {   // a warm cell at 50 degC: refused without the parity, the stock exit bound applies with it
         PianoCpConfig c{};
         c.mipps = 1; c.parity = 1;
@@ -388,6 +383,7 @@ static void pumpParity()
             y.mca_ready = y.mca_entry = 1;
             y.buck_readback = 1; y.buck_icl_set_ma = 0; y.buck_fcc_set_ma = 500;   // the CV preconditions
             y.vbat_max_mv = 4470;   // at the 4473 - 10 mV CV hold
+            if (parity) y.vbat_max_mv = 4540;  // the selected FFC profile ends at 4540
             PianoCpPlan plan{};
             int exit_poll = -1;
             for (unsigned i = 0; i < 16; ++i) {
@@ -411,6 +407,191 @@ static void pumpParity()
     }
 }
 
+static void pumpCapture()
+{
+    PianoCpConfig cfg{};
+    cfg.mca = cfg.fast = cfg.full_charge = cfg.parity = cfg.mipps = cfg.require_auth = 1;
+    PianoCpState st{};
+    PianoCpSys y = cpSys(6000);
+    piano_cp_in d = cpDrv();
+    y.vbat_min_mv = 3450;
+    y.vbat_max_mv = 3728;
+    y.contract_mv = y.vbus_mv = 5000;
+    y.contract_pps = 0;
+    y.mca_ready = y.mca_entry = y.verify_idle = y.pd_authenticated = 1;
+    y.buck_icl_set_ma = 3000;
+    y.buck_fcc_set_ma = 3000;
+    y.buck_readback = 1;
+    const auto start = [&] {return piano_cp_may_start(&cfg, &y, &d, &st) != 0;};
+    CHECK(start(), "authenticated 5 V with an APDO");
+    d.armed = 0;
+    CHECK(!start(), "an unarmed pump cannot start");
+    d.armed = 1;
+    y.verify_idle = 0;
+    CHECK(!start(), "VERIFY_PROCESS holds CP");
+    y.verify_idle = 1;
+    y.pd_authenticated = 0;
+    CHECK(!start(), "type and firmware verification must agree");
+    y.pd_authenticated = 1;
+    y.soc_pct = 91;
+    CHECK(!start(), "SOC 91 is the first refused value");
+    y.soc_pct = 90;
+    y.vbat_min_mv = 3449;
+    CHECK(!start(), "cell under 3450 mV");
+    y.vbat_min_mv = 3450;
+    y.vbat_max_mv = 4550;
+    CHECK(start(), "4550 mV is the inclusive entry limit");
+    y.vbat_max_mv++;
+    CHECK(!start(), "cell over 4550 mV");
+    y.vbat_max_mv = 3728;
+    y.ibat_b_ma = -7000;
+    CHECK(!start(), "absolute OCP boundary");
+    y.ibat_b_ma = 500;
+    y.t_cool_dc = 79;
+    CHECK(!start(), "below cell zone 8");
+    y.t_cool_dc = 80;
+    y.t_warm_dc = 549;
+    CHECK(start(), "8.0 and 54.9 C are within the entry window");
+    y.t_warm_dc = 550;
+    CHECK(!start(), "cell at 55.0 C");
+    y.t_cool_dc = 285;
+    y.t_warm_dc = 297;
+    y.soc_pct = 1;
+    y.apdo_ma = 1499;
+    CHECK(!start(), "APDO below 1500 mA");
+    y.apdo_ma = 1500;
+    CHECK(start(), "APDO at the reference floor");
+    y.apdo_ma = 6000;
+
+    PianoCpPlan plan{};
+    st.was_awake = 1;
+    const auto poll = [&](unsigned delay = 100) {
+        y.now_ms += delay;
+        d.now_ms = y.now_ms;
+        piano_cp_decide(&cfg, &y, &d, &st, &plan);
+    };
+    const auto acknowledgePps = [&] {
+        y.pps_taken_word = st.req_word;
+        y.vbus_mv = d.adc.vbus_mv = int32_t(st.req_mv);
+        y.pps_ack_ms = y.pps_bus_ms = y.now_ms;
+    };
+    poll();
+    CHECK(st.state == PIANO_CPS_BUCK_HOLD && plan.out.action == PIANO_CP_ACT_SET_BUSOCP &&
+          plan.out.buck_icl_ma == 0 && !plan.pps_word, "BUSOCP and buck pause precede PPS");
+    poll();
+    CHECK(st.state == PIANO_CPS_BUCK_HOLD && !plan.pps_word, "wait for buck readback");
+    y.buck_icl_set_ma = 0;
+    y.buck_fcc_set_ma = 500;
+    poll();
+    poll();
+    CHECK(st.state == PIANO_CPS_SET_START && plan.out.pps_mv == 7760 && plan.out.buck_icl_ma == 0,
+          "PPS/APDO starts at the rounded 2 * 3728 + 300 mV with zero buck input");
+    poll();
+    CHECK(plan.out.action != PIANO_CP_ACT_START, "PPS ACK and bus read precede CHG_EN");
+    acknowledgePps();
+    poll();
+    poll();
+    CHECK(plan.out.action == PIANO_CP_ACT_START && plan.out.busocp_ma == st.busocp_ma, "enable after confirmed PPS");
+    d.switching = 1;
+    d.adc.valid = ~0u;
+    d.adc.tdie_dc = 400;
+    d.adc.ibus_ma = 500;
+    poll();
+    poll(300);
+    CHECK(plan.out.pps_mv == 7800, "opening adds 40 mV while IBUS is below 600 mA");
+    acknowledgePps();
+    d.adc.ibus_ma = 601;
+    poll(200);
+    CHECK(st.state == PIANO_CPS_CC, "opening ends above 600 mA");
+
+    d.post_start_verified = 1;
+    const unsigned fcc[] = {1000, 2000, 3000, 4000};
+    const unsigned icl[] = {500, 1500, 2000, 2500};
+    for (unsigned i = 0; i < 4; ++i) {
+        poll(500);
+        CHECK(plan.out.buck_icl_ma == icl[i] && plan.out.buck_fcc_ma == fcc[i],
+              "parallel votes %u/%u, expected %u/%u", plan.out.buck_fcc_ma, plan.out.buck_icl_ma, fcc[i], icl[i]);
+        y.buck_icl_set_ma = plan.out.buck_icl_ma;
+        y.buck_fcc_set_ma = plan.out.buck_fcc_ma;
+        if (plan.pps_word) acknowledgePps();
+    }
+    CHECK(plan.ibat_target_ma >= 11800 && plan.ibat_target_ma <= 12400, "verified source supports plateau target %u", plan.ibat_target_ma);
+    // Measured per-pack sums, all:30840,30862,102072. The APDO budget still limits the target to 2 * 6000.
+    for (const int total : {11817, 11894, 12125, 12400}) {
+        y.ibat_a_ma = total / 2;
+        y.ibat_b_ma = total - y.ibat_a_ma;
+        poll(500);
+        CHECK(st.state == PIANO_CPS_CC, "no battery-current stop at %d mA", total);
+        if (plan.pps_word) acknowledgePps();
+    }
+    y.ibat_b_ma++;
+    const PianoCpState running = st;
+    poll(500);
+    CHECK(plan.exit_reason == PIANO_CPS_EXIT_IBAT_HIGH, "combined 12401 mA stops the session");
+    st = running;
+    y.ibat_a_ma = y.ibat_b_ma = 500;
+    d.adc.tdie_dc = 1200;
+    const auto prev_bus = st.ibus_target_ma;
+    poll(500);
+    CHECK(plan.ibus_target_ma == prev_bus - 200, "120 C reduces the bus limit by 200 mA");
+    st.derate_ma = 1050;
+    poll(500);
+    CHECK(plan.ibus_target_ma == 1000, "die derate floors at 1000 mA");
+    d.adc.tdie_dc = 1249;
+    poll(500);
+    CHECK(st.state == PIANO_CPS_CC, "124.9 C stays in the derated range");
+    d.adc.tdie_dc = 1250;
+    poll(500);
+    CHECK(plan.exit_reason == PIANO_CPS_EXIT_TDIE, "125 C stage stop");
+}
+
+static void pumpThermalReplay()
+{
+    PianoChargeCpInput in{};
+    in.parity = in.full_charge = in.soc_valid = in.verified = in.t_valid = in.running = 1;
+    in.soc_max_pct = 22;
+    in.vbat_min_mv = 4117;
+    in.vbat_max_mv = 4120;
+    in.vbus_mv = 8842;
+    in.apdo_ma = 6000;
+    in.ibat_ma = 12125;
+    in.cell_ma_max = 6208;
+    in.t_cool_c = 30;
+    // Each value is paired with the battery temperature read in the same Android HAL loop, all:102444–197890.
+    static const struct {int level, dc;} samples[] = {
+        {0, 327}, {1, 326}, {1, 329}, {2, 331}, {2, 336}, {5, 342}, {5, 356}, {5, 361}, {4, 346},
+    };
+    PianoChargeCpState st{};
+    for (const auto &sample : samples) {
+        in.t_warm_c = sample.dc / 10;
+        CHECK(piano_charge_cp_ibat_ma(&in, &st) == 12000,
+              "Android wired level %d at %d tenths: battery remains in FFC", sample.level, sample.dc);
+    }
+    in.t_warm_c = 47;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 12000, "47 C remains in FFC");
+    in.t_warm_c = 48;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 4520, "48 C warm JEITA tier");
+    in.t_warm_c = 46;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 4520, "the warm tier holds through 46 C");
+    in.t_warm_c = 55;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 0, "55 C is a battery-temperature stop");
+    in.t_warm_c = 30;
+    in.t_cool_c = 8;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 4520, "8 C cold JEITA tier");
+    in.t_cool_c = 13;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 7232, "13 C cool JEITA tier");
+    in.t_cool_c = 18;
+    in.vbat_max_mv = 4144;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 10650, "FFC first stage skips directly at 4144 mV");
+    in.vbat_max_mv = 4300;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 10650, "second stage waits for current taper");
+    in.ibat_ma = 9040;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 9040, "second stage releases at 9040 mA");
+    in.vbat_max_mv = 4475;
+    in.ibat_ma = 7230;
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 7230, "last FFC stage");
+}
+
 int main()
 {
     jeitaRows();
@@ -420,6 +601,8 @@ int main()
     pauseResume();
     awakeHold();
     pumpParity();
+    pumpCapture();
+    pumpThermalReplay();
     std::printf("charge parity (20261130): %u checks, %u failures\n", gChecks, gFails);
     return gFails ? 1 : 0;
 }
