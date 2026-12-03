@@ -1,0 +1,223 @@
+{
+ "schema": 1,
+ "translator_commit": "624bab3918de5b978e1101517abca2b4fa426565",
+ "rust_toolchain": "nightly-2026-11-15",
+ "translator": {
+  "path": "../work/translator",
+  "sha256": "a965bb1ef6e2cb9ee86d33438c3c76dffc703130bd55d5f206bce88661232375"
+ },
+ "native_metal": {
+  "path": "../work/adapter",
+  "sha256": "7d9ab99546112dbdbdb9233813b25bf208087e4ea9966c63687edc5fb732c35d"
+ },
+ "target_spec": {
+  "path": "arm64e-apple-darwin.json",
+  "sha256": "06a445e3db3663ba47dd988778c3cb90597d4855ceeab9e5af0faee6b6aad19e"
+ },
+ "cargo_lock": {
+  "path": "Cargo.lock",
+  "sha256": "500acd18e06b2f07b76bf0f56ff476a4c42d675ef2f544790aeb2f09c800ad95"
+ },
+ "patches": [
+  {
+   "path": "patches/bridge-0001-optional-constant-output-members.patch",
+   "sha256": "af8eadbab4c9bc2576b14abea5308abfbc95aafb33a3c53b72117d3b1e535919"
+  },
+  {
+   "path": "patches/bridge-0002-resource-wait-storage-dependencies.patch",
+   "sha256": "bd36d4f0b8bf21a7b409bd65e5d6f1a24397fc1fb24113bbf215c68a9a71a29f"
+  },
+  {
+   "path": "patches/bridge-0003-cache-device-entry-point-priming.patch",
+   "sha256": "f865084d147f3111d406a91d2d400fc29f75b9b7381250489efe04b1098f8839"
+  },
+  {
+   "path": "patches/bridge-0004-fold-constant-global-field-loads.patch",
+   "sha256": "0783ad2223da6b7c5902c3a128b0cb489e2440cb6eec1ed1a196c2a304b3c4a3"
+  },
+  {
+   "path": "patches/bridge-0005-skip-draws-without-a-pipeline.patch",
+   "sha256": "d99f4ef5fe5893b16c4d6aa3548ec8bacf8429a49b3395eee4e2b0f4ec6b290b"
+  },
+  {
+   "path": "patches/bridge-0006-batch-barriers-and-key-hash-neutral-maps.patch",
+   "sha256": "bba26d2ef307234c4858b9906f5894e167e640d4bb48d68280e505407b3ac211"
+  },
+  {
+   "path": "patches/bridge-0007-optional-shader-cache-directory.patch",
+   "sha256": "cd169276534ec265c10a2dd557ce986ab1d31989aa2624f4787e9a3f2082dcf3"
+  },
+  {
+   "path": "patches/bridge-0008-llvm-bitreverse.patch",
+   "sha256": "62fe7871d3695277e46bc2020dd5e2dbd3c1f5ec4e631d2ca69f772b19a4d9dc"
+  },
+  {
+   "path": "patches/bridge-0009-patch-with-no-control-points.patch",
+   "sha256": "f5d2a9a864064803a0dac4e9f3ada4235b08433edfe0587ebe023aed9f02e82f"
+  },
+  {
+   "path": "patches/bridge-0010-core-image-kernel-libraries.patch",
+   "sha256": "8ca93e8f6e31ddfb502df5497ea68480dbcb2fdbafd7b0ea5c6f546e60dbe6e2"
+  },
+  {
+   "path": "patches/bridge-0011-two-plane-shadow-as-memory-lies.patch",
+   "sha256": "2b7c8449367ab3a78268101d88640a4328be27ae9b96235c9a1dc1d3cdf20e4a"
+  },
+  {
+   "path": "patches/bridge-0012-srgb-extended-range-blend-rounded-model.patch",
+   "sha256": "72ceaa0fff8f3e5d5ac62165eb92048ee6e99004d46f9a3fb067545267009e2d"
+  },
+  {
+   "path": "patches/bridge-0013-growing-memory-blocks.patch",
+   "sha256": "f1e4b65499f1a65f135a18d23b3dd5ee61453f599f824c0913e5c6f35b2468c1"
+  },
+  {
+   "path": "patches/bridge-0014-in-place-written-textures.patch",
+   "sha256": "22c5374e7672fe0eca9554611c9f0e7f6fa4097f4815d29bc9d75b622ba75673"
+  },
+  {
+   "path": "patches/bridge-0015-in-place-written-host-page-textures.patch",
+   "sha256": "10aff3b6d9c31d14cc8486622afc7da53de29f359bc4b3edf0b5efcf9be47369"
+  },
+  {
+   "path": "patches/bridge-0016-refuse-rebinds.patch",
+   "sha256": "13caa51b08f68622286de41b6e4232ad364114cf8c93b60336d6158706b36709"
+  },
+  {
+   "path": "patches/bridge-0017-heap-texture-size-a-multiple-of-its-alignment.patch",
+   "sha256": "30233bfbd397aef5538a1b797ff1521c26c9d32c32c0f607fa35f53eb92058b0"
+  },
+  {
+   "path": "patches/bridge-0018-memory-census-bytes.patch",
+   "sha256": "2fca303f0f9564e8debf7476e35733775ef4be542f107fd580813a68fd772612"
+  },
+  {
+   "path": "patches/bridge-0019-allocation-sites.patch",
+   "sha256": "88b59f2bbfca27fbec78f846b3e3725acc616f596d5228633751e686adc25cb3"
+  },
+  {
+   "path": "patches/bridge-0020-written-host-page-textures-in-place-at-any-size.patch",
+   "sha256": "fd01025c0f40fba6f8670c75f78b10047c08a442edb696130fa30d86f74faa55"
+  },
+  {
+   "path": "patches/bridge-0021-spare-image-blocks-and-room-keeper.patch",
+   "sha256": "cbafb85f2f43fc2302d06bfe2c972283802fa50aa257db09e4dfcc3bf6b36b03"
+  },
+  {
+   "path": "patches/bridge-0022-command-buffer-stage-trace.patch",
+   "sha256": "38dd5825a5665eada2a33d40d89881405cb88405feaa250a37a9e1c67ea62406"
+  },
+  {
+   "path": "patches/bridge-0023-quality-of-service-on-ios.patch",
+   "sha256": "b134e9d5143ceed52a5c89ad4cc40b0f807b16442ea9ac03d95f2079f6ff17d9"
+  },
+  {
+   "path": "patches/bridge-0024-diagnostics-switch-and-submit-steps.patch",
+   "sha256": "d04cd3a19ecd2697dfeccd70d4df998489caf7554acb441d030c34b61844672e"
+  },
+  {
+   "path": "patches/fork-0011-rotated-turns-on-the-2d-engine.patch",
+   "sha256": "7f9fff7b57775e608a90e9966a1df21d78437a7c830f4a98a3b776e0eb4de13a"
+  },
+  {
+   "path": "patches/fork-0012-queue-global-priority.patch",
+   "sha256": "91e54988d4d8041a09c6aef171075e5eab9bd9ed19f2d922a9f37a652e7d495e"
+  },
+  {
+   "path": "patches/fork-0013-trim-kept-memory.patch",
+   "sha256": "a9ff2aa1e5dfb776f5af157c32f3339a49603da16f99fd96fe6335615c6e8aa6"
+  },
+  {
+   "path": "patches/fork-0014-quarter-turn-plane-row.patch",
+   "sha256": "c40e400b3e313668f29fe93f3f14779122e50a6f8671cc14fb37a53e4d9eaead"
+  },
+  {
+   "path": "patches/fork-0015-unattached-color-reads.patch",
+   "sha256": "1ec116b2a514195525350926d9564e3ff12e92804357b93fddc04cb0615a75f3"
+  },
+  {
+   "path": "patches/fork-0016-specialized-name-links.patch",
+   "sha256": "8ba5aac06c42c61a8d7106f80a77303e8cfbba7e7d766f33d6516f9b6a51d02b"
+  },
+  {
+   "path": "patches/fork-0017-spares-within-the-address-space.patch",
+   "sha256": "45120c618baad4c2623bfddc7adb651b1ff3e26fb8e0cf6661e8205044ff1534"
+  },
+  {
+   "path": "patches/fork-0018-specialized-linked-functions-closed-before-linking.patch",
+   "sha256": "62bb20418fee929a36d75b6a60e2fd62bae473dd5653414cc5323215a37884a9"
+  },
+  {
+   "path": "patches/fork-0019-pooled-block-size-from-the-environment.patch",
+   "sha256": "f96be9590b9c1d7525055e66fa1b2b500387bb3b8bbb9040c3be4ad3c2df7862"
+  },
+  {
+   "path": "patches/fork-0020-hold-back-memory-under-pressure.patch",
+   "sha256": "a58786c1b7ef973cc693682f2411784dc6ad48c179ae2107a2ff913fe8c486f9"
+  },
+  {
+   "path": "patches/fork-0021-turnip-dont-care-stores.patch",
+   "sha256": "58ed5abd82570b22151c6d7387d4ea5c9e4bd41887ef1d4189e56256ef83a52a"
+  },
+  {
+   "path": "patches/fork-0022-trim-spare-command-pools.patch",
+   "sha256": "16ad4d59f9fe6f44171724f335b769f35e511ee04ee883e2206abfeb85c100bd"
+  },
+  {
+   "path": "patches/fork-0023-dont-care-store-switch.patch",
+   "sha256": "f64996ed302d34f13a45543216e21ed2bfeebb786b5033eee1c631039af03231"
+  },
+  {
+   "path": "patches/fork-0024-dont-care-kept-per-attachment-class.patch",
+   "sha256": "8fc483ba2164737c3a9dbcb0a69535f8a92608afb58e2cd3e05cc25b33639de4"
+  },
+  {
+   "path": "patches/fork-0025-full-barriers-switch.patch",
+   "sha256": "cc1c48de6c8704b22323b9fa52726c5d00e5f207653294a12a0cc06e8b659392"
+  },
+  {
+   "path": "patches/fork-0026-copy-back-drops-carried-shadows.patch",
+   "sha256": "ac951cf54373333874040f8c3f7d834da2971a9aed9eca90524c055047b87fd3"
+  },
+  {
+   "path": "patches/fork-0027-keep-room-cap-from-the-environment.patch",
+   "sha256": "e4e2becc4f7d67434eed722a5e68be7b5ba2ee9ca634b643caed5181d559e2bd"
+  },
+  {
+   "path": "patches/fork-0028-placement-sites.patch",
+   "sha256": "6f01ade5f86f4e537172749f46647fe0063cabfe70cdf3ec35315da67be65553"
+  },
+  {
+   "path": "patches/fork-0029-memoryless-backings-cover.patch",
+   "sha256": "aad6ac2fd6a461110b77d98fd09d8bd986dd9804fef8f12f43df54eeed0b6b5d"
+  },
+  {
+   "path": "patches/fork-0030-idle-merge-scratch-spares.patch",
+   "sha256": "f1505cd5b37a4ab570876d96fadd35386f2a3bb3e2886c37f2f340067749a6c1"
+  },
+  {
+   "path": "patches/fork-0031-backing-cover-switch-and-pool-report.patch",
+   "sha256": "793248f25ae97ecc2a5c0ffb75e9af361b4594f19c3a86d5f62116d528e2afab"
+  },
+  {
+   "path": "patches/app-0001-mtlb-22.patch",
+   "sha256": "3b4ba87488cbf66ae1069679b405b7a55076b5048f0bb02ac92ca0f5c2687767"
+  },
+  {
+   "path": "patches/app-0002-fat-slice-unwrap.patch",
+   "sha256": "e48ec8053b523e4f88fe0532b1aaba9a37242321192215ecafaa77bf978504dd"
+  },
+  {
+   "path": "patches/app-0003-dedicated-block.patch",
+   "sha256": "f89717e0b9802c53ab524a0517d72bcbb765fa29955ab4958e0d9264985b47fc"
+  },
+  {
+   "path": "patches/macos-0001-ycbcr-planes-only.patch",
+   "sha256": "abdcf7dd1b82e03b275fe14a78777f561558191da3143491d59d8b0b46d69ead"
+  },
+  {
+   "path": "patches/macos-0003-gmark-deferred.patch",
+   "sha256": "772d20c87d3bc9d7026910f8b26c79df67837522d3c6b482e0e92462f68f7555"
+  }
+ ]
+}

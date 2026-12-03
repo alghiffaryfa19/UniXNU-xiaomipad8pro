@@ -1,0 +1,546 @@
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f455b663608a3ce99b5a8f8be60844ec96d137c8..fdd9ccb214e33c688de8f2f7685dd73eb7c3a129 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1922;
++pub const SEMANTICS_VERSION: u32 = 1924;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/memory/handles.rs b/crates/metal2vulkan/src/memory/handles.rs
+index 25426208ef098c83fab951f3de3f102a0e6efe48..13ee69a970c401bd996c25da1bca99a8e1f9bdbb 100644
+--- a/crates/metal2vulkan/src/memory/handles.rs
++++ b/crates/metal2vulkan/src/memory/handles.rs
+@@ -814,7 +814,7 @@ fn nested_address(
+                 let (delta, more) =
+                     super::provenance::gep_displacement(e, layouts, *src_ty, indices).ok()?;
+                 konst = konst.checked_add(delta?)?;
+-                strides.extend(more);
++                strides.extend(more.into_iter().map(|(_, stride)| stride));
+                 at = *base;
+             }
+             InstKind::Cast {
+diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
+index c8f263bd3b9e87c06fc2e93200089fd82dd576c3..257ef45f5eab2b03bee9c04260238e9ff0f14ec9 100644
+--- a/crates/metal2vulkan/src/memory/provenance.rs
++++ b/crates/metal2vulkan/src/memory/provenance.rs
+@@ -23,10 +23,12 @@
+ use std::collections::{BTreeMap, HashMap};
+ 
+ use crate::air::abi::{AbiHandle, AbiInt, Member, MemberKind, ParamBinding, ParamRole};
+-use crate::air::intrinsics::{AirIntrinsic, HandleKind, Operand, ResultField, Signature};
++use crate::air::intrinsics::{
++    AirIntrinsic, HandleKind, Math, MathFn, Operand, ResultField, Sign, Signature,
++};
+ use crate::air::ir::{
+-    AddrSpace, BlockId, Body, Callee, CastOp, Const, ConstExpr, ConstId, GlobalId, Inst, InstId,
+-    InstKind, Type, TypeId, TypeLayouts, Value, ValueIndex,
++    AddrSpace, BinOp, BlockId, Body, Callee, CastOp, Const, ConstExpr, ConstId, GlobalId, Inst,
++    InstId, InstKind, Type, TypeId, TypeLayouts, Value, ValueIndex,
+ };
+ use crate::air::Entry;
+ use crate::budget::Meter;
+@@ -683,18 +685,18 @@ fn const_index(e: &Entry, v: Value) -> Option<i64> {
+ 
+ /// The byte displacement of `getelementptr src_ty, _, idx..` in `e`'s module under `layouts`:
+ /// the sum of its constant indices' displacements (`None` once it leaves `i64`), and the stride
+-/// of each dynamic index (one per array level; an index over zero-sized elements adds none). A
++/// and operand of each dynamic index (an index over zero-sized elements adds none). A
+ /// struct index that is not constant, or an element the layouts do not size, is `Lowering(Access)`.
+ pub(crate) fn gep_displacement(
+     e: &Entry,
+     layouts: &TypeLayouts,
+     src_ty: TypeId,
+     idx: &[Value],
+-) -> Result<(Option<i64>, Vec<u64>), Error> {
++) -> Result<(Option<i64>, Vec<(Value, u64)>), Error> {
+     // The exact constant displacement; `None` once it leaves `i128` (several huge indices),
+     // which makes the offset unknown (`Top`) like any displacement outside `i64`.
+     let mut konst: Option<i128> = Some(0);
+-    let mut strides: Vec<u64> = Vec::new();
++    let mut terms = Vec::new();
+     let mut cur = src_ty;
+     for (n, &i) in idx.iter().enumerate() {
+         let scale = if n == 0 {
+@@ -729,10 +731,70 @@ pub(crate) fn gep_displacement(
+                 })
+             }
+             None if scale == 0 => {}
+-            None => strides.push(scale),
++            None => terms.push((i, scale)),
+         }
+     }
+-    Ok((konst.and_then(|c| i64::try_from(c).ok()), strides))
++    Ok((konst.and_then(|c| i64::try_from(c).ok()), terms))
++}
++
++/// An unsigned upper bound from an explicit clamp or mask in the index expression. A GEP
++/// sign-extends its index, so the caller uses the bound only when it excludes the sign bit.
++fn index_upper(e: &Entry, body: &Body, mut index: Value) -> Option<i64> {
++    let Type::Int(width) = e.module.types().get(e.module.value_ty(e.func, index)?)? else {
++        return None;
++    };
++    let signed_max = i64::MAX.checked_shr(64_u32.checked_sub(u32::from(*width))?)?;
++    // Cap this walk independently of the length of an extension chain.
++    for _ in 0..8 {
++        let Value::Inst(id) = index else { return None };
++        let inst = body.insts.get(id)?;
++        let constant = |a, b| {
++            [a, b].into_iter().find_map(|v| {
++                let Value::Const(c) = v else { return None };
++                let k = e.module.consts().get(c)?;
++                match k.value {
++                    Const::Int(bits) => i64::try_from(bits).ok(),
++                    Const::Null => Some(0),
++                    _ => None,
++                }
++            })
++        };
++        let upper = match &inst.kind {
++            InstKind::Cast {
++                op: CastOp::ZExt,
++                v,
++            } => {
++                index = *v;
++                continue;
++            }
++            InstKind::BinOp {
++                op: BinOp::And,
++                a,
++                b,
++                ..
++            } => constant(*a, *b),
++            InstKind::Call(call)
++                if matches!(
++                    call.callee,
++                    Callee::Air {
++                        op: AirIntrinsic::Math(Math {
++                            f: MathFn::IMin(Sign::Unsigned),
++                            ..
++                        }),
++                        ..
++                    }
++                ) =>
++            {
++                match call.args.as_ref() {
++                    [a, b] => constant(*a, *b),
++                    _ => None,
++                }
++            }
++            _ => None,
++        }?;
++        return (upper <= signed_max).then_some(upper);
++    }
++    None
+ }
+ 
+ /// The dense index of a pointer-typed argument or instruction.
+@@ -1192,11 +1254,33 @@ impl<'a> Cx<'a> {
+ 
+     /// The fact of `getelementptr src_ty, base, idx..`.
+     fn gep(&self, base: PtrFact, src_ty: TypeId, idx: &[Value]) -> Result<PtrFact, Error> {
+-        let (delta, strides) = gep_displacement(self.e, self.layouts, src_ty, idx)?;
+-        let range = match (base.range, delta, strides.is_empty()) {
++        let (delta, terms) = gep_displacement(self.e, self.layouts, src_ty, idx)?;
++        let upper = if terms.is_empty() {
++            Some(0)
++        } else if self
++            .sets
++            .get(base.roots)
++            .iter()
++            .all(|r| matches!(r, Root::Alloca(_)))
++        {
++            self.e.module.func(self.e.func).and_then(|f| {
++                let body = f.body.as_ref()?;
++                terms.iter().try_fold(0i64, |sum, &(index, stride)| {
++                    let term = index_upper(self.e, body, index)?
++                        .checked_mul(i64::try_from(stride).ok()?)?;
++                    sum.checked_add(term)
++                })
++            })
++        } else {
++            None
++        };
++        let range = match (base.range, delta, upper) {
+             (OffsetRange::Empty, _, _) => OffsetRange::Empty,
+-            (OffsetRange::Span { lo, hi }, Some(d), true) => {
+-                match (lo.checked_add(d), hi.checked_add(d)) {
++            (OffsetRange::Span { lo, hi }, Some(d), Some(upper)) => {
++                match (
++                    lo.checked_add(d),
++                    hi.checked_add(d).and_then(|hi| hi.checked_add(upper)),
++                ) {
+                     (Some(lo), Some(hi)) => OffsetRange::Span { lo, hi },
+                     _ => OffsetRange::Top,
+                 }
+@@ -1204,11 +1288,11 @@ impl<'a> Cx<'a> {
+             _ => OffsetRange::Top,
+         };
+         // Each dynamic term adds its stride (one per nested array level).
+-        let added = strides
++        let added = terms
+             .iter()
+-            .try_fold(None::<Strides>, |acc, s| match acc {
+-                None => Strides::one(*s).map(Some),
+-                Some(acc) => acc.with(*s).map(Some),
++            .try_fold(None::<Strides>, |acc, &(_, stride)| match acc {
++                None => Strides::one(stride).map(Some),
++                Some(acc) => acc.with(stride).map(Some),
+             });
+         let shape = match (base.shape, delta, added) {
+             (Shape::Empty, _, _) => Shape::Empty,
+@@ -2638,7 +2722,6 @@ impl Walk<'_, '_> {
+         }
+         m.charge(map_entry_bytes::<InstId, ()>())?;
+         self.cx.cells.facts.accesses.insert(id);
+-        let slot = Slot::of(f.range);
+         let cells: Vec<InstId> = roots
+             .iter()
+             .filter_map(|r| match r {
+@@ -2646,9 +2729,12 @@ impl Walk<'_, '_> {
+                 _ => None,
+             })
+             .collect();
+-        grow(&mut self.slots, cells.len(), m)?;
+-        for a in cells {
+-            self.slots.push((a, slot, v, id));
++        for slot in Slot::access(f) {
++            m.tick(1)?;
++            grow(&mut self.slots, cells.len(), m)?;
++            for &a in &cells {
++                self.slots.push((a, slot, v, id));
++            }
+         }
+         Ok(true)
+     }
+diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
+index 5472c072a66c7b09f6df75b084e090ce6470483a..eb99f34519e3d63dcf94c4a0cb379fdcb3dbe6ee 100644
+--- a/crates/metal2vulkan/src/memory/provenance/cells.rs
++++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
+@@ -8,8 +8,9 @@
+ //! (`lower::access::cell`).
+ //!
+ //! **Slots.** A pointer access into a cell lands at its exact byte offset ([`Slot::At`]) or, when
+-//! the offset is not a translation-time constant, anywhere ([`Slot::Any`]). A load at `o` reads the
+-//! pointers stored at `o` and at `Any`; a load at `Any` reads every slot of the cell.
++//! a strided offset is bounded, at each possible pointer-width position in that range. An access
++//! with no such bound can be anywhere ([`Slot::Any`]). A load at `o` reads the pointers stored at
++//! `o` and at `Any`; a load at `Any` reads every slot of the cell.
+ //!
+ //! **Closure.** The analysis first assumes every alloca forwards, runs the fixpoint, and then
+ //! verifies each alloca against the final facts ([`verify`]). An alloca is **open** (its pointer
+@@ -76,7 +77,7 @@ use crate::air::ir::{
+ use crate::budget::{tree_bytes, Meter};
+ use crate::error::Error;
+ 
+-use super::{grow, map_entry_bytes, push_working, Cx, Extent, OffsetRange, PtrFact, Root};
++use super::{grow, map_entry_bytes, push_working, Cx, Extent, OffsetRange, PtrFact, Root, Shape};
+ 
+ /// Where a pointer access into a cell lands.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+@@ -91,6 +92,23 @@ impl Slot {
+     pub(crate) fn of(range: OffsetRange) -> Slot {
+         range.exact().map_or(Slot::Any, Slot::At)
+     }
++
++    /// A bounded strided access meets only this range of slots. Every possible offset must have
++    /// the same residue modulo the pointer size, and enumerating the range must stay bounded.
++    pub(super) fn access(fact: PtrFact) -> impl Iterator<Item = Slot> {
++        let bounded = match (fact.range, fact.shape) {
++            (OffsetRange::Span { lo, hi }, Shape::Strided { base, strides })
++                if hi.abs_diff(lo) / (POINTER_BYTES as u64) < MAX_BOUNDED_SLOTS
++                    && base.rem_euclid(POINTER_BYTES) == lo.rem_euclid(POINTER_BYTES)
++                    && strides.iter().all(|s| s % POINTER_BYTES as u64 == 0) =>
++            {
++                Some((lo..=hi).step_by(POINTER_BYTES as usize).map(Slot::At))
++            }
++            _ => None,
++        };
++        let fallback = bounded.is_none().then(|| Slot::of(fact.range));
++        bounded.into_iter().flatten().chain(fallback)
++    }
+ }
+ 
+ /// The endpoints of a copy between forwarding cells ([`Cx::copy_endpoints`]).
+@@ -374,18 +392,30 @@ impl Cx<'_> {
+                 _ => None,
+             })
+             .collect();
+-        let slot = Slot::of(f.range);
+         let mut out = PtrFact::BOTTOM;
+         let mut zeroed = false;
+         for a in cells {
+             if self.cells.readers.insert((a, me)) {
+                 self.cells.charge(READER_BYTES, m)?;
+             }
+-            zeroed = zeroed || self.cells.zeroed(a, slot, m)?;
+-            let all = (a, Slot::At(i64::MIN))..=(a, Slot::Any);
+-            for (&(_, s), x) in self.cells.contents.range(all) {
++            for slot in Slot::access(f) {
+                 m.tick(1)?;
+-                if slot == Slot::Any || s == Slot::Any || s == slot {
++                zeroed = zeroed || self.cells.zeroed(a, slot, m)?;
++                let (first, last, wild) = match slot {
++                    Slot::At(_) => (
++                        (a, slot),
++                        (a, slot),
++                        self.cells.contents.get(&(a, Slot::Any)),
++                    ),
++                    Slot::Any => ((a, Slot::At(i64::MIN)), (a, Slot::Any), None),
++                };
++                let exact = self
++                    .cells
++                    .contents
++                    .range(first..=last)
++                    .map(|(_, fact)| fact);
++                for x in exact.chain(wild) {
++                    m.tick(1)?;
+                     out = PtrFact {
+                         roots: self.sets.join(out.roots, x.roots, m)?,
+                         range: out.range.join(x.range),
+@@ -431,16 +461,18 @@ impl Cx<'_> {
+                     _ => None,
+                 })
+                 .collect();
+-            let slot = Slot::of(pf.range);
+             for a in cells {
+-                let old = self.cells.contents.get(&(a, slot)).copied();
+-                let new = self.join(old.unwrap_or(PtrFact::BOTTOM), vf, m)?;
+-                if Some(new) != old {
+-                    if old.is_none() {
+-                        self.cells.charge(CONTENT_BYTES, m)?;
++                for slot in Slot::access(pf) {
++                    m.tick(1)?;
++                    let old = self.cells.contents.get(&(a, slot)).copied();
++                    let new = self.join(old.unwrap_or(PtrFact::BOTTOM), vf, m)?;
++                    if Some(new) != old {
++                        if old.is_none() {
++                            self.cells.charge(CONTENT_BYTES, m)?;
++                        }
++                        self.cells.contents.insert((a, slot), new);
++                        grew.push(a);
+                     }
+-                    self.cells.contents.insert((a, slot), new);
+-                    grew.push(a);
+                 }
+             }
+         }
+@@ -1568,6 +1600,9 @@ fn note_range(u: &mut Use, range: (i64, i64), m: &mut Meter) -> Result<bool, Err
+ /// The store size of a pointer (the AIR datalayout's `p:64`).
+ const POINTER_BYTES: i64 = 8;
+ 
++/// Above this many possible slots, use the existing whole-cell analysis.
++const MAX_BOUNDED_SLOTS: u64 = 32;
++
+ /// Record an access of type `ty` through `ptr`.
+ fn note_access(
+     cx: &mut Cx<'_>,
+@@ -1602,18 +1637,21 @@ fn note_access(
+                 u.open = true;
+                 continue;
+             }
+-            match Slot::of(f.range) {
+-                Slot::At(o) => {
+-                    if !u.slots.contains_key(&o) {
+-                        m.charge(map_entry_bytes::<i64, TypeId>())?;
+-                    }
+-                    if u.slots.insert(o, ty).is_some_and(|t| t != ty) {
+-                        u.open = true;
++            for slot in Slot::access(f) {
++                m.tick(1)?;
++                match slot {
++                    Slot::At(o) => {
++                        if !u.slots.contains_key(&o) {
++                            m.charge(map_entry_bytes::<i64, TypeId>())?;
++                        }
++                        if u.slots.insert(o, ty).is_some_and(|t| t != ty) {
++                            u.open = true;
++                        }
+                     }
+-                }
+-                Slot::Any => {
+-                    if u.wild.replace(ty).is_some_and(|t| t != ty) {
+-                        u.open = true;
++                    Slot::Any => {
++                        if u.wild.replace(ty).is_some_and(|t| t != ty) {
++                            u.open = true;
++                        }
+                     }
+                 }
+             }
+diff --git a/crates/metal2vulkan/src/tests/engine_pointer_cells.rs b/crates/metal2vulkan/src/tests/engine_pointer_cells.rs
+index 216ebb166266bf4ee5ad9209bd9ad2b771c56f78..8dee137c8f1083d2828159848709ef7c6a091e3c 100644
+--- a/crates/metal2vulkan/src/tests/engine_pointer_cells.rs
++++ b/crates/metal2vulkan/src/tests/engine_pointer_cells.rs
+@@ -58,7 +58,12 @@ fn assemble(name: &str, text: &str) -> Option<Vec<u8>> {
+     ));
+     std::fs::create_dir_all(&dir).expect("scratch");
+     let ll = dir.join("k.ll");
+-    std::fs::write(&ll, format!("{HEADER}{text}")).expect("write");
++    let source = if text.starts_with("target datalayout") {
++        text.to_owned()
++    } else {
++        format!("{HEADER}{text}")
++    };
++    std::fs::write(&ll, source).expect("write");
+     let r = llvm_assemble(&ll);
+     let _ = std::fs::remove_dir_all(&dir);
+     match r {
+@@ -1557,6 +1562,93 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
+     }
+ }
+ 
++/// The clamped texture index cannot touch the adjacent sampler or data. Moving the limit one
++/// element higher puts the texture load over the scalar field and opens the cell.
++#[test]
++fn bounded_texture_slots_in_a_mixed_cell_remain_typed() {
++    let source = include_str!("fixtures/bounded_texture_cell.ll");
++    let overlap = source.replace(
++        "@air.min.u.i32(i32 %index, i32 1)",
++        "@air.min.u.i32(i32 %index, i32 2)",
++    );
++    let Some(bounded) = assemble("bounded_texture_cell", source) else {
++        return;
++    };
++    let overlapping = assemble("overlapping_texture_cell", &overlap).expect("overlap AIR");
++    for stem in PROFILES {
++        let prof = p(stem);
++        let artifact =
++            compile(&bounded, "sample_local", &prof).unwrap_or_else(|e| panic!("{stem}: {e}"));
++        link_and_validate(&artifact, &prof).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
++        let uses = |name| artifact.strategies.entries.get(name).map_or(0, |u| u.uses);
++        assert_eq!(uses("access.cell.bits"), 1, "{stem}");
++        assert_eq!(uses("access.cell.store"), 3, "{stem}");
++        assert_eq!(uses("access.cell.load"), 2, "{stem}");
++        assert!(
++            artifact
++                .strategies
++                .entries
++                .keys()
++                .all(|name| !name.contains("heap")),
++            "{stem}"
++        );
++        assert!(
++            matches!(
++                compile(&overlapping, "sample_local", &prof),
++                Err(Error::Unsupported(_))
++            ),
++            "{stem}"
++        );
++    }
++}
++
++/// A clamped read from a pointer array chooses between its two buffer roots. The third pointer
++/// and the scalar alongside the array remain independent, and the index clamp survives lowering.
++#[test]
++fn bounded_buffer_slots_in_a_mixed_cell_forward_the_selected_pointer() {
++    let name = "bounded_buffer_cell";
++    let text = kernel(
++        name,
++        4,
++        "%Local = type { ptr addrspace(1), [2 x ptr addrspace(1)], i32 }",
++        r#"entry:
++  %local = alloca %Local, align 8
++  %other = getelementptr inbounds %Local, ptr %local, i64 0, i32 0
++  store ptr addrspace(1) %b3, ptr %other, align 8
++  %slot0 = getelementptr inbounds %Local, ptr %local, i64 0, i32 1, i64 0
++  store ptr addrspace(1) %b1, ptr %slot0, align 8
++  %slot1 = getelementptr inbounds %Local, ptr %local, i64 0, i32 1, i64 1
++  store ptr addrspace(1) %b2, ptr %slot1, align 8
++  %data = getelementptr inbounds %Local, ptr %local, i64 0, i32 2
++  store i32 %t, ptr %data, align 4
++  %pick = call i32 @air.min.u.i32(i32 %t, i32 1)
++  %index = zext i32 %pick to i64
++  %slot = getelementptr inbounds %Local, ptr %local, i64 0, i32 1, i64 %index
++  %selected = load ptr addrspace(1), ptr %slot, align 8
++  %side = load ptr addrspace(1), ptr %other, align 8
++  %a = load i32, ptr addrspace(1) %selected, align 4
++  %b = load i32, ptr addrspace(1) %side, align 4
++  %c = load i32, ptr %data, align 4
++  %sum = add i32 %a, %b
++  %value = add i32 %sum, %c
++  %dst = getelementptr inbounds i32, ptr addrspace(1) %b0, i32 %t
++  store i32 %value, ptr addrspace(1) %dst, align 4
++  ret void
++"#,
++    );
++    let text = format!("{text}\ndeclare i32 @air.min.u.i32(i32, i32)\n");
++    let Some(bc) = assemble(name, &text) else {
++        return;
++    };
++    let buffers = [vec![0; THREADS as usize], vec![11], vec![19], vec![53]];
++    let expected: Vec<_> = (0..THREADS)
++        .map(|t| 53 + if t == 0 { 11 } else { 19 } + t)
++        .collect();
++    for (stem, got) in run_everywhere(&bc, name, &buffers, (3, 2)) {
++        assert_eq!(got[0], expected, "{stem}");
++    }
++}
++
+ /// A pointer slot copied to another cell through an integer (`load i64` stored as is, the
+ /// `fsSFBCompose*` shape) is a slot copy of its 8 bytes, as a `memcpy` of them is: the
+ /// destination's pointer load reads the buffer back statically, through a chain of two copies.
+diff --git a/crates/metal2vulkan/src/tests/fixtures/bounded_texture_cell.ll b/crates/metal2vulkan/src/tests/fixtures/bounded_texture_cell.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..8188b3022e01553c9298b70a56fbd8f30e746049
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/fixtures/bounded_texture_cell.ll
+@@ -0,0 +1,54 @@
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++%Sampler = type { ptr addrspace(2) }
++%Image = type { ptr addrspace(1) }
++%Local = type { %Sampler, [2 x %Image], i32 }
++
++define void @sample_local(ptr addrspace(2) %s, ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %index) {
++entry:
++  %local = alloca %Local, align 16
++  %sampler_slot = getelementptr inbounds %Local, ptr %local, i64 0, i32 0, i32 0
++  store ptr addrspace(2) %s, ptr %sampler_slot, align 16
++  %image0 = getelementptr inbounds %Local, ptr %local, i64 0, i32 1, i64 0, i32 0
++  store ptr addrspace(1) %a, ptr %image0, align 8
++  %image1 = getelementptr inbounds %Local, ptr %local, i64 0, i32 1, i64 1, i32 0
++  %bits = ptrtoint ptr addrspace(1) %b to i64
++  store i64 %bits, ptr %image1, align 16
++  %data = getelementptr inbounds %Local, ptr %local, i64 0, i32 2
++  store i32 %index, ptr %data, align 8
++  br label %sample
++
++sample:
++  %bounded = call i32 @air.min.u.i32(i32 %index, i32 1)
++  %offset = zext i32 %bounded to i64
++  %element = getelementptr inbounds %Local, ptr %local, i64 0, i32 1, i64 %offset, i32 0
++  %texture = load ptr addrspace(1), ptr %element, align 8
++  %sampler = load ptr addrspace(2), ptr %sampler_slot, align 16
++  %value = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %texture, ptr addrspace(2) %sampler, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
++  %texel = extractvalue { <4 x float>, i8 } %value, 0
++  %red = extractelement <4 x float> %texel, i32 0
++  %sample_bits = bitcast float %red to i32
++  %stored = load i32, ptr %data, align 8
++  %result = xor i32 %sample_bits, %stored
++  %target = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %index
++  store i32 %result, ptr addrspace(1) %target, align 4
++  ret void
++}
++
++declare i32 @air.min.u.i32(i32, i32)
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++
++!air.kernel = !{!0}
++!air.version = !{!8}
++!air.language_version = !{!9}
++!0 = !{ptr @sample_local, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5, !6, !7}
++!3 = !{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
++!4 = !{i32 1, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"a"}
++!5 = !{i32 2, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"b"}
++!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
++!7 = !{i32 4, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"index"}
++!8 = !{i32 2, i32 8, i32 0}
++!9 = !{!"Metal", i32 4, i32 0, i32 0}
