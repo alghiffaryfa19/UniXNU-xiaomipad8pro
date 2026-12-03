@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include <stdint.h>
+
+namespace gopswapinfo {
+
+// In the 27.0.1 collection this is AppleParavirtDisplay's word in the base
+// class's tail padding. The same offset belongs to the family on ABI 2.
+inline constexpr unsigned kHoldABI = 1;
+inline constexpr unsigned kSwapInfoHeld = 7634;
+
+template <unsigned ABI>
+inline bool held(void *display)
+{
+    if constexpr (ABI == kHoldABI)
+        return *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(display) + kSwapInfoHeld) != 0;
+    return false;
+}
+
+template <unsigned ABI>
+inline bool setHeld(void *display, bool enabled, bool hold)
+{
+    if constexpr (ABI == kHoldABI) {
+        if (enabled) {
+            *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(display) + kSwapInfoHeld) = hold;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Accessed only under the framebuffer gate. Reserve one slot so read == write
+// always means empty, including when completions keep arriving while dark.
+template <typename Info, unsigned Size>
+struct Ring {
+    static_assert(Size > 1);
+    Info entries[Size];
+    unsigned read = 0, write = 0;
+
+    Info *next() { return &entries[write]; }
+
+    bool hold()
+    {
+        write = (write + 1) % Size;
+        if (read != write)
+            return false;
+        read = (read + 1) % Size;
+        return true;   // discard the oldest record
+    }
+
+    template <typename Dispatch>
+    unsigned flush(Dispatch dispatch)
+    {
+        unsigned count = 0;
+        while (read != write) {
+            Info *info = &entries[read];
+            read = (read + 1) % Size;
+            dispatch(info);
+            ++count;
+        }
+        return count;
+    }
+};
+
+}  // namespace gopswapinfo
