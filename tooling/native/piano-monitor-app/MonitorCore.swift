@@ -1,5 +1,5 @@
 /* MonitorCore.swift - the PianoMonitor app's data side: the same sources and parsers as
- * tooling/native/piano-top (monitor_parse.h), the 1 Hz sampler and the fixture selftest.
+ * tooling/native/piano-top (monitor_parse.h), the sampler and the fixture selftest.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026, Leo Zhang. All rights reserved.
@@ -13,7 +13,10 @@
  *          InputMW, IBUS, VBUS, ChargePathName
  */
 import Foundation
+import AppKit
+import CoreGraphics
 import IOKit
+import Observation
 
 struct Cluster {
   var id: Int
@@ -266,31 +269,154 @@ enum MonitorRead {
   }
 }
 
+/* ---- the menu-bar label ----------------------------------------------------------------------- */
+
+enum MenuLabel {
+  static let fallback = "Piano"
+
+  static func ghz(_ mhz: Double) -> String {
+    mhz >= 1000 ? String(format: "%.1f GHz", mhz / 1000.0) : String(format: "%.0f MHz", mhz)
+  }
+
+  static func text(sample: Sample, cpuMhz: Double?, defaults: UserDefaults) -> String {
+    func show(_ key: String) -> Bool {
+      defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
+    }
+    var parts: [String] = []
+    if show("showCPU"), let cpuMhz {
+      parts.append("CPU \(ghz(cpuMhz))")
+    }
+    if show("showGPU"), sample.gpu.have {
+      parts.append("GPU \(ghz(sample.gpu.mhz))")
+    }
+    if show("showTemp"), let skin = sample.skinMC {
+      parts.append(String(format: "%.0f°C", skin / 1000.0))
+    }
+    if show("showPower"), let w = sample.battery.sysWatts {
+      parts.append(String(format: "%.1f W", abs(w)))
+    }
+    return parts.isEmpty ? fallback : parts.joined(separator: " · ")
+  }
+}
+
 /* ---- history + the model the views observe ---------------------------------------------------- */
 
-final class MonitorModel: ObservableObject {
-  static let capacity = 300                       // 5 minutes at 1 Hz
-  @Published var sample = Sample()
-  @Published var cpuHist: [Double] = []           // the busiest cluster's MHz
-  @Published var gpuHist: [Double] = []
-  @Published var tempHist: [Double] = []          // the skin, C
-  @Published var powerHist: [Double] = []         // the system estimate, W (absolute)
-  @Published var cpuMhz: Double = 0
-  @Published var gpuMhz: Double = 0
-  @Published var skinC: Double = 0
-  @Published var watts: Double = 0
+struct MonitorSession {
+  var displayAwake = true
+  var active = true
+  var locked = false
+
+  static var current: Self {
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    return Self(displayAwake: CGDisplayIsAsleep(CGMainDisplayID()) == 0,
+                active: session?[kCGSessionOnConsoleKey as String] as? Bool ?? true,
+                locked: session?["CGSSessionScreenIsLocked"] as? Bool ?? false)
+  }
+}
+
+struct HistoryPoint {
+  let time: ContinuousClock.Instant
+  let cpuMhz: Double
+  let gpuMhz: Double
+  let skinC: Double
+  let watts: Double
+}
+
+@MainActor
+@Observable
+final class MonitorModel {
+  static let historyDuration: Duration = .seconds(300)
+  static let screenLocked = Notification.Name("com.apple.screenIsLocked")
+  static let screenUnlocked = Notification.Name("com.apple.screenIsUnlocked")
+
+  private(set) var labelText = MenuLabel.fallback
+  private(set) var sample = Sample()
+  private(set) var history: [HistoryPoint] = []
   // the OS switch's boot flag (read through the piano-power-settings daemon; machdep.piano_bootflag is root-only both ways)
-  @Published var bootFlag = -1                    // the raw byte (-1 unreadable, or the daemon absent)
-  @Published var bootDaemon = false               // the daemon answered the read
-  @Published var bootError = ""                   // why it did not (when bootDaemon is false)
-  @Published var chargeLimit = false              // 80% hold + bypass (ChargeLimit via piano-power-settings)
-  @Published var chargeLimitAvailable = false
+  private(set) var bootFlag = -1
+  private(set) var bootDaemon = false
+  private(set) var chargeLimit = false
+  private(set) var chargeLimitAvailable = false
+
+  private let defaults: UserDefaults
+  private let readSample: () -> Sample
+  private let closedInterval: TimeInterval
+  @ObservationIgnored private var session: MonitorSession
+  @ObservationIgnored private var popoverOpen = false
+  @ObservationIgnored private var timer: Timer?
+  @ObservationIgnored private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+
+  var samplingInterval: TimeInterval? { timer?.timeInterval }
+
+  init(defaults: UserDefaults = .standard, readSample: @escaping () -> Sample = MonitorRead.sample,
+       session: MonitorSession = .current, workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
+       lockNotifications: NotificationCenter = DistributedNotificationCenter.default()) {
+    self.defaults = defaults
+    self.readSample = readSample
+    self.session = session
+    let configured = defaults.double(forKey: "closedPollIntervalSeconds")
+    closedInterval = configured.isFinite && configured >= 1 ? configured : 5
+
+    observe(NSWorkspace.screensDidSleepNotification, in: workspace, field: \.displayAwake, value: false)
+    observe(NSWorkspace.screensDidWakeNotification, in: workspace, field: \.displayAwake, value: true)
+    observe(NSWorkspace.sessionDidResignActiveNotification, in: workspace, field: \.active, value: false)
+    observe(NSWorkspace.sessionDidBecomeActiveNotification, in: workspace, field: \.active, value: true)
+    observe(Self.screenLocked, in: lockNotifications, field: \.locked, value: true)
+    observe(Self.screenUnlocked, in: lockNotifications, field: \.locked, value: false)
+    updateTimer()
+  }
+
+  deinit {
+    timer?.invalidate()
+    for (center, observer) in observers { center.removeObserver(observer) }
+  }
+
+  private func observe(_ name: Notification.Name, in center: NotificationCenter,
+                       field: WritableKeyPath<MonitorSession, Bool> & Sendable, value: Bool) {
+    let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.session[keyPath: field] = value
+        self.updateTimer()
+      }
+    }
+    observers.append((center, observer))
+  }
+
+  func setPopoverOpen(_ open: Bool) {
+    guard popoverOpen != open else { return }
+    popoverOpen = open
+    updateTimer(sampleImmediately: open)
+  }
+
+  private func updateTimer(sampleImmediately: Bool = false) {
+    let canSample = session.displayAwake && session.active && !session.locked
+    guard canSample else {
+      timer?.invalidate()
+      timer = nil
+      return
+    }
+
+    let wasPaused = timer == nil
+    let interval = popoverOpen ? 1 : closedInterval
+    if samplingInterval != interval {
+      timer?.invalidate()
+      let next = Timer(fire: Date(timeIntervalSinceNow: interval), interval: interval, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated { self?.tick() }
+      }
+      next.tolerance = interval / 5
+      timer = next
+      RunLoop.main.add(next, forMode: .common)
+    }
+    if wasPaused || sampleImmediately {
+      tick()
+    }
+  }
 
   // the boot flag, read once the popover opens (not every tick: the byte only changes on a request)
   func refreshBootFlag() {
     let r = BootFlagClient.read()
     bootDaemon = r.ok
-    bootError = r.error
     bootFlag = r.bootflag
     let c = BootFlagClient.readChargeLimit()
     chargeLimitAvailable = c.ok
@@ -302,22 +428,21 @@ final class MonitorModel: ObservableObject {
     if r.ok { chargeLimit = on }
   }
 
-  private func push(_ list: inout [Double], _ v: Double?) {
-    list.append(v ?? list.last ?? 0)
-    if list.count > MonitorModel.capacity { list.removeFirst(list.count - MonitorModel.capacity) }
-  }
-
-  func tick() {
-    let s = MonitorRead.sample()
+  private func tick() {
+    let s = readSample()
+    let cpuMhz = s.clusters.compactMap(\.nowMhz).max()
+    let text = MenuLabel.text(sample: s, cpuMhz: cpuMhz, defaults: defaults)
+    if labelText != text { labelText = text }
     sample = s
-    cpuMhz = s.clusters.compactMap(\.nowMhz).max() ?? 0
-    gpuMhz = s.gpu.have ? s.gpu.mhz : 0
-    skinC = (s.skinMC ?? 0) / 1000.0
-    watts = abs(s.battery.sysWatts ?? 0)
-    push(&cpuHist, s.clusters.compactMap(\.nowMhz).max())
-    push(&gpuHist, s.gpu.have ? s.gpu.mhz : nil)
-    push(&tempHist, s.skinMC.map { $0 / 1000.0 })
-    push(&powerHist, s.battery.sysWatts.map(abs))
+    let now = ContinuousClock.now
+    let cutoff = now - Self.historyDuration
+    let expired = history.prefix(while: { $0.time < cutoff }).count
+    if expired > 0 { history.removeFirst(expired) }
+    let last = history.last
+    history.append(HistoryPoint(time: now, cpuMhz: cpuMhz ?? last?.cpuMhz ?? 0,
+                                gpuMhz: s.gpu.have ? s.gpu.mhz : last?.gpuMhz ?? 0,
+                                skinC: s.skinMC.map { $0 / 1000 } ?? last?.skinC ?? 0,
+                                watts: s.battery.sysWatts.map(abs) ?? last?.watts ?? 0))
   }
 }
 

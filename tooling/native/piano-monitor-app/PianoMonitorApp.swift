@@ -4,15 +4,15 @@
  * Copyright (c) 2026, Leo Zhang. All rights reserved.
  *
  * The data side is MonitorCore.swift (the same parsers and sources as piano-top). The app is
- * LSUIElement (no Dock icon), polls at 1 Hz while running, and never talks to the kernel beyond
- * the read-only sysctls and the IORegistry.
+ * LSUIElement (no Dock icon) and reads kernel metrics through sysctls and the IORegistry.
  */
+import AppKit
 import SwiftUI
 import ServiceManagement
 
 @main
 struct PianoMonitorMain {
-  static func main() {
+  @MainActor static func main() {
     var fixtures = ""
     var args = Array(CommandLine.arguments.dropFirst())
     if let at = args.firstIndex(of: "--selftest") {
@@ -26,49 +26,61 @@ struct PianoMonitorMain {
 }
 
 struct PianoMonitorApp: App {
-  @StateObject private var model = MonitorModel()
-  @Environment(\.scenePhase) private var scenePhase
+  @State private var model = MonitorModel()
 
   var body: some Scene {
     MenuBarExtra {
       PopoverView(model: model)
-        .onAppear { model.tick(); model.refreshBootFlag() }
+        .background(PopoverVisibility(model: model))
+        .onAppear { model.refreshBootFlag() }
     } label: {
-      Text(MenuLabel.text(model: model))
+      Text(model.labelText)
     }
     .menuBarExtraStyle(.window)
   }
 }
 
-/* ---- the menu-bar label (configurable segments, the brief's "CPU 2.7 GHz · GPU 607 · 41°C · 8.2 W") ---- */
+// MenuBarExtra can retain its SwiftUI content when it orders the popover window out.
+private struct PopoverVisibility: NSViewRepresentable {
+  let model: MonitorModel
 
-enum MenuLabel {
-  static func ghz(_ mhz: Double) -> String {
-    mhz >= 1000 ? String(format: "%.1f GHz", mhz / 1000.0) : String(format: "%.0f MHz", mhz)
-  }
-  static func text(model: MonitorModel) -> String {
-    var parts: [String] = []
-    let s = model.sample
-    if UserDefaults.standard.object(forKey: "showCPU") == nil || UserDefaults.standard.bool(forKey: "showCPU") {
-      if let best = s.clusters.compactMap(\.nowMhz).max() { parts.append("CPU \(ghz(best))") }
+  func makeNSView(context: Context) -> WindowObserver { WindowObserver(model: model) }
+  func updateNSView(_ nsView: WindowObserver, context: Context) {}
+
+  final class WindowObserver: NSView {
+    private weak var model: MonitorModel?
+
+    init(model: MonitorModel) {
+      self.model = model
+      super.init(frame: .zero)
     }
-    if UserDefaults.standard.object(forKey: "showGPU") == nil || UserDefaults.standard.bool(forKey: "showGPU") {
-      if s.gpu.have { parts.append("GPU \(ghz(s.gpu.mhz))") }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      let center = NotificationCenter.default
+      let name = NSWindow.didChangeOcclusionStateNotification
+      center.removeObserver(self, name: name, object: nil)
+      if let window {
+        center.addObserver(self, selector: #selector(visibilityChanged), name: name, object: window)
+      }
+      visibilityChanged()
     }
-    if UserDefaults.standard.object(forKey: "showTemp") == nil || UserDefaults.standard.bool(forKey: "showTemp") {
-      if let skin = s.skinMC { parts.append(String(format: "%.0f°C", skin / 1000.0)) }
+
+    @objc private func visibilityChanged() {
+      // AppKit can call viewDidMoveToWindow while SwiftUI is updating the view.
+      DispatchQueue.main.async {
+        self.model?.setPopoverOpen(self.window?.occlusionState.contains(.visible) == true)
+      }
     }
-    if UserDefaults.standard.object(forKey: "showPower") == nil || UserDefaults.standard.bool(forKey: "showPower") {
-      if let w = s.battery.sysWatts { parts.append(String(format: "%.1f W", abs(w))) }
-    }
-    return parts.isEmpty ? "Piano" : parts.joined(separator: " · ")
   }
 }
 
 /* ---- the popover -------------------------------------------------------------------------------- */
 
 struct PopoverView: View {
-  @ObservedObject var model: MonitorModel
+  let model: MonitorModel
   @AppStorage("showCPU") private var showCPU = true
   @AppStorage("showGPU") private var showGPU = true
   @AppStorage("showTemp") private var showTemp = true
@@ -88,7 +100,7 @@ struct PopoverView: View {
                 ? "n/a"
                 : model.sample.clusters.map { "c\($0.id) \(MenuLabel.ghz($0.nowMhz ?? 0))" }
                   .joined(separator: "  "),
-              history: model.cpuHist, unit: "MHz")
+              history: model.history, metric: \.cpuMhz, unit: "MHz")
           if let ps = model.sample.powerState {
             Text("power_state \(ps)").font(.caption2).foregroundStyle(.secondary)
           }
@@ -100,7 +112,7 @@ struct PopoverView: View {
                          model.sample.gpu.lvl, model.sample.gpu.capMhz,
                          model.sample.gpu.why.isEmpty ? "-" : model.sample.gpu.why)
                 : "n/a",
-              history: model.gpuHist, unit: "MHz")
+              history: model.history, metric: \.gpuMhz, unit: "MHz")
         }
         if showTemp {
           let skin = model.sample.skinMC.map { $0 / 1000.0 }
@@ -109,14 +121,14 @@ struct PopoverView: View {
           Row(title: "Temps",
               value: String(format: "skin %@  GPU %@  batt %@",
                             tempStr(skin), tempStr(gpuRaw), tempStr(batt)),
-              history: model.tempHist, unit: "°C")
+              history: model.history, metric: \.skinC, unit: "°C")
         }
         if showPower {
           let b = model.sample.battery
           Row(title: "Power",
               value: String(format: "%@  in %@  sys ~%@",
                             battStr(b), inputStr(b), sysStr(b)),
-              history: model.powerHist, unit: "W")
+              history: model.history, metric: \.watts, unit: "W")
           let detail = powerDetailStr(b)
           if !detail.isEmpty { Text(detail).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary) }
           if let path = b.path { Text("充电通路 / path: \(path)").font(.caption2).foregroundStyle(.secondary) }
@@ -153,7 +165,6 @@ struct PopoverView: View {
     }
     .padding(12)
     .frame(width: 340)
-    .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in model.tick() }
   }
 
   private func tempStr(_ v: Double?) -> String { v.map { String(format: "%.1f°C", $0) } ?? "-" }
@@ -185,7 +196,8 @@ struct PopoverView: View {
 struct Row: View {
   let title: String
   let value: String
-  let history: [Double]
+  let history: [HistoryPoint]
+  let metric: KeyPath<HistoryPoint, Double>
   let unit: String
 
   var body: some View {
@@ -195,7 +207,7 @@ struct Row: View {
         Spacer()
         Text(value).font(.system(size: 11, design: .monospaced))
       }
-      Sparkline(values: history)
+      Sparkline(history: history, metric: metric)
         .frame(height: 28)
         .background(.quinary, in: RoundedRectangle(cornerRadius: 4))
       Text("5 min · \(unit)").font(.caption2).foregroundStyle(.secondary)
@@ -205,19 +217,22 @@ struct Row: View {
 
 /* the 5-minute sparkline: a polyline over the history ring, autoscaled */
 struct Sparkline: View {
-  let values: [Double]
+  let history: [HistoryPoint]
+  let metric: KeyPath<HistoryPoint, Double>
 
   var body: some View {
     Canvas { ctx, size in
-      let pts = values
-      guard pts.count >= 2 else { return }
-      var lo = pts.min() ?? 0, hi = pts.max() ?? 1
+      guard history.count >= 2, let last = history.last else { return }
+      let values = history.map { $0[keyPath: metric] }
+      var lo = values.min() ?? 0, hi = values.max() ?? 1
       if hi - lo < 0.001 { lo -= 0.5; hi += 0.5 }
       let range = hi - lo
+      let duration = MonitorModel.historyDuration
+      let start = last.time - duration
       var path = Path()
-      for (i, v) in pts.enumerated() {
-        let x = size.width * CGFloat(i) / CGFloat(MonitorModel.capacity - 1)
-        let y = size.height * (1 - CGFloat((v - lo) / range)) * 0.9 + size.height * 0.05
+      for (i, point) in history.enumerated() {
+        let x = size.width * CGFloat(start.duration(to: point.time) / duration)
+        let y = size.height * (1 - CGFloat((values[i] - lo) / range)) * 0.9 + size.height * 0.05
         let p = CGPoint(x: x, y: y)
         if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
       }
@@ -229,7 +244,7 @@ struct Sparkline: View {
 /* ---- the OS switch's "重启到 / Restart into" section ------------------------------------------------ */
 
 struct BootFlagSection: View {
-  @ObservedObject var model: MonitorModel
+  let model: MonitorModel
   @State private var pending: BootChoice?
   @State private var errorText: String?
 
