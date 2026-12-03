@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- English fallback (default strings are Chinese). -->
+<resources>
+    <string name="app_name">Piano Boot</string>
+
+    <string name="flag_label">Boot flag</string>
+    <string name="selector_label">Boot menu</string>
+    <string name="selector_none">UniXNU boot menu not detected</string>
+    <string name="selector_v1">Detected (old selector)</string>
+    <string name="selector_v2">Detected (v2)</string>
+    <string name="flag_unreadable">Cannot read the boot flag</string>
+    <string name="flag_foreign">Flag byte not ours; writes locked</string>
+    <string name="no_root">No root (su): read-only view</string>
+    <string name="slot_unknown">Active boot slot unknown</string>
+
+    <string name="section_once">Next boot only</string>
+    <string name="section_default">Persistent default</string>
+    <string name="os_macos">macOS</string>
+    <string name="os_ubuntu">Ubuntu</string>
+    <string name="os_android">Android</string>
+    <string name="os_windows">Windows</string>
+    <string name="windows_reserved">reserved</string>
+
+    <string name="reboot_now">Reboot now</string>
+    <string name="ok">OK</string>
+    <string name="cancel">Cancel</string>
+
+    <string name="confirm_once">Next boot into %1$s (one-shot)? The device reboots after the write.</string>
+    <string name="confirm_default">Set the persistent default to %1$s?</string>
+    <string name="confirm_reboot">Reboot the device now?</string>
+    <string name="written">Written and read back: %1$s</string>
+    <string name="write_failed">Write failed: %1$s</string>
+    <string name="pending_none">No pending one-shot</string>
+    <string name="pending_fmt">Pending one-shot: %1$s</string>
+    <string name="default_fmt">Persistent default: %1$s</string>
+    <string name="rebooting">Rebooting…</string>
+
+    <string name="tile_macos">Reboot to macOS</string>
+    <string name="tile_ubuntu">Reboot to Ubuntu</string>
+    <string name="tile_confirm">Write the boot flag and reboot into %1$s?</string>
+    <string name="detecting">Detecting…</string>
+    <string name="desc_hint">piano-boot over su writes SDAM 0x7100[0x49]; every write is read back.</string>
+</resources>

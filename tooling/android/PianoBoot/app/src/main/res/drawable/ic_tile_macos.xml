@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Reboot-to-macOS tile glyph: a circle with the Apple-ish gap. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2 A10,10 0 1,0 12,22 A10,10 0 1,0 12,2 Z M12,5 A7,7 0 1,1 12,19 A7,7 0 1,1 12,5 Z"/>
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M11,4 L13,4 L13,12 L11,12 Z"/>
+</vector>

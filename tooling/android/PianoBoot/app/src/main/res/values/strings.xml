@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chinese is the default UI (owner rule); English lives in values-en/. -->
+<resources>
+    <string name="app_name">Piano Boot</string>
+
+    <string name="flag_label">启动标志</string>
+    <string name="selector_label">启动菜单</string>
+    <string name="selector_none">未检测到 UniXNU 启动菜单</string>
+    <string name="selector_v1">已检测到（旧版选择器）</string>
+    <string name="selector_v2">已检测到（v2）</string>
+    <string name="flag_unreadable">无法读取启动标志</string>
+    <string name="flag_foreign">标志字节非本套件所有，已锁定不写</string>
+    <string name="no_root">未获得 root（su）：只读界面，无法读写</string>
+    <string name="slot_unknown">未知当前启动槽位</string>
+
+    <string name="section_once">仅下次启动</string>
+    <string name="section_default">默认系统</string>
+    <string name="os_macos">macOS</string>
+    <string name="os_ubuntu">Ubuntu</string>
+    <string name="os_android">Android</string>
+    <string name="os_windows">Windows</string>
+    <string name="windows_reserved">预留</string>
+
+    <string name="reboot_now">立即重启</string>
+    <string name="ok">确定</string>
+    <string name="cancel">取消</string>
+
+    <string name="confirm_once">确认“仅下次启动到 %1$s”？写入后将重启。</string>
+    <string name="confirm_default">确认把默认系统设为 %1$s？</string>
+    <string name="confirm_reboot">立即重启设备？</string>
+    <string name="written">已写入并读回：%1$s</string>
+    <string name="write_failed">写入失败：%1$s</string>
+    <string name="pending_none">无待处理的单次启动</string>
+    <string name="pending_fmt">待处理的单次启动：%1$s</string>
+    <string name="default_fmt">默认系统：%1$s</string>
+    <string name="rebooting">即将重启…</string>
+
+    <string name="tile_macos">重启到 macOS</string>
+    <string name="tile_ubuntu">重启到 Ubuntu</string>
+    <string name="tile_confirm">确认写入启动标志并重启到 %1$s？</string>
+    <string name="detecting">正在检测…</string>
+    <string name="desc_hint">通过 su 调用 piano-boot 写 SDAM 0x7100[0x49]；每次写入都会读回校验。</string>
+</resources>
