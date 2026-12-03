@@ -74,6 +74,7 @@ piano-wifi-deaf-restart|A|1|package/PianoWifi/PianoWifi.cpp:380|gArgs\.deafResta
 piano-wifi-reg-11d|A|2|package/PianoWifi/PianoWifi.cpp:394|gArgs\.reg11d = bootArg\("piano-wifi-reg-11d", (2)\)
 piano-wifi-phy|A|2|package/PianoWifi/PianoWifi.cpp:407|gArgs\.phy = bootArg\("piano-wifi-phy", (2)\)
 piano-wifi-apple80211|A|1|package/PianoWifi/PianoWifi.cpp:453|gArgs\.apple80211 = bootArg\("piano-wifi-apple80211", (1)\)
+piano-wifi-after-adsp|A|1|package/PianoWifi/PianoWifi.cpp:468|gArgs\.afterAdsp = bootArg\("piano-wifi-after-adsp", (1)\)|hold level 4 for ADSP step 18 and a 200 ms grace; 0 restores parallel bring-up
 piano-wifi-l8|E|-|package/PianoWifi/PianoWifi.cpp:305|bootArg\("piano-wifi-l8", kL8Default\)|kL8Default = 0x37 = 55 (WifiDp.h:54, an OR of bit constants): site-pin
 piano-wifi-apple80211-gaps|E|-|package/PianoWifi/PianoWifi80211.h:399|\("piano-wifi-apple80211-gaps", &gaps, sizeof gaps\)\) fState->gaps = gaps & kGapAll
 piano-wifi-en0|E|1|package/PianoWifi/PianoWifiEthernet.cpp:522|takeEn0 = level >= 8 \? (1) : 0

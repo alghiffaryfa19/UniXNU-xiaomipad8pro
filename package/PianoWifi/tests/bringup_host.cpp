@@ -22,6 +22,7 @@
 //            BHI error, a BHIe error, a system error, a crash dump, a timeout) must make the level fail at that step and leave
 //            WLAN_EN low and PERST# asserted.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. bringup_host.cpp -o /tmp/bringup_host && /tmp/bringup_host
+#include "WifiAdspGate.h"
 #include "WifiBringup.h"
 #include "WifiMhi.h"
 #include "WifiPbl.h"
@@ -40,9 +41,19 @@ static uint64_t key(unsigned win, uint32_t off) { return uint64_t(win) << 32 | o
 
 // ------------------------------------------------------------------------------------------------------- the register model
 struct Model {
-  struct Store { unsigned win; uint32_t off, value; std::string what; uint64_t ms; };
+  struct Store {
+    unsigned win;
+    uint32_t off, value;
+    std::string what;
+    uint64_t ms;
+    bool operator==(const Store &) const = default;
+  };
   struct RailModel { uint8_t status = 0x80, enable = 0, mode = 0; uint16_t mv = 0; bool readable = true; };
-  struct VrmCall { std::string resource; uint32_t reg, value; };
+  struct VrmCall {
+    std::string resource;
+    uint32_t reg, value;
+    bool operator==(const VrmCall &) const = default;
+  };
 
   std::map<uint64_t, uint32_t> regs;
   std::vector<Store> writes;
@@ -668,6 +679,7 @@ struct Device {
   bool statusWritable = true, gone = false;
   bool echoDebug = false;   // on an error the debug words name the image's address (low, high) and size (wifi-3a, 2026-11-12)
   std::vector<uint32_t> bhiWrites;   // the BHI block's offsets in the order they were written
+  std::vector<std::pair<uint32_t, uint32_t>> writes;
 
   Device()
   {
@@ -707,6 +719,7 @@ struct Device {
   void write(uint32_t reg, uint32_t value)
   {
     if (gone) return;
+    writes.emplace_back(reg, value);
     regs[reg] = value;
     if (reg >= bhi && reg < bhi + kBhiDumpBytes) bhiWrites.push_back(reg - bhi);
     if (reg == bhi + kBhiStatus && statusWritable) bhiStatus = value;
@@ -754,6 +767,85 @@ static uint32_t runBoot(MhiBoot &boot, Device &d, MhiContexts &c, unsigned budge
     }
   }
   return phase;
+}
+
+static void testAdspGate()
+{
+  using Event = WifiAdspEvent;
+  constexpr uint64_t level3Done = 1000;
+  struct Test {
+    uint64_t ready, stopAt;
+    Event end;
+    uint64_t waited;
+  };
+  const Test cases[] = {
+    {700, 0, Event::Ready, 0},           // the grace has already elapsed at level 3
+    {950, 0, Event::Ready, 150},         // ADSP ready before level 3, with grace remaining
+    {1125, 0, Event::Ready, 350},        // ADSP ready after level 3, between polls
+    {0, 0, Event::TimedOut, 20000},      // no step 18 publication
+    {20800, 0, Event::Ready, 20000},     // grace completes exactly at the deadline
+    {20801, 0, Event::TimedOut, 20000},  // step 18 arrives too late for the grace
+    {0, 1100, Event::Stopped, 100},      // radio stops before level 4
+  };
+  for (const auto &test : cases) {
+    WifiAdspGate gate;
+    uint64_t now = level3Done;
+    using Receipt = std::pair<Event, uint64_t>;
+    std::vector<Receipt> events;
+    auto clock = [&] { return now; };
+    auto ready = [&] { return test.ready <= now ? test.ready : 0; };
+    auto sleep = [&](uint32_t ms) { CHECK(ms == 50); now += ms; };
+    auto stop = [&] { return test.stopAt && test.stopAt <= now; };
+    auto log = [&](Event event, uint64_t ms) { events.emplace_back(event, ms); };
+    CHECK(gate.wait(true, clock, ready, sleep, stop, log) == (test.end != Event::Stopped));
+    CHECK(now - level3Done == test.waited);
+    CHECK((events == std::vector<Receipt>{{Event::Waiting, 0}, {test.end, test.waited}}));
+
+    if (test.end == Event::Stopped) {
+      events.clear();
+      const uint64_t readyOnRearm = now;
+      CHECK(gate.wait(true, clock, [&] { return readyOnRearm; }, sleep, [] { return false; }, log));
+      CHECK((events == std::vector<Receipt>{{Event::Waiting, 0}, {Event::Ready, 200}}));
+    }
+    events.clear();
+    const uint64_t beforeRestart = now;
+    CHECK(gate.wait(true, clock, ready, sleep, stop, log));
+    CHECK(now == beforeRestart && events.empty());
+  }
+}
+
+static void testAdspGateOff()
+{
+  // Run the same rail, link and MHI models with the original transition and with the kill switch off.
+  auto ladder = [](Model &board, Device &chip, std::vector<uint8_t> &dma, bool addGate) {
+    PowerState power;
+    fillState(power);
+    const Hw hw = hwOf(board);
+    Options opt;
+    LinkState link;
+    CHECK(powerUp(power, hw, opt) == kErrNone);
+    CHECK(linkUp(link, power, hw, opt) == kErrNone);
+    if (addGate) {
+      WifiAdspGate gate;
+      auto clockOrRead = [] { CHECK(false); return uint64_t{0}; };
+      CHECK(gate.wait(false, clockOrRead, clockOrRead, [](uint32_t) { CHECK(false); },
+                      [] { CHECK(false); return true; }, [](WifiAdspEvent, uint64_t) { CHECK(false); }));
+    }
+    MhiBoot boot;
+    MhiContexts contexts;
+    CHECK(mhiOpen(boot, chip.io(), 0x200000));
+    CHECK(mhiContextsPlan(contexts, dma.data(), 0xc2000000, kMhiContextBytes));
+    CHECK(runBoot(boot, chip, contexts) == kMhiDone);
+  };
+  Model controlBoard, disabledBoard;
+  Device controlChip, disabledChip;
+  std::vector<uint8_t> controlDma(kMhiContextBytes), disabledDma(kMhiContextBytes);
+  ladder(controlBoard, controlChip, controlDma, false);
+  ladder(disabledBoard, disabledChip, disabledDma, true);
+  CHECK(controlBoard.writes == disabledBoard.writes);
+  CHECK(controlBoard.vrm == disabledBoard.vrm && controlBoard.ms == disabledBoard.ms);
+  CHECK(controlChip.writes == disabledChip.writes);
+  CHECK(controlDma == disabledDma);
 }
 
 static void testMhiBoot()
@@ -1312,6 +1404,8 @@ int main()
   testBarArithmetic();
   testFirmwareLayout();
   testArena();
+  testAdspGate();
+  testAdspGateOff();
   testMhiBoot();
   testSha256();
   testChipPowerOn();
