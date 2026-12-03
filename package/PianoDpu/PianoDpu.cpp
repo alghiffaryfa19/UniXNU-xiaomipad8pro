@@ -25,6 +25,7 @@
 // The writing slices B1c (piano-dpu-refresh), B1d (piano-dpu-pcc) and B1e (piano-dpu-panel) are DpuSlices.cpp's: their own thread,
 // page maps and store guard, started here after the survey's thread and waiting for it (at any level >= 1); their platform functions
 // come through callPlatformFunction below. Without their arguments nothing of them runs.
+#include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -37,13 +38,16 @@
 #include "DpuSurvey.h"
 #include "DpuAhbVote.h"
 #include "DpuFlipKernel.h"
+#include "DpuDpKernel.h"
 #include "PianoDpuFlipClient.h"
+#include "../include/PianoDpDisplay.h"
 
 using namespace pianodpu;
 
 // The writing slices (DpuSlices.cpp).
 bool dpuSlicesWanted();
 void dpuSlicesReadArgs();
+bool dpuSlicesFixedPanel();
 void dpuSlicesStart(IOService *dpu);
 bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
 void dpuSnapshotStart(uint32_t level, uint32_t ahbVote);   // DpuSnapshot.cpp: machdep.piano_dpu_snapshot with piano-dpu-snapshot=1
@@ -72,8 +76,8 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-dpu", 0);
-  gArgs.smmu = bootArg("piano-dpu-smmu", 2);
+  gArgs.level = bootArg("piano-dpu", pianoboot::kDefaultDpuLevel);
+  gArgs.smmu = bootArg("piano-dpu-smmu", 3);
   if (gArgs.smmu > 3) gArgs.smmu = 3;
   gArgs.measure = bootArg("piano-dpu-measure", 1000);
   if (gArgs.measure < 20) gArgs.measure = 20;
@@ -558,6 +562,7 @@ void reportPath(const Survey &s, const SmmuSurvey &m, const Refresh &r, char *su
 // ------------------------------------------------------------------------------------------------------------ the service
 class PianoDpu : public IOService {
   OSDeclareDefaultStructors(PianoDpu)
+  bool fDpArena = false;
   void run();
   static void thread(void *self, wait_result_t);
 
@@ -591,6 +596,7 @@ bool PianoDpu::start(IOService *provider)
   else note("level 1: loads only, nothing written%s", gArgs.level >= 2 ? "; then B1b (piano-dpu=2): the flips of piano-dpu-flip" : "");
   setProperty("piano-dpu", gArgs.level, 32);
   dpuSlicesReadArgs();   // the survey may consult these options as soon as its thread runs
+  fDpArena = dp::startDpScanout(dpuSlicesFixedPanel());
   thread_t t = nullptr;
   if (kernel_thread_start(&PianoDpu::thread, this, &t) != KERN_SUCCESS) {
     stage(-1, "no thread");
@@ -598,7 +604,7 @@ bool PianoDpu::start(IOService *provider)
   }
   thread_deallocate(t);
   dpuSlicesStart(this);
-  if (gArgs.level >= 2) registerService();   // publish after the slice callouts can accept requests
+  if (gArgs.level >= 2) registerService();
   dpuSnapshotStart(gArgs.level, gArgs.ahbVote);
   return true;
 }
@@ -606,9 +612,15 @@ bool PianoDpu::start(IOService *provider)
 IOReturn PianoDpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
   IOReturn result = kIOReturnUnsupported;
+  if (fDpArena && name && name->isEqualTo(pianodpd::kScanoutFunction))
+    return dp::dpScanoutRequest(p1, p2, p3, static_cast<OSObject *>(p4));
   if (flipFunction(name, p1, p2, &result)) return result;
-  if (name && name->isEqualTo(kPianoDpuVblankFunction))   // K11 #6: the vsync clients (NativeGopDisplay's ticks)
-    return vblankFunction(p1, p2, &result);
+  if (name && name->isEqualTo(kPianoDpuScaleRecoveryFunction))
+    return scaleRecoveryFunction(p1, p2);
+  if (name && name->isEqualTo(kPianoDpuVblankFunction)) {   // K11 #6: the vsync clients (NativeGopDisplay's ticks)
+    vblankFunction(p1, p2, p3, &result);
+    return result;
+  }
   if (name && name->isEqualTo(kPianoDpuScanoutFunction))
     return scanoutRead(static_cast<PianoDpuScanoutRequest *>(p1), static_cast<PianoDpuScanoutDiagnostics *>(p2));
   if (dpuSlicesPlatformFunction(name, p1, p2, p3, &result)) return result;
@@ -706,5 +718,14 @@ void PianoDpu::run()
   note("done: %llu MMIO loads, %llu stores%s; %u pages mapped, %u map failures", (unsigned long long)gLoads,
        (unsigned long long)gStores, gStores ? " (piano-dpu-ahb-vote's, GCC_DISP_AHB_CBCR only)" : "", gPageCount, gMapFailures);
   unmapAll();
-  if (gArgs.level >= 2) flipRun(this, s, m, gArgs.smmu);   // B1b: DpuFlip.cpp, its own mappings and stores
+  if (gArgs.level >= 2) {
+    const auto is120 = [](uint64_t milliHz) { return milliHz >= 117000 && milliHz <= 123000; };
+    uint32_t measuredFramePeriodUs = 0;
+    for (uint64_t hz : r.milliHz) {
+      if (!hz) continue;
+      const uint32_t period = uint32_t((1000000000ull + hz - 1) / hz);
+      if (period > measuredFramePeriodUs) measuredFramePeriodUs = period;
+    }
+    flipRun(this, s, m, gArgs.smmu, fDpArena && is120(r.milliHz[0]) && is120(r.milliHz[1]), measuredFramePeriodUs);
+  }
 }
