@@ -330,21 +330,48 @@ struct Config {
   uint32_t hfiLevel() const { return level(s.pt.level); }
   uint32_t hfiTier() const { return s.pt.tier; }
 };
+constexpr uint32_t MaxConfigSei = 2560;
+inline bool configEncoderInfo(const uint8_t *p, uint32_t n) {
+  Nal h;
+  if (n > MaxConfigSei || !header(p, n, h) || h.type != 39 || h.temporalId || !ebsp(p, n)) return false;
+  constexpr uint8_t x265Uuid[] = {0x2c, 0xa2, 0xde, 0x09, 0xb5, 0x17, 0x47, 0xdb,
+                                 0xbb, 0x55, 0xa4, 0xfe, 0x7f, 0xc2, 0xfc, 0x4e};
+  Bits b{p + 2, n - 2};
+  if (b.read(8) != 5) return false; // user_data_unregistered
+  uint32_t size = 0, value;
+  do {
+    value = b.read(8);
+    size += value;
+  } while (b.good && value == 255);
+  if (!b.good || size < sizeof(x265Uuid) || size >= b.n - b.byte) return false;
+  for (uint8_t byte : x265Uuid) if (b.read(8) != byte) return false;
+  for (uint32_t i = sizeof(x265Uuid); i < size; ++i) b.read(8);
+  return b.end();
+}
 inline bool config(const uint8_t *p, uint32_t n, Config &c) {
   // Clear the output in place: an aggregate assignment materializes another
   // complete parameter/RPS store on the 16 KiB kernel stack with some compilers.
   memset(&c, 0, sizeof(c)); c.s.color = 0x14000003;
   if (!p || n < 23 || n > 3 * MaxParameter + 38 || p[0] != 1 || (p[13] & 0xf0) != 0xf0 ||
       (p[15] & 0xfc) != 0xfc || (p[16] & 0xfc) != 0xfc || (p[17] & 0xf8) != 0xf8 ||
-      (p[18] & 0xf8) != 0xf8 || (p[21] & 3) != 3 || p[22] != 3) return false;
+      (p[18] & 0xf8) != 0xf8 || (p[21] & 3) != 3 || (p[22] != 3 && p[22] != 4)) return false;
   uint32_t at = 23; const uint8_t *sets[3] = {}; uint32_t lengths[3] = {};
+  bool haveSei = false;
   for (uint32_t i = 0; i < p[22]; ++i) {
     if (n - at < 5 || (p[at] & 0x40)) return false;
     const uint32_t type = p[at++] & 63;
-    if (type < 32 || type > 34 || sets[type - 32] || p[at] || p[at + 1] != 1) return false;
+    if (p[at] || p[at + 1] != 1) return false;
     at += 2; const uint32_t bytes = uint32_t(p[at]) * 256 + p[at + 1]; at += 2;
-    if (!bytes || bytes > MaxParameter || bytes > n - at) return false;
-    sets[type - 32] = p + at; lengths[type - 32] = bytes; at += bytes;
+    if (!bytes || bytes > n - at) return false;
+    if (type == 39) {
+      // Config-only x265 encoder info never becomes part of the Annex-B prefix.
+      if (haveSei || !configEncoderInfo(p + at, bytes)) return false;
+      haveSei = true;
+    } else {
+      if (type < 32 || type > 34 || sets[type - 32] || bytes > MaxParameter) return false;
+      sets[type - 32] = p + at; lengths[type - 32] = bytes;
+    }
+    at += bytes;
   }
   if (at != n || !sets[0] || !sets[1] || !sets[2] || !vps(sets[0], lengths[0], c.v) ||
       !sps(sets[1], lengths[1], c.v, c.s) || !pps(sets[2], lengths[2], c.s, c.p)) return false;

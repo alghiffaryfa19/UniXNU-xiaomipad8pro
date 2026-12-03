@@ -3,6 +3,7 @@
 // Host admission only: synthetic syntax is not a firmware decode fixture.
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror hevc_host.cpp -o /tmp/hevc_host && /tmp/hevc_host
 #include "../vt/PianoVideoCodec.h"
+#include <algorithm>
 #include <assert.h>
 #include <fstream>
 #include <iostream>
@@ -13,7 +14,137 @@ using namespace hevcfixture;
 namespace h = pianovideo::hevc;
 namespace c = pianovideo::codec;
 static Bytes readFile(const char *path) { std::ifstream in(path, std::ios::binary); assert(in); return Bytes(std::istreambuf_iterator<char>(in), {}); }
+static Bytes withArray(Bytes hvcc, uint8_t header, const Bytes &nal) {
+  ++hvcc[22];
+  appendConfigArray(hvcc, header, nal);
+  return hvcc;
+}
+static void sameConfig(const c::Config &cfg, const c::Config &control) {
+  assert(cfg.same(control) && cfg.parameterBytes() == control.parameterBytes());
+  assert(cfg.depth == control.depth && cfg.hevc.s.pt.same(control.hevc.s.pt));
+  assert(cfg.s.width == control.s.width && cfg.s.height == control.s.height &&
+         cfg.s.codedWidth == control.s.codedWidth && cfg.s.codedHeight == control.s.codedHeight &&
+         cfg.s.color == control.s.color && cfg.s.maxDpb == control.s.maxDpb && cfg.s.maxReorder == control.s.maxReorder);
+}
+static void configSeiUnit() {
+  const Fixture f(8, true, 3840, 2160, 153);
+  const Bytes sei = encoderInfoSei();
+  assert(sei.size() == 2324); // The measured UHD x265 NAL and RBSP payload lengths.
+  const Bytes hvcc = withArray(f.hvcc, 0x27, sei);
+  c::Config control, cfg;
+  assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), control));
+  const auto accept = [&](const Bytes &bytes) {
+    assert(c::parseHevc(bytes.data(), bytes.size(), cfg));
+    sameConfig(cfg, control);
+  };
+  const auto reject = [&](const Bytes &bytes) {
+    cfg = control;
+    assert(!c::parseHevc(bytes.data(), bytes.size(), cfg) && !cfg.valid());
+  };
+  const auto rejectSei = [&](const Bytes &nal) { reject(withArray(f.hvcc, 0x27, nal)); };
+  accept(hvcc);
+  assert(cfg.s.width == 3840 && cfg.s.height == 2160 && cfg.s.level == 153);
+  for (const auto &nal : {f.slice(20), f.slice(1, 0)}) {
+    Bytes au;
+    append(au, nal);
+    for (bool prepend : {false, true}) {
+      const uint32_t size = au.size() + (prepend ? control.parameterBytes() : 0);
+      Bytes expected(size), output(size + 16, 0xa5);
+      assert(c::normalize(au.data(), au.size(), expected.data(), size, control, prepend) == size);
+      assert(!c::normalize(au.data(), au.size(), output.data(), size - 1, cfg, prepend));
+      assert(c::normalize(au.data(), au.size(), output.data(), size, cfg, prepend) == size);
+      assert(std::equal(expected.begin(), expected.end(), output.begin()));
+      assert(c::normalized(output.data(), size, cfg));
+      assert(std::all_of(output.begin() + size, output.end(), [](uint8_t byte) { return byte == 0xa5; }));
+    }
+  }
+  const Bytes nals[] = {f.vps, f.sps, f.pps, sei};
+  const uint8_t headers[] = {0xa0, 0xa1, 0xa2, 0x27};
+  unsigned order[] = {0, 1, 2, 3};
+  do {
+    Bytes reordered(hvcc.begin(), hvcc.begin() + 23);
+    for (unsigned index : order) appendConfigArray(reordered, headers[index], nals[index]);
+    accept(reordered);
+  } while (std::next_permutation(order, order + 4));
+  accept(withArray(f.hvcc, 0xa7, encoderInfoSei(2309)));
+
+  for (unsigned size = 0; size < hvcc.size(); ++size) reject(Bytes(hvcc.begin(), hvcc.begin() + size));
+  for (uint8_t count : {0, 2, 3, 5, 255}) {
+    Bytes bad = hvcc; bad[22] = count; reject(bad);
+  }
+  reject(withArray(hvcc, 0x27, sei));
+  for (unsigned index = 0; index < 3; ++index) {
+    reject(withArray(f.hvcc, headers[index], nals[index]));
+    Bytes missing(hvcc.begin(), hvcc.begin() + 23);
+    for (unsigned j = 0; j < 4; ++j) if (j != index) appendConfigArray(missing, headers[j], nals[j]);
+    reject(withArray(missing, 0x27, sei)); // Two SEI arrays in a four-array record.
+    missing[22] = 3;
+    reject(missing);
+  }
+  reject(withArray(f.hvcc, 35, {70, 1, 0x10}));
+  Bytes suffix = sei; suffix[0] = 80;
+  reject(withArray(f.hvcc, 40, suffix));
+  rejectSei(suffix); // Array/NAL type mismatch.
+  reject(withArray(f.hvcc, 0x67, sei));
+  Bytes twoNals = hvcc;
+  twoNals[f.hvcc.size() + 2] = 2;
+  twoNals.insert(twoNals.end(), {uint8_t(sei.size() >> 8), uint8_t(sei.size())});
+  twoNals.insert(twoNals.end(), sei.begin(), sei.end());
+  reject(twoNals);
+  rejectSei({});
+  rejectSei({78, 1});
+  for (const auto &header : {Bytes{0xcf, 1}, Bytes{79, 1}, Bytes{78, 9}, Bytes{78, 0}, Bytes{78, 2}}) {
+    Bytes bad = sei; std::copy(header.begin(), header.end(), bad.begin()); rejectSei(bad);
+  }
+
+  const Bytes uuidOnly = encoderInfoSei(16);
+  accept(withArray(f.hvcc, 0x27, uuidOnly));
+  for (uint8_t type : {4, 6, 137, 144}) {
+    Bytes bad = uuidOnly; bad[2] = type; rejectSei(bad);
+  }
+  for (uint8_t size : {15, 17, 255}) {
+    Bytes bad = uuidOnly; bad[3] = size; rejectSei(bad);
+  }
+  rejectSei({78, 1, 255});
+  rejectSei({78, 1, 5, 255, 255});
+  Bytes bad = uuidOnly; bad[4] ^= 1; rejectSei(bad);
+  bad = uuidOnly; bad.pop_back(); rejectSei(bad);
+  bad = uuidOnly; bad.back() = 0x81; rejectSei(bad);
+  bad = uuidOnly; bad.push_back(0x80); rejectSei(bad);
+  bad = uuidOnly; bad.insert(bad.end() - 1, {144, 4, 0x01, 0xf4, 0, 0x64}); rejectSei(bad);
+  bad = hvcc; bad.push_back(0); reject(bad);
+
+  Bytes escaped = uuidOnly;
+  escaped[3] += 3;
+  escaped.insert(escaped.end() - 1, {0, 0, 3, 0});
+  accept(withArray(f.hvcc, 0x27, escaped));
+  bad = escaped; bad.erase(bad.end() - 3); rejectSei(bad);
+  bad = escaped; bad[bad.size() - 2] = 4; rejectSei(bad);
+  bad = escaped; bad.resize(bad.size() - 2); rejectSei(bad);
+
+  const Bytes maxSei = encoderInfoSei(2546), oversizedSei = encoderInfoSei(2547);
+  assert(maxSei.size() == 2560 && oversizedSei.size() == 2561);
+  accept(withArray(f.hvcc, 0x27, maxSei));
+  rejectSei(oversizedSei);
+  const Fixture scaled(8, true, 3840, 2160, 153, 0, 2, nullptr, nullptr, 0, true);
+  const unsigned payloadAtRecordCap = 3110 - scaled.hvcc.size() - 5 - (sei.size() - 2310);
+  const Bytes maxRecord = withArray(scaled.hvcc, 0x27, encoderInfoSei(payloadAtRecordCap));
+  const Bytes oversizedRecord = withArray(scaled.hvcc, 0x27, encoderInfoSei(payloadAtRecordCap + 1));
+  assert(maxRecord.size() == 3110 && oversizedRecord.size() == 3111);
+  assert(c::parseHevc(maxRecord.data(), maxRecord.size(), cfg));
+  reject(oversizedRecord);
+
+  Bytes mutated = hvcc;
+  for (size_t bit = f.hvcc.size() * 8; bit < hvcc.size() * 8; ++bit) {
+    mutated[bit / 8] ^= 1u << (bit & 7);
+    if (c::parseHevc(mutated.data(), mutated.size(), cfg)) sameConfig(cfg, control);
+    else assert(!cfg.valid());
+    mutated[bit / 8] ^= 1u << (bit & 7);
+  }
+  std::cout << "HEVC_CONFIG_SEI_PASS permutations=24 record_cap=3110 sei_cap=2560 byte_identical=1\n";
+}
 static void unit() {
+  configSeiUnit();
   for (unsigned depth : {8u, 10u}) for (bool wave : {false, true}) {
     Fixture f(depth, wave); c::Config cfg; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
     assert(cfg.valid() && cfg.isHevc() && cfg.depth == depth && cfg.s.width == 1920 && cfg.s.height == 1080 && cfg.s.maxDpb == 6 && cfg.s.maxReorder == 2);
@@ -93,6 +224,20 @@ static void unit() {
 static void corpus(const char *configPath, const char *samplesPath) {
   const Bytes hvcc = readFile(configPath), samples = readFile(samplesPath); c::Config cfg;
   assert(c::parseHevc(hvcc.data(), hvcc.size(), cfg));
+  c::Config control;
+  Bytes controlOut;
+  if (hvcc[22] == 4) {
+    Bytes threeArrays(hvcc.begin(), hvcc.begin() + 23);
+    threeArrays[22] = 3;
+    for (size_t at = 23; at < hvcc.size();) {
+      const size_t end = at + 5 + (uint32_t(hvcc[at + 3]) << 8) + hvcc[at + 4];
+      if ((hvcc[at] & 63) != 39) threeArrays.insert(threeArrays.end(), hvcc.begin() + at, hvcc.begin() + end);
+      at = end;
+    }
+    assert(c::parseHevc(threeArrays.data(), threeArrays.size(), control));
+    sameConfig(cfg, control);
+    controlOut.resize(h::MaxAu);
+  }
   Bytes out(h::MaxAu); uint32_t count = 0, idrs = 0, maxAu = 0, tids = 0, types = 0; size_t at = 0;
   while (at < samples.size()) {
     assert(samples.size() - at >= 4); const uint32_t size = uint32_t(samples[at]) << 24 | uint32_t(samples[at + 1]) << 16 | uint32_t(samples[at + 2]) << 8 | samples[at + 3]; at += 4;
@@ -100,8 +245,16 @@ static void corpus(const char *configPath, const char *samplesPath) {
     if (!c::accessUnit(samples.data() + at, size, cfg, &p)) { std::cerr << "rejected AU " << count << " bytes=" << size << "\n"; std::abort(); }
     const uint32_t written = c::normalize(samples.data() + at, size, out.data(), out.size(), cfg, true);
     assert(written == size + cfg.parameterBytes() && c::normalized(out.data(), written, cfg));
+    if (control.valid()) {
+      assert(c::normalize(samples.data() + at, size, controlOut.data(), controlOut.size(), control, true) == written);
+      assert(!memcmp(out.data(), controlOut.data(), written));
+    }
     const uint32_t without = c::normalize(samples.data() + at, size, out.data(), out.size(), cfg, false);
     assert(without == size && c::normalized(out.data(), without, cfg));
+    if (control.valid()) {
+      assert(c::normalize(samples.data() + at, size, controlOut.data(), controlOut.size(), control, false) == without);
+      assert(!memcmp(out.data(), controlOut.data(), without));
+    }
     size_t source = at; uint32_t dest = 0;
     while (source < at + size) {
       const uint32_t length = uint32_t(samples[source]) << 24 | uint32_t(samples[source + 1]) << 16 | uint32_t(samples[source + 2]) << 8 | samples[source + 3]; source += 4;
@@ -113,6 +266,7 @@ static void corpus(const char *configPath, const char *samplesPath) {
   }
   std::cout << "HEVC_CORPUS_PASS samples=" << count << " idrs=" << idrs << " max_au=" << maxAu << " temporal_mask=" << tids << " nal_mask=" << types
     << " width=" << cfg.s.width << " height=" << cfg.s.height << " depth=" << cfg.depth << " profile=" << cfg.s.profile << " level=" << cfg.s.level
-    << " tier=" << cfg.hfiTier() << " RPS=" << cfg.hevc.s.numRps << " WPP=" << cfg.hevc.p.wpp << " dpb=" << cfg.s.maxDpb << " reorder=" << cfg.s.maxReorder << "\n";
+    << " tier=" << cfg.hfiTier() << " RPS=" << cfg.hevc.s.numRps << " WPP=" << cfg.hevc.p.wpp << " dpb=" << cfg.s.maxDpb << " reorder=" << cfg.s.maxReorder
+    << " hvcc_arrays=" << unsigned(hvcc[22]) << " byte_identical_control_samples=" << (control.valid() ? count : 0) << "\n";
 }
 int main(int argc, char **argv) { unit(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
