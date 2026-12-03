@@ -114,7 +114,8 @@ piano-power-stock-table|A|1|package/PianoPower/PianoPower.cpp:216|gArgs\.stockTa
 piano-power-pause|A|1|package/PianoPower/PianoPower.cpp:224|gArgs\.pauseArmed = bootArg\("piano-power-pause", (1)\)
 piano-power-cp|A|1|package/PianoPower/PianoPower.cpp:231|gArgs\.cp = bootArg\("piano-power-cp", (1)\)
 piano-power-cp-mca|A|1|package/PianoPower/PianoPower.cpp:233|gArgs\.cpMca = gArgs\.cp && bootArg\("piano-power-cp-mca", (1)\)
-piano-power-cp-auto|A|1|package/PianoPower/PianoPower.cpp:234|gArgs\.cpAuto = gArgs\.cpMca && bootArg\("piano-power-cp-auto", (1)\)
+piano-power-cp-auto|A|0|package/PianoPower/PianoPower.cpp:240|gArgs\.cpAuto = gArgs\.cpMca && bootArg\("piano-power-cp-auto", (0)\)
+piano_power_cp_arm|E|0|package/PianoPower/PianoPower.cpp:470|int gCpArm = (0);|Initial value of machdep.piano_power_cp_arm
 piano-power-cp-full|A|1|package/PianoPower/PianoPower.cpp:240|uint32_t cpFullRaw = (1);
 piano-power-mipps|A|1|package/PianoPower/PianoPower.cpp:245|gArgs\.mipps = bootArg\("piano-power-mipps", (1)\)
 piano-power-ps|A|1|package/PianoPower/PianoPower.cpp:246|gArgs\.ps = bootArg\("piano-power-ps", (1)\)
