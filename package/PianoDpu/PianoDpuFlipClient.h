@@ -18,6 +18,7 @@
 #ifndef PIANO_DPU_FLIP_CLIENT_H
 #define PIANO_DPU_FLIP_CLIENT_H
 #include <stdint.h>
+#include "../include/PianoDisplayProducer.h"
 
 #define kPianoDpuServiceClass "PianoDpu"
 #define kPianoDpuFlipFunction "PianoDpuFlip"
@@ -49,6 +50,24 @@ struct PianoDpuScanoutDiagnostics {
 };
 // Optional pointer-sized value in handoff. Legacy callers pass nullptr. Only pass this at a producer handoff with known completion.
 constexpr uintptr_t kPianoDpuFlipProducerComplete = 1;
+// Selects PianoDpuDirectRequest including for the shadow handoff. The
+// legacy request and its producer handoff keep their existing ABI.
+constexpr uintptr_t kPianoDpuFlipDirect = 2;
+// Kernel-only splash handoff. Width, height and rowBytes describe the
+// composed RGB pixels at the start of the inherited splash region.
+constexpr uintptr_t kPianoDpuScalePrepare = 3, kPianoDpuScalePresent = 4;
+constexpr uintptr_t kPianoDpuFlipCursor = 5;
+constexpr uint32_t kPianoDpuCursorVersion = 1;
+constexpr char kPianoDpuCursorSwitch[] = "native-gop-display-cursor-plane";
+constexpr uint32_t kPianoDpuScaleVersion = 3;
+constexpr bool pianoDpuScalerEnabled(uint32_t arg) { return arg == 1; }
+// Version 1 used a boolean producer flag. It must never be mistaken for a lease.
+constexpr uint32_t kPianoDpuDirectVersion = 2;
+constexpr unsigned kPianoDpuDirectDefault = 1;
+constexpr bool pianoDpuDirectEnabled(uint32_t arg, bool autonomousRefresh, bool dynamicRefresh, unsigned dpStream)
+{
+  return arg == 1 && !autonomousRefresh && !dynamicRefresh && dpStream != 1 && dpStream != 2;
+}
 
 // K11 #6: the DPU's vsync as the display tick (NativeGopDisplay's GOP vblank timer and DP head poll, audit #37/#38).
 // The caller hands its provider-less IOInterruptEventSource (PianoIrq.h workLoopSource's shape); while armed, PianoDpu
@@ -56,6 +75,8 @@ constexpr uintptr_t kPianoDpuFlipProducerComplete = 1;
 // triggers the source on each of them (interruptOccurred from primary interrupt context: the action runs on the
 // caller's work loop). kIOReturnOffline: the vsync interrupt is not live (piano-dpu-irq=0, storm, not serving) — the
 // caller keeps its software timer (the bounded fallback; the caller's own miss guard disarms after three misses).
+// An optional p3 on arm points to a caller-owned uint64_t. The ISR stores the latest absolute timestamp there before
+// triggering the source. Its storage must live until disarm returns. Callers read it atomically and treat zero as absent.
 #define kPianoDpuVblankFunction "PianoDpuVblank"
 #define kPianoDpuVblankVersion 1u
 // TOP0 INTR bits (DpuHw.h): INTF0's vsync (the DP head) 25, INTF1's (the panel) 27.
@@ -85,8 +106,18 @@ enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipUnderrun,      // an underrun: reverted, off for the boot
   kPianoDpuFlipVersionMismatch,
   kPianoDpuFlipPaused,        // panel asleep or unsafe: keep the request and retry after wake
+  kPianoDpuFlipPlan,          // unqualified crossbar or slot move
+  kPianoDpuFlipFence,         // missing producer completion for this swap
+  kPianoDpuFlipStale,         // the backing or seed changed since the handoff
+  kPianoDpuFlipIndeterminate, // retain both backings; only a confirmed shadow handoff can retire them
   kPianoDpuFlipResults
 };
+
+// The panel's IOMFB work loop subscribes with a provider-less IOInterruptEventSource
+// in p2. Status returns NotReady for a blanked scanout awaiting native pixels,
+// and Offline for permanent quarantine. Complete is called by the copy worker.
+constexpr char kPianoDpuScaleRecoveryFunction[] = "PianoDpuScaleRecovery";
+enum class PianoDpuScaleRecovery : uintptr_t { status, attach, detach, complete };
 
 struct PianoDpuFlipRequest {
   uint32_t size;              // sizeof(PianoDpuFlipRequest)
@@ -105,10 +136,57 @@ struct PianoDpuFlipRequest {
   uint32_t workUs;            // the CPU time of the flip itself (map, clean, program)
 };
 
+struct PianoDpuDirectRequest {
+  PianoDpuFlipRequest flip;  // size == sizeof(PianoDpuDirectRequest); version == kPianoDpuDirectVersion
+  uint32_t activeSlots, changedSlots;
+  uint32_t seed;
+  pianodisplay::Fence producer;
+  // A trusted producer's retained OSObject. It excludes writers and keeps
+  // the cache attributes stable for this exact backing and rendered seed.
+  // It certifies successful GPU completion for the offered revision and the
+  // opaque RGB SDR desktop contract. Exclusion survives GPU teardown.
+  void *lease;
+};
+
+inline bool pianoDpuValidLeaseRequest(const PianoDpuDirectRequest &r)
+{
+  return r.flip.version == kPianoDpuDirectVersion && r.flip.size >= sizeof(r) &&
+         r.flip.surface && r.flip.memory && r.seed && r.producer.fresh() && !r.lease;
+}
+
+enum class PianoDpuCursorOp : uint32_t { update, clear, displayOff, displayOn };
+enum class PianoDpuCursorResult : uint32_t {
+  shown, off, format, size, mapping, clean, route, readback, direct, scaled,
+  paused, frame, shadow, latch, fault, underrun, count
+};
+constexpr const char *kPianoDpuCursorResults[] = {
+  "shown", "off", "format", "size", "mapping", "clean", "route", "readback", "direct", "scaled",
+  "paused", "frame", "shadow", "latch", "fault", "underrun"
+};
+static_assert(sizeof kPianoDpuCursorResults / sizeof *kPianoDpuCursorResults == unsigned(PianoDpuCursorResult::count));
+
+// The optional frame and the cursor are latched under one CTL transaction.
+// A null glyph surface hides it. The frame field starts with the shared ABI
+// header; its result reports the legacy flip outcome when flipFrame is true.
+struct PianoDpuCursorRequest {
+  PianoDpuFlipRequest frame;
+  PianoDpuFlipRequest glyph;
+  PianoDpuCursorOp op = PianoDpuCursorOp::update;
+  bool flipFrame = false, producerComplete = false, imageChanged = false;
+  int32_t glyphX = 0, glyphY = 0, glyphW = 0, glyphH = 0, x = 0, y = 0;
+  uint32_t glyphSeed = 0;
+  PianoDpuCursorResult result = PianoDpuCursorResult::off;
+  bool flushed = false, moved = false;
+  bool usingBoot = false; // the base has returned to the splash, including after a watchdog revert
+  bool newSurface = false, newSeed = false;
+  uint32_t cacheMode = 0; // IOSurface's reported mode, 0 when unavailable
+};
+
 inline const char *pianoDpuFlipResultName(uint32_t r)
 {
   static const char *const names[kPianoDpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
-                                                           "slots", "clean", "latch", "fault", "underrun", "version", "paused"};
+                                                           "slots", "clean", "latch", "fault", "underrun", "version", "paused",
+                                                           "plan", "fence", "stale", "indeterminate"};
   return r < kPianoDpuFlipResults ? names[r] : "?";
 }
 
