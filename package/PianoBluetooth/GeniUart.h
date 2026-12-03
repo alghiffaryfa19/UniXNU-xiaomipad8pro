@@ -49,15 +49,16 @@ constexpr uint32_t kLoopRxTx = 1u << 0, kLoopCtsRts = 1u << 1;                 /
 constexpr uint32_t kIosRx = 1u << 0, kIosCts = 1u << 1;                        // SE_GENI_IOS: RX line level, CTS (low = asserted)
 constexpr uint32_t kOpcodeShift = 27, kUartStartTx = 1, kUartStartRead = 1;    // M/S_CMD0: opcode 31:27, parameters 26:0
 constexpr uint32_t kMCmdDone = 1u << 0, kMTxFifoWatermark = 1u << 30;          // M_IRQ_STATUS
-constexpr uint32_t kSRxFifoWatermark = 1u << 26, kSRxFifoLast = 1u << 27;      // S_IRQ_STATUS
+constexpr uint32_t kSRxFifoWriteError = 1u << 25, kSRxFifoWatermark = 1u << 26, kSRxFifoLast = 1u << 27;  // S_IRQ_STATUS
 constexpr uint32_t kCmdAbort = 1u << 1, kCmdCancel = 1u << 2;                  // M/S_CMD_CTRL
 constexpr uint32_t kIrqCmdCancel = 1u << 4, kIrqCmdAbort = 1u << 5;            // M/S_IRQ_STATUS: the cancel / abort finished
 constexpr uint32_t kRxLast = 1u << 31, kRxLastValidShift = 28, kRxWordsMask = 0x1ffffff;   // RX_FIFO_STATUS
 constexpr uint32_t kTxWordsMask = 0x0fffffff;                                  // TX_FIFO_STATUS
 // geni-se.h's common interrupt enables (what geni_se_init ORs in), and the CGC / output defaults of geni_se_io_init.
 constexpr uint32_t kMCommonIrqs = 0x7eu | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
-constexpr uint32_t kSCommonIrqs = 0x3eu | 0x3e00u | (1u << 24) | (1u << 25);
-constexpr uint32_t kDefaultCgc = 0x7f, kDefaultOutputCtrl = 0x7f, kDmaCgcOn = 0xf, kSeIrqGeni = (1u << 2) | (1u << 3);
+constexpr uint32_t kSCommonIrqs = 0x3eu | 0x3e00u | (1u << 24) | kSRxFifoWriteError;
+constexpr uint32_t kSeIrqSecondary = 1u << 3, kSeIrqGeni = (1u << 2) | kSeIrqSecondary;
+constexpr uint32_t kDefaultCgc = 0x7f, kDefaultOutputCtrl = 0x7f, kDmaCgcOn = 0xf;
 // The QUP version from which the UART samples 16 times a bit instead of 32 (QUP_SE_VERSION_2_5).
 constexpr uint32_t kQupVersion25 = 0x20050000;
 constexpr uint32_t kProtoUart = 2;

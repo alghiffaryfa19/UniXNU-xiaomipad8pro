@@ -4,8 +4,9 @@
 // ACL link, a synchronous (SCO/eSCO, the A2DP/HFP carriers' companion) link and an LE link (HID over GATT) each keep it at 1 ms for
 // as long as they exist; the disconnection lets it climb again after a quiet period; a controller reset forgets the links; the
 // switch is read at every turn (0 puts the fixed 1 ms back at once); a command from above (kick) cuts a long interval to 1 ms.
-//   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../include poll_backoff_bt_host.cpp
+//   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../include poll_backoff_bt_host.cpp -o /tmp/poll_backoff_bt_host && /tmp/poll_backoff_bt_host
 #include "HciH4.h"
+#include "BtIdleWait.h"
 #include "PianoPollBackoff.h"
 #include <cstdio>
 #include <vector>
@@ -152,6 +153,33 @@ void sysctlMidRun()
   w.max = 10;
   CHECK(w.idle(100) == 10);
 }
+
+void darkIdleWake()
+{
+  Worker w;
+  CHECK(idleWait(false, true, false, true, true, true) == IdleWait::poll);
+  CHECK(idleWait(true, false, false, true, true, true) == IdleWait::poll);
+  CHECK(idleWait(true, true, false, false, false, false) == IdleWait::host);
+  CHECK(idleWait(true, true, false, true, false, false) == IdleWait::poll);
+  CHECK(idleWait(true, true, false, true, true, false) == IdleWait::probe);
+  CHECK(kRxWakeProbeMs == 50);
+  CHECK(idleWait(true, true, false, true, true, true) == IdleWait::uart);
+  // A host write makes the turn busy. A UART wake can bring a link, which
+  // keeps the next turn fast even if it found no more bytes.
+  w.poll.kick();
+  CHECK(w.poll.kickedSince());
+  CHECK(idleWait(true, true, true, true, true, true) == IdleWait::poll);
+  CHECK(w.turn(true) == 1);
+  const std::vector<uint8_t> links[] = {Worker::aclConnected(0x32), Worker::syncConnected(0x32), Worker::leConnected(0x32)};
+  for (const auto &up : links) {
+    w.event(up);
+    CHECK(idleWait(true, true, w.linksLive(), true, true, true) == IdleWait::poll);
+    CHECK(w.turn() == 1);
+    w.event(Worker::disconnected(0x32));
+    CHECK(idleWait(true, true, w.linksLive(), true, true, true) == IdleWait::uart);
+  }
+  CHECK(idleWait(false, true, w.linksLive(), true, true, true) == IdleWait::poll);
+}
 }  // namespace
 
 int main()
@@ -164,6 +192,7 @@ int main()
   resetForgetsLinks();
   workAndKick();
   sysctlMidRun();
+  darkIdleWake();
   if (failures) {
     std::printf("poll_backoff_bt_host: %d failure(s)\n", failures);
     return 1;

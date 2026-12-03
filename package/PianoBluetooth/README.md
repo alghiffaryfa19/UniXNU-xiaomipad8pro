@@ -4,6 +4,15 @@ The Qualcomm WCN7860's Bluetooth side for native macOS 27 on piano: a 4-wire UAR
 to the chip, BT_EN on GPIO 3 of the pm8550ve "f" PMIC (SPMI SID 5, PPID 0x58a), the PMU's six rails shared with PianoWifi through
 `package/include/PianoWcnRails.h`. Levels 1–3 passed a tablet boot; level 4 remains host-tested. Level 5 adds the POSIX H4 endpoint for the separately staged macOS 27.3 runtime; its tablet result is pending.
 
+With dark-idle bit 3 enabled, an idle level-5 worker with zero links waits for activity.
+The UART's receive watermark and last-byte interrupt wake the worker for peer-initiated
+reconnects. Host writes, tty opens and the pre-lit callback wake it directly. The first
+real RX interrupt in each power cycle proves delivery. Until then the wait has a 50 ms
+timeout. A refused interrupt attachment keeps the existing timed poll. A live BR/EDR,
+SCO or LE link uses the 1 ms cadence. In `machdep.piano_bt_poll_state`, `idle=uart`
+and `idle=host` indicate a wait without a timer. Compare `turns` across samples to
+measure idle wakeups, since `wakeups/s` reflects the last completed counting window.
+
 - `piano-bt=1`: a read-only survey: the QUP2 vote word and the five branch clocks of the wrapper and SE6, the SE6 clock source
   (RCG, DFS levels), the UART's four pins and the PMU's WLAN_EN / SW_CTRL, the wrapper's version and SE6's registers (only when
   all five branches run; never the FIFO windows, whose RX side pops on a read), the SMMU entries of stream 0x423, BT_EN's PMIC
