@@ -34,8 +34,12 @@ def disk_plist(*args):
 @contextmanager
 def data_volume(raw, data_uuid=None, *, writable=False):
     """Select Data from the host image by UUID, with real ownership visible."""
+    raw = raw.resolve()
     if not raw.is_file():
         raise SystemExit('camera seed: expected a regular offline pool image')
+    if any(Path(image['image-path']).resolve() == raw
+           for image in disk_plist('hdiutil', 'info', '-plist')['images'] if image.get('image-path')):
+        raise SystemExit('camera seed: detach the pool image before staging or packing')
     with TemporaryDirectory(prefix='piano-pool-mount-') as tmp:
         mount_root = Path(tmp).resolve()
         mode = ['-nomount'] if writable else ['-readonly', '-mountroot', str(mount_root)]
