@@ -122,6 +122,7 @@ void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatil
 // ---- status for the owner's report ----
 volatile int32_t gStage, gError, gSlaveBits = -1;
 volatile uint32_t gDoorbells, gReadyMs, gAdspKib, gRestarts;
+uint64_t gReadyAtMs;
 int64_t gScmX0;
 uint64_t gScmX1;
 char gText[96];
@@ -1370,6 +1371,7 @@ bool start() {
     }
     say("ready after %u ms", gReadyMs);
     stage(PianoAdspReady);
+    __atomic_store_n(&gReadyAtMs, nowMs(), __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1531,6 +1533,8 @@ extern "C" void piano_adsp_quiet_set(uint32_t bits, int on) {
 }
 
 extern "C" uint32_t piano_adsp_quiet(void) {return __atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE);}
+
+extern "C" uint64_t piano_adsp_ready_at_ms(void) {return __atomic_load_n(&gReadyAtMs, __ATOMIC_ACQUIRE);}
 
 extern "C" void piano_adsp_health(PianoAdspHealth *out) {
     if (!out) return;

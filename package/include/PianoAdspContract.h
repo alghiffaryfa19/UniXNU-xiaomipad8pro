@@ -92,6 +92,9 @@ typedef struct {
 } PianoAdspHealth;
 void piano_adsp_health(PianoAdspHealth *out);
 
+/* Monotonic uptime in ms when step 18 completed, or 0 if it has never completed this boot. */
+uint64_t piano_adsp_ready_at_ms(void);
+
 /* Nonzero while PianoPower asks clients to hold their traffic: PIANO_ADSP_QUIET_CHARGER while it configures a charger generation (the
  * board configuration, the port enable and the first policy writes; at most 60 s per generation). */
 #define PIANO_ADSP_QUIET_CHARGER 1u
