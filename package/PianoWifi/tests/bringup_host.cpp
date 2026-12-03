@@ -593,6 +593,154 @@ static void testLinkFaults()
   (void)sizeof(Case);
 }
 
+static constexpr uint32_t wlanFloor = 2188800;
+
+static void test_ddr_floor_before_link_training()
+{
+  for (const int expected : {kErrNone, kErrDdrFloor, kErrStopped}) {
+    Model m;
+    const Hw hw = hwOf(m);
+    PowerState power;
+    fillState(power);
+    const Options opt;
+    CHECK(powerUp(power, hw, opt) == kErrNone);
+    const uint64_t began = m.ms;
+    unsigned attempts = 0;
+    bool stop = false;
+    LinkState link;
+    const int rc = linkUpWithDdrFloor(link, power, hw, opt, wlanFloor, [&](uint32_t rate) {
+      CHECK(rate == wlanFloor && !m.ltssmOn && m.voteLocks == 0);
+      ++attempts;
+      if (expected == kErrStopped && attempts == 2) {
+        stop = true;  // a stop arriving during the ACK must still prevent training
+        return 0;
+      }
+      if (attempts == 1) return -2;  // no service yet
+      if (expected == kErrNone && attempts == 3) return 0;
+      return -3;   // provider is registered but the RPMh vote failed
+    }, [&] { return stop; });
+    CHECK(rc == expected);
+    if (expected == kErrNone) {
+      CHECK(attempts == 3 && m.ltssmOn && link.step == kStepBar);
+    } else {
+      CHECK(link.step == -kStepDdrFloor && !m.ltssmOn && m.voteLocks == 0);
+      CHECK(expected == kErrStopped ? attempts == 2 && m.ms - began == kDdrFloorRetryMs
+                                    : m.ms - began == kDdrFloorWaitMs && attempts == kDdrFloorWaitMs / kDdrFloorRetryMs);
+    }
+  }
+  Model disabled;
+  const Hw hw = hwOf(disabled);
+  PowerState power;
+  fillState(power);
+  const Options opt;
+  CHECK(powerUp(power, hw, opt) == kErrNone);
+  LinkState link;
+  CHECK(linkUpWithDdrFloor(link, power, hw, opt, 0, [](uint32_t) { CHECK(false); return -1; }, [] { return false; }) == kErrNone);
+  std::printf("test_ddr_floor_before_link_training: passed\n");
+}
+
+static void test_ddr_floor_link_failure_cleanup()
+{
+  for (const int expected : {kErrPhy, kErrLink, kErrStopped}) {
+    Model m;
+    m.phyReady = expected != kErrPhy;
+    m.trains = expected != kErrLink;
+    const Hw hw = hwOf(m);
+    Options opt;
+    if (expected == kErrStopped) opt.stopAfter = kStepBar - 1;
+    PowerState power;
+    fillState(power);
+    CHECK(powerUp(power, hw, opt) == kErrNone);
+    WifiDdrFloor floor;
+    bool owned = true;
+    unsigned calls = 0;
+    auto vote = [&](uint32_t rate) {
+      return floor.request(rate, [&](uint32_t kbps) {
+        CHECK(owned && kbps == (calls++ ? 0u : wlanFloor));
+        if (!kbps) CHECK(wifiOffPins(hw));
+        return 0;
+      });
+    };
+    LinkState link;
+    CHECK(linkUpWithDdrFloor(link, power, hw, opt, wlanFloor, vote, [] { return false; }) == expected);
+    CHECK(wifiOffPins(hw) == (expected != kErrStopped));   // linkUp shut the pins off on faults
+    CHECK(floor.powerOff(hw, power, opt, vote, [&] { CHECK(calls == 2); owned = false; }));
+    CHECK(!floor.cleanupNeeded(owned) && wifiOffPins(hw));
+  }
+  std::printf("test_ddr_floor_link_failure_cleanup: passed\n");
+}
+
+static void test_ddr_floor_rpc_failure_recovery()
+{
+  Model m;
+  const Hw hw = hwOf(m);
+  PowerState power;
+  const Options opt;
+  safeOff(hw, power, opt);
+  WifiDdrFloor floor;
+  bool owned = true;
+  bool fail = false;
+  uint32_t providerFloor = 0;
+  std::vector<uint32_t> votes;
+  auto vote = [&](uint32_t rate) {
+    return floor.request(rate, [&](uint32_t kbps) {
+      providerFloor = kbps;   // the provider can update its floor before its TCS write fails
+      votes.push_back(kbps);
+      return fail ? -1 : 0;
+    });
+  };
+  auto put = [&] { owned = false; };
+  CHECK(vote(wlanFloor) == 0 && floor.heldKbps == wlanFloor);
+  fail = true;
+  CHECK(!floor.powerOff(hw, power, opt, vote, put));
+  CHECK(!owned && floor.cleanupNeeded(owned) && !floor.heldKbps && !providerFloor);
+  fail = false;
+  CHECK(floor.powerOff(hw, power, opt, vote, put) && !floor.cleanupNeeded(owned));
+  CHECK(vote(wlanFloor) == 0 && floor.heldKbps == wlanFloor && providerFloor == wlanFloor);
+  CHECK(vote(wlanFloor) == 0);   // a fresh bring-up always sends the floor again
+  CHECK(floor.powerOff(hw, power, opt, vote, put));
+  fail = true;
+  CHECK(vote(wlanFloor) < 0 && floor.cleanupNeeded(false) && !floor.heldKbps && providerFloor == wlanFloor);
+  fail = false;
+  CHECK(floor.powerOff(hw, power, opt, vote, put) && !providerFloor && !floor.cleanupNeeded(false));
+  CHECK(votes == std::vector<uint32_t>({wlanFloor, 0, 0, wlanFloor, wlanFloor, 0, wlanFloor, 0}));
+  std::printf("test_ddr_floor_rpc_failure_recovery: passed\n");
+}
+
+static void test_ddr_floor_waits_for_off_pins()
+{
+  for (const unsigned pin : {kPinWlanEn, kPinPerst}) {
+    Model m;
+    const Hw hw = hwOf(m);
+    PowerState power;
+    fillState(power);
+    const Options opt;
+    CHECK(powerUp(power, hw, opt) == kErrNone);
+    LinkState link;
+    WifiDdrFloor floor;
+    unsigned clears = 0;
+    auto vote = [&](uint32_t rate) {
+      return floor.request(rate, [&](uint32_t kbps) {
+        if (!kbps) { CHECK(wifiOffPins(hw)); ++clears; }
+        return 0;
+      });
+    };
+    CHECK(linkUpWithDdrFloor(link, power, hw, opt, wlanFloor, vote, [] { return false; }) == kErrNone);
+    CHECK(link.command & kCommandMaster);
+    const uint32_t io = kPins[pin].gpio * kTlmmStride + 4;
+    m.regs[key(kWinTlmm, io)] = 1;   // output latch is low, sampled pad is still high
+    m.stuckTlmmOutput = io;
+    bool owned = true;
+    auto put = [&] { owned = false; };
+    CHECK(!floor.powerOff(hw, power, opt, vote, put));
+    CHECK(owned && floor.heldKbps == wlanFloor && !clears);
+    m.stuckTlmmOutput = ~0u;
+    CHECK(floor.powerOff(hw, power, opt, vote, put));
+    CHECK(!owned && !floor.cleanupNeeded(false) && clears == 1);
+  }
+  std::printf("test_ddr_floor_waits_for_off_pins: passed\n");
+}
+
 static void testBarArithmetic()
 {
   CHECK(barSize(0xffe00004u) == 0x200000);
@@ -1401,6 +1549,10 @@ int main()
   testPowerFaults();
   testLink();
   testLinkFaults();
+  test_ddr_floor_before_link_training();
+  test_ddr_floor_link_failure_cleanup();
+  test_ddr_floor_rpc_failure_recovery();
+  test_ddr_floor_waits_for_off_pins();
   testBarArithmetic();
   testFirmwareLayout();
   testArena();

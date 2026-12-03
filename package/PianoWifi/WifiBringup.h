@@ -31,14 +31,14 @@ enum Win : unsigned { kWinGcc, kWinTlmm, kWinTcsr, kWinParf, kWinPhy, kWinDbi, k
 
 enum Step : int {
   kStepRailsRead = 201, kStepRailVote = 202, kStepRailsCheck = 203, kStepPerst = 204, kStepWlanEn = 205,
-  kStepGdsc = 301, kStepClocks = 302, kStepResets = 303, kStepParf = 304, kStepPhy = 305, kStepSid = 306, kStepRootPort = 307,
+  kStepDdrFloor = 300, kStepGdsc = 301, kStepClocks = 302, kStepResets = 303, kStepParf = 304, kStepPhy = 305, kStepSid = 306, kStepRootPort = 307,
   kStepLtssm = 308, kStepLink = 309, kStepEndpoint = 310, kStepBar = 311,
 };
 
 enum Error : int {
   kErrNone = 0, kErrStopped = -1, kErrArgument = -2, kErrNoRpmh = -3, kErrRailRead = -4, kErrRailVote = -5, kErrRailDropped = -6,
   kErrPin = -7, kErrGdsc = -8, kErrRcg = -9, kErrBranch = -10, kErrClkRef = -11, kErrReset = -12, kErrParf = -13, kErrPhy = -14,
-  kErrSid = -15, kErrLink = -16, kErrAtu = -17, kErrEndpoint = -18, kErrBar = -19,
+  kErrSid = -15, kErrLink = -16, kErrAtu = -17, kErrEndpoint = -18, kErrBar = -19, kErrDdrFloor = -20,
 };
 
 inline const char *errorName(int error)
@@ -64,6 +64,7 @@ inline const char *errorName(int error)
   case kErrAtu: return "an iATU region did not enable";
   case kErrEndpoint: return "the endpoint did not answer 17cb:110e";
   case kErrBar: return "BAR0 could not be sized or placed";
+  case kErrDdrFloor: return "the DDR floor was not applied";
   default: return "?";
   }
 }
@@ -303,6 +304,38 @@ inline bool wifiOffPins(const Hw &hw)
   }
   return true;
 }
+
+// An attempted raise can change the provider's floor even when the transport reports failure.
+struct WifiDdrFloor {
+  uint32_t heldKbps = 0;
+  bool pending = false;
+
+  bool cleanupNeeded(bool ownsChip) const { return ownsChip || pending; }
+
+  template <class Rpc>
+  int request(uint32_t kbps, Rpc rpc)
+  {
+    if (kbps) pending = true;
+    const int rc = rpc(kbps);
+    heldKbps = rc ? 0 : kbps;
+    if (!rc) pending = kbps != 0;
+    return rc;
+  }
+
+  template <class Release, class Put>
+  bool powerOff(const Hw &hw, PowerState &power, const Options &opt, Release release, Put put)
+  {
+    if (!wifiOffPins(hw)) {
+      safeOff(hw, power, opt);
+      if (!wifiOffPins(hw)) return false;
+    }
+    const bool released = !pending || !release(0);
+    put();
+    return released;
+  }
+};
+
+constexpr uint32_t kDdrFloorWaitMs = 2000, kDdrFloorRetryMs = 25;
 
 // ---- level 2 ----------------------------------------------------------------------------------------------------------------
 // The owner fills p.rails[i].ppid and .address (from level 1's PMIC survey and cmd-db lookup) before calling this.
@@ -710,6 +743,24 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
     return failed(kStepBar, kErrBar);
   l.step = kStepBar;
   return kErrNone;
+}
+
+template <class Vote, class Stop>
+int linkUpWithDdrFloor(LinkState &link, PowerState &power, const Hw &hw, const Options &opt, uint32_t kbps, Vote vote, Stop stop)
+{
+  if (!detail::hwUsable(hw)) return linkUp(link, power, hw, opt);
+  if (!kbps && !stop()) return linkUp(link, power, hw, opt);
+  const uint64_t began = hw.now_ms(hw.ctx);
+  while (kbps && !stop() && hw.now_ms(hw.ctx) - began < kDdrFloorWaitMs) {
+    const int rc = vote(kbps);
+    const uint64_t elapsed = hw.now_ms(hw.ctx) - began;
+    if (stop() || elapsed >= kDdrFloorWaitMs) break;
+    if (!rc) return linkUp(link, power, hw, opt);
+    const uint32_t left = kDdrFloorWaitMs - uint32_t(elapsed);
+    hw.msleep(hw.ctx, left < kDdrFloorRetryMs ? left : kDdrFloorRetryMs);
+  }
+  link.step = -kStepDdrFloor;
+  return link.error = stop() ? kErrStopped : kErrDdrFloor;
 }
 
 }  // namespace pianowifi
