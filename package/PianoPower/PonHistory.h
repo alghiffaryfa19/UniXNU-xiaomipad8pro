@@ -127,7 +127,8 @@ inline void ponDescribe(const PonEntry &e, char *out, size_t size)
 
 // Every transaction uses the existing shared lock; no logging while it is held.
 // Two full copies, each bracketed by metadata, detect moving FIFO and bad reads.
-inline bool readPonHistory(const Io &io, const Arbiter &arb, void (*log)(const char *, ...))
+inline bool readPonHistory(const Io &io, const Arbiter &arb,
+                           void (*log)(const char *, ...) __attribute__((format(printf, 1, 2))))
 {
   log("pon-history-v1: begin banks=2 sid=0 read-only=1");
   if (!arb.v7) { log("pon-history-v1: end valid=0 reason=not-v7"); return false; }

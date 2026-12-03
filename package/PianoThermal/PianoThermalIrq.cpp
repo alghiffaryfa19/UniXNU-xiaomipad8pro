@@ -40,7 +40,7 @@ uint64_t nowMsBoot()
 uint64_t gStartMs;
 uint64_t rel(uint64_t bootMs) { return bootMs > gStartMs ? bootMs - gStartMs : 0; }
 
-void noteV(const char *fmt, va_list ap)
+__attribute__((format(printf, 1, 0))) void noteV(const char *fmt, va_list ap)
 {
   char line[600];
   vsnprintf(line, sizeof line, fmt, ap);

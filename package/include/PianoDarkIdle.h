@@ -310,7 +310,7 @@ inline void leaveDone(Block &b, uint32_t slot, uint64_t nowUs)
 }
 
 // The driver's own words for the state line (one writer per slot at a time; the reader retries a torn copy).
-inline void didv(Block &b, uint32_t slot, const char *fmt, va_list ap)
+__attribute__((format(printf, 3, 0))) inline void didv(Block &b, uint32_t slot, const char *fmt, va_list ap)
 {
   SlotWords &w = b.slots[slot];
   __atomic_add_fetch(&w.didSeq, 1u, __ATOMIC_ACQ_REL);
