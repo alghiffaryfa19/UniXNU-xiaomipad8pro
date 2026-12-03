@@ -82,9 +82,12 @@ def require_harness(label, words, required):
 def check_menu_harness(menu, adt, rules):
     entries = {entry['id']: entry for entry in menu['entry']}
     default = menu['boot']['default']
+    refuse(default not in entries, f'{default}: missing default XNU profile')
     for entry_id in (default, default + '-diag', 'fastboot'):
         entry = entries.get(entry_id)
-        refuse(entry is None or entry.get('type') != 'xnu', f'{entry_id}: missing governed XNU profile')
+        if entry is None:
+            continue
+        refuse(entry.get('type') != 'xnu', f'{entry_id}: expected a governed XNU profile')
         loader = entry['args'].split()
         if entry_id == 'fastboot':
             require_harness(entry_id, loader, rules['fastboot'])

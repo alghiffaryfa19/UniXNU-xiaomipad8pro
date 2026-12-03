@@ -37,6 +37,9 @@ class HarnessProof(unittest.TestCase):
         self.check(self.entries, self.tail)
         self.check(self.entries, self.tail + ['piano-wifi=0'])
 
+    def test_default_profile_only(self):
+        self.check(self.entries[:1], self.tail)
+
     def test_a_missing_loader_token_fails_both_installed_profiles(self):
         for index in (0, 1):
             for token in tokens(self.rules['installed-loader']):
