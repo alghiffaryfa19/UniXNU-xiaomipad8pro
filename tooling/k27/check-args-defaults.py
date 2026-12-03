@@ -21,14 +21,14 @@ the CI gate for that: tooling/k27/args-governed-defaults.txt carries one row per
   the row); E/P rows pin values at initializers and preset tables, so only their needle must hold;
 - a V row with value "-" is a SITE-PIN row: the derived value is computed (the store window's LBA) or is
   a property name; only the needle must match;
-- other rows (B/C/D: the token stays on the line) carry reader "-" and are not checked here.
+- other rows (B/C/D/X: the token stays on the line) carry reader "-" and are not checked here.
 
   check-args-defaults.py [REPO]    default: this checkout; every governed row must hold
   check-args-defaults.py --self-test
 
 The needle sits AT the default: the PE_parse_boot_argn fallback argument, the field initializer, or the
 `?:` fallback that replaces absence. When a reader moves, the row moves with it: a stale row fails here,
-not on the tablet. The builders consume the same file's first column: build-k273-esp.py --drop-args-file.
+not on the tablet. The builders consume classes and matching values in the same file: build-k273-esp.py --drop-args-file.
 """
 import argparse
 from functools import lru_cache
@@ -54,10 +54,10 @@ def rows(text):
             raise SystemExit(f'{GOVERNED.name}:{n}: want name|class|value|reader|needle[,note], got {raw.strip()!r}')
         name, cls, value, reader, needle = fields[:5]
         note = fields[5] if len(fields) > 5 else ''
-        if not re.fullmatch(r'[a-z0-9-]+', name) or '=' in name:
+        if not re.fullmatch(r'[a-z0-9_-]+', name) or '=' in name:
             raise SystemExit(f'{GOVERNED.name}:{n}: bad name {name!r}')
-        if cls not in 'ABCDEPV' or len(cls) != 1:
-            raise SystemExit(f'{GOVERNED.name}:{n}: class {cls!r} is not one of A B C D E P V')
+        if cls not in 'ABCDEPVX' or len(cls) != 1:
+            raise SystemExit(f'{GOVERNED.name}:{n}: class {cls!r} is not one of A B C D E P V X')
         if cls in 'AEPV':
             if reader in ('', '-'):
                 # a documented V row (droidvm-tz: the OS image's own /etc/localtime) has no repo reader to pin
@@ -202,7 +202,7 @@ def main():
             print(problem, file=sys.stderr)
             failures += 1
     print(f'args-governed-defaults: {checked} governed defaults checked, {failures} failed, '
-          f'{len(parsed) - checked} rows kept on the line or documented (B/C/D and the reader-less V rows)')
+          f'{len(parsed) - checked} rows kept on the line or documented (B/C/D/X and the reader-less V rows)')
     if failures:
         raise SystemExit(1)
 

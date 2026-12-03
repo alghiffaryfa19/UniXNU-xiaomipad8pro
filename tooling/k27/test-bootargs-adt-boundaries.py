@@ -202,9 +202,12 @@ class PatchGuards(unittest.TestCase):
                 number = int(name[1])
                 numbers.append(number)
                 patch = path.read_text(encoding='utf-8')
-                # 0074 names the target OS's runtime mount source.
-                runtime_path = r'(?<![\w/.-])/private/var/ngpu/app-library(?=["\s]|$)'
-                self.assertNotIn('private/', re.sub(runtime_path, '', patch) if number == 74 else patch)
+                # These patches name target OS paths in their mount code/comments.
+                runtime_paths = {74: '/private/var/ngpu/app-library', 79: '/private/var'}
+                if number in runtime_paths:
+                    runtime_path = r'(?<![\w/.-])' + re.escape(runtime_paths[number]) + r'(?=["\s]|$)'
+                    patch = re.sub(runtime_path, '', patch)
+                self.assertNotIn('private/', patch)
                 diffs = re.split(r'^diff --git ', patch, flags=re.M)[1:]
                 self.assertTrue(diffs, 'missing Git file headers')
                 for diff in diffs:

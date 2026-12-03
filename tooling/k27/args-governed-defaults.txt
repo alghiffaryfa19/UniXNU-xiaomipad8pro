@@ -8,10 +8,10 @@
 #            flag bits, e.g. dcvs-max's maxGiven, which a bare field default would not).
 #   value '-': a SITE-PIN row - the default is symbolic (kGapDefault = kGapAll = 3, the piano-gpu-mem paged
 #            sentinel, piano_sleep_max_s's zero init, the PianoAdsp gKnobs init); only the needle must match.
-#   class B/C/D: the token STAYS on the line (per-unit data / occurrence-counted pool validation / kernel-tree
-#            or XNU reader / harness or presence-sensitive); reader "-"; not checked here.
+#   class B/C/D/X: the token STAYS on the line (per-unit data / occurrence-counted pool validation / kernel-tree
+#            or XNU reader / harness or presence-sensitive / unqualified experiment); reader "-"; not checked here.
 # check-args-defaults.py verifies every A/E/P row against the sources; build-k273-esp.py --drop-args-file drops
-# the same first fields. The installed line is wt-combined17/out/c172-dp.merged-args (the disk-proven c17.2).
+# entries whose class and value authorize removal. The installed line is wt-combined17/out/c172-dp.merged-args (the disk-proven c17.2).
 # The 2026-12-03 installed driver levels default on. Diagnostic and fastboot recipes pass explicit =0.
 # A token with two readers that both moved carries two rows (piano-power-delay).
 piano-gpu-r3b|P|1|package/include/PianoGpuAndroidPreset.h:18|\{"piano-gpu-r3b", (1)\}
@@ -49,7 +49,7 @@ piano-audio-spk|A|3|package/PianoAudio/PianoAudio.cpp:121|l\.spk = bootArg\("pia
 piano-audio-miplay|A|1|package/PianoAudio/PianoAudio.cpp:124|l\.miplay = bootArg\("piano-audio-miplay", (1)\)
 piano-audio-mic-late-recovery|A|1|package/PianoAudio/PianoAudio.cpp:130|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-late-recovery", (true)\)|l\.micLateRecovery = piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-late-recovery", (true)\)
 piano-audio-mic-gain-rt|A|1|package/PianoAudio/PianoAudio.cpp:131|l\.micGainRt = piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-gain-rt", (true)\)
-piano-audio-mic-route|A|0|package/PianoAudio/PianoAudio.cpp:134|l\.micRoute = (0);|mic-array1 (owner 2026-12-02): the Ubuntu/stock endfire pair DMIC0+DMIC2 is the default capture; the old main-mic route stays available as piano-audio-mic-route=4 (the explicit rollback spelling, identical behavior)
+piano-audio-mic-route|A|0|package/PianoAudio/PianoAudio.cpp:135|l\.micRoute = (0);|mic-array1 (owner 2026-12-02): the Ubuntu/stock endfire pair DMIC0+DMIC2 is the default capture; the old main-mic route stays available as piano-audio-mic-route=4 (the explicit rollback spelling, identical behavior)
 piano-audio-mic-dual|A|1|package/PianoAudio/PianoAudio.cpp:134|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-dual", (true)\)|mic-array1: the DEC0 (DMIC0) + DEC1 (DMIC2) stereo capture default-on (the governed default lives in AudioLive.c audio_live_shared_init; =0/bare token off rolls back to the mono mix)
 piano-audio-mic-ns|A|0|package/PianoAudio/PianoAudio.cpp:135|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-ns", (false)\)|mic-ns1: the ADSP hardware Fluence Endfire device-pp 0xb000003c in the capture plan (AudioMicNs.h; needs the private mic-ns.bin pin, else machdep.piano_audio_mic_ns=1 refuses ENOENT); default 0 = the direct passthrough byte-identical to the pre-mic-ns boot; a device-pp failure falls back to the passthrough for the boot
 piano-audio-mic-quad|A|0|package/PianoAudio/PianoAudio.cpp:136|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-quad", (false)\)|mic-quad1: the Android-parity 4-mic capture on the LPASS TX macro (TX DEC0..3 <- DMIC0/2/4/6, the RXTX TX0 codec DMA, 4-channel ring/tap/HAL input) from the next Mic start; default 0 = the VA capture path byte-identical to the pre-quad boot (machdep.piano_audio_mic_quad at run time; mic-ns1's two-channel Endfire device-pp is refused for quad starts)
@@ -97,7 +97,6 @@ piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1285|cfg\.cleanThreads 
 piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1296|bootArg\("piano-dpu-flip-ring", (1)\)
 piano-dpu-clean-skip|A|1|package/PianoDpu/DpuClean.h:12|bootArg\("piano-dpu-clean-skip", (1)\)
 piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:67|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
-piano-dpu-panel|A|1|package/PianoDpu/DpuSliceArgs.h:80|argNumber\("piano-dpu-panel", (1), 0, UINT32_MAX\)
 piano-power-hv|A|1|package/PianoPower/PianoPower.cpp:187|gArgs\.hv = bootArg\("piano-power-hv", (1)\)
 piano-power-policy|A|1|package/PianoPower/PianoPower.cpp:190|gArgs\.policy = bootArg\("piano-power-policy", (1)\)
 piano-power-pdo-mca|A|1|package/PianoPower/PianoPower.cpp:201|gArgs\.pdoMca = bootArg\("piano-power-pdo-mca", (1)\)
@@ -129,9 +128,9 @@ data-store-write-back|A|1|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t
 data-store-batch-publish|A|1|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = (1), batchMib = 256, splitRequest = 8, queueRequest = 0;
 data-store-split|A|8|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = 1, batchMib = 256, splitRequest = (8), queueRequest = 0;
 piano-extra-ram|A|1|package/include/PianoExtraRamKernel.h:31|uint32_t master = (1), driver = 0, testArg = 1;
-piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:163|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
-piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:168|bootArg\("piano-video-extra-ram-hevc", (1)\)
-piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:173|clampArg\("piano-video-au-4m", (1), 1\)
+piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:172|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
+piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:177|bootArg\("piano-video-extra-ram-hevc", (1)\)
+piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:182|clampArg\("piano-video-au-4m", (1), 1\)
 piano-gpu-hang-ms|A|10000|package/PianoA830/board/PianoA830.cpp:660|bootArg\("piano-gpu-hang-ms", (10000)\)
 piano-gpu-idle-votes|A|3|package/PianoA830/board/PianoA830.cpp:804|bootArg\("piano-gpu-idle-votes", (3)\)
 piano-gpu-user-vm|A|1|package/PianoA830/board/PianoA830.cpp:2737|bootArg\("piano-gpu-user-vm", (1)\)
@@ -228,3 +227,95 @@ piano-dp|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:985|a\.dp = pianoboot
 piano-dp|A|2|package/PianoDp/PianoDp.cpp:69|bootArg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
 piano-dp|A|2|package/PianoPower/PianoPower.cpp:201|bootArg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
 piano-dp|A|2|package/include/PianoDpDisplay.h:36|arg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
+
+# --- Installed feature values verified on hardware (2026-12-03) ---
+piano-dpu-panel|A|0|package/PianoDpu/DpuSliceArgs.h:88|argNumber\("piano-dpu-panel", (0), 0, UINT32_MAX\)|diagnostic default=1
+piano-dpu-panel|A|0|package/NativeGopDisplay/NativeGopDisplay.cpp:1381|unsigned dpuPanel = (0);
+piano-dpu-flip|A|4|package/NativeGopDisplay/NativeGopDisplay.cpp:1414|dpuFlip = (4);
+piano-dpu-flip|A|4|package/include/PianoDpDisplay.h:35|arg\("piano-dpu-flip", (4)\)
+piano-ir|A|2|package/PianoIR/PianoIR.cpp:85|if \(!PE_parse_boot_argn\("piano-ir", &level, sizeof level\)\) level = (2);|driver level
+piano-sleep-usb|A|0|package/PianoDwc3/PianoDwc3.cpp:184|bootArg\("piano-sleep-usb", (0)\)|diagnostic default=1
+piano-usb-handoff|A|1|package/PianoDwc3/PianoDwc3.cpp:185|gArgs\.handoff = bootArg\("piano-usb-handoff", (1)\)|diagnostic default=0
+piano-usb-handoff|A|1|package/PianoDwc3/PianoDwc3.cpp:167|bootArg\("piano-usb-handoff", (1)\) &&
+piano-usb-handoff|A|1|package/PianoUsbHost/PianoUsbHost.cpp:2882|bootArg\("piano-usb-handoff", (1)\)
+piano-usbhost-handoff|A|6|package/PianoUsbHost/PianoUsbHost.cpp:176|bootArg\("piano-usbhost-handoff", (6)\)|diagnostic default=0
+piano-usbhost-handoff|A|6|package/PianoDwc3/PianoDwc3.cpp:167|bootArg\("piano-usbhost-handoff", (6)\)
+piano-usbhost-back|A|3600|package/PianoUsbHost/PianoUsbHost.cpp:158|bootArg\("piano-usbhost-back", (3600)\)|diagnostic default=0
+data-store-large-io|A|1|package/NativeRamBlock/NativeRamBlock.cpp:896|uint32_t large = (1);\n  PE_parse_boot_argn\("data-store-large-io"|diagnostic default=0
+piano-gpu-suspend|A|1|package/PianoA830/board/PianoA830.cpp:2550|bootArg\("piano-gpu-suspend", (1)\)|diagnostic default=0
+piano-video-vt|A|1|package/PianoVideo/PianoVideo.cpp:169|bootArg\("piano-video-vt", gArgs\.level == 6 \? (1) : 0\)|diagnostic default=0
+piano-video-unload|A|1|package/PianoVideo/PianoVideo.cpp:170|bootArg\("piano-video-unload", \(gArgs\.level == 4 .* gArgs\.level == 6\) \? (1) : 0\)
+piano-wifi-sbs|A|0|package/PianoWifi/PianoWifi.cpp:449|uint32_t sbs = (0);\n    PE_parse_boot_argn\("piano-wifi-sbs"|diagnostic default=2
+
+# --- c17.8 installed arguments that remain explicit (2026-12-03) ---
+debug|C|0x14e|-|-|XNU debug flags
+kt_fixed_zones|C|120|-|-|XNU zone allocator
+-no_slto_panic|C|-|-|-|Apple SLTO panic control
+tlto_us|C|0|-|-|Apple LTO timeout
+-apfs_shared_datavolume|C|-|-|-|Apple APFS shared Data flag
+offline-apfs-load|C|1|-|-|kernel APFS loading
+owner-staged-apps|C|1|-|-|kernel staged-userland mount
+mac-amfi-launch-permissive|C|1|-|-|AMFI policy configured by the kernel profile
+union-hide-lower|C|1|-|-|kernel union mount policy
+malloc-ranges-off|C|1|-|-|platform allocator configuration
+droidvm-timebase-hz|C|24000000|-|-|early k27 pexpert timebase (0042)
+exec-env|C|-|-|-|kernel exec environment for WebContent
+rootauth|C|0|-|-|kernel root authentication policy
+vm_compression_limit|C|1572864|-|-|kernel VM compressor limit
+panic_on_crash_disabled|C|1|-|-|kernel watchdog/panic policy
+sheng-smp|C|1|-|-|kernel-tree ArmCpu SMP selector
+cs-native4k-skip|C|1|-|-|k27 0067/0070 kernel policy
+sheng-gpu-addon|C|1|-|-|k27 0074 GPU-addon mount
+arm64_maxoffset|C|0x7FFFFE000000|-|-|k27 0075 user VA limit
+acm_fastsim|C|1|-|-|AppleCredentialManager selector
+piano-extra-ram-stage|C|3|-|-|DarwinBoot and kernel readers consume the stage before/alongside the kext
+piano-boot-args|C|macos|-|-|k27 0066 selects the per-unit ADT tail
+piano-rtc|C|1|-|-|k27 0060 PMIC RTC
+piano-sleep|C|1|-|-|k27 0062 system sleep
+piano-sleep-wake|C|19|-|-|k27 0062 wake-source bits
+piano-sleep-cancel|C|1|-|-|k27 0064 cancellation API and PianoUsbHost
+piano-cpuidle-period|C|0|-|-|k27 0061 idle log interval
+piano-cpuidle|C|1|-|-|k27 0061 CPU idle level
+piano-gpu-tier|C|2|-|-|k27 0077 pmap and GPU tier reader
+piano-sleep-state|C|3|-|-|k27 0062/0064 state 3 is an explicit override of compiled state 1
+piano-sleep-rpmh|C|1|-|-|k27 0086/0087 RPMh sleep-set handoff
+piano-llcc-island-live|C|1|-|-|k27 0064 dynamically tests ISLAND1
+piano-sleep-sched|C|1|-|-|k27 0088 scheduled wake API
+piano-cpuidle-pd|C|1|-|-|k27 0061 PSCI power-domain idle
+native-ufs-root|D|1|-|-|NativeUfs occurrence-counted root attachment
+native-ufs-pool-only|D|1|-|-|NativeUfs occurrence-counted root personality
+data-persist|D|2|-|-|NativeUfs/NativeRamBlock occurrence-counted store mode
+piano-boot-guard|D|180|-|-|early per-entry k27 0063 watchdog timeout
+piano-bootguard-clear|D|1|-|-|PianoDwc3 USB watchdog rescue
+piano-input-sim|D|1|-|-|simulated input harness
+piano-keyboard-hall-sim|D|1|-|-|simulated hall sensor harness
+piano-usb-shell|D|1|-|-|USB rescue shell and userland raw reader
+piano-usb-net|D|1|-|-|USB network and userland raw reader
+piano-backlight-native|D|1|-|-|PianoBacklight and userland brightness agent both require the token
+piano-backlight-auto|D|1|-|-|PianoBacklight/PianoSensors and userland brightness agent both require the token
+piano-cpufreq-cap0|D|3532|-|-|explicit CPU cap sets capGiven
+piano-cpufreq-cap1|D|4320|-|-|explicit CPU cap sets capGiven
+piano-rotate|B|-|-|-|Pad1-only userland rotation level and PianoSensors; both read the argument
+piano-dark-idle|B|-|-|-|Pad1 mask 14, Pad2 mask 15; display/driver readers have no per-unit value lookup
+piano-keyboard-auth|B|-|-|-|Pad2-only cover auth; the challenge comes from the cover but the enable is a boot-policy knob
+native-ufs-iacr|B|-|-|-|Pad2-only interrupt aggregation; live qualification is still open
+native-gop-display-frame-info|X|1|-|-|frame-info lane was armed but the live GOP gate reported off
+pagani-gpu-irq|X|1|-|-|GPU fence IRQ fell back after attach self-test
+native-ufs-suspend|X|1|-|-|power-tree registration is captured; installed Hibern8 enter/exit and store I/O equivalence lack a verdict
+piano-gpu-sleep-ddr|X|1|-|-|full DDR sleep-set hardware close-out remains open
+piano-wcn-sleep-release|X|1|-|-|rail-withdrawal result is unproven
+piano-llcc-island|X|4|-|-|LLCC attribute A/B; separate DSP and GPU readers with different absence meanings
+piano-wifi-join-current|X|1|-|-|current-join receipt has host-only evidence
+piano-wifi-avail-retry|X|1|-|-|availability retry lacks a live retry verdict
+piano-usb-irq|X|1|-|-|gadget and xHCI share SPI 133; fallback and A/B result still open
+piano-video-enc|X|1|-|-|the installed three-token encoder profile is presence-checked; E1 RAM encoder proof is separate from app-facing VT
+piano-video-vt-enc|X|1|-|-|explicit exact-one guard; installed VideoToolbox encode needs a live verdict
+piano-video-enc-hevc|X|1|-|-|explicit exact-one guard; installed HEVC encode needs a live verdict
+piano-policy-powerkey-action|X|1|-|-|short power-key display sleep needs a live result for this boot policy
+piano-policy-lid-sleep-ac|X|1|-|-|lid closure on AC needs a live result
+piano-audio-duplex-hold|X|1|-|-|LPASS hold A/B lacks isolated installed proof
+piano-bt-esco-hci|X|1|-|-|installed call audio with a real headset needs qualification
+piano-dpu-smmu|X|3|-|-|level 3 bootloader translation walk/coexistence lacks a live result independent of the proven level 2 path
+piano-wifi-cal|X|1|-|-|cold calibration ran but mission-mode restart interacts with MSI-X fallback
+piano-thermal-sleep-mask|X|1|-|-|threshold IRQ mask/restore lacks a live verdict
+piano-sensors-persist|X|1|-|-|alternate ext4 calibration source lacks per-unit equivalence proof

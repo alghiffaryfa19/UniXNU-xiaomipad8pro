@@ -87,7 +87,7 @@ static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direc
     IOLockUnlock(captureLock);
 }
 
-// LT-B5 B1 (private/host-checks/20261124-browser-gpu ANALYSIS section 12): Safari's GPU process may open this service only on a virtual
+// LT-B5 B1 (private evidence notes ANALYSIS section 12): Safari's GPU process may open this service only on a virtual
 // device (GPUProcess.sb (system-attribute virtual-device)), which piano is not. With boot-arg piano-video-vt-grant=1 the service names
 // "com.apple.WebKit" in NativeSandboxGrantProcess (the k27 kernel's per-service grant: is_io_service_open_extended skips the MACF open
 // checks for a process whose first 16 name characters match). The kernel compares only 16 characters, which also covers WebContent and
@@ -455,7 +455,5 @@ int piano_video_vt_attach(void) {
     droidvm_vtpv_oid.oid_descr = "VideoToolbox paravirtualization: 1 classes registered, 2 service published; write 1 to publish";
     droidvm_vtpv_oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&droidvm_vtpv_oid);
-    uint32_t enabled = 0;
-    PE_parse_boot_argn("piano-video-vt", &enabled, sizeof enabled);
-    return enabled ? publish() : 0;
+    return publish();
 }
