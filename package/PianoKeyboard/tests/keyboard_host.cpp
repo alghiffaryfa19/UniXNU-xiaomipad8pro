@@ -469,7 +469,7 @@ static void testAttach()
     pack(f, uint8_t(i), {vendor(0x23, 0xa2, {0x01, 0x00, 0xff, states[i], 0xf9, 0x01, 0x02, 0x10}, 32)});
     CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && vendorKind(r[0], &attached) == Vendor::attach && attached == want[i]);
   }
-  Command c[5];
+  Command c[kMaxAttachCommands];
   CHECK(attachCommands(false, 1, 50, c) == 5);
   CHECK(c[0].cmd == kCmdKeyboardPower && c[0].value == 1 && c[1].cmd == kCmdIndicator && c[1].value == kLedCapsOff);
   CHECK(c[2].cmd == kCmdTouchpad && c[2].value == 1 && c[3].cmd == kCmdIndicator && c[3].value == kLedMicOff);
@@ -1174,7 +1174,7 @@ static void testBacklight()
   Backlight never;
   never.configure(101, 1000);
   CHECK(never.attach(0) == -1 && never.tick(5000) == -1 && never.input(6000) == -1);
-  Command c[5];
+  Command c[kMaxAttachCommands];
   CHECK(attachCommands(false, 1, 0, c) == 5 && c[4].cmd == kCmdBacklight && c[4].value == 0);
 }
 

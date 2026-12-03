@@ -352,6 +352,37 @@ static void testCorruptionAndRecovery()
   }
 }
 
+static void testAttachStateRefresh()
+{
+  CoverFixture normal, normalAlternate, recovery({}, false, true);
+  send(normal, 0, {coverState(0x23)});
+  send(normalAlternate, 0, {coverState(0x33)});
+  CHECK(normal.commands.size() == 5 && normalAlternate.commands == normal.commands);
+
+  send(recovery, 0, {coverState(0x42)});
+  CHECK(recovery.commands.empty());
+  auto report = coverState(0x43);
+  report[5] = 0x0d;
+  report[10] = 0x26;
+  report[11] = 0x02;
+  report[12] = 0x02;
+  report[13] = 0x10;
+  report[19] = sum8(report.data(), 19);
+  send(recovery, 1, {report});
+  const CommandWire query{0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38, 0xa1, 1, 1, 0xda};
+  CHECK(recovery.property(kAttachedProperty, -1) == 1);
+  CHECK(recovery.commands.size() == 6 && recovery.commands[0] == normal.commands[0] && recovery.commands[1] == query);
+  CHECK(std::equal(normal.commands.begin() + 1, normal.commands.end(), recovery.commands.begin() + 2));
+
+  send(recovery, 2, {report});
+  send(recovery, 3, {coverState(0x23)});
+  CHECK(recovery.commands.size() == 6);
+  recovery.display(0, 4);
+  recovery.display(1, 5);
+  CHECK(recovery.commands.size() == 12);
+  CHECK(std::equal(normal.commands.begin(), normal.commands.end(), recovery.commands.begin() + 7));
+}
+
 int main()
 {
   testRolloverChurn(false);
@@ -359,6 +390,7 @@ int main()
   testFiveContactGestures();
   testHallBlanking();
   testCorruptionAndRecovery();
+  testAttachStateRefresh();
   std::printf("keyboard_cover_churn_stress_host: %u six-key cycles, five-contact gestures, hall debounce and frame recovery passed\n",
               2 * kChurnRounds);
 }

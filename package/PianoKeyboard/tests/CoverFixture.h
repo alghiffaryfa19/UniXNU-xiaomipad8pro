@@ -171,10 +171,10 @@ class CoverFixture {
 
   void sendCommand(uint8_t cmd, uint8_t value) { command(commands.emplace_back().data(), cmd, value); }
 
-  void sendAttachCommands()
+  void sendAttachCommands(uint8_t state = 0)
   {
-    Command list[5];
-    const unsigned n = attachCommands(caps_, 1, 0, list);
+    Command list[kMaxAttachCommands];
+    const unsigned n = attachCommands(caps_, 1, 0, list, state);
     for (unsigned i = 0; i < n; ++i) sendCommand(list[i].cmd, list[i].value);
   }
 
@@ -188,13 +188,14 @@ class CoverFixture {
     }
   }
 
-  void attach(bool on)
+  void attach(uint8_t state)
   {
+    const bool on = connectedBit(state);
     if (gate_.attach(on)) releaseInput();
     if (attached_ == on) return;
     attached_ = on;
     changes.emplace_back(kAttachedProperty, int(on));
-    if (on) sendAttachCommands();
+    if (on) sendAttachCommands(state);
   }
 
   void touch(const uint8_t *raw, uint64_t ms)
@@ -227,7 +228,7 @@ class CoverFixture {
   {
     int attached;
     if (vendorKind(r, &attached) == Vendor::attach) {
-      attach(attached == 1);
+      attach(r.bytes[9]);
       return;
     }
     switch (r.id) {
