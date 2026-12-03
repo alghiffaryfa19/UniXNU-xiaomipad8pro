@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # Builds PianoTablet.prefPane and PianoTabletSettings.app (the fallback) into DIR, ad hoc signed, and prints each Mach-O's CDHash (the value
-# for the boot trust cache; configs/userland.toml builds the same files through tooling/userland/stage.py, which computes it).
+# for the boot trust cache; tooling/userland/stage.py packages these bundles and computes the CDHashes from the staged files).
 #   build-pane.sh DIR
 set -euo pipefail
-cd "$(dirname "$0")"
 out=${1:?usage: build-pane.sh DIR}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+cd "$(dirname "$0")"
 flags=(-mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -fobjc-arc)
 pane=$out/PianoTablet.prefPane/Contents app=$out/PianoTabletSettings.app/Contents
 mkdir -p "$pane/MacOS" "$app/MacOS"
