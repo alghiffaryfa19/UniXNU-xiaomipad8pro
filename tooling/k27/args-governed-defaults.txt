@@ -10,6 +10,7 @@
 #            sentinel, piano_sleep_max_s's zero init, the PianoAdsp gKnobs init); only the needle must match.
 #   class B/C/D/X: the token STAYS on the line (per-unit data / occurrence-counted pool validation / kernel-tree
 #            or XNU reader / harness or presence-sensitive / unqualified experiment); reader "-"; not checked here.
+#   A retention row takes precedence if the same token also has rows pinning compiled defaults.
 # check-args-defaults.py verifies every A/E/P row against the sources; build-k273-esp.py --drop-args-file drops
 # entries whose class and value authorize removal. The installed line is wt-combined17/out/c172-dp.merged-args (the disk-proven c17.2).
 # The 2026-12-03 installed driver levels default on. Diagnostic and fastboot recipes pass explicit =0.
@@ -154,21 +155,15 @@ piano-extra-ram-any|A|-|package/include/PianoExtraRam.h:165|uint32_t anyOwner = 
 piano-usbhost-qmp-init|A|0|package/PianoUsbHost/PianoUsbHost.cpp:150|gArgs\.qmpInit = bootArg\("piano-usbhost-qmp-init", (0)\) != 0|the strictly opt-in QMP USB3 SuperSpeed bring-up (owner 2026-12-02; 0 keeps the UTMI-as-PIPE loan byte-identical, QmpPhy.h; 1 brings the PHY up per host session and unwinds to UTMI on a failed ready poll)
 
 # --- args governance step 2 (2026-12-01, per-unit values): the class-B rows leave the line ---------------------
-# pstore-console / -size: the SoC-fixed cvp mailbox (0x9cb00000, 7 MiB; patch 0071's PRR_CVP_BASE) is the
-# compiled default in the k27 kernel (patch 0055) and both kext readers; the arguments stay as overrides.
-pstore-console|A|0x9cb00000|package/PianoDwc3/PianoDwc3.cpp:450|uint64_t base = pianopstore::(kConsoleBase), bytes|the LogCursor reader; package/include/PianoPstoreConsole.h
-pstore-console|A|0x9cb00000|package/PianoA830/board/PianoA830.cpp:377|uint64_t base = pianopstore::(kConsoleBase);|the console-canary reader
-pstore-console-size|A|0x700000|package/PianoDwc3/PianoDwc3.cpp:450|uint64_t base = pianopstore::kConsoleBase, bytes = pianopstore::(kConsoleBytes)|the same reader
-pstore-console|V|-|patches/k27/0055-k27-pstore-console-phys-the-console-mirrored-into-a-RAM-mail.patch:88|uint64_t base = (PSTORE_CVP_BASE), bytes = (PSTORE_CVP_BYTES);|site-pin: the kernel's mirror defaults (its defines :44-45 reviewed equal to PianoPstoreConsole.h)
-pstore-console-size|V|-|patches/k27/0055-k27-pstore-console-phys-the-console-mirrored-into-a-RAM-mail.patch:88|uint64_t base = (PSTORE_CVP_BASE), bytes = (PSTORE_CVP_BYTES);|site-pin: the kernel's mirror size
+pstore-console|C|0x9cb00000|-|-|the November 30 release kernel disables the console writer when its physical base is absent
+pstore-console-size|C|0x700000|-|-|the release kernel otherwise maps 2 MiB, the reader and retained CVP region use 7 MiB
 # data-store-part / data-store-lba / native-ufs-shared-part: derived from the GPT (the PARTLABEL rule), the
 # window from partition end - reserve - seed window; duplicate names refuse at the layout; explicit args win.
 data-store-part|V|macos_data|package/NativeUfs/NativeUfs.cpp:4327|strlcpy \(gStorePartition, "(macos_data)", sizeof \(gStorePartition\)\)|the derived store name (NativeUfs::start); pool-only accepts the derived binding (poolBootArgumentsValid)
 data-store-lba|V|-|package/NativeUfs/NativeUfs.cpp:2442|uint64_t first = (storeWindowFirst) \(part, reserve, blocks\);|site-pin: the window binding derives from the store partition's end minus the log reserve minus the seed's window (StoreDerived: pad1 90734586, pad2 37713919)
 native-ufs-shared-part|V|-|package/NativeUfs/NativeUfs.cpp:4597|(gWantShared = gSharedArgs != 0)|site-pin: the shared window derives from the always-on shared_data GPT scan (invalid or duplicate names refuse)
-# droidvm-utc / droidvm-tz: the calendar already starts from the PMIC RTC (piano-rtc=1, k27 0060); the build
-# time is the ADT's /chosen piano-clock-floor (the RTC-invalid floor); the timezone is the OS's /etc/localtime.
-droidvm-utc|V|-|patches/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch:168|[(]droidvm-utc off the command line[)]: the RTC-invalid floor is /chosen/(piano-clock-floor)|site-pin: the RTC-invalid floor is the ADT property (make-piano-adt --clock-floor; the builders stamp it)
+# The release kernel predates the ADT clock-floor reader. Keep the legacy settime.sh fallback.
+droidvm-utc|C|1794497308|-|-|legacy userspace RTC-invalid clock fallback
 droidvm-tz|V|-|-|-|no repo reader: the seed settime.sh's tz repoint (kern.bootargs reader) never fires; /etc/localtime is the OS image's own setting
 native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1857|uint32_t vblankArg = (1);|the DPU's vsync as the display tick (K11 #6); 0 keeps the software timers (the leash/miss fallbacks unchanged)
 piano-rsc-irq|E|1|package/PianoPower/PianoAdsp.cpp:675|uint32_t gRscIrqArg = (1);|the RSC TCS-done wake between the polls (K11 #7, PianoRscIrq.h; PianoKeyboard/PianoCamera/PianoVideo read the same default); 0 keeps the 1 ms sleeps, and the no-sleep readers (Wifi/Bt/A830) stay polled either way
@@ -287,15 +282,25 @@ piano-sleep-rpmh|C|1|-|-|k27 0086/0087 RPMh sleep-set handoff
 piano-llcc-island-live|C|1|-|-|k27 0064 dynamically tests ISLAND1
 piano-sleep-sched|C|1|-|-|k27 0088 scheduled wake API
 piano-cpuidle-pd|C|1|-|-|k27 0061 PSCI power-domain idle
-native-ufs-root|D|1|-|-|NativeUfs occurrence-counted root attachment
-native-ufs-pool-only|D|1|-|-|NativeUfs occurrence-counted root personality
-data-persist|D|2|-|-|NativeUfs/NativeRamBlock occurrence-counted store mode
-piano-boot-guard|D|180|-|-|early per-entry k27 0063 watchdog timeout
-piano-bootguard-clear|D|1|-|-|PianoDwc3 USB watchdog rescue
-piano-input-sim|D|1|-|-|simulated input harness
-piano-keyboard-hall-sim|D|1|-|-|simulated hall sensor harness
-piano-usb-shell|D|1|-|-|USB rescue shell and userland raw reader
-piano-usb-net|D|1|-|-|USB network and userland raw reader
+native-ufs-root|C|1|-|-|NativeUfs occurrence-counted root attachment
+native-ufs-pool-only|C|1|-|-|NativeUfs occurrence-counted root personality
+data-persist|C|2|-|-|NativeUfs/NativeRamBlock occurrence-counted store mode
+piano-boot-guard|C|180|-|-|early per-entry k27 0063 watchdog timeout
+piano-bootguard-clear|C|1|-|-|PianoDwc3 USB watchdog rescue
+piano-reset-after|C|-|-|-|hardware reset timer in timed-reset and ABL entries
+piano-reset-to|C|bootloader|-|-|PMIC restart reason for timed-reset and ABL entries
+piano-input-sim|C|1|-|-|simulated input harness
+piano-keyboard-hall-sim|C|1|-|-|simulated hall sensor harness
+piano-usb-shell|C|1|-|-|USB rescue shell and userland raw reader
+piano-usb-net|C|1|-|-|USB network and userland raw reader
+piano-usb|C|2|-|-|USB console, root shell and network gadget driver
+piano-usbhost|C|4|-|-|Apple xHCI host loan and gadget return path
+piano-usbhost-handoff|C|6|-|-|selects the shared real host loan and gadget reclaim path
+piano-usb-handoff|C|1|-|-|exposes the gadget release and reclaim contract
+piano-usbhost-back|C|3600|-|-|bounds the host loan so gadget access returns
+piano-sleep-usb|C|0|-|-|explicit gadget disconnect and reconnect policy across suspend
+piano-dp|C|2|-|-|installed DP register survey and port event logging
+piano-video-unload|C|1|-|-|selects firmware teardown in video bring-up diagnostics
 piano-backlight-native|D|1|-|-|PianoBacklight and userland brightness agent both require the token
 piano-backlight-auto|D|1|-|-|PianoBacklight/PianoSensors and userland brightness agent both require the token
 piano-cpufreq-cap0|D|3532|-|-|explicit CPU cap sets capGiven

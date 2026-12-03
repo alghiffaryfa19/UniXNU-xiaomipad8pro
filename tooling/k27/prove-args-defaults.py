@@ -4,7 +4,8 @@
 
 Reads the two sysctl lines, the archived menu and ADT, and the source pins at
 both revisions. --write stages the new merged line, menu and ADT in OUT.
-Run again without --write to verify the staged inputs independently.
+Run again without --write to verify the staged inputs independently. The
+governed harness arguments must remain explicit in the applicable profiles.
 """
 import argparse
 import io
@@ -37,6 +38,7 @@ SYMBOLIC = {
     'droidvm-tz': 'OS /etc/localtime',
 }
 STORE_KEYS = ('data-store-part', 'data-store-lba', 'native-ufs-shared-part')
+HARNESS = REPO / 'tooling/k27/args-governed-harness.txt'
 
 
 def refuse(condition, message):
@@ -51,6 +53,48 @@ def arg_map(words):
         refuse(name in args, f'duplicate boot argument: {name}')
         args[name] = value if sep else None
     return args
+
+
+def harness_rules(path, table):
+    rules = {scope: {} for scope in ('installed-loader', 'installed-merged', 'timed-reset', 'fastboot')}
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        fields = line.partition('#')[0].split()
+        if not fields:
+            continue
+        prefix = f'{path.name}:{number}'
+        refuse(len(fields) != 2 or fields[0] not in rules, f'{prefix}: expected a scope and a boot token')
+        scope, token = fields
+        name, sep, value = token.partition('=')
+        refuse(not any(cls == 'C' for cls, _ in table.get(name, ())), f'{prefix}: {name} must be class C')
+        refuse(name in rules[scope] or (sep and not value), f'{prefix}: duplicate or empty token {token}')
+        rules[scope][name] = value if sep else None
+    refuse(not all(rules.values()), f'{path.name}: each harness scope needs at least one token')
+    return rules
+
+
+def require_harness(label, words, required):
+    args = arg_map(words)
+    missing = [name if value is None else f'{name}={value}' for name, value in required.items()
+               if name not in args or args[name] != value]
+    refuse(missing, f'{label}: missing governed harness token(s): {", ".join(missing)}')
+
+
+def check_menu_harness(menu, adt, rules):
+    entries = {entry['id']: entry for entry in menu['entry']}
+    default = menu['boot']['default']
+    for entry_id in (default, default + '-diag', 'fastboot'):
+        entry = entries.get(entry_id)
+        refuse(entry is None or entry.get('type') != 'xnu', f'{entry_id}: missing governed XNU profile')
+        loader = entry['args'].split()
+        if entry_id == 'fastboot':
+            require_harness(entry_id, loader, rules['fastboot'])
+            continue
+        require_harness(f'{entry_id} loader', loader, rules['installed-loader'])
+        if entry_id != default:
+            require_harness(f'{entry_id} loader', loader, rules['timed-reset'])
+        merged, status = boot_args.merged(entry['args'], adt)
+        refuse(status != 'appended', f'{entry_id}: governed ADT arguments were not appended ({status})')
+        require_harness(f'{entry_id} merged', merged.split(), rules['installed-merged'])
 
 
 def same_value(left, right):
@@ -290,6 +334,7 @@ def main():
 
     old, old_hold = archived_profile(args.base, args.iomfb_abi)
     new, new_hold = profile(REPO, args.iomfb_abi)
+    harness = harness_rules(HARNESS, new)
     legacy, live = read_capture(args.capture)
     menu, adt = args.menu.read_text(), args.adt.read_bytes()
     config = common.toml_loads(menu)
@@ -312,9 +357,13 @@ def main():
         refuse(any(key in old_words for key in STORE_KEYS), 'explicit store arguments need archived GPT and seed evidence')
 
     drop_tokens = set(args.drop_token)
+    governed = set(harness['installed-loader']) | set(harness['installed-merged'])
+    protected = sorted(word for word in drop_tokens if boot_args.name_of(word) in governed)
+    refuse(protected, f'cannot drop governed harness token(s): {", ".join(protected)}')
     refuse(drop_tokens - set(live), f'requested tokens absent from installed line: {sorted(drop_tokens - set(live))}')
     keep = [word for word in live if word not in drop_tokens and not allowed_to_drop(word, new, derived)]
     candidate = keep if args.write else args.line.read_text().split()
+    require_harness('staged merged line', candidate, harness['installed-loader'] | harness['installed-merged'])
     keys = old.keys() | new.keys()
     preset_keys = {name for name, rows in new.items() if any(cls == 'P' for cls, _ in rows)}
     preset_keys.add('piano-gpu-hfi')  # the table also contains the inactive HFI entry
@@ -338,6 +387,7 @@ def main():
 
     removed = set(old_words) - arg_map(keep).keys()
     new_menu, new_adt = stage_menu(menu, config, keep, loader, adt, removed)
+    check_menu_harness(common.toml_loads(new_menu), new_adt, harness)
     refuse(clock_floor(new_adt) != derived['droidvm-utc'], 'the RTC-invalid floor changed')
     line = ' '.join(keep)
     output = {args.line: (line + '\n').encode(), args.out / 'unixnu.toml': new_menu.encode(),

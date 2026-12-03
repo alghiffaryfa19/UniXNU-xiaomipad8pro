@@ -1,0 +1,36 @@
+# Required explicit boot tokens for prove-args-defaults.py.
+# installed-loader and installed-merged apply to both installed macOS entries.
+# The reset-only ABL trampoline has its own contract. Starting the console
+# writer there would replace the retained log before it can be collected.
+installed-loader debug=0x14e
+installed-loader -no_slto_panic
+installed-loader panic_on_crash_disabled=1
+installed-loader piano-boot-guard=180
+installed-loader pstore-console=0x9cb00000
+installed-loader pstore-console-size=0x700000
+installed-loader droidvm-utc=1794497308
+installed-loader native-ufs-root=1
+installed-loader native-ufs-pool-only=1
+installed-loader data-persist=2
+installed-merged piano-usb=2
+installed-merged piano-usb-net=1
+installed-merged piano-usb-shell=1
+installed-merged piano-bootguard-clear=1
+installed-merged piano-usbhost=4
+installed-merged piano-usbhost-handoff=6
+installed-merged piano-usb-handoff=1
+installed-merged piano-usbhost-back=3600
+installed-merged piano-sleep-usb=0
+installed-merged piano-input-sim=1
+installed-merged piano-keyboard-hall-sim=1
+installed-merged piano-dp=2
+installed-merged piano-video-unload=1
+timed-reset piano-reset-after=240
+timed-reset piano-reset-to=bootloader
+fastboot debug=0x14e
+fastboot -no_slto_panic
+fastboot panic_on_crash_disabled=1
+fastboot droidvm-utc=1794497308
+fastboot data-persist=0
+fastboot piano-reset-after=1
+fastboot piano-reset-to=bootloader
