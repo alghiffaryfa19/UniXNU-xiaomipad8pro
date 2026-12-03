@@ -28,6 +28,7 @@ struct Integration {
   std::vector<PianoChargeWrite> writes;
   unsigned voltageRequests=0;
   int32_t iclReadbackOverride=-1;
+  bool connected=true, connectChange=false, connectorIndication=false;
   bool pd=true, provider=false;   // provider: UCSI says we source VBUS (a UFP partner: a USB device on the port)
   GaugeAlerts alerts;
 
@@ -97,12 +98,14 @@ struct Integration {
         const unsigned command=control&255;
         cci=command==1?1u<<27:command==4?1u<<29:1u<<31;
         if(command==6) {cci|=16u<<8;msg[0]=4;msg[4]=1;msg[5]=16;}
-        else if(command==0x12) {cci|=9u<<8;piano_contract_put32(msg,1u<<19|(pd?3u:1u)<<16|(provider?(1u<<20|2u<<29):0u));piano_contract_put32(msg+4,pd?rdo:0);}
+        else if(command==0x12) {cci|=9u<<8;piano_contract_put32(msg,uint32_t(connected)<<19|uint32_t(connectChange)<<14|(pd?3u:1u)<<16|(provider?(1u<<20|2u<<29):0u));piano_contract_put32(msg+4,pd?rdo:0);}
         else if(command==0x10) {cci|=12u<<8;for(unsigned i=0;i<3;++i)piano_contract_put32(msg+4*i,source[i]);}
       }
+      if (connectorIndication) cci |= 1u << 1;
+      if ((control & 255) == 4 && (control & (1u << 16))) connectorIndication = false;
       piano_contract_put32(response+16,cci);
     }
-    now+=20;return piano_contract_receive(&contract,now,response,length);
+    now+=20;return link.receiveContract(m,contract,now,response,length);
   }
   void observe(bool duringGap=false) {
     auto seq=contract.seq;piano_contract_refresh(&contract);
@@ -126,6 +129,127 @@ struct Integration {
   }
 };
 
+static void pd_cc2_rp_cc1_replug_no_zero() {
+  Integration s;
+  PortState port;
+  port.ok = port.attached = port.sourceSeen = true;
+  port.cc = 2;
+  port.rpBits = 0x2;
+  s.observe();
+  auto v = s.view();
+  v.port = &port;
+  LinkOutcome o;
+  s.link.step(s.m, v, o);
+  assert(o.decided && (o.events & PIANO_CHG_EV_ATTACH) && s.link.in.rp_ma == 3000);
+
+  // The pending status request times out, then MCA loses VBUS, ICL, type and the PDO list.
+  uint8_t request[PIANO_CONTRACT_REQUEST_MAX];
+  piano_contract_refresh(&s.contract);
+  assert(piano_contract_next(&s.contract, s.now + 200, request));
+  s.now += 1700;
+  assert(!piano_contract_next(&s.contract, s.now, request));
+  s.m.valid = 0;
+  v.nowMs = v.packsMs = s.now;
+  v.mippsPending = true;
+  const unsigned mcaPdos = piano_mca_has(&s.m, McaPdos) ? unsigned(s.m.pdos) : 255u;
+  assert(s.contract.last_error == 8 && s.contract.quarantined && !s.contract.rdo && mcaPdos == 255);
+  const auto staleAt = s.now;
+  const auto cycle = s.m.cycles;
+  const auto checkFallback = [&] {
+    assert(o.decided && s.link.in.mipps_pending && s.link.st.attached && !(o.events & PIANO_CHG_EV_DETACH));
+    assert(s.link.plan.icl_ma >= 1500 && s.link.plan.icl_ma <= 3000 && s.link.plan.fcc_ma > 0);
+    assert(s.link.plan.ladder == PIANO_CHG_LAD_5V);
+  };
+  s.link.step(s.m, v, o);
+  checkFallback();
+  assert(!o.resync && s.link.wedgeDeadline() == staleAt + 30000);
+
+  // The worker samples the port before the next decision. A replug can change CC between samples.
+  port.cc = 1;
+  ++s.m.cycles;
+  v.nowMs = v.packsMs = staleAt + 10000;
+  s.link.step(s.m, v, o);
+  checkFallback();
+  assert(!o.resync);
+
+  // No further MCA cycle completed, but the worker's deadline still triggers the re-link.
+  v.nowMs = v.packsMs = staleAt + 30000;
+  s.link.step(s.m, v, o);
+  checkFallback();
+  assert(s.m.cycles == cycle + 1 && o.resync && (o.events & PIANO_CHG_EV_WEDGE_RESYNC));
+  const auto generation = s.contract.generation;
+  s.now = v.nowMs;
+  piano_mca_link(&s.m, 0);
+  piano_mca_link(&s.m, 1);
+  piano_contract_link(&s.contract, 1);
+  assert(!s.contract.quarantined && s.contract.generation == generation + 1);
+  s.observe();
+  assert(s.contract.valid && s.contract.last_error == PIANO_CONTRACT_OK && s.contract.rdo == s.rdo);
+  std::puts("pd_cc2_rp_cc1_replug_no_zero: stale status and PDOs, 5 V fallback and UCSI re-link PASS");
+}
+
+static void quarantine_recovery()
+{
+  Integration s;
+  PortState port;
+  port.ok = port.attached = port.sourceSeen = true;
+  port.cc = 2; port.rpBits = 2;
+  for (unsigned i = 0; i < 15; ++i) s.tick();
+  assert(s.link.plan.ladder == PIANO_CHG_LAD_9V);
+  const auto priorRequests = s.voltageRequests;
+  auto v = s.view();
+  assert(!s.link.cableRestart(s.m, s.contract, &port));
+  piano_contract_timeout(&s.contract, s.now);
+  s.notify();
+  assert(!s.link.cableRestart(s.m, s.contract, &port) && s.contract.quarantined);
+  port.cc = 1;
+  assert(s.link.cableRestart(s.m, s.contract, &port));
+  piano_mca_link(&s.m, 0); piano_mca_link(&s.m, 1);
+  piano_contract_link(&s.contract, 1);
+  assert(!s.contract.valid && !s.contract.offer_n && !s.contract.quarantined);
+  s.m.board_done = 7;
+  s.bus = 5000; s.rdo = fixedRdo(1, 3000);
+  s.decide();
+  assert(s.voltageRequests == priorRequests && s.link.plan.ladder == PIANO_CHG_LAD_5V);
+  for (unsigned i = 0; i < 15; ++i) s.tick();
+  assert(s.voltageRequests > priorRequests && s.bus == 9000 && s.link.plan.ladder == PIANO_CHG_LAD_9V);
+
+  // Cached status-change bits on a periodic read must never clear a pump fault budget.
+  s.connectChange = true;
+  s.observe();
+  assert(!s.link.cableRestart(s.m, s.contract, &port));
+  s.connectorIndication = true;
+  s.observe();
+  assert(s.link.cableRestart(s.m, s.contract, &port) && !s.connectorIndication);
+  s.connectChange = false;
+
+  // The UCSI notifier can commit an offline and online status between two worker polls.
+  s.connected = s.pd = false;
+  s.observe();
+  s.connected = s.pd = true;
+  s.observe();
+  assert(s.link.cableRestart(s.m, s.contract, &port));
+  assert(!s.link.cableRestart(s.m, s.contract, &port));
+
+  // While VBUS is retained by the firmware, a real CC detach supplies zero.
+  port = PortState(); port.ok = true;
+  v = s.view(); v.port = &port;
+  assert(!s.link.cableRestart(s.m, s.contract, &port));
+  LinkOutcome o;
+  s.link.step(s.m, v, o);
+  assert(o.decided && !s.link.st.attached && s.link.plan.icl_ma == 0);
+  assert(s.link.plan.ladder == PIANO_CHG_LAD_NONE);
+
+  piano_contract_timeout(&s.contract, s.now);
+  s.m.value[McaBusVoltage] = 0;
+  assert(!s.link.cableRestart(s.m, s.contract, nullptr) && !s.contract.quarantined);
+  uint8_t req[PIANO_CONTRACT_REQUEST_MAX];
+  piano_contract_timeout(&s.contract, s.now);
+  assert(!piano_contract_next(&s.contract, s.now + 59999, req));
+  assert(piano_contract_next(&s.contract, s.now + 60000, req) == 12);
+  assert(!s.contract.valid && !s.contract.status_valid && !s.contract.quarantined);
+}
+
 // ownBus (ChargeLink.h, piano-power-own-bus): an Rp always wins; a fresh UCSI status decides; without one, the PMIC's sink Rd.
 static void ownBusWitnesses() {
   PortState p; PianoChargeContract c{};
@@ -143,7 +267,67 @@ static void ownBusWitnesses() {
   c.notify_pending=0; assert(!ownBus(&c,nullptr,100+PIANO_CONTRACT_FRESH_MS+1));          // stale: no UCSI witness
 }
 
+static void testReverseCodec()
+{
+  uint8_t notify[16 + PIANO_MCA_DATA]{};
+  piano_contract_put32(notify, PIANO_MCA_OWNER);
+  piano_contract_put32(notify + 4, PIANO_MCA_TYPE_NOTIFY);
+  piano_contract_put32(notify + 8, 10); // only the ID in the body selects an action
+  assert(piano_mca_otg_notify(notify, sizeof notify) == McaOtgNone);
+  piano_contract_put32(notify + 12, 10);
+  assert(piano_mca_otg_notify(notify, sizeof notify) == McaOtgOff);
+  piano_contract_put32(notify + 16, 1);
+  assert(piano_mca_otg_notify(notify, sizeof notify) == McaOtgOn);
+  assert(piano_mca_otg_notify(notify, sizeof notify - 1) == McaOtgNone);
+  piano_contract_put32(notify + 16, 2);
+  assert(piano_mca_otg_notify(notify, sizeof notify) == McaOtgNone);
+  piano_contract_put32(notify + 12, 3);
+  assert(piano_mca_otg_notify(notify, sizeof notify) == McaOtgBoostChanged);
+  piano_contract_put32(notify + 12, 4);
+  assert(piano_mca_otg_notify(notify, sizeof notify) == McaOtgWet);
+  piano_contract_put32(notify + 16, 0);
+  assert(piano_mca_otg_notify(notify, sizeof notify) == McaOtgNone);
+  PianoMca m;
+  uint8_t out[PIANO_MCA_REQUEST_BYTES]{};
+  piano_mca_init(&m, 1, 0);
+  piano_mca_use_external_policy(&m, 1, 0, 0);
+  assert(!m.source_reads);
+  assert(!piano_mca_queue(&m, PIANO_MCA_CHARGE_ENABLE, 0, 1));
+  assert(piano_mca_next(&m, out) && m.in_flight && m.sent_write);
+  m.source_blocks_writes = 1;
+  piano_mca_timeout(&m);
+  assert(m.late_pending && !m.sent_write);
+  assert(!piano_mca_queue(&m, PIANO_MCA_CHARGE_ENABLE, 1, 1));
+  while (piano_mca_next(&m, out)) {
+    assert(!m.sent_write && m.sent_property != PIANO_MCA_PEN_BOOST);
+    piano_mca_timeout(&m);
+  }
+  assert(m.queued == 1 && m.late_pending);
+  m.source_blocks_writes = 0;
+  assert(piano_mca_next(&m, out) && m.sent_write);
+}
+
+static void testDefaultHealth()
+{
+  Integration s;
+  assert(!s.m.source_reads && !s.m.source_blocks_writes);
+  for (auto &pack : s.packs) pack.socPct = 80;
+  s.observe();
+  for (unsigned i = 0; i < 4; ++i) s.tick();
+  assert(s.link.cfg.stop_pct == 80 && s.link.cfg.resume_pct == 75 && s.link.st.hold && !s.enable);
+  for (auto &pack : s.packs) pack.socPct = 76;
+  s.tick();
+  assert(s.link.st.hold && !s.enable);
+  for (auto &pack : s.packs) pack.socPct = 75;
+  for (unsigned i = 0; i < 4; ++i) s.tick();
+  assert(!s.link.st.hold && s.enable);
+}
+
 int main() {
+  pd_cc2_rp_cc1_replug_no_zero();
+  quarantine_recovery();
+  testReverseCodec();
+  testDefaultHealth();
   ownBusWitnesses();
   // UCSI says we are the provider (an OTG device, our boost's 5 V on the bus): the old rule attaches a source (SDP, 500 mA asked);
   // piano-power-own-bus decides nothing attached, writes nothing, raises nothing.

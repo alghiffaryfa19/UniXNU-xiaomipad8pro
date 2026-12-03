@@ -485,11 +485,10 @@ static void cpFirst2Replay() {
   for (const Case &k : cases) {
     Bench b(true, 1, true);
     b.fw[1][2] = 3000; b.fw[2][0] = b.fw[2][1] = b.fw[2][2] = 0; b.fwN = 2; b.mcaPdos = true; b.rdo = fixedRdo(1, 3000);
-    // 1. the valid 5 V / 3 A contract, MiPPS pending (the ladder holds 9 V), then MiPPS running (0x21002 = 1)
-    b.mippsPending = true;
+    // 1. the valid 5 V / 3 A contract while MiPPS is running (0x21002 = 1)
+    b.mippsPending = true; b.verify = 1;
     for (unsigned i = 0; i < 4; ++i) b.tick();
     CHECK(b.contract.valid && b.contract.object == 1 && b.contract.mv == 5000 && b.link.st.ladder == PIANO_CHG_LAD_MIPPS);
-    b.verify = 1;
     for (unsigned i = 0; i < 2; ++i) b.tick();
     CHECK(!b.voltageRequests && b.bus == 5000);
     // 2. MiPPS done (MiPPSState 3, MiPPSActive 0)
@@ -512,8 +511,7 @@ static void cpFirst2Replay() {
   }
 }
 
-// charge/mipps2: the charging ladder in the Ubuntu port's order (UBUNTU-COMPARE.md section 4): 5 V, MiPPS at 5 V, then the pump from
-// 5 V when it would start, else the buck's 9 V on an object the latest 0x21011 list advertises, confirmed by the contract's object.
+// The buck can ask for a listed 9 V object while MiPPS is pending. An armed pump can take the 5 V session first.
 static bool seen(const std::vector<uint8_t> &v, std::initializer_list<uint8_t> order) {
   size_t at = 0;
   for (uint8_t want : order) {
@@ -523,16 +521,12 @@ static bool seen(const std::vector<uint8_t> &v, std::initializer_list<uint8_t> o
   return true;
 }
 static void ladderOrder() {
-  // 1. the order: MiPPS pending holds the 9 V request (no barrier, no write), then 9 V on the listed object 2
+  // 1. MiPPS can stay pending through the whole standard 9 V transition.
   {
     Bench b(true, 1, true); b.mcaPdos = true; b.mippsPending = true;
-    for (unsigned i = 0; i < 10; ++i) b.tick();
-    CHECK(!b.voltageRequests && b.bus == 5000 && b.link.st.ladder == PIANO_CHG_LAD_MIPPS);
-    CHECK(b.link.plan.ladder_refusal == PIANO_CHG_LREF_ORDER && b.link.st.hv == PIANO_CHG_HV_OFF);
-    b.mippsPending = false;
     for (unsigned i = 0; i < 12 && b.link.st.hv != PIANO_CHG_HV_ON; ++i) b.tick();
     CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.voltageRequests == 1 && b.link.st.ladder_obj == 2 && b.contract.object == 2);
-    CHECK(seen(b.ladders, {PIANO_CHG_LAD_MIPPS, PIANO_CHG_LAD_5V_READY, PIANO_CHG_LAD_9V_ASKED, PIANO_CHG_LAD_9V}));
+    CHECK(b.link.in.mipps_pending && seen(b.ladders, {PIANO_CHG_LAD_5V_READY, PIANO_CHG_LAD_9V_ASKED, PIANO_CHG_LAD_9V}));
   }
   // 2. the pump first: an armed pump that would start from this 5 V holds the buck's 9 V (cp_try_start before apply_policy)
   {
