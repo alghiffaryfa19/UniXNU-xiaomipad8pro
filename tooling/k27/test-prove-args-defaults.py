@@ -62,10 +62,10 @@ class HarnessProof(unittest.TestCase):
 
     def test_an_early_token_in_the_tail_fails(self):
         entries = copy.deepcopy(self.entries)
-        token = 'pstore-console=0x9cb00000'  # privacy-scan: ok (a boot-argument token, not a secret)
-        entries[0]['args'] = ' '.join(word for word in entries[0]['args'].split() if word != token)
+        mailbox_arg = 'pstore-console=0x9cb00000'
+        entries[0]['args'] = ' '.join(word for word in entries[0]['args'].split() if word != mailbox_arg)
         with self.assertRaisesRegex(SystemExit, 'macos loader: missing governed harness.*pstore-console='):
-            self.check(entries, self.tail + [token])
+            self.check(entries, self.tail + [mailbox_arg])
 
     def test_disabled_or_duplicated_harness_token_fails(self):
         entries = copy.deepcopy(self.entries)
