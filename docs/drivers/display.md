@@ -28,6 +28,13 @@ Native `gop-shot` captures are enabled. The November 26 root-only capture check 
 
 [November 26 RAM results](../results-2026-11-26.md#evening) · [November 27 RAM results](../results-2026-11-27.md#ram-qualification) · [Support status](../STATUS.md) · [Hardware backlog](../BACKLOG-hardware.md#2-backlog-b1b15)
 
+## Display sleep
+
+`piano-gop-swapinfo-hold=1` is the default on IOMFB ABI 1. It holds WindowServer's swap-info notifications while the
+panel is dark and replays recent timing records on wake. Set `piano-gop-swapinfo-hold=0` for immediate dispatch.
+ABI 2 keeps immediate dispatch. The live checks cover backlight-only sleep, hold counters, Electron CPU use and input wake.
+[NativeGopDisplay live checklist](native-gop-display.md#display-sleep-verification)
+
 ## Historical GOP and DPU design (November 10–11)
 
 The original design and test plan below use the project's early boot milestone names. The daily status above uses the

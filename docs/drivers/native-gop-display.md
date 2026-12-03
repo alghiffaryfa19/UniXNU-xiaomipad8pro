@@ -96,6 +96,7 @@ relaunched 6 times in 240 s. Without it and without a display, WindowServer laun
 | `native-gop-display-copy=BITS` | 0 | the copy's cost (§6 risk 3): bit 0 skips the refresh copies of a frame whose copy waited for the GPU's fence and saw it retired (the last one, tick 30, still runs): since 2026-11-12 that is the default (`native-gop-display-refresh=1`), and bit 0 turns `=2` back into it; bit 1 maps surfaces cacheable and cleans/invalidates by VA exactly the rows (or row spans) each job reads, after its fence wait. Bit 1 not run on the tablet yet; the periodic `copy mode ...` line says what it cost |
 | `native-gop-display-copy-ab=1` | 0 | (2026-11-14, `docs/boot-time.md` §11) the one-boot A/B of bit 1: surface reads uncached and cached by turns, one report period (~10 s) each, switched on the copy thread before a job (its surface maps let go, so the next jobs map them the new way); each period's `copy A/B: uncached N copies, read mean X us, copy mean Y us; cached ...` line counts every whole-frame copy by the mode it really used. Starts uncached (or as `native-gop-display-copy` says) |
 | `piano-backlight=2` | off | (PianoBacklight's argument) each display power change is also handed to PianoBacklight ([backlight.md](backlight.md)) |
+| `piano-gop-swapinfo-hold=0\|1` | 1 | On IOMFB ABI 1, hold the internal panel's swap-info notifications during display sleep and replay up to five on wake. Set 0 for the previous immediate dispatch. ABI 2 keeps immediate dispatch. See [display sleep verification](#display-sleep-verification). |
 | `piano-dpu-pcc=1\|2` | off | (PianoDpu's, [dpu.md](dpu.md) §4.4) `swap_set_color_matrix` and `set_gamma_table` log each new matrix / table (raw words: B1d-0) and hand it to PianoDpu's PCC; without it both stay stubs. Since 2026-12-02 also ColorSync's ICC block transport (user client selector 0x4e, GopColorBlock.h): `set_block` 0x33 (the 0x40-byte ICC matrix, 3 scalars) decodes 16 s15Fixed16 and hands the top-left 3x3 to `PianoDpuColorMatrix` in its own slot 15, `set_block` 0x34 (the 0x290-byte TRC curve, 4 scalars) interpolates its 163 samples into the 771-word table and hands it to `PianoDpuGammaTable` (2 fits it, a real tone curve is refused there); `get_block` / `get_block_size` (slots 333 / 339) read them back. Off, an unknown block command and a malformed length answer the family stub's Unsupported |
 | `piano-dpu-panel=1` | off | The copy worker drains the active job before M5a panel sleep, holds queued swaps and waits for PianoDpu before unblanking. See [DPU §4.5](dpu.md). |
 | `piano-dpu-refresh=auto` | off | (PianoDpu's, §4.3) each frame shown is reported to PianoDpu (`PianoDpuSwap`: its 60/120 Hz policy) |
@@ -112,6 +113,43 @@ NativeGopDisplay without it is polled as before, `docs/policy.md` §4). D6's sec
 No boot arg is needed for the display. Everything else is the native set as it is (`K27_ARGS` in
 `tooling/bootimg/build-ram-images.py`). For a log of the WindowServer stage, give the run more than the default 45 s
 (`PIANO_RESET_AFTER=150` or more). The extra boot args above go in `PIANO_EXTRA_ARGS`.
+
+### Display sleep verification
+
+On an ABI 1 panel, the gated power edge sets or clears the 16-bit swap-info hold word at offset 7634.
+While held, the six-slot ring retains its latest five eligible completions. The sixth slot lets the read and
+write indices distinguish empty from full. Wake sends the retained records oldest first after the family
+power-on notification and before the backlight-only VBL restart. WindowServer receives recent timing samples
+even if no new swap arrives to start dispatch. Swap completion and `swap_wait` follow the existing family
+path, and the backlight-only mode keeps its scan-out. ABI 2 owns a different field at offset 7634. It logs
+once that the requested hold is unavailable.
+
+Use `sysctl -n machdep.piano_dark_idle_state` to read the panel's `swapinfo_abi`, effective `swapinfo_hold`
+and current `swapinfo_holding` flags. The cumulative `swapinfo_held`, `swapinfo_dropped`, `swapinfo_flushed` and
+`swapinfo_dispatched` fields count buffered records, evicted records, replay attempts and all dispatch attempts.
+The counters are independently sampled. Read them at stable points before, during and after the transition.
+
+1. Capture the baseline in backlight-only mode with `piano-dpu-panel=0`, direct scan-out off and hold disabled.
+   Use `ioreg -p IOService -l -n NativeGopDisplay` for `piano-display-power` and the user-client display state.
+   During `pmset displaysleepnow`, confirm dispatch still advances and the VBL tick keeps running under the
+   Electron workload. Inspect the driver's period and dark-stop logs. Check WindowServer's sleep log for
+   `WillSleep`, `WillPowerOffWithImages` and `no sleep images`, and record any refusal.
+2. Repeat on ABI 1 with the default hold. While dark, expect `swapinfo_holding=1` and flat dispatch and flush counters.
+   Held and dropped counters may rise until the workload settles. Expect `machdep.piano_dpu_idle_state` to stay
+   off when idle refresh is disabled and bit 0 of `machdep.piano_dark_idle` to stay clear. The VBL tick can
+   idle once the queue and pending refresh copies drain. Wake should clear the hold, replay zero to five records,
+   then resume normal dispatch.
+3. Run a CVDisplayLink probe such as `/tmp/cvdl/cvdl 10` in the active GUI session while asleep. Expect the
+   panel to be online and asleep, zero active displays for a single-panel setup, around 120 software callbacks
+   per second and an actual refresh period of zero. The existing probe prints the reciprocal of the actual
+   period as `inf`. Sample the Electron app's GPU and renderer processes and `kernel_task` over the same interval.
+   The GPU process should approach idle from the roughly 55% baseline. Record package watts under matched
+   conditions and compare against the earlier 5.9 W running and 2.7 W app-quit readings.
+4. Repeat from the locked screen, waking via touch, power key and keyboard where each input can already wake the
+   control. Check that the first visible frame arrives without a grey flash or waiting for another input event.
+   Separately check M5 panel sleep and M2 system sleep on their supported profiles, including their
+   existing panel/backlight sequencing and first-frame wake. If screen recording or AirPlay is in scope for
+   the run, check that it recovers promptly after wake.
 
 ## 4. Build
 
