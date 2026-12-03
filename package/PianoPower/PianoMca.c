@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "PianoMca.h"
+#include "ChargePolicy.h"  /* strict PD buck current ceiling */
 
 #define NO_CYCLE 0xffu
 #define ONLINE_UV 4000000    /* a bus above 4 V: a source is attached */
@@ -15,6 +16,8 @@ static const struct {uint32_t property; uint8_t pd;} kFields[McaFields] = {
     [McaBusVoltage] = {PIANO_MCA_BUS_VOLTAGE, 0},
     [McaBusCurrent] = {PIANO_MCA_BUS_CURRENT, 0},
     [McaType] = {PIANO_MCA_REAL_TYPE, 0},
+    [McaPdState] = {PIANO_MCA_PD_STATE, 0},
+    [McaPdos] = {PIANO_MCA_PDOS, 1},
     [McaIcl] = {PIANO_MCA_ICL, 0},
     [McaTbat] = {PIANO_MCA_TBAT, 0},
     [McaChargeEnable] = {PIANO_MCA_CHARGE_ENABLE, 0},
@@ -36,10 +39,10 @@ static const struct {uint32_t property; uint8_t pd;} kFields[McaFields] = {
     [McaOtgPlugin] = {PIANO_MCA_OTG_PLUGIN, 0},
     [McaCcToggle] = {PIANO_MCA_CC_TOGGLE, 0},
     [McaDataRole] = {PIANO_MCA_DATA_ROLE, 0},
-    [McaPdState] = {PIANO_MCA_PD_STATE, 0},
     [McaVerify] = {PIANO_MCA_VERIFY, 0},   /* always: a stuck adapter authentication holds the bus at 5 V (Ubuntu #20) */
-    [McaPdos] = {PIANO_MCA_PDOS, 1},
     [McaLpd] = {PIANO_MCA_LPD_STATUS, 0},
+    [McaPdVerified] = {PIANO_MCA_PD_VERIFIED, 1},
+    [McaPenBoost] = {PIANO_MCA_PEN_BOOST, 0},
 };
 
 _Static_assert(McaFields <= 32, "PianoMca.valid has one bit per field");
@@ -85,6 +88,8 @@ void piano_mca_link(PianoMca *m, int up)
     m->valid = 0;
     m->pdos = 0;
     m->settled = 0;
+    m->cp_high_current = m->cp_buck_owned = 0;
+    m->source_uncertain = 0;
     m->late_pending = 0;   /* an answer from before the link belongs to another generation */
     if (!up) {m->pan_enable = 0; return;}
     m->links++;
@@ -99,13 +104,19 @@ void piano_mca_link(PianoMca *m, int up)
 
 static int wanted(const PianoMca *m, unsigned field)
 {
+    if (field == McaPenBoost) return m->source_reads;
+    if (field == McaPdVerified)
+        return (m->cp_mca || m->pd_mipps) && piano_mca_has(m, McaPdState) && m->value[McaPdState] == 2;
     if (!kFields[field].pd || m->external) return 1;
     return piano_mca_has(m, McaType) && is_pd(m->value[McaType]);
 }
 
 static void skip_to_wanted(PianoMca *m)
 {
-    while (m->cursor < McaFields && !wanted(m, m->cursor)) m->cursor++;
+    while (m->cursor < McaFields && !wanted(m, m->cursor)) {
+        if (m->cursor == McaPdVerified) m->valid &= ~(1u << McaPdVerified);
+        m->cursor++;
+    }
 }
 
 void piano_mca_refresh(PianoMca *m)
@@ -145,22 +156,34 @@ int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t v
     if (!m->external) return piano_mca_write_allowed(property, value, bytes);
     switch (property) {
     case PIANO_MCA_ICL:
-        return bytes == 4 && value >= PIANO_MCA_ICL_FLOOR &&
+        return bytes == 4 && (value >= PIANO_MCA_ICL_FLOOR || (!value && m->cp_buck_owned)) &&
                value <= (m->icl_max > PIANO_MCA_ICL_MAX_9V ? m->icl_max : PIANO_MCA_ICL_MAX_9V);
     case PIANO_MCA_CHARGE_ENABLE: return bytes == 1 && (value == 1 || (value == 0 && m->stop_allowed));
     case PIANO_MCA_PD_FIXED: return bytes == 4 && (value == 5000 || (value == 9000 && m->hv_allowed));
     case PIANO_MCA_QC_VOLT: return bytes == 4 && m->qc3_allowed && (value == 5000 || value == 9000);
     case PIANO_MCA_PPS: {
         const uint32_t mv = (value >> 16) * 20, ma = (value & 0xffffu) * 50;
-        return bytes == 4 && ((m->pps_allowed && mv == 9000 && ma >= 500 && ma <= 2500) ||
-                              (gCpPps && mv >= 5000 && mv <= 11000 && ma >= 1000 && ma <= 6000));
+        const int high = m->cp_high_current && piano_mca_has(m, McaPdVerified) && m->value[McaPdVerified] == 1;
+        return bytes == 4 && ((m->pps_allowed && mv == 9000 && ma >= 500 &&
+                               ma <= (m->pd_buck ? PIANO_CHG_PD_REQUEST_MAX_MA : 2500u)) ||
+                              (gCpPps && mv >= 5000 && mv <= 11000 && ma >= 1000 &&
+                               ma <= (!m->cp_mca || high ? 6000u : 5000u)));
     }
     case PIANO_MCA_QC_PULSE: return bytes == 4 && gCpQc && (value == 0x20u || value == 0x10u);
     case PIANO_MCA_INPUT_SUSPEND: return 0;   /* the built-in policy's opt-in only */
     case PIANO_MCA_FCC:
+        if (m->fast_buck || m->cp_buck_owned) return bytes == 4 && value >= 100 && value <= 4000;
         if (m->fcc_fast) return bytes == 4 && value >= 100 && value <= PIANO_MCA_FCC_FAST;
         return piano_mca_write_allowed(property, value, bytes);
-    case PIANO_MCA_TERM_VOLT: return bytes == 4 && m->fv_hot && (value == PIANO_MCA_FV_DEFAULT || value == PIANO_MCA_FV_HOT);
+    case PIANO_MCA_TERM_VOLT:
+        return bytes == 4 && ((m->fv_hot && (value == PIANO_MCA_FV_DEFAULT || value == PIANO_MCA_FV_HOT)) ||
+               (m->pd_buck && value == PIANO_CHG_FV_FULL) || (m->fcc_fast && value == PIANO_MCA_FV_DEFAULT) ||
+               (m->full_buck && (value == PIANO_MCA_FV_DEFAULT ||
+                (m->fast_buck && (value == PIANO_MCA_FV_HOT || (value >= 4455 && value <= 4480 && value % 5 == 0))))));
+    case PIANO_MCA_TERM_CURRENT: return m->full_buck && bytes == 4 && (value == 100 || (m->fast_buck && value == 246));
+    case PIANO_MCA_AICL_ENABLE:
+    case PIANO_MCA_RERUN_AICL: return (m->source_aicl || m->fast_buck) && bytes == 1 && value == 1;
+    case PIANO_MCA_RESTART_AICL: return m->fast_buck && bytes == 1 && value == 1;
     default: return piano_mca_write_allowed(property, value, bytes);
     }
 }
@@ -239,7 +262,7 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
         return PIANO_MCA_REQUEST_BYTES;
     }
     /* Writes go between cycles, so a cycle's readings belong to one setting. */
-    while (m->queued && m->cursor == NO_CYCLE) {
+    while (m->queued && m->cursor == NO_CYCLE && !m->source_blocks_writes) {
         const uint32_t property = m->queue[0].property, value = m->queue[0].value;
         const uint8_t bytes = m->queue[0].bytes;
         if (m->policy && piano_mca_write_allowed_for(m, property, value, bytes)) {
@@ -531,6 +554,7 @@ void piano_mca_timeout(PianoMca *m)
     if (!m->in_flight) return;
     m->timeouts++;
     if (m->aux && m->aux->in_flight) {
+        if (m->source_reads && m->aux->write) m->source_uncertain = 1;
         m->in_flight = m->aux->in_flight = 0;
         m->aux->result = -60;
         m->aux->reply_len = 0;
@@ -543,6 +567,7 @@ void piano_mca_timeout(PianoMca *m)
         m->last_property = m->queue[0].property;
         m->last_value = m->queue[0].value;
         m->last_result = -60;
+        if (m->source_reads && m->late_pending) m->source_uncertain = 1;
         m->late_pending = 1;
         m->late_seq = m->seq;
         m->late_property = m->queue[0].property;
@@ -640,6 +665,17 @@ static void taken(PianoMca *m, uint32_t property, uint32_t value)
     if (property == PIANO_MCA_FCC) {m->fcc_set = value; m->fcc_tries = 0;}
 }
 
+int piano_mca_otg_notify(const uint8_t *data, uint32_t length)
+{
+    if (!data || length != 16 + PIANO_MCA_DATA || le32(data) != PIANO_MCA_OWNER ||
+        le32(data + 4) != PIANO_MCA_TYPE_NOTIFY) return McaOtgNone;
+    const uint32_t id = le32(data + 12), value = le32(data + 16);
+    if (id == 3) return McaOtgBoostChanged;
+    if (id == 4 && value) return McaOtgWet;
+    if (id == 10 && value <= 1) return value ? McaOtgOn : McaOtgOff;
+    return McaOtgNone;
+}
+
 int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
 {
     if (!data || length < 12) {m->ignored++; return McaIgnored;}
@@ -714,17 +750,17 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         zero(m->pdo, sizeof m->pdo);
         int good = have >= 7 * 12;
         uint32_t odd = 0;
-        /* charge/mipps2 (MIPPS-RDO.md): every slot at its own position. The source's object n is slot n - 1, also after an empty
-         * slot (a verified MiPPS adapter's vendor objects; the firmware re-requested object 5 or 7 of a 2-object list on 11-24). An
-         * empty slot stays empty; a slot this codec cannot use (outside every PD field) is left empty and marked in bits 8-14 of
-         * value[McaPdos] (the count is bits 0-7); only an unusable first object (vSafe5V) discards the list. */
+        /* Preserve MCA's returned tuple positions and holes. The post-MiPPS list can be APDO-first while UCSI selects
+         * a wire object outside this array. Unusable slots after the first are empty and marked in bits 8-14 of
+         * value[McaPdos]; the count is in bits 0-7. */
         for (unsigned i = 0; good && i < 7; ++i) {
             const uint32_t lo = le32(payload + 12 * i), hi = le32(payload + 12 * i + 4);
             uint32_t ma = le32(payload + 12 * i + 8);
             if (!lo && !hi && !ma) {if (!i) break; continue;}
-            /* a 67 W PPS object (e.g. 3.3-11 V 6.1 A) is still the source's list: at most 5 A of it is ever used */
-            if (m->pdo_clamp && ma > 5000 && ma <= (lo == hi ? 10230u : 6350u)) ma = 5000;
-            if (lo < 3300 || hi < lo || hi > 21000 || !ma || ma > 5000) {
+            /* Keep the vendor APDO's cable capability for CP. Standard RDO decoding still caps it at 5 A. */
+            const uint32_t cap = m->cp_mca && lo != hi ? 6000u : 5000u;
+            if ((m->pdo_clamp || (m->cp_mca && lo != hi)) && ma > cap && ma <= (lo == hi ? 10230u : 6350u)) ma = cap;
+            if (lo < 3300 || hi < lo || hi > 21000 || !ma || ma > cap) {
                 if (!i) {good = 0; break;}
                 odd |= 1u << i;
                 continue;
@@ -736,12 +772,15 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         m->value[field] = good ? (int32_t)(m->pdos | odd << 8) : 0;
         if (good) m->valid |= 1u << field;
         else {m->pdos = 0; m->valid &= ~(1u << field); m->errors++;}
-    } else if (have >= (one_byte(field) ? 1u : 4u)) {
-        m->value[field] = one_byte(field) ? payload[0] : (int32_t)le32(payload);
-        m->valid |= 1u << field;
     } else {
-        m->errors++;
-        m->valid &= ~(1u << field);
+        const int byte = one_byte(field) || (m->source_reads && field == McaOtgPlugin);
+        if (have >= (byte ? 1u : 4u)) {
+            m->value[field] = byte ? payload[0] : (int32_t)le32(payload);
+            m->valid |= 1u << field;
+        } else {
+            m->errors++;
+            m->valid &= ~(1u << field);
+        }
     }
     advance(m);
     /* chg-events (2026-12-01): a notification that landed mid-cycle restarts the cycle here, at the first answer boundary.
@@ -789,6 +828,10 @@ const char *piano_mca_property_name(uint32_t property)
     case PIANO_MCA_OTG_CFG: return "OTG configuration";
     case PIANO_MCA_CID_CFG: return "CID configuration";
     case PIANO_MCA_TERM_VOLT: return "float voltage";
+    case PIANO_MCA_TERM_CURRENT: return "termination current";
+    case PIANO_MCA_AICL_ENABLE: return "AICL enable";
+    case PIANO_MCA_RERUN_AICL: return "AICL rerun";
+    case PIANO_MCA_RESTART_AICL: return "AICL restart";
     default: return "property";
     }
 }
