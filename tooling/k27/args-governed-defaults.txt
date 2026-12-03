@@ -246,6 +246,8 @@ piano-gpu-suspend|A|1|package/PianoA830/board/PianoA830.cpp:2550|bootArg\("piano
 piano-video-vt|A|1|package/PianoVideo/PianoVideo.cpp:169|bootArg\("piano-video-vt", gArgs\.level == 6 \? (1) : 0\)|diagnostic default=0
 piano-video-unload|A|1|package/PianoVideo/PianoVideo.cpp:170|bootArg\("piano-video-unload", \(gArgs\.level == 4 .* gArgs\.level == 6\) \? (1) : 0\)
 piano-wifi-sbs|A|0|package/PianoWifi/PianoWifi.cpp:449|uint32_t sbs = (0);\n    PE_parse_boot_argn\("piano-wifi-sbs"|diagnostic default=2
+piano-llcc-island|A|4|package/PianoA830/board/PianoA830.cpp:1158|bootArg\("piano-llcc-island", (4)\)|diagnostic default=0xffffffff
+piano-llcc-island|A|4|package/PianoPower/PianoAdsp.cpp:1247|uint32_t island = (4);\n    PE_parse_boot_argn\("piano-llcc-island"
 
 # --- c17.8 installed arguments that remain explicit (2026-12-03) ---
 debug|C|0x14e|-|-|XNU debug flags
@@ -304,7 +306,6 @@ pagani-gpu-irq|X|1|-|-|GPU fence IRQ fell back after attach self-test
 native-ufs-suspend|X|1|-|-|power-tree registration is captured; installed Hibern8 enter/exit and store I/O equivalence lack a verdict
 piano-gpu-sleep-ddr|X|1|-|-|full DDR sleep-set hardware close-out remains open
 piano-wcn-sleep-release|X|1|-|-|rail-withdrawal result is unproven
-piano-llcc-island|X|4|-|-|LLCC attribute A/B; separate DSP and GPU readers with different absence meanings
 piano-wifi-join-current|X|1|-|-|current-join receipt has host-only evidence
 piano-wifi-avail-retry|X|1|-|-|availability retry lacks a live retry verdict
 piano-usb-irq|X|1|-|-|gadget and xHCI share SPI 133; fallback and A/B result still open

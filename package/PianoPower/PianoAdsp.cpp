@@ -1244,7 +1244,7 @@ void dropVotes() {
 
 bool start() {
     uint32_t audit = 0;
-    uint32_t island = 0;
+    uint32_t island = 4;
     PE_parse_boot_argn("piano-llcc-island", &island, sizeof island);
     const bool island3 = island == 3;
     if (island == 4) {
