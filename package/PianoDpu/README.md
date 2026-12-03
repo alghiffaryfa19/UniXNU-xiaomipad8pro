@@ -49,3 +49,40 @@ Design, hardware facts, the staged plan, the boot arguments and the test plan wi
 
 Build: `tooling/k27/build-native-piano-dpu.sh` (all host tests, the objects, the import check). PianoDpu is in
 `configs/k27-native-kexts.txt` and inert without `piano-dpu`. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
+
+## RGB desktop scaling on bonded DSI
+
+`piano-dpu-scaler=0` disables the feature for the boot. The default is `1` on the serving B1b path. A swap qualifies when layer 0 covers
+its entire source surface and targets the entire 3200×2136 panel. NativeGopDisplay composes the source and cursor into the reserved
+splash buffer using source coordinates, then presents it through VIG0 and VIG1. The left pipe takes `floor(width / 2)` pixels. The
+right pipe takes the remainder. Both pipes keep their inherited panel output rectangles. PianoDpu validates the crossbar, both
+half widths and ratios, the pitch, and the reserved backing size before programming either pipe. An unqualified swap uses the
+legacy presentation path. A transition back to native restores the captured firmware words at the latch. Routine native flips
+perform the original address, stride and format writes. The fixed-size v1 shot interface returns `ENOTSUP` while the splash holds
+a scaled composition. With `piano-dpu-snapshot=1`, `sudo sysctl -n machdep.piano_dpu_snapshot` reports live `scaler VIG0` and
+`scaler VIG1` register words on the qualified, awake path.
+
+The comparison uses upstream Linux `d06ce6f1eb5eeffd4ebcfde345dc34a98131d106` as a register reference.
+[SM8750 catalog](https://github.com/torvalds/linux/blob/d06ce6f1eb5eeffd4ebcfde345dc34a98131d106/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h),
+[common catalog](https://github.com/torvalds/linux/blob/d06ce6f1eb5eeffd4ebcfde345dc34a98131d106/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c),
+[plane](https://github.com/torvalds/linux/blob/d06ce6f1eb5eeffd4ebcfde345dc34a98131d106/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c),
+[SSPP](https://github.com/torvalds/linux/blob/d06ce6f1eb5eeffd4ebcfde345dc34a98131d106/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c),
+[SSPP header](https://github.com/torvalds/linux/blob/d06ce6f1eb5eeffd4ebcfde345dc34a98131d106/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.h),
+[scaler utility](https://github.com/torvalds/linux/blob/d06ce6f1eb5eeffd4ebcfde345dc34a98131d106/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c),
+[CRTC](https://github.com/torvalds/linux/blob/d06ce6f1eb5eeffd4ebcfde345dc34a98131d106/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c),
+[CTL](https://github.com/torvalds/linux/blob/d06ce6f1eb5eeffd4ebcfde345dc34a98131d106/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c).
+
+| Linux file and lines | PianoDpu file and lines | Comparison |
+|---|---|---|
+| `catalog/dpu_12_0_sm8750.h:54–84`, `dpu_hw_catalog.c:229–236,356–357` | `DpuHw.h:62–75`, `DpuScaler.h:7–10` | Same VIG0/VIG1 bases and QSEED3 v3.4 at VIG + `0xa00`. |
+| `catalog/dpu_12_0_sm8750.h:18`, `dpu_plane.c:886,908–946,951–970` | `DpuOverlayPlan.h:13,62–103` | Same 8192-pixel input line limit. Different split policy. Piano has one pre-staged solo pipe per half, an integer split and the firmware's global output coordinates. Linux can allocate additional pipes and uses mixer-relative coordinates. |
+| `dpu_hw_sspp.c:446–470`, `dpu_hw_sspp.h:357–379` | `DpuOverlayPlan.h:49–54`, `DpuScaler.h:22–24,43–52` | Same rect-0 source and output words. Piano qualifies solo VIG RGB. |
+| `dpu_plane.c:38–39,441–476`, `dpu_hw_util.c:356–368` | `DpuScaler.h:13–17,43–52` | Same truncated Q21 source/destination steps and 4/2 preload. RGB uses identical phase steps in both component groups. |
+| `dpu_plane.c:535–541`, `dpu_hw_util.c:338–354` | `DpuScaler.h:25,51–52` | Same zero initial phases for whole-pixel origins. Piano uses the four v3.x init registers. The legacy packed `0x1002` variant is outside this implementation. |
+| `dpu_plane.c:482–489`, `dpu_hw_sspp.h:80–85`, `dpu_hw_util.c:300–309,376–388` | `DpuScaler.h:11–12,51–52` | Same RGB bilinear selector 3, 8-bit input bit, blend bit and scaler enable. YUV, DX and per-pixel-alpha scaler modes are outside this implementation. |
+| `dpu_plane.c:462–468,482–483`, `dpu_hw_util.c:317–324,370–374` | `DpuScaler.h:27,45–52` | Same RGB, UV and destination size words. No chroma subsampling in this path. |
+| `dpu_plane.c:487,535–541`, `dpu_hw_util.c:326–336` | `DpuScaler.h:11–12,48–52` | Same default RGB behavior. LUT upload, direction detection and detail enhancement are disabled. |
+| `dpu_plane.c:492–509,553–562`, `dpu_hw_sspp.c:347,373–427` | `DpuScaler.h:11,24,48–52` | Same software pixel extension override with zero extra fetch/repeat and source extent as the required pixels. |
+| `dpu_plane.c:1490–1495`, `dpu_hw_sspp.c:430–440`, `dpu_crtc.c:431–435`, `dpu_hw_ctl.c:180–199` | `DpuFlip.h:401–427,491–512,1037–1110` | Same SSPP-before-flush dependency and VIG bits 0/1. Piano stages both pipes before one flush and waits for CTL acceptance and a bonded frame edge. |
+| `dpu_plane.c:478–480`, `dpu_hw_util.c:297–298,376–388` | `DpuFlip.h:401–425,491–512` | Different RGB bypass sequencing. Linux writes an op-mode word for identity. Piano leaves routine native geometry untouched and restores the saved firmware words on exit from scaling. |
+| `dpu_plane.c:437–439,447–468,974–980` | `GopDirectScanout.h:107–113` in NativeGopDisplay | Missing generalized rotation, fractional crop and chroma handling. The driver accepts a whole integer RGB desktop surface for this feature. |
