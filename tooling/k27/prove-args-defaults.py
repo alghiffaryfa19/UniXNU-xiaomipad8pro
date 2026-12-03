@@ -258,6 +258,13 @@ def main():
 
     old = archived_pins(args.base)
     new = pins(REPO)
+    if args.iomfb_abi is not None and 'piano-gop-swapinfo-hold' in new:
+        display = REPO / 'package/NativeGopDisplay'
+        guard = 'fSwapInfoHoldEnabled = swapInfoHold && NATIVE_GOP_IOMFB_ABI == gopswapinfo::kHoldABI;'
+        abi = 'inline constexpr unsigned kHoldABI = 1;'
+        refuse(guard not in (display / 'NativeGopDisplay.cpp').read_text()
+               or abi not in (display / 'GopSwapInfo.h').read_text(),
+               'revalidate the swap-info hold ABI in the effective-configuration resolver')
     legacy, live = read_capture(args.capture)
     menu, adt = args.menu.read_text(), args.adt.read_bytes()
     config = common.toml_loads(menu)
