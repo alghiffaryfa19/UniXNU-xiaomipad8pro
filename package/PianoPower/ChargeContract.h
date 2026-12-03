@@ -270,8 +270,8 @@ static inline void piano_contract_allow_canon(PianoChargeContract *c, int allow)
     c->pdo_canon = (uint8_t)(allow != 0);
     if (!allow && c->offer_canon) piano_contract_drop_offer(c);
 }
-/* Once per finished charger-firmware cycle: ready = this cycle read the
- * source list and PD state SNK_Ready. A new or changed list replaces the
+/* On a ready list read and at charger-firmware cycle end: ready = this cycle
+ * read the source list and PD state SNK_Ready. A new or changed list replaces the
  * offer at once and asks for a fresh status; a missing one withdraws it
  * after two cycles (a renegotiation can pass through a non-ready state).
  * The published snapshot only changes at the next agreeing status pair. */
@@ -306,6 +306,13 @@ static inline int piano_contract_fresh(const PianoChargeContract *c, uint64_t no
 static inline int piano_contract_status_fresh(const PianoChargeContract *c, uint64_t now_ms) {
     return c->status_valid && !c->quarantined && !c->notify_pending &&
            now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
+}
+/* A caller with a usable MCA list can recognize an unmapped vendor object
+ * even if that list could not be used as a standard source table. */
+static inline unsigned piano_contract_unmapped_object(const PianoChargeContract *c) {
+    const unsigned object = (c->rdo >> 28) & 15u;
+    if (c->valid || !object || object > 7) return 0;
+    return c->last_error == PIANO_CONTRACT_RDO || (c->last_error == PIANO_CONTRACT_NO_PDOS && object > 1) ? object : 0;
 }
 static inline void piano_contract_fail(PianoChargeContract *c, int error, int quarantine) {
     piano_contract_invalidate(c, error, 0); ++c->failures;

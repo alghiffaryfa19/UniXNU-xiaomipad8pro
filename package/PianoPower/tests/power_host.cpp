@@ -2460,8 +2460,8 @@ static void testGaugeReobserve()
 
 // 2026-12-02 RCA A5 (pad1): the charger firmware's cached PD_PPS classification (0x2000c = 11) against the fresh live
 // truth — a UCSI status of a connected sink in a non-PD mode and the Type-C Rp on the PMIC's block. The live truth
-// governs the effective type: with Rp evidence the DCP class (row 1500, the AICL probe eligible), without any Type-C
-// reading the floating class (the 5 V row). The strict PD no-contract clamp (the 100 mA that drained the packs at
+// governs the effective type: default Rp without a BC1.2 classification takes the SDP row,
+// and without any Type-C reading the floating class applies. The strict PD no-contract clamp (the 100 mA that drained the packs at
 // "5V 0.08A, AC attached; not charging") never runs for the stale classification.
 static void testLinkStalePd()
 {
@@ -2485,9 +2485,9 @@ static void testLinkStalePd()
     r.port.rpBits = 0x8;                                      // the default Rp 500 mA, pad1's CC evidence
     staleContract(r);
     for (int i = 0; i < 5; ++i) {r.contract.updated_ms = r.now; r.period();}
-    CHECK(r.link.in.type == PIANO_CHG_T_DCP);
-    CHECK(r.link.plan.cls == PIANO_CHG_C_DCP && r.link.plan.icl_ma == 1500 && r.d.last(PIANO_MCA_ICL) == 1500);
-    CHECK(r.link.st.icl_set == 1500);   // in force; never the detach 100 mA while attached
+    CHECK(r.link.in.type == PIANO_CHG_T_SDP);
+    CHECK(r.link.plan.cls == PIANO_CHG_C_SDP && r.link.plan.icl_ma == 500 && r.d.last(PIANO_MCA_ICL) == 500);
+    CHECK(r.link.st.icl_set == 500);   // in force; never the detach 100 mA while attached
     CHECK(r.allAllowed() && r.refused == 0);
   }
   {

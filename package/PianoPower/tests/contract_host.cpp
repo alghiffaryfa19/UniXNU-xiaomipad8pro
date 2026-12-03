@@ -199,7 +199,7 @@ static void invalidation() {
     assert(payload.c.last_error==PIANO_CONTRACT_CAPABILITY && payload.c.quarantined && payload.acks==1);
     Ppm feature; feature.missingPdoFeature=true; feature.complete();
     assert(feature.c.status_valid && feature.c.pd && !feature.c.valid && !feature.c.pdos);
-    assert(feature.c.last_error==PIANO_CONTRACT_RDO); // status is useful, PD authority remains withheld
+    assert(feature.c.last_error==PIANO_CONTRACT_NO_PDOS); // status is useful, PD authority remains withheld
     Ppm count; count.connectorCount=2; count.complete();
     assert(count.c.cap_connectors==2 && count.c.valid && count.c.status_valid);
     Ppm connector; connector.cciConnector=2; assert(connector.step()==-1);

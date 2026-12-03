@@ -309,7 +309,7 @@ static void unmappedVendorRdo() {
     b.rdo = 0x7301f441u;
     for (unsigned i = 0; i < 200; ++i) {
       b.ticks(1);
-      CHECK(b.contract.status_valid && !b.contract.valid && b.contract.last_error == PIANO_CONTRACT_RDO);
+      CHECK(b.contract.status_valid && !b.contract.valid && b.contract.last_error == (b.contract.pdos ? PIANO_CONTRACT_RDO : PIANO_CONTRACT_NO_PDOS));
       CHECK(!(b.in.valid & PIANO_CHG_IN_CONTRACT));
       if (k.list) {
         CHECK(b.in.pdos == 4 && (b.in.valid & PIANO_CHG_IN_PD_UNMAPPED) && b.in.rdo_object == 7);

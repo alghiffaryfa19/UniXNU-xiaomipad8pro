@@ -38,7 +38,7 @@ constexpr Adapter qc2{"QC2 9 V", PIANO_CHG_T_HVDCP, 1, 2, 1200};
 constexpr Adapter qc3{"QC3 9 V", PIANO_CHG_T_HVDCP3, 1, 2, 1600};
 
 using Reply = std::array<uint8_t, PIANO_MCA_RESPONSE_BYTES>;
-constexpr uint32_t fixed5Rdo = 1u << 28 | 300u << 10 | 300u;
+constexpr uint32_t fixed5Rdo = 0x1304b12cu;
 constexpr uint32_t vendor5Rdo = 0x7301f441u;
 
 struct Bench {
@@ -56,7 +56,7 @@ struct Bench {
   uint32_t rdo = fixed5Rdo, bus = 5000, icl = 100, fcc = 500, fv = 4400, enable = 1;
   unsigned ppsWrites = 0, raises = 0, withdrawals = 0, stops = 0, resumes = 0;
   unsigned maxIcl = 0, sourceLimit = 3000, aiclResult = 0, aiclReruns = 0;
-  bool aiclStatusReadable = true, aiclEnabled = false, aiclReportsCurrent = true;
+  bool aiclStatusReadable = true, aiclEnabled = false, aiclReportsCurrent = true, pdosReadable = true;
   bool connected = true, vendorFallback = false, expectHeld = false, cpOff = true;
 
   explicit Bench(Adapter source, bool daily = false) : adapter(source) {
@@ -132,6 +132,7 @@ struct Bench {
   }
 
   void publish() {
+    if (contract.quarantined) return;
     piano_contract_offer_pdos(&contract, mca.pdo, mca.pdos, connected && pd());
     contract.stage_pdos = 0;
     contract.stage_connected = contract.stage_sink = connected;
@@ -193,7 +194,8 @@ struct Bench {
         case PIANO_MCA_TERM_VOLT: value = piano_charge_fv_raw(fv); break;
         case PIANO_MCA_PD_STATE: value = connected && pd() ? 2 : 0; break;
         case PIANO_MCA_PDOS:
-          if (connected && pd()) {
+          if (!pdosReadable) piano_contract_put32(reply.data() + 16, 1);
+          else if (connected && pd()) {
             for (unsigned j = 0; j < 7; ++j)
               for (unsigned k = 0; k < 3; ++k)
                 piano_contract_put32(payload + (j * 3 + k) * 4, pdos[j][k]);
@@ -231,11 +233,11 @@ struct Bench {
         maxIcl = std::max(maxIcl, icl);
         break;
       case PIANO_MCA_AICL_ENABLE:
-        CHECK(!pd() && bus < 6000 && value == 1 && write.bytes == 1);
+        CHECK(!contract.valid && bus < 6000 && value == 1 && write.bytes == 1);
         aiclEnabled = true;
         break;
       case PIANO_MCA_RERUN_AICL:
-        CHECK(!pd() && bus < 6000 && aiclEnabled && value == 1 && write.bytes == 1);
+        CHECK(!contract.valid && bus < 6000 && aiclEnabled && value == 1 && write.bytes == 1);
         aiclResult = aiclReportsCurrent ? std::min(sourceLimit, icl) : 0;
         ++aiclReruns;
         break;
@@ -666,10 +668,36 @@ static void sourceSag() {
   CHECK(b.icl > 100 && b.icl < 900 && b.aiclReruns == 1);
 }
 
+static void stalePdTypecFallback() {
+  for (const auto source : {Adapter{"stale PD with 3 A Rp", PIANO_CHG_T_PD, 1, 2, 3000},
+                            Adapter{"stale PD with 1.5 A Rp", PIANO_CHG_T_PD, 1, 4, 1500},
+                            Adapter{"stale PD with unknown Rp", PIANO_CHG_T_PD, 1, 0, 1500},
+                            Adapter{"stale PD with default Rp", PIANO_CHG_T_PD, 1, 8, 500}}) {
+    scenario = source.name;
+    Bench b(source, true);
+    b.pdosReadable = false;
+    piano_contract_timeout(&b.contract, b.now);
+    b.ticks(6);
+    CHECK(b.contract.last_error == 8 && b.contract.quarantined && !b.contract.valid);
+    CHECK(!piano_mca_has(&b.mca, McaPdos) && b.link.in.type == PIANO_CHG_T_PD);
+    CHECK(b.icl == source.initialMa && b.maxIcl == source.initialMa && b.aiclReruns == 1);
+    CHECK(b.bus == 5000 && b.link.st.attached && !b.raises && !b.ppsWrites);
+    if (source.rpBits == 2) {
+      b.bus = 4400;
+      b.tick();
+      CHECK(b.icl < 3000 && b.link.st.aicl_collapsed && b.link.st.ramp_fine);
+      const unsigned backedOffMa = b.icl;
+      b.tick();
+      CHECK(b.icl <= backedOffMa);
+    }
+  }
+}
+
 int main() {
   defaults();
   sourceCeilings();
   sourceSag();
+  stalePdTypecFallback();
   for (const auto &adapter : {sdp, rp, fixed, pps, qc2, qc3}) healthStress(adapter);
   detachedHealth();
   ppsCadence();
