@@ -1,0 +1,40 @@
+diff --git a/drivers/AdrenoMetal/bridge/NativeMetalObjects.rs b/drivers/AdrenoMetal/bridge/NativeMetalObjects.rs
+index 8d2d88a..223aea0 100644
+--- a/drivers/AdrenoMetal/bridge/NativeMetalObjects.rs
++++ b/drivers/AdrenoMetal/bridge/NativeMetalObjects.rs
+@@ -8,7 +8,7 @@ use metal2vulkan::bind::{ArgumentDescriptor, SamplerDescriptor};
+ use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
+ use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
+ use metal2vulkan::metal::{
+-    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
++    BarrierScope, BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
+     PrimitiveType, RenderStages, ResourceUsage, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
+     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureSwizzle,
+     TextureSwizzleChannels, TextureUsage,
+@@ -2593,6 +2593,26 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
+     })
+ }
+ 
++/// `memoryBarrierWithScope:afterStages:beforeStages:` (`NativeMetalObjects.h`: scope is an
++/// `MTLBarrierScope`, `after`/`before` are `MTLRenderStages`): the runtime's stage-scoped barrier
++/// over a render encoder inside its pass. A value the runtime does not know (a scope bit or stage
++/// bit outside its flags, or anything in the upper 32 bits) fails the call into a recorded error;
++/// so does a compute or blit encoder, which has no such barrier.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_memory_barrier(encoder: *mut NmbEncoder, scope: u64, after: u64, before: u64) -> bool {
++    guard(false, || {
++        match get_mut(encoder)? {
++            NmbEncoder::Render(r) => r.memory_barrier_with_scope(
++                raw::<BarrierScope>(scope, "barrier scope")?,
++                raw::<RenderStages>(after, "render stages")?,
++                raw::<RenderStages>(before, "render stages")?,
++            ),
++            _ => return Err("render memory barrier on a compute or blit encoder".into()),
++        }
++        Ok(true)
++    })
++}
++
+ // ---- argument encoders ----
+ 
+ /// `MTLArgumentEncoder`: the runtime's encoder, which writes each argument's 8 bytes (a buffer's address plus its offset, any other

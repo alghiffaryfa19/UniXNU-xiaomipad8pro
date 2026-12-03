@@ -1,0 +1,607 @@
+From 85e5cad18d3eecded85867526a4141a634b1e4b7 Mon Sep 17 00:00:00 2001
+From: lenzhang <zwj8727@gmail.com>
+Date: Wed, 2 Dec 2026 14:21:01 +0800
+Subject: [PATCH] container: a 0xCAFEBABE device-slice archive unwraps to its
+ metallib
+
+RenderBox's archive.metallib and IconRendering's binary.metallib (and any archive of the same
+shape) start 0xCAFEBABE: a Mach-style fat file whose slices are per target - an AIR or one GPU
+generation's - and the container read none of them (InvalidFile: the outer magic matched no
+form). parse() now takes the archive the way it takes a universal metallib: the AIR slice (cpu
+type 0x01000017) when the table holds one, otherwise the first slice in table order - this
+device is no Apple GPU, so no subtype names it, and the first slice is the deterministic choice
+every reader of the archive agrees on. A slice holds its metallib directly, or is a Mach-O
+whose __TEXT,__metallib section is it (macOS 27.2's: twenty slices of cpu type 0x01000013,
+each a Mach-O). Every offset and size is checked with checked arithmetic against the bytes that
+are there: a hostile count word, slice record, Mach-O header, load-command walk, section table
+or section extent is a container error, never a panic or a read past the input.
+
+The metallib inside macOS 27.2's device-slice archives is an archive index (file_type 128:
+entries without bitcode of their own - OFFT's -1, an empty bitcode section - the functions'
+compiled bitcode in the slice's sibling __vertex/__fragment/__visible sections), which the MTLB
+reader answers with the typed Unsupported(LibraryKind(128)) at the index header, in place of the
+InvalidFile the archive earned before. That dialect is not read yet.
+
+The suite grows the device-archive and Mach-O-slice builders: AIR preference, first-slice
+fallback, the typed index refusal through the unwrap, the truncated and hostile shapes (magic,
+count word, slice ranges, Mach-O header, command walk, section table, section extent), and the
+real-file captures at fixtures/metallib/ (private, never committed): the seven Telegram 2.2 and
+two Apple 2.9 libraries parse 9/9, the two real archives unwrap to the typed index refusal.
+
+Verified: cargo test -p metal2vulkan-air 474 passed (container 28, was 24), clippy -D warnings
+clean, rustdoc -D warnings clean, REFUSALS.md regenerated unchanged.
+---
+ crates/metal2vulkan-air/src/container/mod.rs  | 196 ++++++++++++
+ .../metal2vulkan-air/src/container/tests.rs   | 298 +++++++++++++++++-
+ 2 files changed, 491 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/container/mod.rs b/crates/metal2vulkan-air/src/container/mod.rs
+index 625b2eb..a89ba01 100644
+--- a/crates/metal2vulkan-air/src/container/mod.rs
++++ b/crates/metal2vulkan-air/src/container/mod.rs
+@@ -7,6 +7,7 @@
+ //! |---|---|---|
+ //! | `MTLB` | Metal library, one bitcode module per function | [`Library::Metallib`] |
+ //! | `CB FE BA BE` | a universal metallib: slices for the AIR and for GPUs | [`Library::Metallib`] of its AIR slice |
++//! | `CA FE BA BE` | a device-slice archive: a metallib per target GPU or the AIR | [`Library::Metallib`] of the AIR's, else the first slice's, metallib |
+ //! | `DE C0 17 0B` | bitcode wrapper (`0x0b17c0de`, an `.air` file) | [`Library::Module`] |
+ //! | `BC C0 DE` | raw bitcode stream | [`Library::Module`] |
+ //!
+@@ -17,6 +18,26 @@
+ //! is not read. One without an AIR slice is `Container(NoAirSlice)`, as Metal refuses it ("its AIR
+ //! slice is missing").
+ //!
++//! A device-slice archive is what a Mac writes where an app ships one file for every GPU
++//! (`MTLAssetUpgraderD` reads a slice id of `cpuType | subtype << 32` off the device —
++//! `sliceIDForDevice:` — and takes the archive's slice with it): the magic `0xCAFEBABE`, the same
++//! big-endian `u32` count, the same five-`u32` records. macOS 27.2's RenderBox
++//! `archive.metallib` and IconRendering `binary.metallib` hold twenty slices of CPU type
++//! `0x01000013`, one subtype per Apple GPU generation, each slice a Mach-O whose
++//! `__TEXT,__metallib` section is that GPU's metallib. This device is no Apple GPU: no `subtype`
++//! names it, so the AIR slice is preferred as a universal metallib's is, and otherwise the first
++//! slice in table order is read — the deterministic choice every reader of the archive agrees on.
++//! Which GPU compiled a slice's bitcode is not a container fact: translation semantics come from
++//! the bitcode and AIR metadata, never from the slice's target.
++//!
++//! A slice whose metallib is a plain `MTLB` (a `serializeToURL:` universal's are) parses through.
++//! A device-slice archive's own is an archive index — macOS 27.2's RenderBox `archive.metallib`
++//! and IconRendering `binary.metallib`: `file_type` 128, entries without bitcode of their own
++//! (`OFFT`'s offset −1, an empty bitcode section), the functions' compiled bitcode in the slice's
++//! sibling `__vertex`/`__fragment`/`__visible` Mach-O sections. That dialect is not read: the
++//! MTLB reader answers it with the typed `Unsupported(LibraryKind(128))` refusal at the index
++//! header's `file_type`, in place of the `InvalidFile` the unwrapped archive earned before.
++//!
+ //! A metallib's functions are enumerated from its function table, every known tag is validated
+ //! strictly, unknown tags are kept as raw tags (translation semantics come from the bitcode and
+ //! AIR metadata, never from container tags), and every function's `HASH` is verified against its
+@@ -57,11 +78,24 @@ pub const WRAPPER_MAGIC: [u8; 4] = [0xDE, 0xC0, 0x17, 0x0B];
+ pub const BITCODE_MAGIC: [u8; 4] = [b'B', b'C', 0xC0, 0xDE];
+ /// The first four bytes of a universal metallib (`0xCBFEBABE`, big-endian).
+ pub const UNIVERSAL_MAGIC: [u8; 4] = [0xCB, 0xFE, 0xBA, 0xBE];
++/// The first four bytes of a device-slice archive (`0xCAFEBABE`, big-endian).
++const DEVICE_MAGIC: [u8; 4] = [0xCA, 0xFE, 0xBA, 0xBE];
++/// The little-endian `MH_MAGIC_64` of a device-slice archive's Mach-O slices.
++const MACH_O_64_MAGIC: [u8; 4] = [0xCF, 0xFA, 0xED, 0xFE];
+ /// The CPU type of a universal metallib's AIR slice.
+ const AIR_SLICE_CPU_TYPE: u32 = 0x0100_0017;
+ /// The bytes of a universal metallib's header and of each of its slice records.
+ const UNIVERSAL_HEADER_LEN: usize = 8;
+ const UNIVERSAL_SLICE_LEN: usize = 20;
++/// The bytes of a device-slice archive's header and of each of its slice records (the same
++/// layout a universal metallib writes).
++const DEVICE_HEADER_LEN: usize = 8;
++const DEVICE_SLICE_LEN: usize = 20;
++/// The Mach-O 64-bit header, its `LC_SEGMENT_64` command and one of its section entries.
++const MACH_O_HEADER_LEN: usize = 32;
++const MACH_O_SEGMENT_64: u32 = 0x19;
++const MACH_O_SEGMENT_64_LEN: usize = 72;
++const MACH_O_SECTION_LEN: usize = 80;
+ /// Size of the bitcode wrapper header.
+ const WRAPPER_HEADER_LEN: usize = 20;
+ 
+@@ -162,6 +196,10 @@ pub fn parse(bytes: &[u8]) -> Result<Library<'_>, Error> {
+             // Offsets in an error inside the slice are the slice's own.
+             Ok(Library::Metallib(mtlb::parse(air_slice(bytes)?)?))
+         }
++        Some(m) if m == DEVICE_MAGIC => {
++            // Offsets in an error inside the slice are the slice's own.
++            Ok(Library::Metallib(mtlb::parse(device_slice(bytes)?)?))
++        }
+         Some(m) if m == WRAPPER_MAGIC || m == BITCODE_MAGIC => {
+             let (wrapper, stream) = bitcode_stream(bytes)?;
+             Ok(Library::Module(Module {
+@@ -281,6 +319,164 @@ fn air_slice(bytes: &[u8]) -> Result<&[u8], Error> {
+     Err(container_error(ContainerError::NoAirSlice, 0))
+ }
+ 
++/// The metallib of a device-slice archive (the module docs).
++fn device_slice(bytes: &[u8]) -> Result<&[u8], Error> {
++    let word = |at: usize| -> Result<u32, Error> {
++        at.checked_add(4)
++            .and_then(|end| bytes.get(at..end))
++            .and_then(|b| <[u8; 4]>::try_from(b).ok())
++            .map(u32::from_be_bytes)
++            .ok_or_else(|| {
++                container_error(
++                    ContainerError::Truncated {
++                        need: at as u64 + 4,
++                        have: bytes.len() as u64,
++                    },
++                    at as u64,
++                )
++            })
++    };
++    let count = usize::try_from(word(4)?).unwrap_or(usize::MAX);
++    if count > bytes.len().saturating_sub(DEVICE_HEADER_LEN) / DEVICE_SLICE_LEN {
++        return Err(container_error(ContainerError::BadOffset, 4));
++    }
++    // The AIR slice is preferred; otherwise the first slice in table order. `count` is bounded by
++    // the input above, so the record walk stays inside it.
++    let mut air = None;
++    let mut first = None;
++    for k in 0..count {
++        let at = DEVICE_HEADER_LEN + k * DEVICE_SLICE_LEN;
++        if word(at)? == AIR_SLICE_CPU_TYPE {
++            air = Some(at);
++            break;
++        }
++        if first.is_none() {
++            first = Some(at);
++        }
++    }
++    let at = air
++        .or(first)
++        .ok_or_else(|| container_error(ContainerError::NoAirSlice, 0))?;
++    let (start, size) = (word(at + 8)?, word(at + 12)?);
++    let slice = usize::try_from(start)
++        .ok()
++        .zip(usize::try_from(size).ok())
++        .and_then(|(s, n)| s.checked_add(n).and_then(|end| bytes.get(s..end)))
++        .ok_or_else(|| container_error(ContainerError::BadOffset, at as u64 + 8))?;
++    match slice.get(..4) {
++        Some(m) if m == MTLB_MAGIC.as_slice() => Ok(slice),
++        Some(m) if m == MACH_O_64_MAGIC.as_slice() => mach_o_metallib(slice),
++        _ => Err(container_error(ContainerError::BadMagic, u64::from(start))),
++    }
++}
++
++/// The `__TEXT,__metallib` section of a device-slice archive's Mach-O slice: the metallib the
++/// slice carries, as its bytes (an `MTLB` stream, as the compiler writes the section).
++fn mach_o_metallib(slice: &[u8]) -> Result<&[u8], Error> {
++    if slice.len() < MACH_O_HEADER_LEN {
++        return Err(container_error(
++            ContainerError::Truncated {
++                need: MACH_O_HEADER_LEN as u64,
++                have: slice.len() as u64,
++            },
++            0,
++        ));
++    }
++    let word = |at: usize| -> Result<u32, Error> {
++        at.checked_add(4)
++            .and_then(|end| slice.get(at..end))
++            .and_then(|b| <[u8; 4]>::try_from(b).ok())
++            .map(u32::from_le_bytes)
++            .ok_or_else(|| {
++                container_error(
++                    ContainerError::Truncated {
++                        need: at as u64 + 4,
++                        have: slice.len() as u64,
++                    },
++                    at as u64,
++                )
++            })
++    };
++    // A command is at least its `cmd`/`cmdsize` pair, so a hostile `ncmds` cannot walk past the
++    // slice: the walk stops at the first command claiming more than is there.
++    let ncmds = word(16)?;
++    let mut at = MACH_O_HEADER_LEN;
++    for _ in 0..ncmds {
++        let (cmd, size) = (word(at)?, word(at + 4)?);
++        let size = usize::try_from(size).unwrap_or(usize::MAX);
++        if size < 8 || at.checked_add(size).is_none_or(|end| end > slice.len()) {
++            return Err(container_error(ContainerError::BadOffset, at as u64));
++        }
++        if cmd == MACH_O_SEGMENT_64 && size >= MACH_O_SEGMENT_64_LEN {
++            if let Some(stream) = metallib_section(slice, at, size)? {
++                return Ok(stream);
++            }
++        }
++        at += size;
++    }
++    Err(container_error(ContainerError::BadMagic, 0))
++}
++
++/// Searches an `LC_SEGMENT_64` command at `at` (`size` bytes, its section entries following its
++/// fixed fields) for `__TEXT,__metallib` and answers the stream the section names.
++fn metallib_section(slice: &[u8], at: usize, size: usize) -> Result<Option<&[u8]>, Error> {
++    let word = |i: usize| -> Result<u32, Error> {
++        i.checked_add(4)
++            .and_then(|end| slice.get(i..end))
++            .and_then(|b| <[u8; 4]>::try_from(b).ok())
++            .map(u32::from_le_bytes)
++            .ok_or_else(|| container_error(ContainerError::BadOffset, i as u64))
++    };
++    let field = |i: usize| -> Result<&[u8], Error> {
++        slice
++            .get(i..i + 16)
++            .ok_or_else(|| container_error(ContainerError::BadOffset, i as u64))
++    };
++    // A field's name is everything before its NUL, however the writer padded it.
++    let named = |i: usize, want: &str| -> bool {
++        field(i).is_ok_and(|f| {
++            let len = f.iter().position(|b| *b == 0).unwrap_or(f.len());
++            f.get(..len) == Some(want.as_bytes())
++        })
++    };
++    // Section entries live inside the command's own extent; each is its 80 bytes, so a hostile
++    // `nsects` cannot read past the command: the walk stops at the first entry that claims more
++    // than is there.
++    let (entries, end) = (at + MACH_O_SEGMENT_64_LEN, at + size);
++    let mut entry = entries;
++    for _ in 0..word(at + 64)? {
++        let Some(next) = entry.checked_add(MACH_O_SECTION_LEN) else {
++            return Err(container_error(ContainerError::BadOffset, entry as u64));
++        };
++        if next > end {
++            return Err(container_error(ContainerError::BadOffset, end as u64));
++        }
++        if named(entry, "__metallib") && named(entry + 16, "__TEXT") {
++            // The entry: names, address, the section's `u64` size, its `u32` offset.
++            let (start, len) = (
++                u64::from(word(entry + 48)?),
++                u64::from_le_bytes(
++                    slice
++                        .get(entry + 40..entry + 48)
++                        .and_then(|b| <[u8; 8]>::try_from(b).ok())
++                        .ok_or_else(|| container_error(ContainerError::BadOffset, entry as u64))?,
++                ),
++            );
++            let stream = usize::try_from(start)
++                .ok()
++                .zip(usize::try_from(len).ok())
++                .and_then(|(s, n)| s.checked_add(n).and_then(|e| slice.get(s..e)))
++                .ok_or_else(|| container_error(ContainerError::BadOffset, entry as u64))?;
++            if stream.get(..4) != Some(MTLB_MAGIC.as_slice()) {
++                return Err(container_error(ContainerError::BadMagic, start));
++            }
++            return Ok(Some(stream));
++        }
++        entry = next;
++    }
++    Ok(None)
++}
++
+ /// SHA-256 of `bytes`.
+ pub fn sha256(bytes: &[u8]) -> Hash256 {
+     Sha256::digest(bytes).into()
+diff --git a/crates/metal2vulkan-air/src/container/tests.rs b/crates/metal2vulkan-air/src/container/tests.rs
+index 2a963b0..dc8b054 100644
+--- a/crates/metal2vulkan-air/src/container/tests.rs
++++ b/crates/metal2vulkan-air/src/container/tests.rs
+@@ -290,6 +290,67 @@ fn universal(slices: &[(u32, &[u8])]) -> Vec<u8> {
+     out
+ }
+ 
++/// `slices` ((CPU type, subtype), bytes) in a device-slice archive.
++fn device(slices: &[((u32, u32), &[u8])]) -> Vec<u8> {
++    let mut out = DEVICE_MAGIC.to_vec();
++    out.extend_from_slice(&(slices.len() as u32).to_be_bytes());
++    let mut at = 8 + 20 * slices.len();
++    for ((cpu, subtype), bytes) in slices {
++        for v in [*cpu, *subtype, at as u32, bytes.len() as u32, 0] {
++            out.extend_from_slice(&v.to_be_bytes());
++        }
++        at += bytes.len();
++    }
++    for (_, bytes) in slices {
++        out.extend_from_slice(bytes);
++    }
++    out
++}
++
++/// A minimal Mach-O image whose `__TEXT,__metallib` section is `stream`, as a device-slice
++/// archive's slice: the 64-bit header of CPU type `0x01000013`, one `LC_SEGMENT_64`, one section.
++fn mach_o(stream: &[u8]) -> Vec<u8> {
++    const SECTION_AT: u64 = 184; // header (32) + the segment command (72) + its section entry (80)
++    let mut out = Vec::new();
++    out.extend_from_slice(&MACH_O_64_MAGIC);
++    for v in [0x0100_0013u32, 0x53, 0xd, 1, 72 + 80, 0, 0] {
++        out.extend_from_slice(&v.to_le_bytes());
++    }
++    // The command: its code and size, then the name, the VM and file ranges, protections, and
++    // the section count and flags.
++    out.extend_from_slice(&MACH_O_SEGMENT_64.to_le_bytes());
++    out.extend_from_slice(&(72u32 + 80).to_le_bytes());
++    out.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
++    out.extend_from_slice(&0u64.to_le_bytes());
++    out.extend_from_slice(&(SECTION_AT + stream.len() as u64).to_le_bytes());
++    out.extend_from_slice(&SECTION_AT.to_le_bytes());
++    out.extend_from_slice(&(stream.len() as u64).to_le_bytes());
++    out.extend_from_slice(&[7, 0, 0, 0, 5, 0, 0, 0]);
++    out.extend_from_slice(&1u32.to_le_bytes());
++    out.extend_from_slice(&0u32.to_le_bytes());
++    // The section: names, address, size, offset, alignment, reserved.
++    out.extend_from_slice(b"__metallib\0\0\0\0\0\0");
++    out.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
++    out.extend_from_slice(&0u64.to_le_bytes());
++    out.extend_from_slice(&(stream.len() as u64).to_le_bytes());
++    out.extend_from_slice(&(SECTION_AT as u32).to_le_bytes());
++    out.extend_from_slice(&0u32.to_le_bytes()); // alignment
++    out.extend_from_slice(&[0; 24]);
++    assert_eq!(out.len(), SECTION_AT as usize);
++    out.extend_from_slice(stream);
++    out
++}
++
++/// A real-file fixture: a private capture (`AGENTS.md`: raw `.metallib` dumps are never
++/// committed), read from `fixtures/metallib/` beside the crate or `M2V_METALLIB_FIXTURES`.
++fn fixture(name: &str) -> Option<Vec<u8>> {
++    let dir = std::env::var_os("M2V_METALLIB_FIXTURES").map_or_else(
++        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/metallib"),
++        std::path::PathBuf::from,
++    );
++    std::fs::read(dir.join(name)).ok()
++}
++
+ /// A dynamic library's functions are its exports, over one module and one hash; its install
+ /// name, its dependencies (in link order), and its imports are read from `HDYN` and `ILST`.
+ #[test]
+@@ -331,9 +392,8 @@ fn a_2_2_library_without_an_extended_header_parses() {
+     // The layout the fix keys on: the last entry's `ENDT` is immediately followed by the
+     // public metadata record.
+     let section = |at: usize| {
+-        let v = |i: usize| {
+-            u64::from_le_bytes(bytes[at + i * 8..at + (i + 1) * 8].try_into().unwrap())
+-        };
++        let v =
++            |i: usize| u64::from_le_bytes(bytes[at + i * 8..at + (i + 1) * 8].try_into().unwrap());
+         (v(0), v(1))
+     };
+     let (list_off, list_len) = section(24);
+@@ -450,6 +510,163 @@ fn a_universal_metallib_is_read_through_its_air_slice() {
+     assert!(parse(&cut).is_err());
+ }
+ 
++/// A device-slice archive reads its AIR slice when it has one; without one it reads the first
++/// device slice in table order, through that Mach-O's `__TEXT,__metallib` section; a slice that
++/// is neither a metallib nor a Mach-O is a `BadMagic` at its start, and an empty table has no
++/// slice to read.
++#[test]
++fn a_device_archive_reads_its_air_or_first_slice() {
++    let air = dylib(&["air_fn"]).build();
++    let first = mach_o(&dylib(&["first_fn"]).build());
++    let second = mach_o(&dylib(&["second_fn"]).build());
++    let bytes = device(&[
++        ((0x0100_0013, 0x53), &first),
++        ((0x0100_0013, 0x73), &second),
++        ((0x0100_0017, 0x2), &air),
++    ]);
++    assert_eq!(metallib(&bytes).functions[0].name, "air_fn");
++    let bytes = device(&[
++        ((0x0100_0013, 0x53), &first),
++        ((0x0100_0013, 0x73), &second),
++    ]);
++    let lib = metallib(&bytes);
++    assert_eq!(lib.functions[0].name, "first_fn");
++    assert_eq!(lib.functions.len(), 1);
++    // An archive index (a device slice's `file_type` 128) unwraps through, to the MTLB reader's
++    // typed refusal at its header.
++    let mut index = dylib(&["f"]);
++    index.file_type = 128;
++    let bytes = device(&[((0x0100_0013, 0x53), &mach_o(&index.build()))]);
++    let err = parse(&bytes).unwrap_err();
++    assert!(
++        matches!(
++            &err,
++            Error::Unsupported(Unsupported {
++                feature: Feature::LibraryKind(128),
++                ..
++            })
++        ),
++        "{err:?}"
++    );
++    let junk = [7u8; 40];
++    let bytes = device(&[((0x0100_0013, 0x53), &junk)]);
++    let err = parse(&bytes).unwrap_err();
++    assert_eq!(container_kind(&err), ContainerError::BadMagic, "{err:?}");
++    let bytes = device(&[]);
++    assert_eq!(
++        container_kind(&parse(&bytes).unwrap_err()),
++        ContainerError::NoAirSlice
++    );
++}
++
++/// A truncated or hostile device-slice archive is a container error, never a panic: the count
++/// word, every slice record's range, the Mach-O header, the load-command walk, the section table
++/// and the section's own extent are all checked against the bytes that are there.
++#[test]
++fn malformed_device_archives_error_without_panic() {
++    let archive = device(&[((0x0100_0013, 0x53), &mach_o(&dylib(&["f"]).build()))]);
++    // Truncations: the magic, the count word, the slice table, the slice image, its command
++    // stream, and the metallib the section names.
++    for cut in [
++        4,
++        7,
++        8,
++        8 + 19,
++        8 + 20,
++        8 + 20 + 31,
++        8 + 20 + 151,
++        archive.len() - 1,
++    ] {
++        let mut bytes = archive.clone();
++        bytes.truncate(cut);
++        assert!(parse(&bytes).is_err(), "cut at {cut} parsed");
++    }
++    let mut many = archive.clone();
++    many[4..8].copy_from_slice(&(1u32 << 24).to_be_bytes());
++    assert_eq!(
++        container_kind(&parse(&many).unwrap_err()),
++        ContainerError::BadOffset
++    );
++    // A slice record whose range leaves the file, and one whose offset and size overflow.
++    let mut out = archive.clone();
++    out[16..20].copy_from_slice(&(archive.len() as u32).to_be_bytes());
++    assert_eq!(
++        container_kind(&parse(&out).unwrap_err()),
++        ContainerError::BadOffset
++    );
++    let mut over = archive.clone();
++    over[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
++    over[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
++    assert_eq!(
++        container_kind(&parse(&over).unwrap_err()),
++        ContainerError::BadOffset
++    );
++    // A Mach-O slice shorter than its header, one whose commands leave the slice, one whose
++    // command is no command, one whose sections leave the command, and one without a
++    // `__metallib` section.
++    let mut header = Vec::new();
++    header.extend_from_slice(&MACH_O_64_MAGIC);
++    header.extend_from_slice(&[0u8; 27]);
++    let bytes = device(&[((0x0100_0013, 0x53), &header)]);
++    let err = parse(&bytes).unwrap_err();
++    assert!(
++        matches!(container_kind(&err), ContainerError::Truncated { .. }),
++        "{err:?}"
++    );
++    // A hostile command count whose first command is no segment and whose walk leaves the slice.
++    let mut hostile = Vec::new();
++    hostile.extend_from_slice(&MACH_O_64_MAGIC);
++    for v in [0x0100_0013u32, 0x53, 0xd, u32::MAX, 8, 0, 0] {
++        hostile.extend_from_slice(&v.to_le_bytes());
++    }
++    hostile.extend_from_slice(&1u32.to_le_bytes());
++    hostile.extend_from_slice(&8u32.to_le_bytes());
++    let bytes = device(&[((0x0100_0013, 0x53), &hostile)]);
++    let err = parse(&bytes).unwrap_err();
++    assert!(
++        matches!(container_kind(&err), ContainerError::Truncated { .. }),
++        "{err:?}"
++    );
++    let mut small = mach_o(&dylib(&["f"]).build());
++    small[32 + 4..32 + 8].copy_from_slice(&4u32.to_le_bytes());
++    let bytes = device(&[((0x0100_0013, 0x53), &small)]);
++    assert_eq!(
++        container_kind(&parse(&bytes).unwrap_err()),
++        ContainerError::BadOffset
++    );
++    // A section table whose entries leave the command once none of them matches.
++    let mut sections = mach_o(&dylib(&["f"]).build());
++    sections[32 + 64..32 + 68].copy_from_slice(&9u32.to_le_bytes());
++    sections[104..114].copy_from_slice(b"__descript");
++    let bytes = device(&[((0x0100_0013, 0x53), &sections)]);
++    assert_eq!(
++        container_kind(&parse(&bytes).unwrap_err()),
++        ContainerError::BadOffset
++    );
++    let mut unnamed = mach_o(&dylib(&["f"]).build());
++    unnamed[104..114].copy_from_slice(b"__descript");
++    let bytes = device(&[((0x0100_0013, 0x53), &unnamed)]);
++    assert_eq!(
++        container_kind(&parse(&bytes).unwrap_err()),
++        ContainerError::BadMagic
++    );
++    // A section whose extent leaves the slice, and one whose bytes are no metallib.
++    let mut long = mach_o(&dylib(&["f"]).build());
++    long[144..152].copy_from_slice(&u64::MAX.to_le_bytes());
++    let bytes = device(&[((0x0100_0013, 0x53), &long)]);
++    assert_eq!(
++        container_kind(&parse(&bytes).unwrap_err()),
++        ContainerError::BadOffset
++    );
++    let mut foreign = mach_o(&[0u8; 64]);
++    foreign[184..188].copy_from_slice(b"JUNK");
++    let bytes = device(&[((0x0100_0013, 0x53), &foreign)]);
++    assert_eq!(
++        container_kind(&parse(&bytes).unwrap_err()),
++        ContainerError::BadMagic
++    );
++}
++
+ /// A three-function library with public metadata and unknown tags everywhere they occur.
+ fn sample() -> Builder {
+     let mut kernel = FnSpec::new("k_main", 2, 1);
+@@ -998,3 +1215,78 @@ fn both_metadata_size_conventions_parse_and_nothing_else() {
+         );
+     }
+ }
++
++/// The seven Telegram 2.2 libraries and the two Apple 2.9 libraries parse end to end — the 9/9
++/// the host replication of the refusal ran, MetalEngine's `default.metallib` (the
++/// `Container(BadTag)` at offset 358 before the fix) among them. Private captures, never
++/// committed: place them at `fixtures/metallib/` beside the crate or point
++/// `M2V_METALLIB_FIXTURES` at their directory.
++#[test]
++fn telegram_and_apple_metallibs_parse() {
++    const FIXTURES: [&str; 9] = [
++        "telegram/CallVideoLayer_CallVideoLayer.bundle-default.metallib",
++        "telegram/DustLayer_DustLayer.bundle-default.metallib",
++        "telegram/MetalEngine_MetalEngine.bundle-default.metallib",
++        "telegram/PeerInfoUI_PeerInfoUI.bundle-default.metallib",
++        "telegram/SceneEffects_SceneEffects.bundle-default.metallib",
++        "telegram/Telegram.app-default.metallib",
++        "telegram/WalletUI_WalletUI.bundle-default.metallib",
++        "apple/CoreServices-default.metallib",
++        "apple/Resources-default.metallib",
++    ];
++    for name in FIXTURES {
++        let bytes =
++            fixture(name).unwrap_or_else(|| panic!("missing fixture {name} (fixtures/metallib/)"));
++        let lib = metallib(&bytes);
++        assert!(!lib.functions.is_empty(), "{name}: no functions");
++    }
++}
++
++/// macOS 27.2's device-slice archives — twenty Mach-O slices, one subtype per Apple GPU
++/// generation — unwrap to their first slice's `__metallib` section: RenderBox's
++/// `archive.metallib` and IconRendering's `binary.metallib`, `InvalidFile` before the unwrap.
++/// Their metallib is an archive index (`file_type` 128; the functions' compiled bitcode sits in
++/// the slice's sibling `__vertex`/`__fragment`/`__visible` sections), which the MTLB reader
++/// answers with the typed `Unsupported(LibraryKind(128))` at the index header. Corruptions of
++/// the outer archive stay container errors: a bumped count word, a slice record moved past the
++/// file, a byte cut off the last slice.
++#[test]
++fn device_slice_archives_unwrap_to_their_index_metallib() {
++    for name in [
++        "device/RenderBox-archive.metallib",
++        "device/IconRendering-binary.metallib",
++    ] {
++        let archive =
++            fixture(name).unwrap_or_else(|| panic!("missing fixture {name} (fixtures/metallib/)"));
++        let err = parse(&archive).unwrap_err();
++        assert!(
++            matches!(
++                &err,
++                Error::Unsupported(Unsupported {
++                    feature: Feature::LibraryKind(128),
++                    ..
++                })
++            ),
++            "{err:?}"
++        );
++    }
++    let archive = fixture("device/IconRendering-binary.metallib")
++        .expect("missing fixture device/IconRendering-binary.metallib (fixtures/metallib/)");
++    // Corruptions of the real archive: a count word past the bytes that follow it, a slice
++    // record whose range leaves the file, and a file cut short of its last slice.
++    let mut many = archive.clone();
++    many[4..8].copy_from_slice(&(1u32 << 24).to_be_bytes());
++    assert_eq!(
++        container_kind(&parse(&many).unwrap_err()),
++        ContainerError::BadOffset
++    );
++    let mut out = archive.clone();
++    out[16..20].copy_from_slice(&(archive.len() as u32).to_be_bytes());
++    assert_eq!(
++        container_kind(&parse(&out).unwrap_err()),
++        ContainerError::BadOffset
++    );
++    let mut cut = archive.clone();
++    cut.truncate(cut.len() - 1);
++    assert!(parse(&cut).is_err());
++}
+-- 
+2.56.1
+
