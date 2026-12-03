@@ -10,15 +10,17 @@
  * throughout; the annibale profile runs the same restart (operations and register writes), and its next slumber releases
  * the OOB_GPU the restart kept. */
 #include "A830PowerFakes.h"
+#include "NativeAdrenoPublish.h"
 
 static A830PowerState gPower;
 static A830Recovery gRecovery;
 
-static void boot(const A830RecoveryConfig &config=A830RecoveryConfig{},const A830PowerConfig &power=A830PowerConfig{})
+static void boot(const A830RecoveryConfig &config=A830RecoveryConfig{},const A830PowerConfig &power=A830PowerConfig{},
+                 const A830RecoveryOps &rops=gRecoveryOps)
 {
     resetAll();
     CHECK(gPower.init(power,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
-    CHECK(gRecovery.init(config,gIo,gPowerEnv,gPowerOps,gRecoveryOps,&gPower)==kIOReturnSuccess);
+    CHECK(gRecovery.init(config,gIo,gPowerEnv,gPowerOps,rops,&gPower)==kIOReturnSuccess);
     gPower.start(4,3);
     gOps.lastSubmitted=120;gOps.retired=117;gOps.jobs=3;
     gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0x00800004u;
@@ -150,7 +152,8 @@ static void testCauseMatrix()
                         {A830FaultWatchdog,A830ReasonHang,true,true},{A830FaultGmu,A830ReasonGmuFault,false,false},
                         {A830FaultGmuWatchdog,A830ReasonGmuFault,false,false},{A830FaultWptrFence,A830ReasonTimeout,false,false},
                         {A830FaultSelfTest,A830ReasonHang,true,false},{A830FaultSlumber,A830ReasonUnexpectedState,false,false},
-                        {A830FaultWake,A830ReasonUnexpectedState,false,false},{A830FaultHfi,A830ReasonHfiStatus,false,false}};
+                        {A830FaultWake,A830ReasonUnexpectedState,false,false},{A830FaultHfi,A830ReasonHfiStatus,false,false},
+                        {A830FaultClientExit,A830ReasonUnexpectedState,false,false}};
     static_assert(sizeof cases/sizeof cases[0]==A830FaultCount-1,"every cause");
     for(const Case &c:cases) {
         boot();
@@ -331,9 +334,7 @@ static void testProfiles()
     adreno830_profile_value=A830ProfileDesign;
 }
 
-/* gpu-nolatch: the loss is no longer final - after the 60 s revive delay the lost GPU re-reports its original cause and
- * the full restart runs again; a failed revive loses it for another delay, and the M7-M9 line (enabled=false) never
- * revives. */
+/* The loss persists until the full restart succeeds. A failed attempt restarts the 60-second delay. */
 static void testRevive()
 {
     boot();
@@ -344,9 +345,9 @@ static void testRevive()
     CHECK(!gRecovery.reviveTick(gEnv.now+1));
     CHECK(!gRecovery.reviveTick(gEnv.now+A830Recovery::ReviveDelayNs-1));
     gEnv.now+=A830Recovery::ReviveDelayNs;
-    CHECK(gRecovery.reviveTick(gEnv.now));   // the loss cleared, the original cause reported again
-    CHECK(!gRecovery.lost() && gRecovery.stats().revives==1 && gRecovery.pending());
-    CHECK(gRecovery.runPending()==kIOReturnSuccess && gRecovery.stats().recoveries==recoveries0+1);
+    CHECK(gRecovery.reviveTick(gEnv.now));
+    CHECK(!gRecovery.lost() && gRecovery.stats().revives==1 && !gRecovery.pending());
+    CHECK(gRecovery.stats().recoveries==recoveries0+1 && gRecovery.snapshot().cause==A830FaultWptrFence);
     CHECK(gOps.gates.back()==A830GateOpen && adreno830_recovery_gate()==A830GateOpen);
     /* a new fault whose restart fails loses the GPU again; the next attempt follows a delay later */
     gOps.fail["gmuStart"]=kIOReturnTimeout;
@@ -365,6 +366,34 @@ static void testRevive()
     CHECK(gRecovery.lost() && !gRecovery.reviveTick(gEnv.now) && gRecovery.stats().revives==0);
 }
 
+static void testClientExitRevive()
+{
+    A830RecoveryConfig config;
+    config.maxInWindow=0;   /* Force the regular restart budget to be exhausted. */
+    A830RecoveryOps ops=gRecoveryOps;
+    bool cancelled=false;
+    ops.context=&cancelled;
+    ops.cancelledJobs=[](void *context) {return *static_cast<bool *>(context);};
+    boot(config,A830PowerConfig{},ops);
+    CHECK(gRecovery.recoverClientExit()==kIOReturnSuccess && gOps.count("gmuForceOff")==0);
+    CHECK(gRecovery.recover(A830FaultHang,0)==A830ReturnNotResponding && gRecovery.lost());
+    CHECK(NativeAdrenoOpenRefusal(gRecovery.lost(),0,0)==NativeAdrenoReturnNotResponding);
+    cancelled=true;
+    CHECK(adreno830_recovery_client_exit()==kIOReturnSuccess && !gRecovery.lost());
+    CHECK(gRecovery.stats().revives==1 && gRecovery.stats().recoveries==1 && gOps.count("gmuForceOff")==1);
+    CHECK(gOps.gates.back()==A830GateOpen && gPower.phase()==A830PowerActive);
+    CHECK(gRecovery.stats().lastCause==A830FaultClientExit && NativeAdrenoOpenRefusal(gRecovery.lost(),0,0)==kIOReturnSuccess);
+
+    boot();
+    gRecovery.declareLost(A830FaultWake,0,kIOReturnTimeout);
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    CHECK(gRecovery.recoverClientExit()==kIOReturnTimeout && gRecovery.lost());
+    CHECK(gRecovery.recoverClientExit()==A830ReturnNotResponding && gRecovery.stats().revives==1);
+    CHECK(NativeAdrenoOpenRefusal(gRecovery.lost(),0,0)==NativeAdrenoReturnNotResponding);
+    gEnv.now+=A830Recovery::ReviveDelayNs;
+    CHECK(gRecovery.reviveTick(gEnv.now) && !gRecovery.lost() && gRecovery.stats().revives==2);
+}
+
 int main()
 {
     /* The design profile for the cases written for it; testProfiles compares the annibale one (the boot default). */
@@ -377,13 +406,14 @@ int main()
     testFailedRecovery();
     testReports();
     testRevive();
+    testClientExitRevive();
     testWatchdog();
     testSlumberInteraction();
     testProfiles();
     std::printf("PASS: A830 recovery: gate, mask, snapshot, jobs failed, GBIF halt GX/client/arbiter, forceOff, S4-S7 "
                 "without timer re-seed or SMMU while CX stayed up, fence waiters, irq restore; 3rd in 60 s and failed "
-                "restarts final, gpu-nolatch: the loss revives after its 60 s delay (a failed revive waits another, "
-                "enabled=false never revives); reports coalesce; 2 s watchdog; slumber/wake faults recover; the same restart in the "
+                "restart failures lose the device; successful client-exit or 60 s restart permits opens again (disabled never retries); "
+                "reports coalesce; 2 s watchdog; slumber/wake faults recover; the same restart in the "
                 "annibale and design profiles, the annibale slumber after it releasing the kept OOB_GPU (%u checks)\n",gChecks);
     return 0;
 }

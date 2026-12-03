@@ -49,7 +49,7 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
     config_=config;io_=io;env_=env;ops_=ops;rops_=recoveryOps;power_=power;
     snapshot_={};stats_={};
     pendingCause_=A830FaultNone;pendingDetail_=0;lost_=running_=replaying_=false;
-    __atomic_store_n(&lostAtNs_,0,__ATOMIC_RELEASE);   // gpu-nolatch
+    lostAtNs_=0;clientReviveTried_=false;
     qualification_=qualificationClosed_=qualificationR3b_=daily_=false;protectionAt_=0;lowRequest_=0;unsafe_=nullptr;unsafeContext_=nullptr;
     safeOff_=false;
     qualificationSafeLow_=false;
@@ -163,31 +163,47 @@ IOReturn A830Recovery::runPending()
     return result;
 }
 
-/* gpu-nolatch: the lost GPU's slow self-revive (A830Recovery.h). One attempt per delay; a failed revive loses the GPU
- * again (loseLocked re-stamps the clock) and the next attempt follows a delay later. */
 bool A830Recovery::reviveTick(uint64_t now)
 {
-    if(!initialized_ || !config_.enabled || !__atomic_load_n(&lost_,__ATOMIC_ACQUIRE))return false;
-    const uint64_t at=__atomic_load_n(&lostAtNs_,__ATOMIC_ACQUIRE);
-    if(!at || now<at || now-at<ReviveDelayNs)return false;
-    const uint8_t cause=stats_.lostCause!=A830FaultNone?stats_.lostCause:uint8_t(A830FaultWake);
-    __atomic_store_n(&lost_,false,__ATOMIC_RELEASE);
-    __atomic_store_n(&lostAtNs_,0,__ATOMIC_RELEASE);
-    __atomic_fetch_add(&stats_.revives,1u,__ATOMIC_RELAXED);
-    report(cause,0);   // the original cause again: recoverLocked runs the full off + restart once
-    return true;
+    if(!initialized_ || !config_.enabled || !lost())return false;
+    power_->lock();
+    const bool retry=lost() && now>=lostAtNs_ && now-lostAtNs_>=ReviveDelayNs;
+    if(retry)recoverNowLocked(stats_.lostCause,0,true);
+    power_->unlock();
+    return retry;
+}
+
+IOReturn A830Recovery::recoverClientExit()
+{
+    if(!initialized_ || !config_.enabled || strictMode())return kIOReturnNotReady;
+    power_->lock();
+    IOReturn result=lost()?A830ReturnNotResponding:kIOReturnSuccess;
+    if(!lost() && rops_.cancelledJobs && rops_.cancelledJobs(rops_.context))
+        result=recoverNowLocked(A830FaultClientExit,0);
+    /* The regular fault budget still applies. A closed context can expedite one revive per loss episode. */
+    if(lost() && !clientReviveTried_) {
+        clientReviveTried_=true;
+        result=recoverNowLocked(A830FaultClientExit,0,true);
+    }
+    power_->unlock();
+    return result;
 }
 
 IOReturn A830Recovery::recover(uint8_t cause,uint64_t detail)
 {
     if(!initialized_ || cause==A830FaultNone || cause>=A830FaultCount)return kIOReturnBadArgument;
     power_->lock();
+    const IOReturn result=recoverNowLocked(cause,detail);
+    power_->unlock();
+    return result;
+}
+
+IOReturn A830Recovery::recoverNowLocked(uint8_t cause,uint64_t detail,bool revive)
+{
     /* A report of the same incident that is still pending is answered by this run. */
     __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
     if(faultPending())__atomic_store_n(&pendingCause_,uint8_t(A830FaultNone),__ATOMIC_RELEASE);
-    const IOReturn result=recoverLocked(cause,detail);
-    power_->unlock();
-    return result;
+    return recoverLocked(cause,detail,revive);
 }
 
 void A830Recovery::declareLost(uint8_t cause,uint64_t detail,IOReturn result)
@@ -340,7 +356,7 @@ void A830Recovery::readIbs(uint8_t pipe,A830IbState *out) const
 void A830Recovery::loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn result)
 {
     __atomic_store_n(&lost_,true,__ATOMIC_RELEASE);
-    __atomic_store_n(&lostAtNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);   // gpu-nolatch: the revive delay's zero point
+    lostAtNs_=env_.nowNs(env_.context);
     stats_.lostCause=cause;stats_.lostStep=step;stats_.lostResult=result;
     power_->markLost();
     rops_.gate(rops_.context,A830GateLost,cause);
@@ -381,13 +397,15 @@ IOReturn A830Recovery::strictOff(bool provenAsleep)
     return result;
 }
 
-IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
+IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
 {
-    if(lost()) {__atomic_store_n(&running_,false,__ATOMIC_RELEASE);return A830ReturnNotResponding;}
+    if(lost() && !revive) {__atomic_store_n(&running_,false,__ATOMIC_RELEASE);return A830ReturnNotResponding;}
+    if(revive)++stats_.revives;
     /* Replay or fail (decided once, before the gate: the gate op asks replaying()). lead/v131y7 (gpu/recover2 on the R3b line): also in
      * the daily mode (the daily line's recovery); never in the strict qualification mode (R3b without daily), whose recovery is the
      * minimal snapshot and the safe-off exit with every job in flight failed, as before. */
-    const bool replay=config_.replay && rops_.plan && rops_.replay && !strictMode() && __atomic_load_n(&gReplayWanted,__ATOMIC_ACQUIRE);
+    const bool replay=rops_.plan && rops_.replay && !strictMode() &&
+        (cause==A830FaultClientExit || revive || (config_.replay && __atomic_load_n(&gReplayWanted,__ATOMIC_ACQUIRE)));
     __atomic_store_n(&replaying_,replay,__ATOMIC_RELEASE);
     __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
     const uint64_t begin=env_.nowNs(env_.context);
@@ -411,7 +429,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
     if(!replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);
     adreno830_status_add32(&adreno830_status.faults,1);
     adreno830_status_lost(A830SRunning,cause,reasonOf(cause),A830ReturnNotResponding);
-    const bool restartAllowed=config_.enabled && allowed(begin);
+    const bool restartAllowed=config_.enabled && (allowed(begin) || (revive && !strictMode()));
     if(!qualification_ && !restartAllowed) {
         /* Final: the Lost gate faults every connection, so every job in flight is lost with it. */
         if(replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);
@@ -501,6 +519,8 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
     if(qualification_)__atomic_store_n(&qualificationSafeLow_,true,__ATOMIC_RELEASE);
     if(qualificationR3b_)power_->holdQualificationLow(false);
     power_->blockQualification(false);
+    clientReviveTried_=false;
+    __atomic_store_n(&lost_,false,__ATOMIC_RELEASE);
     rops_.gate(rops_.context,A830GateOpen,cause);
     a830ExitTrace.stage(A830ExitStage::Open,0,qualificationSafeLow(),safeOff());
     a830ExitTrace.opened(true);
@@ -543,6 +563,12 @@ bool A830Recovery::watchdogTick(uint64_t now)
 extern "C" void adreno830_recovery_report(uint8_t cause,uint64_t detail)
 {
     if(A830Recovery *recovery=__atomic_load_n(&gRecovery,__ATOMIC_ACQUIRE))recovery->report(cause,detail);
+}
+
+extern "C" IOReturn adreno830_recovery_client_exit(void)
+{
+    A830Recovery *recovery=__atomic_load_n(&gRecovery,__ATOMIC_ACQUIRE);
+    return recovery?recovery->recoverClientExit():kIOReturnNotReady;
 }
 
 extern "C" uint8_t adreno830_recovery_gate(void)

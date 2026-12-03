@@ -310,7 +310,7 @@ IOReturn NativeAdrenoUserClient::setObjectLimit(uint64_t bytes)
 #endif
 bool NativeAdrenoUserClient::ownRangeOutstanding() const
 {
-    return (scoped_ || used_) && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues);
+    return used_ && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues,context_);
 }
 IOReturn NativeAdrenoUserClient::close()
 {
@@ -328,7 +328,7 @@ IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,u
 {
     if(!open_)return kIOReturnNotReady;
     if(!clock)return kIOReturnBadArgument;
-    IOReturn status=(scoped_ || used_)?submit_->waitRange(queue_base_,NativeAdrenoAbiMaxQueues,clock,timeout_us):kIOReturnSuccess;
+    IOReturn status=used_?submit_->waitRange(queue_base_,NativeAdrenoAbiMaxQueues,clock,timeout_us,context_):kIOReturnSuccess;
     if(status)return status;
     /* Every object that can go goes; the first refusal is the answer. Objects never handed out (unreleasable, handle 0) and objects
      * whose release failed before stay, so the connection stays an orphan, but it no longer keeps everything after them. */

@@ -5,17 +5,27 @@
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
+#ifdef ADRENO830_MACOS
+#include "NativeAdrenoMapLines.h"
+#endif
+#include "../../../include/PianoDisplayProducer.h"
 #include "NativeAdrenoMeter.h"
 #include "Adreno830Status.h"
+#include "AdrenoPM4.h"
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #if __has_include("../../UniXNU/drivers/AdrenoMetal/FrontendSecond.h")
 #include "../../UniXNU/drivers/AdrenoMetal/FrontendSecond.h"
 static_assert(uint32_t(frontendsecond::kMethod)==uint32_t(NativeAdrenoFrontendMethod),"the plugin's tunnel method");
 #endif
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
+#ifdef ADRENO830_MACOS
+#include "GLSurfaceFixture.h"
+#endif
 #define SMMU_BYTES 0x40000
 #define CB 0x22000
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
@@ -28,7 +38,7 @@ IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoC
     return fixture.cache_calls==fixture.cache_fail_call?kIOReturnIOError:kIOReturnSuccess;
 }
 static uint32_t mmio[SMMU_BYTES/4];
-static struct {unsigned calls,fail_call,after;} mf;
+static struct {unsigned calls,fail_call,after,syncs;} mf;
 static ArmSmmu4KIo smmuio;
 static ArmSmmu4KStreamState streams;
 static ArmSmmu4KStream routes[2]={{2,0},{4,1}};
@@ -41,7 +51,11 @@ static int mread32(void *c,size_t at,uint32_t *v)
 static int mread64(void *c,size_t at,uint64_t *v)
 {CHECK(c==&mf && at%8==0 && at<=SMMU_BYTES-8);if(mevent())return 1;std::memcpy(v,mmio+at/4,8);return 0;}
 static int mwrite32(void *c,size_t at,uint32_t v)
-{CHECK(c==&mf && at%4==0 && at<=SMMU_BYTES-4);int f=mevent();if(f && !mf.after)return 1;mmio[at/4]=v;return f;}
+{
+    CHECK(c==&mf && at%4==0 && at<=SMMU_BYTES-4);int f=mevent();if(f && !mf.after)return 1;
+    if(at==CB+0x7f0)++mf.syncs;
+    mmio[at/4]=v;return f;
+}
 static int mwrite64(void *c,size_t at,uint64_t v)
 {CHECK(c==&mf && at%8==0 && at<=SMMU_BYTES-8);int f=mevent();if(f && !mf.after)return 1;std::memcpy(mmio+at/4,&v,8);return f;}
 static int mbarrier(void *c){CHECK(c==&mf);return mevent();}
@@ -147,8 +161,321 @@ extern "C" volatile uint32_t native_adreno_client_stats[NativeAdrenoSubmitRanges
 #ifdef ADRENO830_MACOS
 static unsigned macosChecks;   /* UniXNU-piano: the BoMap refusal records and the mappings' figures */
 #endif
-int main()
+
+static void concurrentClientExit()
 {
+    Path p;
+    CHECK(exposed(p)==kIOReturnSuccess);
+    std::mutex submitLocks[2];
+    const NativeAdrenoSubmitLocks locks={submitLocks,
+        [](void *cookie,NativeAdrenoSubmitLock which) {
+            static_cast<std::mutex *>(cookie)[which].lock();
+        },
+        [](void *cookie,NativeAdrenoSubmitLock which) {
+            static_cast<std::mutex *>(cookie)[which].unlock();
+        }};
+    CHECK(p.execbuf.attachLocks(&locks)==kIOReturnSuccess);
+    CHECK(!p.execbuf.issued(UINT32_MAX));   /* there has been no rollover yet */
+    p.ring.seedFence(UINT32_MAX-3);
+
+    NativeAdrenoUserClient peers[3];
+    NativeAdrenoUserClient *clients[]={&p.client,&peers[0],&peers[1],&peers[2]};
+    NativeAdrenoAbiSubmit jobs[4]{};
+    for(unsigned i=0;i<4;++i) {
+        if(i)CHECK(!clients[i]->open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36));
+        const uint64_t iova=Base+4096*i;
+        CHECK(!clients[i]->setScope(i*NativeAdrenoAbiMaxQueues,iova,4096));
+        jobs[i].buffer_count=1;
+        jobs[i].buffers[0]={allocMapped(*clients[i],4096,iova),iova,4096};
+    }
+
+    constexpr unsigned rounds=120,exitsAt=40,dead=2;
+    uint32_t issued=UINT32_MAX-3,wptr=0;
+    unsigned wraps=0;
+    for(unsigned wave=0;wave<rounds;++wave) {
+        NativeAdrenoAbiSubmitReply replies[4]{};
+        std::vector<std::thread> submitting;
+        for(unsigned i=0;i<4;++i) {
+            if(i==dead && wave>exitsAt)continue;
+            submitting.emplace_back([&,i] {CHECK(!clients[i]->submit(&jobs[i],&replies[i],nullptr));});
+        }
+        for(auto &client:submitting)client.join();
+        const unsigned jobsThisWave=wave>exitsAt?3:4;
+        CHECK(p.execbuf.outstanding()==jobsThisWave);
+        const uint32_t before=issued;
+        for(unsigned n=0;n<jobsThisWave;++n) {
+            issued=issued==UINT32_MAX?1:issued+1;
+            unsigned matches=0;
+            for(const auto &reply:replies)matches+=reply.fence==issued;
+            CHECK(matches==1);
+        }
+        CHECK(p.ring.lastSubmitted()==issued && p.execbuf.issued(issued) && !p.execbuf.issued(0));
+        if(wave==0) {
+            CHECK(issued==1 && p.execbuf.issued(UINT32_MAX));
+            NativeAdrenoRangeMask ranges=0;
+            CHECK(!p.execbuf.rangesInFlight(before,issued,&ranges) && ranges==15);
+        }
+        const uint32_t next=p.ring.writeIndex();
+        if(next<wptr)++wraps;
+        wptr=next;
+
+        if(wave==exitsAt) {
+            /* Last reference belongs to the GPU. Kill closes the connection and
+             * leaves its core pending for the orphan reaper until retirement. */
+            CHECK(clients[dead]->releaseAll(&ringclock,0)==kIOReturnTimeout && p.vm.objectCount()==4);
+            CHECK(clients[dead]->liveObjects()==1);
+        }
+        complete(issued);
+        CHECK(!p.execbuf.retireCompleted() && !p.execbuf.outstanding());
+        if(wave==exitsAt) {
+            const unsigned smmuCalls=mf.calls,smmuSyncs=mf.syncs;
+            static bool allowVm=false;
+            clients[dead]->setVmAccess([] {return allowVm;},[] {});
+            CHECK(clients[dead]->releaseAll(&ringclock,0)==kIOReturnBusy && mf.calls==smmuCalls);
+            allowVm=true;
+            CHECK(!clients[dead]->releaseAll(&ringclock,0) && p.vm.objectCount()==3 && mf.syncs==smmuSyncs+1);
+        }
+    }
+    CHECK(wraps>=2);
+    CHECK(!clients[dead]->open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36));
+    CHECK(!clients[dead]->setScope(dead*NativeAdrenoAbiMaxQueues,Base+4096*dead,4096));
+    CHECK(allocMapped(*clients[dead],4096,Base+4096*dead));   /* the dead client's VA is reusable */
+
+    /* A long-idle BO must still unmap once the CP moves beyond the signed
+     * comparison window for its last job. Its job reference already retired. */
+    p.ring.seedFence(issued+0x80000000u);
+    for(auto *client:clients)CHECK(!client->releaseAll(&ringclock,0));
+    CHECK(!p.vm.objectCount() && !p.vm.mappedBytes() && !p.execbuf.outstanding());
+    CHECK(!p.tables.retireAfterQuiescence() && !p.tables.release());
+    CHECK(fixture.live.empty());
+    std::puts("PASS: four concurrent clients, 120 submit waves across ring and fence wrap, abrupt exit, SMMU unmap and VA reuse");
+}
+
+// Admission in 157dbf2e checked refusals before sweeping, and tested a surviving
+// slot-0 orphan once. Pin the observable order as well as status and sleep count.
+static void testZeroRecoveryAdmission()
+{
+    NativeAdrenoStatus oldConnection;
+    CHECK(oldConnection.suspends()==0);
+    for(bool render : {false,true})for(bool hasOrphan : {false,true})
+    for(bool reapable : {false,true})for(bool refused : {false,true})
+    for(unsigned close : {0u,1u,2u}) { // idle, close completes, close times out
+        bool orphan=hasOrphan,closing=close!=0,orphanBusy=false;
+        std::string trace;
+        const char *why="";
+        const IOReturn status=NativeAdrenoPrepareMount([&] {return closing;},
+            [&] {trace+='A';return NativeAdrenoOpenRefusal(false,1,refused?1:0);},
+            [&] {if(orphan){trace+='R';if(reapable)orphan=false;}},
+            [&] {return render && orphan?&oldConnection:nullptr;},
+            [&] {trace+='W';closing=close==2;return !closing;},why,orphanBusy);
+        const bool busy=render && hasOrphan && !reapable && !refused && close!=2;
+        const IOReturn expected=refused?NativeAdrenoOpenRefusal(false,1,1):
+            (close==2 || busy?kIOReturnBusy:kIOReturnSuccess);
+        std::string expectedTrace=close?"WA":"A";
+        if(!refused && close!=2 && hasOrphan)expectedTrace+='R';
+        CHECK(trace==expectedTrace && status==expected && orphanBusy==busy);
+    }
+    // A connection that survived a real reset may wait for its mappings. Recheck
+    // admission while holding the registry lock again after the sleep.
+    oldConnection.noteSuspend();
+    bool orphan=true,orphanBusy=false;unsigned sleeps=0,sweeps=0;
+    const char *why="";
+    CHECK(!NativeAdrenoPrepareMount([] {return false;},[] {return kIOReturnSuccess;},
+        [&] {++sweeps;if(sleeps)orphan=false;},[&] {return orphan?&oldConnection:nullptr;},
+        [&] {++sleeps;return true;},why,orphanBusy));
+    CHECK(sleeps==1 && sweeps==2 && !orphanBusy);
+    std::puts("PASS: kext12 zero-recovery mount order and status in 48 cases; post-reset slot cleanup retries");
+}
+
+static void testRenderServerBootOrder()
+{
+    Path p;
+    CHECK(!exposed(p));
+    CHECK(!p.client.releaseAll(&ringclock,0));  // the boot self-test's kernel connection exits
+    const int pid=174;
+    struct {int pid=0;unsigned id=0;} live,closed;
+    bool taken[NativeAdrenoMaxClients]={};
+    NativeAdrenoRecoveryGate gate;
+    pianodisplay::ProducerEpoch producer;
+    unsigned sleeps=0,opens=0;
+    auto loginOpen=[&](int opener) {
+        bool orphanBusy=false;
+        const char *why="";
+        CHECK(!NativeAdrenoPrepareMount([&] {return gate.closed();},
+            [&] {return NativeAdrenoOpenRefusal(gate.deviceLost(),0,opens);},[] {},
+            []() -> const NativeAdrenoStatus * {return nullptr;},
+            [&] {++sleeps;return false;},why,orphanBusy));
+        const unsigned slot=NativeAdrenoClientSlotFor(true,false,true,NativeAdrenoClientWindows4G,taken);
+        CHECK(slot==0);
+        const auto terms=NativeAdrenoClientTermsFor(false,true,false,slot);
+        CHECK(terms.mailbox && !terms.reserve);
+        CHECK(!p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36,terms.objects));
+        CHECK(!p.client.setScope(slot*NativeAdrenoAbiMaxQueues,Base,4096));
+        taken[slot]=true;live={opener,++opens};
+        producer.change(true,p.ring.lastSubmitted());
+        CHECK(allocMapped(p.client,4096,Base) && producer.connections==1 && (producer.read()>>63));
+    };
+    auto loginClose=[&] {
+        CHECK(!p.client.releaseAll(&ringclock,2000000)); // normal IOServiceClose timeout
+        CHECK(!p.vm.objectCount() && !p.vm.mappedBytes() && !p.client.cancelJobs());
+        producer.change(false,p.ring.lastSubmitted());
+        closed=live;live={};taken[0]=false;
+        CHECK(!producer.connections && !(producer.read()>>63));
+    };
+    loginOpen(pid);
+    const uint64_t first=producer.read();
+    loginClose();
+    loginOpen(pid);
+    CHECK(sleeps==0 && clock_us==0 && !gate.closed() && !gate.deviceLost());
+    CHECK(closed.pid==pid && live.pid==pid && closed.id==1 && live.id==2 && producer.read()!=first);
+    loginClose();
+    CHECK(!p.tables.retireAfterQuiescence() && !p.tables.release() && fixture.live.empty());
+    std::puts("PASS: first render open and immediate same-PID login reopen both acquire slot 0, mailbox and display producer without waiting");
+}
+
+static void testClientExitDrain()
+{
+    for(bool alreadyCompleted:{false,true}) {
+        Path p;
+        CHECK(!exposed(p) && !p.client.setScope(0,Base,2*4096));
+        bool locked[2]={};
+        const NativeAdrenoSubmitLocks locks{locked,
+            [](void *cookie,NativeAdrenoSubmitLock which) {
+                auto &held=static_cast<bool *>(cookie)[which];
+                CHECK(!held);
+                held=true;
+            },
+            [](void *cookie,NativeAdrenoSubmitLock which) {
+                auto &held=static_cast<bool *>(cookie)[which];
+                CHECK(held);
+                held=false;
+            }};
+        CHECK(!p.execbuf.attachLocks(&locks));
+        const uint64_t ib=allocMapped(p.client,4096,Base);
+        allocMapped(p.client,4096,Base+4096); // Data the IB could reach without a job reference.
+        NativeAdrenoAbiSubmit job{};
+        job.buffer_count=1;job.buffers[0]={ib,Base,256};
+        NativeAdrenoAbiSubmitReply reply{};
+        CHECK(!p.client.submit(&job,&reply,&ringclock));
+
+        constexpr uint64_t completeAtUs=1999000;
+        struct Drain {Path &path;const bool *locked;uint32_t fence;};
+        Drain drain{p,locked,uint32_t(reply.fence)};
+        const NativeAdrenoRingClock closeClock{&drain,[](void *) {return clock_us;},[](void *cookie) {
+            const auto &d=*static_cast<Drain *>(cookie);
+            CHECK(!d.locked[NativeAdrenoSubmitLockRing] && !d.locked[NativeAdrenoSubmitLockMemory]);
+            CHECK(fencemem[1]!=d.fence);
+            CHECK(d.path.vm.mappedBytes()==2*4096 && d.path.client.windowBytes()==2*4096);
+            if((clock_us+=1000)==completeAtUs)complete(d.fence);
+            return 0;
+        }};
+        if(alreadyCompleted)complete(drain.fence);
+        CHECK(!p.client.releaseAll(&closeClock,NativeAdrenoClientCloseTimeoutUs));
+        CHECK(clock_us==(alreadyCompleted?0:completeAtUs));
+        CHECK(p.execbuf.completed(drain.fence) && !p.execbuf.outstanding() && !p.execbuf.hasCancelledJobs());
+        CHECK(!p.vm.objectCount() && !p.vm.mappedBytes() && !p.client.windowBytes());
+        CHECK(!p.tables.retireAfterQuiescence() && !p.tables.release() && fixture.live.empty());
+    }
+    std::puts("PASS: client exit drains before unmapping, with fences completed before and during the close");
+}
+
+static NativeAdrenoRecoveryGate renderGate;
+static bool renderVmAccess() {return !renderGate.closed() && !renderGate.deviceLost();}
+static void testRenderServerReopenAfterHang()
+{
+    Path p;
+    CHECK(exposed(p)==kIOReturnSuccess);
+    std::vector<uint32_t> replay(NativeAdrenoSubmitReplayStoreWords);
+    CHECK(!p.execbuf.attachReplayStore(replay.data(),replay.size()));
+    CHECK(!p.client.setScope(0,Base,3*4096));
+    const uint64_t liveAddress=Base+3*4096;
+    NativeAdrenoUserClient live;
+    CHECK(!live.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36));
+    CHECK(!live.setScope(NativeAdrenoAbiMaxQueues,liveAddress,4096));
+    p.client.setVmAccess(renderVmAccess,[]{});
+    const uint64_t deadBo=allocMapped(p.client,4096,Base);
+    const uint64_t liveBo=allocMapped(live,4096,liveAddress);
+    const size_t allocations=fixture.live.size();
+    const unsigned imports=fixture.imports_live;
+    NativeAdrenoAbiBoImport import{0x10000000,4096};
+    NativeAdrenoAbiBoAllocReply imported{};
+    CHECK(!p.client.importBo(&import,reinterpret_cast<void *>(0x77),&imported));
+    NativeAdrenoAbiBoMap map{imported.handle,Base+4096,3,0,2,0};
+    NativeAdrenoAbiBoMapReply mapped{};
+    CHECK(!p.client.mapBo(&map,&mapped) && fixture.imports_live==imports+1);
+
+    auto submit=[](NativeAdrenoUserClient &client,uint64_t handle,uint64_t address) {
+        NativeAdrenoAbiSubmit job{};job.buffer_count=1;job.buffers[0]={handle,address,256};
+        NativeAdrenoAbiSubmitReply reply{};
+        CHECK(!client.submit(&job,&reply,&ringclock));
+        return uint32_t(reply.fence);
+    };
+    submit(p.client,deadBo,Base);
+    const uint32_t liveFence=submit(live,liveBo,liveAddress);
+    const uint32_t tail=submit(p.client,deadBo,Base);
+    CHECK(p.client.releaseAll(&ringclock,NativeAdrenoClientCloseTimeoutUs)==kIOReturnTimeout);
+    CHECK(clock_us==2000000 && p.vm.mappedBytes()==3*4096 && p.client.windowBytes()==3*4096);
+    CHECK(p.client.cancelJobs() && p.execbuf.hasCancelledJobs());
+    CHECK(p.client.releaseAll(&ringclock,0)==kIOReturnTimeout && p.vm.objectCount()==3);
+
+    /* Model the GPU stop and restart boundary. No fence from the old ring has completed. */
+    CHECK(!p.execbuf.halt(nullptr,nullptr));
+    NativeAdrenoSubmitPlan plan{};
+    CHECK(!p.execbuf.plan(false,&plan) && plan.replay_jobs==1 && plan.failed==2 && !plan.fault_ranges);
+    CHECK(plan.replay_ranges==NativeAdrenoRangeBit(1) && plan.done==0 && plan.issued==tail);
+    CHECK(!p.ring.recover(nullptr,&plan.restart));
+    uint32_t replayed=0;
+    CHECK(!p.execbuf.replay(&replayed) && replayed==1 && !p.execbuf.hasCancelledJobs());
+    CHECK(p.execbuf.outstanding()==1 && live.ownRangeOutstanding() && p.ring.lastSubmitted()==tail);
+    uint32_t ibHeader=0;
+    CHECK(AdrenoPM4Type7(0x3f,3,&ibHeader)==AdrenoPM4Success);
+    unsigned ibs=0;
+    for(uint32_t i=0;i+3<p.ring.writeIndex();++i)if(ringmem[i]==ibHeader) {
+        CHECK(ringmem[i+1]==liveAddress);
+        ++ibs;
+    }
+    CHECK(ibs==1);
+
+    // A dead render server's mappings survive a loss even after DMA has stopped.
+    renderGate.lost=1;renderGate.recovering=1;
+    CHECK(p.client.releaseAll(&ringclock,0)==kIOReturnBusy && p.client.liveObjects()==2);
+    bool fenceCleared=false;
+    const unsigned reaped=renderGate.reopen([&] {fenceCleared=true;},[&]() -> unsigned {
+        CHECK(fenceCleared && !renderGate.closed() && !renderGate.deviceLost());
+        return p.client.releaseAll(&ringclock,0)==kIOReturnSuccess;
+    });
+    CHECK(reaped==1 && !p.client.liveObjects());
+    CHECK(p.client.releaseAll(&ringclock,0)==kIOReturnNotReady && !p.client.cancelJobs());
+    CHECK(p.vm.objectCount()==1 && p.vm.mappedBytes()==4096 && fixture.imports_live==imports);
+    CHECK(fixture.live.size()+1==allocations);
+    CHECK(p.execbuf.wait(liveFence,&ringclock,0)==kIOReturnTimeout && p.execbuf.outstanding()==1);
+    bool taken[NativeAdrenoMaxClients]={};
+    taken[0]=p.client.capacity()!=0;
+    taken[1]=true;
+    CHECK(NativeAdrenoClientSlotFor(true,false,true,NativeAdrenoClientWindows4G,taken)==0);
+    CHECK(!p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36));
+    CHECK(!p.client.setScope(0,Base,3*4096) && allocMapped(p.client,4096,Base));
+
+    p.execbuf.resume();
+    complete(tail);
+    CHECK(!p.execbuf.wait(liveFence,&ringclock,0) && !p.execbuf.wait(tail,&ringclock,0));
+    CHECK(!p.client.releaseAll(&ringclock,0) && !live.releaseAll(&ringclock,0));
+    CHECK(!p.execbuf.outstanding() && !p.vm.objectCount() && !p.vm.mappedBytes());
+    CHECK(!p.tables.retireAfterQuiescence() && !p.tables.release());
+    CHECK(fixture.live.empty());
+    std::puts("PASS: hung render-server exit reclaims slot 0, BO, import and VA while another client's job survives");
+}
+
+#include "AbiExtensionsTests.h"
+
+int main(int argc,char **argv)
+{
+    if(argc==2 && !strcmp(argv[1],"--abi-extensions"))return abiExtensionsTests();
+    testZeroRecoveryAdmission();
+    testRenderServerBootOrder();
+    concurrentClientExit();
+    testClientExitDrain();
+    testRenderServerReopenAfterHang();
     unsigned blocks=0,koptBlocks=0;
     /* New backing goes through the real client, GPU map/job/fence and CPU leases. No pool exists yet. */
     NativeAdrenoMemory::setUnmappedUser(true);
@@ -165,6 +492,15 @@ int main()
         NativeAdrenoAbiSubmit job{};job.buffer_count=1;job.buffers[0]={handle,Base,4096};
         NativeAdrenoAbiSubmitReply jr{};
         CHECK(p.client.submit(&job,&jr,&ringclock)==kIOReturnSuccess);
+#ifdef ADRENO830_MACOS
+        const uint64_t allocations = p.client.allocations(), live = p.client.liveObjects(), bytes = p.vm.mappedBytes();
+        const unsigned created = fixture.created, prepared = fixture.prepared;
+        const auto inflight = p.execbuf.outstanding();
+        testGLSurface();
+        CHECK(p.client.allocations() == allocations && p.client.liveObjects() == live && p.vm.mappedBytes() == bytes);
+        CHECK(fixture.created == created && fixture.prepared == prepared && p.execbuf.outstanding() == inflight);
+        CHECK(p.client.memoryForToken(cr.token) == backing && p.client.mapped(handle));
+#endif
         NativeAdrenoAbiBoFree fr{handle};CHECK(p.client.freeBo(&fr)==kIOReturnBusy);
         NativeAdrenoAbiBoCpuUnmap cu{handle,cr.token,0};
         view->release();CHECK(p.client.cpuUnmap(&cu)==kIOReturnSuccess);
@@ -223,9 +559,45 @@ int main()
             CHECK(wide.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,38,36)==kIOReturnSuccess &&
                   wide.setScope(62*NativeAdrenoAbiMaxQueues,NativeAdrenoClientWindows256G[62].start,NativeAdrenoClientWindows256G[62].bytes)==
                   kIOReturnSuccess && wide.maxObjectBytes()==NativeAdrenoMemoryMaxBytes && wide.close()==kIOReturnSuccess);
-            /* slot 0 keeps its window's 3.5 GiB; on the 64 GiB table nothing changes */
-            CHECK(!NativeAdrenoClientObjectLimit(NativeAdrenoClientWindows256G,0) && !NativeAdrenoClientObjectLimit(NativeAdrenoClientWindows64G,4));
+            CHECK(!NativeAdrenoClientObjectLimit(NativeAdrenoClientWindows64G,4));
             macosChecks+=10;
+        }
+        {
+            const auto *windows=NativeAdrenoClientWindows256G;
+            const auto &window=windows[0];
+            const uint64_t end=window.start+window.bytes;
+            CHECK(p.client.setScope(0,window.start,window.bytes)==kIOReturnBadArgument);
+            NativeAdrenoUserClient render;
+            CHECK(!render.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,38,36));
+            CHECK(!render.setScope(0,window.start,window.bytes));
+            CHECK(!render.setObjectLimit(NativeAdrenoClientObjectLimit(windows,0)));
+            NativeAdrenoAbiParams params{};
+            CHECK(!render.query(&params) && params.input_bits==38 && params.max_bo_bytes==0xE0000000ull);
+            NativeAdrenoAbiDeviceInfo info{};
+            info.chip_id=0x44050001u;
+            info.va_start=0x20000000ull;
+            info.va_size=(UINT64_C(256)<<30)-info.va_start;
+            CHECK(!render.attachDeviceInfo(&info));
+            NativeAdrenoAbiDeviceInfo reported{};
+            CHECK(!render.dispatch(NativeAdrenoMethodGetDeviceInfo,nullptr,0,&reported,sizeof reported,&ringclock) &&
+                  reported.va_start==window.start && reported.va_size==window.bytes);
+            NativeAdrenoAbiBoAlloc alloc{8192,12,0};
+            NativeAdrenoAbiBoAllocReply allocated{};
+            CHECK(!render.allocBo(&alloc,&allocated));
+            const uint64_t outside[]={0x20000000ull,window.start-4096,end-4096,end};
+            for(uint64_t address:outside) {
+                NativeAdrenoAbiBoMap map{allocated.handle,address,3,0,2,0};
+                NativeAdrenoAbiBoMapReply reply{};
+                CHECK(render.mapBo(&map,&reply)==kIOReturnBadArgument);
+                const auto refusal=render.lastMapRefusal();
+                CHECK(refusal.why==NativeAdrenoMapWhyWindow && refusal.a==address && refusal.c==window.start && refusal.d==end);
+                char line[NativeAdrenoMapLineBytes];
+                NativeAdrenoMapRefusalLine(line,sizeof line,refusal);
+                CHECK(std::strstr(line,"0x3d00000000-0x3fa0000000"));
+            }
+            NativeAdrenoAbiBoFree drop{allocated.handle};
+            CHECK(!render.freeBo(&drop) && !render.close());
+            macosChecks+=21;
         }
 #else
         CHECK(params.max_bo_bytes==(UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift));

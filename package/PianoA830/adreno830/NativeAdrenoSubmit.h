@@ -138,7 +138,7 @@ class NativeAdrenoSubmit final {
         /* UniXNU-piano (2026-11-22): what the ring got, for a recovery's replay: the packets (in the replay store's slice of this job
          * slot, kept says they are there), the client's GPU context, the source. */
         uint32_t word_count=0,context=0,source=0;
-        bool kept=false;
+        bool kept=false,cancelled=false;
     } jobs_[NativeAdrenoSubmitJobs];
     NativeAdrenoVm *vm_=nullptr;
     NativeAdrenoRing *ring_=nullptr;
@@ -166,7 +166,7 @@ class NativeAdrenoSubmit final {
     Job *slotLocked(uint32_t range);
     /* gpu-gap B: the external range's second job slot (machdep.piano_gpu_ext_inflight=2), null with the one-job admission. */
     Job *extSecondLocked(uint32_t range);
-    bool rangeOutstandingLocked(uint32_t first,uint32_t count) const;
+    bool rangeOutstandingLocked(uint32_t first,uint32_t count,uint32_t context=0) const;
     size_t outstandingLocked() const;
     IOReturn releaseLocked(Job &);
     IOReturn retireCompletedLocked();
@@ -212,8 +212,8 @@ public:
      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. The waits poll with the clock's idle hook
      * between zero-timeout checks and hold no lock while idle (connection teardown only; fence waits of clients sleep on the fence
      * event in the publish shell instead). */
-    bool rangeOutstanding(uint32_t first,uint32_t count) const;
-    IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us);
+    bool rangeOutstanding(uint32_t first,uint32_t count,uint32_t context=0) const;
+    IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t context=0);
     /* Retires (without waiting) every job whose fence the CP has already passed, so completed work never pins buffers or job slots
      * just because nobody called wait(). The fence interrupt's retire_call runs it (native_adreno_retire_completed). */
     IOReturn retireCompleted();
@@ -248,6 +248,9 @@ public:
     void resume();
     bool halted() const {return __atomic_load_n(&halted_,__ATOMIC_ACQUIRE);}
     IOReturn recover(NativeAdrenoRangeMask *abandoned_ranges);
+    /* Closing a client marks its jobs by context. Their DMA references stay pinned until completion or a stopped GPU. */
+    bool cancelContext(uint32_t context);
+    bool hasCancelledJobs() const;
     /* UniXNU-piano (2026-11-22, replay; NativeAdrenoSubmitPlan above). plan(): once the GPU stopped (no fence moves any more), while
      * halted: the jobs the CP passed retire, the culprit is found (charge: the job at the completed fence + 1, never a kernel fence) and
      * *out says what the restart does; nothing is dropped yet. replay(): after the CP restarted at out->restart (NativeAdrenoRing::

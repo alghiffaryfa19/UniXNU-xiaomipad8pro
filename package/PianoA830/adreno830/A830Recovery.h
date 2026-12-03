@@ -18,9 +18,8 @@
  *   OOB_GPU set, as its first bring-up did) -> fence waiters woken ->
  *   interrupt lines and the storm-guarded ones re-enabled (armcpu_spi_enable) -> gate open, "GPU RUN".
  * The SMMU contexts are not touched while CX stayed up. A failed recovery, or the 3rd report within 60 s, makes the
- * loss final: the gate stays closed (newUserClient refuses, every connection is faulted), "GPU LOST" stays - and
- * gpu-nolatch's reviveTick re-reports the cause one delay later (60 s), so even that state recovers without a reboot
- * when the condition was transient (a really dead GPU just retries slowly forever).
+ * device lost: the gate stays closed (newUserClient refuses, every connection is faulted) until a successful restart.
+ * A client exit can trigger an immediate retry; reviveTick retries after 60 s if the loss persists.
  * In-flight jobs are failed, not replayed (design 4.13.4) -- unless the replay ops are there (UniXNU-piano 2026-11-22, private
  * 20261122-render/ANALYSIS.md; Linux msm recover_worker is the behaviour reference): then nobody is faulted at the gate; once the GMU
  * is forced off the plan op names the culprit (a client's cause only: the job the CP stood in), faults its connection alone and
@@ -96,6 +95,7 @@ struct A830RecoveryOps {
     IOReturn (*qualificationQuiesce)(void *context)=nullptr;
     bool (*qualificationGxOff)(void *context)=nullptr;
     void (*qualificationStage)(void *context,const char *stage,IOReturn result)=nullptr;
+    bool (*cancelledJobs)(void *context)=nullptr;
 };
 
 struct A830RecoveryConfig {
@@ -118,7 +118,7 @@ struct A830RecoveryStats {
     /* UniXNU-piano (2026-11-22): recoveries that replayed (the replay ops ran), jobs replayed, gate-to-open time of the last and the
      * longest recovery in microseconds. */
     uint32_t replayRecoveries,jobsReplayed,lastUs,maxUs;
-    /* gpu-nolatch: revives of a lost GPU (reviveTick: the loss cleared and the original cause re-reported). */
+    /* Attempts to restart a lost GPU. */
     uint32_t revives;
 };
 /* The step a failed replay is lost at (stage S6, A830Recovery::recoverLocked): after A830WakeStepIrq. */
@@ -136,14 +136,11 @@ public:
     bool qualificationLowConfirmed() const {return qualificationSafeLow();}
     /* Service thread: run the pending recovery, if any. */
     IOReturn runPending();
-    /* gpu-nolatch (the owner's 12-01 directive: no permanent GPU locks; only temperature throttling stays): the loss is
-     * no longer final. The service thread calls this every tick while lost: after ReviveDelayNs of loss it clears the
-     * loss and re-reports the original cause, so recoverLocked runs the full off + restart once - a restart that fails
-     * loses the GPU again and the next attempt is a delay later (a GPU that is really gone just retries slowly forever;
-     * a transient one - a wedged CX, a brownout - comes back without a reboot). Disabled under config_.enabled=false
-     * (the M7-M9 line, whose loss is final by design). Returns true when it scheduled a revive. */
+    /* Service thread: restart after ReviveDelayNs of loss. Returns true when an attempt ran. */
     bool reviveTick(uint64_t now);
     static constexpr uint64_t ReviveDelayNs=60000000000ull;
+    /* Thread context, without client or publish locks. The caller has stopped admission to the closed context. */
+    IOReturn recoverClientExit();
     /* Synchronous recovery of `cause` (takes the power mutex). */
     IOReturn recover(uint8_t cause,uint64_t detail);
     /* Final loss without a recovery attempt (also the M7-M9 path). Takes the power mutex. */
@@ -189,7 +186,8 @@ private:
     void stage(const char *name,IOReturn result=kIOReturnSuccess) {
         if(rops_.qualificationStage)rops_.qualificationStage(rops_.context,name,result);
     }
-    IOReturn recoverLocked(uint8_t cause,uint64_t detail);
+    IOReturn recoverLocked(uint8_t cause,uint64_t detail,bool revive=false);
+    IOReturn recoverNowLocked(uint8_t cause,uint64_t detail,bool revive=false);
     bool qualificationAsleep() const {
         return power_->phase()==A830PowerSlumber && power_->rsccSlept() &&
             (!power_->cxOn() || (rops_.qualificationGxOff && rops_.qualificationGxOff(rops_.context)));
@@ -213,7 +211,8 @@ private:
     uint8_t pendingCause_=A830FaultNone;
     uint64_t pendingDetail_=0;
     bool lost_=false,running_=false,initialized_=false,replaying_=false;
-    uint64_t lostAtNs_=0;   /* gpu-nolatch: when loseLocked made the loss final (the revive delay's zero point) */
+    uint64_t lostAtNs_=0;   /* under the power mutex */
+    bool clientReviveTried_=false;
     bool qualification_=false,qualificationClosed_=false,qualificationR3b_=false,daily_=false;
     bool strictMode() const {return qualificationR3b_ && !daily_;}
     bool closesQualification(uint8_t cause) const {return qualification_ && !(daily_ && A830FaultBlamesClient(cause));}
@@ -235,6 +234,7 @@ extern "C" {
 /* Fault entry for the other modules (A830Irq fault_call, A830Gmu gmuWork/aoIrq, NativeAdrenoRing fenced write, the S8
  * self-test): forwards to the recovery of the running device; a no-op before S10. Interrupt-safe. */
 void adreno830_recovery_report(uint8_t cause,uint64_t detail);
+IOReturn adreno830_recovery_client_exit(void);
 /* 0 open, 1 recovering, 2 lost (A830Gate): what the ABI shell checks before a submission or a new connection. */
 uint8_t adreno830_recovery_gate(void);
 /* UniXNU-piano (2026-11-22): 1 (the default) the recoveries replay the jobs of innocent clients, 0 every job in flight fails as before
