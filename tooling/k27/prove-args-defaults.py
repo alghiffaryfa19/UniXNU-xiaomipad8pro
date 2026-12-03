@@ -83,7 +83,23 @@ def pins(repo):
     return by_name
 
 
-def archived_pins(revision):
+def profile(repo, iomfb_abi):
+    table = pins(repo)
+    if iomfb_abi is None or 'piano-gop-swapinfo-hold' not in table:
+        return table, False
+    display = repo / 'package/NativeGopDisplay'
+    source = (display / 'NativeGopDisplay.cpp').read_text()
+    header = (display / 'GopSwapInfo.h').read_text()
+    if ('fSwapInfoHoldEnabled = swapInfoHold && gopswapinfo::kHoldsABI(NATIVE_GOP_IOMFB_ABI);' in source
+            and 'inline constexpr bool kHoldsABI(unsigned abi) { return abi == 1 || abi == 2; }' in header):
+        return table, iomfb_abi in (1, 2)
+    if ('fSwapInfoHoldEnabled = swapInfoHold && NATIVE_GOP_IOMFB_ABI == gopswapinfo::kHoldABI;' in source
+            and 'inline constexpr unsigned kHoldABI = 1;' in header):
+        return table, iomfb_abi == 1
+    raise SystemExit('revalidate the swap-info hold ABI in the effective-configuration resolver')
+
+
+def archived_profile(revision, iomfb_abi):
     tree = subprocess.check_output(['git', 'archive', revision, 'package', 'patches',
                                     str(checker.GOVERNED.relative_to(REPO))], cwd=REPO)
     with tempfile.TemporaryDirectory(prefix='piano-defaults-') as tmp, tarfile.open(fileobj=io.BytesIO(tree)) as tar:
@@ -94,7 +110,7 @@ def archived_pins(revision):
                 target = Path(tmp) / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(tar.extractfile(member).read())
-        return pins(Path(tmp))
+        return profile(Path(tmp), iomfb_abi)
 
 
 def clock_floor(adt):
@@ -152,7 +168,7 @@ def defaults(table, name):
     return SYMBOLIC.get(name)
 
 
-def resolve(args, table, derived, keys, preset_keys):
+def resolve(args, table, derived, keys, preset_keys, swapinfo_hold=None):
     effective = {}
     gpu = args.get('piano-gpu', defaults(table, 'piano-gpu') or '0')
     wifi = args.get('piano-wifi', defaults(table, 'piano-wifi') or '0')
@@ -162,7 +178,9 @@ def resolve(args, table, derived, keys, preset_keys):
     preset = int(gpu) >= 2 and args.get('piano-gpu-android-curve', '1') != '0' and not preset_keys & args.keys()
     for name in keys:
         rows = table.get(name, ())
-        if name in args:
+        if name == 'piano-gop-swapinfo-hold' and swapinfo_hold is not None:
+            value = args.get(name, defaults(table, name)) if swapinfo_hold else '0'
+        elif name in args:
             value = args[name]
         elif name in derived:
             value = derived[name]
@@ -251,20 +269,27 @@ def main():
     parser.add_argument('--adt', required=True, type=Path, help='archived ADT for this entry')
     parser.add_argument('--gpt-dir', type=Path, help='captured GPT copies and store header, when dropping explicit store arguments')
     parser.add_argument('--seed', type=Path, help='archived Data seed accompanying --gpt-dir')
+    parser.add_argument('--iomfb-abi', type=int, choices=(1, 2),
+                        help='verified IOMobileFramebuffer ABI for the installed and staged KC profile')
     parser.add_argument('--out', required=True, type=Path, help='directory for staged menu and ADT')
     parser.add_argument('--line', required=True, type=Path, help='staged merged boot line')
     parser.add_argument('--write', action='store_true')
+    parser.add_argument('--drop-token', action='append', default=[], metavar='TOKEN',
+                        help='remove this exact installed token as part of an intentional change')
+    parser.add_argument('--expect-change', action='append', default=[], metavar='NAME:BEFORE:AFTER',
+                        help='require this exact effective change; repeat for each intended difference')
     args = parser.parse_args()
 
-    old = archived_pins(args.base)
-    new = pins(REPO)
-    if args.iomfb_abi is not None and 'piano-gop-swapinfo-hold' in new:
-        display = REPO / 'package/NativeGopDisplay'
-        guard = 'fSwapInfoHoldEnabled = swapInfoHold && NATIVE_GOP_IOMFB_ABI == gopswapinfo::kHoldABI;'
-        abi = 'inline constexpr unsigned kHoldABI = 1;'
-        refuse(guard not in (display / 'NativeGopDisplay.cpp').read_text()
-               or abi not in (display / 'GopSwapInfo.h').read_text(),
-               'revalidate the swap-info hold ABI in the effective-configuration resolver')
+    expected = {}
+    for change in args.expect_change:
+        fields = change.split(':', 2)
+        if len(fields) != 3 or not all(fields) or fields[0] in expected:
+            parser.error(f'invalid or duplicate expected change: {change}')
+        name, before_value, after_value = fields
+        expected[name] = before_value, after_value
+
+    old, old_hold = archived_profile(args.base, args.iomfb_abi)
+    new, new_hold = profile(REPO, args.iomfb_abi)
     legacy, live = read_capture(args.capture)
     menu, adt = args.menu.read_text(), args.adt.read_bytes()
     config = common.toml_loads(menu)
@@ -286,7 +311,9 @@ def main():
     else:
         refuse(any(key in old_words for key in STORE_KEYS), 'explicit store arguments need archived GPT and seed evidence')
 
-    keep = [word for word in live if not allowed_to_drop(word, new, derived)]
+    drop_tokens = set(args.drop_token)
+    refuse(drop_tokens - set(live), f'requested tokens absent from installed line: {sorted(drop_tokens - set(live))}')
+    keep = [word for word in live if word not in drop_tokens and not allowed_to_drop(word, new, derived)]
     candidate = keep if args.write else args.line.read_text().split()
     keys = old.keys() | new.keys()
     preset_keys = {name for name, rows in new.items() if any(cls == 'P' for cls, _ in rows)}
@@ -295,14 +322,18 @@ def main():
     # outside that contract instead of guessing the unrelated board fallback values.
     refuse(bool(preset_keys & old_words.keys()) or old_words.get('piano-gpu-android-curve') == '0',
            'installed proof requires the unmodified GPU preset')
-    before = resolve(old_words, old, derived, keys, preset_keys)
+    before = resolve(old_words, old, derived, keys, preset_keys, old_hold if args.iomfb_abi else None)
     new_words = arg_map(candidate)
     refuse(set(new_words) - new.keys(), f'unclassified staged arguments: {sorted(set(new_words) - new.keys())}')
-    after = resolve(new_words, new, derived, keys, preset_keys)
+    after = resolve(new_words, new, derived, keys, preset_keys, new_hold if args.iomfb_abi else None)
     diff = sorted(key for key in keys if not same_value(before[key], after[key]))
     for key in diff:
         print(f'{key}: {before[key]} -> {after[key]}', file=sys.stderr)
-    refuse(diff, f'{len(diff)} effective configuration differences')
+    mismatches = set(diff) ^ expected.keys()
+    for key in set(diff) & expected.keys():
+        if not same_value(before[key], expected[key][0]) or not same_value(after[key], expected[key][1]):
+            mismatches.add(key)
+    refuse(mismatches, f'effective changes differ from expectations: {", ".join(sorted(mismatches))}')
     refuse(candidate != keep, 'the staged line differs from the canonical list of removals')
 
     removed = set(old_words) - arg_map(keep).keys()

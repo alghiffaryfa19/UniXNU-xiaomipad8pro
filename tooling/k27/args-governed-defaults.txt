@@ -53,7 +53,7 @@ piano-audio-mic-route|A|0|package/PianoAudio/PianoAudio.cpp:135|l\.micRoute = (0
 piano-audio-mic-dual|A|1|package/PianoAudio/PianoAudio.cpp:134|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-dual", (true)\)|mic-array1: the DEC0 (DMIC0) + DEC1 (DMIC2) stereo capture default-on (the governed default lives in AudioLive.c audio_live_shared_init; =0/bare token off rolls back to the mono mix)
 piano-audio-mic-ns|A|0|package/PianoAudio/PianoAudio.cpp:135|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-ns", (false)\)|mic-ns1: the ADSP hardware Fluence Endfire device-pp 0xb000003c in the capture plan (AudioMicNs.h; needs the private mic-ns.bin pin, else machdep.piano_audio_mic_ns=1 refuses ENOENT); default 0 = the direct passthrough byte-identical to the pre-mic-ns boot; a device-pp failure falls back to the passthrough for the boot
 piano-audio-mic-quad|A|0|package/PianoAudio/PianoAudio.cpp:136|piano_audio_boot_enabled\(PE_boot_args\(\), "piano-audio-mic-quad", (false)\)|mic-quad1: the Android-parity 4-mic capture on the LPASS TX macro (TX DEC0..3 <- DMIC0/2/4/6, the RXTX TX0 codec DMA, 4-channel ring/tap/HAL input) from the next Mic start; default 0 = the VA capture path byte-identical to the pre-quad boot (machdep.piano_audio_mic_quad at run time; mic-ns1's two-channel Endfire device-pp is refused for quad starts)
-piano-bt-delay|A|60|package/PianoBluetooth/PianoBluetooth.cpp:132|gArgs\.level >= 2 && bootArg\("piano-wifi", pianoboot::kDefaultWifiLevel\) >= 1 \? (60) : 0
+piano-bt-delay|A|60|package/PianoBluetooth/PianoBluetooth.cpp:141|gArgs\.level >= 2 && bootArg\("piano-wifi", pianoboot::kDefaultWifiLevel\) >= 1 \? (60) : 0
 piano-camera-pattern|A|0|package/PianoCamera/PianoCamera.cpp:240|gArgs\.pattern = bootArg\("piano-camera-pattern", (0)\)
 piano-camera-pix|A|1|package/PianoCamera/PianoCamera.cpp:250|gArgs\.pix = bootArg\("piano-camera-pix", (1)\)
 piano-camera-af|A|1|package/PianoCamera/PianoCamera.cpp:254|gArgs\.af = bootArg\("piano-camera-af", (1)\)
@@ -74,6 +74,7 @@ piano-wifi-deaf-restart|A|1|package/PianoWifi/PianoWifi.cpp:380|gArgs\.deafResta
 piano-wifi-reg-11d|A|2|package/PianoWifi/PianoWifi.cpp:394|gArgs\.reg11d = bootArg\("piano-wifi-reg-11d", (2)\)
 piano-wifi-phy|A|2|package/PianoWifi/PianoWifi.cpp:407|gArgs\.phy = bootArg\("piano-wifi-phy", (2)\)
 piano-wifi-apple80211|A|1|package/PianoWifi/PianoWifi.cpp:453|gArgs\.apple80211 = bootArg\("piano-wifi-apple80211", (1)\)
+piano-wifi-cal|E|0|package/PianoWifi/PianoWifi.cpp:461|gArgs\.cal = bootArg\("piano-wifi-cal", (0)\)|daily boots use mission mode; 1 requests an explicit cold-calibration pass
 piano-wifi-after-adsp|A|1|package/PianoWifi/PianoWifi.cpp:468|gArgs\.afterAdsp = bootArg\("piano-wifi-after-adsp", (1)\)|hold level 4 for ADSP step 18 and a 200 ms grace; 0 restores parallel bring-up
 piano-wifi-l8|E|-|package/PianoWifi/PianoWifi.cpp:305|bootArg\("piano-wifi-l8", kL8Default\)|kL8Default = 0x37 = 55 (WifiDp.h:54, an OR of bit constants): site-pin
 piano-wifi-apple80211-gaps|E|-|package/PianoWifi/PianoWifi80211.h:399|\("piano-wifi-apple80211-gaps", &gaps, sizeof gaps\)\) fState->gaps = gaps & kGapAll
@@ -88,14 +89,15 @@ piano-keyboard-hall-active-low|E|1|package/PianoKeyboard/PianoKeyboard.cpp:188|b
 piano-policy-lid|A|1|package/PianoPolicy/PianoPolicy.cpp:135|gArgs\.lid = bootArg\("piano-policy-lid", (1)\)
 piano-policy-profile|A|2|package/PianoPolicy/PianoPolicy.cpp:136|gArgs\.profile = bootArg\("piano-policy-profile", (2)\)
 piano-policy-lid-arm|E|1|package/PianoPolicy/PianoPolicy.cpp:435|bootArg\("piano-policy-lid-arm",\s?(1)\)
-native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1240|uint32_t builtin = (1);
-native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1379|unsigned nightShift = (1);
-native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1538|unsigned shot = (1);
-native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1441|unsigned lossless = (1);
-piano-gop-swapinfo-hold|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1334|uint32_t swapInfoHold = (1);|ABI 1 panel power edges hold and flush swap info. Explicit 0 is the rollback.
-piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1266|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
-piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1285|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
-piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1296|bootArg\("piano-dpu-flip-ring", (1)\)
+native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1263|uint32_t builtin = (1);
+native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1402|unsigned nightShift = (1);
+native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1569|unsigned shot = (1);
+native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1464|unsigned lossless = (1);
+piano-gop-swapinfo-hold|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1359|uint32_t swapInfoHold = (1);|ABI 1 and 2 panel power edges hold and flush swap info. Explicit 0 is the rollback.
+piano-dark-idle|A|15|package/NativeGopDisplay/NativeGopDisplay.cpp:1368|uint32_t darkIdle = (15);|Pad1 live 2026-12-03: dark scan-out 10 Hz, 2.7 to 2.0 W, 38 ms wake to 120 Hz, zero timeouts. Boot and live overrides remain available.
+piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1354|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
+piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1374|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
+piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1385|bootArg\("piano-dpu-flip-ring", (1)\)
 piano-dpu-clean-skip|A|1|package/PianoDpu/DpuClean.h:12|bootArg\("piano-dpu-clean-skip", (1)\)
 piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:67|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
 piano-power-hv|A|1|package/PianoPower/PianoPower.cpp:187|gArgs\.hv = bootArg\("piano-power-hv", (1)\)
@@ -129,10 +131,10 @@ data-store-write-back|A|1|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t
 data-store-batch-publish|A|1|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = (1), batchMib = 256, splitRequest = 8, queueRequest = 0;
 data-store-split|A|8|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = 1, batchMib = 256, splitRequest = (8), queueRequest = 0;
 piano-extra-ram|A|1|package/include/PianoExtraRamKernel.h:31|uint32_t master = (1), driver = 0, testArg = 1;
-piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:163|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
-piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:168|bootArg\("piano-video-extra-ram-hevc", (1)\)
-piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:173|clampArg\("piano-video-au-4m", (1), 1\)
-piano-gpu-hang-ms|A|10000|package/PianoA830/board/PianoA830.cpp:669|bootArg\("piano-gpu-hang-ms", (10000)\)
+piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:174|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
+piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:179|bootArg\("piano-video-extra-ram-hevc", (1)\)
+piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:184|clampArg\("piano-video-au-4m", (1), 1\)
+piano-gpu-hang-ms|A|10000|package/PianoA830/board/PianoA830.cpp:670|bootArg\("piano-gpu-hang-ms", (10000)\)
 piano-gpu-idle-votes|A|3|package/PianoA830/board/PianoA830.cpp:804|bootArg\("piano-gpu-idle-votes", (3)\)
 piano-gpu-user-vm|A|1|package/PianoA830/board/PianoA830.cpp:2737|bootArg\("piano-gpu-user-vm", (1)\)
 piano-gpu-boost|A|1|package/PianoA830/board/PianoA830.cpp:2895|gBoostArg = bootArg\("piano-gpu-boost", (1)\)
@@ -145,7 +147,7 @@ native-ufs-fast|A|1|package/NativeUfs/NativeUfs.cpp:4385|uint32_t fast = (1), pe
 piano-gpu-idle|E|1|package/PianoA830/board/PianoA830.cpp:796|bootArg\("piano-gpu-idle", (1)\)
 piano-gpu-skin-table|E|1|package/PianoA830/board/PianoA830.cpp:2905|bootArg\("piano-gpu-skin-table", (1)\)
 piano-gpu-gl|A|1|package/PianoA830/board/PianoA830.cpp:3114|publishGl = bootArg\("piano-gpu-gl", (1)\)|the CGL publication's A/B switch (K15/K18, the 70dd32ea re-land); a second reader (Adreno830Start.cpp, the VM path) shares the default
-piano-bt-spmi|E|1|package/PianoBluetooth/PianoBluetooth.cpp:139|gArgs\.level < 2 \? 0 : (1)|the conditional default already yields 1 at the installed context (wifi>=2)
+piano-bt-spmi|E|1|package/PianoBluetooth/PianoBluetooth.cpp:148|wifiReadsBtEn && gArgs\.level < 2 \? 0 : (1)|the conditional default yields 1 at the installed Bluetooth level 5
 piano-bt-wbs|A|0|package/PianoBluetooth/PianoBluetooth.cpp:1204|qbt_bt_wbs = bootArg\("piano-bt-wbs", (0)\) == 1 \? 1 : 0|the wideband mSBC opt-in (HciH4.h H4Wbs; default 0 byte-identical, off the daily line until live-verified; machdep.piano_bt_wbs changes it at run time)
 native-ufs-qd|A|-|package/NativeUfs/NativeUfs.cpp:1767|uint32_t want = 1;\n  if \(PE_parse_boot_argn \("native-ufs-qd", &want, sizeof \(want\)\) && want != 1\) return;|site-pin: the init-1 + explicit-refuse form IS the default (the installed 1)
 piano-extra-ram-any|A|-|package/include/PianoExtraRam.h:165|uint32_t anyOwner = UseVideo;|site-pin: UseVideo = 3 (PianoExtraRam.h:38), the installed 3
@@ -168,7 +170,7 @@ native-ufs-shared-part|V|-|package/NativeUfs/NativeUfs.cpp:4597|(gWantShared = g
 # time is the ADT's /chosen piano-clock-floor (the RTC-invalid floor); the timezone is the OS's /etc/localtime.
 droidvm-utc|V|-|patches/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch:168|[(]droidvm-utc off the command line[)]: the RTC-invalid floor is /chosen/(piano-clock-floor)|site-pin: the RTC-invalid floor is the ADT property (make-piano-adt --clock-floor; the builders stamp it)
 droidvm-tz|V|-|-|-|no repo reader: the seed settime.sh's tz repoint (kern.bootargs reader) never fires; /etc/localtime is the OS image's own setting
-native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1822|uint32_t vblankArg = (1);|the DPU's vsync as the display tick (K11 #6); 0 keeps the software timers (the leash/miss fallbacks unchanged)
+native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1857|uint32_t vblankArg = (1);|the DPU's vsync as the display tick (K11 #6); 0 keeps the software timers (the leash/miss fallbacks unchanged)
 piano-rsc-irq|E|1|package/PianoPower/PianoAdsp.cpp:675|uint32_t gRscIrqArg = (1);|the RSC TCS-done wake between the polls (K11 #7, PianoRscIrq.h; PianoKeyboard/PianoCamera/PianoVideo read the same default); 0 keeps the 1 ms sleeps, and the no-sleep readers (Wifi/Bt/A830) stay polled either way
 # wifi6-he (20261202): HE (802.11ax) joins, strictly opt-in — the switch absent or 0 keeps every join's commands, frames and
 # Apple80211 answers byte-identical to the image before it; machdep.piano_wifi_he flips it at run time (a rejoin).
@@ -183,13 +185,13 @@ piano-gpu|A|2|package/PianoPolicy/PianoPolicy.cpp:151|bootArg\("piano-gpu", pian
 piano-usb|A|2|package/PianoDwc3/PianoDwc3.cpp:164|bootArg\("piano-usb", pianoboot::(kDefaultUsbLevel)|driver level
 piano-usb|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2868|bootArg\("piano-usb", pianoboot::(kDefaultUsbLevel)|driver level
 piano-keyboard|A|2|package/PianoKeyboard/PianoKeyboard.cpp:171|bootArg\("piano-keyboard", pianoboot::(kDefaultKeyboardLevel)|driver level
-piano-backlight|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1364|unsigned backlight = pianoboot::(kDefaultBacklightLevel);|driver level
+piano-backlight|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1397|unsigned backlight = pianoboot::(kDefaultBacklightLevel);|driver level
 piano-backlight|A|2|package/PianoBacklight/PianoBacklight.cpp:115|bootArg\("piano-backlight", pianoboot::(kDefaultBacklightLevel)|driver level
 piano-backlight|A|2|package/PianoSensors/PianoSensors.cpp:143|bootArg\("piano-backlight", pianoboot::(kDefaultBacklightLevel)|driver level
-piano-touch|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1385|unsigned touch = pianoboot::(kDefaultTouchLevel);|driver level
+piano-touch|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1418|unsigned touch = pianoboot::(kDefaultTouchLevel);|driver level
 piano-touch|A|2|package/PianoTouch/PianoTouch.cpp:191|bootArg\("piano-touch", pianoboot::(kDefaultTouchLevel)|driver level
 piano-cpufreq|A|3|package/PianoThermal/PianoThermal.cpp:175|bootArg\("piano-cpufreq", pianoboot::(kDefaultCpuFreqLevel)|driver level
-piano-dpu|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1414|unsigned dpuLevel = pianoboot::(kDefaultDpuLevel), dpuFlip = 4;|driver level
+piano-dpu|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1447|unsigned dpuLevel = pianoboot::(kDefaultDpuLevel), dpuFlip = 4;|driver level
 piano-dpu|A|2|package/PianoDpu/DpuSliceArgs.h:60|argNumber\("piano-dpu", pianoboot::(kDefaultDpuLevel)|driver level
 piano-dpu|A|2|package/PianoDpu/PianoDpu.cpp:79|bootArg\("piano-dpu", pianoboot::(kDefaultDpuLevel)|driver level
 piano-dpu|A|2|package/include/PianoDpDisplay.h:35|arg\("piano-dpu", pianoboot::(kDefaultDpuLevel)|driver level
@@ -197,7 +199,7 @@ piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:139|bootArg\("piano-wif
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:144|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:804|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:190|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
-piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:8202|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
+piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:8232|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoWifi/PianoWifiEthernet.cpp:521|uint32_t level = pianoboot::(kDefaultWifiLevel), takeEn0 = 0;|driver level
 piano-audio|A|10|package/PianoAudio/PianoAudio.cpp:88|bootArg\("piano-audio", pianoboot::(kDefaultAudioLevel)|driver level
 piano-policy|A|2|package/PianoPolicy/PianoPolicy.cpp:133|bootArg\("piano-policy", pianoboot::(kDefaultPolicyLevel)|driver level
@@ -212,7 +214,7 @@ piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2899|bootArg\("piano-power
 piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2997|bootArg\("piano-power", pianoboot::(kDefaultPowerLevel)|driver level
 piano-sensors|A|4|package/PianoPower/PianoAdsp.cpp:1571|uint32_t sensors = pianoboot::(kDefaultSensorsLevel);|driver level
 piano-sensors|A|4|package/PianoSensors/PianoSensors.cpp:110|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
-piano-sensors|A|4|package/PianoVideo/PianoVideo.cpp:1960|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
+piano-sensors|A|4|package/PianoVideo/PianoVideo.cpp:1971|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
 piano-bt|A|5|package/PianoBluetooth/PianoBluetooth.cpp:134|bootArg\("piano-bt", pianoboot::(kDefaultBluetoothLevel)|driver level
 piano-camera|A|5|package/PianoCamera/PianoCamera.cpp:222|bootArg\("piano-camera", pianoboot::(kDefaultCameraLevel)|driver level
 piano-input|A|2|package/PianoInput/PianoInput.cpp:131|bootArg\("piano-input", pianoboot::(kDefaultInputLevel)|driver level
@@ -224,15 +226,15 @@ piano-usbhost|A|4|package/PianoA830/board/PianoA830.cpp:2292|uint32_t usbHost = 
 piano-usbhost|A|4|package/PianoDwc3/PianoDwc3.cpp:1859|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level
 piano-usbhost|A|4|package/PianoPower/PianoPower.cpp:290|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level
 piano-usbhost|A|4|package/PianoUsbHost/PianoUsbHost.cpp:141|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level
-piano-dp|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:985|a\.dp = pianoboot::(kDefaultDpLevel);|driver level
+piano-dp|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:997|a\.dp = pianoboot::(kDefaultDpLevel);|driver level
 piano-dp|A|2|package/PianoDp/PianoDp.cpp:69|bootArg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
 piano-dp|A|2|package/PianoPower/PianoPower.cpp:201|bootArg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
 piano-dp|A|2|package/include/PianoDpDisplay.h:36|arg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
 
 # --- Installed feature values verified on hardware (2026-12-03) ---
 piano-dpu-panel|A|0|package/PianoDpu/DpuSliceArgs.h:88|argNumber\("piano-dpu-panel", (0), 0, UINT32_MAX\)|diagnostic default=1
-piano-dpu-panel|A|0|package/NativeGopDisplay/NativeGopDisplay.cpp:1381|unsigned dpuPanel = (0);
-piano-dpu-flip|A|4|package/NativeGopDisplay/NativeGopDisplay.cpp:1414|dpuFlip = (4);
+piano-dpu-panel|A|0|package/NativeGopDisplay/NativeGopDisplay.cpp:1414|unsigned dpuPanel = (0);
+piano-dpu-flip|A|4|package/NativeGopDisplay/NativeGopDisplay.cpp:1447|dpuFlip = (4);
 piano-dpu-flip|A|4|package/include/PianoDpDisplay.h:35|arg\("piano-dpu-flip", (4)\)
 piano-ir|A|2|package/PianoIR/PianoIR.cpp:85|if \(!PE_parse_boot_argn\("piano-ir", &level, sizeof level\)\) level = (2);|driver level
 piano-sleep-usb|A|0|package/PianoDwc3/PianoDwc3.cpp:184|bootArg\("piano-sleep-usb", (0)\)|diagnostic default=1
@@ -299,7 +301,6 @@ piano-backlight-auto|D|1|-|-|PianoBacklight/PianoSensors and userland brightness
 piano-cpufreq-cap0|D|3532|-|-|explicit CPU cap sets capGiven
 piano-cpufreq-cap1|D|4320|-|-|explicit CPU cap sets capGiven
 piano-rotate|B|-|-|-|Pad1-only userland rotation level and PianoSensors; both read the argument
-piano-dark-idle|B|-|-|-|Pad1 mask 14, Pad2 mask 15; display/driver readers have no per-unit value lookup
 piano-keyboard-auth|B|-|-|-|Pad2-only cover auth; the challenge comes from the cover but the enable is a boot-policy knob
 native-ufs-iacr|B|-|-|-|Pad2-only interrupt aggregation; live qualification is still open
 native-gop-display-frame-info|X|1|-|-|frame-info lane was armed but the live GOP gate reported off
@@ -318,6 +319,5 @@ piano-policy-lid-sleep-ac|X|1|-|-|lid closure on AC needs a live result
 piano-audio-duplex-hold|X|1|-|-|LPASS hold A/B lacks isolated installed proof
 piano-bt-esco-hci|X|1|-|-|installed call audio with a real headset needs qualification
 piano-dpu-smmu|X|3|-|-|level 3 bootloader translation walk/coexistence lacks a live result independent of the proven level 2 path
-piano-wifi-cal|X|1|-|-|cold calibration ran but mission-mode restart interacts with MSI-X fallback
 piano-thermal-sleep-mask|X|1|-|-|threshold IRQ mask/restore lacks a live verdict
 piano-sensors-persist|X|1|-|-|alternate ext4 calibration source lacks per-unit equivalence proof
