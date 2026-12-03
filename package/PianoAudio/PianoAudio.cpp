@@ -40,6 +40,7 @@
 // piano-audio-vol-floor-db=DB (60: the master volume's floor in dB, 36..72 as -DB, -36 the old squared curve, 50% stays -9 dB;
 // machdep.piano_audio_vol_floor_db at run time, the Speaker's current volume re-applied).
 // docs/drivers/audio.md section 6 has them all. Without piano-audio the driver declines in probe() and maps nothing.
+#include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -84,7 +85,7 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 void readArgs()
 {
   gArgs.sleep = bootArg("piano-audio-sleep", 1);   // governed default: absent = 1, the sleep contract; =0 keeps Audio out of it
-  gArgs.level = bootArg("piano-audio", 0);
+  gArgs.level = bootArg("piano-audio", pianoboot::kDefaultAudioLevel);
   gArgs.smmu = bootArg("piano-audio-smmu", 1);
   gArgs.delay = bootArg("piano-audio-delay", 0);
   if (gArgs.delay > 600) gArgs.delay = 600;
@@ -98,7 +99,7 @@ void readArgs()
   gArgs.settle = bootArg("piano-audio-settle", 20);
   if (gArgs.settle > 600) gArgs.settle = 600;
   gArgs.device = bootArg("piano-audio-device", 1);
-  gArgs.power = bootArg("piano-power", 0);   // PianoPower's level: the DSP runs only with 2 or more
+  gArgs.power = bootArg("piano-power", pianoboot::kDefaultPowerLevel);   // PianoPower's level: the DSP runs only with 2 or more
   gArgs.ports = bootArg("piano-audio-ports", 0);
   if (gArgs.ports > 2) gArgs.ports = 0;
   gArgs.portsTry = bootArg("piano-audio-ports-try", 0);

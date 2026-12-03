@@ -36,6 +36,7 @@
 // piano-power-load-first=1 (an image's segments are written before its init_image and mem_setup),
 // piano-adsp-irq=0 (the IPCC receive doorbell stays polled; default 1 attaches SPI 229/INTID 261 and the handler wakes this
 // thread, the 20/2/1/200 ms slices standing down to the 1 s bound while the line is live, AdspIpcc.h).
+#include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -1567,7 +1568,7 @@ extern "C" void piano_adsp_start(void) {
     PE_parse_boot_argn(PIANO_RSC_IRQ_ARG, &gRscIrqArg, sizeof gRscIrqArg);
     pianorsc::ensure("PianoAdsp");   // K11 #7: the first DRV-2 user to start attaches SPI 5; the others follow its state
     PE_parse_boot_argn("piano-glink-intent-grant", &gIntentGrant, sizeof gIntentGrant);
-    uint32_t sensors = 0;
+    uint32_t sensors = pianoboot::kDefaultSensorsLevel;
     PE_parse_boot_argn("piano-sensors", &sensors, sizeof sensors);
     __atomic_store_n(&gTraceEnabled, sensors == 4, __ATOMIC_RELEASE);
     if (gTraceEnabled) registerObserve();

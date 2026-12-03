@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Check the governed boot-argument defaults: every removed token's compiled default equals its installed value.
 
-Args governance (private/host-checks/20261201-args-governance/, owner 2026-12-01): a boot argument that was
+Args governance (private evidence notes, owner 2026-12-01): a boot argument that was
 qualified on the installed c17.x line becomes its reader's compiled default and leaves the ESP line. This is
 the CI gate for that: tooling/k27/args-governed-defaults.txt carries one row per governed token,
 
@@ -31,6 +31,7 @@ The needle sits AT the default: the PE_parse_boot_argn fallback argument, the fi
 not on the tablet. The builders consume the same file's first column: build-k273-esp.py --drop-args-file.
 """
 import argparse
+from functools import lru_cache
 import re
 import sys
 import tempfile
@@ -83,10 +84,13 @@ def as_int(text):
         return None
 
 
+@lru_cache(maxsize=None)
 def resolve_ident(repo, ident):
     """The integer an identifier denotes, one hop: #define, constexpr/=, or an enum entry."""
     pat = re.compile(rf'^\s*(?:#\s*define\s+{ident}\s+(\d+|0[xX][0-9a-fA-F]+)|(?:constexpr[^=]*|static\s+const[^=]*|int(?:32_t|64_t)?\s+)?{ident}\s*=\s*(\d+|0[xX][0-9a-fA-F]+)\s*[,;])', re.M)
-    for path in sorted(repo.rglob('*')):
+    header = repo / 'package/include/PianoDriverDefaults.h'
+    paths = [header] if ident.startswith('kDefault') and ident.endswith('Level') and header.is_file() else sorted(repo.rglob('*'))
+    for path in paths:
         if path.suffix not in ('.h', '.hpp', '.c', '.cpp'):
             continue
         m = pat.search(path.read_text(errors='replace'))
@@ -167,6 +171,14 @@ def self_test():
             except SystemExit:
                 continue
             raise AssertionError(f'row {broken!r} must be refused')
+        header = repo / 'package/include/PianoDriverDefaults.h'
+        header.parent.mkdir(parents=True)
+        header.write_text('namespace pianoboot {\nconstexpr unsigned kDefaultWifiLevel = 8;\n}\n')
+        (repo / 'level.cpp').write_text('auto level = bootArg("piano-wifi", pianoboot::kDefaultWifiLevel);\n')
+        level = rows(r'piano-wifi|A|8|level.cpp:1|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)\)|driver level')[0]
+        assert check_row(repo, *level[:-1]) is None
+        wrong_level = (*level[:3], '2', *level[4:])
+        assert 'compiled default 8' in check_row(repo, *wrong_level[:-1])
     print('check-args-defaults.py: self-test passed')
 
 

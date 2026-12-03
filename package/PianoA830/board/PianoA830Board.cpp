@@ -11,6 +11,7 @@
 //  - the SoC id: piano's boot DT names SoC 639 and the stock DT lists 618 and 639 (the 13T measured 618); the SMEM socinfo value is
 //    read first (the same two SMEM ranges S0 reads) and taken when it is one of the DT's SoCs, so S0's identity check stays a check;
 //  - started from the native kext's thread (PianoA830.cpp), not from Stage7Probe; pagani-gpu-async has no meaning here.
+#include "../../include/PianoDriverDefaults.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -144,8 +145,9 @@ bool rawBootArgument(void *, const char *name, uint32_t *value) { return PE_pars
 unsigned presetLevel()
 {
   if (runLevel) return runLevel;
-  uint32_t level = 0;
-  return PE_parse_boot_argn("piano-gpu", &level, sizeof level) ? level : 0;
+  uint32_t level = pianoboot::kDefaultGpuLevel;
+  PE_parse_boot_argn("piano-gpu", &level, sizeof level);
+  return level;
 }
 bool bootArgument(void *, const char *name, uint32_t *value)
 {

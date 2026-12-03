@@ -38,6 +38,7 @@
 // down then is reported only after it has been up once, as at start; the press that woke the tablet the kernel held until released).
 // Every step logs "PianoInput: ...": stage 1-6 of start, the raw PMIC registers once, the event driver attaching, and an
 // "alive" line with counters 15 s and 60 s after start, then every 5 minutes.
+#include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -127,7 +128,7 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-input", 0);
+  gArgs.level = bootArg("piano-input", pianoboot::kDefaultInputLevel);
   gArgs.mask = bootArg("piano-input-mask", kKeysAll) & kKeysAll;
   gArgs.idle = PollPlan::clampIdle(bootArg("piano-input-idle", kIdlePollMs));
   gArgs.dark = clampDark(bootArg("piano-input-dark", 0));
