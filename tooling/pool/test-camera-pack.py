@@ -2,7 +2,9 @@
 """Exercise the camera pack gate and inspect a real pack on a restored APFS image."""
 import argparse
 from contextlib import nullcontext
+import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -108,8 +110,12 @@ def check_archive(pack, restored, approval, data_uuid):
     receipt = json.loads((pack / 'receipt.json').read_text())
     expected = receipt['camera_approval']
     assert expected and receipt['raw_sha256'] == receipt['round_trip_sha256']
+    for name in (pack_store.SEED, pack_store.HEAD, pack_store.RUNS, pack_store.HEADER):
+        assert pack_store.hash_file(pack / name) == receipt['files'][name]['sha256']
     total = 0
-    with restored.open('xb') as image, (pack / pack_store.STREAM).open('rb') as stream:
+    stream_hash = hashlib.sha256()
+    fd = os.open(restored, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as image, (pack / pack_store.STREAM).open('rb') as stream:
         image.truncate(receipt['logical_bytes'])
         for line in (pack / pack_store.RUNS).read_text().splitlines():
             source, dest, count = map(int, line.split())
@@ -119,10 +125,12 @@ def check_archive(pack, restored, approval, data_uuid):
             while remaining:
                 data = stream.read(min(remaining, pack_store.CHUNK))
                 assert data, 'short packed page stream'
+                stream_hash.update(data)
                 image.write(data)
                 remaining -= len(data)
             total += count
         assert not stream.read(1) and total == receipt['stream_pages']
+        assert stream_hash.hexdigest() == receipt['files'][pack_store.STREAM]['sha256']
 
     with camera_seed.data_volume(restored, data_uuid) as mount:
         prepared = camera_seed.prepare(mount, approval)
