@@ -777,6 +777,9 @@ int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps)
     int rc;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
+    host->ddr_want_kbps = kbps;
+    if (kbps < host->ddr_floor_kbps)
+        kbps = host->ddr_floor_kbps;
     if ((host->held & Sm8750RpmhHeldDdr) && host->ddr_kbps == kbps)
         return Sm8750RpmhOk;
     if ((rc = Sm8750RpmhHostDdrRequest(host->res, kbps, &request)) || (rc = host_send(host, &request)))
@@ -784,6 +787,16 @@ int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps)
     host->ddr_kbps = kbps;
     host->held |= Sm8750RpmhHeldDdr;
     return Sm8750RpmhOk;
+}
+
+int Sm8750RpmhHostDdrFloor(Sm8750RpmhHost *host, uint32_t floor_kbps)
+{
+    if (!host || !host->res)
+        return Sm8750RpmhArgument;
+    host->ddr_floor_kbps = floor_kbps;
+    if (!(host->held & Sm8750RpmhHeldDdr))
+        return Sm8750RpmhOk;                /* no vote yet: the first one carries the floor */
+    return Sm8750RpmhHostDdr(host, host->ddr_want_kbps);
 }
 
 #ifdef ADRENO830_MACOS

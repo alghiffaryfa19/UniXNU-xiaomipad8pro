@@ -77,6 +77,7 @@ piano-wifi-phy|A|2|package/PianoWifi/PianoWifi.cpp:407|gArgs\.phy = bootArg\("pi
 piano-wifi-apple80211|A|1|package/PianoWifi/PianoWifi.cpp:453|gArgs\.apple80211 = bootArg\("piano-wifi-apple80211", (1)\)
 piano-wifi-cal|E|0|package/PianoWifi/PianoWifi.cpp:461|gArgs\.cal = bootArg\("piano-wifi-cal", (0)\)|daily boots use mission mode; 1 requests an explicit cold-calibration pass
 piano-wifi-after-adsp|A|1|package/PianoWifi/PianoWifi.cpp:468|gArgs\.afterAdsp = bootArg\("piano-wifi-after-adsp", (1)\)|hold level 4 for ADSP step 18 and a 200 ms grace; 0 restores parallel bring-up
+piano-wifi-ddr-floor|A|2188800|package/PianoWifi/PianoWifi.cpp:471|gArgs\.ddrFloorKbps = bootArg\("piano-wifi-ddr-floor", (2188800)\)|DDR floor in kB/s held through PianoA830 while the PCIe link is up; 0 disables
 piano-wifi-l8|E|-|package/PianoWifi/PianoWifi.cpp:305|bootArg\("piano-wifi-l8", kL8Default\)|kL8Default = 0x37 = 55 (WifiDp.h:54, an OR of bit constants): site-pin
 piano-wifi-apple80211-gaps|E|-|package/PianoWifi/PianoWifi80211.h:399|\("piano-wifi-apple80211-gaps", &gaps, sizeof gaps\)\) fState->gaps = gaps & kGapAll
 piano-wifi-en0|E|1|package/PianoWifi/PianoWifiEthernet.cpp:522|takeEn0 = level >= 8 \? (1) : 0
@@ -147,7 +148,7 @@ native-ufs-irq|A|1|package/NativeUfs/NativeUfs.cpp:1663|uint32_t want = (1), spi
 native-ufs-fast|A|1|package/NativeUfs/NativeUfs.cpp:4385|uint32_t fast = (1), perf = 0, workers = 0
 piano-gpu-idle|E|1|package/PianoA830/board/PianoA830.cpp:796|bootArg\("piano-gpu-idle", (1)\)
 piano-gpu-skin-table|E|1|package/PianoA830/board/PianoA830.cpp:2905|bootArg\("piano-gpu-skin-table", (1)\)
-piano-gpu-gl|A|1|package/PianoA830/board/PianoA830.cpp:3114|publishGl = bootArg\("piano-gpu-gl", (1)\)|the CGL publication's A/B switch (K15/K18, the 70dd32ea re-land); a second reader (Adreno830Start.cpp, the VM path) shares the default
+piano-gpu-gl|A|1|package/PianoA830/board/PianoA830.cpp:3124|publishGl = bootArg\("piano-gpu-gl", (1)\)|the CGL publication's A/B switch (K15/K18, the 70dd32ea re-land); a second reader (Adreno830Start.cpp, the VM path) shares the default
 piano-bt-spmi|E|1|package/PianoBluetooth/PianoBluetooth.cpp:148|wifiReadsBtEn && gArgs\.level < 2 \? 0 : (1)|the conditional default yields 1 at the installed Bluetooth level 5
 piano-bt-wbs|A|0|package/PianoBluetooth/PianoBluetooth.cpp:1204|qbt_bt_wbs = bootArg\("piano-bt-wbs", (0)\) == 1 \? 1 : 0|the wideband mSBC opt-in (HciH4.h H4Wbs; default 0 byte-identical, off the daily line until live-verified; machdep.piano_bt_wbs changes it at run time)
 native-ufs-qd|A|-|package/NativeUfs/NativeUfs.cpp:1767|uint32_t want = 1;\n  if \(PE_parse_boot_argn \("native-ufs-qd", &want, sizeof \(want\)\) && want != 1\) return;|site-pin: the init-1 + explicit-refuse form IS the default (the installed 1)
@@ -193,8 +194,8 @@ piano-dpu|A|2|package/include/PianoDpDisplay.h:35|arg\("piano-dpu", pianoboot::(
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:139|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:144|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:804|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
-piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:190|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
-piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:8232|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
+piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:193|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
+piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:193|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoWifi/PianoWifiEthernet.cpp:521|uint32_t level = pianoboot::(kDefaultWifiLevel), takeEn0 = 0;|driver level
 piano-audio|A|10|package/PianoAudio/PianoAudio.cpp:88|bootArg\("piano-audio", pianoboot::(kDefaultAudioLevel)|driver level
 piano-policy|A|2|package/PianoPolicy/PianoPolicy.cpp:133|bootArg\("piano-policy", pianoboot::(kDefaultPolicyLevel)|driver level

@@ -1532,6 +1532,46 @@ static void test_host_policy(void)
  * TCS waiting on both, under the DRV-2 lock (the model fails any DRV-2 access without it, and a touch holding it delays the vote);
  * never above what is held (LOW_SVS stays), nothing at vlvl 0, while the rails are not held or when nothing changes; a failed send
  * keeps the held levels; Sm8750RpmhHostRails puts the top back (mx first). */
+/* UniXNU-piano (2026-12-03): another master's DDR floor (a live PCIe link) folded into the host vote: never voted below it, the
+ * GPU side's own request remembered, the floor's change re-sent at once, a floor before the first vote carried by that vote. */
+static void test_host_ddr_floor(void)
+{
+    Sm8750RpmhResources res;
+    load(&Default);
+    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    Rsc *m = rsc_new(3, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhHost host;
+    Sm8750RpmhRequest want;
+    Sm8750RpmhHostInit(&host, &io, &res);
+    CHECK(Sm8750RpmhHostDdrFloor(NULL, 1) == Sm8750RpmhArgument);
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhOk && m->nsent == 0 && !(host.held & Sm8750RpmhHeldDdr));
+    /* the dark scan-out's floor asked by the GPU side: the vote sent is the PCIe floor */
+    CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && m->nsent == 1);
+    CHECK(host.ddr_kbps == 2188800 && host.ddr_want_kbps == 781250);
+    CHECK(!Sm8750RpmhHostDdrRequest(&res, 2188800, &want) && host.request.cmd[1].data == want.cmd[1].data &&
+          host.request.cmd[0].data == want.cmd[0].data);
+    CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && m->nsent == 1);           /* same effective vote: nothing sent */
+    CHECK(Sm8750RpmhHostDdr(&host, 0) == Sm8750RpmhOk && m->nsent == 1 && host.ddr_kbps == 2188800);
+    /* a boost above the floor goes through, and back down stops at the floor */
+    CHECK(Sm8750RpmhHostDdr(&host, 6671875) == Sm8750RpmhOk && m->nsent == 2 && host.ddr_kbps == 6671875);
+    CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && m->nsent == 3 && host.ddr_kbps == 2188800);
+    /* link down: the floor goes, the GPU side's own request is voted at once */
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhOk && m->nsent == 4 && host.ddr_kbps == 781250);
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhOk && m->nsent == 4);
+    /* link up again while the GPU holds less: raised at once; while it holds more: nothing to send */
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhOk && m->nsent == 5 && host.ddr_kbps == 2188800);
+    CHECK(Sm8750RpmhHostDdr(&host, 6671875) == Sm8750RpmhOk && m->nsent == 6);
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhOk && m->nsent == 6 && host.ddr_kbps == 6671875);
+    /* a failed send leaves the held vote as it was; the floor stays recorded and the next call tries again */
+    CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && host.ddr_kbps == 781250);
+    m->complete_ms = -1;
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhTimeout && host.ddr_kbps == 781250 && host.ddr_floor_kbps == 2188800);
+    m->complete_ms = 1;
+    CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && host.ddr_kbps == 2188800);
+    free(m);
+}
+
 static void test_host_idle(void)
 {
     Sm8750RpmhResources res;
@@ -1647,6 +1687,7 @@ int main(void)
     test_host_policy();
 #ifdef ADRENO830_MACOS
     test_host_idle();   /* UniXNU-piano */
+    test_host_ddr_floor();
     test_host_suspend();
 #endif
     puts("PASS: SM8750 RPMh cmd-db lookups, DRV-2 ACTIVE TCS protocol, DRV-2 lock and host vote policy");

@@ -321,6 +321,8 @@ typedef struct Sm8750RpmhHost {
     uint32_t held;                          /* Sm8750RpmhHeld* voted by us */
     uint32_t mx_hlvl, cx_hlvl;              /* while Sm8750RpmhHeldRails */
     uint32_t ddr_kbps;                      /* while Sm8750RpmhHeldDdr (0 = keepalive minimum) */
+    uint32_t ddr_want_kbps;                 /* the GPU side's last request, before the floor */
+    uint32_t ddr_floor_kbps;                /* another bus master's standing need (a live PCIe link): never voted below */
     uint32_t sent;                          /* TCS transactions attempted */
     uint32_t failures;                      /* attempted host writes that did not complete/read back */
     Sm8750RpmhRequest request;              /* last request sent */
@@ -336,6 +338,10 @@ int Sm8750RpmhHostCn0(Sm8750RpmhHost *host);
 /* S2: DDR boot level (pagani-gpu-ddr, kBps of DT level 11 by default); S5: the floor
  * (pagani-gpu-ddr-floor, = boot level by default, so nothing is sent; 0 = keepalive minimum). */
 int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps);
+/* UniXNU-piano (2026-12-03): these three words are DRV2's only DDR votes, so another kext's bandwidth need has to be folded in
+ * here (Linux: the interconnect framework's aggregate; cnss votes memnoc_to_ddr while WLAN is up). The floor is the peak of the
+ * other masters; the vote sent is max(the GPU side's request, the floor). Setting it re-sends at once when a vote is held. */
+int Sm8750RpmhHostDdrFloor(Sm8750RpmhHost *host, uint32_t floor_kbps);
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (A830Idle.h, piano-gpu-idle=2): the idle rails. Each of mx and cx at the first level of its table whose vlvl reaches
  * `vlvl`, but never above the level held (this only lowers: cx first, then mx, waits on both, one TCS, the DRV-2 lock as for every
