@@ -71,8 +71,8 @@ struct A830RecoveryOps {
     /* NativeAdrenoSubmit + NativeAdrenoUserClient: every job not retired fails; each owning connection gets faults++.
      * Returns the jobs failed. */
     uint32_t (*failInflight)(void *context);
-    /* NativeAdrenoPublish: Open accepts submissions and new connections; Recovering refuses both (and counts a
-     * suspend); Lost refuses both for good and faults every connection. cause is the A830FaultCause of the recovery
+    /* NativeAdrenoPublish: Open accepts submissions and new connections; Recovering holds both; Lost refuses both
+     * and faults every connection. cause is the A830FaultCause of the recovery
      * or loss the gate belongs to (the shell charges a hang only for A830FaultBlamesClient causes). */
     void (*gate)(void *context,uint8_t gate,uint8_t cause);
     void (*fenceSignal)(void *context);                               /* A830Fence::signal: wake every waiter */
@@ -215,7 +215,8 @@ private:
     bool clientReviveTried_=false;
     bool qualification_=false,qualificationClosed_=false,qualificationR3b_=false,daily_=false;
     bool strictMode() const {return qualificationR3b_ && !daily_;}
-    bool closesQualification(uint8_t cause) const {return qualification_ && !(daily_ && A830FaultBlamesClient(cause));}
+    bool closesQualification(uint8_t cause) const
+    {return qualification_ && !(daily_ && (A830FaultBlamesClient(cause) || cause==A830FaultClientExit));}
     uint64_t protectionAt_=0;
     uint32_t lowRequest_=0;
     bool safeOff_=false;

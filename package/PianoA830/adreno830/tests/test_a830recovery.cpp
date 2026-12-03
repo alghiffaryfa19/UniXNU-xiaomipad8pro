@@ -298,6 +298,29 @@ static void testSlumberInteraction()
     CHECK(gRecovery.runPending()==kIOReturnSuccess && gPower.phase()==A830PowerActive && gRecovery.snapshot().cause==A830FaultSlumber);
 }
 
+static void testDisplayWakeRecovery()
+{
+    A830PowerConfig screen;
+    screen.screenSlumber=A830SlumberCxKeep;
+    boot(A830RecoveryConfig{},screen);
+    quiet();
+    gPower.setScreenOff(true,gEnv.now);
+    gPower.tick(gEnv.now);
+    gEnv.now+=uint64_t(screen.screenIdleMs)*1000000;
+    gPower.tick(gEnv.now);
+    CHECK(gPower.phase()==A830PowerSlumber && gPower.screenSlept());
+
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    gPower.setScreenOff(false,gEnv.now);
+    gPower.tick(gEnv.now);
+    CHECK(gPower.phase()==A830PowerRecovering && gPower.stats().screenBlocked && gRecovery.pending());
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && !gRecovery.lost());
+    CHECK(gRecovery.snapshot().cause==A830FaultWake && gPower.phase()==A830PowerActive);
+    CHECK(gOps.gates.back()==A830GateOpen && !gPower.screenSlept());
+    CHECK(gPower.acquire()==kIOReturnSuccess);
+    gPower.release();
+}
+
 /* The bring-up profile: A830Recovery runs the same steps in both (what the annibale profile changes lives in the
  * operations it calls: secureResume keeps OOB_GPU set, cxPowerOn writes the AHB timeouts again). After an annibale
  * restart that kept OOB_GPU, the next slumber releases it with its own reference; the design profile has nothing held. */
@@ -409,6 +432,7 @@ int main()
     testClientExitRevive();
     testWatchdog();
     testSlumberInteraction();
+    testDisplayWakeRecovery();
     testProfiles();
     std::printf("PASS: A830 recovery: gate, mask, snapshot, jobs failed, GBIF halt GX/client/arbiter, forceOff, S4-S7 "
                 "without timer re-seed or SMMU while CX stayed up, fence waiters, irq restore; 3rd in 60 s and failed "

@@ -511,7 +511,7 @@ static inline NativeAdrenoClientTerms NativeAdrenoClientTermsFor(bool kernel,boo
  * (NativeAdrenoUserClient::setReserve). */
 enum : size_t {NativeAdrenoPoolRenderShare=4};
 /* GPU hangs a process name may cause before its opens are refused for the rest of the boot (the culprit is the client range whose job
- * the CP stood in when the hang was detected, NativeAdrenoSubmit::halt). A830Recovery gives up the GPU for good at the third recovery
+ * the CP stood in when the hang was detected, NativeAdrenoSubmit::halt). A830Recovery marks the GPU lost at the third recovery
  * within 60 s, and an app that hangs it every launch would take every process's GPU with it. The render server is never refused. */
 enum : unsigned {NativeAdrenoClientHangLimit=2};
 /* The open policy of ARCHITECTURE 4.13.4 and 6.2 for a GPU connection: a global device loss refuses it (a page fault never does);
