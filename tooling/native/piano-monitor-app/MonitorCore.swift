@@ -17,6 +17,7 @@ import AppKit
 import CoreGraphics
 import IOKit
 import Observation
+import os
 
 struct Cluster {
   var id: Int
@@ -590,7 +591,7 @@ enum BootFlag {
 /* ---- the selftest against the captured fixture files ------------------------------------------ */
 
 enum MonitorSelfTest {
-  static func run(fixtures: String) -> Int {
+  @MainActor static func run(fixtures: String) -> Int {
     var fail = 0
     func read(_ name: String) -> String? {
       guard let d = FileManager.default.contents(atPath: fixtures + "/" + name) else { return nil }
@@ -675,7 +676,97 @@ enum MonitorSelfTest {
     expect(BootFlag.errorText(3).contains("piano-bootflag-write=1") && BootFlag.errorText(1).contains("Windows"),
            "bootflag: the refused hints name piano-bootflag-write and the Windows reserved note")
 
+    if let cpu = read("cpufreq-sample1.txt"), let gpu = read("gpu-sample1.txt"), let battery = read("ireg-s1.txt") {
+      let c = MonitorParse.cpufreqState(cpu)
+      testSampling(Sample(clusters: c.clusters, skinMC: c.skinMC,
+                          gpu: MonitorParse.gpuState(gpu), battery: MonitorParse.ioregBattery(battery)),
+                   expect: expect)
+    }
+
     print(fail == 0 ? "selftest pass: 0 failures" : "SELFTEST FAIL: \(fail) failures")
     return fail
+  }
+
+  @MainActor private static func testSampling(_ initialSample: Sample, expect: (Bool, String) -> Void) {
+    let suite = "com.unixnu.piano-monitor.selftest.\(UUID())"
+    guard let defaults = UserDefaults(suiteName: suite) else {
+      expect(false, "sampling: create test defaults")
+      return
+    }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let workspace = NotificationCenter()
+    let lock = NotificationCenter()
+    var reading = initialSample
+    var reads = 0
+    let model = MonitorModel(defaults: defaults, readSample: {
+      reads += 1
+      return reading
+    }, session: MonitorSession(), workspace: workspace, lockNotifications: lock)
+    let fullLabel = "CPU 3.1 GHz · GPU 222 MHz · 43°C · 11.4 W"
+    expect(reads == 1 && model.labelText == fullLabel, "sampling: app starts with a label before opening any popover")
+    expect(model.samplingInterval == 5, "sampling: default closed cadence is 5 s")
+
+    let labelChanged = OSAllocatedUnfairLock(initialState: false)
+    withObservationTracking {
+      _ = model.labelText
+    } onChange: {
+      labelChanged.withLock { $0 = true }
+    }
+    reading.clusters[1].nowMhz = 3080
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 6.3))
+    expect(reads >= 2 && model.sample.clusters[1].nowMhz == 3080,
+           "sampling: closed timer reads a new sample with no popover")
+    expect(!labelChanged.withLock { $0 } && model.labelText == fullLabel,
+           "sampling: equal formatted label does not notify observers")
+
+    let beforeOpen = reads
+    model.setPopoverOpen(true)
+    expect(reads == beforeOpen + 1 && model.samplingInterval == 1, "sampling: opening samples immediately and sets 1 s")
+    reading.gpu = GpuState()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.6))
+    let partialLabel = "CPU 3.1 GHz · 43°C · 11.4 W"
+    expect(reads > beforeOpen + 1 && !model.sample.gpu.have, "sampling: open timer updates popover data")
+    expect(labelChanged.withLock { $0 } && model.labelText == partialLabel,
+           "sampling: missing GPU drops only the GPU segment and notifies observers")
+
+    let beforeClose = reads
+    model.setPopoverOpen(false)
+    expect(reads == beforeClose && model.samplingInterval == 5, "sampling: closing returns to 5 s without an extra sample")
+    model.setPopoverOpen(true)
+    let beforeSleep = reads
+    workspace.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+    expect(model.samplingInterval == nil, "sampling: display sleep cancels the open timer")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.4))
+    expect(reads == beforeSleep, "sampling: sleeping display reads no samples")
+    model.setPopoverOpen(false)
+    expect(model.samplingInterval == nil, "sampling: closing while asleep keeps polling paused")
+    workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+    expect(reads == beforeSleep + 1 && model.samplingInterval == 5,
+           "sampling: wake samples immediately at the closed cadence")
+    workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+    expect(reads == beforeSleep + 1, "sampling: duplicate wake leaves the existing timer alone")
+
+    lock.post(name: MonitorModel.screenLocked, object: nil)
+    expect(model.samplingInterval == nil, "sampling: locking an awake display cancels polling")
+    workspace.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+    lock.post(name: MonitorModel.screenUnlocked, object: nil)
+    expect(reads == beforeSleep + 1 && model.samplingInterval == nil,
+           "sampling: unlock while session is inactive keeps polling paused")
+    reading = Sample()
+    workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+    expect(reads == beforeSleep + 2 && model.labelText == MenuLabel.fallback && model.samplingInterval == 5,
+           "sampling: active session resumes immediately and empty sample uses fallback")
+
+    defaults.set(2.5, forKey: "closedPollIntervalSeconds")
+    let beforeLockedLaunch = reads
+    let lockedLaunch = MonitorModel(defaults: defaults, readSample: {
+      reads += 1
+      return initialSample
+    }, session: MonitorSession(locked: true), workspace: NotificationCenter(), lockNotifications: lock)
+    expect(reads == beforeLockedLaunch && lockedLaunch.samplingInterval == nil,
+           "sampling: launch while locked neither samples nor schedules a timer")
+    lock.post(name: MonitorModel.screenUnlocked, object: nil)
+    expect(reads == beforeLockedLaunch + 1 && lockedLaunch.samplingInterval == 2.5 && lockedLaunch.labelText == fullLabel,
+           "sampling: unlock samples immediately and honors the configured closed cadence")
   }
 }

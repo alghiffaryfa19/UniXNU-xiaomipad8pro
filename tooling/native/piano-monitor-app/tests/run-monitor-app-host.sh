@@ -1,8 +1,7 @@
 #!/bin/bash
-# run-monitor-app-host.sh - PianoMonitor.app host tests: build, the parser selftest against the
-# captured fixture files (shared with piano-top: ../../piano-top/tests/fixtures), the bundle seal
-# and the plist. No tablet, no kernel: the app binary runs its --selftest and exits.
-# SPDX-License-Identifier: GPL-2.0-or-later
+# run-monitor-app-host.sh - build PianoMonitor.app, exercise the parsers and model using the
+# piano-top fixtures, and verify the bundle seal and plist. The app runs --selftest with no UI.
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -11,7 +10,7 @@ fixtures=../piano-top/tests/fixtures
 
 bash build-app.sh "$out"
 
-echo "--- the parser selftest (the captured strings) ---"
+echo "--- parser fixtures and monitor model selftests ---"
 "$out/PianoMonitor.app/Contents/MacOS/PianoMonitor" --selftest --fixtures "$fixtures"
 
 echo "--- the bundle ---"
@@ -19,4 +18,4 @@ plutil -lint "$out/PianoMonitor.app/Contents/Info.plist" > /dev/null && echo "In
 /usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$out/PianoMonitor.app/Contents/Info.plist" | grep -q true \
   && echo "LSUIElement: true (menu bar only, no Dock icon)"
 codesign --verify --strict "$out/PianoMonitor.app" && echo "codesign: verifies"
-codesign -dvv "$out/PianoMonitor.app" 2>&1 | grep -E "Identifier|CDHash" | sed 's/^/  /'
+codesign -dvvv "$out/PianoMonitor.app" 2>&1 | grep -E '^(Identifier|CDHash)=' | sed 's/^/  /'
