@@ -42,7 +42,7 @@
 #include <unistd.h>
 #include "OskPolicy.h"
 
-enum { kKextWaitMs = 300000 };
+enum { kKextWaitMs = 300000, kLoginGuardIntervalS = 2, kLoginGuardMaxTicks = 15 };
 static const char *const kActivatePath = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings";
 static const char *const kUACPath =
     "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Frameworks/UniversalAccessCore.framework/UniversalAccessCore";
@@ -62,10 +62,14 @@ static io_service_t gKeyboard;
 static io_object_t gInterest;
 static IONotificationPortRef gPort;
 static CFRunLoopTimerRef gInertTimer;
+static CFRunLoopTimerRef gLoginGuardTimer;
+static unsigned gLoginGuardTicks;
+static id gUADistObserver;
 static int gPrevPhysical = -1;      // the combined presence last acted on, -1 before the first observation
 static int gExternal = -1;          // external HID keyboards counted, -1 until the first enumeration
 static int gLoginwindow = -1;       // 1 at the login window / lock screen, 0 in the Aqua session, -1 unresolved
 static int gPinned;                 // an explicit button tap turned the OSK on: keep it open this session
+static int gUserHid;                // an explicit button tap turned the OSK off: do not fight the user in loginwindow guard
 static unsigned gToggles;
 static NSWindow *gButton;
 static uint64_t gStartMs;
@@ -151,10 +155,12 @@ static int uaSetVirtualKeyboardEnabled(int on)
 }
 
 // The login-window feature store through UANVRAM (REA 2b: what System Settings' Login Window Accessibility Options
-// writes, mirrored to NVRAM). The class and its selectors are private and may be absent: each step checks and reports.
+// writes, mirrored to NVRAM). On macOS 27.3 enabledLoginWindowFeatures is an NSSet * (not NSArray *) and UANVRAM
+// exposes +shared; handle both NSSet and NSArray cleanly and never throw on unexpected types.
 @interface UANVRAMShim : NSObject
-- (NSArray *)enabledLoginWindowFeatures;
-- (void)setEnabledLoginWindowFeatures:(NSArray *)features;
++ (id)shared;
+- (id)enabledLoginWindowFeatures;
+- (void)setEnabledLoginWindowFeatures:(id)features;
 @end
 
 // status: 0 set (or already so), 1 the class/symbol was absent, 2 the call failed. Feature list logged either way.
@@ -171,19 +177,30 @@ static int loginwindowFeaturesSet(int on, NSArray **featuresOut)
     os_log_error(gLog, "UANVRAM absent in UniversalAccessCore or lacks the login-window feature selectors");
     return 1;
   }
-  id store = [[cls alloc] init];
+  id store = [cls respondsToSelector:@selector(shared)] ? [cls performSelector:@selector(shared)] : [[cls alloc] init];
   if (!store) {
     os_log_error(gLog, "UANVRAM did not instantiate");
     return 1;
   }
   UANVRAMShim *nvram = store;
-  NSMutableArray *want = [NSMutableArray arrayWithArray:nvram.enabledLoginWindowFeatures ?: @[]];
+  id cur = nil;
+  @try {
+    cur = [nvram enabledLoginWindowFeatures];
+  } @catch (NSException *e) {
+    os_log_error(gLog, "enabledLoginWindowFeatures failed: %{public}@", e);
+    return 2;
+  }
+  const BOOL expectArray = [cur isKindOfClass:[NSArray class]];
+  NSMutableArray *want = [NSMutableArray array];
+  if ([cur isKindOfClass:[NSSet class]]) [want addObjectsFromArray:[(NSSet *)cur allObjects]];
+  else if (expectArray) [want addObjectsFromArray:(NSArray *)cur];
   if (on >= 0) {
     const BOOL has = [want containsObject:kLoginwindowFeature];
     if (on && !has) [want addObject:kLoginwindowFeature];
     if (!on && has) [want removeObject:kLoginwindowFeature];
+    id payload = expectArray ? (id)want : (id)[NSSet setWithArray:want];
     @try {
-      [nvram setEnabledLoginWindowFeatures:want];
+      [nvram setEnabledLoginWindowFeatures:payload];
     } @catch (NSException *e) {
       os_log_error(gLog, "setEnabledLoginWindowFeatures failed: %{public}@", e);
       return 2;
@@ -276,16 +293,17 @@ static void buttonTapped(void);
 }
 @end
 
+static void applyOsk(int on);
+
 // A tap toggles the OSK; turning it ON pins it open for the session (an attach edge then leaves the panel alone),
-// turning it OFF unpins. The manual choice wins over the auto policy this session.
+// turning it OFF unpins and marks gUserHid so the login-window guard respects the owner's manual hide.
 static void buttonTapped(void)
 {
   const int next = uaPref() == 1 ? 0 : 1;
   if (gLoginwindow < 0) resolveSession();
-  setUAPref(next);
-  activateSettings();
-  if (gLoginwindow && uaSetVirtualKeyboardEnabled(next) != 0) os_log_error(gLog, "button toggle degraded to the pref path");
   gPinned = next;
+  gUserHid = !next;
+  applyOsk(next);
   os_log(gLog, "button tap: virtualKeyboardOnOff=%{public}s %{public}s", next ? "1" : "0", gPinned ? "(pinned this session)" : "(unpinned)");
 }
 
@@ -354,6 +372,53 @@ static void applyOsk(int on)
   }
 }
 
+// LoginWindow guard: macOS 27.3's universalaccessd resets com.apple.universalaccess (virtualKeyboardOnOff=0) ~8 s after
+// LoginWindow launches (including after a WindowServer restart), killing Assistive Control right after our initial
+// applyOsk(1). Re-assert when no physical keyboard is attached and the user has not manually hidden the OSK.
+static void loginwindowGuardCheck(const char *why)
+{
+  if (gLoginwindow != 1 || gPrevPhysical != 0 || gUserHid || !autoToggleEnabled()) return;
+  CFPreferencesAppSynchronize((__bridge CFStringRef)kUADomain);
+  if (uaPref() != 1) {
+    os_log(gLog, "loginwindow guard (%{public}s): virtualKeyboardOnOff cleared -> re-asserting OSK", why);
+    applyOsk(1);
+  }
+  updateButton();
+}
+
+static void startLoginwindowGuard(void)
+{
+  if (gLoginwindow < 0) resolveSession();
+  if (gLoginwindow != 1) return;
+  if (!gUADistObserver) {
+    gUADistObserver = [[NSDistributedNotificationCenter defaultCenter]
+        addObserverForName:@"UniversalAccessDomainAssistiveControlSettingsDidChangeNotification"
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *n) {
+                  (void)n;
+                  loginwindowGuardCheck("ua-settings-changed");
+                }];
+  }
+  if (!gLoginGuardTimer) {
+    gLoginGuardTicks = 0;
+    gLoginGuardTimer = CFRunLoopTimerCreateWithHandler(
+        kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + kLoginGuardIntervalS, kLoginGuardIntervalS, 0, 0,
+        ^(CFRunLoopTimerRef timer) {
+          (void)timer;
+          @autoreleasepool {
+            loginwindowGuardCheck("settle-tick");
+            if (++gLoginGuardTicks >= kLoginGuardMaxTicks && gLoginGuardTimer) {
+              CFRunLoopTimerInvalidate(gLoginGuardTimer);
+              CFRelease(gLoginGuardTimer);
+              gLoginGuardTimer = NULL;
+            }
+          }
+        });
+    if (gLoginGuardTimer) CFRunLoopAddTimer(CFRunLoopGetMain(), gLoginGuardTimer, kCFRunLoopDefaultMode);
+  }
+}
+
 static void evaluate(void)
 {
   if (gLoginwindow < 0) resolveSession();
@@ -364,6 +429,7 @@ static void evaluate(void)
   const enum osk_action action = osk_decide_ex(physical, gPrevPhysical, enabled, gPinned);
   if (physical != gPrevPhysical) {
     if (action != OSK_NONE) {
+      if (action == OSK_SHOW) gUserHid = 0;
       applyOsk(action == OSK_SHOW);
       ++gToggles;
       os_log(gLog, "%{public}s: keyboard %{public}s -> virtualKeyboardOnOff=%d (physical %d->%d, pogo %{public}s, external %d, "
@@ -373,6 +439,8 @@ static void evaluate(void)
              gLoginwindow ? "loginwindow" : "aqua", gToggles);
     }
     gPrevPhysical = physical;
+  } else if (gLoginwindow == 1 && physical == 0 && !gUserHid && enabled) {
+    loginwindowGuardCheck("evaluate");
   }
   updateButton();
 }
@@ -563,6 +631,7 @@ static int runAgent(void)
       matched(NULL, pianoIt);        // arms the matching notification and takes an already published PianoKeyboard
       hidNotification(NULL, hidFirstIt);   // arms and counts the keyboards already attached
       hidNotification(NULL, hidTermIt);    // arms the terminated notification
+      startLoginwindowGuard();             // catch universalaccessd clearing virtualKeyboardOnOff ~8 s after loginwindow start
       if (NSApp) [NSApp run];   // GUI mode: the AppKit event loop is what delivers the pill's mouseDown
       else CFRunLoopRun();      // the button is off: the Foundation-only loop carries the IOKit notifications
     } else {
@@ -572,6 +641,15 @@ static int runAgent(void)
     unwatchSignal(term, SIGTERM, &previousTerm);
   } else {
     os_log_error(gLog, "could not register for PianoKeyboard / IOHIDDevice keyboard notifications");
+  }
+  if (gUADistObserver) {
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:gUADistObserver];
+    gUADistObserver = nil;
+  }
+  if (gLoginGuardTimer) {
+    CFRunLoopTimerInvalidate(gLoginGuardTimer);
+    CFRelease(gLoginGuardTimer);
+    gLoginGuardTimer = NULL;
   }
   if (gInertTimer) {
     CFRunLoopTimerInvalidate(gInertTimer);

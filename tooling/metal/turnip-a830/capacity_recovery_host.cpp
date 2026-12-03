@@ -21,9 +21,11 @@ using VkMemoryPropertyFlags = unsigned;
 constexpr int VK_SUCCESS=0, VK_ERROR_OUT_OF_DEVICE_MEMORY=-2, VK_ERROR_DEVICE_LOST=-4,
               VK_ERROR_INVALID_EXTERNAL_HANDLE=-1000072003,VK_ERROR_OUT_OF_HOST_MEMORY=-1;
 constexpr int KERN_SUCCESS=0, kIOReturnNoMemory=4, kIOReturnNoResources=5;
+enum {kIOReturnBadArgument=1, kIOReturnNotReady=6, kIOReturnIOError=7, kIOReturnNotResponding=9, kIOReturnNoDevice=10};
 enum tu_bo_alloc_flags {TU_BO_ALLOC_NO_FLAGS=0, TU_BO_ALLOC_ALLOW_DUMP=1<<0,
                        TU_BO_ALLOC_GPU_READ_ONLY=1<<1, TU_BO_ALLOC_REPLAYABLE=1<<2,
-                       TU_BO_ALLOC_INTERNAL_RESOURCE=1<<3, TU_BO_ALLOC_IMPLICIT_SYNC=1<<6,
+                       TU_BO_ALLOC_INTERNAL_RESOURCE=1<<3, TU_BO_ALLOC_DMABUF=1<<4, TU_BO_ALLOC_SHAREABLE=1<<5,
+                       TU_BO_ALLOC_IMPLICIT_SYNC=1<<6,
                        TU_BO_ALLOC_GPU_PRIVATE=1<<7};
 enum {NativeAdrenoMethodBoAlloc=1, NativeAdrenoMethodBoImport=2, NativeAdrenoMethodBoMap=3,
       NativeAdrenoMethodBoFree=4, NativeAdrenoParamsHostImport=1,
@@ -64,7 +66,7 @@ struct darwin_retire_state {
    struct {uint64_t retries=0,retry_wins=0;} cache_stats;
    struct {uint64_t allocs=0,reserve_hits=0,cache_mapped=0,cache_unmapped=0,fresh=0;} cs_stats;
 };
-static struct {struct {unsigned flags=NativeAdrenoParamsHostImport;} params;} dw;
+static struct {bool virtgpu=false;struct {unsigned flags=NativeAdrenoParamsHostImport;} params;} dw;
 template<class T> static T p_atomic_read(T *p){return *p;}
 template<class T,class U> static void p_atomic_set(T *p,U v){*p=v;}
 template<class T> static T p_atomic_inc_return(T *p){return ++*p;}
@@ -235,10 +237,28 @@ int main(){
    std::puts("PASS actual allocation/import/map terminal failures leave no partial object or VA reservation");
    reset();failures[NativeAdrenoMethodBoImport]=1;injectedError=kIOReturnNoResources;
    assert(make(true,&bo)==VK_SUCCESS && waitUs==4000);tu_bo_finish(&device,bo);
-   reset();failures[NativeAdrenoMethodBoImport]=1;injectedError=7;
+   reset();failures[NativeAdrenoMethodBoImport]=1;injectedError=kIOReturnBadArgument;
    assert(make(true,&bo)==VK_ERROR_INVALID_EXTERNAL_HANDLE && notifyCount==0 && waitUs==0);
    assert(native.empty()&&vaUsed==0);
    std::puts("PASS NoResources participates in recovery; invalid import does not retry");
+#ifdef TEST_NATIVE_TRANSPORT_FAILURES
+   for(bool imported:{false,true}) {
+      const unsigned first=imported?NativeAdrenoMethodBoImport:NativeAdrenoMethodBoAlloc;
+      for(unsigned method:{first,unsigned(NativeAdrenoMethodBoMap)}) {
+         reset();failures[method]=1;injectedError=kIOReturnNotResponding;
+         assert(make(imported,&bo)==VK_ERROR_DEVICE_LOST && waitUs==0 && notifyCount==0);
+         assert(native.empty() && vaUsed==0);
+      }
+   }
+   std::puts("PASS transport loss propagates after allocation/import/map rollback without capacity retry");
+   reset();failures[NativeAdrenoMethodBoMap]=1;injectedError=kIOReturnNotReady;
+   assert(make(false,&bo)==VK_SUCCESS && bo!=nullptr && waitUs>0);
+   tu_bo_finish(&device,bo);bo=nullptr;
+   assert(native.empty() && vaUsed==0);
+   reset();failures[NativeAdrenoMethodBoMap]=10;injectedError=kIOReturnNotReady;
+   assert(make(false,&bo)==VK_ERROR_OUT_OF_DEVICE_MEMORY && native.empty() && vaUsed==0);
+   std::puts("PASS transient NotReady on BoMap retries and recovers; persistent NotReady rolls back without losing the device");
+#endif
    reset();physical.heap={4096,4096};vaUsed=4096;tu_device_memory lazy;
    assert(tu_allocate_lazy_memory(&device,&lazy)==VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(lazy.bo==nullptr && nativeCalls[NativeAdrenoMethodBoFree]==0 && native.empty() && vaUsed==0);
