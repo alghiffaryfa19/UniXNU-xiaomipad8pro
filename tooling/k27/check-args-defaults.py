@@ -179,6 +179,7 @@ def self_test():
         assert check_row(repo, *level[:-1]) is None
         wrong_level = (*level[:3], '2', *level[4:])
         assert 'compiled default 8' in check_row(repo, *wrong_level[:-1])
+        assert rows('native_legacy|C|1|-|-\npiano-exp|X|1|-|-')[1][2] == 'X'
     print('check-args-defaults.py: self-test passed')
 
 

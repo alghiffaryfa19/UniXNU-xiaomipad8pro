@@ -8,8 +8,7 @@ Fix-image gate): tooling/k273/daily-cat-a-args.py and its build-esp.py wiring (t
 2. merge(): adds only flags whose name the line does not carry (the A/B rollback tokens piano-usbhost=0
    piano-dp=0 native-gop-display-frame-info=0 stand as given, unduplicated), keeps the input list
    untouched, and is idempotent.
-3. the daily macos line (build-esp.py args_of, the daily profile): every promoted flag exactly once with
-   the promoted value; --no-cat-a leaves none; the overrides stand.
+3. the daily macos line omits the governed levels, keeps the remaining flags and honors explicit overrides.
 4. ZERO regressions to the DEFAULTS-0545 baseline: --no-cat-a's line today equals the pre-promotion set -
    every token of the promoted line's base is on both lines with the same value (PD buck charging, the
    debug USB console/hid, the input drivers, the boot guard, the store), and the governed defaults

@@ -7,7 +7,6 @@ both revisions. --write stages the new merged line, menu and ADT in OUT.
 Run again without --write to verify the staged inputs independently.
 """
 import argparse
-import importlib.util
 import io
 from pathlib import Path
 import re
@@ -24,16 +23,8 @@ import boot_args
 import common
 
 
-def load_script(relative):
-    path = REPO / relative
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-checker = load_script('tooling/k27/check-args-defaults.py')
-gpt = load_script('tooling/persist/build-gpt.py')
+checker = common.by_path('check_args_defaults', REPO / 'tooling/k27/check-args-defaults.py')
+gpt = common.by_path('build_gpt', REPO / 'tooling/persist/build-gpt.py')
 DROP_CLASSES = {'A', 'E', 'P', 'V'}
 SYMBOLIC = {
     'piano-wifi-l8': '55',
