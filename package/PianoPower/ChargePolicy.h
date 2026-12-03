@@ -154,7 +154,6 @@ typedef struct {
                             * powers the system), the pause survives replug and sleep; release resumes through the policy */
     uint8_t awake;         /* piano-power-awake: the charging hold is attach-based like v1.6.5's wake source: any charger
                             * except an SDP/CDP computer port holds the system awake, charging or pause irrelevant */
-    uint8_t source_max;    /* native buck policy uses source AICL and independent battery current ceilings */
 } PianoChargeConfig;
 
 static inline int piano_charge_fast_buck(const PianoChargeConfig *c) {return c->strict_contract && c->cp_mca && !c->limit;}
