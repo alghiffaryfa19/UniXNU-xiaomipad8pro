@@ -2073,6 +2073,14 @@ static void testPace()
     CHECK(readOn(p, cue(true, false, false, true, 49)) == ReadOn::none && readOn(p, cue(true, false, false, true, 50)) == ReadOn::edge);
     CHECK(readOn(p, cue(false, false, false, true, 100000)) == ReadOn::none);    // at rest: an idling controller is not read
     CHECK(readOn(p, cue(true, false, true, false, 199)) == ReadOn::none && readOn(p, cue(true, false, true, false, 200)) == ReadOn::edge);
+    auto dark = cue(true, false, true, false, 999);
+    dark.mutedMs = 1000;
+    CHECK(readOn(p, dark) == ReadOn::none);
+    ++dark.sinceMs;
+    CHECK(readOn(p, dark) == ReadOn::edge);
+    dark.muted = false;
+    dark.sinceMs = 0;
+    CHECK(readOn(p, dark) == ReadOn::edge);
     CHECK(readOn(p, cue(false, false, true, false, 100000)) == ReadOn::none);    // the display off: nor then
     CHECK(readOn(every, cue(true, false, false, false, 0)) == ReadOn::edge && readOn(every, cue(false, false, false, false, 9999)) == ReadOn::none);
     // Without a latch every read is blind, every kNoEdgeOldMs (the level-1 loop).

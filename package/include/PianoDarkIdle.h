@@ -13,7 +13,8 @@
 //   bit 2 (4)  CPU: PianoThermal's external-power CPU / GPU floors released, the governor tick 250 ms while cool, the firmware level
 //              check every 10 s;
 //   bit 3 (8)  pollers and links: the ADSP thread 200 ms with no reply pending, the charger policy thread 1 s, the power-key poll
-//              100 ms, Wi-Fi ASPM L1 and a 20 ms poll back-off, the Bluetooth worker's 10 ms back-off.
+//              100 ms, Wi-Fi ASPM L1 and longer idle maintenance waits, Bluetooth waits on host/UART activity with no links.
+//              The ADC, GPU logger, backlight, touch and keyboard also reduce their idle checks.
 // Default 0: nothing changes (no driver enters a dark branch, the pre-lit point waits for nothing).
 //
 // The order (docs/power.md "Dark idle"): dark = NativeGopDisplay's display-power message going off (after the backlight is dark);
@@ -55,6 +56,12 @@ enum Slot : uint32_t {
   kSlotPowerKey,   // PianoInput (bit 3)
   kSlotWifi,       // PianoWifi (bit 3)
   kSlotBt,         // PianoBluetooth (bit 3)
+  kSlotWifi80211,
+  kSlotAdc,
+  kSlotGpuLogger,
+  kSlotBacklight,
+  kSlotTouch,
+  kSlotKeyboard,
   kSlots
 };
 constexpr uint32_t slotBit(uint32_t s)
@@ -63,7 +70,8 @@ constexpr uint32_t slotBit(uint32_t s)
 }
 inline const char *slotName(uint32_t s)
 {
-  static const char *const names[kSlots] = {"dpu", "gpu", "cpu", "adsp", "charger", "power-key", "wifi", "bt"};
+  static const char *const names[kSlots] = {"dpu", "gpu", "cpu", "adsp", "charger", "power-key", "wifi", "bt",
+                                           "wifi-80211", "adc", "gpu-logger", "backlight", "touch", "keyboard"};
   return s < kSlots ? names[s] : "?";
 }
 inline const char *bitName(uint32_t bit)
@@ -92,9 +100,18 @@ constexpr uint32_t kPowerKeyMs = 100;            // the power key's idle poll wh
 constexpr uint32_t kWifiBackoffMs = 20;          // Wi-Fi's associated poll back-off cap while dark (lit: piano-wifi-poll-backoff)
 constexpr uint32_t kBtBackoffMs = 10;            // the Bluetooth worker's back-off cap while dark (lit: piano-bt-poll-backoff)
 constexpr uint32_t kLitWaitMs = 100;             // the owner's bound on the pre-lit wait (the backlight goes on after it anyway)
+constexpr uint32_t kWifiJoinIdleMs = 100;
+constexpr uint32_t kWifiPrinterMs = 250;
+constexpr uint32_t kWifiRestartMs = 250;
+constexpr uint32_t kWifiAssociationMs = 1000;
+constexpr uint32_t kAdcRoundMs = 10000;
+constexpr uint32_t kAdcEocMs = 5;
+constexpr uint32_t kBacklightPollMs = 4000;
+constexpr uint32_t kTouchMutedMs = 1000;
+constexpr uint32_t kKeyboardDetachedMs = 500;
 
 constexpr uint32_t kMagic = 0x50444b31u;   // "PDK1"
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 constexpr unsigned kDidBytes = 96;
 
 struct SlotWords {

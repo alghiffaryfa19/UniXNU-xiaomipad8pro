@@ -25,8 +25,11 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include <PianoPowerContract.h>
+#include "../common/PianoIrq.h"
 #include "BoardTemps.h"
 #include "PianoThermalAdc.h"
+#include "ThermalLog.h"
 #include "Perf.h"
 #include "PmicAdc.h"
 #include "Tsens.h"
@@ -73,12 +76,6 @@ int catf(char *line, size_t size, int at, const char *fmt, ...)
   if (wanted < 0) return at;
   return size_t(at) + size_t(wanted) >= size ? int(size - 1) : at + wanted;
 }
-
-// milli-C as "31.2" (rounded to the tenth)
-struct Tenths {
-  char s[16];
-  explicit Tenths(int32_t milli) { deciText(milli >= 0 ? (milli + 50) / 100 : -((-milli + 50) / 100), s, sizeof s); }
-};
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
@@ -133,8 +130,16 @@ void ioDelay(void *, uint32_t us)
   if (us >= 1000) IOSleep(us / 1000);
   else IODelay(us);
 }
+pianopower::DarkPoller gAdcDark;
+pianoirq::Waiter gAdcWake;
+void ioEocDelay(void *context, uint32_t normalUs)
+{
+  const uint32_t seen = gAdcWake.now();
+  if (gAdcDark.active()) gAdcWake.wait(seen, pianodark::kAdcEocMs);
+  else ioDelay(context, normalUs);
+}
 uint64_t ioNow(void *) { return sampleUs(); }
-const Io kIo = {nullptr, ioRd, ioWr, ioDelay, ioNow};
+const Io kIo = {nullptr, ioRd, ioWr, ioDelay, ioNow, ioEocDelay};
 
 // ------------------------------------------------------------------------------------------------------------- state
 struct Hook {
@@ -159,6 +164,8 @@ void publishSnapshot(const Snapshot &s)
   st(gSnap.state, s.state);
   st(gSnap.rounds, s.rounds);
   st(gSnap.periodMs, s.periodMs);
+  st(gSnap.carriedPeriodMs, s.carriedPeriodMs);
+  st(gSnap.darkPeriodMs, s.darkPeriodMs);
   st(gSnap.validMask, s.validMask);
   st(gSnap.disabledMask, s.disabledMask);
   st(gSnap.pinHeldMask, s.pinHeldMask);
@@ -177,6 +184,8 @@ bool readSnapshot(Snapshot &s)
     s.state = ld(gSnap.state);
     s.rounds = ld(gSnap.rounds);
     s.periodMs = ld(gSnap.periodMs);
+    s.carriedPeriodMs = ld(gSnap.carriedPeriodMs);
+    s.darkPeriodMs = ld(gSnap.darkPeriodMs);
     s.validMask = ld(gSnap.validMask);
     s.disabledMask = ld(gSnap.disabledMask);
     s.pinHeldMask = ld(gSnap.pinHeldMask);
@@ -197,21 +206,6 @@ const char *stateName(uint32_t s)
 }
 
 // ------------------------------------------------------------------------------------------------------------- lines
-void boardLine()
-{
-  char line[480];
-  int at = snprintf(line, sizeof line, "[%us] board:", upS());
-  for (unsigned i = 0; i < kChannelCount; ++i) {
-    const ChannelState &c = gBoard.ch[i];
-    if (c.valid) at = catf(line, sizeof line, at, "%s %s %s C", i ? "," : "", kChannels[i].name, Tenths(c.last.milliC).s);
-    else if (c.enabled && c.pinHeld) {   // a reading of the pin's own load, not the board's: not shown as a temperature
-      const int g = gatePin(i);
-      at = catf(line, sizeof line, at, "%s %s - (gpio%u)", i ? "," : "", kChannels[i].name, g >= 0 ? kThermPins[g].gpio : 0u);
-    } else at = catf(line, sizeof line, at, "%s %s off", i ? "," : "", kChannels[i].name);
-  }
-  note("%s", line);
-}
-
 void rawLine()
 {
   char line[480];
@@ -354,7 +348,7 @@ bool attach()
        s.command[4], s.command[5], s.command[6],
        s.hs == kHsReady && !s.convReq ? " (idle)" : " (BUSY or not an ADC SDAM: the first conversion waits up to 20 ms)");
   // The DT's pins on one line, the firmware's on its own (the console cuts a line at 255 characters: before 2026-11-12 GPIO 12's
-  // state never showed). The firmware's pin is read again before each conversion on it (pinLines).
+  // state never showed). The firmware's pin is read on each side of its conversion (pinLines).
   char line[480];
   int at = snprintf(line, sizeof line, "adc: thermistor pins (DT):");
   unsigned driven = 0;
@@ -396,6 +390,7 @@ void adcThread(void *, wait_result_t)
   publishSnapshot(first);
   publishProperties(first.state);
   if (ok) note("adc: running: a round every %u s", gHook.periodS);
+  uint32_t previousPeriodMs = 0;
   for (;;) {
     if (!ok || gBoard.adc.stopped != Err::none || !gBoard.enabledCount()) {
       IOSleep(3600 * 1000);   // nothing left to do
@@ -403,16 +398,41 @@ void adcThread(void *, wait_result_t)
     }
     const uint64_t t0 = nowNs();
     gBoard.round();
+    Snapshot s = snapshotOf(gBoard, periodMs);
+    const bool cool = coolRound(s, sampleUs());
+    s.darkPeriodMs = pianodark::backoffMs(periodMs, cool, pianodark::kAdcRoundMs);
+    s.periodMs = gAdcDark.active() ? s.darkPeriodMs : periodMs;
+    s.carriedPeriodMs = previousPeriodMs;
+    previousPeriodMs = s.periodMs;
+    publishSnapshot(s);
     pinLines();
-    boardLine();
+    static BoardLog boardLog;
+    char boardText[480];
+    const unsigned held = BoardLog::format(boardText, upS(), gBoard);
+    thermalStatus(true, boardText, boardLog.changed(s, held, cool) || pianolog::piano_log_verbose());
     if (gBoard.rounds == 1 || gHook.level >= 2) rawLine();
     eventLines();
     if (gBoard.rounds == 1 || gBoard.rounds % 10 == 0 || gBoard.eventCount) statsLine();
-    const Snapshot s = snapshotOf(gBoard, periodMs);
-    publishSnapshot(s);
     publishProperties(s.state);
-    const uint64_t tookMs = (nowNs() - t0) / 1000000ull;
-    IOSleep(tookMs < periodMs ? uint32_t(periodMs - tookMs) : 1);
+    // A slow or stuck conversion can use up the round. Keep the original
+    // scheduler yield before beginning a second round in that case.
+    if ((nowNs() - t0) / 1000000ull >= s.periodMs) {
+      IOSleep(1);
+      continue;
+    }
+    for (;;) {
+      const uint32_t seen = gAdcWake.now();
+      const uint32_t ms = gAdcDark.active() ? s.darkPeriodMs : periodMs;
+      const uint64_t tookMs = (nowNs() - t0) / 1000000ull;
+      if (tookMs >= ms) break;
+      // Keep the longer wait for this sample even if a lit edge wakes it early.
+      if (ms > previousPeriodMs) {
+        previousPeriodMs = ms;
+        s.carriedPeriodMs = ms;
+        publishSnapshot(s);   // same round and sample stamps
+      }
+      gAdcWake.wait(seen, uint32_t(ms - tookMs));
+    }
   }
 }
 
@@ -454,6 +474,7 @@ void hookStart(IOService *svc, uint32_t level, uint32_t delayS)
   starting.state = PIANO_BOARD_TEMPS_STARTING;
   starting.periodMs = p * 1000;
   publishSnapshot(starting);
+  gAdcDark.start(pianodark::kSlotAdc, [](void *) { gAdcWake.kick(); }, nullptr);
   note("adc: piano-thermal-adc=%u: the PMIC ADC5 gen3 (PMK8550 SDAM 0x9000, PBS) for the %u board thermistors, a round every %u s%s; "
        "writes: the SDAM's conversion bytes only, on its own APID once that is EE 0's",
        level, kChannelCount, p, level >= 2 ? ", raw codes every round" : "");
@@ -470,7 +491,7 @@ bool hookGpuTemps(void *param1)
 {
   Snapshot s;
   if (!readSnapshot(s)) s = Snapshot();
-  return fillGpuTemps(s, sampleUs(), static_cast<piano_gpu_temps *>(param1));
+  return fillGpuTemps(s, sampleUs(), static_cast<piano_gpu_temps *>(param1), gAdcDark.active());
 }
 // gpu/fullopp1: the virtual skin sensor's inputs, the XO thermistor and the virtual sensor itself (the CPU policy's virtualSkin over the
 // same five readings), for PianoA830's Android thermal table; version 2 with the skin policy in force (PianoThermal.cpp's
@@ -479,7 +500,8 @@ bool hookSkinTemps(void *param1, uint32_t skinPolicy)
 {
   Snapshot s;
   if (!readSnapshot(s)) s = Snapshot();
-  return fillSkinTemps(s, sampleUs(), static_cast<piano_skin_temps *>(param1), 2, skinPolicy);
+  return fillSkinTemps(s, sampleUs(), static_cast<piano_skin_temps *>(param1), 2, skinPolicy,
+                       gpuTransitionPeriodMs(s, gAdcDark.active()));
 }
 
 }  // namespace pianothermal::adc

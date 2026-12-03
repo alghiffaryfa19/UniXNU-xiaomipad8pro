@@ -10,7 +10,10 @@ class IOUserClient;
 class OSBoolean;
 class OSString;
 struct IOPMPowerState;
-class IONotifier : public OSObject {};
+class IONotifier : public OSObject {
+public:
+  void remove() {}
+};
 class IOService;
 
 typedef IOReturn (*IOServiceInterestHandler)(void *target, void *refCon, UInt32 messageType, IOService *provider,

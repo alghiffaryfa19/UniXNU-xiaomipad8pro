@@ -53,6 +53,16 @@ inline bool usableSample(const Snapshot &s, unsigned i, uint64_t ageMs, uint32_t
          s.milliC[i] >= kMinMilliC && s.milliC[i] <= kMaxMilliC && ageMs <= uint64_t(s.periodMs) * freshPeriods;
 }
 
+inline bool coolRound(const Snapshot &s, uint64_t nowUs)
+{
+  for (unsigned i = 0; i < kChannelCount; ++i) {
+    if ((s.disabledMask | s.pinHeldMask) & (1u << i)) continue;
+    if (!usableSample(s, i, sampleAgeMs(s, i, nowUs), 1) || s.milliC[i] < 10000 || s.milliC[i] >= 40000)
+      return false;
+  }
+  return s.validMask != 0;
+}
+
 // The answer for the charging roles (PIANO_BOARD_TEMP_BATTERY.. in Role order). Returns the valid count, -1 for a bad argument.
 inline int fillBoardTemps(const Snapshot &s, uint64_t nowUs, piano_board_temps *t)
 {

@@ -352,6 +352,49 @@ static void testNumbers()
   CHECK(slotBit(kSlots) == 0 && !(kWaitSlots & (1u << kSlotDpu)) && (kWaitSlots & (1u << kSlotBt)));
 }
 
+static void testPollerCadence()
+{
+  struct Poller {
+    uint32_t slot, lit, dark;
+  };
+  const Poller pollers[] = {
+    {kSlotWifi, 20, kWifiJoinIdleMs}, {kSlotWifi, 50, kWifiPrinterMs}, {kSlotWifi, 50, kWifiRestartMs},
+    {kSlotWifi80211, 250, kWifiAssociationMs}, {kSlotAdc, 5000, kAdcRoundMs},
+    {kSlotBacklight, 1000, kBacklightPollMs}, {kSlotTouch, 200, kTouchMutedMs}, {kSlotKeyboard, 200, kKeyboardDetachedMs}
+  };
+  Block b;
+  init(b, kBitGpu);
+  attachAll(b);
+  auto check = [&](bool dark) {
+    for (const auto &p : pollers) {
+      CHECK(backoffMs(p.lit, wanted(b, p.slot), p.dark) == (dark ? p.dark : p.lit));
+      CHECK(backoffMs(p.lit, false, p.dark) == p.lit);   // driver-specific work is allowed to keep its cadence
+    }
+    CHECK(wanted(b, kSlotGpuLogger) == dark);
+  };
+  check(false);
+  ownerDark(b, 1);
+  check(false);   // bit 1 alone does not gate the logger or any other poller
+  CHECK(ownerSetMask(b, kBitPollers, 2));
+  check(true);
+  for (uint32_t slot = kSlotWifi; slot < kSlots; ++slot) {
+    CHECK(enterBegin(b, slot));
+    CHECK(enterEnd(b, slot, 3));
+  }
+  uint32_t moved;
+  ownerLitBegin(b, 4000, nullptr, &moved);
+  check(false);   // reschedule from the lit period even before acknowledging recall
+  for (uint32_t slot = kSlotWifi; slot < kSlots; ++slot) {
+    CHECK(moved & (1u << slot));
+    leaveDone(b, slot, 4001);
+  }
+  CHECK(ownerLitPending(b, moved) == 0);
+  ownerDark(b, 5);
+  check(true);
+  ownerSetMask(b, 0, 6);
+  check(false);
+}
+
 int main()
 {
   testPhases();
@@ -361,6 +404,7 @@ int main()
   testEnteringRace();
   testStateLine();
   testNumbers();
+  testPollerCadence();
   if (failures) {
     fprintf(stderr, "dark_idle_host: %d failure(s)\n", failures);
     return 1;

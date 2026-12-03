@@ -114,15 +114,16 @@ struct ReadCue {
   bool rest;          // the pace's state after the last pass
   bool grace;         // StartGrace holds: after a start no read without an edge, even under the old rules
   uint64_t sinceMs;   // since the last read started
+  uint32_t mutedMs = kMutedReadMs;
 };
 inline ReadOn readOn(const TouchPace &p, const ReadCue &c)
 {
-  if (!c.latch) return c.sinceMs >= (c.muted ? kMutedReadMs : kNoEdgeOldMs) ? ReadOn::blind : ReadOn::none;
-  if (c.sinceMs < (c.muted ? kMutedReadMs : c.rest ? p.idleMs : 0)) return ReadOn::none;
+  if (!c.latch) return c.sinceMs >= (c.muted ? c.mutedMs : kNoEdgeOldMs) ? ReadOn::blind : ReadOn::none;
+  if (c.sinceMs < (c.muted ? c.mutedMs : c.rest ? p.idleMs : 0)) return ReadOn::none;
   if (c.edge) return ReadOn::edge;
   if (c.level) return ReadOn::level;
   if (!p.blindMs || c.grace) return ReadOn::none;
-  return c.sinceMs >= (c.muted ? kMutedReadMs : p.noEdgeMs(c.rest)) ? ReadOn::blind : ReadOn::none;
+  return c.sinceMs >= (c.muted ? c.mutedMs : p.noEdgeMs(c.rest)) ? ReadOn::blind : ReadOn::none;
 }
 inline const char *readOnName(ReadOn r)
 {

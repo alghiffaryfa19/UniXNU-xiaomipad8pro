@@ -175,6 +175,7 @@ struct Model {
   uint64_t now = 0;
   // the PBS: one trigger at a time
   bool pending = false;
+  bool darkEoc = false;
   uint64_t due = 0;
   uint32_t convUs = 2400, clearUs = 150;
   // the thermistors, milli-C by (sid, channel); codes forced by (sid, channel)
@@ -367,6 +368,10 @@ struct Model {
     i.wr = [](void *m, Win w, uint32_t o, uint32_t v) { static_cast<Model *>(m)->wr(w, o, v); };
     i.delayUs = [](void *m, uint32_t us) { static_cast<Model *>(m)->now += us; };
     i.nowUs = [](void *m) { return static_cast<Model *>(m)->now; };
+    i.eocDelayUs = [](void *m, uint32_t us) {
+      auto *model = static_cast<Model *>(m);
+      model->now += model->darkEoc ? 5000 : us;
+    };
     return i;
   }
   // every write: the ADC APID, the allowlist
@@ -405,6 +410,15 @@ static void testRound()
     CHECK(st.last.us > m.convUs && st.last.us < m.convUs + 2000);
   }
   CHECK(m.badConfigs == 0 && m.triggersWhileBusy == 0 && m.auditClean());
+  Snapshot cool = snapshotOf(b, 5000);
+  for (auto &temp : cool.milliC) temp = 30000;
+  CHECK(coolRound(cool, m.now));
+  CHECK(!coolRound(cool, m.now + 5001000));
+  cool.milliC[0] = 40000;
+  CHECK(!coolRound(cool, m.now));
+  cool.milliC[0] = 30000;
+  cool.validMask &= ~1u;
+  CHECK(!coolRound(cool, m.now));
   // per conversion: the 7 command bytes, the trigger, the status clear's three bytes
   CHECK(m.writes.size() == 5 * kChannelCount);
   const Write &cmd = m.writes[0];
@@ -438,6 +452,24 @@ static void testRound()
   m.map[152] = 0;
   CHECK(b.adc.readPin(kThermPins[4]).err == Err::noApid);
   CHECK(m.auditClean());
+}
+
+static void testEocSleep()
+{
+  Model lit, dark;
+  lit.convUs = dark.convUs = 500;
+  Board a, b;
+  CHECK(attach(a, lit) == Err::none && attach(b, dark) == Err::none);
+  dark.darkEoc = true;
+  Reading fast, sleep;
+  CHECK(a.adc.convert(kChannels[0], fast) == Err::none);
+  CHECK(b.adc.convert(kChannels[0], sleep) == Err::none);
+  CHECK(sleep.code == fast.code && sleep.us > fast.us && dark.reads < lit.reads);
+  dark.darkEoc = false;
+  Reading baseline, restored;
+  CHECK(a.adc.convert(kChannels[0], baseline) == Err::none);
+  CHECK(b.adc.convert(kChannels[0], restored) == Err::none);
+  CHECK(restored.code == baseline.code && restored.us == baseline.us);
 }
 
 static void testArbiterErrors()
@@ -849,6 +881,7 @@ int main(int argc, char **argv)
   testNtc();
   testMap();
   testRound();
+  testEocSleep();
   testArbiterErrors();
   testAdcErrors();
   testCodes();

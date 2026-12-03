@@ -218,6 +218,18 @@ public:
 		return notifier_ != nullptr;
 	}
 
+	void stop()
+	{
+		if (notifier_) notifier_->remove();
+		if (interest_) interest_->remove();
+		notifier_ = interest_ = nullptr;
+		if (auto *b = block()) {
+			pianodark::store(b->slots[slot_].registered, 0);
+			leaveDone();
+			__atomic_store_n(&block_, nullptr, __ATOMIC_RELEASE);
+		}
+	}
+
 	pianodark::Block *block() const { return __atomic_load_n(&block_, __ATOMIC_ACQUIRE); }
 	bool ready() const { return block() != nullptr; }
 	uint32_t slot() const { return slot_; }
@@ -362,6 +374,43 @@ private:
 	Callback callback_ = nullptr;
 	void *context_ = nullptr;
 	uint32_t slot_ = 0;
+};
+
+// A timer-only client uses the owner's current bit directly. Its callback
+// interrupts the old wait so the worker can compute its next deadline again.
+class DarkPoller {
+public:
+	void start(uint32_t slot, DarkIdle::Callback kick, void *context)
+	{
+		kick_ = kick;
+		context_ = context;
+		idle_.start(slot, &DarkPoller::changed, this);
+	}
+
+	bool active() const { return idle_.active(); }
+	void stop() { idle_.stop(); }
+
+private:
+	static void changed(void *context)
+	{
+		auto &self = *static_cast<DarkPoller *>(context);
+		switch (self.idle_.next()) {
+		case pianodark::Action::enter:
+			if (!self.idle_.enterBegin()) break;
+			if (!self.idle_.enterEnd()) self.idle_.leaveDone();
+			self.kick_(self.context_);
+			break;
+		case pianodark::Action::leave:
+			self.kick_(self.context_);
+			self.idle_.leaveDone();
+			break;
+		case pianodark::Action::none: break;
+		}
+	}
+
+	DarkIdle idle_;
+	DarkIdle::Callback kick_ = nullptr;
+	void *context_ = nullptr;
 };
 
 // The display-off mode for this driver: its bit armed and NativeGopDisplay's display dark (from its display-power message).

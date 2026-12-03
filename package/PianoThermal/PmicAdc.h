@@ -100,6 +100,7 @@ struct Io {
   void (*wr)(void *ctx, Win w, uint32_t offset, uint32_t value);
   void (*delayUs)(void *ctx, uint32_t us);
   uint64_t (*nowUs)(void *ctx);
+  void (*eocDelayUs)(void *ctx, uint32_t normalUs) = nullptr;  // optional interruptible EOC wait
 };
 
 enum class Err : uint8_t {
@@ -390,6 +391,7 @@ class Adc {
     const uint8_t start = kConvReqStart;
     if ((e = bus.write(kRegConvReq, &start, 1)) != Err::none) return fail(stop(e));
     const uint64_t began = now();
+    const auto eocDelay = bus.io.eocDelayUs ? bus.io.eocDelayUs : bus.io.delayUs;
     for (unsigned i = 0;; ++i) {
       if ((e = bus.read(kRegStatus1, st, kStatusBytes)) != Err::none) return fail(stop(e));
       lastStatus1 = st[0];
@@ -401,7 +403,7 @@ class Adc {
       if (st[4] & kEocChan0) break;
       const uint64_t waited = now() - began;
       if (waited >= timing.eocTimeoutUs || i > maxPolls(timing.eocTimeoutUs)) return fail(Err::convTimeout);
-      pause(waited);
+      eocDelay(bus.io.ctx, pauseUs(waited));
     }
     uint8_t d[2];
     if ((e = bus.read(kRegData0, d, 2)) != Err::none) return fail(stop(e));
@@ -418,7 +420,8 @@ class Adc {
  private:
   uint64_t now() const { return bus.io.nowUs(bus.io.ctx); }
   unsigned maxPolls(uint32_t timeoutUs) const { return timeoutUs / (timing.spinUs ? timing.spinUs : 1) + 16; }   // a stuck clock
-  void pause(uint64_t waited) { bus.io.delayUs(bus.io.ctx, waited < timing.spinForUs ? timing.spinUs : timing.sleepUs); }
+  uint32_t pauseUs(uint64_t waited) const { return waited < timing.spinForUs ? timing.spinUs : timing.sleepUs; }
+  void pause(uint64_t waited) { bus.io.delayUs(bus.io.ctx, pauseUs(waited)); }
   Err stop(Err e)
   {
     if (isGlobal(e) && stopped == Err::none) stopped = e;
