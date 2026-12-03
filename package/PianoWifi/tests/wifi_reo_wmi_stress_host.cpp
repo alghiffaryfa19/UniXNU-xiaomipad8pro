@@ -5,9 +5,130 @@
 #include "WifiHtc.h"
 #include "WifiNet.h"
 #include "WifiUserControl.h"
+#include <map>
 
 namespace {
 using namespace wifi_test;
+
+void testQueueDescriptorBytes()
+{
+  alignas(128) std::array<uint8_t, 512> queue;
+  std::array<uint8_t, 512> expected{0x84, 0xef, 0xbe, 0xdd, 6, 0, 0, 0, 0x63, 0xf8, 0x01, 0x08, 0x86, 0x0a};
+  for (uint32_t i = 1; i <= 3; ++i) {
+    expected[128 * i] = 0x94;
+    expected[128 * i + 1] = 0xef;
+    expected[128 * i + 2] = 0xbe;
+    expected[128 * i + 3] = uint8_t(0x9d + 0x10 * i);
+  }
+  queue.fill(0xff);
+  reoQueueInit(queue.data(), 6, 64, 1347);
+  CHECK(queue == expected);
+
+  expected[9] = 0x08;
+  expected[10] = expected[12] = expected[13] = 0;
+  queue.fill(0xff);
+  reoQueueInit(queue.data(), 6, 1, 0);
+  CHECK(queue == expected);
+  queue.fill(0xff);
+  reoQueueInit(queue.data(), 6, 0, 0);
+  CHECK(queue == expected);
+}
+
+void testReoCommandRing()
+{
+  ReceiveRings rings;
+  auto &dp = rings.dp;
+  auto &cmd = dp.reoCmd;
+  auto &status = dp.reoStatus;
+  std::map<uint32_t, uint32_t> regs;
+  const ChipIo io{&regs, [](void *, uint32_t) { return 0u; }, [](void *ctx, uint32_t address, uint32_t value) {
+                    (*static_cast<decltype(regs) *>(ctx))[address] = value;
+                  }};
+  dpProgram(dp, io);
+  CHECK(cmd.words == 10 && cmd.entries == 256 && status.words == 28 && status.entries == 2048);
+  CHECK(regs.at(0xa382a8) == uint32_t(cmd.bus) && regs.at(0xa382ac) == (uint32_t(cmd.bus >> 32) | 2560 << 8));
+  CHECK(regs.at(0xa382b0) == 10 && regs.at(0xa382b8) == 0x43);
+  CHECK(regs.at(0xa382c4) == uint32_t(cmd.theirsBus) && regs.at(0xa382c8) == uint32_t(cmd.theirsBus >> 32));
+  CHECK(regs.at(0xa38aa0) == uint32_t(status.bus) && regs.at(0xa38aa4) == (uint32_t(status.bus >> 32) | 57344 << 8));
+  CHECK(regs.at(0xa38aa8) == 0x151c && regs.at(0xa38ab0) == 0x40);
+  CHECK(regs.at(0xa38ab4) == uint32_t(status.theirsBus) && regs.at(0xa38ab8) == uint32_t(status.theirsBus >> 32));
+
+  const uint64_t queueBus = 0xab'1234'5680ull;
+  CHECK(dpReoUpdateQueue(dp, io, 0, 64, 1347) < 0);
+  CHECK(dpReoUpdateQueue(dp, io, queueBus + 1, 64, 1347) < 0);
+  CHECK(dpReoUpdateQueue(dp, io, queueBus, 64, 4096) < 0);
+  CHECK(dpReoUpdateQueue(dp, io, queueBus, 0, 1347) < 0 && regs.at(0xa3b020) == 0);
+  std::memset(cmd.va, 0xff, cmd.entries * cmd.words * 4);
+  CHECK(dpReoUpdateQueue(dp, io, queueBus, 64, 1347) == 1);
+  const std::array<uint8_t, 40> bytes{0xa6, 0x92, 0, 0, 1, 0, 1, 0, 0x80, 0x56, 0x34, 0x12,
+                                      0xab, 0, 4, 4, 0, 0, 0, 0, 0x3f, 0x60, 0xa8, 0};
+  CHECK(std::equal(bytes.begin(), bytes.end(), cmd.va) && regs.at(0xa3b020) == 10);
+  for (uint32_t i = 1; i < cmd.entries - 1; ++i) CHECK(dpReoUpdateQueue(dp, io, queueBus, 1, 0) == int(i + 1));
+  uint8_t *last = cmd.va + 40 * (cmd.entries - 1);
+  CHECK(dpReoUpdateQueue(dp, io, queueBus, 1, 0) == 0);
+  CHECK(regs.at(0xa3b020) == 2550 && std::all_of(last, last + 40, [](uint8_t byte) { return byte == 0xff; }));
+  *cmd.theirs = 20;
+  CHECK(dpReoUpdateQueue(dp, io, queueBus, 1, 0) == 256 && regs.at(0xa3b020) == 0);
+  CHECK(wmiGet(last, 1) == 0x10100 && wmiGet(last, 5) == 1);
+  CHECK(dpReoUpdateQueue(dp, io, queueBus, 64, 4095) == 1 && regs.at(0xa3b020) == 10);
+  CHECK(wmiGet(cmd.va, 5) == 0x01ffe03f);
+
+  status.ours = status.entries - 1;
+  uint8_t *statusLast = status.va + 112 * status.ours;
+  wmiPut(statusLast, 0, 172 << 1);
+  wmiPut(statusLast, 1, 0xffffffff);   // padding, deliberately resembles a failed status
+  wmiPut(statusLast, 2, 256);
+  wmiPut(status.va, 0, 172 << 1);
+  wmiPut(status.va, 2, 1 | 2 << 26);
+  *status.theirs = 28;
+  const auto noDelivery = [](uint32_t, const uint8_t *, uint32_t) { CHECK(false); };
+  CHECK(dpPoll(dp, io, noDelivery) == 2 && dpPoll(dp, io, noDelivery) == 0);
+  CHECK(dp.st.reoUpdateStatuses == 2 && dp.st.reoUpdateFailures == 1 && regs.at(0xa3b0ac) == 28);
+}
+
+void testReleaseAccounting()
+{
+  ReceiveRings rings;
+  auto &dp = rings.dp;
+  auto &rx = rings.rx;
+  uint32_t releasedFrames = 0;
+  const auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
+    CHECK(kind == kDpRxEthernet && length == ReceiveRings::kFrameBytes && frame[0] == 1 && frame[12] == 8);
+    ++releasedFrames;
+  };
+  const auto post = [&](uint32_t cookie, uint64_t bus, uint32_t release) {
+    uint8_t *entry = dp.rel3.va + *dp.rel3.theirs * 4;
+    rings.post(dp.rel3, bus, rx.rbm, cookie, 0);
+    wmiPut(entry, 2, release);
+  };
+  for (uint32_t round = 0; round < 128; ++round) {
+    for (uint32_t kind = 0; kind < 3; ++kind) {
+      const uint32_t cookie = rings.takeBuffer();
+      uint8_t *buffer = rx.refillVa[cookie];
+      std::memset(buffer, 0, kRxBufferBytes);
+      wmiPut(buffer + kRxDescInfo5, 0, kRxDescFirstMsdu | kRxDescLastMsdu);
+      wmiPut(buffer + kRxDescInfo10, 0, ReceiveRings::kFrameBytes);
+      wmiPut(buffer + kRxDescInfo11, 0, kRxDecapEthernet << kRxDescDecapShift);
+      wmiPut(buffer + kRxDescInfo14, 0, kRxDescMsduDone);
+      buffer[kRxDescBytes] = kind == 0 ? 1 : 2;
+      buffer[kRxDescBytes + 12] = 8;
+      if (kind != 0) wmiPut(buffer + kRxDescInfo13, 0, (1u << 29) | (kind == 1 ? kRxDescMcbc : 0));
+      post(cookie, rx.refillBus[cookie], kind == 0 ? kDpRelSrcReo : kDpRelSrcRxdma | 3 << 19);
+    }
+    post(0, rx.refillBus[0] + 128, kDpRelSrcFw);  // foreign address using a valid cookie
+    CHECK(dpPoll(dp, rings.io, deliver) == 4 && dpPoll(dp, rings.io, deliver) == 0);
+    rings.checkAllBuffersPosted();
+  }
+  const auto &st = dp.st;
+  CHECK(st.relEntries == 512 && st.relRecycled == 384 && st.relOther == 128);
+  CHECK(st.relDelivered == 128 && releasedFrames == 128 && st.relReoError[0] == 128);
+  CHECK(st.relBySource[kDpRelSrcReo] == 128 && st.relBySource[kDpRelSrcRxdma] == 256 && st.relBySource[kDpRelSrcFw] == 128);
+  CHECK(st.relRxdmaError[3] == 256 && st.relGroup == 256 && st.relUnicast == 128);
+  CHECK(st.relRecorded == kDpRelRecords && st.rel[1].info13 == 0x20000004 && st.rel[2].info13 == 0x20000000);
+  CHECK(!st.rel[3].descRead && dp.rel3.ours == 0 && *dp.rel3.theirs == 0);
+  std::printf("Release: %u entries, %u recycled, %u delivered, %u RXDMA decrypt errors\n", st.relEntries, st.relRecycled,
+              st.relDelivered, st.relRxdmaError[3]);
+}
 
 // The firmware model classifies sequence numbers. dpPoll sees completions
 // from the selected ring and owns the host-side buffer lifecycle.
@@ -226,7 +347,8 @@ void testRejoin()
   std::memcpy(profile.ssid, kSsid, sizeof kSsid);
   NetKeys keys;
   NetQueue tx;
-  std::vector<uint8_t> queueMemory((losses + 1) * kReoPoolStep, 0xff);
+  const uint32_t joinQueueBytes = reoPoolRound(stadetail::kStaReoqBytes);
+  std::vector<uint8_t> queueMemory((losses + 1) * joinQueueBytes, 0xff);
   ReoPool reo;
   reoPoolInit(reo, queueMemory.data(), 0x24000000, uint32_t(queueMemory.size()));
   std::array<uint64_t, kBaTids> agreements{};
@@ -285,13 +407,34 @@ void testRejoin()
     const uint32_t tid = generation % kBaTids, ssn = (kReoQueueSsnMask - generation) & kReoQueueSsnMask;
     const auto agreement = baDecide({.tid = uint8_t(tid), .immediate = true, .window = kBaWindowMax}, kBaModeAccept);
     CHECK(agreement.accept && agreement.window == kBaWindowMax);
-    uint8_t *queue = nullptr;
+    uint8_t *joinQueues = nullptr;
+    uint64_t joinBus = 0;
     bool wrapped = true;
-    CHECK(!agreements[tid] && reoPoolTake(reo, reoQueueBytes(tid), &queue, &agreements[tid], &wrapped));
-    CHECK(!wrapped && agreements[tid] > lastQueue && queue[kReoPoolStep - 1] == 0);
+    CHECK(reoPoolTake(reo, stadetail::kStaReoqBytes, &joinQueues, &joinBus, &wrapped));
+    const uint32_t offset = stadetail::reoqOffset(tid);
+    uint8_t *queue = joinQueues + offset;
+    agreements[tid] = joinBus + offset;
+    CHECK(!wrapped && agreements[tid] > lastQueue);
     lastQueue = agreements[tid];
-    reoQueueInit(queue, tid, agreement.window, ssn);
-    CHECK(wmiGet(queue, 3) == ssn << kReoQueueSsnShift);
+    reoQueueInit(queue, tid, 1, 0);
+    std::array<uint8_t, kReoQueueQosBytes> initial;
+    std::copy_n(queue, initial.size(), initial.begin());
+    auto &cmd = rings.dp.reoCmd;
+    for (uint32_t sequence : {0u, ssn}) {
+      const uint8_t *entry = cmd.va + cmd.ours * cmd.words * 4;
+      CHECK(dpReoUpdateQueue(rings.dp, rings.io, agreements[tid], agreement.window, sequence) > 0);
+      CHECK(wmiGet(entry, 2) == agreements[tid] && wmiGet(entry, 5) == (63u | sequence << 13));
+      *cmd.theirs = cmd.ours * cmd.words;
+
+      uint8_t wmi[64];
+      WmiWriter writer;
+      const uint32_t length = assocBuildReorderQueueSetup(writer, wmi, sizeof wmi, 0, kApMac, tid, agreements[tid], agreement.window);
+      uint32_t bytes = 0;
+      const uint8_t *payload = wmiFind(wmi + kWmiCmdHeaderBytes, length - kWmiCmdHeaderBytes, kWmiTagReorderQueueSetupCmd, &bytes);
+      CHECK(payload && bytes == 36 && wmiGet(payload, 3) == tid && wmiGet(payload, 4) == wmiGet(entry, 2));
+      CHECK(wmiGet(payload, 7) == 1 && wmiGet(payload, 8) == agreement.window);
+      CHECK(reo.takes == generation && std::equal(initial.begin(), initial.end(), queue));
+    }
 
     const auto deliver = [&](uint32_t kind, const uint8_t *data, uint32_t length) {
       CHECK(staAppleAssociateResult(station.sta) == 1);
@@ -350,6 +493,10 @@ void testRejoin()
 
 int main()
 {
+  testQueueDescriptorBytes();
+  testReoCommandRing();
+  testReleaseAccounting();
   testRingExhaustion();
   testRejoin();
+  std::puts("wifi_reo_wmi_stress_host: 5 scenarios passed");
 }
