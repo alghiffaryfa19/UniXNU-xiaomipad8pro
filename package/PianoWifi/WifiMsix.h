@@ -189,21 +189,20 @@ constexpr uint32_t kRingMsiBaseLo = 0x48, kRingMsiBaseHi = 0x4c, kRingMsiData = 
 constexpr uint32_t kRingMsiBaseHiAddrShift = 32, kRingMsiBaseHiAddrMask = 0xffu, kRingMsiEnable = 1u << 8;
 // source direction (the ring the host produces into): CONSUMER_INT_SETUP IX0 at kSrcRingConsumerInt0, IX1 at +4;
 // destination direction: PRODUCER_INT_SETUP at kDstRingProducerInt.
-constexpr uint32_t kRingIntTmrShift = 16, kRingIntTmrMask = 0xffffu;      // microseconds (DST: programmed as us / 8)
+constexpr uint32_t kRingIntTmrShift = 16, kRingIntTmrMask = 0xffffu;      // microseconds (producer setup: us / 8)
 constexpr uint32_t kRingIntBatchShift = 0, kRingIntBatchMask = 0x7fffu;   // ring words (entries * descriptor words)
-constexpr uint32_t kRingIntLowShift = 0, kRingIntLowMask = 0xffffu;       // IX1's low threshold
+constexpr uint32_t kRingIntLowMask = 0xffffu;                           // IX1's low threshold in ring words
 constexpr uint32_t kRingDstTmrDiv = 8;
 
 // The mitigation of ath12k's users, as this driver's rings meet them (WifiHw.h holds the descriptors' word counts).
-constexpr uint32_t kMsixTmrTxUs = 1000, kMsixBatchTxEntries = 256;    // the transmit rings (CE out, TCL)
+constexpr uint32_t kMsixTmrTxUs = 1000, kMsixBatchTxEntries = 256;    // the data-path transmit rings
 constexpr uint32_t kMsixTmrRxUs = 200, kMsixBatchRxEntries = 128;     // the receive rings (the chip produces into)
 constexpr uint32_t kMsixTmrOtherUs = 256, kMsixBatchOtherEntries = 1; // everything else
 
-// One ring's MSI words, built. batchWords: the ring's entries * descriptor words for the batch threshold (kept at one
-// entry when the ring is smaller). timerUs as the ath12k user's value; a destination-direction ring takes it in as us/8.
-// IX1 (the source ring's low threshold) stays off: batch and timer alone drive the ring.
+// The batch threshold is in descriptor words. The timer field takes whole microseconds in consumer setup and us/8
+// in producer setup. A nonzero consumer IX1 enables the low-threshold interrupt.
 struct MsixRingWords {
-  uint32_t baseLo = 0, baseHi = 0, data = 0, intSetup = 0;
+  uint32_t baseLo = 0, baseHi = 0, data = 0, intSetup = 0, intSetupLow = 0;
 };
 inline MsixRingWords msixRingWords(bool srcDirection, uint64_t targetAddr, uint32_t vecBit, uint32_t timerUs,
                                    uint32_t batchWords)
@@ -216,16 +215,18 @@ inline MsixRingWords msixRingWords(bool srcDirection, uint64_t targetAddr, uint3
   w.intSetup = (tmr << kRingIntTmrShift) | (batchWords & kRingIntBatchMask);
   return w;
 }
-// The words for one of this driver's rings: the copy-engine rings take ath12k's "other" mitigation on both sides (their
-// messages are small and latency matters), the data-path rings take the transmit one on the host's rings and the receive
-// one on the chip's.
-inline MsixRingWords msixRingFor(bool srcDirection, uint32_t user, uint32_t entryWords)
+// Copy-engine moderation from ath12k ce.c. CE DST is host-produced, so its timer uses consumer IX0. The low threshold is
+// specified in entries and written to IX1 in descriptor words, just as the HAL programs it.
+enum class MsixCeRing { src, dst, status };
+inline MsixRingWords msixRingFor(MsixCeRing ring, uint32_t entryWords, uint32_t entries)
 {
-  const uint32_t tmr = user == kMsixVecCe ? kMsixTmrOtherUs : (srcDirection ? kMsixTmrTxUs : kMsixTmrRxUs);
-  const uint32_t entries = user == kMsixVecCe ? kMsixBatchOtherEntries
-                                              : (srcDirection ? kMsixBatchTxEntries : kMsixBatchRxEntries);
-  const uint32_t bit = user == kMsixVecCe ? kMsixVecCe : kMsixVecDp;
-  return msixRingWords(srcDirection, kMsixTargetAddr, bit, tmr, entryWords * entries);
+  if (ring == MsixCeRing::dst) {
+    MsixRingWords w = msixRingWords(true, kMsixTargetAddr, kMsixVecCe, 1024, 0);
+    if (entries > 3) w.intSetupLow = ((entries - 3) * entryWords) & kRingIntLowMask;
+    return w;
+  }
+  const bool src = ring == MsixCeRing::src;
+  return msixRingWords(src, kMsixTargetAddr, kMsixVecCe, src ? 0 : 4096, entryWords);
 }
 
 // ---- the probe, the miss guard and the fallback: one state machine the ladder's turn reads ----

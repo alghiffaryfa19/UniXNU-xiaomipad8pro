@@ -15,8 +15,8 @@
 // Every pointer the host owns lives in the chip's register space and is written through the BAR0 window (ChipIo); every pointer
 // the chip owns lives in the window, in a block of its own, and is read with a volatile load.
 //
-// Nothing here maps memory, allocates or sleeps: the arena is the owner's and every wait is the owner's bounded poll. No
-// interrupt is used (no MSI is programmed and no interrupt threshold is set): the owner polls, as levels 4 and 5 do.
+// The owner provides the arena and handles every wait. With MSI enabled, completions and the destination low threshold
+// wake the owner on the same CE vector. Each service turn drains completions and posts receive buffers again.
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
@@ -145,11 +145,10 @@ inline void programRing(Ce &ce, const ChipIo &io, CeRing &r, bool hostProduces, 
             uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
   chipWrite(ce, io, r.r0 + kRingId,
             (r.words & kRingIdEntrySizeMask) | (hostProduces ? 0u : (r.ringId & 0xffu) << kRingIdRingIdShift));
-  // No interrupt of any kind: no MSI address, no timer and no batch threshold (the owner polls) — unless the MSI wake is
-  // asked for, whose words sit at their own offsets of the same block.
+  // When polling, leave the interrupt thresholds at zero and skip the MSI words.
   if (hostProduces) {
     chipWrite(ce, io, r.r0 + kSrcRingConsumerInt0, msi ? msi->intSetup : 0);
-    chipWrite(ce, io, r.r0 + kSrcRingConsumerInt1, 0);
+    chipWrite(ce, io, r.r0 + kSrcRingConsumerInt1, msi ? msi->intSetupLow : 0);
     chipWrite(ce, io, r.r0 + kSrcRingTpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
     chipWrite(ce, io, r.r0 + kSrcRingTpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
   } else {
@@ -246,11 +245,13 @@ inline void ceProgram(Ce &ce, const ChipIo &io, bool msix = false)
   using namespace cedetail;
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) {
     CePipe &pipe = ce.pipes[i];
-    const MsixRingWords src = msix ? msixRingFor(true, kMsixVecCe, pipe.src.words) : MsixRingWords{};
-    const MsixRingWords dst = msix ? msixRingFor(true, kMsixVecCe, pipe.dst.words) : MsixRingWords{};
-    const MsixRingWords status = msix ? msixRingFor(false, kMsixVecCe, pipe.status.words) : MsixRingWords{};
-    if (pipe.hasSrc) programRing(ce, io, pipe.src, true, msix ? &src : nullptr);
+    if (pipe.hasSrc) {
+      const MsixRingWords src = msix ? msixRingFor(MsixCeRing::src, pipe.src.words, pipe.src.entries) : MsixRingWords{};
+      programRing(ce, io, pipe.src, true, msix ? &src : nullptr);
+    }
     if (!pipe.hasDst) continue;
+    const MsixRingWords dst = msix ? msixRingFor(MsixCeRing::dst, pipe.dst.words, pipe.dst.entries) : MsixRingWords{};
+    const MsixRingWords status = msix ? msixRingFor(MsixCeRing::status, pipe.status.words, pipe.status.entries) : MsixRingWords{};
     programRing(ce, io, pipe.dst, true, msix ? &dst : nullptr);
     const uint32_t dstUnit = kUnitCe0Dst + pipe.pipe * kCeUnitStride;
     const uint32_t ctrl = (io.read(io.ctx, dstUnit + kCeDstRingCtrl) & ~kCeDstRingCtrlMaxLen) |

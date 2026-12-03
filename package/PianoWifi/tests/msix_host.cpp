@@ -19,6 +19,7 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../include msix_host.cpp
 #include "WifiMsix.h"
 #include "WifiBringup.h"
+#include "WifiLink.h"
 #include "WifiPbl.h"
 #include <cstdio>
 #include <utility>
@@ -164,65 +165,104 @@ void receiverArmAndDispatch()
 void ringWords()
 {
   using namespace pianowifi;
-  // A copy-engine status ring (the chip produces): the "other" mitigation, the timer in as microseconds / 8.
-  const MsixRingWords status = msixRingFor(false, kMsixVecCe, 4);
-  CHECK(status.baseLo == uint32_t(kMsixTargetAddr));
-  CHECK(status.baseHi == (((kMsixTargetAddr >> 32) & 0xffu) | kRingMsiEnable));
-  CHECK(status.data == kMsixVecCe);
-  CHECK(status.intSetup == (((kMsixTmrOtherUs / kRingDstTmrDiv) << kRingIntTmrShift) | (4u * kMsixBatchOtherEntries)));
-  // A copy-engine source ring (the host produces): the same "other" user, timer in as microseconds.
-  const MsixRingWords src = msixRingFor(true, kMsixVecCe, 4);
-  CHECK(src.intSetup == ((kMsixTmrOtherUs << kRingIntTmrShift) | (4u * kMsixBatchOtherEntries)));
-  // The data path's receive ring: the rx user (200 us / 128 entries) on the chip's side.
-  const MsixRingWords reo = msixRingFor(false, kMsixVecDp, 12);
+  const MsixRingWords src = msixRingFor(MsixCeRing::src, kCeSrcDescWords, 16);
+  CHECK(src.intSetup == 0x00000004u && src.intSetupLow == 0);   // batch 1, timer 0
+  const MsixRingWords dst = msixRingFor(MsixCeRing::dst, kCeDstDescWords, 32);
+  CHECK(dst.intSetup == 0x04000000u);                          // raw 1024 us in consumer IX0, batch 0
+  CHECK(dst.intSetupLow == 58u);                               // (32 - 3) entries of two words each in IX1
+  const MsixRingWords status = msixRingFor(MsixCeRing::status, kCeStatusDescWords, 32);
+  CHECK(status.intSetup == 0x02000004u && status.intSetupLow == 0);   // 4096 us / 8, batch 1
+
+  const MsixRingWords reo = msixRingWords(false, kMsixTargetAddr, kMsixVecDp, kMsixTmrRxUs, 12 * kMsixBatchRxEntries);
   CHECK(reo.data == kMsixVecDp);
-  CHECK(reo.intSetup == (((kMsixTmrRxUs / kRingDstTmrDiv) << kRingIntTmrShift) |
-                         ((12u * kMsixBatchRxEntries) & kRingIntBatchMask)));
-  // The data path's transmit ring: the tx user (1000 us / 256 entries) on the host's side.
-  const MsixRingWords tcl = msixRingFor(true, kMsixVecDp, 8);
-  CHECK(tcl.intSetup == ((kMsixTmrTxUs << kRingIntTmrShift) | ((8u * kMsixBatchTxEntries) & kRingIntBatchMask)));
+  CHECK(reo.intSetup == 0x00190600u && reo.intSetupLow == 0);   // 200 us / 8, batch 128
+  const MsixRingWords tcl = msixRingWords(true, kMsixTargetAddr, kMsixVecDp, kMsixTmrTxUs, 8 * kMsixBatchTxEntries);
+  CHECK(tcl.intSetup == 0x03e80800u && tcl.intSetupLow == 0);   // raw 1000 us, batch 256
 }
 
 // ---- the ring registers a program writes, with and without the wake ----
 struct FakeChip {
+  static constexpr uint32_t unwritten = 0x5a5a5a5a;
   std::vector<std::pair<uint32_t, uint32_t>> writes;
   static uint32_t read(void *ctx, uint32_t) { (void)ctx; return 0; }
   static void write(void *ctx, uint32_t address, uint32_t value) { static_cast<FakeChip *>(ctx)->writes.push_back({address, value}); }
   uint32_t at(uint32_t address) const
   {
-    for (const auto &w : writes) if (w.first == address) return w.second;
-    return 0x5a5a5a5a;
+    for (auto w = writes.rbegin(); w != writes.rend(); ++w) if (w->first == address) return w->second;
+    return unwritten;
   }
 };
 
 void ringProgram()
 {
-  pianowifi::Ce ce = {};
-  pianowifi::CeRing ring = {};
-  ring.entries = 16;
-  ring.words = 4;
-  ring.r0 = 0x1000;
-  ring.theirs = nullptr;
-  {
-    // without the wake: no interrupt of any kind, exactly as before (piano-wifi-msix=0)
+  using namespace pianowifi;
+  std::vector<uint8_t> dma(256 * 1024);
+  Arena arena;
+  arenaInit(arena, dma.data(), 0x10000000, uint32_t(dma.size()));
+  Ce ce;
+  const bool planned = cePlan(ce, arena);
+  CHECK(planned);
+  if (!planned) return;
+  const CeRing &src = ce.pipes[kCePipeCtrlOut].src;
+  const CePipe &data = ce.pipes[kCePipeDataIn], &msg = ce.pipes[kCePipeMsgIn];
+  for (bool msix : {false, true}) {
     FakeChip chip;
-    pianowifi::ChipIo io = {&chip, FakeChip::read, FakeChip::write};
-    pianowifi::cedetail::programRing(ce, io, ring, true);
-    CHECK(chip.at(ring.r0 + pianowifi::kSrcRingConsumerInt0) == 0);
-    CHECK(chip.at(ring.r0 + pianowifi::kRingMsiBaseLo) == 0x5a5a5a5a);   // never written
-    CHECK(chip.at(ring.r0 + pianowifi::kRingMsiData) == 0x5a5a5a5a);
+    ChipIo io = {&chip, FakeChip::read, FakeChip::write};
+    ceProgram(ce, io, msix);
+    CHECK(chip.at(src.r0 + kSrcRingConsumerInt0) == (msix ? 0x00000004u : 0));
+    CHECK(chip.at(src.r0 + kSrcRingConsumerInt1) == 0);
+    CHECK(chip.at(data.dst.r0 + kSrcRingConsumerInt0) == (msix ? 0x04000000u : 0));
+    CHECK(chip.at(data.dst.r0 + kSrcRingConsumerInt1) == (msix ? 58u : 0));
+    CHECK(chip.at(msg.dst.r0 + kSrcRingConsumerInt1) == (msix ? 122u : 0));
+    CHECK(chip.at(data.status.r0 + kDstRingProducerInt) == (msix ? 0x02000004u : 0));
+    for (const CeRing *ring : {&src, &data.dst, &data.status}) {
+      CHECK(chip.at(ring->r0 + kRingMsiBaseLo) == (msix ? uint32_t(kMsixTargetAddr) : FakeChip::unwritten));
+      CHECK(chip.at(ring->r0 + kRingMsiBaseHi) ==
+            (msix ? (uint32_t(kMsixTargetAddr >> 32) | kRingMsiEnable) : FakeChip::unwritten));
+      CHECK(chip.at(ring->r0 + kRingMsiData) == (msix ? kMsixVecCe : FakeChip::unwritten));
+    }
   }
-  {
-    FakeChip chip;
-    pianowifi::ChipIo io = {&chip, FakeChip::read, FakeChip::write};
-    const pianowifi::MsixRingWords w = pianowifi::msixRingFor(true, pianowifi::kMsixVecCe, ring.words);
-    pianowifi::cedetail::programRing(ce, io, ring, true, &w);
-    CHECK(chip.at(ring.r0 + pianowifi::kSrcRingConsumerInt0) == w.intSetup);
-    CHECK(chip.at(ring.r0 + pianowifi::kSrcRingConsumerInt1) == 0);
-    CHECK(chip.at(ring.r0 + pianowifi::kRingMsiBaseLo) == w.baseLo);
-    CHECK(chip.at(ring.r0 + pianowifi::kRingMsiBaseHi) == w.baseHi);
-    CHECK(chip.at(ring.r0 + pianowifi::kRingMsiData) == w.data);
-  }
+}
+
+void lowThresholdWakeRefills()
+{
+  using namespace pianowifi;
+  std::vector<uint8_t> dma(256 * 1024);
+  Arena arena;
+  arenaInit(arena, dma.data(), 0x10000000, uint32_t(dma.size()));
+  Ce ce;
+  const bool planned = cePlan(ce, arena, 1u << kCePipeMsgIn);
+  CHECK(planned);
+  if (!planned) return;
+  FakeChip chip;
+  const ChipIo io = {&chip, FakeChip::read, FakeChip::write};
+  ceProgram(ce, io, true);
+  CePipe &pipe = ce.pipes[kCePipeMsgIn];
+  CHECK(cePostRx(ce, io, kCePipeMsgIn) == 62);
+
+  // The chip consumes two buffers and updates both hardware pointers. Deliver only the CE DST low-threshold interrupt.
+  const uint32_t low = chip.at(pipe.dst.r0 + kSrcRingConsumerInt1);
+  const uint32_t filledWords = cedetail::pointerOf(pipe.dst, pipe.rxCount);
+  CHECK(filledWords == 124 && filledWords > low);
+  const uint32_t received = 2;
+  for (uint32_t i = 0; i < received; ++i)
+    cedetail::put32(pipe.status.va + i * pipe.status.words * sizeof(uint32_t), 1u << kCeStatusLenShift);
+  *pipe.dst.theirs = cedetail::pointerOf(pipe.dst, received);
+  *pipe.status.theirs = cedetail::pointerOf(pipe.status, received);
+
+  FakeReceiver rx;
+  CHECK(rx.arm(0));
+  if (filledWords - *pipe.dst.theirs < low) rx.raise(chip.at(pipe.dst.r0 + kRingMsiData));
+  rx.dispatch();
+  CHECK(rx.wakes == 1 && rx.msix.isLive() && rx.msix.lastBits == 0x8);
+  Link link;
+  link.ce = &ce;
+  link.io = io;
+  link.step = kLinkHandOff;
+  if (rx.wakes) linkRun(link, 1);
+  CHECK(ce.received == received && ce.posted == pipe.rxCount + received);
+  CHECK(pipe.dst.ours == 0 && chip.at(pipe.dst.r2) == 0);
+  CHECK(chip.at(pipe.status.r2 + 4) == cedetail::pointerOf(pipe.status, received));
 }
 
 // ---- the ladder on a fake dispatch: completions replayed as interrupts, kicks from above, timeouts judged ----
@@ -772,6 +812,7 @@ int main()
   receiverArmAndDispatch();
   ringWords();
   ringProgram();
+  lowThresholdWakeRefills();
   walkCaps();
   msixCapDecodeAndBounds();
   entryWords();
