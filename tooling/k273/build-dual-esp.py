@@ -131,16 +131,23 @@ def build(a, base_json, base, base_img, image):
         if a.id in ids:
             raise SystemExit(f'{base_img} has an entry {a.id} already')
         macos = next(e for e in entries if e['id'] == 'macos')
-        args = macos['args'].split()
+        ba = build_esp.boot_args
+        base_adt = (stage / 'EFI/UniXNU' / (macos['path'] + '.adt')).read_bytes()
+        base_line, status = ba.merged(macos['args'], base_adt)
+        args = base_line.split()
+        if ba.selector(args) not in (None, '0') and status != 'appended':
+            raise SystemExit(f'{base_img}: cannot recover the macOS entry\'s ADT arguments ({status})')
+        args = [word for word in args if ba.name_of(word) != ba.PROP]
         names = {x.split('=', 1)[0] for x in a.arg}
         args = [x for x in args if x.split('=', 1)[0] not in names | {'native-ufs-root-part', 'data-store-lba'}]
         tail = args.index('data-persist=2')   # the store arguments' place in the base line
         args = args[:tail] + a.arg + ['native-ufs-root-part=linux_data', f'data-store-lba={first}'] + args[tail:]
         common.check_store_size(seed, args)
-        line = ' '.join(args)
+        if any(c in ' '.join(args) for c in ('"', '\\', '\0')):
+            raise SystemExit(f'{a.id}: invalid kernel command line')
+        prefixes, new_adt = build_esp.fit_entry_args({a.id: ' '.join(args)}, a.adt.read_bytes(), a.kc)
+        line = prefixes[a.id]
         line_bytes = len(line.encode())
-        if line_bytes >= 1000 or any(c in line for c in ('"', '\\', '\0')):
-            raise SystemExit(f'{a.id}: invalid kernel command line ({line_bytes} bytes, keep under 1000)')
         # firmware: the 27.3 collection's pins must be the files the base carries
         problems = []
         for pin in firmware.kc_pins(a.kc):
@@ -157,6 +164,7 @@ def build(a, base_json, base, base_img, image):
         for name, src in (('kernel.macho', a.kc), ('kernel.macho.adt', a.adt), ('kernel.macho.trustcache', a.trust),
                           ('scratch-data.img', a.seed)):
             shutil.copyfile(src, k273 / name)
+        (k273 / 'kernel.macho.adt').write_bytes(new_adt)
         entry = {'id': a.id, 'title': a.title, 'type': 'xnu', 'path': 'Payloads/k273/kernel.macho',
                  'initrd': 'Payloads/k273/scratch-data.img', 'args': line}
         # after the base's macos entries (macos, macos-diag, macos-prev), before fastboot and the actions

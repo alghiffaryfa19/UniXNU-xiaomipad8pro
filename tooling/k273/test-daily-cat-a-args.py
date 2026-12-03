@@ -29,6 +29,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import types
 from pathlib import Path
 
@@ -100,11 +101,12 @@ def main():
     print('3. the daily macos line')
     lines = daily_lines()
     words = split(lines['macos'])
-    for flag in flags:
+    for flag in flags[2:]:
         check(words.count(flag) == 1, f'{flag} exactly once')
-    check(sum(1 for w in words if daily_cat_a.name_of(w) in names) == 6, 'no other value of a promoted name')
+    check(not any(daily_cat_a.name_of(w) in names[:2] for w in words), 'the two governed levels are absent')
     off = daily_lines(cat_a=False)['macos']
-    check(not any(daily_cat_a.name_of(w) in names for w in split(off)), '--no-cat-a leaves none')
+    check(set(w for w in split(off) if daily_cat_a.name_of(w) in names) == set(rollback[:2]),
+          '--no-cat-a explicitly disables the two default-on drivers')
     over_lines = daily_lines(rollback)
     over_words = split(over_lines['macos'])
     check(all(over_words.count(x) == 1 for x in rollback), 'the rollback --arg tokens stand exactly once')
@@ -128,9 +130,9 @@ def main():
         elif base_values[name] != value:
             regressions.append(f'{name}={value} was {base_values[name]}')
     check(not regressions, f'every pre-promotion token keeps its value ({regressions})')
-    for keep in ('piano-power=2', 'piano-power-policy=1', 'piano-power-rp=1', 'piano-thermal=1', 'piano-thermal-adc=1',
-                 'piano-usb=2', 'piano-usb-hid=1', 'piano-boot-guard=180', 'data-persist=2', 'sheng-smp=1',
-                 'piano-touch=2', 'piano-keyboard=2', 'piano-wifi-native-boot=1'):
+    for keep in ('piano-power-policy=1', 'piano-power-rp=1', 'piano-thermal=1', 'piano-thermal-adc=1',
+                 'piano-usb-hid=1', 'piano-boot-guard=180', 'data-persist=2', 'sheng-smp=1',
+                 'piano-wifi-native-boot=1'):
         check(keep in promoted, f'DEFAULTS-0545 keeps {keep}')
     # the governed defaults stay OFF the line: governance removed them (their compiled defaults pin the
     # values), so the promoted line must not carry them either
@@ -141,11 +143,12 @@ def main():
     print('5. the budgets (boot_args.fit)')
     for label, line in (('macos', promoted), ('plan(line)', ' '.join(daily_cat_a.plan(split(promoted))[0]))):
         args = split(line)
-        _, tail, report = daily_cat_a.plan(args)
+        prefix, tail = boot_args.fit(args, None)
+        report = dict(line_bytes=len(' '.join(prefix).encode()), loader_max=boot_args.line_max(prefix),
+                      merged_bytes=len(line.encode()))
         check(tail == [], f'{label}: no ADT tail needed')
         check(report['line_bytes'] <= daily_cat_a.LOADER_MAX, f"{label}: loader line {report['line_bytes']} <= {daily_cat_a.LOADER_MAX}")
         check(report['merged_bytes'] < daily_cat_a.MERGED_MAX, f"{label}: merged {report['merged_bytes']} < {daily_cat_a.MERGED_MAX}")
-    check(report['line_bytes'] == len(promoted.encode()), "plan()'s byte count is the line's")
     try:
         boot_args.fit(['a' * 1200], None)   # nothing movable: the split cannot help
         refused = False
@@ -160,13 +163,25 @@ def main():
     check(missing_refused, 'check() refuses a line without the flags')
 
     print('6. the other entries')
-    check(not any(daily_cat_a.name_of(w) in names for w in split(lines['macos-diag'])),
-          'macos-diag stays the pre-promotion line (the A/B baseline)')
-    check(not any(daily_cat_a.name_of(w) in names for w in split(lines['fastboot'])),
-          'fastboot carries none of the promoted names')
-    check(lines['macos-diag'].replace(f'piano-reset-after={ns().diag_reset_after} ', '').
-          replace('piano-reset-to=bootloader ', '') == ' '.join(split(baseline)).replace('sheng-smp=1 ', ''),
-          'diag is the baseline plus the reset tokens')
+    diag = split(lines['macos-diag'])
+    fastboot = split(lines['fastboot'])
+    check(set(w for w in diag if daily_cat_a.name_of(w) in names) == set(rollback[:2]),
+          'macos-diag explicitly disables the two qualified drivers')
+    check(set(w for w in fastboot if daily_cat_a.name_of(w) in names) == set(rollback[:2]),
+          'fastboot explicitly disables the two qualified drivers')
+    check(set(boot_args.diagnostic_driver_args([])) <= set(fastboot), 'all installed driver levels are disabled on fastboot')
+    check('piano-keyboard=2' in diag and 'piano-video=0' in diag and 'piano-video-vt=0' in diag,
+          'diag preserves legacy profile levels and keeps unselected video/VideoToolbox off')
+    check(f'piano-reset-after={ns().diag_reset_after}' in diag and 'piano-reset-to=bootloader' in diag,
+          'diag retains the timed reset')
+    with tempfile.TemporaryDirectory(prefix='piano-diag-fit-') as tmp:
+        kc = Path(tmp) / 'kc'
+        kc.write_bytes(boot_args.KC_MARKER)
+        prefixes, staged = build_esp.fit_entry_args(lines, boot_args.tiny_adt(), kc)
+        for name, line in lines.items():
+            restored, _ = boot_args.merged(prefixes[name], staged)
+            restored = [w for w in restored.split() if boot_args.name_of(w) != boot_args.PROP]
+            check(set(restored) == set(line.split()), f'{name} survives the loader/ADT split')
 
     print('7. args governance untouched')
     run = subprocess.run([sys.executable, str(D / 'tooling/k27/check-args-defaults.py'), str(D)],

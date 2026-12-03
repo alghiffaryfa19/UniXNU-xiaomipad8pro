@@ -240,7 +240,7 @@ piano-usb-handoff|A|1|package/PianoDwc3/PianoDwc3.cpp:167|bootArg\("piano-usb-ha
 piano-usb-handoff|A|1|package/PianoUsbHost/PianoUsbHost.cpp:2882|bootArg\("piano-usb-handoff", (1)\)
 piano-usbhost-handoff|A|6|package/PianoUsbHost/PianoUsbHost.cpp:176|bootArg\("piano-usbhost-handoff", (6)\)|diagnostic default=0
 piano-usbhost-handoff|A|6|package/PianoDwc3/PianoDwc3.cpp:167|bootArg\("piano-usbhost-handoff", (6)\)
-piano-usbhost-back|A|3600|package/PianoUsbHost/PianoUsbHost.cpp:158|bootArg\("piano-usbhost-back", (3600)\)|diagnostic default=0
+piano-usbhost-back|A|3600|package/PianoUsbHost/PianoUsbHost.cpp:176|bootArg\("piano-usbhost-back", gArgs\.handoff == 6 \? (3600) : 0\)|diagnostic default=0
 data-store-large-io|A|1|package/NativeRamBlock/NativeRamBlock.cpp:896|uint32_t large = (1);\n  PE_parse_boot_argn\("data-store-large-io"|diagnostic default=0
 piano-gpu-suspend|A|1|package/PianoA830/board/PianoA830.cpp:2550|bootArg\("piano-gpu-suspend", (1)\)|diagnostic default=0
 piano-video-vt|A|1|package/PianoVideo/PianoVideo.cpp:169|bootArg\("piano-video-vt", gArgs\.level == 6 \? (1) : 0\)|diagnostic default=0

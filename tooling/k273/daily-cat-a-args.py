@@ -11,9 +11,9 @@ promoted onto the daily profile's boot-args line, with the fit and the A/B rollb
   piano-wifi-join-current=1        the current-join receipt rule for scans (pure software)
   piano-wifi-avail-retry=1         the availability retry for scans (pure software)
 
-Governance (args-governed-defaults.txt:15-16): absence keeps a driver inert, so promotion means adding the
-tokens to the daily ESP line, never a compiled-default flip. None of the six names has a row in
-args-governed-defaults.txt (the checker still pins every governed default; check-args-defaults.py).
+The first two flags now have matching compiled driver levels. This helper still
+emits the historical declaration for explicit qualification profiles. The daily
+ESP builder omits those matching levels and its diagnostics pass explicit zeroes.
 
 The A/B escape stays on the command line: give a rollback token explicitly (--arg piano-usbhost=0, and the
 audit's pair piano-dp=0, native-gop-display-frame-info=0) and that given value wins - merge() adds only

@@ -436,7 +436,7 @@ static int droidvm_vtpv_sysctl(struct sysctl_oid *oidp, void *, int, struct sysc
 static struct sysctl_oid droidvm_vtpv_oid;
 
 // Registers the classes in their own OSMetaClass module load (the static initializer staged for this call, as the other board
-// classes are) and the sysctl, and with piano-video-vt=1 publishes the service.
+// classes are) and the sysctl, and publishes the service when the caller enables VT.
 int piano_video_vt_attach(void) {
     if (droidvm_vtpv_stage) return -1;
     void *module = OSMetaClass::preModLoad(g_kernel_kmod_info.name);

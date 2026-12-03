@@ -296,7 +296,7 @@ def main():
     # replaces one of its arguments, none of them on fastboot, nothing on a profile without a level
     ns.arg = []
     words = esp.args_of(ns, daily, 1)['macos'].split()
-    check(all(x in words for x in ('piano-power=2', 'piano-power-policy=1', 'piano-power-rp=1', 'piano-thermal=1',
+    check(all(x in words for x in ('piano-power-policy=1', 'piano-power-rp=1', 'piano-thermal=1',
                                    'piano-thermal-adc=1')) and 'piano-power=1' not in words, 'daily: charging 2 by default')
     ns.charging = 1
     lines = esp.args_of(ns, daily, 1)
@@ -305,23 +305,24 @@ def main():
     ns.charging, ns.arg = None, ['piano-power-rp=0']
     lines = esp.args_of(ns, daily, 1)
     check(lines['macos'].split().count('piano-power-rp=0') == 1 and 'piano-power-rp=1' not in lines['macos'].split() and
-          not any(x.startswith(('piano-power', 'piano-thermal')) for x in lines['fastboot'].split()),
-          '--arg piano-power-rp=0 replaces the level\'s; fastboot has none of them')
+          {'piano-power=0', 'piano-thermal=0'} <= set(lines['fastboot'].split()),
+          '--arg piano-power-rp=0 replaces the level\'s; fastboot disables both drivers')
     ns.arg = []
-    check(not any(x.startswith('piano-power') for x in esp.args_of(ns, profile, 1)['macos'].split()), 'base: no charging level')
+    check('piano-power=0' in esp.args_of(ns, profile, 1)['macos'].split(), 'base: charging explicitly off')
     # the desktop's input drivers (the desk images' levels) and no -v: on daily's macos entries, never on fastboot
-    inputs_on = ('piano-keyboard=2', 'piano-keyboard-gestures=1', 'piano-backlight=2', 'piano-backlight-keys=1', 'piano-touch=2',
-                 'piano-gpu-hang-ms=10000')
+    inputs_on = ('piano-keyboard-gestures=1', 'piano-backlight-keys=1', 'piano-gpu-hang-ms=10000')
+    inputs_levels = ('piano-keyboard', 'piano-backlight', 'piano-touch')
     ns.fast_boot = None
     lines = esp.args_of(ns, daily, 1)
     words, fast = lines['macos'].split(), lines['fastboot'].split()
     check(all(x in words and x in lines['macos-diag'].split() for x in inputs_on) and
-          not any(x.split('=', 1)[0] in ('piano-keyboard', 'piano-backlight', 'piano-touch', 'piano-gpu-hang-ms') for x in fast),
-          'daily: keyboard, touchpad swipes, backlight and its keys, touch level 2, the 10 s GPU hang check; none on fastboot')
+          all(f'{name}=2' not in words and f'{name}=2' in lines['macos-diag'].split() and f'{name}=0' in fast
+              for name in inputs_levels),
+          'daily gets compiled input levels, diag keeps explicit levels and fastboot disables each one')
     check('-v' not in words and '-v' not in fast and '-v' in esp.args_of(ns, profile, 1)['macos'].split(),
           'daily: fast boot 1 by default (no -v); base keeps -v')
     ns.fast_boot = 0
-    check(refused(esp.args_of, ns, daily, 1) is not None, 'daily --fast-boot 0 with charging 2: refused (a line past 1000 bytes)')
+    check('-v' in esp.args_of(ns, daily, 1)['macos'].split(), 'daily --fast-boot 0 with charging 2 keeps -v')
     ns.charging = 1
     check('-v' in esp.args_of(ns, daily, 1)['macos'].split(), 'daily --fast-boot 0 --charging 1: -v again, the lines fit')
     ns.charging = None
