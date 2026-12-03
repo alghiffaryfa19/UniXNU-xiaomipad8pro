@@ -118,7 +118,7 @@ def build_trust(builder, original, base_modules, additive):
     modules, hashes = parse_trust(trust, "generated trust cache")
     entries = b"".join(digest + b"\x02\x00\x00\x00" for digest in sorted(additive))
     if (len(modules) != MAX_MODULES or modules[1:] != base_modules
-            or modules[0][24:] != entries or not C178_HASHES.issubset(hashes[0])):
+            or modules[0][24:] != entries):
         raise ValueError("generated trust cache must prepend one complete, unique SHA-256 module")
     return trust, modules, hashes
 
@@ -227,13 +227,13 @@ def regular_file(path):
     return path
 
 
-def collect_cdhashes(explicit, binaries, base_hashes):
+def collect_cdhashes(explicit, binaries, base_hashes, *, carry_c178=True):
     declared, records = {}, []
 
-    def add(digest, origin):
+    def add(digest, origin, *, from_binary=False):
         if digest in declared:
             raise ValueError(f"duplicate CDHash {digest.hex()} from {origin} and {declared[digest]}")
-        if digest in base_hashes:
+        if digest in base_hashes and (carry_c178 or not from_binary):
             raise ValueError(f"duplicate CDHash {digest.hex()} from {origin}: present in the c17.7-final base")
         declared[digest] = origin
 
@@ -246,10 +246,11 @@ def collect_cdhashes(explicit, binaries, base_hashes):
         data = path.read_bytes()
         slices = []
         for cpu, subtype, digest in macho_cdhashes(data, path):
-            add(digest, f"{path} CPU {cpu:#x}/{subtype:#x}")
+            add(digest, f"{path} CPU {cpu:#x}/{subtype:#x}", from_binary=True)
             slices.append({"cpu_type": cpu, "cpu_subtype": subtype, "cdhash": digest.hex()})
         records.append({"path": str(path), "sha256": sha(data), "slices": slices})
-    return C178_HASHES | declared.keys(), records
+    carried = C178_HASHES if carry_c178 else set()
+    return carried | (declared.keys() - base_hashes), records
 
 
 def validate_esp_base(pad, metadata, files, original_modules, base_hashes, additive):
@@ -279,11 +280,11 @@ def replacement_sources(args, files):
     sources = {}
     for value in args.payload:
         target, sep, source = value.partition("=")
-        if (not sep or not source or not target.startswith(PAYLOAD)
+        if (not sep or not source or (target != CONFIG and not target.startswith(PAYLOAD))
                 or not all(re.fullmatch(r"[A-Za-z0-9_. +\-]+", part) and part not in (".", "..")
                            for part in target.split("/"))
                 or target not in files or target in (KC, ADT, TRUST)):
-            raise ValueError(f"{value!r}: expected an existing k273 userland ESP path and a host file")
+            raise ValueError(f"{value!r}: expected an existing k273 userland ESP path or boot menu and a host file")
         if target in sources:
             raise ValueError(f"duplicate payload replacement for {target}")
         sources[target] = regular_file(source)
@@ -322,7 +323,10 @@ def assemble(args):
     if len(base_modules) != BASE_MODULES or sha(original) != PADS[args.pad][2]:
         raise ValueError(f"{trust_path}: expected the pinned {args.pad} 39-module c17.7-final trust cache")
     base_hashes = {h for group in base_hash_groups for h in group}
-    additive, binaries = collect_cdhashes(args.cdhash, args.binary, base_hashes)
+    additive, binaries = collect_cdhashes(args.cdhash, args.binary, base_hashes,
+                                           carry_c178=not args.explicit_trust)
+    if not additive:
+        raise ValueError("supply at least one CDHash outside the pinned base for the additive module")
     if overlap := sorted(h.hex() for h in additive & base_hashes):
         raise ValueError(f"duplicate additive CDHash in the base: {', '.join(overlap)}")
     common = load_helper("esp_common", args.repo / "tooling/persist/common.py")
@@ -423,8 +427,10 @@ def main():
     parser.add_argument("--adt", type=Path, help="replacement ADT, including the macOS boot-args tail")
     parser.add_argument("--cdhash", action="append", default=[], metavar="HEX", help="add a SHA-256 CDHash, repeatable")
     parser.add_argument("--binary", action="append", default=[], type=Path, help="extract SHA-256 CDHashes, repeatable")
+    parser.add_argument("--explicit-trust", action="store_true",
+                        help="use only declared hashes and binaries for the additive module")
     parser.add_argument("--payload", action="append", default=[], metavar="ESP_PATH=FILE",
-                        help="replace an existing k273 payload, including scratch-data.img, repeatable")
+                        help="replace the boot menu or an existing k273 payload, repeatable")
     parser.add_argument("--archive", type=Path, default=ARCHIVE,
                         help="read-only release archive (default: PIANO_ESP_ARCHIVE)")
     parser.add_argument("--base-trust", type=Path, help="override the location of the pinned c17.7-final trust cache")

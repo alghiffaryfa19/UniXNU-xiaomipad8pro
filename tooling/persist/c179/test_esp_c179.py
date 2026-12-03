@@ -138,6 +138,24 @@ class ESPTests(unittest.TestCase):
         self.assertEqual(modules[1:], self.modules)
         self.assertEqual(hashes[0], sorted(ESP["C178_HASHES"] | {NEW_HASH}))
 
+    def test_explicit_trust_records_base_binary_without_adding_its_hash(self):
+        binary = self.root / "base-signed"
+        binary.write_bytes(thin(0))
+        digest = ESP["macho_cdhashes"](binary.read_bytes(), binary)[0][2]
+        additive, records = ESP["collect_cdhashes"](
+            [NEW_HASH.hex()], [binary], self.hashes | {digest}, carry_c178=False)
+        self.assertEqual(records[0]["slices"][0]["cdhash"], digest.hex())
+        _, modules, hashes = ESP["build_trust"](self.builder, self.base, self.modules, additive)
+        self.assertEqual(modules[1:], self.modules)
+        self.assertEqual(hashes[0], [NEW_HASH])
+
+    def test_payload_can_replace_boot_menu(self):
+        menu = self.root / "unixnu.toml"
+        menu.write_text('[boot]\ndefault = "macos-27.3"\n')
+        target = ESP["CONFIG"]
+        args = argparse.Namespace(payload=[f"{target}={menu}"], kc=None, adt=None)
+        self.assertEqual(ESP["replacement_sources"](args, {target: b""}), {target: menu.resolve()})
+
     def test_payload_cannot_override_trust(self):
         args = argparse.Namespace(payload=[f"{ESP['TRUST']}={self.base_path}"], kc=None, adt=None)
         with self.assertRaisesRegex(ValueError, "expected an existing k273 userland ESP path"):
