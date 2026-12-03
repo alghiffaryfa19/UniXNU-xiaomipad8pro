@@ -144,10 +144,14 @@ int main()
   reoQueueInit(q, 6, 64, 0x123);
   const uint32_t info0 = wmiGet(q, 2);
   CHECK(((info0 >> kReoQueueBaWindowShift) & kReoQueueBaWindowMask) == 63);
-  CHECK((info0 & kReoQueueRetry) == 0 && (info0 & kReoQueueIgnoreAmpdu));
+  CHECK((info0 & (kReoQueueRetry | kReoQueueIgnoreAmpdu)) == 0);
   CHECK(((wmiGet(q, 3) >> kReoQueueSsnShift) & kReoQueueSsnMask) == 0x123);
   reoQueueInit(q, 6, 1, 0);   // a DELBA: back to the window of one (two for a QoS TID)
   CHECK(((wmiGet(q, 2) >> kReoQueueBaWindowShift) & kReoQueueBaWindowMask) == 1);
+  CHECK((wmiGet(q, 2) & kReoQueueIgnoreAmpdu) != 0);
+  CHECK(wmiGet(q, 3) == 0);
+  reoQueueInit(q, 6, 0, 0);   // the default window also has no agreement
+  CHECK((wmiGet(q, 2) & kReoQueueIgnoreAmpdu) != 0);
   uint8_t cmd[256];
   WmiWriter w;
   n = assocBuildReorderQueueSetup(w, cmd, sizeof cmd, 0, kAp, 6, 0x12345600ull, 64);

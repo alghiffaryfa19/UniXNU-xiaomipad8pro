@@ -577,7 +577,8 @@ inline void reoQueueInit(uint8_t *at, uint32_t tid, uint32_t baWindow, uint32_t 
   uint32_t window = baWindow ? baWindow : 1;
   if (window == 1 && tid != kStaNonQosTid) window = 2;
   uint32_t info0 = kReoQueueVld | 1u << kReoQueueAssocLinkCounterShift | reoTidAc(tid) << kReoQueueAcShift |
-                   ((window - 1) & kReoQueueBaWindowMask) << kReoQueueBaWindowShift | kReoQueueIgnoreAmpdu;
+                   ((window - 1) & kReoQueueBaWindowMask) << kReoQueueBaWindowShift;
+  if (baWindow <= 1) info0 |= kReoQueueIgnoreAmpdu;   // no block-ack agreement, including the QoS window-2 encoding
   if (window == 1) info0 |= kReoQueueRetry;
   wmiPut(at, 2, info0);
   wmiPut(at, 3, ssn <= kReoQueueSsnMask ? (ssn & kReoQueueSsnMask) << kReoQueueSsnShift : 0u);
