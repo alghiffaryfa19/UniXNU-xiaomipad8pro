@@ -1,9 +1,15 @@
 """Bake and verify the signed camera package on an offline pool's Data volume."""
 
+import argparse
+from contextlib import contextmanager
 import importlib.util
+import json
 import os
 from pathlib import Path
+import plistlib
 import stat
+import subprocess
+from tempfile import TemporaryDirectory
 
 
 def load(name):
@@ -21,16 +27,67 @@ UNIT = 'piano-camera-apps'
 MANIFEST = 'private/var/piano/userland/manifest.tsv'
 
 
+def disk_plist(*args):
+    return plistlib.loads(subprocess.check_output(args, timeout=90))
+
+
+@contextmanager
+def data_volume(raw, data_uuid=None, *, writable=False):
+    """Select Data from the host image by UUID, with real ownership visible."""
+    if not raw.is_file():
+        raise SystemExit('camera seed: expected a regular offline pool image')
+    with TemporaryDirectory(prefix='piano-pool-mount-') as tmp:
+        mount_root = Path(tmp).resolve()
+        mode = ['-nomount'] if writable else ['-readonly', '-mountroot', str(mount_root)]
+        attached = disk_plist('hdiutil', 'attach', '-owners', 'on', '-nobrowse',
+                              '-imagekey', 'diskimage-class=CRawDiskImage',
+                              *mode, '-plist', str(raw))['system-entities']
+        whole = attached[0]['dev-entry']
+        try:
+            devices = {entry['dev-entry'].removeprefix('/dev/') for entry in attached}
+            containers = disk_plist('diskutil', 'apfs', 'list', '-plist')['Containers']
+            volumes = [volume for container in containers
+                       if {p['DeviceIdentifier'] for p in container['PhysicalStores']} == {whole.removeprefix('/dev/')}
+                       for volume in container['Volumes'] if volume['DeviceIdentifier'] in devices]
+            matches = [v for v in volumes if
+                       (v['APFSVolumeUUID'].upper() == data_uuid.upper() if data_uuid else
+                        v['Name'] == 'Data' or 'Data' in v['Roles'] or v['Name'].startswith('PianoPool-'))]
+            if len(matches) != 1:
+                raise SystemExit('camera seed: cannot identify a unique Data volume in the pool image')
+            data = matches[0]
+            device = '/dev/' + data['DeviceIdentifier']
+            if writable:
+                mount = mount_root
+                subprocess.run(('/sbin/mount_apfs', '-o', 'owners,nobrowse', device, str(mount)),
+                               check=True, timeout=90, stdout=subprocess.DEVNULL)
+            else:
+                mount = next((Path(e['mount-point']) for e in attached
+                              if e['dev-entry'] == device and e.get('mount-point')), None)
+                if mount is None or mount.parent != mount_root:
+                    raise SystemExit('camera seed: Data did not mount under the temporary directory')
+            mounted = disk_plist('diskutil', 'info', '-plist', str(mount))
+            if (not os.path.ismount(mount) or mounted.get('MountPoint') != str(mount)
+                    or mounted.get('VolumeUUID') != data['APFSVolumeUUID']
+                    or mounted.get('WritableVolume') != writable or not mounted.get('GlobalPermissionsEnabled')):
+                raise SystemExit('camera seed: unexpected Data mount or ownership is disabled')
+            yield mount
+        finally:
+            subprocess.run(('hdiutil', 'detach', whole), check=True, timeout=90, stdout=subprocess.DEVNULL)
+
+
 def prepare(mount, approval):
     """Use the final signed package after userland staging, at its boot-time path."""
     applications = mount / 'Applications'
     manifest = mount / MANIFEST
+    if any(path.is_symlink() for path in (manifest, *manifest.parents) if path.is_relative_to(mount)):
+        raise SystemExit('camera seed: symlink in the staged userland manifest path')
     rows = []
     if manifest.is_file():
         rows = [line.split('\t') for line in manifest.read_text().splitlines()
                 if line.startswith(UNIT + '\t')]
     has_apps = any(os.path.lexists(applications / app) for app in APPS)
-    if not approval and not has_apps and not any(row[2:3] != ['0'] for row in rows):
+    if not approval and not os.environ.get('PIANO_CAMERA_PACKAGE') and not has_apps and not any(
+            row[2:3] != ['0'] for row in rows):
         return None
     if not approval:
         raise SystemExit('camera package enabled: supply --camera-approval or PIANO_CAMERA_APPROVAL')
@@ -55,14 +112,24 @@ def prepare(mount, approval):
             raise SystemExit('camera package bytes differ from the staged userland manifest')
 
     executables = package.verify_package(applications)
-    return bake.prepare(approval, applications, {'executables': executables})
+    try:
+        return bake.prepare(approval, applications, {'executables': executables})
+    except OSError as error:
+        raise SystemExit(f'camera approval: {error}') from None
+
+
+def empty_registration(mount):
+    root = mount / bake.ROOT.lstrip('/')
+    if root.parent.is_symlink() or not root.parent.is_dir():
+        raise SystemExit('camera seed: expected a real Library directory in Data')
+    return not root.is_symlink() and (not root.exists() or (root.is_dir() and not any(root.iterdir())))
 
 
 def verify(mount, prepared):
     """Read back the exact database, captured modes, ownership and signed bundle files."""
     expected = prepared['modes'] | {path: mode for path, (_, mode) in prepared['tree'].items()}
     root = mount / bake.ROOT.lstrip('/')
-    if (root.is_symlink() or not root.is_dir() or
+    if (root.parent.is_symlink() or root.is_symlink() or not root.is_dir() or
             {'/' + p.relative_to(mount).as_posix() for p in root.rglob('*')} != set(expected) - {bake.ROOT}):
         raise SystemExit('camera seed: staged registration tree is missing or differs from the approval')
     for path, mode in expected.items():
@@ -79,11 +146,33 @@ def verify(mount, prepared):
 def seed(mount, prepared):
     """Write only into the caller's disposable, ownership-enabled Data image."""
     root = mount / bake.ROOT.lstrip('/')
-    if (root.is_symlink() or (root.exists() and (not root.is_dir() or any(root.iterdir())))
-            or (root.parent.is_symlink() or not root.parent.is_dir())):
+    if not empty_registration(mount):
         raise SystemExit('camera seed: expected an empty SystemExtensions tree in a fresh Data volume')
     bake.seed(mount, prepared)
     # The pack lane runs as root on an ownership-enabled mount. A pre-existing
     # SystemExtensions directory can have been created by a noowners stage.
     os.chown(root, 0, 0)
     return verify(mount, prepared)
+
+
+def stage_image(raw, approval, data_uuid=None):
+    """Stage on a disposable image after userland and before its read-only pack gate."""
+    with data_volume(raw, data_uuid) as mount:
+        prepared = prepare(mount, approval)
+        if prepared is None:
+            return None
+        if not empty_registration(mount):
+            return verify(mount, prepared)
+    if os.geteuid() != 0:
+        raise SystemExit('camera seed: stage the copied pool as root to persist root:wheel ownership')
+    with data_volume(raw, data_uuid, writable=True) as mount:
+        return seed(mount, prepare(mount, approval))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('raw', type=Path, help='a disposable, detached copy of the raw pool image')
+    parser.add_argument('--data-uuid', help='require this Data volume UUID')
+    parser.add_argument('--camera-approval', type=Path, default=os.environ.get('PIANO_CAMERA_APPROVAL'))
+    args = parser.parse_args()
+    print(json.dumps(stage_image(args.raw.resolve(), args.camera_approval, args.data_uuid), indent=2))

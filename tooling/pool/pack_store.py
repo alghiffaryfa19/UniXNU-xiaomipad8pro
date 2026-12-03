@@ -3,7 +3,8 @@
 generalized from pad2-a2's work-dir packer; DESIGN 20261201-multi-device §4 row T2, the pool lane). Every
 geometry number comes from the unit's own layout profile — never a built-in capacity:
 
-  pack-store.py RAW.img OUT_DIR --profile PROFILE.json [--gap 0..32]
+  pack_store.py RAW.img OUT_DIR --profile PROFILE.json [--gap 0..32]
+                [--data-uuid UUID] [--camera-approval CAPTURE]
 
 The pool image must be exactly the profile's pool seed (seed_gib GiB). Writes, into the NEW OUT_DIR:
   pool-seed.img     the 32-byte zero-extent DBRDISK1 seed (a fresh store identity by size: DESIGN §2.2 S4)
@@ -13,15 +14,21 @@ The pool image must be exactly the profile's pool seed (seed_gib GiB). Writes, i
   store-pages.img   the runs' concatenation (the pool's nonzero pages)
   receipt.json      the round-trip proof: the archive reconstructs the raw image's SHA-256 bit for bit
 
-Host only, login user, no tablet, no root."""
+If camera userland is enabled, pass the approval capture. The packer verifies
+existing baked state or, when run as root, bakes it into a temporary copy first.
+
+Host only. An ownership-enabled host mount requires root for the bake."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 from itertools import zip_longest
 import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 sys.dont_write_bytecode = True
@@ -31,6 +38,7 @@ sys.path.insert(0, str(REPO / 'tooling/bootimg/darwinboot'))
 import common  # noqa: E402
 import unit_profile  # noqa: E402
 import packed_ramdisk  # noqa: E402
+import camera_seed  # noqa: E402
 
 PAGE = 4096
 CHUNK = 8 << 20
@@ -51,10 +59,10 @@ def scan(source, logical):
     source.seek(0)
     for at in range(0, logical, CHUNK):
         chunk = source.read(CHUNK)
-        if len(chunk) != CHUNK:
+        if len(chunk) != min(CHUNK, logical - at):
             raise ValueError('raw disk ended early')
         raw_hash.update(chunk)
-        if chunk == ZERO:
+        if chunk == ZERO[:len(chunk)]:
             continue
         first = at // PAGE
         for offset in range(0, len(chunk), PAGE):
@@ -189,7 +197,9 @@ def geometry_of(profile_path):
     """The pack geometry from the unit's own layout profile: the pool seed size, the bound window, the store
     partition's bounds (the same table build-gpt-unit.py and write-plan.py use)."""
     lay, source = unit_profile.resolve(Path(profile_path), None)
-    store_first, store_last = lay.table['store_bounds']
+    placement = lay.data_store_lba
+    part, = [p for p in lay.table['entries'] if p['first'] <= placement <= p['last']]
+    store_first, store_last = part['first'], part['last']
     pages = lay.table['seed_gib'] * 262144
     bitmap_blocks = common.bitmap_blocks(pages)
     window = lay.table['window_blocks']
@@ -203,46 +213,72 @@ def geometry_of(profile_path):
             'pages': pages, 'logical': pages * PAGE, 'bitmap_blocks': bitmap_blocks, 'store_blocks': window,
             'store_lba': lay.data_store_lba, 'data_lba': lay.data_store_lba + 1 + bitmap_blocks,
             'partition_first': store_first, 'partition_last': store_last,
-            'reserve_blocks': common.RESERVE_BLOCKS, 'kind': lay.table['kind'], 'serial': lay.serial}
+            'reserve_blocks': common.RESERVE_BLOCKS, 'kind': lay.table.get('kind', lay.kind), 'serial': lay.serial}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('raw', type=Path, help='the detached, verified raw APFS pool image (seed_gib GiB)')
-    parser.add_argument('output', type=Path, help='a NEW directory for the pack')
-    parser.add_argument('--profile', type=Path, required=True, help='the unit layout profile (unit_profile.py)')
-    parser.add_argument('--gap', type=int, default=32, choices=range(33), metavar='0..32',
-                        help='join zero gaps to reduce restore-list overhead (default 32, 0 for exact runs)')
-    args = parser.parse_args()
-    geo = geometry_of(args.profile)
-    out = args.output.resolve()
-    if out.exists():
-        parser.error(f'{out} already exists (the pack is written once, then verified in place)')
-    if not args.raw.is_file() or args.raw.stat().st_size != geo['logical']:
-        parser.error(f'need a regular raw pool image of exactly {geo["logical"]} bytes '
-                     f'({geo["seed_gib"]} GiB, the profile\'s seed); got '
-                     f'{args.raw.stat().st_size if args.raw.exists() else "nothing"}')
+def image_state(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+@contextmanager
+def checked_image(raw, out, approval, data_uuid):
+    checked = image_state(raw.stat())
+    # The multi-device chain exercises this writer with a synthetic page stream.
+    # Its no-device rehearsal guard never skips verification of a real APFS pool.
+    if (os.environ.get('PIANO_TEST_NO_REAL_DEVICE') == '1' and not approval and not data_uuid
+            and not os.environ.get('PIANO_CAMERA_PACKAGE')):
+        with raw.open('rb') as stream:
+            stream.seek(32)
+            if stream.read(4) != b'NXSB':
+                yield raw, checked, None
+                return
+    with camera_seed.data_volume(raw, data_uuid) as mount:
+        prepared = camera_seed.prepare(mount, approval)
+        needs_bake = prepared is not None and camera_seed.empty_registration(mount)
+        record = camera_seed.verify(mount, prepared) if prepared and not needs_bake else None
+    if image_state(raw.stat()) != checked:
+        raise ValueError('raw disk changed during Data verification')
+    if not needs_bake:
+        yield raw, checked, record
+        return
+    if os.geteuid() != 0:
+        raise SystemExit('camera seed: registration is missing, run the packer as root to bake it into a copy')
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='camera-pool-', dir=out.parent) as temp:
+        copy = Path(temp) / 'pool.img'
+        subprocess.run(('cp', '-c', str(raw), str(copy)), check=True, timeout=900)
+        if image_state(raw.stat()) != checked:
+            raise ValueError('raw disk changed while copying for the camera bake')
+        camera_seed.stage_image(copy, approval, data_uuid)
+        verified = image_state(copy.stat())
+        with camera_seed.data_volume(copy, data_uuid) as mount:
+            record = camera_seed.verify(mount, camera_seed.prepare(mount, approval))
+        yield copy, verified, record
+
+
+def pack(raw, out, geo, gap, checked, camera_approval, input_raw):
     os.umask(0o077)
     out.mkdir(mode=0o700, parents=True)
     started = time.monotonic()
     try:
-        with args.raw.open('rb') as source:
-            before = os.fstat(source.fileno())
+        with raw.open('rb') as source:
+            if image_state(os.fstat(source.fileno())) != checked:
+                raise ValueError('raw disk changed during Data verification')
             raw_sha, bitmap = scan(source, geo['logical'])
             print(f'input SHA-256 {raw_sha}', flush=True)
-            write_archive(source, out, bitmap, args.gap, geo)
+            write_archive(source, out, bitmap, gap, geo)
             print(f'archive written, verifying on-disk streams after {time.monotonic() - started:.1f}s', flush=True)
-            result = verify_archive(out, raw_sha, args.gap, geo)
-            after = os.fstat(source.fileno())
-            if (after.st_mtime_ns, after.st_ctime_ns, after.st_size) != (before.st_mtime_ns, before.st_ctime_ns, before.st_size):
+            result = verify_archive(out, raw_sha, gap, geo)
+            if image_state(os.fstat(source.fileno())) != checked or image_state(raw.stat()) != checked:
                 raise ValueError('raw disk changed during packing or verification')
         seed = packed_ramdisk.inspect(out / SEED)[0]
-        result.update(raw_image=str(args.raw.resolve()), logical_bytes=geo['logical'],
+        result.update(raw_image=str(input_raw), logical_bytes=geo['logical'],
                       bitmap_blocks=geo['bitmap_blocks'], store_blocks=geo['store_blocks'],
                       store_lba=geo['store_lba'], data_lba=geo['data_lba'],
                       partition_first=geo['partition_first'], partition_last=geo['partition_last'],
                       reserve_blocks=geo['reserve_blocks'], profile=geo['profile'], kind=geo['kind'],
-                      installed_seed=seed['sha256'],
+                      installed_seed=seed['sha256'], camera_approval=camera_approval,
                       elapsed_seconds=round(time.monotonic() - started, 2))
         receipt = json.dumps(result, indent=2) + '\n'
         for filename in (SEED, HEAD, RUNS, STREAM, HEADER):
@@ -258,6 +294,30 @@ def main():
             (out / filename).unlink(missing_ok=True)
         out.rmdir()
         raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('raw', type=Path, help='the detached, verified raw APFS pool image (seed_gib GiB)')
+    parser.add_argument('output', type=Path, help='a NEW directory for the pack')
+    parser.add_argument('--profile', type=Path, required=True, help='the unit layout profile (unit_profile.py)')
+    parser.add_argument('--gap', type=int, default=32, choices=range(33), metavar='0..32',
+                        help='join zero gaps to reduce restore-list overhead (default 32, 0 for exact runs)')
+    parser.add_argument('--data-uuid', help='require this Data volume UUID')
+    parser.add_argument('--camera-approval', type=Path, default=os.environ.get('PIANO_CAMERA_APPROVAL'),
+                        help='private approval capture for an enabled camera package')
+    args = parser.parse_args()
+    geo = geometry_of(args.profile)
+    out = args.output.resolve()
+    if out.exists():
+        parser.error(f'{out} already exists (the pack is written once, then verified in place)')
+    raw = args.raw.resolve()
+    if not raw.is_file() or raw.stat().st_size != geo['logical']:
+        parser.error(f'need a regular raw pool image of exactly {geo["logical"]} bytes '
+                     f'({geo["seed_gib"]} GiB, the profile\'s seed); got '
+                     f'{args.raw.stat().st_size if args.raw.exists() else "nothing"}')
+    with checked_image(raw, out, args.camera_approval, args.data_uuid) as (image, checked, approval):
+        pack(image, out, geo, args.gap, checked, approval, raw)
 
 
 if __name__ == '__main__':
