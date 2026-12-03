@@ -56,10 +56,16 @@ struct Bench {
   uint32_t rdo = fixed5Rdo, bus = 5000, icl = 100, fcc = 500, fv = 4400, enable = 1;
   unsigned ppsWrites = 0, raises = 0, withdrawals = 0, stops = 0, resumes = 0;
   unsigned maxIcl = 0, sourceLimit = 3000, aiclResult = 0, aiclReruns = 0;
+  bool ignoreHvAicl = false, refuseHvAicl = false;
   bool aiclStatusReadable = true, aiclEnabled = false, aiclReportsCurrent = true, pdosReadable = true;
   bool connected = true, vendorFallback = false, expectHeld = false, cpOff = true;
+  bool verifyBusy = false, pdVerified = false, typeVerified = false, exchangeCurrent = false;
 
-  explicit Bench(Adapter source, bool daily = false) : adapter(source) {
+  bool failedExchange = false;
+  bool refusePps = false, refuseFixed = false;
+  unsigned fixedAttempts = 0;
+
+  explicit Bench(Adapter source, bool daily = false, bool mipps = false, bool pump = false) : adapter(source) {
     if (pd()) {
       pdos[1][0] = adapter.hv == 2 ? 3300 : 9000;
       pdos[1][1] = adapter.hv == 2 ? 11000 : 9000;
@@ -75,7 +81,10 @@ struct Bench {
     LinkOptions options;
     options.strictContract = options.sourceMax = options.hvCaps = options.fvHot = true;
     options.health = !daily;
-    options.cpMca = options.stockTable = daily;
+    options.stockTable = daily;
+    options.mippsRequired = mipps;
+    options.cpMca = options.cpFull = pump;
+    options.hvOrder = daily;
     options.hv = adapter.hv;
     options.qc = piano_charge_is_qc(adapter.type);
     options.rp = true;
@@ -84,7 +93,7 @@ struct Bench {
     link.configure(mca, options);
     CHECK(!link.healthRefused && !link.cfg.qc3);
     CHECK(!piano_mca_write_allowed_for(&mca, PIANO_MCA_QC_PULSE, 0x20, 4));
-    CHECK(!piano_mca_write_allowed_for(&mca, PIANO_MCA_PPS, piano_charge_pps_word(9000, 2550), 4));
+    CHECK(!piano_mca_write_allowed_for(&mca, PIANO_MCA_PPS, piano_charge_pps_word(9000, 3050), 4));
 
     board.version = PIANO_BOARD_TEMPS_VERSION;
     board.valid = 15;
@@ -147,6 +156,9 @@ struct Bench {
     view.nowMs = now;
     view.chargerPdUp = view.safetyFresh = view.dtptValid = true;
     view.cpOff = cpOff;
+    view.mippsBusy = verifyBusy;
+    view.mippsCurrent = exchangeCurrent;
+    view.mippsFailed = failedExchange;
     view.chargerPdUpMs = 1;
     view.contract = &contract;
     view.board = &board;
@@ -175,17 +187,22 @@ struct Bench {
 
   void readCycle() {
     if (mca.cursor >= McaFields) piano_mca_refresh(&mca);
-    for (unsigned i = 0; i < McaFields; ++i) {
+    const uint32_t before = mca.cycles;
+    for (unsigned i = 0; mca.cycles == before; ++i) {
+      CHECK(i < McaFields);
       uint8_t wire[PIANO_MCA_REQUEST_BYTES];
       auto reply = request(wire, PIANO_MCA_OP_READ);
       uint8_t *payload = reply.data() + 24;
       uint32_t value = 0;
-      switch (piano_contract_u32(wire + 12)) {
+      const uint32_t property = piano_contract_u32(wire + 12);
+      switch (property) {
         case PIANO_MCA_BUS_VOLTAGE: value = bus * 1000; break;
         case PIANO_MCA_BUS_CURRENT: value = ibus() * 1000; break;
-        case PIANO_MCA_REAL_TYPE: value = connected ? adapter.type : PIANO_CHG_T_UNKNOWN; break;
+        case PIANO_MCA_REAL_TYPE:
+          value = connected ? (typeVerified ? PIANO_CHG_T_PD_VERIFY : adapter.type) : PIANO_CHG_T_UNKNOWN;
+          break;
         case PIANO_MCA_ICL: value = icl; break;
-        case PIANO_MCA_AICL_ENABLE: value = aiclEnabled; break;
+        case PIANO_MCA_AICL_ENABLE: value = aiclEnabled && !(ignoreHvAicl && bus == 9000); break;
         case PIANO_MCA_AICL_STATUS:
           if (!aiclStatusReadable) piano_contract_put32(reply.data() + 16, 1);
           value = aiclResult;
@@ -193,32 +210,38 @@ struct Bench {
         case PIANO_MCA_CHARGE_ENABLE: value = enable; break;
         case PIANO_MCA_TERM_VOLT: value = piano_charge_fv_raw(fv); break;
         case PIANO_MCA_PD_STATE: value = connected && pd() ? 2 : 0; break;
+        case PIANO_MCA_PD_VERIFIED:
+          CHECK((mca.cp_mca || mca.pd_mipps) && pd());
+          value = pdVerified;
+          break;
         case PIANO_MCA_PDOS:
           if (!pdosReadable) piano_contract_put32(reply.data() + 16, 1);
           else if (connected && pd()) {
             for (unsigned j = 0; j < 7; ++j)
               for (unsigned k = 0; k < 3; ++k)
                 piano_contract_put32(payload + (j * 3 + k) * 4, pdos[j][k]);
-            continueRead(reply, i);
+            continueRead(reply, before);
             continue;
           }
           break;
-        case PIANO_MCA_VERIFY: case PIANO_MCA_LPD_STATUS: break;
+        case PIANO_MCA_VERIFY: value = verifyBusy; break;
+        case PIANO_MCA_LPD_STATUS: break;
         default: piano_contract_put32(reply.data() + 16, 1); break;
       }
       piano_contract_put32(payload, value);
-      continueRead(reply, i);
+      continueRead(reply, before);
     }
     publish();
   }
 
-  void continueRead(const Reply &reply, unsigned index) {
-    CHECK(piano_mca_receive(&mca, reply.data(), reply.size()) ==
-          (index + 1 == McaFields ? McaCycleDone : McaAnswer));
+  void continueRead(const Reply &reply, uint32_t before) {
+    const int rc = piano_mca_receive(&mca, reply.data(), reply.size());
+    CHECK(rc == (mca.cycles == before ? McaAnswer : McaCycleDone));
   }
 
   Reply transmit() {
     CHECK(mca.queued && !mca.in_flight);
+    if (link.cfg.mipps_required) CHECK(!link.checkPdAuth(mca, exchangeCurrent, failedExchange && !verifyBusy));
     const auto write = mca.queue[0];
     CHECK(piano_charge_write_allowed(&link.cfg, write.property, write.value, write.bytes));
     uint8_t wire[PIANO_MCA_REQUEST_BYTES];
@@ -233,14 +256,16 @@ struct Bench {
         maxIcl = std::max(maxIcl, icl);
         break;
       case PIANO_MCA_AICL_ENABLE:
-        CHECK(!contract.valid && bus < 6000 && value == 1 && write.bytes == 1);
-        aiclEnabled = true;
+        CHECK(((!contract.valid && bus < 6000) || (link.cfg.stock_table && contract.valid && (bus < 6000 || bus == 9000))) && value == 1 && write.bytes == 1);
+        if (refuseHvAicl && bus == 9000) piano_contract_put32(reply.data() + 16, 1);
+        else aiclEnabled = true;
         break;
       case PIANO_MCA_RERUN_AICL:
-        CHECK(!contract.valid && bus < 6000 && aiclEnabled && value == 1 && write.bytes == 1);
+        CHECK(((!contract.valid && bus < 6000) || (link.cfg.stock_table && contract.valid && (bus < 6000 || bus == 9000))) && aiclEnabled && value == 1 && write.bytes == 1);
         aiclResult = aiclReportsCurrent ? std::min(sourceLimit, icl) : 0;
         ++aiclReruns;
         break;
+      case PIANO_CHG_ITERM: CHECK(link.cfg.cp_full); break;
       case PIANO_MCA_FCC: fcc = value; break;
       case PIANO_MCA_TERM_VOLT: fv = value; break;
       case PIANO_MCA_CHARGE_ENABLE:
@@ -251,23 +276,45 @@ struct Bench {
         break;
       case PIANO_MCA_PPS: {
         const uint32_t ma = (value & 0xffff) * 50;
-        CHECK(adapter.hv == 2 && value >> 16 == 450 && ma >= 500 && ma <= 2500 && ma <= pdos[1][2]);
-        CHECK(link.plan.charge && !expectHeld && fv == 4400);
+        const auto offer = std::find_if(std::begin(pdos), std::end(pdos), [ma](const auto &pdo) {
+          return pdo[0] < 9000 && pdo[1] >= 9000 && ma <= pdo[2];
+        });
+        CHECK(adapter.hv == 2 && value >> 16 == 450 && ma >= 500 && ma <= 3000 && offer != std::end(pdos));
+        CHECK(link.plan.charge && !expectHeld && fv == (bus == 5000 && !link.cfg.cp_full ? 4400u : 4480u));
         if (bus == 5000) {checkBarrier(); ++raises;}
+        CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
         ++ppsWrites;
+        if (refusePps) {
+          piano_contract_put32(reply.data() + 16, 1);
+          break;
+        }
         bus = 9000;
-        rdo = 2u << 28 | 450u << 9 | ma / 50;
+        rdo = uint32_t(offer - pdos + 1) << 28 | 450u << 9 | ma / 50;
         break;
       }
       case PIANO_MCA_PD_FIXED: case PIANO_MCA_QC_VOLT:
         CHECK(connected && (value == 5000 || value == 9000));
         checkBarrier();
         if (value == 9000) {
-          CHECK(link.plan.charge && !expectHeld && fv == 4400);
+          CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
+          CHECK(link.plan.charge && !expectHeld && fv == (link.cfg.cp_full ? 4480u : 4400u));
+          ++fixedAttempts;
+          if (refuseFixed) {
+            piano_contract_put32(reply.data() + 16, 1);
+            break;
+          }
           ++raises;
         } else ++withdrawals;
         bus = value;
-        rdo = bus == 9000 ? (2u << 28 | (adapter.initialMa / 10) << 10 | adapter.initialMa / 10) : fixed5Rdo;
+        rdo = fixed5Rdo;
+        if (pd() && bus == 9000) {
+          auto offer = std::find_if(std::begin(pdos), std::end(pdos), [](const auto &pdo) {
+            return pdo[0] == 9000 && pdo[1] == 9000;
+          });
+          CHECK(offer != std::end(pdos));
+          const auto object = uint32_t(offer - pdos + 1);
+          rdo = object << 28 | ((*offer)[2] / 10) << 10 | (*offer)[2] / 10;
+        }
         if (bus == 5000 && vendorFallback) reportVendor5V();
         break;
       default: CHECK(false);  // The buck has no SC8541, MiPPS or QC pulse writes.
@@ -306,6 +353,9 @@ struct Bench {
       tick(1000);
       if (icl == adapter.initialMa && (!adapter.hv || link.st.hv == PIANO_CHG_HV_ON)) break;
     }
+    if (!enable || icl != adapter.initialMa || bus != (adapter.hv ? 9000u : 5000u))
+      std::fprintf(stderr, "attach state: VBUS=%u ICL=%u/%u FCC=%u FV=%u enable=%u HV=%u fallback=%u\n",
+                   bus, icl, adapter.initialMa, fcc, fv, enable, link.st.hv, link.plan.fallback);
     CHECK(enable && icl == adapter.initialMa && bus == (adapter.hv ? 9000u : 5000u));
   }
 
@@ -346,6 +396,7 @@ static void healthStress(Adapter adapter) {
   }
   CHECK(b.withdrawals == (adapter.hv ? 1u : 0u));
   b.expectHeld = false;
+  b.gauges[0].regs[kGaugeTemperature] = 2732 + 300;
   b.soc(74, 75);
   b.tick();
   CHECK(b.enable && !b.link.st.hold && b.resumes == 1);
@@ -398,7 +449,7 @@ static void ppsCadence() {
     CHECK(b.decide().decided);
     b.drainWrites();
     CHECK(b.ppsWrites == writes + 1 && b.link.st.hv_asked_ms == b.now);
-    CHECK(b.contract.protocol == PIANO_CONTRACT_PPS && b.contract.mv == 9000 && b.contract.ma == 2500);
+    CHECK(b.contract.protocol == PIANO_CONTRACT_PPS && b.contract.mv == 9000 && b.contract.ma == 3000);
     CHECK(b.bus == 9000 && b.icl == 2500 && b.enable && b.raises == 1 && !b.withdrawals);
   }
 }
@@ -523,7 +574,7 @@ static void hotFloat() {
     b.tick(1000);
   };
   temperature(479);
-  CHECK(b.fv == 4400 && b.enable && !b.link.st.term_hot);
+  CHECK(b.link.st.hv != PIANO_CHG_HV_ON && b.fv == 4400 && b.enable && !b.link.st.term_hot);
   temperature(480);
   CHECK(b.fv == 4060 && !b.enable && b.link.st.term_hot && b.link.st.fv_hold);
   CHECK(b.link.plan.why_off == PIANO_CHG_OFF_WARM_FV);
@@ -538,6 +589,7 @@ static void hotFloat() {
   CHECK(b.fv == 4060 && !b.enable && b.link.st.fv_hold);
   temperature(459);
   CHECK(b.fv == 4400 && b.enable && !b.link.st.term_hot && !b.link.st.fv_hold && b.bus == 5000);
+  temperature(300);
   b.startCharging();
 }
 
@@ -553,12 +605,109 @@ static void defaults() {
   CHECK(source.is_open());
   const std::string code{std::istreambuf_iterator<char>(source), std::istreambuf_iterator<char>()};
   for (const char *setting : {"gArgs.b4pd = bootArg(\"piano-power-b4pd\", 0) == 1;",
-                              "gArgs.cp = bootArg(\"piano-power-cp\", 1) == 1;",
-                              "gArgs.cpAuto = gArgs.cpMca && bootArg(\"piano-power-cp-auto\", 0) == 1;",
+                              "gArgs.cp = bootArg(\"piano-power-cp\", chargeimage::defaults.cp) == 1;",
+                              "gArgs.cpAuto = gArgs.cpMca && bootArg(\"piano-power-cp-auto\", chargeimage::defaults.cpAuto) == 1;",
                               "o.sourceMax = true;",
                               "gArgs.healthStop = bootArg(\"piano-power-health-stop\", 80);",
                               "gArgs.healthResume = bootArg(\"piano-power-health-resume\", 75);"})
     CHECK(code.find(setting) != std::string::npos);
+}
+
+static void androidPdCapture() {
+  // Android all:30109–30231 for events. The fixed PDO list is Pad1 fallback's MCA read, since Android's perf
+  // summary has no PDO payload. Mix in a test APDO to exercise fixed 9 V preference.
+  scenario = "Android 5 V AICL and verification before fixed 9 V";
+  Bench b({"5 V/3 A and 9 V/3 A PD", PIANO_CHG_T_PD, 1, 2, 3000}, true, true);
+  b.pdos[2][0] = 3300;
+  b.pdos[2][1] = 11000;
+  b.pdos[2][2] = 3000;
+  CHECK(b.icl == 100 && !b.mca.cp_mca && b.mca.pd_mipps);
+  b.tick();
+  CHECK(b.aiclEnabled && b.icl <= 500 && b.raises == 0);
+  b.verifyBusy = true;
+  b.ticks(3);
+  CHECK(b.link.plan.ladder == PIANO_CHG_LAD_MIPPS && b.icl == 3000 && b.fcc == 3000 &&
+        b.aiclReruns == 1 && b.aiclResult == 3000 && b.raises == 0);
+  b.pdVerified = true;
+  b.tick();
+  CHECK(b.raises == 0);
+  b.typeVerified = true;
+  b.tick();  // VERIFY_PROCESS is still set.
+  CHECK(b.raises == 0);
+  b.verifyBusy = false;
+  b.tick();  // Cached type/PD_VERIFIED without this attachment's exchange.
+  CHECK(b.raises == 0 && b.link.plan.fallback == PIANO_CHG_FALLBACK_AUTH);
+  b.exchangeCurrent = true;
+  b.tick();  // 500 mA before the voltage write.
+  CHECK(b.icl <= 500 && b.fcc <= 500 && b.raises == 0);
+
+  b.now += 1000;
+  b.sample();
+  b.readCycle();
+  CHECK(b.decide().decided && b.link.st.volt_want_prop == PIANO_CHG_PD_FIXED && b.link.st.volt_want_value == 9000);
+  CHECK(b.mca.queued && b.link.checkPdAuth(b.mca, false));  // Cancel a queued raise if attach proof is withdrawn before send.
+  b.exchangeCurrent = false;
+  CHECK(b.decide().decided);
+  b.drainWrites();
+  CHECK(b.raises == 0 && b.bus == 5000);
+  b.exchangeCurrent = true;
+  b.ticks(6);
+  CHECK(b.raises == 1 && b.bus == 9000 && b.link.in.contract_protocol == 1 &&
+        b.link.plan.icl_why == PIANO_CHG_ICL_9V && b.icl == 1600 && b.fcc == 3200);
+
+  scenario = "Android PPS source with a validated APDO at 9 V";
+  Bench apdo(pps, true, true);
+  apdo.exchangeCurrent = apdo.pdVerified = apdo.typeVerified = true;
+  for (unsigned i = 0; i < 6; ++i) apdo.tick(1000);
+  CHECK(apdo.ppsWrites && apdo.link.in.contract_protocol == 2 && apdo.link.plan.icl_why == PIANO_CHG_ICL_9V);
+  CHECK(apdo.icl == 2500 && apdo.fcc == PIANO_CHG_FCC_HV_MAX);
+  apdo.tick(1000);
+  const unsigned scans = apdo.aiclReruns;
+  CHECK(scans > 0);
+  for (unsigned i = 0; i < 16; ++i) apdo.tick(1000);
+  CHECK(apdo.aiclReruns == scans && apdo.icl == 2500);
+}
+
+static void stuckHvAicl() {
+  scenario = "fixed 9 V AICL reads zero after the enable";
+  for (bool refuse : {false, true}) {
+    Bench b(fixed, true);
+    b.ignoreHvAicl = true;
+    b.refuseHvAicl = refuse;
+    b.verifyBusy = true;
+    b.ticks(4);
+    CHECK(b.aiclEnabled && b.link.st.aicl_enabled && b.bus == 5000);
+    b.verifyBusy = false;
+    while (b.bus == 5000 && b.now < 60000) b.tick(500);
+    CHECK(b.bus == 9000);
+    b.tick(500);
+    CHECK(b.icl < 1600);
+    for (unsigned i = 0; i < 7; ++i) b.tick(500);
+    if (refuse) CHECK(b.link.st.tries[PIANO_CHG_S_AICL] == 3 && b.icl == 1600);
+    else CHECK(b.icl < 1600);
+    for (unsigned i = 0; i < 14; ++i) b.tick(500);
+    CHECK(b.bus == 9000 && b.icl == 1600 && b.fcc == 3200);
+  }
+}
+
+static void vendorRdoAtFiveVolts() {
+  scenario = "November 24 vendor objects outside the two fixed PDOs";
+  for (const bool pump : {false, true}) {
+    Bench b({"stock adapter", PIANO_CHG_T_PD, pump ? 2u : 1u, 2, 3000}, true, pump, pump);
+    b.pdos[1][0] = b.pdos[1][1] = 9000;
+    b.pdos[1][2] = 3000;
+    b.pdosReadable = false;
+    b.rdo = vendor5Rdo;
+    b.ticks(4);
+    CHECK(!b.contract.valid && !b.contract.offer_n && b.bus == 5000 && b.icl >= 500 && !b.raises);
+    b.pdosReadable = true;
+    for (const uint32_t rdo : {0x7301f441u, 0x53026e3cu}) {
+      b.rdo = rdo;
+      b.ticks(4);
+      CHECK(!b.contract.valid && b.contract.rdo == rdo && b.link.in.rdo_object == (rdo >> 28));
+      CHECK(b.icl >= 500 && b.icl <= 3000 && b.bus == 5000 && !b.raises && !b.ppsWrites);
+    }
+  }
 }
 
 static void sourceCeilings() {
@@ -693,8 +842,66 @@ static void stalePdTypecFallback() {
   }
 }
 
+// Exercise both completed authentication outcomes through the ordinary buck ladder.
+static void pumpFallbackLadder(bool authenticated) {
+  struct Case {bool refuseInitial, refuseFixed;};
+  for (const Case mode : {Case{false, false}, Case{false, true}, Case{true, false}, Case{true, true}}) {
+    scenario = authenticated ? "verified buck ladder" : "failed MiPPS, standard buck ladder";
+    Bench b(pps, true, true, true);
+    std::copy(std::begin(b.pdos[1]), std::end(b.pdos[1]), b.pdos[2]);
+    b.pdos[1][0] = b.pdos[1][1] = 9000;
+    b.pdos[1][2] = 3000;
+    b.failedExchange = !authenticated;
+    b.exchangeCurrent = b.pdVerified = b.typeVerified = authenticated;
+    b.verifyBusy = true;
+    b.ticks(3);
+    CHECK(!b.ppsWrites && !b.fixedAttempts);
+    b.verifyBusy = false;
+    b.refuseFixed = mode.refuseFixed;
+    if (!mode.refuseInitial) {
+      for (unsigned i = 0; i < 50 && !(b.icl == 2500 && b.link.in.contract_protocol == 2); ++i) b.tick(500);
+      CHECK(b.link.in.contract_protocol == 2 && b.icl == 2500 && b.ppsWrites && !b.fixedAttempts);
+    }
+    b.refusePps = true;  // firmware rejects the initial request or an active lease renewal
+    for (unsigned i = 0; i < 200; ++i) b.tick(500);
+    CHECK(b.link.st.pps_buck_refused && b.withdrawals && b.fixedAttempts);
+    if (mode.refuseFixed) CHECK(b.bus == 5000 && b.icl >= 500 && b.link.st.hv == PIANO_CHG_HV_BLOCKED);
+    else CHECK(b.bus == 9000 && b.link.in.contract_protocol == 1 && b.icl == 1600 && b.fcc == 3200);
+    const auto attempts = b.ppsWrites;
+    b.ticks(3);
+    CHECK(b.ppsWrites == attempts);
+    CHECK(bool(b.link.in.valid & PIANO_CHG_IN_PD_AUTH) == authenticated);
+    b.cable(false);
+    b.failedExchange = false;
+    b.exchangeCurrent = b.pdVerified = b.typeVerified = false;
+    b.ticks(4);
+    b.cable(true);
+    b.refusePps = false;
+    b.ticks(4);
+    CHECK(!b.link.st.pps_buck_refused && b.ppsWrites == attempts && b.bus == 5000);
+    b.exchangeCurrent = b.pdVerified = b.typeVerified = true;
+    for (unsigned i = 0; i < 30 && b.icl != 2500; ++i) b.tick(500);
+    CHECK(b.ppsWrites > attempts && b.icl == 2500 && b.link.in.contract_protocol == 2);
+  }
+}
+static void fixedOnlyAfterFailedMiPps() {
+  scenario = "pump image, fixed-only third-party adapter";
+  Bench b({"fixed PD", PIANO_CHG_T_PD, 2, 2, 3000}, true, true, true);
+  b.pdos[1][0] = b.pdos[1][1] = 9000;
+  b.pdos[1][2] = 3000;
+  b.failedExchange = true;
+  b.ticks(12);
+  CHECK(!b.ppsWrites && b.fixedAttempts == 1 && b.bus == 9000 && b.icl == 1600);
+}
+
 int main() {
+  fixedOnlyAfterFailedMiPps();
+  pumpFallbackLadder(false);
+  pumpFallbackLadder(true);
   defaults();
+  androidPdCapture();
+  stuckHvAicl();
+  vendorRdoAtFiveVolts();
   sourceCeilings();
   sourceSag();
   stalePdTypecFallback();
