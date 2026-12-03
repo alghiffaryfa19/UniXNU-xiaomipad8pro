@@ -57,7 +57,7 @@ struct Bench {
   unsigned ppsWrites = 0, raises = 0, withdrawals = 0, stops = 0, resumes = 0;
   unsigned maxIcl = 0, sourceLimit = 3000, aiclResult = 0, aiclReruns = 0;
   bool aiclStatusReadable = true, aiclEnabled = false, aiclReportsCurrent = true;
-  bool connected = true, vendorFallback = false, expectHeld = false;
+  bool connected = true, vendorFallback = false, expectHeld = false, cpOff = true;
 
   explicit Bench(Adapter source, bool daily = false) : adapter(source) {
     if (pd()) {
@@ -144,7 +144,8 @@ struct Bench {
     port.sourceSeen = port.attached = connected;
     LinkView view;
     view.nowMs = now;
-    view.chargerPdUp = view.safetyFresh = view.cpOff = view.dtptValid = true;
+    view.chargerPdUp = view.safetyFresh = view.dtptValid = true;
+    view.cpOff = cpOff;
     view.chargerPdUpMs = 1;
     view.contract = &contract;
     view.board = &board;
@@ -578,8 +579,9 @@ static void sourceCeilings() {
   limited.checkHeld();
   CHECK(limited.icl == 3000);
 
-  scenario = "3 A Rp source with the reported weak-port behavior";
+  scenario = "3 A Rp weak port with no pump proof";
   Bench weak({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000}, true);
+  weak.cpOff = false;
   weak.sourceLimit = 900;
   weak.ticks(4);
   weak.bus = 4550;
