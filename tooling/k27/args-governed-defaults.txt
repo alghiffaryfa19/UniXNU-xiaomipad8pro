@@ -88,13 +88,13 @@ piano-keyboard-hall-active-low|E|1|package/PianoKeyboard/PianoKeyboard.cpp:188|b
 piano-policy-lid|A|1|package/PianoPolicy/PianoPolicy.cpp:135|gArgs\.lid = bootArg\("piano-policy-lid", (1)\)
 piano-policy-profile|A|2|package/PianoPolicy/PianoPolicy.cpp:136|gArgs\.profile = bootArg\("piano-policy-profile", (2)\)
 piano-policy-lid-arm|E|1|package/PianoPolicy/PianoPolicy.cpp:435|bootArg\("piano-policy-lid-arm",\s?(1)\)
-native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1253|uint32_t builtin = (1);
-native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1383|unsigned nightShift = (1);
-native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1550|unsigned shot = (1);
-native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1445|unsigned lossless = (1);
-piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1289|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
-piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1309|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
-piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1320|bootArg\("piano-dpu-flip-ring", (1)\)
+native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1263|uint32_t builtin = (1);
+native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1393|unsigned nightShift = (1);
+native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1560|unsigned shot = (1);
+native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1455|unsigned lossless = (1);
+piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1354|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
+piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1374|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
+piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1385|bootArg\("piano-dpu-flip-ring", (1)\)
 piano-dpu-clean-skip|A|1|package/PianoDpu/DpuClean.h:12|bootArg\("piano-dpu-clean-skip", (1)\)
 piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:67|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
 piano-dpu-panel|A|1|package/PianoDpu/DpuSliceArgs.h:80|argNumber\("piano-dpu-panel", (1), 0, UINT32_MAX\)
@@ -167,7 +167,7 @@ native-ufs-shared-part|V|-|package/NativeUfs/NativeUfs.cpp:4597|(gWantShared = g
 # time is the ADT's /chosen piano-clock-floor (the RTC-invalid floor); the timezone is the OS's /etc/localtime.
 droidvm-utc|V|-|patches/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch:168|[(]droidvm-utc off the command line[)]: the RTC-invalid floor is /chosen/(piano-clock-floor)|site-pin: the RTC-invalid floor is the ADT property (make-piano-adt --clock-floor; the builders stamp it)
 droidvm-tz|V|-|-|-|no repo reader: the seed settime.sh's tz repoint (kern.bootargs reader) never fires; /etc/localtime is the OS image's own setting
-native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1837|uint32_t vblankArg = (1);|the DPU's vsync as the display tick (K11 #6); 0 keeps the software timers (the leash/miss fallbacks unchanged)
+native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1848|uint32_t vblankArg = (1);|the DPU's vsync as the display tick (K11 #6); 0 keeps the software timers (the leash/miss fallbacks unchanged)
 piano-rsc-irq|E|1|package/PianoPower/PianoAdsp.cpp:675|uint32_t gRscIrqArg = (1);|the RSC TCS-done wake between the polls (K11 #7, PianoRscIrq.h; PianoKeyboard/PianoCamera/PianoVideo read the same default); 0 keeps the 1 ms sleeps, and the no-sleep readers (Wifi/Bt/A830) stay polled either way
 # wifi6-he (20261202): HE (802.11ax) joins, strictly opt-in — the switch absent or 0 keeps every join's commands, frames and
 # Apple80211 answers byte-identical to the image before it; machdep.piano_wifi_he flips it at run time (a rejoin).
