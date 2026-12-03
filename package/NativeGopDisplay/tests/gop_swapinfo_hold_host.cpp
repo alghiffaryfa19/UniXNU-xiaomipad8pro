@@ -15,11 +15,10 @@ struct SwapInfo {
 static_assert(sizeof(SwapInfo) == 48);
 constexpr unsigned kRingSize = 6;
 constexpr unsigned kCapacity = kRingSize - 1;
-constexpr unsigned kHoldWord = 7634 / sizeof(uint16_t);
-static_assert(gopswapinfo::kSwapInfoHeld == 7634);
 constexpr uint64_t kPeriod = 8'333'333;
 
 using Display = std::array<uint16_t, 9120 / sizeof(uint16_t)>;
+static_assert(sizeof(Display) == 9120);
 
 SwapInfo info(uint32_t id)
 {
@@ -66,12 +65,18 @@ struct Framebuffer {
     }
 };
 
+template <unsigned ABI, unsigned Offset>
 void shortHold()
 {
-    Framebuffer<1> fb;
+    static_assert(gopswapinfo::kHoldsABI(ABI));
+    static_assert(gopswapinfo::kSwapInfoHeld(ABI) == Offset);
+    constexpr unsigned kHoldWord = Offset / sizeof(uint16_t);
+    Framebuffer<ABI> fb;
     fb.display.fill(0x7c3e);
-    fb.display[kHoldWord] = 0;
     auto expected = fb.display;
+    assert(gopswapinfo::setHeld<ABI>(fb.display.data(), true, false));
+    expected[kHoldWord] = 0;
+    assert(fb.display == expected);
     fb.complete(1);
     fb.power(false);
     expected[kHoldWord] = 1;
@@ -92,9 +97,10 @@ void shortHold()
     assert(fb.dispatched.size() == 4 && fb.dispatched[3].id == 4 && fb.flushed == 2);
 }
 
+template <unsigned ABI>
 void longHold()
 {
-    Framebuffer<1> fb;
+    Framebuffer<ABI> fb;
     constexpr unsigned kDarkCompletions = 6 * 60 * 60 * 120;
     fb.complete(1);
     fb.power(false);
@@ -115,13 +121,14 @@ void longHold()
     fb.complete(kDarkCompletions + 3);
     fb.power(true);
     assert(fb.flushed == kCapacity + 1 && fb.dispatched.back().id == kDarkCompletions + 3);
-    std::printf("  six-hour hold: %u completions, %u discarded, %u replayed at first wake\n",
-                kDarkCompletions, fb.dropped, kCapacity);
+    std::printf("  ABI %u six-hour hold: %u completions, %u discarded, %u replayed at first wake\n",
+                ABI, kDarkCompletions, fb.dropped, kCapacity);
 }
 
+template <unsigned ABI>
 void killSwitch()
 {
-    Framebuffer<1> fb;
+    Framebuffer<ABI> fb;
     fb.enabled = false;
     const auto original = fb.display;
     std::array<SwapInfo, 20> legacy{};
@@ -141,10 +148,10 @@ void killSwitch()
     assert(std::memcmp(fb.dispatched.data(), legacy.data(), sizeof(legacy)) == 0);
 }
 
-template <unsigned ABI>
 void incompatibleAbi()
 {
-    Framebuffer<ABI> fb;
+    static_assert(!gopswapinfo::kHoldsABI(3));
+    Framebuffer<3> fb;
     fb.display.fill(0x93e7);   // a nonzero family word must never be treated as hold
     const auto original = fb.display;
     fb.power(false);
@@ -158,10 +165,12 @@ void incompatibleAbi()
 
 int main()
 {
-    shortHold();
-    longHold();
-    killSwitch();
-    incompatibleAbi<2>();
-    incompatibleAbi<3>();
-    std::puts("gop_swapinfo_hold_host: 5 cases passed");
+    shortHold<1, 7634>();
+    shortHold<2, 9114>();
+    longHold<1>();
+    longHold<2>();
+    killSwitch<1>();
+    killSwitch<2>();
+    incompatibleAbi();
+    std::puts("gop_swapinfo_hold_host: 7 cases passed");
 }

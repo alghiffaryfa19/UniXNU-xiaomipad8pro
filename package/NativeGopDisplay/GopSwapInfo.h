@@ -5,25 +5,29 @@
 
 namespace gopswapinfo {
 
-// In the 27.0.1 collection this is AppleParavirtDisplay's word in the base
-// class's tail padding. The same offset belongs to the family on ABI 2.
-inline constexpr unsigned kHoldABI = 1;
-inline constexpr unsigned kSwapInfoHeld = 7634;
+inline constexpr bool kHoldsABI(unsigned abi) { return abi == 1 || abi == 2; }
+
+// AppleParavirtDisplay's u16 in the base class's tail padding. The mac17j
+// layout shifts the tail by 1480 bytes, keeping the slot six bytes from the end.
+inline constexpr unsigned kSwapInfoHeld(unsigned abi)
+{
+    return abi == 1 ? 7634 : abi == 2 ? 9114 : 0;
+}
 
 template <unsigned ABI>
 inline bool held(void *display)
 {
-    if constexpr (ABI == kHoldABI)
-        return *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(display) + kSwapInfoHeld) != 0;
+    if constexpr (kHoldsABI(ABI))
+        return *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(display) + kSwapInfoHeld(ABI)) != 0;
     return false;
 }
 
 template <unsigned ABI>
 inline bool setHeld(void *display, bool enabled, bool hold)
 {
-    if constexpr (ABI == kHoldABI) {
+    if constexpr (kHoldsABI(ABI)) {
         if (enabled) {
-            *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(display) + kSwapInfoHeld) = hold;
+            *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(display) + kSwapInfoHeld(ABI)) = hold;
             return true;
         }
     }
