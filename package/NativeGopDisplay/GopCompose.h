@@ -23,6 +23,7 @@
 //     panel, and the plan's rules for when the whole panel is composed instead.
 //   - The panel before the first frame: left to a verbose boot's text console, black otherwise (startPlan).
 #pragma once
+#include "../include/PianoDisplayProducer.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -169,6 +170,12 @@ struct Tables {
   }
 };
 inline bool baseFormat(uint32_t format) {return format == kFormatBGRA || format == kFormatRGhA || format == kFormatB3A8;}
+
+struct FrameLayout {
+  uint64_t width, height, rowBytes, offset;
+  uint32_t format, planes;
+  bool operator==(const FrameLayout &) const = default;
+};
 inline unsigned bytesPerPixel(uint32_t format) {return format == kFormatRGhA ? 8 : 4;}
 
 // Only visible bytes of the final row need to be mapped.
@@ -389,10 +396,12 @@ struct SwapLayers {
   const void *surface[kLayers] = {};
   int32_t x1 = 0, y1 = 0;
   DirtyRegion dirty;
+  uint32_t scaledWidth = 0, scaledHeight = 0;
 };
 struct LayerState {   // what each layer shows
   const void *surface[kLayers] = {};
   int32_t x1 = 0, y1 = 0;
+  uint32_t scaledWidth = 0, scaledHeight = 0;
 };
 struct LayerChange {
   bool base = false;        // layer 0 has a new frame (a surface, possibly the same one again)
@@ -415,6 +424,8 @@ inline LayerChange applySwap(LayerState &state, const SwapLayers &swap)
     if (i == 0) {
       c.base = next != nullptr;
       c.baseOff = !next && previous;
+      state.scaledWidth = next ? swap.scaledWidth : 0;
+      state.scaledHeight = next ? swap.scaledHeight : 0;
     } else if (i == 1) {
       c.overlay = next || previous;   // hidden -> hidden changes nothing
       if (next) {
@@ -430,6 +441,11 @@ inline LayerChange applySwap(LayerState &state, const SwapLayers &swap)
 }
 
 // --------------------------------------------------------------------------------------------------------------------- the jobs
+struct ScanoutSource {
+  pianodisplay::Fence producer;
+  const void *memory = nullptr;
+  uint32_t seed = 0;
+};
 // What the copy thread draws: a snapshot of the layers (the caller holds a reference to base and overlay for the job's life).
 struct Job {
   enum Kind : uint8_t {kNone = 0, kCursor = 1, kFull = 2};
@@ -449,6 +465,12 @@ struct Job {
   const void *overlay = nullptr;   // layer 1 (nullptr: hidden)
   int32_t x1 = 0, y1 = 0;
   uint64_t serial = 0;    // the order of the jobs: they run in increasing serials
+  uint64_t displayGeneration = 0;  // physical DP only
+  uint8_t scanoutActive = 0, scanoutChanged = 0;  // raw IOMFB slot masks before the cursor policy
+  bool scanoutFullscreen = false, scanoutFamilyReady = false;
+  bool gpuRepair = false; // rebuild the firmware framebuffer after an expired writer retires
+  ScanoutSource scanout[2];  // both supported layers, including unchanged layers
+  uint32_t scaledWidth = 0, scaledHeight = 0;
 };
 // A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the fence of whichever has one, the
 // union of what both had to compose of layer 0 (the frames merged were never drawn, so each one's change is still to show).
@@ -458,6 +480,7 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   if (older.kind > j.kind) j.kind = older.kind;
   j.refresh = older.refresh && newer.refresh;
   j.last = j.refresh && (older.last || newer.last);
+  j.gpuRepair = j.refresh && (older.gpuRepair || newer.gpuRepair);
   if (!newer.fenced && older.fenced) {
     j.fenced = true;
     j.fence = older.fence;
@@ -558,15 +581,37 @@ struct PanelState {   // the copy thread's
   Rect sinceFull;         // the bounding box of the frames' damage composed since the last whole composition (a refresh's area)
 };
 struct Plan {
+  static constexpr unsigned kMaxRects = 3;
   bool tryFlip = false;      // offer the base to the DPU first (flip mode, a swap's full job, no cursor on the panel)
   unsigned count = 0;        // the rectangles to compose into the boot framebuffer (when not flipped)
-  Rect rect[3];
+  Rect rect[kMaxRects];
   bool full = false;         // rect[0] is the whole panel (statistics and thumbnails come from those)
   bool damage = false;       // a frame (or its refresh) composed from its damage: frameRect and the cursor's rectangles
   Rect frameRect;            // with damage: the part of layer 0 recomposed (possibly empty)
   bool bootBack = false;     // then ask the DPU for the boot framebuffer back (flip mode)
-  bool cursorForced = false; // flip mode composes because a cursor is on the panel (the DPU has no cursor pipe yet)
+  bool cursorForced = false; // the composition fallback has a visible cursor
 };
+
+enum class CursorWork { legacy, frame, update, shadow };
+inline CursorWork cursorWork(bool enabled, const PanelState &panel, const Job &job, bool cursorRequested)
+{
+  if (!enabled || !job.flip || job.refresh || !cursorRequested)
+    return CursorWork::legacy;
+  // A software cursor already in the splash needs a new frame to replace
+  // its pixels. A cursor-only swap also cannot establish a missing base.
+  if (job.kind == Job::kFull) return job.base ? CursorWork::frame : CursorWork::shadow;
+  if (!panel.cursor.empty() || (!panel.flipped && !panel.current && job.base))
+    return CursorWork::shadow;
+  return CursorWork::update;
+}
+inline Plan fullCopyPlan(const Rect &bounds)
+{
+  Plan plan;
+  plan.full = true;
+  plan.count = 1;
+  plan.rect[0] = bounds;
+  return plan;
+}
 // One more rectangle of a damage plan: every rectangle it overlaps is folded into it (again while it grows), then it is added. Composing
 // a pixel twice would be harmless, but costs; a plan gets at most three (the frame's damage and the cursor's two).
 inline void addRect(Plan &plan, const Rect &r)
@@ -583,10 +628,10 @@ inline void addRect(Plan &plan, const Rect &r)
         break;
       }
   }
-  if (plan.count < 3)
+  if (plan.count < Plan::kMaxRects)
     plan.rect[plan.count++] = merged;
   else
-    plan.rect[2] = unite(plan.rect[2], merged);
+    plan.rect[Plan::kMaxRects - 1] = unite(plan.rect[Plan::kMaxRects - 1], merged);
 }
 // cursor: the overlay's rectangle on the panel for this job (overlayOnPanel; empty when hidden). damageOk (the copy thread's verdict,
 // 2026-11-12): a frame may be composed from its damage: damage copies are on for the boot, the frame's GPU work was fence-covered (a
@@ -741,6 +786,8 @@ struct Pipeline {
     job.overlay = layers.surface[1];
     job.x1 = layers.x1;
     job.y1 = layers.y1;
+    job.scaledWidth = layers.scaledWidth;
+    job.scaledHeight = layers.scaledHeight;
   }
   // The job a swap needs (kind kNone: none; it then completes at once) and what it did to the layers. A new frame starts the refresh
   // countdown; layer 0 off ends it. A new frame with a dirty region (and damage on) names what of layer 0 changed; one without, the
@@ -806,6 +853,19 @@ struct Pipeline {
   bool retryJob(bool unfinished, Job *job)
   {
     return unfinished && forcedRefreshJob(job);
+  }
+  // The DPU is blanked awaiting native pixels. Queue this even if VBL stopped
+  // or a swap is waiting. If a swap job already occupies the slot it can do the copy.
+  Job nativeRecoveryJob()
+  {
+    Job job;
+    job.kind = Job::kFull;
+    job.refresh = true;
+    job.last = true;
+    snapshot(job);
+    job.scaledWidth = job.scaledHeight = 0;
+    job.serial = ++serial;
+    return job;
   }
   // The swap that waited completes; a flipped frame needs no refresh copies.
   void swapDone(bool flipped)

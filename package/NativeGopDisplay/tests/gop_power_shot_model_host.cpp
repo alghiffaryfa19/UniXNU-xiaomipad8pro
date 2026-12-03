@@ -852,6 +852,33 @@ void testShotSourceAndBounds()
     CHECK(gop_shot_chunk(SIZE_MAX, UINT16_MAX, &offset) == 0);
 }
 
+void testScaledPresentationCapture()
+{
+    gopshot::CaptureState capture;
+    PanelPower power;
+    const flip::Target up{uint32_t(pianodpu::kSplash), 12800, false, {2700, 1800}};
+    const flip::Target down{uint32_t(pianodpu::kSplash), 14464, false, {3600, 2400}};
+    CHECK(!flip::sameTarget(up, {}) && !flip::sameTarget(up, down));
+    const uint64_t nativeEpoch = capture.epoch;
+    capture.beginWrite();
+    CHECK(capture.check(nativeEpoch, power.canPresent(), true) == EBUSY);
+    capture.finishWrite();
+    CHECK(capture.check(capture.epoch, power.canPresent(), up.scale.scaled()) == ENOTSUP);
+    CHECK(power.request(false) && capture.setPower(false));
+    bool on = true;
+    CHECK(power.begin(on) && !on);
+    power.finish(on);
+    CHECK(capture.check(capture.epoch, power.canPresent(), true) == ENXIO);
+    CHECK(power.request(true) && power.begin(on) && on);
+    power.finish(on);
+    CHECK(capture.setPower(true));
+    CHECK(capture.check(capture.epoch, power.canPresent(), down.scale.scaled()) == ENOTSUP);
+    capture.beginWrite();
+    capture.finishWrite();
+    CHECK(capture.check(capture.epoch, power.canPresent()) == 0);
+    CHECK(capture.check(nativeEpoch, power.canPresent()) == EBUSY);
+}
+
 } // namespace
 
 int main()
@@ -863,5 +890,6 @@ int main()
     testDeadlines();
     testShotDiagnostics();
     testShotSourceAndBounds();
+    testScaledPresentationCapture();
     std::puts("NativeGopDisplay power, pacing, and GopShot model passed");
 }

@@ -225,6 +225,14 @@ void refresh()
                (unsigned long long)stats.cleanFull, (unsigned long long)stats.toBoot, (unsigned long long)stats.cleanUnderruns,
                clean.pendingUnderruns, unsigned(clean.serving));
   }
+  scaler::Snapshot rgb;
+  if (gSnapshotOn && s.readable && flipScalerSnapshot(rgb)) {
+    for (unsigned side = 0; side < 2; ++side) {
+      const auto &p = rgb.pipe[side];
+      out.line("scaler VIG%u: active %u pitch %u src-size %08x src-xy %08x out-size %08x out-xy %08x op %08x step %08x/%08x preload %08x",
+               side, unsigned(rgb.active), rgb.stride, p.srcSize, p.srcXY, p.outSize, p.outXY, p.mode, p.xStep, p.yStep, p.preload);
+    }
+  }
   if (gClockRead) clkread::formatReadback(clocks, gSnapshotOn, out, formatVotes);
   if (gMapFailures) out.line("snapshot: %u page maps failed so far (those words read as ffffffff)", gMapFailures);
   gLastUs = gClockRead ? nowUs() : at;
