@@ -647,7 +647,7 @@ static void test_ddr_floor_link_failure_cleanup()
     m.trains = expected != kErrLink;
     const Hw hw = hwOf(m);
     Options opt;
-    if (expected == kErrStopped) opt.stopAfter = kStepBar - 1;
+    if (expected == kErrStopped) opt.stopAfter = kStepEndpoint;
     PowerState power;
     fillState(power);
     CHECK(powerUp(power, hw, opt) == kErrNone);
