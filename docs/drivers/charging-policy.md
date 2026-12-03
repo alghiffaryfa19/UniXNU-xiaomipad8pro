@@ -15,7 +15,7 @@
   fix the battery health storage write. The [27.3 storage trace](power-bh2-powerd-analysis.md) identifies error normalization and
   the separate missing durable NVRAM backend; the raw failed operation is still unknown and the fix-image gate stays HOLD.
   Both reporting opt-ins remain default 0. [November 26 battery results](../results-2026-11-26.md#efi-memory-battery-and-video) · [November 27 RAM results](../results-2026-11-27.md#ram-qualification)
-- **PPS and direct charging.** The **9 V PPS buck** path up to 2.5 A has a host safety audit and awaits RAM qualification.
+- **PPS and direct charging.** The **9 V PPS buck** path up to 2.5 A remains **host-only / built, not run** on the tablet.
   **Charge Pump / MiPPS stays off by default.** The November 24 attended attempt stayed at a 100 mA input limit because of an
   unmapped vendor power object. The fix is built and awaits an owner-present test.
   [Audit and RAM qualification checklist](#25-b4-9-v-pps-buck-host-audit-and-ram-qualification) · [Hardware backlog, B4](../BACKLOG-hardware.md#2-backlog-b1b15)
@@ -182,8 +182,8 @@ then left alone (event). The option turned off after use writes 4400 once. 4540 
   packs still take > 100 mA a minute after a confirmed stop, a `STOP_LEAK` event (then the firmware's bit does not mean what
   Ubuntu found; turn the mode off and report).
 - **Cable changes preserve the SOC stop.** Detach restores the firmware's current limits while the health inhibit stays in force.
-  On a clean stop or restart, `piano_charge_shutdown()` hands charging back to firmware. The stubbed charger DXE leaves the
-  enable bit alone, and a warm reset preserves PMIC state (charging.md §0, §6).
+  On a clean stop or restart, `piano_charge_shutdown()` keeps the protected profile inhibited while SOC is unsupervised.
+  The stubbed charger DXE leaves the enable bit alone, and a warm reset preserves PMIC state (charging.md §0, §6).
 - **The charging hold.** `plan.hold_awake` = writes on, mode on, charge known, a known source attached, charging allowed (below
   the limit, not hot/cold). PianoPower creates one assertion on first use, `getPMRootDomain()->createPMAssertion(
   kIOPMDriverAssertionPreventSystemIdleSleepBit, kIOPMDriverAssertionLevelOff, this, "com.unixnu.driver.PianoPower.charging-hold")`,
@@ -273,11 +273,12 @@ Default `piano-power-policy=0`: none of this runs, PianoMca.c's built-in policy 
    `[Ns] policy:` line with every report.
 5. **Sleep, wake, shutdown.** PianoPower joins the power tree (`pianopower::join`, [power.md](../power.md) §4) only with the policy.
    `setPowerState(off)` raises the sleep ask and answers 3 s; the thread decides with `sleep = WILL_SLEEP` until the plan is ready (at
-   most 2 s) and calls `acknowledgeSetPowerState()`; with nothing reachable (no channel, charger_pd not up, the board not through)
-   at once. `setPowerState(on)` after an off is one more wake: the next decision forgets what the firmware took and asks for the
+   most 2 s) and calls `acknowledgeSetPowerState()`. The HV-cap profile requests sleep cancellation if the charge handover is
+   still unverified at the deadline. `setPowerState(on)` after an off is one more wake: the next decision forgets what the firmware took and asks for the
    resync (board configuration, port enable, UCSI read, everything read). A new charger generation (charger_pd up again) relinks the
    codec as before, and the policy sends everything again without a resync. `systemWillShutdown` waits up to 2.5 s for
-   `piano_charge_shutdown()` (a stop of ours lifted, the source back at 5 V), then the assertion is released.
+   `piano_charge_shutdown()` to return the source to 5 V. Battery-health and thermal inhibits and board current caps apply through
+   the handoff. The assertion is then released.
    `piano-reset-after` (PSCI, k27 0056) bypasses all of this.
    **Checked against the contract** ([power.md](../power.md) §4, 2026-11-11): off = the handover (the class's 5 V limits, 9 V back
    to 5 V, a protected charge stopped; nothing attached or nothing reachable: at once), acknowledged within the 3 s it answers (the
@@ -335,7 +336,7 @@ bus read back; detach → 100 / 500 once and the row again on the next attach; a
 limit again; a new generation → the same without a relink; charger_pd not up → no policy write, the board refused → the policy only
 after the five tries; a write timeout → −60 to the policy and the write planned again; battery health 85 % → the stop first and read
 back, 75 % → the resume and the hold, stale packs → no hold, health off → the codec refuses a 0; the sleep handover (stop for the
-sleep, ready, the wake resumes), nothing attached or no charger_pd → ready at once, shutdown lifts our stop; connector 61 °C → 100 mA
+sleep, ready, the wake resumes), sleep without a cable inhibits charging on a later insert, and shutdown preserves the SOC stop; connector 61 °C → 100 mA
 held while a channel is missing and released below 50 on both, charger 86 °C → 500 until below 75, the battery thermistor at 45 °C →
 500 mA charge current and the gap noted; and a random walk (12 × 300 periods over options, sources, Rp, temperatures, wakes,
 generations, sleeps, refusals) in which every write the model saw passes the codec's allowlist and the stage A ceilings.
@@ -371,8 +372,7 @@ PianoMca.h at compile time.
 
 - **Unproven writes**: 0x2003 = 0 (Ubuntu's, on the same firmware family; our build may differ), 0x2007, 0x21017, charge currents
   above 1000 mA. Each is opt-in or stage-gated and has the read-back of §7; nothing is written for an unknown source.
-- **A stop that outlives PianoPower** after a panic: charging stays off until the next DSP start
-  (every level 2 boot starts it on its defaults). A clean shutdown restores the firmware's enable state.
+- **An inhibit can outlive PianoPower** after a clean shutdown or panic. The next level 2 boot starts the DSP and reapplies policy.
 - **Demand sleep below the limit** stops charging for the sleep by default (a night on the charger at 50 % stays at 50 %).
 - **The charge reading**: the higher pack decides; a gauge reading high stops early, one reading low overshoots. No reading for
   5 min ends the limit.
@@ -414,7 +414,7 @@ screen" on this port needs the Rp limit and a quieter system (display dimmed, GP
 
 ### 14. Test images and expected lines (owner present, the Mac's port, RAM boots)
 
-The build uses `PIANO_K27_TREE` from the host configuration. Each command leaves the image in `out/ram`, copy it
+The historical images used the legacy tree. Use the verified standalone inputs for a new build. [Kernel build inputs](../ci.md#phase-3-standalone-kernel-build) Each command leaves the image in `out/ram`, copy it
 aside before the next:
 
 ```sh
@@ -1149,14 +1149,15 @@ What the Ubuntu port's charger driver does on the buck path above 5 V, read as a
 only; no code taken), and what PianoPower now has for it, each **off by default** so the daily profile stays at 5 V. All four act
 only in the strict buck session (`piano-power-policy=1`) and only inside its existing gates: a validated contract (with
 `piano-power-pdo-mca=1` on this tablet's UCSI 1.1 PPM, which offers no PDO details), the reduced-current barrier (ICL and FCC at most 500 mA
-acknowledged and the input limit read back) before any voltage request, the 15 s wait after an attach, the 8.0-9.6 V window,
+acknowledged and the input limit read back) before any voltage request, the legacy 15 s attach wait outside the redesigned PD path,
+the 8.0-9.6 V window,
 15-45 degC on every temperature, the connector (50/60 degC) and charger (75/85 degC) holds, CP off, a dry port, no gauge alert,
 verify 0, and Preserve Battery Health (80/75, unchanged).
 
 | Boot argument | What it does | Ubuntu port behaviour it follows |
 |---|---|---|
 | `piano-power-hv-order=1` | mode 1 takes a PPS APDO covering 9 V when the source has no fixed 9 V PDO; mode 2 takes the fixed 9 V PDO when the source has no such APDO; an object once asked for stays the one judged | a fixed 9 V PDO first, else a 9 V PPS request (fixed vSafe5V for 5 V) |
-| `piano-power-hv-caps=1` | at a validated 9 V contract the stock 9 V rows instead of the stage A ceilings: fixed PD input 1600 / charge 3000 mA, PPS 2500 / 3500, QC3 1600 / 3500, QC2 1200 / 2600; the charge current at most twice the input limit in force; always within the RDO and the object; the codec admits a charge current up to 3500 only with it | the stock buck strategy's in_pd/chg_pd, in_pps/chg_pps and qc2/qc3 rows at 9 V |
+| `piano-power-hv-caps=1` | validated PD/PPS can use up to 2500 mA buck input within the RDO and source object, with battery-driven CC/CV and warm-float protection. QC3 keeps its 1600/3500 mA row and QC2 its 1200/2600 mA row, with QC FCC limited to twice input current. | stock PPS buck ceiling and QC rows, with the Ubuntu 9 V fixed-PD buck ceiling |
 | `piano-power-qc=1` | QC2/QC3/3B/3.5 (firmware type 5-8) with a fresh UCSI status of a connected non-PD sink: the barrier, then 0x2011 = 9000; on at 8.0-9.6 V; 0x2011 = 5000 on any loss (a health stop or mode 0 may ask again; a lost or unreached 9 V waits for the next attach) | 0x2011 9000 for a QC type, 9 V counted from the bus |
 | `piano-power-fv-hot=1` | 0x2007 = 4060 mV from 48 degC (the warmest reading) until below 46, back to the firmware's 4400; charging held (0x2003 = 0, reason 9) while the higher pack is within 5 mV of 4060, released 150 mV below or when the warm row ends | the warm row's float from 48 degC with 2 degC hysteresis and the voltage hold |
 
@@ -1253,67 +1254,143 @@ Test: `tests/pdo_firmware_host.cpp` cpFirst2Replay (fails on a8ff8e74 with ICL 1
 
 ### 25. B4 9 V PPS buck host audit and RAM qualification
 
-**Host-verified. RAM qualification pending.** PianoPower defaults to `piano-power-hv=0` and `piano-power-hv-order=0`.
-The shipped profile sets `piano-power-hv=1 piano-power-hv-order=1`. It prefers fixed 9 V and already allows PPS at 9 V
-when a source offers a suitable APDO and lacks a fixed 9 V PDO. Mode 2 explicitly prefers PPS when both are offered.
-The shipped boot arguments, fixed 9 V preference and 80/75% policy are unchanged.
+**Mode 2 remains host-only / built, not run on the tablet.** The daily profile keeps `piano-power-hv=1` with
+`piano-power-hv-order=1`, 80/75% health hold, and `piano-power-cp=0 piano-power-mipps=0`. Mode 1 prefers fixed
+9 V and can use PPS when no fixed 9 V PDO is available. Mode 2 prefers PPS and can use fixed 9 V when ordering
+is enabled and no eligible APDO is available. A USB source stays on its 5 V row.
 
-| Audit area | Host-verified behavior |
+| Gate | Host audit result |
 |---|---|
-| Source and RDO | `ChargeContract.h` checks the RDO against the selected raw PDO, preserving source positions. On this tablet's PPM the firmware's `0x21011` list supplies the PDOs after two agreeing UCSI status reads. `ChargeLink.h` selects the strongest usable 9 V APDO from that validated list and checks it against the current firmware offer. The PPS word encodes exactly 9000 mV and requests at most the APDO, 2500 mA and the thermal cap, rounded down in 50 mA units. Both the buck policy and MCA codec reject words above 2500 mA. The reduced-current barrier requires FCC and ICL acknowledgements and ICL readback at or below 500 mA before the initial request. The selected APDO, a 9000 mV RDO within the requested current and measured VBUS 8.0–9.6 V must agree before the buck raises its load. |
-| Refresh and withdrawal | The stock host planner suppressed identical writes. It now schedules a repeat MCA `0x21017` write 4 s after the previous acknowledged write's plan time, independently of the 5 s charger read cycle. The 8 s watchdog covers queued, late and missed work. A refusal, missing completion or expired deadline removes queued PPS work, lowers the current through the barrier and requests fixed 5 V with `0x21018 = 5000`. A late ACK cannot renew the session. PPS timeouts and rejection block PPS until detach. A withdrawal still measured above the 5 V band stays behind the barrier and gets up to two additional fixed-5 V writes after an ACK. [USB-IF PPS timing and source timeout tests](https://www.usb.org/sites/default/files/Power%20Delivery%203%200%20Tests%20v1p14%20r2.pdf) |
-| Battery health and sleep | PPS requires an enabled 80/75% health vote. The higher pack's 80% reading plans `0x2003 = 0` first, cancels unsent PPS work and withdraws to fixed 5 V. The hold persists through 76–79% and missing SOC. At 75% the buck resumes through the fresh-contract and reduced-current gates. Sleep cancels queued PPS, attempts withdrawal and stops charging under the health policy. If the 2 s PM handover runs out, PianoPower publishes `PianoChargeHandoverFault`; that is a qualification failure. Wake clears PPS timing and relinks for fresh charger and contract evidence. |
-| Thermals | PPS requires valid pack telemetry, a coolest battery reading of at least 15 °C and a warmest reading of at most 45 °C in the driver's whole-degree conversion. The warmest and coolest combine both packs, firmware battery temperature and the battery NTC when valid. With fast caps enabled, more than 1600 mA requires a readable connector below 50 °C with all readable connectors below 50 °C, a valid charger reading below 75 °C and a valid virtual skin reading below 42 °C. Missing board or skin evidence for that higher cap gives at most 1600 mA. An active contract above a newly lowered cap withdraws through 5 V and waits at least 15 s before requesting again under the lower cap. At 44 °C virtual skin, PPS stops until the proxy reads below 42 °C. The proxy is PianoThermal's board-derived virtual temperature. |
-| Hot holds | Either connector at 60 °C caps input at 100 mA, with release after both read below 50 °C. Charger at 85 °C caps input at 500 mA until below 75 °C. These holds withdraw PPS. At 5 V, battery FCC derates by 300 mA per whole degree above 48 °C, with upward steps limited to one per 30 s for a steady charge row. The battery hot stop trips at 55 °C and clears below 53 °C. A battery reading below 0 °C stops charging and clears at 2 °C. |
-| Cable and service changes | A confirmed detach drops the old request, object, current limits and timing. A detach while a request is pending imposes a 60 s backoff. A hard reset returning an active PPS session to 5 V blocks its retry on the same attachment. A timeout quarantine can reinitialize UCSI after the measured detach is corroborated by the PMIC Type-C state. A changed or lost offer or an invalid/mismatched RDO revokes the old budget. Fixed-only PD can select fixed 9 V in mode 2 with ordering enabled. USB sources use their 5 V row. |
-| Charge pump isolation | PPS buck writes only the charger firmware's PPS property. SC8541 probing and the pump session require the independent `piano-power-cp=1` gate, and pump writes also require the per-boot root arm. The ordinary policy's SC8541 control-register read verifies the pump is off. MiPPS additionally needs `piano-power-mipps=1`, loaded keys and an allocated pump session. Both boot defaults are zero. The buck codec tests reject pump-range PPS words and MiPPS verify writes with those paths off. |
+| Source and RDO | `ChargeContract.h` decodes the selected RDO in its original source position. On this PPM, two agreeing UCSI status reads validate the firmware's `0x21011` list. Mode 2 takes the strongest current-matched PPS APDO with endpoints within 3.3–11 V and coverage at 9 V. The request is exactly 9000 mV and capped at the advertised current, 2500 mA and the thermal limit, rounded down in 50 mA units. Before a raise, FCC and ICL must be ACKed at or below 500 mA and ICL read back at or below that limit. Higher draw requires a matching APDO/RDO, RDO current at or below the request, and measured VBUS in 8.0–9.6 V. An unmapped vendor RDO authorizes only the 5 V row when the bus is in that band. An out-of-range APDO, changed offer or mismatched RDO withdraws an active PPS request. |
+| Contract revocation | Mode 2 PPS cancels unsent work and starts fixed-5 V fallback on `notify_pending`, including when CCI clears it in the same worker pass. A connector event, snapshot age over 15 s or UCSI quarantine also revokes PPS. The bounded notification grace still applies to steady fixed 9 V. The already-sent MCA transaction remains matched to its own ACK. A retry after notification withdrawal requires measured 5 V, fresh contract evidence, the current barrier and a 15 s wait. |
+| PPS watchdog | An identical MCA `0x21017` refresh is due 4 s after the previous acknowledged request's plan time, independent of the 5 s read cycle. An ACK at or beyond the 8 s watchdog, an MCA ACK timeout or a refusal starts withdrawal and blocks PPS on that attachment. A late ACK cannot extend the deadline. Withdrawal lowers current through the barrier and then requests `0x21018 = 5000`. If 5 V is ACKed but VBUS remains high, up to two more fixed-5 V writes are allowed behind the barrier. |
+| 80/75% hold | The higher pack entering 80% queues `0x2003 = 0` first, cancels an unsent PPS refresh and starts fixed-5 V withdrawal. The vote persists through detach, 76–79%, missing SOC and thermal changes. If the firmware reports Enable=1 on reattach, the first decision reasserts the inhibit. At 75%, valid gauges permit resume through the normal voltage gates. |
+| Thermals and stale data | PPS requires fresh pack data, a coolest battery temperature of at least 15 °C and a warmest whole-degree reading of at most 45 °C across valid pack, firmware and battery NTC evidence. Over 1600 mA also requires a valid connector below 50 °C with all readable connectors below 50 °C, charger below 75 °C and virtual skin below 42 °C. The ADC exporter drops skin inputs older than two periods and board inputs older than three. Loss of evidence for the higher cap withdraws that session to 5 V before any lower-cap retry. Skin at 44 °C blocks PPS until below 42 °C. Connector at 60 °C and charger at 85 °C latch 100 mA and 500 mA caps respectively until valid release readings below 50 °C and 75 °C. Pack or NTC at 55 °C stops charging until below 53 °C. Liquid and gauge alerts also withdraw and inhibit charging. |
+| OwnBusGuard | With the guard armed, fresh UCSI provider status or a PMIC Rd witness in the absence of fresh status excludes sourced VBUS from the sink policy. The worker rechecks the role before serializing queued PD voltage writes, including fixed-5 V withdrawal. A positive source witness discards those unsent writes. |
+| CP and MiPPS | With `cp=0`, the worker skips pump-driver probing and session writes. The ordinary buck policy reads SC8541 CTRL2 and requires a fresh, clear switching bit (0x10) for either voltage direction. With `mipps=0` and no pump session, the worker skips MiPPS authentication and key loading. The buck MCA allowlist rejects pump-range PPS words, QC pulses and MiPPS writes in this configuration. |
 
-The host cases in `tests/fastcharge_host.cpp`, `tests/pdo_firmware_host.cpp`, `tests/contract_link_host.cpp` and
-`tests/policy_host.cpp` exercise the APDO/RDO path, live cap changes, refresh scheduling and queue revocation, 80/75%,
-temperature boundaries, resets and fallback. The same synthetic PPS source on the starting revision negotiated 3000 mA and
-received one MCA PPS write. The audited build passes both the request limit and repeat-write assertions.
-The host can check what goes to MCA and what the simulated UCSI observer reads.
-The ADSP owns the wire protocol. An MCA ACK or an unchanged UCSI RDO cannot establish that the ADSP emitted a fresh
-USB PD Request. The attended capture must establish PPS cadence before any deployment decision.
+PPS entry also requires writes enabled, charger service up, successful board setup, dry LPD and complete clear
+gauge-alert status, idle authentication and 4400 mV float readback. The charger thermistor counts from the current
+charger service generation. A hard reset to 5 V blocks PPS on that attachment. Confirmed detach can clear a UCSI
+timeout quarantine. An attach interrupted during the first voltage request gets a 60 s backoff.
+
+`python3 scripts/ci/self-tests.py --only pps_buck_hv2_audit_host` runs under ASan/UBSan. It sends synthetic MCA
+writes and ACKs, exercises UCSI notification and timeout frames, and uses PianoThermal's ADC snapshot exporter.
+The stress loop completes 128 renewals with varied ACK delays. The host checks what reaches MCA and what the
+policy observes. Only the attended analyzer capture can establish how the ADSP translates each MCA renewal to
+USB PD traffic. [USB-IF PPS timing and source timeout tests](https://www.usb.org/sites/default/files/Power%20Delivery%203%200%20Tests%20v1p14%20r2.pdf)
 
 #### Future attended RAM checklist
 
-1. Use a RAM image based on the audited build. Replace any conflicting charging arguments in that image with the following
-   values. Start with a cool, dry port, both packs between 40% and 70%, and a PD analyzer that records packets, VBUS and IBUS.
-   Use a known PPS source advertising 9 V within an APDO, a fixed-9 V-only PD source and a USB 5 V source for controls.
+Use a RAM image built from the audited revision. Replace conflicting values in its effective boot arguments and
+record the image revision and arguments. Start with a cool, dry port, both packs at 40–70%, and a PD analyzer
+logging packets, VBUS and IBUS. Use a known PPS source, a fixed-9 V-only source and a USB 5 V source.
 
-   ```text
-   piano-power=2 piano-power-policy=1 piano-power-write=1 piano-power-gauge=1 piano-power-period=5
-   piano-power-ucsi=1 piano-power-pdo-mca=1 piano-power-hv=2 piano-power-hv-order=1 piano-power-hv-caps=1
-   piano-power-health=1 piano-power-health-stop=80 piano-power-health-resume=75
-   piano-power-b4pd=0 piano-power-qc=0 piano-power-cp=0 piano-power-mipps=0
-   piano-thermal=1 piano-thermal-adc=1 piano-thermal-adc-s=5
-   ```
+```text
+piano-power=2 piano-power-policy=1 piano-power-write=1 piano-power-board=1 piano-power-gauge=1 piano-power-period=5
+piano-power-ucsi=1 piano-power-pdo-mca=1 piano-power-hv=2 piano-power-hv-order=1 piano-power-hv-caps=1
+piano-power-health=1 piano-power-health-stop=80 piano-power-health-resume=75
+piano-power-b4pd=0 piano-power-qc=0 piano-power-cp=0 piano-power-mipps=0
+piano-thermal=1 piano-thermal-adc=1 piano-thermal-adc-s=5
+```
 
-2. Check `PianoCharge` in IORegistry. Require `HealthEnabled=1`, `HealthStop=80`, `HealthResume=75`, a clear
-   `CPControl` switching bit (0x10), `MiPPSActive=0`, `MiPPSRuns=0`, dry/no gauge alerts and valid thermal and
-   pack telemetry. Record `SourcePDO*`, `LadderObject`, `RDO`, `ContractMV`, `ContractMA`, `VBUS`, `IBUS`,
-   `AppliedICL`, `ICLReadback`, `AppliedFCC`, `PPSAckPlanMs`, `VirtualSkinValid`, `VirtualSkinDeciC` and pack current.
-   Capture the initial fixed 5 V and current barrier.
-3. Run 10 minutes at a steady moderate load. Pass when every PPS Request selects the advertised APDO at exactly 9000 mV
-   and within its budget, thermal cap and 2500 mA. Verify steady VBUS 8.0–9.6 V and no draw above the active limit. Measure
-   every successive PPS Request interval on the wire and require at most 10 s. Any source Hard Reset, rejected PPS Request
-   or repeated renegotiation in this steady-state segment fails it.
-4. Observe a normal charge to 80%. Pass when the first decision with the higher pack at 80% requests charge disable and
-   return to fixed 5 V, the wire stops sending PPS Requests, and enable readback is 0 with pack current near zero or
-   discharging within two settled samples. Verify the hold at 76–79%, then observe resume at 75% with a fresh 5 V contract
-   and the current barrier before renewed PPS. Zero charge-enable readback with more than +100 mA after 60 s is a failure.
-5. Disconnect and replug, then test the fixed-only PD and USB controls. Require fresh source evidence before PPS on replug,
-   fixed 9 V for the fixed-only PD control and 5 V for USB. With a PD test source able to reject or reset, verify withdrawal to
-   fixed 5 V and no stale PPS words. With cool hardware and the analyzer attached, exercise sleep/wake. Pass when fixed 5 V
-   and charge disable are observed before PM acknowledgement, the sleeping capture has no PPS Requests, and a fresh contract
-   and barrier precede any new PPS Request after wake. Any handover fault fails the run.
-6. Abort by disconnecting the source if a steady 9 V session leaves 8.0–9.6 V, a Request exceeds its voltage or current
-   budget, the bus stays above the 5 V band after withdrawal, the pump switches, or SOC disable fails. Also abort on liquid
-   or gauge alerts, telemetry loss, either pack or battery NTC outside 15–45 °C, connector at 50 °C, charger at 75 °C,
-   virtual skin at 42 °C, or measured case surface at 42 °C. These attended gates sit ahead of the driver's hard holds.
-   Thermal trips and missing sensor behavior are exercised in the host fixtures. Record the first failing sample and the
-   preceding analyzer trace. Leave the installed profile as-is after the RAM session.
+| Check | Required evidence and pass condition |
+|---|---|
+| Preflight and isolation | In `PianoCharge`, confirm `Mode=2`, `HealthEnabled=1`, `HealthStop=80`, `HealthResume=75`, `Safety=15`, `LPDValid=1`, `LPD=0`, `DTPT=0`, valid packs and thermals, readable `CPControl` with bit 0x10 clear, `MiPPSActive=0` and `MiPPSRuns=0`. Record `BoardValid`, `Board*AgeMs` and `VirtualSkinValid` throughout. |
+| Entry and wire cadence | Record `SourcePDO*`, `LadderObject`, `RDO`, `ContractMV`, `ContractMA`, `SourceMA`, `VBUS`, `IBUS`, `ICLReadback`, `AppliedFCC` and `PPSAckPlanMs`. Require fixed 5 V and ICL/FCC at or below 500 mA before the first 9 V Request. Run 10 min at moderate load. Each wire Request must use the advertised APDO at 9000 mV, within its current and thermal budgets and at most 2500 mA. Require successive Requests no more than 10 s apart, VBUS 8.0–9.6 V and draw within the active limit. A source Hard Reset, rejection or repeated renegotiation fails this segment. |
+| Hold and replug | At the first higher-pack sample of 80%, require `HealthHold=1`, a disable request preceding withdrawal, fixed 5 V and cessation of PPS traffic. Within two settled samples require `EnableReadback=0` and near-zero or negative net pack current. More than +100 mA after 60 s fails. Replug in the 76–79% band and verify the inhibit at the first settled readback. At 75% verify resume. Require fresh 5 V evidence and the current barrier before renewed PPS. |
+| Revocation, controls and sleep | With a controllable source, record `ContractNotifyPending`, `ContractValid`, `ContractAgeMs`, `UCSIQuarantined`, `RequestedVoltageProperty` and `RequestedVoltageValue` around connector change or a rejected renewal. Require cancellation of unsent PPS and fixed-5 V withdrawal (`0x21018 = 5000`) once the current barrier is met. On replug, require fresh evidence before PPS. Confirm fixed 9 V on the fixed-only source and 5 V on USB. On cool hardware, require 5 V and charge disable before PM acknowledgement, zero PPS traffic during sleep, and fresh contract/barrier after wake. Any `PianoChargeHandoverFault` fails. |
+| Sourced VBUS | Use a separate attended run with `piano-power-own-bus=1` and a USB host level in 3–6. Level 4 supports the existing OTG witness capture. Require `OwnBusGuard=1`, `OwnBusInput=1` and `OwnBus=1` while VBUS is sourced, with zero transmitted PPS or fixed-PD voltage writes during that interval. [USB host OTG witness capture](usb-host.md#83-h3h4-test-images-and-the-batched-tablet-list-piano-usbhost34) |
+| Abort limits | Disconnect on telemetry loss, liquid/gauge alert, any pump switching, a voltage/current budget violation, failure to withdraw to the 5 V band or failure to inhibit charging. Also abort on pack/NTC outside 15–45 °C, connector at 50 °C, charger at 75 °C, or virtual skin/case surface at 42 °C. Record the first failing sample and preceding analyzer trace. Exercise hard thermal trips and stale ADC cases in the host fixture. |
 
-Charge Pump / MiPPS remains a separate B4 item, blocked on the owner-present session. A successful PPS buck RAM run
-qualifies only the attended buck configuration. Daily mode stays fixed-first.
+Charge Pump / MiPPS remains a separate owner-present B4 qualification.
+
+### 26. Ubuntu charging policy port
+
+OWNER-0452 and OWNER-0453 bring the following behavior to the strict
+`piano-power-cp-mca=1`, `piano-power-health=0` profile. Voltage requests
+still require the corresponding HV or QC option. The SC8541 still uses
+the pump arm and hardware proofs.
+
+| Area | Host-verified behavior |
+|---|---|
+| PPS source and cable | MCA preserves up to 6000 mA in a programmable capability. Standard RDO decoding and unverified CP requests are capped at 5000 mA, and the pump uses the highest-current APDO covering the requested voltage. A request above 5000 mA requires the current attachment's successful MiPPS result and live `0x21010 = 1`. Authentication loss stops a high-current session and latches the pump for that attachment. Requests are bounded by the APDO, 11 V and the 67 W policy limit. |
+| Parallel SC8541 and PMIH010x | Opening uses a 500 mA FCC vote with buck ICL paused. With the pump in CC, the buck steps through 1, 2, 3 and 4 A FCC as the source and battery targets permit. The controller reserves 200 mA of source headroom and accounts for live buck input and acknowledged battery-current votes. It caps the SC8541 stage target at 3800 mA. Before taper the buck returns to 500 mA FCC and zero ICL. A hard exit stops the pump immediately and issues the reduced buck votes. Voltage handback waits for the stop proof and safe buck limits. The buck can restart AICL with `0x2014` after restoring its limits. |
+| Selection and recovery | MiPPS runs first, then eligible PPS CP can start from 5 V at below 42 °C with an APDO of at least 1500 mA covering `2 × VBAT + 300 mV`. The PD buck fallback prefers fixed 9 V, then PPS at 9 V, then 5 V. QC3B and QC3.5 pump entry uses the established 9 V QC session. Transient I²C errors stop the session through the guard and allow a 5 s retry. Eleven total errors or five consecutive pump errors latch the attachment. A completed taper also hands the source back for buck charging until detach. |
+| Normal full charging | With `piano-power-cp-full=1`, valid dual-gauge evidence allows up to 4480 mV FV and selects 246 mA ITERM. Software CV trims FV in 5 mV steps and FCC in 50 mA increments near the endpoint. Status 5 can reassert charging at capacity-weighted raw SOC of 97% or less. Status 6 and 7 use a bounded restart after returning to 5 V. Sleep, detach and gauge loss restore the 4400 mV/100 mA profile, subject to the warm-cell float policy. |
+| Buck input | On qualified 5 V sources, FCC can follow ICL up to 3000 mA. DCP, FLOAT and UNKNOWN can run hardware AICL through `0x2012` and `0x2013`. A collapse within 10 s of a raised vote holds the source at its 1500 mA DCP or 1000 mA FLOAT/UNKNOWN floor for the attachment. A validated fixed 9 V PD contract can use up to 4000 mA FCC with `piano-power-hv-caps=1`, within twice the RDO-bounded input limit. |
+| QC3B and QC3.5 | Entry and regulation use measured VBUS for both pulse directions. Requests stay within 9500 mV for QC3B and 10000 mV for QC3.5. |
+
+The SC8541 retains its 45 °C battery exit, 50 °C connector exit, 125 °C
+die exit, and 7 A limit on each pack. Its register allowlist, agreeing
+readbacks, VAC/BUS OVP, battery and bus OCP, 1 s watchdog service and
+guarded stop proof remain in force. LOST and STUCK latch at the first
+occurrence, and a stuck pump retains voltage ownership until switching
+is proven off. Moisture, gauge alerts, own-bus exclusion and the macOS
+5 V sleep handover continue to apply.
+
+The host regression suite runs these cases under ASan and UBSan with
+`-Wall -Wextra -Werror`. The simulated limits support 7.6 A from the
+SC8541 plus 4 A from the buck, for 11.6 A nominal combined battery
+current. Hardware measurements are pending for 55–67 W-class charging
+and the 100% endpoint.
+
+### 27. Battery-driven 9 V buck charging
+
+The current Pad1 stock-table build authenticates at 5 V before raising PD
+voltage. Its fixed 9 V input row is 1600 mA. See the
+[Android comparison and host replay](charging-android-parity.md).
+
+With strict policy, `piano-power-hv-caps=1` and an enabled HV mode, the
+first eligible 9 V request follows contract and current-barrier checks.
+The fixed-PD request specifies 9000 mV and the ADSP selects the RDO
+current. PPS requests 9000 mV and up to 3000 mA from the selected APDO,
+rounded down to 50 mA. Eligible APDOs cover 9 V and stay within 3.3–11 V.
+The buck input vote stays within the confirmed RDO and source object
+and the stock and Ubuntu ceiling of 2500 mA at 9 V. The board reference
+places the buck OVP boundary at 10 V.
+
+The protected profile votes 3500 mA FCC and lets the PMIC regulate CC/CV
+up to 4480 mV. The optional health-off fast buck profile uses up to 4000 mA.
+The higher pack still stops charging at 80% and permits resumption at 75%.
+A settled 5 V PD fallback with the existing 5 V budget option applies the
+validated current once VBUS is at least 4.65 V. A sag under 4.5 V returns
+it to its source row. Leaving the 8.0–9.6 V range during 9 V charging
+withdraws HV. A sustained 15 s detach clears the sag latches.
+The 4060 mV warm float applies from 48 °C until below 46 °C. A warm pack
+requires 4060 mV readback before charging can continue.
+Sleep and shutdown preserve the SOC inhibit while the host is unavailable.
+
+The soft HV input cap starts after 10 s at or above 42.5 °C virtual skin
+or 44 °C at the warmest cell. The 2500 mA cap falls in 250 mA steps for
+each additional half-degree, with successive downward steps at least
+5 s apart. Cooling releases one step after 10 s at least 0.3 °C below
+that step's entry temperature. The PPS contract keeps its current budget
+through this local derate. A 44 °C virtual skin reading withdraws HV
+immediately and latches withdrawal until below 42 °C. Above 1600 mA
+requires valid connector evidence below 50 °C.
+
+### 28. Source current and AICL
+
+The daily strict policy uses the Type-C Rp advertisement as the input
+current limit (ICL) at 5 V. Rp 3.0 A and 1.5 A give 3000 and 1500 mA
+respectively, subject to the configured Rp ceiling and board temperature.
+Default Rp uses the BC1.2 row, with 500 mA for SDP, 900 mA for CDP, and
+1500 mA for DCP. A valid PD contract takes priority over Rp.
+
+The charger enables AICL through `0x2012` before raising the ICL above
+the BC1.2 row. Once ICL is acknowledged and read back, `0x2013` starts
+the scan. `0x2029` reports the current the PMIC can sustain while
+`0x2008` remains the requested ceiling. When AICL is unavailable or
+fails, the host starts from the BC1.2 row and tests 100 mA steps within
+the ceiling. An increase needs measured demand and at least 4.55 V
+after a settling interval. A drop below 4.50 V lowers the vote and
+delays an upward retry. VBUS collapse with Rp still present returns
+the input to 100 mA before probing resumes.
+
+Battery current follows the buck profile and pack temperature
+independently of ICL. The daily fast buck profile allows up to 3000 mA
+at 5 V and up to 4000 mA on the validated 9 V PD path. The firmware
+regulates actual battery current after serving the system load. The
+fixed PD input vote remains bounded by the source object, the selected
+RDO, the thermal cap, and 2500 mA.

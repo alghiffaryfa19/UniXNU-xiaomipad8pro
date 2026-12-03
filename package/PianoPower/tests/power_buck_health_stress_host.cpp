@@ -7,6 +7,7 @@
 #include "ChargeLink.h"
 #include "gauge_model.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -54,13 +55,15 @@ struct Bench {
   uint64_t now = 1000, packSampleMs = 0;
   uint32_t rdo = fixed5Rdo, bus = 5000, icl = 100, fcc = 500, fv = 4400, enable = 1;
   unsigned ppsWrites = 0, raises = 0, withdrawals = 0, stops = 0, resumes = 0;
+  unsigned maxIcl = 0, sourceLimit = 3000, aiclResult = 0, aiclReruns = 0;
+  bool aiclStatusReadable = true, aiclEnabled = false, aiclReportsCurrent = true;
   bool connected = true, vendorFallback = false, expectHeld = false;
 
-  explicit Bench(Adapter source) : adapter(source) {
+  explicit Bench(Adapter source, bool daily = false) : adapter(source) {
     if (pd()) {
       pdos[1][0] = adapter.hv == 2 ? 3300 : 9000;
       pdos[1][1] = adapter.hv == 2 ? 11000 : 9000;
-      pdos[1][2] = adapter.hv == 2 ? 5000 : 2000;
+      pdos[1][2] = adapter.hv == 2 ? 5000 : adapter.initialMa;
     }
     piano_contract_init(&contract);
     piano_contract_link(&contract, 1);
@@ -70,7 +73,9 @@ struct Bench {
     mca.board_allowed = 1;
     mca.board_done = 7;
     LinkOptions options;
-    options.strictContract = options.health = options.hvCaps = options.fvHot = true;
+    options.strictContract = options.sourceMax = options.hvCaps = options.fvHot = true;
+    options.health = !daily;
+    options.cpMca = options.stockTable = daily;
     options.hv = adapter.hv;
     options.qc = piano_charge_is_qc(adapter.type);
     options.rp = true;
@@ -94,6 +99,7 @@ struct Bench {
   }
 
   bool pd() const {return adapter.type == PIANO_CHG_T_PD || adapter.type == PIANO_CHG_T_PPS;}
+  unsigned ibus() const {return aiclEnabled && aiclResult ? std::min(icl, aiclResult) : icl;}
 
   void soc(int a, int b) {
     gauges[0].regs[kGaugeSoc] = uint16_t(a);
@@ -113,6 +119,8 @@ struct Bench {
     connected = attached;
     bus = attached ? 5000 : 0;
     rdo = attached ? fixed5Rdo : 0;
+    aiclEnabled = false;
+    aiclResult = 0;
   }
 
   void reportVendor5V() {
@@ -172,10 +180,14 @@ struct Bench {
       uint32_t value = 0;
       switch (piano_contract_u32(wire + 12)) {
         case PIANO_MCA_BUS_VOLTAGE: value = bus * 1000; break;
-        case PIANO_MCA_BUS_CURRENT: value = icl * 1000; break;
+        case PIANO_MCA_BUS_CURRENT: value = ibus() * 1000; break;
         case PIANO_MCA_REAL_TYPE: value = connected ? adapter.type : PIANO_CHG_T_UNKNOWN; break;
         case PIANO_MCA_ICL: value = icl; break;
-        case PIANO_MCA_AICL_STATUS: value = icl; break;
+        case PIANO_MCA_AICL_ENABLE: value = aiclEnabled; break;
+        case PIANO_MCA_AICL_STATUS:
+          if (!aiclStatusReadable) piano_contract_put32(reply.data() + 16, 1);
+          value = aiclResult;
+          break;
         case PIANO_MCA_CHARGE_ENABLE: value = enable; break;
         case PIANO_MCA_TERM_VOLT: value = piano_charge_fv_raw(fv); break;
         case PIANO_MCA_PD_STATE: value = connected && pd() ? 2 : 0; break;
@@ -213,7 +225,19 @@ struct Bench {
     CHECK(piano_contract_u32(wire + 12) == write.property && value == write.value);
     if (expectHeld && enable) CHECK(write.property == PIANO_MCA_CHARGE_ENABLE && value == 0);
     switch (write.property) {
-      case PIANO_MCA_ICL: icl = value; break;
+      case PIANO_MCA_ICL:
+        icl = value;
+        maxIcl = std::max(maxIcl, icl);
+        break;
+      case PIANO_MCA_AICL_ENABLE:
+        CHECK(!pd() && bus < 6000 && value == 1 && write.bytes == 1);
+        aiclEnabled = true;
+        break;
+      case PIANO_MCA_RERUN_AICL:
+        CHECK(!pd() && bus < 6000 && aiclEnabled && value == 1 && write.bytes == 1);
+        aiclResult = aiclReportsCurrent ? std::min(sourceLimit, icl) : 0;
+        ++aiclReruns;
+        break;
       case PIANO_MCA_FCC: fcc = value; break;
       case PIANO_MCA_TERM_VOLT: fv = value; break;
       case PIANO_MCA_CHARGE_ENABLE:
@@ -240,7 +264,7 @@ struct Bench {
           ++raises;
         } else ++withdrawals;
         bus = value;
-        rdo = bus == 9000 ? (2u << 28 | 200u << 10 | 200u) : fixed5Rdo;
+        rdo = bus == 9000 ? (2u << 28 | (adapter.initialMa / 10) << 10 | adapter.initialMa / 10) : fixed5Rdo;
         if (bus == 5000 && vendorFallback) reportVendor5V();
         break;
       default: CHECK(false);  // The buck has no SC8541, MiPPS or QC pulse writes.
@@ -527,13 +551,123 @@ static void defaults() {
   const std::string code{std::istreambuf_iterator<char>(source), std::istreambuf_iterator<char>()};
   for (const char *setting : {"gArgs.b4pd = bootArg(\"piano-power-b4pd\", 0) == 1;",
                               "gArgs.cp = bootArg(\"piano-power-cp\", 1) == 1;",
+                              "gArgs.cpAuto = gArgs.cpMca && bootArg(\"piano-power-cp-auto\", 0) == 1;",
+                              "o.sourceMax = true;",
                               "gArgs.healthStop = bootArg(\"piano-power-health-stop\", 80);",
                               "gArgs.healthResume = bootArg(\"piano-power-health-resume\", 75);"})
     CHECK(code.find(setting) != std::string::npos);
 }
 
+static void sourceCeilings() {
+  scenario = "3 A Rp classified as CDP, limited by firmware AICL";
+  Bench limited({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000});
+  limited.sourceLimit = 1650;
+  limited.tick();
+  CHECK(limited.aiclEnabled && limited.icl == 900 && !limited.aiclReruns);
+  limited.tick();
+  CHECK(limited.icl == 3000 && !limited.aiclReruns);
+  limited.tick();
+  CHECK(limited.aiclReruns == 1 && limited.aiclResult == 1650);
+  limited.bus = 4550;
+  limited.ticks(6);
+  CHECK(limited.icl == 3000 && limited.link.plan.ramp_used_ma == 1650);
+  CHECK(limited.link.in.ibus_ma == 1650 && limited.fcc == 1500 && limited.aiclReruns == 1 && !limited.raises);
+  limited.soc(80, 79);
+  limited.expectHeld = true;
+  limited.tick();
+  limited.checkHeld();
+  CHECK(limited.icl == 3000);
+
+  scenario = "3 A Rp source with the reported weak-port behavior";
+  Bench weak({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000}, true);
+  weak.sourceLimit = 900;
+  weak.ticks(4);
+  weak.bus = 4550;
+  weak.ticks(4);
+  CHECK(weak.icl == 3000 && weak.link.plan.ramp_used_ma == 900 && weak.link.in.ibus_ma == 900 && weak.fcc == 3000);
+
+  scenario = "daily buck tracks the battery ceiling above a CDP input vote";
+  Bench daily({"default Rp CDP", PIANO_CHG_T_CDP, 0, 8, 900}, true);
+  daily.ticks(6);
+  CHECK(daily.icl == 900 && daily.fcc == 3000 && daily.aiclResult == 900);
+  daily.gauges[0].regs[kGaugeTemperature] = 2732;
+  daily.tick();
+  CHECK(daily.icl == 900 && daily.fcc == 880);
+
+  for (const Adapter source : {Adapter{"1.5 A Rp CDP", PIANO_CHG_T_CDP, 0, 4, 1500},
+                               Adapter{"default Rp CDP", PIANO_CHG_T_CDP, 0, 8, 900},
+                               Adapter{"default Rp DCP", PIANO_CHG_T_DCP, 0, 8, 1500}, sdp}) {
+    scenario = source.name;
+    Bench b(source);
+    b.ticks(6);
+    CHECK(b.icl == source.initialMa && b.maxIcl == source.initialMa && b.aiclResult == source.initialMa);
+    CHECK(b.aiclReruns == 1 && !b.raises && b.fcc == 1500);
+  }
+
+  scenario = "3 A Rp without a cool connector reading";
+  Bench unsensed({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000});
+  unsensed.board.valid &= ~((1u << PIANO_BOARD_TEMP_CONNECTOR) | (1u << PIANO_BOARD_TEMP_CONNECTOR2));
+  unsensed.ticks(6);
+  CHECK(unsensed.icl == 1500 && unsensed.maxIcl == 1500);
+  unsensed.gauges[0].regs[kGaugeTemperature] = 2732 + 420;
+  unsensed.tick();
+  CHECK(unsensed.icl == 1500 && unsensed.fcc == 1000);
+
+  scenario = "owner's 2 A Rp cap";
+  Bench capped({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000}, true);
+  capped.link.cfg.rp_cap_ma = 2000;
+  capped.ticks(6);
+  CHECK(capped.icl == 2000 && capped.maxIcl == 2000 && capped.fcc == 3000);
+
+  scenario = "fixed PD 9 V 2.22 A with higher-voltage offers";
+  Bench pd({"9 V 2.22 A", PIANO_CHG_T_PD, 1, 2, 2220});
+  pd.pdos[2][0] = pd.pdos[2][1] = 15000;
+  pd.pdos[2][2] = 3000;
+  pd.startCharging();
+  CHECK(pd.link.in.contract_ma == 2220 && pd.icl == 2220 && pd.fcc == 4000);
+  CHECK(pd.raises == 1 && !pd.ppsWrites && !pd.aiclEnabled);
+  pd.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] = 51000;
+  pd.tick();
+  CHECK(pd.icl == 1600 && pd.fcc == 4000);
+}
+
+static void sourceSag() {
+  for (bool readable : {false, true}) {
+    scenario = readable ? "firmware AICL supplies no usable current" : "firmware AICL status unavailable";
+    Bench b({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000});
+    b.aiclStatusReadable = readable;
+    b.aiclReportsCurrent = false;
+    b.ticks(7);
+    CHECK(b.icl >= 900 && b.icl <= 1100);
+    CHECK(b.maxIcl == (readable ? 3000u : b.icl));
+    CHECK(b.aiclReruns == unsigned(readable));
+    for (unsigned i = 0; i < 30 && !b.link.plan.ramp_back_why; ++i) {
+      b.bus = b.icl > 1200 ? 4400 : 4700;
+      b.tick();
+    }
+    CHECK(b.link.plan.ramp_back_why == PIANO_CHG_BACK_SAG && b.link.plan.ramp_back_from_ma == 1300);
+    CHECK(b.icl == 1200 && b.fcc == 1500);
+    b.bus = 4700;
+    b.ticks(6);
+    CHECK(b.icl == 1200 && b.aiclReruns == unsigned(readable));
+  }
+
+  scenario = "hardware AICL vote collapses VBUS with Rp still present";
+  Bench b({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000});
+  b.ticks(4);
+  CHECK(b.icl == 3000);
+  b.bus = 3900;
+  b.tick();
+  CHECK(b.icl == 100 && b.link.st.attached);
+  b.bus = 4700;
+  b.ticks(4);
+  CHECK(b.icl > 100 && b.icl < 900 && b.aiclReruns == 1);
+}
+
 int main() {
   defaults();
+  sourceCeilings();
+  sourceSag();
   for (const auto &adapter : {sdp, rp, fixed, pps, qc2, qc3}) healthStress(adapter);
   detachedHealth();
   ppsCadence();
