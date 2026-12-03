@@ -24,8 +24,8 @@
 #include <utility>
 #include <vector>
 
-static int failures;
-#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+static unsigned checks, failures;
+#define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 namespace {
 
@@ -43,6 +43,121 @@ void receiverFacts()
   }
   CHECK(pianowifi::kMsixVecData(pianowifi::kMsixVecCe) == 3);
   CHECK(pianowifi::kSpiPcie0Msi0 == 141);
+}
+
+struct FakeReceiver {
+  pianowifi::Msix msix;
+  pianoirq::StormGuard guard = pianoirq::stormGuard(100, 2000);
+  uint32_t addrLo = 0, addrHi = ~0u, enabled = 0, masked = ~0u, status = ~0u, acked = 0;
+  uint32_t attachCalls = 0, attachResult = 0, disableWrites = 0, wakes = 0;
+  bool held = false, refuse = false;
+
+  void write(uint32_t reg, uint32_t value)
+  {
+    using namespace pianowifi;
+    switch (reg) {
+      case kMsiRxAddrLo: addrLo = value; break;
+      case kMsiRxAddrHi: addrHi = value; break;
+      case kMsiRxIntrEnable(0):
+        enabled = value;
+        if (!value) ++disableWrites;
+        break;
+      case kMsiRxIntrMask(0): masked = value; break;
+      case kMsiRxIntrStatus(0): acked = value; status &= ~value; break;
+      default: CHECK(false); break;
+    }
+  }
+
+  bool arm(uint32_t now)
+  {
+    return pianowifi::msixArmReceiver(msix, held, now, [&](uint32_t reg, uint32_t value) { write(reg, value); }, [&] {
+      ++attachCalls;
+      if (held || refuse) {
+        attachResult = 0xe00002c5u;
+        return false;
+      }
+      held = true;
+      return true;
+    });
+  }
+
+  void raise(unsigned vector)
+  {
+    const uint32_t bit = 1u << pianowifi::kMsixVecBit(vector);
+    if (pianowifi::kMsixVecCtrl(vector) == 0) status |= bit & enabled & ~masked;
+  }
+
+  void dispatch()
+  {
+    using namespace pianowifi;
+    msixDispatch(msix, status, [&](uint32_t bits) { write(kMsiRxIntrStatus(0), bits); },
+                 [&] { guard.stray(1); }, [&] { ++wakes; });
+  }
+};
+
+void receiverArmAndDispatch()
+{
+  using namespace pianowifi;
+  FakeReceiver rx;
+  CHECK(rx.arm(1));
+  CHECK(rx.held && rx.attachCalls == 1 && rx.attachResult == 0 && rx.msix.isProbing());
+  CHECK(rx.addrLo == uint32_t(kMsixTargetAddr) && rx.addrHi == 0);
+  CHECK(kMsixMsiVectorCount == 32 && rx.enabled == 0xffffffffu && rx.masked == 0);
+  CHECK(rx.acked == 0xffffffffu && rx.status == 0);
+
+  const unsigned used[] = {kMsixVecBhi, kMsixVecMhiCtrl, kMsixVecMhiData, kMsixVecCe, kMsixVecDp};
+  unsigned delivered = 0;
+  for (unsigned vector : used) {
+    const uint32_t bit = 1u << vector;
+    rx.raise(vector);
+    CHECK(rx.status == bit);
+    rx.dispatch();
+    ++delivered;
+    CHECK(rx.status == 0 && rx.acked == bit && rx.msix.lastBits == bit);
+    CHECK(rx.msix.isLive() && rx.msix.irqCount() == delivered && rx.wakes == delivered);
+  }
+  CHECK(rx.msix.strays == 0 && rx.guard.count == 0);
+
+  // The next pass reprograms the receiver without any disable or second attach.
+  rx.addrLo = 0;
+  rx.masked = ~0u;
+  rx.status = ~0u;
+  CHECK(rx.arm(2));
+  CHECK(rx.held && rx.attachCalls == 1 && rx.attachResult == 0 && rx.disableWrites == 0);
+  CHECK(rx.addrLo == uint32_t(kMsixTargetAddr) && rx.enabled == 0xffffffffu && rx.masked == 0);
+  CHECK(rx.status == 0 && rx.msix.isProbing() && rx.msix.lastBits == 0);
+  const unsigned last = kMsixMsiVectorCount - 1;
+  rx.raise(last);
+  rx.dispatch();
+  CHECK(rx.acked == 0x80000000u && rx.status == 0);
+  CHECK(rx.msix.isProbing() && rx.msix.irqCount() == 0 && rx.wakes == delivered);
+  CHECK(rx.msix.strays == 1 && rx.guard.count == 1);
+
+  for (unsigned vector = 0; vector < kMsixMsiVectorCount; ++vector) rx.raise(vector);
+  CHECK(rx.status == 0xffffffffu);
+  rx.dispatch();
+  CHECK(rx.acked == 0xffffffffu && rx.status == 0);
+  CHECK(rx.msix.isLive() && rx.msix.lastBits == 0x1fu && rx.msix.irqCount() == 1 && rx.wakes == delivered + 1);
+  CHECK(rx.msix.strays == 2 && rx.guard.count == 2);
+
+  rx.dispatch();   // an empty entry takes the same guard path
+  CHECK(rx.msix.strays == 3 && rx.guard.count == 3 && rx.wakes == delivered + 1);
+  for (unsigned i = rx.guard.count; i < 2000; ++i) {
+    rx.raise(last);
+    rx.dispatch();
+  }
+  CHECK(!rx.guard.tripped && rx.guard.count == 2000);
+  rx.raise(last);
+  rx.dispatch();
+  CHECK(rx.guard.tripped && rx.msix.strays == 2001 && rx.status == 0 && rx.wakes == delivered + 1);
+  CHECK(rx.arm(3));   // the tripped distributor line still belongs to this driver
+  CHECK(rx.guard.tripped && rx.attachCalls == 1 && rx.disableWrites == 0 && rx.enabled == 0xffffffffu);
+
+  FakeReceiver refused;
+  refused.refuse = true;
+  CHECK(!refused.arm(1));
+  CHECK(refused.attachCalls == 1 && refused.attachResult == 0xe00002c5u && !refused.held);
+  CHECK(refused.enabled == 0 && refused.disableWrites == 1 && refused.msix.read() == Msix::off);
 }
 
 // ---- the ring words: the fields ath12k programs, as this driver's users meet them ----
@@ -654,6 +769,7 @@ void msiReArm()
 int main()
 {
   receiverFacts();
+  receiverArmAndDispatch();
   ringWords();
   ringProgram();
   walkCaps();
@@ -762,7 +878,7 @@ int main()
     CHECK(m.misses == 2 * (pianowifi::Msix::kMsixMissLimit - 1) + 1);
   }
   {
-    // strays count; the fallback is never un-done, the probe expiry never lands on a live phase
+    // strays count and the probe expiry never lands on a live phase
     pianowifi::Msix m;
     m.begin(true, 0);
     for (unsigned i = 0; i < 5; ++i) m.stray();
@@ -779,6 +895,6 @@ int main()
     std::printf("msix_host: %u failure(s)\n", failures);
     return 1;
   }
-  std::printf("msix_host: all checks passed\n");
+  std::printf("msix_host: %u checks passed\n", checks);
   return 0;
 }
