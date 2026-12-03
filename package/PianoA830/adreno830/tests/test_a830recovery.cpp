@@ -399,9 +399,13 @@ static void testClientExitRevive()
     ops.cancelledJobs=[](void *context) {return *static_cast<bool *>(context);};
     boot(config,A830PowerConfig{},ops);
     CHECK(gRecovery.recoverClientExit()==kIOReturnSuccess && gOps.count("gmuForceOff")==0);
+    cancelled=true;
+    CHECK(gRecovery.recoverClientExit()==kIOReturnSuccess && !gRecovery.lost());
+    CHECK(gOps.gates==std::vector<uint8_t>({A830GateRecovering,A830GateOpen}) && gRecovery.stats().revives==0);
+
+    boot(config,A830PowerConfig{},ops);
     CHECK(gRecovery.recover(A830FaultHang,0)==A830ReturnNotResponding && gRecovery.lost());
     CHECK(NativeAdrenoOpenRefusal(gRecovery.lost(),0,0)==NativeAdrenoReturnNotResponding);
-    cancelled=true;
     CHECK(adreno830_recovery_client_exit()==kIOReturnSuccess && !gRecovery.lost());
     CHECK(gRecovery.stats().revives==1 && gRecovery.stats().recoveries==1 && gOps.count("gmuForceOff")==1);
     CHECK(gOps.gates.back()==A830GateOpen && gPower.phase()==A830PowerActive);

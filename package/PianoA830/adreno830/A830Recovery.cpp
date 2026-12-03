@@ -180,7 +180,7 @@ IOReturn A830Recovery::recoverClientExit()
     IOReturn result=lost()?A830ReturnNotResponding:kIOReturnSuccess;
     if(!lost() && rops_.cancelledJobs && rops_.cancelledJobs(rops_.context))
         result=recoverNowLocked(A830FaultClientExit,0);
-    /* The regular fault budget still applies. A closed context can expedite one revive per loss episode. */
+    /* A closed context can expedite one revive per loss episode. */
     if(lost() && !clientReviveTried_) {
         clientReviveTried_=true;
         result=recoverNowLocked(A830FaultClientExit,0,true);
@@ -429,7 +429,9 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
     if(!replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);
     adreno830_status_add32(&adreno830_status.faults,1);
     adreno830_status_lost(A830SRunning,cause,reasonOf(cause),A830ReturnNotResponding);
-    const bool restartAllowed=config_.enabled && (allowed(begin) || (revive && !strictMode()));
+    /* Context cancellation is a controlled reset. Counting it against the fault budget could lose every live client on exit. */
+    const bool restartAllowed=config_.enabled &&
+        (cause==A830FaultClientExit || allowed(begin) || (revive && !strictMode()));
     if(!qualification_ && !restartAllowed) {
         /* Final: the Lost gate faults every connection, so every job in flight is lost with it. */
         if(replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);
