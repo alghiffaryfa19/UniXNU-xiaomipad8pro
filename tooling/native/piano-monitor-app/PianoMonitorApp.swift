@@ -117,7 +117,16 @@ struct PopoverView: View {
               value: String(format: "%@  in %@  sys ~%@",
                             battStr(b), inputStr(b), sysStr(b)),
               history: model.powerHist, unit: "W")
-          if let path = b.path { Text("charge path \(path)").font(.caption2).foregroundStyle(.secondary) }
+          let detail = powerDetailStr(b)
+          if !detail.isEmpty { Text(detail).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary) }
+          if let path = b.path { Text("充电通路 / path: \(path)").font(.caption2).foregroundStyle(.secondary) }
+          if model.chargeLimitAvailable {
+            Toggle("80% 充电上限与旁路 / 80% Charge Limit", isOn: Binding(
+              get: { model.chargeLimit },
+              set: { model.setChargeLimit($0) }
+            ))
+            .font(.caption)
+          }
         }
       }
       Divider()
@@ -157,8 +166,16 @@ struct PopoverView: View {
     guard b.inputMw != nil || b.vbusMv != nil else { return "-" }
     var parts: [String] = []
     if let mw = b.inputMw { parts.append(String(format: "%.1f W", mw / 1000.0)) }
-    if let vbus = b.vbusMv { parts.append(String(format: "%.0f mV", vbus)) }
+    if let vbus = b.vbusMv { parts.append(String(format: "%.2fV", vbus / 1000.0)) }
+    if let ibus = b.ibusMa { parts.append(String(format: "%.0fmA", ibus)) }
     return parts.joined(separator: " ")
+  }
+  private func powerDetailStr(_ b: BatteryState) -> String {
+    var parts: [String] = []
+    if let mv = b.voltageMv { parts.append(String(format: "电芯 %.3fV", mv / 1000.0)) }
+    if let ma = b.instantMa { parts.append(String(format: "电池 %+.0fmA", ma)) }
+    if let net = b.netMw { parts.append(String(format: "净功率 %+.1fW", net / 1000.0)) }
+    return parts.joined(separator: " · ")
   }
   private func sysStr(_ b: BatteryState) -> String {
     b.sysWatts.map { String(format: "%.1f W", abs($0)) } ?? "-"

@@ -283,6 +283,8 @@ final class MonitorModel: ObservableObject {
   @Published var bootFlag = -1                    // the raw byte (-1 unreadable, or the daemon absent)
   @Published var bootDaemon = false               // the daemon answered the read
   @Published var bootError = ""                   // why it did not (when bootDaemon is false)
+  @Published var chargeLimit = false              // 80% hold + bypass (ChargeLimit via piano-power-settings)
+  @Published var chargeLimitAvailable = false
 
   // the boot flag, read once the popover opens (not every tick: the byte only changes on a request)
   func refreshBootFlag() {
@@ -290,6 +292,14 @@ final class MonitorModel: ObservableObject {
     bootDaemon = r.ok
     bootError = r.error
     bootFlag = r.bootflag
+    let c = BootFlagClient.readChargeLimit()
+    chargeLimitAvailable = c.ok
+    if c.ok { chargeLimit = c.on }
+  }
+
+  func setChargeLimit(_ on: Bool) {
+    let r = BootFlagClient.setChargeLimit(on)
+    if r.ok { chargeLimit = on }
   }
 
   private func push(_ list: inout [Double], _ v: Double?) {
@@ -348,6 +358,44 @@ enum BootFlagClient {
 
   static func read() -> BootFlagReply { request(op: "bootflag", value: nil) }   // the daemon does the root-only byte read
   static func write(_ req: Int) -> BootFlagReply { request(op: "bootflag-set", value: String(req)) }   // a whitelisted request
+
+  static func readChargeLimit() -> (ok: Bool, on: Bool) {
+    let c = xpc_connection_create_mach_service(service, nil, 0)
+    xpc_connection_set_event_handler(c) { _ in }
+    xpc_connection_resume(c)
+    let m = xpc_dictionary_create(nil, nil, 0)
+    xpc_dictionary_set_string(m, "op", "get")
+    let a = xpc_connection_send_message_with_reply_sync(c, m)
+    var ok = false, on = false
+    if xpc_get_type(a) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_bool(a, "ok") {
+      if let v = xpc_dictionary_get_string(a, "ChargeLimit") {
+        ok = true
+        on = String(cString: v) == "on"
+      }
+    }
+    xpc_connection_cancel(c)
+    return (ok, on)
+  }
+
+  static func setChargeLimit(_ on: Bool) -> (ok: Bool, error: String) {
+    let c = xpc_connection_create_mach_service(service, nil, 0)
+    xpc_connection_set_event_handler(c) { _ in }
+    xpc_connection_resume(c)
+    let m = xpc_dictionary_create(nil, nil, 0)
+    xpc_dictionary_set_string(m, "op", "set")
+    xpc_dictionary_set_string(m, "key", "ChargeLimit")
+    xpc_dictionary_set_string(m, "value", on ? "on" : "off")
+    let a = xpc_connection_send_message_with_reply_sync(c, m)
+    var ok = false, err = ""
+    if xpc_get_type(a) == XPC_TYPE_DICTIONARY {
+      ok = xpc_dictionary_get_bool(a, "ok")
+      if let e = xpc_dictionary_get_string(a, "error") { err = String(cString: e) }
+    } else {
+      err = "daemon did not answer"
+    }
+    xpc_connection_cancel(c)
+    return (ok, err)
+  }
 
   // the restart is the client's job (like piano-startup-disk): /sbin/shutdown -r now, no sudo, no sysctl
   static func shutdownNow() -> Int32 {
