@@ -19,3 +19,16 @@ The capture's source summary contains battery state and charging history.
 It does not include a source PDO payload. The PDO tests pair the Android
 state transitions with the 5 V/3 A and 9 V/3 A source list observed in the Pad1
 fallback trace. APDO boundary and capability cases use explicit fixture values.
+
+The HAL temperature reads paired with those wired levels are 32.7, 32.6,
+32.9, 33.1, 33.6, 34.2, 35.6, 36.1 and 34.6 °C. The host replay applies the
+captured battery temperatures to the FFC/JEITA policy. They all permit the
+plateau tier. At 48 °C the battery-current row drops to 4520 mA, stays there
+through 46 °C on cooling, and stops at 55 °C on heating. Android's separate
+wired levels may also depend on device thermal sensors and userspace votes.
+
+The verified 6 A source budget bounds the requested combined battery current
+to 12 A at a 2:1 conversion ratio. The aggregate stop threshold is 12.4 A and
+admits the captured 12.125 A sample. The SC8541 target remains bounded by its
+3800 mA bus limit. The 45 W plateau and the physical transitions still need
+the attended test.
