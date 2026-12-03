@@ -173,6 +173,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('raw', type=Path, help='a disposable, detached copy of the raw pool image')
     parser.add_argument('--data-uuid', help='require this Data volume UUID')
-    parser.add_argument('--camera-approval', type=Path, default=os.environ.get('PIANO_CAMERA_APPROVAL'))
+    parser.add_argument('--camera-approval', type=Path, default=os.environ.get('PIANO_CAMERA_APPROVAL') or None)
     args = parser.parse_args()
     print(json.dumps(stage_image(args.raw.resolve(), args.camera_approval, args.data_uuid), indent=2))

@@ -304,7 +304,7 @@ def main():
     parser.add_argument('--gap', type=int, default=32, choices=range(33), metavar='0..32',
                         help='join zero gaps to reduce restore-list overhead (default 32, 0 for exact runs)')
     parser.add_argument('--data-uuid', help='require this Data volume UUID')
-    parser.add_argument('--camera-approval', type=Path, default=os.environ.get('PIANO_CAMERA_APPROVAL'),
+    parser.add_argument('--camera-approval', type=Path, default=os.environ.get('PIANO_CAMERA_APPROVAL') or None,
                         help='private approval capture for an enabled camera package')
     args = parser.parse_args()
     geo = geometry_of(args.profile)

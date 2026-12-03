@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 import plistlib
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -67,7 +68,35 @@ def check_gate():
                 db = mount / 'Library/SystemExtensions/db.plist'
                 db.chmod(0o600)
                 refuse(lambda: camera_seed.verify(mount, prepared), 'must be root:wheel')
-            print('PASS disabled camera, enabled manifest, missing signed apps, missing database, and wrong metadata')
+    print('PASS disabled camera, enabled manifest, missing signed apps, missing database, and wrong metadata')
+
+
+def check_copy():
+    with TemporaryDirectory() as directory:
+        work = Path(directory)
+        raw = work / 'pool.img'
+        raw.write_bytes(b'unmodified input')
+        mount = work / 'Data'
+        approval = work / 'capture'
+        out = work / 'pack'
+        record = {'database_sha256': 'fixture'}
+
+        def copy(command, **kwargs):
+            shutil.copyfile(command[-2], command[-1])
+
+        with patch.object(camera_seed, 'data_volume', return_value=nullcontext(mount)), \
+                patch.object(camera_seed, 'prepare', return_value={'record': record}), \
+                patch.object(camera_seed, 'empty_registration', return_value=True), \
+                patch.object(camera_seed, 'stage_image') as stage, \
+                patch.object(camera_seed, 'verify', return_value=record), \
+                patch.object(pack_store.subprocess, 'run', side_effect=copy), \
+                patch.object(pack_store.os, 'geteuid', return_value=0):
+            with pack_store.checked_image(raw, out, approval, None) as (image, checked, result):
+                assert image != raw and image.read_bytes() == raw.read_bytes()
+                assert checked == pack_store.image_state(image.stat()) and result == record
+                stage.assert_called_once_with(image, approval, None)
+            assert not image.exists() and raw.read_bytes() == b'unmodified input'
+    print('PASS fresh bake selected on a disposable copy with the original retained')
 
 
 def list_checked_image(raw, out):
@@ -118,6 +147,7 @@ def main():
     parser.add_argument('--data-uuid')
     args = parser.parse_args()
     check_gate()
+    check_copy()
     if args.pack or args.restored or args.camera_approval:
         if not (args.pack and args.restored and args.camera_approval):
             parser.error('--pack, --restored and --camera-approval are required together')
