@@ -780,9 +780,13 @@ int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps)
     host->ddr_want_kbps = kbps;
     if (kbps < host->ddr_floor_kbps)
         kbps = host->ddr_floor_kbps;
-    if ((host->held & Sm8750RpmhHeldDdr) && host->ddr_kbps == kbps)
+    if (!host->ddr_retry && (host->held & Sm8750RpmhHeldDdr) && host->ddr_kbps == kbps)
         return Sm8750RpmhOk;
-    if ((rc = Sm8750RpmhHostDdrRequest(host->res, kbps, &request)) || (rc = host_send(host, &request)))
+    if ((rc = Sm8750RpmhHostDdrRequest(host->res, kbps, &request)))
+        return rc;
+    rc = host_send(host, &request);
+    host->ddr_retry = rc != Sm8750RpmhOk;
+    if (rc)
         return rc;
     host->ddr_kbps = kbps;
     host->held |= Sm8750RpmhHeldDdr;

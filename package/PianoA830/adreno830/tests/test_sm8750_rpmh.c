@@ -1572,6 +1572,29 @@ static void test_host_ddr_floor(void)
     free(m);
 }
 
+static void test_host_ddr_floor_retries_failed_release(void)
+{
+    Sm8750RpmhResources res;
+    load(&Default);
+    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    Rsc *m = rsc_new(3, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhHost host;
+    Sm8750RpmhHostInit(&host, &io, &res);
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhOk);
+    CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && host.ddr_kbps == 2188800);
+    m->complete_ms = -1;
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhTimeout && host.ddr_retry &&
+          host.ddr_floor_kbps == 0 && host.ddr_kbps == 2188800 && host.ddr_want_kbps == 781250);
+    const unsigned sent = m->nsent;
+    m->complete_ms = 1;
+    /* A new raise must restore the confirmed vote even if the timed-out release reached the hardware. */
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhOk && m->nsent == sent + 1 &&
+          host.ddr_kbps == 2188800 && !host.ddr_retry);
+    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhOk && host.ddr_kbps == 781250);
+    free(m);
+}
+
 static void test_host_idle(void)
 {
     Sm8750RpmhResources res;
@@ -1688,6 +1711,7 @@ int main(void)
 #ifdef ADRENO830_MACOS
     test_host_idle();   /* UniXNU-piano */
     test_host_ddr_floor();
+    test_host_ddr_floor_retries_failed_release();
     test_host_suspend();
 #endif
     puts("PASS: SM8750 RPMh cmd-db lookups, DRV-2 ACTIVE TCS protocol, DRV-2 lock and host vote policy");

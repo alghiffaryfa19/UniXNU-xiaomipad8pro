@@ -323,6 +323,7 @@ typedef struct Sm8750RpmhHost {
     uint32_t ddr_kbps;                      /* while Sm8750RpmhHeldDdr (0 = keepalive minimum) */
     uint32_t ddr_want_kbps;                 /* the GPU side's last request, before the floor */
     uint32_t ddr_floor_kbps;                /* another bus master's standing need (a live PCIe link): never voted below */
+    uint32_t ddr_retry;                     /* the last DDR write did not complete; send again even at the last confirmed rate */
     uint32_t sent;                          /* TCS transactions attempted */
     uint32_t failures;                      /* attempted host writes that did not complete/read back */
     Sm8750RpmhRequest request;              /* last request sent */
