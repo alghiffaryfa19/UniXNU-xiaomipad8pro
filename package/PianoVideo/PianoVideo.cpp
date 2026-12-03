@@ -121,7 +121,6 @@ namespace {
 struct Args {
   uint32_t level, cc, smmu, carveout, delay, repeat, samples;
   uint32_t cycles, holdMs, idleMs, resumes, unload, stop, mmcxFloor;
-  bool vt;
   uint32_t extraRam;
   bool mixedArena, vt;
   bool wide4k;   // piano-video-4k=1: the 3840x2160 boot reservation without the RAM16G pool (all of it from XNU's window)

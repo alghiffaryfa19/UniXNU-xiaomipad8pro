@@ -128,9 +128,9 @@ data-store-write-back|A|1|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t
 data-store-batch-publish|A|1|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = (1), batchMib = 256, splitRequest = 8, queueRequest = 0;
 data-store-split|A|8|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = 1, batchMib = 256, splitRequest = (8), queueRequest = 0;
 piano-extra-ram|A|1|package/include/PianoExtraRamKernel.h:31|uint32_t master = (1), driver = 0, testArg = 1;
-piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:172|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
-piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:177|bootArg\("piano-video-extra-ram-hevc", (1)\)
-piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:182|clampArg\("piano-video-au-4m", (1), 1\)
+piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:163|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
+piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:168|bootArg\("piano-video-extra-ram-hevc", (1)\)
+piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:173|clampArg\("piano-video-au-4m", (1), 1\)
 piano-gpu-hang-ms|A|10000|package/PianoA830/board/PianoA830.cpp:660|bootArg\("piano-gpu-hang-ms", (10000)\)
 piano-gpu-idle-votes|A|3|package/PianoA830/board/PianoA830.cpp:804|bootArg\("piano-gpu-idle-votes", (3)\)
 piano-gpu-user-vm|A|1|package/PianoA830/board/PianoA830.cpp:2737|bootArg\("piano-gpu-user-vm", (1)\)
