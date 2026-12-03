@@ -289,6 +289,7 @@ def main():
         refuse(any(key in old_words for key in STORE_KEYS), 'explicit store arguments need archived GPT and seed evidence')
 
     keep = [word for word in live if not allowed_to_drop(word, new, derived)]
+    candidate = keep if args.write else args.line.read_text().split()
     keys = old.keys() | new.keys()
     preset_keys = {name for name, rows in new.items() if any(cls == 'P' for cls, _ in rows)}
     preset_keys.add('piano-gpu-hfi')  # the table also contains the inactive HFI entry
@@ -297,11 +298,14 @@ def main():
     refuse(bool(preset_keys & old_words.keys()) or old_words.get('piano-gpu-android-curve') == '0',
            'installed proof requires the unmodified GPU preset')
     before = resolve(old_words, old, derived, keys, preset_keys)
-    after = resolve(arg_map(keep), new, derived, keys, preset_keys)
+    new_words = arg_map(candidate)
+    refuse(set(new_words) - new.keys(), f'unclassified staged arguments: {sorted(set(new_words) - new.keys())}')
+    after = resolve(new_words, new, derived, keys, preset_keys)
     diff = sorted(key for key in keys if not same_value(before[key], after[key]))
     for key in diff:
         print(f'{key}: {before[key]} -> {after[key]}', file=sys.stderr)
     refuse(diff, f'{len(diff)} effective configuration differences')
+    refuse(candidate != keep, 'the staged line differs from the canonical list of removals')
 
     removed = set(old_words) - arg_map(keep).keys()
     new_menu, new_adt = stage_menu(menu, config, keep, loader, adt, removed)
