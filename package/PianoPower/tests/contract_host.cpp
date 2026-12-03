@@ -12,6 +12,12 @@ static uint32_t ppsRdo(unsigned object, unsigned mv, unsigned ma) { return objec
 static void decoding() {
     uint32_t list[] = {fixed(5000,3000),fixed(9000,2000),pps(3300,11000,3000)};
     PianoContractDecoded d;
+    assert(piano_contract_decode(list,3,0x1304b12cu,&d));
+    assert(d.object==1 && d.protocol==PIANO_CONTRACT_FIXED && d.mv==5000 && d.ma==3000 && d.source_ma==3000);
+    assert(!piano_contract_decode(list,0,0x1304b12cu,&d));
+    assert(piano_contract_decode(list,3,0x1704b190u,&d) && d.ma==3000); // mismatch: maximum 4000 mA
+    assert(!piano_contract_decode(list,3,0x1304b190u,&d)); // same maximum without mismatch
+    assert(!piano_contract_decode(list,3,0x1704b590u,&d)); // operating current exceeds 3000 mA
     assert(piano_contract_decode(list,3,fixedRdo(2,1600),&d));
     assert(d.object==2 && d.protocol==PIANO_CONTRACT_FIXED && d.mv==9000 && d.ma==1600 && d.source_ma==2000);
     assert(piano_contract_decode(list,3,fixedRdo(2,1990),&d) && d.ma==1990);

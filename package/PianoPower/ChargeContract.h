@@ -51,7 +51,7 @@ enum {
     PIANO_CONTRACT_OK = 0, PIANO_CONTRACT_FRAME, PIANO_CONTRACT_RETURN,
     PIANO_CONTRACT_VERSION, PIANO_CONTRACT_CCI, PIANO_CONTRACT_PAYLOAD,
     PIANO_CONTRACT_RDO, PIANO_CONTRACT_CHANGED, PIANO_CONTRACT_TIMEOUT,
-    PIANO_CONTRACT_CAPABILITY
+    PIANO_CONTRACT_CAPABILITY, PIANO_CONTRACT_NO_PDOS
 };
 typedef struct {
     uint8_t protocol, object;
@@ -85,9 +85,12 @@ static inline int piano_contract_decode(const uint32_t *pdo, unsigned count, uin
         d.source_min_mv = d.source_max_mv = d.mv;
         max_request = (rdo & 1023u) * 10u;
         if (d.mv < 3000 || d.mv > 21000 || d.source_ma < 100 || d.source_ma > 5000 ||
-            d.ma < 100 || d.ma > d.source_ma || max_request < 100 || max_request > d.source_ma) return 0;
-        /* GiveBack changes the low field to a minimum rather than a maximum. */
-        if ((rdo & (1u << 27)) ? max_request > d.ma : max_request < d.ma) return 0;
+            d.ma < 100 || d.ma > d.source_ma) return 0;
+        /* GiveBack uses a minimum. With Capability Mismatch the maximum may
+         * exceed the source PDO, but the operating current must still fit it. */
+        if (rdo & (1u << 27)) {
+            if (max_request > d.ma) return 0;
+        } else if (max_request < d.ma || (max_request > d.source_ma && !(rdo & (1u << 26)))) return 0;
     } else if (kind == 3 && ((p >> 28) & 3u) == 0) {
         d.protocol = PIANO_CONTRACT_PPS;
         d.source_min_mv = ((p >> 8) & 255u) * 100u;
@@ -297,10 +300,12 @@ static inline void piano_contract_offer_pdos(PianoChargeContract *c, const uint3
     c->wanted = 1;
 }
 static inline int piano_contract_fresh(const PianoChargeContract *c, uint64_t now_ms) {
-    return c->valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
+    return c->valid && !c->quarantined && !c->notify_pending &&
+           now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
 }
 static inline int piano_contract_status_fresh(const PianoChargeContract *c, uint64_t now_ms) {
-    return c->status_valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
+    return c->status_valid && !c->quarantined && !c->notify_pending &&
+           now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
 }
 static inline void piano_contract_fail(PianoChargeContract *c, int error, int quarantine) {
     piano_contract_invalidate(c, error, 0); ++c->failures;
@@ -419,7 +424,7 @@ static inline void piano_contract_publish(PianoChargeContract *c, uint64_t now_m
     PianoContractDecoded d; unsigned i; int changed, valid; uint8_t origin = PIANO_CONTRACT_PDO_NONE;
     if (c->stage_connected && c->stage_sink && c->stage_pd) {
         if (c->stage_pdos) origin = PIANO_CONTRACT_PDO_UCSI;
-        else if (c->pdo_fallback && !(c->features & 16u) && c->offer_n) {
+        else if (c->pdo_fallback && c->offer_n) {
             uint32_t raw[7] = {0}, list[7][3] = {{0}}; unsigned n, k;
             for (i = 0; i != 7; ++i) for (k = 0; k != 3; ++k) list[i][k] = c->offer_pdo[i][k];
             n = piano_contract_offer_table(c->offer_canon, (const uint32_t (*)[3])list, c->offer_n, raw);
@@ -444,7 +449,8 @@ static inline void piano_contract_publish(PianoChargeContract *c, uint64_t now_m
     c->pdo_origin = valid ? origin : (uint8_t)PIANO_CONTRACT_PDO_NONE;
     c->protocol = valid ? d.protocol : 0; c->object = valid ? d.object : 0;
     c->mv = valid ? d.mv : 0; c->ma = valid ? d.ma : 0; c->source_ma = valid ? d.source_ma : 0;
-    c->last_error = valid || !c->stage_pd ? PIANO_CONTRACT_OK : PIANO_CONTRACT_RDO;
+    c->last_error = valid || !c->stage_pd ? PIANO_CONTRACT_OK :
+                    !c->stage_pdos ? PIANO_CONTRACT_NO_PDOS : PIANO_CONTRACT_RDO;
     c->updated_ms = now_ms; ++c->seq; c->stage = PianoContractIdle; c->wire = 0;
 }
 /* Return 0 not this owner/unexpected late transport ACK; 1 consumed; 2 new
@@ -551,6 +557,14 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
      * zero/old CONTROL in a READ. Only the serialized CCI command/ACK
      * completion advances us. Keep the original deadline across CCI=0 polls;
      * a transport timeout still quarantines late, unsequenced responses. */
+    /* Some PPMs advertise PDO details but complete partner GET_PDOS with
+     * Not Supported or an empty first page. Drain it before verifying status
+     * against the same firmware fallback used by PPMs without PDO details. */
+    if (c->stage == PianoContractPdos0 && c->pdo_fallback && (cci & (1u << 31)) &&
+        !(cci & ((1u << 26) | (1u << 27) | (1u << 30))) && !payload) {
+        piano_contract_ack_stage(c, PianoContractVerify, 0);
+        return notify_resolved ? 2 : 1;
+    }
     if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
         piano_contract_fail(c, PIANO_CONTRACT_CCI, 0); return -1;
     }
