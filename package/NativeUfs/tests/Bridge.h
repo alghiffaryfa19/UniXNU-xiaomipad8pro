@@ -149,6 +149,7 @@ static bool hostRecoverCanBlock () { return true; }
 static void hostRecoverIrq (bool restore) { if (restore) ++gTestIrqRestores; }
 static void hostRecoverAhitChanged (uint64_t idleUs) { gTestAhitIdleUs = idleUs; }
 #include "../RootRecover.h"
+#include "../RootShutdown.h"
 
 static bool linesContain (const char *needle)
 {
@@ -160,6 +161,7 @@ static bool linesContain (const char *needle)
 static void ufs_test_reset (Callback cb, uint64_t physical)
 {
   callback = cb;
+  gShutdownStarted = gShutdownFinished = gSleepChanging = false;
   memset (memory, 0, sizeof (memory));
   gHost = { memory, physical, true, false, 0x1000, nullptr };
   gRootDiagnostic = UfsRootDiagnostics {};

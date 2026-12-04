@@ -124,7 +124,7 @@ static uint64_t recoverRead (const uint64_t &counter) { return __atomic_load_n (
 static bool hostRecoverArmed (void)
 {
   const uint32_t mode = __atomic_load_n (&gRecover.mode, __ATOMIC_RELAXED);
-  return mode == kRecoverAlways || (mode != kRecoverOff && __atomic_load_n (&gRecover.everAhit, __ATOMIC_RELAXED));
+  return !hostShuttingDown () && (mode == kRecoverAlways || (mode != kRecoverOff && __atomic_load_n (&gRecover.everAhit, __ATOMIC_RELAXED)));
 }
 static bool hostRecoverOwn (void)
 {
@@ -600,6 +600,7 @@ static UfsRecoverEnd hostRecoverJoin (const UfsSlot &slot, uint32_t seen, bool t
   IOLockLock (gRecoverLock);
   const uint32_t seq = gRecover.seq;
   while (gRecover.running) IOLockSleep (gRecoverLock, &gRecover.running, THREAD_UNINT);
+  if (hostShuttingDown ()) { IOLockUnlock (gRecoverLock); return UfsRecoverEnd::Fail; }
   if (!gHost.poisoned && gRecover.seq == seq && __atomic_load_n (&gRecover.epoch, __ATOMIC_SEQ_CST) == mine) {
     __atomic_store_n (&gRecover.owner, hostRecoverSelf (), __ATOMIC_RELEASE);
     __atomic_store_n (&gRecover.running, true, __ATOMIC_RELEASE);
@@ -634,6 +635,7 @@ static bool hostRecoverOpBegin (bool wait)
   IOLockLock (gRecoverLock);
   if (gRecover.running && !wait) { IOLockUnlock (gRecoverLock); return false; }
   while (gRecover.running) IOLockSleep (gRecoverLock, &gRecover.running, THREAD_UNINT);
+  if (hostShuttingDown ()) { IOLockUnlock (gRecoverLock); return false; }
   __atomic_store_n (&gRecover.owner, hostRecoverSelf (), __ATOMIC_RELEASE);
   __atomic_store_n (&gRecover.running, true, __ATOMIC_RELEASE);
   IOLockUnlock (gRecoverLock);
