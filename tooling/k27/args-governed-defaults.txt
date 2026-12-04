@@ -70,7 +70,7 @@ piano-wifi-native-boot|A|1|package/PianoWifi/PianoWifi.cpp:290|gArgs\.nativeBoot
 piano-wifi-reg-snap|A|1|package/PianoWifi/PianoWifi.cpp:293|gArgs\.regSnap = bootArg\("piano-wifi-reg-snap", (1)\)
 piano-wifi-reg-set|A|1|package/PianoWifi/PianoWifi.cpp:294|countrySetEnabled\(gArgs\.regSnap, bootArg\("piano-wifi-reg-set", (1)\)\)
 piano-wifi-l8status|A|60000|package/PianoWifi/PianoWifi.cpp:306|gArgs\.l8status = bootArg\("piano-wifi-l8status", (60000)\)
-piano-wifi-ps|A|1|package/PianoWifi/PianoWifi.cpp:368|gArgs\.ps = bootArg\("piano-wifi-ps", (1)\)
+piano-wifi-ps|A|0|package/PianoWifi/PianoWifi.cpp:374|gArgs\.ps = bootArg\("piano-wifi-ps", (0)\)
 piano-wifi-deaf-restart|A|1|package/PianoWifi/PianoWifi.cpp:380|gArgs\.deafRestart = bootArg\("piano-wifi-deaf-restart", (1)\)
 piano-wifi-reg-11d|A|2|package/PianoWifi/PianoWifi.cpp:394|gArgs\.reg11d = bootArg\("piano-wifi-reg-11d", (2)\)
 piano-wifi-phy|A|2|package/PianoWifi/PianoWifi.cpp:407|gArgs\.phy = bootArg\("piano-wifi-phy", (2)\)
@@ -196,8 +196,8 @@ piano-dpu|A|2|package/include/PianoDpDisplay.h:35|arg\("piano-dpu", pianoboot::(
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:139|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:144|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:804|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
-piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:193|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
-piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:193|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
+piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:195|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
+piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:8457|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoWifi/PianoWifiEthernet.cpp:521|uint32_t level = pianoboot::(kDefaultWifiLevel), takeEn0 = 0;|driver level
 piano-audio|A|10|package/PianoAudio/PianoAudio.cpp:88|bootArg\("piano-audio", pianoboot::(kDefaultAudioLevel)|driver level
 piano-policy|A|2|package/PianoPolicy/PianoPolicy.cpp:133|bootArg\("piano-policy", pianoboot::(kDefaultPolicyLevel)|driver level
