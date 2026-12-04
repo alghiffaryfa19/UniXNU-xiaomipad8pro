@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- live-pad2-0443-layout.txt stops inside Creation_Predicates. Only the 37 visible entries are reproduced. -->
 <plist version="1.0">
 <dict>
 	<key>Annotations</key>
@@ -15,6 +14,8 @@
 			<integer>1</integer>
 			<key>interconnect.ufs</key>
 			<integer>1</integer>
+			<key>is.ROSP</key>
+			<integer>0</integer>
 			<key>is.alreadyindexed</key>
 			<integer>0</integer>
 			<key>is.apfssnapshot</key>
@@ -79,8 +80,85 @@
 			<integer>0</integer>
 			<key>is.rootfs</key>
 			<integer>1</integer>
-			<key>is.ROSP</key>
+			<key>is.safeboot</key>
 			<integer>0</integer>
+			<key>is.syntheticmount</key>
+			<integer>0</integer>
+			<key>is.tinyvolume</key>
+			<integer>0</integer>
+			<key>is.windowsbootablevolume</key>
+			<integer>0</integer>
+			<key>is.xsan</key>
+			<integer>0</integer>
+			<key>policy.location.copied</key>
+			<integer>1</integer>
+			<key>self.appleinternal</key>
+			<integer>0</integer>
+			<key>self.server</key>
+			<integer>0</integer>
+			<key>status.neverindex</key>
+			<integer>0</integer>
+			<key>supports.catsearch</key>
+			<integer>1</integer>
+			<key>supports.fileids</key>
+			<integer>1</integer>
+			<key>supports.volfs</key>
+			<integer>1</integer>
+			<key>true</key>
+			<integer>1</integer>
+			<key>uuid.f41aa162-e4c2-4511-b24a-7fddb7a42c40</key>
+			<integer>1</integer>
+		</dict>
+		<key>DebugKey1</key>
+		<string>2026-11-12 22:11:53 +0000 1</string>
+		<key>DefaultStore_EffectiveSearch</key>
+		<integer>1</integer>
+		<key>DefaultStore_RequestedSearch</key>
+		<integer>1</integer>
+	</dict>
+	<key>ConfigurationCreationDate</key>
+	<date>2026-11-12T22:11:53Z</date>
+	<key>ConfigurationCreationVersion</key>
+	<string>Version 27.3 (Build 26C5035r)</string>
+	<key>ConfigurationModificationDate</key>
+	<date>2026-12-04T17:36:09Z</date>
+	<key>ConfigurationModificationVersion</key>
+	<string>Version 27.3 (Build 26C5035r)</string>
+	<key>ConfigurationVolumeUUID</key>
+	<string>F41AA162-E4C2-4511-B24A-7FDDB7A42C40</string>
+	<key>ConfigurationWriteback</key>
+	<false/>
+	<key>Exclusions</key>
+	<array/>
+	<key>Options</key>
+	<dict>
+		<key>ConfigurationType</key>
+		<string>Default</string>
+	</dict>
+	<key>Stores</key>
+	<dict>
+		<key>4041A96B-8D5E-4862-A8CE-C369D65BBA5F</key>
+		<dict>
+			<key>CreationDate</key>
+			<date>2026-11-12T22:11:53Z</date>
+			<key>CreationVersion</key>
+			<string>Version 27.3 (Build 26C5035r)</string>
+			<key>CreationVolumeFlags</key>
+			<integer>18301422803049513089</integer>
+			<key>IndexVersion</key>
+			<integer>99</integer>
+			<key>PartialPath</key>
+			<string>/</string>
+			<key>PolicyDate</key>
+			<date>2026-12-04T17:36:09Z</date>
+			<key>PolicyLevel</key>
+			<string>kMDConfigSearchLevelReadWrite</string>
+			<key>PolicyProcess</key>
+			<string>mdutil</string>
+			<key>PolicyVersion</key>
+			<string>Version 27.3 (Build 26C5035r)</string>
+			<key>UpdateVolumeFlags</key>
+			<integer>18301422803049513089</integer>
 		</dict>
 	</dict>
 </dict>
