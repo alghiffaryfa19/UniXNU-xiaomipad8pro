@@ -8,6 +8,7 @@ RAM window).
 
   make-piano-adt.py OUTPUT.adt --unique-chip-id HEX [--data] [--trust] [--addon] [--dtb-out FILE] [--psci-method smc|hvc] [--no-gop-display]
                     [--bt-address-file FILE | --no-bt-address] [--hw-serial HEX]
+                    [--wifi-address-file FILE | --no-wifi-address]
 
 --data / --trust: the payload carries a Data seed / trust cache (their /chosen/memory-map slots).
 --addon: the payload carries Payloads/kernel.macho.gpuaddon (the /chosen/memory-map GpuAddon slot DarwinBoot fills): a RAM test image
@@ -16,6 +17,11 @@ RAM window).
 --psci-method: override /psci method (default: the DTS's, "smc"; "hvc" only for a test inside the VM).
 The [arm-io.*] nodes of configs/k27-gop-display.toml go under /arm-io: /arm-io/gop-display, the display nub of NativeGopDisplay on
   the boot framebuffer (docs/drivers/native-gop-display.md). --no-gop-display leaves them out (the ADT without a display).
+--wifi-address-file FILE: the unit's own Wi-Fi address (one line, six hex pairs separated by colons), private: by default
+  private/wifi-address when that file exists (never committed), --no-wifi-address the identity table's value. It replaces
+  /chosen mac-address-wifi0, which en0 takes (PianoUnitMac.h: PianoNullEthernet and the Wi-Fi station). Without it the table's
+  retired shared constant stays and the kexts make an address from piano-hw-serial instead; two units must never share one
+  (docs/drivers/wifi.md "The station's address is the unit's"). A built ADT is edited by tooling/adt/set-wifi-address.py.
 --bt-address-file FILE: the unit's Bluetooth address (one line, six hex pairs separated by colons, most significant first), private:
   by default private/bluetooth-address when that file exists (never committed: .gitignore), --no-bt-address none. It goes into
   /arm-io/piano-bt as the six-byte property bt-address, which PianoBluetooth's level 4 writes to the controller
@@ -103,6 +109,25 @@ def bt_address(path, required):
     return raw
 
 
+def wifi_address(path, required):
+    """The six bytes of the unit's private Wi-Fi address file, or None when there is none and none was asked for. Refused when it
+    is no unit address: a group address, zeros, or one of the retired shared constants 02:50:49:41:4e:01..04 (PianoUnitMac.h).
+    The value never appears in a message."""
+    if not path.exists():
+        if required:
+            raise SystemExit(f'{path}: no such file')
+        return None
+    parts = path.read_text().strip().split(':')
+    try:
+        raw = bytes(int(x, 16) for x in parts) if len(parts) == 6 and all(len(x) == 2 for x in parts) else b''
+    except ValueError:
+        raw = b''
+    shared = raw[:5] == bytes.fromhex('025049414e') and 1 <= raw[5] <= 4 if len(raw) == 6 else False
+    if len(raw) != 6 or raw[0] & 1 or not any(raw) or shared:
+        raise SystemExit(f'{path}: not a unit Wi-Fi address (six hex pairs separated by colons, unicast, not a shared constant)')
+    return raw
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('output', type=Path)
@@ -126,6 +151,8 @@ def main():
                    help='add the 384-byte /chosen/piano-extra-ram placeholder for DarwinBoot GPU and region0 pools')
     p.add_argument('--bt-address-file', type=Path, help='the unit Bluetooth address (default: private/bluetooth-address if present)')
     p.add_argument('--no-bt-address', action='store_true', help='no /arm-io/piano-bt node')
+    p.add_argument('--wifi-address-file', type=Path, help='the unit Wi-Fi address (default: private/wifi-address if present)')
+    p.add_argument('--no-wifi-address', action='store_true', help="keep the identity table's /chosen mac-address-wifi0")
     # The RTC-invalid clock floor (args governance 2026-12-01: droidvm-utc leaves the command line): /chosen
     # piano-clock-floor (u32 seconds), the boot image's build time. k27 0060 falls back to it when the PMIC RTC
     # gives no date (a drained battery cleared the SDAM cell), so settime.sh never sees a 1970 calendar; timed
@@ -170,6 +197,11 @@ def main():
             if len(a.hw_serial) != 8 or any(c not in '0123456789abcdef' for c in a.hw_serial):
                 raise SystemExit(f'--hw-serial {a.hw_serial!r}: the ABL fastboot serial is 8 hex characters')
             config['adt']['chosen']['string']['piano-hw-serial'] = a.hw_serial
+    wifi = None if a.no_wifi_address else wifi_address(a.wifi_address_file or DEVICE / 'private/wifi-address', a.wifi_address_file)
+    if wifi:
+        if 'mac-address-wifi0' not in config['adt']['chosen'].get('bytes', {}):
+            raise SystemExit(f'{identity}: no /chosen mac-address-wifi0 to replace (docs/identity.md section 9)')
+        config['adt']['chosen']['bytes']['mac-address-wifi0'] = wifi.hex()
     if a.vmm_present is not None:
         config['adt']['defaults']['u32']['vmm-present'] = a.vmm_present
     if a.ram_window is not None:
@@ -201,6 +233,7 @@ def main():
     print(f'{a.output}: {len(tree)} bytes (hardware {dtb}, identity {identity.name}){", with /arm-io/gop-display" if a.gop_display else ""}'
           f'{", with the GpuAddon slot" if a.addon else ""}'
           f'{", with /arm-io/piano-bt (a private Bluetooth address)" if address else ""}'
+          f'{", with the unit Wi-Fi address in /chosen mac-address-wifi0" if wifi else ""}'
           f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
           f'{f", with /chosen piano-hw-serial {a.hw_serial}" if a.hw_serial else ""}'
           f'{f", with the RTC-invalid clock floor {a.clock_floor}" if a.clock_floor is not None else ""}')
