@@ -69,7 +69,7 @@ inline bool unitAddress(const void *bytes, size_t length)
   return m && length == 6 && usable(m) && !sharedConstant(m);
 }
 
-// The address made from the hardware serial: the property is the generator's string ("0c0d0093" and a NUL), eight hex digits
+// The address made from the hardware serial: the property is the generator's string (eight hex digits and a NUL),
 // in either case. 32-bit FNV-1a over the eight lowercase digits, folded to 24 bits, behind 02:50:49. The fourth byte is never
 // 0x41: 02:50:49:41 is the space of the retired constants and of PianoDwc3's per-unit USB addresses (UsbDescriptors.h), and an
 // en0 on a network must not equal a USB cable's end of another unit.
