@@ -70,7 +70,7 @@ piano-wifi-native-boot|A|1|package/PianoWifi/PianoWifi.cpp:290|gArgs\.nativeBoot
 piano-wifi-reg-snap|A|1|package/PianoWifi/PianoWifi.cpp:293|gArgs\.regSnap = bootArg\("piano-wifi-reg-snap", (1)\)
 piano-wifi-reg-set|A|1|package/PianoWifi/PianoWifi.cpp:294|countrySetEnabled\(gArgs\.regSnap, bootArg\("piano-wifi-reg-set", (1)\)\)
 piano-wifi-l8status|A|60000|package/PianoWifi/PianoWifi.cpp:306|gArgs\.l8status = bootArg\("piano-wifi-l8status", (60000)\)
-piano-wifi-ps|A|0|package/PianoWifi/PianoWifi.cpp:374|gArgs\.ps = bootArg\("piano-wifi-ps", (0)\)
+piano-wifi-ps|A|0|package/PianoWifi/PianoWifi.cpp:372|gArgs\.ps = bootArg\("piano-wifi-ps", (0)\)|Station power save is opt-in after idle packet loss was reproduced with it enabled.
 piano-wifi-deaf-restart|A|1|package/PianoWifi/PianoWifi.cpp:380|gArgs\.deafRestart = bootArg\("piano-wifi-deaf-restart", (1)\)
 piano-wifi-reg-11d|A|2|package/PianoWifi/PianoWifi.cpp:394|gArgs\.reg11d = bootArg\("piano-wifi-reg-11d", (2)\)
 piano-wifi-phy|A|2|package/PianoWifi/PianoWifi.cpp:407|gArgs\.phy = bootArg\("piano-wifi-phy", (2)\)
@@ -78,7 +78,10 @@ piano-wifi-apple80211|A|1|package/PianoWifi/PianoWifi.cpp:462|gArgs\.apple80211 
 piano-wifi-conn-monitor|E|0|package/PianoWifi/PianoWifi.cpp:451|bootArg\("piano-wifi-conn-monitor", (kConnMonitorDefault)\)|Host connection monitoring is opt-in until qualified on hardware.
 piano-wifi-cal|E|0|package/PianoWifi/PianoWifi.cpp:461|gArgs\.cal = bootArg\("piano-wifi-cal", (0)\)|daily boots use mission mode; 1 requests an explicit cold-calibration pass
 piano-wifi-after-adsp|A|1|package/PianoWifi/PianoWifi.cpp:468|gArgs\.afterAdsp = bootArg\("piano-wifi-after-adsp", (1)\)|hold level 4 for ADSP step 18 and a 200 ms grace; 0 restores parallel bring-up
-piano-wifi-ddr-floor|A|2188800|package/PianoWifi/PianoWifi.cpp:471|gArgs\.ddrFloorKbps = bootArg\("piano-wifi-ddr-floor", (2188800)\)|DDR floor in kB/s held through PianoA830 while the PCIe link is up; 0 disables
+piano-wifi-perst-retrain|A|0|package/PianoWifi/PianoWifi.cpp:471|gArgs\.perstRetrain = bootArg\("piano-wifi-perst-retrain", (0)\)|opt in to a PERST# pulse and PHY replay before level 4, then restore endpoint configuration
+piano-wifi-cto|A|1|package/PianoWifi/PianoWifi.cpp:472|gArgs\.completionTimeout = bootArg\("piano-wifi-cto", (1)\)|enable the root port completion timer and all-ones AXI read response
+piano-wifi-first-read-guard|A|1|package/PianoWifi/PianoWifi.cpp:473|gArgs\.firstReadGuard = bootArg\("piano-wifi-first-read-guard", (1)\)|stop Wi-Fi if the initial BAR0 or BHI reads return all ones
+piano-wifi-ddr-floor|A|2188800|package/PianoWifi/PianoWifi.cpp:474|gArgs\.ddrFloorKbps = bootArg\("piano-wifi-ddr-floor", (2188800)\)|DDR floor in kB/s held through PianoA830 while the PCIe link is up; 0 disables
 piano-wifi-l8|E|-|package/PianoWifi/PianoWifi.cpp:305|bootArg\("piano-wifi-l8", kL8Default\)|kL8Default = 0x37 = 55 (WifiDp.h:54, an OR of bit constants): site-pin
 piano-wifi-apple80211-gaps|E|-|package/PianoWifi/PianoWifi80211.h:399|\("piano-wifi-apple80211-gaps", &gaps, sizeof gaps\)\) fState->gaps = gaps & kGapAll
 piano-wifi-en0|E|1|package/PianoWifi/PianoWifiEthernet.cpp:522|takeEn0 = level >= 8 \? (1) : 0
@@ -114,10 +117,8 @@ piano-power-fv-hot|A|1|package/PianoPower/PianoPower.cpp:211|gArgs\.fvHot = boot
 piano-power-stock-table|A|1|package/PianoPower/PianoPower.cpp:216|gArgs\.stockTable = bootArg\("piano-power-stock-table", (1)\)
 piano-power-pause|A|1|package/PianoPower/PianoPower.cpp:224|gArgs\.pauseArmed = bootArg\("piano-power-pause", (1)\)
 piano-power-cp|A|0|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{1, 1, (0), 0, 1\}; // standard
-piano-power-cp-parity|A|1|package/PianoPower/PianoPower.cpp:227|gArgs\.cpParity = bootArg\("piano-power-cp-parity", (1)\)
 piano-power-cp-mca|A|1|package/PianoPower/PianoPower.cpp:233|gArgs\.cpMca = gArgs\.cp && bootArg\("piano-power-cp-mca", (1)\)
 piano-power-cp-auto|A|0|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{1, 1, 0, (0), 1\}; // standard
-piano-power-cp-auto|E|0|package/PianoPower/PianoPower.cpp:470|int gCpArm = (0);|Initial value of machdep.piano_power_cp_arm
 piano-power-cp-full|A|1|package/PianoPower/PianoPower.cpp:240|uint32_t cpFullRaw = (1);
 piano-power-mipps|A|1|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{1, 1, 0, 0, (1)\}; // standard
 piano-power-ps|A|1|package/PianoPower/PianoPower.cpp:246|gArgs\.ps = bootArg\("piano-power-ps", (1)\)
@@ -170,6 +171,7 @@ native-ufs-shared-part|V|-|package/NativeUfs/NativeUfs.cpp:4597|(gWantShared = g
 droidvm-utc|C|1794497308|-|-|legacy userspace RTC-invalid clock fallback
 droidvm-tz|V|-|-|-|no repo reader: the seed settime.sh's tz repoint (kern.bootargs reader) never fires; /etc/localtime is the OS image's own setting
 native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1857|uint32_t vblankArg = (1);|the DPU's vsync as the display tick (K11 #6); 0 keeps the software timers (the leash/miss fallbacks unchanged)
+piano-adsp-icc|A|1|package/PianoPower/PianoAdsp.cpp:851|uint32_t enabled = (1);|apply ADSP DDR interconnect proxy votes before Q6 reset release
 piano-rsc-irq|E|1|package/PianoPower/PianoAdsp.cpp:675|uint32_t gRscIrqArg = (1);|the RSC TCS-done wake between the polls (K11 #7, PianoRscIrq.h; PianoKeyboard/PianoCamera/PianoVideo read the same default); 0 keeps the 1 ms sleeps, and the no-sleep readers (Wifi/Bt/A830) stay polled either way
 # wifi6-he (20261202): HE (802.11ax) joins, strictly opt-in — the switch absent or 0 keeps every join's commands, frames and
 # Apple80211 answers byte-identical to the image before it; machdep.piano_wifi_he flips it at run time (a rejoin).
@@ -197,8 +199,8 @@ piano-dpu|A|2|package/include/PianoDpDisplay.h:35|arg\("piano-dpu", pianoboot::(
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:139|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:144|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoBluetooth/PianoBluetooth.cpp:804|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
-piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:195|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
-piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:8538|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
+piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:193|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
+piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:8634|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)|driver level
 piano-wifi|A|8|package/PianoWifi/PianoWifiEthernet.cpp:521|uint32_t level = pianoboot::(kDefaultWifiLevel), takeEn0 = 0;|driver level
 piano-audio|A|10|package/PianoAudio/PianoAudio.cpp:88|bootArg\("piano-audio", pianoboot::(kDefaultAudioLevel)|driver level
 piano-policy|A|2|package/PianoPolicy/PianoPolicy.cpp:133|bootArg\("piano-policy", pianoboot::(kDefaultPolicyLevel)|driver level
@@ -211,7 +213,7 @@ piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2366|bootArg\("piano-power
 piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2894|bootArg\("piano-power", pianoboot::(kDefaultPowerLevel)|driver level
 piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2899|bootArg\("piano-power", pianoboot::(kDefaultPowerLevel)|driver level
 piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2997|bootArg\("piano-power", pianoboot::(kDefaultPowerLevel)|driver level
-piano-sensors|A|4|package/PianoPower/PianoAdsp.cpp:1571|uint32_t sensors = pianoboot::(kDefaultSensorsLevel);|driver level
+piano-sensors|A|4|package/PianoPower/PianoAdsp.cpp:1627|uint32_t sensors = pianoboot::(kDefaultSensorsLevel);|driver level
 piano-sensors|A|4|package/PianoSensors/PianoSensors.cpp:110|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
 piano-sensors|A|4|package/PianoVideo/PianoVideo.cpp:1971|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
 piano-bt|A|5|package/PianoBluetooth/PianoBluetooth.cpp:134|bootArg\("piano-bt", pianoboot::(kDefaultBluetoothLevel)|driver level
@@ -249,7 +251,7 @@ piano-video-vt|A|1|package/PianoVideo/PianoVideo.cpp:169|bootArg\("piano-video-v
 piano-video-unload|A|1|package/PianoVideo/PianoVideo.cpp:170|bootArg\("piano-video-unload", \(gArgs\.level == 4 .* gArgs\.level == 6\) \? (1) : 0\)
 piano-wifi-sbs|A|0|package/PianoWifi/PianoWifi.cpp:455|uint32_t sbs = (0);\n    PE_parse_boot_argn\("piano-wifi-sbs"|diagnostic default=2
 piano-llcc-island|A|4|package/PianoA830/board/PianoA830.cpp:1158|bootArg\("piano-llcc-island", (4)\)|diagnostic default=0xffffffff
-piano-llcc-island|A|4|package/PianoPower/PianoAdsp.cpp:1247|uint32_t island = (4);\n    PE_parse_boot_argn\("piano-llcc-island"
+piano-llcc-island|A|4|package/PianoPower/PianoAdsp.cpp:1298|uint32_t island = (4);\n    PE_parse_boot_argn\("piano-llcc-island"
 
 # --- c17.8 installed arguments that remain explicit (2026-12-03) ---
 debug|C|0x14e|-|-|XNU debug flags
