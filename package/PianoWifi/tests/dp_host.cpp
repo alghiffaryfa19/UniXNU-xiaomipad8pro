@@ -706,7 +706,10 @@ int main()
     Chip c2;
     ChipIo io2{&c2, chipRead, chipWrite};
     std::vector<std::pair<uint32_t, size_t>> traced;   // block, accesses before it
-    dpProgramBlocks(d2, io2, kDpBlockReo, [&](uint32_t block) { traced.push_back({block, c2.writes.size()}); });
+    dpProgramBlocks(d2, io2, kDpBlockReo, [&](uint32_t block) {
+      traced.push_back({block, c2.writes.size()});
+      return true;
+    });
     CHECK(traced.size() == 4 && traced[0].first == kDpBlockProbe && traced[3].first == kDpBlockReo);
     CHECK(traced[0].second == 0 && traced[1].second == 0);   // block 0 only reads
     CHECK(!d2.programmed && d2.blocksDone == 4);
@@ -723,9 +726,17 @@ int main()
     Chip c3;
     ChipIo io3{&c3, chipRead, chipWrite};
     uint32_t calls = 0;
-    dpProgramBlocks(d3, io3, kDpBlocks - 1, [&](uint32_t) { ++calls; });
+    dpProgramBlocks(d3, io3, kDpBlocks - 1, [&](uint32_t) { ++calls; return true; });
     CHECK(calls == kDpBlocks && d3.programmed && d3.blocksDone == kDpBlocks && c3.regs[kDpReoDestIx3] == 0x11111111u);
     for (uint32_t b = 0; b < kDpBlocks; ++b) CHECK(dpBlockName(b)[0] != '?');
+    // Losing L0 at the start of the REO block leaves that block untouched.
+    Dp d4;
+    CHECK(dpPlan(d4, a2, &rx));
+    Chip c4;
+    ChipIo io4{&c4, chipRead, chipWrite};
+    dpProgramBlocks(d4, io4, kDpBlocks - 1, [](uint32_t block) { return block < kDpBlockReo; });
+    CHECK(!d4.programmed && d4.blocksDone == kDpBlockReo);
+    CHECK(written(c4, kDpWbm2Sw0R0) && !written(c4, kDpReo2Sw1R0));
     std::free(w2);
   }
 

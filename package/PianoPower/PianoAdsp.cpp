@@ -34,6 +34,7 @@
 // piano-power-qmp=0 (no AOSS load_state), piano-power-rpmh=0 (no lcx/lmx proxy votes), piano-power-trace=0, piano-power-map=N
 // (the carveout mapping: 0 write-combined = Normal non-cacheable as Linux's ioremap_wc, 1 Device-nGnRE, 2 Device-nGnRnE),
 // piano-power-load-first=1 (an image's segments are written before its init_image and mem_setup),
+// piano-adsp-icc=0 (skip the ADSP DDR interconnect votes before step 17),
 // piano-adsp-irq=0 (the IPCC receive doorbell stays polled; default 1 attaches SPI 229/INTID 261 and the handler wakes this
 // thread, the 20/2/1/200 ms slices standing down to the 1 s bound while the line is live, AdspIpcc.h).
 #include "../include/PianoDriverDefaults.h"
@@ -48,6 +49,7 @@
 #include <stdarg.h>
 #include <PianoObserveSysctl.h>
 #include <PianoIrq.h>
+#include "AdspIcc.h"
 #include "AdspIpcc.h"
 #include "AdspObserve.h"
 #include "AdspTrace.h"
@@ -144,12 +146,13 @@ void fail(int step, int error) {
 }
 // A step that touches hardware is announced before it starts; the sleep lets the console take the line first. false: piano-power-stop
 // asks to stop before this step (what the earlier steps did stays: votes, doorbells, SMP2P item).
-bool begin(int step, const char *detail) {
+bool begin(int step, const char *detail, void (*prepare)() = nullptr) {
     if (gKnobs.stop && step >= (int)gKnobs.stop) {
         say("step %d (%s) not started: piano-power-stop=%u; the earlier steps stay as they are", step, piano_adsp_stage_name(step),
             gKnobs.stop);
         return false;
     }
+    if (prepare) prepare();
     gCurrent = step;
     say("step %d (%s): begin%s%s", step, piano_adsp_stage_name(step), detail[0] ? ": " : "", detail);
     IOSleep(20);
@@ -809,6 +812,58 @@ int vote(uint32_t lcx, uint32_t lmx, const char *why) {
     return rc;
 }
 
+// Apply the Sun ADSP/crypto HLOS DDR votes on the same apps RSC as the proxy rails.
+const Sm8750RpmhIo kAdspIccIo = {
+    &gRsc,
+    [](void *window, uint32_t offset) {return rd(*static_cast<Window *>(window), offset);},
+    [](void *window, uint32_t offset, uint32_t value) {wr(*static_cast<Window *>(window), offset, value);},
+    [](void *, unsigned us) {if (us >= 1000) IOSleep(us / 1000); else IODelay(us);},
+};
+bool gIccAttempted;
+
+void voteAdspIcc() {
+    auto *db = static_cast<Sm8750CmdDb *>(IOMallocData(sizeof(Sm8750CmdDb)));
+    int rc = db ? -ENXIO : -ENOMEM;
+    Window cmdDb = {};
+    if (db && mapWindow(cmdDb, kCmdDb, kCmdDbSize)) {
+        const Sm8750RpmhIo io{&cmdDb, kAdspIccIo.read, nullptr, nullptr};
+        rc = Sm8750CmdDbCopy(&io, db);
+        unmap(cmdDb);
+    }
+    adspicc::Vote vote;
+    if (!rc) rc = adspicc::build(*db, vote);
+    if (db) IOFreeData(db, sizeof(*db));
+
+    char words[128] = {};
+    Sm8750RpmhResult result{};
+    if (!rc) {
+        gIccAttempted = true;
+        rc = Sm8750RpmhAdspIcc(&kAdspIccIo, &vote.request, vote.maskVotes, &result);
+        size_t at = 0;
+        for (unsigned i = 0; i < vote.request.count; ++i)
+            at += snprintf(words + at, sizeof words - at, " %s=%#x", vote.names[i], vote.request.cmd[i].data);
+    }
+    say("ICC rproc_ddr/crypto_ddr avg=peak=%u kB/s:%s rc=%d RSC step=%u",
+        adspicc::kBootBandwidth, words, rc, result.step);
+}
+
+void prepareAdspIcc() {
+    uint32_t enabled = 1;
+    const bool overridden = PE_parse_boot_argn("piano-adsp-icc", &enabled, sizeof enabled);
+    const bool vote = !overridden || enabled != 0;
+    say("ICC before DSP PAS step %d: piano-adsp-icc=%u (%s), %s",
+        PianoAdspAuth, overridden ? enabled : 1u, overridden ? "boot arg" : "default", vote ? "voting" : "skipped");
+    if (vote) voteAdspIcc();
+}
+
+void dropAdspIcc() {
+    if (!gIccAttempted) return;
+    Sm8750RpmhResult result{};
+    const int rc = Sm8750RpmhAdspIcc(&kAdspIccIo, nullptr, 0, &result);
+    if (rc) say("ICC proxy restore failed: rc=%d RSC step=%u", rc, result.step);
+    else gIccAttempted = false;
+}
+
 // ---- secure world calls (Sm8750Scm: INTERRUPTED, WAITQ_SLEEP polled, EBUSY) ----
 Sm8750Scm gScm;
 IOLock *gScmLock;
@@ -837,11 +892,11 @@ template <typename F> bool secure(const char *what, F call) {
         r.busy, (unsigned long long)us);
     return status == Sm8750ScmOk;
 }
-void shutdownPas(uint32_t pas) {
+bool shutdownPas(uint32_t pas) {
     const uint64_t args[4] = {pas, 0, 0, 0};
     char what[32];
     snprintf(what, sizeof what, "PAS %u shutdown", pas);
-    secure(what, [&](Sm8750SmcResult *out) {
+    return secure(what, [&](Sm8750SmcResult *out) {
         return Sm8750ScmCall(&gScm, SM8750_SCM_FID(0, Sm8750ScmSvcPil, 0x06), SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out);
     });
 }
@@ -1000,7 +1055,8 @@ int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base, 
         if ((rc = loadSegments(image, base, size))) return rc;
         stage(firstStep + 3);
     }
-    if (!begin(firstStep + 4, name)) return 1;
+    // A stopped step skips its preparation too. The ICC vote is best-effort and precedes the DSP PAS step's announcement.
+    if (!begin(firstStep + 4, name, pas == kPasAdsp ? prepareAdspIcc : nullptr)) return 1;
     snprintf(what, sizeof what, "PAS auth_and_reset (%s, PAS %u)", name, pas);
     if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasAuthAndReset(&gScm, pas, r);})) return -3;
     stage(firstStep + 4);
@@ -1042,6 +1098,7 @@ void serviceSmp2p() {
     if ((value & kHandover) && !gHandedOver) {
         gHandedOver = true;
         say("handover: the DSP holds its own votes now");
+        dropAdspIcc();
         if (gVoted) {vote(0, 0, "proxy votes off at handover"); gVoted = false;}
     }
 }
@@ -1235,7 +1292,7 @@ int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *c
 }
 
 void shutdownDsp(bool dtb, bool adsp) {
-    if (adsp) shutdownPas(kPasAdsp);
+    if (adsp && shutdownPas(kPasAdsp)) dropAdspIcc();
     if (dtb) shutdownPas(kPasDtb);
 }
 

@@ -57,6 +57,7 @@ struct Model {
 
   std::map<uint64_t, uint32_t> regs;
   std::vector<Store> writes;
+  std::vector<uint64_t> reads;
   std::map<uint16_t, RailModel> rails;
   std::vector<VrmCall> vrm;
   std::map<std::string, int> vrmFail;
@@ -65,10 +66,14 @@ struct Model {
   unsigned voteLocks = 0, badAccess = 0, pmicReads = 0, cfgPolls = 0;
   // what the model does
   bool gdscUp = true, branches = true, phyReady = true, trains = true, atuEnables = true, rcgStuck = false;
+  uint32_t stuckTlmmOutput = ~0u;
   unsigned pendingIdPolls = 2, trainAfterMs = 5;
   uint32_t endpointId = uint32_t(kEndpointDevice) << 16 | kEndpointVendor;
   uint32_t barMask = 0xffe00004u;   // 2 MiB, 64-bit memory BAR
   bool barProbe = false, phyStarted = false, ltssmOn = false;
+  bool resetEndpointOnPerst = false, refuseBarRestore = false;
+  CompletionTimeout *completion = nullptr;
+  bool loseCfgCompletion = false, rejectCompletionSetup = false;
   uint64_t ltssmAt = 0;
 
   Model()
@@ -118,6 +123,14 @@ struct Model {
     if (win == kWinAtu && (off == kAtuCtrl2 || off == kAtuRegion + kAtuCtrl2))
       return atuEnables ? stored(win, off) : stored(win, off) & ~kAtuCtrl2Enable;
     if (win == kWinCfg) {
+      if (off == 0 && loseCfgCompletion) {
+        ++cfgPolls;
+        CHECK((stored(kWinDbi, 0x70 + kExpDevCtl2) & kCompletionTimeoutFields) == 0);
+        CHECK((stored(kWinDbi, kDbiAmbaErrorResponse) & kAmbaErrorOverride) == 0);
+        ms += 50;   // root port converts an unanswered TLP to all-ones after its timeout
+        regs[key(kWinDbi, 0x100 + kAerUncorrectable)] |= kAerCompletionTimeout;
+        return 0xffffffffu;
+      }
       if (off == 0) return ++cfgPolls <= pendingIdPolls ? 0xffffffffu : endpointId;
       if (off == 0x10) return barProbe ? barMask : stored(win, off);
       if (off == 0x34) return 0x40;
@@ -131,14 +144,27 @@ struct Model {
   {
     if (off & 3) ++badAccess;
     writes.push_back({win, off, value, what ? what : "?", ms});
+    if (win == kWinDbi && off == 0x100 + kAerUncorrectable) {
+      regs[key(win, off)] &= ~value;
+      return;
+    }
+    if (rejectCompletionSetup && win == kWinDbi && off == kDbiAmbaErrorResponse) return;
+    if (win == kWinTlmm && off == stuckTlmmOutput) return;
     if (win == kWinPhy && off == kPcs + kPcsStart && value == 3) phyStarted = true;
-    if (win == kWinParf && off == kParfLtssm && (value & kParfLtssmEnable) && !ltssmOn) {
-      ltssmOn = true;
-      ltssmAt = ms;
+    if (win == kWinParf && off == kParfLtssm) {
+      const bool enabled = value & kParfLtssmEnable;
+      if (enabled && !ltssmOn) ltssmAt = ms;
+      ltssmOn = enabled;
+    }
+    if (resetEndpointOnPerst && win == kWinTlmm && off == kPins[kPinPerst].gpio * kTlmmStride + 4 && !value) {
+      regs[key(kWinCfg, 0x04)] = 0;
+      regs[key(kWinCfg, 0x10)] = 4;
+      regs[key(kWinCfg, 0x14)] = 0;
+      cfgPolls = 0;
     }
     if (win == kWinCfg && off == 0x10) {
       barProbe = value == 0xffffffffu;
-      if (!barProbe) regs[key(win, off)] = value;
+      if (!barProbe && !refuseBarRestore) regs[key(win, off)] = value;
       return;
     }
     regs[key(win, off)] = value;
@@ -165,7 +191,16 @@ struct Model {
   }
 };
 
-static uint32_t mRead(void *ctx, unsigned win, uint32_t off) { return static_cast<Model *>(ctx)->read(win, off); }
+static uint32_t mRead(void *ctx, unsigned win, uint32_t off)
+{
+  auto &board = *static_cast<Model *>(ctx);
+  if (win == kWinCfg && board.completion && board.completion->expired) return 0xffffffffu;
+  board.reads.push_back(key(win, off));
+  const uint32_t result = board.read(win, off);
+  if (win == kWinCfg && board.completion && result == 0xffffffffu)
+    board.completion->check([&](uint32_t at) { return board.read(kWinDbi, at); });
+  return result;
+}
 static void mWrite(void *ctx, unsigned win, uint32_t off, uint32_t value, const char *what)
 {
   static_cast<Model *>(ctx)->write(win, off, value, what);
@@ -238,9 +273,11 @@ static void fillState(PowerState &p)
 // After any failure: WLAN_EN driven low and PERST# asserted.
 static void checkSafeOff(const Model &m)
 {
-  const Model::Store *en = m.last(kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4);
+  const uint32_t wlanEn = kPins[kPinWlanEn].gpio * kTlmmStride;
+  const Model::Store *en = m.last(kWinTlmm, wlanEn + 4);
   const Model::Store *perst = m.last(kWinTlmm, kPins[kPinPerst].gpio * kTlmmStride + 4);
   CHECK(en && en->value == 0);
+  CHECK(m.stored(kWinTlmm, wlanEn) == 0x201);   // Android sleep: GPIO output low, pull-down, 2 mA
   CHECK(perst && perst->value == 0);
 }
 // No rail is ever disabled or lowered, and the PHY's LDOs are never written at all.
@@ -306,12 +343,25 @@ static void testPowerUp()
   for (unsigned i = 0; i < kVotedRails && i < order.size(); ++i) CHECK(order[i] == expected[i]);
 
   // PERST# is asserted before WLAN_EN rises, and WLAN_EN is low for at least 150 ms before it goes high.
+  const uint32_t wlanEn = kPins[kPinWlanEn].gpio * kTlmmStride;
   const int perst = m.indexOf(kWinTlmm, kPins[kPinPerst].gpio * kTlmmStride + 4);
-  const int enFirst = m.indexOf(kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4);
-  const int enLast = m.lastIndexOf(kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4);
-  CHECK(perst >= 0 && enFirst > perst && enLast > enFirst);
-  CHECK(m.writes[size_t(enFirst)].value == 0 && m.writes[size_t(enLast)].value == 2);
-  CHECK(m.writes[size_t(enLast)].ms - m.writes[size_t(enFirst)].ms >= opt.wlanEnLowMs);
+  std::vector<Model::Store> enWrites;
+  for (size_t i = 0; i < m.writes.size(); ++i) {
+    const auto &write = m.writes[i];
+    if (write.win != kWinTlmm || (write.off != wlanEn && write.off != wlanEn + 4)) continue;
+    CHECK(perst >= 0 && i > size_t(perst));
+    enWrites.push_back(write);
+  }
+  CHECK(enWrites.size() == 5);
+  if (enWrites.size() == 5) {
+    CHECK(enWrites[0].off == wlanEn + 4 && enWrites[0].value == 0);
+    CHECK(enWrites[1].off == wlanEn && enWrites[1].value == 0x201);
+    CHECK(enWrites[2].off == wlanEn + 4 && enWrites[2].value == 0);
+    CHECK(enWrites[3].off == wlanEn && enWrites[3].value == 0x3c3);
+    CHECK(enWrites[4].off == wlanEn + 4 && enWrites[4].value == 2);
+    CHECK(enWrites[3].ms - enWrites[2].ms >= opt.wlanEnLowMs);
+  }
+  CHECK(p.wlanEnCfg == 0x3c3 && p.wlanEnIo == 2);   // Android active: GPIO output high, pull-up, 16 mA
   CHECK(p.perstAssertedMs && m.ms - p.perstAssertedMs >= opt.wlanEnLowMs + opt.pmuMs);
   // CLKREQ# got its PCIe function and no output enable.
   const Model::Store *clkreq = m.last(kWinTlmm, kPins[kPinClkReq].gpio * kTlmmStride);
@@ -321,6 +371,22 @@ static void testPowerUp()
 
 static void testPowerFaults()
 {
+  {   // WLAN_EN's pad stays in the sleep configuration even though the output latch works.
+    Model m;
+    const Hw hw = hwOf(m);
+    Options opt;
+    PowerState p;
+    fillState(p);
+    const uint32_t wlanEn = kPins[kPinWlanEn].gpio * kTlmmStride;
+    m.regs[key(kWinTlmm, wlanEn)] = 0x201;
+    m.stuckTlmmOutput = wlanEn;
+    CHECK(powerUp(p, hw, opt) == kErrPin);
+    CHECK(p.step == -kStepWlanEn);
+    for (const auto &write : m.writes)
+      if (write.win == kWinTlmm && write.off == wlanEn + 4) CHECK(write.value == 0);
+    checkSafeOff(m);
+    CHECK(wifiOffPins(hw));
+  }
   {   // a rail whose PMIC state cannot be read: nothing is voted at all
     Model m;
     m.rails[uint16_t(0x100 + 4)].readable = false;
@@ -370,6 +436,26 @@ static void testPowerFaults()
     safeOff(hw, p, opt);
     CHECK(wifiOffPins(hw));
     for (const Model::VrmCall &c : m.vrm) CHECK(c.resource != "smpi7" && c.resource != "smpg3");   // nothing after it
+  }
+  for (const unsigned pin : {kPinWlanEn, kPinPerst}) {
+    Model m;
+    const Hw hw = hwOf(m);
+    PowerState p;
+    fillState(p);
+    CHECK(powerUp(p, hw, Options{}) == kErrNone);
+    m.vrm.clear();
+    const uint32_t output = kPins[pin].gpio * kTlmmStride + 4;
+    for (const uint32_t high : {1u, 2u}) {
+      hw.write(hw.ctx, kWinTlmm, output, high, "stuck high");
+      m.stuckTlmmOutput = output;
+      safeOff(hw, p, Options{});
+      CHECK(!wifiOffPins(hw) && m.vrm.empty());
+      m.stuckTlmmOutput = ~0u;
+      const size_t at = m.writes.size();
+      safeOff(hw, p, Options{});
+      CHECK(m.writes[at].off == kPins[kPinPerst].gpio * kTlmmStride + 4);
+      CHECK(wifiOffPins(hw) && m.vrm.empty());
+    }
   }
   {   // a rail that reads above what the chip needs is kept there, never lowered
     Model m;
@@ -825,9 +911,11 @@ struct Device {
   // on an error (piano's model: all ones), and whether the device answers at all (a link that went away reads all ones).
   uint32_t bhiStatus = 0, bhiErrorValue = kMhiXferError << 30;
   bool statusWritable = true, gone = false;
+  uint32_t failReadAt = 0xffffffffu;
   bool echoDebug = false;   // on an error the debug words name the image's address (low, high) and size (wifi-3a, 2026-11-12)
   std::vector<uint32_t> bhiWrites;   // the BHI block's offsets in the order they were written
   std::vector<std::pair<uint32_t, uint32_t>> writes;
+  std::vector<uint32_t> reads;
 
   Device()
   {
@@ -853,7 +941,8 @@ struct Device {
   }
   uint32_t read(uint32_t reg)
   {
-    if (gone) return 0xffffffffu;
+    reads.push_back(reg);
+    if (gone || reg == failReadAt) return 0xffffffffu;
     if (reg == kMhiStatus) return status();
     if (reg == bhi + kBhiExecEnv) return ee;
     if (reg == bhi + kBhiStatus) return bhiStatus;
@@ -974,10 +1063,18 @@ static void testAdspGateOff()
     CHECK(powerUp(power, hw, opt) == kErrNone);
     CHECK(linkUp(link, power, hw, opt) == kErrNone);
     if (addGate) {
+      CHECK(retrainForFirmware(link, hw, opt) == kErrNone);
       WifiAdspGate gate;
       auto clockOrRead = [] { CHECK(false); return uint64_t{0}; };
       CHECK(gate.wait(false, clockOrRead, clockOrRead, [](uint32_t) { CHECK(false); },
                       [] { CHECK(false); return true; }, [](WifiAdspEvent, uint64_t) { CHECK(false); }));
+      MhiBootProbe probe;
+      CHECK(mhiProbe(probe, chip.io(), false));
+    } else {
+      chip.read(kMhiRegLen);
+      chip.read(kMhiBhiOff);
+      chip.read(kMhiBhieOff);
+      chip.read(kMhiStatus);
     }
     MhiBoot boot;
     MhiContexts contexts;
@@ -991,9 +1088,146 @@ static void testAdspGateOff()
   ladder(controlBoard, controlChip, controlDma, false);
   ladder(disabledBoard, disabledChip, disabledDma, true);
   CHECK(controlBoard.writes == disabledBoard.writes);
+  CHECK(controlBoard.reads == disabledBoard.reads);
   CHECK(controlBoard.vrm == disabledBoard.vrm && controlBoard.ms == disabledBoard.ms);
   CHECK(controlChip.writes == disabledChip.writes);
+  CHECK(controlChip.reads == disabledChip.reads);
   CHECK(controlDma == disabledDma);
+}
+
+static void testPerstRetrain()
+{
+  // Gen2 x2, as in the healthy Pad1 log, with BAR and command reset by fundamental reset.
+  for (const auto expected : {kErrNone, kErrPin, kErrPhy, kErrLink, kErrEndpoint, kErrBar}) {
+    Model board;
+    board.regs[key(kWinDbi, 0x70 + kExpLinkCtlSta)] = 0x30220008;
+    const Hw hw = hwOf(board);
+    Options opt;
+    PowerState power;
+    LinkState link;
+    fillState(power);
+    CHECK(powerUp(power, hw, opt) == kErrNone);
+    CHECK(linkUp(link, power, hw, opt) == kErrNone);
+    const uint32_t bar = link.barValue;
+    board.writes.clear();
+    board.resetEndpointOnPerst = true;
+    const uint32_t perst = kPins[kPinPerst].gpio * kTlmmStride + 4;
+    if (expected == kErrPin) board.stuckTlmmOutput = perst;
+    if (expected == kErrPhy) board.phyReady = false;
+    if (expected == kErrLink) board.trains = false;
+    if (expected == kErrEndpoint) board.endpointId = 0;
+    if (expected == kErrBar) board.refuseBarRestore = true;
+    const auto reads = board.reads.size();
+    const auto now = board.ms;
+    CHECK(retrainForFirmware(link, hw, opt) == kErrNone);
+    CHECK(board.writes.empty() && board.reads.size() == reads && board.ms == now);
+    opt.perstRetrain = true;
+    opt.physeq = false;  // Retrain always uses the full sequence.
+    CHECK(retrainForFirmware(link, hw, opt) == expected);
+    if (expected == kErrLink || expected == kErrEndpoint || expected == kErrPin || expected == kErrPhy)
+      CHECK(!board.last(kWinCfg, 0x10));
+    if (expected == kErrPhy) CHECK(board.stored(kWinTlmm, perst) == 0 && !board.ltssmOn);
+    if (expected != kErrNone) continue;
+    const auto firstPerst = board.indexOf(kWinTlmm, perst);
+    const auto lastPerst = board.lastIndexOf(kWinTlmm, perst);
+    const auto ltssm = board.lastIndexOf(kWinParf, kParfLtssm);
+    const auto restore = board.indexOf(kWinCfg, 0x10);
+    CHECK(firstPerst > 0 && firstPerst < lastPerst && lastPerst < ltssm && ltssm < restore);
+    if (firstPerst < 0 || lastPerst < 0 || ltssm < 0 || restore < 0) continue;
+    CHECK(board.writes[firstPerst].value == 0 && board.writes[lastPerst].value == 2);
+    CHECK(board.writes[lastPerst].ms - board.writes[firstPerst].ms == 16);
+    unsigned phyWrites = 0;
+    const int muxTcxo = board.indexOf(kWinGcc, kGccPcie0PipeMux);
+    const int muxPhy = board.lastIndexOf(kWinGcc, kGccPcie0PipeMux);
+    CHECK(firstPerst < muxTcxo && muxTcxo < muxPhy && muxPhy < lastPerst);
+    for (unsigned i = 0; i < board.writes.size(); ++i) {
+      const auto &w = board.writes[i];
+      if (w.win != kWinPhy) continue;
+      CHECK(int(i) > muxTcxo && int(i) < lastPerst);
+      CHECK((int(i) > muxPhy) == (phyWrites >= kPhySequenceCount - kPhyFrameTail));
+      CHECK(phyWrites < kPhySequenceCount);
+      if (phyWrites < kPhySequenceCount)
+        CHECK(w.off == kPhySequence[phyWrites].offset && w.value == kPhySequence[phyWrites].value);
+      ++phyWrites;
+    }
+    CHECK(phyWrites == kPhySequenceCount && link.phyWrites == 2 * kPhySequenceCount);
+    CHECK(board.writes[restore].ms >= board.writes[ltssm].ms + board.trainAfterMs);
+    CHECK(board.stored(kWinCfg, 0x10) == bar && board.stored(kWinCfg, 0x04) == (link.command & 0xffffu));
+    CHECK(link.linkStatus == 0x30220008 && link.barAddress == 0x40400000);
+    CHECK(board.last(kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4) == nullptr);
+    Device chip;
+    MhiBoot boot;
+    MhiBootProbe probe;
+    CHECK(mhiProbe(probe, chip.io(), true));
+    MhiContexts contexts;
+    std::vector<uint8_t> dma(kMhiContextBytes);
+    CHECK(mhiOpen(boot, chip.io(), link.barBytes));
+    CHECK(mhiContextsPlan(contexts, dma.data(), 0xc2000000, kMhiContextBytes));
+    CHECK(runBoot(boot, chip, contexts) == kMhiDone);
+  }
+}
+
+static void testCompletionTimeout()
+{
+  for (const auto expected : {kErrNone, kErrCompletionTimeout, kErrCompletionSetup}) {
+    Model board;
+    Hw hw = hwOf(board);
+    PowerState power;
+    LinkState link;
+    CompletionTimeout completion;
+    hw.completion = board.completion = &completion;
+    constexpr uint32_t aerStatus = 0x100 + kAerUncorrectable;
+    constexpr uint32_t control = 0x70 + kExpDevCtl2;
+    board.regs[key(kWinDbi, 0x70)] |= 2u << 16;
+    board.regs[key(kWinDbi, control)] = 0x041a;
+    board.regs[key(kWinDbi, kDbiAmbaErrorResponse)] = 0x9401;
+    board.regs[key(kWinDbi, 0x100)] = kExtCapAer;
+    board.regs[key(kWinDbi, aerStatus)] = (1u << 15) | kAerCompletionTimeout;
+    board.loseCfgCompletion = expected == kErrCompletionTimeout;
+    board.rejectCompletionSetup = expected == kErrCompletionSetup;
+    Options opt;
+    fillState(power);
+    CHECK(powerUp(power, hw, opt) == kErrNone);
+    CHECK(linkUp(link, power, hw, opt) == expected);
+    CHECK(board.stored(kWinDbi, control) == 0x0400);
+    const auto wlanPin = kPins[kPinWlanEn].gpio * kTlmmStride + 4;
+    const auto perstPin = kPins[kPinPerst].gpio * kTlmmStride + 4;
+    if (expected == kErrCompletionSetup) {
+      CHECK(board.cfgPolls == 0 && !completion.armed);
+    } else {
+      CHECK(board.stored(kWinDbi, kDbiAmbaErrorResponse) == 0x9400);
+      CHECK(completion.armed && completion.aerStatus == aerStatus);
+      CHECK(board.stored(kWinDbi, aerStatus) & (1u << 15)); // clearing stale CTO preserved CA
+      if (expected == kErrNone) {
+        CHECK(board.cfgPolls == 3 && !completion.expired);
+        CHECK(link.barAddress == 0x40400000 && link.barBytes == 0x200000);
+      } else {
+        CHECK(board.cfgPolls == 1 && completion.expired);
+        CHECK(!board.last(kWinCfg, 0x10) && link.barBytes == 0);
+      }
+    }
+    if (expected != kErrNone) {
+      CHECK(board.stored(kWinTlmm, wlanPin) == 0 && board.stored(kWinTlmm, perstPin) == 0);
+      CHECK(wifiOffPins(hw));
+    }
+  }
+}
+
+static void testFirstReadGuard()
+{
+  const std::vector<uint32_t> offsets{kMhiRegLen, kMhiBhiOff, kMhiBhieOff, kMhiStatus};
+  for (size_t i = 0; i < offsets.size(); ++i) {
+    Device chip;
+    MhiBootProbe probe;
+    chip.failReadAt = offsets[i];
+    CHECK(!mhiProbe(probe, chip.io(), true));
+    CHECK(probe.failedAt == offsets[i]);
+    CHECK(chip.reads == std::vector<uint32_t>(offsets.begin(), offsets.begin() + i + 1));
+    CHECK(chip.writes.empty() && chip.bhiDoorbells == 0);
+    chip.reads.clear();
+    CHECK(mhiProbe(probe, chip.io(), false));
+    CHECK(chip.reads == offsets);
+  }
 }
 
 static void testMhiBoot()
@@ -1558,6 +1792,9 @@ int main()
   testArena();
   testAdspGate();
   testAdspGateOff();
+  testPerstRetrain();
+  testCompletionTimeout();
+  testFirstReadGuard();
   testMhiBoot();
   testSha256();
   testChipPowerOn();

@@ -236,6 +236,25 @@ inline uint32_t mhiStateRead(MhiBoot &m)
   return m.state = (mhidetail::rd(m, kMhiStatus) >> kMhiStateShift) & 0xffu;
 }
 
+struct MhiBootProbe {
+  uint32_t reglen = 0, bhi = 0, bhie = 0, status = 0, failedAt = 0;
+};
+
+// These first BAR0 registers have defined values. Stop at the first failed read, before following any BHI offsets.
+inline bool mhiProbe(MhiBootProbe &probe, const MhiIo &io, bool guard)
+{
+  const uint32_t offsets[] = {kMhiRegLen, kMhiBhiOff, kMhiBhieOff, kMhiStatus};
+  uint32_t *const values[] = {&probe.reglen, &probe.bhi, &probe.bhie, &probe.status};
+  for (unsigned i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+    *values[i] = io.read(io.ctx, offsets[i]);
+    if (guard && *values[i] == 0xffffffffu) {
+      probe.failedAt = offsets[i];
+      return false;
+    }
+  }
+  return true;
+}
+
 // Reads the register layout; false when the boot interfaces do not lie inside the register space the owner mapped.
 inline bool mhiOpen(MhiBoot &m, const MhiIo &io, uint32_t space)
 {

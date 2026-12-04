@@ -352,12 +352,20 @@ static void testCorruptionAndRecovery()
   }
 }
 
-static void testAttachStateRefresh()
+static void testAndroidAttachSequence()
 {
-  CoverFixture normal, normalAlternate, recovery({}, false, true);
+  CoverFixture normal({}, false, true), normalAlternate, recovery({}, false, true);
+  // Padded wire packets, including the I2C register and checksum. The new
+  // packets come from 01-dmesg.txt:11138-11161 in the stock Android capture.
+  const CommandWire power{0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38, 0x25, 1, 1, 0x5e};
+  const CommandWire capsOff{0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38, 0x2e, 1, 0xfc, 0x62};
+  const CommandWire touchpad{0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38, 0x21, 1, 1, 0x5a};
+  const CommandWire micOff{0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38, 0x2e, 1, 0xf3, 0x59};
+  const CommandWire backlight{0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38, 0x23, 1, 0, 0x5b};
+  const std::vector<CommandWire> normalCommands{power, capsOff, touchpad, micOff, backlight};
   send(normal, 0, {coverState(0x23)});
   send(normalAlternate, 0, {coverState(0x33)});
-  CHECK(normal.commands.size() == 5 && normalAlternate.commands == normal.commands);
+  CHECK(normal.commands == normalCommands && normalAlternate.commands == normalCommands);
 
   send(recovery, 0, {coverState(0x42)});
   CHECK(recovery.commands.empty());
@@ -370,17 +378,41 @@ static void testAttachStateRefresh()
   report[19] = sum8(report.data(), 19);
   send(recovery, 1, {report});
   const CommandWire query{0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38, 0xa1, 1, 1, 0xda};
+  const CommandWire version{0x4c, 0x32, 0, 0x4e, 0x30, 0x80, 0x18, 0x01, 1, 0, 0x18};
+  const CommandWire edge{0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38, 0x52, 6, 0x20, 0x34, 0x62, 0xa0, 0x09, 0xbe, 0xac};
+  const CommandWire auth{0x4c, 0x32, 0, 0x4f, 0x31, 0x80, 0x38, 0x31, 6, 'M', 'I', 'A', 'U', 'T', 'H', 0x37};
+  const CommandWire identity{0x4c, 0x32, 0, 0x4e, 0x30, 0x80, 0x38, 0x01, 1, 0, 0x38};
+  const std::vector<CommandWire> wakeCommands{power, query, version, touchpad, edge, capsOff, auth, identity, micOff, backlight};
   CHECK(recovery.property(kAttachedProperty, -1) == 0);
-  CHECK(recovery.commands.size() == 6 && recovery.commands[0] == normal.commands[0] && recovery.commands[1] == query);
-  CHECK(std::equal(normal.commands.begin() + 1, normal.commands.end(), recovery.commands.begin() + 2));
+  CHECK(recovery.commands == wakeCommands);
 
-  send(recovery, 2, {report});
-  send(recovery, 3, {coverState(0x23)});
-  CHECK(recovery.commands.size() == 6);
-  recovery.display(0, 4);
-  recovery.display(1, 5);
-  CHECK(recovery.commands.size() == 12);
-  CHECK(std::equal(normal.commands.begin(), normal.commands.end(), recovery.commands.begin() + 7));
+  CommandWire off;
+  command(off.data(), kCmdKeyboardPower, 0);
+  normal.display(0, 1);
+  CHECK(normal.commands.size() == normalCommands.size() + 1 && normal.commands.back() == off);
+  normal.display(1, 2);
+  CHECK(normal.commands.size() == 2 * normalCommands.size() + 1);
+  CHECK(std::equal(normalCommands.begin(), normalCommands.end(), normal.commands.begin() + normalCommands.size() + 1));
+  for (uint64_t ms : {2, 5, 8}) {
+    const auto start = recovery.commands.size();
+    recovery.display(0, ms);
+    CHECK(recovery.commands.size() == start + 1 && recovery.commands.back() == off);
+    recovery.display(1, ms + 1);
+    CHECK(recovery.commands.size() == start + 1 + wakeCommands.size());
+    CHECK(std::equal(wakeCommands.begin(), wakeCommands.end(), recovery.commands.begin() + start + 1));
+    send(recovery, ms + 2, {report});   // the MCU's same-state reply adds no commands
+    CHECK(recovery.commands.size() == start + 1 + wakeCommands.size());
+  }
+
+  // The connected bit stays set, but future wakes must use the new attach byte.
+  const auto start = recovery.commands.size();
+  send(recovery, 11, {coverState(0x23)});
+  CHECK(recovery.commands.size() == start);
+  recovery.display(0, 12);
+  CHECK(recovery.commands.size() == start + 1 && recovery.commands.back() == off);
+  recovery.display(1, 13);
+  CHECK(recovery.commands.size() == start + 1 + normalCommands.size());
+  CHECK(std::equal(normalCommands.begin(), normalCommands.end(), recovery.commands.begin() + start + 1));
 }
 
 int main()
@@ -390,7 +422,7 @@ int main()
   testFiveContactGestures();
   testHallBlanking();
   testCorruptionAndRecovery();
-  testAttachStateRefresh();
+  testAndroidAttachSequence();
   std::printf("keyboard_cover_churn_stress_host: %u six-key cycles, five-contact gestures, hall debounce and frame recovery passed\n",
               2 * kChurnRounds);
 }

@@ -6,13 +6,14 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/piano-power-host.XXXXXXXX")
 trap 'rm -rf "$T"' EXIT
 flags=(-Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" -I "$P/../include")
 cc=("${CC:-cc}" -std=c11 "${flags[@]}")
-cxx=("${CXX:-c++}" -std=c++20 "${flags[@]}")
+cxx=("${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$T")
 
 # Compile C sources as C, including the dependencies of the mixed C++ suites.
 for source in ChargePolicy FatVolume PianoMca QcomMdt QcomQmp QcomQrtr QcomRpmh QcomSmem QcomSmp2p QrtrPorts Sm8750Scm UsbcRelay; do
     "${cc[@]}" -c "$P/$source.c" -o "$T/$source.o"
 done
 "${cc[@]}" -Wshorten-64-to-32 -c "$P/QcomGlink.c" -o "$T/QcomGlink.o"
+"${cc[@]}" -c "$P/../PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c" -o "$T/Sm8750Rpmh.o"
 "${cc[@]}" -DPIANO_PORT_EVENTS_TEST -c "$P/PortEvents.c" -o "$T/PortEvents.o"
 
 run() {
@@ -31,6 +32,10 @@ run() {
     "$T/$name"
 }
 
+# Compile the kext's real image/reset path and console formatter against the
+# host fixture's firmware, MMIO, boot-argument and SMC adapters.
+python3 "$P/tests/adsp_pas_source.py" "$P/PianoAdsp.cpp" > "$T/AdspPasSource.inc"
+run adsp_icc_host.cpp QcomMdt Sm8750Rpmh Sm8750Scm
 run battery_host.cpp
 run contract_host.cpp
 run contract_init_host.cpp

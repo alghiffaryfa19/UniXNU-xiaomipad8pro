@@ -38,7 +38,8 @@ enum Step : int {
 enum Error : int {
   kErrNone = 0, kErrStopped = -1, kErrArgument = -2, kErrNoRpmh = -3, kErrRailRead = -4, kErrRailVote = -5, kErrRailDropped = -6,
   kErrPin = -7, kErrGdsc = -8, kErrRcg = -9, kErrBranch = -10, kErrClkRef = -11, kErrReset = -12, kErrParf = -13, kErrPhy = -14,
-  kErrSid = -15, kErrLink = -16, kErrAtu = -17, kErrEndpoint = -18, kErrBar = -19, kErrDdrFloor = -20,
+  kErrSid = -15, kErrLink = -16, kErrAtu = -17, kErrEndpoint = -18, kErrBar = -19, kErrCompletionSetup = -20,
+  kErrCompletionTimeout = -21, kErrDdrFloor = -23,
 };
 
 inline const char *errorName(int error)
@@ -64,6 +65,8 @@ inline const char *errorName(int error)
   case kErrAtu: return "an iATU region did not enable";
   case kErrEndpoint: return "the endpoint did not answer 17cb:110e";
   case kErrBar: return "BAR0 could not be sized or placed";
+  case kErrCompletionSetup: return "root-port completion timeout or AXI response could not be verified";
+  case kErrCompletionTimeout: return "root-port PCIe completion timeout";
   case kErrDdrFloor: return "the DDR floor was not applied";
   default: return "?";
   }
@@ -79,10 +82,27 @@ struct Options {
   unsigned wlanEnLowMs = kWlanEnLowMs;
   unsigned pmuMs = kPmuPowerUpMs;
   unsigned linkMs = kLinkTrainMs;
+  bool perstRetrain = false;           // the optional second PERST# pulse, just before level 4
   int stopAfter = 0;                   // piano-wifi-stop=N: return after step N (debugging)
 };
 
 struct VrmCmd { uint32_t reg, value; };
+
+struct CompletionTimeout {
+  uint32_t aerStatus = 0;
+  bool armed = false;
+  bool expired = false;
+
+  // Check only after a failed read or a non-posted configuration write. All-ones can also be valid data.
+  template <class Read>
+  bool check(Read rd)
+  {
+    if (!armed || expired || !aerStatus) return expired;
+    const uint32_t status = rd(aerStatus);
+    expired = status != 0xffffffffu && (status & kAerCompletionTimeout);
+    return expired;
+  }
+};
 
 struct Hw {
   void *ctx = nullptr;
@@ -99,6 +119,8 @@ struct Hw {
   // One regulator read over the SPMI observer channel (never a PMIC write). 0, or negative.
   int (*pmic)(void *ctx, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts) = nullptr;
   void (*step)(void *ctx, int step, const char *what) = nullptr;   // one line as each step starts
+  CompletionTimeout *completion = nullptr;    // null preserves the original unprotected ladder
+  void (*armCompletionCounters)() = nullptr;
 };
 
 struct RailVote {
@@ -199,6 +221,19 @@ inline uint32_t memBaseLimit(uint64_t base, uint64_t bytes)
 inline bool idPending(uint32_t id) { return id == 0xffffffffu || (id & 0xffffu) == 0x0001u; }
 inline bool idIsEndpoint(uint32_t id) { return id == (uint32_t(kEndpointDevice) << 16 | kEndpointVendor); }
 
+template <class Read>
+inline uint32_t aerOffset(Read rd)
+{
+  uint32_t at = kExtCapStart;
+  for (unsigned i = 0; at >= kExtCapStart && at + 0x14 <= 0x1000 && i < 32; ++i) {
+    const uint32_t head = rd(at);
+    if (!head || head == 0xffffffffu) return 0;
+    if ((head & 0xffffu) == kExtCapAer) return at;
+    at = (head >> 20) & 0xffcu;
+  }
+  return 0;
+}
+
 // The endpoint's first-level capability walk (the list at 0x34), as level 3 runs it: the PCIe capability (0x10) for the link
 // status, the MSI capability (0x05) for msiEnable, and the MSI-X capability (0x11) with its three words — the message control,
 // the table's offset and BAR index, the PBA's. Bounds: next pointers are followed only within [0x40, 0x100) at most 16 hops, so
@@ -269,6 +304,79 @@ inline bool waitSet(const Hw &hw, unsigned win, uint32_t off, uint32_t mask, uns
 inline bool hwUsable(const Hw &hw)
 {
   return hw.read && hw.write && hw.udelay && hw.msleep && hw.now_ms;
+}
+
+inline bool waitL0(LinkState &l, const Hw &hw, unsigned timeoutMs)
+{
+  const uint64_t start = hw.now_ms(hw.ctx);
+  bool trained = false;
+  for (unsigned ms = 0; ms < timeoutMs; ++ms) {
+    l.debug0 = rd(hw, kWinDbi, kPortDebug0);
+    l.debug1 = rd(hw, kWinDbi, kPortDebug1);
+    if ((l.debug1 & kPortDebug1LinkUp) && (l.debug0 & kLtssmMask) == kLtssmL0) { trained = true; break; }
+    hw.msleep(hw.ctx, 1);
+  }
+  l.linkMs = uint32_t(hw.now_ms(hw.ctx) - start);
+  if (l.expCap) l.linkStatus = rd(hw, kWinDbi, l.expCap + kExpLinkCtlSta);
+  return trained;
+}
+
+inline bool waitEndpoint(LinkState &l, const Hw &hw)
+{
+  for (unsigned i = 0; i < kEndpointAnswerMs / 10; ++i) {
+    l.endpointId = rd(hw, kWinCfg, 0);
+    ++l.endpointPolls;
+    if (hw.completion && hw.completion->expired) return false;
+    if (!idPending(l.endpointId)) break;
+    hw.msleep(hw.ctx, 10);
+  }
+  return idIsEndpoint(l.endpointId);
+}
+
+inline bool armCompletionTimeout(const Hw &hw, uint32_t cap)
+{
+  if (!cap || cap + kExpDevCtl2 > 0xfc || ((rd(hw, kWinDbi, cap) >> 16) & 0xfu) < 2) return false;
+  const uint32_t off = cap + kExpDevCtl2;
+  const uint32_t dev = rd(hw, kWinDbi, off), amba = rd(hw, kWinDbi, kDbiAmbaErrorResponse);
+  if (dev == 0xffffffffu || amba == 0xffffffffu) return false;
+  wr(hw, kWinDbi, kDbiAmbaErrorResponse, amba & ~kAmbaErrorOverride, "DBI AXI response: failed PCIe reads return all ones");
+  // The adjacent Device Status 2 half is not part of the control.
+  wr(hw, kWinDbi, off, dev & 0xffffu & ~kCompletionTimeoutFields, "DBI Device Control 2: completion timeout enabled");
+  if (rd(hw, kWinDbi, kDbiAmbaErrorResponse) & kAmbaErrorOverride) return false;
+  if (rd(hw, kWinDbi, off) & kCompletionTimeoutFields) return false;
+  const uint32_t aer = aerOffset([&](uint32_t at) { return rd(hw, kWinDbi, at); });
+  if (aer) {
+    hw.completion->aerStatus = aer + kAerUncorrectable;
+    wr(hw, kWinDbi, hw.completion->aerStatus, kAerCompletionTimeout, "DBI AER: clear the prior completion timeout");
+  }
+  if (hw.armCompletionCounters) hw.armCompletionCounters();
+  hw.completion->armed = true;
+  return true;
+}
+
+// The pipe clock comes from the PHY before SW_RESET is released and the PCS is started.
+inline bool initPhy(LinkState &l, const Hw &hw, bool fullSequence)
+{
+  if (fullSequence) {
+    for (unsigned i = 0; i + kPhyFrameTail < kPhySequenceCount; ++i) {
+      wr(hw, kWinPhy, kPhySequence[i].offset, kPhySequence[i].value, "PHY sequence");
+      ++l.phyWrites;
+    }
+  } else {
+    wr(hw, kWinPhy, kPcs + kPcsPowerDown, 3, "PHY power-down control (frame only)");
+    ++l.phyWrites;
+  }
+  wr(hw, kWinGcc, kGccPcie0PipeMux, (rd(hw, kWinGcc, kGccPcie0PipeMux) & ~3u) | kPipeMuxPhy, "GCC pcie0 pipe mux: the PHY");
+  for (unsigned i = kPhySequenceCount - kPhyFrameTail; i < kPhySequenceCount; ++i) {
+    wr(hw, kWinPhy, kPhySequence[i].offset, kPhySequence[i].value, "PHY sequence (reset release, start)");
+    ++l.phyWrites;
+  }
+  hw.udelay(hw.ctx, 1000);
+  const bool ready = waitClear(hw, kWinPhy, kPcs + kPcsStatus1, kPcsPhyStatus, 100, 100, &l.phyPolls);
+  l.pcsStatus = rd(hw, kWinPhy, kPcs + kPcsStatus1);
+  l.pipeMux = rd(hw, kWinGcc, kGccPcie0PipeMux);
+  l.pipeCbcr = rd(hw, kWinGcc, kBranches[kPipe].cbcr);
+  return ready;
 }
 
 }  // namespace detail
@@ -445,12 +553,17 @@ inline int powerUp(PowerState &p, const Hw &hw, const Options &opt)
   // WLAN_EN: low long enough for an earlier start to have stopped, then high, then the PMU's power-up time. SW_CTRL is the chip's
   // answer; it is reported, not required (no boot has shown yet what it reads on piano).
   announce(hw, kStepWlanEn, "WLAN_EN low, then high; the PMU's power-up time; SW_CTRL read");
+  const uint32_t wlanEn = kPins[kPinWlanEn].gpio * kTlmmStride;
   setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 0, "WLAN_EN low");
   hw.msleep(hw.ctx, opt.wlanEnLowMs);
-  setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 1, "WLAN_EN high");
+  // Apply Android's wlan_en_active bias and drive before the rising edge. The output latch is already low.
+  const uint32_t active = pinConfig(1, 0, 16, true);
+  wr(hw, kWinTlmm, wlanEn, active, "WLAN_EN active pad");
+  p.wlanEnCfg = rd(hw, kWinTlmm, wlanEn);
+  if ((p.wlanEnCfg & 0x3ffu) != active) return failed(kStepWlanEn, kErrPin);
+  wr(hw, kWinTlmm, wlanEn + 4, 2u, "WLAN_EN high");
   hw.msleep(hw.ctx, opt.pmuMs + 10);
-  p.wlanEnCfg = rd(hw, kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride);
-  p.wlanEnIo = rd(hw, kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4);
+  p.wlanEnIo = rd(hw, kWinTlmm, wlanEn + 4);
   p.swCtrlIo = rd(hw, kWinTlmm, kPins[kPinSwCtrl].gpio * kTlmmStride + 4);
   if (!decodePin(p.wlanEnCfg, p.wlanEnIo).out) return failed(kStepWlanEn, kErrPin);
   p.step = kStepWlanEn;
@@ -584,26 +697,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
 
   // The PHY: the sequence up to the reset release, the pipe clock taken from the PHY, then the last two writes, then PHYSTATUS low.
   announce(hw, kStepPhy, "the QMP v7 PHY sequence, the pipe clock from the PHY, PHYSTATUS");
-  if (opt.physeq) {
-    for (unsigned i = 0; i + kPhyFrameTail < kPhySequenceCount; ++i) {
-      wr(hw, kWinPhy, kPhySequence[i].offset, kPhySequence[i].value, "PHY sequence");
-      ++l.phyWrites;
-    }
-  } else {
-    wr(hw, kWinPhy, kPcs + kPcsPowerDown, 3, "PHY power-down control (frame only)");
-    ++l.phyWrites;
-  }
-  wr(hw, kWinGcc, kGccPcie0PipeMux, (rd(hw, kWinGcc, kGccPcie0PipeMux) & ~3u) | kPipeMuxPhy, "GCC pcie0 pipe mux: the PHY");
-  for (unsigned i = kPhySequenceCount - kPhyFrameTail; i < kPhySequenceCount; ++i) {
-    wr(hw, kWinPhy, kPhySequence[i].offset, kPhySequence[i].value, "PHY sequence (reset release, start)");
-    ++l.phyWrites;
-  }
-  hw.udelay(hw.ctx, 1000);
-  const bool ready = waitClear(hw, kWinPhy, kPcs + kPcsStatus1, kPcsPhyStatus, 100, 100, &l.phyPolls);
-  l.pcsStatus = rd(hw, kWinPhy, kPcs + kPcsStatus1);
-  l.pipeMux = rd(hw, kWinGcc, kGccPcie0PipeMux);
-  l.pipeCbcr = rd(hw, kWinGcc, kBranches[kPipe].cbcr);
-  if (!ready) return failed(kStepPhy, kErrPhy);
+  if (!initPhy(l, hw, opt.physeq)) return failed(kStepPhy, kErrPhy);
   if (stop(kStepPhy)) return kErrStopped;
 
   // Which SMMU stream the endpoint's requests carry: the requester-ID hash table, used once the bypass bit is clear. The root port
@@ -658,6 +752,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   l.rootCommand = rd(hw, kWinDbi, kDbiCommand);
   if (l.busNumbers != 0x00010100u) return failed(kStepRootPort, kErrParf);
   if (stop(kStepRootPort)) return kErrStopped;
+  if (hw.completion && !armCompletionTimeout(hw, l.expCap)) return failed(kStepRootPort, kErrCompletionSetup);
 
   // PERST# released at least 100 ms after it went low, then the LTSSM. Nothing sleeps between the release and the poll.
   announce(hw, kStepLtssm, "PERST# released (>= 100 ms low), then the LTSSM enabled");
@@ -672,17 +767,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   if (stop(kStepLtssm)) return kErrStopped;
 
   announce(hw, kStepLink, "link training to L0");
-  const uint64_t start = hw.now_ms(hw.ctx);
-  bool trained = false;
-  for (unsigned ms = 0; ms < opt.linkMs; ++ms) {
-    l.debug0 = rd(hw, kWinDbi, kPortDebug0);
-    l.debug1 = rd(hw, kWinDbi, kPortDebug1);
-    if ((l.debug1 & kPortDebug1LinkUp) && (l.debug0 & kLtssmMask) == kLtssmL0) { trained = true; break; }
-    hw.msleep(hw.ctx, 1);
-  }
-  l.linkMs = uint32_t(hw.now_ms(hw.ctx) - start);
-  if (l.expCap) l.linkStatus = rd(hw, kWinDbi, l.expCap + kExpLinkCtlSta);
-  if (!trained) return failed(kStepLink, kErrLink);
+  if (!waitL0(l, hw, opt.linkMs)) return failed(kStepLink, kErrLink);
   if (stop(kStepLink)) return kErrStopped;
 
   // The first request that leaves the SoC: outbound iATU region 0 turns the 1 MiB configuration window into type 0 accesses to
@@ -699,16 +784,12 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   unsigned atuPolls = 0;
   if (!waitSet(hw, kWinAtu, kAtuCtrl2, kAtuCtrl2Enable, 5, 10, &atuPolls)) return failed(kStepEndpoint, kErrAtu);
   l.atuCtrl2[0] = rd(hw, kWinAtu, kAtuCtrl2);
-  for (unsigned i = 0; i < kEndpointAnswerMs / 10; ++i) {
-    l.endpointId = rd(hw, kWinCfg, 0);
-    ++l.endpointPolls;
-    if (!idPending(l.endpointId)) break;
-    hw.msleep(hw.ctx, 10);
-  }
-  if (!idIsEndpoint(l.endpointId)) return failed(kStepEndpoint, kErrEndpoint);
+  if (!waitEndpoint(l, hw))
+    return failed(kStepEndpoint, hw.completion && hw.completion->expired ? kErrCompletionTimeout : kErrEndpoint);
   l.endpointClass = rd(hw, kWinCfg, 0x08);
   l.endpointSubsys = rd(hw, kWinCfg, 0x2c);
   endpointCaps(l, [&](uint32_t off) { return rd(hw, kWinCfg, off); });
+  if (hw.completion && hw.completion->expired) return failed(kStepEndpoint, kErrCompletionTimeout);
   if (stop(kStepEndpoint)) return kErrStopped;
 
   // The memory window (iATU region 1, CPU = PCI addresses), then BAR0: sized by the all-ones probe, placed at the first address of
@@ -739,6 +820,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   l.command = rd(hw, kWinCfg, 0x04);
   l.barAddress = at;
   l.barBytes = uint32_t(size);
+  if (hw.completion && hw.completion->expired) return failed(kStepBar, kErrCompletionTimeout);
   if ((l.barValue & ~0xfu) != uint32_t(at) || !(l.command & kCommandMemory) || !(l.command & kCommandMaster))
     return failed(kStepBar, kErrBar);
   l.step = kStepBar;
@@ -761,6 +843,50 @@ int linkUpWithDdrFloor(LinkState &link, PowerState &power, const Hw &hw, const O
   }
   link.step = -kStepDdrFloor;
   return link.error = stop() ? kErrStopped : kErrDdrFloor;
+}
+
+// Pad2 stock Android's pre-firmware PERST# pulse runs from 4.500 s to 4.516 s. The root complex and its outbound windows
+// stay programmed while we rerun the PHY sequence. A fundamental reset can clear the endpoint's BAR and command even when the link returns at the same speed.
+constexpr unsigned kPerstRetrainMs = 16;
+inline int retrainForFirmware(LinkState &l, const Hw &hw, const Options &opt)
+{
+  if (!opt.perstRetrain) return kErrNone;
+  using namespace detail;
+  const unsigned gpio = kPins[kPinPerst].gpio;
+  const uint32_t config = pinConfig(-1, 0, 2, true);
+  const uint32_t pin = gpio * kTlmmStride;
+  const uint32_t ltssm = rd(hw, kWinParf, kParfLtssm);
+  if (ltssm == 0xffffffffu || !(ltssm & kParfLtssmEnable)) return kErrParf;
+  wr(hw, kWinParf, kParfLtssm, ltssm & ~kParfLtssmEnable, "PARF LTSSM disabled for PERST# retrain");
+  if (rd(hw, kWinParf, kParfLtssm) & kParfLtssmEnable) return kErrParf;
+  setPin(hw, gpio, config, 0, "PERST# asserted for firmware retrain");
+  if ((rd(hw, kWinTlmm, pin + 4) & 2u) || rd(hw, kWinTlmm, pin) != config) return kErrPin;
+  const uint64_t asserted = hw.now_ms(hw.ctx);
+  wr(hw, kWinGcc, kGccPcie0PipeMux, (rd(hw, kWinGcc, kGccPcie0PipeMux) & ~3u) | kPipeMuxTcxo, "GCC pcie0 pipe mux: TCXO");
+  if (!initPhy(l, hw, true)) return kErrPhy;
+  const uint64_t elapsed = hw.now_ms(hw.ctx) - asserted;
+  if (elapsed < kPerstRetrainMs) hw.msleep(hw.ctx, kPerstRetrainMs - unsigned(elapsed));
+  setPin(hw, gpio, config, 1, "PERST# released for firmware retrain");
+  if ((rd(hw, kWinTlmm, pin + 4) & 2u) == 0) return kErrPin;
+  hw.udelay(hw.ctx, 1000);
+  wr(hw, kWinParf, kParfLtssm, ltssm, "PARF LTSSM enabled for firmware retrain");
+  if (!(rd(hw, kWinParf, kParfLtssm) & kParfLtssmEnable)) return kErrParf;
+  if (!waitL0(l, hw, opt.linkMs)) return kErrLink;
+
+  for (unsigned i = 0; i < 2; ++i) {
+    const uint32_t ctrl = rd(hw, kWinAtu, i * kAtuRegion + kAtuCtrl2);
+    if (ctrl == 0xffffffffu || !(ctrl & kAtuCtrl2Enable)) return kErrAtu;
+  }
+  if (!waitEndpoint(l, hw)) return kErrEndpoint;
+  wr(hw, kWinCfg, 0x10, l.barValue, "endpoint BAR0 restored after PERST#");
+  if (barIs64(l.barMask)) wr(hw, kWinCfg, 0x14, 0, "endpoint BAR0 high restored after PERST#");
+  wr(hw, kWinCfg, 0x04, l.command & 0xffffu, "endpoint command restored after PERST#");
+  if (rd(hw, kWinCfg, 0x10) != l.barValue || (barIs64(l.barMask) && rd(hw, kWinCfg, 0x14) != 0))
+    return kErrBar;
+  const uint32_t command = rd(hw, kWinCfg, 0x04);
+  const uint32_t required = kCommandMemory | kCommandMaster;
+  if (command == 0xffffffffu || (command & required) != required) return kErrBar;
+  return kErrNone;
 }
 
 }  // namespace pianowifi

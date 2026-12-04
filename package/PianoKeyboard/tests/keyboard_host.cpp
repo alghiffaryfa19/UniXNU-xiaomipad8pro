@@ -476,11 +476,39 @@ static void testAttach()
   CHECK(c[4].cmd == kCmdBacklight && c[4].value == 50);
   CHECK(attachCommands(true, 2, 101, c) == 3 && c[1].value == kLedCapsOn && c[2].value == kLedMicOff);   // no touchpad, no backlight
   CHECK(attachCommands(false, 0, 0, c) == 5 && c[2].value == 0 && c[4].value == 0);
+  CHECK(attachCommands(false, 1, 50, c, 0x23) == 5);
+  CHECK(attachCommands(false, 1, 50, c, 0x43) == kMaxAttachCommands);
+  CHECK(c[0].cmd == kCmdKeyboardPower && c[0].value == 1 && c[1].cmd == kCmdQueryAttach && c[1].value == 1);
+  CHECK(attachCommands(true, 2, 101, c, 0x43) == 8);
+  CHECK(c[3].cmd == kCmdEdgeFilter && c[4].cmd == kCmdIndicator && c[4].value == kLedCapsOn);
+  CHECK(c[7].cmd == kCmdIndicator && c[7].value == kLedMicOff);
   // The touchpad-on command on the wire, as the cover acknowledged it on 2026-11-11.
   uint8_t w[kCommandWire];
   command(w, kCmdTouchpad, 1);
   const std::vector<uint8_t> touchpadOn = unhex("4c 32 00 4e 31 80 38 21 01 01");
   CHECK(std::memcmp(w, touchpadOn.data(), touchpadOn.size()) == 0 && w[10] == sum8(w + 3, 7));
+}
+
+static void testAndroidQueryReplies()
+{
+  // Bridge version and keyboard identity as returned in the stock Android capture.
+  const auto version = unhex("23301880011802584d5f5038315f563230362d30383238000000000206ff1600");
+  const auto identity = unhex("23303880010e1901010d46941210060003000001480000000000000000000000");
+  uint8_t f[kFrameBytes];
+  pack(f, 1, {version, identity});
+  Report r[24];
+  unsigned n = 0;
+  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && n == 2);
+  CHECK(versionReply(r[0]) && std::strcmp(versionReply(r[0]), "MCU version") == 0);
+  CHECK(versionReply(r[1]) && std::strcmp(versionReply(r[1]), "keyboard identity") == 0);
+  CHECK(std::memcmp(r[0].bytes, version.data(), version.size()) == 0);
+  CHECK(std::memcmp(r[1].bytes, identity.data(), identity.size()) == 0);
+  r[0].length = 4;
+  CHECK(!versionReply(r[0]));
+  pack(f, 2, {vendor(0x22, 0xf0, {kCmdEdgeFilter, 0}, 16)});
+  int attached = -1;
+  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && n == 1);
+  CHECK(!versionReply(r[0]) && vendorKind(r[0], &attached) == Vendor::ack);
 }
 
 // The authentication messages: what is answered, what is too short, what carries material that is never logged.
@@ -1684,6 +1712,7 @@ int main(int argc, char **argv)
   testFrames();
   testCaptured();
   testAttach();
+  testAndroidQueryReplies();
   testAuth();
   testKeys();
   testPointer();

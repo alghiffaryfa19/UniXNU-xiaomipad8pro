@@ -410,7 +410,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
   };
   for (uint32_t block = 0; block < kDpBlocks; ++block) {
     if (block > lastBlock) return;
-    trace(block);
+    if (!trace(block)) return;
     switch (block) {
     case kDpBlockProbe:
       dp.probeGen = io.read(io.ctx, kDpReoGenEnable);
@@ -472,7 +472,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
 
 inline void dpProgram(Dp &dp, const ChipIo &io, bool msix = false, bool splitDp = false)
 {
-  dpProgramBlocks(dp, io, kDpBlocks - 1, [](uint32_t) {}, msix, splitDp);
+  dpProgramBlocks(dp, io, kDpBlocks - 1, [](uint32_t) { return true; }, msix, splitDp);
 }
 
 // Return the command number on publication, 0 if the ring is full, or -1 if the ring or queue cannot be used.

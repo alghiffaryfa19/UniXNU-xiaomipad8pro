@@ -171,11 +171,11 @@ class CoverFixture {
 
   void sendCommand(uint8_t cmd, uint8_t value) { command(commands.emplace_back().data(), cmd, value); }
 
-  void sendAttachCommands(uint8_t state = 0)
+  void sendAttachCommands(uint8_t state)
   {
     Command list[kMaxAttachCommands];
     const unsigned n = attachCommands(caps_, 1, 0, list, state);
-    for (unsigned i = 0; i < n; ++i) sendCommand(list[i].cmd, list[i].value);
+    for (unsigned i = 0; i < n; ++i) list[i].encode(commands.emplace_back().data());
   }
 
   void applyPower(CoverPower::Step step)
@@ -183,13 +183,14 @@ class CoverFixture {
     if (CoverPower::releasesInput(step)) releaseInput();
     if (step == CoverPower::Step::blank) sendCommand(kCmdKeyboardPower, 0);
     if (step == CoverPower::Step::unblank) {
-      if (attached_) sendAttachCommands();
+      if (attached_) sendAttachCommands(attachByte_);
       else sendCommand(kCmdKeyboardPower, 1);
     }
   }
 
   void attach(uint8_t state)
   {
+    attachByte_ = state;
     const bool on = connectedBit(state);
     if (gate_.attach(on)) releaseInput();
     if (power_.observeAttach(state))
@@ -267,6 +268,7 @@ class CoverFixture {
   pianobacklight::KeyWatch brightness_;
   KeyReport lastKeys_ = kKeysUp;
   bool attached_ = false, caps_ = false;
+  uint8_t attachByte_ = 0;
   int hall_ = -1;
   std::optional<bool> ledWanted_;
 };
