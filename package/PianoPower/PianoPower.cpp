@@ -779,7 +779,9 @@ class PianoPower : public IOService {
   void runCpSession(uint64_t now, I2cBus &bus);
   void serviceMipps(uint64_t now);
   bool mippsEligibleNow(uint64_t now) const;
+  bool mippsResultCurrent() const;
   bool mippsExchangeCurrent() const;
+  bool mippsFailedCurrent() const;
   bool cpAnswered(uint64_t now);
   void filterCpWrites(uint64_t now);
   bool cpMcaAuthCurrent() const;
@@ -2122,14 +2124,24 @@ bool PianoPower::mippsEligibleNow(uint64_t now) const
   return piano_mipps_eligible(1, &gMippsKeys, fLink.in.type, maxmv, n, hvOff, cpOff, gMippsTriedSeq == gMippsAttachSeq, 1) != 0;
 }
 
-bool PianoPower::mippsExchangeCurrent() const
+bool PianoPower::mippsResultCurrent() const
 {
   uint32_t ups = 0;
   return fWasUp && fLink.st.attached && fLink.st.generation == fMca.links && gMippsLink == fMca.links &&
          gMippsAttachMs == fLink.st.attach_ms && gMippsTriedSeq == gMippsAttachSeq &&
          piano_qrtr_charger_pd(&ups) == SERVREG_STATE_UP && ups == gMippsUps &&
-         gMipps.state == PIANO_MIPPS_DONE && gMipps.verified && gMipps.cleared && !gMippsActive &&
-         gMipps.error == PIANO_MIPPS_OK;
+         gMipps.state == PIANO_MIPPS_DONE && gMipps.cleared && !gMippsActive;
+}
+
+bool PianoPower::mippsExchangeCurrent() const
+{
+  return gMipps.verified && gMipps.error == PIANO_MIPPS_OK && mippsResultCurrent();
+}
+
+bool PianoPower::mippsFailedCurrent() const
+{
+  return !gMipps.verified && gMipps.error != PIANO_MIPPS_OK && gMipps.error != PIANO_MIPPS_E_GONE &&
+         mippsResultCurrent();
 }
 
 void PianoPower::serviceMipps(uint64_t now)
@@ -2152,16 +2164,16 @@ void PianoPower::serviceMipps(uint64_t now)
   // the adapter is still unverified and the source is an unauthenticated PD at <= 5 V with hv/cp off (mippsEligibleNow's own
   // gates), the attempt re-arms for the next worker pass — at most PIANO_MIPPS_MAX_TRIES_PER_ATTACH attempts per attach
   // (2026-12-02 RCA A6: the unbounded loop ran 36+ times on a non-Xiaomi adapter), with a backoff between attempts and
-  // 5 V charging once the budget is spent (until the next attachment).
+  // ordinary PD/PPS buck fallback after a cleaned-up failure on the stock pump profile.
   if (!gMippsActive && attached && gMippsTriedSeq == gMippsAttachSeq && !gMipps.verified &&
       !piano_mipps_cleanup_pending(&gMipps) && !fMca.source_blocks_writes && !fHandover.active() && !fShutdownSeen) {
     if (gMippsAttempts >= PIANO_MIPPS_MAX_TRIES_PER_ATTACH) {
       if (!gMippsExhausted) {
         gMippsExhausted = 1;
-        note("MiPPS: %u attempts without verification; PD charging stays at 5 V until the next attachment",
+        note("MiPPS: %u attempts without verification; MiPPS retry budget exhausted",
              gMippsAttempts);
       }
-    } else if (piano_mipps_rearm(gMippsAttempts, now, gMippsDoneMs)) {
+    } else if (!(fLink.cfg.mipps_required && mippsFailedCurrent()) && piano_mipps_rearm(gMippsAttempts, now, gMippsDoneMs)) {
       gMippsTriedSeq = 0;
       gMippsReenters++;
       if (gMippsReenters == 1 || gMippsReenters % 12 == 0)
@@ -2219,6 +2231,10 @@ void PianoPower::serviceMipps(uint64_t now)
     gMippsResultSeen++; gMippsLastError = uint32_t(gMipps.error); gMippsLastVerified = gMipps.verified;
     gMippsLastAdapter = gMipps.adapter_id; gMippsDoneMs = now;
     if (fCycleDue > now + 500) fCycleDue = now + 500;
+    if (mippsFailedCurrent()) {
+      note("MiPPS: authentication failed (%s), using standard PD/PPS buck", piano_mipps_error_name(gMipps.error));
+      fLink.requestDecision();
+    }
     note("MiPPS: %s (adapter %#x): the pump budget %u mA", gMipps.verified ? "verified" : piano_mipps_error_name(gMipps.error),
          gMipps.adapter_id, piano_mipps_budget_ma(&gMipps));
   }
@@ -3384,7 +3400,7 @@ void PianoPower::pumpMca(uint64_t now)
       if (fLink.checkOwnBus(fMca, &fContract, &port, sendNow)) stepPolicy(sendNow);
     }
     if (fMca.source_blocks_writes) fLink.cancelQueued(fMca);
-    if (!(gCpSess && gCpSess->plan.owns_volt) && fLink.checkPdAuth(fMca, mippsExchangeCurrent())) stepPolicy(sendNow);
+    if (!(gCpSess && gCpSess->plan.owns_volt) && fLink.checkPdAuth(fMca, mippsExchangeCurrent(), mippsFailedCurrent())) stepPolicy(sendNow);
     filterCpWrites(sendNow);
     const uint32_t n = piano_mca_next(&fMca, out);
     if (n) {
@@ -4244,6 +4260,7 @@ void PianoPower::stepPolicy(uint64_t now)
   v.contract = &fContract;
   v.mippsBusy = gMippsActive || piano_mipps_cleanup_pending(&gMipps);
   v.mippsCurrent = mippsExchangeCurrent();
+  v.mippsFailed = mippsFailedCurrent();
   // An armed pump can take the 5 V session first.
   v.cpFirst = gCpFirst && gCpSess && gCpHook;
   if (piano_charge_fast_buck(&fLink.cfg) && gCpSess && gCpHook && gCpHook->arm.armed() &&
@@ -4279,7 +4296,7 @@ void PianoPower::stepPolicy(uint64_t now)
       gCpSess->revokedAuthMs = gMippsDoneMs;
     }
     relinkMca(now, "physical cable change");
-    v.mippsCurrent = false;
+    v.mippsCurrent = v.mippsFailed = false;
   }
   if (reachable && fLink.due(fMca, v)) {
     if (!v.port && fSpmi && fCharger.found) {

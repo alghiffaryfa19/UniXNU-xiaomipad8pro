@@ -117,7 +117,7 @@ typedef struct {
     uint8_t strict_contract : 1; /* production buck session: current UCSI contract and safety gates required for HV;
                              * hv=0 with rp+ramp also steps fixed5V PD up to the actual RDO current, within rp_cap_ma */
     uint8_t source_max : 1; /* native buck policy uses source AICL and independent battery current ceilings */
-    uint8_t mipps_required : 1; /* wait for attach-scoped MiPPS proof before PD high voltage */
+    uint8_t mipps_required : 1; /* await MiPPS outcome for buck HV; the pump requires success */
     uint8_t admin_stop;    /* explicit administrator inhibit; owner bounds its lease, never a synthetic SOC */
     uint8_t kick;          /* the charging restart (piano-power-kick, docs §17): a charger that keeps the battery at 0 mA with input to
                             * spare gets 0x2003 = 0 and then 1 (at most three times per attach, two minutes apart) */
@@ -205,6 +205,7 @@ enum {
      * rank among the list's fixed objects (piano_charge_listed_object) */
     PIANO_CHG_IN_PDO_CANON = 1u << 25,
     PIANO_CHG_IN_PDO_UCSI = 1u << 26,  /* the active source list came directly from UCSI GET_PDOS */
+    PIANO_CHG_IN_PD_STANDARD = 1u << 28, /* failed MiPPS exchange cleaned up on this attach; buck only */
     PIANO_CHG_IN_PD_AUTH = 1u << 27,   /* this attach's MiPPS exchange and charger readbacks agree */
 };
 enum {PIANO_CHG_SAFE_BOARD = 1u, PIANO_CHG_SAFE_CP_OFF = 2u, PIANO_CHG_SAFE_LPD_DRY = 4u,

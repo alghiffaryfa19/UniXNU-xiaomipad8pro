@@ -61,6 +61,7 @@ struct Bench {
   bool connected = true, vendorFallback = false, expectHeld = false, cpOff = true;
   bool verifyBusy = false, pdVerified = false, typeVerified = false, exchangeCurrent = false;
 
+  bool failedExchange = false;
   bool refusePps = false, refuseFixed = false;
   unsigned fixedAttempts = 0;
 
@@ -157,6 +158,7 @@ struct Bench {
     view.cpOff = cpOff;
     view.mippsBusy = verifyBusy;
     view.mippsCurrent = exchangeCurrent;
+    view.mippsFailed = failedExchange;
     view.chargerPdUpMs = 1;
     view.contract = &contract;
     view.board = &board;
@@ -239,6 +241,7 @@ struct Bench {
 
   Reply transmit() {
     CHECK(mca.queued && !mca.in_flight);
+    if (link.cfg.mipps_required) CHECK(!link.checkPdAuth(mca, exchangeCurrent, failedExchange && !verifyBusy));
     const auto write = mca.queue[0];
     CHECK(piano_charge_write_allowed(&link.cfg, write.property, write.value, write.bytes));
     uint8_t wire[PIANO_MCA_REQUEST_BYTES];
@@ -279,7 +282,7 @@ struct Bench {
         CHECK(adapter.hv == 2 && value >> 16 == 450 && ma >= 500 && ma <= 3000 && offer != std::end(pdos));
         CHECK(link.plan.charge && !expectHeld && fv == (bus == 5000 && !link.cfg.cp_full ? 4400u : 4480u));
         if (bus == 5000) {checkBarrier(); ++raises;}
-        CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent));
+        CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
         ++ppsWrites;
         if (refusePps) {
           piano_contract_put32(reply.data() + 16, 1);
@@ -293,7 +296,7 @@ struct Bench {
         CHECK(connected && (value == 5000 || value == 9000));
         checkBarrier();
         if (value == 9000) {
-          CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent));
+          CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
           CHECK(link.plan.charge && !expectHeld && fv == (link.cfg.cp_full ? 4480u : 4400u));
           ++fixedAttempts;
           if (refuseFixed) {
@@ -839,17 +842,21 @@ static void stalePdTypecFallback() {
   }
 }
 
-// A disarmed/refused pump releases the source. The stock profile retains its
-// authenticated attachment and permits one lower protocol after PPS failure.
-static void pumpFallbackLadder() {
+// Exercise both completed authentication outcomes through the ordinary buck ladder.
+static void pumpFallbackLadder(bool authenticated) {
   struct Case {bool refuseInitial, refuseFixed;};
   for (const Case mode : {Case{false, false}, Case{false, true}, Case{true, false}, Case{true, true}}) {
-    scenario = "authenticated pump unavailable, PPS buck refusal and fixed fallback";
+    scenario = authenticated ? "verified buck ladder" : "failed MiPPS, standard buck ladder";
     Bench b(pps, true, true, true);
     std::copy(std::begin(b.pdos[1]), std::end(b.pdos[1]), b.pdos[2]);
     b.pdos[1][0] = b.pdos[1][1] = 9000;
     b.pdos[1][2] = 3000;
-    b.exchangeCurrent = b.pdVerified = b.typeVerified = true;
+    b.failedExchange = !authenticated;
+    b.exchangeCurrent = b.pdVerified = b.typeVerified = authenticated;
+    b.verifyBusy = true;
+    b.ticks(3);
+    CHECK(!b.ppsWrites && !b.fixedAttempts);
+    b.verifyBusy = false;
     b.refuseFixed = mode.refuseFixed;
     if (!mode.refuseInitial) {
       for (unsigned i = 0; i < 50 && !(b.icl == 2500 && b.link.in.contract_protocol == 2); ++i) b.tick(500);
@@ -863,7 +870,9 @@ static void pumpFallbackLadder() {
     const auto attempts = b.ppsWrites;
     b.ticks(3);
     CHECK(b.ppsWrites == attempts);
+    CHECK(bool(b.link.in.valid & PIANO_CHG_IN_PD_AUTH) == authenticated);
     b.cable(false);
+    b.failedExchange = false;
     b.exchangeCurrent = b.pdVerified = b.typeVerified = false;
     b.ticks(4);
     b.cable(true);
@@ -875,8 +884,20 @@ static void pumpFallbackLadder() {
     CHECK(b.ppsWrites > attempts && b.icl == 2500 && b.link.in.contract_protocol == 2);
   }
 }
+static void fixedOnlyAfterFailedMiPps() {
+  scenario = "pump image, fixed-only third-party adapter";
+  Bench b({"fixed PD", PIANO_CHG_T_PD, 2, 2, 3000}, true, true, true);
+  b.pdos[1][0] = b.pdos[1][1] = 9000;
+  b.pdos[1][2] = 3000;
+  b.failedExchange = true;
+  b.ticks(12);
+  CHECK(!b.ppsWrites && b.fixedAttempts == 1 && b.bus == 9000 && b.icl == 1600);
+}
+
 int main() {
-  pumpFallbackLadder();
+  fixedOnlyAfterFailedMiPps();
+  pumpFallbackLadder(false);
+  pumpFallbackLadder(true);
   defaults();
   androidPdCapture();
   stuckHvAicl();
