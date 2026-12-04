@@ -492,8 +492,8 @@ struct AndroidTrace {
                 std::cin >> level >> dc;
                 const int sequence[] = {0, 1, 1, 2, 2, 5, 5, 5, 4};
                 CHECK(thermal < 9 && sequence[thermal] == level);
-                // The Android wired level is a thermal-service observation. The
-                // pack temperature is the observable input to the local JEITA row.
+                const unsigned wiredMa[] = {12400, 10500, 10500, 9000, 9000, 6200, 6200, 6200, 7000};
+                CHECK(thermal < 9 && piano_cp_wired_limit(level) == wiredMa[thermal]);
                 CHECK(piano_charge_fcc_jeita(8000, 1, dc / 10) == 8000);
                 ++thermal;
             } else if (tag == "perf" || tag == "counter") {
@@ -793,6 +793,75 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     stop(PIANO_CPS_EXIT_AUTH_LOST, [](auto &x, auto &, auto &) {x.pd_authenticated = 0;});
     stop(PIANO_CPS_EXIT_AUTH_LOST, [](auto &, auto &d, auto &) {d.mipps_verified = 0;});
     stop(PIANO_CPS_EXIT_IBAT_HIGH, [](auto &x, auto &, auto &) {x.ibat_a_ma = 6200; x.ibat_b_ma = 6201;});
+    if (!trace) {
+        auto input = y;
+        auto driver = d;
+        auto state = st;
+        PianoCpPlan vote{};
+        input.ibat_a_ma = input.ibat_b_ma = 500;
+        input.skin_valid = 1;
+        const auto thermal = [&](int skin, int conn, unsigned expected) {
+            input.t_skin_dc = skin;
+            input.t_conn_dc = conn;
+            state.next_ms = input.now_ms;
+            piano_cp_decide(&cfg, &input, &driver, &state, &vote);
+            CHECK(vote.ibat_target_ma == expected && vote.state == PIANO_CPS_CC,
+                  "skin %d, connector %d: target %u vs %u", skin, conn, vote.ibat_target_ma, expected);
+        };
+        thermal(350, 300, 10500);
+        thermal(370, 300, 9000);
+        thermal(390, 300, 4400);
+        thermal(380, 300, 4400);
+        thermal(370, 300, 9000);
+        thermal(400, 300, 3600);
+        thermal(440, 300, 2000);
+        thermal(310, 450, 10500);
+        thermal(310, 480, 6200);
+        input.t_skin_dc = 450;
+        piano_cp_decide(&cfg, &input, &driver, &state, &vote);
+        CHECK(vote.out.action == PIANO_CP_ACT_STOP && vote.exit_reason == PIANO_CPS_EXIT_SAFETY);
+
+        // Each episode goes through admission, a guard stop, the 5 s retry and
+        // recovery. A fresh attach releases the three-strike guard lockout.
+        for (int reason : {PIANO_CPS_EXIT_TBAT, PIANO_CPS_EXIT_CONN, PIANO_CPS_EXIT_IBAT_HIGH, PIANO_CPS_EXIT_SAFETY}) {
+            input = cpSys(6000);
+            input.mca_entry = input.mca_ready = input.verify_idle = input.pd_authenticated = 1;
+            input.contract_mv = input.vbus_mv = 5000;
+            input.vbat_max_mv = 3900; input.vbat_min_mv = 3850;
+            input.contract_pps = 0;
+            driver = cpDrv();
+            piano_cp_init(&state);
+            const auto guardPoll = [&] {
+                input.now_ms += 6000;
+                piano_cp_decide(&cfg, &input, &driver, &state, &vote);
+            };
+            guardPoll();
+            for (int strike = 1; strike <= 3; ++strike) {
+                guardPoll();
+                CHECK(vote.state == PIANO_CPS_BUCK_HOLD);
+                input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 550 : 300;
+                input.t_conn_dc = reason == PIANO_CPS_EXIT_CONN ? 500 : 300;
+                input.ibat_a_ma = input.ibat_b_ma = reason == PIANO_CPS_EXIT_IBAT_HIGH ? 6201 : 500;
+                input.safety_stop = reason == PIANO_CPS_EXIT_SAFETY;
+                guardPoll();
+                CHECK(vote.exit_reason == reason);
+                input.safety_stop = 0;
+                input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 540 : 300;
+                input.t_conn_dc = reason == PIANO_CPS_EXIT_CONN || reason == PIANO_CPS_EXIT_SAFETY ? 490 : 300;
+                input.ibat_a_ma = input.ibat_b_ma = reason == PIANO_CPS_EXIT_IBAT_HIGH ? 6100 : 500;
+                guardPoll();
+                CHECK(vote.state == (strike < 3 ? PIANO_CPS_IDLE : PIANO_CPS_LATCHED),
+                      "%s near-limit restart after stop %d", piano_cp_exit_name(reason), strike);
+                input.t_conn_dc = input.t_warm_dc = 300;
+                input.ibat_a_ma = input.ibat_b_ma = 500;
+            }
+            guardPoll();
+            CHECK(vote.state == PIANO_CPS_LATCHED);
+            ++input.attach_seq;
+            guardPoll();
+            CHECK(vote.state == PIANO_CPS_BUCK_HOLD);
+        }
+    }
     // Low IBUS alone asks for a rise. Probe the gauge trim around the 12 A FFC target.
     for (const int delta : {-400, -399, 0, 1}) {
         auto input = y;
