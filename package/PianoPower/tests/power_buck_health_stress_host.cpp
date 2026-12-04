@@ -60,7 +60,10 @@ struct Bench {
   bool connected = true, vendorFallback = false, expectHeld = false, cpOff = true;
   bool verifyBusy = false, pdVerified = false, typeVerified = false, exchangeCurrent = false;
 
-  explicit Bench(Adapter source, bool daily = false, bool mipps = false) : adapter(source) {
+  bool refusePps = false, refuseFixed = false;
+  unsigned fixedAttempts = 0;
+
+  explicit Bench(Adapter source, bool daily = false, bool mipps = false, bool pump = false) : adapter(source) {
     if (pd()) {
       pdos[1][0] = adapter.hv == 2 ? 3300 : 9000;
       pdos[1][1] = adapter.hv == 2 ? 11000 : 9000;
@@ -78,6 +81,7 @@ struct Bench {
     options.health = !daily;
     options.stockTable = daily;
     options.mippsRequired = mipps;
+    options.cpMca = options.cpFull = pump;
     options.hvOrder = daily;
     options.hv = adapter.hv;
     options.qc = piano_charge_is_qc(adapter.type);
@@ -256,6 +260,7 @@ struct Bench {
         aiclResult = aiclReportsCurrent ? std::min(sourceLimit, icl) : 0;
         ++aiclReruns;
         break;
+      case PIANO_CHG_ITERM: CHECK(link.cfg.cp_full); break;
       case PIANO_MCA_FCC: fcc = value; break;
       case PIANO_MCA_TERM_VOLT: fv = value; break;
       case PIANO_MCA_CHARGE_ENABLE:
@@ -266,12 +271,20 @@ struct Bench {
         break;
       case PIANO_MCA_PPS: {
         const uint32_t ma = (value & 0xffff) * 50;
-        CHECK(adapter.hv == 2 && value >> 16 == 450 && ma >= 500 && ma <= 3000 && ma <= pdos[1][2]);
-        CHECK(link.plan.charge && !expectHeld && fv == (bus == 5000 ? 4400u : 4480u));
+        const auto offer = std::find_if(std::begin(pdos), std::end(pdos), [ma](const auto &pdo) {
+          return pdo[0] < 9000 && pdo[1] >= 9000 && ma <= pdo[2];
+        });
+        CHECK(adapter.hv == 2 && value >> 16 == 450 && ma >= 500 && ma <= 3000 && offer != std::end(pdos));
+        CHECK(link.plan.charge && !expectHeld && fv == (bus == 5000 && !link.cfg.cp_full ? 4400u : 4480u));
         if (bus == 5000) {checkBarrier(); ++raises;}
+        CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent));
         ++ppsWrites;
+        if (refusePps) {
+          piano_contract_put32(reply.data() + 16, 1);
+          break;
+        }
         bus = 9000;
-        rdo = 2u << 28 | 450u << 9 | ma / 50;
+        rdo = uint32_t(offer - pdos + 1) << 28 | 450u << 9 | ma / 50;
         break;
       }
       case PIANO_MCA_PD_FIXED: case PIANO_MCA_QC_VOLT:
@@ -279,11 +292,24 @@ struct Bench {
         checkBarrier();
         if (value == 9000) {
           CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent));
-          CHECK(link.plan.charge && !expectHeld && fv == 4400);
+          CHECK(link.plan.charge && !expectHeld && fv == (link.cfg.cp_full ? 4480u : 4400u));
+          ++fixedAttempts;
+          if (refuseFixed) {
+            piano_contract_put32(reply.data() + 16, 1);
+            break;
+          }
           ++raises;
         } else ++withdrawals;
         bus = value;
-        rdo = bus == 9000 ? (2u << 28 | (adapter.initialMa / 10) << 10 | adapter.initialMa / 10) : fixed5Rdo;
+        rdo = fixed5Rdo;
+        if (pd() && bus == 9000) {
+          auto offer = std::find_if(std::begin(pdos), std::end(pdos), [](const auto &pdo) {
+            return pdo[0] == 9000 && pdo[1] == 9000;
+          });
+          CHECK(offer != std::end(pdos));
+          const auto object = uint32_t(offer - pdos + 1);
+          rdo = object << 28 | ((*offer)[2] / 10) << 10 | (*offer)[2] / 10;
+        }
         if (bus == 5000 && vendorFallback) reportVendor5V();
         break;
       default: CHECK(false);  // The buck has no SC8541, MiPPS or QC pulse writes.
@@ -640,10 +666,14 @@ static void androidPdCapture() {
 static void vendorRdoAtFiveVolts() {
   scenario = "November 24 vendor objects outside the two fixed PDOs";
   for (const bool pump : {false, true}) {
-    Bench b({"stock adapter", PIANO_CHG_T_PD, pump ? 2u : 1u, 2, 3000}, true, pump);
+    Bench b({"stock adapter", PIANO_CHG_T_PD, pump ? 2u : 1u, 2, 3000}, true, pump, pump);
     b.pdos[1][0] = b.pdos[1][1] = 9000;
     b.pdos[1][2] = 3000;
-    b.link.cfg.cp_mca = pump;
+    b.pdosReadable = false;
+    b.rdo = vendor5Rdo;
+    b.ticks(4);
+    CHECK(!b.contract.valid && !b.contract.offer_n && b.bus == 5000 && b.icl >= 500 && !b.raises);
+    b.pdosReadable = true;
     for (const uint32_t rdo : {0x7301f441u, 0x53026e3cu}) {
       b.rdo = rdo;
       b.ticks(4);
@@ -785,7 +815,44 @@ static void stalePdTypecFallback() {
   }
 }
 
+// A disarmed/refused pump releases the source. The stock profile retains its
+// authenticated attachment and permits one lower protocol after PPS failure.
+static void pumpFallbackLadder() {
+  struct Case {bool refuseInitial, refuseFixed;};
+  for (const Case mode : {Case{false, false}, Case{false, true}, Case{true, false}, Case{true, true}}) {
+    scenario = "authenticated pump unavailable, PPS buck refusal and fixed fallback";
+    Bench b(pps, true, true, true);
+    std::copy(std::begin(b.pdos[1]), std::end(b.pdos[1]), b.pdos[2]);
+    b.pdos[1][0] = b.pdos[1][1] = 9000;
+    b.pdos[1][2] = 3000;
+    b.exchangeCurrent = b.pdVerified = b.typeVerified = true;
+    b.refuseFixed = mode.refuseFixed;
+    if (!mode.refuseInitial) {
+      for (unsigned i = 0; i < 50 && !(b.icl == 2500 && b.link.in.contract_protocol == 2); ++i) b.tick(500);
+      CHECK(b.link.in.contract_protocol == 2 && b.icl == 2500 && b.ppsWrites && !b.fixedAttempts);
+    }
+    b.refusePps = true;  // firmware rejects the initial request or an active lease renewal
+    for (unsigned i = 0; i < 200; ++i) b.tick(500);
+    CHECK(b.link.st.pps_buck_refused && b.withdrawals && b.fixedAttempts);
+    if (mode.refuseFixed) CHECK(b.bus == 5000 && b.icl >= 500 && b.link.st.hv == PIANO_CHG_HV_BLOCKED);
+    else CHECK(b.bus == 9000 && b.link.in.contract_protocol == 1 && b.icl == 1600 && b.fcc == 3200);
+    const auto attempts = b.ppsWrites;
+    b.ticks(3);
+    CHECK(b.ppsWrites == attempts);
+    b.cable(false);
+    b.exchangeCurrent = b.pdVerified = b.typeVerified = false;
+    b.ticks(4);
+    b.cable(true);
+    b.refusePps = false;
+    b.ticks(4);
+    CHECK(!b.link.st.pps_buck_refused && b.ppsWrites == attempts && b.bus == 5000);
+    b.exchangeCurrent = b.pdVerified = b.typeVerified = true;
+    for (unsigned i = 0; i < 30 && b.icl != 2500; ++i) b.tick(500);
+    CHECK(b.ppsWrites > attempts && b.icl == 2500 && b.link.in.contract_protocol == 2);
+  }
+}
 int main() {
+  pumpFallbackLadder();
   defaults();
   androidPdCapture();
   vendorRdoAtFiveVolts();

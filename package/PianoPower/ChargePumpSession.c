@@ -460,6 +460,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         (d->adc.vbus_mv >= (int32_t)PIANO_CPS_REQ_MAX_MV ||
          d->adc.vbus_mv > 2 * y->vbat_max_mv + (x->c->parity ? VBUS_STAGE_MARGIN_MV : VBUS_REQ_MARGIN_MV)))
         return PIANO_CPS_EXIT_BUS_HIGH;
+    if (x->c->require_auth && (!y->pd_authenticated || !y->verify_idle)) return PIANO_CPS_EXIT_AUTH_LOST;
     if (!d->mipps_verified && (s->req_ma > PIANO_CP_BUDGET_STANDARD_MA ||
         (x->c->require_auth && s->active_src == PIANO_CPS_SRC_PPS))) return PIANO_CPS_EXIT_AUTH_LOST;
     if (s->active_src == PIANO_CPS_SRC_NONE) return PIANO_CPS_EXIT_CONTRACT;
@@ -494,8 +495,8 @@ static int may_start(Ctx *x)
     if (y->source_loan) return 0;   /* G3: no pump start while a source loan is admitted or live */
     if (y->health_hold || (c->mca && (y->safety_stop || !d->ctrl2_valid))) return 0;
     if (c->mipps && !d->mipps_done) return 0;      /* MiPPS runs before any pump step */
-    if (c->require_auth && (!y->verify_idle || (y->src_kind == PIANO_CPS_SRC_PPS &&
-        (!y->pd_authenticated || !d->mipps_verified)))) return 0;
+    if (c->require_auth && (y->src_kind != PIANO_CPS_SRC_PPS || !y->verify_idle ||
+                            !y->pd_authenticated || !d->mipps_verified)) return 0;
     const int mca = c->mca && y->mca_entry && y->mca_ready && !y->mca_blocked && d->mipps_done && (c->fast || d->mipps_verified);
     if (!mca && (y->ladder_hold || (c->fast && y->src_kind == PIANO_CPS_SRC_PPS))) return 0;
     if (c->mca && qc_kind(y->src_kind) && (!y->bus_valid || y->vbus_mv < 8000 || y->vbus_mv > 9600)) return 0;
@@ -516,6 +517,7 @@ static int may_start(Ctx *x)
     if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return 0;
     if (adc_has(d, PIANO_CP_ADC_TDIE) && dc_ceil(d->adc.tdie_dc) >= PIANO_CPS_TDIE_START_MAX) return 0;
     if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA) return 0;
+    if (c->parity && y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_PARITY_IBAT_MAX_MA) return 0;
     if (!y->contract_valid && !mca) return 0;
     const uint32_t start = piano_cp_start_mv(y->vbat_max_mv);
     if (!start) return 0;

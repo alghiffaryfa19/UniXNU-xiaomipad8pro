@@ -298,6 +298,7 @@ typedef struct {
     uint8_t ladder, ladder_obj, ladder_refused;
     uint32_t hv_ma;
     uint8_t pps_acked, pps_failed, pps_skin_hot;
+    uint8_t pps_buck_refused; /* after a PPS refusal, only a fresh fixed contract may raise the bus on this attach */
     uint8_t pd_5v_high, pd_5v_sag, pd_hv_sag;
     uint8_t hv_derate_steps;
     uint64_t hv_derate_due_ms, hv_cool_since_ms, pd_detach_since_ms;

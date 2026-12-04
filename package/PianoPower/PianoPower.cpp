@@ -469,13 +469,16 @@ void cpHookFn(void *ctx, I2cBus &bus) { static_cast<pianopower::Sc8541 *>(ctx)->
 uint64_t cpNowMs(void *) { return nowMs(); }
 // machdep.piano_power_cp_arm: the per-boot root arm of the pump (0/1), read by the worker every pass.
 int gCpArm = 0;
-int cpArmSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+int gCpArmChanged = 0;
+int cpArmSysctl(struct sysctl_oid *oidp, void *worker, int, struct sysctl_req *req)
 {
   int v = __atomic_load_n(&gCpArm, __ATOMIC_ACQUIRE);
   const int err = sysctl_handle_int(oidp, &v, 0, req);
   if (err || !req->newptr) return err;
   if (v != 0 && v != 1) return EINVAL;
   __atomic_store_n(&gCpArm, v, __ATOMIC_RELEASE);
+  __atomic_store_n(&gCpArmChanged, 1, __ATOMIC_RELEASE);
+  thread_wakeup((event_t)worker);
   return 0;
 }
 struct sysctl_oid gCpArmOid;
@@ -697,7 +700,7 @@ struct CpSession {
   CpMcaObservation mca;
   CpMcaPpsAck ppsAck;
   int32_t qcTaken = 0;
-  uint64_t reqMs = 0, nextMs = 0, packsMs = 0, boardMs = 0;
+  uint64_t reqMs = 0, nextMs = 0, packsMs = 0, boardMs = 0, powerLogMs = 0;
   GaugeReading packs[2];
   piano_board_temps board{};    // PianoThermal's last round, read by the session's own clock (not the policy's snapshot)
   bool boardOk = false;
@@ -2054,7 +2057,7 @@ void PianoPower::probeCp()
     gCpArmOid.oid_parent = &sysctl__machdep_children;
     gCpArmOid.oid_number = OID_AUTO;
     gCpArmOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_OID2 | CTLFLAG_LOCKED);
-    gCpArmOid.oid_arg1 = nullptr;
+    gCpArmOid.oid_arg1 = this;
     gCpArmOid.oid_name = "piano_power_cp_arm";
     gCpArmOid.oid_handler = cpArmSysctl;
     gCpArmOid.oid_fmt = "I";
@@ -2063,7 +2066,7 @@ void PianoPower::probeCp()
     sysctl_register_oid(&gCpArmOid);
     gCpArmRegistered = true;
   }
-  note("cp: SC8541 at 0x6a (id %#x); unarmed until machdep.piano_power_cp_arm=1; no register written", PIANO_CP_DEVICE_ID);
+  note("cp: SC8541 at 0x6a (id %#x), arm=%u", PIANO_CP_DEVICE_ID, unsigned(gArgs.cpAuto));
 }
 
 // Every worker pass: the arm, the kick and the guard; a stop on disarm, sleep or shutdown. The bus is pack A's, taken here.
@@ -2400,6 +2403,8 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   piano_cp_decide(&S.cfg, &y, &S.drv, &S.st, &S.plan);
   const PianoCpPlan &p = S.plan;
   if (S.cfg.mca && (p.events & PIANO_CPS_EV_START)) {
+    S.powerLogMs = 0;
+    if (y.pd_authenticated) note("cp: admit verified=1 real_type=12 vbus=%d mV", y.vbus_mv);
     fLink.cancelQueued(fMca);
     S.sessionStartMs = now;   // chgalign B2: the post-start verified re-read must be newer than this
     S.budgetMa = PIANO_CP_BUDGET_STANDARD_MA;   // every session opens at the standard budget
@@ -2414,6 +2419,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   switch (p.out.action) {
   case PIANO_CP_ACT_START:
     if (fMca.source_blocks_writes) break;
+    if (S.cfg.require_auth && !ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent())) break;
     if (S.cfg.mca) cp.arm.sysctl = __atomic_load_n(&gCpArm, __ATOMIC_ACQUIRE) == 1;
     if (!cp.start(bus, p.out.busocp_ma)) note("cp session: the driver refused the start (faults %#x)", gCpFaults);
     break;
@@ -2434,6 +2440,8 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
       gLadderRefusedPps++;
       note("ladder: PPS %u mV %u mA refused: no advertised APDO covers it (refusal %u)", p.out.pps_mv, p.out.pps_ma, gLadderRefusedPps);
     } else if (piano_cp_write_allowed(&S.cfg, PIANO_CHG_PPS, p.pps_word, 4) && piano_mca_queue(&fMca, PIANO_MCA_PPS, p.pps_word, 4) == 0) {
+      if (S.st.state == PIANO_CPS_SET_START && !S.ppsPending)
+        note("cp: start APDO %u mV %u mA", p.out.pps_mv, p.out.pps_ma);
       S.ppsPending = true; S.ppsWord = p.pps_word; S.reqMs = now;
       if (S.cfg.mca) {
         S.ppsAck.queued(fMca.links, S.attachSeq, p.pps_word);
@@ -2447,6 +2455,14 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
     if (piano_cp_write_allowed(&S.cfg, PIANO_CHG_QC_PULSE, p.qc_pulse, 4) && piano_mca_queue(&fMca, PIANO_MCA_QC_PULSE, p.qc_pulse, 4) == 0) {
       S.qcPending = true; S.reqMs = now;
     }
+  }
+  if (p.events & PIANO_CPS_EV_ENABLED) note("cp: SC8541 2:1 switching confirmed");
+  if (S.st.parallel_managed && (prevIcl != p.out.buck_icl_ma || prevFcc != p.out.buck_fcc_ma))
+    note("cp: parallel FCC=%u ICL=%u mA", p.out.buck_fcc_ma, p.out.buck_icl_ma);
+  if (packsOk && S.packsMs == now && now - S.powerLogMs >= 5000 && (S.st.state == PIANO_CPS_CC || S.st.state == PIANO_CPS_CV)) {
+    const int64_t uw = int64_t(S.packs[0].voltageMv) * y.ibat_a_ma + int64_t(S.packs[1].voltageMv) * y.ibat_b_ma;
+    S.powerLogMs = now;
+    note("cp: battery=%d mW current=%d mA", int(uw / 1000), y.ibat_a_ma + y.ibat_b_ma);
   }
   if (p.handback) {
     piano_charge_cp_handback(&fLink.st, p.handback_prop, p.handback_value, now);
@@ -2537,9 +2553,8 @@ void PianoPower::filterCpWrites(uint64_t now)
   const bool verified = cpMcaAuthCurrent() && S.mca.current(S.sys, fMca.links, fLink.st.attach_ms) &&
                         now >= S.mca.sampledMs && now - S.mca.sampledMs <= CpMcaObservation::kFreshMs;
   fMca.cp_high_current = verified;
-  const bool startAuth = !S.cfg.require_auth || S.st.state != PIANO_CPS_SET_START ||
-                         (S.st.active_src != PIANO_CPS_SRC_PPS || ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent()));
-  const bool mcaSafe = startAuth && (!S.st.mca_authority || (S.mca.ready && S.mca.covers(S.st.req_mv, S.st.req_ma) &&
+  const bool auth = !S.cfg.require_auth || (verified && ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent()));
+  const bool mcaSafe = auth && (!S.st.mca_authority || (S.mca.ready && S.mca.covers(S.st.req_mv, S.st.req_ma) &&
                       (S.cfg.fast || verified) && !fContract.notify_pending && !fContract.connector_event &&
                       piano_contract_status_fresh(&fContract, now) && fContract.connected && fContract.sink && fContract.pd &&
                       piano_mca_has(&fMca, McaPdState) && fMca.value[McaPdState] == 2 &&
@@ -4237,7 +4252,7 @@ void PianoPower::stepPolicy(uint64_t now)
     const bool settling = gCpSess->st.was_awake && now < gCpSess->st.awake_since_ms + PIANO_CPS_MCA_WAKE_SETTLE_MS;
     const bool firstProof = !(fLink.in.valid & PIANO_CHG_IN_PD_AUTH) && ChargeLink::pdAuthenticated(fMca, v.mippsCurrent);
     if (firstProof) gCpSess->nextMs = now;
-    v.cpFirst |= gCpSess->attachMs != fLink.st.attach_ms || settling || firstProof;
+    v.cpFirst |= gCpSess->attachMs != fLink.st.attach_ms || settling || firstProof || cpMcaAuthPending(now);
   }
   if (gArgs.cpMca && gCpSess && (gCpSess->plan.out.req_valid & PIANO_CP_REQ_BUCK)) {
     v.cpBuckOwned = gCpSess->st.parallel_managed;
@@ -4412,6 +4427,12 @@ void PianoPower::run()
       if (fWatch.tick(gIo, fCx, now, &x)) watchLine(x);
       if (fWatch.ticks != ticks || (fFix.nextDue() && now >= fFix.nextDue())) fixPoll(now);
     }
+    // Disarm before dequeuing another source write. Only this thread owns the pump bus.
+    if (__atomic_exchange_n(&gCpArmChanged, 0, __ATOMIC_ACQ_REL)) {
+      if (gCpSess) gCpSess->nextMs = now;
+      serviceCp(now);
+      fLink.requestDecision();
+    }
     serviceMca(now);
     serviceMipps(now);
     serviceCp(now);
@@ -4487,7 +4508,7 @@ void PianoPower::run()
     if (fShutdownSeen && !fPolicyEnded && fShutdownUntil < next) next = fShutdownUntil;
     const uint32_t wait = next > now ? uint32_t(next - now < 60000 ? next - now : 60000) : 1;
     assert_wait_timeout((event_t)this, THREAD_UNINT, wait, kMillisecondScale);
-    bool pending = __atomic_load_n(&fConfigPending, __ATOMIC_ACQUIRE) || __atomic_load_n(&fLinkChanged, __ATOMIC_ACQUIRE) != 0 || policyAsked() || (!fPolicyOn && piano_usbc_relay_pending());
+    bool pending = __atomic_load_n(&gCpArmChanged, __ATOMIC_ACQUIRE) || __atomic_load_n(&fConfigPending, __ATOMIC_ACQUIRE) || __atomic_load_n(&fLinkChanged, __ATOMIC_ACQUIRE) != 0 || policyAsked() || (!fPolicyOn && piano_usbc_relay_pending());
     IOSimpleLockLock(fRingLock);
     pending |= fRingCount != 0;
     IOSimpleLockUnlock(fRingLock);
