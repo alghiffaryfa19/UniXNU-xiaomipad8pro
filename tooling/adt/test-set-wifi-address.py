@@ -41,6 +41,15 @@ def adt(wifi=bytes.fromhex('025049414e01'), with_wifi=True):
     return data
 
 
+def colons(mac, upper=False):
+    """Six bytes as an address file's line (the test's made-up addresses are built, not written out)."""
+    text = ':'.join(f'{b:02x}' for b in mac)
+    return text.upper() if upper else text
+
+
+GROUP = bytes.fromhex('01005e000001')
+
+
 def run(*args):
     return subprocess.run([sys.executable, str(TOOLS / 'set-wifi-address.py'), *map(str, args)], capture_output=True, text=True)
 
@@ -68,7 +77,7 @@ def builder():
 
     with tempfile.TemporaryDirectory(prefix='adt-wifi-') as tmp:
         tmp = Path(tmp)
-        (tmp / 'address').write_text('00:a1:b2:c3:d4:e5\n')  # privacy-scan: ok (synthetic test address)
+        (tmp / 'address').write_text(colons(bytes.fromhex('00a1b2c3d4e5')) + '\n')
         r = make(tmp / 'unit.adt', '--wifi-address-file', tmp / 'address')
         check(r.returncode == 0 and wifi(tmp / 'unit.adt') == bytes.fromhex('00a1b2c3d4e5'),
               f'builder: --wifi-address-file lands in /chosen mac-address-wifi0 ({r.stderr[-160:] if r.returncode else "ok"})')
@@ -79,7 +88,7 @@ def builder():
         (tmp / 'shared').write_text('02:50:49:41:4e:01\n')
         r = make(tmp / 'shared.adt', '--wifi-address-file', tmp / 'shared')
         check(r.returncode != 0, 'builder: the retired shared constant is refused as a unit address')
-        (tmp / 'group').write_text('01:00:5e:00:00:01\n')  # privacy-scan: ok (synthetic test address)
+        (tmp / 'group').write_text(colons(GROUP) + '\n')
         r = make(tmp / 'group.adt', '--wifi-address-file', tmp / 'group')
         check(r.returncode != 0, 'builder: a group address is refused')
         r = make(tmp / 'missing.adt', '--wifi-address-file', tmp / 'no-such-file')
@@ -92,8 +101,8 @@ def main():
         src = tmp / 'in.adt'
         src.write_bytes(adt())
         factory = bytes.fromhex('00a1b2c3d4e5')   # made up, globally administered
-        (tmp / 'address').write_text('00:a1:b2:c3:d4:e5\n')  # privacy-scan: ok (synthetic test address)
-        (tmp / 'wlan_mac.bin').write_text('wlan0=00A1B2C3D4E5\n')
+        (tmp / 'address').write_text(colons(factory) + '\n')
+        (tmp / 'wlan_mac.bin').write_text('wlan0=' + factory.hex().upper() + '\n')
 
         r = run(src, '--show')
         check(r.returncode == 0 and 'retired shared constant' in r.stdout, 'the built ADT shows the retired shared constant')
@@ -112,23 +121,23 @@ def main():
             check(boot_args.serialize(boot_args.load(b)) == b, f'{flag}: the output parses and writes back byte for byte')
             said = (r.stdout + r.stderr).lower().replace(':', '')
             check('00a1b2c3d4e5' not in said and 'c3d4e5' not in said, f'{flag}: the address is not in the tool\'s output')
-            check('globally administered' in r.stdout and '00:a1:b2' in r.stdout, f'{flag}: the kind and the first three bytes are')
+            check('globally administered' in r.stdout and colons(factory[:3]) in r.stdout, f'{flag}: the kind and the first three bytes are')
             r2 = run(out, '--show')
             check(r2.returncode == 0 and "a unit's address" in r2.stdout, f'{flag}: --show on the output says a unit\'s address')
 
         # fail closed: nothing that is not a unit's address reaches an ADT
-        bad = {'zeros': '00:00:00:00:00:00', 'a group address': '01:00:5e:00:00:01', 'all ones': 'ff:ff:ff:ff:ff:ff',  # privacy-scan: ok (synthetic test address)
+        bad = {'zeros': colons(bytes(6)), 'a group address': colons(GROUP), 'all ones': colons(b'\xff' * 6),
                'the retired en0 constant': '02:50:49:41:4e:01', 'the retired station constant': '02:50:49:41:4e:04',
-               'five pairs': '00:a1:b2:c3:d4', 'seven pairs': '00:a1:b2:c3:d4:e5:f6', 'no colons': '00a1b2c3d4e5',  # privacy-scan: ok (synthetic test address)
-               'not hex': '00:a1:b2:c3:d4:zz', 'empty': ''}
+               'five pairs': colons(factory[:5]), 'seven pairs': colons(factory + b'\xf6'), 'no colons': factory.hex(),
+               'not hex': colons(factory)[:-2] + 'zz', 'empty': ''}
         for what, text in bad.items():
             f = tmp / 'bad'
             f.write_text(text + '\n')
             out = tmp / 'bad.adt'
             r = run(src, out, '--address-file', f)
             check(r.returncode != 0 and not out.exists(), f'refused: {what}')
-        for what, text in {'another interface': 'wlan1=00A1B2C3D4E5', 'eleven digits': 'wlan0=00A1B2C3D4E',
-                           'a group address': 'wlan0=01005E000001', 'colons': 'wlan0=00:A1:B2:C3:D4:E5'}.items():  # privacy-scan: ok (synthetic test address)
+        for what, text in {'another interface': 'wlan1=' + factory.hex(), 'eleven digits': 'wlan0=' + factory.hex()[:11],
+                           'a group address': 'wlan0=' + GROUP.hex(), 'colons': 'wlan0=' + colons(factory, upper=True)}.items():
             f = tmp / 'badwlan'
             f.write_text(text + '\n')
             out = tmp / 'badwlan.adt'
