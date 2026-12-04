@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Synthetic linked image + unset system default, before the idle policy. -->
+<plist version="1.0">
+<dict>
+    <key>AllSpacesAndDisplays</key>
+    <dict>
+        <key>Type</key><string>linked</string>
+        <key>Linked</key><dict>
+            <key>Content</key><dict>
+                <key>Choices</key><array><dict>
+                    <key>Provider</key><string>com.apple.wallpaper.choice.image</string>
+                    <key>Files</key><array><dict><key>relative</key><string>file:///System/Library/CoreServices/DefaultDesktop.heic</string></dict></array>
+                    <key>Configuration</key><dict><key>rotation</key><integer>1</integer></dict>
+                </dict></array>
+                <key>EncodedOptionValues</key><string>$null</string>
+                <key>Shuffle</key><string>$null</string>
+            </dict>
+            <key>LastSet</key><date>2026-12-04T23:00:00Z</date>
+            <key>LastUse</key><date>2026-12-05T00:00:00Z</date>
+        </dict>
+    </dict>
+    <key>SystemDefault</key>
+    <dict>
+        <key>Type</key><string>linked</string>
+        <key>Linked</key><dict>
+            <key>Content</key><dict>
+                <key>Choices</key><array><dict>
+                    <key>Provider</key><string>default</string>
+                    <key>Files</key><array/>
+                    <key>Configuration</key><data></data>
+                </dict></array>
+                <key>EncodedOptionValues</key><string>$null</string>
+                <key>Shuffle</key><string>$null</string>
+            </dict>
+            <key>LastSet</key><date>2026-12-04T23:00:00Z</date>
+            <key>LastUse</key><date>2026-12-05T00:00:00Z</date>
+        </dict>
+    </dict>
+</dict>
+</plist>
