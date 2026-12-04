@@ -21,6 +21,8 @@
 #   piano-osk-setup.sh --check     read only: the keys and a verdict (exit 1 when not enabled)
 #   piano-osk-setup.sh --dry-run   with --enable/--disable: print the commands instead of running them
 #
+#   piano-osk-setup.sh --watch-session   launchd entry point: provision once, then exec the watcher
+#
 # Host-test hooks (leave unset otherwise): PIANO_OSK_DEFAULTS_BIN, PIANO_OSK_ACTIVATE_BIN and PIANO_OSK_WATCH_BIN
 # override the binaries.
 set -eu
@@ -34,6 +36,7 @@ WATCH_BIN="${PIANO_OSK_WATCH_BIN:-/usr/local/libexec/piano-osk-watch}"
 
 MODE=enable
 DRY_RUN=0
+SESSION_PREFS=0
 
 usage() {
   echo "usage: piano-osk-setup.sh [--enable | --disable | --check] [--dry-run]" >&2
@@ -44,6 +47,8 @@ usage() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --enable) MODE=enable ;;
+    --watch-session) [ "$#" = 1 ] && [ "$DRY_RUN" = 0 ] || usage; MODE=watch-session ;;
+    --session-prefs) SESSION_PREFS=1 ;;
     --disable) MODE=disable ;;
     --check) MODE=check ;;
     --dry-run) DRY_RUN=1 ;;
@@ -89,6 +94,19 @@ loginwindow_feature() {
 }
 
 case "$MODE" in
+  watch-session)
+    # Serialize setup with the first HID observation. Otherwise setup could show
+    # the panel just after the watcher hid it for a working keyboard.
+    if [ "$(read_key com.unixnu.piano oskSessionProvisioned)" != 1 ] &&
+       [ "$(read_key com.unixnu.piano oskAutoToggle)" != 0 ]; then
+      /bin/bash "$0" --enable --session-prefs && set_key com.unixnu.piano oskSessionProvisioned 1
+    fi
+    if [ "$EUID" != 0 ] && [ "$(read_key com.unixnu.piano oskPinyinProvisioned)" != 1 ]; then
+      "${PIANO_OSK_PINYIN_BIN:-/usr/local/libexec/piano-osk-pinyin}" && set_key com.unixnu.piano oskPinyinProvisioned 1
+    fi
+    # A missing input method must not keep the touch keyboard from starting.
+    exec "$WATCH_BIN" --run
+    ;;
   check)
     vk=$(read_key "$UA_DOMAIN" "$UA_KEY")
     dwell=$(read_key "$UA_DOMAIN" "$DWELL_KEY")
@@ -117,7 +135,7 @@ case "$MODE" in
     else
       echo "would: $ACTIVATE_BIN -u"
     fi
-    loginwindow_feature on
+    if [ "$SESSION_PREFS" = 0 ]; then loginwindow_feature on; fi
     echo "enabled=1"
     ;;
   disable)

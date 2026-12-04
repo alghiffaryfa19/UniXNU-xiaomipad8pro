@@ -592,6 +592,12 @@ dest = "/Applications/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 mode = "0644"
 trust = false
 
+[[unit.file]]
+source = "tooling/native/piano-monitor-app/com.unixnu.piano-monitor.plist"
+build = "copy"
+dest = "/Library/LaunchAgents/com.unixnu.piano-monitor.plist"
+mode = "0644"
+
 [[unit]]
 name = "piano-keyboard-type"
 about = "the keyboard cover, the touch screen and the USB debug keyboard known to loginwindow as ANSI (missing keys of /Library/Preferences/com.apple.keyboardtype.plist only), so a Data store without them never opens Keyboard Setup Assistant (2026-11-21)"
@@ -770,6 +776,23 @@ mode = "0644"
 [[unit]]
 name = "piano-osk-first-boot"
 about = "Attempt the login-window Accessibility Keyboard feature once as root. Record verified success or an unavailable feature. The Aqua watcher uses the first cover decision to provision user preferences."
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-osk/piano-osk-first-boot.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-osk-first-boot"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-osk/com.unixnu.piano-osk-first-boot.plist"
+build = "copy"
+dest = "/Library/LaunchDaemons/com.unixnu.piano-osk-first-boot.plist"
+mode = "0644"
+
+[[unit]]
+name = "piano-osk-first-boot"
+about = "Enable the login-window Accessibility Keyboard feature once as root, including on an auto-login install. The session watcher provisions user preferences and Simplified Pinyin before applying its first cover decision."
 default_on = true
 
 [[unit.file]]

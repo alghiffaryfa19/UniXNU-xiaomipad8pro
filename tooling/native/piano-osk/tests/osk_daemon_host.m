@@ -9,6 +9,7 @@
 #include <IOKit/IOKitLib.h>
 #include <assert.h>
 #include <sys/stat.h>
+#include <dlfcn.h>
 
 static CFTypeRef stubCopyValue(CFStringRef key, CFStringRef domain);
 static void stubSetValue(CFStringRef key, CFTypeRef value, CFStringRef domain, CFStringRef user, CFStringRef host);
@@ -22,6 +23,22 @@ static io_object_t stubNext(io_iterator_t);
 static kern_return_t stubRelease(io_object_t);
 static kern_return_t stubAddMatching(IONotificationPortRef, const char *, CFMutableDictionaryRef, void *, void *, io_iterator_t *);
 static IONotificationPortRef stubPort(mach_port_t);
+// Never resolve or call the host's real UAVirtualKeyboardSetEnabled.
+static void stubLiveKeyboard(BOOL on) { (void)on; }
+static void *stubSymbol(void *handle, const char *name)
+{
+  assert(handle && !strcmp(name, "UAVirtualKeyboardSetEnabled"));
+  return (void *)stubLiveKeyboard;
+}
+static io_service_t stubKeyboard(mach_port_t port, CFMutableDictionaryRef matching)
+{
+  (void)port;
+  CFRelease(matching);
+  return (io_service_t)1;
+}
+#define dlopen(path, flags) ((void *)1)
+#define dlsym stubSymbol
+#define IOServiceGetMatchingService stubKeyboard
 #define CFPreferencesCopyAppValue stubCopyValue
 #define CFPreferencesSetValue stubSetValue
 #define CFPreferencesAppSynchronize stubSync
@@ -188,9 +205,16 @@ static void reset(void)
 
 static void setAttached(int value) { gAttachedObject = value < 0 ? nil : @(value); }
 
-int main(void)
+int main(int argc, const char **argv)
 {
   @autoreleasepool {
+    if (argc == 4 && !strcmp(argv[1], "--check")) {
+      reset();
+      setAttached(atoi(argv[2]));
+      gLoginwindow = !strcmp(argv[3], "loginwindow");
+      const char *checkArgs[] = {"piano-osk-watch", "--check"};
+      return oskWatchMain(2, checkArgs);
+    }
     // The switch reader: booleans and 0/1 numbers read; other numbers, strings and missing values are -1.
     assert(switchValue((CFTypeRef)kCFBooleanTrue) == 1 && switchValue((CFTypeRef)kCFBooleanFalse) == 0);
     for (id value in @[ @0, @1, @(1.0) ]) assert(switchValue((__bridge CFTypeRef)value) == [value intValue]);
@@ -330,35 +354,38 @@ int main(void)
     queueNames(unnamedNames, 2);
     assert(countKeyboardHIDs() == 2);
 
-    // The P1 panel fix: the pill is a nonactivating NSPanel that can never become key or main.
-    reset();
-    createButton();
-    assert(gButton && [gButton isKindOfClass:[NSPanel class]]);
-    assert([gButton isKindOfClass:[OskButtonPanel class]]);
-    const NSWindowStyleMask mask = gButton.styleMask;
-    assert(mask & NSWindowStyleMaskNonactivatingPanel);
-    assert(!(mask & NSWindowStyleMaskTitled));
-    assert([gButton canBecomeKeyWindow] == NO);
-    assert([gButton canBecomeMainWindow] == NO);
-    assert(((NSPanel *)gButton).becomesKeyOnlyIfNeeded == YES);
-    assert(((NSPanel *)gButton).hidesOnDeactivate == NO);
+    if (!getenv("PIANO_OSK_HEADLESS")) {
+      // The P1 panel fix: the pill is a nonactivating NSPanel that can never become key or main.
+      reset();
+      createButton();
+      assert(gButton && [gButton isKindOfClass:[NSPanel class]]);
+      assert([gButton isKindOfClass:[OskButtonPanel class]]);
+      const NSWindowStyleMask mask = gButton.styleMask;
+      assert(mask & NSWindowStyleMaskNonactivatingPanel);
+      assert(!(mask & NSWindowStyleMaskTitled));
+      assert([gButton canBecomeKeyWindow] == NO);
+      assert([gButton canBecomeMainWindow] == NO);
+      assert(((NSPanel *)gButton).becomesKeyOnlyIfNeeded == YES);
+      assert(((NSPanel *)gButton).hidesOnDeactivate == NO);
 
-    // The P1 tap fix: a mouseDown on the pill view toggles the OSK cleanly (on -> off unpinned, off -> on pinned).
-    reset();
-    gPrefObject = @YES;     // the OSK is shown; the tap turns it off
-    gExternal = 0;
-    gKeyboard = gFakeKeyboard;
-    setAttached(-1);
-    createButton();
-    OskPillView *pill = (OskPillView *)gButton.contentView;
-    assert([pill isKindOfClass:[OskPillView class]]);
-    NSEvent *tap = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:pill.bounds.origin modifierFlags:0 timestamp:0
-                                  windowNumber:gButton.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
-    [pill mouseDown:tap];
-    assert(prefValue() == 0 && gPinned == 0 && prefWrites == 1 && activateCalls == 1);
-    [pill mouseDown:tap];
-    assert(prefValue() == 1 && gPinned == 1 && prefWrites == 2 && activateCalls == 2);
-    assert(gButton.contentView == pill);   // the window survived the taps (releasedWhenClosed = NO)
+      // The P1 tap fix: a mouseDown on the pill view toggles the OSK cleanly (on -> off unpinned, off -> on pinned).
+      reset();
+      gPrefObject = @YES;     // the OSK is shown; the tap turns it off
+      gExternal = 0;
+      gKeyboard = gFakeKeyboard;
+      setAttached(-1);
+      createButton();
+      OskPillView *pill = (OskPillView *)gButton.contentView;
+      assert([pill isKindOfClass:[OskPillView class]]);
+      NSEvent *tap = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:pill.bounds.origin modifierFlags:0 timestamp:0
+                                    windowNumber:gButton.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+      [pill mouseDown:tap];
+      assert(prefValue() == 0 && gPinned == 0 && prefWrites == 1 && activateCalls == 1);
+      [pill mouseDown:tap];
+      assert(prefValue() == 1 && gPinned == 1 && prefWrites == 2 && activateCalls == 2);
+      assert(gButton.contentView == pill);   // the window survived the taps (releasedWhenClosed = NO)
+
+    }
 
     // --run without a notification port fails loudly (launchd restarts it); the usage line is 64; a root-free agent.
     reset();
@@ -373,7 +400,7 @@ int main(void)
     const char *badLw[] = { "piano-osk-watch", "--loginwindow", "maybe" };
     assert(oskWatchMain(3, badLw) == 64);
     puts("osk daemon harness: show/hide edges, boot observation, opt-out, button tap pin, HID enumeration with our "
-         "stand-ins excluded, IOHIDDevice/usage matching, nonactivating NSPanel, mouseDown toggle, matched() wiring "
+         "stand-ins excluded, IOHIDDevice/usage matching, matched() wiring "
          "and argument handling passed");
   }
   return 0;

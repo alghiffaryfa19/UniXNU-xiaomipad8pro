@@ -73,6 +73,7 @@ struct Sample {
   var powerState: String?
   var gpu = GpuState()
   var qual607: Int = -1
+  var keyboardLinkFailed = false
   var battery = BatteryState()
   var policy = ""
 }
@@ -265,6 +266,12 @@ enum MonitorRead {
     if let txt = sysctlString("machdep.piano_gpu_state") { s.gpu = MonitorParse.gpuState(txt) }
     if let txt = sysctlString("machdep.piano_policy") { s.policy = txt }
     s.qual607 = sysctlInt("machdep.piano_gpu_qual607") ?? -1
+    let keyboard = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoKeyboard"))
+    if keyboard != 0 {
+      defer { IOObjectRelease(keyboard) }
+      let link = IORegistryEntryCreateCFProperty(keyboard, "piano-keyboard-link" as CFString, kCFAllocatorDefault, 0)
+      s.keyboardLinkFailed = link?.takeRetainedValue() as? String == "failed"
+    }
     s.battery = battery()
     return s
   }
@@ -284,6 +291,7 @@ enum MenuLabel {
       defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
     }
     var parts: [String] = []
+    if sample.keyboardLinkFailed { parts.append("⌨⚠") }
     if show("showCPU"), let cpuMhz {
       parts.append("CPU \(ghz(cpuMhz))")
     }
@@ -706,6 +714,10 @@ enum MonitorSelfTest {
     expect(reads == 1 && model.labelText == fullLabel, "sampling: app starts with a label before opening any popover")
     expect(model.samplingInterval == 5, "sampling: default closed cadence is 5 s")
 
+    var failedLink = initialSample
+    failedLink.keyboardLinkFailed = true
+    expect(MenuLabel.text(sample: failedLink, cpuMhz: 3100, defaults: defaults) == "⌨⚠ · " + fullLabel,
+           "failed pogo link is visible with the popover closed")
     let labelChanged = OSAllocatedUnfairLock(initialState: false)
     withObservationTracking {
       _ = model.labelText

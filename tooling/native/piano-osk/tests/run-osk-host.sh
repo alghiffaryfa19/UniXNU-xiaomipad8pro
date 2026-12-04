@@ -14,6 +14,22 @@ xcrun clang -std=c11 "${flags[@]}" osk_policy_host.c -o "$out/osk_policy_host"
 xcrun clang "${flags[@]}" -fobjc-arc osk_daemon_host.m -framework Foundation -framework IOKit -framework AppKit -o "$out/osk_daemon_host"
 "$out/osk_daemon_host"
 
+# Feed the real keyboard decoder's published bit into the watcher's read-only CLI.
+kbd=../../../../package/PianoKeyboard
+xcrun clang++ -std=c++20 -I "$kbd" "$kbd/tests/keyboard_host.cpp" -o "$out/keyboard_host"
+"$out/keyboard_host" --osk-trace > "$out/attach-trace"
+observations=0
+while read -r link attached decision; do
+  for session in aqua loginwindow; do
+    "$out/osk_daemon_host" --check "$attached" "$session" > "$out/check"
+    grep -qx "session=$session" "$out/check"
+    grep -qx "physical=$( [ "$attached" = 1 ] && echo yes || echo no )" "$out/check"
+    grep -qx "decision_on_first_edge=$decision" "$out/check"
+    observations=$((observations + 1))
+  done
+done < "$out/attach-trace"
+echo "$observations watcher --check observations passed (Aqua and LoginWindow)"
+
 install -m 0755 ../piano-osk-setup.sh "$out/piano-osk-setup"
 install -m 0755 defaults-shim "$out/defaults"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "$PIANO_OSK_ACTIVATE_LOG"\n' > "$out/activateSettings"
@@ -21,9 +37,11 @@ cat > "$out/piano-osk-watch" <<'SHIM'
 #!/bin/bash
 # a piano-osk-watch stand-in: the subcommand into PIANO_OSK_WATCH_LOG, an overridable verdict
 printf '%s\n' "$*" >> "$PIANO_OSK_WATCH_LOG"
+[ "$1" != --run ] || exit 0
 case "${PIANO_OSK_WATCH_VERDICT:-ok}" in
   ok) [ "$2" = status ] && { echo "uac_dlopen=ok"; echo "loginwindow_features=(virtualKeyboard)"; } || echo "loginwindow_feature=$2 (UANVRAM accepted)"
       exit 0 ;;
+  empty) [ "$2" != status ] || echo "loginwindow_features=()"; exit 0 ;;
   absent) echo "loginwindow_feature=unavailable (UniversalAccessCore or UANVRAM absent on this build)"; exit 69 ;;
 esac
 SHIM
@@ -121,5 +139,33 @@ fi
 rc=0
 "$setup" --bogus >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 64 ]
+
+# First boot must verify the store. A rejected write leaves no success marker.
+export PIANO_OSK_WATCH_BIN="$out/piano-osk-watch"
+export PIANO_OSK_WATCH_VERDICT=absent
+expect_fail "$out/boot1" /bin/sh ../piano-osk-first-boot.sh
+export PIANO_OSK_WATCH_VERDICT=empty
+expect_fail "$out/empty" /bin/sh ../piano-osk-first-boot.sh
+if grep -q oskLoginWindowProvisioned "$PIANO_OSK_SHIM_STATE"; then exit 1; fi
+unset PIANO_OSK_WATCH_VERDICT
+/bin/sh ../piano-osk-first-boot.sh
+calls=$(watchcalls)
+/bin/sh ../piano-osk-first-boot.sh
+[ "$calls" -eq "$(watchcalls)" ]
+grep -q 'oskLoginWindowProvisioned=1' "$PIANO_OSK_SHIM_STATE"
+
+# The first Aqua session enables the user's prefs and Pinyin before --run.
+# A later login respects changes to the prefs and the user's input-source list.
+printf '#!/bin/sh\necho pinyin >> "$PIANO_OSK_ACTIVATE_LOG"\n' > "$out/pinyin"
+chmod +x "$out/pinyin"
+export PIANO_OSK_PINYIN_BIN="$out/pinyin"
+"$setup" --watch-session
+grep -qx -- '--run' "$PIANO_OSK_WATCH_LOG"
+[ "$calls" -eq "$(watchcalls)" ]
+if [ "$EUID" != 0 ]; then [ "$(grep -cx pinyin "$PIANO_OSK_ACTIVATE_LOG")" = 1 ]; fi
+writesBefore=$(writes)
+"$setup" --watch-session
+[ "$(writes)" = "$writesBefore" ]
+if [ "$EUID" != 0 ]; then [ "$(grep -cx pinyin "$PIANO_OSK_ACTIVATE_LOG")" = 1 ]; fi
 
 echo "piano-osk host suite: policy, daemon harness, setup dry-run/enable/idempotence/check/disable with the login-window attempt and its degrades passed (0 real writes)"

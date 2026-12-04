@@ -89,6 +89,9 @@ struct PopoverView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text("PianoMonitor").font(.headline)
+      if model.sample.keyboardLinkFailed {
+        Label("键盘连接失败 / keyboard link failed", systemImage: "exclamationmark.triangle")
+      }
       if model.sample.clusters.isEmpty && !model.sample.gpu.have {
         Text("no piano data on this machine")
           .font(.caption).foregroundStyle(.secondary)
