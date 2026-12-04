@@ -103,23 +103,23 @@ piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1374|cfg\.cleanThreads 
 piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1385|bootArg\("piano-dpu-flip-ring", (1)\)
 piano-dpu-clean-skip|A|1|package/PianoDpu/DpuClean.h:12|bootArg\("piano-dpu-clean-skip", (1)\)
 piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:67|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
-piano-power-hv|A|1|package/PianoPower/PianoPower.cpp:187|gArgs\.hv = bootArg\("piano-power-hv", (1)\)
+piano-power-hv|A|1|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{(1), 1, 0, 0, 1\}; // standard
 piano-power-policy|A|1|package/PianoPower/PianoPower.cpp:190|gArgs\.policy = bootArg\("piano-power-policy", (1)\)
 piano-power-pdo-mca|A|1|package/PianoPower/PianoPower.cpp:201|gArgs\.pdoMca = bootArg\("piano-power-pdo-mca", (1)\)
 piano-power-pdo-canon|A|1|package/PianoPower/PianoPower.cpp:205|gArgs\.pdoCanon = gArgs\.pdoMca && bootArg\("piano-power-pdo-canon", (1)\)
 piano-power-hv-order|A|1|package/PianoPower/PianoPower.cpp:208|gArgs\.hvOrder = bootArg\("piano-power-hv-order", (1)\)
 piano-power-hv-caps|A|1|package/PianoPower/PianoPower.cpp:209|gArgs\.hvCaps = bootArg\("piano-power-hv-caps", (1)\)
-piano-power-qc|A|1|package/PianoPower/PianoPower.cpp:210|gArgs\.qc = bootArg\("piano-power-qc", (1)\)
+piano-power-qc|A|1|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{1, (1), 0, 0, 1\}; // standard
 piano-power-fv-hot|A|1|package/PianoPower/PianoPower.cpp:211|gArgs\.fvHot = bootArg\("piano-power-fv-hot", (1)\)
 piano-power-stock-table|A|1|package/PianoPower/PianoPower.cpp:216|gArgs\.stockTable = bootArg\("piano-power-stock-table", (1)\)
 piano-power-pause|A|1|package/PianoPower/PianoPower.cpp:224|gArgs\.pauseArmed = bootArg\("piano-power-pause", (1)\)
-piano-power-cp|A|0|package/PianoPower/PianoPower.cpp:231|gArgs\.cp = bootArg\("piano-power-cp", (0)\)
+piano-power-cp|A|0|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{1, 1, (0), 0, 1\}; // standard
 piano-power-cp-parity|A|1|package/PianoPower/PianoPower.cpp:227|gArgs\.cpParity = bootArg\("piano-power-cp-parity", (1)\)
 piano-power-cp-mca|A|1|package/PianoPower/PianoPower.cpp:233|gArgs\.cpMca = gArgs\.cp && bootArg\("piano-power-cp-mca", (1)\)
-piano-power-cp-auto|A|0|package/PianoPower/PianoPower.cpp:240|gArgs\.cpAuto = gArgs\.cpMca && bootArg\("piano-power-cp-auto", (0)\)
+piano-power-cp-auto|A|0|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{1, 1, 0, (0), 1\}; // standard
 piano-power-cp-auto|E|0|package/PianoPower/PianoPower.cpp:470|int gCpArm = (0);|Initial value of machdep.piano_power_cp_arm
 piano-power-cp-full|A|1|package/PianoPower/PianoPower.cpp:240|uint32_t cpFullRaw = (1);
-piano-power-mipps|A|1|package/PianoPower/PianoPower.cpp:245|gArgs\.mipps = bootArg\("piano-power-mipps", (1)\)
+piano-power-mipps|A|1|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{1, 1, 0, 0, (1)\}; // standard
 piano-power-ps|A|1|package/PianoPower/PianoPower.cpp:246|gArgs\.ps = bootArg\("piano-power-ps", (1)\)
 piano-power-ps-fields|A|1|package/PianoPower/PianoPower.cpp:247|gArgs\.psFields = gArgs\.ps && bootArg\("piano-power-ps-fields", (1)\)
 piano-power-ps-health|A|1|package/PianoPower/PianoPower.cpp:248|gArgs\.psHealth = gArgs\.psFields && bootArg\("piano-power-ps-health", (1)\)

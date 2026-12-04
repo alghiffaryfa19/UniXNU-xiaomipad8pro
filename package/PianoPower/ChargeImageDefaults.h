@@ -12,6 +12,7 @@ constexpr Defaults defaults = {1, 1, 0, 0, 0};
 #elif defined(PIANO_CHARGE_IMAGE_PUMP)
 constexpr Defaults defaults = {2, 0, 1, 1, 1};
 #else
-constexpr Defaults defaults = {1, 1, 0, 0, 1};
+// Governed defaults: piano-power-hv, piano-power-qc, piano-power-cp, piano-power-cp-auto, piano-power-mipps.
+constexpr Defaults defaults = {1, 1, 0, 0, 1}; // standard
 #endif
 } // namespace chargeimage
