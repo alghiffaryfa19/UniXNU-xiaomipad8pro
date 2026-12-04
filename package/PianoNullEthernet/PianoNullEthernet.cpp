@@ -97,10 +97,10 @@ bool PianoNullEthernet::start(IOService *provider)
     fInterface->setProperty(kIOBuiltin, true);
     fInterface->registerService(kIOServiceSynchronous);
     publishResource("PianoNullEthernet");
-    // The address is never logged whole (a unit's address is private): its first three bytes and where it came from.
+    // The address is never logged whole (a unit's address is private): its last two bytes and where it came from.
     const uint8_t *m = fAddress.bytes;
-    IOLog("PianoNullEthernet: en0 (built-in, no hardware: every packet dropped), MAC %02x:%02x:%02x:..: %s; TimeSync released\n",
-          m[0], m[1], m[2], pianounitmac::sourceName(fAddressSource));
+    IOLog("PianoNullEthernet: en0 (built-in, no hardware: every packet dropped), MAC ..:%02x:%02x: %s; TimeSync released\n",
+          m[4], m[5], pianounitmac::sourceName(fAddressSource));
     return true;
 }
 

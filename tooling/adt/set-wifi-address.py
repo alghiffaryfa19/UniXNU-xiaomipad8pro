@@ -112,7 +112,7 @@ def main():
     data = a.input.read_bytes()
     if a.show:
         mac = bytes(wifi_prop(boot_args.load(data))[2])
-        print(f'{a.input}: /chosen {PROP}: {kind(mac)}, first three bytes {mac[:3].hex(":")}')
+        print(f'{a.input}: /chosen {PROP}: {kind(mac)}, last two bytes {mac[-2:].hex(":")}')
         return 0
     if not a.output or bool(a.address_file) == bool(a.from_wlan_mac):
         p.error('IN OUT with exactly one of --address-file / --from-wlan-mac (or ADT --show)')
@@ -120,7 +120,7 @@ def main():
     out, old = set_address(data, mac)
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_bytes(out)
-    print(f'{a.output}: /chosen {PROP} was {kind(old)}; now {kind(mac)}, first three bytes {mac[:3].hex(":")}; '
+    print(f'{a.output}: /chosen {PROP} was {kind(old)}; now {kind(mac)}, last two bytes {mac[-2:].hex(":")}; '
           f'{len(out)} bytes, {sum(x != y for x, y in zip(data, out))} byte(s) differ from the input, all in that value')
     return 0
 

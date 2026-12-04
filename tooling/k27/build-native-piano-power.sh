@@ -153,11 +153,18 @@ else
   rm -f "$D/out/firmware/PianoPower/mipps-keys.bin"
   echo "PianoPower: no MiPPS key file ($(basename "$MIPPS_KEYS")): built without it (MiPPS off, 5 A pump budget)" >&2
 fi
+image_flags=()
+case ${PIANO_CHARGE_IMAGE:-} in
+  buck) image_flags=(-D PIANO_CHARGE_IMAGE_BUCK) ;;
+  pump) image_flags=(-D PIANO_CHARGE_IMAGE_PUMP) ;;
+  '') ;;
+  *) echo 'Expected PIANO_CHARGE_IMAGE=buck or pump' >&2; exit 2 ;;
+esac
 python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/PianoMca.c" "$P/ChargePolicy.c" "$P/ChargePumpSession.c" "$P/PianoQrtr.c" "$P/PianoAdspFirmware.c" "$P/QcomSmem.c" "$P/QcomSmp2p.c" "$P/QcomGlink.c" "$P/QcomQmp.c" \
   "$P/QcomRpmh.c" "$P/QcomMdt.c" "$P/QcomQrtr.c" "$P/QrtrPorts.c" "$P/PortEvents.c" "$P/FatVolume.c" "$P/Sm8750Scm.c" "$P/UsbcRelay.c" \
   "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
-  -I "$P" -I "$D/package/common" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
+  ${image_flags[@]+"${image_flags[@]}"} -I "$P" -I "$D/package/common" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
 # The imports the KC resolves from the libraries PianoPower.json names: NativeUfs's partition reads, PianoA830's DRV-2 and secure-call
 # lock words (package/include/PianoScmLock.h, docs/scm-lock.md) and its optional LLCC audit gate.
 # The kernel must define the remaining imports.

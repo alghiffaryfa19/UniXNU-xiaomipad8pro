@@ -220,8 +220,7 @@ void PianoWifiEthernet::takeScanList(IOService *wifi)
     OSData *bytes = OSDynamicCast(OSData, mac);
     if (bytes && bytes->getLength() == sizeof fAddress.bytes) {
       memcpy(fAddress.bytes, bytes->getBytesNoCopy(), sizeof fAddress.bytes);
-      note("the interface takes the virtual device's address (its first three bytes %02x:%02x:%02x)", fAddress.bytes[0],
-           fAddress.bytes[1], fAddress.bytes[2]);
+      note("the interface takes the virtual device's address (last two bytes %02x:%02x)", fAddress.bytes[4], fAddress.bytes[5]);
     }
     mac->release();
   }
@@ -661,10 +660,10 @@ bool PianoWifiEthernet::start(IOService *provider)
   fAttached = rc == 0;
   // Without the preassignment bit the BSD name comes later, from configd (the counters' lines carry it): getUnitNumber() is 0
   // until then, which is why boot 10a's "en0 published" was taken for the BSD name it never had.
-  note("the interface is published (MAC %02x:%02x:%02x:..:%02x, built in, %s, link down until the station's port is "
+  note("the interface is published (MAC ..:%02x:%02x, built in, %s, link down until the station's port is "
        "authorized, its own work loop %s; macOS names it); PianoWifi's data path %s; the scan list is the property "
        "piano-wifi-scan",
-       fAddress.bytes[0], fAddress.bytes[1], fAddress.bytes[2], fAddress.bytes[5], en0Free ? "primary (en0 was freed)" : "not primary",
+       fAddress.bytes[4], fAddress.bytes[5], en0Free ? "primary (en0 was freed)" : "not primary",
        fWorkLoop ? "running" : "MISSING",
        fAttached ? "attached" : rc == ENODEV ? "not there (below level 6)" : "refused the attach");
   return true;

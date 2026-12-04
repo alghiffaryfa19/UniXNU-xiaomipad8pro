@@ -120,8 +120,8 @@ def main():
             check(b[at:at + 6] == factory and all(at <= i < at + 6 for i in diff), f'{flag}: the six bytes are the property value')
             check(boot_args.serialize(boot_args.load(b)) == b, f'{flag}: the output parses and writes back byte for byte')
             said = (r.stdout + r.stderr).lower().replace(':', '')
-            check('00a1b2c3d4e5' not in said and 'c3d4e5' not in said, f'{flag}: the address is not in the tool\'s output')
-            check('globally administered' in r.stdout and colons(factory[:3]) in r.stdout, f'{flag}: the kind and the first three bytes are')
+            check('00a1b2c3d4e5' not in said and 'c3d4e5' not in said and '00a1b2' not in said, f'{flag}: the address is not in the tool\'s output')
+            check('globally administered' in r.stdout and colons(factory[-2:]) in r.stdout, f'{flag}: the kind and the last two bytes are')
             r2 = run(out, '--show')
             check(r2.returncode == 0 and "a unit's address" in r2.stdout, f'{flag}: --show on the output says a unit\'s address')
 
