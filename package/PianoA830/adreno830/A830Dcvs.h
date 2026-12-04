@@ -82,7 +82,7 @@ struct A830DcvsTable {
 struct A830DcvsConfig {
     bool qualificationR3b=false;
     bool qualification607=false;
-    /* gpu/fullopp1 (private/host-checks/20261122-gpu-fullopp/ANALYSIS.md 3.2): KGSL's open constants (pagani-gpu-governor=2): the window
+    /* gpu/fullopp1 (private evidence notes 3.2): KGSL's open constants (pagani-gpu-governor=2): the window
      * on the timer only (no TE windows), the race to the top without needing the input floor. Adreno830Start sets windowMs 10, idleMs
      * 80 and sustainKhz 0 with it. */
     bool kgsl=false;
@@ -106,12 +106,9 @@ struct A830DcvsConfig {
     uint16_t upBusyPermille=900,upJump=2,upBoostPermille=1250,upMarginPermille=1100;
     uint16_t downMarginPermille=850,downWindows=4,downWindowsAfterUp=6;
     uint32_t idleMs=64;
-    /* input floor (gpu-daily2, GPU-ANDROID.md 5): every submission holds >= inputFloorKhz until inputHoldMs after it (0 = off):
-     * a stream of composed frames (a gesture, a scroll, an animation) never starts at the floor; an idle desktop still falls to
-     * it once the idle rule (idleMs) fires. Ceilings (knob, guard, external slots such as Low Power Mode) win over it.
-     * gpu-boost342c (BOOST342.md): the hold is Android's 80 ms idle timer (KGSL), and the first submission after a hold ran out wakes
-     * the thread, so a burst's first frame gets the floor at once. */
-    uint32_t inputFloorKhz=0,inputHoldMs=80;
+    /* Input floor during a submission stream (0 = off), subject to idle and all ceilings.
+     * The independent burst gap defines the counters in machdep.piano_gpu_busy. */
+    uint32_t inputFloorKhz=0,burstGapMs=80;
     /* Android's race to the top (msm-adreno-tz CEILING, GPU-ANDROID.md): while the input floor is set, sustained work whose GPU busy
      * time adds up to burstTopMs goes to the top level at once; the sustain limit and every ceiling still win. 0 = off. Our 16 ms
      * windows never hold 50 ms alone, so the busy time adds up over windows in a row at or above the target busy (75 %); a lighter
@@ -220,7 +217,7 @@ public:
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
     void setInputFloor(uint32_t khz) {__atomic_store_n(&inputFloorKhz_,khz,__ATOMIC_RELEASE);env_.wake(env_.context);}
     /* The external power + High Power floor (machdep.piano_gpu_ac_floor; PianoA830 decides when it is in force): a level floor
-     * held inputHoldMs (80 ms) after each submission, never at idle, under every ceiling (thermal, skin, knob, slots). 0: off. */
+     * held during a submission stream until idle, under every ceiling (thermal, skin, knob, slots). 0: off. */
     void setAcFloor(uint32_t khz) {__atomic_store_n(&acFloorKhz_,khz,__ATOMIC_RELEASE);env_.wake(env_.context);}
     uint32_t acFloor() const {return __atomic_load_n(&acFloorKhz_,__ATOMIC_ACQUIRE);}
     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (piano-gpu-boost). Requests

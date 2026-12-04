@@ -8,6 +8,7 @@
 // Portable (no IOKit): tests/test_gpu_ceiling.cpp. The kext serialises set() with a lock (any caller thread).
 #pragma once
 #include <stdint.h>
+#include "../../include/PianoGpuBattery.h"
 
 namespace pianogpu {
 
@@ -20,12 +21,14 @@ inline const char *ceilingClientName(unsigned client)
   case kCeilingThermal: return "thermal";
   case kCeilingPolicy: return "power profile";
   case kCeilingLowPower: return "low power 60 Hz";
+  case kCeilingPack: return "battery temperature";
   default: return "client";
   }
 }
 
 struct CeilingSlots {
   uint32_t khz[kCeilingClients] = {};
+  uint32_t packKhz = 0;   // private pack guard, outside the four public client slots
   uint32_t effective = 0;   // the lowest non-zero slot, 0 for none (what the DCVS has)
 
   // Reject platform arguments that cannot name a slot or fit in a kHz field.
@@ -34,25 +37,36 @@ struct CeilingSlots {
     if (changed) *changed = false;
     if (client >= kCeilingClients || value > UINT32_MAX) return false;
     khz[client] = uint32_t(value);
-    uint32_t lowest = 0;
+    updateEffective(changed);
+    return true;
+  }
+  void setPack(uint32_t value, bool *changed)
+  {
+    packKhz = value;
+    updateEffective(changed);
+  }
+  void updateEffective(bool *changed)
+  {
+    uint32_t lowest = packKhz;
     for (uint32_t k : khz)
       if (k && (!lowest || k < lowest)) lowest = k;
     if (changed) *changed = lowest != effective;
     effective = lowest;
-    return true;
   }
   // The client whose slot holds the effective ceiling (the lowest id on a tie), kCeilingClients for none.
   unsigned holder() const
   {
     for (unsigned c = 0; c < kCeilingClients; ++c)
       if (effective && khz[c] == effective) return c;
-    return kCeilingClients;
+    return packKhz ? kCeilingPack : kCeilingClients;
   }
 };
 
 // The GPU's power policy (owner 2026-11-29 12:00; PianoThermal reports the state through "piano-gpu-power-state"):
-//   kPowerFloor     external power delivering 10 W or more, or Energy Mode High Power on any source: a floor
-//                   (piano-gpu-ac-floor, machdep.piano_gpu_ac_floor, default 607 MHz) held 80 ms after each submission;
+//   kPowerFloor     external power with performance released (PianoThermal's battery-balance verdict, Perf.h acReleased: the
+//                   battery not draining, a source of 5 W or more; the CPU floor's own ac-strong) in any Energy Mode but Low
+//                   Power, or battery with High Power: a floor
+//                   (piano-gpu-ac-floor, machdep.piano_gpu_ac_floor, default 607 MHz) during a submission stream until idle;
 //   kPowerLowCap    Energy Mode Low Power on any source: a ceiling (piano-gpu-lpm-cap, machdep.piano_gpu_lpm_cap, default 342 MHz)
 //                   in ceiling slot kCeilingLowPower;
 //   kPowerGovernor  everything else (Automatic on battery, or on a weak source): the governor alone, as before.
@@ -94,22 +108,12 @@ struct BatteryStrict {
     return on;
   }
 };
-// The battery guard (combined8; PianoThermal's machdep.piano_cpufreq_battery_guard, Envelope.h BatteryHeat, param4 of
-// "piano-gpu-power-state"): PianoThermal already reports no floor from warm (45 C) and kPowerLowCap from hot (48 C, left under 45 C)
-// and critical (55 C, left under 50 C) in every Energy Mode; here the hot levels also force kPowerLowCap and hold its ceiling at
-// kLowCapDefaultMhz (342 MHz) or lower, also with machdep.piano_gpu_lpm_cap 0 (off) or above 342. Normal and warm change nothing.
+// Temperature removes the floor. Only the actual Low Power state or low SOC selects the Low Power cap.
 enum : uint32_t { kBatteryNormal = 0, kBatteryWarm = 1, kBatteryHot = 2, kBatteryCritical = 3 };
-constexpr bool batteryHeatValid(uintptr_t heat) { return heat <= kBatteryCritical; }
 constexpr uint32_t powerStateEffective(uint32_t reported, bool batteryStrict, uint32_t batteryHeat = kBatteryNormal)
 {
-  return batteryStrict || batteryHeat >= kBatteryHot ? uint32_t(kPowerLowCap) : reported;
-}
-// The ceiling of the state in force (powerCapMhz) under the battery guard.
-constexpr uint32_t batteryGuardCapMhz(uint32_t state, uint32_t capMhz, uint32_t batteryHeat)
-{
-  return state != kPowerLowCap || batteryHeat < kBatteryHot ? capMhz
-         : capMhz && capMhz < kLowCapDefaultMhz          ? capMhz
-                                                          : kLowCapDefaultMhz;
+  if (batteryStrict) return kPowerLowCap;
+  return reported == kPowerFloor && batteryHeat >= kBatteryWarm ? uint32_t(kPowerGovernor) : reported;
 }
 constexpr uint32_t powerFenceUs(uint32_t mhz) { return mhz ? 1500 + 6400u * 222u / mhz : 0; }
 constexpr uint32_t kFence120Us = 4000, kFence60Us = 8333, kFence60MarginUs = 1000;
