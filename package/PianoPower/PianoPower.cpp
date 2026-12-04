@@ -4064,7 +4064,7 @@ void PianoPower::logPolicy(const LinkOutcome &o, uint64_t now)
   if (e & PIANO_CHG_EV_READBACK) note("policy: a value the firmware took 3 times reads back otherwise: left alone");
   if (e & PIANO_CHG_EV_REFUSED) note("policy: a computed write outside the policy's allowlist (a bug): not planned");
   if (e & PIANO_CHG_EV_WEDGE_RESYNC)
-    note("policy: the firmware sees no source while the Type-C block sees one (30 s, Ubuntu #18): the codec is relinked");
+    note("policy: the firmware sees no source while the Type-C block sees one (Ubuntu #18): the codec is relinked");
   if (e & PIANO_CHG_EV_WEDGED) note("policy: WARNING: still no firmware source after two relinks; retrying with backoff");
   if (e & PIANO_CHG_EV_SLEEP) note("policy: the sleep handover began");
   if (e & PIANO_CHG_EV_RP_DISTRUST)
