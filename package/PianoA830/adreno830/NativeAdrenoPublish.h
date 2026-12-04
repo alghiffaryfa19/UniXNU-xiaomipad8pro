@@ -117,17 +117,15 @@ constexpr unsigned NativeAdrenoClientWindowCount64G()
 /* UniXNU-piano (2026-11-25, gpu/slots2, private 20261125-metal4032/ANALYSIS.md): the 256 GiB aperture's table (pagani-gpu-va=256, the macOS
  * default, paged mode only: a 38-bit input, tables on demand; the context falls back to the 64 GiB table above). The installed y12i/y12j
  * Metal image check refused Core Image's 4032 px renders in Turnip (no GPU address range of 100007936 bytes: 1026613248 of 1073741824 in
- * use) with the kernel far below its caps: a process's GPU VA was its 1 GiB window. Slots 0-3 as in the 64 GiB table (WindowServer 3.5
- * GiB, large 2/1/1 GiB); slots 4-62 ordinary at 4 GiB each on 4 GiB lines from 8 GiB (slot 62 ends at 244 GiB); slot 63 the decoder's
- * 1536 MiB minus the 8 KiB aperture guard at the top (from 0x3FA0000000 to 0x3FFFFFE000); 244-254.5 GiB is nobody's. The per-object
- * limit stays 1 GiB in every slot but 0 (NativeAdrenoClientObjectLimit: Metal's maxBufferLength as before), so only the room for
- * live objects grows. No window crosses a multiple of 4 GiB. */
+ * use) with the kernel far below its caps. Slots 1-3 keep their 2/1/1 GiB windows, and slots 4-62 have 4 GiB each from 8 to 244 GiB.
+ * Slot 0 (WindowServer) uses 244-254.5 GiB, and slot 63 keeps the decoder's 1536 MiB minus the 8 KiB aperture guard. WindowServer's
+ * window spans two 4 GiB boundaries. The per-object limits remain 3.5 GiB in slot 0 and 1 GiB in slots 1-63. */
 inline constexpr unsigned NativeAdrenoDecoderSlot256G=63;
 inline constexpr uint64_t NativeAdrenoOrdinaryWindow256G=UINT64_C(4)<<30,NativeAdrenoClientObjectLimit256G=UINT64_C(1)<<30;
 constexpr NativeAdrenoClientTable64G NativeAdrenoMakeClientWindows256G()
 {
     NativeAdrenoClientTable64G t{};
-    t.w[0]={0x20000000ull,0xE0000000ull};
+    t.w[0]={0x3D00000000ull,0x2A0000000ull};
     t.w[1]={0x100000000ull,0x80000000ull};
     t.w[2]={0x180000000ull,0x40000000ull};
     t.w[3]={0x1C0000000ull,0x40000000ull};
@@ -159,17 +157,20 @@ inline constexpr NativeAdrenoClientWindow NativeAdrenoClientWindows16G[NativeAdr
     {0x370000000ull,0x1C000000ull},{0x38C000000ull,0x1C000000ull},{0x3A8000000ull,0x1C000000ull},{0x3C4000000ull,0x1C000000ull},
     {0x3E0000000ull,0x1FFFE000ull}};
 #endif
-/* Whether a table is page aligned, ordered and without overlap inside [base, end), and its slots without a window come after the
+/* Whether windows are page aligned and disjoint inside [base, end), and the slots without a window come after the
  * last one with a window. */
 constexpr bool NativeAdrenoClientWindowsValid(const NativeAdrenoClientWindow *windows,uint64_t base,uint64_t end)
 {
-    uint64_t at=base;
     bool closed=false;
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s) {
-        if(!windows[s].bytes) {closed=true;continue;}
-        if(closed || windows[s].start<at || ((windows[s].start|windows[s].bytes)&0xFFFull) || windows[s].start+windows[s].bytes>end)
+        const auto &window=windows[s];
+        if(!window.bytes) {closed=true;continue;}
+        if(closed || window.start<base || window.start>=end || window.bytes>end-window.start || ((window.start|window.bytes)&0xFFFull))
             return false;
-        at=windows[s].start+windows[s].bytes;
+        for(unsigned previous=0;previous<s;++previous) {
+            const auto &other=windows[previous];
+            if(window.start<other.start+other.bytes && other.start<window.start+window.bytes)return false;
+        }
     }
     return true;
 }
@@ -199,6 +200,9 @@ static_assert(NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows4G,0x20000
               NativeAdrenoClientWindows256G[NativeAdrenoLargeSlots+1].start==0x200000000ull &&
               NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G-1].start==0x3C00000000ull &&
               NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G-1].bytes==NativeAdrenoOrdinaryWindow256G &&
+              NativeAdrenoClientWindows256G[0].start==0x3D00000000ull && NativeAdrenoClientWindows256G[0].bytes==0x2A0000000ull &&
+              NativeAdrenoClientWindows256G[0].start+NativeAdrenoClientWindows256G[0].bytes==
+              NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].start &&
               NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].bytes==(1536ull<<20)-8192 &&
               NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].start+NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].bytes==
               0x3FFFFFE000ull && NativeAdrenoDecoderSlot256G==NativeAdrenoMaxClients-1 &&
@@ -209,23 +213,23 @@ static_assert(NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows4G,0x20000
 #endif
               NativeAdrenoLargeSlots<NativeAdrenoMaxClients && NativeAdrenoMaxClients<=sizeof(NativeAdrenoRangeMask)*8,"client windows");
 #ifdef ADRENO830_MACOS
-/* UniXNU-piano: no window of a table crosses a multiple of 4 GiB (a BO across the line nobody could show running). */
-constexpr bool NativeAdrenoClientWindowsStayBelowLines(const NativeAdrenoClientWindow *windows)
+/* Only the 256 GiB WindowServer window may cross a 4 GiB boundary. */
+constexpr bool NativeAdrenoClientWindowsStayBelowLines(const NativeAdrenoClientWindow *windows,
+                                                       unsigned exempt=NativeAdrenoMaxClients)
 {
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s)
-        if(windows[s].bytes && windows[s].start>>32!=(windows[s].start+windows[s].bytes-1)>>32)return false;
+        if(s!=exempt && windows[s].bytes && windows[s].start>>32!=(windows[s].start+windows[s].bytes-1)>>32)return false;
     return true;
 }
 static_assert(NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows16G) &&
               NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows4G) &&
               NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows64G) &&
-              NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows256G),"client windows across 4 GiB");
-/* UniXNU-piano (gpu/slots2): the per-object limit of a slot (NativeAdrenoUserClient::setObjectLimit; 0: the window's, as before): 1 GiB in
- * every slot of the 256 GiB table but slot 0's, so a 4 GiB window does not raise Query's max_bo_bytes (Metal's maxBufferLength) past
- * the 1024 MiB of the 64 GiB table's ordinary windows. */
+              NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows256G,0),"client windows across 4 GiB");
+/* Retain Query's max_bo_bytes (Metal's maxBufferLength) as the 256 GiB windows grow. The other tables derive the limit from the window. */
 static inline uint64_t NativeAdrenoClientObjectLimit(const NativeAdrenoClientWindow *windows,unsigned slot)
 {
-    return windows==NativeAdrenoClientWindows256G && slot && slot<NativeAdrenoMaxClients?NativeAdrenoClientObjectLimit256G:0;
+    if(windows!=NativeAdrenoClientWindows256G || slot>=NativeAdrenoMaxClients)return 0;
+    return slot?NativeAdrenoClientObjectLimit256G:NativeAdrenoClientWindows64G[0].bytes;
 }
 #endif
 /* The table for the aperture the published DeviceInfo describes (va_start + va_size; 0 = none: the 4 GiB one): above 4 GiB the 16 GiB
