@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.unixnu.piano-first-login</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/piano-first-login</string>
+	</array>
+	<key>QueueDirectories</key>
+	<array>
+		<string>/private/var/db/piano-userland/login-items/pending</string>
+	</array>
+	<key>ThrottleInterval</key>
+	<integer>15</integer>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.unixnu.piano-monitor</string>
+	</array>
+</dict>
+</plist>

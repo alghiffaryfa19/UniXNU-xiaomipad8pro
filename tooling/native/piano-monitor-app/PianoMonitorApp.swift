@@ -21,6 +21,11 @@ struct PianoMonitorMain {
       let fail = MonitorSelfTest.run(fixtures: fixtures)
       exit(fail == 0 ? 0 : 1)
     }
+    if let command = args.first, LoginItems.commands.contains(command) {
+      do { try LoginItems.run(command, arguments: Array(args.dropFirst())) }
+      catch { fputs("Piano Monitor: \(error)\n", stderr); exit(1) }
+      return
+    }
     PianoMonitorApp.main()
   }
 }

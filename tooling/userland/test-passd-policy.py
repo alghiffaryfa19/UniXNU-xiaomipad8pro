@@ -65,8 +65,8 @@ class PolicyTests(unittest.TestCase):
     def units(self, on=True):
         return [('piano-passd-policy', on, [
             ('/usr/local/libexec/piano-passd-policy', '0755', (HERE / 'piano-passd-policy.sh').read_bytes()),
-            ('/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist', '0644',
-             (HERE / 'com.unixnu.piano-passd-policy.plist').read_bytes())])]
+            ('/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist', '0644',
+             (HERE.parent / 'native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist').read_bytes())])]
 
     def model(self, rig, **changes):
         p = rig.tmp / 'launchd/model.json'
@@ -146,7 +146,7 @@ class PolicyTests(unittest.TestCase):
                 rc, out = rig.run('--live')
                 self.assertEqual(rc, 1, out)
                 self.assertTrue(rig.root('/usr/local/libexec/piano-passd-policy').is_file())
-                self.assertTrue(rig.root('/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist').is_file())
+                self.assertTrue(rig.root('/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist').is_file())
                 self.assertEqual(len(rig.root('/private/var/db/piano-userland/receipt.tsv').read_text().splitlines()), 2)
                 self.assertEqual(self.state(rig, 'original').read_text(), 'default\n')
                 self.model(rig, gui=True)

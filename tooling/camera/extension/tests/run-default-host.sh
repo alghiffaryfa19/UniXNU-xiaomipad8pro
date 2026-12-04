@@ -12,4 +12,4 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g \
 # Compile the production entry point too; this never runs its app preference writer.
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
   -fobjc-arc ../camera-default.m -o "$work/piano-camera-default" -framework Foundation -framework AVFoundation
-plutil -lint ../com.unixnu.piano-camera-default.plist
+plutil -lint ../../../native/piano-monitor-app/LaunchAgents/com.unixnu.piano-camera-default.plist

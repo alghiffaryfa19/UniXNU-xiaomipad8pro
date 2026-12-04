@@ -6,6 +6,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${OUT:-../../../out/piano-monitor-app}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
 fixtures=../piano-top/tests/fixtures
 
 bash build-app.sh "$out"
@@ -19,3 +21,7 @@ plutil -lint "$out/PianoMonitor.app/Contents/Info.plist" > /dev/null && echo "In
   && echo "LSUIElement: true (menu bar only, no Dock icon)"
 codesign --verify --strict "$out/PianoMonitor.app" && echo "codesign: verifies"
 codesign -dvvv "$out/PianoMonitor.app" 2>&1 | grep -E '^(Identifier|CDHash)=' | sed 's/^/  /'
+
+# ServiceManagement itself is never invoked by this host harness.
+xcrun swiftc LoginItems.swift tests/LoginItemsTests.swift -o "$out/login-items-test"
+"$out/login-items-test"

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.unixnu.piano-slim-session</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>PianoMonitor</string>
+		<string>--run-agent</string>
+		<string>/usr/bin/notifyutil</string>
+		<string>-p</string>
+		<string>com.unixnu.piano.slim.session</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/PianoMonitor</string>
+</dict>
+</plist>

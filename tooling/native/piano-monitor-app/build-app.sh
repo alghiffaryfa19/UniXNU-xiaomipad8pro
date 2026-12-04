@@ -17,10 +17,13 @@ cd "$ROOT" || exit 1
 out=${1:?usage: build-app.sh DIR}
 app=$out/PianoMonitor.app
 bin=$app/Contents/MacOS
-mkdir -p "$bin"
+jobs=$app/Contents/Library/LaunchAgents
+mkdir -p "$bin" "$jobs"
+rm -f "$jobs"/com.unixnu.piano-*.plist
+cp tooling/native/piano-monitor-app/LaunchAgents/*.plist "$jobs/"
 xcrun swiftc -O -target arm64-apple-macos14.0 \
   tooling/native/piano-monitor-app/PianoMonitorApp.swift tooling/native/piano-monitor-app/MonitorCore.swift \
-  -o "$bin/PianoMonitor"
+  tooling/native/piano-monitor-app/LoginItems.swift -o "$bin/PianoMonitor"
 cp tooling/native/piano-monitor-app/Info-app.plist "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 codesign --force --sign - "$app" 2> /dev/null

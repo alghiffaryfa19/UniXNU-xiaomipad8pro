@@ -6,11 +6,15 @@
 	<string>com.unixnu.piano-login-front</string>
 	<key>ProgramArguments</key>
 	<array>
+		<string>PianoMonitor</string>
+		<string>--run-agent</string>
 		<string>/usr/local/libexec/piano-login-front</string>
 	</array>
 	<key>LimitLoadToSessionType</key>
 	<string>Aqua</string>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/PianoMonitor</string>
 </dict>
 </plist>
