@@ -136,6 +136,7 @@ typedef struct {
     uint8_t initialized, timeout_layer; /* 1 transport, 2 command, 3 notification, 4 reset */
     uint8_t connector_event, stage_connected, stage_sink, stage_pd, stage_pdos;
     uint16_t stage_change, features;
+    uint8_t stage_connect_event; /* CONNECT_CHANGE from the status read for a live CCI connector indication */
     uint32_t stage_flags, stage_rdo, stage_pdo[7];
     uint32_t notifies, failures, timeouts, reads, writes, read_replies, write_replies, resets;
     uint64_t command, sent_ms, command_ms, poll_ms, notify_ms, reset_ms, enabled;
@@ -644,6 +645,7 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
             if (c->status_valid && (c->connected != ((flags >> 19) & 1u) ||
                 c->sink != !(flags & (1u << 20)) || c->pd != (((flags >> 16) & 7u) == 3u) || c->rdo != rdo))
                 piano_contract_invalidate(c, PIANO_CONTRACT_CHANGED, 1);
+            c->stage_connect_event = c->connector_event && (flags & (1u << 14));
             c->stage_flags = flags; c->stage_change = (uint16_t)flags; c->stage_rdo = rdo;
             c->stage_status_bytes = (uint8_t)(payload < 16 ? payload : 16);
             for (i = 0; i != 16; ++i) c->stage_status_raw[i] = i < payload ? message[i] : 0;
