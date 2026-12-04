@@ -7,6 +7,7 @@ ordinary user the fixture exports the mutated SC session and records notificatio
 The staged daemon contains neither the fixture path nor the test adapters.
 """
 import copy
+import hashlib
 import os
 import plistlib
 import shutil
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -43,7 +45,7 @@ def fixture(correct=False):
     if correct:
         services[SID]['Interface'].update(Hardware='AirPort', UserDefinedName='Wi-Fi')
         services[SID]['UserDefinedName'] = 'Wi-Fi'
-        tree['Sets'][SET]['Interface'] = {'en0': {'AirPort': {'JoinMode': 'Automatic'}}}
+        network['Interface']['en0'] = {'AirPort': {'JoinMode': 'Automatic'}}
     return tree
 
 
@@ -168,23 +170,77 @@ class Retype(unittest.TestCase):
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
 
     def test_hand_repaired_is_noop(self):
+        self.assertNotIn('Interface', self.expected['Sets'][SET])
         self.no_write(self.expected, 'already correct', ok=True)
         self.assertEqual(self.invoke()[0], 'none')
         self.assertIn('no live change', self.invoke('none')[1])
 
-    def test_device_two_native_entity_is_noop(self):
-        location = self.expected['Sets'][SET]
-        location['Network']['Interface'].update(location.pop('Interface'))
-        self.no_write(self.expected, 'already correct', ok=True)
+    def legacy_transaction(self, original, state):
+        # Release 9a407993 saved this receipt and the exact original plist.
+        backup = self.backups / str(uuid.uuid4())
+        backup.mkdir(parents=True, mode=0o700)
+        data = plistlib.dumps(original, fmt=plistlib.FMT_BINARY)
+        (backup / 'preferences.plist').write_bytes(data)
+        receipt = self.backups / 'transaction.plist'
+        write_plist(receipt, {'id': backup.name, 'sha256': hashlib.sha256(data).hexdigest(), 'state': state})
+        receipt.chmod(0o600)
+        return str(backup)
 
-    def test_native_join_policy_is_read_only(self):
-        native = self.fresh['Sets'][SET]['Network']['Interface']
-        native['en0'] = {'AirPort': {'JoinMode': 'Recent'}}
-        self.no_write(self.fresh, 'existing en0 join policy')
-        native['en0']['AirPort']['JoinMode'] = 'Automatic'
-        write_plist(self.prefs, self.fresh)
-        self.invoke()
-        self.assertEqual(read_plist(self.prefs)['Sets'][SET]['Network'], self.fresh['Sets'][SET]['Network'])
+    def test_migrate_legacy_receipt(self):
+        for state, native, fail in [('applied', None, False), ('applying', {'AirPort': {}}, True),
+                                    ('applied', {'AirPort': {'JoinMode': 'Automatic'}}, True)]:
+            with self.subTest(state=state, native=native, fail=fail):
+                original = fixture()
+                original['Sets'][SET]['Interface'] = {'en1': {'Owner': 'keep'}}
+                original['Sets']['location-b']['Interface'] = {'en0': {'AirPort': {'JoinMode': 'Automatic'}}}
+                backup = self.legacy_transaction(original, state)
+                old = copy.deepcopy(original)
+                old['NetworkServices'] = fixture(True)['NetworkServices']
+                old['Sets'][SET]['Interface']['en0'] = {'AirPort': {'JoinMode': 'Automatic'}}
+                if native is not None:  # Owner-created native keys after the first run.
+                    old['Sets'][SET]['Network']['Interface']['en0'] = native
+                if not fail:
+                    drift = copy.deepcopy(old)
+                    drift['Sets'][SET]['Interface']['en0']['AirPort']['JoinMode'] = 'Recent'
+                    write_plist(self.prefs, drift)
+                    before = identity(self.prefs)
+                    self.assertIn('refused', self.invoke(ok=False)[1])
+                    self.assertEqual(identity(self.prefs), before)
+                write_plist(self.prefs, old)
+                if fail:
+                    self.assertIn('apply failed', self.invoke(ok=False, TEST_APPLY_FAILURE='1')[1])
+                    after_commit = identity(self.prefs)
+                self.assertEqual(self.invoke()[0], backup)
+                if fail:
+                    self.assertEqual(identity(self.prefs), after_commit)
+                expected = fixture(True)
+                expected['Sets'][SET]['Interface'] = original['Sets'][SET]['Interface']
+                expected['Sets']['location-b'] = original['Sets']['location-b']
+                self.assertEqual(read_plist(self.prefs), expected)
+                after = identity(self.prefs)
+                self.assertEqual(self.invoke()[0], backup)
+                self.assertEqual(identity(self.prefs), after)
+                self.invoke(backup)
+                if native is not None:
+                    original['Sets'][SET]['Network'] = old['Sets'][SET]['Network']
+                self.assertEqual(read_plist(self.prefs), original)
+
+    def test_revert_legacy_receipt(self):
+        for prior in (None, {}, {'AirPort': {'JoinMode': 'Automatic'}}):
+            with self.subTest(prior=prior):
+                original = fixture()
+                old = fixture(True)
+                entity = old['Sets'][SET]['Network']['Interface'].pop('en0')
+                if prior is not None:
+                    original['Sets'][SET]['Interface'] = {'en0': prior}
+                backup = self.legacy_transaction(original, 'applied')
+                old['Sets'][SET]['Interface'] = {'en0': entity}
+                if prior == {}:  # A sibling added since the first repair.
+                    entity['AirPort']['Other'] = b'keep'
+                    original['Sets'][SET]['Interface']['en0'] = {'AirPort': {'Other': b'keep'}}
+                write_plist(self.prefs, old)
+                self.invoke(backup)
+                self.assertEqual(read_plist(self.prefs), original)
 
     def test_foreign_or_missing_service(self):
         self.fresh['NetworkServices'][SID]['Interface']['DeviceName'] = 'en9'
@@ -227,11 +283,13 @@ class Retype(unittest.TestCase):
         for en0 in ('invalid', {'AirPort': []}, {'AirPort': {'__LINK__': '/elsewhere'}},
                     {'AirPort': {'JoinMode': 'Recent'}}):
             with self.subTest(en0=en0):
-                self.fresh['Sets'][SET]['Interface'] = {'en0': en0}
+                self.fresh['Sets'][SET]['Network']['Interface']['en0'] = en0
                 self.no_write(self.fresh, 'refused')
 
     def test_partial_repair(self):
-        del self.expected['Sets'][SET]['Interface']['en0']['AirPort']['JoinMode']
+        del self.expected['Sets'][SET]['Network']['Interface']['en0']['AirPort']['JoinMode']
+        self.no_write(self.expected, 'refused')
+        self.expected['Sets'][SET]['Interface'] = {'en0': {'AirPort': {'JoinMode': 'Automatic'}}}
         self.no_write(self.expected, 'refused')
 
     def test_boot_selectors(self):
@@ -251,7 +309,8 @@ class Retype(unittest.TestCase):
 
     def test_preserve_existing_automatic(self):
         entity = {'JoinMode': 'Automatic', 'Extra': b'keep'}
-        self.fresh['Sets'][SET]['Interface'] = {'en0': {'AirPort': entity}}
+        self.fresh['Sets'][SET]['Network']['Interface']['en0'] = {'AirPort': entity}
+        self.fresh['Sets'][SET]['Interface'] = {'en0': {'AirPort': {'JoinMode': 'Automatic'}}}
         write_plist(self.prefs, self.fresh)
         backup, _ = self.invoke()
         self.assertEqual(read_plist(self.prefs)['Sets'], self.fresh['Sets'])
@@ -259,22 +318,22 @@ class Retype(unittest.TestCase):
         self.assertEqual(read_plist(self.prefs), self.fresh)
 
     def test_revert_respects_intervening_edits(self):
-        self.assertNotIn('Interface', self.fresh['Sets'][SET])
+        self.assertNotIn('en0', self.fresh['Sets'][SET]['Network']['Interface'])
         write_plist(self.prefs, self.fresh)
         backup, _ = self.invoke()
         tree = read_plist(self.prefs)
         tree['NetworkServices'][SID]['DNS']['SearchDomains'] = ['new.example.invalid']
-        tree['Sets'][SET]['Interface']['en0']['AirPort']['Other'] = 'later'
+        tree['Sets'][SET]['Network']['Interface']['en0']['AirPort']['Other'] = 'later'
         tree['System']['New'] = [1, 2, 3]
         write_plist(self.prefs, tree)
         self.invoke(backup)
         self.fresh['NetworkServices'][SID]['DNS'] = tree['NetworkServices'][SID]['DNS']
-        self.fresh['Sets'][SET]['Interface'] = {'en0': {'AirPort': {'Other': 'later'}}}
+        self.fresh['Sets'][SET]['Network']['Interface']['en0'] = {'AirPort': {'Other': 'later'}}
         self.fresh['System']['New'] = [1, 2, 3]
         self.assertEqual(read_plist(self.prefs), self.fresh)
 
     def test_revert_prunes_only_created_parents(self):
-        self.assertNotIn('Interface', self.fresh['Sets'][SET])
+        del self.fresh['Sets'][SET]['Network']['Interface']
         write_plist(self.prefs, self.fresh)
         backup, _ = self.invoke()
         self.invoke(backup)
@@ -327,7 +386,7 @@ class Retype(unittest.TestCase):
         self.assertEqual(self.trace.read_text().splitlines(), ['commit', 'apply'])
 
     def test_existing_empty_containers_survive_revert(self):
-        self.fresh['Sets'][SET]['Interface'] = {'en0': {'AirPort': {}}}
+        self.fresh['Sets'][SET]['Network']['Interface']['en0'] = {'AirPort': {}}
         write_plist(self.prefs, self.fresh)
         backup, _ = self.invoke()
         self.invoke(backup)

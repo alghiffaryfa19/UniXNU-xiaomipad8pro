@@ -81,7 +81,7 @@ static NSString *serviceID(NSDictionary *tree, NSString *setID) {
 }
 
 static NSArray *joinPath(NSString *setID) {
-    return @[@"Sets", setID, @"Interface", @"en0", @"AirPort", @"JoinMode"];
+    return @[@"Sets", setID, @"Network", @"Interface", @"en0", @"AirPort", @"JoinMode"];
 }
 
 static id leaf(NSDictionary *tree, NSArray *path) {
@@ -89,50 +89,60 @@ static id leaf(NSDictionary *tree, NSArray *path) {
     return tree[path.lastObject];
 }
 
+static BOOL same(id a, id b) { return a == b || [a isEqual:b]; }
+
+static id joinMode(NSDictionary *tree, NSArray *path) {
+    id mode = leaf(tree, path);
+    require(!mode || [mode isEqual:@"Automatic"], @"refused existing en0 join policy");
+    return mode;
+}
+
+// Number of existing path components, including the leaf if present.
+static NSUInteger existingDepth(NSDictionary *tree, NSArray *path) {
+    NSUInteger depth = 0;
+    for (NSString *key in path) {
+        if (!tree[key]) break;
+        if (++depth < path.count) tree = branch(tree, key);
+    }
+    return depth;
+}
+
 // Build copies along just the edited path. During revert, prune only empty
 // containers that this transaction created. Retain any new siblings.
-static NSDictionary *put(NSDictionary *tree, NSArray *path, NSUInteger i, id value, NSDictionary *before) {
+static NSDictionary *put(NSDictionary *tree, NSArray *path, NSUInteger i, id value, NSUInteger keepDepth) {
     NSMutableDictionary *copy = tree ? [tree mutableCopy] : [NSMutableDictionary dictionary];
     NSString *key = path[i];
     if (i + 1 == path.count) {
         copy[key] = value;
     } else {
-        NSDictionary *sub = put(branch(tree, key), path, i + 1, value, before[key]);
-        copy[key] = sub.count || before[key] || value ? sub : nil;
+        NSDictionary *sub = put(branch(tree, key), path, i + 1, value, keepDepth);
+        copy[key] = sub.count || i < keepDepth ? sub : nil;
     }
     return copy;
 }
 
-static BOOL corrected(NSDictionary *tree, NSString *setID, NSString *sid) {
+static BOOL wifiLabels(NSDictionary *tree, NSString *sid) {
     NSDictionary *service = tree[@"NetworkServices"][sid];
     NSDictionary *interface = service[@"Interface"];
     require([interface[@"Type"] isEqual:@"Ethernet"], @"refused unexpected en0 interface type");
-    id mode = leaf(tree, joinPath(setID));
-    // The specified write path is set-relative. A manually repaired unit can
-    // already have the effective policy in configd's Network/Interface entity.
-    // Read that entity to recognize the repair and protect owner policy.
-    id nativeMode = leaf(tree, @[@"Sets", setID, @"Network", @"Interface", @"en0", @"AirPort", @"JoinMode"]);
-    require((!mode || [mode isEqual:@"Automatic"]) && (!nativeMode || [nativeMode isEqual:@"Automatic"]),
-            @"refused existing en0 join policy");
     if ([interface[@"Hardware"] isEqual:@"AirPort"] &&
         [interface[@"UserDefinedName"] isEqual:@"Wi-Fi"] &&
-        [service[@"UserDefinedName"] isEqual:@"Wi-Fi"] && (mode || nativeMode)) return YES;
+        [service[@"UserDefinedName"] isEqual:@"Wi-Fi"]) return YES;
     require([interface[@"Hardware"] isEqual:@"Ethernet"] &&
             [interface[@"UserDefinedName"] isEqual:@"Ethernet"] &&
             [service[@"UserDefinedName"] isEqual:@"Ethernet"], @"refused unexpected en0 service hardware or name");
     return NO;
 }
 
-static NSDictionary *retype(NSDictionary *tree, NSString *setID, NSString *sid, NSDictionary *before) {
+static NSDictionary *retype(NSDictionary *tree, NSString *sid, NSArray *join, NSUInteger priorDepth, BOOL revert) {
     NSArray *path = @[@"NetworkServices", sid];
     NSArray *interface = [path arrayByAddingObject:@"Interface"];
-    NSString *display = before ? @"Ethernet" : @"Wi-Fi";
-    tree = put(tree, [interface arrayByAddingObject:@"Hardware"], 0, before ? @"Ethernet" : @"AirPort", before);
-    tree = put(tree, [interface arrayByAddingObject:@"UserDefinedName"], 0, display, before);
-    tree = put(tree, [path arrayByAddingObject:@"UserDefinedName"], 0, display, before);
-    NSArray *join = joinPath(setID);
-    id mode = before ? leaf(before, join) : @"Automatic";
-    return [leaf(tree, join) isEqual:mode] ? tree : put(tree, join, 0, mode, before);
+    NSString *display = revert ? @"Ethernet" : @"Wi-Fi";
+    tree = put(tree, [interface arrayByAddingObject:@"Hardware"], 0, revert ? @"Ethernet" : @"AirPort", 0);
+    tree = put(tree, [interface arrayByAddingObject:@"UserDefinedName"], 0, display, 0);
+    tree = put(tree, [path arrayByAddingObject:@"UserDefinedName"], 0, display, 0);
+    id mode = !revert || priorDepth == join.count ? @"Automatic" : nil;
+    return same(leaf(tree, join), mode) ? tree : put(tree, join, 0, mode, priorDepth);
 }
 
 static NSString *checksum(NSData *data) {
@@ -206,7 +216,7 @@ static NSDictionary *savedTree(NSDictionary *receipt) {
     return tree;
 }
 
-static NSDictionary *snapshot(NSDictionary *tree) {
+static NSDictionary *snapshot(NSDictionary *tree, NSUInteger joinDepth) {
     // These Data directories can precede the boot installer on a fresh unit.
     privateDirectory(backupBase.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent, YES);
     privateDirectory(backupBase.stringByDeletingLastPathComponent, YES);
@@ -215,7 +225,7 @@ static NSDictionary *snapshot(NSDictionary *tree) {
     NSString *snap = child(backupBase, uuid);
     require(mkdir(snap.fileSystemRepresentation, 0700) == 0, @"could not allocate backup");
     NSData *bytes = [NSData dataWithContentsOfFile:prefsFile];
-    NSDictionary *receipt = @{@"id": uuid, @"sha256": checksum(bytes)};
+    NSDictionary *receipt = @{@"id": uuid, @"sha256": checksum(bytes), @"networkJoinDepth": @(joinDepth)};
     require([bytes writeToFile:child(snap, @"preferences.plist") options:NSDataWritingWithoutOverwriting error:nil],
             @"could not save preferences backup");
     syncPath(child(snap, @"preferences.plist"));
@@ -277,7 +287,9 @@ static NSString *repair(SCPreferencesRef prefs, NSString *revert, NSString *__st
     NSString *setID = currentSet(tree);
     NSString *sid = serviceID(tree, setID);
     if (!sid) return nil;
-    BOOL correct = corrected(tree, setID, sid);
+    BOOL wifi = wifiLabels(tree, sid);
+    NSArray *join = joinPath(setID);
+    id mode = joinMode(tree, join);
     NSDictionary *receipt = readReceipt();
     NSString *state = receipt[@"state"];
     BOOL active = receipt && ![state isEqual:@"reverted"];
@@ -285,37 +297,63 @@ static NSString *repair(SCPreferencesRef prefs, NSString *revert, NSString *__st
     if (revert) {
         require(receipt && [snapshotDir(receipt) isEqual:revert], @"refused unknown or superseded backup");
         if (!active) return @"already reverted";
-    } else if (correct && !active) {
+    } else if (wifi && !active) {
+        require(mode != nil, @"refused incomplete en0 join policy");
         return @"already correct";
     }
 
-    if (!active) receipt = snapshot(tree);
+    if (!active) receipt = snapshot(tree, existingDepth(tree, join));
     *backup = snapshotDir(receipt);
     NSDictionary *original = savedTree(receipt);
     require([currentSet(original) isEqual:setID] && [serviceID(original, setID) isEqual:sid] &&
-            !corrected(original, setID, sid), @"refused changed service or current set since backup");
+            !wifiLabels(original, sid), @"refused changed service or current set since backup");
 
-    if (correct && active)
-        require([leaf(tree, joinPath(setID)) isEqual:@"Automatic"], @"refused en0 join policy drift since backup");
-    if (!revert && [state isEqual:@"applied"]) {
-        require(correct, @"refused en0 service drift since apply");
-        return @"already correct";
-    }
     if (!revert) require(![state isEqual:@"reverting"], @"interrupted revert; use the saved backup");
-
-    if (!correct && active) {
-        id now = leaf(tree, joinPath(setID));
-        id saved = leaf(original, joinPath(setID));
-        require(![state isEqual:@"applied"] && ((!now && !saved) || [now isEqual:saved]),
+    // Unversioned receipts belong to the unit that wrote outside Network.
+    // Keep its backup and recover only the keys its write added, even when
+    // the owner has since added siblings or already set the effective policy.
+    NSNumber *savedDepth = receipt[@"networkJoinDepth"];
+    BOOL legacy = savedDepth == nil;
+    require(legacy || ([savedDepth isKindOfClass:NSNumber.class] && savedDepth.unsignedIntegerValue <= join.count),
+            @"invalid repair receipt");
+    NSUInteger priorDepth = legacy ? existingDepth(tree, join) : savedDepth.unsignedIntegerValue;
+    BOOL migrating = legacy || [receipt[@"legacyJoinPending"] boolValue];
+    NSDictionary *next = tree;
+    if (migrating) {
+        NSArray *oldPath = @[@"Sets", setID, @"Interface", @"en0", @"AirPort", @"JoinMode"];
+        id saved = joinMode(original, oldPath);
+        id old = leaf(tree, oldPath);
+        if (wifi && [old isEqual:@"Automatic"]) {
+            if (!saved) next = put(tree, oldPath, 0, nil, existingDepth(original, oldPath));
+        } else {
+            // An interrupted migration can already have committed the new path.
+            require(same(old, saved) && (!wifi || (!legacy && mode)), @"refused legacy en0 join policy drift");
+        }
+    } else if (wifi) {
+        require(mode != nil, @"refused en0 join policy drift since backup");
+    }
+    if (!wifi && active) {
+        id beforeMode = priorDepth == join.count ? @"Automatic" : nil;
+        if (legacy) beforeMode = joinMode(original, join);
+        require(![state isEqual:@"applied"] && same(mode, beforeMode),
                 @"refused en0 service drift since backup");
     }
-    if (revert) saveReceipt(receipt, @"reverting");
-    BOOL needsCommit = revert ? correct : !correct;
-    if (needsCommit)
-        store(prefs, tree, retype(tree, setID, sid, revert ? original : nil));
+    if (!revert && !migrating && [state isEqual:@"applied"]) return @"already correct";
+
+    next = retype(next, sid, join, priorDepth, revert != nil);
+    NSMutableDictionary *record = [receipt mutableCopy];
+    if (legacy) {
+        // Native parents or JoinMode may have appeared since the old snapshot.
+        // Record exactly where this migration starts creating keys before commit.
+        record[@"networkJoinDepth"] = @(priorDepth);
+        record[@"legacyJoinPending"] = @YES;
+    }
+    if (legacy || revert) saveReceipt(record, revert ? @"reverting" : @"applying");
+    if (![next isEqual:tree]) store(prefs, tree, next);
     // A prior process may have committed and died before notifying configd.
     checkSC(SCPreferencesApplyChanges(prefs), @"apply");
-    saveReceipt(receipt, revert ? @"reverted" : @"applied");
+    [record removeObjectForKey:@"legacyJoinPending"];
+    saveReceipt(record, revert ? @"reverted" : @"applied");
     return revert ? @"reverted en0 service" : @"retyped en0 service";
 }
 
