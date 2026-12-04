@@ -12,7 +12,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 APPLY = HERE / 'live-apply-item.sh'
 REVERT = HERE / 'live-revert-item.sh'
-BOOT = 'private/var/db/Spotlight-V100/BootVolume/VolumeConfiguration.plist'
+COPIED = 'private/var/db/Spotlight-V100/CopiedVolumes'
+ROOT_UUID = 'F41AA162-E4C2-4511-B24A-7FDDB7A42C40'
+OTHER_UUID = '00000000-1111-2222-3333-444444444444'
+BOOT = f'{COPIED}/{ROOT_UUID}/VolumeConfiguration.plist'
 DATA = 'System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist'
 EXPECTED = {
     BOOT: ['/Users', '/Applications', '/private/var', '/Volumes', '/System/Volumes/Data',
@@ -34,15 +37,21 @@ class Scope(unittest.TestCase):
         self.boot, self.data = self.root / BOOT, self.root / DATA
         for name, dest in [('boot', self.boot), ('data', self.data)]:
             dest.parent.mkdir(parents=True)
-            shutil.copyfile(HERE / 'fixtures' / (name + '.plist'), dest)
+            doc = read(HERE / 'fixtures' / (name + '.plist'))
+            # Explicit synthetic precondition for the transaction tests. The
+            # 04:43 capture ends before the actual privacy configuration.
+            doc['Exclusions'] = {'Paths': []}
+            if name == 'boot':
+                dest.write_bytes(plistlib.dumps(doc, sort_keys=False))
+            else:
+                doc['Opaque'] = b'\x00\xff'
+                dest.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
             dest.chmod(0o600)
-        # Keep BootVolume XML (comments/whitespace prove rollback identity).
-        # Exercise the same Data dump in binary form, including an unrelated field.
-        doc = read(self.data)
-        doc['Opaque'] = b'\x00\xff'
-        self.data.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
         self.env = dict(os.environ, PIANO_USERLAND_ROOT=str(self.root),
                         PATH=f'{self.root}/stubs:/usr/bin:/bin:/sbin:/usr/sbin')
+        self.info = self.root / 'diskinfo.plist'
+        self.info.write_bytes(plistlib.dumps({'VolumeUUID': ROOT_UUID}))
+        self.tool('usr/sbin/diskutil', '[ "$*" = "info -plist /" ] && cat "$PIANO_USERLAND_ROOT/diskinfo.plist"')
         self.tool('usr/bin/mdutil', 'echo "mdutil $*" >> "$PIANO_USERLAND_ROOT/calls"')
         self.tool('bin/ps', 'echo " 0.5 02:43:38 /test/mds_stores"')
         self.tool('bin/launchctl', 'echo "launchctl $*" >> "$PIANO_USERLAND_ROOT/calls"')
@@ -114,6 +123,10 @@ class Scope(unittest.TestCase):
         for exclusions in ([], 'wrong', {'Paths': {}}, {'Paths': ['/Users']},
                            {'Paths': [1, 2, 3]}, {'Paths': ['/.fseventsd'] * 3}):
             invalid.append(plistlib.dumps(dict(original, Exclusions=exclusions)))
+        for predicate, bad_value in (('is.rootfs', 1), ('is.readonly', '0'), ('fstype.apfs', False)):
+            doc = read(self.data)
+            doc['Annotations']['Creation_Predicates'][predicate] = bad_value
+            invalid.append(plistlib.dumps(doc))
         for raw in invalid:
             with self.subTest(raw=raw[:40]):
                 self.data.write_bytes(raw)
@@ -121,6 +134,15 @@ class Scope(unittest.TestCase):
                 self.assertEqual(self.contents(), (self.original[0], raw))
                 self.assertFalse(self.snapshots())
                 self.assertEqual(self.restarts(), 0)
+
+    def test_truncated_capture_does_not_authorize_creating_exclusions(self):
+        for name, dest in [('boot', self.boot), ('data', self.data)]:
+            shutil.copyfile(HERE / 'fixtures' / (name + '.plist'), dest)
+        before = self.contents()
+        self.invoke(APPLY, ok=False)
+        self.assertEqual(self.contents(), before)
+        self.assertFalse(self.snapshots())
+        self.assertEqual(self.restarts(), 0)
 
     def test_missing_or_aliased_file(self):
         self.data.unlink()
@@ -133,6 +155,65 @@ class Scope(unittest.TestCase):
         self.assertEqual(self.boot.read_bytes(), self.original[0])
         self.assertFalse(self.snapshots())
         self.assertEqual(self.restarts(), 0)
+
+    def test_root_uuid_selects_one_of_several_copied_volumes(self):
+        self.info.write_bytes(plistlib.dumps({'VolumeUUID': ROOT_UUID.lower(), 'APFSContainerUUID': OTHER_UUID}))
+        other = self.root / COPIED / OTHER_UUID / self.boot.name
+        other.parent.mkdir()
+        other.write_bytes(b'unrelated volume')
+        snap, _ = self.apply()
+        self.invoke(REVERT, snap)
+        self.assertEqual(other.read_bytes(), b'unrelated volume')
+        self.assertEqual(self.contents(), self.original)
+
+    def test_known_mismatched_or_malformed_uuid_refuses_singleton(self):
+        for uuid in (OTHER_UUID, '/tmp', ROOT_UUID + '\ninvalid'):
+            with self.subTest(uuid=uuid):
+                self.info.write_bytes(plistlib.dumps({'VolumeUUID': uuid}))
+                self.invoke(APPLY, ok=False)
+                self.assertFalse(self.snapshots())
+                self.assertEqual(self.contents(), self.original)
+                self.assertEqual(self.restarts(), 0)
+
+    def test_singleton_fallback_requires_one_real_uuid_directory(self):
+        (self.root / 'usr/sbin/diskutil').unlink()
+        other = self.root / COPIED / OTHER_UUID
+        other.mkdir()
+        self.invoke(APPLY, ok=False)
+        other.rmdir()
+        moved = self.root / 'elsewhere'
+        self.boot.parent.rename(moved)
+        self.invoke(APPLY, ok=False)
+        self.boot.parent.symlink_to(moved, target_is_directory=True)
+        self.invoke(APPLY, ok=False)
+        self.boot.parent.unlink()
+        wrong_name = self.root / COPIED / 'other'
+        moved.rename(wrong_name)
+        self.invoke(APPLY, ok=False)
+        wrong_name.rename(self.boot.parent)
+        self.assertFalse(self.snapshots())
+        self.assertEqual(self.contents(), self.original)
+        self.assertEqual(self.restarts(), 0)
+        snap, _ = self.apply()
+        self.invoke(REVERT, snap)
+        self.assertEqual(self.contents(), self.original)
+
+    def test_singleton_with_no_reported_volume_uuid(self):
+        self.info.write_bytes(plistlib.dumps({'APFSContainerUUID': OTHER_UUID}))
+        snap, _ = self.apply()
+        self.invoke(REVERT, snap)
+        self.assertEqual(self.contents(), self.original)
+
+    def test_snapshot_cannot_restore_a_different_boot_volume(self):
+        snap, _ = self.apply()
+        before = self.contents()
+        other = self.root / COPIED / OTHER_UUID
+        self.boot.parent.rename(other)
+        self.info.write_bytes(plistlib.dumps({'VolumeUUID': OTHER_UUID}))
+        self.invoke(APPLY, ok=False)
+        self.invoke(REVERT, snap, ok=False)
+        self.assertEqual(((other / self.boot.name).read_bytes(), self.data.read_bytes()), before)
+        self.assertEqual(self.restarts(), 1)
 
     def test_rewrite_preserves_other_exclusion_keys_and_set_order(self):
         b = read(self.boot)
@@ -238,7 +319,7 @@ fi''')
         self.assertEqual(read(self.boot)['Exclusions']['Paths'], EXPECTED[BOOT])
 
     def test_mds_drops_paths_at_restart(self):
-        self.tool('bin/launchctl', f'''if [ "$1" = kickstart ] && plutil -type Exclusions.Paths "{self.data}" >/dev/null 2>&1; then
+        self.tool('bin/launchctl', f'''if [ "$1" = kickstart ] && plutil -type Exclusions.Paths.0 "{self.data}" >/dev/null 2>&1; then
     plutil -remove Exclusions.Paths "{self.data}"
 fi''')
         self.invoke(APPLY, '--first-boot', ok=False)

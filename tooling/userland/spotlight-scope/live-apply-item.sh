@@ -17,7 +17,7 @@ else
     [ "$root" != / ] || { echo 'A fixture root must be separate from /.' >&2; exit 1; }
 fi
 base=$root/private/var/piano/live-backups
-boot=$root/private/var/db/Spotlight-V100/BootVolume/VolumeConfiguration.plist
+copied=$root/private/var/db/Spotlight-V100/CopiedVolumes
 data=$root/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist
 boot_paths='/Users /Applications /private/var /Volumes /System/Volumes/Data /private/var/ngpu /private/var/piano'
 data_paths='/private/var /.Spotlight-V100 /.fseventsd'
@@ -42,6 +42,38 @@ plain() {
     [ -f "$1" ] && [ "$(stat -f %l "$1")" = 1 ] || die "expected a regular file at $1"
 }
 
+valid_uuid() {
+    case "$1" in *[![:xdigit:]-]*) return 1 ;; esac
+    printf '%s\n' "$1" | grep -Eq '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'
+}
+
+boot_directory() {
+    safe_path "$copied"
+    [ -d "$copied" ] || die "missing copied-volume directory: $copied"
+    uuid=''
+    if info=$("$root/usr/sbin/diskutil" info -plist / 2>/dev/null) &&
+       printf '%s\n' "$info" | plutil -type VolumeUUID - >/dev/null 2>&1; then
+        uuid=$(printf '%s\n' "$info" | plutil -extract VolumeUUID raw -expect string -o - -) ||
+            die 'diskutil returned no usable root VolumeUUID'
+        valid_uuid "$uuid" || die 'invalid root VolumeUUID'
+        uuid=$(printf '%s' "$uuid" | tr '[:lower:]' '[:upper:]')
+    fi
+    selected=''
+    for candidate in "$copied"/* "$copied"/.[!.]* "$copied"/..?*; do
+        [ -d "$candidate" ] || continue
+        name=${candidate##*/}
+        if [ -n "$uuid" ]; then
+            [ "$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')" = "$uuid" ] || continue
+        fi
+        [ -z "$selected" ] || die "ambiguous boot-volume directories in $copied"
+        valid_uuid "$name" || die "unexpected copied-volume name: $name"
+        selected=$candidate
+    done
+    [ -n "$selected" ] || die "no copied volume matching ${uuid:-/} in $copied"
+    safe_path "$selected"
+    printf '%s\n' "$selected"
+}
+
 diagnostics() {
     echo "== $1: mdutil -s -a"
     "$root/usr/bin/mdutil" -s -a || echo 'mdutil status unavailable' >&2
@@ -55,15 +87,16 @@ diagnostics() {
 
 restart() { "$root/bin/launchctl" kickstart -k system/com.apple.metadata.mds; }
 
-# The Data dump starts with these nested dictionaries. Exclusions may be
-# absent or a dictionary. Accept an empty Paths array or the exact desired
-# set in any order. Never displace a user's other privacy paths.
+# Both captures show integer APFS, UUID and volume-role predicates. The
+# escaped dots name single keys inside the Creation_Predicates dictionary.
 scope() {
     plist=$1 wanted=$2
-    keys=$(plutil -extract Annotations.Creation_Predicates raw -expect dictionary -o - "$plist") ||
-        die "missing Annotations.Creation_Predicates dictionary in $plist"
-    for key in fstype.apfs has.uuid is.rootfs; do
-        printf '%s\n' "$keys" | grep -Fxq "$key" || die "missing creation predicate $key in $plist"
+    if [ "$wanted" = "$boot_paths" ]; then rootfs=1; else rootfs=0; fi
+    for key in 'fstype\.apfs' 'has\.uuid' 'is\.rootfs' 'is\.iseffectiverootfs' 'is\.bootablevolume' 'is\.readonly'; do
+        case "$key" in is*) expected=$rootfs ;; *) expected=1 ;; esac
+        value=$(plutil -extract "Annotations.Creation_Predicates.$key" raw -expect integer -o - "$plist") ||
+            die "missing integer creation predicate $key in $plist"
+        [ "$value" = "$expected" ] || die "unexpected $key in $plist"
     done
     container=$(plutil -type Exclusions "$plist" 2>/dev/null) || { echo no_dict; return; }
     [ "$container" = dictionary ] || die "unexpected Exclusions type in $plist"
@@ -93,19 +126,20 @@ scope() {
 
 edit_copy() {
     shape=$(scope "$1" "$2")
-    [ "$shape" != configured ] || return 0
-    if [ "$shape" = no_dict ]; then plutil -insert Exclusions -dictionary "$1"; fi
-    verb=-insert
-    if [ "$shape" = empty ]; then verb=-replace; fi
+    case "$shape" in
+        configured) return 0 ;;
+        empty) ;;
+        *) die "no existing Exclusions.Paths array in $1; cannot infer the exclusion layout" ;;
+    esac
     # Each element comes from the script's fixed list of absolute paths.
     # shellcheck disable=SC2086
     elements=$(printf '"%s",' $2)
-    plutil "$verb" Exclusions.Paths -json "[${elements%,}]" "$1"
+    plutil -replace Exclusions.Paths -json "[${elements%,}]" "$1"
     [ "$(scope "$1" "$2")" = configured ] || die "edit failed verification: $1"
 }
 
 receipt() {
-    printf '{"item":"spotlight-scope","state":"%s"}\n' "$2" > "$1/.receipt.tmp" &&
+    printf '{"item":"spotlight-scope","state":"%s","bootVolumeUUID":"%s"}\n' "$2" "$boot_uuid" > "$1/.receipt.tmp" &&
         mv -f "$1/.receipt.tmp" "$1/receipt.json"
 }
 
@@ -220,9 +254,22 @@ if [ "$mode" = --first-boot ] && [ "$completed" = 1 ]; then
     if [ -z "$active" ] || [ "$active_state" = applied ]; then exit 0; fi
 fi
 
+boot_dir=$(boot_directory)
+boot_uuid=$(printf '%s' "${boot_dir##*/}" | tr '[:lower:]' '[:upper:]')
+boot=$boot_dir/VolumeConfiguration.plist
 plain "$boot"
 plain "$data"
 [ ! "$boot" -ef "$data" ] || die 'both paths resolve to the same file'
+if [ -n "$active" ]; then
+    if plutil -type bootVolumeUUID "$active/receipt.json" >/dev/null 2>&1; then
+        saved_uuid=$(plutil -extract bootVolumeUUID raw -expect string -o - "$active/receipt.json")
+        [ "$boot_uuid" = "$saved_uuid" ] || die "snapshot belongs to a different boot volume: $active"
+    else
+        # Older receipts identified the boot plist by this fixed path.
+        [ "$boot" -ef "${copied%/*}/BootVolume/VolumeConfiguration.plist" ] ||
+            die "cannot identify the boot volume of legacy snapshot $active"
+    fi
+fi
 for tool in /usr/bin/mdutil /bin/ps /bin/launchctl; do
     [ -x "$root$tool" ] || die "required executable missing: $tool"
 done

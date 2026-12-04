@@ -1,21 +1,87 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Modeled BootVolume fixture. The capture identifies BootVolume and rootFS:1, but does not dump this plist. -->
+<!-- live-pad2-0443-layout.txt stops inside Creation_Predicates. Only the 37 visible entries are reproduced. -->
 <plist version="1.0">
 <dict>
 	<key>Annotations</key>
 	<dict>
 		<key>Creation_Predicates</key>
 		<dict>
+			<key>false</key>
+			<integer>0</integer>
 			<key>fstype.apfs</key>
 			<integer>1</integer>
 			<key>has.uuid</key>
 			<integer>1</integer>
+			<key>interconnect.ufs</key>
+			<integer>1</integer>
+			<key>is.alreadyindexed</key>
+			<integer>0</integer>
+			<key>is.apfssnapshot</key>
+			<integer>0</integer>
+			<key>is.automount</key>
+			<integer>0</integer>
+			<key>is.backupstore</key>
+			<integer>0</integer>
+			<key>is.backupvolume</key>
+			<integer>0</integer>
+			<key>is.bootablevolume</key>
+			<integer>1</integer>
+			<key>is.cameramedia</key>
+			<integer>0</integer>
+			<key>is.diskimage</key>
+			<integer>0</integer>
+			<key>is.dontbrowse</key>
+			<integer>0</integer>
+			<key>is.ejectable</key>
+			<integer>0</integer>
+			<key>is.enterprise</key>
+			<integer>0</integer>
+			<key>is.external</key>
+			<integer>0</integer>
+			<key>is.externalvolumes.defaultoff</key>
+			<integer>0</integer>
+			<key>is.externalvolumes.ignore</key>
+			<integer>0</integer>
+			<key>is.filevault</key>
+			<integer>0</integer>
+			<key>is.forcedefaultindex</key>
+			<integer>0</integer>
+			<key>is.forcefsonly</key>
+			<integer>0</integer>
+			<key>is.home</key>
+			<integer>0</integer>
+			<key>is.internal</key>
+			<integer>1</integer>
+			<key>is.ipod</key>
+			<integer>0</integer>
+			<key>is.iseffectiverootfs</key>
+			<integer>1</integer>
+			<key>is.local</key>
+			<integer>1</integer>
+			<key>is.lowdiskspace</key>
+			<integer>0</integer>
+			<key>is.network</key>
+			<integer>0</integer>
+			<key>is.noowners</key>
+			<integer>0</integer>
+			<key>is.pairedIndex</key>
+			<integer>0</integer>
+			<key>is.pairedTarget</key>
+			<integer>0</integer>
+			<key>is.preboot</key>
+			<integer>0</integer>
+			<key>is.quarantined</key>
+			<integer>0</integer>
+			<key>is.readonly</key>
+			<integer>1</integer>
+			<key>is.removable</key>
+			<integer>0</integer>
 			<key>is.rootfs</key>
 			<integer>1</integer>
+			<key>is.ROSP</key>
+			<integer>0</integer>
 		</dict>
 	</dict>
-	<key>Exclusions</key>
-	<dict/>
 </dict>
 </plist>
