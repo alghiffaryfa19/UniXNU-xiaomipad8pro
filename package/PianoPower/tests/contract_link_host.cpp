@@ -192,7 +192,9 @@ static void quarantine_recovery()
   PortState port;
   port.ok = port.attached = port.sourceSeen = true;
   port.cc = 2; port.rpBits = 2;
-  s.observe();
+  for (unsigned i = 0; i < 15; ++i) s.tick();
+  assert(s.link.plan.ladder == PIANO_CHG_LAD_9V);
+  const auto priorRequests = s.voltageRequests;
   auto v = s.view();
   assert(!s.link.cableRestart(s.m, s.contract, &port));
   piano_contract_timeout(&s.contract, s.now);
@@ -204,8 +206,11 @@ static void quarantine_recovery()
   piano_contract_link(&s.contract, 1);
   assert(!s.contract.valid && !s.contract.offer_n && !s.contract.quarantined);
   s.m.board_done = 7;
+  s.bus = 5000; s.rdo = fixedRdo(1, 3000);
+  s.decide();
+  assert(s.voltageRequests == priorRequests && s.link.plan.ladder == PIANO_CHG_LAD_5V);
   for (unsigned i = 0; i < 15; ++i) s.tick();
-  assert(s.voltageRequests && s.bus == 9000 && s.link.plan.ladder == PIANO_CHG_LAD_9V);
+  assert(s.voltageRequests > priorRequests && s.bus == 9000 && s.link.plan.ladder == PIANO_CHG_LAD_9V);
 
   // The UCSI notifier can commit an offline and online status between two worker polls.
   s.connected = s.pd = false;
