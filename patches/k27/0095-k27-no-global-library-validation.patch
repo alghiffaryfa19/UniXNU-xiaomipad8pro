@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lenzhang <zwj8727@gmail.com>
+Date: Fri, 4 Dec 2026 08:45:00 +0800
+Subject: [PATCH] k27 0095-no-global-library-validation: the native kernel's
+ bcm2837 config (iOS-derived) no longer carries config_library_validation, so
+ CONFIG_ENFORCE_LIBRARY_VALIDATION is undefined and cs_library_val_enable
+ starts at 0, as in stock macOS (MASTER.arm64.MacOSX has no such tag). With
+ the option on, cs_require_lv() returned 1 for every process, AMFI's
+ F_CHECK_LV library validation ran on every dylib map, and an ad-hoc,
+ non-hardened app could not map its own ad-hoc dylib ("mapping process and
+ mapped file (non-platform) have different Team IDs": AMFI compares the
+ ad-hoc sentinels "N/A" and "none"; GravityMark/libTellusim, 2026-12-04 REA).
+ Stock-parity side effects: the vm.cs_library_validation sysctl (RD) exists
+ again and the cs_library_val_enable boot-arg is parsed; both were compiled
+ out. Processes that ask for validation (CS_REQUIRE_LV: hardened runtime,
+ platform binaries, CS_FORCED_LV) keep it. kern_cs.c only gets a comment, so
+ its object is rebuilt with the new flags.
+
+---
+ bsd/kern/kern_cs.c          | 5 +++++
+ config/MASTER.arm64.bcm2837 | 2 +-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -99,6 +99,11 @@
+ #define DEFAULT_CS_PROCESS_ENFORCEMENT_ENABLE 0
+ #endif
+ 
++/*
++ * piano k27 0095: the native kernel is built from the iOS-derived bcm2837 config, which used to carry
++ * config_library_validation; it is dropped there so this is 0 as on stock macOS (vm.cs_library_validation
++ * readable, boot-arg cs_library_val_enable honoured). Per-process CS_REQUIRE_LV still enforces.
++ */
+ #if CONFIG_ENFORCE_LIBRARY_VALIDATION
+ #define DEFAULT_CS_LIBRARY_VA_ENABLE 1
+ #else
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -70,7 +70,7 @@
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #  PARAVIRT_BASE =  [ ]
+-#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ #  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+-- 
+2.50.1
+
