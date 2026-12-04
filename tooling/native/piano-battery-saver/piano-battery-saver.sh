@@ -14,11 +14,9 @@
 #                user's Index.plist is kept byte for byte beside our state and put back on external power, unless the user
 #                chose another wallpaper meanwhile (then the user's stays and the copy is dropped). A still choice is never
 #                touched. The wallpaper agent reads its store again through launchctl kickstart -k gui/UID/com.apple.wallpaper.agent.
-#   spotlight=1  Each of / and /System/Volumes/Data whose "mdutil -s" says indexing is enabled gets "mdutil -i off"; exactly
-#                those get "mdutil -i on" back. A volume found disabled is not ours and stays as it is. The external-power
-#                restore also finishes the one-time Spotlight initialization piano-spotlight-index deferred at a battery
-#                boot (its init.deferred marker: the volumes whose flag was never turned on), so plugging the tablet in
-#                completes it; only ever outside battery, so the pause here is never made permanent.
+#   spotlight=1  Pause indexing on /System/Volumes/Data when enabled, and restore it on external power.
+#                The boot-volume store continues to index /System/Applications. Only piano-spotlight-index
+#                initializes that volume. The saver can finish deferred initialization of Data on external power.
 #   defer=1      Each process named in battery-saver/defer (one name a line; the file is absent by default: macOS's own
 #                scheduler already defers its background tasks on battery, so a name goes there only with a measured saving)
 #                gets "taskpolicy -b" (darwin background: CPU and I/O throttled, clients still answered) and "taskpolicy -B" back.
@@ -38,7 +36,7 @@ D=$R/private/var/db/piano-userland/battery-saver
 STILL=$R/usr/local/share/piano/wallpaper/Index.plist
 AERIAL=com.apple.wallpaper.choice.aerials
 WPAGENT=com.apple.wallpaper.agent
-VOLUMES='/ /System/Volumes/Data'
+VOLUMES='/System/Volumes/Data'
 DEBOUNCE=${PIANO_SAVER_DEBOUNCE:-30}
 MIN_UP=${PIANO_SAVER_MIN_UP:-120}
 notify_pid='' notify_dir=''
@@ -91,8 +89,11 @@ wallpaper_still() {
   i="$R$home/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
   [ -f "$i" ] && [ -f "$STILL" ] || return 0
   is_aerial "$i" || return 0   # a still choice (the user's or ours): nothing to save
-  cp "$i" "$D/wallpaper.$uid.plist.new" && printf '%s\n' "$i" > "$D/wallpaper.$uid.home" &&
-    mv -f "$D/wallpaper.$uid.plist.new" "$D/wallpaper.$uid.plist" || { rm -f "$D/wallpaper.$uid.plist.new" "$D/wallpaper.$uid.home"; return 0; }
+  if ! cp "$i" "$D/wallpaper.$uid.plist.new" || ! printf '%s\n' "$i" > "$D/wallpaper.$uid.home" ||
+    ! mv -f "$D/wallpaper.$uid.plist.new" "$D/wallpaper.$uid.plist"; then
+    rm -f "$D/wallpaper.$uid.plist.new" "$D/wallpaper.$uid.home"
+    return 0
+  fi
   if put_file "$STILL" "$i" "$uid" "$gid"; then
     reload_wallpaper "$uid"
     say "wallpaper: uid $uid: the animated desktop (Aerial) -> the still picture; the user's choice kept in $D/wallpaper.$uid.plist"
@@ -141,7 +142,7 @@ spotlight_back() {
   [ -f "$D/spotlight.volumes" ] || return 0
   left=''
   while read -r v; do
-    [ -n "$v" ] || continue
+    [ "$v" = "$VOLUMES" ] || continue  # discard old / and any unmanaged volume
     if mdutil -i on "$v" > /dev/null 2>&1; then say "spotlight: indexing back on $v (mdutil -i on)"; else
       say "spotlight: $v: mdutil -i on failed; tried again at the next change of the power source"
       left="$left$v
@@ -157,8 +158,15 @@ spotlight_back() {
 spotlight_init_back() {
   m=$R/private/var/db/piano-userland/spotlight-index/init.deferred
   [ -f "$m" ] || return 0
+  root_pending=0
   while read -r v; do
-    [ -n "$v" ] || continue
+    case "$v" in
+      /) # Only piano-spotlight-index initializes the boot volume. Keep its outstanding request.
+        mdutil -s / 2>/dev/null | grep -Fq 'Indexing enabled' || root_pending=1
+        continue ;;
+      "$VOLUMES") ;;
+      *) continue ;;
+    esac
     mdutil -s "$v" 2>/dev/null | grep -Fq 'Indexing enabled' && continue
     if mdutil -i on "$v" > /dev/null 2>&1; then
       say "spotlight: the deferred init finished on $v (mdutil -i on)"
@@ -167,6 +175,11 @@ spotlight_init_back() {
       return 0
     fi
   done < "$m"
+  if [ "$root_pending" = 1 ]; then
+    # Data is settled. A later owner change must not be replayed from this marker.
+    if [ "$(cat "$m")" != / ]; then printf '/\n' > "$m.saver" && mv -f "$m.saver" "$m"; fi
+    return 0
+  fi
   rm -f "$m"
   say "spotlight: the one-time init deferred at the battery boot is complete (marker removed)"
 }
@@ -243,7 +256,7 @@ case "${1:-}" in
     echo "state $(state); power source $(source_now); kill switch $([ -e "$D/off" ] && echo on || echo off)"
     echo "conf: wallpaper $(conf wallpaper && echo 1 || echo 0) spotlight $(conf spotlight && echo 1 || echo 0) defer $(conf defer && echo 1 || echo 0)"
     for f in spotlight.volumes deferred.pids; do [ -f "$D/$f" ] && { echo "== $f"; cat "$D/$f"; }; done
-    ls "$D"/wallpaper.*.plist 2>/dev/null | sed 's/^/saved wallpaper choice: /'
+    for f in "$D"/wallpaper.*.plist; do [ ! -f "$f" ] || echo "saved wallpaper choice: $f"; done
     echo "== log"; tail -n "${2:-20}" "$D/log" 2>/dev/null; exit 0 ;;
   --restore) restore_all; say "restore by hand: everything put back"; exit 0 ;;
   --apply) [ -e "$D/off" ] && { echo "kill switch on: nothing applied" >&2; exit 1; }

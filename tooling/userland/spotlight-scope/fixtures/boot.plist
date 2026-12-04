@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Modeled BootVolume fixture. The capture identifies BootVolume and rootFS:1, but does not dump this plist. -->
+<plist version="1.0">
+<dict>
+	<key>Annotations</key>
+	<dict>
+		<key>Creation_Predicates</key>
+		<dict>
+			<key>fstype.apfs</key>
+			<integer>1</integer>
+			<key>has.uuid</key>
+			<integer>1</integer>
+			<key>is.rootfs</key>
+			<integer>1</integer>
+		</dict>
+	</dict>
+	<key>Exclusions</key>
+	<dict/>
+</dict>
+</plist>
