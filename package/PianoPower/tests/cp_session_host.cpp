@@ -332,10 +332,22 @@ static void chgfastStartFail() {
   CHECK(latchSeen);
   b.ticks(400);
   CHECK(b.s.state == PIANO_CPS_LATCHED);   // it stays latched
-  b.y.attach_seq = 2;   // a replug
+  ++b.y.service_generation;   // timed re-link with the same cable: preserve the fault budget
+  b.y.mca_entry = b.y.mca_ready = b.y.contract_valid = 0;
   b.tick(100);
-  CHECK(b.s.start_fails == 0);
-  CHECK(b.s.state != PIANO_CPS_LATCHED);
+  CHECK(b.s.state == PIANO_CPS_LATCHED && b.s.start_fails == 2);
+  ++b.y.attach_seq;   // the worker saw a physical replug while UCSI was quarantined
+  const size_t previous = b.ppsWords.size();
+  b.tick(100);
+  CHECK(b.s.start_fails == 0 && b.s.state == PIANO_CPS_IDLE);
+  b.ticks(40);
+  CHECK(b.ppsWords.size() == previous);
+  b.healthy(); b.y.attach_seq = 2; b.y.service_generation = 1;
+  b.y.mca_entry = b.y.mca_ready = b.y.buck_readback = 1;
+  b.d.ctrl2_valid = 1; b.autoAck = true;
+  CHECK(b.until(PIANO_CPS_SET_START, 15000));
+  b.tick(100);
+  CHECK(b.ppsWords.size() == previous + 1);
 }
 
 // chgalign round 3 item 2 (2026-12-01): the 6 A words go only after a post-start PD verified re-read from the firmware.
