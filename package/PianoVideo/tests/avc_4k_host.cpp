@@ -104,7 +104,7 @@ void admission() {
     {Stream(3840, 2160, 51, 4, 4), false, true, "accept"},
     {Stream(3840, 2160, 52, 3), false, true, "accept"},
     {Stream(4096, 2160, 52, 5, 5), false, true, "accept"},
-    {Stream(4096, 2160, 51, 4, -1, 100, 2176), false, true, "accept"},   // coded 2176, bottom crop 16
+    {Stream(4096, 2160, 52, 4, -1, 100, 2176), false, true, "accept"},   // coded 2176, bottom crop 16
     {Stream(3840, 2160, 51, 2, 2, 77), false, true, "accept"},           // Main
     {Stream(3840, 2160, 51, 1, 1, 66), false, true, "accept"},           // Baseline
     // Level 5.0's MaxFS (22080) is below a 4K frame (32400): not a conforming stream.

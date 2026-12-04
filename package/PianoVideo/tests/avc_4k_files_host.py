@@ -7,6 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import runpy
+import tempfile
 import subprocess
 import sys
 
@@ -22,7 +24,14 @@ for name, clip in reference['clips'].items():
     narrow = subprocess.run([audit, '--all', str(movie.resolve())], capture_output=True, text=True)
     assert narrow.returncode == 1, narrow.stdout
     assert re.search(r'V8_AUDIT_REJECT stage=avc-native-envelope dimensions=%dx%d' % (clip['width'], clip['height']), narrow.stdout)
-    wide = subprocess.run([audit, '--all', '--wide', str(movie.resolve())], capture_output=True, text=True, check=True)
+    unqualified = subprocess.run([audit, '--all', '--wide', str(movie.resolve())], capture_output=True, text=True)
+    assert unqualified.returncode == 1 and 'stage=coded-rate-unknown' in unqualified.stdout
+    # Keep the original pixel references. Re-encode the same pattern with a declared fixed VUI.
+    with tempfile.TemporaryDirectory() as scratch:
+        encode = runpy.run_path(str(folder / 'generate.py'))['encode']
+        timed, ref = encode('ffmpeg', scratch, name, clip['width'], clip['height'], clip['level'], fixed=True)
+        assert ref['output'] == clip['output']
+        wide = subprocess.run([audit, '--all', '--wide', str(timed)], capture_output=True, text=True, check=True)
     fmt = re.search(r'V8_FORMAT active=(\d+)x(\d+) coded=(\d+)x(\d+) crop=\S+ profile=(\d+) level=(\d+) refs=(\d+) reorder=(\d+) dpb=(\d+)', wide.stdout)
     assert fmt, wide.stdout
     width, height, coded_w, coded_h, profile, level, refs, reorder, dpb = map(int, fmt.groups())

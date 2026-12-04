@@ -18,7 +18,7 @@ CLIPS = {
 REFERENCE = "reference.json"
 
 
-def encode(ffmpeg, scratch, name, width, height, level):
+def encode(ffmpeg, scratch, name, width, height, level, fixed=False):
     base = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-cpuflags", "0"]
     movie = Path(scratch) / f"{name}.mp4"
     subprocess.run(base + [
@@ -28,7 +28,7 @@ def encode(ffmpeg, scratch, name, width, height, level):
         "-frames:v", str(FRAMES), "-an", "-c:v", "libx264", "-preset", "medium", "-crf", "30",
         "-profile:v", "high", "-level:v", level, "-pix_fmt", "yuv420p",
         "-x264-params", "threads=1:sliced-threads=0:keyint=12:min-keyint=12:scenecut=0:open-gop=0:bframes=2:"
-        "b-pyramid=none:ref=4:cabac=1:8x8dct=1:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv",
+        "b-pyramid=none:ref=4:cabac=1:8x8dct=1:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv" + (":force-cfr=1" if fixed else ""),
         "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
         "-tag:v", "avc1", "-video_track_timescale", "90000", "-use_editlist", "0",
         "-fflags", "+bitexact", "-flags:v", "+bitexact", "-movflags", "+faststart", str(movie),

@@ -18,7 +18,8 @@ struct Stream {
   uint32_t width, height, codedWidth, codedHeight, profile, level, refs;
   int dpb;            // VUI max_dec_frame_buffering; < 0: no bitstream_restriction
   Bytes sps, pps, avcc;
-  Stream(uint32_t w, uint32_t h, uint32_t lvl, uint32_t references = 4, int maxDpb = -1, uint32_t prof = 100, uint32_t coded = 0)
+  Stream(uint32_t w, uint32_t h, uint32_t lvl, uint32_t references = 4, int maxDpb = -1, uint32_t prof = 100, uint32_t coded = 0,
+         uint32_t scale = 60000, uint32_t tick = 1001, bool fixed = true)
       : width(w), height(h), codedWidth((w + 15) & ~15u), codedHeight(coded ? coded : (h + 15) & ~15u), profile(prof), level(lvl),
         refs(references), dpb(maxDpb) {
     hevcfixture::Writer s;
@@ -35,7 +36,7 @@ struct Stream {
     s.put(0, 1); s.put(0, 1); // aspect ratio, overscan
     s.put(1, 1); s.put(5, 3); s.put(0, 1); s.put(1, 1); s.put(1, 8); s.put(1, 8); s.put(1, 8);  // BT.709 limited range
     s.put(0, 1);              // chroma location
-    s.put(1, 1); s.put(1001, 32); s.put(60000, 32); s.put(1, 1);  // timing
+    s.put(1, 1); s.put(tick, 32); s.put(scale, 32); s.put(fixed, 1);  // timing
     s.put(0, 1); s.put(0, 1); s.put(0, 1);  // NAL HRD, VCL HRD, pic_struct
     s.put(dpb >= 0, 1);
     if (dpb >= 0) { s.put(1, 1); s.ue(2); s.ue(1); s.ue(16); s.ue(16); s.ue(dpb < 2 ? uint32_t(dpb) : 2); s.ue(uint32_t(dpb)); }

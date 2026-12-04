@@ -124,7 +124,7 @@ inline bool subHrd(Bits &b, uint32_t count, bool subPic) {
   }
   return b.good;
 }
-inline bool hrd(Bits &b, uint32_t layers) {
+inline bool hrd(Bits &b, uint32_t layers, uint32_t &pictureTicks) {
   const bool nal = b.read(1), vcl = b.read(1); bool subPic = false;
   if (nal || vcl) {
     subPic = b.read(1);
@@ -135,14 +135,28 @@ inline bool hrd(Bits &b, uint32_t layers) {
   for (uint32_t i = 0; i < layers; ++i) {
     const bool fixedGeneral = b.read(1); const bool fixed = fixedGeneral || b.read(1);
     bool lowDelay = false;
-    if (fixed) b.ue(); else lowDelay = b.read(1);
+    if (fixed) {
+      const uint32_t ticks = b.ue() + 1;
+      if (i + 1 == layers) pictureTicks = ticks;
+    } else lowDelay = b.read(1);
     const uint32_t count = lowDelay ? 0 : b.ue(31);
     if (!b.good || (nal && !subHrd(b, count, subPic)) || (vcl && !subHrd(b, count, subPic))) return false;
   }
   return b.good;
 }
+struct Timing {
+  uint32_t units = 0, scale = 0, ticksPerPoc = 0, hrdTicks = 0;
+  bool read(Bits &b) {
+    units = b.read(32);
+    if (!units) return false;
+    scale = b.read(32);
+    if (!scale) return false;
+    if (b.read(1)) ticksPerPoc = b.ue() + 1;
+    return b.good;
+  }
+};
 struct Vps {
-  uint32_t id = 0, subLayers = 0, maxDpb = 0, maxReorder = 0; bool nested = false; Ptl pt;
+  uint32_t id = 0, subLayers = 0, maxDpb = 0, maxReorder = 0; bool nested = false; Ptl pt; Timing timing;
 };
 inline bool vps(const uint8_t *p, uint32_t n, Vps &v) {
   Nal h; if (n > MaxParameter || !ebsp(p, n) || !header(p, n, h) || h.type != 32) return false;
@@ -152,11 +166,10 @@ inline bool vps(const uint8_t *p, uint32_t n, Vps &v) {
   if ((!v.nested && v.subLayers == 1) || b.read(16) != 0xffff || !ptl(b, v.subLayers, v.pt) ||
       !ordering(b, v.subLayers, v.maxDpb, v.maxReorder) || b.read(6) || b.ue() != 0) return false;
   if (b.read(1)) {
-    if (!b.read(32) || !b.read(32)) return false;
-    if (b.read(1)) b.ue();
+    if (!v.timing.read(b)) return false;
     const uint32_t count = b.ue(1);
     if (!b.good) return false;
-    for (uint32_t i = 0; i < count; ++i) if (b.ue() != 0 || !hrd(b, v.subLayers)) return false;
+    for (uint32_t i = 0; i < count; ++i) if (b.ue() != 0 || !hrd(b, v.subLayers, v.timing.hrdTicks)) return false;
   }
   return !b.read(1) && b.end(); // multilayer extensions are not this contract
 }
@@ -216,6 +229,8 @@ struct Sps {
   uint32_t color = 0x14000003, minCbLog2 = 0, ctbLog2 = 0, numRps = 0, numLongTerm = 0;
   uint32_t longTermPoc[16] = {}; uint16_t longTermUsed = 0;
   bool nested = false, sao = false, longTerm = false, temporalMvp = false; Ptl pt; Rps rps[64];
+  Timing timing;
+  uint32_t minSpatialSegmentation = 0;
   uint32_t ctbWidth() const { return (codedWidth + (1u << ctbLog2) - 1) >> ctbLog2; }
   uint32_t ctbHeight() const { return (codedHeight + (1u << ctbLog2) - 1) >> ctbLog2; }
   uint32_t ctbs() const { return ctbWidth() * ctbHeight(); }
@@ -239,11 +254,14 @@ inline bool vui(Bits &b, Sps &s) {
     if (l || r || t || d) return false;
   }
   if (b.read(1)) {
-    if (!b.read(32) || !b.read(32)) return false;
-    if (b.read(1)) b.ue();
-    if (b.read(1) && !hrd(b, s.subLayers)) return false;
+    if (!s.timing.read(b)) return false;
+    if (b.read(1) && !hrd(b, s.subLayers, s.timing.hrdTicks)) return false;
   }
-  if (b.read(1)) { b.read(1); b.read(1); b.read(1); b.ue(4095); b.ue(16); b.ue(16); b.ue(15); b.ue(15); }
+  if (b.read(1)) {
+    b.read(1); b.read(1); b.read(1);
+    s.minSpatialSegmentation = b.ue(4095);
+    b.ue(16); b.ue(16); b.ue(15); b.ue(15);
+  }
   return b.good;
 }
 inline bool sps(const uint8_t *p, uint32_t n, const Vps &v, Sps &s) {
@@ -322,6 +340,7 @@ inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v) {
 struct Config {
   uint8_t vps[MaxParameter] = {}, sps[MaxParameter] = {}, pps[MaxParameter] = {};
   uint32_t vpsBytes = 0, spsBytes = 0, ppsBytes = 0; Vps v; Sps s; Pps p;
+  uint16_t constantRate256 = 0; // hvcC mean rate when the entire stream declares constantFrameRate
   bool valid() const { return vpsBytes && spsBytes && ppsBytes; }
   bool same(const Config &c) const { return valid() && c.valid() && vpsBytes == c.vpsBytes && spsBytes == c.spsBytes && ppsBytes == c.ppsBytes &&
     !memcmp(vps, c.vps, vpsBytes) && !memcmp(sps, c.sps, spsBytes) && !memcmp(pps, c.pps, ppsBytes); }
@@ -355,6 +374,7 @@ inline bool config(const uint8_t *p, uint32_t n, Config &c) {
   if (!p || n < 23 || n > 3 * MaxParameter + 38 || p[0] != 1 || (p[13] & 0xf0) != 0xf0 ||
       (p[15] & 0xfc) != 0xfc || (p[16] & 0xfc) != 0xfc || (p[17] & 0xf8) != 0xf8 ||
       (p[18] & 0xf8) != 0xf8 || (p[21] & 3) != 3 || (p[22] != 3 && p[22] != 4)) return false;
+  if ((p[21] >> 6) == 1) c.constantRate256 = (uint16_t(p[19]) << 8) | p[20];
   uint32_t at = 23; const uint8_t *sets[3] = {}; uint32_t lengths[3] = {};
   bool haveSei = false;
   for (uint32_t i = 0; i < p[22]; ++i) {
