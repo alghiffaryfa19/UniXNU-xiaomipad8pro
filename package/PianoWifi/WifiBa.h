@@ -3,7 +3,7 @@
 //
 // Boot 10r (2026-11-14) associated as HT and VHT and received 4.3 Mbit/s of TCP, against legacy's 22: the access point asked for
 // a block-ack agreement on TIDs 0, 7 and 3 (window 64, A-MSDU allowed) about once a second, and nobody answered. An agreement is
-// two things here: the reorder unit's queue of that TID set up for the window (a fresh descriptor, WifiAssoc.h reoQueueInit, handed
+// two things here: the reorder unit's queue of that TID updated for the window (WifiAssoc.h reoQueuePatchAgreement, handed
 // to the firmware by its reorder-queue command with the window, which also tells the hardware to answer A-MPDUs with block acks),
 // and our ADDBA response (802.11 9.6.4.3) sent as a management frame. A DELBA of the access point's sets the TID back to a
 // window of one. A request is answered after the queue's command, so the firmware has the window before the first A-MPDU.
@@ -13,7 +13,7 @@
 // the queues of an earlier QoS peer (two blocks alternated) and the access point's first frames of each new association (its
 // four-way handshake's message 1, on a TID the earlier peer had used) were never delivered: inferred, the unit used the old
 // peer's cached queue with its old sequence window and dropped them; joins whose QoS queues were fresh memory all worked. So every
-// join's queues and every agreement's queue are taken from a pool that hands out each address once while the chip stays powered
+// join's queues and DELBA resets are taken from a pool that hands out each address once while the chip stays powered
 // (a pass's restart powers it down and the pool starts again); when the pool is used up it starts again from its beginning,
 // counted and logged.
 //
