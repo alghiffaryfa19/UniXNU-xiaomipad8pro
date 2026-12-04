@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host-only. Real macOS sh, lockf, plutil and both live entry points, isolated from mds."""
+import hashlib
 import json
 import os
 import plistlib
@@ -37,15 +38,7 @@ class Scope(unittest.TestCase):
         self.boot, self.data = self.root / BOOT, self.root / DATA
         for name, dest in [('boot', self.boot), ('data', self.data)]:
             dest.parent.mkdir(parents=True)
-            doc = read(HERE / 'fixtures' / (name + '.plist'))
-            # Explicit synthetic precondition for the transaction tests. The
-            # 04:43 capture ends before the actual privacy configuration.
-            doc['Exclusions'] = {'Paths': []}
-            if name == 'boot':
-                dest.write_bytes(plistlib.dumps(doc, sort_keys=False))
-            else:
-                doc['Opaque'] = b'\x00\xff'
-                dest.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+            shutil.copyfile(HERE / 'fixtures' / (name + '.plist'), dest)
             dest.chmod(0o600)
         self.env = dict(os.environ, PIANO_USERLAND_ROOT=str(self.root),
                         PATH=f'{self.root}/stubs:/usr/bin:/bin:/sbin:/usr/sbin')
@@ -96,7 +89,11 @@ class Scope(unittest.TestCase):
         for name, rel, raw in zip(('boot', 'data'), EXPECTED, self.original):
             path = self.root / rel
             expected = plistlib.loads(raw)
-            expected.setdefault('Exclusions', {})['Paths'] = EXPECTED[rel]
+            expected['Exclusions'] = EXPECTED[rel]
+            items = ''.join(f'\n\t\t<string>{entry}</string>' for entry in EXPECTED[rel])
+            self.assertEqual(path.read_bytes(), raw.replace(b'<array/>', f'<array>{items}\n\t</array>'.encode()))
+            extracted = subprocess.check_output(['plutil', '-extract', 'Exclusions', 'json', '-o', '-', path])
+            self.assertEqual(json.loads(extracted), EXPECTED[rel])
             self.assertEqual(read(path), expected)
             self.assertEqual((snap / 'original' / f'{name}.plist').read_bytes(), raw)
             self.assertEqual(path.stat().st_mode & 0o7777, 0o600)
@@ -120,24 +117,50 @@ class Scope(unittest.TestCase):
                    plistlib.dumps({'Annotations': []}),
                    plistlib.dumps({'Annotations': {'Creation_Predicates': []}}),
                    plistlib.dumps({'Annotations': {'Creation_Predicates': {}}})]
-        for exclusions in ([], 'wrong', {'Paths': {}}, {'Paths': ['/Users']},
-                           {'Paths': [1, 2, 3]}, {'Paths': ['/.fseventsd'] * 3}):
+        for exclusions in ('wrong', {}, {'Paths': []}, {'Paths': ['/Users']}, [1], [''],
+                           ['relative/path'], [['/path']], ['/.fseventsd'] * 2):
             invalid.append(plistlib.dumps(dict(original, Exclusions=exclusions)))
         for predicate, bad_value in (('is.rootfs', 1), ('is.readonly', '0'), ('fstype.apfs', False)):
             doc = read(self.data)
             doc['Annotations']['Creation_Predicates'][predicate] = bad_value
             invalid.append(plistlib.dumps(doc))
-        for raw in invalid:
-            with self.subTest(raw=raw[:40]):
+        store_id, = original['Stores']
+        for key in ('Exclusions', 'ConfigurationModificationVersion', 'ConfigurationModificationDate',
+                    'Options', 'Stores', 'ConfigurationWriteback'):
+            invalid.append(plistlib.dumps({k: v for k, v in original.items() if k != key}))
+        for key, value in [('Stores', []), ('Stores', {}), ('Stores', {'not-a-uuid': original['Stores'][store_id]}),
+                           ('Stores', dict(original['Stores'], **{OTHER_UUID: original['Stores'][store_id]})),
+                           ('Options', []), ('Options', {'ConfigurationType': 'Custom'}),
+                           ('Options', {'ConfigurationType': 'Default', 'Extra': 1}),
+                           ('ConfigurationModificationDate', '2026-12-04T17:36:09Z'),
+                           ('ConfigurationModificationVersion', 1), ('ConfigurationVolumeUUID', ROOT_UUID),
+                           ('NewLayout', True), ('ConfigurationWriteback', True)]:
+            invalid.append(plistlib.dumps(dict(original, **{key: value})))
+        for key, value in [('PartialPath', '/other'), ('PolicyLevel', 'unrecognized'), ('IndexVersion', '102')]:
+            store = dict(original['Stores'][store_id], **{key: value})
+            invalid.append(plistlib.dumps(dict(original, Stores={store_id: store})))
+        for key in ('PartialPath', 'PolicyLevel'):
+            store = {k: v for k, v in original['Stores'][store_id].items() if k != key}
+            invalid.append(plistlib.dumps(dict(original, Stores={store_id: store})))
+        invalid.append(self.original[1].replace(b'<key>Exclusions</key>', b'<key>Exclusions</key><array/><key>Exclusions</key>'))
+        for i, raw in enumerate(invalid):
+            with self.subTest(case=i):
                 self.data.write_bytes(raw)
                 self.invoke(APPLY, ok=False)
                 self.assertEqual(self.contents(), (self.original[0], raw))
                 self.assertFalse(self.snapshots())
                 self.assertEqual(self.restarts(), 0)
 
-    def test_truncated_capture_does_not_authorize_creating_exclusions(self):
-        for name, dest in [('boot', self.boot), ('data', self.data)]:
-            shutil.copyfile(HERE / 'fixtures' / (name + '.plist'), dest)
+    def test_fixtures_match_both_complete_capture_sections(self):
+        # SHA-256 of each XML section after its =====FILE line, including its final LF.
+        self.assertEqual([hashlib.sha256(b).hexdigest() for b in self.original], [
+            'fe132c23e7b8d4bab4816bf099d321b63a5f05cbe4cb45ccf3dd608f7816fd95',
+            '557e3a4ad4c5a44b6c01e176e5e3ad0190927db016105aacaa511a8cf0e66c0c',
+        ])
+
+    def test_truncated_boot_capture_refuses_both(self):
+        doc = read(self.boot)
+        self.boot.write_bytes(plistlib.dumps({'Annotations': doc['Annotations']}))
         before = self.contents()
         self.invoke(APPLY, ok=False)
         self.assertEqual(self.contents(), before)
@@ -215,18 +238,48 @@ class Scope(unittest.TestCase):
         self.assertEqual(((other / self.boot.name).read_bytes(), self.data.read_bytes()), before)
         self.assertEqual(self.restarts(), 1)
 
-    def test_rewrite_preserves_other_exclusion_keys_and_set_order(self):
-        b = read(self.boot)
-        b['Exclusions'] = {'Paths': [], 'ExistingSetting': 'preserve'}
-        self.boot.write_bytes(plistlib.dumps(b))
+    def test_appends_only_missing_paths_and_preserves_owner_xml(self):
+        owner = '/Owner & <Friends>/Résumé\n'
+        existing = '<array><string>/Owner &amp; &lt;Friends&gt;/Résumé\n</string><string>/Volumes</string></array>'
+        boot = self.original[0].replace(b'<array/>', existing.encode()).replace(
+            b'<key>Options</key>', b'<!-- keep this spacing -->  <key>Options</key>')
+        self.boot.write_bytes(boot)
         d = read(self.data)
-        d['Exclusions'] = {'Paths': list(reversed(EXPECTED[DATA]))}
+        d['Exclusions'] = list(reversed(EXPECTED[DATA]))
         self.data.write_bytes(plistlib.dumps(d))
         before = self.contents()
         snap, _ = self.apply()
-        self.assertEqual(read(self.boot)['Exclusions']['ExistingSetting'], 'preserve')
+        self.assertEqual(read(self.boot)['Exclusions'], [owner, '/Volumes'] + [p for p in EXPECTED[BOOT] if p != '/Volumes'])
+        prefix, suffix = boot.split(b'</array>', 1)
+        self.assertTrue(self.boot.read_bytes().startswith(prefix))
+        self.assertTrue(self.boot.read_bytes().endswith(b'</array>' + suffix))
         self.assertEqual(self.data.read_bytes(), before[1])
         self.boot.write_bytes(plistlib.dumps(read(self.boot), fmt=plistlib.FMT_BINARY))
+        self.apply()
+        self.assertEqual(self.restarts(), 1)
+        self.invoke(REVERT, snap)
+        self.assertEqual(self.contents(), before)
+
+    def test_binary_store_preserves_object_bytes_and_expands_references(self):
+        for rel, path in ((BOOT, self.boot), (DATA, self.data)):
+            doc = read(path)
+            if rel == BOOT:
+                # Cross the 256-object boundary on append. Existing scalar records
+                # retain their raw bytes even when container references must widen.
+                doc['Exclusions'] = ['/Already present']
+                raw = plistlib.dumps(doc, fmt=plistlib.FMT_BINARY)
+                count = int.from_bytes(raw[-24:-16], 'big')
+                doc['Exclusions'] += [f'/Owner/{i}' for i in range(255 - count)]
+            path.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+        before = self.contents()
+        snap, _ = self.apply()
+        for rel, path, raw in zip(EXPECTED, (self.boot, self.data), before):
+            expected = plistlib.loads(raw)
+            expected['Exclusions'] += EXPECTED[rel]
+            self.assertEqual(read(path), expected)
+            end = int.from_bytes(raw[-8:], 'big')
+            self.assertEqual(path.read_bytes()[:end], raw[:end])
+        self.assertEqual((before[0][-25], self.boot.read_bytes()[-25]), (1, 2))
         self.apply()
         self.assertEqual(self.restarts(), 1)
         self.invoke(REVERT, snap)
@@ -238,7 +291,7 @@ class Scope(unittest.TestCase):
         self.assertFalse(self.snapshots())
         self.data.write_bytes(self.original[1])
         snap, _ = self.apply('--first-boot')
-        # A later mds rewrite drops the key. First boot must never reassert it.
+        # A later mds rewrite clears the array. First boot must never reassert it.
         self.data.write_bytes(self.original[1])
         self.apply('--first-boot')
         self.assertEqual(self.data.read_bytes(), self.original[1])
@@ -316,11 +369,11 @@ fi''')
         self.assertEqual(json.loads((self.snapshots()[0] / 'receipt.json').read_bytes())['state'], 'rolled-back')
 
         self.invoke(APPLY, '--first-boot')  # retry a transient failure
-        self.assertEqual(read(self.boot)['Exclusions']['Paths'], EXPECTED[BOOT])
+        self.assertEqual(read(self.boot)['Exclusions'], EXPECTED[BOOT])
 
     def test_mds_drops_paths_at_restart(self):
-        self.tool('bin/launchctl', f'''if [ "$1" = kickstart ] && plutil -type Exclusions.Paths.0 "{self.data}" >/dev/null 2>&1; then
-    plutil -remove Exclusions.Paths "{self.data}"
+        self.tool('bin/launchctl', f'''if [ "$1" = kickstart ] && plutil -type Exclusions.0 "{self.data}" >/dev/null 2>&1; then
+    plutil -replace Exclusions -json '[]' "{self.data}"
 fi''')
         self.invoke(APPLY, '--first-boot', ok=False)
         snap, = self.snapshots()
@@ -341,7 +394,7 @@ fi''')
     def test_restore_refuses_unrelated_privacy_change(self):
         snap, _ = self.apply()
         cfg = read(self.data)
-        cfg['Exclusions']['Other'] = ['owner change']
+        cfg['Exclusions'].append('/Owner change')
         self.data.write_bytes(plistlib.dumps(cfg))
         before = self.contents()
         self.invoke(REVERT, snap, ok=False)
@@ -352,7 +405,7 @@ fi''')
         snap, _ = self.apply()
         cfg = read(self.data)
         cfg['Annotations']['Creation_Predicates']['is.alreadyindexed'] = 1
-        del cfg['Exclusions']['Paths']
+        cfg['Exclusions'].clear()
         self.data.write_bytes(plistlib.dumps(cfg))
         self.invoke(REVERT, snap)
         self.assertEqual(self.contents(), self.original)

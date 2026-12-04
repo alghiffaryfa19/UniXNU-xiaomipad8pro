@@ -19,8 +19,7 @@ fi
 base=$root/private/var/piano/live-backups
 copied=$root/private/var/db/Spotlight-V100/CopiedVolumes
 data=$root/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist
-boot_paths='/Users /Applications /private/var /Volumes /System/Volumes/Data /private/var/ngpu /private/var/piano'
-data_paths='/private/var /.Spotlight-V100 /.fseventsd'
+plist_tool=$(dirname "$0")/piano-spotlight-plist.pl
 mode=${1:-apply}
 
 die() { echo "spotlight-scope: $*" >&2; exit 1; }
@@ -87,56 +86,7 @@ diagnostics() {
 
 restart() { "$root/bin/launchctl" kickstart -k system/com.apple.metadata.mds; }
 
-# Both captures show integer APFS, UUID and volume-role predicates. The
-# escaped dots name single keys inside the Creation_Predicates dictionary.
-scope() {
-    plist=$1 wanted=$2
-    if [ "$wanted" = "$boot_paths" ]; then rootfs=1; else rootfs=0; fi
-    for key in 'fstype\.apfs' 'has\.uuid' 'is\.rootfs' 'is\.iseffectiverootfs' 'is\.bootablevolume' 'is\.readonly'; do
-        case "$key" in is*) expected=$rootfs ;; *) expected=1 ;; esac
-        value=$(plutil -extract "Annotations.Creation_Predicates.$key" raw -expect integer -o - "$plist") ||
-            die "missing integer creation predicate $key in $plist"
-        [ "$value" = "$expected" ] || die "unexpected $key in $plist"
-    done
-    container=$(plutil -type Exclusions "$plist" 2>/dev/null) || { echo no_dict; return; }
-    [ "$container" = dictionary ] || die "unexpected Exclusions type in $plist"
-    kind=$(plutil -type Exclusions.Paths "$plist" 2>/dev/null) || { echo no_paths; return; }
-    [ "$kind" = array ] || die "unexpected Exclusions.Paths type in $plist"
-    count=$(plutil -extract Exclusions.Paths raw -expect array -o - "$plist")
-    [ "$count" != 0 ] || { echo empty; return; }
-    # All paths in this item's constants are literal, space-free names.
-    # shellcheck disable=SC2086
-    set -- $wanted
-    [ "$count" = "$#" ] || die "unexpected exclusion count in $plist"
-    remaining=" $wanted "
-    i=0
-    while [ "$i" -lt "$count" ]; do
-        # Append a sentinel so command substitution preserves trailing newlines.
-        value=$(plutil -extract "Exclusions.Paths.$i" raw -expect string -n -o - "$plist" && echo .)
-        value=${value%.}
-        case "$value" in ''|*' '*) die "unexpected exclusion at $i in $plist" ;; esac
-        case "$remaining" in
-            *" $value "*) remaining="${remaining%%" $value "*} ${remaining#*" $value "}" ;;
-            *) die "unexpected or repeated exclusion at $i in $plist" ;;
-        esac
-        i=$((i+1))
-    done
-    echo configured
-}
-
-edit_copy() {
-    shape=$(scope "$1" "$2")
-    case "$shape" in
-        configured) return 0 ;;
-        empty) ;;
-        *) die "no existing Exclusions.Paths array in $1; cannot infer the exclusion layout" ;;
-    esac
-    # Each element comes from the script's fixed list of absolute paths.
-    # shellcheck disable=SC2086
-    elements=$(printf '"%s",' $2)
-    plutil -replace Exclusions.Paths -json "[${elements%,}]" "$1"
-    [ "$(scope "$1" "$2")" = configured ] || die "edit failed verification: $1"
-}
+config() { /usr/bin/perl "$plist_tool" "$boot_uuid" "$@"; }
 
 receipt() {
     printf '{"item":"spotlight-scope","state":"%s","bootVolumeUUID":"%s"}\n' "$2" "$boot_uuid" > "$1/.receipt.tmp" &&
@@ -152,21 +102,17 @@ verify_snapshot() {
     [ "$actual" = "$(cat "$1/SHA256SUMS")" ] || die "backup digest mismatch at $1"
 }
 
-# Allow mds to reserialize either store, refresh its creation predicates, or
-# drop Paths. Preserve the live-item refusal to overwrite unrelated edits.
+# Compare the remainder in a common representation after checking the privacy
+# list separately. mds can refresh its creation predicates on a rewrite.
 other_config() {
     cp "$1" "$2"
     plutil -remove Annotations.Creation_Predicates "$2"
-    if plutil -type Exclusions "$2" >/dev/null 2>&1; then
-        if plutil -type Exclusions.Paths "$2" >/dev/null 2>&1; then plutil -remove Exclusions.Paths "$2"; fi
-        keys=$(plutil -extract Exclusions raw -expect dictionary -o - "$2")
-        if [ -z "$keys" ]; then plutil -remove Exclusions "$2"; fi
-    fi
+    plutil -remove Exclusions "$2"
     plutil -convert xml1 "$2"
 }
 
 check_revert() {
-    scope "$1/before" "$3" >/dev/null
+    config restorable "$2" "$1/before" "$snap/original/$2.plist"
     other_config "$1/before" "$1/current-config"
     other_config "$snap/original/$2.plist" "$1/original-config"
     cmp -s "$1/current-config" "$1/original-config" || die "unrelated configuration changed in $2"
@@ -274,8 +220,8 @@ for tool in /usr/bin/mdutil /bin/ps /bin/launchctl; do
     [ -x "$root$tool" ] || die "required executable missing: $tool"
 done
 diagnostics before
-boot_scope=$(scope "$boot" "$boot_paths")
-data_scope=$(scope "$data" "$data_paths")
+config check boot "$boot"
+config check data "$data"
 
 if [ "$mode" = --revert ]; then
     # Only accept the exact ID printed by apply, or its absolute backup path.
@@ -295,8 +241,10 @@ else
         [ "$active_state" = applied ] ||
             die "interrupted transaction; revert $active"
         verify_snapshot "$active"
-        [ "$boot_scope/$data_scope" = configured/configured ] ||
+        if ! config retained boot "$boot" "$active/new/boot.plist" ||
+           ! config retained data "$data" "$active/new/data.plist"; then
             die "mds configuration drift; inspect and revert $active"
+        fi
         diagnostics after
         echo "$active"
         exit 0
@@ -306,8 +254,8 @@ else
     cp -p "$boot" "$work/original/boot.plist"
     cp -p "$data" "$work/original/data.plist"
     cp -p "$work/original/"*.plist "$work/new/"
-    edit_copy "$work/new/boot.plist" "$boot_paths"
-    edit_copy "$work/new/data.plist" "$data_paths"
+    config edit boot "$work/new/boot.plist"
+    config edit data "$work/new/data.plist"
     snapshot_sums "$work" > "$work/SHA256SUMS"
     verify_snapshot "$work"
     snap=$base/$(date -u +%Y%m%dT%H%M%SZ)-$$-spotlight-scope
@@ -335,8 +283,8 @@ if [ "$mode" != --revert ]; then
     work=''
 else
     # Revalidate the captured preimages before allowing a full snapshot restore.
-    check_revert "$bt" boot "$boot_paths"
-    check_revert "$dt" data "$data_paths"
+    check_revert "$bt" boot
+    check_revert "$dt" data
     receipt "$snap" "$pending"
 fi
 echo "SNAPSHOT $snap"
@@ -349,7 +297,8 @@ if [ "$needs_restart" = 1 ]; then
 fi
 diagnostics after
 if [ "$final" = applied ]; then
-    if [ "$(scope "$boot" "$boot_paths")" != configured ] || [ "$(scope "$data" "$data_paths")" != configured ]; then
+    if ! config retained boot "$boot" "$snap/new/boot.plist" ||
+       ! config retained data "$data" "$snap/new/data.plist"; then
         previous=mds-rewrite
         die 'mds did not retain the requested scopes; first-boot retries suspended'
     fi
