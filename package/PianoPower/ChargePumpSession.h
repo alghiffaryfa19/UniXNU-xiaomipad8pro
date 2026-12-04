@@ -152,7 +152,7 @@ typedef struct {
     uint32_t active_attach, active_service;
     uint8_t active_src, mca_authority;
     uint8_t taper_polls;     /* cfg.parity: consecutive CV polls with the measured battery current under the taper end */
-    uint8_t cell_zone, cell_zone_valid;
+    uint8_t cell_zone, cell_zone_valid, cold_fv;
 } PianoCpState;
 
 typedef struct {

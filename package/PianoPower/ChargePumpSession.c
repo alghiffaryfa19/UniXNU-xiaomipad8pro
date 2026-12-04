@@ -88,6 +88,8 @@ static void sample_cell_zone(const PianoCpSys *y, PianoCpState *s)
         if (y->t_cool_dc < 10 * edge + (s->cell_zone_valid && s->cell_zone < edge ? 20 : 0)) break;
         zone = edges[i];
     }
+    if (!s->cell_zone_valid || y->t_warm_dc >= 180 || dc_floor(y->t_warm_dc) <= 16)
+        s->cold_fv = y->t_warm_dc < 180;
     s->cell_zone = zone;
     s->cell_zone_valid = 1;
 }
@@ -148,6 +150,26 @@ uint32_t piano_cp_ibus_budget(const PianoCpSys *sys, const struct piano_cp_in *d
     return umin(source_ibus_budget(sys, drv, mv), PIANO_CPS_STAGE_IBUS_MA);
 }
 
+static void profile_input(const PianoCpConfig *c, const PianoCpSys *sys, const struct piano_cp_in *drv,
+                          const PianoCpState *s, PianoChargeCpInput *ci)
+{
+    ci->full_charge = c->full_charge && (!c->parity || drv->mipps_verified);
+    ci->soc_valid = 1;
+    ci->parity = c->parity;
+    ci->t_cool_c = dc_floor(sys->t_cool_dc);
+    if (c->parity && s->cell_zone_valid && s->cell_zone < 18)
+        ci->t_cool_c = s->cell_zone;
+    ci->t_warm_c = c->parity ? dc_floor(sys->t_warm_dc) : dc_ceil(sys->t_warm_dc);
+    ci->soc_max_pct = sys->soc_pct;
+}
+
+static int32_t cell_fv_mv(const PianoCpState *s)
+{
+    if (s->curve.profile == PIANO_CHG_CP_WARM) return 4060;
+    if (s->cell_zone < 18) return s->cold_fv ? 4500 : 4480;
+    return s->curve.profile == PIANO_CHG_CP_FFC ? 4550 : 4480;
+}
+
 uint32_t piano_cp_ibat_target(const PianoCpConfig *c, const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s,
                               int run, uint32_t vbus_mv)
 {
@@ -156,22 +178,15 @@ uint32_t piano_cp_ibat_target(const PianoCpConfig *c, const PianoCpSys *sys, con
     zero(&ci, sizeof ci);
     ci.now_ms = sys->now_ms;
     ci.t_valid = 1;
-    ci.soc_valid = 1;
+    profile_input(c, sys, drv, s, &ci);
     ci.verified = 1;   /* the curve's own gate means "a session may run"; what verification changes is the budget below */
-    ci.full_charge = c->full_charge && (!c->parity || drv->mipps_verified);
     ci.running = (uint8_t)(run != 0);
     ci.vbat_max_mv = sys->vbat_max_mv;
     ci.vbat_min_mv = sys->vbat_min_mv;
-    ci.t_cool_c = dc_floor(sys->t_cool_dc);
-    if (c->parity && s->cell_zone_valid && s->cell_zone < 18)
-        ci.t_cool_c = s->cell_zone;
-    ci.t_warm_c = c->parity ? dc_floor(sys->t_warm_dc) : dc_ceil(sys->t_warm_dc);
-    ci.soc_max_pct = sys->soc_pct;
     ci.cell_ma_max = iabs(sys->ibat_a_ma) > iabs(sys->ibat_b_ma) ? sys->ibat_a_ma : sys->ibat_b_ma;
     ci.ibat_ma = sys->ibat_a_ma + sys->ibat_b_ma;
     ci.apdo_ma = c->mca ? source_ibus_budget(sys, drv, vbus_mv) : piano_cp_ibus_budget(sys, drv, vbus_mv);
     ci.vbus_mv = vbus_mv;
-    ci.parity = c->parity;
     uint32_t ma = piano_charge_cp_ibat_ma(&ci, &s->curve);
     if (!c->parity && c->mca && sys->src_kind == PIANO_CPS_SRC_PPS && (c->fast || drv->mipps_verified) &&
         ci.t_cool_c >= 15 && ci.t_warm_c < PIANO_CPS_TBAT_EXIT_MAX &&
@@ -442,6 +457,13 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA) return PIANO_CPS_EXIT_CELL_OCP;
     if (x->c->parity && y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_PARITY_IBAT_MAX_MA)
         return PIANO_CPS_EXIT_IBAT_HIGH;
+    if (x->c->parity) {
+        PianoChargeCpInput ci = {0};
+        profile_input(x->c, y, d, s, &ci);
+        piano_charge_cp_select_profile(&ci, &x->s->curve);
+        if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_max_mv > cell_fv_mv(s))
+            return PIANO_CPS_EXIT_TAPER;
+    }
     /* sim (fork B): the gauges' sign checked against the pump: the pump pushing >= 2 A into the cells while they read as a
      * discharge of more than half of it means the pack currents cannot be trusted (an inverted sign hides the per-pack share) */
     if (d->switching && adc_has(d, PIANO_CP_ADC_IBAT) && d->adc.ibat_ma >= 2000 && y->cells_valid &&
@@ -532,7 +554,7 @@ static int may_start(Ctx *x)
     }
     if (start + PIANO_CPS_APDO_HEADROOM_MV > PIANO_CPS_REQ_MAX_MV) return 0;
     const uint32_t target = piano_cp_ibat_target(c, y, d, s, 0, start);
-    return c->parity ? target > 1500u : target >= PIANO_CPS_EXIT_IBAT_MA + 500u;
+    return c->parity ? y->vbat_max_mv <= cell_fv_mv(s) && target > 1500u : target >= PIANO_CPS_EXIT_IBAT_MA + 500u;
 }
 
 /* the bus OCP for the bus target: max(target, live ibus) + 1000, within [1000, 7000], reprogrammed on a step's move.

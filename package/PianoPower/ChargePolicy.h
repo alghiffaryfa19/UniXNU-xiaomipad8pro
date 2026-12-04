@@ -574,6 +574,7 @@ typedef struct {
 } PianoChargeCpInput;
 typedef struct {uint8_t profile, stage, warm_valid; uint32_t warm_ma; uint64_t warm_ms;} PianoChargeCpState;
 enum {PIANO_CHG_CP_NORMAL = 0, PIANO_CHG_CP_FFC, PIANO_CHG_CP_COLD, PIANO_CHG_CP_COOL, PIANO_CHG_CP_WARM};
+void piano_charge_cp_select_profile(const PianoChargeCpInput *in, PianoChargeCpState *s);
 uint32_t piano_charge_cp_ibat_ma(const PianoChargeCpInput *in, PianoChargeCpState *s);
 
 #ifdef __cplusplus
