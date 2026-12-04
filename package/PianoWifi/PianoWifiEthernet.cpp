@@ -35,6 +35,7 @@
 #include <IOKit/network/IONetworkMedium.h>
 #include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputDropped
 #pragma clang diagnostic pop
+#include "../include/PianoIfSelfName.h"   // en0 takes unit 0 in the kernel at the hand-over (2026-12-05)
 #include "PianoWifiNet.h"
 #include "WifiTxPull.h"   // the TX pull model's contract (piano-wifi-tx-pull), shared with tests/tx_pull_host.cpp
 #include "WifiApple80211.h"   // kSheng*: the UniXNU-sheng binding bits, read where the medium is chosen (below; the class
@@ -643,6 +644,17 @@ bool PianoWifiEthernet::start(IOService *provider)
     OSSafeReleaseNULL(unit);
   }
   fInterface->registerService(kIOServiceSynchronous);
+  // The hand-over's interface takes unit 0 the same way PianoNullEthernet's did (PianoIfSelfName.h): en0 was just freed, and
+  // configd's database may not have met the placeholder yet (a fast radio) or may hold another unit for this address (the
+  // boot of 2026-12-05 04:34: en3). Not with the preassigned identity (that A/B names the interface by its properties), and
+  // only from the kernel's own threads: IONetworkStack checks the calling task.
+  if (en0Free && !preassigned) {
+    const pianoifname::Result named = pianoIfNameUnit0(fInterface, 1000);
+    note("PianoEn0SelfNameV1 %s: unit %d, %u request(s), %u ms, last error %#x%s", pianoifname::outcomeName(named.outcome),
+         int(named.unit), named.attempts, named.waitedMs, unsigned(named.lastError),
+         (named.outcome == pianoifname::kNamedByUs || named.outcome == pianoifname::kAlreadyNamed) && named.unit != 0
+             ? " (NOT en0)" : "");
+  }
   // PianoWifi's network boundary: from here its thread may hand frames and the link's state to this driver.
   piano_wifi_net_client client;
   bzero(&client, sizeof client);
