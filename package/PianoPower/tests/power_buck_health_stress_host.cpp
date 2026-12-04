@@ -605,8 +605,8 @@ static void defaults() {
   CHECK(source.is_open());
   const std::string code{std::istreambuf_iterator<char>(source), std::istreambuf_iterator<char>()};
   for (const char *setting : {"gArgs.b4pd = bootArg(\"piano-power-b4pd\", 0) == 1;",
-                              "gArgs.cp = bootArg(\"piano-power-cp\", 0) == 1;",
-                              "gArgs.cpAuto = gArgs.cpMca && bootArg(\"piano-power-cp-auto\", 0) == 1;",
+                              "gArgs.cp = bootArg(\"piano-power-cp\", chargeimage::defaults.cp) == 1;",
+                              "gArgs.cpAuto = gArgs.cpMca && bootArg(\"piano-power-cp-auto\", chargeimage::defaults.cpAuto) == 1;",
                               "o.sourceMax = true;",
                               "gArgs.healthStop = bootArg(\"piano-power-health-stop\", 80);",
                               "gArgs.healthResume = bootArg(\"piano-power-health-resume\", 75);"})

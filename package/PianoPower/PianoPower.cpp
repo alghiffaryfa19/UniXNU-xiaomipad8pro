@@ -97,6 +97,7 @@ extern "C" {
 #include "UsbcObservation.h"
 #include "UsbcRelay.h"   // the USB-C owners for one client kext (package/include/PianoUsbcContract.h, PianoUsbcRelay.cpp)
 #include <PianoUsbcArbiter.h>   // the connector plan (the wake-on-plug edge; PianoUsbcRelay.cpp is the same kext's side)
+#include "ChargeImageDefaults.h"
 #include "ChargeLink.h"
 #include "ChargeLog.h"
 #include "ChargeState.h"  // the effective charge state text (machdep.piano_power_charge; c17.3 governance)
@@ -191,7 +192,7 @@ void readArgs()
   if (gArgs.period > 3600) gArgs.period = 3600;
   gArgs.gauge = bootArg("piano-power-gauge", 1);
   gArgs.write = bootArg("piano-power-write", 1);
-  gArgs.hv = bootArg("piano-power-hv", 1);
+  gArgs.hv = bootArg("piano-power-hv", chargeimage::defaults.hv);
   if (gArgs.hv > 2) gArgs.hv = 0;
   gArgs.b4pd = bootArg("piano-power-b4pd", 0) == 1;
   gArgs.policy = bootArg("piano-power-policy", 1);
@@ -214,7 +215,7 @@ void readArgs()
   // the other 9 V object when the mode's own is missing, the stock 9 V rows, QC2/QC3 9 V, and the 48 degC warm float with its hold
   gArgs.hvOrder = bootArg("piano-power-hv-order", 1) == 1;
   gArgs.hvCaps = bootArg("piano-power-hv-caps", 1) == 1;
-  gArgs.qc = bootArg("piano-power-qc", 1) == 1;
+  gArgs.qc = bootArg("piano-power-qc", chargeimage::defaults.qc) == 1;
   gArgs.fvHot = bootArg("piano-power-fv-hot", 1) == 1;
   gArgs.warmFcc = bootArg("piano-power-warm-fcc", 1) ? 1 : 0;
   // Stock current tables (xiaomi_mca.c): the FLOAT/unknown 5 V
@@ -235,16 +236,16 @@ void readArgs()
   // owner UX 2026-12-01: plugging external power while the display is dark lights the display. Default on; live switch
   // machdep.piano_power_wake_on_plug; the rules are WakeOnPlug.h (host-tested).
   gArgs.wakeOnPlug = bootArg("piano-power-wake-on-plug", 1) == 1;
-  gArgs.cp = bootArg("piano-power-cp", 0) == 1;     // SC8541 session opt-in; switching also needs the arm
+  gArgs.cp = bootArg("piano-power-cp", chargeimage::defaults.cp) == 1;     // SC8541 session opt-in; switching also needs the arm
   gArgs.reverseVbus = bootArg("piano-power-reverse-vbus", 0) == 1;
   gArgs.cpMca = gArgs.cp && bootArg("piano-power-cp-mca", 1) == 1;
-  gArgs.cpAuto = gArgs.cpMca && bootArg("piano-power-cp-auto", 0) == 1;
+  gArgs.cpAuto = gArgs.cpMca && bootArg("piano-power-cp-auto", chargeimage::defaults.cpAuto) == 1;
   // The governed compiled default (c17.3): the token may be absent and then reads 1; machdep.piano_power_charge
   // carries the effective state with its source so the verify does not grep the raw line (ChargeState.h).
   uint32_t cpFullRaw = 1;
   gArgs.cpFullGiven = PE_parse_boot_argn("piano-power-cp-full", &cpFullRaw, sizeof cpFullRaw);
   gArgs.cpFull = gArgs.cpMca && cpFullRaw == 1;
-  gArgs.mipps = bootArg("piano-power-mipps", 1) == 1;   // MiPPS: load the private key file (the engine runs only with it)
+  gArgs.mipps = bootArg("piano-power-mipps", chargeimage::defaults.mipps) == 1;   // MiPPS: load the private key file (the engine runs only with it)
   gArgs.ps = bootArg("piano-power-ps", 1);            // the battery for macOS (PianoBattery.cpp)
   gArgs.psFields = gArgs.ps && bootArg("piano-power-ps-fields", 1) == 1;  // read-only cycle, health and time reporting
   gArgs.psHealth = gArgs.psFields && bootArg("piano-power-ps-health", 1) == 1; // 27.3 logical-pack health input
