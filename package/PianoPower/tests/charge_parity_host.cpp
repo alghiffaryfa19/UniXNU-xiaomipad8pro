@@ -793,6 +793,22 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     stop(PIANO_CPS_EXIT_AUTH_LOST, [](auto &x, auto &, auto &) {x.pd_authenticated = 0;});
     stop(PIANO_CPS_EXIT_AUTH_LOST, [](auto &, auto &d, auto &) {d.mipps_verified = 0;});
     stop(PIANO_CPS_EXIT_IBAT_HIGH, [](auto &x, auto &, auto &) {x.ibat_a_ma = 6200; x.ibat_b_ma = 6201;});
+    // Low IBUS alone asks for a rise. Probe the gauge trim around the 12 A FFC target.
+    for (const int delta : {-400, -399, 0, 1}) {
+        auto input = y;
+        auto driver = d;
+        auto state = st;
+        PianoCpPlan vote{};
+        state.next_ms = input.now_ms;
+        input.ibat_a_ma = 6000;
+        input.ibat_b_ma = 6000 + delta;
+        driver.adc.ibus_ma = 700;
+        piano_cp_decide(&cfg, &input, &driver, &state, &vote);
+        CHECK(vote.ibat_target_ma == 12000 && !vote.exit_reason);
+        const int direction = (state.req_mv > st.req_mv) - (state.req_mv < st.req_mv);
+        CHECK(direction == (delta <= -400 ? 1 : delta > 0 ? -1 : 0),
+              "IBAT offset %d mA: PPS direction %d", delta, direction);
+    }
     // Measured per-pack sums, all:30840,30862,102072. The APDO budget still limits the target to 2 * 6000.
     for (const int total : {11817, 11894, 12125, 12400}) {
         y.ibat_a_ma = total / 2;

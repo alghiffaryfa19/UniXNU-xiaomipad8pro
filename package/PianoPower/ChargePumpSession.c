@@ -29,6 +29,7 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define REG_STEP_MV 20u
 #define REG_DOWN_MAX_MV 200u
 #define REG_BAND_BELOW_MA 200      /* the bus held within 200 mA below the target */
+#define IBAT_HEADROOM_MA 400
 #define REG_ABOVE_MA 100
 #define REG_WELL_ABOVE_MA 500
 #define REG_IBUS_PER_STEP_MA 140   /* ~140 mA per 20 mV */
@@ -702,8 +703,9 @@ static int regulate(Ctx *x, int cv)
         unsigned n = (unsigned)((ibus - t) / REG_IBUS_PER_STEP_MA);
         n = n < 1u ? 1u : n > REG_DOWN_MAX_MV / REG_STEP_MV ? REG_DOWN_MAX_MV / REG_STEP_MV : n;
         step(x, -1, n);
-    } else if (ibus > t + REG_ABOVE_MA || ibat > (int32_t)target + REG_WELL_ABOVE_MA) step(x, -1, 1);
-    else if (ibus < t - band && vbus < window - 100 && !(cv && y->vbat_max_mv >= cv_mv(x->c, s) - CV_HOLD_MV)) {
+    } else if (ibus > t + REG_ABOVE_MA || ibat > (int32_t)target + (x->c->parity ? 0 : REG_WELL_ABOVE_MA)) step(x, -1, 1);
+    else if (ibus < t - band && (!x->c->parity || ibat <= (int32_t)target - IBAT_HEADROOM_MA) &&
+             vbus < window - 100 && !(cv && y->vbat_max_mv >= cv_mv(x->c, s) - CV_HOLD_MV)) {
         unsigned n = 1u;
         if (x->c->mca && !cv && t - ibus > 400) {
             n = (unsigned)(t - ibus) / (REG_IBUS_PER_STEP_MA * 2u);
