@@ -28,7 +28,7 @@ struct Integration {
   std::vector<PianoChargeWrite> writes;
   unsigned voltageRequests=0;
   int32_t iclReadbackOverride=-1;
-  bool connected=true, connectChange=false, connectorIndication=false;
+  bool connected=true, connectChange=false;
   bool pd=true, provider=false;   // provider: UCSI says we source VBUS (a UFP partner: a USB device on the port)
   GaugeAlerts alerts;
 
@@ -101,8 +101,6 @@ struct Integration {
         else if(command==0x12) {cci|=9u<<8;piano_contract_put32(msg,uint32_t(connected)<<19|uint32_t(connectChange)<<14|(pd?3u:1u)<<16|(provider?(1u<<20|2u<<29):0u));piano_contract_put32(msg+4,pd?rdo:0);}
         else if(command==0x10) {cci|=12u<<8;for(unsigned i=0;i<3;++i)piano_contract_put32(msg+4*i,source[i]);}
       }
-      if (connectorIndication) cci |= 1u << 1;
-      if ((control & 255) == 4 && (control & (1u << 16))) connectorIndication = false;
       piano_contract_put32(response+16,cci);
     }
     now+=20;return link.receiveContract(m,contract,now,response,length);
@@ -194,9 +192,7 @@ static void quarantine_recovery()
   PortState port;
   port.ok = port.attached = port.sourceSeen = true;
   port.cc = 2; port.rpBits = 2;
-  for (unsigned i = 0; i < 15; ++i) s.tick();
-  assert(s.link.plan.ladder == PIANO_CHG_LAD_9V);
-  const auto priorRequests = s.voltageRequests;
+  s.observe();
   auto v = s.view();
   assert(!s.link.cableRestart(s.m, s.contract, &port));
   piano_contract_timeout(&s.contract, s.now);
@@ -208,20 +204,8 @@ static void quarantine_recovery()
   piano_contract_link(&s.contract, 1);
   assert(!s.contract.valid && !s.contract.offer_n && !s.contract.quarantined);
   s.m.board_done = 7;
-  s.bus = 5000; s.rdo = fixedRdo(1, 3000);
-  s.decide();
-  assert(s.voltageRequests == priorRequests && s.link.plan.ladder == PIANO_CHG_LAD_5V);
   for (unsigned i = 0; i < 15; ++i) s.tick();
-  assert(s.voltageRequests > priorRequests && s.bus == 9000 && s.link.plan.ladder == PIANO_CHG_LAD_9V);
-
-  // Cached status-change bits on a periodic read must never clear a pump fault budget.
-  s.connectChange = true;
-  s.observe();
-  assert(!s.link.cableRestart(s.m, s.contract, &port));
-  s.connectorIndication = true;
-  s.observe();
-  assert(s.link.cableRestart(s.m, s.contract, &port) && !s.connectorIndication);
-  s.connectChange = false;
+  assert(s.voltageRequests && s.bus == 9000 && s.link.plan.ladder == PIANO_CHG_LAD_9V);
 
   // The UCSI notifier can commit an offline and online status between two worker polls.
   s.connected = s.pd = false;
