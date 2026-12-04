@@ -351,6 +351,8 @@ static void pumpParity()
         PianoCpSys y = cpSys();
         piano_cp_in d = cpDrv();
         y.t_warm_dc = 500;   // 50 degC: under the stock 55, over the conservative 37/45
+        CHECK(!piano_cp_may_start(&c, &y, &d, &s), "50 degC with a cell above 4060 mV");
+        y.vbat_max_mv = 4060;
         CHECK(piano_cp_may_start(&c, &y, &d, &s) == 1, "50 degC enters with the parity");
         y.t_warm_dc = 550;
         CHECK(piano_cp_may_start(&c, &y, &d, &s) == 0, "the stock entry still ends at 55 degC");
@@ -762,6 +764,16 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     stop(PIANO_CPS_EXIT_HEALTH, [](auto &x, auto &, auto &) {x.health_hold = 1;});
     stop(PIANO_CPS_EXIT_GAUGE, [](auto &x, auto &, auto &) {x.cells_valid = 0;});
     stop(PIANO_CPS_EXIT_GAUGE, [](auto &, auto &d, auto &) {d.adc.valid = 0;});
+    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.vbat_max_mv = 4551;});
+    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.t_warm_dc = 480; x.vbat_max_mv = 4100;});
+    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.vbat_min_mv = 3449;});
+    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.soc_pct = 95; x.vbat_max_mv = 4481;});
+    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {
+        x.t_cool_dc = 120; x.t_warm_dc = 180; x.vbat_max_mv = 4481;
+    });
+    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {
+        x.t_cool_dc = 120; x.t_warm_dc = 160; x.vbat_max_mv = 4501;
+    });
     stop(PIANO_CPS_EXIT_TBAT, [](auto &x, auto &, auto &) {x.t_warm_dc = 550;});
     stop(PIANO_CPS_EXIT_TBAT, [](auto &x, auto &, auto &) {x.t_cool_dc = 79;});
     stop(PIANO_CPS_EXIT_CONN, [](auto &x, auto &, auto &) {x.t_conn_dc = 500;});
