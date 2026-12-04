@@ -370,7 +370,7 @@ static void testAttachStateRefresh()
   report[19] = sum8(report.data(), 19);
   send(recovery, 1, {report});
   const CommandWire query{0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38, 0xa1, 1, 1, 0xda};
-  CHECK(recovery.property(kAttachedProperty, -1) == 1);
+  CHECK(recovery.property(kAttachedProperty, -1) == 0);
   CHECK(recovery.commands.size() == 6 && recovery.commands[0] == normal.commands[0] && recovery.commands[1] == query);
   CHECK(std::equal(normal.commands.begin() + 1, normal.commands.end(), recovery.commands.begin() + 2));
 

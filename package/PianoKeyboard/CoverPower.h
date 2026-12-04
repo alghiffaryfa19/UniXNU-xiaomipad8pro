@@ -17,7 +17,7 @@
 //                display stays off for kEarlyWakeMs after that, the MCU is blanked again.
 #ifndef PIANO_KEYBOARD_COVER_POWER_H
 #define PIANO_KEYBOARD_COVER_POWER_H
-#include <stdint.h>
+#include "Wn8030Piano.h"
 
 namespace pianokeyboard {
 
@@ -140,7 +140,7 @@ inline bool wakeNow(bool answered, bool policyNow, int hall, bool attached)
 // ------------------------------------------------------------------------------------------------------------- the MCU's power
 class CoverPower {
  public:
-  enum class Step : uint8_t { none, release, blank, unblank };
+  enum class Step : uint8_t { none, release, blank, unblank, retryUnblank };
   static constexpr uint64_t kEarlyWakeMs = 10000;
 
   void configure(bool enabled) { enabled_ = enabled; }
@@ -155,6 +155,7 @@ class CoverPower {
   {
     if (state == display_) return Step::none;
     display_ = state;
+    retryDue_ = 0;
     if (state != 0) early_ = false;
     return settle(nowMs);
   }
@@ -163,6 +164,7 @@ class CoverPower {
   {
     if (asleep == asleep_) return Step::none;
     asleep_ = asleep;
+    retryDue_ = 0;
     early_ = false;
     const Step step = settle(nowMs);
     return asleep && running_ ? Step::release : step;
@@ -170,7 +172,7 @@ class CoverPower {
   // gpio95 rose while blanked and awake; now: the display may wake now (wakeNow()).
   Step wakeRequest(bool now, uint64_t nowMs)
   {
-    if (!enabled_ || running_ || asleep_ || !now) return Step::none;
+    if (!enabled_ || running_ || asleep_ || retryLowUntil_ || !now) return Step::none;
     early_ = true;
     earlySince_ = nowMs;
     ++earlyWakes_;
@@ -186,13 +188,54 @@ class CoverPower {
     }
     return Step::none;
   }
+  // A 0x43 starts a series. Duplicate reports must not postpone a deadline.
+  // A probing byte between verdicts preserves the backoff; only a good link or
+  // physical detach ends it. The serving thread owns both the timer and the bus.
+  KeyboardLink link() const { return link_; }
+  bool observeAttach(uint8_t state)
+  {
+    const KeyboardLink next = keyboardLink(state);
+    const bool changed = next != link_;
+    link_ = next;
+    if (!connectedBit(state) || next == KeyboardLink::ok) {
+      retry_ = false;
+      retryIndex_ = 0;
+      retryDue_ = 0;
+    } else if (state == 0x43) {
+      retry_ = true;
+    }
+    return changed;
+  }
+  bool retryPending() const { return retry_ || retryLowUntil_; }
+  bool retryDue(uint64_t now) const
+  {
+    const uint64_t deadline = retryLowUntil_ ? retryLowUntil_ : retryDue_;
+    return display_ == 1 && deadline && now >= deadline;
+  }
+  Step retryTick(uint64_t now)
+  {
+    if (!retryPending() || asleep_ || display_ != 1) return Step::none;
+    if (retryLowUntil_) {
+      if (now < retryLowUntil_) return Step::none;
+      retryLowUntil_ = 0;
+      settle(now);
+      return Step::retryUnblank;
+    }
+    constexpr unsigned waits[] = {30000, 60000, 120000, 300000};
+    if (!retryDue_) retryDue_ = now + waits[retryIndex_];
+    if (now < retryDue_) return Step::none;
+    if (retryIndex_ < 3) ++retryIndex_;
+    retryDue_ = now + waits[retryIndex_];
+    retryLowUntil_ = now + 1000;
+    return settle(now);
+  }
   uint32_t blanks() const { return blanks_; }
   uint32_t unblanks() const { return unblanks_; }
   uint32_t earlyWakes() const { return earlyWakes_; }
   uint32_t earlyTimeouts() const { return earlyTimeouts_; }
 
  private:
-  bool want() const { return enabled_ && (asleep_ || (display_ == 0 && !early_)); }
+  bool want() const { return retryLowUntil_ || (enabled_ && (asleep_ || (display_ == 0 && !early_))); }
   Step settle(uint64_t)
   {
     const bool blank = want();
@@ -209,6 +252,10 @@ class CoverPower {
     return Step::none;
   }
   bool enabled_ = false, running_ = true, asleep_ = false, early_ = false;
+  KeyboardLink link_ = KeyboardLink::detached;
+  bool retry_ = false;
+  unsigned retryIndex_ = 0;
+  uint64_t retryDue_ = 0, retryLowUntil_ = 0;
   int display_ = -1;
   uint64_t earlySince_ = 0;
   uint32_t blanks_ = 0, unblanks_ = 0, earlyWakes_ = 0, earlyTimeouts_ = 0;

@@ -192,9 +192,10 @@ class CoverFixture {
   {
     const bool on = connectedBit(state);
     if (gate_.attach(on)) releaseInput();
+    if (power_.observeAttach(state))
+      changes.emplace_back(kAttachedProperty, power_.link() == KeyboardLink::ok);
     if (attached_ == on) return;
     attached_ = on;
-    changes.emplace_back(kAttachedProperty, int(on));
     if (on) sendAttachCommands(state);
   }
 
