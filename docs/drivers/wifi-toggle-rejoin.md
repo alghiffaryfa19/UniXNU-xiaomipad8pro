@@ -101,10 +101,28 @@ is the existing failure restart (first back-off 1 s). The fresh pass posts drive
 a fresh SET20, as after a wake. With N=2, `machdep.piano_wifi_link_drop=2` drives the whole recovery path on demand.
 
 `machdep.piano_wifi_ends` (read-only string) keeps how the associations of this boot ended. It holds counts by kind (ours,
-deauth, disassoc, kickout, bmiss, noassoc), the deaf joins, the restarts taken and refused by the gap, the kickouts kept with
+deauth, disassoc, kickout, bmiss, noassoc, vdev-stop, probe-timeout), the deaf joins, the restarts taken and refused by the gap, the kickouts kept with
 the last kickout reason, and the last eight ends with uptime, reason, time up, data-path entries, channel, authorization,
 SET20 generation and verdict. It carries no network name or address. PianoWifi's own lines reach only the USB console on the
 installed boot. This sysctl therefore lets a natural loss be read after the fact. Host test: `tests/deaf_join_host.cpp`.
+
+## Connection monitoring
+
+| Ubuntu reference | PianoWifi behavior |
+| --- | --- |
+| ath12k `wmi.c:7671–7679`, `wmi.c:7720–7732`, `mac.c:1982–1999` | A matching roam beacon miss or peer inactivity kickout ends the station immediately in `staOnEvent`. Other kickout reasons remain diagnostics by default. Ubuntu also schedules delayed loss when beacons do not resume. |
+| ath12k `wmi.c:7315–7331` | `VDEV_STOPPED` acknowledges a requested stop. On the live station it ends the link and skips sending another vdev down or stop. |
+| mac80211 `mlme.c:53–88`, `mlme.c:4873–4916`, `mlme.c:9255–9309` | The authorized station waits 30 seconds without unicast RX, then submits up to five probes, each with 500 ms for a reply. A scoped IPv4 default route enables gateway ARP on the data path. Otherwise the station sends AP probe requests, first two directed and the last three broadcast. |
+| mac80211 `mlme.c:9374–9424` | A unicast MSDU for this station resets the idle deadline. An AP probe response satisfies the AP fallback. Keeping TX acknowledgements out of the idle calculation lets the monitor detect the documented Pad2 unicast RX failure. |
+
+The worker drains RX before expiring a probe. Scan activity, sleep, local send backpressure and a change of probe target
+do not count as failed probes. Loss sets the station snapshot to idle and clears its public BSSID. The Apple80211
+front end emits LINK_CHANGED down with the IEEE 802.11 reason, then SSID_CHANGED and BSSID_CHANGED. Firmware teardown
+retains the peer address for deletion, and the existing rejoin path can scan again.
+
+Read the boot's counters with `sysctl machdep.piano_wifi_conn_monitor`. The result counts ARP and AP probes sent, recoveries,
+unanswered submissions, local deferrals, and losses from probe exhaustion, beacon miss, kickout and vdev stop. The
+`wifi_conn_monitor_host` suite drives the WMI loss events, REO receive and transmit rings, and Apple80211 link event payload.
 
 ## Fix-image gate
 

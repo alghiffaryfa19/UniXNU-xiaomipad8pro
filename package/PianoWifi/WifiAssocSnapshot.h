@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define PIANO_WIFI_ASSOC_SNAPSHOT_VERSION 4u
+#define PIANO_WIFI_ASSOC_SNAPSHOT_VERSION 5u
 #define PIANO_WIFI_ASSOC_SSID_MAX 32u
 #define PIANO_WIFI_ASSOC_RSN_MAX 64u
 
@@ -39,13 +39,14 @@ struct piano_wifi_assoc_snapshot {
                                // answer's width bit and the width comparison read it; zero before the join chose one)
   uint8_t rsn_length;
   uint8_t rsn[PIANO_WIFI_ASSOC_RSN_MAX]; // whole RSN IE of the selected BSS
+  uint16_t disconnect_reason; // IEEE 802.11 reason for an involuntary loss, zero when absent
 };
 
 // Returns 0 and fills a current-version snapshot. The function is safe before the
 // station starts and reports power off/idle in that case.
 // Version the symbol as well as the record so a mixed kext pair cannot write
 // the larger snapshot into an older front end's buffer.
-int piano_wifi_assoc_snapshot_v4(struct piano_wifi_assoc_snapshot *out);
+int piano_wifi_assoc_snapshot_v5(struct piano_wifi_assoc_snapshot *out);
 
 // wifi6-he (opt-in piano-wifi-he): the radio's own HE capability as eight words — the MAC capability word and its extension,
 // the three PHY capability words, then the MCS supports of the 2.4 and 5 GHz bands (the service-ready-ext event's MAC/PHY

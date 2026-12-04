@@ -652,6 +652,11 @@ bool PianoWifiEthernet::start(IOService *provider)
   client.input = &PianoWifiEthernet::netInput;
   client.link = &PianoWifiEthernet::netLink;
   client.sent = &PianoWifiEthernet::netSent;
+  client.ifindex = [](void *ctx) -> uint32_t {
+    auto *self = static_cast<PianoWifiEthernet *>(ctx);
+    ifnet_t ifp = self->fInterface ? self->fInterface->getIfnet() : nullptr;
+    return ifp ? ifnet_index(ifp) : 0;
+  };
   const int rc = piano_wifi_net_attach(&client);
   fAttached = rc == 0;
   // Without the preassignment bit the BSD name comes later, from configd (the counters' lines carry it): getUnitNumber() is 0

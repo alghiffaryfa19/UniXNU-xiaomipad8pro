@@ -144,7 +144,6 @@ enum StaReport : uint32_t {
   kStaRepKickoutKept,      // a: the firmware's reason, b: how many in this association (options.kickoutEnds off)
   kStaRepSaeFrame,         // wifi-sae: a: the transaction (1 commit, 2 confirm) out or relayed up, b: the payload's bytes
   kStaRepSaeState,         // wifi-sae: a: SaeRelayState, b: the relay's counters' snapshot low word (commits+confirms)
-  kStaRepReoQueue,        // a: the TID, b: the initial queue descriptor's info0 word
 };
 
 enum StaDisconnect : uint32_t {
@@ -1533,7 +1532,6 @@ inline int staRun(Sta &s, uint64_t nowMs)
       const uint32_t tid = s.tidsSent;
       uint8_t *q = s.env.reoq.va + reoqOffset(tid);
       reoQueueInit(q, tid, 1, 0);
-      say(s, kStaRepReoQueue, tid, wmiGet(q, 2));
       const uint64_t bus = s.env.reoq.bus + reoqOffset(tid);
       if (!post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) {
             return assocBuildReorderQueueSetup(w, b, c, vdev, peer, tid, bus, 1);

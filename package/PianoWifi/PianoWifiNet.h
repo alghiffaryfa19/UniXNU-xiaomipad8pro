@@ -37,8 +37,8 @@ extern "C" {
  * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends.
  * The completions: `sent(ctx, 1)` on PianoWifi's thread at most once per transmit turn that freed at least one slot of the
  * TX ring (never once per frame), so the client's output (PianoWifiEthernet's pull model, piano-wifi-tx-pull) can go on.
- * `sent` may be null (it is not part of version 1's contract). */
-#define PIANO_WIFI_NET_VERSION 2u
+ * `sent` may be null. `ifindex` returns the BSD interface's index for a scoped route lookup, or zero before registration. */
+#define PIANO_WIFI_NET_VERSION 3u
 #define PIANO_WIFI_NET_FRAME_MAX 1600u
 
 struct piano_wifi_net_client {
@@ -47,6 +47,7 @@ struct piano_wifi_net_client {
   void (*input)(void *ctx, const uint8_t *frame, uint32_t length);   /* a received frame */
   void (*link)(void *ctx, int up, const uint8_t *mac);               /* the link's state and the station's address (6 bytes) */
   void (*sent)(void *ctx, int drained);                              /* optional: TX ring slots were freed (see above) */
+  uint32_t (*ifindex)(void *ctx);                                    /* optional: the BSD interface index */
 };
 
 /* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
