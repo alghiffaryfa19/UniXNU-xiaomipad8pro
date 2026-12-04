@@ -149,80 +149,228 @@ void testVdevStop()
   CHECK(station.sta.peerDeleted && station.sta.vdevStopped && !station.sta.stopSent && !station.sta.teardownIncomplete);
 }
 
-bool receiveEthernet(ReceiveRings &rings, WifiConnMonitor &monitor, const uint8_t *dest, uint64_t now)
+void testFirmwareHints()
+{
+  Station station;
+  LinkNotices notices;
+  join(station);
+  station.sta.options.deferLossHints = true;
+  notices.observe(station.sta);
+  station.event(kWmiEvtRoam, kWmiTagRoamEvent, {0, kWmiRoamReasonBeaconMiss, 0});
+  CHECK(firmwareEvent(station, kWmiEvtPeerStaKickout, kWmiTagPeerStaKickoutEvent,
+                       {0, 0, kWmiKickoutReasonInactivity, 0}, kApMac));
+  CHECK(station.sta.beaconMisses == 1 && station.sta.kickouts == 1);
+  CHECK(staLinkLive(station.sta) && !notices.observe(station.sta).count);
+  station.event(kWmiEvtVdevStopped, kWmiTagVdevStoppedEvent, {0});
+  CHECK(station.sta.disconnect == kStaDiscVdevStopped);
+  notices.checkDown(station.sta, kDot11ReasonUnspecified);
+}
+
+struct Probes {
+  WifiConnMonitor monitor;
+  ConnProbeTarget route = kGateway;
+  unsigned arp = 0, ap = 0;
+  bool arpAvailable = true, apAvailable = true, lastBroadcast = false;
+
+  WifiConnMonitor::Result send(uint64_t now)
+  {
+    CHECK(monitor.due(now));
+    return monitor.turn(now, route,
+                        [&](const ConnProbeTarget &target) {
+                          CHECK(target.arp());
+                          if (!arpAvailable) return false;
+                          ++arp;
+                          return true;
+                        },
+                        [&](bool broadcast) -> uint32_t {
+                          if (!apAvailable) return 0;
+                          lastBroadcast = broadcast;
+                          return ++ap;
+                        });
+  }
+
+  void complete(uint64_t now)
+  {
+    CHECK(!monitor.completeApProbe(ap, lastBroadcast ? 0 : 1, now));
+  }
+};
+
+enum RxRing { kNormal, kRelease };
+
+WifiConnMonitor::DataResult receiveFrame(ReceiveRings &rings, WifiConnMonitor &monitor, const Sta &sta,
+                                         const uint8_t *bytes, uint32_t length, uint64_t now, RxRing ring,
+                                         const uint8_t *transmitter = kApMac, uint32_t errors = 0)
 {
   const uint32_t cookie = rings.takeBuffer();
-  rings.postReceive(cookie, 0);
-  std::memcpy(rings.rx.refillVa[cookie] + kRxDescBytes, dest, 6);
-  bool recovered = false;
-  CHECK(dpPoll(rings.dp, rings.io, [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
-    CHECK(kind == kDpRxEthernet);
-    recovered = monitor.receiveData(frame, length, kStaMac, now);
-  }) == 1);
-  return recovered;
+  uint8_t *buffer = rings.rx.refillVa[cookie];
+  std::memset(buffer, 0, kRxBufferBytes);
+  wmiPut(buffer + kRxDescInfo14, 0, kRxDescMsduDone);
+  wmiPut(buffer + kRxDescInfo13, 0, errors);
+  wmiPut(buffer + kRxDescInfo10, 0, length);
+  wmiPut(buffer + kRxDescInfo11, 0, kRxDecapEthernet << kRxDescDecapShift);
+  uint16_t info5 = kRxDescFirstMsdu | kRxDescLastMsdu;
+  std::memcpy(buffer + kRxDescInfo5, &info5, sizeof info5);
+  if (transmitter) {
+    wmiPut(buffer + kRxDescMpduInfo4, 0, kRxDescAddr2Valid);
+    std::memcpy(buffer + kRxDescAddr2, transmitter, 6);
+  } else {
+    const uint16_t peer = uint16_t(sta.peerId);
+    std::memcpy(buffer + kRxDescPeerId, &peer, sizeof peer);
+  }
+  if (length) std::memcpy(buffer + kRxDescBytes, bytes, length);
+  if (ring == kNormal) {
+    rings.post(rings.dp.reo, rings.rx.refillBus[cookie], rings.rx.rbm, cookie, 0, kDpMsduFirst | kDpMsduLast);
+  } else {
+    CeRing &release = rings.dp.rel3;
+    uint8_t *entry = release.va + 4 * *release.theirs;
+    rings.post(release, rings.rx.refillBus[cookie], rings.rx.rbm, cookie, 0);
+    wmiPut(entry, 2, kDpRelSrcReo | kDpReoErrQueueAddrZero << 26);
+  }
+  unsigned delivered = 0;
+  WifiConnMonitor::DataResult result = WifiConnMonitor::kNoRecovery;
+  CHECK(dpPoll(rings.dp, rings.io,
+               [&](uint32_t kind, const uint8_t *frame, uint32_t size) {
+                 CHECK(kind == kDpRxEthernet && size == length && !std::memcmp(frame, bytes, size));
+                 ++delivered;
+               },
+               [&](const uint8_t *addr2, uint16_t peer, const uint8_t *frame, uint32_t size) {
+                 result = monitor.receiveData(sta, addr2, peer, frame, size, now);
+               }) == 1);
+  CHECK(delivered == unsigned(length != 0 && !(errors & (kRxDescErrors | kRxDescNullData))));
+  return result;
 }
 
 void testSilentRxDeath()
 {
   Station station;
   LinkNotices notices;
-  ReceiveRings rings;
-  WifiConnMonitor monitor;
+  Probes probes;
   join(station);
   notices.observe(station.sta);
-  dpTxSetupPeer(rings.dp, rings.io, 0, kDpPdevSingle, nullptr);
-  monitor.setActive(true, station.now);
+  probes.monitor.sync(1, true, station.now);
   const uint64_t idle = station.now + kConnIdleMs;
-  const auto send = [&](const ConnProbeTarget &target, bool) {
-    uint8_t frame[kConnArpBytes];
-    connBuildArp(frame, kStaMac, target);
-    constexpr uint8_t expected[] = {
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 8, 6, 0, 1, 8, 0, 6, 4, 0, 1,
-        2, 0, 0, 0, 0, 1, 192, 0, 2, 5, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1,
-    };
-    static_assert(sizeof expected == sizeof frame);
-    CHECK(std::memcmp(frame, expected, sizeof frame) == 0);
-    return dpSend(rings.dp, rings.io, frame, sizeof frame);
-  };
-  CHECK(!monitor.due(idle - 1));
-  station.now = idle;
+  CHECK(!probes.monitor.due(station.now + 59999) && probes.monitor.due(idle));
+  CHECK(probes.send(idle).outcome == WifiConnMonitor::kArpSent);
+  uint64_t now = idle + kConnProbeWaitMs;
+  // The original monitor ended the link on the ARP budget alone.
   for (unsigned i = 0; i < kConnProbeTries; ++i) {
-    station.hearBeacon();
-    CHECK(!receiveEthernet(rings, monitor, kBroadcast, station.now));
-    CHECK(monitor.due(station.now));
-    const auto result = monitor.turn(station.now, kGateway, send);
-    CHECK(result.outcome == WifiConnMonitor::kSent && result.unanswered == (i != 0));
+    const auto result = probes.send(now);
+    CHECK(result.outcome == WifiConnMonitor::kApSent && result.unanswered);
+    CHECK(probes.lastBroadcast == (i >= 2));
     CHECK(staLinkLive(station.sta) && !notices.observe(station.sta).count);
-    CHECK(!monitor.due(station.now + kConnProbeWaitMs - 1));
-    station.now += kConnProbeWaitMs;
+    probes.complete(now);
+    now += kConnProbeWaitMs;
+    CHECK(!probes.monitor.due(now - 1));
   }
-  CHECK(!receiveEthernet(rings, monitor, kBroadcast, station.now));
-  CHECK(monitor.due(station.now));
-  const auto result = monitor.turn(station.now, kGateway, send);
-  CHECK(result.outcome == WifiConnMonitor::kLost && result.unanswered);
-  CHECK(rings.dp.st.txFrames == kConnProbeTries && rings.dp.st.rxFrames == kConnProbeTries + 1);
-  CHECK(staConnectionLost(station.sta, kStaDiscProbeTimeout, kDot11ReasonInactivity, station.now));
+  CHECK(probes.send(now).outcome == WifiConnMonitor::kLost);
+  CHECK(probes.arp == 1 && probes.ap == 5);
+  station.now = now;
+  CHECK(staConnectionLost(station.sta, kStaDiscProbeTimeout, kDot11ReasonInactivity, now));
   notices.checkDown(station.sta, kDot11ReasonInactivity);
   station.runTo(kStaDone);
   station.checkTeardown();
+}
+
+void testGatewayRepliesOnBothRings()
+{
+  Station station;
+  ReceiveRings rings;
+  join(station);
+  constexpr uint8_t gatewayMac[] = {2, 0, 0, 0, 0, 9};
+  uint8_t request[kConnArpBytes];
+  connBuildArp(request, kStaMac, kGateway);
+  constexpr uint8_t expected[] = {
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 8, 6, 0, 1, 8, 0, 6, 4, 0, 1,
+      2, 0, 0, 0, 0, 1, 192, 0, 2, 5, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1,
+  };
+  static_assert(sizeof expected == sizeof request);
+  CHECK(!std::memcmp(request, expected, sizeof request));
+  for (const RxRing ring : {kNormal, kRelease}) {
+    uint8_t reply[kConnArpBytes];
+    std::memcpy(reply, request, sizeof reply);
+    std::memcpy(reply, ring == kNormal ? kStaMac : kBroadcast, 6);
+    std::memcpy(reply + 6, gatewayMac, 6);
+    reply[21] = 2;
+    std::memcpy(reply + 22, gatewayMac, 6);
+    std::memcpy(reply + 28, kGateway.gateway, 4);
+    std::memcpy(reply + 32, kStaMac, 6);
+    std::memcpy(reply + 38, kGateway.source, 4);
+    Probes probes;
+    probes.monitor.sync(1, true, 0);
+    CHECK(probes.send(kConnIdleMs).outcome == WifiConnMonitor::kArpSent);
+    const uint64_t now = kConnIdleMs + kConnProbeWaitMs;
+    CHECK(receiveFrame(rings, probes.monitor, station.sta, reply, sizeof reply, now, ring, kStaMac) ==
+          WifiConnMonitor::kNoRecovery);
+    CHECK(receiveFrame(rings, probes.monitor, station.sta, reply, sizeof reply, now, ring, kApMac, 1u << 31) ==
+          WifiConnMonitor::kNoRecovery);
+    CHECK(probes.monitor.due(now));
+    if (ring == kRelease) CHECK(probes.send(now).outcome == WifiConnMonitor::kApSent);  // late gateway reply
+    CHECK(receiveFrame(rings, probes.monitor, station.sta, reply, sizeof reply, now, ring) == WifiConnMonitor::kArpReply);
+    CHECK(!probes.monitor.probing() && !probes.monitor.due(now + kConnIdleMs - 1));
+    CHECK(probes.send(now + kConnIdleMs).outcome == WifiConnMonitor::kArpSent);
+    reply[31] ^= 1;  // another sender IP still proves AP RX without counting as the gateway's reply
+    CHECK(receiveFrame(rings, probes.monitor, station.sta, reply, sizeof reply, now + kConnIdleMs, ring) ==
+          WifiConnMonitor::kRecovered);
+  }
+  CHECK(rings.dp.st.relDelivered == 3);
   rings.checkAllBuffersPosted();
 }
 
-void testDataRecovery()
+void testIntermittentGroupData()
 {
+  Station station;
   ReceiveRings rings;
-  WifiConnMonitor monitor;
-  monitor.setActive(true, 0);
-  CHECK(!receiveEthernet(rings, monitor, kStaMac, 1000));
-  CHECK(!monitor.due(kConnIdleMs) && monitor.due(kConnIdleMs + 1000));
-  const auto send = [](const ConnProbeTarget &, bool) { return true; };
-  CHECK(monitor.turn(kConnIdleMs + 1000, kGateway, send).outcome == WifiConnMonitor::kSent);
-  const uint64_t deadline = kConnIdleMs + 1000 + kConnProbeWaitMs;
-  CHECK(!receiveEthernet(rings, monitor, kApMac, deadline));
-  CHECK(monitor.due(deadline));
-  CHECK(receiveEthernet(rings, monitor, kStaMac, deadline));
-  CHECK(!monitor.probing() && !monitor.due(deadline));
-  CHECK(monitor.due(deadline + kConnIdleMs));
+  Probes probes;
+  join(station);
+  probes.monitor.sync(1, true, 0);
+  uint8_t group[14]{1, 0, 0x5e, 0, 0, 1};
+  group[12] = 0x08;
+  // Twenty-five minutes with no station-addressed RX and a silent gateway.
+  for (uint64_t now = 35000; now <= 25 * 60000; now += 35000) {
+    CHECK(!probes.monitor.due(now));
+    CHECK(receiveFrame(rings, probes.monitor, station.sta, group, sizeof group, now, kRelease) ==
+          WifiConnMonitor::kNoRecovery);
+  }
+  CHECK(staLinkLive(station.sta) && !probes.ap && !probes.arp);
+  CHECK(rings.dp.st.relDelivered == 42);
+  rings.checkAllBuffersPosted();
+}
+
+void testNullData()
+{
+  Station station;
+  ReceiveRings rings;
+  Probes probes;
+  join(station);
+  station.sta.peerMapped = true;
+  station.sta.peerId = 7;
+  probes.monitor.sync(1, true, 0);
+  CHECK(probes.send(kConnIdleMs).outcome == WifiConnMonitor::kArpSent);
+  const uint64_t now = kConnIdleMs + kConnProbeWaitMs;
+  CHECK(receiveFrame(rings, probes.monitor, station.sta, nullptr, 0, now, kNormal, nullptr, kRxDescNullData) ==
+        WifiConnMonitor::kRecovered);
+  CHECK(!probes.monitor.due(now + kConnIdleMs - 1) && rings.dp.st.rxNullData == 1);
+}
+
+bool receiveManagement(Station &station, WifiConnMonitor &monitor, uint64_t now, uint8_t subtype,
+                       const uint8_t *dest, uint32_t freq, uint32_t status = 0)
+{
+  uint8_t bytes[128];
+  WmiWriter writer;
+  wmiBegin(writer, bytes, sizeof bytes, kWmiEvtMgmtRx);
+  auto *hdr = wmiStruct(writer, kWmiTagMgmtRxHeader, 17);
+  CHECK(hdr);
+  wmiPut(hdr, 4, kDot11HeaderBytes + 12);
+  wmiPut(hdr, 5, status);
+  wmiPut(hdr, 16, freq);
+  uint8_t frame[kDot11HeaderBytes + 12]{};
+  dot11detail::header(frame, subtype, dest, kApMac, kApMac, 1);
+  auto *data = wmiTlv(writer, kWmiTagArrayByte, sizeof frame);
+  CHECK(data);
+  std::memcpy(data, frame, sizeof frame);
+  WmiMgmtRx rx;
+  CHECK(wmiParseMgmtRx(rx, bytes + kWmiCmdHeaderBytes, wmiEnd(writer) - kWmiCmdHeaderBytes));
+  return monitor.receiveManagement(rx, station.sta, now);
 }
 
 void testApProbeFallback()
@@ -230,66 +378,123 @@ void testApProbeFallback()
   Station station;
   WifiConnMonitor monitor;
   join(station);
-  monitor.setActive(true, 0);
+  monitor.sync(1, true, 0);
   unsigned sent = 0;
-  const auto send = [&](const ConnProbeTarget &target, bool broadcast) {
-    CHECK(!target.arp() && broadcast == (sent >= 2));
+  const auto send = [&](bool broadcast) {
+    CHECK(broadcast == (sent >= 2));
     uint8_t frame[kConnApProbeBytes];
     const uint32_t size = connBuildApProbe(frame, station.sta, broadcast, uint16_t(++sent));
     const uint8_t *dest = broadcast ? kBroadcast : kApMac;
     CHECK(size > kDot11HeaderBytes && frame[0] == 0x40);
-    CHECK(std::memcmp(frame + 4, dest, 6) == 0 && std::memcmp(frame + 10, kStaMac, 6) == 0);
-    CHECK(std::memcmp(frame + 16, dest, 6) == 0);
-    CHECK(frame[24] == kDot11ElementSsid && frame[25] == sizeof kSsid && std::memcmp(frame + 26, kSsid, sizeof kSsid) == 0);
-    return true;
+    CHECK(!std::memcmp(frame + 4, dest, 6) && !std::memcmp(frame + 10, kStaMac, 6));
+    CHECK(!std::memcmp(frame + 16, dest, 6));
+    CHECK(frame[24] == kDot11ElementSsid && frame[25] == sizeof kSsid && !std::memcmp(frame + 26, kSsid, sizeof kSsid));
+    return sent;
   };
+  const auto noArp = [](const ConnProbeTarget &) { CHECK(false); return false; };
   for (unsigned i = 0; i < kConnProbeTries; ++i) {
     const uint64_t now = kConnIdleMs + i * kConnProbeWaitMs;
-    CHECK(monitor.due(now) && monitor.turn(now, {}, send).outcome == WifiConnMonitor::kSent);
+    CHECK(monitor.due(now) && monitor.turn(now, {}, noArp, send).outcome == WifiConnMonitor::kApSent);
+    CHECK(!monitor.completeApProbe(sent, i < 2 ? 1 : 0, now));
   }
-  uint8_t response[kDot11HeaderBytes + 12]{};
-  dot11detail::header(response, kDot11SubtypeProbeResponse, kStaMac, kApMac, kApMac, 1);
-  WmiMgmtRx rx;
-  rx.frame = response;
-  rx.bytes = sizeof response;
-  rx.freq = station.airFreq + 20;
-  const uint64_t replyAt = kConnIdleMs + kConnProbeTries * kConnProbeWaitMs;
-  CHECK(!monitor.receiveProbeResponse(rx, station.sta, replyAt));
-  rx.freq = station.airFreq;
-  response[4] |= 1;
-  CHECK(!monitor.receiveProbeResponse(rx, station.sta, replyAt));
-  response[4] &= uint8_t(~1);
-  response[0] = kDot11SubtypeBeacon;
-  CHECK(!monitor.receiveProbeResponse(rx, station.sta, replyAt));
-  response[0] = kDot11SubtypeProbeResponse;
-  CHECK(monitor.receiveProbeResponse(rx, station.sta, replyAt));
-  CHECK(!monitor.probing() && !monitor.due(replyAt));
+  const uint64_t at = kConnIdleMs + kConnProbeTries * kConnProbeWaitMs;
+  CHECK(!receiveManagement(station, monitor, at, kDot11SubtypeProbeResponse, kStaMac, station.airFreq + 20));
+  CHECK(!receiveManagement(station, monitor, at, kDot11SubtypeProbeResponse, kApMac, station.airFreq));
+  CHECK(!receiveManagement(station, monitor, at, kDot11SubtypeProbeResponse, kStaMac, station.airFreq, kWmiRxStatusBad));
+  CHECK(receiveManagement(station, monitor, at, kDot11SubtypeProbeResponse, kStaMac, station.airFreq));
+  CHECK(!monitor.probing() && !monitor.due(at + kConnIdleMs - 1));
+  CHECK(!receiveManagement(station, monitor, at + kConnIdleMs, kDot11SubtypeBeacon, kBroadcast, station.airFreq));
+  CHECK(!monitor.due(at + kConnIdleMs));
+}
+
+void testTxAckVeto()
+{
+  ReceiveRings rings;
+  Probes probes;
+  dpTxSetupPeer(rings.dp, rings.io, 0, kDpPdevSingle, nullptr);
+  probes.route = {};
+  probes.monitor.sync(1, true, 0);
+  uint64_t now = kConnIdleMs;
+  for (unsigned i = 0; i < kConnProbeTries; ++i) {
+    CHECK(probes.send(now).outcome == WifiConnMonitor::kApSent);
+    probes.complete(now);
+    now += kConnProbeWaitMs;
+  }
+  const auto completeTx = [&](const uint8_t *dest, uint32_t source, uint32_t reason, bool validCookie = true) {
+    uint8_t frame[14]{};
+    std::memcpy(frame, dest, 6);
+    CHECK(dpSend(rings.dp, rings.io, frame, sizeof frame));
+    const auto tx = std::find_if(rings.dp.tx, rings.dp.tx + kDpTxBuffers, [](const DpTxBuf &buf) { return buf.busy; });
+    CHECK(tx != rings.dp.tx + kDpTxBuffers);
+    CeRing &ring = rings.dp.txComp;
+    uint8_t *entry = ring.va + 4 * *ring.theirs;
+    rings.post(ring, tx->bus, kDpRbmSw0, validCookie ? uint32_t(tx - rings.dp.tx) : kDpTxBuffers, 0);
+    wmiPut(entry, 2, source | reason << kDpTqmReasonShift);
+    const uint32_t acked = rings.dp.st.txUnicastAcked;
+    CHECK(dpPoll(rings.dp, rings.io, [](uint32_t, const uint8_t *, uint32_t) { CHECK(false); }) == 1);
+    if (!validCookie) tx->busy = false;
+    return rings.dp.st.txUnicastAcked != acked && probes.monitor.receiveLiveness(now);
+  };
+  CHECK(!completeTx(kBroadcast, kDpRelSrcTqm, 0));
+  CHECK(!completeTx(kApMac, kDpRelSrcFw, 0));
+  CHECK(!completeTx(kApMac, kDpRelSrcTqm, 1));
+  CHECK(!completeTx(kApMac, kDpRelSrcTqm, 0, false));
+  CHECK(probes.monitor.due(now));
+  CHECK(completeTx(kApMac, kDpRelSrcTqm, 0));
+  CHECK(!probes.monitor.due(now + kConnIdleMs - 1));
+
+  now += kConnIdleMs;
+  CHECK(probes.send(now).outcome == WifiConnMonitor::kApSent);
+  CHECK(!probes.monitor.completeApProbe(probes.ap - 1, 0, now));
+  CHECK(probes.monitor.completeApProbe(probes.ap, 0, now));  // directed probe ACK
+  CHECK(!probes.monitor.probing() && !probes.monitor.due(now + kConnIdleMs - 1));
 }
 
 void testLocalDeferrals()
 {
-  WifiConnMonitor monitor;
-  monitor.setActive(true, 0);
-  const auto blocked = [](const ConnProbeTarget &, bool) { return false; };
-  for (unsigned i = 0; i < 2 * kConnProbeTries; ++i) {
-    const uint64_t now = kConnIdleMs + i * kConnProbeWaitMs;
-    CHECK(monitor.due(now));
-    const auto result = monitor.turn(now, kGateway, blocked);
-    CHECK(result.outcome == WifiConnMonitor::kDeferred && !result.unanswered && !monitor.probing());
+  Probes probes;
+  probes.monitor.sync(1, true, 0);
+  probes.arpAvailable = probes.apAvailable = false;
+  CHECK(probes.send(kConnIdleMs).outcome == WifiConnMonitor::kDeferred);
+  CHECK(!probes.monitor.probing() && !probes.monitor.due(kConnIdleMs + kConnProbeWaitMs));
+  probes.apAvailable = true;
+  CHECK(probes.send(2 * kConnIdleMs).outcome == WifiConnMonitor::kApSent);
+  CHECK(probes.send(2 * kConnIdleMs + kConnProbeWaitMs).outcome == WifiConnMonitor::kDeferred);
+
+  uint64_t now = 3 * kConnIdleMs + kConnProbeWaitMs;
+  for (unsigned i = 0; i < 2; ++i) {
+    CHECK(probes.send(now).outcome == WifiConnMonitor::kApSent);
+    probes.complete(now);
+    now += kConnProbeWaitMs;
   }
-  const auto send = [](const ConnProbeTarget &, bool) { return true; };
-  const uint64_t first = kConnIdleMs + 2 * kConnProbeTries * kConnProbeWaitMs;
-  CHECK(monitor.turn(first, kGateway, send).outcome == WifiConnMonitor::kSent);
-  const uint64_t routeChanged = first + kConnProbeWaitMs;
-  const auto noSend = [](const ConnProbeTarget &, bool) { CHECK(false); return false; };
-  CHECK(monitor.turn(routeChanged, {}, noSend).outcome == WifiConnMonitor::kDeferred);
-  CHECK(!monitor.probing() && !monitor.due(routeChanged + kConnIdleMs - 1));
-  CHECK(monitor.due(routeChanged + kConnIdleMs));
-  CHECK(monitor.turn(routeChanged + kConnIdleMs, {}, send).outcome == WifiConnMonitor::kSent);
-  monitor.setActive(false, routeChanged + kConnIdleMs + 1);
-  CHECK(!monitor.probing() && !monitor.due(routeChanged + 2 * kConnIdleMs));
-  monitor.setActive(true, routeChanged + 2 * kConnIdleMs);
-  CHECK(!monitor.due(routeChanged + 3 * kConnIdleMs - 1));
+  CHECK(probes.send(now).outcome == WifiConnMonitor::kApSent && probes.lastBroadcast);
+  CHECK(!probes.monitor.completeApProbe(probes.ap, 1, now));  // firmware could not confirm broadcast TX
+  CHECK(probes.send(now + kConnProbeWaitMs).outcome == WifiConnMonitor::kDeferred);
+}
+
+void testToggleAndSleep()
+{
+  Probes probes;
+  static_assert(kConnMonitorDefault == 0);
+  probes.monitor.sync(kConnMonitorDefault, true, 0);
+  CHECK(!probes.monitor.due(100 * kConnIdleMs));
+  uint32_t control = connMonitorControl(kConnMonitorDefault, true);
+  const uint64_t on = 100 * kConnIdleMs;
+  probes.monitor.sync(control, true, on);
+  CHECK(!probes.monitor.due(on + kConnIdleMs - 1));
+  CHECK(probes.send(on + kConnIdleMs).outcome == WifiConnMonitor::kArpSent);
+  const uint64_t toggle = on + kConnIdleMs + kConnProbeWaitMs;
+  control = connMonitorControl(connMonitorControl(control, false), true);
+  probes.monitor.sync(control, true, toggle);
+  CHECK(!probes.monitor.probing() && !probes.monitor.due(toggle + kConnIdleMs - 1));
+  CHECK(connMonitorControl(control, true) == control);
+  probes.monitor.sync(control, false, toggle + kConnIdleMs);
+  CHECK(!probes.monitor.due(toggle + 10 * kConnIdleMs));
+  probes.monitor.sync(control, true, toggle + 10 * kConnIdleMs);
+  CHECK(!probes.monitor.due(toggle + 11 * kConnIdleMs - 1));
+  CHECK(probes.monitor.due(toggle + 11 * kConnIdleMs));
+  probes.monitor.sync(connMonitorControl(control, false), true, toggle + 11 * kConnIdleMs);
+  CHECK(!probes.monitor.due(toggle + 12 * kConnIdleMs));
 }
 }  // namespace
 
@@ -298,9 +503,14 @@ int main()
   testBeaconMiss();
   testKickout();
   testVdevStop();
+  testFirmwareHints();
   testSilentRxDeath();
-  testDataRecovery();
+  testGatewayRepliesOnBothRings();
+  testIntermittentGroupData();
+  testNullData();
   testApProbeFallback();
+  testTxAckVeto();
   testLocalDeferrals();
-  std::puts("wifi_conn_monitor_host: all 7 scenarios passed");
+  testToggleAndSleep();
+  std::puts("wifi_conn_monitor_host: all 12 scenarios passed");
 }

@@ -4,26 +4,28 @@
 
 namespace pianowifi {
 
-// Ubuntu net/mac80211/mlme.c: 30 s of inactivity, then five probes with
-// 500 ms per reply for the path without reliable null-data ACKs.
-constexpr uint32_t kConnIdleMs = 30000, kConnProbeWaitMs = 500, kConnProbeTries = 5;
+// mac80211's WMI probe-response fallback uses five probes with 500 ms per reply.
+constexpr uint32_t kConnIdleMs = 60000, kConnProbeWaitMs = 500, kConnProbeTries = 5;
 constexpr uint32_t kConnArpBytes = 42, kConnApProbeBytes = 96;
+constexpr uint32_t kConnMonitorDefault = 0;
+
+// The low bit is the requested state. Preserve toggles even if the worker
+// sleeps through an entire off/on cycle, so it always starts a fresh window.
+inline uint32_t connMonitorControl(uint32_t previous, bool enabled)
+{
+  return (previous & 1u) == uint32_t(enabled) ? previous : previous + 1;
+}
 
 struct ConnProbeTarget {
   uint8_t source[4] = {}, gateway[4] = {};  // network byte order
 
   bool arp() const { return gateway[0] || gateway[1] || gateway[2] || gateway[3]; }
-  bool operator==(const ConnProbeTarget &other) const
-  {
-    for (unsigned i = 0; i < 4; ++i)
-      if (source[i] != other.source[i] || gateway[i] != other.gateway[i]) return false;
-    return true;
-  }
 };
 
 class WifiConnMonitor {
 public:
-  enum Outcome { kSent, kDeferred, kLost };
+  enum Outcome { kArpSent, kApSent, kDeferred, kLost };
+  enum DataResult { kNoRecovery, kRecovered, kArpReply };
   struct Result { Outcome outcome; bool unanswered; };
 
   void setActive(bool active, uint64_t now)
@@ -33,67 +35,118 @@ public:
     resetIdle(now);
   }
 
-  bool due(uint64_t now) const { return active_ && now >= deadline_; }
-  bool probing() const { return active_ && attempts_ != 0; }
-
-  // Only an MSDU for our station proves data RX. AP ACKs, beacons, and
-  // continued broadcast traffic can all survive a dead unicast RX path.
-  bool receiveData(const uint8_t *frame, uint32_t length, const uint8_t *own, uint64_t now)
+  void sync(uint32_t control, bool eligible, uint64_t now)
   {
-    if (!active_ || length < 14 || (frame[0] & 1) || !stadetail::sameMac(frame, own)) return false;
+    if (control != control_) {
+      setActive(false, now);
+      control_ = control;
+    }
+    setActive((control & 1u) && eligible, now);
+  }
+
+  bool active() const { return active_; }
+  bool due(uint64_t now) const { return active_ && now >= deadline_; }
+  bool probing() const { return active_ && (arpTarget_.arp() || apAttempts_ != 0); }
+  bool starting() const { return !probing(); }
+
+  bool receiveLiveness(uint64_t now)
+  {
+    if (!active_) return false;
     const bool recovered = probing();
     resetIdle(now);
     return recovered;
   }
 
-  bool receiveProbeResponse(const WmiMgmtRx &rx, const Sta &s, uint64_t now)
+  // Called by both validated DP receive paths. Ethernet SA can belong to a
+  // bridged peer or the gateway, so use the MPDU transmitter for AP identity.
+  DataResult receiveData(const Sta &s, const uint8_t *transmitter, uint16_t peerId,
+                         const uint8_t *frame, uint32_t length, uint64_t now)
   {
-    if (!probing() || target_.arp() || rx.bytes < kDot11HeaderBytes + 12 || (rx.status & kWmiRxStatusBad) ||
-        rx.frame[0] != kDot11SubtypeProbeResponse ||
-        (rx.freq ? rx.freq != s.choice.freq : rx.channel != s.choice.channel) ||
-        !stadetail::sameMac(rx.frame + 4, s.env.ownMac) || !stadetail::sameMac(rx.frame + 10, s.bssid) ||
-        !stadetail::sameMac(rx.frame + 16, s.bssid)) return false;
-    resetIdle(now);
-    return true;
+    if (!active_) return kNoRecovery;
+    const bool fromAp = transmitter ? stadetail::sameMac(transmitter, s.bssid) :
+                        s.peerMapped && peerId != 0xffff && peerId == s.peerId;
+    if (!fromAp) return kNoRecovery;
+    const bool reply = frame && arpTarget_.arp() && length >= kConnArpBytes &&
+                       matchesArpReply(frame, s.env.ownMac);
+    const bool recovered = receiveLiveness(now);
+    return reply ? kArpReply : recovered ? kRecovered : kNoRecovery;
   }
 
-  // Called at a due turn, after draining RX. An unsent probe is a local
-  // deferral. A route change invalidates all attempts for the old target.
-  template <class Send>
-  Result turn(uint64_t now, const ConnProbeTarget &target, Send send)
+  bool receiveManagement(const WmiMgmtRx &rx, const Sta &s, uint64_t now)
   {
-    if (attempts_ && !(target == target_)) {
-      resetIdle(now);
-      return {kDeferred, false};
-    }
-    const bool unanswered = attempts_ != 0;
-    if (attempts_ == kConnProbeTries) {
-      setActive(false, now);
-      return {kLost, true};
-    }
-    // Like mac80211, use broadcast for the last three AP probe requests.
-    if (!send(target, attempts_ >= kConnProbeTries - 3)) {
-      attempts_ = 0;
+    if (!active_ || rx.bytes < kDot11HeaderBytes || (rx.status & kWmiRxStatusBad) ||
+        (rx.frame[0] & 0x0f) ||
+        (rx.freq ? rx.freq != s.choice.freq : rx.channel != s.choice.channel) ||
+        (!(rx.frame[4] & 1) && !stadetail::sameMac(rx.frame + 4, s.env.ownMac)) ||
+        !stadetail::sameMac(rx.frame + 10, s.bssid) || !stadetail::sameMac(rx.frame + 16, s.bssid)) return false;
+    return receiveLiveness(now);
+  }
+
+  bool completeApProbe(uint32_t id, uint32_t status, uint64_t now)
+  {
+    if (!active_ || !id || id != apId_) return false;
+    const bool directed = apAttempts_ <= kConnProbeTries - 3;
+    if (directed && status == kWmiMgmtTxStatusOk) return receiveLiveness(now);
+    apCompleted_ = directed || status == kWmiMgmtTxStatusOk;
+    return false;
+  }
+
+  // ARP is diagnostic. Loss requires a full quiet window and unanswered
+  // WMI probes, including three broadcast probes confirmed sent by firmware.
+  // Missing TX completions or a failed broadcast submission defer the cycle.
+  template <class SendArp, class SendAp>
+  Result turn(uint64_t now, const ConnProbeTarget &target, SendArp sendArp, SendAp sendAp)
+  {
+    if (starting() && target.arp() && sendArp(target)) {
+      arpTarget_ = target;
       deadline_ = now + kConnProbeWaitMs;
+      return {kArpSent, false};
+    }
+    const bool unanswered = apId_ ? apCompleted_ : arpTarget_.arp();
+    if (apId_ && !apCompleted_) {
+      resetIdle(now);
       return {kDeferred, unanswered};
     }
-    target_ = target;
-    ++attempts_;
+    if (apAttempts_ == kConnProbeTries) {
+      setActive(false, now);
+      return {kLost, unanswered};
+    }
+    const uint32_t id = sendAp(apAttempts_ >= kConnProbeTries - 3);
+    if (!id) {
+      resetIdle(now);
+      return {kDeferred, unanswered};
+    }
+    apId_ = id;
+    apCompleted_ = false;
+    ++apAttempts_;
     deadline_ = now + kConnProbeWaitMs;
-    return {kSent, unanswered};
+    return {kApSent, unanswered};
   }
 
 private:
+  bool matchesArpReply(const uint8_t *frame, const uint8_t *own) const
+  {
+    constexpr uint8_t header[] = {0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 2};
+    for (unsigned i = 0; i < sizeof header; ++i)
+      if (frame[12 + i] != header[i]) return false;
+    if (!stadetail::sameMac(frame + 32, own)) return false;
+    for (unsigned i = 0; i < 4; ++i)
+      if (frame[28 + i] != arpTarget_.gateway[i] || frame[38 + i] != arpTarget_.source[i]) return false;
+    return true;
+  }
+
   void resetIdle(uint64_t now)
   {
-    attempts_ = 0;
+    arpTarget_ = {};
+    apId_ = apAttempts_ = 0;
+    apCompleted_ = false;
     deadline_ = now + kConnIdleMs;
   }
 
-  bool active_ = false;
-  uint32_t attempts_ = 0;
+  bool active_ = false, apCompleted_ = false;
+  uint32_t control_ = kConnMonitorDefault, apId_ = 0, apAttempts_ = 0;
   uint64_t deadline_ = 0;
-  ConnProbeTarget target_;
+  ConnProbeTarget arpTarget_;
 };
 
 inline void connBuildArp(uint8_t (&frame)[kConnArpBytes], const uint8_t *own, const ConnProbeTarget &target)

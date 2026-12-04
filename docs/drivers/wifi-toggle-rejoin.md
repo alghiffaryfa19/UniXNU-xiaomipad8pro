@@ -108,21 +108,22 @@ installed boot. This sysctl therefore lets a natural loss be read after the fact
 
 ## Connection monitoring
 
-| Ubuntu reference | PianoWifi behavior |
+| Ubuntu reference | PianoWifi level 8 behavior |
 | --- | --- |
-| ath12k `wmi.c:7671–7679`, `wmi.c:7720–7732`, `mac.c:1982–1999` | A matching roam beacon miss or peer inactivity kickout ends the station immediately in `staOnEvent`. Other kickout reasons remain diagnostics by default. Ubuntu also schedules delayed loss when beacons do not resume. |
-| ath12k `wmi.c:7315–7331` | `VDEV_STOPPED` acknowledges a requested stop. On the live station it ends the link and skips sending another vdev down or stop. |
-| mac80211 `mlme.c:53–88`, `mlme.c:4873–4916`, `mlme.c:9255–9309` | The authorized station waits 30 seconds without unicast RX, then submits up to five probes, each with 500 ms for a reply. A scoped IPv4 default route enables gateway ARP on the data path. Otherwise the station sends AP probe requests, first two directed and the last three broadcast. |
-| mac80211 `mlme.c:9374–9424` | A unicast MSDU for this station resets the idle deadline. An AP probe response satisfies the AP fallback. Keeping TX acknowledgements out of the idle calculation lets the monitor detect the documented Pad2 unicast RX failure. |
+| ath12k `wifi7/dp_rx.c` WBM error-ring parsing and `wifi7/hal_rx_desc.h` QCC2072 MPDU metadata | The monitor observes validated normal REO RX and WBM no-queue RX before Ethernet delivery. The MPDU transmitter identifies the AP even when the Ethernet sender is a bridged host. Both unicast and group RX count. An Ethernet IPv4 ARP reply is recognized by its opcode, gateway IP, station IP and target hardware address. |
+| mac80211 `mlme.c:4873–4916,9255–9309` and ath12k `wmi.c` management TX completion | The monitor requires 60 seconds without RX from the AP or an acknowledged unicast data TX. It may send a gateway ARP first when the Wi-Fi interface has a scoped IPv4 default route. It then requires five unanswered WMI probe requests, two directed and three broadcast, with a 500 ms reply window each. A directed probe ACK or any valid same-AP management RX resets the window. Firmware must complete each probe and confirm transmission of the three broadcast probes. |
+| mac80211 `mlme.c:4919–4972` and ath12k roam and kickout events | Matching beacon misses and kickouts are liveness hints at level 8. Peer deauthentication, disassociation and unsolicited firmware vdev stop retain immediate teardown. |
+| ath12k vdev stop event | The station skips a redundant firmware stop when the vdev has already stopped. It still deletes the peer. |
 
-The worker drains RX before expiring a probe. Scan activity, sleep, local send backpressure and a change of probe target
-do not count as failed probes. Loss sets the station snapshot to idle and clears its public BSSID. The Apple80211
-front end emits LINK_CHANGED down with the IEEE 802.11 reason, then SSID_CHANGED and BSSID_CHANGED. Firmware teardown
-retains the peer address for deletion, and the existing rejoin path can scan again.
+Boot with `piano-wifi-conn-monitor=1` to enable the host monitor. The compiled default is `0`.
+Set `sudo sysctl -w machdep.piano_wifi_conn_monitor_enabled=1` to enable it on a running system, or write `0` to disable it.
+A toggle or sleep starts a fresh idle window. Local transport failures defer the cycle. A background scan already in progress
+defers probe submission. The worker drains RX and TX completions before it decides on loss.
 
-Read the boot's counters with `sysctl machdep.piano_wifi_conn_monitor`. The result counts ARP and AP probes sent, recoveries,
-unanswered submissions, local deferrals, and losses from probe exhaustion, beacon miss, kickout and vdev stop. The
-`wifi_conn_monitor_host` suite drives the WMI loss events, REO receive and transmit rings, and Apple80211 link event payload.
+Read `machdep.piano_wifi_conn_monitor` for submitted probes, matching gateway ARP replies, recoveries, unanswered probes,
+deferrals, host losses and firmware indications. On confirmed loss the driver clears the public association and emits
+Apple80211 LINK_CHANGED, SSID_CHANGED and BSSID_CHANGED. The monitor leaves the existing rejoin path in charge of reconnecting.
+The `wifi_conn_monitor_host` suite exercises the receive and completion rings, WMI events and the Apple80211 link event payload.
 
 ## Fix-image gate
 

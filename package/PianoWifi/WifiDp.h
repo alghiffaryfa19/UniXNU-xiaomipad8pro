@@ -84,7 +84,7 @@ struct DpStats {
   // transmit
   uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
            txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
-  uint32_t lastTxReason = 0, lastTxSource = 0;
+  uint32_t txUnicastAcked = 0, lastTxReason = 0, lastTxSource = 0;
 };
 
 struct Dp {
@@ -537,8 +537,8 @@ namespace dpdetail {
 // One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, one buffer, Ethernet II, a
 // length that fits), then deliver(kind, frame, length). `first`/`last`/`continuation` are the MSDU's place in its MPDU, as the
 // ring entry (or, for a released buffer, the descriptor) gives it. Returns true when the frame was delivered.
-template <class Deliver>
-inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, Deliver &deliver)
+template <class Deliver, class Observe>
+inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, Deliver &deliver, Observe &observe)
 {
   const uint32_t info14 = get32(va + kRxDescInfo14), info13 = get32(va + kRxDescInfo13);
   const uint32_t info5 = get16(va + kRxDescInfo5), info11 = get32(va + kRxDescInfo11);
@@ -548,19 +548,28 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
   dp.st.lastDecap = decap;
   if (!(info14 & kRxDescMsduDone)) {
     ++dp.st.rxNotDone;
-  } else if (info13 & kRxDescErrors) {
+    return false;
+  }
+  if (info13 & kRxDescErrors) {
     ++dp.st.rxErrors;
     dp.st.lastErrors = info13 & kRxDescErrors;
-  } else if (info13 & kRxDescNullData) {
+    return false;
+  }
+  const bool validLength = length >= 14 && kRxDescBytes + pad + length <= kRxBufferBytes;
+  const bool ethernet = !(info13 & kRxDescNullData) && first && last && !continuation &&
+                        decap == kRxDecapEthernet && validLength;
+  const uint8_t *frame = va + kRxDescBytes + pad;
+  const uint8_t *transmitter = get32(va + kRxDescMpduInfo4) & kRxDescAddr2Valid ? va + kRxDescAddr2 : nullptr;
+  observe(transmitter, uint16_t(get16(va + kRxDescPeerId)), ethernet ? frame : nullptr, ethernet ? length : 0);
+  if (info13 & kRxDescNullData) {
     ++dp.st.rxNullData;
   } else if (!first || !last || continuation) {
     ++dp.st.rxMulti;   // an MSDU over more than one buffer: not at this level (2 KiB buffers carry 1500-byte frames)
   } else if (decap != kRxDecapEthernet) {
     ++dp.st.rxNotEthernet;
-  } else if (length < 14 || kRxDescBytes + pad + length > kRxBufferBytes) {
+  } else if (!validLength) {
     ++dp.st.rxTooLong;
   } else {
-    const uint8_t *frame = va + kRxDescBytes + pad;
     const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
     ++dp.st.rxFrames;
     dp.st.rxBytes += length;
@@ -578,8 +587,12 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
 // One turn: the transmit completions, the received MSDUs (each delivered and its buffer posted again), the release rings'
 // buffers posted again, the exception ring and the REO command statuses. `deliver(kind, frame, length)` gets each frame;
 // the frame lives in the receive buffer only until deliver returns. Returns how many entries were seen.
-template <class Deliver>
-inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
+struct DpIgnoreRx {
+  void operator()(const uint8_t *, uint16_t, const uint8_t *, uint32_t) const {}
+};
+
+template <class Deliver, class Observe = DpIgnoreRx>
+inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observe = {})
 {
   using namespace dpdetail;
   uint32_t seen = 0;
@@ -622,8 +635,13 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
       } else {
         ++dp.st.txOtherRelease;
       }
-      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) dp.tx[cookie].busy = false;
-      else ++dp.st.txBadCookie;
+      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+        DpTxBuf &buffer = dp.tx[cookie];
+        if (source == kDpRelSrcTqm && reason == 0 && !(buffer.va[0] & 1)) ++dp.st.txUnicastAcked;
+        buffer.busy = false;
+      } else {
+        ++dp.st.txBadCookie;
+      }
       r.ours = (r.ours + 1) % r.entries;
       moved = true;
       ++seen;
@@ -654,7 +672,8 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
       }
       const uint8_t *va = rx->refillVa[cookie];
       if (va)
-        deliverBuffer(dp, va, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0, (msdu & kDpMsduContinuation) != 0, deliver);
+        deliverBuffer(dp, va, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0,
+                      (msdu & kDpMsduContinuation) != 0, deliver, observe);
       // the buffer goes back into the refill ring whatever its frame was
       if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
       else ++dp.st.rxRecycleFull;
@@ -762,7 +781,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
       if (ours && rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
         const uint32_t info5 = get16(va + kRxDescInfo5);
-        if (deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver))
+        if (deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver, observe))
           ++dp.st.relDelivered;
       }
       if (ours && httRefillPost(*rx, cookie))
