@@ -128,7 +128,7 @@ typedef struct {
     uint32_t message_in[4];
     uint8_t message_length, message_command, cap_connectors, pending_error;
     uint64_t control_readback;       /* diagnostic only: CONTROL need not echo writes */
-    uint64_t updated_ms;
+    uint64_t updated_ms, retry_ms;
     int32_t last_error;
     /* Diagnostic transport state. in_flight is 0, READ=0x11, or WRITE=0x12. */
     uint8_t in_flight, linked, quarantined, stage, next_stage, wire, wanted, polls;
@@ -324,17 +324,23 @@ static inline unsigned piano_contract_unmapped_object(const PianoChargeContract 
 static inline void piano_contract_fail(PianoChargeContract *c, int error, int quarantine) {
     piano_contract_invalidate(c, error, 0); ++c->failures;
     c->in_flight = c->wire = c->wanted = c->notify_pending = 0; c->stage = PianoContractIdle;
-    if (quarantine) c->quarantined = 1;
+    if (quarantine) {
+        c->quarantined = 1;
+        c->retry_ms = c->sent_ms + 60000;
+    }
 }
 static inline void piano_contract_timeout(PianoChargeContract *c, uint64_t now_ms) {
-    (void)now_ms; ++c->timeouts; piano_contract_fail(c, PIANO_CONTRACT_TIMEOUT, 1);
+    ++c->timeouts; piano_contract_fail(c, PIANO_CONTRACT_TIMEOUT, 1);
+    c->retry_ms = now_ms + 60000;
 }
-/* After a confirmed physical detach, restart observation with PPM initialization.
- * A bus sag alone is not a detach. Permanent capability failures still stay quarantined. */
-static inline int piano_contract_recover_detach(PianoChargeContract *c) {
-    if (!c->linked || !c->quarantined || c->last_error != PIANO_CONTRACT_TIMEOUT) return 0;
+/* Restart with a cold PPM reset. A retry never restores a previous contract. */
+static inline int piano_contract_restart_quarantine(PianoChargeContract *c) {
+    if (!c->linked || !c->quarantined) return 0;
     piano_contract_link(c, 1);
     return 1;
+}
+static inline int piano_contract_recover_detach(PianoChargeContract *c) {
+    return piano_contract_restart_quarantine(c);
 }
 static inline unsigned piano_contract_buffer_size(uint16_t version) {
     if (version >= 0x0100 && version <= 0x0120 && !(version & 15u)) return 48;
@@ -370,6 +376,7 @@ static inline uint64_t piano_contract_stage_command(const PianoChargeContract *c
  * The caller sends exactly that length, then feeds its reply to receive. */
 static inline uint32_t piano_contract_next(PianoChargeContract *c, uint64_t now_ms, uint8_t out[PIANO_CONTRACT_REQUEST_MAX]) {
     unsigned bytes, i; uint32_t opcode, length;
+    if (c->quarantined && now_ms >= c->retry_ms) piano_contract_restart_quarantine(c);
     if (!c->linked || c->quarantined) return 0;
     /* A latched reset is cleared asynchronously. Linux attempts RESET even
      * when that command never completes, provided transport replies arrived. */
