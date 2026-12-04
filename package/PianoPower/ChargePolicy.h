@@ -323,7 +323,7 @@ typedef struct {
     uint32_t iterm_set, aicl_floor, aicl_ran_ma, cv_fcc;
     uint64_t aicl_watch_ms, cv_gauge_ms;
     /* the firmware losing a source the PMIC still sees (#18) */
-    uint8_t wedge_checks, wedge_resyncs, wedge_reported;
+    uint8_t wedge_checks, wedge_resyncs, wedge_reported, stale_withdraw;
     uint64_t wedge_since_ms;
     uint32_t events;              /* from the acknowledgements, handed to the next plan */
     /* the Type-C Rp current (cfg.rp): distrusted for the boot after a sag or two quick detaches under it */

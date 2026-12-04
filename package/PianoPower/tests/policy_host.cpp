@@ -1898,6 +1898,18 @@ static void pd_stale_reads_relink_wedge()
 
 static void stale_session_rows()
 {
+  {
+    StrictSim s;
+    s.run(18);
+    CHECK(s.busMv == 9000);
+    s.firmwareStale = true;
+    s.contractValid = s.sourceValid = false;
+    s.step();
+    CHECK(s.plan.transition && s.plan.icl_ma <= 500);
+    ++s.generation;
+    s.step();
+    CHECK(s.plan.transition && s.plan.icl_ma <= 500 && !s.wrote(PIANO_CHG_PPS));
+  }
   for (uint32_t rp : {500u, 1500u, 3000u}) {
     StrictSim s;
     s.rpMa = rp;
