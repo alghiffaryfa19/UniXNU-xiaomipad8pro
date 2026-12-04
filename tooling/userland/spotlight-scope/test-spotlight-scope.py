@@ -143,6 +143,7 @@ class Scope(unittest.TestCase):
             store = {k: v for k, v in original['Stores'][store_id].items() if k != key}
             invalid.append(plistlib.dumps(dict(original, Stores={store_id: store})))
         invalid.append(self.original[1].replace(b'<key>Exclusions</key>', b'<key>Exclusions</key><array/><key>Exclusions</key>'))
+        invalid.append(self.original[1].replace(b'<array/>', b'<array Paths="other"/>'))
         for i, raw in enumerate(invalid):
             with self.subTest(case=i):
                 self.data.write_bytes(raw)
@@ -254,7 +255,9 @@ class Scope(unittest.TestCase):
         self.assertTrue(self.boot.read_bytes().startswith(prefix))
         self.assertTrue(self.boot.read_bytes().endswith(b'</array>' + suffix))
         self.assertEqual(self.data.read_bytes(), before[1])
-        self.boot.write_bytes(plistlib.dumps(read(self.boot), fmt=plistlib.FMT_BINARY))
+        rewritten = read(self.boot)
+        rewritten['Exclusions'].reverse()
+        self.boot.write_bytes(plistlib.dumps(rewritten, fmt=plistlib.FMT_BINARY))
         self.apply()
         self.assertEqual(self.restarts(), 1)
         self.invoke(REVERT, snap)
@@ -269,8 +272,10 @@ class Scope(unittest.TestCase):
                 doc['Exclusions'] = ['/Already present']
                 raw = plistlib.dumps(doc, fmt=plistlib.FMT_BINARY)
                 count = int.from_bytes(raw[-24:-16], 'big')
-                doc['Exclusions'] += [f'/Owner/{i}' for i in range(255 - count)]
-            path.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+                doc['Exclusions'] += [f'/Owner/{i}' for i in range(256 - len(EXPECTED[BOOT]) - count)]
+                path.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+            else:
+                subprocess.run(['plutil', '-convert', 'binary1', path], check=True)
         before = self.contents()
         snap, _ = self.apply()
         for rel, path, raw in zip(EXPECTED, (self.boot, self.data), before):
@@ -280,10 +285,43 @@ class Scope(unittest.TestCase):
             end = int.from_bytes(raw[-8:], 'big')
             self.assertEqual(path.read_bytes()[:end], raw[:end])
         self.assertEqual((before[0][-25], self.boot.read_bytes()[-25]), (1, 2))
+        self.assertEqual(int.from_bytes(self.boot.read_bytes()[-24:-16], 'big'), 256)
         self.apply()
         self.assertEqual(self.restarts(), 1)
         self.invoke(REVERT, snap)
         self.assertEqual(self.contents(), before)
+
+    def test_utf16_xml_preserves_bytes_outside_array(self):
+        for path, encoding, bom in ((self.boot, 'utf-16be', b'\xfe\xff'), (self.data, 'utf-16le', b'\xff\xfe')):
+            xml = path.read_text().replace('UTF-8', 'UTF-16')
+            if path == self.data:
+                xml = xml.replace('<array/>', '<array><string>/Owner</string></array>')
+            path.write_bytes(bom + xml.encode(encoding))
+        before = self.contents()
+        snap, _ = self.apply()
+        for rel, path, raw in zip(EXPECTED, (self.boot, self.data), before):
+            expected = plistlib.loads(raw)
+            expected['Exclusions'] += EXPECTED[rel]
+            self.assertEqual(read(path), expected)
+            encoding = 'utf-16be' if path == self.boot else 'utf-16le'
+            original_array = '<array/>' if path == self.boot else '<array><string>/Owner</string></array>'
+            prefix, suffix = raw.split(original_array.encode(encoding))
+            self.assertTrue(path.read_bytes().startswith(prefix))
+            self.assertTrue(path.read_bytes().endswith(suffix))
+        self.invoke(REVERT, snap)
+        self.assertEqual(self.contents(), before)
+
+    def test_both_preconfigured_no_restart_or_rewrite(self):
+        for rel, path in ((BOOT, self.boot), (DATA, self.data)):
+            doc = read(path)
+            doc['Exclusions'] = ['/Owner', *reversed(EXPECTED[rel])]
+            path.write_bytes(plistlib.dumps(doc))
+        before = [(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in (self.boot, self.data)]
+        snap, _ = self.apply()
+        self.apply()
+        self.invoke(REVERT, snap)
+        self.assertEqual([(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in (self.boot, self.data)], before)
+        self.assertEqual(self.restarts(), 0)
 
     def test_first_boot_waits_then_runs_once_including_after_revert(self):
         self.data.unlink()
@@ -391,6 +429,55 @@ fi''')
         self.tool('bin/launchctl', 'exit 0')
         self.apply('--first-boot')
 
+    def test_mds_deletes_array_at_restart(self):
+        self.tool('bin/launchctl', f'''if [ "$1" = kickstart ] && plutil -type Exclusions.0 "{self.data}" >/dev/null 2>&1; then
+    plutil -remove Exclusions "{self.data}"
+fi''')
+        self.invoke(APPLY, ok=False)
+        snap, = self.snapshots()
+        self.assertEqual(json.loads((snap / 'receipt.json').read_bytes())['state'], 'mds-rewrite')
+        self.assertEqual(self.contents(), self.original)
+
+    def test_restart_drops_paths_from_preconfigured_store(self):
+        doc = read(self.data)
+        doc['Exclusions'] = list(reversed(EXPECTED[DATA]))
+        self.data.write_bytes(plistlib.dumps(doc))
+        before = self.contents()
+        self.tool('bin/launchctl', f'''if [ "$1" = kickstart ] && [ ! -f "$PIANO_USERLAND_ROOT/rewritten" ]; then
+    touch "$PIANO_USERLAND_ROOT/rewritten"
+    plutil -replace Exclusions -json '[]' "{self.data}"
+fi''')
+        self.invoke(APPLY, ok=False)
+        self.assertEqual(self.contents(), before)
+        snap, = self.snapshots()
+        self.assertEqual(json.loads((snap / 'receipt.json').read_bytes())['state'], 'mds-rewrite')
+
+    def test_mds_drops_only_owner_exclusion_at_restart(self):
+        doc = read(self.data)
+        doc['Exclusions'] = ['/Previously private']
+        self.data.write_bytes(plistlib.dumps(doc))
+        before = self.contents()
+        self.tool('bin/launchctl', f'''if [ "$1" = kickstart ] && plutil -type Exclusions.1 "{self.data}" >/dev/null 2>&1; then
+    plutil -remove Exclusions.0 "{self.data}"
+fi''')
+        self.invoke(APPLY, ok=False)
+        self.assertEqual(self.contents(), before)
+        snap, = self.snapshots()
+        self.assertEqual(json.loads((snap / 'receipt.json').read_bytes())['state'], 'mds-rewrite')
+
+    def test_restart_rollback_keeps_concurrent_privacy_edit_to_untouched_store(self):
+        doc = read(self.data)
+        doc['Exclusions'] = EXPECTED[DATA]
+        self.data.write_bytes(plistlib.dumps(doc))
+        self.tool('bin/launchctl', f'''if [ "$1" = kickstart ]; then
+    plutil -replace Exclusions -json '["/New private directory"]' "{self.data}"
+fi''')
+        self.invoke(APPLY, ok=False)
+        self.assertEqual(self.boot.read_bytes(), self.original[0])
+        self.assertEqual(read(self.data)['Exclusions'], ['/New private directory'])
+        snap, = self.snapshots()
+        self.assertEqual(json.loads((snap / 'receipt.json').read_bytes())['state'], 'applying')
+
     def test_restore_refuses_unrelated_privacy_change(self):
         snap, _ = self.apply()
         cfg = read(self.data)
@@ -409,6 +496,25 @@ fi''')
         self.data.write_bytes(plistlib.dumps(cfg))
         self.invoke(REVERT, snap)
         self.assertEqual(self.contents(), self.original)
+
+    def test_revert_refuses_removed_owner_entry_or_unrelated_policy_edit(self):
+        doc = read(self.data)
+        doc['Exclusions'] = ['/Private']
+        self.data.write_bytes(plistlib.dumps(doc))
+        snap, _ = self.apply()
+        applied = self.contents()
+        for change in ('remove owner entry', 'change policy process'):
+            with self.subTest(change=change):
+                doc = plistlib.loads(applied[1])
+                if change == 'remove owner entry':
+                    doc['Exclusions'].remove('/Private')
+                else:
+                    next(iter(doc['Stores'].values()))['PolicyProcess'] = 'updated'
+                self.data.write_bytes(plistlib.dumps(doc))
+                before = self.contents()
+                self.invoke(REVERT, snap, ok=False)
+                self.assertEqual(self.contents(), before)
+                self.assertEqual(self.restarts(), 1)
 
     def test_restore_refuses_drift_in_layout(self):
         snap, _ = self.apply()

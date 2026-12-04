@@ -3,6 +3,7 @@
 # Called by live-apply-item.sh. Only "edit" writes, always to a staged copy.
 use strict;
 use warnings;
+use Encode qw(encode);
 use XML::Parser;
 
 my ($volume_uuid, $op, $role, $file, $reference) = @ARGV;
@@ -22,8 +23,14 @@ sub parse_xml {
         Entity => sub { die "custom XML entity\n" },
         ExternEnt => sub { die "external XML entity\n" },
         Start => sub {
-            my ($p, $tag) = @_;
-            push @stack, { type => $tag, text => '', children => [], start => $p->current_byte };
+            my ($p, $tag, %attrs) = @_;
+            if ($tag eq 'plist') {
+                die "expected plist version 1.0\n" unless ($attrs{version} // '') eq '1.0';
+                delete $attrs{version};
+            }
+            die "unexpected attribute on $tag\n" if keys %attrs;
+            push @stack, { type => $tag, text => '', children => [],
+                           open_end => $p->current_byte + length($p->original_string) };
         },
         Char => sub { $stack[-1]{text} .= $_[1] },
         End => sub {
@@ -31,6 +38,8 @@ sub parse_xml {
             my $n = pop @stack;
             my $children = delete $n->{children};
             $n->{end} = $p->current_byte;
+            $n->{after} = $n->{end} + length($p->original_string);
+            die "text outside a plist value\n" if $tag =~ /^(dict|array|plist)$/ && $n->{text} =~ /\S/;
             if ($tag eq 'dict') {
                 my %fields;
                 while (@$children) {
@@ -126,6 +135,26 @@ sub load_store {
     return ($bytes, $binary, $array, \%seen);
 }
 
+sub xml_append {
+    my ($bytes, $array, @paths) = @_;
+    # All inserted characters are ASCII. Match the tag width in UTF-16 XML.
+    my $encoding = $bytes =~ /\A(?:\xff\xfe|<\0)/ ? 'UTF-16LE'
+                 : $bytes =~ /\A(?:\xfe\xff|\0<)/ ? 'UTF-16BE' : 'ASCII';
+    my $items = encode($encoding, join('', map { "\n\t\t<string>$_</string>" } @paths));
+    my $end = $array->{end};
+    if ($end == $array->{after}) {  # Expat reports a zero-length end event for <array/>.
+        my $tail = encode($encoding, '/>');
+        die "unrecognized empty array in $file\n" unless substr($bytes, $end - length($tail), length($tail)) eq $tail;
+        substr($bytes, $end - length($tail), length($tail),
+               encode($encoding, '>') . $items . encode($encoding, "\n\t</array>"));
+    } else {
+        my $at = @{$array->{items}} ? $array->{items}[-1]{after} : $array->{open_end};
+        $items .= encode($encoding, "\n\t") if $at == $end;
+        substr($bytes, $at, 0, $items);
+    }
+    return $bytes;
+}
+
 # In bplist00, values are referenced by object number. Keep the existing
 # object area verbatim and redirect just the array's offset to its extended
 # record. If the reference width grows, only container references need widening.
@@ -147,12 +176,14 @@ sub binary_append {
     my ($bytes, @missing) = @_;
     my ($off_size, $ref_size, $count, $root, $table) = unpack('x6 C C Q> Q> Q>', substr($bytes, -32));
     my @offsets = map { uint(substr($bytes, $table + $_ * $off_size, $off_size)) } 0 .. $count - 1;
-    my $new_ref = width($count + @missing - 1);
+    # Apple's reader requires the object count itself to fit this width.
+    my $new_ref = width($count + @missing);
     $new_ref = $ref_size if $ref_size > $new_ref;
     my $out = substr($bytes, 0, $table);
     my $array_id;
     # The validated tree has exactly one array, a direct value of the root.
     for my $id ($root, grep { $_ != $root } 0 .. $count - 1) {
+        next if defined($array_id) && $id != $array_id && $new_ref == $ref_size;
         my $pos = $offsets[$id];
         my $tag = ord(substr($bytes, $pos++, 1));
         my ($type, $n) = ($tag >> 4, $tag & 15);
@@ -164,11 +195,14 @@ sub binary_append {
             $n = uint(substr($bytes, $pos, $size));
             $pos += $size;
         }
-        my @refs = map { uint(substr($bytes, $pos + $_ * $ref_size, $ref_size)) }
-            0 .. ($type == 0xd ? 2 * $n : $n) - 1;
+        my $slots = $type == 0xd ? 2 * $n : $n;
+        die "invalid binary reference table\n" if $slots > ($table - $pos) / $ref_size;
+        my @refs = map { uint(substr($bytes, $pos + $_ * $ref_size, $ref_size)) } 0 .. $slots - 1;
+        die "invalid binary object reference\n" if grep { $_ >= $count } @refs;
         if ($id == $root) {
-            ($array_id) = grep { ord(substr($bytes, $offsets[$_], 1)) >> 4 == 0xa } @refs[$n .. $#refs];
-            die "missing binary Exclusions array\n" unless defined $array_id;
+            my @arrays = grep { ord(substr($bytes, $offsets[$_], 1)) >> 4 == 0xa } @refs[$n .. $#refs];
+            die "expected one binary Exclusions array\n" unless @arrays == 1;
+            $array_id = $arrays[0];
         }
         if ($id == $array_id) {
             for my $path (@missing) {
@@ -195,28 +229,13 @@ if ($op eq 'retained') {
     my (undef, undef, undef, $expected) = load_store($reference);
     die "mds dropped exclusions in $file\n" if @missing || grep { !exists $seen->{$_} } keys %$expected;
 } elsif ($op eq 'restorable') {
-    my (undef, undef, $original, $prior) = load_store($reference);
-    my %added = map { $_ => 1 } grep { !exists $prior->{$_} } @{$wanted{$role}};
-    my @kept = grep { !$added{$_} } map { $_->{text} } @{$array->{items}};
-    my @expected = map { $_->{text} } @{$original->{items}};
-    die "unrelated exclusions changed in $file\n" unless @kept == @expected &&
-        !grep { $kept[$_] ne $expected[$_] } 0 .. $#kept;
+    my (undef, undef, undef, $prior) = load_store($reference);
+    my %allowed = map { $_ => 1 } (keys %$prior, @{$wanted{$role}});
+    die "unrelated exclusions changed in $file\n" if
+        (grep { !exists $seen->{$_} } keys %$prior) || (grep { !exists $allowed{$_} } keys %$seen);
 } elsif ($op eq 'edit') {
     exit 0 unless @missing;
-    if ($binary) {
-        $bytes = binary_append($bytes, @missing);
-    } else {
-        my $end = $array->{end};
-        my $items = join('', map { "\n\t\t<string>$_</string>" } @missing);
-        if (substr($bytes, $end - 2, 2) eq '/>') {
-            substr($bytes, $end - 2, 2, '>' . $items . "\n\t</array>");
-        } elsif (substr($bytes, $end, 7) eq '</array') {
-            # Keep the existing items (including their original XML escapes).
-            substr($bytes, $end, 0, $items . "\n\t");
-        } else {
-            die "unrecognized XML array boundary in $file\n";
-        }
-    }
+    $bytes = $binary ? binary_append($bytes, @missing) : xml_append($bytes, $array, @missing);
     open my $out, '>:raw', $file or die "$file: $!";
     print {$out} $bytes or die "$file: $!";
     close $out or die "$file: $!";

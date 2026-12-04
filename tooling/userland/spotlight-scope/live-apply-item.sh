@@ -105,9 +105,9 @@ verify_snapshot() {
 # Compare the remainder in a common representation after checking the privacy
 # list separately. mds can refresh its creation predicates on a rewrite.
 other_config() {
-    cp "$1" "$2"
-    plutil -remove Annotations.Creation_Predicates "$2"
-    plutil -remove Exclusions "$2"
+    cp "$1" "$2" &&
+    plutil -remove Annotations.Creation_Predicates "$2" &&
+    plutil -remove Exclusions "$2" &&
     plutil -convert xml1 "$2"
 }
 
@@ -138,13 +138,22 @@ publish() {
 }
 
 undo_publish() {
-    if [ ! -e "$2/after" ]; then
-        cp -p "$2/before" "$2/rollback" && mv -f "$2/rollback" "$1"
+    if [ -e "$2/after" ]; then
+        # mds can drop managed paths even from a store we did not rename.
+        # Recover that specific loss only. Leave other concurrent edits alone.
+        [ "$reload" = 1 ] || return 0
+        same_file "$1" "$2/before" && return 0
+        (plain "$1") || return 1
+        config restorable "$3" "$2/before" "$1" || return 1
+        other_config "$1" "$2/current-config" || return 1
+        other_config "$2/before" "$2/original-config" || return 1
+        cmp -s "$2/current-config" "$2/original-config" || return 1
     fi
+    cp -p "$2/before" "$2/rollback" && mv -f "$2/rollback" "$1"
 }
 
 check_undo() {
-    [ -e "$2/after" ] || same_file "$1" "$2/before"
+    if [ "$reload" = 1 ] || [ ! -e "$2/after" ]; then same_file "$1" "$2/before"; fi
 }
 
 work='' bt='' dt='' armed=0 reload=0 snap='' previous=''
@@ -154,8 +163,8 @@ cleanup() {
     trap '' HUP INT TERM
     if [ "$armed" = 1 ]; then
         ok=1
-        undo_publish "$data" "$dt" || ok=0
-        undo_publish "$boot" "$bt" || ok=0
+        undo_publish "$data" "$dt" data || ok=0
+        undo_publish "$boot" "$bt" boot || ok=0
         if [ "$reload" = 1 ]; then restart || ok=0; fi
         check_undo "$data" "$dt" || ok=0
         check_undo "$boot" "$bt" || ok=0
