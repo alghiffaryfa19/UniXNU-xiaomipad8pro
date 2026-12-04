@@ -56,6 +56,7 @@ struct Bench {
   uint32_t rdo = fixed5Rdo, bus = 5000, icl = 100, fcc = 500, fv = 4400, enable = 1;
   unsigned ppsWrites = 0, raises = 0, withdrawals = 0, stops = 0, resumes = 0;
   unsigned maxIcl = 0, sourceLimit = 3000, aiclResult = 0, aiclReruns = 0;
+  bool ignoreHvAicl = false, refuseHvAicl = false;
   bool aiclStatusReadable = true, aiclEnabled = false, aiclReportsCurrent = true, pdosReadable = true;
   bool connected = true, vendorFallback = false, expectHeld = false, cpOff = true;
   bool verifyBusy = false, pdVerified = false, typeVerified = false, exchangeCurrent = false;
@@ -199,7 +200,7 @@ struct Bench {
           value = connected ? (typeVerified ? PIANO_CHG_T_PD_VERIFY : adapter.type) : PIANO_CHG_T_UNKNOWN;
           break;
         case PIANO_MCA_ICL: value = icl; break;
-        case PIANO_MCA_AICL_ENABLE: value = aiclEnabled; break;
+        case PIANO_MCA_AICL_ENABLE: value = aiclEnabled && !(ignoreHvAicl && bus == 9000); break;
         case PIANO_MCA_AICL_STATUS:
           if (!aiclStatusReadable) piano_contract_put32(reply.data() + 16, 1);
           value = aiclResult;
@@ -253,7 +254,8 @@ struct Bench {
         break;
       case PIANO_MCA_AICL_ENABLE:
         CHECK(((!contract.valid && bus < 6000) || (link.cfg.stock_table && contract.valid && (bus < 6000 || bus == 9000))) && value == 1 && write.bytes == 1);
-        aiclEnabled = true;
+        if (refuseHvAicl && bus == 9000) piano_contract_put32(reply.data() + 16, 1);
+        else aiclEnabled = true;
         break;
       case PIANO_MCA_RERUN_AICL:
         CHECK(((!contract.valid && bus < 6000) || (link.cfg.stock_table && contract.valid && (bus < 6000 || bus == 9000))) && aiclEnabled && value == 1 && write.bytes == 1);
@@ -663,6 +665,28 @@ static void androidPdCapture() {
   CHECK(apdo.aiclReruns == scans && apdo.icl == 2500);
 }
 
+static void stuckHvAicl() {
+  scenario = "fixed 9 V AICL reads zero after the enable";
+  for (bool refuse : {false, true}) {
+    Bench b(fixed, true);
+    b.ignoreHvAicl = true;
+    b.refuseHvAicl = refuse;
+    b.verifyBusy = true;
+    b.ticks(4);
+    CHECK(b.aiclEnabled && b.link.st.aicl_enabled && b.bus == 5000);
+    b.verifyBusy = false;
+    while (b.bus == 5000 && b.now < 60000) b.tick(500);
+    CHECK(b.bus == 9000);
+    b.tick(500);
+    CHECK(b.icl < 1600);
+    for (unsigned i = 0; i < 7; ++i) b.tick(500);
+    if (refuse) CHECK(b.link.st.tries[PIANO_CHG_S_AICL] == 3 && b.icl == 1600);
+    else CHECK(b.icl < 1600);
+    for (unsigned i = 0; i < 14; ++i) b.tick(500);
+    CHECK(b.bus == 9000 && b.icl == 1600 && b.fcc == 3200);
+  }
+}
+
 static void vendorRdoAtFiveVolts() {
   scenario = "November 24 vendor objects outside the two fixed PDOs";
   for (const bool pump : {false, true}) {
@@ -855,6 +879,7 @@ int main() {
   pumpFallbackLadder();
   defaults();
   androidPdCapture();
+  stuckHvAicl();
   vendorRdoAtFiveVolts();
   sourceCeilings();
   sourceSag();

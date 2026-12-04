@@ -321,7 +321,7 @@ typedef struct {
     uint8_t cold_float;   /* cfg.stock_table: the cold float 4500 mV is in force (every sensor <= 16 degC, left at 18) */
     uint8_t aicl_polls, aicl_collapsed, aicl_enabled, restart_aicl, recharge_done, cv_steps;
     uint32_t iterm_set, aicl_floor, aicl_ran_ma, cv_fcc;
-    uint64_t aicl_watch_ms, cv_gauge_ms;
+    uint64_t aicl_watch_ms, hv_aicl_deadline_ms, cv_gauge_ms;
     /* the firmware losing a source the PMIC still sees (#18) */
     uint8_t wedge_checks, wedge_resyncs, wedge_reported, stale_withdraw;
     uint64_t wedge_since_ms;
