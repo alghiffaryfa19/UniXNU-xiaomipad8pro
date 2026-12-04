@@ -587,7 +587,7 @@ class ChargeLink {
     const int result = piano_contract_receive(&c, now, data, len);
     if (seq != c.seq && c.status_valid) {
       const bool sink = c.connected && c.sink;
-      if (sink && ucsiSink_ >= 0 && (!ucsiSink_ || (c.status_change & (1u << 14)))) ucsiReplug_ = true;
+      if (sink && ucsiSink_ >= 0 && (!ucsiSink_ || c.stage_connect_event)) ucsiReplug_ = true;
       ucsiSink_ = sink;
     }
     const bool cancelled = mode2Pps() && checkContract(m, c, now);
