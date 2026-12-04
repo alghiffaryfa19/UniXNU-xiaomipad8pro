@@ -4256,7 +4256,13 @@ void PianoPower::stepPolicy(uint64_t now)
     fCablePoll = now + 1000;
   }
   if (reachable && fLink.cableRestart(fMca, fContract, v.port)) {
-    if (gCpSess) {gCpSess->nextMs = now; gCpSess->revokedAuthMs = gMippsDoneMs;}
+    if (gCpSess) {
+      // A replug can fit between pump polls. Its next physical sink is a new attach
+      // even when both samples showed Rp. A timed codec retry keeps this latch.
+      gCpSess->wasAttached = false;
+      gCpSess->nextMs = now;
+      gCpSess->revokedAuthMs = gMippsDoneMs;
+    }
     relinkMca(now, "physical cable change");
     v.mippsCurrent = false;
   }
