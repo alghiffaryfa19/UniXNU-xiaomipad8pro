@@ -529,6 +529,16 @@ int main()
     Dp none;
     CHECK(!dpPlan(none, tiny, &rx) && !none.planned);
   }
+  // ---- the pairwise key's verdict over a status window (2026-12-05: a second tablet with the same en0 address had joined; the
+  // tablet's own counters of 01:38: 107 decryption failures, 2 unencrypted frames, the reorder ring +0)
+  {
+    CHECK(kDpRxdmaErrDecrypt == 3 && kDpRxdmaErrUnencrypted == 5);   // ath12k hal.h enum hal_reo_entr_rxdma_ecode
+    CHECK(dpKeyLost(107, 0));           // the dead window as measured
+    CHECK(dpKeyLost(kDpKeyLostFrames, 0));
+    CHECK(!dpKeyLost(4, 0));            // the frames before the key's installation at a join (1 to 7 seen): not a verdict
+    CHECK(!dpKeyLost(107, 17));         // unicast still delivered: stray undecryptable frames, the key works
+    CHECK(!dpKeyLost(0, 0));            // an idle window
+  }
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);

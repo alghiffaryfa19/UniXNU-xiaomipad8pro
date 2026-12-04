@@ -18,6 +18,7 @@
 #include <IOKit/network/IONetworkMedium.h>
 #include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputDropped
 #pragma clang diagnostic pop
+#include "PianoUnitMac.h"   // en0's address is the unit's (the device tree's, else made from the hardware serial)
 
 namespace {
 constexpr UInt64 linkSpeed = 1000 * 1000000ULL;
@@ -30,7 +31,10 @@ class PianoNullEthernet : public IOEthernetController {
     OSDeclareDefaultStructors(PianoNullEthernet)
 
     IOEthernetInterface *fInterface = nullptr;
-    IOEthernetAddress fAddress = {{0x02, 0x50, 0x49, 0x41, 0x4e, 0x01}};   // locally administered, "PIAN"
+    // The unit's own address (PianoUnitMac.h), set at start before the family reads it. Until 2026-12-05 this was one source
+    // constant on every tablet, and PianoWifi's station took the same one: two tablets were one station to an access point.
+    IOEthernetAddress fAddress = {{0x02, 0x50, 0x49, 0x41, 0x4e, 0x01}};
+    pianounitmac::Source fAddressSource = pianounitmac::kSourceLegacy;
     UInt64 fTxDrops = 0;
 
 public:
@@ -63,6 +67,13 @@ bool PianoNullEthernet::start(IOService *provider)
         IOLog("PianoNullEthernet: not started again: en0 is Wi-Fi's for this boot (piano-wifi-en0=1)\n");
         return false;
     }
+    // Before the family's start: it reads getHardwareAddress() there (IOMACAddress), and configd names en0 by this address. The
+    // Wi-Fi station takes the same address from the same place (PianoWifi level 6), so en0 keeps one address across the hand-over.
+    {
+        const pianounitmac::Result unit = pianoUnitMacFromDeviceTree();
+        for (unsigned i = 0; i < 6; ++i) fAddress.bytes[i] = unit.mac[i];
+        fAddressSource = unit.source;
+    }
     if (!IOEthernetController::start(provider))
         return false;
     OSDictionary *media = OSDictionary::withCapacity(1);
@@ -86,9 +97,10 @@ bool PianoNullEthernet::start(IOService *provider)
     fInterface->setProperty(kIOBuiltin, true);
     fInterface->registerService(kIOServiceSynchronous);
     publishResource("PianoNullEthernet");
+    // The address is never logged whole (a unit's address is private): its first three bytes and where it came from.
     const uint8_t *m = fAddress.bytes;
-    IOLog("PianoNullEthernet: en0 (built-in, no hardware: every packet dropped), MAC %02x:%02x:%02x:%02x:%02x:%02x; TimeSync released\n",
-          m[0], m[1], m[2], m[3], m[4], m[5]);
+    IOLog("PianoNullEthernet: en0 (built-in, no hardware: every packet dropped), MAC %02x:%02x:%02x:..: %s; TimeSync released\n",
+          m[0], m[1], m[2], pianounitmac::sourceName(fAddressSource));
     return true;
 }
 
