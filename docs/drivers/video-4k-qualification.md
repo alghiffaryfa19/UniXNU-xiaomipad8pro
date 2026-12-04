@@ -7,7 +7,7 @@ Run the same protocol on the 16 GB and 24 GB units. Record a result per codec, r
 The level-6 driver requests the 684 MiB arena by default. The extra-RAM allocator takes eligible, self-tested slabs from the per-boot ADT handoff and requests the remainder from XNU. Record the image and boot identity, the full merged arguments from `kern.piano_bootargs`, and these read-only snapshots before opening a player.
 
 ```sh
-sysctl machdep.piano_video_direct_state machdep.piano_video_vt_state
+sysctl machdep.piano_video_direct_state machdep.piano_video_vt_state machdep.piano_video_vt_timing
 sudo sysctl machdep.piano_extra_ram_video machdep.piano_gpu_pt
 vm_stat
 ```
@@ -24,15 +24,16 @@ Use one compiled policy for both units after both pass. Use the existing ADT han
 
 Start with a single progressive, unprotected 4:2:0 stream at up to 60 coded pictures/s. Proposed maxima are 8-bit AVC Baseline/Main/High up to 4096×2160 and level 5.2 (within the level's frame, macroblock/s and DPB limits), and HEVC Main/Main10 up to 3840×2160 and level 5.1 (level_idc 153, within the level's luma-sample/s and DPB limits). Keep the existing AU, coded-height, profile, chroma, tier and surface constraints. Higher declared levels, including the 6.1 aerial, would use software even at a lower nominal playback speed. Native 4K VP9 and AV1 remain outside this proposed release.
 
-Capture the actual start-format descriptors for each client. Check the workload allowed by the declared codec level and the stream’s coded cadence independently. Require reliable progressive picture timing at start, with checked rational arithmetic. AVC fixed-frame VUI and HEVC timing with an established ticks-per-picture or equivalent fixed-rate contract can supply the rate. An unqualified time base, an average for variable-rate material, a display refresh rate or a slow-motion edit cannot. Decline unknown, invalid, conflicting or above-limit wide timing before obtaining an Iris lease. AVC currently discards the VUI timing fields. HEVC parses timing but admission only checks geometry and level. Sample timing can arrive later or be absent.
+Capture the actual start-format descriptor for each client. Fixed AVC VUI and consistent HEVC clocks can establish the coded rate. A legal wide format without that clock starts under the declared level's workload estimate. Count a successful start as `admit-unknown`. During playback compare native frame deltas and the measured cadence. See [driver timing and workload references](video.md#wide-decoder-admission-and-timing).
 
-Use the same policy for inventory/capabilities, format admission, compatibility on a running session, and native prepare/submit. Keep a running session's client policy when revalidating. Return UnsupportedDataFormat at start or `can=0` for an incompatible format change. Add per-codec admitted, delivered and declined counts by reason, plus last codec, coded size, profile, level, rate numerator/denominator and timing source. Keep format errors, busy leases and reservation failures separate.
 
 | Host input | Required result before promotion |
 | --- | --- |
 | Legacy 1080p AVC and HEVC | Preserve the existing narrow results with wide held, disabled or failed. |
-| UHD AVC L5.1 at 30, L5.2 at 60000/1001 and 60, plus HEVC Main/Main10 L5 at 30, L5.1 at 60000/1001 and 60 | Admit only with valid timing, client eligibility, legal level workload and the full tested backing. Check both dimensions, crop and P010/NV12. |
-| 60001/1000, 120, 240 fps, L6.1, missing/zero/conflicting timing, excessive DPB, unsupported profile or 4K VP9/AV1 | Refuse or omit the candidate according to inventory. Check the reason, unchanged native open/prepare counts, and successful subsequent 1080p open. |
+| UHD AVC L5.1 at 30, L5.2 at 60000/1001 and 60, plus HEVC Main/Main10 L5 at 30, L5.1 at 60000/1001 and 60 | Admit with client eligibility, legal level workload and the full tested backing. Check both dimensions, crop and P010/NV12. |
+| 60001/1000, 120, 240 fps, L6.1, invalid/conflicting timing, excessive DPB, unsupported profile or 4K VP9/AV1 | Refuse or omit the candidate according to inventory. Check the reason, unchanged native open/prepare counts, and successful subsequent 1080p open. |
+| UHD AVC High L5.1 and HEVC Main10 L5 with only 30/60 fps container timing | Require `admit-unknown` and native `frames-out` growth for each. |
+| Legal-level, untimed 240 fps, including a 30-to-240 change within a session | Require `declined-rate-measured` once, software playback, balanced native close and a working second open. An unknown-rate L6.1 stock aerial must decline at start on level. An explicitly timed 240 fps descriptor must decline on rate before open. |
 | 342, 137, partial and zero available slabs, slab overlaps, duplicate pages, and injected allocation, prepare, map, alias and narrow-retry failure | Check per-owner bytes, release of taken slabs/descriptors, and held width of 684, 256 or zero. No PAS/HFI activity during a decline. |
 
 ## Attended playback on each unit
