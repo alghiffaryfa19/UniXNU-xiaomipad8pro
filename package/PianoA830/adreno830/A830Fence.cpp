@@ -4,11 +4,14 @@
 #include "A830Regs.h"
 #include "Adreno830Status.h"
 #include "NativeAdrenoRing.h"
+#include "NativeAdrenoFenceSeq.h"
+#include "../../include/PianoDisplayProducer.h"
 
 namespace {
 A830Fence *gInstance;
 constexpr uint32_t kWatchdogPeriodMs=500,kHangMs=2000;   /* ARCHITECTURE 4.13.4 */
 constexpr uint32_t kSliceUs=A830_FENCE_WAIT_SLICE_US;   /* 16 ms, ARCHITECTURE 4.13.3 */
+constexpr uint64_t kDisplayWatchFired=UINT64_C(1)<<32;
 /* Queue meter stamps (4.13.5): the low 40 bits of mach time (about 15 h at 19.2 MHz: differences stay exact across the
  * wrap), whose work it is (NativeAdrenoRingSource*, 2 bits), the depth it saw (7 bits, saturating: only depths below
  * A830FenceQueueStamps are ever looked back at), the seqno's low 14 bits (a slot holds seqno - 64 k otherwise) and the valid
@@ -85,7 +88,8 @@ uint64_t A830Fence::sliceAbs() const
  * on the completion event (the fence interrupt's thread_wakeup) with today's poll step as the bounded timeout fallback: a
  * missed wakeup costs one poll slice, i.e. today's behaviour at most. The A/B's counters (Adreno830Status.h): a wait a
  * wakeup ended went to event_wakes, a wait only its slices advanced to slice_wakes, every wait to wait_max_us. */
-IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats,const volatile uint32_t *closing)
+IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats,const volatile uint32_t *closing,
+                            const volatile uint32_t *recovering)
 {
     A830WaitStats local{};
     A830WaitStats &s=stats?*stats:local;
@@ -94,25 +98,27 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
     /* (The publish shell counts WaitFence calls and their timeouts in the status block; only late wakeups are counted here.)
      * A seqno somebody waits for has been handed to the CP: the watchdog learns about it here even when the submit path does
      * not report it with submitted(). */
-    if(!passed(seq) && (!any() || static_cast<int32_t>(seq-lastSubmitted())>0))submitted(seq);
+    const auto retry=[&] {return recovering && __atomic_load_n(recovering,__ATOMIC_ACQUIRE);};
+    if(!retry() && !passed(seq) && (!any() || static_cast<int32_t>(seq-lastSubmitted())>0))submitted(seq);
     const uint64_t slice=__atomic_load_n(&adreno830_fence_event,__ATOMIC_RELAXED)?
         a830NsToAbs(uint64_t(A830_FENCE_POLL_SLICE_US)*1000):sliceAbs();
     const uint64_t began=a830Now();
     bool after_slice=false;
     IOReturn result;
     for(;;) {
+        if(retry()) {result=lost()?kA830NotResponding:kIOReturnTimeout;break;}
         if(passed(seq)) {
             result=kIOReturnSuccess;
             if(after_slice) {s.late=true;adreno830_status_add64(&adreno830_status.late_wakeups,1);}
             break;
         }
         if(lost()) {result=kA830NotResponding;break;}
-        if(closing && *closing) {result=kA830Aborted;break;}
+        if(closing && __atomic_load_n(closing,__ATOMIC_ACQUIRE)) {result=kA830Aborted;break;}
         const uint64_t now=a830Now();
         if(now>=deadline_abs) {result=kIOReturnTimeout;break;}
         const uint64_t until=deadline_abs-now>slice?now+slice:deadline_abs;
         int wait=a830AssertWait(&event_,until);
-        if(passed(seq) || lost() || (closing && *closing)) {
+        if(retry() || passed(seq) || lost() || (closing && __atomic_load_n(closing,__ATOMIC_ACQUIRE))) {
             if(wait==A830WaitWaiting)a830ClearWait();
             continue;
         }
@@ -126,7 +132,7 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
         /* Interrupted (a signal, thread_abort_safely) or restarted: "not yet" unless it is done (never kIOReturnAborted:
          * Turnip would declare the device lost). */
         s.interrupted=wait==A830WaitInterrupted;
-        result=passed(seq)?kIOReturnSuccess:lost()?kA830NotResponding:kIOReturnTimeout;
+        result=lost()?kA830NotResponding:!retry() && passed(seq)?kIOReturnSuccess:kIOReturnTimeout;
         break;
     }
     /* With 332 off (storm guard) nothing kicks retirement: the waiter that saw the fence pass does. */
@@ -147,9 +153,64 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
     return result;
 }
 
-IOReturn A830Fence::waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats,const volatile uint32_t *closing)
+IOReturn A830Fence::waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats,const volatile uint32_t *closing,
+                            const volatile uint32_t *recovering)
 {
-    return wait(seq,timeout_ns?a830DeadlineAfterNs(timeout_ns):0,stats,closing);
+    return wait(seq,timeout_ns?a830DeadlineAfterNs(timeout_ns):0,stats,closing,recovering);
+}
+
+/* The display uses its captured sequence from this one in-order ring. The
+ * event stays with the fence object, so an IRQ needs no display callback or
+ * reference. A second worker uses its own ordinary polling path. */
+IOReturn A830Fence::watchDisplay(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake)
+{
+    using pianodisplay::FenceWake;
+    if(wake)*wake=FenceWake::Ready;
+    if(!started_ || !seq || !timeout_ns || polling())return kIOReturnUnsupported;
+    if(lost())return kA830NotResponding;
+    if(passed(seq))return kIOReturnSuccess;
+    uint64_t idle=0;
+    if(!__atomic_compare_exchange_n(&display_watch_,&idle,seq,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+        return kIOReturnBusy;
+
+    const uint64_t deadline=a830DeadlineAfterNs(timeout_ns);
+    const auto finished=[&] {
+        return passed(seq) || lost() || polling() ||
+               (__atomic_load_n(&display_watch_,__ATOMIC_ACQUIRE)&kDisplayWatchFired);
+    };
+    int wait=A830WaitWaiting;
+    while(!finished()) {
+        if(a830Now()>=deadline) {wait=A830WaitTimedOut;break;}
+        wait=a830AssertWait(&display_watch_,deadline);
+        if(wait==A830WaitWaiting) {
+            /* Check again after arming. An IRQ for the previous watch can
+             * still wake this event after the new waiter takes ownership. */
+            if(finished()) {
+                a830ClearWait();
+                break;
+            }
+            wait=a830Block();
+        }
+        if(wait!=A830WaitAwakened)break;
+    }
+    const uint64_t armed=__atomic_exchange_n(&display_watch_,0,__ATOMIC_ACQ_REL);
+    if(lost())return kA830NotResponding;
+    if(passed(seq)) {
+        if(wake) {
+            if(wait==A830WaitTimedOut)*wake=FenceWake::Slice;
+            else if(wait==A830WaitAwakened && (armed&kDisplayWatchFired))*wake=FenceWake::Event;
+        }
+        return kIOReturnSuccess;
+    }
+    return wait==A830WaitTimedOut?kIOReturnTimeout:kIOReturnUnsupported;
+}
+
+void A830Fence::signalDisplayWatch(bool force)
+{
+    uint64_t armed=__atomic_load_n(&display_watch_,__ATOMIC_ACQUIRE);
+    if(!armed || (armed&kDisplayWatchFired) || (!force && !passed(uint32_t(armed))))return;
+    if(__atomic_compare_exchange_n(&display_watch_,&armed,armed|kDisplayWatchFired,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+        a830Wakeup(&display_watch_);
 }
 
 IOReturn A830Fence::ringWaiter(void *cookie,uint32_t seq,uint32_t timeout_us,uint32_t *observed)
@@ -166,6 +227,13 @@ void A830Fence::signal()
     __atomic_fetch_add(&irq_seq_,1u,__ATOMIC_RELAXED);
     queueCompleted(a830Now(),false);
     a830Wakeup(&event_);
+    signalDisplayWatch(false);
+}
+
+void A830Fence::wakeAll()
+{
+    a830Wakeup(&event_);
+    signalDisplayWatch(true);
 }
 
 void A830Fence::markLost()
@@ -183,11 +251,11 @@ void A830Fence::clearLost()
 
 void A830Fence::submitted(uint32_t seq)
 {
+    if(!seq)return;
     /* Seqnos only grow (one ring); a stale caller never moves it back. */
     uint32_t old=__atomic_load_n(&submitted_,__ATOMIC_RELAXED);
-    while((!any() || static_cast<int32_t>(seq-old)>0) &&
+    while((!old || static_cast<int32_t>(seq-old)>0) &&
           !__atomic_compare_exchange_n(&submitted_,&old,seq,true,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
-    __atomic_store_n(&any_submitted_,true,__ATOMIC_RELEASE);
     armWatchdog();
 }
 
@@ -215,6 +283,7 @@ void A830Fence::armWatchdog()
     /* A fresh run: the signature restarts from the first look. */
     wd_stalled_ms_=0;wd_fence_=completed();wd_rptr_shadow_=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
     wd_rptr_=~0u;wd_ib1_base_=~0ull;wd_ib1_rem_=~0u;
+    wd_bv_valid_=false;
     ++wd_stats_.armed;
     a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
@@ -233,10 +302,16 @@ void A830Fence::watchdogTick()
         const uint32_t fence=completed(),shadow=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
         uint32_t rptr=wd_rptr_,rem=wd_ib1_rem_;
         uint64_t base=wd_ib1_base_;
-        const bool probed=config_.irq && config_.irq->probe(&rptr,&base,&rem);
+        A830BvProgress bv{};
+        const bool probed=config_.irq && config_.irq->probe(&rptr,&base,&rem,config_.watchdog_bv?&bv:nullptr);
+        bool bv_progressed=false;
+        if(probed && config_.watchdog_bv) {
+            bv_progressed=wd_bv_valid_ && bv.changed(wd_bv_);
+            wd_bv_=bv;wd_bv_valid_=true;
+        }
         /* Any change of fence, RPTR (shadow or register), IB1 base or IB1 remaining size is progress. */
         const bool progressed=fence!=wd_fence_ || shadow!=wd_rptr_shadow_ ||
-                              (probed && (rptr!=wd_rptr_ || base!=wd_ib1_base_ || rem!=wd_ib1_rem_));
+                              (probed && (rptr!=wd_rptr_ || base!=wd_ib1_base_ || rem!=wd_ib1_rem_)) || bv_progressed;
         wd_fence_=fence;wd_rptr_shadow_=shadow;
         if(probed) {wd_rptr_=rptr;wd_ib1_base_=base;wd_ib1_rem_=rem;}
         wd_stalled_ms_=progressed?0:wd_stalled_ms_+config_.watchdog_period_ms;
@@ -303,8 +378,8 @@ void A830Fence::queueSubmitted(uint32_t seq,uint64_t now,uint32_t flags)
 {
     /* The jobs this one waits behind, itself included (seq is not visible to the CP yet: at least 1). The stamp keeps the depth: the
      * jobs from seq - depth + 1 on were still in the ring when this one was handed over. */
-    const int32_t ahead=static_cast<int32_t>(seq-completed());
-    const uint32_t depth=ahead>0?uint32_t(ahead):1u;
+    const uint32_t done=completed();
+    const uint32_t depth=int32_t(seq-done)>0?NativeAdrenoFenceDistance(done,seq):1u;
     __atomic_store_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],stampOf(seq,now,flags,depth),__ATOMIC_RELEASE);
     atomicMax(&q_depth_,depth);
     __atomic_fetch_add(&q_submitted_,1u,__ATOMIC_RELAXED);
@@ -348,16 +423,21 @@ void A830Fence::queuePass(uint64_t now)
     /* Single production writer of status.retired: hardware fence progress, not successful wait/query calls. The queue
      * accountant owns (seen, done] once across IRQ/wait/DCVS callers; recovery's forced seqnos were skipped above. Count the
      * whole wrap-safe delta, including completions too old for the latency stamp ring, without changing the status ABI. */
-    adreno830_status_add64(&adreno830_status.retired,uint32_t(done-seen));
+    const uint32_t count=NativeAdrenoFenceDistance(seen,done);
+    adreno830_status_add64(&adreno830_status.retired,count);
     /* Only the newest A830FenceQueueStamps seqnos can still have their stamp. */
-    uint32_t first=seen+1,missed=0;
-    if(done-seen>A830FenceQueueStamps) {missed=done-seen-A830FenceQueueStamps;first=done-A830FenceQueueStamps+1;}
+    uint32_t first=NativeAdrenoNextFence(seen),missed=0;
+    if(count>A830FenceQueueStamps) {
+        missed=count-A830FenceQueueStamps;
+        first=done-A830FenceQueueStamps+1;
+        if(done<A830FenceQueueStamps) --first;   /* the window crosses the reserved zero */
+    }
     q_missed_total_+=missed;
     /* This pass's completion time, never before the previous pass's (a caller's clock may have been read before it). */
     const uint64_t at=now<q_done_at_?q_done_at_:now;
     uint64_t measured=0,sum=0,longest=0,rs=0,rsSum=0,rsLongest=0,fw=0,fwSum=0,fwLongest=0,ext=0,extSum=0,extLongest=0;
     uint32_t slow=0,fwOver=0;
-    for(uint32_t seq=first;;++seq) {
+    for(uint32_t seq=first;;seq=NativeAdrenoNextFence(seq)) {
         const uint64_t stamp=__atomic_load_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],__ATOMIC_ACQUIRE);
         QueueJob &job=q_jobs_[seq&(A830FenceQueueStamps-1)];
         job.seq=seq;job.ext_before=q_ext_total_;job.missed_before=q_missed_total_;job.start=job.service=0;job.source=kJobUnknown;
@@ -419,7 +499,7 @@ bool A830Fence::externalAhead(uint32_t seq,uint32_t depth,uint64_t stamped,uint6
     /* The jobs from oldest on were in the ring at the stamp: their external service since then, without what the oldest one had
      * already run by the stamp. Unknown when the oldest was not accounted here (skipped, or before start()) or a job from it on
      * completed without its stamp. */
-    const uint32_t first=seq-depth+1;
+    const uint32_t first=seq-depth+1-uint32_t(seq<depth);
     const QueueJob &oldest=q_jobs_[first&(A830FenceQueueStamps-1)];
     if(oldest.seq!=first || oldest.missed_before!=q_missed_total_)return false;
     uint64_t total=q_ext_total_-oldest.ext_before;

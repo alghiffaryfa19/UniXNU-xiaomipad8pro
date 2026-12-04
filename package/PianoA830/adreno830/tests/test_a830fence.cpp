@@ -59,7 +59,7 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t s
         A830IrqConfig config{};
         config.gpu=rig->gpu.mmio();config.fence=&rig->fence;
         config.hooks.cookie=&sink;
-        config.hooks.deviceLost=[](void *c,const A830FaultReport *r) {Sink *s=static_cast<Sink *>(c);++s->lost;s->report=*r;};
+        config.hooks.reportFault=[](void *c,const A830FaultReport *r) {Sink *s=static_cast<Sink *>(c);++s->lost;s->report=*r;};
         config.hooks.retire=[](void *c,uint32_t) {++static_cast<Sink *>(c)->retires;};
         EXPECT(rig->irq.start(config)==kIOReturnSuccess);
         EXPECT(rig->irq.attach(A830_IRQ_GPU)==kIOReturnSuccess);
@@ -255,7 +255,11 @@ void watchdogHang()
     a830HostManualCalls(true);
     Rig *rig=fresh(true,500,2000);
     rig->memptrs[1]=9;
-    rig->fence.submitted(10);
+    rig->fence.submitted(11); // 10 is the culprit, 11 is an innocent frame
+    volatile uint32_t recovering=0;
+    std::atomic<IOReturn> waited{kIOReturnIOError};
+    std::thread innocent([&] {waited=rig->fence.waitNs(11,UINT64_MAX,nullptr,nullptr,&recovering);});
+    waitUntilBlocked(rig->fence);
     EXPECT(rig->fence.inFlight() && rig->fence.watchdogStats().armed==1);
     rig->gpu.set(A8XX_CP_RB_RPTR,0x30);
     rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE,0x21000000);rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,12);
@@ -265,9 +269,19 @@ void watchdogHang()
     EXPECT(rig->fence.watchdogStats().stalled_ms==1500);
     EXPECT(a830HostRunCalls(true)>=1);
     EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog && sink.report.reason==A830ReasonHang && sink.report.detail==2000);
-    EXPECT(sink.report.rptr==0x30 && sink.report.ib1_base==0x21000000 && sink.report.ib1_rem==12 && sink.report.submitted==10);
+    EXPECT(sink.report.rptr==0x30 && sink.report.ib1_base==0x21000000 && sink.report.ib1_rem==12 && sink.report.submitted==11);
     EXPECT(rig->fence.watchdogStats().hangs==1 && adreno830_status.hangs==1);
     EXPECT(rig->gpu.apertureNow()==0 && a830HostRunCalls(true)==0);   /* not re-armed after a hang */
+    EXPECT(!rig->fence.lost());
+    __atomic_store_n(&recovering,1u,__ATOMIC_RELEASE);
+    rig->fence.wakeAll();
+    innocent.join();
+    EXPECT(waited==kIOReturnTimeout);
+    rig->fence.forceComplete(10);
+    EXPECT(rig->fence.waitNs(11,0,nullptr,nullptr,&recovering)==kIOReturnTimeout);
+    __atomic_store_n(&recovering,0u,__ATOMIC_RELEASE);
+    complete(rig,11);
+    EXPECT(rig->fence.waitNs(11,0,nullptr,nullptr,&recovering)==kIOReturnSuccess);
     a830HostManualCalls(false);
 }
 

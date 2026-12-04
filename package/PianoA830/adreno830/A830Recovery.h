@@ -5,27 +5,14 @@
 
 /* Hang detection and recovery of the A830 (ARCHITECTURE 4.13.4, IMPLEMENTATION_PLAN M10 and M13 b).
  *
- * Global device loss (hang-class faults only; SMMU page faults never come here, they cost the one connection its FAR
- * belongs to): RBBM_INT_0_STATUS HANG_DETECT or CP_HW_ERROR, the software watchdog (2 s without progress while work is
- * in flight), a GMU fatal (CM3 fault bit 15, WDOG_BITE), a WPTR fenced write dropped 200 times, a failed slumber or
- * wake. Every such report goes to the minimal recovery first:
- *   gate (no submission, no new connection) -> RBBM_INT_0_MASK = 0 -> snapshot into the status block -> the in-flight
- *   jobs fail and their connections get faults++ -> GBIF halt (Linux a8xx_bus_clear_pending_transactions: GX side,
- *   then client, then arbiter, then release) -> A830Gmu::forceOff -> [CX powered again only if it was off] -> S4/S5
- *   (GMU firmware reload; the CX timer is not re-seeded while CX stayed up; cold boot with OOB and the GX power check)
- *   -> S6 (hw_init + CP_ME_INIT, the ring empty and the memptrs fence at the last submitted seqno) -> S7 resume
- *   (CP_SET_SECURE_MODE 0 only: the ZAP stays resident; GMEM_PROTECT, HWCG, OOB clear; the annibale profile keeps
- *   OOB_GPU set, as its first bring-up did) -> fence waiters woken ->
- *   interrupt lines and the storm-guarded ones re-enabled (armcpu_spi_enable) -> gate open, "GPU RUN".
- * The SMMU contexts are not touched while CX stayed up. A failed recovery, or the 3rd report within 60 s, makes the
- * device lost: the gate stays closed (newUserClient refuses, every connection is faulted) until a successful restart.
- * A client exit can trigger an immediate retry; reviveTick retries after 60 s if the loss persists.
- * In-flight jobs are failed, not replayed (design 4.13.4) -- unless the replay ops are there (UniXNU-piano 2026-11-22, private
- * 20261122-render/ANALYSIS.md; Linux msm recover_worker is the behaviour reference): then nobody is faulted at the gate; once the GMU
- * is forced off the plan op names the culprit (a client's cause only: the job the CP stood in), faults its connection alone and
- * gives the fence S6 restarts at (the culprit's job counts as completed); after S7 and the interrupt restore the replay op puts
- * every other job in flight into the ring again, with its own fence, before the gate opens. Innocent clients (WindowServer first)
- * keep their device and their frames. adreno830_recovery_set_replay(0) (piano-gpu-recovery-replay=0) restores the old behaviour.
+ * Client hangs, CP errors and watchdog reports close admission. The worker captures a snapshot, halts GBIF, forces the
+ * GMU off, and reads the last completed fence. A client-caused hang invalidates the connection owning the next submit.
+ * S4/S5 restart the GMU, S6 resets the ring at the restart fence, and S7 leaves secure mode. After IRQ restore, replay
+ * resubmits innocent jobs with their original fences. Subsequent work of the invalidated context supplies fence progress
+ * only. Driver-originated faults can restart the ring without charging a client. CB0 page faults have separate attribution.
+ * The Open gate retries orphan teardown while holding the slot lock. An unsafe replay, failed restart, or exhausted
+ * recovery budget reaches loseLocked, which publishes global loss. A client exit or reviveTick can retry the restart.
+ * piano-gpu-recovery-replay=0 selects the legacy policy of failing every in-flight job on a hang.
  *
  * report() may be called from any context, interrupt context included (two atomics and env.wake); the recovery itself
  * runs on the service thread (A830Dcvs owns it) or synchronously through recover() (S8 self-test timeout, tests). */
@@ -85,9 +72,9 @@ struct A830RecoveryOps {
      * stopped (after the GMU was forced off, before S4): the jobs the CP passed retire; for a cause a client's job can produce
      * (A830FaultBlamesClient) the job right after the completed fence is the culprit: its connection alone gets faults++ (and a hang
      * against its name); *restart gets the fence S6 restarts at (the culprit's, else the completed one; the last submitted one when
-     * the plan falls back to failing every job). Returns the jobs that will not run again. replay, after S7, the fence signal and the
-     * interrupt restore: every other job in flight goes into the ring again in fence order with its own fence; *replayed the jobs
-     * resubmitted. An error makes the loss final. */
+     * an already-lost device discards its old jobs). Returns the discarded job count or A830RecoveryPlanUnavailable on an unsafe
+     * plan. After S7, the fence signal and the interrupt restore, replay resubmits innocent jobs in original fence order.
+     * *replayed counts the jobs resubmitted. An error makes the loss final. */
     uint32_t (*plan)(void *context,uint8_t cause,uint32_t *restart);
     IOReturn (*replay)(void *context,uint32_t *replayed);
     /* R3b runs these under the power mutex. The vote must prove a new 160 MHz / bus 2 ACK. */
@@ -96,6 +83,7 @@ struct A830RecoveryOps {
     bool (*qualificationGxOff)(void *context)=nullptr;
     void (*qualificationStage)(void *context,const char *stage,IOReturn result)=nullptr;
     bool (*cancelledJobs)(void *context)=nullptr;
+    IOReturn (*discardInflight)(void *context)=nullptr; // legacy mode, after reset and before reopen
 };
 
 struct A830RecoveryConfig {
@@ -123,6 +111,8 @@ struct A830RecoveryStats {
 };
 /* The step a failed replay is lost at (stage S6, A830Recovery::recoverLocked): after A830WakeStepIrq. */
 enum : uint16_t {A830RecoveryStepReplay=0x18};
+/* plan cannot reconstruct the innocent fence stream. The stopped GPU goes to final loss. */
+constexpr uint32_t A830RecoveryPlanUnavailable=UINT32_MAX;
 
 class A830Recovery {
 public:
@@ -130,6 +120,10 @@ public:
                   const A830RecoveryOps &recoveryOps,A830PowerState *power);
     /* Any context: remember the first cause and wake the service thread. Reports during a recovery are coalesced. */
     void report(uint8_t cause,uint64_t detail);
+    bool faultPending() const {
+        const auto cause=__atomic_load_n(&pendingCause_,__ATOMIC_ACQUIRE);
+        return cause!=A830FaultNone && cause!=Publishing;
+    }
     bool pending() const {return !shutdownRequested() && (faultPending() || __atomic_load_n(&lowRequest_,__ATOMIC_ACQUIRE));}
     void requestQualificationLow(uint32_t reason,uint64_t now,bool dropAck=false);
     uint64_t protectionAt() const {return __atomic_load_n(&protectionAt_,__ATOMIC_ACQUIRE);}
@@ -149,6 +143,7 @@ public:
     void shutdownWatchdog() { __atomic_store_n(&shutdown_,true,__ATOMIC_RELEASE); }
     bool shutdownRequested() const { return __atomic_load_n(&shutdown_,__ATOMIC_ACQUIRE); }
     bool watchdogTick(uint64_t now);
+    static uint16_t reasonOf(uint8_t cause);
     bool lost() const {return __atomic_load_n(&lost_,__ATOMIC_ACQUIRE);}
     bool busy() const {return __atomic_load_n(&running_,__ATOMIC_ACQUIRE);}   /* a recovery is running */
     /* The running (or last) recovery replays: decided once at its start (config, ops, adreno830_recovery_set_replay). The gate op
@@ -181,10 +176,6 @@ public:
 
 private:
     static constexpr uint8_t Publishing=A830FaultCount;
-    bool faultPending() const {
-        const auto cause=__atomic_load_n(&pendingCause_,__ATOMIC_ACQUIRE);
-        return cause!=A830FaultNone && cause!=Publishing;
-    }
     void stage(const char *name,IOReturn result=kIOReturnSuccess) {
         if(rops_.qualificationStage)rops_.qualificationStage(rops_.context,name,result);
     }
@@ -241,6 +232,8 @@ void adreno830_recovery_report(uint8_t cause,uint64_t detail);
 IOReturn adreno830_recovery_client_exit(void);
 /* 0 open, 1 recovering, 2 lost (A830Gate): what the ABI shell checks before a submission or a new connection. */
 uint8_t adreno830_recovery_gate(void);
+/* Handoff to the ABI gate, from report publication until the worker has stopped admission. */
+bool adreno830_recovery_report_pending(void);
 /* UniXNU-piano (2026-11-22): 1 (the default) the recoveries replay the jobs of innocent clients, 0 every job in flight fails as before
  * (piano-gpu-recovery-replay=0, machdep.piano_gpu_recovery_replay: an A/B switch). Read at each recovery's start; any context. */
 void adreno830_recovery_set_replay(uint32_t on);

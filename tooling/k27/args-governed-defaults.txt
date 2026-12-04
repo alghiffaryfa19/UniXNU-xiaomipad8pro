@@ -143,17 +143,17 @@ piano-video-wide-decode|A|1|package/PianoVideo/PianoVideo.cpp:189|bootArg\("pian
 piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:187|clampArg\("piano-video-au-4m", (1), 1\)
 piano-gpu-hang-ms|A|10000|package/PianoA830/board/PianoA830.cpp:670|bootArg\("piano-gpu-hang-ms", (10000)\)
 piano-gpu-idle-votes|A|3|package/PianoA830/board/PianoA830.cpp:804|bootArg\("piano-gpu-idle-votes", (3)\)
-piano-gpu-user-vm|A|1|package/PianoA830/board/PianoA830.cpp:2737|bootArg\("piano-gpu-user-vm", (1)\)
-piano-gpu-boost|A|1|package/PianoA830/board/PianoA830.cpp:2895|gBoostArg = bootArg\("piano-gpu-boost", (1)\)
-piano-gpu-wire-workers|A|3|package/PianoA830/board/PianoA830.cpp:2746|bootArg\("piano-gpu-wire-workers", (3)\)
-piano-gpu-mem|A|-|package/PianoA830/board/PianoA830.cpp:1816|PE_parse_boot_argn\("piano-gpu-mem", value, sizeof value - 1\)\) return true
+piano-gpu-user-vm|A|1|package/PianoA830/board/PianoA830.cpp:2748|bootArg\("piano-gpu-user-vm", (1)\)
+piano-gpu-boost|A|1|package/PianoA830/board/PianoA830.cpp:2906|gBoostArg = bootArg\("piano-gpu-boost", (1)\)
+piano-gpu-wire-workers|A|3|package/PianoA830/board/PianoA830.cpp:2757|bootArg\("piano-gpu-wire-workers", (3)\)
+piano-gpu-mem|A|-|package/PianoA830/board/PianoA830.cpp:1827|PE_parse_boot_argn\("piano-gpu-mem", value, sizeof value - 1\)\) return true
 piano-sleep-state|E|1|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:286|static uint32_t piano_sleep_state = (1);
 piano-sleep-max|E|-|patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch:289|static uint32_t piano_sleep_max_s;
 native-ufs-irq|A|1|package/NativeUfs/NativeUfs.cpp:1675|uint32_t want = (1), spin = 0;
 native-ufs-fast|A|1|package/NativeUfs/NativeUfs.cpp:4457|uint32_t fast = (1), perf = 0, workers = 0
 piano-gpu-idle|E|1|package/PianoA830/board/PianoA830.cpp:796|bootArg\("piano-gpu-idle", (1)\)
-piano-gpu-skin-table|E|1|package/PianoA830/board/PianoA830.cpp:2905|bootArg\("piano-gpu-skin-table", (1)\)
-piano-gpu-gl|A|1|package/PianoA830/board/PianoA830.cpp:3124|publishGl = bootArg\("piano-gpu-gl", (1)\)|the CGL publication's A/B switch (K15/K18, the 70dd32ea re-land); a second reader (Adreno830Start.cpp, the VM path) shares the default
+piano-gpu-skin-table|E|1|package/PianoA830/board/PianoA830.cpp:2916|bootArg\("piano-gpu-skin-table", (1)\)
+piano-gpu-gl|A|1|package/PianoA830/board/PianoA830.cpp:3129|publishGl = bootArg\("piano-gpu-gl", (1)\)|the CGL publication's A/B switch (K15/K18, the 70dd32ea re-land); a second reader (Adreno830Start.cpp, the VM path) shares the default
 piano-bt-spmi|E|1|package/PianoBluetooth/PianoBluetooth.cpp:148|wifiReadsBtEn && gArgs\.level < 2 \? 0 : (1)|the conditional default yields 1 at the installed Bluetooth level 5
 piano-bt-wbs|A|0|package/PianoBluetooth/PianoBluetooth.cpp:1204|qbt_bt_wbs = bootArg\("piano-bt-wbs", (0)\) == 1 \? 1 : 0|the wideband mSBC opt-in (HciH4.h H4Wbs; default 0 byte-identical, off the daily line until live-verified; machdep.piano_bt_wbs changes it at run time)
 native-ufs-qd|A|-|package/NativeUfs/NativeUfs.cpp:1779|uint32_t want = 1;\n  if \(PE_parse_boot_argn \("native-ufs-qd", &want, sizeof \(want\)\) && want != 1\) return;|site-pin: the init-1 + explicit-refuse form IS the default (the installed 1)
@@ -181,7 +181,7 @@ piano-wifi-sae|A|0|package/PianoWifi/PianoWifi.cpp:441|gArgs\.wifiSae = bootArg\
 
 # --- Installed driver levels (2026-12-03). Each shared reader must agree. ---
 piano-gpu|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:83|uint32_t enabled=0, gpuLevel=pianoboot::(kDefaultGpuLevel);|driver level
-piano-gpu|A|2|package/PianoA830/board/PianoA830.cpp:2736|bootArg\("piano-gpu", pianoboot::(kDefaultGpuLevel)|driver level
+piano-gpu|A|2|package/PianoA830/board/PianoA830.cpp:2746|bootArg\("piano-gpu", pianoboot::(kDefaultGpuLevel)|driver level
 piano-gpu|A|2|package/PianoA830/board/PianoA830Board.cpp:148|uint32_t level = pianoboot::(kDefaultGpuLevel);|driver level
 piano-gpu|A|2|package/PianoPolicy/PianoPolicy.cpp:151|bootArg\("piano-gpu", pianoboot::(kDefaultGpuLevel)|driver level
 piano-usb|A|2|package/PianoDwc3/PianoDwc3.cpp:164|bootArg\("piano-usb", pianoboot::(kDefaultUsbLevel)|driver level
@@ -224,7 +224,7 @@ piano-smc|A|1|package/PianoPolicy/AppleSmc.cpp:58|smcBootArg\("piano-smc", piano
 piano-thermal|A|2|package/PianoPolicy/PianoPolicy.cpp:155|bootArg\("piano-thermal", pianoboot::(kDefaultThermalLevel)|driver level
 piano-thermal|A|2|package/PianoThermal/PianoThermal.cpp:174|bootArg\("piano-thermal", pianoboot::(kDefaultThermalLevel)|driver level
 piano-aks|A|1|package/AppleKeyStoreState/PianoKeyStore.cpp:28|unsigned value = pianoboot::(kDefaultAksLevel);|driver level
-piano-usbhost|A|4|package/PianoA830/board/PianoA830.cpp:2292|uint32_t usbHost = pianoboot::(kDefaultUsbHostLevel);|driver level
+piano-usbhost|A|4|package/PianoA830/board/PianoA830.cpp:2302|uint32_t usbHost = pianoboot::(kDefaultUsbHostLevel);|driver level
 piano-usbhost|A|4|package/PianoDwc3/PianoDwc3.cpp:1859|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level
 piano-usbhost|A|4|package/PianoPower/PianoPower.cpp:290|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level
 piano-usbhost|A|4|package/PianoUsbHost/PianoUsbHost.cpp:141|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level
@@ -247,7 +247,7 @@ piano-usbhost-handoff|A|6|package/PianoUsbHost/PianoUsbHost.cpp:176|bootArg\("pi
 piano-usbhost-handoff|A|6|package/PianoDwc3/PianoDwc3.cpp:167|bootArg\("piano-usbhost-handoff", (6)\)
 piano-usbhost-back|A|3600|package/PianoUsbHost/PianoUsbHost.cpp:176|bootArg\("piano-usbhost-back", gArgs\.handoff == 6 \? (3600) : 0\)|diagnostic default=0
 data-store-large-io|A|1|package/NativeRamBlock/NativeRamBlock.cpp:896|uint32_t large = (1);\n  PE_parse_boot_argn\("data-store-large-io"|diagnostic default=0
-piano-gpu-suspend|A|1|package/PianoA830/board/PianoA830.cpp:2550|bootArg\("piano-gpu-suspend", (1)\)|diagnostic default=0
+piano-gpu-suspend|A|1|package/PianoA830/board/PianoA830.cpp:2560|bootArg\("piano-gpu-suspend", (1)\)|diagnostic default=0
 piano-video-vt|A|1|package/PianoVideo/PianoVideo.cpp:173|bootArg\("piano-video-vt", gArgs\.level == 6 \? (1) : 0\)|diagnostic default=0
 piano-video-unload|A|1|package/PianoVideo/PianoVideo.cpp:174|bootArg\("piano-video-unload", \(gArgs\.level == 4 .* gArgs\.level == 6\) \? (1) : 0\)
 piano-wifi-sbs|A|0|package/PianoWifi/PianoWifi.cpp:455|uint32_t sbs = (0);\n    PE_parse_boot_argn\("piano-wifi-sbs"|diagnostic default=2

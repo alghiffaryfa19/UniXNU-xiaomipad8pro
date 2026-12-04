@@ -34,7 +34,7 @@ A830IrqHooks hooks()
     h.lockMmio=[](void *c) {++static_cast<Sink *>(c)->locks;};
     h.unlockMmio=[](void *c) {++static_cast<Sink *>(c)->unlocks;};
     h.retire=[](void *c,uint32_t completed) {Sink *s=static_cast<Sink *>(c);++s->retires;s->last_completed=completed;};
-    h.deviceLost=[](void *c,const A830FaultReport *r) {Sink *s=static_cast<Sink *>(c);++s->lost;s->report=*r;};
+    h.reportFault=[](void *c,const A830FaultReport *r) {Sink *s=static_cast<Sink *>(c);++s->lost;s->report=*r;};
     h.errorNoted=[](void *c,uint32_t bits) {Sink *s=static_cast<Sink *>(c);++s->errors;s->error_bits|=bits;};
     h.smmuSnapshot=[](void *,uint32_t *fsr,uint64_t *far) {*fsr=0x2;*far=0x1234000;};
     return h;

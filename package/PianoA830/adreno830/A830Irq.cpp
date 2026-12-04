@@ -507,7 +507,7 @@ void A830Irq::lose(A830FaultKind kind,uint16_t reason,uint32_t int_status,uint64
     adreno830_status.reg=A830_GPU_REG_PHYS(A8XX_RBBM_STATUS);
     adreno830_status.value=r.rbbm_status|uint64_t(r.int_status)<<32;
     adreno830_status.expect=r.rptr|uint64_t(r.wptr)<<32;
-    if(config_.hooks.deviceLost) {config_.hooks.deviceLost(config_.hooks.cookie,&r);return;}
+    if(config_.hooks.reportFault) {config_.hooks.reportFault(config_.hooks.cookie,&r);return;}
     if(A830Fence *fence=config_.fence)fence->markLost();
     adreno830_status_lost(adreno830_status.stage,uint16_t(kind),reason,kA830NotResponding);
 }

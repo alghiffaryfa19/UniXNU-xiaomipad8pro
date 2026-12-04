@@ -54,6 +54,7 @@ enum : uint8_t {NativeAdrenoSubmitFallbackNone,NativeAdrenoSubmitFallbackPoisone
 struct NativeAdrenoSubmitPlan {
     uint8_t mode,fallback;
     uint32_t done,issued,restart;          /* the CP's completed fence at the plan, the last issued, the fence the CP restarts at */
+    uint32_t culprit_context;            /* owner token, including clients sharing range zero */
     uint32_t culprit_range,culprit_fence;  /* UINT32_MAX / 0: no culprit */
     uint32_t retired,failed,replay_jobs,replay_words;
     uint32_t first_replay,last_replay;     /* fences of the first and last job replayed (0: none) */
@@ -212,7 +213,7 @@ public:
 #ifdef ADRENO830_MACOS
         ,NativeAdrenoSubmitRefusal *refusal=nullptr
 #endif
-        );
+        ,const NativeAdrenoStatus *owner=nullptr);
     bool queueOutstanding(uint32_t queue) const;
     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. The waits poll with the clock's idle hook
@@ -228,7 +229,7 @@ public:
     /* Checks the fence (timeout_us 0: once, which is all the kernel's WaitFence does after its lock-free sleep) and on completion
      * retires the job's references. A fence whose job was already retired succeeds once the CP has passed it; a fence the ring never
      * issued is kIOReturnBadArgument. */
-    IOReturn wait(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
+    IOReturn wait(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us,const NativeAdrenoStatus *owner=nullptr);
     /* Whether the ring issued this fence (nonzero, at most the newest handed out): the only check a submission's wait_fence needs, as
      * the one ring executes in order and every framed submission starts with the BR/BV sync (ARCHITECTURE 4.13.3). */
     bool issued(uint64_t fence) const;

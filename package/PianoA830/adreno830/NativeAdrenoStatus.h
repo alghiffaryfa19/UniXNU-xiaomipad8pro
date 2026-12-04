@@ -26,23 +26,38 @@ typedef uint32_t NativeAdrenoRangeMask;
 
 /* Monotonic fault and suspend counters of ONE connection, for Turnip's device_check_status and device_get_suspend_count (GetStatus).
  * Turnip compares the fault count with the value it saw last: a change means its context is lost (vk_device_set_lost). Counts are
- * per connection from M7 on (ARCHITECTURE 4.13.4, 6.3): a GPU page fault is counted only on the connection whose GPU window holds
- * the faulting address, a global fault (hang class) on every connection, and a recovery counts a suspend on every connection and a
- * fault on each one that had work in flight. A connection starts at zero when it is mounted (attachStatus). This object only counts
- * what the publish shell tells it; it performs no detection, reset or recovery and never clears a count, so a client cannot hide a
- * fault by re-reading. Interrupt bottom halves count while GetStatus reads, so every access is a relaxed atomic. */
+ * per connection. A page fault charges its address window. Hang replay invalidates the connection owning the stalled job.
+ * Final loss invalidates all connections. A new connection starts with zero counts and an open status. */
 struct NativeAdrenoStatusCounts {
     uint64_t faults;
     uint64_t suspends;
 };
 class NativeAdrenoStatus final {
     uint64_t faults_=0,suspends_=0;
+    bool lost_=false;
 public:
     void noteFault() {__atomic_fetch_add(&faults_,1,__ATOMIC_RELAXED);}
+    /* A reset discarded this connection's work. Keep teardown and GetStatus available. */
+    void loseContext() {__atomic_store_n(&lost_,true,__ATOMIC_RELEASE);noteFault();}
+    bool contextLost() const {return __atomic_load_n(&lost_,__ATOMIC_ACQUIRE);}
     void noteSuspend() {__atomic_fetch_add(&suspends_,1,__ATOMIC_RELAXED);}
     uint64_t faults() const {return __atomic_load_n(&faults_,__ATOMIC_RELAXED);}
     uint64_t suspends() const {return __atomic_load_n(&suspends_,__ATOMIC_RELAXED);}
     NativeAdrenoStatusCounts counts() const {return {faults(),suspends()};}
+};
+
+/* Shared ABI flags. The caller owns the slot lock across reopen and the sweep, so a new
+ * mount cannot acquire the old window while releaseAll unmaps and frees its last BOs. */
+struct NativeAdrenoRecoveryGate {
+    uint32_t lost=0,recovering=0;
+    bool closed() const {return __atomic_load_n(&recovering,__ATOMIC_ACQUIRE)!=0;}
+    bool deviceLost() const {return __atomic_load_n(&lost,__ATOMIC_ACQUIRE)!=0;}
+    template<class ClearFence,class Reap>
+    unsigned reopen(ClearFence clearFence,Reap reap) {
+        if(__atomic_exchange_n(&lost,0u,__ATOMIC_ACQ_REL))clearFence();
+        __atomic_store_n(&recovering,0u,__ATOMIC_RELEASE);
+        return reap();
+    }
 };
 
 /* Device-level fault plumbing of the publish shell (NativeAdrenoPublish.cpp), for the GPU interrupt and SMMU bottom halves, the
@@ -86,26 +101,26 @@ void native_adreno_device_lost(uint32_t reason);
  *        charge_culprit: the cause is one a client's job can produce (RBBM hang detect, CP_HW_ERROR, the software watchdog;
  *        A830FaultBlamesClient), so the process whose job the CP stood in (NativeAdrenoSubmit::halt) is charged one hang against
  *        NativeAdrenoClientHangLimit; a GMU, HFI, fenced-write, slumber, wake or self-test fault charges nobody.
- * end(true): after the ring was restarted and the memptrs fence set to the last issued seqno: every job's references are released
- *        (the GPU was power cycled, nothing of them runs any more), every connection gets suspends += 1, and submissions and
- *        connections are accepted again. end(false): the recovery failed or was the third in 60 s; the loss becomes permanent
- *        (native_adreno_device_lost semantics). */
+ * discard releases legacy in-flight references after reset. end(true) records a suspend, reopens and reaps orphans under
+ * the slot lock. end(false) publishes final loss and wakes waiters. */
 void native_adreno_recovery_begin(bool charge_culprit);
-void native_adreno_recovery_end(bool recovered);
+IOReturn native_adreno_recovery_discard(void);
+struct A830HangSnapshot;
+void native_adreno_recovery_end(bool recovered,uint8_t cause,const struct A830HangSnapshot *snapshot);
 /* UniXNU-piano (2026-11-22, private 20261122-render/ANALYSIS.md "ONE change"; Linux msm recover_worker is the behaviour reference): the
  * replaying recovery (A830RecoveryOps::plan/replay) in place of begin's faulting:
  * begin_replay: begin without faulting or charging anybody (the halt and the gate only).
  * plan: once the GPU stopped (NativeAdrenoSubmit::plan): for charge_culprit, the process whose job the CP stood in is charged one hang
  *        (never the render server) and its connection alone gets faults += 1 (Turnip: that process's device is lost); *restart gets
- *        the fence S6 restarts at (untouched before the shell is published). Every other job in flight is kept for the replay; when it
- *        cannot be (a poisoned submit object, a kernel fence among them, no room) every connection with a job in flight is faulted as
- *        begin does. Returns the jobs that will not run again. One console line names the culprit, the faulted and the replayed.
- * replay: after S7 and the interrupt restore (NativeAdrenoSubmit::replay): the kept jobs go into the ring again with their own fences;
- *        *replayed gets how many. end(true) after a replaying begin releases nothing (replay did) and resumes as before. */
+ *        the fence S6 restarts at. Later jobs from the culprit run only their fence markers. An unsafe plan returns
+ *        A830RecoveryPlanUnavailable. A previously lost device may discard all old work on revive.
+ * replay: after S7 and IRQ restore, submit the kept jobs in fence order. *replayed counts innocent submits. */
 void native_adreno_recovery_begin_replay(void);
 uint32_t native_adreno_recovery_plan(bool charge_culprit,uint32_t *restart);
 IOReturn native_adreno_recovery_replay(uint32_t *replayed);
 #ifdef ADRENO830_MACOS
+/* Last recovery event for machdep.piano_gpu_recovery. */
+void native_adreno_recovery_event(char *out,size_t capacity);
 /* UniXNU-piano (2026-11-22, test only: piano-gpu-fault-test=1, machdep.piano_gpu_fault_hold): the next submission of any live connection
  * of process pid starts with the hold (NativeAdrenoSubmit::armHold): the CP stops in that job, a real hang whose culprit is known.
  * Returns the connections armed (0: none of that process; nothing armed); name (optional, 20 bytes) gets the process's name. */

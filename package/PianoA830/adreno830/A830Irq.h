@@ -164,7 +164,7 @@ struct A830IrqHooks {
     void (*retire)(void *cookie,uint32_t completed);
     /* A global loss (thread context): the recovery entry (A830Recovery, M10) or the publish shell's device-lost handling.
      * Without it A830Irq marks the fence lost and publishes "GPU LOST" itself. */
-    void (*deviceLost)(void *cookie,const A830FaultReport *report);
+    void (*reportFault)(void *cookie,const A830FaultReport *report);
     /* CB0 FSR/FAR for the snapshot (A830Smmu). */
     void (*smmuSnapshot)(void *cookie,uint32_t *fsr,uint64_t *far);
     /* A non-fatal error interrupt was recorded (the status bits): the owner may republish the status page. */
@@ -274,7 +274,7 @@ public:
     void faultWork();
     void retireWork();
     /* A global fault seen elsewhere (watchdog, GMU fatal, WPTR, self-test; thread context): RBBM_INT_0_MASK = 0, snapshot,
-     * a830_fault_last, then the sink (deviceLost) or, without one, the fence marked lost and "GPU LOST" published. A second
+     * a830_fault_last, then the sink (reportFault) or, without one, the fence marked lost and "GPU LOST" published. A second
      * loss while one is being handled is only recorded. */
     void escalate(A830FaultKind kind,uint16_t reason,uint64_t detail);
     /* The CP state of the snapshot, as escalate() takes it (thread context; takes the MMIO lock). */

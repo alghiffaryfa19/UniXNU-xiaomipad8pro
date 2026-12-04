@@ -228,6 +228,7 @@ public:
      * first refusal, but every other object is still freed: one refusal no longer keeps every later object of the connection for
      * the rest of the boot. A refused wait frees nothing; nothing is forced. */
     IOReturn releaseAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
+    uint32_t context() const {return context_;}
     bool cancelJobs() {return open_ && submit_->cancelContext(context_);}
     /* Backing object of a token returned by cpuMap while its lease is held (clientMemoryForType); null otherwise. */
     NativeAdrenoMemory *memoryForToken(uint32_t token);
