@@ -288,7 +288,7 @@ reads, in order: `/chosen mac-address-wifi0`; the `local-mac-address` of a servi
 VM, 5 s of `IOServiceMatching("IONetworkController")`, looking among each controller's parents for one of those names; the syscfg
 key `WMac`; then `Could not get wifi address`. A Mac answers at the first step (iBoot fills `/chosen mac-address-wifi0`, as it fills
 `mac-address-ethernet0` and `mac-address-bluetooth0`); its Wi-Fi has none of those names either. **The fix:** `configs/k273-adt.toml`
-`/chosen mac-address-wifi0` = `02:50:49:41:4e:01`, piano's own locally administered address that the Wi-Fi interface en0 takes by
+`/chosen mac-address-wifi0` = a placeholder (`02:50:49:41:4e:01`) that a unit's ADT replaces with the unit's own address since 2026-12-05 (docs/drivers/wifi.md "The station's address is the unit's"); it was piano's shared locally administered address that the Wi-Fi interface en0 took by
 default (PianoNullEthernet's; a join profile's `mac=` can give en0 another, and MobileGestalt then still answers this one: only
 MobileGestalt and libZhuGeArmory read the property, and the identity keys only need it stable).
 

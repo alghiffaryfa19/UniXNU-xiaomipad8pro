@@ -63,8 +63,10 @@
 "syscfg-v2-data" = "ffffffffffffffffffffffffffffffffffffffffffffffff"
 # The Wi-Fi address libMobileGestalt answers (docs/identity.md section 9): read here first, as on a Mac (iBoot fills it there).
 # Without it MobileGestalt waits 5 s, every time a process asks (akd: about every 5 s), for an IONetworkController under a service
-# named wlan, sdio or marconi-wifi, which piano does not have. The value is piano's own locally administered address, the one the
-# Wi-Fi interface en0 takes by default (PianoNullEthernet's, docs/drivers/wifi.md piano-wifi-en0), not a unit's.
+# named wlan, sdio or marconi-wifi, which piano does not have. The value here is a placeholder, the retired shared constant: a
+# unit's ADT replaces it with the unit's own address (make-piano-adt.py --wifi-address-file, set-wifi-address.py), which en0
+# then takes (PianoUnitMac.h). With the placeholder the kexts make an address from piano-hw-serial instead; it is never used
+# on the air again (docs/drivers/wifi.md "The station's address is the unit's").
 "mac-address-wifi0" = "025049414e01"
 
 ["adt"."chosen"."asmb"."u64"]
