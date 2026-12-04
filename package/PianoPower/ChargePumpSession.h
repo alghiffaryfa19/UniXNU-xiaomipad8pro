@@ -127,8 +127,6 @@ typedef struct {
     /* the connectors' thermistor (the warmer), 0.1 degC */
     uint8_t conn_valid;
     int32_t t_conn_dc;
-    uint8_t skin_valid;
-    int16_t t_skin_dc;
 } PianoCpSys;
 
 typedef struct {
@@ -154,9 +152,7 @@ typedef struct {
     uint32_t active_attach, active_service;
     uint8_t active_src, mca_authority;
     uint8_t taper_polls;     /* cfg.parity: consecutive CV polls with the measured battery current under the taper end */
-    uint8_t cell_zone, cell_zone_valid, cold_fv;
-    uint8_t skin_stage;
-    uint8_t connector_stops, battery_temp_stops, battery_current_stops, safety_stops;
+    uint8_t cell_zone, cell_zone_valid;
 } PianoCpState;
 
 typedef struct {
@@ -217,7 +213,6 @@ typedef struct {
 #define PIANO_CPS_PPS_EXPIRE_MS 8000u
 #define PIANO_CPS_ERRORS_MAX 11u          /* Ubuntu: total errors >= 11 end the session */
 
-uint32_t piano_cp_wired_limit(unsigned level);
 void piano_cp_config_default(PianoCpConfig *c);
 void piano_cp_init(PianoCpState *s);
 /* Round 2 × VBAT + 300 mV up to the PPS voltage step. */

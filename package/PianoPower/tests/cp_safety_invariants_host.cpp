@@ -262,11 +262,11 @@ static void defaults() {
   CHECK(source.is_open());
   const std::string code{std::istreambuf_iterator<char>(source), std::istreambuf_iterator<char>()};
   for (const char *setting : {
-         "gArgs.hv = bootArg(\"piano-power-hv\", chargeimage::defaults.hv);",
+         "gArgs.hv = bootArg(\"piano-power-hv\", 1);",
          "gArgs.b4pd = bootArg(\"piano-power-b4pd\", 0) == 1;",
-         "gArgs.cp = bootArg(\"piano-power-cp\", chargeimage::defaults.cp) == 1;",
-         "gArgs.cpAuto = gArgs.cpMca && bootArg(\"piano-power-cp-auto\", chargeimage::defaults.cpAuto) == 1;",
-         "gArgs.mipps = bootArg(\"piano-power-mipps\", chargeimage::defaults.mipps) == 1;",
+         "gArgs.cp = bootArg(\"piano-power-cp\", 0) == 1;",
+         "gArgs.cpAuto = gArgs.cpMca && bootArg(\"piano-power-cp-auto\", 0) == 1;",
+         "gArgs.mipps = bootArg(\"piano-power-mipps\", 1) == 1;",
          "gArgs.health = bootArg(\"piano-power-health\", 0);",
          "gArgs.healthStop = bootArg(\"piano-power-health-stop\", 80);",
          "gArgs.healthResume = bootArg(\"piano-power-health-resume\", 75);",

@@ -76,7 +76,6 @@ struct LinkView {
   bool willSleep = false, shutdown = false;   // a handover is asked for
   bool mippsBusy = false;                     // MiPPS runs or owes its 0x21002 = 0: no voltage step (an authentication)
   bool cpFirst = false;                       // charge/mipps2: the armed pump would start from this 5 V (no 9 V request now)
-  bool mippsFailed = false;                   // this attachment finished a failed exchange and cleared VERIFY_PROCESS
   bool mippsPending = false;                  // MiPPS may run or has not finished (diagnostic status)
   bool mippsCurrent = false;                  // this attachment completed the 5 V exchange and cleanup
   bool cpBuckOwned = false;
@@ -264,7 +263,6 @@ class ChargeLink {
     if (has(McaVerify)) {x.valid |= PIANO_CHG_IN_VERIFY; x.verify = m.value[McaVerify];}
     if (v.mippsBusy) {x.valid |= PIANO_CHG_IN_VERIFY; x.verify = 1;}
     if (pdAuthenticated(m, v.mippsCurrent && !v.mippsBusy)) x.valid |= PIANO_CHG_IN_PD_AUTH;
-    if (v.mippsFailed && !v.mippsBusy && has(McaVerify) && !m.value[McaVerify]) x.valid |= PIANO_CHG_IN_PD_STANDARD;
     x.mipps_pending = (v.mippsPending || v.mippsBusy) ? 1 : 0;
     x.cp_first = v.cpFirst ? 1 : 0;
     x.cp_buck_owned = v.cpBuckOwned;
@@ -589,7 +587,7 @@ class ChargeLink {
     const int result = piano_contract_receive(&c, now, data, len);
     if (seq != c.seq && c.status_valid) {
       const bool sink = c.connected && c.sink;
-      if (sink && ucsiSink_ >= 0 && (!ucsiSink_ || c.stage_connect_event)) ucsiReplug_ = true;
+      if (sink && ucsiSink_ >= 0 && (!ucsiSink_ || (c.status_change & (1u << 14)))) ucsiReplug_ = true;
       ucsiSink_ = sink;
     }
     const bool cancelled = mode2Pps() && checkContract(m, c, now);
@@ -621,15 +619,11 @@ class ChargeLink {
   }
 
   // Recheck proof after the policy's decision, since a voltage write can wait behind an MCA refresh.
-  bool checkPdAuth(PianoMca &m, bool exchangeCurrent, bool failedCurrent = false)
+  bool checkPdAuth(PianoMca &m, bool exchangeCurrent)
   {
     if (!cfg.mipps_required || pdAuthenticated(m, exchangeCurrent) || m.in_flight) return false;
     for (unsigned i = 0; i < m.queued; ++i) {
       const auto &w = m.queue[i];
-      if (failedCurrent && piano_mca_has(&m, McaVerify) && !m.value[McaVerify] &&
-          ((w.property == PIANO_MCA_PD_FIXED && w.value == 9000) ||
-           (w.property == PIANO_MCA_PPS && (w.value >> 16) == 9000 / 20 &&
-            (w.value & 0xffffu) * 50u <= PIANO_CHG_ICL_ABS_MAX))) continue;
       if ((w.property == PIANO_MCA_PD_FIXED && w.value > 5000) || w.property == PIANO_MCA_PPS) {
         cancelQueued(m);
         return true;

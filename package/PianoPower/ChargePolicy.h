@@ -117,7 +117,7 @@ typedef struct {
     uint8_t strict_contract : 1; /* production buck session: current UCSI contract and safety gates required for HV;
                              * hv=0 with rp+ramp also steps fixed5V PD up to the actual RDO current, within rp_cap_ma */
     uint8_t source_max : 1; /* native buck policy uses source AICL and independent battery current ceilings */
-    uint8_t mipps_required : 1; /* await MiPPS outcome for buck HV; the pump requires success */
+    uint8_t mipps_required : 1; /* wait for attach-scoped MiPPS proof before PD high voltage */
     uint8_t admin_stop;    /* explicit administrator inhibit; owner bounds its lease, never a synthetic SOC */
     uint8_t kick;          /* the charging restart (piano-power-kick, docs §17): a charger that keeps the battery at 0 mA with input to
                             * spare gets 0x2003 = 0 and then 1 (at most three times per attach, two minutes apart) */
@@ -205,7 +205,6 @@ enum {
      * rank among the list's fixed objects (piano_charge_listed_object) */
     PIANO_CHG_IN_PDO_CANON = 1u << 25,
     PIANO_CHG_IN_PDO_UCSI = 1u << 26,  /* the active source list came directly from UCSI GET_PDOS */
-    PIANO_CHG_IN_PD_STANDARD = 1u << 28, /* failed MiPPS exchange cleaned up on this attach; buck only */
     PIANO_CHG_IN_PD_AUTH = 1u << 27,   /* this attach's MiPPS exchange and charger readbacks agree */
 };
 enum {PIANO_CHG_SAFE_BOARD = 1u, PIANO_CHG_SAFE_CP_OFF = 2u, PIANO_CHG_SAFE_LPD_DRY = 4u,
@@ -299,7 +298,6 @@ typedef struct {
     uint8_t ladder, ladder_obj, ladder_refused;
     uint32_t hv_ma;
     uint8_t pps_acked, pps_failed, pps_skin_hot;
-    uint8_t pps_buck_refused; /* after a PPS refusal, only a fresh fixed contract may raise the bus on this attach */
     uint8_t pd_5v_high, pd_5v_sag, pd_hv_sag;
     uint8_t hv_derate_steps;
     uint64_t hv_derate_due_ms, hv_cool_since_ms, pd_detach_since_ms;
@@ -322,9 +320,9 @@ typedef struct {
     uint8_t cold_float;   /* cfg.stock_table: the cold float 4500 mV is in force (every sensor <= 16 degC, left at 18) */
     uint8_t aicl_polls, aicl_collapsed, aicl_enabled, restart_aicl, recharge_done, cv_steps;
     uint32_t iterm_set, aicl_floor, aicl_ran_ma, cv_fcc;
-    uint64_t aicl_watch_ms, hv_aicl_deadline_ms, cv_gauge_ms;
+    uint64_t aicl_watch_ms, cv_gauge_ms;
     /* the firmware losing a source the PMIC still sees (#18) */
-    uint8_t wedge_checks, wedge_resyncs, wedge_reported, stale_withdraw;
+    uint8_t wedge_checks, wedge_resyncs, wedge_reported;
     uint64_t wedge_since_ms;
     uint32_t events;              /* from the acknowledgements, handed to the next plan */
     /* the Type-C Rp current (cfg.rp): distrusted for the boot after a sag or two quick detaches under it */
@@ -575,7 +573,6 @@ typedef struct {
 } PianoChargeCpInput;
 typedef struct {uint8_t profile, stage, warm_valid; uint32_t warm_ma; uint64_t warm_ms;} PianoChargeCpState;
 enum {PIANO_CHG_CP_NORMAL = 0, PIANO_CHG_CP_FFC, PIANO_CHG_CP_COLD, PIANO_CHG_CP_COOL, PIANO_CHG_CP_WARM};
-void piano_charge_cp_select_profile(const PianoChargeCpInput *in, PianoChargeCpState *s);
 uint32_t piano_charge_cp_ibat_ma(const PianoChargeCpInput *in, PianoChargeCpState *s);
 
 #ifdef __cplusplus
