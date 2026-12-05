@@ -3,6 +3,7 @@
 #define NATIVE_ADRENO_VM_H
 #include "NativeAdrenoSmmuContext.h"
 #include "NativeAdrenoHandleIndex.h"
+#include "NativeAdrenoPhysPageIndex.h"
 #include "ArmSmmu4KPaged.h"   /* UniXNU-piano: GPU-PAGED P1 */
 struct NativeAdrenoVmRegion {
     NativeAdrenoMemory *tables;
@@ -146,6 +147,11 @@ class NativeAdrenoVm final {
     size_t free_hint_=0;   /* no free mappings_ slot below it */
     size_t high_=0;   /* no live mappings_ slot at or above it: the walks over every mapping stop there */
     size_t class_spans_[16]{};   /* ranges_ per alias class, so a map counts the other classes without a walk */
+    NativeAdrenoPhysPageIndex phys_index_;
+    bool phys_index_degraded_=false;
+    bool preflightIndexed(const NativeAdrenoMemory &,unsigned alias_class) const;
+    void indexMapping(const Mapping &);
+    void unindexMapping(const Mapping &);
     size_t import_spans_[16]{};   /* the imported mappings' ranges per alias class */
     uint32_t maintained_head_=UINT32_MAX;
     size_t maintained_count_=0;

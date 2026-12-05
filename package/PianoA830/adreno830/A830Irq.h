@@ -17,6 +17,7 @@
  *     fault sink: A830Recovery from M10, else the device is marked lost). */
 
 class A830Fence;
+struct A830BvProgress;
 
 /* ---- Platform SPI layer (ARCHITECTURE 4.12.1) ----
  * PaganiArmCpu exports these. The static kernel link refuses undefined weak references, so A830Irq.cpp carries weak
@@ -280,7 +281,7 @@ public:
     /* The CP state of the snapshot, as escalate() takes it (thread context; takes the MMIO lock). */
     void snapshot(A830FaultReport *out);
     /* Progress probe of the software watchdog (thread context): CP_RB_RPTR and the BR IB1 base and remaining size. */
-    bool probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem);
+    bool probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem,A830BvProgress *bv=nullptr);
     /* Kick retire_call (an observer that saw the fence pass while the interrupt is off). Any context. */
     void kickRetire();
     /* Recovery and slumber (ARCHITECTURE 4.13.4, 4.17): quiesce() reads RBBM_INT_0_STATUS and, when nothing pending is

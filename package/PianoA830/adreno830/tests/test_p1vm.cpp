@@ -13,6 +13,8 @@
 #include "XnuMemoryFixture.h"
 #include "A830SmmuModel.h"
 #include "NativeAdrenoVm.h"
+#include "NativeAdrenoKopt.h"
+#include "NativeAdrenoPoolBypass.h"
 #include "NativeAdrenoSmmuContext.h"
 #include "NativeAdrenoPagedLine.h"
 #ifdef ADRENO830_MACOS
@@ -130,6 +132,53 @@ static IOReturn clientMap(NativeAdrenoVm &vm,NativeAdrenoMemory *m,uint64_t iova
 #endif
 }
 static NativeAdrenoVmPagedStats stats(const NativeAdrenoVm &vm) {NativeAdrenoVmPagedStats s;vm.pagedStats(&s);return s;}
+
+static void importPreflight()
+{
+    constexpr uint64_t base=0x20000000;
+    void *const task=reinterpret_cast<void *>(2);
+    const unsigned coherence=NativeAdrenoVm::coherence();
+    NativeAdrenoVm::setCoherence(NativeAdrenoCoherenceReadImports);
+    for(unsigned mode=0;mode<3;++mode) {
+        const bool enabled=mode!=0, oom=mode==2;
+        NativeAdrenoMemory::setKopt(NativeAdrenoKoptAll|(enabled?uint32_t(NativeAdrenoKoptImportPreflight):0));
+        const auto before=native_adreno_import_preflight;
+        Paged p;
+        CHECK(!up(p,config()));
+        NativeAdrenoMemory first,alias,other;
+        CHECK(!first.importTask(task,0x40000000,4096,36,4096));
+        fixture.next_physical=first.spans()[0].physical;
+        CHECK(!alias.importTask(task,0x40010000,4096,36,4096) && alias.spans()[0].physical==first.spans()[0].physical);
+        CHECK(!other.importTask(task,0x40020000,4096,36,4096) && other.spans()[0].physical!=first.spans()[0].physical);
+        uint64_t a=0,b=0,c=0;
+        if(oom)fixture.metadata_fail=true;
+        CHECK(!p.vm.mapClient(&first,base,3,0,2,&a));
+        fixture.metadata_fail=false;
+        CHECK(!p.vm.mapClient(&alias,base+4096,3,0,2,&b));
+        CHECK(!p.vm.mapClient(&other,base+8192,1,1,3,&c));
+        CHECK(native_adreno_import_preflight.indexed==before.indexed+(enabled && !oom));
+        CHECK(native_adreno_import_preflight.degraded==before.degraded+oom);
+        uint64_t rejected=0;
+        CHECK(p.vm.mapClient(&alias,base+12288,1,1,3,&rejected)==kIOReturnBadArgument && !rejected);
+        /* Unmap the slot the PFN named, then reuse it for a different PFN. The alias still exists. */
+        CHECK(!p.vm.unmap(a) && !p.vm.mapClient(&other,base,1,1,3,&a));
+        CHECK(p.vm.mapClient(&alias,base+12288,1,1,3,&rejected)==kIOReturnBadArgument && !rejected);
+        CHECK(!p.vm.unmap(b) && !p.vm.mapClient(&alias,base+12288,1,1,3,&b));
+        CHECK(native_adreno_import_preflight.fallback==before.fallback+(oom?4:enabled?2:0));
+        char line[NativeAdrenoP0bLineBytes];
+        constexpr unsigned preflightRow=NativeAdrenoPaths+5+NativeAdrenoP0bMapKinds;
+        CHECK((NativeAdrenoPoolBypassLine(preflightRow,line,sizeof line)>0)==enabled);
+        if(enabled)CHECK(strstr(line,"import preflight indexed=")==line && strstr(line," degraded="));
+        ArmSmmu4KPagedAuditResult audit{};
+        CHECK(!p.vm.poisoned() && !p.vm.auditTables(&audit) && audit.leaves==3);
+        CHECK(!p.vm.unmap(a) && !p.vm.unmap(b) && !p.vm.unmap(c));
+        CHECK(!first.release() && !alias.release() && !other.release());
+        down(p);
+    }
+    NativeAdrenoMemory::setKopt(NativeAdrenoKoptAll);
+    NativeAdrenoVm::setCoherence(coherence);
+    std::puts("PASS: paged import preflight: default scan, indexed accept, duplicate and removed owner, slot reuse, index OOM fallback");
+}
 /* A poisoned VM keeps every page and reference by design; the host frees the doubles' storage by hand. */
 static void scrap()
 {
@@ -614,6 +663,7 @@ int main(int argc,char **argv)
     windowServerVa();
 #endif
     image();
+    importPreflight();
     transactions();
     syncAfterMap();
     reserveCommit();

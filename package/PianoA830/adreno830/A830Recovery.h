@@ -2,6 +2,7 @@
 #ifndef A830_RECOVERY_H
 #define A830_RECOVERY_H
 #include "A830PowerState.h"
+#include "A830BvProgress.h"
 
 /* Hang detection and recovery of the A830 (ARCHITECTURE 4.13.4, IMPLEMENTATION_PLAN M10 and M13 b).
  *
@@ -94,6 +95,7 @@ struct A830RecoveryConfig {
     uint32_t watchdogPeriodMs=500;  /* progress check period while work is in flight */
     uint32_t watchdogLimitMs=2000;  /* no progress for this long = hang */
     uint32_t gbifTimeoutUs=100000;  /* each GBIF halt acknowledgement */
+    bool watchdogBv=false;         /* count visibility-pipe progress while BR waits */
 };
 
 struct A830RecoveryStats {
@@ -221,6 +223,8 @@ private:
     uint64_t wdLastProgress_=0;
     uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0;
     uint64_t wdIb1_=0;
+    A830BvProgress wdBv_{};
+    bool wdBvValid_=false;
     bool shutdown_=false;
     bool wdArmed_=false;
 };

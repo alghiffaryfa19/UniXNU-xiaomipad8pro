@@ -411,7 +411,7 @@ void A830Irq::snapshot(A830FaultReport *out)
     *out=r;
 }
 
-bool A830Irq::probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem)
+bool A830Irq::probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem,A830BvProgress *bv)
 {
     RecoveryAccess access(*this);
     if(!access.allowed())return false;
@@ -421,6 +421,11 @@ bool A830Irq::probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem)
     lockMmio();
     *ib1_base=readPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE)|uint64_t(readPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE_HI))<<32;
     *ib1_rem=readPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE);
+    if(bv) {
+        bv->rptr=gpuRead(A8XX_CP_RB_RPTR_BV);
+        gpuWrite(A8XX_CP_APERTURE_CNTL_HOST,A8XX_CP_APERTURE_CNTL_HOST_PIPE(A8XX_PIPE_BV));
+        bv->readIbs([&](uint32_t reg,uint32_t &value) {value=gpuRead(reg);return true;});
+    }
     gpuWrite(A8XX_CP_APERTURE_CNTL_HOST,A8XX_CP_APERTURE_CNTL_HOST_PIPE(A8XX_PIPE_NONE));
     unlockMmio();
     gxRelease();

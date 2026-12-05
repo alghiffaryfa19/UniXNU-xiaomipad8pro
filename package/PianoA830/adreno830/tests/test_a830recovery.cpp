@@ -251,6 +251,43 @@ static void testWatchdog()
     CHECK(!gRecovery.watchdogTick(gEnv.now) && gHw.log.size()==logged);
 }
 
+static void testWatchdogBv()
+{
+    struct Bv {uint32_t remaining=0,reads=0;bool readable=true;};
+    for(const bool enabled:{false,true}) {
+        Bv bv;
+        A830RecoveryConfig config;
+        config.watchdogBv=enabled;
+        A830RecoveryOps ops=gRecoveryOps;
+        ops.context=&bv;
+        ops.readPipe=[](void *context,uint8_t pipe,uint32_t reg,uint32_t *value) -> IOReturn {
+            if(pipe==A8XX_PIPE_BR)return opReadPipe(nullptr,pipe,reg,value);
+            CHECK(pipe==A8XX_PIPE_BV);
+            auto &state=*static_cast<Bv *>(context);
+            ++state.reads;
+            *value=reg==A8XX_CP_IB1_REM_SIZE?state.remaining:0;
+            return !state.readable && reg==A8XX_CP_IB2_REM_SIZE?kIOReturnIOError:kIOReturnSuccess;
+        };
+        boot(config,A830PowerConfig{},ops);
+        for(unsigned i=0;i<8 && !gRecovery.pending();++i) {
+            bv.remaining=1000-i;
+            CHECK(gRecovery.watchdogTick(gEnv.now)==(!enabled && i==4));
+            gEnv.now+=500000000ull;
+        }
+        CHECK((bv.reads!=0)==enabled && gRecovery.pending()!=enabled);
+        if(enabled) {
+            /* An incomplete BV sample must not keep the watchdog alive. */
+            bv.readable=false;
+            for(unsigned i=0;i<4;++i) {
+                --bv.remaining;
+                CHECK(gRecovery.watchdogTick(gEnv.now)==(i==3));
+                gEnv.now+=500000000ull;
+            }
+            CHECK(gRecovery.pending());
+        }
+    }
+}
+
 /* An idle GPU: no pending interrupt, RBBM_STATUS idle, everything retired. */
 static void quiet()
 {
@@ -436,6 +473,7 @@ int main()
     testRevive();
     testClientExitRevive();
     testWatchdog();
+    testWatchdogBv();
     testSlumberInteraction();
     testDisplayWakeRecovery();
     testProfiles();

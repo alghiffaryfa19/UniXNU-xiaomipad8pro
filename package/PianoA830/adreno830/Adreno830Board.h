@@ -114,11 +114,12 @@ struct Adreno830Board {
     uint32_t qualification_r3b;                   /* explicit bounded R3b-607 mode; no daily default */
     uint32_t qualification_exit_test;
     uint32_t qualification_daily;                 /* pagani-gpu-daily=1: the R3b guard as the daily policy (auto-armed, no expiry) */
-    /* gpu/fullopp1 (private/host-checks/20261122-gpu-fullopp/ANALYSIS.md): pagani-gpu-fullopp=1 qualifies Android's whole bin-2 curve on the
+    /* gpu/fullopp1 (private evidence notes): pagani-gpu-fullopp=1 qualifies Android's whole bin-2 curve on the
      * R3b line (speedbin 1, tops 7..14, ACD allowed, Android's thermal table); pagani-gpu-governor=2 the KGSL-style DCVS constants. */
     uint32_t qualification_fullopp;
     uint32_t dcvs_governor;
     uint32_t input_floor_mhz;                     /* pagani-gpu-input-floor=M: every submission holds >= M MHz for 64 ms (0 off) */
+    bool watchdog_bv;                            /* a830-fault-continue=1: include BV progress in both watchdogs */
     uint32_t system_diag;                            /* pagani-diag: not a knob of this driver (no flag bit, no table row, 0 when absent) */
 };
 static_assert(sizeof(Adreno830Board::Adreno830Knobs)==Adreno830KnobCount*sizeof(uint32_t),"one word per knob, in Adreno830Knob order");
@@ -210,6 +211,8 @@ static inline void Adreno830ParseKnobs(Adreno830Board *board,bool (*get)(void *c
     (void)get(cookie,"pagani-gpu-governor",&board->dcvs_governor);
     board->input_floor_mhz=0;
     (void)get(cookie,"pagani-gpu-input-floor",&board->input_floor_mhz);
+    uint32_t watchdogBv=0;
+    board->watchdog_bv=get(cookie,"a830-fault-continue",&watchdogBv) && watchdogBv==1;
     board->system_diag=0;
     (void)get(cookie,Adreno830SystemDiagName,&board->system_diag);
     /* pagani-gpu-ddr-floor defaults to the boot level, explicit or not: the host DDR vote is not lowered unless asked. */

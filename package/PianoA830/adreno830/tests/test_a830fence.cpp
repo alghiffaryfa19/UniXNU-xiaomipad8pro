@@ -35,7 +35,7 @@ struct Rig {
 };
 
 Rig *previous;
-Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t slice_ms=0,uint32_t initial_fence=0)
+Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t slice_ms=0,uint32_t initial_fence=0,bool watchdog_bv=false)
 {
     /* the previous case's ring may still look busy: its watchdog must not fire into this case */
     if(previous)previous->fence.stopWatchdog();
@@ -51,7 +51,7 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t s
     rig->memptrs[1]=initial_fence;
     fc.memptrs=rig->memptrs;fc.irq=with_irq?&rig->irq:nullptr;
     fc.watchdog_period_ms=period_ms?period_ms:3600000;fc.hang_ms=hang_ms?hang_ms:3600000;
-    fc.slice_ms=slice_ms;
+    fc.slice_ms=slice_ms;fc.watchdog_bv=watchdog_bv;
     previous=rig;
     EXPECT(rig->fence.start(fc)==kIOReturnSuccess);
     EXPECT(rig->fence.start(fc)==kIOReturnBusy);
@@ -342,6 +342,33 @@ void watchdogProgress()
     rig->fence.startWatchdog();
     EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);
     rig->fence.stopWatchdog();   /* this ring stays busy: keep its watchdog out of the next cases */
+    a830HostManualCalls(false);
+}
+
+void watchdogBvProgress()
+{
+    a830HostManualCalls(true);
+    for(const bool enabled:{false,true}) {
+        Rig *rig=fresh(true,500,2000,0,20,enabled);
+        rig->fence.submitted(21);
+        rig->gpu.startLog();
+        EXPECT(a830HostRunCalls(true)==1 && !sink.lost);
+        bool sampledBv=false;
+        for(const auto &op:rig->gpu.stopLog())
+            if(!op.write && op.dword==A8XX_CP_RB_RPTR_BV)sampledBv=true;
+        EXPECT(sampledBv==enabled && !rig->gpu.apertureNow());
+        for(unsigned i=0;i<8 && !sink.lost;++i) {
+            /* A steady BR and RPTR can hide progress within one BV IB. */
+            rig->gpu.setPipe(A8XX_PIPE_BV,A8XX_CP_IB2_REM_SIZE,1000-i);
+            EXPECT(a830HostRunCalls(true)==1);
+        }
+        EXPECT(sink.lost==unsigned(!enabled));
+        if(enabled) {
+            EXPECT(!rig->fence.watchdogStats().stalled_ms && !rig->gpu.apertureNow());
+            for(unsigned i=0;i<4;++i)EXPECT(a830HostRunCalls(true)==1 && sink.lost==unsigned(i==3));
+        }
+        EXPECT(sink.report.kind==A830IrqFaultWatchdog && rig->fence.watchdogStats().hangs==1);
+    }
     a830HostManualCalls(false);
 }
 
@@ -810,6 +837,7 @@ int main()
     watchdogHang();
     watchdogShutdown();
     watchdogProgress();
+    watchdogBvProgress();
     watchdogWithoutIrq();
     watchdogThreaded();
     retireKickWhileIrqOff();

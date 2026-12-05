@@ -6,3 +6,14 @@ Copyright (c) 2026 NativeAdreno contributors. MIT license in adreno830/LICENSE.
 The plug-in ABI records and validation are adapted from UniXNU/Adreno740
 (https://github.com/UniXNU/Adreno740), commit
 a8a41de8c65c903887083ad7e02ef2b69ab8cbde. MIT license in adreno830/LICENSE.
+
+The physical-page index and import preflight are adapted from
+UniXNU/Adreno740 (https://github.com/UniXNU/Adreno740), commits
+e2537d2894e7cac8ccafd692af701e9e910f4ec0 and
+503076c0de684463074027e87188b530fc02849d, NativeAdrenoPhysPageIndex.h
+and NativeAdrenoVm.cpp. MIT license in adreno830/LICENSE.
+
+The visibility-pipe watchdog rule is adapted from UniXNU/Adreno740
+(https://github.com/UniXNU/Adreno740), commit
+87371ec5016d80f27bb7bdd83e6ba4ff427a3956, NativeAdrenoRing.cpp and
+NativeAdrenoSubmit.cpp, using Gen8 registers. MIT license in adreno830/LICENSE.

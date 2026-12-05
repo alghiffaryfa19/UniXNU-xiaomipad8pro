@@ -107,6 +107,7 @@ struct PhaseClock {
 IOReturn NativeAdrenoVm::fail(ArmSmmu4KStatus status)
 {
     poisoned_=true;result_.operation=status;result_.complete=false;
+    if(NativeAdrenoKoptOn(NativeAdrenoKoptImportPreflight))phys_index_.release();
     for(size_t i=0;mappings_ && i<high_;++i)if(mappings_[i].memory)mappings_[i].memory->quarantine();
     for(auto &r:regions_)if(r.arena) {r.tables->quarantine();r.state->poisoned=1;}
     if(paged_) {for(size_t i=0;i<pg_->chunk_count;++i)pg_->chunks[i].quarantine();pg_->space.poisoned=1;}   /* GPU-PAGED P1: every table page kept */
@@ -222,6 +223,8 @@ IOReturn NativeAdrenoVm::detach()
         if(poisoned_ || objects_ || spanCount())return kIOReturnBusy;
         /* GPU-PAGED P1: the records go; the table pages stay owned until releasePaged (after the bank is disabled) */
         NativeAdrenoDeleteMeta(ranges_,ArmSmmu4KRange,capacity_);NativeAdrenoDeleteMeta(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
+        if(NativeAdrenoKoptOn(NativeAdrenoKoptImportPreflight))phys_index_.release();
+        phys_index_degraded_=false;
         attached_=false;regions_[0]={};regions_[1]={};context_=nullptr;kit_streams_=nullptr;has_programmer_=false;
         sync_after_map_=false;
         capacity_=0;ranges_=nullptr;mappings_=nullptr;stream_count_=0;window_count_=0;fence_=nullptr;
@@ -342,6 +345,7 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
     const unsigned mine=aliasClass(permissions,writeback,shareability);
     const size_t other=spanCount()-class_spans_[mine&15];
     if(!other)return kIOReturnSuccess;
+    if(NativeAdrenoKoptOn(NativeAdrenoKoptImportPreflight) && preflightIndexed(*memory,mine))return kIOReturnSuccess;
     const bool indexNew=memory->spanCount()<=other;
     const size_t smaller=indexNew?memory->spanCount():other;
     uint32_t *order=a->alias_scratch;
@@ -374,6 +378,63 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
                 return VM_REFUSE(Alias,kIOReturnBadArgument,r.physical,r.iova,mine,memory);
     }
     return kIOReturnSuccess;
+}
+/* An index hit only bypasses the original scan when it proves no conflicting class.
+ * Ambiguous owners and real conflicts fall back so the original refusal detail is preserved. */
+bool NativeAdrenoVm::preflightIndexed(const NativeAdrenoMemory &memory,unsigned mine) const
+{
+    if(phys_index_degraded_) {
+        NativeAdrenoP0bAdd(&native_adreno_import_preflight.fallback,1);
+        return false;
+    }
+    for(size_t i=0;i<memory.spanCount();++i) {
+        const auto &span=memory.spans()[i];
+        for(uint64_t page=span.physical>>12,end=page+span.bytes/4096;page<end;++page) {
+            uint32_t owner=0;
+            if(!phys_index_.findPage(page,owner))continue;
+            if(owner<high_) {
+                const Mapping &m=mappings_[owner];
+                if(m.mapped_spans && aliasClass(m.permissions,m.writeback,m.shareability)==mine)continue;
+            }
+            NativeAdrenoP0bAdd(&native_adreno_import_preflight.fallback,1);
+            return false;
+        }
+    }
+    NativeAdrenoP0bAdd(&native_adreno_import_preflight.indexed,1);
+    return true;
+}
+
+void NativeAdrenoVm::indexMapping(const Mapping &record)
+{
+    /* Paged preflight ignores privileged records. Live preflight can compare against either kind. */
+    if(phys_index_degraded_ || (paged_ && (record.permissions&ArmSmmu4KPrivileged)))return;
+    const auto &memory=*record.memory;
+    const size_t pages=memory.bytes()/4096;
+    const size_t maxPages=size_t(1)<<21;   /* 32 MiB maximum at a half-full table */
+    bool tracked=pages<=maxPages-phys_index_.count() && phys_index_.reserve(phys_index_.count()+pages);
+    const uint32_t slot=uint32_t(&record-mappings_);
+    for(size_t i=0;tracked && i<memory.spanCount();++i) {
+        const auto &span=memory.spans()[i];
+        for(uint64_t page=span.physical>>12,end=page+span.bytes/4096;page<end;++page) {
+            if(!phys_index_.addPage(page,slot)) {tracked=false;break;}
+        }
+    }
+    if(!tracked) {
+        /* A partial update invalidates the completeness of the entire index. */
+        phys_index_.release();phys_index_degraded_=true;
+        NativeAdrenoP0bAdd(&native_adreno_import_preflight.degraded,1);
+    }
+}
+
+void NativeAdrenoVm::unindexMapping(const Mapping &record)
+{
+    if(phys_index_degraded_ || (paged_ && (record.permissions&ArmSmmu4KPrivileged)))return;
+    const auto &memory=*record.memory;
+    const uint32_t slot=uint32_t(&record-mappings_);
+    for(size_t i=0;i<memory.spanCount();++i) {
+        const auto &span=memory.spans()[i];
+        for(uint64_t page=span.physical>>12,end=page+span.bytes/4096;page<end;++page)phys_index_.removePage(page,slot);
+    }
 }
 /* Whether no mapped range can alias memory's pages with another cache/shareability/privilege class. A buffer this driver allocated
  * owns its pages until its unmap has completed (the free waits for it). An import (a user range, usually an IOSurface, which any
@@ -545,6 +606,7 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
     }
     clock.lap(0,3);
     insert(spans,upper);record->mapped_spans=spans;result_.completed_spans=spans;
+    if(NativeAdrenoKoptOn(NativeAdrenoKoptImportPreflight))indexMapping(*record);
     if(memory->imported() || memory->scanout())import_spans_[cls]+=spans;
     if(needsSubmitMaintenance(memory,permissions,writeback))linkMaintained(*record);
     clock.lap(0,4);clock.done(0,memory->bytes());
@@ -722,6 +784,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     native_adreno_trace_stage=14;
     clock.lap(1,4);
     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
+    if(NativeAdrenoKoptOn(NativeAdrenoKoptImportPreflight))unindexMapping(*record);
     clock.lap(1,5);clock.done(1,record->memory->bytes());
     if(!paged_ && (record->memory->imported() || record->memory->scanout()))
         import_spans_[aliasClass(record->permissions,record->writeback,record->shareability)&15]-=spans;
@@ -1273,6 +1336,7 @@ IOReturn NativeAdrenoVm::preflightPaged(const NativeAdrenoMemory *memory,uint64_
     size_t other=0;
     for(unsigned k=0;k<16;++k)if(k!=mine && !(k&8))other+=class_spans_[k];
     if(!other)return kIOReturnSuccess;
+    if(NativeAdrenoKoptOn(NativeAdrenoKoptImportPreflight) && preflightIndexed(*memory,mine))return kIOReturnSuccess;
     const size_t n=memory->spanCount();
     uint32_t *order=pg_->config.alias_scratch;
     const bool indexed=order && n<=pg_->config.alias_scratch_entries;
@@ -1368,6 +1432,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     const size_t slot=size_t(record-mappings_);
     ranges_[spanCount()]={iova,uint64_t(slot),bytes,permissions,writeback,shareability};
     insert(1,0);record->mapped_spans=1;result_.completed_spans=memory->spanCount();
+    if(NativeAdrenoKoptOn(NativeAdrenoKoptImportPreflight))indexMapping(*record);
     if(needsSubmitMaintenance(memory,permissions,writeback))linkMaintained(*record);
     clock.lap(0,4);clock.done(0,bytes);
     {

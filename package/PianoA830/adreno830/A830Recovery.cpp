@@ -571,10 +571,22 @@ bool A830Recovery::watchdogTick(uint64_t now)
         rops_.readPipe(rops_.context,A8XX_PIPE_BR,A8XX_CP_IB1_BASE_HI,&hi);
         rops_.readPipe(rops_.context,A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,&rem);
     }
+    bool bvProgressed=false;
+    if(config_.watchdogBv && rops_.readPipe) {
+        if(!wdArmed_)wdBvValid_=false;
+        A830BvProgress bv{};
+        bv.rptr=rd(A830PowerWinGpu,gpuReg(A8XX_CP_RB_RPTR_BV));
+        if(bv.readIbs([&](uint32_t reg,uint32_t &value) {
+            return rops_.readPipe(rops_.context,A8XX_PIPE_BV,reg,&value)==kIOReturnSuccess;
+        })) {
+            bvProgressed=wdBvValid_ && bv.changed(wdBv_);
+            wdBv_=bv;wdBvValid_=true;
+        }
+    }
     power_->accessEnd(true);
     const uint64_t ib1=uint64_t(hi)<<32|lo;
-    /* Any change of the fence, the ring read pointer or the BR IB1 position is progress. */
-    if(!wdArmed_ || fence!=wdFence_ || rptr!=wdRptr_ || ib1!=wdIb1_ || rem!=wdIb1Rem_) {
+    /* A moving BV pipe is progress while BR waits for concurrent binning. */
+    if(!wdArmed_ || fence!=wdFence_ || rptr!=wdRptr_ || ib1!=wdIb1_ || rem!=wdIb1Rem_ || bvProgressed) {
         wdArmed_=true;wdFence_=fence;wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;wdLastProgress_=now;
         return false;
     }

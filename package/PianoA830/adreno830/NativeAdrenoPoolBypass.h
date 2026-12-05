@@ -28,7 +28,9 @@ enum : unsigned {
     NativeAdrenoP0bMapKinds=3,      /* a GPU map of: [0] a pooled BO, [1] an own BO outside the pool, [2] an import or the scanout */
     NativeAdrenoP0bLineBytes=200,   /* a machdep.piano_gpu_paged row, NUL included */
 };
+struct NativeAdrenoImportPreflightStats {uint64_t indexed,fallback,degraded;};
 extern "C" {
+extern NativeAdrenoImportPreflightStats native_adreno_import_preflight;
 extern volatile uint32_t native_adreno_pool_bypass;        /* 0: the pool as today; 1: new BOs skip it */
 extern volatile uint32_t native_adreno_pool_bypass_flips;  /* how often the switch changed at run time */
 extern uint64_t (*native_adreno_p0b_now_us)(void);         /* the publish shell's clock; null: counts only */

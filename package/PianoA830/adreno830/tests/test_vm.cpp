@@ -341,8 +341,9 @@ static unsigned aliasPasses()
 {
     unsigned checks=0;
     void *const task=reinterpret_cast<void *>(2);
-    for(const bool once:{true,false}) {
+    for(const bool once:{true,false})for(const bool indexed:{false,true}) {
         native_adreno_kopt=once?NativeAdrenoKoptAll:NativeAdrenoKoptAll&~NativeAdrenoKoptAliasOnce;
+        if(indexed)native_adreno_kopt|=NativeAdrenoKoptImportPreflight;
         Fixture s;CHECK(exposed(s)==kIOReturnSuccess);
         s.aliasScratch.assign(32,0xfeedfaceu);s.arena.alias_scratch=s.aliasScratch.data();s.arena.alias_scratch_entries=s.aliasScratch.size();
         NativeAdrenoMemory first,second;
@@ -354,7 +355,7 @@ static unsigned aliasPasses()
         CHECK(!s.vm.map(&second,0,0x804000,3,1,3,&b));    /* another class: not exclusive */
         native_adreno_vm_now_us=nullptr;
         /* Read 1 closes preflight, read 4 the table transaction (0 is the first read, 2 and 3 the hold and the maintenance). */
-        CHECK(scratchRead>=5 && (scratchTouched&2) && !(scratchTouched&(1u|4u|8u)));
+        CHECK(scratchRead>=5 && bool(scratchTouched&2)==!indexed && !(scratchTouched&(1u|4u|8u)));
         CHECK(bool(scratchTouched&16)==!once);
         CHECK(s.vm.spanCount()==4 && !s.vm.poisoned() && !s.vm.unmap(b) && !s.vm.unmap(a) && !first.release() && !second.release());
         release(s);

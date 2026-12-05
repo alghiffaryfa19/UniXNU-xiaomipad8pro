@@ -40,6 +40,7 @@ volatile uint64_t native_adreno_p0b_wire_us[2][NativeAdrenoP0bTimeWords];
 volatile uint64_t native_adreno_p0b_lookup[2][3];
 volatile uint64_t native_adreno_p0b_map_us[NativeAdrenoP0bMapKinds][NativeAdrenoP0bTimeWords];
 volatile uint64_t native_adreno_p0b_map_pages[NativeAdrenoP0bMapKinds];
+NativeAdrenoImportPreflightStats native_adreno_import_preflight;
 volatile uint64_t native_adreno_p0b_tlbi[4];
 volatile uint64_t native_adreno_p0b_submit[3];
 }
@@ -435,6 +436,10 @@ int NativeAdrenoPoolBypassLine(unsigned row,char *out,size_t size)
     } else if(row==NativeAdrenoPaths+4+NativeAdrenoP0bMapKinds) {
         n=snprintf(out,size,"submit n=%llu maintained=%llu spans=%llu",u(p0b(&native_adreno_p0b_submit[0])),
             u(p0b(&native_adreno_p0b_submit[1])),u(p0b(&native_adreno_p0b_submit[2])));
+    } else if(row==NativeAdrenoPaths+5+NativeAdrenoP0bMapKinds && NativeAdrenoKoptOn(NativeAdrenoKoptImportPreflight)) {
+        const auto &s=native_adreno_import_preflight;
+        n=snprintf(out,size,"import preflight indexed=%llu fallback=%llu degraded=%llu",
+            u(p0b(&s.indexed)),u(p0b(&s.fallback)),u(p0b(&s.degraded)));
     } else return 0;
     if(n<0)return 0;
     return size_t(n)<size?n:int(size-1);
