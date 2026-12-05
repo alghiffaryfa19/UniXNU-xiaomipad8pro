@@ -12,3 +12,8 @@ uses PianoWifi's own ring and DMA helpers.
 The output pull reservation adapts the queue-credit mechanism in
 UniXNU-sheng commit 875bfbd3879d6118604339f5394d71c5fa52e22d
 (package/WifiNet.cpp and package/ShengEthernet.cpp).
+
+The TX outcome histograms adapt the diagnostic in Ath12kWifi commit
+dee6ec5c4371dd85d0867e563c7be19b4cf30783 (include/nw_abi.h and src/nw_wifi.c).
+The WCN7860 firmware-status field is from linux-sm8750-piano commit
+51d28211803b96101b444a762da201166cac8187 (ath12k/dp_htt.h and wifi7/dp_tx.c).

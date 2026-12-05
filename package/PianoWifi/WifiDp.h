@@ -89,6 +89,38 @@ struct DpStats {
   uint32_t txUnicastAcked = 0, lastTxReason = 0, lastTxSource = 0;
 };
 
+// Optional boot-wide counts. The worker owns increments and sysctl readers
+// sample each bucket atomically. Invalid completions never enter the histograms.
+struct DpTxOutcomes {
+  uint64_t submitted = 0, invalid = 0;
+  uint64_t source[kDpRelSrcMask + 1] = {}, tqm[kDpTqmReasonMask + 1] = {}, fw[kDpFwTxStatusMask + 1] = {};
+
+  void complete(uint32_t info, bool valid)
+  {
+    if (!valid) {
+      __atomic_add_fetch(&invalid, 1ull, __ATOMIC_RELAXED);
+      return;
+    }
+    const uint32_t module = info & kDpRelSrcMask;
+    __atomic_add_fetch(&source[module], 1ull, __ATOMIC_RELAXED);
+    if (module == kDpRelSrcTqm)
+      __atomic_add_fetch(&tqm[(info >> kDpTqmReasonShift) & kDpTqmReasonMask], 1ull, __ATOMIC_RELAXED);
+    else if (module == kDpRelSrcFw)
+      __atomic_add_fetch(&fw[(info >> kDpFwTxStatusShift) & kDpFwTxStatusMask], 1ull, __ATOMIC_RELAXED);
+  }
+
+  DpTxOutcomes snapshot() const
+  {
+    DpTxOutcomes result;
+    result.submitted = __atomic_load_n(&submitted, __ATOMIC_RELAXED);
+    result.invalid = __atomic_load_n(&invalid, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i <= kDpRelSrcMask; ++i) result.source[i] = __atomic_load_n(&source[i], __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i <= kDpTqmReasonMask; ++i) result.tqm[i] = __atomic_load_n(&tqm[i], __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i <= kDpFwTxStatusMask; ++i) result.fw[i] = __atomic_load_n(&fw[i], __ATOMIC_RELAXED);
+    return result;
+  }
+};
+
 // The worker writes these counters and the sysctl takes a best-effort snapshot.
 // Head and tail are entry indices sampled at the start of each ring's poll.
 struct DpRingActivity {
@@ -120,6 +152,7 @@ struct Dp {
   uint32_t probeGen = 0, probeIdleMisc = 0;          // block 0's two reads
   uint32_t blocksDone = 0;                           // how many of dpProgramBlocks' blocks ran
   DpStats st;
+  DpTxOutcomes *txOutcomes = nullptr;
   DpRingActivity tclActivity, txCompActivity, reoActivity, reoExcActivity, rel3Activity;
   uint64_t lastDpIrqs = 0;
   volatile uint64_t emptyInterruptTurns = 0;
@@ -237,11 +270,12 @@ inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(
 }  // namespace dpdetail
 
 // Every ring, the link descriptors and the transmit buffers out of the window. False when it has no room.
-inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
+inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx, DpTxOutcomes *txOutcomes = nullptr)
 {
   using namespace dpdetail;
   renew(dp);
   dp.rx = rx;
+  dp.txOutcomes = txOutcomes;
   uint64_t pointersBus = 0;
   uint8_t *pointers = arenaAlloc(arena, 4 * 9, &pointersBus);
   if (!pointers) return false;
@@ -563,6 +597,7 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
   publishBarrier();
   write(dp, io, r.r2, r.ours * r.words);
   ++dp.st.txFrames;
+  if (dp.txOutcomes) __atomic_add_fetch(&dp.txOutcomes->submitted, 1ull, __ATOMIC_RELAXED);
   dp.st.txBytes += length;
   if (length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
   return true;
@@ -687,7 +722,9 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       } else {
         ++dp.st.txOtherRelease;
       }
-      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+      const bool valid = cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus;
+      if (dp.txOutcomes) dp.txOutcomes->complete(info0, valid);
+      if (valid) {
         DpTxBuf &buffer = dp.tx[cookie];
         if (source == kDpRelSrcTqm && reason == 0 && !(buffer.va[0] & 1)) ++dp.st.txUnicastAcked;
         buffer.busy = false;

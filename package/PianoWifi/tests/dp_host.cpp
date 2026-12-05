@@ -87,6 +87,56 @@ static std::vector<uint8_t> ethFrame(uint16_t type, uint32_t payload, uint8_t fi
   return f;
 }
 
+static void testTxOutcomes()
+{
+  constexpr uint32_t bytes = 2u << 20;
+  auto *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
+  Arena arena;
+  arenaInit(arena, window, 0x2000'0000ull, bytes);
+  Chip chip;
+  ChipIo io{&chip, chipRead, chipWrite};
+  const auto frame = ethFrame(0x0800, 32, 0xa5);
+  Dp dp;
+  DpTxOutcomes outcomes;
+  auto prepare = [&](DpTxOutcomes *stats) {
+    arenaInit(arena, window, 0x2000'0000ull, bytes);
+    CHECK(dpPlan(dp, arena, nullptr, stats));
+    dpProgram(dp, io);
+    dp.txReady = true;
+  };
+  auto submit = [&] { return dpSend(dp, io, frame.data(), uint32_t(frame.size())); };
+  auto finish = [&](unsigned slot, unsigned cookie, uint32_t info, uint64_t bus) {
+    uint8_t *entry = dp.txComp.va + slot * dp.txComp.words * 4;
+    httdetail::putBuffer(entry, bus, kDpRbmSw0, cookie);
+    put32(entry + 8, info);
+    *dp.txComp.theirs = (slot + 1) * dp.txComp.words;
+    CHECK(dpPoll(dp, io, [](uint32_t, const uint8_t *, uint32_t) { CHECK(false); }) == 1);
+  };
+  prepare(nullptr);
+  CHECK(submit());
+  finish(0, 0, 0, dp.tx[0].bus);
+  CHECK(outcomes.snapshot().submitted == 0 && dp.st.txAcked == 1);
+
+  prepare(&outcomes);
+  for (unsigned i = 0; i < 4; ++i) CHECK(submit());
+  CHECK(!dpSend(dp, io, frame.data(), 13));
+  finish(0, 0, 0, dp.tx[0].bus);
+  finish(1, 1, 2u << 13, dp.tx[1].bus);
+  finish(2, 2, 3u | 5u << 13, dp.tx[2].bus);
+  finish(3, 3, 7u, dp.tx[3].bus + 128);
+  CHECK(dp.tx[3].busy);
+  finish(4, 3, 7u, dp.tx[3].bus);
+  finish(5, 0, 0, dp.tx[0].bus);
+  const auto stats = outcomes.snapshot();
+  CHECK(stats.submitted == 4 && stats.invalid == 2);
+  CHECK(stats.source[0] == 2 && stats.source[3] == 1 && stats.source[7] == 1);
+  CHECK(stats.tqm[0] == 1 && stats.tqm[2] == 1 && stats.fw[5] == 1);
+  CHECK(stats.fw[0] == 0 && stats.tqm[5] == 0);
+  prepare(&outcomes);   // radio restart does not rewind the boot-wide counters
+  CHECK(outcomes.snapshot().submitted == 4);
+  free(window);
+}
+
 static void testAttribution()
 {
   const uint32_t bytes = 2u << 20;
@@ -155,6 +205,7 @@ static void testAttribution()
 
 int main()
 {
+  testTxOutcomes();
   testAttribution();
   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
   const uint32_t bytes = 8u << 20;
