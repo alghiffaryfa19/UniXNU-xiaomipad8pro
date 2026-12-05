@@ -59,10 +59,28 @@ static inline int piano_wifi_profile_stamp_same(const struct piano_wifi_profile_
          a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec;
 }
 
-// What is wrong with a profile, or 0. The checks are the ones a supplicant makes: a name of 1 to 32 bytes, a passphrase of 8
-// to 63 printable characters or 64 hex digits for WPA2-PSK (and for WPA3-SAE, where the passphrase is the SAE exchange's
-// input, not a PBKDF's) and none for an open network, an address of the station that is locally administered and not a group
-// address. Nothing else of the profile is looked at.
+static inline int piano_wifi_profile_hex(uint8_t c)
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// SAE takes the original password bytes. A 64-digit hex value denotes a raw PSK and is reserved for WPA2.
+static inline const char *piano_wifi_sae_password_problem(const uint8_t *password, uint32_t length)
+{
+  if (length < 8 || length > 64) return "an SAE password outside 8 to 64 bytes";
+  int all_hex = 1;
+  for (uint32_t i = 0; i < length; ++i) {
+    if (password[i] < 0x20 || password[i] == 0x7f) return "an SAE password with a control byte";
+    all_hex &= piano_wifi_profile_hex(password[i]) >= 0;
+  }
+  if (length == 64 && all_hex) return "a raw PSK supplied for SAE";
+  return 0;
+}
+
+// Validate the profile at both the file parser and the binary kernel boundary.
 static inline const char *piano_wifi_profile_problem(const struct piano_wifi_profile *p, uint32_t size)
 {
   uint32_t i;
@@ -71,7 +89,10 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
   if (p->ssid_len < 1 || p->ssid_len > 32) return "a network name that is not 1 to 32 bytes";
   if (p->security == PianoWifiSecOpen) {
     if (p->psk_len) return "a passphrase for an open network";
-  } else if (p->security == PianoWifiSecWpa2Psk || p->security == PianoWifiSecSae) {
+  } else if (p->security == PianoWifiSecSae) {
+    const char *problem = piano_wifi_sae_password_problem(p->psk, p->psk_len);
+    if (problem) return problem;
+  } else if (p->security == PianoWifiSecWpa2Psk) {
     if (p->psk_len == 64) {
       for (i = 0; i < 64; ++i) {
         const uint8_t c = p->psk[i];
@@ -105,17 +126,9 @@ static inline const char *piano_wifi_security_name(uint8_t security)
 
 // The profile file's text (the owner's file, root:wheel 600 in a root 700 directory) into the structure: lines `key=value`,
 // the value to the end of the line (a trailing CR is dropped), `#` comments and empty lines skipped; keys ssid, security
-// (open | wpa2-psk), psk, bssid and mac (aa:bb:cc:dd:ee:ff). Returns what is wrong, or 0. Shared by the helper
+// (open | wpa2-psk | wpa3-sae), psk, bssid and mac (aa:bb:cc:dd:ee:ff). Returns what is wrong, or 0. Shared by the helper
 // (piano-wifi-join) and the kext, which reads the same file itself while level 7 waits for a profile; neither ever prints a
 // byte of it. No library function is used, so the kernel and the host run the same code.
-static inline int piano_wifi_profile_hex(uint8_t c)
-{
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
 static inline int piano_wifi_profile_mac(const uint8_t *s, uint32_t n, uint8_t out[6])
 {
   uint32_t i;

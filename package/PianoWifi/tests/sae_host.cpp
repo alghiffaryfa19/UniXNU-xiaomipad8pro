@@ -101,7 +101,7 @@ static std::vector<uint8_t> wpa2RsnElement()
 // ================================================================================================ the join profile
 static void testProfileGrammar()
 {
-  // security=wpa3-sae parses with the shared rules; the psk rules are the WPA2 ones (the passphrase is the exchange's input).
+  // The shared grammar carries an SAE password as bytes.
   static const uint8_t text[] = "ssid=fixture\r\nsecurity=wpa3-sae\r\npsk=fixture-sae\r\n";
   piano_wifi_profile p;
   CHECK(piano_wifi_profile_parse(text, sizeof text - 1, &p) == nullptr);
@@ -111,25 +111,23 @@ static void testProfileGrammar()
   CHECK(piano_wifi_profile_problem(&p, sizeof p) == nullptr);
   // a truncated profile is refused, as every profile's last line must end with its newline
   CHECK(piano_wifi_profile_parse(text, sizeof text - 2, &p) != nullptr);
-  // the psk rules carry over: 7 characters are too few, 65 too many, a control character is not printable
-  for (const char *psk : {"fixture-sa", "012345678901234567890123456789012345678901234567890123456789012345"})
+  for (const char *psk : {"1234567", "fixture\x01", "z1234567890123456789012345678901234567890123456789012345678901234"})
   {
-    static const uint8_t t[] = "ssid=fixture\nsecurity=wpa3-sae\npsk=x\n";
-    std::vector<uint8_t> line(t, t + sizeof t - 1);
-    while (line.back() != '\n') line.pop_back();
-    const std::vector<uint8_t> value(psk, psk + std::strlen(psk));
-    line.insert(line.end(), value.begin(), value.end());
+    static const uint8_t prefix[] = "ssid=fixture\nsecurity=wpa3-sae\npsk=";
+    std::vector<uint8_t> line(prefix, prefix + sizeof prefix - 1);
+    line.insert(line.end(), psk, psk + std::strlen(psk));
     line.push_back('\n');
     CHECK(piano_wifi_profile_parse(line.data(), uint32_t(line.size()), &p) != nullptr);
   }
-  {
-    static const uint8_t t[] = "ssid=fixture\nsecurity=wpa3-sae\npsk=abcdef\n";
-    CHECK(piano_wifi_profile_parse(t, sizeof t - 1, &p) != nullptr);   // 6 characters: refused as WPA2's are
-  }
-  // a raw 64-hex key stays legal (the supplicant runs the four-way directly on it)
+  // A raw PMK is reserved for WPA2-PSK.
   {
     static const uint8_t t[] = "ssid=fixture\nsecurity=wpa3-sae\npsk="
                                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n";
+    CHECK(piano_wifi_profile_parse(t, sizeof t - 1, &p) != nullptr);
+  }
+  {
+    static const uint8_t t[] = "ssid=fixture\nsecurity=wpa3-sae\npsk="
+                               "z0112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n";
     CHECK(piano_wifi_profile_parse(t, sizeof t - 1, &p) == nullptr && p.security == PianoWifiSecSae && p.psk_len == 64);
   }
   // the menu's wire profile carries the same security kind

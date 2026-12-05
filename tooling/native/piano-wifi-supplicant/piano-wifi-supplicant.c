@@ -341,7 +341,7 @@ static int sae_send_commit(send_fn send, void *ctx, struct handshake *h)
 // RSN element; the peer's confirm is verified with a constant-time compare. 0 ok, <0 to leave.
 static int on_auth_rx(struct handshake *h, const struct piano_wifi_8021x_auth *a, send_fn send, void *ctx)
 {
-  if (!h->sae_commit || a->generation != h->generation) return 0;   // not this association's exchange (a raw PMK's join)
+  if (!h->sae_commit || a->generation != h->generation) return 0;   // only frames from this association's SAE exchange
   if (a->status != 0) return -1;                                    // the access point refused the exchange
   if (a->transaction == PIANO_WIFI_8021X_AUTH_TX_COMMIT) {
     if (a->payload_len != PIANO_WIFI_8021X_AUTH_COMMIT_BYTES) return -1;
@@ -475,42 +475,20 @@ struct profile {
   size_t ssid_len;
   char psk[65];
   bool wpa2;
-  bool sae;                          // security=wpa3-sae: the psk is the SAE passphrase (or a raw 64-hex PMK)
+  bool sae;                          // security=wpa3-sae: the psk field holds an SAE password
 };
 
-// A WPA3-SAE profile shares the whole grammar (and the psk rules) of the shared reader; only the security value's
-// spelling differs. "wpa3-sae" and "wpa2-psk" are the same length, so the value is rewritten in a copy of the text
-// and the shared parser validates everything else unchanged. The security line is checked at its exact length first
-// (17 characters once the CR is stripped): a shorter trailing line must not read past the line -- at a profile's end,
-// past buf itself.
 static const char *parse_profile(const uint8_t *text, uint32_t length, struct profile *p)
 {
-  uint8_t buf[4096];
-  bool sae = false;
-  if (length > sizeof buf) return "an oversized profile";
-  memcpy(buf, text, length);
-  for (uint32_t at = 0; at < length;) {
-    uint32_t end = at;
-    while (end < length && buf[end] != '\n') end++;
-    uint32_t n = end - at;
-    if (n && buf[at + n - 1] == '\r') n--;
-    if (n == 17 && buf[at] != '#' && memcmp(buf + at, "security=", 9) == 0 &&
-        memcmp(buf + at + 9, "wpa3-sae", 8) == 0) {
-      memcpy(buf + at + 9, "wpa2-psk", 8);
-      sae = true;
-    }
-    at = end + 1;
-  }
   struct piano_wifi_profile parsed;
-  const char *problem = piano_wifi_profile_parse(buf, length, &parsed);
-  if (!problem && parsed.security != PianoWifiSecWpa2Psk) problem = "not a PSK profile";
+  const char *problem = piano_wifi_profile_parse(text, length, &parsed);
+  if (!problem && parsed.security == PianoWifiSecOpen) problem = "not a personal security profile";
   if (!problem) {
-    *p = (struct profile){.ssid_len = parsed.ssid_len, .wpa2 = true, .sae = sae};
+    *p = (struct profile){.ssid_len = parsed.ssid_len, .wpa2 = parsed.security == PianoWifiSecWpa2Psk, .sae = parsed.security == PianoWifiSecSae};
     memcpy(p->ssid, parsed.ssid, parsed.ssid_len);
     memcpy(p->psk, parsed.psk, parsed.psk_len);
   }
   piano_wifi_profile_wipe(&parsed);
-  wipe(buf, sizeof buf);
   return problem;
 }
 
@@ -570,7 +548,7 @@ static int pmk_of_profile(const struct profile *p, uint8_t pmk[32])
 // or replaced while the daemon runs is taken at the next association, and the daemon never has to exit for want of one (an exit
 // left launchd's 10 s respawn throttle between the daemon and the port: the access point's message 1 came and went unanswered).
 // A wpa3-sae profile keeps its passphrase here instead: its PMK comes out of the SAE exchange at the association, not from
-// the passphrase alone. A 64-hex psk on an SAE profile is a raw PMK and runs the four-way directly (the self-test's lane).
+// the passphrase alone. A stored 64-hex raw PMK is a WPA2 credential.
 struct pmk_state {
   bool have;
   uint8_t pmk[32];
@@ -618,12 +596,13 @@ static bool profile_from_wire(const struct piano_wifi_8021x_profile *wire, struc
     return false;
   if (wire->security >= 1 && wire->psk_len != 64 && (wire->psk_len < 8 || wire->psk_len > 63)) return false;
   if (wire->security == 0 && wire->psk_len != 0) return false;
+  if (wire->security == PianoWifiSecSae && piano_wifi_sae_password_problem(wire->psk, wire->psk_len)) return false;
   if (memchr(wire->psk, 0, wire->psk_len)) return false;
   memset(out, 0, sizeof *out);
   out->ssid_len = wire->ssid_len;
   memcpy(out->ssid, wire->ssid, out->ssid_len);
-  out->wpa2 = wire->security >= 1;
-  out->sae = wire->security == 2;
+  out->wpa2 = wire->security == PianoWifiSecWpa2Psk;
+  out->sae = wire->security == PianoWifiSecSae;
   if (wire->psk_len) memcpy(out->psk, wire->psk, wire->psk_len);
   out->psk[wire->psk_len] = 0;
   return true;
@@ -637,15 +616,10 @@ static bool set_pmk_profile(const struct profile *prof, struct pmk_state *ps)
   ps->sae = false;
   if (!prof) return false;
   if (prof->sae) {
-    size_t pl = strnlen(prof->psk, sizeof prof->psk);
+    size_t length = strnlen(prof->psk, sizeof prof->psk);
+    if (piano_wifi_sae_password_problem((const uint8_t *)prof->psk, (uint32_t)length)) return false;
+    memcpy(ps->sae_psk, prof->psk, length + 1);
     ps->sae = true;
-    if (pl == 64) {                                   // a raw PMK: the four-way can run on it directly
-      if (pmk_of_profile(prof, ps->pmk) != 0) { ps->sae = false; return false; }
-      ps->have = true;
-    } else {
-      if (pl < 8) return false;
-      memcpy(ps->sae_psk, prof->psk, pl + 1);         // its PMK comes from the SAE exchange at the association
-    }
     ps->ino = 0;
     ps->size = 0;
     memset(&ps->mtime, 0, sizeof ps->mtime);
@@ -1040,8 +1014,20 @@ static int self_test(void)
         "an SAE passphrase keeps itself for the exchange (no PBKDF2 PMK)");
   wipe(&sps, sizeof sps);
   memcpy(sae_prof.psk, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 65);
+  check(!set_pmk_profile(&sae_prof, &sps) && !sps.have, "a raw PMK cannot enter SAE");
+  sae_prof.sae = false;
+  sae_prof.wpa2 = true;
   check(set_pmk_profile(&sae_prof, &sps) && sps.have && sps.pmk[0] == 0x00 && sps.pmk[31] == 0xff,
-        "a raw 64-hex psk on an SAE profile is the PMK itself");
+        "the same raw PMK remains usable with WPA2-PSK");
+  sae_prof.sae = true;
+  sae_prof.wpa2 = false;
+  sae_prof.psk[0] = 'z';
+  check(set_pmk_profile(&sae_prof, &sps) && !sps.have && !memcmp(sps.sae_psk, sae_prof.psk, 65),
+        "a non-hex 64-byte SAE password stays byte-for-byte intact");
+  static const uint8_t sae_literal[] = "ssid=fixture\nsecurity=wpa3-sae\npsk=fixture\"\\\xc3\xa9\n";
+  check(!parse_profile(sae_literal, sizeof sae_literal - 1, &sae_prof) &&
+        set_pmk_profile(&sae_prof, &sps) && !strcmp(sps.sae_psk, "fixture\"\\\xc3\xa9"),
+        "SAE uses the original quote, backslash and UTF-8 password bytes");
   wipe(&sps, sizeof sps);
   wipe(&sae_prof, sizeof sae_prof);
 
