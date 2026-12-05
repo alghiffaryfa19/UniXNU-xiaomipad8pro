@@ -18,16 +18,18 @@ template <class Ops> struct UfsWindowGuard {
 };
 // `chunkBytes` is the bounce buffer's size: each ops.read covers at most that much (default the slot data area, kDataMax; UniXNU-piano
 // native-ufs-bounce=KiB gives the windows bigger bounces, up to one command's kXferMax). A multiple of 4096.
+// `done` is the prefix already delivered by direct DMA. Copy offsets are measured from the original request.
 template <class Ops>
 static UfsWindowResult ufsReadWindow (Ops &ops, uint64_t absolute, uint64_t bytes,
-                                     uint64_t block, uint64_t count, uint8_t *bounce, uint32_t chunkBytes = kDataMax)
+                                     uint64_t block, uint64_t count, uint8_t *bounce, uint32_t chunkBytes = kDataMax,
+                                     uint64_t done = 0)
 {
   if (!bounce || !ufsWindowGeometry (absolute, bytes) || !count || block >= bytes / 512 || count > bytes / 512 - block ||
-      chunkBytes < 4096 || (chunkBytes & 4095))
+      chunkBytes < 4096 || (chunkBytes & 4095) || (done & 4095) || done >= count * 512)
     return { kIOReturnBadArgument, 0 };
   UfsWindowGuard<Ops> guard (ops);
-  uint64_t start = absolute + block * 512, remaining = count * 512;
-  UfsWindowResult result = { kIOReturnSuccess, 0 };
+  uint64_t start = absolute + block * 512, remaining = count * 512 - done;
+  UfsWindowResult result = { kIOReturnSuccess, done };
   while (remaining) {
     uint64_t lba = (start + result.done) / 4096, skip = (start + result.done) % 4096;
     uint64_t blocks = (skip + remaining + 4095) / 4096;

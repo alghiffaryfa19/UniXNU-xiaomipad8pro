@@ -481,11 +481,14 @@ readable from the code: `native-ufs-perf=1` measures it.
 | `native-ufs-maxio=KiB` | 64-16384: `IOMaximumByteCountRead` and `IOMaximumBlockCountRead` on each window (what IOBlockStorageDriver and the BSD client's `DKIOCGETMAXBYTECOUNTREAD` give the file systems). The write keys stay absent. |
 | `native-ufs-nap=US` | 1-1000, with async: a read worker whose command has run longer than `native-ufs-nap-spin=US` (default 30) sleeps US microseconds between doorbell polls (a timed wait without leeway) instead of spinning. Every other caller spins as before. |
 | `native-ufs-direct=1` | Reads of whole device blocks into whole, page-aligned, reachable pages are DMA'd straight into the client's pages (`hostPrdsFromSegments`, `hostReadPrd`; one command per MiB, at most 64 entries), the pages cleaned and invalidated by physical address before and after (`dcache_incoherent_io_flush64`, `remaining` 0: never a set/way flush). No bounce, no copy. The whole request is checked before the first command; anything else goes through a bounce. Development (unverified) builds only. |
+| `native-ufs-direct-read=1` | Development (unverified) builds only, default 0. Uses the same DMA and cache synchronization as `native-ufs-direct`. Walks the prepared descriptor once per command and takes precedence over the older switch. Mapping or pre-doorbell refusals send the unread suffix through the bounce. A failed issued command reports the completed prefix and its error. If DMA may still be live, the request stays held and its pages stay wired. |
 | `native-ufs-fast=1` | async 8, bounce 1024, maxio 1024, nap 25 (explicit arguments win; not direct). |
 
 Host tests: `tests/RootWindowRead.cpp` (bounces of 4 KiB to 1 MiB hand up the same bytes and verified blocks as 128 KiB, one device
 read per bounce, partial progress on a failed read), `tests/RootDirect.cpp` (the direct PRDT's rules; the command's descriptor, no
-data maintenance in the command path, refusals before the controller, busy retries, quarantine).
+data maintenance in the command path, refusals before the controller, busy retries, quarantine), and `tests/RootDirectRead.cpp`
+(one-pass mapping, suffix fallback and DMA ownership). Run `UFS_READ_COPY_BENCH=1 package/NativeUfs/tests/run-tests.sh` for the
+modeled 1 GiB client-copy cost. The benchmark times the extra host memcpy and excludes device time and cache maintenance.
 
 **Tablet, 2026-11-14 (RAM boots of the installed line, the private evidence notes).** ufs1 (perf, async 8, bounce 1024,
 maxio 1024, nap 25) and ufs2 (the same plus direct) reached SecurityAgent with no NativeUfs error. `perf link: tx gear 5 lanes 2 of
