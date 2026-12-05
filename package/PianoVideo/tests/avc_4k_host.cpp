@@ -101,10 +101,11 @@ void admission() {
   struct Case { Stream s; bool narrow, wide; const char *wideDecision; };
   const Case cases[] = {
     // 4K at the levels that hold it: MaxFS 36864, MaxDpbFrames 5 (5 + 2 <= 10).
+    {Stream(3840, 2160, 51, 4, 4, 100, 0, 120, 1), false, true, "accept"}, // 60 fps, 1,944,000 MB/s
     {Stream(3840, 2160, 51, 4, 4), false, true, "accept"},
     {Stream(3840, 2160, 52, 3), false, true, "accept"},
     {Stream(4096, 2160, 52, 5, 5), false, true, "accept"},
-    {Stream(4096, 2160, 52, 4, -1, 100, 2176), false, true, "accept"},   // coded 2176, bottom crop 16
+    {Stream(4096, 2160, 52, 4, -1, 100, 2176, 120, 1), false, true, "accept"}, // 60 fps, bottom crop 16
     {Stream(3840, 2160, 51, 2, 2, 77), false, true, "accept"},           // Main
     {Stream(3840, 2160, 51, 1, 1, 66), false, true, "accept"},           // Baseline
     // Level 5.0's MaxFS (22080) is below a 4K frame (32400): not a conforming stream.
@@ -113,7 +114,10 @@ void admission() {
     {Stream(2560, 1440, 51, 4, 4), false, false, "avc-native-envelope"},
     {Stream(2560, 1440, 50, 4, 4), false, true, "accept"},
     // The stream's own DPB above the level's.
-    {Stream(3840, 2160, 51, 4, 6), false, false, "avc-native-envelope"},
+    {Stream(3840, 2160, 51, 4, 6, 100, 0, 120, 1), false, false, "avc-native-envelope"},
+    // The rate ceiling still refuses both 61 fps and a workload above twice 4K60.
+    {Stream(3840, 2160, 51, 4, 4, 100, 0, 122, 1), false, false, "coded-rate-high"},
+    {Stream(3840, 2160, 51, 4, 4, 100, 0, 242, 1), false, false, "coded-rate-high"},
     // 1080p keeps V8's envelope exactly: 4.2 accepted in both, 5.x declined in both (a DPB of 16 at 1080p).
     {Stream(1920, 1080, 41, 4, 4), true, true, "accept"},
     {Stream(1920, 1080, 42, 4), true, true, "accept"},
@@ -121,8 +125,9 @@ void admission() {
     {Stream(1920, 1080, 41, 5, 5), false, false, "avc-native-envelope"},
     // 4K labelled with a 1080p level.
     {Stream(3840, 2160, 42, 4, 4), false, false, "avc-native-envelope"},
-    // Beyond the syntax: six references, 4112 wide, 2192 high.
+    // Beyond the syntax: six references, 8K, 4112 wide, 2192 high.
     {Stream(3840, 2160, 51, 6, 6), false, false, "avcC-configuration"},
+    {Stream(7680, 4320, 52, 4, 4, 100, 0, 120, 1), false, false, "dimensions"},
     {Stream(4112, 2160, 52, 4, 4), false, false, "dimensions"},
     {Stream(4096, 2176, 52, 4, 4, 100, 2192), false, false, "dimensions"},
   };
