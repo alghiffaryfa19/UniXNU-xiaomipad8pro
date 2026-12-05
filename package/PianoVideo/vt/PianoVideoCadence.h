@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "../VideoHw.h"
 
 namespace pianovideo {
 struct FrameClock {
@@ -29,21 +30,27 @@ struct FrameClock {
   }
 };
 
-// Meter offered AUs against a 4K60 budget. Keep a bounded allowance for
-// preroll and refill bursts, including offers in the same microsecond.
-struct ArrivalBudget {
-  static constexpr uint64_t rate = 60, burstFrames = 64, frameCost = 1000000;
-  uint64_t lastUs = 0, debt = 0;
+struct HevcPacer {
+  uint64_t readyUs = 0;
 
-  bool overBudget(uint64_t nowUs) {
-    if (nowUs > lastUs) {
-      const uint64_t elapsed = nowUs - lastUs;
-      debt = elapsed > debt / rate ? 0 : debt - elapsed * rate;
-      lastUs = nowUs;
-    }
-    debt += frameCost;
-    // One microsecond of rounding must not exhaust the allowance at 60/s.
-    return debt > burstFrames * frameCost + rate;
+  // SM8750's four-pipe Stage 2 decoder vote (iris_platform_vpu3x.c,
+  // iris_platform_sm8550.h, iris_vpu3x_vpu4x_calculate_frequency).
+  static constexpr uint64_t intervalUs(uint32_t width, uint32_t height, uint32_t bytes) {
+    const uint64_t macroblocks = ((width + 15) / 16) * ((height + 15) / 16);
+    constexpr uint64_t fwVppCycles = 66234, fwCycles = 489583;
+    uint64_t vppCycles = macroblocks * 200 / kVppPipes;
+    const uint64_t overhead = vppCycles / 20;
+    vppCycles += overhead > fwVppCycles ? overhead : fwVppCycles;
+    vppCycles += vppCycles * 59 / 1000; // Multi-pipe overhead.
+    vppCycles += vppCycles / 20;        // Stage 2 overhead.
+    const uint64_t vspCycles = uint64_t(bytes) * 21 / 5;
+    const uint64_t pixelCycles = vppCycles > fwCycles ? vppCycles : fwCycles;
+    const uint64_t cycles = pixelCycles > vspCycles ? pixelCycles : vspCycles;
+    return (cycles + kOppMHz[0] - 1) / kOppMHz[0];
+  }
+
+  void admitted(uint64_t nowUs, uint32_t width, uint32_t height, uint32_t bytes) {
+    readyUs = nowUs + intervalUs(width,height,bytes);
   }
 };
 
