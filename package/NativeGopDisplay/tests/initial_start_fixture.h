@@ -36,7 +36,15 @@ void IOSleep(unsigned ms)
   slept += ms;
   ++delayCalls;
 }
-void PE_parse_boot_argn(const char *, void *, size_t) {}
+unsigned frameInfoArg;
+void PE_parse_boot_argn(const char *key, void *result, size_t size)
+{
+  if (!strcmp(key, "native-gop-display-frame-info")) {
+    assert(size == sizeof(frameInfoArg));
+    std::memcpy(result, &frameInfoArg, size);
+  }
+}
+constexpr unsigned NATIVE_GOP_IOMFB_ABI = 2;
 struct {
   unsigned verified, fallback, firmware, retries, failed;
 } gInitialMode;
@@ -127,8 +135,9 @@ struct NativeGopDisplay {
        fHardwareAttached = false;
   bool fRefreshContract = true, fFlipMode = true, fDirectEnabled = false, fScalerEnabled = true, fFirmwareMode = false;
   bool fModeGateAttached = false, fDpuPanel = false, fPlugged = false, fDpuNightShift = false;
-  unsigned fWidthMM = 239, fHeightMM = 163, fRefreshHz = 120, fDpuModeHz = 120, fFrameInfoMode = 1, fVblankArg = 1,
-           fDefer = 0;
+  unsigned fWidthMM = 239, fHeightMM = 163, fRefreshHz = 120, fDpuModeHz = 120, fFrameInfoMode = 0, fVblankArg = 1,
+           fDefer = gopcompose::kDeferAlways, fFrameInfoSend = 1;
+  int fFrameInfoPhaseUs = gopframeinfo::kPhaseDefaultUs;
   struct {
     unsigned long v_width = 3200, v_height = 2136;
   } fVideo;
@@ -177,13 +186,19 @@ struct NativeGopDisplay {
     verified = reportedHz;
     return status;
   }
-  bool startOnce(IOService *) { return registered = start_hardware(); } // simulated family registration
+  bool startOnce(IOService *)
+  {
+    if (!start_hardware()) return false;
+    registeredFrameInfoMode = fFrameInfoMode;
+    return registered = true;
+  }
   bool start(IOService *);
   bool start_hardware();
   bool createDisplayAttributes();
   IOReturn publishInitialMode();
   int status = kIOReturnUnsupported;
   unsigned reportedHz = 0, notReady = 0, calls = 0, cleanups = 0, width = 0, height = 0, timing = 0, timingCount = 0;
+  unsigned registeredFrameInfoMode = 0;
   bool registered = false, connected = false;
 };
 
@@ -235,5 +250,18 @@ int main()
   }
   assert(gInitialMode.firmware == 4 && gInitialMode.fallback == 2 && gInitialMode.verified == 1);
   assert(gInitialMode.retries == 2 && gInitialMode.failed == 1);
-  std::puts("NativeGopDisplay: 6 actual startup/publication paths and 2 fresh-instance retry paths passed");
+  for (bool earlyContract : {false, true}) {
+    for (unsigned verifiedHz : {60u, 120u}) {
+      IOService nub;
+      NativeGopDisplay d;
+      d.fRefreshContract = earlyContract;
+      d.fRefreshHz = earlyContract ? 120 : 60;
+      d.status = kIOReturnSuccess;
+      d.reportedHz = verifiedHz;
+      frameInfoArg = gopframeinfo::kContinuous;
+      assert(d.start(&nub) && d.registered);
+      assert(d.registeredFrameInfoMode == (verifiedHz == 120 ? frameInfoArg : gopframeinfo::kOff));
+    }
+  }
+  std::puts("NativeGopDisplay: 6 startup, 2 retry, and 4 frame-info mode ordering paths passed");
 }
