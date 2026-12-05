@@ -25,6 +25,34 @@
 #include "WifiHw.h"
 
 namespace pianowifi {
+
+struct DmaPhysicalRun {
+  uint64_t base = 0;
+  uint64_t bytes = 0;
+
+  bool covers(uint64_t length, uint64_t limit) const
+  {
+    return length && base && bytes == length && base < limit && length <= limit - base;
+  }
+};
+
+// XNU can divide a single contiguous allocation into multiple UPLs. Check
+// physical adjacency across each boundary, stopping at the requested length.
+template <class Segment>
+inline DmaPhysicalRun dmaPhysicalRun(uint64_t length, Segment segment)
+{
+  DmaPhysicalRun run;
+  while (run.bytes < length) {
+    uint64_t available = 0;
+    const uint64_t pa = segment(run.bytes, available);
+    if (!pa || !available || (run.bytes && (run.bytes > UINT64_MAX - run.base || pa != run.base + run.bytes))) break;
+    if (!run.bytes) run.base = pa;
+    const uint64_t remaining = length - run.bytes;
+    run.bytes += available < remaining ? available : remaining;
+  }
+  return run;
+}
+
 namespace iova {
 
 // ---- the apps SMMU's registers (ARM IHI 0062: global space, then a page per context bank) ----

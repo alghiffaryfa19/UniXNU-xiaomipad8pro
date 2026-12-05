@@ -1724,6 +1724,31 @@ struct SmmuModel {
   }
 };
 
+static void testDmaPhysicalRun()
+{
+  constexpr uint64_t mib = 1ull << 20, limit = 1ull << 36, length = 96 * mib;
+  constexpr uint64_t base = limit - length;
+  auto readRun = [&](uint64_t second, uint64_t secondLength) {
+    return dmaPhysicalRun(length, [&](uint64_t offset, uint64_t &available) {
+      CHECK(offset == 0 || offset == 64 * mib);
+      available = offset ? secondLength : 64 * mib;
+      return offset ? second : base;
+    });
+  };
+  const auto contiguous = readRun(base + 64 * mib, 64 * mib);
+  CHECK(contiguous.base == base);
+  CHECK(contiguous.covers(length, limit));
+  CHECK(!contiguous.covers(length, limit - 1));
+  CHECK(!readRun(base + 64 * mib + 4096, 32 * mib).covers(length, limit));
+  CHECK(!readRun(0, 32 * mib).covers(length, limit));
+  CHECK(!readRun(base + 64 * mib, 0).covers(length, limit));
+  CHECK(dmaPhysicalRun(24 * mib, [&](uint64_t offset, uint64_t &available) {
+    CHECK(offset == 0);
+    available = 64 * mib;
+    return base;
+  }).covers(24 * mib, limit));
+}
+
 static void testWindow()
 {
   // The table and its translations.
@@ -2106,6 +2131,7 @@ int main()
   testFlowControl();
   testShadowList();
   testWindow();
+  testDmaPhysicalRun();
   std::printf(failures ? "qmi_host: %d check(s) failed\n" : "qmi_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

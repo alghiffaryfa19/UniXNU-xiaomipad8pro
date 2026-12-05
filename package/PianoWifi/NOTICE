@@ -1,0 +1,5 @@
+The multi-UPL Wi-Fi DMA window verification in WifiSmmuWindow.h and
+PianoWifi.cpp adapts the mechanism in ShengUfs commit
+78082a611c87c771e7324c1ab845ad6bf28e2a47, pinned by UniXNU-sheng commit
+80a3bec21d03f40dde59d8d04003ce1347444b8e. The original is in
+ShengUfs/NativeUfs.cpp. The PianoWifi file license headers are retained.
