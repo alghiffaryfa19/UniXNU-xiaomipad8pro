@@ -43,3 +43,11 @@ repeat.
 compares them with the pins and prints one line per component: pin, upstream head, commits and days
 behind, and the upstream commits since the pin that touch paths in our patch list. Exit status 1 means
 a rule-3 threshold is exceeded.
+
+## The whole organisation is upstream (2026-12-05)
+
+The sibling device port for the Xiaomi Pad 6S Pro (`UniXNU-sheng`), the core repository (`UniXNU`), the per-driver
+repositories and the standalone native Metal driver (`NativeMetal`) move quickly and are reference for every lane, not only
+for the Metal translator. `upstream-check.sh` therefore lists every repository of the organisation by last push and marks
+repositories that moved in the last week or are not in the pins file. A new repository is a direction signal: read its
+README before any design or performance work in that area.

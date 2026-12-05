@@ -33,4 +33,20 @@ check translator https://github.com/steelbrain/metal2vulkan master 14 3000
 check translator-fork https://github.com/UniXNU/metal2vulkan development 14 3000
 check adapter https://github.com/UniXNU/AdrenoMetal main 14 300
 check mesa https://gitlab.freedesktop.org/mesa/mesa.git main 31 100000
+# The whole upstream organisation is upstream (2026-12-05): a repository we do not pin yet, or one that
+# moved since the last check, is a direction signal. List every repository by last push; mark the ones
+# newer than UPSTREAM_ORG_DAYS (default 7) and the ones absent from the pins file.
+if command -v gh >/dev/null 2>&1; then
+  echo "== organisation UniXNU: repositories by last push"
+  gh api orgs/UniXNU/repos --paginate -q '.[] | "\(.pushed_at) \(.name) \(.created_at)"' 2>/dev/null | sort -r |
+  while read -r pushed name created; do
+    flag=""
+    [ -n "${UPSTREAM_PINS:-}" ] && ! grep -q "UniXNU/$name" "$UPSTREAM_PINS" 2>/dev/null && flag="$flag NOT-PINNED"
+    age=$(( ( $(date -u +%s) - $(date -u -j -f %Y-%m-%dT%H:%M:%SZ "$pushed" +%s 2>/dev/null || echo 0) ) / 86400 ))
+    [ "$age" -le "${UPSTREAM_ORG_DAYS:-7}" ] && flag="$flag MOVED-${age}d"
+    echo "  $pushed $name (created ${created%%T*})$flag"
+  done
+else
+  echo "== organisation UniXNU: gh not available, listing skipped"; rc=1
+fi
 exit $rc
