@@ -7,15 +7,15 @@
 #include <utility>
 
 inline bool SurfaceResidencyEnabled(const char *args) {
-    constexpr char enabled[] = "piano-surface-residency=1";
+    constexpr char disabled[] = "piano-surface-residency=0";
     for (const char *at = args; *at;) {
         at += std::strspn(at, " \t");
         const size_t length = std::strcspn(at, " \t");
-        if (length == sizeof enabled - 1 && !std::strncmp(at, enabled, length))
-            return true;
+        if (length == sizeof disabled - 1 && !std::strncmp(at, disabled, length))
+            return false;
         at += length;
     }
-    return false;
+    return true;
 }
 
 template<class Generation> class SurfaceResidency {
