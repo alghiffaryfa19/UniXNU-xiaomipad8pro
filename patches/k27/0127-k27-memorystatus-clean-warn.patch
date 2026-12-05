@@ -1,0 +1,139 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 6f8a417..ce3f3da 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -29,6 +29,7 @@
+ 
+ #include <kern/sched_prim.h>
+ #include <kern/kalloc.h>
++#include "kern_memstat_warn.h"
+ #include <kern/assert.h>
+ #include <kern/debug.h>
+ #include <kern/locks.h>
+@@ -184,6 +185,13 @@ static bool memstat_proc_is_active_locked(proc_t);
+ 
+ static int memorystatus_highwater_enabled = 1;  /* Update the cached memlimit data. */
+ 
++#if VM_PRESSURE_EVENTS
++TUNABLE(bool, piano_vm_clean_warn, "piano-vm-clean-warn", false);
++static uint64_t piano_vm_clean_warn_attempts;
++SYSCTL_QUAD(_vm, OID_AUTO, piano_vm_clean_warn_attempts, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_clean_warn_attempts, "Inactive-limit warning attempts at dirty-to-clean transitions");
++#endif
++
+ /*
+  * Cache this proc's active limit as its current limit before writing it to
+  * the ledger. Returns whether the new limit should be written to the ledger.
+@@ -193,6 +201,12 @@ memstat_update_memlimit_locked(proc_t p, bool use_active)
+ {
+ 	bool ledger_needed = false;
+ 	LCK_MTX_ASSERT(&proc_list_mlock, LCK_MTX_ASSERT_OWNED);
++#if VM_PRESSURE_EVENTS
++	/* The ledger owns warnings after the inactive limit is installed. */
++	if (piano_vm_clean_warn && !use_active) {
++		p->p_memstat_inactive_warned = 0;
++	}
++#endif
+ 
+ 	/* Cache limit value */
+ 	if (use_active && p->p_memstat_memlimit != p->p_memstat_memlimit_active) {
+@@ -3631,6 +3645,10 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
+ 	bool now_dirty = false;
+ 	int priority;
+ 	task_t t = proc_task(p);
++#if VM_PRESSURE_EVENTS
++	bool warn_inactive = false;
++	boolean_t warn_fatal = FALSE;
++#endif
+ 
+ 	memorystatus_log_debug("memorystatus_dirty_set(): %d %d 0x%x 0x%x\n", self, proc_getpid(p), pcontrol, p->p_memstat_dirty);
+ 	KDBG(MEMSTAT_CODE(BSD_MEMSTAT_DIRTY_SET), proc_getpid(p), self, pcontrol);
+@@ -3720,6 +3738,26 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
+ 
+ 	memstat_update_priority_locked(p, priority, MEMSTAT_PRIORITY_OPTIONS_NONE);
+ 
++#if VM_PRESSURE_EVENTS
++	/*
++	 * A clean process that ages before its idle exit keeps its active limit until its demotion, on another
++	 * thread, applies the inactive one, and its footprint meets that limit only at its next allocation, which a fatal
++	 * limit answers with a kill. Warn it now (PROC_LIMIT_WARN, as the ledger does at 80% of the limit it runs on), while
++	 * it can still give back what it holds: the GPU's driver releases its idle memory on this warning. Once per growth,
++	 * not per transaction (switch/memstat_warn.h).
++	 */
++	if (piano_vm_clean_warn && was_dirty && !now_dirty &&
++	    p == current_proc() && p->p_memstat_memlimit_inactive > 0 &&
++	    memstat_proc_is_active_locked(p)) {
++		const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
++		const uint64_t footprint = get_task_phys_footprint(t);
++		if (switch_memstat_inactive_warn(footprint, limit, &p->p_memstat_inactive_warned)) {
++			warn_inactive = true;
++			warn_fatal = _memstat_proc_inactive_memlimit_is_fatal(p);
++		}
++	}
++#endif
++
+ exit:
+ 	if (kill && proc_ref(p, true) == p) {
+ 		proc_list_unlock();
+@@ -3727,6 +3765,12 @@ exit:
+ 		proc_rele(p);
+ 	} else {
+ 		proc_list_unlock();
++#if VM_PRESSURE_EVENTS
++		if (warn_inactive) {
++			os_atomic_inc(&piano_vm_clean_warn_attempts, relaxed);
++			(void)memorystatus_warn_process(p, FALSE, warn_fatal, FALSE);
++		}
++#endif
+ 	}
+ 
+ 	return ret;
+diff --git a/bsd/kern/kern_memstat_warn.h b/bsd/kern/kern_memstat_warn.h
+new file mode 100644
+index 0000000..90daf2c
+--- /dev/null
++++ b/bsd/kern/kern_memstat_warn.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * When a daemon that goes clean before its idle exit is warned (bsd/kern/kern_memorystatus.c memorystatus_dirty_set, both
++ * trees): its footprint against the inactive limit its demotion is about to apply. Free of kernel types so kernel/tests
++ * can drive it.
++ *
++ * memorystatus_warn_process keeps no one-shot state, and posts to every pressure knote of the process, Apple's too, so a
++ * warning at every clean transition runs every release a daemon has once per transaction. As the ledger warns once per
++ * crossing of its running limit, a process is warned again only once its footprint has grown a step past the footprint it
++ * was last warned at: one that gave back and grew again within one deferral window is warned before the demotion, one
++ * that stays high is warned once. Applying the inactive limit clears the mark (the ledger warns from then on).
++ */
++#ifndef SWITCH_MEMSTAT_WARN_H
++#define SWITCH_MEMSTAT_WARN_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++static inline bool switch_memstat_inactive_warn(uint64_t footprint, uint64_t limit_bytes, uint64_t *warned)
++{
++    if (limit_bytes == 0 || footprint < limit_bytes - limit_bytes / 5) {
++        return false;
++    }
++    if (*warned != 0 && (footprint <= *warned || footprint - *warned < limit_bytes / 20)) {
++        return false;
++    }
++    *warned = footprint;
++    return true;
++}
++
++#endif /* SWITCH_MEMSTAT_WARN_H */
+diff --git a/bsd/sys/proc_internal.h b/bsd/sys/proc_internal.h
+index 22a54a7..6ae914f 100644
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -484,6 +484,7 @@ struct proc {
+ 	int32_t           p_memstat_memlimit_active;    /* memory limit enforced when process is in active jetsam state */
+ 	int32_t           p_memstat_memlimit_inactive;  /* memory limit enforced when process is in inactive jetsam state */
+ 	int32_t           p_memstat_relaunch_flags;     /* flags indicating relaunch behavior for the process */
++	uint64_t          p_memstat_inactive_warned;    /* Switch: footprint at its last going-clean warning (switch/memstat_warn.h) */
+ #if CONFIG_FREEZE
+ 	uint32_t          p_memstat_freeze_sharedanon_pages; /* shared pages left behind after freeze */
+ 	uint32_t          p_memstat_frozen_count;

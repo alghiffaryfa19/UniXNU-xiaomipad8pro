@@ -303,6 +303,29 @@ int main(void) {
 ''')
 
 
+class CleanWarningTests(KernelSourceTest):
+    def test_inactive_limit_and_growth_watermark(self):
+        src = self.source('bsd/kern/kern_memorystatus.c')
+        self.tunable(src, 'piano_vm_clean_warn', 'piano-vm-clean-warn')
+        self.assertRegex(src, r'piano_vm_clean_warn && was_dirty && !now_dirty &&\s*p == current_proc\(\)')
+        self.assertIn('memorystatus_warn_process(p, FALSE, warn_fatal, FALSE)', src)
+        self.compile_and_run(r'''
+#include <assert.h>
+''' + self.source('bsd/kern/kern_memstat_warn.h') + r'''
+int main(void) {
+    uint64_t last = 0;
+    const uint64_t limit = 100ULL << 20;
+    assert(!switch_memstat_inactive_warn((80ULL << 20) - 1, limit, &last) && last == 0);
+    assert(switch_memstat_inactive_warn(80ULL << 20, limit, &last));
+    assert(!switch_memstat_inactive_warn(80ULL << 20, limit, &last));
+    assert(!switch_memstat_inactive_warn((85ULL << 20) - 1, limit, &last));
+    assert(switch_memstat_inactive_warn(85ULL << 20, limit, &last));
+    assert(!switch_memstat_inactive_warn(20ULL << 20, limit, &last));
+    assert(!switch_memstat_inactive_warn(0, 0, &last));
+}
+''')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)
