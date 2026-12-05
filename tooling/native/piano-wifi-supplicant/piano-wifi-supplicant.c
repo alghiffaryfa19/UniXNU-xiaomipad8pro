@@ -322,6 +322,17 @@ static int send_request(send_fn send, void *ctx, uint16_t type, uint32_t generat
   return send(ctx, type, &r, sizeof r, NULL, 0);
 }
 
+static bool uses_pmf_akm(uint8_t akm)
+{
+  return akm == 6 || akm == 8;
+}
+
+static uint8_t descriptor_version(uint8_t akm)
+{
+  if (akm == 8) return 0;   // AKM-defined AES-CMAC
+  return akm == 6 ? 3 : 2;
+}
+
 static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
 {
   uint8_t data[76];
@@ -331,7 +342,7 @@ static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
   bool an_first = memcmp(h->anonce, h->snonce, 32) < 0;
   memcpy(data + 12, an_first ? h->anonce : h->snonce, 32);
   memcpy(data + 44, an_first ? h->snonce : h->anonce, 32);
-  if (h->akm == 8) sae_kdf256(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);   // KDF-384 (SHA-256)
+  if (uses_pmf_akm(h->akm)) sae_kdf256(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);   // KDF-384 (SHA-256)
   else prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
   wipe(data, sizeof data);
 }
@@ -447,8 +458,8 @@ static int on_auth_rx(struct handshake *h, const struct piano_wifi_8021x_auth *a
 // One received EAPOL frame; returns 1 when the keys went to the kext (the caller then authorizes), 0 otherwise, <0 to leave.
 static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f, size_t len, send_fn send, void *ctx)
 {
-  const bool cmac = h->akm == 8;
-  if (cmac) {
+  const bool cmac = uses_pmf_akm(h->akm);
+  if (h->akm == 8) {
     if (!h->sae_verified) return 0;
     pmk = h->sae.pmk;
   }
@@ -493,7 +504,7 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     wipe(plain, sizeof plain);
     if (pr == -2) { say("four-way message 3: its RSN elements differ from the beacon: leaving"); return -1; }
     if (pr != 0) { say("four-way message 3: no usable group key in its key data (%d)", pr); return -1; }
-    if (h->akm == 8 && !igtk_len) {          // PMF fail closed: an SAE association's message 3 carries the IGTK
+    if (uses_pmf_akm(h->akm) && !igtk_len) {          // PMF fail closed: an SAE association's message 3 carries the IGTK
       say("four-way message 3: no integrity group key for the PMF association: leaving");
       return -1;
     }
@@ -528,7 +539,7 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
       return 0;
     }
     wipe(plain, sizeof plain);
-    if (h->akm == 8 && !igtk_len) {          // PMF fail closed: a PMF association's rekey carries the IGTK too
+    if (uses_pmf_akm(h->akm) && !igtk_len) {          // PMF fail closed: a PMF association's rekey carries the IGTK too
       say("group message 1: no integrity group key for the PMF association: leaving");
       return -1;
     }
@@ -812,7 +823,7 @@ static int run(const char *profile_path, bool once)
         memcpy(h.aa, l.bssid, 6);
         memcpy(h.spa, l.own, 6);
         h.akm = l.akm;
-        h.key_ver = l.akm == 8 ? 0 : 2;   // AKM 8 (SAE) uses the AKM-defined MIC: AES-CMAC, descriptor version 0
+        h.key_ver = descriptor_version(l.akm);
         h.ap_rsn_len = l.ap_rsn_len <= 64 ? l.ap_rsn_len : 0;
         h.own_rsn_len = l.own_rsn_len <= 64 ? l.own_rsn_len : 0;
         memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
@@ -1458,6 +1469,23 @@ static int self_test(void)
   derive_ptk(pmk8, &p8);
   check(hexeq(p8.ptk, "18f6c5ea5a5c33aff49cc492625709b0a1f238e4985c1f905b928d9ae80d2413"
                       "ad3b7f7df0685aa83885ccf3806d5521"), "the AKM 8 PTK (KDF-384, 802.11-2020 framing): the golden vector");
+  {
+    struct handshake psk = p8;
+    psk.akm = 6;
+    psk.key_ver = descriptor_version(psk.akm);
+    derive_ptk(pmk8, &psk);
+    check(!memcmp(psk.ptk, p8.ptk, sizeof p8.ptk), "PSK-SHA256 and SAE use the same PTK KDF");
+    uint8_t first[K_DATA];
+    const uint8_t counter[8] = {0, 0, 0, 0, 0, 0, 0, 1};
+    struct model psk_model = {0};
+    size_t bytes = build_key(first, 3, KI_PAIRWISE | KI_ACK, counter, psk.anonce, NULL, 0, pmk8, true);
+    check(on_eapol(pmk8, &psk, first, bytes, model_send, &psk_model) == 0 && psk_model.eapol_tx == 1 &&
+          (be16(psk_model.last + K_INFO) & KI_VERSION) == 3,
+          "PSK-SHA256 answers descriptor 3 using the configured PMK");
+    derive_ptk(pmk8, &psk);
+    check(mic_of(psk.ptk, psk_model.last, psk_model.last_len, mic, true) &&
+          !memcmp(mic, psk_model.last + K_MIC, 16), "PSK-SHA256 message 2 uses AES-CMAC");
+  }
   struct model m8 = {0};
   memcpy(m8.pmk, pmk8, 32);
   memcpy(m8.aa, ap_mac, 6);

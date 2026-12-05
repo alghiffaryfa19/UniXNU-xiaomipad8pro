@@ -355,6 +355,24 @@ static void testDefaultOffIdentity()
 }
 
 // ======================================================================================================== the RSN element
+static void testPskSha256()
+{
+  Sta s;
+  s.security = PianoWifiSecWpa2Psk;
+  auto &sec = s.choice.net.security;
+  sec.rsn = true;
+  sec.groupCipher = kRsnCipherCcmp;
+  sec.pairwise = 1u << kRsnCipherCcmp;
+  sec.akm = 1u << kRsnAkmPskSha256;
+  sec.rsnCaps = kRsnCapMfpRequired | kRsnCapMfpCapable;
+  CHECK(!stadetail::securityFits(s));
+  s.options.flags = kStaFlagSae;
+  CHECK(stadetail::securityFits(s) && s.akm == kRsnAkmPskSha256 && !s.saeActive);
+  sec.akm |= 1u << kRsnAkmPsk;
+  sec.rsnCaps = kRsnCapMfpCapable;
+  CHECK(stadetail::securityFits(s) && s.akm == kRsnAkmPsk);
+}
+
 static void testRsnElements()
 {
   uint8_t out[64];
@@ -1808,6 +1826,7 @@ int main()
   testProfileGrammar();
   testAuthFraming();
   testDefaultOffIdentity();
+  testPskSha256();
   testRsnElements();
   testPortAuthMessages();
   testKeys();
