@@ -91,6 +91,7 @@ enum SaeRelayState : uint32_t {
 struct SaeRelay {
   uint32_t state = kSaeOff;
   bool sentCommit = false, seenCommit = false, sentConfirm = false, seenConfirm = false;
+  uint16_t commitStatus = 0;   // H&P uses success; H2E uses the SAE Hash-to-Element status.
   bool frameOut = false;   // a frame of ours is in the air, its answer or retransmit awaited
   uint32_t tries = 0;
   uint64_t deadline = 0;
@@ -159,11 +160,17 @@ inline void countSeen(SaeRelay &r, uint32_t transaction)
 }  // namespace saedetail
 
 // The exchange begins: the client's commit is waited for. `waitMs` bounds the wait (the machine fails it when it passes).
-inline void saeRelayBegin(SaeRelay &r, uint64_t nowMs, uint32_t waitMs)
+inline void saeRelayBegin(SaeRelay &r, uint64_t nowMs, uint32_t waitMs, bool h2e = false)
 {
   saeRelayReset(r);
   r.state = kSaeWaitCommit;
+  r.commitStatus = h2e ? PIANO_WIFI_SAE_H2E_STATUS : 0;
   r.deadline = nowMs + waitMs;
+}
+
+inline bool saeRelayStatusMatches(const SaeRelay &r, uint32_t transaction, uint16_t status)
+{
+  return status == (transaction == kDot11AuthTransactionCommit ? r.commitStatus : 0);
 }
 
 // What the owner does with a frame of the client's (an AUTH_TX accepted): nothing, or send it.
@@ -193,7 +200,7 @@ inline SaePortDecision saeRelayPortAuth(SaeRelay &r, uint32_t transaction, uint1
     }
     return kSaePortVerdict;
   }
-  if (status != 0) {   // the station's own frames carry status 0; anything else is not one of this exchange's
+  if (!saeRelayStatusMatches(r, transaction, status)) {
     ++r.dropped;
     return kSaePortRefused;
   }
@@ -261,7 +268,7 @@ inline bool saeRelayAirAuth(SaeRelay &r, uint32_t transaction, uint16_t status, 
     r.seenConfirm = true;
     r.frameOut = false;
   }
-  if (status != 0) ++r.refused;
+  if (!saeRelayStatusMatches(r, transaction, status)) ++r.refused;
   if (commit) r.state = kSaeOpen;
   r.deadline = nowMs + waitMs;
   return true;

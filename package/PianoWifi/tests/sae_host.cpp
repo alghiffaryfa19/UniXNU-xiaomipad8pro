@@ -897,10 +897,12 @@ struct Model {
     CHECK(staSetProfile(sta, kName, sizeof kName, security, nullptr));
   }
   // A WPA3-only access point on channel 36, the regulatory facts around it.
-  void saeNetworks()
+  void saeNetworks(bool h2e = false)
   {
     static const uint8_t saeBody[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 8, 0xc0, 0x00};
-    addToList(list, beacon(kAp5, sizeof kName, true, kDot11CapEss | kDot11CapPrivacy, saeBody), 5180, -50);
+    auto frame = beacon(kAp5, sizeof kName, true, kDot11CapEss | kDot11CapPrivacy, saeBody);
+    if (h2e) frame.insert(frame.end(), {244, 1, 0x20});
+    addToList(list, frame, 5180, -50);
     reg.seen = true;
     reg.ruleCount = 2;
     reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
@@ -1148,16 +1150,16 @@ struct Model {
     return false;
   }
   // The client's side of the port: one AUTH_TX (a commit or a confirm), the ladder thread's handoff.
-  uint32_t portAuth(uint32_t transaction, const std::vector<uint8_t> &payload, const uint8_t *pmkid)
+  uint32_t portAuth(uint32_t transaction, const std::vector<uint8_t> &payload, const uint8_t *pmkid, uint16_t status = 0)
   {
-    return stadetail::staSaePortAuth(sta, transaction, 0, payload.data(), uint32_t(payload.size()), pmkid, now);
+    return stadetail::staSaePortAuth(sta, transaction, status, payload.data(), uint32_t(payload.size()), pmkid, now);
   }
 };
 
 // The SAE join, end to end: the client's commit and confirm go out as the access point's frames, the access point's commit
 // and confirm come up to the client byte for byte, the exchange done the association request carries the element with the
 // PMKID, the peer carries the PMF flag, and the join lands associated.
-static void testSaeJoin()
+static void testSaeJoin(bool h2e)
 {
   Model m;
   StaOptions o;
@@ -1165,21 +1167,24 @@ static void testSaeJoin()
   o.holdMs = 5000;
   o.stepMs = 500;
   o.scanWaitMs = 1000;
-  m.saeNetworks();
+  m.saeNetworks(h2e);
   m.begin(o, PianoWifiSecSae, kStaFlagSae);
   const std::vector<uint8_t> commit = commitPayload();
   const std::vector<uint8_t> confirm = confirmPayload(1);
   for (unsigned t = 0; t < 800 && m.sta.step != kStaAuth; ++t) m.turn();
   CHECK(m.sta.step == kStaAuth);
-  CHECK(m.sta.saeActive && m.sta.sae.state == kSaeWaitCommit);
+  CHECK(m.sta.saeActive && m.sta.sae.state == kSaeWaitCommit && m.sta.saeH2e == h2e);
+  const uint16_t commitStatus = h2e ? 126 : 0;
+  if (h2e) CHECK(m.portAuth(kDot11AuthTransactionCommit, commit, nullptr) == kSaePortRefused);
   CHECK(m.startFreq == 5180 && !(m.startInfo & kWmiChanInfoAllowHe));   // an ordinary start (the HE lane is not this one)
   CHECK(m.sta.sae.commitsTx == 0);
   // the client's commit (the port's AUTH_TX 1) goes out as the access point's authentication frame
-  CHECK(m.portAuth(kDot11AuthTransactionCommit, commit, nullptr) == uint32_t(kSaePortSend));
+  CHECK(m.portAuth(kDot11AuthTransactionCommit, commit, nullptr, commitStatus) == uint32_t(kSaePortSend));
   m.turn();
   CHECK(m.authFrame.size() == kDot11HeaderBytes + kDot11AuthBodyBytes + kSaeCommitBytes);
   CHECK(get16(m.authFrame.data() + kDot11HeaderBytes) == kDot11AuthSae);
   CHECK(get16(m.authFrame.data() + kDot11HeaderBytes + 2) == kDot11AuthTransactionCommit);
+  CHECK(get16(m.authFrame.data() + kDot11HeaderBytes + 4) == commitStatus);
   CHECK(std::memcmp(m.authFrame.data() + kDot11HeaderBytes + kDot11AuthBodyBytes, commit.data(), commit.size()) == 0);
   // the commit names its finite cyclic group first (the review's third P1: the 2-byte little-endian group id, then the
   // 96 bytes of scalar and element — 98 whole, as the standard's peers read a commit)
@@ -1188,7 +1193,7 @@ static void testSaeJoin()
   CHECK(m.sta.sae.state == kSaeWaitApCommit);
   CHECK(m.sta.sae.commitsTx == 1);
   // the access point's commit comes up to the client byte for byte
-  m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionCommit, 0, commit)), m.startFreq);
+  m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionCommit, commitStatus, commit)), m.startFreq);
   CHECK(m.sta.sae.seenCommit && m.sta.sae.state == kSaeOpen);
   CHECK(m.relayMatches(kDot11AuthTransactionCommit, commit));
   CHECK(m.relayedUp.size() == 1 && std::get<1>(m.relayedUp[0])[0] == 19 && std::get<1>(m.relayedUp[0])[1] == 0);
@@ -1207,15 +1212,17 @@ static void testSaeJoin()
   CHECK(m.assocFrame.size() > kDot11HeaderBytes);
   {
     const std::vector<uint8_t> &f = m.assocFrame;
-    uint32_t at = kDot11HeaderBytes + 4, rsnAt = 0, rsnLen = 0;
+    uint32_t at = kDot11HeaderBytes + 4, rsnAt = 0, rsnLen = 0, rsnxeAt = 0;
     while (at + 2 <= f.size()) {
       if (f[at] == kDot11ElementRsn) {
         rsnAt = at;
         rsnLen = f[at + 1];
       }
+      if (f[at] == 244) rsnxeAt = at;
       at += 2u + f[at + 1];
     }
     CHECK(rsnAt && rsnLen == 38);
+    CHECK(h2e ? rsnxeAt && rsnxeAt + 3 <= f.size() && f[rsnxeAt + 1] == 1 && f[rsnxeAt + 2] == 0x20 : !rsnxeAt);
     if (rsnAt && rsnLen == 38) {
       CHECK(f[rsnAt + 19] == kRsnAkmSae && f[rsnAt + 20] == 0xc0 && f[rsnAt + 21] == 0x00 && f[rsnAt + 22] == 1);
       CHECK(std::memcmp(f.data() + rsnAt + 24, kPmkid, kSaePmkidBytes) == 0);
@@ -1809,7 +1816,8 @@ int main()
   testRelayMachine();
   testAssociationGeneration();
   testBipReceiveRule();
-  testSaeJoin();
+  testSaeJoin(false);
+  testSaeJoin(true);
   testSaeRefusals();
   testPmfJoinReceive();
   testSaeExchangeRestartDrain();

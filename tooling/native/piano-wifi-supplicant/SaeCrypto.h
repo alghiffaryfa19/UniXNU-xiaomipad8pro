@@ -136,6 +136,121 @@ static uint32_t sae_is_qr(const fe ysqr)
   return res;
 }
 
+// SAE group 19 uses HKDF-SHA256 with two independent labels and 48 bytes of output per field element.
+static void sae_h2e_field(fe value, const uint8_t seed[32], const char *label)
+{
+  enum { LABEL_BYTES = sizeof "SAE Hash to Element u1 P1" - 1 };
+  uint8_t message[32 + LABEL_BYTES + 1], first[32], second[32], upper[32] = {0}, lower[32];
+  memcpy(message + 32, label, LABEL_BYTES);
+  message[sizeof message - 1] = 1;
+  sae_hmac256(seed, 32, message + 32, LABEL_BYTES + 1, first);
+  memcpy(message, first, 32);
+  message[sizeof message - 1] = 2;
+  sae_hmac256(seed, 32, message, sizeof message, second);
+
+  // Reduce the 384-bit big-endian value in two pieces. sae_r2 represents 2^256 in Montgomery form.
+  memcpy(upper + 16, first, 16);
+  memcpy(lower, first + 16, 16);
+  memcpy(lower + 16, second, 16);
+  fe high, low;
+  fe_from_bytes(high, upper);
+  fe_from_bytes(low, lower);
+  fe_mul(high, high, sae_r2);
+  fe_add(value, high, low);
+  sae_wipe(message, sizeof message);
+  sae_wipe(first, sizeof first);
+  sae_wipe(second, sizeof second);
+  sae_wipe(upper, sizeof upper);
+  sae_wipe(lower, sizeof lower);
+  sae_wipe(high, sizeof high);
+  sae_wipe(low, sizeof low);
+}
+
+// Simplified SWU on P-256 (A = -3, Z = -10). All secret-dependent selections use field masks.
+static void sae_h2e_map(sae_pt *point, const fe u)
+{
+  // Montgomery representations of Z, B/(Z*A), and -B/A, calculated modulo the P-256 prime.
+  static const fe z = {0xfffffff5u,0xffffffffu,0xffffffffu,0x0000000au,0x00000000u,0x00000000u,0x0000000bu,0xfffffff5u};
+  static const fe fallback = {0xf0535ba9u,0x5c8dc32du,0x8c8cf08du,0xc17f77a9u,0x43f892a0u,0x7696788eu,0x99c03e24u,0x98680033u};
+  static const fe minus_b_over_a = {0x6341949fu,0x9d899fcbu,0x7d816585u,0x8efaac9au,0xa7b5ba47u,0xa1e0b58eu,0x01826d67u,0xf4100209u};
+  fe zu2, denominator, x1, x2, gx1, gx2, y1, y2, squared, neg_y;
+  fe_sqr(zu2, u);
+  fe_mul(zu2, zu2, z);
+  fe_sqr(denominator, zu2);
+  fe_add(denominator, denominator, zu2);
+  fe_inv(x1, denominator);   // inv0 by exponentiation also maps zero to zero.
+  fe_add(x1, x1, sae_one);
+  fe_mul(x1, x1, minus_b_over_a);
+  fe_cmov(x1, fallback, fe_is_zero(denominator));
+  fe_mul(x2, zu2, x1);
+  sae_y_sqr(gx1, x1);
+  sae_y_sqr(gx2, x2);
+  fe_pow(y1, gx1, sae_exp_sqrt);
+  fe_pow(y2, gx2, sae_exp_sqrt);
+  fe_sqr(squared, y1);
+
+  const uint32_t first = fe_eq(squared, gx1);
+  sae_sel_fe(point->x, first, x1, x2);
+  sae_sel_fe(point->y, first, y1, y2);
+  uint8_t u_bytes[32], y_bytes[32];
+  fe_to_bytes(u_bytes, u);
+  fe_to_bytes(y_bytes, point->y);
+  fe_neg(neg_y, point->y);
+  fe_cmov(point->y, neg_y, (u_bytes[31] ^ y_bytes[31]) & 1u);
+  memcpy(point->z, sae_one, sizeof point->z);
+
+  sae_wipe(zu2, sizeof zu2);
+  sae_wipe(denominator, sizeof denominator);
+  sae_wipe(x1, sizeof x1);
+  sae_wipe(x2, sizeof x2);
+  sae_wipe(gx1, sizeof gx1);
+  sae_wipe(gx2, sizeof gx2);
+  sae_wipe(y1, sizeof y1);
+  sae_wipe(y2, sizeof y2);
+  sae_wipe(squared, sizeof squared);
+  sae_wipe(neg_y, sizeof neg_y);
+  sae_wipe(u_bytes, sizeof u_bytes);
+  sae_wipe(y_bytes, sizeof y_bytes);
+}
+
+static int sae_derive_pwe_h2e(struct sae *s, const uint8_t *ssid, size_t ssid_len,
+                              const uint8_t *password, size_t password_len)
+{
+  uint8_t seed[32], addresses[12];
+  const uint8_t zero[32] = {0};
+  sae_pt first, second, pt;
+  fe u;
+  sae_hmac256(ssid, ssid_len, password, password_len, seed);
+  sae_h2e_field(u, seed, "SAE Hash to Element u1 P1");
+  sae_h2e_map(&first, u);
+  sae_h2e_field(u, seed, "SAE Hash to Element u2 P2");
+  sae_h2e_map(&second, u);
+  pt_add(&pt, &first, &second);
+
+  // Bind PT to the station pair by multiplying by 1 + HMAC(0, max MAC || min MAC) mod (q - 1).
+  const bool own_first = memcmp(s->own, s->peer, 6) > 0;
+  memcpy(addresses, own_first ? s->own : s->peer, 6);
+  memcpy(addresses + 6, own_first ? s->peer : s->own, 6);
+  sae_hmac256(zero, sizeof zero, addresses, sizeof addresses, seed);
+  const uint32_t one[8] = {1};
+  uint32_t scalar[8], limit[8], reduced[8];
+  fe_raw_from_bytes(scalar, seed);
+  sae_sub8(limit, sae_r, one);
+  const uint32_t borrow = sae_sub8(reduced, scalar, limit);
+  sae_sel_fe(scalar, borrow, scalar, reduced);
+  sae_add8(scalar, scalar, one);
+  pt_scalar_mult(&s->pwe, scalar, &pt);
+
+  sae_wipe(seed, sizeof seed);
+  sae_wipe(&first, sizeof first);
+  sae_wipe(&second, sizeof second);
+  sae_wipe(&pt, sizeof pt);
+  sae_wipe(u, sizeof u);
+  sae_wipe(scalar, sizeof scalar);
+  sae_wipe(reduced, sizeof reduced);
+  return pt_is_inf(&s->pwe) ? -1 : 0;
+}
+
 // The password element by hunting and pecking (the loop runs a fixed minimum count; a random stub password fills the
 // iterations after the element is found so their count is independent of the password). 0 on success.
 static int sae_derive_pwe(struct sae *s, const uint8_t password[], size_t password_len)
@@ -206,17 +321,19 @@ static void sae_clear(struct sae *s)
   sae_wipe(s, sizeof *s);
 }
 
-// Derives the password element and builds the commit (scalar and element): the caller sends status 0, the 32-byte
+// Derives the password element and builds the commit (scalar and element): the caller sends the commit status, the 32-byte
 // scalar and the 64-byte element (x||y) over the auth frame. `rand32` and `mask32` may be NULL (random values are
 // drawn); the seeded form exists for the self-test's golden vectors.
-static int sae_prepare_commit_seeded(struct sae *s, const uint8_t own[6], const uint8_t peer[6],
-                                     const uint8_t password[], size_t password_len, const uint8_t rand32[32],
-                                     const uint8_t mask32[32])
+static int sae_prepare_commit_for_network(struct sae *s, const uint8_t own[6], const uint8_t peer[6],
+                                          const uint8_t *password, size_t password_len, const uint8_t *h2e_ssid,
+                                          size_t ssid_len, const uint8_t rand32[32], const uint8_t mask32[32])
 {
   memset(s, 0, sizeof *s);
   memcpy(s->own, own, 6);
   memcpy(s->peer, peer, 6);
-  if (sae_derive_pwe(s, password, password_len) != 0) return -1;
+  const int pwe = h2e_ssid ? sae_derive_pwe_h2e(s, h2e_ssid, ssid_len, password, password_len) :
+                            sae_derive_pwe(s, password, password_len);
+  if (pwe != 0) return -1;
   if (rand32) {
     fe_raw_from_bytes(s->own_rand, rand32);
     if (!sae_lt8(s->own_rand, sae_r)) return -1;    // the seeded form (self-test) needs 0 < rand < r
@@ -243,10 +360,11 @@ static int sae_prepare_commit_seeded(struct sae *s, const uint8_t own[6], const 
   s->state = 1;
   return 0;
 }
-static int sae_prepare_commit(struct sae *s, const uint8_t own[6], const uint8_t peer[6],
-                              const uint8_t password[], size_t password_len)
+static int sae_prepare_commit_seeded(struct sae *s, const uint8_t own[6], const uint8_t peer[6],
+                                     const uint8_t *password, size_t password_len, const uint8_t rand32[32],
+                                     const uint8_t mask32[32])
 {
-  return sae_prepare_commit_seeded(s, own, peer, password, password_len, NULL, NULL);
+  return sae_prepare_commit_for_network(s, own, peer, password, password_len, NULL, 0, rand32, mask32);
 }
 
 // A peer commit's scalar must satisfy 1 < s < r; its element's coordinates must be below p and on the curve. 0 ok,

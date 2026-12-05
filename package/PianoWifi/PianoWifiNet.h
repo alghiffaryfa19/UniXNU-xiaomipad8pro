@@ -142,6 +142,9 @@ enum {
 #define PIANO_WIFI_8021X_AUTH_PMKID_BYTES 16u
 #define PIANO_WIFI_8021X_AUTH_TX_COMMIT 1u
 #define PIANO_WIFI_8021X_AUTH_TX_CONFIRM 2u
+#define PIANO_WIFI_SAE_H2E_STATUS 126u  /* commit only */
+#define PIANO_WIFI_RSNXE_ID 244u
+#define PIANO_WIFI_RSNXE_H2E 0x20u
 #define PIANO_WIFI_8021X_AUTH_TX_VERIFIED 3u  /* local verdict, no frame, status or payload */
 #define PIANO_WIFI_8021X_AUTH_TX_MISMATCH 4u  /* local confirm MIC mismatch, no frame, status or payload */
 
@@ -191,8 +194,9 @@ static inline int piano_wifi_post_join_disconnect_grace(uint64_t now_ms, uint64_
 }
 
 /* What the client needs of the association. ap_rsn / own_rsn are whole elements (identifier 48, length, body) as the access
- * point's beacon or probe response carried its own and as the association request carried ours; 0 bytes for an open network.
- * ciphers and AKM are the 00-0F-AC suite types (4 CCMP-128, 2 TKIP; AKM 2 PSK, AKM 8 SAE). */
+ * point's beacon or probe response carried its own and as the association request carried ours. For SAE H2E the
+ * RSNE is followed by the complete RSNXE within each array. Open networks use zero bytes.
+ * Ciphers and AKM are the 00-0F-AC suite types (4 CCMP-128, 2 TKIP; AKM 2 PSK, AKM 8 SAE). */
 struct piano_wifi_8021x_link {
   uint32_t version;        /* PIANO_WIFI_8021X_VERSION */
   uint32_t state;          /* PIANO_WIFI_8021X_STATE_* */

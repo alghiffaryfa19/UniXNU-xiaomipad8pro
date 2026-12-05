@@ -114,6 +114,7 @@ struct AssocRequest {
   // PMKID (16 bytes, its count 1). Both default to today's bytes: capabilities 0, no PMKID (the element's 22 bytes whole).
   uint16_t rsnCaps = 0;
   const uint8_t *pmkid = nullptr;
+  bool saeH2e = false;
   // the spectrum-management pair (5 GHz, when the network sets capability bit 8): our power range and the channels we have
   int8_t minPowerDbm = 0, maxPowerDbm = 20;
   uint8_t firstChannel = 36, channelCount = 0;
@@ -142,6 +143,9 @@ inline uint16_t dot11AssocCapability(const AssocRequest &r)
 }
 
 // Returns the frame's length, 0 when it does not fit or a field is missing.
+// The station advertises one capability octet, with the SAE Hash-to-Element bit set.
+constexpr uint8_t kOwnSaeRsnxe[] = {PIANO_WIFI_RSNXE_ID, 1, PIANO_WIFI_RSNXE_H2E};
+
 inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const AssocRequest &r)
 {
   using namespace dot11detail;
@@ -158,7 +162,8 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
   const uint32_t rsnBodyBytes = r.rsn ? (r.pmkid ? 38u : 20u) : 0u;
   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
                    (r.rsn ? 2 + rsnBodyBytes : 0) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
-                   (r.vht ? 2 + kDot11VhtCapBytes : 0) + (he ? 2 + heBytes : 0) + (r.wmm ? 2 + 7 : 0);
+                   (r.vht ? 2 + kDot11VhtCapBytes : 0) + (he ? 2 + heBytes : 0) + (r.wmm ? 2 + 7 : 0) +
+                   (r.saeH2e ? sizeof kOwnSaeRsnxe : 0);
   if (capacity < bytes) return 0;
   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
   uint32_t at = kDot11HeaderBytes;
@@ -254,6 +259,8 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     for (uint32_t i = 0; i < r.heAdvMcsBytes; ++i) f[at++] = r.heAdvMcs[i];
     for (uint32_t i = 0; i < r.heAdvPpeBytes; ++i) f[at++] = r.heAdvPpe[i];
   }
+  if (r.saeH2e)
+    for (const uint8_t octet : kOwnSaeRsnxe) f[at++] = octet;
   if (r.wmm) {
     const uint8_t wmm[9] = {uint8_t(kDot11ElementVendor), 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00};   // version 1, no U-APSD
     for (uint8_t b : wmm) f[at++] = b;

@@ -215,6 +215,22 @@ static size_t build_key(uint8_t *f, uint8_t ver, uint16_t info, const uint8_t re
   return len;
 }
 
+// LINK carries an RSNE followed by an RSNXE on H2E associations.
+static size_t rsne_length(const uint8_t *elements, size_t length)
+{
+  if (length < 2 || elements[0] != 48) return 0;
+  const size_t rsne = 2u + elements[1];
+  return rsne <= length ? rsne : 0;
+}
+
+static bool rsnxe_h2e(const uint8_t *elements, size_t length)
+{
+  const size_t at = rsne_length(elements, length);
+  return at && length - at >= 3 && elements[at] == PIANO_WIFI_RSNXE_ID &&
+         2u + elements[at + 1] == length - at && (elements[at + 2] & 15u) + 1 == elements[at + 1] &&
+         (elements[at + 2] & PIANO_WIFI_RSNXE_H2E);
+}
+
 // The KDEs of decrypted key data: the GTK (dd 00-0F-AC type 1, then key id/tx, reserved, the key) and, on a WPA3 access
 // point, the IGTK (type 9: key id (2), IPN (6), the 16-byte BIP-CMAC-128 key); also checks that the RSN element in the key
 // data matches the one the kext saw in the beacon. The IGTK outputs may be NULL (a WPA2 access point sends none).
@@ -222,12 +238,19 @@ static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, siz
                           size_t *gtk_len, uint8_t *gtk_index, uint8_t igtk[16], uint8_t *igtk_len, uint8_t *igtk_id,
                           uint8_t *ipn)
 {
-  bool rsn_ok = !want_rsn, have_gtk = false;
+  const bool h2e = rsnxe_h2e(ap_rsn, ap_rsn_len);
+  const size_t rsne_len = h2e ? rsne_length(ap_rsn, ap_rsn_len) : ap_rsn_len;
+  const size_t rsnxe_len = ap_rsn_len - rsne_len;
+  bool rsn_ok = !want_rsn, rsnxe_ok = !rsnxe_len, have_gtk = false;
   for (size_t i = 0; i + 2 <= n;) {
     uint8_t id = d[i], len = d[i + 1];
     if (id == 0xdd && len == 0) break;                    // padding
     if (i + 2 + len > n) return -1;
-    if (id == 48 && want_rsn) rsn_ok = (size_t)len + 2 == ap_rsn_len && memcmp(d + i, ap_rsn, ap_rsn_len) == 0;
+    if (id == 48 && want_rsn) rsn_ok = (size_t)len + 2 == rsne_len && memcmp(d + i, ap_rsn, rsne_len) == 0;
+    if (id == PIANO_WIFI_RSNXE_ID && rsnxe_len) {
+      if (rsnxe_ok || (size_t)len + 2 != rsnxe_len || memcmp(d + i, ap_rsn + rsne_len, rsnxe_len) != 0) return -2;
+      rsnxe_ok = true;
+    }
     if (id == 0xdd && len >= 6 && d[i + 2] == 0x00 && d[i + 3] == 0x0f && d[i + 4] == 0xac) {
       if (d[i + 5] == 1) {
         size_t gl = (size_t)len - 6;
@@ -248,7 +271,7 @@ static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, siz
     }
     i += 2 + (size_t)len;
   }
-  if (!rsn_ok) return -2;
+  if (!rsn_ok || !rsnxe_ok) return -2;
   return have_gtk ? 0 : -3;
 }
 
@@ -263,7 +286,7 @@ struct handshake {
                                     // = AES-CMAC for AKM 8)
   uint8_t ptk[48];                  // KCK 16, KEK 16, TK 16 (CCMP-128)
   struct sae sae;                   // the SAE exchange of a WPA3 association (commit ready, then KCK/PMK)
-  bool sae_commit, sae_verified;
+  bool sae_commit, sae_verified, sae_h2e;
   uint8_t ap_rsn[64], own_rsn[64];
   size_t ap_rsn_len, own_rsn_len;
   uint8_t pairwise, group;
@@ -363,7 +386,8 @@ static int send_auth(send_fn send, void *ctx, const struct handshake *h, uint16_
                      const uint8_t *payload, uint16_t payload_len, const uint8_t pmkid[16])
 {
   struct piano_wifi_8021x_auth a = { .generation = h->generation, .transaction = transaction, .payload_len = payload_len,
-                                     .status = 0, .pmkid_len = (uint8_t)(pmkid ? PIANO_WIFI_8021X_AUTH_PMKID_BYTES : 0) };
+                                     .pmkid_len = (uint8_t)(pmkid ? PIANO_WIFI_8021X_AUTH_PMKID_BYTES : 0) };
+  if (transaction == PIANO_WIFI_8021X_AUTH_TX_COMMIT && h->sae_h2e) a.status = PIANO_WIFI_SAE_H2E_STATUS;
   if (payload_len) memcpy(a.payload, payload, payload_len);
   if (pmkid) memcpy(a.pmkid, pmkid, PIANO_WIFI_8021X_AUTH_PMKID_BYTES);
   int rc = send(ctx, PIANO_WIFI_8021X_AUTH_TX, &a, sizeof a, NULL, 0);
@@ -390,7 +414,8 @@ static int sae_send_commit(send_fn send, void *ctx, struct handshake *h)
 static int on_auth_rx(struct handshake *h, const struct piano_wifi_8021x_auth *a, send_fn send, void *ctx)
 {
   if (!h->sae_commit || a->generation != h->generation) return 0;   // only frames from this association's SAE exchange
-  if (a->status != 0) return -1;                                    // the access point refused the exchange
+  const uint16_t expected = h->sae_h2e && a->transaction == PIANO_WIFI_8021X_AUTH_TX_COMMIT ? PIANO_WIFI_SAE_H2E_STATUS : 0;
+  if (a->status != expected) return -1;
   if (a->transaction == PIANO_WIFI_8021X_AUTH_TX_COMMIT) {
     if (a->payload_len != PIANO_WIFI_8021X_AUTH_COMMIT_BYTES) return -1;
     const uint16_t group = (uint16_t)(a->payload[0] | a->payload[1] << 8);
@@ -466,7 +491,7 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     int pr = parse_key_data(plain, plain_len, h->ap_rsn, h->ap_rsn_len, true, gtk, &gtk_len, &gtk_index,
                             igtk, &igtk_len, &igtk_id, ipn);
     wipe(plain, sizeof plain);
-    if (pr == -2) { say("four-way message 3: its RSN element differs from the beacon's (a downgrade?): leaving"); return -1; }
+    if (pr == -2) { say("four-way message 3: its RSN elements differ from the beacon: leaving"); return -1; }
     if (pr != 0) { say("four-way message 3: no usable group key in its key data (%d)", pr); return -1; }
     if (h->akm == 8 && !igtk_len) {          // PMF fail closed: an SAE association's message 3 carries the IGTK
       say("four-way message 3: no integrity group key for the PMF association: leaving");
@@ -609,6 +634,8 @@ struct pmk_state {
   uint8_t pmk[32];
   bool sae;
   char sae_psk[65];
+  uint8_t sae_ssid[32];
+  size_t sae_ssid_len;
   bool got;                                   // the current file version was processed (a PMK, or an SAE passphrase)
   ino_t ino;
   off_t size;
@@ -626,6 +653,8 @@ static bool load_pmk(const char *path, struct pmk_state *ps)
     return true;
   wipe(ps->pmk, sizeof ps->pmk);
   wipe(ps->sae_psk, sizeof ps->sae_psk);
+  wipe(ps->sae_ssid, sizeof ps->sae_ssid);
+  ps->sae_ssid_len = 0;
   ps->have = false;
   ps->sae = false;
   ps->got = false;
@@ -667,6 +696,8 @@ static bool set_pmk_profile(const struct profile *prof, struct pmk_state *ps)
 {
   wipe(ps->pmk, sizeof ps->pmk);
   wipe(ps->sae_psk, sizeof ps->sae_psk);
+  wipe(ps->sae_ssid, sizeof ps->sae_ssid);
+  ps->sae_ssid_len = 0;
   ps->have = false;
   ps->sae = false;
   if (!prof) return false;
@@ -674,6 +705,8 @@ static bool set_pmk_profile(const struct profile *prof, struct pmk_state *ps)
     size_t length = strnlen(prof->psk, sizeof prof->psk);
     if (piano_wifi_sae_password_problem((const uint8_t *)prof->psk, (uint32_t)length)) return false;
     memcpy(ps->sae_psk, prof->psk, length + 1);
+    memcpy(ps->sae_ssid, prof->ssid, prof->ssid_len);
+    ps->sae_ssid_len = prof->ssid_len;
     ps->sae = true;
     ps->ino = 0;
     ps->size = 0;
@@ -797,11 +830,15 @@ static int run(const char *profile_path, bool once)
           say("no usable join profile: the four-way handshake cannot run (generation %u)", l.generation);
         }
         if (h.akm == 8 && ps.sae && ps.sae_psk[0]) {   // the dragonfly PWE and commit, and the exchange it starts
-          if (sae_prepare_commit(&h.sae, h.aa, h.spa, (const uint8_t *)ps.sae_psk, strlen(ps.sae_psk)) == 0) {
+          h.sae_h2e = rsnxe_h2e(h.ap_rsn, h.ap_rsn_len);
+          const uint8_t *h2e_ssid = h.sae_h2e ? ps.sae_ssid : NULL;
+          if (sae_prepare_commit_for_network(&h.sae, h.aa, h.spa, (const uint8_t *)ps.sae_psk, strlen(ps.sae_psk),
+                                             h2e_ssid, ps.sae_ssid_len, NULL, NULL) == 0) {
             h.sae_commit = true;
             int rc = sae_send_commit(sock_send, NULL, &h);
-            say("SAE commit %s (group 19, %u bytes: the group id, the scalar, the element): %d",
-                rc == 0 ? "sent" : "NOT sent", PIANO_WIFI_8021X_AUTH_COMMIT_BYTES, rc);
+            say("SAE commit %s (group 19, %s, %u bytes): %d",
+                rc == 0 ? "sent" : "NOT sent", h.sae_h2e ? "H2E" : "hunting-and-pecking",
+                PIANO_WIFI_8021X_AUTH_COMMIT_BYTES, rc);
           } else {
             say("the SAE commit could not be prepared (generation %u)", l.generation);
           }
@@ -897,7 +934,7 @@ struct model {
   uint8_t igtk_got[16];
   int fail_igtk;                                // 1: refuse the IGTK install (the kext cannot take a cipher 7 key)
   int auth_tx;                                  // the SAE relay lane's AUTH_TX (the kext drives the frames)
-  uint16_t auth_tx_transaction, auth_tx_pmkid_len;
+  uint16_t auth_tx_transaction, auth_tx_pmkid_len, auth_tx_status;
   uint8_t auth_tx_payload[PIANO_WIFI_8021X_AUTH_PAYLOAD_MAX];
   size_t auth_tx_len;
   uint8_t auth_tx_pmkid[PIANO_WIFI_8021X_AUTH_PMKID_BYTES];
@@ -911,6 +948,7 @@ static int model_send(void *ctx, uint16_t type, const void *body, size_t body_le
     const struct piano_wifi_8021x_auth *a = body;
     m->auth_tx++;
     m->auth_tx_transaction = a->transaction;
+    m->auth_tx_status = a->status;
     m->auth_tx_len = a->payload_len;
     memcpy(m->auth_tx_payload, a->payload, a->payload_len);
     m->auth_tx_pmkid_len = a->pmkid_len;
@@ -1321,6 +1359,90 @@ static int self_test(void)
     sae_clear(&sp);
     wipe(&hr, sizeof hr);
     wipe(pc, sizeof pc);
+  }
+
+  // Known P-256 group-19 ECDH result, RFC 5903 section 8.1.
+  {
+    const uint32_t scalar[8] = {0x862d1433u, 0xc62a9c57u, 0xafe84049u, 0x44e9aab8u,
+                                0xa2316de5u, 0x70a292dau, 0x10d9ac3fu, 0xc88f01f5u};
+    const uint8_t peer_x[32] = {
+      0xd1,0x2d,0xfb,0x52,0x89,0xc8,0xd4,0xf8,0x12,0x08,0xb7,0x02,0x70,0x39,0x8c,0x34,
+      0x22,0x96,0x97,0x0a,0x0b,0xcc,0xb7,0x4c,0x73,0x6f,0xc7,0x55,0x44,0x94,0xbf,0x63,
+    };
+    const uint8_t peer_y[32] = {
+      0x56,0xfb,0xf3,0xca,0x36,0x6c,0xc2,0x3e,0x81,0x57,0x85,0x4c,0x13,0xc5,0x8d,0x6a,
+      0xac,0x23,0xf0,0x46,0xad,0xa3,0x0f,0x83,0x53,0xe7,0x4f,0x33,0x03,0x98,0x72,0xab,
+    };
+    sae_pt peer, shared;
+    fe_from_bytes(peer.x, peer_x);
+    fe_from_bytes(peer.y, peer_y);
+    memcpy(peer.z, sae_one, sizeof peer.z);
+    pt_scalar_mult(&shared, scalar, &peer);
+    fe x, y;
+    uint8_t wire_x[32], wire_y[32];
+    pt_affine(x, y, &shared);
+    fe_to_bytes(wire_x, x);
+    fe_to_bytes(wire_y, y);
+    check(hexeq(wire_x, "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de") &&
+          hexeq(wire_y, "522bde0af0d8585b8def9c183b5ae38f50235206a8674ecb5d98edb20eb153a2"), "P-256 RFC 5903 shared point");
+    // The upstream EC suite also checks order*P, (order-1)*P and infinity.
+    pt_scalar_mult(&shared, sae_r, &peer);
+    check(pt_is_inf(&shared), "the group order times an RFC 5903 point is infinity");
+  }
+
+  // H2E on the production relay. The PWE fixture was generated by pinned wpa_supplicant 2.12 using Ath12kWifi's EC backend.
+  {
+    const uint8_t own[] = {2, 0x11, 0x22, 0x33, 0x44, 0x55};
+    const uint8_t peer[] = {2, 0x66, 0x77, 0x88, 0x99, 0xaa};
+    const uint8_t name[] = "fixture-h2e", password[] = "fixture-password";
+    struct handshake station = {.generation = 22, .akm = 8, .sae_commit = true, .sae_h2e = true};
+    struct sae authenticator;
+    struct model h2e_model = {0};
+    check(sae_prepare_commit_for_network(&station.sae, own, peer, password, sizeof password - 1, name, sizeof name - 1,
+                                         rand_a, mask_a) == 0 &&
+          sae_prepare_commit_for_network(&authenticator, peer, own, password, sizeof password - 1, name, sizeof name - 1,
+                                         rand_b, mask_b) == 0, "both group-19 H2E peers prepare a commit");
+    fe x, y;
+    uint8_t coordinates[64];
+    pt_affine(x, y, &station.sae.pwe);
+    fe_to_bytes(coordinates, x);
+    fe_to_bytes(coordinates + 32, y);
+    check(hexeq(coordinates, "3d5ada2fcf73b6d79338c5f1fc27e79c67bc44f320e721ffec9d7dcd527c2e2d9"
+                              "f965bc6a021fb0c279874d4c42d14a648cc08293065d607712b74be1f36e1d4"), "H2E PWE matches hostap on both coordinates");
+    check(sae_send_commit(model_send, &h2e_model, &station) == 0 && h2e_model.auth_tx_status == 126,
+          "an H2E commit carries status 126");
+    check(sae_commit_check(&authenticator, h2e_model.auth_tx_payload + 2, h2e_model.auth_tx_payload + 34) == 0 &&
+          sae_process_commit(&authenticator) == 0, "the H2E peer processes the station's commit");
+    struct piano_wifi_8021x_auth commit = {.generation = 22, .transaction = PIANO_WIFI_8021X_AUTH_TX_COMMIT,
+                                           .payload_len = PIANO_WIFI_8021X_AUTH_COMMIT_BYTES, .status = 126};
+    sae_commit_payload(&authenticator, commit.payload);
+    struct piano_wifi_8021x_auth legacy = commit;
+    legacy.status = 0;
+    check(on_auth_rx(&station, &legacy, model_send, &h2e_model) < 0 && h2e_model.auth_tx == 1,
+          "H2E rejects a hunting-and-pecking downgrade");
+    check(on_auth_rx(&station, &commit, model_send, &h2e_model) == 0 && h2e_model.auth_tx_status == 0 &&
+          sae_check_confirm(&authenticator, h2e_model.auth_tx_payload) == 0, "the H2E confirm retains status zero");
+    struct piano_wifi_8021x_auth confirm_wire = {.generation = 22, .transaction = PIANO_WIFI_8021X_AUTH_TX_CONFIRM,
+                                                 .payload_len = PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES};
+    check(sae_write_confirm(&authenticator, confirm_wire.payload) == 0 &&
+          on_auth_rx(&station, &confirm_wire, model_send, &h2e_model) == 0 &&
+          !memcmp(station.sae.pmk, authenticator.pmk, sizeof authenticator.pmk), "H2E peers verify and share a PMK");
+    const uint8_t ap_elements[] = {48, 2, 1, 0, 244, 1, 0x20};
+    const uint8_t gtk_kde[] = {0xdd, 22, 0, 15, 172, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t key_data[sizeof ap_elements + sizeof gtk_kde], gtk[32], index;
+    size_t gtk_len;
+    memcpy(key_data, ap_elements, sizeof ap_elements);
+    memcpy(key_data + sizeof ap_elements, gtk_kde, sizeof gtk_kde);
+    check(rsnxe_h2e(ap_elements, sizeof ap_elements) &&
+          parse_key_data(key_data, sizeof key_data, ap_elements, sizeof ap_elements, true,
+                         gtk, &gtk_len, &index, NULL, NULL, NULL, NULL) == 0, "H2E validates the RSNE and RSNXE in message 3");
+    key_data[6] ^= 0x20;
+    check(parse_key_data(key_data, sizeof key_data, ap_elements, sizeof ap_elements, true,
+                         gtk, &gtk_len, &index, NULL, NULL, NULL, NULL) == -2, "message 3 rejects a changed RSNXE");
+    check(parse_key_data(key_data, 4, ap_elements, sizeof ap_elements, true,
+                         gtk, &gtk_len, &index, NULL, NULL, NULL, NULL) == -2, "message 3 rejects a missing RSNXE");
+    sae_clear(&station.sae);
+    sae_clear(&authenticator);
   }
 
   // The AKM 8 four-way: the golden PTK first (KDF-384 over fixed nonces), then the exchange against the model

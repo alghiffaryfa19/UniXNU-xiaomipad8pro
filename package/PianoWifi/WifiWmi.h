@@ -869,40 +869,6 @@ inline bool heCapBodyComplete(const uint8_t *cap, uint32_t bytes)
   return bytes >= need;
 }
 
-// The HE capability body's own lengths (the standard's rules, shared with the choice in WifiHtVht.h): the MCS-NSS set from
-// the width bits of PHY capability 0 (four bytes, four more when 160 is named, four more when 80+80 is); the PPE thresholds
-// from their own first byte — a header of **seven** bits (three of streams-minus-one, four of RU index bitmask), then six
-// bits per stream and set RU index, rounded up to whole bytes. Two streams and one RU: (7 + 12 + 7) / 8 = **3** bytes.
-inline uint32_t heMcsNssSetBytes(uint8_t widthBits)
-{
-  uint32_t count = kDot11HeMcsNssBytes;
-  if (widthBits & kDot11HeWidth160In5G) count += 4;
-  if (widthBits & kDot11HeWidth80p80In5G) count += 4;
-  return count;
-}
-
-inline uint32_t hePpeFieldBytes(uint8_t header)
-{
-  unsigned ru = 0;
-  for (unsigned i = 0; i < 4; ++i) ru += ((header & kDot11HePpeRuMask) >> kDot11HePpeRuShift) >> i & 1u;
-  const unsigned nss = (header & kDot11HePpeNssMask) + 1;
-  return uint32_t((7 + ru * nss * 6 + 7) >> 3);
-}
-
-// Whether a HE capability body is complete for its own content: MAC 6 + PHY 11, the MCS-NSS set its width bits ask for,
-// and the PPE thresholds of their own header when PHY capability 6 says they are there. A body cut short inside any of
-// them is a truncated element: the beacon parse does not believe it (and the lane stays off it).
-inline bool heCapBodyComplete(const uint8_t *cap, uint32_t bytes)
-{
-  if (!cap || bytes < kDot11HeCapMinBytes) return false;
-  uint32_t need = kDot11HeCapMacBytes + kDot11HeCapPhyBytes + heMcsNssSetBytes(cap[kDot11HeCapMacBytes]);
-  if (cap[kDot11HeCapMacBytes + 6] & kDot11HePhyCap6PpePresent) {
-    if (bytes < need + 1) return false;   // not even the PPE header byte is there
-    need += hePpeFieldBytes(cap[need]);
-  }
-  return bytes >= need;
-}
-
 inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe)
 {
   if (!frame || length < kDot11HeaderBytes + kDot11BeaconFixedBytes) return false;
