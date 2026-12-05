@@ -101,7 +101,7 @@ struct Peer {
   bool av1 = false, drc = false;   // drc marks Resume after a midstream SETTINGS_CHANGE
   bool deferFbd = false;   // hold the FBD replies for IrqModel's scheduled completion (K11 #32)
   uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
-  uint32_t vp9Level = 3, av1Level = 0, filmGrain = 0, superBlock = 0, drcResumes = 0;
+  uint32_t vp9Level = 3, av1Level = 0, av1CropBottom = 16, filmGrain = 0, superBlock = 0, drcResumes = 0;
   HevcGeometry hg;
   Vp9Geometry vg;
   Av1Geometry ag;
@@ -193,14 +193,19 @@ struct Peer {
       pendingReleases.clear();
       return 0;
     }
-    if (type == 0x03000193)
+    if (type == 0x03000193) {
+      if (av1)
+        CHECK(port == 1 && payload == 1 && !flags);
       comvCounts.push_back(p[8]);
+    }
     if (type == 0x01000009) {
       CHECK(payload == 5 && p[0] == 96);
       std::vector<uint32_t> b(p + 8, p + 24);
       const uint32_t bt = b[0];
       CHECK((b[10] & 0x200) != 0 && b[3] == 0 && b[4] == 0 && b[6] == 0);
       CHECK(b[2] >= kArenaBase && uint64_t(b[2]) + b[5] <= kArenaBase + (hevc || vp9 || av1 ? kArenaBytes : 64*1024*1024));
+      if (av1 && (bt == Comv || bt == Partial))
+        CHECK(port == 1);
       if (b[10] & 1) {
         CHECK(flags == 3);
         ++releaseCount;
@@ -209,8 +214,11 @@ struct Peer {
         return 0;
       }
       CHECK(flags == 1);
-      if (bt == 10)
+      if (bt == 10) {
+        if (av1)
+          CHECK(comvCounts.size() == comvSizes.size() + 1);
         comvSizes.push_back(b[5]);
+      }
       if (bt == 5) {
         if (av1)
           partialSizes.push_back(b[5]);
@@ -240,9 +248,9 @@ struct Peer {
         b[8] = b[9] = 0; // input completion metadata is not an echoed-timestamp contract; RAW is correlated strictly
         reply({packet(type, 0, 1, 5, b)});
         if (!dropPsc && av1)
-          // AV1 reports TIER and SIGNAL_COLOR_INFO with its volatile caps. The coded 736 frame crops to 720.
+          // AV1 reports TIER and SIGNAL_COLOR_INFO with its volatile caps.
           reply({packet(0x0100000c,0,1,0),packet(0x03000103,0,1,1,{(ag.width<<16)|ag.height}),
-            packet(0x03000105,0,1,13,{0,16}),packet(0x0300010f,0,1,1,{(depth<<16)|depth}),
+            packet(0x03000105,0,1,13,{0,av1CropBottom}),packet(0x0300010f,0,1,1,{(depth<<16)|depth}),
             packet(0x03000124,0,1,1,{firmwareMinimum}),packet(0x03000107,0,1,9,{0}),
             packet(0x03000108,0,1,9,{av1Level}),packet(kHevcTier,0,1,9,{0}),
             packet(0x03000155,0,1,10,{0x14000003}),packet(0x03000180,0,1,9,{filmGrain}),
