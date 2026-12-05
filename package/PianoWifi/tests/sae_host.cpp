@@ -543,8 +543,18 @@ static void testPortAuthMessages()
   };
   tx.transaction = 0;
   CHECK(refused(tx));   // no transaction
-  tx.transaction = 3;
-  CHECK(refused(tx));   // not one of the exchange's
+  tx.transaction = PIANO_WIFI_8021X_AUTH_TX_VERIFIED;
+  CHECK(refused(tx));   // a local verdict cannot carry a frame
+  for (const uint16_t transaction : {PIANO_WIFI_8021X_AUTH_TX_VERIFIED, PIANO_WIFI_8021X_AUTH_TX_MISMATCH}) {
+    piano_wifi_8021x_auth verdict = {};
+    verdict.generation = 9;
+    verdict.transaction = transaction;
+    const auto message = portMessage(PIANO_WIFI_8021X_AUTH_TX, 8, &verdict, sizeof verdict);
+    const auto parsed = netParseRequest(message.data(), uint32_t(message.size()));
+    CHECK(parsed.kind == kNetReqAuthTx && parsed.generation == 9 && parsed.auth.transaction == transaction);
+    verdict.status = 1;
+    CHECK(refused(verdict));
+  }
   tx.transaction = kDot11AuthTransactionCommit;
   tx.payload_len = kSaeCommitBytes - 1;
   CHECK(refused(tx));   // a commit cut short
@@ -745,7 +755,15 @@ static void testRelayMachine()
   CHECK(std::memcmp(r.pmkid, kPmkid, kSaePmkidBytes) == 0);
   // the access point's confirm: relayed up, the exchange done
   CHECK(saeRelayAirAuth(r, kDot11AuthTransactionConfirm, 0, confirm.data(), uint32_t(confirm.size()), 1200, 400));
-  CHECK(r.seenConfirm && r.relayId == 2 && r.confirmsRx == 1 && saeRelayDone(r) && r.state == kSaeDone);
+  CHECK(r.seenConfirm && r.relayId == 2 && r.confirmsRx == 1 && !saeRelayDone(r));
+  SaeRelay rejected = r;
+  CHECK(saeRelayPortAuth(rejected, PIANO_WIFI_8021X_AUTH_TX_MISMATCH, 0, nullptr, 0, nullptr, 1201, 200) == kSaePortVerdict);
+  CHECK(rejected.state == kSaeRejected && rejected.confirmMismatch == 1 && rejected.verified == 0 && !saeRelayDone(rejected));
+  SaeRelay expired = r;
+  CHECK(saeRelayPortAuth(expired, PIANO_WIFI_8021X_AUTH_TX_VERIFIED, 0, nullptr, 0, nullptr, 1601, 200) == kSaePortRefused);
+  CHECK(saeRelayTick(expired, 1601, 3, 200) == kSaeTickFail && expired.verified == 0);
+  CHECK(saeRelayPortAuth(r, PIANO_WIFI_8021X_AUTH_TX_VERIFIED, 0, nullptr, 0, nullptr, 1201, 200) == kSaePortVerdict);
+  CHECK(saeRelayDone(r) && r.verified == 1 && r.confirmMismatch == 0);
   // the exchange done, the relay is idle whatever comes (the malformed shape of an active exchange is the drops' block)
   CHECK(saeRelayPortAuth(r, kDot11AuthTransactionCommit, 0, commit.data(), kSaeCommitBytes - 1, nullptr, 1210, 200) ==
         kSaePortIdle);
@@ -801,8 +819,10 @@ static void testRelayMachine()
     CHECK(saeRelayAirAuth(x, kDot11AuthTransactionCommit, 0, commit.data(), kSaeCommitBytes, 2, 100));
     CHECK(saeRelayAirAuth(x, kDot11AuthTransactionConfirm, 0, confirm.data(), kSaeConfirmFrameBytes, 3, 100));
     CHECK(x.seenConfirm && !saeRelayDone(x) && x.state == kSaeOpen);
-    CHECK(saeRelayPortAuth(x, kDot11AuthTransactionConfirm, 0, confirm.data(), kSaeConfirmFrameBytes, nullptr, 4, 100) ==
+    CHECK(saeRelayPortAuth(x, PIANO_WIFI_8021X_AUTH_TX_VERIFIED, 0, nullptr, 0, nullptr, 4, 100) == kSaePortRefused);
+    CHECK(saeRelayPortAuth(x, kDot11AuthTransactionConfirm, 0, confirm.data(), kSaeConfirmFrameBytes, kPmkid, 4, 100) ==
           kSaePortSend);
+    CHECK(saeRelayPortAuth(x, PIANO_WIFI_8021X_AUTH_TX_VERIFIED, 0, nullptr, 0, nullptr, 5, 100) == kSaePortVerdict);
     CHECK(saeRelayDone(x) && x.state == kSaeDone);
   }
   // no exchange: everything idle or refused, nothing kept
@@ -1178,6 +1198,8 @@ static void testSaeJoin()
   CHECK(m.sta.sae.sentConfirm && m.sta.sae.pmkidSet);
   // the access point's confirm: the exchange done, the association request's turn
   m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionConfirm, 0, confirm)), m.startFreq);
+  CHECK(!saeRelayDone(m.sta.sae) && m.sta.step == kStaAuth && m.assocFrame.empty());
+  CHECK(m.portAuth(PIANO_WIFI_8021X_AUTH_TX_VERIFIED, {}, nullptr) == kSaePortVerdict);
   CHECK(saeRelayDone(m.sta.sae));
   for (unsigned t = 0; t < 800 && m.sta.step != kStaAssociated; ++t) m.turn();
   CHECK(m.sta.step == kStaAssociated && m.sta.aid == 5);
@@ -1301,6 +1323,7 @@ static void testSaeRefusals()
     CHECK(m.portAuth(kDot11AuthTransactionConfirm, confirm, kPmkid) == uint32_t(kSaePortSend));
     m.turn();
     m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionConfirm, 0, confirm)), m.startFreq);
+    CHECK(m.portAuth(PIANO_WIFI_8021X_AUTH_TX_VERIFIED, {}, nullptr) == kSaePortVerdict);
     m.run(4000);
     CHECK(m.sta.step == kStaAssociated);
   }
@@ -1695,6 +1718,7 @@ static void testPmfJoinReceive()
     CHECK(m.portAuth(kDot11AuthTransactionConfirm, confirm, kPmkid) == uint32_t(kSaePortSend));
     m.turn();
     m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionConfirm, 0, confirm)), m.startFreq);
+    CHECK(m.portAuth(PIANO_WIFI_8021X_AUTH_TX_VERIFIED, {}, nullptr) == kSaePortVerdict);
     for (unsigned t = 0; t < 800 && m.sta.step != kStaAssociated; ++t) m.turn();
     CHECK(m.sta.step == kStaAssociated);
     // the IGTK installs (the owner's hand at the key's completion): the receive rule is armed

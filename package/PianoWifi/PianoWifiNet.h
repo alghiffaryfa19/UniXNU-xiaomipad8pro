@@ -142,11 +142,13 @@ enum {
 #define PIANO_WIFI_8021X_AUTH_PMKID_BYTES 16u
 #define PIANO_WIFI_8021X_AUTH_TX_COMMIT 1u
 #define PIANO_WIFI_8021X_AUTH_TX_CONFIRM 2u
+#define PIANO_WIFI_8021X_AUTH_TX_VERIFIED 3u  /* local verdict, no frame, status or payload */
+#define PIANO_WIFI_8021X_AUTH_TX_MISMATCH 4u  /* local confirm MIC mismatch, no frame, status or payload */
 
 struct piano_wifi_8021x_auth {
   uint32_t generation;
-  uint16_t transaction;   /* 1 commit, 2 confirm */
-  uint16_t payload_len;   /* commit: 98 (group, scalar, element); confirm: 34 (send-confirm, confirm) */
+  uint16_t transaction;   /* 1 commit, 2 confirm, 3/4 local confirm verdicts */
+  uint16_t payload_len;   /* commit: 98, confirm: 34, local verdicts: 0 */
   uint16_t status;        /* the frame's own status field (0 in the frames a station sends) */
   uint8_t pmkid_len;      /* AUTH_TX only: 0 or 16 */
   uint8_t reserved;

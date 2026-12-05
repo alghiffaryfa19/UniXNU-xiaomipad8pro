@@ -6,16 +6,13 @@
 // piano_wifi_8021x_auth carries them). The frame formats are IEEE 802.11-2020's (the SAE authentication exchange,
 // transaction sequences 1 and 2); nothing here comes from another driver.
 //
-// The relay's four facts of a complete exchange (IEEE 802.11-2020 SAE): this station sent its commit, the access point's
-// commit was seen and relayed up, this station sent its confirm (only after the access point's commit was processed: a
-// confirm is the proof of having done exactly that), and the access point's confirm was seen and relayed up. All four true
-// is the exchange done, the association request's turn. The state machine is frame-level: retransmits repeat the last frame
-// byte for byte, an answer with a refusal status fails the join, and a deadline bounds every wait. Nothing here allocates,
-// logs or sleeps; the counters are what the log and the telemetry get, never a byte of an exchange.
+// The association waits for both peers' commit and confirm frames and the supplicant's verification of the peer confirm.
+// Retries repeat the last transmitted frame. The deadline bounds both air and supplicant waits.
 #pragma once
 #include <stdint.h>
 #include "WifiDot11.h"
 #include "WifiHw.h"
+#include "PianoWifiNet.h"
 
 namespace pianowifi {
 
@@ -83,7 +80,8 @@ enum SaeRelayState : uint32_t {
   kSaeWaitCommit,     // the client's commit is waited for (the port's AUTH_TX 1)
   kSaeWaitApCommit,   // our commit is out: the access point's commit is waited for
   kSaeOpen,           // both commits done: the confirms' turn (ours out, theirs waited for, in either order)
-  kSaeDone            // all four: the exchange is complete, the association request may go
+  kSaeDone,           // both confirms exchanged and the peer's verified by the supplicant
+  kSaeRejected        // the supplicant found a confirm MIC mismatch
 };
 
 // One exchange's pieces, all of it in place. The last frame's bytes are kept only for its retransmits; the PMKID is what the
@@ -108,12 +106,14 @@ struct SaeRelay {
   uint32_t relayId = 0;   // one more per frame relayed up (the owner's drain reads it)
   // counters (the log's and the telemetry's)
   uint32_t commitsTx = 0, confirmsTx = 0, commitsRx = 0, confirmsRx = 0, refused = 0, dropped = 0, timeouts = 0;
+  uint32_t verified = 0, confirmMismatch = 0;
 };
 
 inline void saeRelayReset(SaeRelay &r)
 {
   const uint32_t commitsTx = r.commitsTx, confirmsTx = r.confirmsTx, commitsRx = r.commitsRx, confirmsRx = r.confirmsRx;
   const uint32_t refused = r.refused, dropped = r.dropped, timeouts = r.timeouts;
+  const uint32_t verified = r.verified, confirmMismatch = r.confirmMismatch;
   renew(r);
   r.commitsTx = commitsTx;
   r.confirmsTx = confirmsTx;
@@ -122,6 +122,8 @@ inline void saeRelayReset(SaeRelay &r)
   r.refused = refused;
   r.dropped = dropped;
   r.timeouts = timeouts;
+  r.verified = verified;
+  r.confirmMismatch = confirmMismatch;
 }
 
 inline bool saeRelayDone(const SaeRelay &r)
@@ -165,7 +167,7 @@ inline void saeRelayBegin(SaeRelay &r, uint64_t nowMs, uint32_t waitMs)
 }
 
 // What the owner does with a frame of the client's (an AUTH_TX accepted): nothing, or send it.
-enum SaePortDecision : uint32_t { kSaePortIdle = 0, kSaePortSend, kSaePortRefused, kSaePortBusy };
+enum SaePortDecision : uint32_t { kSaePortIdle = 0, kSaePortSend, kSaePortRefused, kSaePortBusy, kSaePortVerdict };
 
 // One authentication frame from the client (the port's AUTH_TX, every field already bounds-checked by the port's read):
 // the frame to send is kept and the machine moves. The client's confirm is only wanted after the access point's commit was
@@ -175,7 +177,22 @@ inline SaePortDecision saeRelayPortAuth(SaeRelay &r, uint32_t transaction, uint1
                                         uint32_t payloadBytes, const uint8_t *pmkid, uint64_t nowMs, uint32_t frameWaitMs)
 {
   using namespace saedetail;
-  if (r.state == kSaeOff || r.state == kSaeDone) return kSaePortIdle;
+  if (r.state == kSaeOff || r.state == kSaeDone || r.state == kSaeRejected) return kSaePortIdle;
+  if (transaction == PIANO_WIFI_8021X_AUTH_TX_VERIFIED || transaction == PIANO_WIFI_8021X_AUTH_TX_MISMATCH) {
+    if (status || payloadBytes || pmkid || nowMs > r.deadline || !r.sentCommit || !r.seenCommit ||
+        !r.sentConfirm || !r.seenConfirm || !r.pmkidSet || r.relayStatus) {
+      ++r.dropped;
+      return kSaePortRefused;
+    }
+    if (transaction == PIANO_WIFI_8021X_AUTH_TX_VERIFIED) {
+      ++r.verified;
+      r.state = kSaeDone;
+    } else {
+      ++r.confirmMismatch;
+      r.state = kSaeRejected;
+    }
+    return kSaePortVerdict;
+  }
   if (status != 0) {   // the station's own frames carry status 0; anything else is not one of this exchange's
     ++r.dropped;
     return kSaePortRefused;
@@ -202,14 +219,13 @@ inline SaePortDecision saeRelayPortAuth(SaeRelay &r, uint32_t transaction, uint1
     keepLast(r, transaction, payload, payloadBytes);
     r.sentConfirm = true;
     ++r.confirmsTx;
-    if (r.seenConfirm) r.state = kSaeDone;
-    else if (r.state == kSaeWaitApCommit) r.state = kSaeOpen;
+    if (r.state == kSaeWaitApCommit) r.state = kSaeOpen;
   }
   if (pmkid) {
     for (uint32_t i = 0; i < kSaePmkidBytes; ++i) r.pmkid[i] = pmkid[i];
     r.pmkidSet = true;
   }
-  r.frameOut = true;
+  r.frameOut = transaction == kDot11AuthTransactionCommit || !r.seenConfirm;
   r.tries = 1;
   r.deadline = nowMs + frameWaitMs;
   return kSaePortSend;
@@ -224,7 +240,7 @@ inline bool saeRelayAirAuth(SaeRelay &r, uint32_t transaction, uint16_t status, 
                             uint64_t nowMs, uint32_t waitMs)
 {
   using namespace saedetail;
-  if (r.state == kSaeOff || r.state == kSaeDone) return false;
+  if (r.state == kSaeOff || r.state == kSaeDone || r.state == kSaeRejected) return false;
   const bool commit = transaction == kDot11AuthTransactionCommit;
   if (!commit && transaction != kDot11AuthTransactionConfirm) {
     ++r.dropped;
@@ -235,7 +251,7 @@ inline bool saeRelayAirAuth(SaeRelay &r, uint32_t transaction, uint16_t status, 
     ++r.dropped;
     return false;
   }
-  if (commit ? r.seenCommit : r.seenConfirm) return false;   // a repeat of one already processed: nothing to relay
+  if (commit ? r.seenCommit : (r.seenConfirm || !r.seenCommit || !r.sentCommit)) return false;   // a repeat of one already processed: nothing to relay
   keepRelay(r, transaction, status, payload, payloadBytes);
   countSeen(r, transaction);
   if (commit) {
@@ -246,9 +262,8 @@ inline bool saeRelayAirAuth(SaeRelay &r, uint32_t transaction, uint16_t status, 
     r.frameOut = false;
   }
   if (status != 0) ++r.refused;
-  if (r.sentCommit && r.seenCommit && r.sentConfirm && r.seenConfirm) r.state = kSaeDone;
-  else if (commit) r.state = kSaeOpen;
-  if (r.state != kSaeDone && !r.frameOut) r.deadline = nowMs + waitMs;
+  if (commit) r.state = kSaeOpen;
+  r.deadline = nowMs + waitMs;
   return true;
 }
 

@@ -364,7 +364,7 @@ static int send_auth(send_fn send, void *ctx, const struct handshake *h, uint16_
 {
   struct piano_wifi_8021x_auth a = { .generation = h->generation, .transaction = transaction, .payload_len = payload_len,
                                      .status = 0, .pmkid_len = (uint8_t)(pmkid ? PIANO_WIFI_8021X_AUTH_PMKID_BYTES : 0) };
-  memcpy(a.payload, payload, payload_len);
+  if (payload_len) memcpy(a.payload, payload, payload_len);
   if (pmkid) memcpy(a.pmkid, pmkid, PIANO_WIFI_8021X_AUTH_PMKID_BYTES);
   int rc = send(ctx, PIANO_WIFI_8021X_AUTH_TX, &a, sizeof a, NULL, 0);
   wipe(&a, sizeof a);
@@ -408,9 +408,13 @@ static int on_auth_rx(struct handshake *h, const struct piano_wifi_8021x_auth *a
   }
   if (a->transaction == PIANO_WIFI_8021X_AUTH_TX_CONFIRM) {
     if (a->payload_len != PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES || h->sae.state < 2) return -1;
-    if (sae_check_confirm(&h->sae, a->payload) != 0) return -1;
-    h->sae_verified = true;
-    return 0;
+    if (h->sae_verified) return 0;
+    const bool verified = sae_check_confirm(&h->sae, a->payload) == 0;
+    const uint16_t verdict = verified ? PIANO_WIFI_8021X_AUTH_TX_VERIFIED : PIANO_WIFI_8021X_AUTH_TX_MISMATCH;
+    const int rc = send_auth(send, ctx, h, verdict, NULL, 0, NULL);
+    h->sae_verified = verified && rc == 0;
+    if (!verified) say("SAE peer confirm MIC mismatch");
+    return h->sae_verified ? 0 : -1;
   }
   return 0;
 }
@@ -854,8 +858,7 @@ static int run(const char *profile_path, bool once)
       int rc = on_auth_rx(&h, &a, sock_send, NULL);
       wipe(&a, sizeof a);
       if (rc < 0) {
-        send_request(sock_send, NULL, PIANO_WIFI_8021X_LEAVE, h.generation, 15);
-        say("the SAE exchange failed: left the association (generation %u)", h.generation);
+        say("the SAE exchange failed (generation %u)", h.generation);
         associated_at = 0;
       }
     } else if (hd.type == PIANO_WIFI_8021X_RESULT && body_len >= sizeof(struct piano_wifi_8021x_result)) {
@@ -1282,7 +1285,16 @@ static int self_test(void)
     struct model relay_eapol = {0};
     check(on_eapol(unrelated_pmk, &hr, first, first_len, model_send, &relay_eapol) == 0 &&
           relay_eapol.eapol_tx == 0, "EAPOL cannot use a profile PMK before the peer confirm verifies");
-    check(on_auth_rx(&hr, &rx2, model_send, &m) == 0, "the peer's confirm verifies");
+    struct handshake rejected = hr;
+    struct piano_wifi_8021x_auth wrong = rx2;
+    wrong.payload[10] ^= 1;
+    check(on_auth_rx(&rejected, &wrong, model_send, &m) < 0 && !rejected.sae_verified &&
+          m.auth_tx_transaction == PIANO_WIFI_8021X_AUTH_TX_MISMATCH && m.auth_tx_len == 0,
+          "the local verifier reports a bad confirm without sending an air frame");
+    wipe(&rejected, sizeof rejected);
+    check(on_auth_rx(&hr, &rx2, model_send, &m) == 0 &&
+          m.auth_tx_transaction == PIANO_WIFI_8021X_AUTH_TX_VERIFIED && m.auth_tx_len == 0 && m.auth_tx_pmkid_len == 0,
+          "the local verifier reports a good confirm without sending an air frame");
     check(on_eapol(unrelated_pmk, &hr, first, first_len, model_send, &relay_eapol) == 0 &&
           relay_eapol.eapol_tx == 1, "the verified exchange answers EAPOL message 1");
     struct handshake expected = hr;
@@ -1290,8 +1302,8 @@ static int self_test(void)
     check(!memcmp(hr.ptk, expected.ptk, sizeof hr.ptk), "EAPOL derives its PTK from the authenticated peer's PMK");
     wipe(&expected, sizeof expected);
     before = m.auth_tx;
-    rx2.payload[10] ^= 1;
-    check(on_auth_rx(&hr, &rx2, model_send, &m) < 0, "a tampered peer confirm leaves");
+    check(on_auth_rx(&hr, &rx2, model_send, &m) == 0 && m.auth_tx == before,
+          "a repeated peer confirm produces no second verdict");
     struct piano_wifi_8021x_auth rx3 = rx;
     rx3.status = 13;
     check(on_auth_rx(&hr, &rx3, model_send, &m) < 0, "a peer commit with a refusal status leaves");
