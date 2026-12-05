@@ -314,7 +314,7 @@ piano-rotate|B|-|-|-|Pad1-only userland rotation level and PianoSensors; both re
 piano-keyboard-auth|B|-|-|-|Pad2-only cover auth; the challenge comes from the cover but the enable is a boot-policy knob
 native-ufs-iacr|B|-|-|-|Pad2-only interrupt aggregation; live qualification is still open
 native-gop-display-frame-info|X|1|-|-|frame-info lane was armed but the live GOP gate reported off
-pagani-gpu-irq|X|1|-|-|GPU fence IRQ fell back after attach self-test
+piano-gpu-irq|X|1|-|-|GPU fence IRQ uses the piano- prefix at the boot argument reader
 native-ufs-suspend|X|1|-|-|power-tree registration is captured; installed Hibern8 enter/exit and store I/O equivalence lack a verdict
 piano-gpu-sleep-ddr|X|1|-|-|full DDR sleep-set hardware close-out remains open
 piano-wcn-sleep-release|X|1|-|-|rail-withdrawal result is unproven

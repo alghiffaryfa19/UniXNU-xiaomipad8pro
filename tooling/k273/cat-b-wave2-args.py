@@ -20,7 +20,7 @@ Stacking (a plain function of the two lower profiles; nothing here re-decides th
      opt-in) so the line never carries the name twice.
 
 The Wave 2 Category B set (every reader verified in this checkout; exact spelling and value range):
-  pagani-gpu-irq=1                  GPU IRQ 332 hardware fence wake (Adreno830Board.h:156, 0/1; the S8
+  piano-gpu-irq=1                  GPU IRQ 332 hardware fence wake (PianoA830Board.cpp, 0/1; the S8
                                     self-test keeps 332 only when the fence interrupt works and fails
                                     safe back to polled fences)
   piano-usb-irq=1                   the USB gadget's SPI 133 interrupt (PianoDwc3.cpp:181, 0/1; falls
@@ -66,7 +66,7 @@ Deliberately NOT on the line:
                                     per charge-qualification run only, never a daily/wave token.
   machdep.piano_gpu_fence_event / _ext_inflight, machdep.piano_data_zero_copy=2,
   native-gop-display-late-boost     live sysctls (or later tokens) of the perf-booster promotion order;
-                                    this profile ships their boot-side enabler (pagani-gpu-irq=1) only.
+                                    this profile ships their boot-side enabler (piano-gpu-irq=1) only.
   piano-sleep-* and the other M2 pins   the M2 profile owns them; nothing is re-touched here.
 
 The noted interaction (the video-encode REA's gate 17): piano-video-vt-enc=1 holds no PM hook - an
@@ -105,7 +105,7 @@ CHECKER = D / 'tooling/k27/check-args-defaults.py'
 
 # The Wave 2 Category B set: every name NEW on the line except piano-policy-lid-sleep-ac (REPLACES).
 CAT_B_WAVE2 = (
-    'pagani-gpu-irq=1', 'piano-usb-irq=1',
+    'piano-gpu-irq=1', 'piano-usb-irq=1',
     'piano-video-enc=1', 'piano-video-vt-enc=1', 'piano-video-enc-hevc=1',
     'data-store-large-io=1',
     'piano-policy-powerkey-action=1', 'piano-policy-lid-sleep-ac=1',

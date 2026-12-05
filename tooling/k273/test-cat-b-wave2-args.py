@@ -49,7 +49,7 @@ daily_cat_a, m2 = w2.daily_cat_a, w2.m2_sleep
 
 # The reader needles: (token name, file, exact needle). The patch column matches any patches/k27 file.
 READERS = (
-    ('pagani-gpu-irq', 'package/PianoA830/adreno830/Adreno830Board.h',
+    ('piano-gpu-irq', 'package/PianoA830/adreno830/Adreno830Board.h',
      '{"pagani-gpu-irq",&Adreno830Board::Adreno830Knobs::irq}'),
     ('piano-usb-irq', 'package/PianoDwc3/PianoDwc3.cpp', 'bootArg("piano-usb-irq", 0)'),
     ('piano-video-enc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-enc", 0) == 1'),
@@ -82,6 +82,20 @@ def load():
     for word in words:
         names.setdefault(word.partition('=')[0], []).append(word.partition('=')[2])
     return line, loader, tail, record, words, names
+
+
+class LegacyGpuArgs(unittest.TestCase):
+    def test_gpu_irq_uses_the_boot_reader_name(self):
+        self.assertIn('piano-gpu-irq=1', w2.wave2_adds())
+        self.assertFalse(any(name.startswith('pagani-') for name in w2.wave2_adds()))
+
+    def test_compose_refuses_legacy_names_in_every_profile(self):
+        for name in ('macos', 'diagnostic', 'fastboot'):
+            with self.subTest(profile=name):
+                with self.assertRaisesRegex(SystemExit, 'pagani-gpu-irq'):
+                    boot_args.fit(['piano-gpu=2', 'pagani-gpu-irq=1'], name)
+                with self.assertRaisesRegex(SystemExit, 'pagani-gpu-irq'):
+                    boot_args.with_set(boot_args.tiny_adt(), name, ['pagani-gpu-irq=1'])
 
 
 class CatBWave2Args(unittest.TestCase):
