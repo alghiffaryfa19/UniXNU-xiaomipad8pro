@@ -175,6 +175,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fRefreshContract = true, fFlipMode = true, fDirectEnabled = false, fScalerEnabled = true, fFirmwareMode = false;
   bool fModeGateAttached = false, fDpuPanel = false, fPlugged = false, fDpuNightShift = false;
   bool fRelbufInfo = false;
+  bool hardwarePair() const { return fDynamicRefresh && !fBuiltin; }
   unsigned fWidthMM = 239, fHeightMM = 163, fRefreshHz = 120, fDpuModeHz = 120, fFrameInfoMode = 0, fVblankArg = 1,
            fDefer = gopcompose::kDeferAlways, fFrameInfoSend = 1;
   int fFrameInfoPhaseUs = gopframeinfo::kPhaseDefaultUs;
@@ -234,9 +235,10 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     }
     return true;
   }
-  int setPianoDpuMode(unsigned, unsigned &verified, pianodpu::modes::ModeCall *)
+  int setPianoDpuMode(unsigned, unsigned &verified, pianodpu::modes::ModeCall *call)
   {
     ++calls;
+    if (call) ++hardwarePreflights;
     if (notReady) {
       --notReady;
       return kIOReturnNotReady;
@@ -280,6 +282,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool online = true;
   int status = kIOReturnUnsupported;
   unsigned reportedHz = 0, notReady = 0, calls = 0, cleanups = 0, width = 0, height = 0, timing = 0, timingCount = 0;
+  unsigned hardwarePreflights = 0;
   unsigned registeredFrameInfoMode = 0;
   bool registered = false, connected = false;
   bool relbufProperty = false, acceptRelbufProperty = true;
@@ -440,6 +443,23 @@ int main()
     rejectJobDone = i == 8;
     assert(d.start(&nub) && d.registered);
     assert(d.relbufProperty == (i == 1) && d.fRelbufInfo == d.relbufProperty);
+  }
+  for (bool builtin : {false, true}) {
+    IOService nub;
+    NativeGopDisplay d;
+    elements.clear();
+    d.fBuiltin = builtin;
+    d.fPairRequested = true;
+    d.fDirectEnabled = builtin;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    frameInfoArg = gopframeinfo::kContinuous;
+    assert(d.start(&nub) && d.registered && d.connected);
+    assert(d.hardwarePreflights == unsigned(!builtin));
+    assert(d.fDynamicRefresh == builtin && d.timingCount == (builtin ? 2 : 1));
+    assert(d.fRefreshHz == 120);
+    assert(d.registeredFrameInfoMode == (builtin ? gopframeinfo::kContinuous : gopframeinfo::kOff));
+    if (builtin) assert(elements.size() == 2 && elements.back().hz == 60);
   }
   testFrameInfoNotifications();
   for (bool enabled : {false, true}) {

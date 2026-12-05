@@ -36,12 +36,12 @@ constexpr bool validMode(uint32_t mode) { return mode <= kAbsolute; }
 // the heartbeat across the period instead.
 constexpr bool validSend(int64_t value) { return value == 0 || value == 1; }
 constexpr bool validPhaseUs(int64_t us) { return us >= kPhaseMinUs && us <= kPhaseMaxUs; }
-// The fixed 120 Hz flip path of the internal panel with completion at the worker's end (the latch) only.
+// The internal panel's verified 120 Hz scanout, with completion at the worker's end (the latch).
 constexpr bool enabled(uint32_t mode, unsigned abi, bool internal, uint32_t modeHz, uint32_t publishedHz, bool contract, bool flip,
-                       bool deferred, bool dynamic)
+                       bool deferred, bool hardwarePair)
 {
     return mode != kOff && validMode(mode) && abi == 2 && internal && modeHz == 120 && publishedHz == 120 && contract && flip &&
-           deferred && !dynamic;
+           deferred && !hardwarePair;
 }
 constexpr unsigned keyCount(bool extended) { return extended ? kExtendedCount : kCount; }
 constexpr uint32_t tags(bool extended) { return (1u << keyCount(extended)) - 1; }

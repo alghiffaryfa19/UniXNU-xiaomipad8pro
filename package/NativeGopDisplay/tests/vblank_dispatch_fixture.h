@@ -128,6 +128,7 @@ template<class T> T &at(void *object, size_t offset)
 struct NativeGopDisplay : OSObject {
     uint32_t fRefreshHz = pianodpu::modes::kInheritedModeHz, fDpuModeHz = fRefreshHz;
     bool fPhysical = false, fFlipMode = true, fRefreshContract = true, fDynamicRefresh = false;
+    bool fBuiltin = true;
     bool fTimedPresent = true, fTimedEstimate = true;  // fixed 120 Hz, timed-present mode 2
     bool fPowerPublished = true, fPowerPublishedOn = true, fVblankArmed = false, fVblankDead = false;
     bool fExternal = false, fPlugged = true, fVblIdleStop = false, fVblDarkStop = true;
@@ -136,7 +137,7 @@ struct NativeGopDisplay : OSObject {
     uint64_t fWakeFrameOffAt = 0;
     uint32_t fVblStops = 0, fVblankMisses = 0;
     uint64_t fIdleStops = 0;
-    uint64_t fVblankIrqTicks = 0, fVblankLeashFires = 0;
+    uint64_t fVblankIrqTicks = 0;
     uint64_t fVBLDue = 0, fTickRuns = 0, fVBLLate = 0, fVBLLateMaxNs = 0;
     uint64_t fTimedVblankStamp = 0, fTimedPeriod = 0, fTimedHorizon = 0;
     uint64_t fTimedEstimates = 0, fTimedEvaluated = 0, fTimedEscapes = 0, fTimedDeferred = 0;
@@ -154,6 +155,8 @@ struct NativeGopDisplay : OSObject {
     bool runScheduler = false;
     bool presentationOnline() const { return true; }
     const char *logTag() const { return ""; }
+    bool hardwarePair() const { return fDynamicRefresh && !fBuiltin; }
+    bool softwarePaced() const { return fDynamicRefresh && fBuiltin && fRefreshHz != fDpuModeHz; }
     void pollDpHead() {}
     void setProperty(const char *, bool) {}
     void messageClients(unsigned, void *) {}
@@ -313,12 +316,35 @@ static void testTimedIdleStops(IOInterruptEventSource &irq)
     assert(!display.fTimedPhase.measuredPeriod && gFlipper.intrEn == 0);
 }
 
+static void testPacedVblank(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    display.fVblankIrq = &irq;
+    assert(display.vblankArm(true));
+    display.fDynamicRefresh = true;
+    display.fRefreshHz = 60;
+    display.fVBLDue = now + goprefresh::periodNs(60);
+    display.vblankIrqFired(&display, &irq, 1);
+    display.vblankTick(false);
+    if (display.fTickRuns || display.fVblankIrqTicks) {
+        std::fputs("A 120 Hz IRQ advanced the software-paced 60 Hz display\n", stderr);
+        std::exit(1);
+    }
+    now = display.fVBLDue;
+    display.vblankTick(false);
+    assert(display.fTickRuns == 1);
+    display.fRefreshHz = 120;
+    assert(display.vblankArm(true) && display.fTimedPeriod == goprefresh::periodNs(120));
+    assert(display.vblankArm(false));
+}
+
 int main()
 {
     IOInterruptEventSource irq;
     testHardwareTimedPresent(irq);
     testTimedPresentAcrossQueueIdle(irq);
     testTimedIdleStops(irq);
+    testPacedVblank(irq);
 
     const auto *name = OSSymbol::withCStringNoCopy(kPianoDpuVblankFunction);
     assert(dpu.callPlatformFunction(name, false, nullptr, &irq, nullptr, nullptr) == kIOReturnBadArgument);
@@ -326,5 +352,5 @@ int main()
     PianoDpuVblankRequest request{sizeof(request), kPianoDpuVblankVersion, 1, kPianoDpuVsyncIntf1, 0};
     assert(dpu.callPlatformFunction(name, false, &request, &irq, nullptr, nullptr) == kIOReturnOffline);
     assert(!request.outLive && gFlipper.intrEn == 0);
-    std::puts("GOP vblank dispatch: 4 cases passed (timed present, queue idle, power and watchdog, refusal status)");
+    std::puts("GOP vblank dispatch: 5 cases passed (timed present, queue idle, power and watchdog, software pacing, refusal status)");
 }

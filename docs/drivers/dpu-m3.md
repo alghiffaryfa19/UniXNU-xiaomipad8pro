@@ -2,7 +2,7 @@
 
 M3 keeps the 60, 90, 120 and 144 Hz hardware timing plans for the internal 3200 × 2136 display. The M3 boot path
 publishes one fixed timing after verification. The 27.3 RAM boot captured for M1 was
-scanning at 120 Hz with programmable fetch enabled on both interfaces. Each fetch start was `0x0013b6c1`, 24 lines before the
+scanning at 120 Hz with programmable fetch enabled on both interfaces. Each fetch start was `0x0013b6c1`, 67 lines before the
 end of the frame. The DSI timing-shadow words at +0x1e4/+0x1e8/+0x1ec were idle (zero). Both command engines were configured for
 software triggering with the in-frame DMA block clear.
 
@@ -111,9 +111,9 @@ command evidence comes from SunUEFI's `oem-refresh.md`, the P81 boot panel descr
 SunUEFI's stock note labels the variants oppositely to the P81 panel XML and pinned Linux driver. The latter two
 agree on BOE B2 first and CSOT B3 first, which is also the qual1 boot log's order. [SunUEFI OEM refresh trace](https://github.com/slwyts/Project-SunUEFI/blob/4ef87402/docs/devel/hardware/oem-refresh.md)
 
-The 144 fetch word is `(2310 − 24) × 480 + 1 = 0x00106da1` on each INTF. Leaving the 60 Hz word
+The 144 fetch word is `(2310 − 67) × 480 + 1 = 0x00106da1` on each INTF. Leaving the 60 Hz word
 `0x00280441` in place would put the start beyond the 144 frame. M3 actually stages the correct target word
-and reads both back. In microseconds the 24-line advance shrinks from 86.58 to 72.15 and vsync + VBP from
+and reads both back. In microseconds the 67-line advance shrinks from 241.70 to 201.42 and vsync + VBP from
 382.40 to 318.66. Linux disables programmable fetch when those 106 lines already exceed the catalog's 24-line
 worst case. SSPP bandwidth prefill is a separate 35-line budget in Linux. It fits within the 106 start-of-frame lines
 at either rate, so it does not increase the Linux bandwidth formula here. It says nothing about VIG service during
@@ -153,7 +153,7 @@ The P81 clock, DSC and mode-commit references come from MSM and stock P81. [Pinn
 | --- | --- | --- |
 | `panel-novatek-nt36532.c:420–450`, full raster and four porches. `dsi_host.c:608–655,658–687`, round compressed width per link and derive PCLK and byte rate. | `DpuHw.h:163–179`, `DpuModes.h:119–139`, `NativeGopDisplay.cpp:3052–3073`. | **Same** raster and compressed transport math. **Different** clock ownership. Native retains the running PHY and checks the timing family. Stock's equal clock groups support that choice. |
 | `panel-novatek-nt36532.c:461–470,656–671,821–836`; `dsi_host.c:961–996,1042–1105`; `dpu_encoder.c:2067–2085,2149–2150`. | `DpuModes.h:119–139`; `DpuSlices.h:54–84` store allowlist. | **Same** slice geometry as the boot description. **Missing** live DSC/PPS and packetization verification. The retained VFP-only path uses the inherited payload format, H timing and rate group. |
-| `dpu_encoder_phys_vid.c:176–212,225–250`; `dpu_hw_intf.c:284–306`. | `DpuModes.h:104–112,138`; `DpuModeSwitch.h:216–226,238–249`. | **Same** start formula. **Different** enable policy. Linux needs zero VFP fetch lines. The VFP-only change retains the active boot policy and moves the 24-line start with the frame. |
+| `dpu_encoder_phys_vid.c:176–212,225–250`; `dpu_hw_intf.c:284–306`. | `DpuModes.h:104–112,138`; `DpuModeSwitch.h:216–226,238–249`. | **Same** start formula. **Different** enable policy. Linux needs zero VFP fetch lines. The VFP-only change preserves the inherited 67-line advance. |
 | `dpu_plane.c:116–184,1574–1583`; `dpu_core_perf.c:40–107,129–136,215–242,337–397`; `catalog/dpu_12_0_sm8750.h:439–465`; `sm8750.dtsi:4079–4081,4112–4142`. | `DpuHw.h:178–179`; `DpuAhbVote.h:15–22`; `DpuSlices.cpp:611–642`; `PianoA830.cpp:707–734`. | **Missing** per-mode MDP/ICC/MMCX vote. Keep the inherited 120-line-rate and measured 60 profile. Retain the firmware resources that delivered the same burst rate on qual1. Higher rates need measured clock and bandwidth ownership first. |
 | `dpu_plane.c:196–310,354–409,1484–1533` drives SSPP FIFO fill, QoS LUT and VBIF outstanding limits. | `PianoDpu.cpp` survey; `DpuSlices.h:54–84`; qual1 console 258–265, VIG0/1 `fetch 0x87`, `qos 1`. | **Missing** a per-mode SSPP/VBIF program or deadline measurement. Preserve inherited VIG/flush configuration for the unchanged per-line rate. |
 | `dsi_manager.c:208–335,358–411`; `dsi_host.c:387–417,2453–2455,2570`; `dpu_encoder_phys_vid.c:316–332,463–500`; `dpu_hw_ctl.c:144–180,339–344`. | `DpuModeSwitch.h:193–235,337–380`. | **Different** transaction. Linux programs on a full modeset, coordinates enable/flush, and stops the shared path before teardown. The retained M3 boot transaction uses SunUEFI's VFP shadow sequence. Simultaneity of both DSI and CTL latches during HFP changes is **unknown**. |
@@ -184,7 +184,7 @@ persisting underrun still fails recovery.
 `piano-dpu-modes=1` establishes the verified 60 Hz mode before NativeGopDisplay offers it as the single
 `TimingElements` entry (ID 1000, color ID 100). `piano-dpu-modes=120` requests the same fixed contract at 120 Hz.
 It verifies the inherited 120 Hz or the VFP-only return from 60 before publication.
-`piano-dpu-modes=144` selects the experimental fixed 144 Hz profile. The worker waits for the MM0 vote before staging
+`piano-dpu-modes=144` selects the experimental fixed 144 Hz profile. The mode caller waits for the MM0 vote before staging
 timing. After a clean rollback it reports the restored 60 or 120 Hz to NativeGopDisplay for the single timing. A refusal
 before staging or a failed rollback leaves timing registration unavailable on this profile. The switch is off by default.
 See [the M3 bandwidth analysis](dpu-m3-bandwidth.md) and [the earlier high-refresh analysis](dpu-m3-144.md).
@@ -196,12 +196,66 @@ With `=120` or `=144`, timing registration requires a verified mode. A verified 
 startup with the verified 60 or 120 Hz rate for the single fixed timing. An unverified rollback returns
 `kIOReturnOffline` and prevents timing registration.
 
-| Refresh | Expected INTF clock | Frame interval | INTF programmable fetch start with M1's 24-line lead |
+| Refresh | Expected INTF clock | Frame interval | INTF programmable fetch start with the inherited 67-line lead |
 | --- | ---: | ---: | --- |
 | 60 Hz | 159,667,200 Hz | 16.667 ms | `0x00280441` |
 | 90 Hz | 159,667,200 Hz | 11.111 ms | `0x001a4901` |
 | 120 Hz | 159,667,200 Hz | 8.333 ms | `0x0013b6c1` |
 | 144 Hz | 159,667,200 Hz | 6.944 ms | `0x00106da1` |
+
+### Runtime 60/120 Hz pair
+
+On IOMFB ABI 2, the built-in panel defaults to a 120/60 Hz presentation pair after a verified `piano-dpu-modes=120`
+startup. Color 100 serves timing 1000 for 120 Hz and 1001 for 60 Hz. A saved 60 Hz selection can be applied before
+panel power is published. Both selections update the refresh properties and cadence under the family gate. The lit
+panel scans at 120 Hz in either mode. At 60 Hz a software timer drives VBL and new swaps enter the work queue at
+most once per 60 Hz period. Selecting 120 Hz restores the hardware VBL path when available. Both modes can use
+direct scanout. Tablet qualification of enumeration, delivered cadence, sleep/wake and saved-mode replay is pending.
+
+`piano-dpu-dyn-refresh=0` selects the single fixed timing. Presenting the panel as external keeps the hardware pair
+opt-in with `piano-dpu-dyn-refresh=1`. That path requires a supported DSI shadow layout, verified 120 Hz startup, and
+legacy refresh and direct scanout off. QuartzCore 27.3 clears its mode list after a failed selector request. The
+built-in presentation avoids the hardware transaction and its power, latch and rollback failure paths.
+
+#### External-presentation hardware pair
+
+Selector 0x17 runs synchronously on the family's work-loop gate. A request waiting for panel power releases that
+gate while retaining mode ownership, so power and swap completions can advance. A second selector waits for the
+owner and uses the rate it actually published. The copy worker parks before the DPU transaction, preserving
+pending swaps without requiring a gated completion. PianoDpu waits for current power and color work and drains
+the shared flip lock. An outstanding CTL flush or a missed pre-store timing window is settled within the bounded
+transaction. A request never queues hardware work for after its reply. An unresolved power or hardware stall
+exhausts its guard and disconnects the pair.
+
+Runtime staging, latch and each bonded edge wait retain the one-frame-plus-2-ms polling budget. The verifier
+observes a complete target period and checks both links' timing, phase and underruns. Timing stores invalidate the
+WC-clean epochs. With Night Shift enabled, the transaction replays the last verified PCC programs under the
+flip lock and checks the final CTL state and bonded timing. A replay failure with verified PCC restoration still
+requires a verified inverse timing transaction before it can report rollback. Unverified PCC or a pending
+combined flush quarantines presentation.
+
+The successful commit replaces two preinstalled IORegistry keys under the property lock and updates the active
+rate and timer under the family gate. An armed timer restarts one new period after a rate change. An idle timer
+resumes at the selected rate when work arrives. Slot 423 reports equal minimum and maximum and zero step
+while timing is verified.
+
+| Selector return | Meaning |
+| --- | --- |
+| `kIOReturnSuccess` | The requested timing is verified and published. A verified same-mode request preserves the timer epoch. |
+| `kIOReturnBadArgument` / `kIOReturnUnsupported` | Invalid color or timing ID. |
+| `kIOReturnAborted` | A failed transaction verified the previously published timing and PCC after recovery. The driver preserves their metadata and disconnects through the family's hot-plug path. |
+| `kIOReturnOffline` | The selector is closing, already disconnected, or the request could not establish a verified result. An unverified transaction disables DPU flips and the watchdog, preserves scanout pins, stops GOP copies and swap completion, cancels the software VBL and withdraws the active timing claim. |
+
+QuartzCore 27.3's external error path can clear its mode map. The hot-plug notification reports the terminal
+disconnect, and the selector still returns the actual failure. The pair stays disconnected for the session.
+Live WindowServer notification handling and CoreVideo delivery remain image qualification gates.
+
+The runtime log records flip exclusion and two bonded frame-counter edges in Mach-derived microseconds. For transition
+qualification, capture both INTF frame counters, line phase and raw/sticky underruns on the same clock before, through
+and after selector 0x17. Sample the two physical INTFs every 100 µs for a bounded capture window independent of pending
+flips. Store each observed counter advance and its time in a preallocated ring. Record the maximum actual sampling gap
+and count a frame delta greater than one or ring overflow as missing coverage. Correlate the physical record separately
+with the software timer, swap completions and CA/CoreVideo callbacks. Optical continuity also remains a hardware check.
 
 The IOAV timing elements describe the uncompressed framebuffer raster. The fixed clock above is for the compressed, per-link
 timing hardware. The default DSI shadow layout follows SunUEFI's 60/120 Hz path (+0x1ec DB, +0x1e8 flush).
@@ -212,14 +266,14 @@ panel acceptance during rate-group changes remain open. [Qualcomm command path](
 
 ## Interaction with M2/M4/M5
 
-- **M2 verified-WC clean skip.** After any transaction that stages timing, the worker clears the clean verification for every
+- **M2 verified-WC clean skip.** After any transaction that stages timing, the caller clears the clean verification for every
   retained flip slot while it still holds the flip lock. This includes attempts that roll back. The next eligible use of each
   backing runs the whole-backing clean and WC recheck again. A same-rate request or a refusal before timing stores keeps the
   existing verification.
-- **M4 Night Shift.** With `native-gop-display-night-shift=1`, the worker replays the retained location-9 matrix and brightness
+- **M4 Night Shift.** With `native-gop-display-night-shift=1`, the caller replays the retained location-9 matrix and brightness
   correction on DSPP0 and DSPP1 after the new timing latch, or after a verified rollback. It holds the same lock through the
   PCC latch. M5 wake still replays Night Shift before the synchronous panel call returns to NativeGopDisplay.
-- **M5 panel sleep and fetch.** The slices worker processes panel power before a queued mode request. A request while the panel
+- **M5 panel sleep and fetch.** The slices worker has exclusive ownership during panel power transitions. A request while the panel
   is asleep, scanout is stopped, or panel recovery is unsafe returns `kIOReturnNotReady` before timing or DSI stores. At an
   awake switch both enabled fetch starts move with the new timing and keep their lead from frame end. Panel sleep saves the
   current mode's starts and wake restores them before restarting scanout.
@@ -238,7 +292,8 @@ panel acceptance during rate-group changes remain open. [Qualcomm command path](
    rate that passed rollback verification.
 
 The following Swift probe enumerates modes and can exercise a sequence through CoreGraphics. Run it in the logged-in GUI session.
-It selects the internal panel by the Xiaomi vendor and product IDs, then keeps the active logical resolution when switching.
+It selects the built-in panel when present, with an identity match for the external presentation. It keeps the active logical
+resolution when switching.
 
 ```swift
 import CoreGraphics
@@ -247,7 +302,8 @@ import Foundation
 var displays = [CGDirectDisplayID](repeating: 0, count: 16)
 var count: UInt32 = 0
 precondition(CGGetOnlineDisplayList(UInt32(displays.count), &displays, &count) == .success)
-guard let panel = displays.prefix(Int(count)).first(where: {
+let online = displays.prefix(Int(count))
+guard let panel = online.first(where: { CGDisplayIsBuiltin($0) != 0 }) ?? online.first(where: {
     CGDisplayVendorNumber($0) == 0x61a9 && CGDisplayModelNumber($0) == 0x8750
 }), let initial = CGDisplayCopyDisplayMode(panel),
    let modes = CGDisplayCopyAllDisplayModes(panel, nil) as? [CGDisplayMode] else {
@@ -276,8 +332,8 @@ for rate in CommandLine.arguments.dropFirst() {
 ## Fix-image gate
 
 Path: QuartzCore WindowServer selects an IOAV color/timing pair through IOMFB. NativeGopDisplay enumerates the timings
-and validates the IDs. Its startup calls the synchronous PianoDpu worker under the flip lock to establish 60 Hz.
-The worker checks the bonded CTL0/INTF1+2/DSI0+1 path carrying VIG0/1 through LM0/1 and DSC0/1 to the P81 panel.
+and validates the IDs. The synchronous PianoDpu startup call establishes 60 Hz under the flip lock.
+The call checks the bonded CTL0/INTF1+2/DSI0+1 path carrying VIG0/1 through LM0/1 and DSC0/1 to the P81 panel.
 Ubuntu uses full MSM modesets. SunUEFI has the live same-group VFP path and MiCode shows the separate SDE/DSI DFPS path.
 NativeGopDisplay publishes the timing, slot 423, refresh dictionary and VBL period from the verified result.
 
