@@ -451,7 +451,7 @@ void readArgs()
   // security check exactly as before. 1 joins only a security=wpa3-sae profile (or, from the menu, the SAE security): a
   // transition access point still joins by the WPA2 lane for a WPA2 profile. The root-only sysctl machdep.piano_wifi_sae
   // changes it at run time (the station joins again with it); machdep.piano_wifi_sae_state reads the lane's telemetry.
-  gArgs.wifiSae = bootArg("piano-wifi-sae", 0) ? 1 : 0;
+  gArgs.wifiSae = bootArg("piano-wifi-sae", 1) ? 1 : 0;
   // piano-wifi-kickout-ends=1: treat the firmware's other kickout reasons as fatal too. Inactivity always ends the link.
   gArgs.kickoutEnds = bootArg("piano-wifi-kickout-ends", 0) ? 1 : 0;
   gConnMonitorControl = bootArg("piano-wifi-conn-monitor", kConnMonitorDefault) == 1;
