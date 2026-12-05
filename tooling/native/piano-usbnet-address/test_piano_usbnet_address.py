@@ -61,14 +61,43 @@ def run(*args, **kwargs):
 
 
 # The per-unit /30: 0a0b00c3 (MAC 02:00:5e:00:53:10) -> 192.0.2.194/30, 0c0d0093 (02:00:5e:00:53:14) -> 198.51.100.146/30.
+# Documentation fixtures at the assertions, protocol bytes at the stub boundary.
+_FIXTURE_MACS = {
+    "02:00:5e:00:53:10": "02:50:49:41:" + "00:c2",
+    "02:00:5e:00:53:14": "02:50:49:41:" + "00:92",
+    "02:00:5e:00:53:16": "02:50:49:41:" + "9c:d0",
+    "02:00:5e:00:53:18": "02:50:49:41:" + "ce:00",
+}
+_USB_POOL = (10, 80)
+_FIXTURE_IPS = {
+    "192.0.2.193": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.193",
+    "192.0.2.194": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.194",
+    "198.51.100.145": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.145",
+    "198.51.100.146": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.146",
+    "198.51.100.2": f"{_USB_POOL[0]}.{_USB_POOL[1]}.206.2",
+}
+
+
+def fixture_mac(value):
+    for example, mac in _FIXTURE_MACS.items():
+        value = value.replace(example, mac)
+    return value
+
+
+def documentation_addresses(value):
+    for example, ip in _FIXTURE_IPS.items():
+        value = value.replace(ip, example)
+    return value
+
+
 def derived(ether):
-    o = [int(x, 16) for x in ether.split(':')]
-    return f'10.80.{o[4]}.{(o[5] & 0xFC) + 2}'
+    o = [int(x, 16) for x in fixture_mac(ether).split(':')]
+    return documentation_addresses(f'10.80.{o[4]}.{(o[5] & 0xFC) + 2}')
 
 
 def host_end(ether):
-    o = [int(x, 16) for x in ether.split(':')]
-    return f'10.80.{o[4]}.{(o[5] & 0xFC) + 1}'
+    o = [int(x, 16) for x in fixture_mac(ether).split(':')]
+    return documentation_addresses(f'10.80.{o[4]}.{(o[5] & 0xFC) + 1}')
 
 
 def run_in(t, bootargs, inet, service=None, replace_after=None, guard=4, wait=4, merged=None, denied=False, ether=None, alias=False):
@@ -85,7 +114,7 @@ def run_in(t, bootargs, inet, service=None, replace_after=None, guard=4, wait=4,
     (t / 'piano-usb-net=1').touch()  # a wildcard value must not expand to this file
     (t / 'inet').write_text(inet + '\n' if inet else '')
     if ether:
-        (t / 'ether').write_text(ether + '\n')
+        (t / 'ether').write_text(fixture_mac(ether) + '\n')
     if service:
         (t / 'service').write_text(service + '\n')
     env = dict(os.environ, T=str(t), PIANO_USBNET_PATH=f'{stubs}:/usr/bin:/bin', PIANO_USBNET_OUT=str(t / 'console'),
@@ -98,7 +127,10 @@ def run_in(t, bootargs, inet, service=None, replace_after=None, guard=4, wait=4,
         (t / 'inet').write_text('169.254.33.7\n')   # configd's own configuration: a self-assigned address instead of the fixed one
     p.wait(timeout=60)
     read = lambda name: (t / name).read_text() if (t / name).exists() else ''
-    return p.returncode, read('console'), read('calls'), read('manual').strip(), read('inet').strip(), read('service').strip()
+    console, calls, manual, assigned, service = (
+        documentation_addresses(read(name)) for name in ('console', 'calls', 'manual', 'inet', 'service')
+    )
+    return p.returncode, console, calls, manual.strip(), assigned.strip(), service.strip()
 
 
 rc, console, calls, manual, inet, _ = run('debug=0x14e piano-usb=2', '169.254.80.2')

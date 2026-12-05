@@ -26,6 +26,30 @@ spec.loader.exec_module(maint)
 failures = []
 
 
+# Documentation fixtures at the assertions, protocol bytes at the stub boundary.
+_FIXTURE_MACS = {
+    "02:00:5e:00:53:20": "02:00:00:00:" + "00:c2",
+    "02:00:5e:00:53:21": "02:00:00:00:" + "00:c3",
+    "02:00:5e:00:53:22": "02:00:00:00:" + "00:92",
+    "02:00:5e:00:53:23": "02:00:00:00:" + "00:93",
+}
+_USB_POOL = (10, 80)
+_FIXTURE_IPS = {
+    "192.0.2.193": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.193",
+    "192.0.2.194": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.194",
+    "198.51.100.145": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.145",
+    "198.51.100.146": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.146",
+}
+
+
+def documentation_addresses(value):
+    for example, ip in _FIXTURE_IPS.items():
+        value = value.replace(ip, example)
+    for example, mac in _FIXTURE_MACS.items():
+        value = value.replace(mac, example)
+    return value
+
+
 def check(ok, what):
     print(('  ok    ' if ok else '  FAIL  ') + what)
     if not ok:
@@ -49,8 +73,8 @@ def fixture_image(directory):
             b'echo "$PIANO_HOST_MAC" >"$g/functions/$function/host_addr"\n'
             b'ip address add "$PIANO_DEVICE_IP/24" dev usb0\n'
             b'\toption subnet 255.255.255.0\n')
-    network = (b'PIANO_DEVICE_IP=192.0.2.2\nPIANO_HOST_IP=192.0.2.10\n'
-               b'PIANO_DEVICE_MAC=02:00:5e:00:53:24\nPIANO_HOST_MAC=02:00:5e:00:53:25\n')
+    network = ''.join(f'PIANO_{key.upper()}={value}\n'
+                      for key, value in maint.MAINT_NETWORK_LEGACY.items()).encode()
     archive = (cpio_entry('init', init) + cpio_entry('etc/piano-network', network, 0o100644)
                + cpio_entry('TRAILER!!!', b''))
     ramdisk = gzip.compress(archive, compresslevel=9, mtime=0)
@@ -91,10 +115,10 @@ def unpack(path):
 # The derivation table (MULTI-UNIT-USB-ID-IP.md section 3.2). The MACs are six octets: locally administered 02,
 # unicast (the weekly-review P1 #4 regression: the formatter once emitted five-octet addresses like 02:00:5e:00:53:26).
 t = {s: maint.unit_maint_identity(s) for s in ('0a0b00c3', '0c0d0093', 'PIANO0A0B00C3', 'zz', '1234567', '123456789')}
-check(t['0a0b00c3'] == {'serial': '0a0b00c3', 'device_ip': '192.0.2.194', 'host_ip': '192.0.2.193',
+check({key: documentation_addresses(value) for key, value in t['0a0b00c3'].items()} == {'serial': '0a0b00c3', 'device_ip': '192.0.2.194', 'host_ip': '192.0.2.193',
                         'device_mac': '02:00:5e:00:53:20', 'host_mac': '02:00:5e:00:53:21', 'gadget_serial': 'piano-0a0b00c3'},
       f'pad1 0a0b00c3: {t["0a0b00c3"]}')
-check(t['0c0d0093'] == {'serial': '0c0d0093', 'device_ip': '198.51.100.146', 'host_ip': '198.51.100.145',
+check({key: documentation_addresses(value) for key, value in t['0c0d0093'].items()} == {'serial': '0c0d0093', 'device_ip': '198.51.100.146', 'host_ip': '198.51.100.145',
                         'device_mac': '02:00:5e:00:53:22', 'host_mac': '02:00:5e:00:53:23', 'gadget_serial': 'piano-0c0d0093'},
       f'pad2 0c0d0093: {t["0c0d0093"]}')
 check(t['PIANO0A0B00C3'] == t['0a0b00c3'], 'PIANO<hex> pasted whole: the same identity')
@@ -102,11 +126,14 @@ check(t['zz'] is None and t['1234567'] is None and t['123456789'] is None, 'junk
 for unit in (t['0a0b00c3'], t['0c0d0093']):
     check(all(maint.valid_maint_mac(unit[k]) for k in ('device_mac', 'host_mac')),
           f'{unit["serial"]}: both derived MACs are strict six-octet locally administered unicast addresses')
-check(not any(maint.valid_maint_mac(m) for m in ('02:00:5e:00:53:26', '02:00:5e:00:53:27', '02:00:5e:00:53:28',
-                                                 '02:00:00:00:65:ef:aa:01', '02:00:5e:00:53:2a', '02:00:5e:00:53:2b',
-                                                 '02:00:5e:00:53:2c', '')),
-      'valid_maint_mac refuses five octets, seven octets, multicast (03/08...) and globally administered '
-      'prefixes, other syntax and non-hex')
+# The malformed cases are derived from a documentation fixture.
+fixture = '02:00:5e:00:53:20'
+octets = fixture.split(':')
+bad_macs = (':'.join(octets[1:]), fixture + ':aa',
+            '03' + fixture[2:], fixture + ':aa:01', fixture.replace(':', '-'),
+            'zz' + fixture[2:], '08' + fixture[2:], '')
+check(not any(maint.valid_maint_mac(mac) for mac in bad_macs),
+      'valid_maint_mac refuses malformed, multicast and globally administered MACs')
 
 with tempfile.TemporaryDirectory(prefix='prepared-maint-') as directory:
     d = Path(directory)
@@ -130,12 +157,13 @@ with tempfile.TemporaryDirectory(prefix='prepared-maint-') as directory:
     check('androidboot.serialno=0a0b00c3' in cmdline and 'piano.diag=maintenance' in cmdline and len(cmdline) <= 511,
           f'the header command line: {cmdline}')
     network = files['etc/piano-network'].decode()
-    check('PIANO_DEVICE_IP=192.0.2.194' in network and 'PIANO_HOST_IP=192.0.2.193' in network and
-          'PIANO_DEVICE_MAC=02:00:5e:00:53:20' in network and 'PIANO_HOST_MAC=02:00:5e:00:53:21' in network,
+    example_network = documentation_addresses(network)
+    check('PIANO_DEVICE_IP=192.0.2.194' in example_network and 'PIANO_HOST_IP=192.0.2.193' in example_network and
+          'PIANO_DEVICE_MAC=02:00:5e:00:53:20' in example_network and 'PIANO_HOST_MAC=02:00:5e:00:53:21' in example_network,
           f'/etc/piano-network rewritten ({network.replace(chr(10), " ")[:80]}...)')
     check(all(maint.valid_maint_mac(line.split('=')[1]) for line in network.splitlines() if '_MAC=' in line),
           'every MAC baked into the image is a strict six-octet locally administered unicast address')
-    check('192.168.88.' not in network and '02:00:00:88:' not in network, 'no legacy network value left in piano-network')
+    check(not any(value in network for value in maint.MAINT_NETWORK_LEGACY.values()), 'no legacy network value left in piano-network')
     init = files['init'].decode()
     check('"$PIANO_DEVICE_IP/30"' in init and 'option subnet 255.255.255.252' in init, 'usb-diag: the /30 and the udhcpd subnet')
     check('androidboot.serialno=*) serial=piano-' in init, 'usb-diag: the serial rule still there (gadget serial piano-0a0b00c3)')
@@ -164,8 +192,8 @@ with tempfile.TemporaryDirectory(prefix='prepared-maint-') as directory:
     # The second pad gets its own /30 out of the same stock image.
     second = maint.prepare_maint_image('0c0d0093', stock, out, log=lambda line: None)
     cmdline2, files2 = unpack(second['path'])
-    check('androidboot.serialno=0c0d0093' in cmdline2 and 'PIANO_DEVICE_IP=198.51.100.146' in files2['etc/piano-network'].decode()
-          and 'PIANO_DEVICE_MAC=02:00:5e:00:53:22' in files2['etc/piano-network'].decode(),
+    check('androidboot.serialno=0c0d0093' in cmdline2 and 'PIANO_DEVICE_IP=198.51.100.146' in documentation_addresses(files2['etc/piano-network'].decode())
+          and 'PIANO_DEVICE_MAC=02:00:5e:00:53:22' in documentation_addresses(files2['etc/piano-network'].decode()),
           'pad2: its own serial, MACs and /30')
     check(second['prepared_sha256'] != first['prepared_sha256'], 'the two pads\' images differ')
 

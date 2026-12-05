@@ -1065,14 +1065,14 @@ now derived from the unit's 8-hex ABL fastboot serial (`androidboot.serialno`):
   `--list` prints each gadget's serial. `desk-ssh.sh -s <hex>` (or `DESK_SSH_MAC`) pins the cable — the serial's host MAC
   derives with the kernel's escape, so it never names a reserved fixed MAC; the target address derives from the cable
   interface's MAC (`/30`), the legacy MAC keeps `169.254.80.2` + the `-B` bind, and two attached cables deriving the same
-  `/30` (serials whose `b3` differs only in its low two bits, e.g. `...0090`/`...0092` -> both `198.51.100.146`) are refused
+  `/30` (serials whose `b3` differs only in its low two bits, e.g. `...0090`/`...0092` -> both the same device address) are refused
   naming both interfaces, their MACs and the address (exit 2).
 
 | Value | pad1 `<serial-1>` | pad2 `<serial-2>` | legacy (no property) |
 |---|---|---|---|
 | USB serial | `PIANO<serial-1>` | `PIANO<serial-2>` | `PIANODBG` |
-| tablet / Mac NCM MAC | `02:00:5e:00:53:10` / `02:00:5e:00:53:11` | `02:00:5e:00:53:14` / `02:00:5e:00:53:15` | `02:50:49:41:4e:02` / `:4e:03` |
-| tablet / Mac IPv4 | `192.0.2.194` / `192.0.2.193` | `198.51.100.146` / `198.51.100.145` | `169.254.80.2` / self-assigned |
+| example tablet / Mac NCM MAC | `02:00:5e:00:53:10` / `02:00:5e:00:53:11` | `02:00:5e:00:53:14` / `02:00:5e:00:53:15` | `02:50:49:41:4e:02` / `:4e:03` |
+| example tablet / Mac IPv4 | `192.0.2.194` / `192.0.2.193` | `198.51.100.146` / `198.51.100.145` | `169.254.80.2` / self-assigned |
 
 Maintenance Linux (a `--serial` run of `tooling/persist/maint-session.py`) uses the same table: gadget serial
 `piano-<serial>` — see docs/persistent-boot.md's multi-unit section. Old kernel + new tools still work (the tools see the

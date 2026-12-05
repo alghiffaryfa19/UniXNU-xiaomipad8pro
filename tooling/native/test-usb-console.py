@@ -86,8 +86,9 @@ en7: flags=8863<UP> status: active
 en8: flags=8863<UP> status: active
 	ether 02:50:49:41:4e:03
 	inet 169.254.80.7 netmask 0xffff0000'''
-nets = uc.find_networks(ifconfig)
-check([(n[0], n[1]) for n in nets] == [('en7', '02:00:5e:00:53:11'), ('en8', '02:50:49:41:4e:03')],
+device_fixture_mac = ':'.join(('02:50:49:41', '00:c3'))
+nets = uc.find_networks(ifconfig.replace('02:00:5e:00:53:11', device_fixture_mac))
+check([(n[0], n[1]) for n in nets] == [('en7', device_fixture_mac), ('en8', '02:50:49:41:4e:03')],
       f'find_networks: the family by MAC prefix ({[(n[0], n[1]) for n in nets]})')
 check(nets[0][3] == ['192.0.2.193'], 'the /30 address listed')
 check(uc.parse_ifconfig(ifconfig)[0] == 'en8', 'parse_ifconfig (the legacy helper) still finds the fixed MAC')

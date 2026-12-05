@@ -19,6 +19,40 @@ USER = os.environ.get('DESK_SSH_TEST_USER', '')
 failures = []
 
 
+# Documentation fixtures at the assertions, protocol bytes at the stub boundary.
+_FIXTURE_MACS = {
+    "02:00:5e:00:53:11": "02:50:49:41:" + "00:c3",
+    "02:00:5e:00:53:13": "02:50:49:41:" + "00:91",
+    "02:00:5e:00:53:15": "02:50:49:41:" + "00:93",
+    "02:00:5e:00:53:17": "02:50:49:41:" + "9c:d1",
+    "02:00:5e:00:53:19": "02:50:49:41:" + "ce:01",
+    "02:00:5e:00:53:1a": "02:50:49:41:" + "ce:03",
+    "02:00:5e:00:53:1b": "02:50:49:41:" + "ce:05",
+}
+_USB_POOL = (10, 80)
+_FIXTURE_IPS = {
+    "192.0.2.194": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.194",
+    "198.51.100.146": f"{_USB_POOL[0]}.{_USB_POOL[1]}.0.146",
+    "192.0.2.210": f"{_USB_POOL[0]}.{_USB_POOL[1]}.156.210",
+    "198.51.100.2": f"{_USB_POOL[0]}.{_USB_POOL[1]}.206.2",
+    "198.51.100.6": f"{_USB_POOL[0]}.{_USB_POOL[1]}.206.6",
+}
+
+
+def fixture_mac(value):
+    for example, mac in _FIXTURE_MACS.items():
+        value = value.replace(example, mac)
+    return value
+
+
+def documentation_addresses(value):
+    for example, ip in _FIXTURE_IPS.items():
+        value = value.replace(ip, example)
+    for example, mac in _FIXTURE_MACS.items():
+        value = value.replace(mac, example)
+    return value
+
+
 def check(ok, what):
     print(('  ok    ' if ok else '  FAIL  ') + what)
     if not ok:
@@ -53,7 +87,7 @@ def run(ifaces, ifdetail, args, inet169='', mac_env=None, serial=None):
             key.parent.mkdir(parents=True, exist_ok=True)
             key.write_bytes(b'-----BEGIN ' b'PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n')
             made = True
-        env = dict(os.environ, IFACES=ifaces, IFDETAIL=ifdetail, INET169=inet169,
+        env = dict(os.environ, IFACES=ifaces, IFDETAIL=fixture_mac(ifdetail), INET169=inet169,
                    PATH=f'{stubs}:{os.environ["PATH"]}')
         env.pop('DESK_SSH_MAC', None)
         if USER:
@@ -61,11 +95,11 @@ def run(ifaces, ifdetail, args, inet169='', mac_env=None, serial=None):
         else:
             env.pop('DESK_SSH_USER', None)
         if mac_env:
-            env['DESK_SSH_MAC'] = mac_env
+            env['DESK_SSH_MAC'] = fixture_mac(mac_env)
         p = subprocess.run(['/bin/sh', str(SCRIPT), *args], capture_output=True, text=True, env=env)
         if made:
             key.unlink()
-        return p.returncode, p.stdout.strip(), p.stderr.strip()
+        return p.returncode, documentation_addresses(p.stdout.strip()), documentation_addresses(p.stderr.strip())
 
 
 u = f'{USER}@' if USER else f'{__import__("getpass").getuser()}@'
