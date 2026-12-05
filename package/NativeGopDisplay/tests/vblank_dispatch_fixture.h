@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "../GopCompose.h"
 #include "../GopRefresh.h"
 #include "../GopSubmitDiagnostics.h"
 #include "../GopTimedPresent.h"
@@ -17,12 +18,21 @@ constexpr IOReturn kIOReturnBadArgument = static_cast<IOReturn>(0xe00002c2);
 constexpr IOReturn kIOReturnNoResources = static_cast<IOReturn>(0xe00002be);
 constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7);
 constexpr IOReturn kIOReturnOffline = static_cast<IOReturn>(0xe00002d7);
+constexpr unsigned kIOMessageServicePropertyChange = 1;
 
 static uint64_t now;
 uint64_t mach_absolute_time() { return now; }
 uint64_t mach_continuous_time() { return now; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *stamp) { *stamp = ns; }
 void absolutetime_to_nanoseconds(uint64_t stamp, uint64_t *ns) { *ns = stamp; }
+
+struct IOTimerEventSource {
+    uint64_t due = 0;
+    void cancelTimeout() { due = 0; }
+    IOReturn wakeAtTime(uint64_t stamp) { due = stamp; return kIOReturnSuccess; }
+    IOReturn setTimeoutUS(uint32_t us) { return wakeAtTime(now + 1000ull * us); }
+    IOReturn setTimeoutMS(uint32_t ms) { return setTimeoutUS(1000 * ms); }
+};
 
 struct OSSymbol {
     const char *name;
@@ -49,6 +59,7 @@ struct PianoDpu : IOService {
 };
 static PianoDpu dpu;
 IOService *IOService::copyMatchingService(OSDictionary *) { return &dpu; }
+IOReturn sendCursor(IOService *, PianoDpuCursorRequest &) { return kIOReturnSuccess; }
 
 namespace pianodpd {
 constexpr const char *kScanoutFunction = "DPScanout";
@@ -113,33 +124,60 @@ template<class T> T &at(void *object, size_t offset)
 }
 
 #define GOPLOG(...) std::printf(__VA_ARGS__)
+#define IOLog(...) GOPLOG(__VA_ARGS__)
 struct NativeGopDisplay : OSObject {
     uint32_t fRefreshHz = pianodpu::modes::kInheritedModeHz, fDpuModeHz = fRefreshHz;
     bool fPhysical = false, fFlipMode = true, fRefreshContract = true, fDynamicRefresh = false;
     bool fTimedPresent = true, fTimedEstimate = true;  // fixed 120 Hz, timed-present mode 2
     bool fPowerPublished = true, fPowerPublishedOn = true, fVblankArmed = false, fVblankDead = false;
-    uint64_t fVblankIrqTicks = 0, fVblankLeashFires = 0, fVblankMisses = 0;
+    bool fExternal = false, fPlugged = true, fVblIdleStop = false, fVblDarkStop = true;
+    bool fVblIdle = false, fVblStopped = false, fUnfinished = false;
+    bool fCursorDisplayOff = false, fWakeFrameSync = false;
+    uint64_t fWakeFrameOffAt = 0;
+    uint32_t fVblStops = 0, fVblankMisses = 0;
+    uint64_t fIdleStops = 0;
+    uint64_t fVblankIrqTicks = 0, fVblankLeashFires = 0;
     uint64_t fVBLDue = 0, fTickRuns = 0, fVBLLate = 0, fVBLLateMaxNs = 0;
     uint64_t fTimedVblankStamp = 0, fTimedPeriod = 0, fTimedHorizon = 0;
     uint64_t fTimedEstimates = 0, fTimedEvaluated = 0, fTimedEscapes = 0, fTimedDeferred = 0;
     const OSSymbol *fDpuVblankSymbol = nullptr;
     IOService *fDpuVblank = nullptr;
     IOInterruptEventSource *fVblankIrq;
+    IOTimerEventSource timer;
+    IOTimerEventSource *fVBL = &timer;
     goptimed::VblankPhase fTimedPhase;
     gopsubmit::SubmitTimes fSubmitTimes;
+    struct { unsigned refreshLeft = 0; } fPipe;
 
     IOMFBSwapIORequest *queued = nullptr;
+    IOMFBSwapIORequest *fWaitingSwap = nullptr;
+    bool runScheduler = false;
     bool presentationOnline() const { return true; }
+    const char *logTag() const { return ""; }
     void pollDpHead() {}
+    void setProperty(const char *, bool) {}
+    void messageClients(unsigned, void *) {}
+    void darkIdleDark() {}
+    void markScaleTerminal() {}
+    IOService *dpuService(bool) { return nullptr; }
+    bool vblankReady() const { return !fVblankDead && fVblankIrq; }
     void swap_begin_gated()
     {
+        timer.cancelTimeout();
         if (queued && !deferTimedPresent(queued)) queued = nullptr;
+        if (runScheduler) assert(scheduleVblank() == kIOReturnSuccess);
     }
+    IOReturn scheduleVblank();
+    bool timedVblankEligible() const;
     bool vblankArm(bool);
     void vblankTick(bool);
     static void vblankIrqFired(OSObject *, IOInterruptEventSource *, int);
+    static void vblFired(OSObject *, IOTimerEventSource *);
+    void publishDisplayPower(bool);
     bool deferTimedPresent(IOMFBSwapIORequest *);
 };
+
+constexpr size_t kSwapQueueFirst = offsetof(NativeGopDisplay, queued);
 
 static void testHardwareTimedPresent(IOInterruptEventSource &irq)
 {
@@ -178,10 +216,109 @@ static void testHardwareTimedPresent(IOInterruptEventSource &irq)
     assert(!irq.pending);
 }
 
+static void testTimedPresentAcrossQueueIdle(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    display.fVblankIrq = &irq;
+    display.runScheduler = true;
+    const uint64_t nominal = goprefresh::periodNs(display.fRefreshHz);
+    const uint64_t period = nominal + 2000;
+    const uint64_t first = period * 200;
+    IOSurface surface;
+    IOMFBSwapIORequest swap{.surface = &surface};
+
+    // Model 60 Hz submissions. Between submissions the queue drains and the
+    // next pair of hardware edges still arrives at the panel's 120 Hz rate.
+    for (unsigned i = 0; i < 70; ++i) {
+        now = first + i * period - period / 2;
+        if (i % 2 == 0) {
+            display.fPipe.refreshLeft = 1;
+            display.swap_begin_gated();
+        } else {
+            display.fPipe.refreshLeft = 0;
+            swap.requested = now;
+            display.queued = &swap;
+            display.swap_begin_gated();
+            assert(display.fVblIdle && !display.queued);
+        }
+        now = first + i * period;
+        fireVblankClients(kPianoDpuVsyncIntf1);
+        if (irq.pending) {
+            irq.pending = false;
+            display.vblankIrqFired(&display, &irq, 1);
+        }
+    }
+    if (display.fTimedPhase.measuredPeriod != period) {
+        std::fprintf(stderr, "Queue-idle gaps left period_ns=%llu after %llu estimates\n",
+                     static_cast<unsigned long long>(display.fTimedPhase.measuredPeriod),
+                     static_cast<unsigned long long>(display.fTimedEstimates));
+        std::exit(1);
+    }
+    assert(display.fTimedEstimates == 1 && display.fTimedEvaluated > 0);
+    assert(display.fVblankIrqTicks == 70 && display.fTickRuns == 35 && display.fIdleStops == 35);
+    assert(display.fTimedPhase.usable(now, nominal));
+
+    // This request would wait with the nominal period, but is due with the estimate.
+    swap.requested = now + nominal * 3 / 2 + 1000;
+    assert(goptimed::deferred(goptimed::decide(swap.requested, {now, now, now, nominal, display.fTimedHorizon, 0})));
+    assert(!display.deferTimedPresent(&swap));
+
+    // With no more work, IRQs must neither extend the idle window nor run the queue.
+    const uint64_t idleDeadline = display.fVBLDue;
+    while (now < idleDeadline) {
+        now += period;
+        fireVblankClients(kPianoDpuVsyncIntf1);
+        assert(irq.pending);
+        irq.pending = false;
+        display.vblankIrqFired(&display, &irq, 1);
+    }
+    assert(!display.fVblankArmed && !display.fTimedPhase.anchor && !display.timer.due);
+    assert(display.fTickRuns == 35 && gFlipper.intrEn == 0);
+    display.vblankIrqFired(&display, &irq, 1);   // a pending action after disarm
+    assert(!display.fVblankArmed && !display.timer.due);
+}
+
+static void testTimedIdleStops(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    display.fVblankIrq = &irq;
+    display.runScheduler = true;
+
+    display.fTimedEstimate = false;
+    assert(display.vblankArm(true));
+    display.swap_begin_gated();
+    assert(!display.fVblankArmed && !display.timer.due);
+
+    display.fTimedEstimate = true;
+    display.swap_begin_gated();
+    assert(display.fVblankArmed && display.timer.due);
+    display.publishDisplayPower(false);
+    assert(!display.fVblankArmed && !display.timer.due && !display.fVblankDead);
+    assert(!display.fTimedPhase.anchor && gFlipper.intrEn == 0);
+
+    display.publishDisplayPower(true);
+    display.swap_begin_gated();
+    assert(display.fVblankArmed);
+    now += goprefresh::periodNs(display.fRefreshHz);
+    fireVblankClients(kPianoDpuVsyncIntf1);
+    assert(irq.pending);
+    irq.pending = false;
+    display.vblankIrqFired(&display, &irq, 1);
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(display.timer.due);
+        now = display.timer.due;
+        display.vblFired(&display, &display.timer);
+    }
+    assert(display.fVblankDead && !display.fVblankArmed && !display.timer.due);
+    assert(!display.fTimedPhase.measuredPeriod && gFlipper.intrEn == 0);
+}
+
 int main()
 {
     IOInterruptEventSource irq;
     testHardwareTimedPresent(irq);
+    testTimedPresentAcrossQueueIdle(irq);
+    testTimedIdleStops(irq);
 
     const auto *name = OSSymbol::withCStringNoCopy(kPianoDpuVblankFunction);
     assert(dpu.callPlatformFunction(name, false, nullptr, &irq, nullptr, nullptr) == kIOReturnBadArgument);
@@ -189,5 +326,5 @@ int main()
     PianoDpuVblankRequest request{sizeof(request), kPianoDpuVblankVersion, 1, kPianoDpuVsyncIntf1, 0};
     assert(dpu.callPlatformFunction(name, false, &request, &irq, nullptr, nullptr) == kIOReturnOffline);
     assert(!request.outLive && gFlipper.intrEn == 0);
-    std::puts("GOP vblank dispatch: 2 cases passed (timed-present with 66 IRQ samples, refusal status)");
+    std::puts("GOP vblank dispatch: 4 cases passed (timed present, queue idle, power and watchdog, refusal status)");
 }

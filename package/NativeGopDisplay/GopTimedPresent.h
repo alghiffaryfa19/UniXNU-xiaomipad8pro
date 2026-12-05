@@ -27,6 +27,7 @@ constexpr bool consecutive(uint64_t now, uint64_t last, uint64_t nominal)
 }
 
 struct VblankPhase {
+    static constexpr unsigned kSpanFrames = 64;
     uint64_t last = 0, anchor = 0;
     uint64_t spanStart = 0, measuredPeriod = 0;
     unsigned spanFrames = 0;
@@ -48,7 +49,6 @@ struct VblankPhase {
         if (!spanFrames)
             spanStart = previous;
         // Only the endpoint IRQ latencies affect this average.
-        constexpr unsigned kSpanFrames = 64;
         if (++spanFrames < kSpanFrames)
             return false;
         const uint64_t average = (stamp - spanStart + kSpanFrames / 2) / kSpanFrames;
