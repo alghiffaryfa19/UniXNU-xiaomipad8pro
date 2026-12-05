@@ -74,7 +74,7 @@ struct UfsLinkSnapshot {
   uint32_t peer[kSnapPeers] = {}, peerOk = 0;
 };
 static UfsLinkSnapshot gSnap;
-static uint32_t gAh8Clk = 0;          // machdep.native_ufs_ah8_clk (hostAh8ClockSet)
+static uint32_t gAh8Clk = 1;          // machdep.native_ufs_ah8_clk (hostAh8ClockSet)
 
 struct UfsRecoverState {
   uint32_t mode = kRecoverReset;      // machdep.native_ufs_recover / native-ufs-recover=N
