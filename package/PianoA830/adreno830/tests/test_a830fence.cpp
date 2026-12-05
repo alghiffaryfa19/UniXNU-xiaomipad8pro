@@ -233,7 +233,10 @@ void displayWatch()
     unsigned failed=0;
     for(uint32_t i=1;i<=rounds;++i) {
         next.store(i,std::memory_order_release);
-        failed+=fence.watchDisplay(i+2,guard)!=kIOReturnSuccess;
+        const auto watched=fence.watchDisplay(i+2,guard);
+        if(watched!=kIOReturnSuccess && ++failed==1)
+            std::fprintf(stderr,"display watch race: round=%u observed=%u status=%#x lost=%u irqOff=%u polled=%u\n",
+                         i,fence.completed(),unsigned(watched),fence.lost(),rig->irq.off(),rig->irq.polled());
     }
     gpu.join();
     EXPECT(!failed);
