@@ -313,7 +313,7 @@ piano-backlight-auto|D|1|-|-|PianoBacklight/PianoSensors and userland brightness
 piano-cpufreq-cap0|D|3532|-|-|explicit CPU cap sets capGiven
 piano-cpufreq-cap1|D|4320|-|-|explicit CPU cap sets capGiven
 piano-rotate|B|-|-|-|Pad1-only userland rotation level and PianoSensors; both read the argument
-piano-keyboard-auth|B|-|-|-|Pad2-only cover auth; the challenge comes from the cover but the enable is a boot-policy knob
+piano-keyboard-auth|B|-|-|-|explicit override for the /chosen piano-cover-auth unit-pack property
 native-ufs-iacr|B|-|-|-|Pad2-only interrupt aggregation; live qualification is still open
 native-gop-display-frame-info|X|1|-|-|frame-info lane was armed but the live GOP gate reported off
 piano-gpu-irq|X|1|-|-|GPU fence IRQ uses the piano- prefix at the boot argument reader
