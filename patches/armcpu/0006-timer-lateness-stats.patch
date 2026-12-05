@@ -71,7 +71,7 @@ index 3bbd1c0..27d7f84 100644
 +      __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
 +      __atomic_store_n (&gTimerStatsHz, hz, __ATOMIC_RELAXED);
 +    }
-     unsigned timerPriority = 0;
+     unsigned timerPriority = 1;
 @@ -495,2 +544,3 @@ bool ArmCpu::start (IOService *provider)
    info.powergate_latency = gIdleLatencyNs;
 +  if (gTimerStatsHz != 0) { info.processor_idle = &ArmCpu::idleNotify; }

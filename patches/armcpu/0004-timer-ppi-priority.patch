@@ -37,7 +37,7 @@ index 69d0fe0..4062ee3 100644
 +    unsigned timerPriority = 1;
 +    PE_parse_boot_argn ("armcpu-timer-priority", &timerPriority, sizeof (timerPriority));
 +    gRaiseTimerPriority = timerPriority == 1;
-     uint64_t idleLatencyUs = 0;
+     uint64_t idleLatencyUs = 130;
 @@ -465,2 +483,6 @@ bool ArmCpu::start (IOService *provider)
      if ((!skipGic && !prepareGic ()) || !IOCPU::start (provider)) { return false; }
 +    if (gRaiseTimerPriority && !skipGic) {
