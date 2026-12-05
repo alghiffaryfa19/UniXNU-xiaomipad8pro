@@ -1,0 +1,59 @@
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 77edc65..52b9e91 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -207,6 +207,7 @@ static void vnode_dropiocount(vnode_t);
+ static vnode_t checkalias(vnode_t vp, dev_t nvp_rdev);
+ static int  vnode_reload(vnode_t);
+ 
++uint32_t virt_union_visflags(mount_t mp);
+ static int unmount_callback(mount_t, __unused void *);
+ 
+ static void insmntque(vnode_t vp, mount_t mp);
+@@ -4290,6 +4291,7 @@ struct unmount_info {
+ 	int     u_busy; // EBUSY failed unmounts
+ 	int     u_count; // Total volumes iterated
+ 	int     u_only_non_system;
++	int     u_defer_visible_root;
+ };
+ 
+ static int
+@@ -4304,9 +4306,16 @@ unmount_callback(mount_t mp, void *arg)
+ 	mntname = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_NOFAIL);
+ 	strlcpy(mntname, mp->mnt_vfsstat.f_mntonname, MAXPATHLEN);
+ 
+-	if (uip->u_only_non_system
+-	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
+-		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
++	const char *reason = NULL;
++	if (uip->u_only_non_system) {
++		if ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM)) {
++			reason = "";
++		} else if (uip->u_defer_visible_root && (virt_union_visflags(mp) & MNT_ROOTFS)) {
++			reason = " (visible root, pass 2)";
++		}
++	}
++	if (reason != NULL) {
++		printf("unmount(%d) %s skipped%s\n", uip->u_only_non_system, mntname, reason);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+ 	} else {
+ 		printf("unmount(%d) %s\n", uip->u_only_non_system, mntname);
+@@ -4337,6 +4346,10 @@ vfs_unmountall(int only_non_system)
+ {
+ 	int mounts, sec = 1;
+ 	struct unmount_info ui;
++	ui.u_defer_visible_root = 1;
++	if (only_non_system) {
++		(void)PE_parse_boot_argn("k27-root-pass2", &ui.u_defer_visible_root, sizeof(ui.u_defer_visible_root));
++	}
+ 
+ 	/*
+ 	 * Ensure last-completion-time is valid before anyone can see that
+@@ -4905,7 +4918,6 @@ again:
+ 	return error;
+ }
+ 
+-uint32_t virt_union_visflags(mount_t mp);
+ 
+ /*
+  * Do a sysctl by fsid.
