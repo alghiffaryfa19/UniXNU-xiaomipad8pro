@@ -1,0 +1,156 @@
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index b695321..eb5bc14 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -4649,6 +4649,16 @@ SYSCTL_INT(_vm, OID_AUTO, vm_copy_src_large, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_ma
+ SYSCTL_SCALABLE_COUNTER(_vm, vm_page_internal_count, vm_page_internal_count, "");
+ SYSCTL_SCALABLE_COUNTER(_vm, vm_page_external_count, vm_page_external_count, "");
+ 
++#if defined(__arm64__)
++extern uint64_t piano_icache_pipt_required;
++extern uint64_t piano_icache_pipt_eligible;
++
++SYSCTL_QUAD(_vm, OID_AUTO, piano_icache_pipt_required, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_icache_pipt_required, "I-cache fast path required CPU mask");
++SYSCTL_QUAD(_vm, OID_AUTO, piano_icache_pipt_eligible, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_icache_pipt_eligible, "I-cache fast path eligible CPU mask");
++#endif
++
+ #if XNU_TARGET_OS_OSX
+ extern uint64_t piano_idle_compress_runs;
+ extern uint64_t piano_idle_compress_queued;
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 6487e07..8166194 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -483,6 +483,10 @@ arm_init(
+ 	boot_cpu_id = ml_get_boot_cpu_number();
+ 	assert(boot_cpu_id >= 0 && boot_cpu_id <= ml_get_max_cpu_number());
+ 
++#if defined(__arm64__)
++	piano_icache_pipt_bootstrap(ml_get_max_cpu_number(), boot_cpu_id);
++#endif
++
+ 	BootCpuData.cpu_number = (unsigned short)boot_cpu_id;
+ 	BootCpuData.intstack_top = (vm_offset_t) &intstack_top;
+ 	BootCpuData.istackptr = &intstack_top;
+@@ -748,6 +752,10 @@ arm_init_cpu(
+ 	}
+ #endif
+ 
++#if defined(__arm64__)
++	piano_icache_pipt_probe(cpu_data_ptr->cpu_number);
++#endif
++
+ 	os_atomic_andnot(&cpu_data_ptr->cpu_flags, SleepState, relaxed);
+ 
+ 
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index b5b3ba9..874cc0b 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -47,6 +47,53 @@
+ 
+ #include <arm/misc_protos.h>
+ 
++#if defined(__arm64__)
++#include <arm64/proc_reg.h>
++#include <os/atomic_private.h>
++#include <pexpert/pexpert.h>
++
++/* Logical CPU mask from the ADT. A missing or unqualified CPU keeps IALLUIS. */
++uint64_t piano_icache_pipt_required;
++uint64_t piano_icache_pipt_eligible;
++
++static bool
++piano_icache_ctr_eligible(uint64_t ctr)
++{
++	const unsigned int line_bytes = 4u << (ctr & 0xfu);
++	return (ctr & CTR_EL0_L1Ip_MASK) == CTR_EL0_L1Ip_PIPT &&
++	       line_bytes >= (1u << MMU_I_CLINE);
++}
++
++void
++piano_icache_pipt_probe(unsigned int cpu)
++{
++	if (piano_icache_pipt_required == 0 || cpu >= 64) {
++		return;
++	}
++
++	const uint64_t bit = 1ull << cpu;
++	if (piano_icache_ctr_eligible(__builtin_arm_rsr64("CTR_EL0"))) {
++		os_atomic_or(&piano_icache_pipt_eligible, bit, release);
++	} else if (os_atomic_andnot_orig(&piano_icache_pipt_eligible, bit, release) & bit) {
++		/* A CPU returning with a different CTR must use a fresh full invalidation. */
++		InvalidatePoU_Icache();
++	}
++}
++
++void
++piano_icache_pipt_bootstrap(unsigned int max_cpu, unsigned int boot_cpu)
++{
++	unsigned int enabled = 0;
++	if (!PE_parse_boot_argn("piano-icache-pipt", &enabled, sizeof(enabled)) ||
++	    enabled != 1 || max_cpu >= 64) {
++		return;
++	}
++
++	piano_icache_pipt_required = UINT64_MAX >> (63 - max_cpu);
++	piano_icache_pipt_probe(boot_cpu);
++}
++#endif
++
+ /*
+  * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
+  */
+diff --git a/osfmk/arm/caches_internal.h b/osfmk/arm/caches_internal.h
+index 96167cc..c2a681e 100644
+--- a/osfmk/arm/caches_internal.h
++++ b/osfmk/arm/caches_internal.h
+@@ -83,6 +83,10 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ 
+ extern void InvalidatePoU_Icache(void);
+ extern void InvalidatePoU_IcacheRegion(vm_offset_t va, size_t length);
++#if defined(__arm64__)
++extern void piano_icache_pipt_bootstrap(unsigned int max_cpu, unsigned int boot_cpu);
++extern void piano_icache_pipt_probe(unsigned int cpu);
++#endif
+ 
+ extern void cache_sync_page(ppnum_t pp);
+ 
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index 58a91a8..79e00b4 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -62,7 +62,17 @@ LEXT(InvalidatePoU_IcacheRegion)
+ 	ARM64_STACK_PROLOG
+ 	PUSH_FRAME
+ 	bl		EXT(CleanPoU_DcacheRegion)
+-#if __ARM_IC_NOALIAS_ICACHE__
++#if !__ARM_IC_NOALIAS_ICACHE__
++	adrp	x9, EXT(piano_icache_pipt_required)@page
++	ldr	x10, [x9, EXT(piano_icache_pipt_required)@pageoff]
++	cbz	x10, L_ipui_full
++	adrp	x9, EXT(piano_icache_pipt_eligible)@page
++	add	x9, x9, EXT(piano_icache_pipt_eligible)@pageoff
++	ldar	x9, [x9]
++	cmp	x9, x10
++	b.ne	L_ipui_full
++	cbz	x1, L_ipui_return
++#endif
+ 	mov		x9, #((1<<MMU_I_CLINE)-1) 
+ 	and		x2, x0, x9
+ 	bic		x0, x0, x9							// Cached aligned
+@@ -76,8 +86,11 @@ L_ipui_loop:
+ 	b.pl	L_ipui_loop							// Loop in counter not null
+ 	dsb		sy
+ 	isb		sy
+-#else
++#if !__ARM_IC_NOALIAS_ICACHE__
++	b	L_ipui_return
++L_ipui_full:
+ 	bl		EXT(InvalidatePoU_Icache)
++L_ipui_return:
+ #endif
+ 	POP_FRAME
+ 	ARM64_STACK_EPILOG EXT(InvalidatePoU_IcacheRegion)

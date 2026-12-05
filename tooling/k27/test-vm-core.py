@@ -216,6 +216,66 @@ int main(void) {
 ''')
 
 
+class ICachePiptTests(KernelSourceTest):
+    def test_each_cpu_must_qualify(self):
+        src = self.source('osfmk/arm/caches.c')
+        start = src.find('static bool\npiano_icache_ctr_eligible')
+        self.assertGreaterEqual(start, 0)
+        stop = src.index('#endif', start)
+        asm = self.source('osfmk/arm64/caches_asm.s')
+        self.assertRegex(asm, r'ldar\s+x9, \[x9\]\s+cmp\s+x9, x10\s+b.ne\s+L_ipui_full')
+        self.assertRegex(asm, r'L_ipui_full:\s+bl\s+EXT\(InvalidatePoU_Icache\)')
+        self.compile_and_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#define CTR_EL0_L1Ip_MASK (3ULL << 14)
+#define CTR_EL0_L1Ip_PIPT (3ULL << 14)
+#define MMU_I_CLINE 6
+#define __builtin_arm_rsr64(reg) (test_ctr)
+#define os_atomic_or(p, bit, order) (*(p) |= (bit))
+#define os_atomic_andnot_orig(p, bit, order) andnot_orig(p, bit)
+static uint64_t piano_icache_pipt_required, piano_icache_pipt_eligible;
+static uint64_t test_ctr = CTR_EL0_L1Ip_PIPT | 4;
+static unsigned int boot_arg, invalidations;
+static bool PE_parse_boot_argn(const char *name, unsigned int *value, unsigned long size) {
+    assert(strcmp(name, "piano-icache-pipt") == 0 && size == sizeof(*value));
+    *value = boot_arg;
+    return boot_arg != 0;
+}
+static uint64_t andnot_orig(uint64_t *mask, uint64_t bit) {
+    uint64_t old = *mask;
+    *mask &= ~bit;
+    return old;
+}
+static void InvalidatePoU_Icache(void) { invalidations++; }
+''' + src[start:stop] + r'''
+int main(void) {
+    piano_icache_pipt_bootstrap(7, 0);
+    assert(piano_icache_pipt_required == 0 && piano_icache_pipt_eligible == 0);
+    boot_arg = 1;
+    piano_icache_pipt_bootstrap(64, 0);
+    assert(piano_icache_pipt_required == 0);
+    piano_icache_pipt_bootstrap(7, 0);
+    assert(piano_icache_pipt_required == 255 && piano_icache_pipt_eligible == 1);
+    for (unsigned int cpu = 1; cpu < 7; cpu++) {
+        piano_icache_pipt_probe(cpu);
+    }
+    assert(piano_icache_pipt_eligible == 127);
+    test_ctr = CTR_EL0_L1Ip_PIPT | 3;  // Only 32-byte lines.
+    piano_icache_pipt_probe(7);
+    assert(piano_icache_pipt_eligible == 127);
+    test_ctr = CTR_EL0_L1Ip_PIPT | 4;
+    piano_icache_pipt_probe(7);
+    assert(piano_icache_pipt_eligible == 255);
+    test_ctr = 4;                    // A non-PIPT CPU rejoins.
+    piano_icache_pipt_probe(2);
+    assert(piano_icache_pipt_eligible == 251 && invalidations == 1);
+}
+''')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)
