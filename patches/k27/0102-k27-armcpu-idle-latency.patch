@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <build@piano.invalid>
+Date: Sat, 5 Dec 2026 21:41:28 +0800
+Subject: [PATCH] Return to the scheduler for a proximate timer with registered
+ wake cost
+
+---
+ bsd/dev/arm64/sysctl.c | 7 +++++++
+ osfmk/arm64/cpu.c      | 6 ++++--
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 5eaf8a5..5f5d2fe 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -28,6 +28,13 @@
+ 
+ extern uint64_t wake_abstime;
+ 
++#if XNU_ARMCPU
++extern uint64_t virt_idle_exit[4];
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_idle_proximate_returns,
++    CTLFLAG_RD | CTLFLAG_LOCKED, &virt_idle_exit[2],
++    "Idle entries that returned to the scheduler for a proximate timer");
++#endif
++
+ #if DEVELOPMENT || DEBUG
+ /* Various tuneables to modulate selection of WFE in the idle path */
+ extern int wfe_rec_max;
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 7e5fb63..46f16f5 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -583,8 +583,10 @@ cpu_idle(void)
+ 			KDBG(CPUPM_IDLE_TIMER_WFE | DBG_FUNC_END, ipending, cpu_data_ptr->wfe_count, ~0ULL);
+ 			assert(ipending == true);
+ 		}
+-		if (idle_wfe_poll) {
+-			/* Back to machine_idle() */
++		if (idle_wfe_poll || cpu_data_ptr->cpu_idle_latency != 0) {
++			/* An explicitly registered wake cost also bypasses WFI for a
++			 * proximate deadline on guests. Reevaluate in machine_idle()
++			 * without enabling the guest's separate WFE polling mode. */
+ 			os_atomic_inc(&virt_idle_exit[2], relaxed);
+ 			Idle_load_context();
+ 		}

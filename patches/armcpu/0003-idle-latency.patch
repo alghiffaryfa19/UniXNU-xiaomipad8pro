@@ -1,0 +1,40 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 9fece58..69d0fe0 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -33,2 +33,3 @@ volatile uint32_t armcpu_gic_boot[8];
+ volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
++static uint32_t gIdleLatencyNs = 0;        // armcpu-idle-latency-us, set by the boot CPU
+ static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
+@@ -419,2 +420,9 @@ void ArmCpu::enableGic (void)
+ 
++// XNU accepts nanoseconds. Keep the experimental value bounded, including on
++// firmware where a bad parameter would otherwise spin for seconds.
++static constexpr uint32_t idleLatencyNs (uint64_t requestedUs)
++{
++  return requestedUs <= 5000 ? static_cast<uint32_t> (requestedUs * 1000) : 0;
++}
++
+ bool ArmCpu::start (IOService *provider)
+@@ -450,2 +458,5 @@ bool ArmCpu::start (IOService *provider)
+   } else {
++    uint64_t idleLatencyUs = 0;
++    PE_parse_boot_argn ("armcpu-idle-latency-us", &idleLatencyUs, sizeof (idleLatencyUs));
++    gIdleLatencyNs = idleLatencyNs (idleLatencyUs);
+     uint64_t bootMpidr;
+@@ -461,2 +472,3 @@ bool ArmCpu::start (IOService *provider)
+   info.log_id = logicalId;
++  info.powergate_latency = gIdleLatencyNs;
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
+@@ -487,2 +499,3 @@ bool ArmCpu::start (IOService *provider)
+   if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
++  if (gIdleLatencyNs != 0) { IORegistryEntry::setProperty ("ArmCpuIdleLatencyUS", gIdleLatencyNs / 1000, 32); }
+   armcpu_registered = 1;
+@@ -513,2 +526,3 @@ bool ArmCpu::finishSecondary (void)
+   info.log_id = logicalId;
++  info.powergate_latency = gIdleLatencyNs;
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
+@@ -519,2 +533,3 @@ bool ArmCpu::finishSecondary (void)
+   setCPUNumber (info.log_id);
++  if (gIdleLatencyNs != 0) { IORegistryEntry::setProperty ("ArmCpuIdleLatencyUS", gIdleLatencyNs / 1000, 32); }
+   armcpu_smp_step[logicalId] = 2;

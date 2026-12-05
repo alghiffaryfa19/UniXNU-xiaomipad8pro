@@ -53,5 +53,32 @@ class ArmCpuHostTests(unittest.TestCase):
         self.assertIn(r'msr icc_sgi1r_el1, %1\n\tisb\n\tmrs %0, cntvct_el0', self.text)
 
 
+    def test_idle_latency_registration(self):
+        self.assertEqual(self.text.count('info.powergate_latency = gIdleLatencyNs;'), 2)
+        self.assertEqual(self.text.count('setProperty ("ArmCpuIdleLatencyUS",'), 2)
+        registration = self.text.index('PE_parse_boot_argn ("armcpu-idle-latency-us"')
+        self.assertLess(registration, self.text.index('!prepareGic ()', registration))
+        policy = re.search(r'static constexpr uint32_t idleLatencyNs .*?^}', self.text,
+                           re.MULTILINE | re.DOTALL).group()
+        fixture = self.root / 'latency.cpp'
+        fixture.write_text('#include <cstdint>\n' + policy + """
+static_assert(idleLatencyNs(0) == 0);
+static_assert(idleLatencyNs(1) == 1000);
+static_assert(idleLatencyNs(129) == 129000);
+static_assert(idleLatencyNs(130) == 130000);
+static_assert(idleLatencyNs(5000) == 5000000);
+static_assert(idleLatencyNs(5001) == 0);
+static_assert(idleLatencyNs(UINT64_MAX) == 0);
+""")
+        subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-fsyntax-only', fixture],
+                       check=True)
+        paths = [entry['path'] for entry in driver.source.patch_plan(None, 'k273', 'native', 66)]
+        native = 'k27/0102-k27-armcpu-idle-latency.patch'
+        self.assertIn(native, paths)
+        patch = (REPO / 'patches' / native).read_text()
+        self.assertIn('if (idle_wfe_poll || cpu_data_ptr->cpu_idle_latency != 0)', patch)
+        self.assertIn('&virt_idle_exit[2]', patch)
+
+
 if __name__ == '__main__':
     unittest.main()

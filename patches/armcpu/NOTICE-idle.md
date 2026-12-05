@@ -7,3 +7,4 @@ The patches adapt the following commits from the
 | Patch | Source |
 | --- | --- |
 | `0002-darwin-inline-asm.patch` | `4168c1711decb7011db7cde566583f1fc60efff2` |
+| `0003-idle-latency.patch` and k27 `0102` | `b8829e22d1cb81b8825c68184a04d3d425f80b86` (registration and near-deadline behavior) |
