@@ -795,6 +795,8 @@ int main()
         /* The hang snapshot: CB0 then CB2 FSR, FAR low, FAR high, in that order. */
         const size_t snapshot=tr::lines.size();
         A830HangSnapshot hang={};
+        hang.cxOn=true;
+        hang.cause=A830FaultWatchdog;
         recoveryOps.snapshot(recoveryOps.context,&hang);
         std::vector<std::string> reads;
         for(size_t i=snapshot;i<tr::lines.size();++i)

@@ -281,6 +281,7 @@ public:
      * collapse with a temporary host GX vote when GX is still on; RSCC sleep (record only); GBIF halt released. Always
      * completes; warnings say what did not. The GMU is then off and the OOB references are dropped. */
     IOReturn forceOff(bool strict=false);
+    IOReturn collapseGxForCxOff();  /* CM3 is already in reset; use only the GX clock controller */
     /* CX power and clocks, IRQ and HFI quiescence are proved by the caller. Uses CX registers only. */
     bool gxOffProven();
     IOReturn forceOffStrict(int (*gxVote)(void *,int),void *cookie);

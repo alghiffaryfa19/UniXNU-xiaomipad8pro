@@ -16,11 +16,11 @@ static A830PowerState gPower;
 static A830Recovery gRecovery;
 
 static void boot(const A830RecoveryConfig &config=A830RecoveryConfig{},const A830PowerConfig &power=A830PowerConfig{},
-                 const A830RecoveryOps &rops=gRecoveryOps)
+                 const A830RecoveryOps &rops=gRecoveryOps,const A830PowerOps &ops=gPowerOps)
 {
     resetAll();
-    CHECK(gPower.init(power,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
-    CHECK(gRecovery.init(config,gIo,gPowerEnv,gPowerOps,rops,&gPower)==kIOReturnSuccess);
+    CHECK(gPower.init(power,gIo,gPowerEnv,ops)==kIOReturnSuccess);
+    CHECK(gRecovery.init(config,gIo,gPowerEnv,ops,rops,&gPower)==kIOReturnSuccess);
     gPower.start(4,3);
     gOps.lastSubmitted=120;gOps.retired=117;gOps.jobs=3;
     gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0x00800004u;
@@ -190,6 +190,70 @@ static void testFailedRecovery()
     gHw.gbifAck=false;gHw.rbbmGbifAck=false;
     CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnSuccess && gRecovery.stats().gbifTimeouts==3);
     CHECK(!gOps.lastArgs.rsccWake);
+}
+
+static void testColdRecovery()
+{
+    A830PowerOps ops=gPowerOps;
+    ops.prepareCxCollapse=[](void *) {return gOps.hit("prepareCxCollapse");};
+    A830RecoveryOps rops=gRecoveryOps;
+    rops.qualificationQuiesce=[](void *) {return gOps.hit("strictQuiesce");};
+    for(bool revive:{false,true})for(bool fail:{false,true}) {
+        boot({}, {},rops,ops);
+        CHECK(gPower.cxOn());
+        if(revive) {
+            gRecovery.declareLost(A830FaultGmu,0,kIOReturnIOError);
+            CHECK(NativeAdrenoOpenRefusal(gRecovery.lost(),0,0)==NativeAdrenoReturnNotResponding);
+            gStatus.lost.clear();
+            gEnv.now+=A830Recovery::ReviveDelayNs;
+        }
+        gOps.fail["gmuForceOff"]=kIOReturnNotReady;
+        if(fail) {
+            gOps.fail["gmuStart"]=kIOReturnIOError;
+            gOps.failStep=0x41;
+        }
+        gOps.during=[](const std::string &name) {
+            if(name=="cxPowerOn")CHECK(!gPower.cxOn() && gPower.cxLost() && adreno830_recovery_gate()!=A830GateOpen);
+        };
+        if(revive)CHECK(gRecovery.reviveTick(gEnv.now));
+        else CHECK(gRecovery.recover(A830FaultGmu,0)==(fail?kIOReturnIOError:kIOReturnSuccess));
+        CHECK(gOps.count("prepareCxCollapse")==1 && gOps.count("cxPowerOff")==1 && gOps.count("cxPowerOn")==1);
+        CHECK(gOps.index("gmuForceOff")<gOps.index("prepareCxCollapse") &&
+              gOps.index("prepareCxCollapse")<gOps.index("cxPowerOff") && gOps.index("cxPowerOff")<gOps.index("cxPowerOn"));
+        CHECK(gOps.index("cxPowerOn")<gOps.index("smmuRestore") && gOps.index("smmuRestore")<gOps.index("cxTimerSeed") &&
+              gOps.index("cxTimerSeed")<gOps.index("gmuStart") && gOps.lastArgs.cxLost && !gOps.lastArgs.rsccWake);
+        CHECK(gOps.count("gmuStart")==1 && gRecovery.stats().revives==unsigned(revive));
+        if(fail) {
+            CHECK(gRecovery.lost() && adreno830_recovery_gate()==A830GateLost && gOps.count("cpStart")==0);
+            CHECK(gRecovery.stats().failures==1 && gRecovery.stats().recoveries==0 && gStatus.lost.size()==1);
+            CHECK(gStatus.lost.back()[0]==A830SGmu && gStatus.lost.back()[1]==0x41);
+            CHECK(NativeAdrenoOpenRefusal(gRecovery.lost(),0,0)==NativeAdrenoReturnNotResponding);
+            CHECK(!gRecovery.reviveTick(gEnv.now));
+        } else {
+            CHECK(!gRecovery.lost() && adreno830_recovery_gate()==A830GateOpen && gPower.phase()==A830PowerActive);
+            CHECK(gOps.fence==120 && gOps.count("fenceSignal")==1 && gOps.index("fenceSignal")<gOps.index("gate:0"));
+            CHECK(gRecovery.stats().failures==0 && gRecovery.stats().recoveries==1 && gStatus.lost.empty());
+            CHECK(NativeAdrenoOpenRefusal(gRecovery.lost(),0,0)==kIOReturnSuccess);
+        }
+    }
+
+    boot({}, {},rops,ops);
+    gRecovery.qualificationR3b();
+    gOps.fail["gmuForceOff"]=kIOReturnNotReady;
+    CHECK(gRecovery.recover(A830FaultGmu,0)==kIOReturnSuccess && !gRecovery.lost());
+    CHECK(gOps.index("strictQuiesce")<gOps.index("gmuForceOff") && gOps.count("cxPowerOff")==1 && gOps.lastArgs.cxLost);
+
+    boot({}, {},rops,ops);
+    gOps.fail["gmuForceOff"]=kIOReturnNotReady;
+    gOps.warnings=Sm8750GpuOffCxStillOn;
+    CHECK(gRecovery.recover(A830FaultGmu,0)==kIOReturnNotReady && gRecovery.lost() && gPower.cxOn());
+    CHECK(gOps.count("cxPowerOff")==1 && !gOps.count("cxPowerOn") && !gOps.count("gmuStart"));
+
+    rops.cxAccessible=[](void *) {return false;};
+    boot({}, {},rops,ops);
+    const size_t before=gHw.log.size();
+    CHECK(gRecovery.recover(A830FaultGmu,0)==kIOReturnSuccess && !gRecovery.lost());
+    CHECK(!gOps.count("gmuForceOff") && gHw.log.size()==before && gOps.count("cxPowerOff")==1 && gOps.lastArgs.cxLost);
 }
 
 static void testReports()
@@ -470,6 +534,7 @@ int main()
     testRateLimit();
     testCauseMatrix();
     testFailedRecovery();
+    testColdRecovery();
     testReports();
     testRevive();
     testClientExitRevive();

@@ -540,10 +540,12 @@ IOReturn A830Irq::quiesce(bool force)
  * the storm guard's own switch-off; with GX off the line cannot assert, and restore() clears what it left). 112:
  * CX_MISC_INT_0_MASK = 0 (maskCx; an attached CX guard implies the CX_MISC window). The caller waits for
  * recoveryUsersDrained() before it touches anything else. */
-IOReturn A830Irq::quiesceForRecovery()
+IOReturn A830Irq::quiesceForRecovery(bool cxAccessible)
 {
     const IOReturn gpu=gpu_guard_.suspend();
     const IOReturn cx=cx_guard_.suspend();
+    /* With CX inaccessible, only the host can mask a line. */
+    if(!cxAccessible && (gpu!=kIOReturnSuccess || cx!=kIOReturnSuccess))return gpu!=kIOReturnSuccess?gpu:cx;
     if(gpu!=kIOReturnSuccess)maskGpu(this);
     if(cx!=kIOReturnSuccess)maskCx(this);
     __atomic_store_n(&recoveryQuiesced_,true,__ATOMIC_SEQ_CST);

@@ -541,6 +541,20 @@ int main()
         CHECK(indexOf('w',GENERAL9,again,0x1234)>itcm && gmu.report().rscc_wakes==1 && gmu.report().boots==2);
         checks+=12;
     }
+    /* The cold recovery can use the GX controller without reading GMUCX or waiting on the GMU. */
+    for(const IOReturn want:{kIOReturnSuccess,kIOReturnTimeout,kIOReturnIOError}) {
+        initial();
+        A830Gmu gmu;bindGmu(gmu);
+        R(GX_CFG)=want==kIOReturnIOError?UINT32_MAX:0;
+        m.gx_collapse_ok=want!=kIOReturnTimeout;
+        CHECK(gmu.collapseGxForCxOff()==want);
+        CHECK(!countOf('r',GXSTAT) && !countOf('r',TCS0));
+        if(want!=kIOReturnIOError) {
+            CHECK(m.votes.size()==2 && m.votes.front() && !m.votes.back());
+            CHECK(indexOf('V',0,0,1)<indexOf('w',GX_GDSCR) && indexOf('w',GX_GDSCR)<indexOf('V',0,0,0));
+        } else CHECK(m.votes.empty() && !countOf('w',GX_GDSCR));
+        ++checks;
+    }
     /* Force-off records what does not complete, and always completes. */
     {
         initial();

@@ -92,6 +92,7 @@ struct A830RecoveryOps {
     void (*qualificationStage)(void *context,const char *stage,IOReturn result)=nullptr;
     bool (*cancelledJobs)(void *context)=nullptr;
     IOReturn (*discardInflight)(void *context)=nullptr; // legacy mode, after reset and before reopen
+    bool (*cxAccessible)(void *context)=nullptr;       // hardware preflight for CX-aperture access
 };
 
 struct A830RecoveryConfig {
@@ -168,8 +169,8 @@ public:
     void closeQualification(uint8_t cause=A830FaultHfi);
     void qualificationR3b() {qualificationR3b_=true;}
     /* Daily mode (pagani-gpu-daily=1, gpu-daily2 after gpu-daily1): recovery is the daily line's. A GPU hang/watchdog/CP error
-     * keeps the guard open (no close, no latch) and restarts the GPU; no recovery uses the strict force-off; a failed force-off or
-     * restart declares the GPU lost instead of the native unsafe exit (PianoThermal's independent shutdown stays). The guard's own
+     * keeps the guard open (no close, no latch) and restarts the GPU; no recovery uses the strict force-off. If the GMU cannot stop,
+     * recovery can collapse CX before restarting. A failed recovery declares the GPU lost. The guard's own
      * thermal exits cap ordinary votes at 160 MHz; raw 105 C stays the only native unsafe exit. */
     void qualificationDaily() {daily_=true;}
     bool qualificationIsDaily() const {return daily_;}
@@ -195,7 +196,8 @@ private:
         return power_->phase()==A830PowerSlumber && power_->rsccSlept() &&
             (!power_->cxOn() || (rops_.qualificationGxOff && rops_.qualificationGxOff(rops_.context)));
     }
-    IOReturn strictOff(bool provenAsleep);
+    IOReturn strictOff(bool provenAsleep,bool *forceOffAttempted=nullptr);
+    bool cxAccessible() const {return power_->cxOn() && (!rops_.cxAccessible || rops_.cxAccessible(rops_.context));}
     void minimalSnapshot(uint8_t cause,uint64_t detail);
     void loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn result);
     bool allowed(uint64_t now);

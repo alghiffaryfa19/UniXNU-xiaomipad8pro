@@ -291,7 +291,7 @@ public:
      * GX on, the fatal mask state cleared, 332 (and 112) enabled again at the GIC, guards re-armed and irq_off cleared;
      * after fallBack() 332 stays off. */
     IOReturn quiesce(bool force);
-    IOReturn quiesceForRecovery(); // host IRQs only, safe even when GX is unreachable
+    IOReturn quiesceForRecovery(bool cxAccessible=true);
     bool recoveryQuiesced() const {return __atomic_load_n(&recoveryQuiesced_,__ATOMIC_SEQ_CST);}
     bool recoveryUsersDrained() const {return !__atomic_load_n(&recoveryUsers_,__ATOMIC_SEQ_CST);}
     IOReturn restore();

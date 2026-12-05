@@ -846,6 +846,29 @@ bool A830Gmu::gxOffProven()
         (status&off)==off && rd(A830GmuWindowGmu,GxCfgGdscr,&cfg) && cfg!=UINT32_MAX && (cfg&GxPowerDownComplete);
 }
 
+IOReturn A830Gmu::collapseGxForCxOff()
+{
+    if(!bound_)return kIOReturnNotReady;
+    uint32_t cfg=0;
+    if(!rd(A830GmuWindowGmu,GxCfgGdscr,&cfg) || cfg==UINT32_MAX)return kIOReturnIOError;
+    if(cfg&GxPowerDownComplete)return kIOReturnSuccess;
+
+    /* As in KGSL gen8_gmu_pwrctrl_suspend, take host control of the GX GDSC before collapsing it. */
+    if(!hooks_.gx_vote || hooks_.gx_vote(hooks_.gx_cookie,1))return kIOReturnIOError;
+    uint32_t control=0;
+    const bool requested=rd(A830GmuWindowGmu,GxGdscr,&control) && control!=UINT32_MAX &&
+        wr(A830GmuWindowGmu,GxGdscr,control|SM8750_GDSC_SW_COLLAPSE);
+    IOReturn result=kIOReturnIOError;
+    if(requested) {
+        barrier();
+        const int poll=pollMask(A830GmuWindowGmu,GxCfgGdscr,GxPowerDownComplete,GxPowerDownComplete,
+                                A830_T_GX_GDSC_OFF_US,A830_T_GX_ON_STEP_US,false,&cfg,nullptr,true);
+        result=poll==0?kIOReturnSuccess:poll==1?kIOReturnTimeout:kIOReturnIOError;
+    }
+    const int unvote=hooks_.gx_vote(hooks_.gx_cookie,0);
+    return unvote?kIOReturnIOError:result;
+}
+
 IOReturn A830Gmu::forceOffStrict(int (*gxVote)(void *,int),void *cookie)
 {
     if(!bound_)return kIOReturnNotReady;
