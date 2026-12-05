@@ -34,6 +34,7 @@ enum {
     NativeAdrenoMethodGetDeviceInfo = 15,
     NativeAdrenoMethodBoImport = 16,
     NativeAdrenoMethodSetPriority = 17,
+    NativeAdrenoMethodNote = 18,
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8
 };
@@ -125,6 +126,12 @@ struct NativeAdrenoAbiPriority {
     uint32_t foreground;          /* 0..5, 3 refused */
     uint32_t background;          /* 0..5 */
 };
+enum { NativeAdrenoNoteWords = 30, NativeAdrenoNotePass = 1, NativeAdrenoNotePipeline = 2 };
+struct NativeAdrenoAbiNote {
+    uint32_t kind;
+    uint32_t count;               /* words used, <= NativeAdrenoNoteWords */
+    uint32_t words[NativeAdrenoNoteWords];
+};
 struct NativeAdrenoAbiQueue {
     uint64_t queue;               /* zero for create, an open id for close */
 };
@@ -158,6 +165,8 @@ struct NativeAdrenoAbiDeviceInfo {
 #if defined(__cplusplus)
 static_assert(sizeof(NativeAdrenoAbiPriority) == 8 && __builtin_offsetof(NativeAdrenoAbiPriority, background) == 4,
               "ABI priority layout");
+static_assert(sizeof(NativeAdrenoAbiNote) == 128 && __builtin_offsetof(NativeAdrenoAbiNote, words) == 8,
+              "ABI note layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
 static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
 static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");

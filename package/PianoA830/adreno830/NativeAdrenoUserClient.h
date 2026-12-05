@@ -267,7 +267,7 @@ public:
 #endif
     /* Set at connection mount, before the connection starts serving requests. */
     void enableAbiExtensions(bool enabled) {abi_extensions_=enabled;}
-    static bool isAbiExtension(uint32_t method) {return method==NativeAdrenoMethodSetPriority;}
+    static bool isAbiExtension(uint32_t method) {return method>=NativeAdrenoMethodSetPriority && method<=NativeAdrenoMethodNote;}
     NativeAdrenoAbiPriority priority() const {return priority_;}
     IOReturn query(NativeAdrenoAbiParams *);
     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */
