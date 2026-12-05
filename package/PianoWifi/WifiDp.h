@@ -14,6 +14,7 @@
 //                 receive DMA and the reorder unit build). WBM2SW1 is left alone: this chip's own host never programs it (the
 //                 buffers' manager "software ring 1" names them as the host's, the releases come on ring 3), and a ring the
 //                 firmware may own is not ours to reprogram.
+//                 SW2WBM0 returns the locally owned link descriptors named by REO2SW0.
 //   queue update  REO CMD (host -> REO) changes the live queue's window and SSN. REO STATUS returns the command status.
 //   refill        the data interface's refill ring (WifiHtt.h): every receive buffer that comes back is posted again, so the
 //                 radio never runs dry (before level 8 the 511 buffers were handed out once)
@@ -32,6 +33,7 @@ namespace pianowifi {
 constexpr uint32_t kDpTclEntries = 64, kDpTxCompEntries = 64, kDpReoEntries = 256, kDpReoExcEntries = 128,
                    kDpRelEntries = 256, kDpIdleEntries = 1024, kDpReoCmdEntries = 256, kDpReoStatusEntries = 2048;
 constexpr uint32_t kDpTxBuffers = 32, kDpTxBufferBytes = 2048;
+constexpr uint32_t kDpLinkReturnEntries = 64;   // ath12k DP_WBM_RELEASE_RING_SIZE
 constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
 constexpr uint32_t kDpLinkDescBytes = 128;
 // An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
@@ -105,7 +107,7 @@ struct DpRingActivity {
 };
 
 struct Dp {
-  CeRing tcl, txComp, reo, reoExc, rel3, idle, reoCmd, reoStatus;
+  CeRing tcl, txComp, reo, reoExc, rel3, idle, reoCmd, reoStatus, linkReturn;
   uint8_t *linkVa = nullptr;
   uint64_t linkBus = 0;
   uint32_t linkDescs = 0;
@@ -121,6 +123,7 @@ struct Dp {
   DpRingActivity tclActivity, txCompActivity, reoActivity, reoExcActivity, rel3Activity;
   uint64_t lastDpIrqs = 0;
   volatile uint64_t emptyInterruptTurns = 0;
+  volatile uint64_t exceptionLinksReturned = 0, exceptionLinksConsumed = 0, exceptionReturnFull = 0;
   volatile int reoAging = -1;          // programmed state, or -1 before ring programming
 };
 
@@ -219,7 +222,11 @@ inline uint32_t load(const volatile uint32_t *at)
 {
   if (!at) return 0;
   const uint32_t v = *at;
+#if defined(__aarch64__)
+  __asm__ volatile("dmb oshld" ::: "memory");
+#else
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
   return v;
 }
 
@@ -236,7 +243,7 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
   renew(dp);
   dp.rx = rx;
   uint64_t pointersBus = 0;
-  uint8_t *pointers = arenaAlloc(arena, 4 * 8, &pointersBus);
+  uint8_t *pointers = arenaAlloc(arena, 4 * 9, &pointersBus);
   if (!pointers) return false;
   uint32_t index = 0;
   if (!plan(dp.tcl, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0, kDpTcl1R2, 0, pointers, pointersBus, index) ||
@@ -252,7 +259,9 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
       !plan(dp.reoCmd, arena, kDpReoCmdEntries, kDpReoCmdEntryWords, kDpReoCmdR0, kDpReoCmdR2, kDpRingIdReoCmd, pointers,
             pointersBus, index) ||
       !plan(dp.reoStatus, arena, kDpReoStatusEntries, kDpReoStatusEntryWords, kDpReoStatusR0, kDpReoStatusR2, kDpRingIdReoStatus,
-            pointers, pointersBus, index))
+            pointers, pointersBus, index) ||
+      !plan(dp.linkReturn, arena, kDpLinkReturnEntries, kDpWbmEntryWords, kDpSw2WbmR0, kDpSw2WbmR2, 0, pointers, pointersBus,
+            index))
     return false;
   dp.linkDescs = kDpIdleEntries - 1;
   dp.linkVa = arenaAlloc(arena, dp.linkDescs * kDpLinkDescBytes, &dp.linkBus);   // 128-byte aligned (the arena's rule)
@@ -275,7 +284,7 @@ enum DpBlock : uint32_t {
   kDpBlockReo = 3,      // REO2SW1
   kDpBlockReoExc = 4,   // REO2SW0
   kDpBlockRel = 5,      // WBM2SW3
-  kDpBlockIdle = 6,     // the WBM idle link ring, its 1023 entries and its head
+  kDpBlockIdle = 6,     // the WBM idle link ring and the SW2WBM0 return ring
   kDpBlockReoSetup = 7, // REO command and status rings, reorder unit set-up and cookie conversion reads
   kDpBlocks = 8
 };
@@ -289,7 +298,7 @@ inline const char *dpBlockName(uint32_t block)
   case kDpBlockReo: return "REO2SW1 (received MSDUs)";
   case kDpBlockReoExc: return "REO2SW0 (the reorder unit's exceptions)";
   case kDpBlockRel: return "WBM2SW3 (the receive error release ring)";
-  case kDpBlockIdle: return "the WBM idle link ring (its entries and head)";
+  case kDpBlockIdle: return "the WBM idle link and SW2WBM0 return rings";
   case kDpBlockReoSetup: return "the reorder unit's command and status rings, aging, routing and cookie setup";
   default: return "?";
   }
@@ -384,6 +393,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
       break;
     }
     case kDpBlockIdle: {
+      program(dp, io, dp.linkReturn, true);
       program(dp, io, dp.idle, true, true);
       // each link descriptor one entry of the idle ring (its address, manager "WBM idle descriptor list", cookie = its index)
       for (uint32_t i = 0; i < dp.linkDescs; ++i) {
@@ -731,21 +741,35 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
   // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's) whose MSDU
   // details carry the receive buffers, or, with buffer type MSDU, one receive buffer itself. Every such buffer goes back into the
-  // refill ring; passing the entries over leaked them until the refill ring was empty and nothing more was received. The link
-  // descriptor itself stays out of the idle list (1023 of them; the WBM keeps the idle ring's tail): counted, returned by the
-  // next level 6 (a radio restart).
+  // refill ring. SW2WBM0 returns the descriptor named by the exception to the idle list. If the release ring is full,
+  // leave that exception at the tail so a later poll can recycle its buffers and give back its descriptor exactly once.
   {
     CeRing &r = dp.reoExc;
     const uint32_t head = slotOf(r, load(r.theirs));
     const uint32_t tail = r.ours;
-    bool moved = false;
+    CeRing &release = dp.linkReturn;
+    if (head != tail || release.ours != release.taken) {
+      const uint32_t releaseTail = slotOf(release, load(release.theirs));
+      dp.exceptionLinksConsumed = dp.exceptionLinksConsumed + dpRingAdvance(release.taken, releaseTail, release.entries);
+      release.taken = releaseTail;
+    }
+    const uint32_t releaseHead = release.ours;
     while (r.ours != head) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
       const uint32_t info0 = get32(e + 28);
+      const bool isLink = (info0 & kDpReoBufTypeLinkDesc) != 0;
+      const uint32_t index = cookieOf(e);
+      const bool owned = isLink && dp.linkVa && index < dp.linkDescs &&
+                         addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes &&
+                         ((get32(e + 4) >> 8) & 0xfu) == kDpRbmIdleDescDev0;
+      const uint32_t nextRelease = (release.ours + 1) % release.entries;
+      if (owned && nextRelease == release.taken) {
+        dp.exceptionReturnFull = dp.exceptionReturnFull + 1;
+        break;
+      }
       dp.st.lastPushReason = (info0 >> kDpReoPushShift) & 0x3u;
       dp.st.lastErrorCode = (info0 >> kDpReoErrShift) & 0x1fu;
       r.ours = (r.ours + 1) % r.entries;
-      moved = true;
       ++seen;
       ++dp.st.excEntries;
       HttRx *rx = dp.rx;
@@ -757,12 +781,11 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         else if (bus)
           ++dp.st.excBufOther;
       };
-      if (!(info0 & kDpReoBufTypeLinkDesc)) {
+      if (!isLink) {
         takeBack(e);
         continue;
       }
-      const uint32_t index = cookieOf(e);
-      if (!dp.linkVa || index >= dp.linkDescs || addrOf(e) != dp.linkBus + uint64_t(index) * kDpLinkDescBytes) {
+      if (!owned) {
         ++dp.st.excLinkForeign;
         continue;
       }
@@ -773,8 +796,24 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         if (!addrOf(info)) break;
         takeBack(info);
       }
+      uint8_t *command = release.va + release.ours * release.words * 4;
+      put32(command, get32(e));
+      put32(command + 4, get32(e + 4));
+      put32(command + 8, kDpRelSrcSw | kDpWbmPutInIdle | kDpWbmMsduLink);
+      for (uint32_t word = 3; word < release.words; ++word) put32(command + word * 4, 0);
+      release.ours = nextRelease;
+      dp.exceptionLinksReturned = dp.exceptionLinksReturned + 1;
     }
-    if (moved) {
+    if (release.ours != releaseHead) {
+      // Order link descriptor reads as well as release command writes before returning ownership.
+#if defined(__aarch64__)
+      __asm__ volatile("dmb osh" ::: "memory");
+#else
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+      write(dp, io, release.r2, release.ours * release.words);
+    }
+    if (r.ours != tail) {
       publishBarrier();
       write(dp, io, r.r2 + 4, r.ours * r.words);
     }

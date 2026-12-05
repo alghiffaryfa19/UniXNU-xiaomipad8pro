@@ -387,7 +387,7 @@ int main()
     CHECK(dp.st.excEntries == 1 && dp.st.lastPushReason == 1 && dp.st.lastErrorCode == 5);
     CHECK(chip.regs[kDpReo2Sw0R2 + 4] == 8);
   }
-  // ---- 2026-11-20 (WIFI-RX-STALL.md): an exception naming one of our MSDU link descriptors gives its receive buffers back
+  // An owned exception link gives both its receive buffers and the descriptor back.
   {
     const uint32_t index = 7;
     uint8_t *link = dp.linkVa + index * kDpLinkDescBytes;
@@ -413,9 +413,33 @@ int main()
     put32(g + 28, 0);
     *dp.reoExc.theirs = 4 * dp.reoExc.words;
     const uint32_t posted = rx.refillPosted;
+    CeRing &release = dp.linkReturn;
+    CHECK(release.r0 == 0xa3437cu && release.r2 == 0xa37010u && release.words == 8 && release.entries == 64);
+    CHECK(chip.regs[release.r0 + kSrcRingTpAddrLo] == uint32_t(release.theirsBus));
+    CHECK(chip.regs[release.r0 + kRingMsiBaseHi] == 0);
+    release.ours = release.entries - 1;
+    *release.theirs = 0;
+    const uint32_t tpReg = dp.reoExc.r2 + 4;
+    CHECK(dpPoll(dp, io, deliver) == 0);
+    CHECK(dp.reoExc.ours == 1 && chip.regs[tpReg] == dp.reoExc.words && rx.refillPosted == posted);
+    CHECK(dp.exceptionLinksReturned == 0 && dp.exceptionReturnFull == 1);
+    uint8_t *cmd = release.va + release.ours * release.words * 4;
+    std::memset(cmd, 0xff, release.words * 4);
+    *release.theirs = release.words;
+    const size_t firstWrite = chip.writes.size();
     CHECK(dpPoll(dp, io, deliver) == 3);
     CHECK(dp.st.excEntries == 4 && dp.st.excLinks == 1 && dp.st.excLinkForeign == 1);
     CHECK(dp.st.excBufRecycled == 3 && rx.refillPosted == posted + 3);
+    CHECK(release.ours == 0 && dp.exceptionLinksReturned == 1 && dp.exceptionReturnFull == 1);
+    CHECK(get32(cmd) == get32(e) && get32(cmd + 4) == get32(e + 4) && get32(cmd + 8) == 0x44u);
+    for (uint32_t word = 3; word < release.words; ++word) CHECK(get32(cmd + word * 4) == 0);
+    CHECK(chip.writes.size() == firstWrite + 2);
+    CHECK(chip.writes[firstWrite] == std::make_pair(release.r2, 0u));
+    CHECK(chip.writes[firstWrite + 1] == std::make_pair(tpReg, 4 * dp.reoExc.words));
+    CHECK(dpPoll(dp, io, deliver) == 0 && dp.exceptionLinksReturned == 1 && dp.exceptionLinksConsumed == 1);
+    *release.theirs = 0;   // WBM consumed the rest of the entries, through wrap.
+    CHECK(dpPoll(dp, io, deliver) == 0 && dp.exceptionLinksConsumed == release.entries);
+    CHECK(dpPoll(dp, io, deliver) == 0 && dp.exceptionLinksConsumed == release.entries);
   }
   {
     // Duplicate completions across the exception ring wrap may name a buffer

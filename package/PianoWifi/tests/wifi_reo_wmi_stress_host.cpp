@@ -220,6 +220,14 @@ void testRingExhaustion()
     CHECK(dp.st.excBufRecycled == old.excBufRecycled + firstExceptions);
     CHECK(dp.st.excBufOther == old.excBufOther && httRefillFree(rx) == heldCount);
     CHECK(rings.doorbells[0] == excHead && rings.doorbells[1] == rxHead && dp.reo.ours * dp.reo.words == rxHead);
+    // WBM consumes the two link return commands before the next host turn.
+    auto &release = dp.linkReturn;
+    for (uint32_t i = 0; i < linksPerBurst; ++i) {
+      const uint32_t slot = (round * linksPerBurst + i) % release.entries;
+      const uint8_t *entry = release.va + slot * release.words * 4;
+      CHECK(wmiGet(entry, 1) >> 12 == round * linksPerBurst + i && wmiGet(entry, 2) == 0x44);
+    }
+    *release.theirs = release.ours * release.words;
 
     // The first held buffer completes twice. Space remains on the refill
     // ring after its first completion, so the duplicate check must reject it.
@@ -241,6 +249,8 @@ void testRingExhaustion()
     CHECK(rings.doorbells[0] == *dp.reoExc.theirs && dp.reoExc.ours * dp.reoExc.words == *dp.reoExc.theirs);
     rings.checkAllBuffersPosted();
   }
+  CHECK(dp.exceptionLinksReturned == rounds * linksPerBurst && dp.exceptionLinksConsumed == rounds * linksPerBurst);
+  CHECK(dp.exceptionReturnFull == 0);
   CHECK(rings.consumed == rounds * poolSize && sequence.wraps > 1 && burstDrops == rounds * 32);
   std::printf("REO: %u buffers recycled, %u received, %u exception drops, %u burst drops\n",
               rings.consumed, packetsDelivered, dp.st.excBufRecycled, burstDrops);
