@@ -131,21 +131,32 @@ License: MIT.
 
 ### Windowed OpenGL on Piano
 
-SkyLight opens the accelerator with IOAccel surface type `0x20`. The boot argument
+IOAccel surface types `0` and `0x20` open the same GL-only client. The boot argument
 `piano-gpu-gl-surface-client=0|1` and root-writable `machdep.piano_gpu_gl_surface_client`
-control new opens. The image defaults to 1. Set 0 to restore the foreign-type rejection.
-Existing connections keep their setting until close.
+control new opens. The image defaults to 1. Set 0 to restore foreign-type rejection
+for both types. Open connections continue to work through close.
 
-Selector 7 (SetIDMode) takes a 32-bit surface ID and mode with bit `0x4000` set.
-The 27.3 IOKit helper passes two zero-extended scalar inputs and zero struct bytes.
-An eight-byte inline record containing both fields is also accepted with zero scalars. Selector 9 (SetShape) takes scalar inputs `{2,0}` and twelve bytes, a zero
-32-bit plane count followed by signed 16-bit x, y, width and height. Width and height
-must be nonnegative. Both methods are synchronous, input-only, and keep their records
-inline in the connection. The app and WindowServer own the IOSurface. Closing the port
-or losing the owning task terminates the connection.
+Selector 7 (SetIDMode) takes two zero-extended `u32` scalars or one eight-byte
+inline `{sid, mode}` record. A nonzero `sid` binds the connection to an entry in
+its task's namespace. Selectors 6, 9 and 17 accept an inline region containing
+a `u32` rectangle count, signed 16-bit bounds, and that many eight-byte rectangles.
+Positive bounds update the dimensions. These methods acknowledge shape and
+backing metadata. Selector 2 returns the idle bit. Selectors 8 and 10 acknowledge
+scale and flush. All accept synchronous calls with the corresponding IOAccel
+scalar counts.
 
-Kernel log lines beginning with `PianoA830 GL surface:` record the first successful
-SetIDMode and SetShape on each connection. Other selectors return `kIOReturnUnsupported`. The first call per
-selector logs its number and the calling task across all connections during a boot.
-All low-byte selectors have dedicated bits. The diagnostic also remembers the first
-256 distinct higher numbers, then prints one saturation notice.
+The drawable's second connection opens type `0` in the same task. Query (20)
+returns `[found, width, height, mode]` by ID. Register (21) takes
+`[sid, port0, port1, drawableMode]` and returns a nonzero generation. Both port
+names must resolve to `IOSurfaceSendRight` objects in the task. Control (16),
+operation `0x14`, exports one additional send-right reference for buffer 0 or 1
+on a bound connection. The recipient deallocates that reference. Unregister (22)
+removes the pair only when `[sid, generation]` matches. Stale generations succeed
+without changing the entry. The table has 64 entries and a 16-entry limit per
+task. Close or task death drops that connection's bindings and registrations.
+The GL client uses no GPU slots, queues, BOs or mappings.
+
+`PianoA830 GL surface:` logs the first successful ID, shape, registration,
+IOSurface export and unregister on each connection. Unsupported selectors
+return `kIOReturnUnsupported` and log on first use per boot. The diagnostic
+tracks all low-byte selectors and the first 256 distinct higher numbers.

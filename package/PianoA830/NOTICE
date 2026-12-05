@@ -1,0 +1,4 @@
+NativeAdrenoPublish.cpp includes the GL drawable broker adapted from
+UniXNU/Adreno740 (https://github.com/UniXNU/Adreno740), commit
+cecd849d5fb158b69d5c64b75bbdfe8d10dc2c64, NativeAdrenoPublish.cpp.
+Copyright (c) 2026 NativeAdreno contributors. MIT license in adreno830/LICENSE.
