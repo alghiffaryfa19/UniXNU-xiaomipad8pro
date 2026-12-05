@@ -45,8 +45,9 @@ struct ThermalLog {
 };
 
 struct BoardLog {
-  static void format(char (&line)[480], unsigned uptime, const adc::Board &board) {
+  static unsigned format(char (&line)[480], unsigned uptime, const adc::Board &board) {
     using namespace adc;
+    unsigned held = 0;
     int at = snprintf(line, sizeof line, "[%us] board:", uptime);
     for (unsigned i = 0; i < kChannelCount && at >= 0 && size_t(at) < sizeof line; ++i) {
       const auto &channel = board.ch[i];
@@ -58,20 +59,22 @@ struct BoardLog {
         deciText(milli >= 0 ? (milli + 50) / 100 : -((-milli + 50) / 100), degrees, sizeof degrees);
         at += snprintf(line + at, left, "%s %s %s C", comma, name, degrees);
       } else if (channel.enabled && channel.pinHeld) {
+        held |= 1u << i;
         const int g = gatePin(i);
         at += snprintf(line + at, left, "%s %s - (gpio%u)", comma, name, g >= 0 ? kThermPins[g].gpio : 0u);
       } else {
         at += snprintf(line + at, left, "%s %s off", comma, name);
       }
     }
+    return held;
   }
 
   pianolog::Changes<6> previous;
   perf::BatteryGuard battery;
-  bool changed(const adc::Snapshot &s, bool cool) {
+  bool changed(const adc::Snapshot &s, unsigned held, bool cool) {
     constexpr unsigned batt = adc::roleIndex(adc::Role::battery);
     const auto heat = battery.update((s.validMask & (1u << batt)) != 0, s.milliC[batt]);
-    return previous.changed(s.state, s.validMask, s.disabledMask, s.pinHeldMask, cool, heat);
+    return previous.changed(s.state, s.validMask, s.disabledMask, held, cool, heat);
   }
 };
 

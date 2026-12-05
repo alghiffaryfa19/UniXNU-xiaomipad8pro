@@ -44,8 +44,13 @@ int main() {
   char text[480];
   BoardLog::format(text,3,board);
   assert(std::string(text)=="[3s] board: batt 31.1 C, charger - (gpio12), conn off, conn2 off, msm off, quiet off, xo off, wifi off, display off, backlight off, flash off");
-  auto changed=[&](){return history.changed(adc::snapshotOf(board,5000),true);};
+  auto changed=[&](){
+    const auto held=BoardLog::format(text,3,board);
+    return history.changed(adc::snapshotOf(board,5000),held,true);
+  };
   assert(changed());
+  board.ch[1].pinHeld=false; assert(changed() && !changed()); // unknown pin readback, display changes from gpio12 to off
+  board.ch[1].pinHeld=true; assert(changed() && !changed());
   ++board.rounds; assert(changed()); // starting -> running
   ++board.ch[0].last.milliC; assert(!changed());
   board.ch[0].last.milliC=45000; assert(changed() && !changed());
