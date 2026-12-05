@@ -4,6 +4,7 @@
 #include "../GopDpHead.h"
 #include "../GopFrameInfo.h"
 #include "../GopCompose.h"
+#include "../GopSwapInfo.h"
 #include "../../PianoDpu/DpuModes.h"
 #include "../../PianoDp/DpFake.h"
 #include "../../PianoDp/DpStream.h"
@@ -22,12 +23,18 @@ enum {
   kIOReturnNotReady,
   kIOReturnAborted,
   kIOReturnOffline,
-  kIOReturnNoResources
+  kIOReturnNoResources,
+  kIOReturnBadArgument
 };
 constexpr unsigned kColorID = gopmodes::kColorID, kTimingID = gopmodes::kTimingID;
-enum { kElementID, kElementScore, kHardwareStarted, kDisplayWidth, kDisplayHeight, kIOServiceAsynchronous };
+enum {
+  kElementID, kElementScore, kHardwareStarted, kDisplayWidth, kDisplayHeight, kIOServiceAsynchronous,
+  kCurrentSwap, kSwapID, kSwapDropReasons, kSwapInfoTime, kSwapInfoA, kSwapInfoB, kNotifyMask, kNotifyLastTime,
+  kNotifyAsyncReference, kTestOffsets
+};
 void logMessage(const char *, ...) {}
 #define GOPLOG(...) logMessage(__VA_ARGS__)
+#define IOLog(...) logMessage(__VA_ARGS__)
 #define OSSafeReleaseNULL(p) ((p) = nullptr)
 constexpr bool kOSBooleanTrue = true, kOSBooleanFalse = false;
 unsigned slept, delayCalls;
@@ -36,25 +43,30 @@ void IOSleep(unsigned ms)
   slept += ms;
   ++delayCalls;
 }
-unsigned frameInfoArg;
+unsigned frameInfoArg, relbufInfoArg;
 void PE_parse_boot_argn(const char *key, void *result, size_t size)
 {
-  if (!strcmp(key, "native-gop-display-frame-info")) {
-    assert(size == sizeof(frameInfoArg));
-    std::memcpy(result, &frameInfoArg, size);
+  const unsigned *value = nullptr;
+  if (!strcmp(key, "native-gop-display-frame-info"))
+    value = &frameInfoArg;
+  if (!strcmp(key, "gop-relbufinfo"))
+    value = &relbufInfoArg;
+  if (value) {
+    assert(size == sizeof(*value));
+    std::memcpy(result, value, size);
   }
 }
-constexpr unsigned NATIVE_GOP_IOMFB_ABI = 2;
+#define NATIVE_GOP_IOMFB_ABI 2
 struct {
   unsigned verified, fallback, firmware, retries, failed;
 } gInitialMode;
 uint64_t gRetriedPanel;
 void registerInitialModeSysctl() {}
 void countInitial(unsigned &count) { ++count; }
-template <class T> T &at(void *, unsigned)
+template <class T> T &at(void *, unsigned offset)
 {
-  static T value;
-  return value;
+  static T values[kTestOffsets];
+  return values[offset];
 }
 struct IOService {
   unsigned rematches = 0;
@@ -106,6 +118,8 @@ bool appendTiming(OSArray *array, OSArray *, unsigned, unsigned width, unsigned 
   elements.push_back({width, height, hz});
   return array->setObject(nullptr);
 }
+enum { vblFired, vblankIrqFired, jobDoneAction, plugFired, gPowerStates };
+bool rejectJobDone;
 struct Event {
   static Event *source()
   {
@@ -113,7 +127,10 @@ struct Event {
     return &ev;
   }
   static Event *timerEventSource(void *, int) { return source(); }
-  static Event *interruptEventSource(void *, int) { return source(); }
+  static Event *interruptEventSource(void *, int action)
+  {
+    return action == jobDoneAction && rejectJobDone ? nullptr : source();
+  }
   static Event *commandGate(void *) { return source(); }
   void enable() {}
   void retain() {}
@@ -129,12 +146,24 @@ namespace IOMFB
 struct RefreshTimingAttributes;
 }
 bool iomfbSetDisplayRefreshProperties(void *) { return true; }
-enum { vblFired, vblankIrqFired, jobDoneAction, plugFired, gPowerStates };
-struct NativeGopDisplay {
+struct IOMFBSwapIORequest {};
+struct IOMFBNotifyRequest {};
+struct SwapInfoBlob {};
+using IOMFB_NotificationType = unsigned;
+using io_user_reference_t = uint64_t;
+constexpr unsigned kIOUserNotifyOptionCanDrop = 1;
+constexpr uint64_t kReleaseTime = 1000;
+uint64_t mach_absolute_time() { return kReleaseTime; }
+struct IOMobileFramebufferLegacy {
+  alignas(8) uint8_t familyState[9120] = {};
+  bool finfo_support_io_shared_queue() { return true; }
+};
+struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fExternal = false, fPhysical = false, fPairRequested = false, fBuiltin = true, fDynamicRefresh = false,
        fHardwareAttached = false;
   bool fRefreshContract = true, fFlipMode = true, fDirectEnabled = false, fScalerEnabled = true, fFirmwareMode = false;
   bool fModeGateAttached = false, fDpuPanel = false, fPlugged = false, fDpuNightShift = false;
+  bool fRelbufInfo = false;
   unsigned fWidthMM = 239, fHeightMM = 163, fRefreshHz = 120, fDpuModeHz = 120, fFrameInfoMode = 0, fVblankArg = 1,
            fDefer = gopcompose::kDeferAlways, fFrameInfoSend = 1;
   int fFrameInfoPhaseUs = gopframeinfo::kPhaseDefaultUs;
@@ -174,6 +203,12 @@ struct NativeGopDisplay {
       height = value;
     if (!strcmp(key, "DPTimingModeId"))
       timing = value;
+    if (!strcmp(key, "SupportRelbufInfoCb")) {
+      assert(!connected && !registered && value == 1);
+      if (!acceptRelbufProperty)
+        return false;
+      relbufProperty = true;
+    }
     return true;
   }
   int setPianoDpuMode(unsigned, unsigned &verified, pianodpu::modes::ModeCall *)
@@ -196,11 +231,117 @@ struct NativeGopDisplay {
   bool start_hardware();
   bool createDisplayAttributes();
   IOReturn publishInitialMode();
+  IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned);
+  IOReturn supported_frame_info(unsigned, unsigned *, char (*)[64], unsigned *);
+  bool finfo_support_io_shared_queue();
+  IOReturn set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool);
+  IOReturn notify_swap_done_gated(unsigned, SwapInfoBlob *, unsigned *, unsigned);
+  IOReturn do_swap_info_notify_gated(IOMFBNotifyRequest *, const SwapInfoBlob *);
+  void completeDisplaySwap_gated(IOMFBSwapIORequest *);
+  void flushSwapInfo_gated();
+  void swap_complete_gated()
+  {
+    auto *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
+    completed = notify_swap_done_gated(at<uint32_t>(swap, kSwapID), nullptr, nullptr, 0);
+  }
+  bool presentationOnline() const { return online; }
+  struct SwapInfo {
+    uint32_t swapID;
+    uint64_t words[5];
+  };
+  gopswapinfo::Ring<SwapInfo, 6> fSwapInfo;
+  gopframeinfo::Pending fFrameInfoPending;
+  gopframeinfo::Stats fFrameInfoStats;
+  IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;
+  IOReturn completed = kIOReturnNotReady;
+  bool online = true;
   int status = kIOReturnUnsupported;
   unsigned reportedHz = 0, notReady = 0, calls = 0, cleanups = 0, width = 0, height = 0, timing = 0, timingCount = 0;
   unsigned registeredFrameInfoMode = 0;
   bool registered = false, connected = false;
+  bool relbufProperty = false, acceptRelbufProperty = true;
 };
+
+struct {
+  uint64_t held, flushed, dropped, dispatched;
+} gSwapInfoStats;
+std::vector<uint64_t> relbufPacket, frameInfoPacket;
+unsigned relbufCalls;
+IOMFBNotifyRequest subscriber;
+IOReturn iomfbRelbufInfoDispatch(NativeGopDisplay *, unsigned id, uint64_t first, uint64_t second)
+{
+  ++relbufCalls;
+  relbufPacket = {id, first, second};
+  return kIOReturnNoResources;  // the family can drop this async message
+}
+IOReturn userClientSendAsyncResult(io_user_reference_t *, IOReturn result, io_user_reference_t *args, unsigned count, unsigned options)
+{
+  assert(result == kIOReturnSuccess && options == kIOUserNotifyOptionCanDrop);
+  frameInfoPacket.assign(args, args + count);
+  return kIOReturnSuccess;
+}
+void iomfbSwapInfoDispatch(NativeGopDisplay *display, void *blob)
+{
+  assert(display->do_swap_info_notify_gated(&subscriber, static_cast<SwapInfoBlob *>(blob)) == kIOReturnSuccess);
+}
+
+void testFrameInfoNotifications()
+{
+  NativeGopDisplay d;
+  d.fFrameInfoMode = gopframeinfo::kContinuous;
+  IOMFBSwapIORequest request;
+  at<IOMFBSwapIORequest *>(&d, kCurrentSwap) = &request;
+  at<uint32_t>(&request, kSwapID) = 7;
+  at<uint64_t>(&request, kSwapInfoA) = 0x123456789ull;
+  unsigned count, flags;
+  char key[64];
+  assert(d.finfo_support_io_shared_queue());
+  assert(d.supported_frame_info(2, &count, &key, &flags) == kIOReturnBadArgument && count == 2);
+  assert(d.set_notify_tag_mask_gated(3, &subscriber, 7) == kIOReturnBadArgument);
+  assert(d.set_notify_tag_mask_gated(3, &subscriber, 3) == kIOReturnSuccess);
+  assert(d.set_frame_info_notification_state_gated(&subscriber, false) == kIOReturnSuccess);
+  assert(at<uint32_t>(&subscriber, kNotifyMask) == 3);
+  d.fFrameInfoPending = {7, 100, 120};
+  d.completeDisplaySwap_gated(&request);
+  assert(d.completed == kIOReturnSuccess && relbufCalls == 0);
+  assert((relbufPacket.empty() && frameInfoPacket == std::vector<uint64_t>{0x80000003, 7, 100, 0, 0, 0}));
+
+  d.fRelbufInfo = true;
+  assert(!d.finfo_support_io_shared_queue());
+  assert(d.supported_frame_info(2, &count, &key, &flags) == kIOReturnSuccess && count == 3 && !flags);
+  assert(!std::strcmp(key, "Requested_presentation"));
+  assert(d.set_notify_tag_mask_gated(3, &subscriber, 7) == kIOReturnSuccess);
+  assert(d.set_frame_info_notification_state_gated(&subscriber, true) == kIOReturnSuccess);
+  assert(at<uint32_t>(&subscriber, kNotifyMask) == 7 && at<uint64_t>(&subscriber, kNotifyLastTime) == 0);
+  d.fFrameInfoPending = {7, 200, 220};
+  d.completeDisplaySwap_gated(&request);
+  assert((d.completed == kIOReturnSuccess && relbufCalls == 1 && relbufPacket == std::vector<uint64_t>{7, 220, 220}));
+  assert((frameInfoPacket == std::vector<uint64_t>{0x80000007, 7, 200, 0, 0, 0, 0x23456789, 1}));
+  assert(d.notify_swap_done_gated(7, nullptr, nullptr, 0) == kIOReturnNotReady);
+  assert(relbufCalls == 1);
+  at<uint32_t>(&request, kSwapID) = 8;
+  frameInfoPacket.clear();
+  d.completeDisplaySwap_gated(&request);  // an immediate retirement with no matching hardware latch
+  assert((d.completed == kIOReturnNotReady && relbufCalls == 2 && relbufPacket == std::vector<uint64_t>{8, kReleaseTime, kReleaseTime}));
+  assert(frameInfoPacket.empty());
+  at<uint32_t>(&request, kSwapID) = 9;
+  d.fFrameInfoPending = {9, 0, 320};  // type-3 send switch off
+  d.completeDisplaySwap_gated(&request);
+  assert((d.completed == kIOReturnNotReady && relbufCalls == 3 && relbufPacket == std::vector<uint64_t>{9, 320, 320}));
+  assert(frameInfoPacket.empty());
+  at<uint32_t>(&request, kSwapID) = 10;
+  d.fFrameInfoPending = {10, 300, 320};
+  at<uint32_t>(&request, kSwapDropReasons) = 1;
+  d.completeDisplaySwap_gated(&request);
+  assert(d.completed == kIOReturnUnsupported && relbufCalls == 3);
+  at<uint32_t>(&request, kSwapDropReasons) = 0;
+  d.fFrameInfoPending = {0, 300, 320};
+  at<uint32_t>(&request, kSwapID) = 0;
+  d.completeDisplaySwap_gated(&request);
+  assert(d.completed == kIOReturnSuccess && relbufCalls == 3);
+  assert(d.set_frame_info_notification_state_gated(&subscriber, false) == kIOReturnSuccess);
+  assert(at<uint32_t>(&subscriber, kNotifyMask) == 0 && at<uint64_t>(&subscriber, kNotifyLastTime) == 0);
+}
 
 int main()
 {
@@ -263,5 +404,20 @@ int main()
       assert(d.registeredFrameInfoMode == (verifiedHz == 120 ? frameInfoArg : gopframeinfo::kOff));
     }
   }
-  std::puts("NativeGopDisplay: 6 startup, 2 retry, and 4 frame-info mode ordering paths passed");
+  for (unsigned i = 0; i < 9; ++i) {
+    IOService nub;
+    NativeGopDisplay d;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = i == 3 ? 60 : 120;
+    relbufInfoArg = i == 0 ? 0 : i == 2 ? 2 : 1;
+    frameInfoArg = i == 4 ? gopframeinfo::kOff : gopframeinfo::kContinuous;
+    d.fDirectEnabled = i == 5;
+    d.acceptRelbufProperty = i != 6;
+    d.fExternal = i == 7;
+    rejectJobDone = i == 8;
+    assert(d.start(&nub) && d.registered);
+    assert(d.relbufProperty == (i == 1) && d.fRelbufInfo == d.relbufProperty);
+  }
+  testFrameInfoNotifications();
+  std::puts("NativeGopDisplay: 21 startup paths and release-buffer/selector 74 retirement checks passed");
 }

@@ -66,6 +66,56 @@ static void testHandoff()
     CHECK(p.take(0) == 500 && p.take(0) == 0);                // swap ID 0
 }
 
+static void testRelbufInfo()
+{
+    constexpr uint64_t presented = 0x1234567890ull, requested = 0xfedcba9876ull, latch = 0x9034567890ull;
+    const char *names[] = {"Presentation_time", "Presentation_delta", "Requested_presentation"};
+    for (unsigned index = 0; index < 4; ++index) {
+        unsigned count = 0, flags = 9;
+        char name[64];
+        std::memset(name, 'x', sizeof name);
+        CHECK(enumerate(index, &count, name, &flags, true) == (index < 3));
+        CHECK(count == 3 && flags == 0);
+        char expected[64] = {};
+        if (index < 3)
+            std::strcpy(expected, names[index]);
+        CHECK(std::memcmp(name, expected, sizeof name) == 0);
+    }
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        for (unsigned split : {0u, kSplit}) {
+            const uint64_t values[] = {presented, 200000, requested};
+            uint64_t expected[8] = {mask | kSplit, 21};
+            unsigned count = mask ? 2 : 0;
+            for (unsigned bit = 0; bit < 3; ++bit) {
+                if (mask & (1u << bit)) {
+                    expected[count++] = uint32_t(values[bit]);
+                    expected[count++] = values[bit] >> 32;
+                }
+            }
+            const auto packet = pack(mask | split, 21, presented, presented - 200000, true, requested);
+            CHECK(packet.count == count);
+            CHECK(std::memcmp(packet.args, expected, count * sizeof(uint64_t)) == 0);
+            CHECK(validMask(mask | split, true) && validMask(mask | split) == (mask < 4));
+        }
+    }
+    CHECK(!validMask(8, true) && !validMask(0x40000001u, true));
+    CHECK(pack(4, 21, 0, 0, true, requested).count == 0);
+    CHECK(pack(7, 21, presented, presented, true, requested).count == 0);
+    uint64_t absolute = 0;
+    Completion job{41, presented, latch};
+    CHECK(job.take(41, &absolute) == presented && absolute == latch);
+    CHECK(job.take(41, &absolute) == 0 && absolute == 0);
+    job = {41, presented, latch};
+    CHECK(job.take(42, &absolute) == 0 && absolute == 0);
+    CHECK(job.take(41, &absolute) == 0 && absolute == 0);
+    Pending swap{21, presented, latch};
+    CHECK(swap.take(21, &absolute) == presented && absolute == latch);
+    CHECK(swap.take(21, &absolute) == 0 && absolute == 0);
+    swap = {21, presented, latch};
+    CHECK(swap.take(20, &absolute) == 0 && absolute == 0);
+    CHECK(swap.take(21, &absolute) == 0 && absolute == 0);
+}
+
 static void testStamp()
 {
     const uint64_t P = 200000, L = 1000000000ull;             // 24 MHz ticks: 8.33 ms
@@ -212,6 +262,7 @@ int main()
     testSchema();
     testPacket();
     testHandoff();
+    testRelbufInfo();
     testStamp();
     testPhaseLock();
     testSendSwitch();

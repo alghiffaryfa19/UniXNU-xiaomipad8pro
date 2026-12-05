@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Execute the actual boot decisions, registry publication, hotplug and rematch against host IOKit doubles."""
+"""Execute GOP startup and frame-info retirement against host IOKit doubles."""
 from pathlib import Path
 import os
 import subprocess
@@ -9,7 +9,12 @@ import tempfile
 tests = Path(__file__).resolve().parent
 driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['bool NativeGopDisplay::start(', 'bool NativeGopDisplay::start_hardware(',
-           'bool NativeGopDisplay::createDisplayAttributes(', 'IOReturn NativeGopDisplay::publishInitialMode(']
+           'bool NativeGopDisplay::createDisplayAttributes(', 'IOReturn NativeGopDisplay::publishInitialMode(',
+           'IOReturn NativeGopDisplay::set_notify_tag_mask_gated(', 'IOReturn NativeGopDisplay::supported_frame_info(',
+           'bool NativeGopDisplay::finfo_support_io_shared_queue(', 'IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(',
+           'void NativeGopDisplay::completeDisplaySwap_gated(', 'void NativeGopDisplay::flushSwapInfo_gated(',
+           'IOReturn NativeGopDisplay::notify_swap_done_gated(',
+           'IOReturn NativeGopDisplay::do_swap_info_notify_gated(']
 with tempfile.TemporaryDirectory() as temp:
     bodies = []
     for method in methods:

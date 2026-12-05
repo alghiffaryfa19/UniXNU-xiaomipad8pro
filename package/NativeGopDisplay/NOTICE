@@ -12,5 +12,10 @@ from GopFramebuffer (https://github.com/UniXNU/GopFramebuffer), commit
 NativeGopDisplay.cpp adapts the IRQ fence wait and timeout fallback from
 UniXNU/GopFramebuffer (https://github.com/UniXNU/GopFramebuffer), commit
 558108cdb290a1dc331b27312b5964eba268bd58, NativeLegacyDisplay.cpp.
+
+NativeGopDisplay.cpp and GopFrameInfo.h adapt legacy frame-info and
+release-buffer notification behavior from GopFramebuffer's NativeLegacyDisplay.cpp
+(https://github.com/UniXNU/GopFramebuffer), commits
+a5bb76c1fe7266ef2230ac96c4e3fd81639445bc and d0848aa9d5eea9fd0796fe976d5f100d8432a98a.
 Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
 BSD-2-Clause-Patent. See LICENSE for the license terms.
