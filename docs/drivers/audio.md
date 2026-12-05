@@ -1078,6 +1078,10 @@ step's fallback, the running fallbacks, the pregain, the switch, sleep).
 licence step is inferred); the output matrix's DSP form ([15, 4, 48 coefficients], inferred from the low-latency ACDB's own); perf 2;
 the pregain's meaning (an indication or a gain); the rotation value against the channel order; the added latency.
 
+#### Shared KC with per-unit speaker pins
+
+A provisioned ADT can supply `piano-spk-prot-pin`, `piano-spk-re25-pin` and `piano-spk-dolby-pin` in `/chosen`. Each property carries a little-endian 32-bit length and the 32-byte SHA-256 of the corresponding file on that unit's ESP. The existing loader checks both before the graph can use the file. Speaker protection needs both the tuning and the unit's own 16-byte Re25. MIPLAY also needs its tuning file. Existing local builds may still supply embedded pins.
+
 ### 13. Duplex: the Mic's PRM votes while the speaker plays (duplex-hold1, 2026-11-21; host-tested, not yet on the tablet)
 
 With the Mic started while the speaker plays, the speaker dips (C920, 20 ms windows, down to -26 dB) for as long as the Mic's graph

@@ -14,6 +14,8 @@
 // (AppleSmartBattery's "Voltage", a registry read).
 // Nothing here touches GCC, RPMh, AOSS, the PAS calls or the DSP.
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
@@ -677,6 +679,24 @@ void presetLoad(AudioSessionOps &ops)
   ops.preset_bytes = gPresetBytes;
 }
 
+// A unit pack may pin private audio data without embedding it in the KC.
+bool audioUnitPin(const char *property, const char *path, uint32_t exactBytes, PianoFirmwarePin &pin)
+{
+  IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+  if (!chosen) return false;
+  OSData *value = OSDynamicCast(OSData, chosen->getProperty(property));
+  const auto *bytes = value && value->getLength() == 36 ? static_cast<const uint8_t *>(value->getBytesNoCopy()) : nullptr;
+  const uint32_t size = bytes ? uint32_t(bytes[0]) | uint32_t(bytes[1]) << 8 | uint32_t(bytes[2]) << 16 | uint32_t(bytes[3]) << 24 : 0;
+  const bool valid = size && (exactBytes ? size == exactBytes : size <= 65536);
+  if (valid) {
+    pin = {PIANO_FW_PIN_MAGIC_INIT, {}, size, PIANO_FW_PRIVATE, {}};
+    strlcpy(pin.path, path, sizeof pin.path);
+    memcpy(pin.sha256, bytes + 4, sizeof pin.sha256);
+  }
+  chosen->release();
+  return valid;
+}
+
 // ------------------------------------------------------------------- speaker protection's private files and the battery
 // The two files of AudioSpkProt.h through the shared loader's PRIVATE pins (this unit's: size and SHA-256 taken at build time from
 // private/audio/, never printed): the boot's addon, then the ESP's EFI/UniXNU/firmware/PianoAudio/. Kept for the boot.
@@ -688,12 +708,31 @@ void spkLoad(AudioSessionOps &ops)
   ops.spk_params = ops.spk_re25 = nullptr;
   ops.spk_params_bytes = ops.spk_re25_bytes = 0;
   ops.spk_why = gSpkText;
+  PianoFirmwarePin params{}, re25{};
+  const bool paramsPresent = audioUnitPin("piano-spk-prot-pin", "PianoAudio/spk-prot.bin", 0, params);
+  const bool re25Present = audioUnitPin("piano-spk-re25-pin", "PianoAudio/spk-re25.bin", 16, re25);
+  const uint8_t *paramsEmbedded = nullptr, *re25Embedded = nullptr;
+  uint64_t paramsBytes = 0, re25Bytes = 0;
 #if PIANO_AUDIO_SPK_FILES
-  int rc = piano_fw_load(&piano_fw_pianoaudio_spk_prot_pin, piano_fw_pianoaudio_spk_prot, piano_fw_pianoaudio_spk_prot_size, 30, &gSpkParamsFw);
+  if (!paramsPresent && !re25Present) {
+    params = piano_fw_pianoaudio_spk_prot_pin;
+    re25 = piano_fw_pianoaudio_spk_re25_pin;
+    paramsEmbedded = piano_fw_pianoaudio_spk_prot;
+    re25Embedded = piano_fw_pianoaudio_spk_re25;
+    paramsBytes = piano_fw_pianoaudio_spk_prot_size;
+    re25Bytes = piano_fw_pianoaudio_spk_re25_size;
+  }
+#endif
+  if (!params.size || !re25.size) {
+    strlcpy(gSpkText, "speaker protection needs this unit's tuning and Re25 pins", sizeof gSpkText);
+    piano_audio_log("PianoSpeakerProtV1: private files: %s", gSpkText);
+    return;
+  }
+  int rc = piano_fw_load(&params, paramsEmbedded, paramsBytes, 30, &gSpkParamsFw);
   const char *which = "spk-prot.bin";
   const char *trail = gSpkParamsFw.trail;
   if (rc == PIANO_FW_OK) {
-    rc = piano_fw_load(&piano_fw_pianoaudio_spk_re25_pin, piano_fw_pianoaudio_spk_re25, piano_fw_pianoaudio_spk_re25_size, 30, &gSpkRe25Fw);
+    rc = piano_fw_load(&re25, re25Embedded, re25Bytes, 30, &gSpkRe25Fw);
     which = "spk-re25.bin";
     trail = gSpkRe25Fw.trail;
   }
@@ -710,9 +749,6 @@ void spkLoad(AudioSessionOps &ops)
     ops.spk_re25_bytes = gSpkRe25Fw.size;
     ops.spk_why = nullptr;
   }
-#else
-  strlcpy(gSpkText, "this PianoAudio has no pins for them (built without private/audio/spk-prot.bin and spk-re25.bin)", sizeof gSpkText);
-#endif
   piano_audio_log("PianoSpeakerProtV1: private files: %s", gSpkText);
 }
 
@@ -726,8 +762,21 @@ void dolbyLoad(AudioSessionOps &ops)
   ops.spk_dolby = nullptr;
   ops.spk_dolby_bytes = 0;
   ops.spk_dolby_why = gDolbyText;
+  PianoFirmwarePin pin{};
+  const uint8_t *embedded = nullptr;
+  uint64_t embeddedBytes = 0;
+  if (!audioUnitPin("piano-spk-dolby-pin", "PianoAudio/spk-dolby.bin", 0, pin)) {
 #if PIANO_AUDIO_DOLBY_FILE
-  const int rc = piano_fw_load(&piano_fw_pianoaudio_spk_dolby_pin, piano_fw_pianoaudio_spk_dolby, piano_fw_pianoaudio_spk_dolby_size, 30, &gDolbyFw);
+    pin = piano_fw_pianoaudio_spk_dolby_pin;
+    embedded = piano_fw_pianoaudio_spk_dolby;
+    embeddedBytes = piano_fw_pianoaudio_spk_dolby_size;
+#else
+    strlcpy(gDolbyText, "no MIPLAY pin in this unit pack", sizeof gDolbyText);
+    piano_audio_log("PianoMiplayV1: private file: %s", gDolbyText);
+    return;
+#endif
+  }
+  const int rc = piano_fw_load(&pin, embedded, embeddedBytes, 30, &gDolbyFw);
   if (rc != PIANO_FW_OK) {
     snprintf(gDolbyText, sizeof gDolbyText, "PianoAudio/spk-dolby.bin: %s (%s)", piano_fw_error(rc), gDolbyFw.trail[0] ? gDolbyFw.trail : "no source tried");
     piano_fw_release(&gDolbyFw);
@@ -738,9 +787,6 @@ void dolbyLoad(AudioSessionOps &ops)
     ops.spk_dolby_bytes = gDolbyFw.size;
     ops.spk_dolby_why = nullptr;
   }
-#else
-  strlcpy(gDolbyText, "this PianoAudio has no pin for it (built without spk-dolby.bin: PIANO_AUDIO_SPK_DOLBY)", sizeof gDolbyText);
-#endif
   piano_audio_log("PianoMiplayV1: private file: %s", gDolbyText);
 }
 
