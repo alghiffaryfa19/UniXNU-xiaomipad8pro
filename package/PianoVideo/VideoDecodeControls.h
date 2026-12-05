@@ -3,6 +3,9 @@
 #include <stdint.h>
 
 namespace pianovideo {
+constexpr uint32_t kDefaultVideoCodecsMask = 1; // offer VP9 (bit 0)
+constexpr uint32_t kDefaultVp9Native = 1;
+
 #ifdef KERNEL
 extern uint32_t decodeStageOverride;
 extern uint32_t decodeQuiet;
