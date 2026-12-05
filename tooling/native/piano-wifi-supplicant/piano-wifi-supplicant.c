@@ -137,22 +137,70 @@ enum { KI_VERSION = 0x0007, KI_PAIRWISE = 0x0008, KI_INSTALL = 0x0040, KI_ACK = 
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 static void put_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 
-static void mic_of(const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16], int sha256)
+// RFC 4493 CMAC with CommonCrypto AES block encryption.
+static bool encrypt_block(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+{
+  size_t written = 0;
+  return CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, key, 16, NULL, in, 16, out, 16, &written) == kCCSuccess &&
+         written == 16;
+}
+
+static void cmac_double(uint8_t block[16])
+{
+  const uint8_t reduction = (uint8_t)((block[0] >> 7) * 0x87u);
+  for (size_t i = 0; i < 15; ++i)
+    block[i] = (uint8_t)((block[i] << 1) | (block[i + 1] >> 7));
+  block[15] = (uint8_t)((block[15] << 1) ^ reduction);
+}
+
+static bool aes_cmac(const uint8_t key[16], const uint8_t *data, size_t length, uint8_t mic[16])
+{
+  uint8_t subkey[16] = {0}, state[16] = {0}, block[16] = {0};
+  bool ok = encrypt_block(key, state, subkey);
+  if (ok) cmac_double(subkey);
+  while (ok && length > 16) {
+    for (size_t i = 0; i < 16; ++i) block[i] = state[i] ^ data[i];
+    ok = encrypt_block(key, block, state);
+    data += 16;
+    length -= 16;
+  }
+  if (ok) {
+    if (length < 16) cmac_double(subkey);
+    for (size_t i = 0; i < 16; ++i) {
+      const uint8_t byte = i < length ? data[i] : i == length ? 0x80 : 0;
+      block[i] = state[i] ^ subkey[i] ^ byte;
+    }
+    ok = encrypt_block(key, block, mic);
+  }
+  wipe(subkey, sizeof subkey);
+  wipe(state, sizeof state);
+  wipe(block, sizeof block);
+  return ok;
+}
+
+static bool mic_of(const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16], bool cmac)
 {
   uint8_t copy[PIANO_WIFI_8021X_EAPOL_MAX];
+  if (len > sizeof copy || len < K_DATA) return false;
   memcpy(copy, frame, len);
   memset(copy + K_MIC, 0, 16);
-  uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-  CCHmac(sha256 ? kCCHmacAlgSHA256 : kCCHmacAlgSHA1, kck, 16, copy, len, digest);
-  memcpy(mic, digest, 16);
-  wipe(digest, sizeof digest);
+  bool ok = true;
+  if (cmac) {
+    ok = aes_cmac(kck, copy, len, mic);
+  } else {
+    uint8_t digest[CC_SHA1_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA1, kck, 16, copy, len, digest);
+    memcpy(mic, digest, 16);
+    wipe(digest, sizeof digest);
+  }
+  return ok;
 }
 
 // An outgoing EAPOL-Key frame (version 2 of 802.1X); returns its length.
 static uint8_t gEapolVersion = 2;   // the 802.1X version our frames carry: the access point's own (from its message 1)
 
 static size_t build_key(uint8_t *f, uint8_t ver, uint16_t info, const uint8_t replay[8], const uint8_t *nonce,
-                        const uint8_t *data, uint16_t data_len, const uint8_t kck[16], int sha256)
+                        const uint8_t *data, uint16_t data_len, const uint8_t kck[16], bool cmac)
 {
   size_t len = K_DATA + data_len;
   memset(f, 0, len);
@@ -163,7 +211,7 @@ static size_t build_key(uint8_t *f, uint8_t ver, uint16_t info, const uint8_t re
   if (nonce) memcpy(f + K_NONCE, nonce, 32);
   put_be16(f + K_DATALEN, data_len);
   if (data_len) memcpy(f + K_DATA, data, data_len);
-  if (info & KI_MIC) mic_of(kck, f, len, f + K_MIC, sha256);
+  if ((info & KI_MIC) && !mic_of(kck, f, len, f + K_MIC, cmac)) return 0;
   return len;
 }
 
@@ -212,7 +260,7 @@ struct handshake {
   bool replay_seen;
   uint8_t akm;                      // the association's key management suite type (2 PSK, 8 SAE; 0 open)
   uint8_t key_ver;                  // the EAPOL-Key descriptor version this association uses (2 SHA-1, 0 AKM-defined
-                                    // = HMAC-SHA256 for AKM 8)
+                                    // = AES-CMAC for AKM 8)
   uint8_t ptk[48];                  // KCK 16, KEK 16, TK 16 (CCMP-128)
   struct sae sae;                   // the SAE exchange of a WPA3 association (commit ready, then KCK/PMK)
   bool sae_commit, sae_verified;
@@ -370,8 +418,8 @@ static int on_auth_rx(struct handshake *h, const struct piano_wifi_8021x_auth *a
 // One received EAPOL frame; returns 1 when the keys went to the kext (the caller then authorizes), 0 otherwise, <0 to leave.
 static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f, size_t len, send_fn send, void *ctx)
 {
-  int sha256 = h->akm == 8;
-  if (sha256) {
+  const bool cmac = h->akm == 8;
+  if (cmac) {
     if (!h->sae_verified) return 0;
     pmk = h->sae.pmk;
   }
@@ -389,7 +437,8 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     h->replay_seen = true;
     arc4random_buf(h->snonce, 32);
     derive_ptk(pmk, h);
-    size_t n = build_key(out, h->key_ver, 2 | KI_PAIRWISE | KI_MIC, h->replay, h->snonce, h->own_rsn, (uint16_t)h->own_rsn_len, kck, sha256);
+    size_t n = build_key(out, h->key_ver, 2 | KI_PAIRWISE | KI_MIC, h->replay, h->snonce, h->own_rsn, (uint16_t)h->own_rsn_len, kck, cmac);
+    if (!n) return -1;
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 1 (%zu bytes) answered with message 2 (%zu bytes): %d", len, n, rc);
     h->state = 1;
@@ -398,7 +447,7 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
   if ((info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC) && (info & KI_INSTALL)) {  // message 3
     if (h->state < 1) { say("four-way message 3 before message 1: ignored"); return 0; }
     uint8_t mic[16];
-    mic_of(kck, f, len, mic, sha256);
+    if (!mic_of(kck, f, len, mic, cmac)) return -1;
     if (memcmp(mic, f + K_MIC, 16) != 0) {
       say("four-way message 3: the MIC does not match (a wrong passphrase?): ignored");
       return ++h->bad_mic >= 3 ? -1 : 0;
@@ -419,7 +468,8 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
       say("four-way message 3: no integrity group key for the PMF association: leaving");
       return -1;
     }
-    size_t n = build_key(out, h->key_ver, 2 | KI_PAIRWISE | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck, sha256);
+    size_t n = build_key(out, h->key_ver, 2 | KI_PAIRWISE | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck, cmac);
+    if (!n) return -1;
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 3 (%zu bytes) checked, answered with message 4 (%zu bytes): %d", len, n, rc);
     int r1 = send_key(send, ctx, h, 0, 0, h->pairwise ? h->pairwise : 4, tk, 16, 0);
@@ -437,7 +487,7 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
   }
   if (!(info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC)) {                      // group message 1 (a rekey)
     uint8_t mic[16];
-    mic_of(kck, f, len, mic, sha256);
+    if (!mic_of(kck, f, len, mic, cmac)) return -1;
     if (h->state < 2 || memcmp(mic, f + K_MIC, 16) != 0) { say("group message 1: not after the four-way or a wrong MIC: ignored"); return 0; }
     memcpy(h->replay, f + K_REPLAY, 8);
     uint8_t plain[256], gtk[32], gtk_index = 0, igtk[16], igtk_id = 0, igtk_len = 0, ipn[6] = { 0 };
@@ -453,7 +503,8 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
       say("group message 1: no integrity group key for the PMF association: leaving");
       return -1;
     }
-    size_t n = build_key(out, h->key_ver, 2 | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck, sha256);
+    size_t n = build_key(out, h->key_ver, 2 | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck, cmac);
+    if (!n) return -1;
     int rc = send_eapol(send, ctx, h, out, n);
     int r2 = send_key(send, ctx, h, 1, gtk_index, h->group ? h->group : 4, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC));
     wipe(gtk, sizeof gtk);
@@ -724,7 +775,7 @@ static int run(const char *profile_path, bool once)
         memcpy(h.aa, l.bssid, 6);
         memcpy(h.spa, l.own, 6);
         h.akm = l.akm;
-        h.key_ver = l.akm == 8 ? 0 : 2;   // AKM 8 (SAE) uses the AKM-defined MIC: HMAC-SHA256, descriptor version 0
+        h.key_ver = l.akm == 8 ? 0 : 2;   // AKM 8 (SAE) uses the AKM-defined MIC: AES-CMAC, descriptor version 0
         h.ap_rsn_len = l.ap_rsn_len <= 64 ? l.ap_rsn_len : 0;
         h.own_rsn_len = l.own_rsn_len <= 64 ? l.own_rsn_len : 0;
         memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
@@ -1031,7 +1082,35 @@ static int self_test(void)
   wipe(&sps, sizeof sps);
   wipe(&sae_prof, sizeof sae_prof);
 
-  // HMAC-SHA256: RFC 4231's first two cases (the MIC and KDF helper).
+  // RFC 4493 section 4, covering empty, complete, and partial final blocks.
+  {
+    const uint8_t key[] = {0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c};
+    const uint8_t input[] = {
+      0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a,
+      0xae,0x2d,0x8a,0x57,0x1e,0x03,0xac,0x9c,0x9e,0xb7,0x6f,0xac,0x45,0xaf,0x8e,0x51,
+      0x30,0xc8,0x1c,0x46,0xa3,0x5c,0xe4,0x11,0xe5,0xfb,0xc1,0x19,0x1a,0x0a,0x52,0xef,
+      0xf6,0x9f,0x24,0x45,0xdf,0x4f,0x9b,0x17,0xad,0x2b,0x41,0x7b,0xe6,0x6c,0x37,0x10,
+    };
+    uint8_t tag[16];
+    check(aes_cmac(key, input, 0, tag) && hexeq(tag, "bb1d6929e95937287fa37d129b756746"), "AES-CMAC RFC 4493 example 1");
+    check(aes_cmac(key, input, 16, tag) && hexeq(tag, "070a16b46b4d4144f79bdd9dd04a287c"), "AES-CMAC RFC 4493 example 2");
+    check(aes_cmac(key, input, 40, tag) && hexeq(tag, "dfa66747de9ae63030ca32611497c827"), "AES-CMAC RFC 4493 example 3");
+    check(aes_cmac(key, input, 64, tag) && hexeq(tag, "51f0bebf7e3b9d92fc49741779363cfe"), "AES-CMAC RFC 4493 example 4");
+  }
+
+  // SAE message 2, independently signed with OpenSSL AES-128-CMAC.
+  {
+    const uint8_t kck[] = {0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c};
+    const uint8_t counter[8] = {0, 0, 0, 0, 0, 0, 0, 1};
+    const uint8_t rsn[] = {48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 8, 192, 0};
+    uint8_t frame[K_DATA + sizeof rsn], nonce[32];
+    for (unsigned i = 0; i < sizeof nonce; ++i) nonce[i] = (uint8_t)(i + 33);
+    gEapolVersion = 2;
+    check(build_key(frame, 0, KI_PAIRWISE | KI_MIC, counter, nonce, rsn, sizeof rsn, kck, true) == sizeof frame &&
+          hexeq(frame + K_MIC, "bc172da2eab1701d9002142fea99ddec"), "SAE EAPOL-Key MIC matches independent AES-CMAC");
+  }
+
+  // HMAC-SHA256: RFC 4231's first two cases (the SAE confirm and KDF helper).
   uint8_t mac[32];
   {
     uint8_t k[20];
@@ -1275,7 +1354,7 @@ static int self_test(void)
   derive_ptk(pmk8, &a8);
   mic_of(a8.ptk, m8.last, m8.last_len, mic, 1);
   check(!memcmp(mic, m8.last + K_MIC, 16) && be16(m8.last + K_INFO) == (0 | KI_PAIRWISE | KI_MIC),
-        "message 2's HMAC-SHA256 MIC verifies at the authenticator, descriptor version 0");
+        "message 2's AES-CMAC verifies at the authenticator, descriptor version 0");
   check(be16(m8.last + K_DATALEN) == sizeof rsn8 && !memcmp(m8.last + K_DATA, rsn8, sizeof rsn8),
         "message 2 carries the PMF RSN element");
   uint8_t kd8[128];
