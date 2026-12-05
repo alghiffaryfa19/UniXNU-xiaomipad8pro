@@ -1,0 +1,48 @@
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index c082d1a..134ccbe 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -163,6 +163,10 @@ SECURITY_READ_ONLY_LATE(thread_t) vm_pageout_scan_thread;
+ SECURITY_READ_ONLY_LATE(thread_t) vm_pageout_gc_thread;
+ sched_cond_atomic_t vm_pageout_gc_cond;
+ #if CONFIG_VPS_DYNAMIC_PRIO
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++TUNABLE(bool, piano_vm_pageout_balance, "piano-vm-pageout-balance", false);
++#endif
++
+ TUNABLE(bool, vps_dynamic_priority_enabled, "vps_dynamic_priority_enabled", false);
+ #else
+ const bool vps_dynamic_priority_enabled = false;
+@@ -3142,7 +3146,11 @@ vps_choose_victim_page(vm_page_t *victim_page, int *anons_grabbed, boolean_t *gr
+ 
+ 	struct vm_pageout_queue *eq = &vm_pageout_queue_external;
+ 
+-	if (*grab_anonymous == TRUE && !VM_PAGE_Q_THROTTLED(eq)) {
++	if (*grab_anonymous == TRUE && !VM_PAGE_Q_THROTTLED(eq)
++#if XNU_TARGET_OS_OSX
++	    && !piano_vm_pageout_balance
++#endif
++	    ) {
+ 		if (vm_page_pageable_external_count >
+ 		    vm_pageout_state.vm_page_filecache_min) {
+ 			if ((vm_page_pageable_external_count *
+@@ -5836,8 +5844,17 @@ vm_pageout(void)
+ 	vm_pageout_state.vm_memory_pressure = 0;
+ 	vm_pageout_state.vm_page_filecache_min = 0;
+ #if CONFIG_JETSAM
+-	vm_pageout_state.vm_page_filecache_min_divisor = 70;
+-	vm_pageout_state.vm_page_xpmapped_min_divisor = 40;
++#if XNU_TARGET_OS_OSX
++	if (!piano_vm_pageout_balance) {
++#endif
++		vm_pageout_state.vm_page_filecache_min_divisor = 70;
++		vm_pageout_state.vm_page_xpmapped_min_divisor = 40;
++#if XNU_TARGET_OS_OSX
++	} else {
++		vm_pageout_state.vm_page_filecache_min_divisor = 27;
++		vm_pageout_state.vm_page_xpmapped_min_divisor = 36;
++	}
++#endif
+ #else
+ 	vm_pageout_state.vm_page_filecache_min_divisor = 27;
+ 	vm_pageout_state.vm_page_xpmapped_min_divisor = 36;

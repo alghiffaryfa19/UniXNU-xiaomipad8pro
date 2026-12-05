@@ -62,3 +62,4 @@ POSSIBILITY OF SUCH DAMAGE.
 
 - 0120 Cap duplicate host VM statistics diagnostics. UniXNU [`c5e4924`](https://github.com/UniXNU/UniXNU/commit/c5e492463fcd11ed65cd4cc6800e219af85ab94b).
 - 0121 Bound pmap removal batches. UniXNU [`1a28bc3`](https://github.com/UniXNU/UniXNU/commit/1a28bc300f918c8cc6888cd72e825bb2d6be659b).
+- 0122 Use macOS pageout balance under jetsam. UniXNU [`5c6e178`](https://github.com/UniXNU/UniXNU/commit/5c6e17802241096708dcceb6781320294b479750).
