@@ -1,0 +1,114 @@
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 6430e4a..ff0ec94 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -254,6 +254,21 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_sched_test,
+     "piano-sleep-sched: root writes S (10..86400) for a Maintenance wake S s from now, -S for a SleepService wake (a test)");
+ 
+ /* piano (k27 0063): the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
++extern char piano_last_console_tail[];
++static int
++sysctl_piano_last_console_tail SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	return SYSCTL_OUT(req, piano_last_console_tail, strlen(piano_last_console_tail) + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_last_console_tail,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_last_console_tail, "A", "Previous boot's console tail (root)");
++
+ extern char piano_last_halt[768];
+ SYSCTL_STRING(_machdep, OID_AUTO, piano_last_halt, CTLFLAG_RD | CTLFLAG_LOCKED,
+     piano_last_halt, sizeof(piano_last_halt), "Previous boot's retained halt trail");
+diff --git a/osfmk/console/piano_pstore_tail.h b/osfmk/console/piano_pstore_tail.h
+new file mode 100644
+index 0000000..d08cca9
+--- /dev/null
++++ b/osfmk/console/piano_pstore_tail.h
+@@ -0,0 +1,52 @@
++/* Read the previous DBGR RAM ring before the producer resets its header. */
++#ifndef _CONSOLE_PIANO_PSTORE_TAIL_H_
++#define _CONSOLE_PIANO_PSTORE_TAIL_H_
++
++#define PIANO_PSTORE_TAIL_BYTES (16u * 1024u)
++
++/* Readers and the producer use aligned word accesses to the header and byte
++ * accesses to the payload. The mapped RAM may have device memory attributes. */
++static inline uint32_t
++piano_pstore_tail(const volatile uint32_t *header, const volatile uint8_t *ring,
++    uint32_t cap, char *tail)
++{
++	uint32_t start = 0, size = 0, seen_start = 0, seen_size = 0;
++	for (uint32_t k = 0; k < PSTORE_COPIES; ++k) {
++		uint32_t s = header[4 + 2 * k], n = header[5 + 2 * k];
++		start |= seen_start & s;
++		size |= seen_size & n;
++		seen_start |= s;
++		seen_size |= n;
++	}
++
++	/* The single signature also decays. Use the DBGR tolerance of xnu-log.py.
++	 * A wrapped ring additionally identifies its layout by the exact capacity
++	 * replicated in the size words, even if the signature was lost entirely. */
++	uint32_t sig = header[0];
++	bool signature = __builtin_popcount(sig ^ PSTORE_SIG) <= 3 ||
++	    ((sig & ~PSTORE_SIG) == 0 && __builtin_popcount(PSTORE_SIG & ~sig) <= 8);
++	tail[0] = '\0';
++	if (start >= cap || size == 0 || size > cap ||
++	    (size < cap && (!signature || start != size))) {
++		return 0;
++	}
++
++	uint32_t len = size < PIANO_PSTORE_TAIL_BYTES ? size : PIANO_PSTORE_TAIL_BYTES;
++	uint32_t pos = (start + cap - len) % cap;
++	for (uint32_t i = 0; i < len; ++i) {
++		uint8_t seen = 0, value = 0;
++		for (uint32_t k = 0; k < PSTORE_COPIES; ++k) {
++			uint8_t byte = ring[k * cap + pos];
++			value |= seen & byte;  /* each bit set in at least two copies */
++			seen |= byte;
++		}
++		tail[i] = ((value >= ' ' && value <= '~') || value == '\n' ||
++		    value == '\r' || value == '\t') ? (char)value : '~';
++		if (++pos == cap) {
++			pos = 0;
++		}
++	}
++	tail[len] = '\0';
++	return len;
++}
++#endif
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 07fd9f0..55e59d0 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -543,6 +543,8 @@ console_resume()
+ #define PSTORE_COPIES           11u
+ #define PSTORE_HDR_BYTES        256u            /* sig, then PSTORE_COPIES {start, size} pairs at word 4 + 2k; data after */
+ #define PSTORE_EARLY_BYTES      (32u * 1024u)
++#include "piano_pstore_tail.h"
++char piano_last_console_tail[PIANO_PSTORE_TAIL_BYTES + 1];
+ static volatile uint32_t *console_pstore_hdr;   /* [0] sig, [1] start, [2] size, then data */
+ static volatile uint8_t *console_pstore_data;
+ static uint32_t console_pstore_cap;
+@@ -604,6 +606,8 @@ console_pstore_init(void)
+ 	}
+ 	console_pstore_cap = ((uint32_t)bytes - PSTORE_HDR_BYTES) / PSTORE_COPIES;  /* data = PSTORE_COPIES copies of the ring after the header */
+ 	console_pstore_data = (volatile uint8_t *)(va + PSTORE_HDR_BYTES);
++	uint32_t recovered = piano_pstore_tail((const volatile uint32_t *)va, console_pstore_data,
++	    console_pstore_cap, piano_last_console_tail);
+ 	console_pstore_total = 0;
+ 	for (uint32_t w = 1; w < PSTORE_HDR_BYTES / 4; w++) {
+ 		((volatile uint32_t *)va)[w] = 0;
+@@ -612,6 +616,7 @@ console_pstore_init(void)
+ 	__builtin_arm_dsb(0xf);
+ 	console_pstore_hdr = (volatile uint32_t *)va;
+ 	console_pstore_put((const char *)console_pstore_early, (int)console_pstore_early_len);
++	printf("pstore-console: recovered %u bytes of previous console tail\n", recovered);
+ 	printf("pstore-console: mirroring the console to 0x%llx (+0x%llx), %u early bytes\n", base, bytes, console_pstore_early_len);
+ }
+ 
