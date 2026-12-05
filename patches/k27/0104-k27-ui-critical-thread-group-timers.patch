@@ -1,0 +1,168 @@
+Subject: k27: give launchd's UI thread groups strict timers
+
+Apply the UI thread-group policy from UniXNU 06e5e42eb704cb53c72668173b0d83ea636bb691.
+The BCM2837 target uses sched_amp, and its existing timer coalescing
+code consumes these flags independently of the scheduler.
+
+The coalition name syscall takes names from userspace, and the board
+allows normal apps to create work intervals. Only system launchd may
+mark a named coalition. For grouped intervals, use the creator's home
+group to select default flags, including when creation is deferred.
+Keep the existing policy for explicitly configured work intervals.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+See NOTICE-ui-critical.md. Existing XNU source license headers are retained.
+
+diff --git a/bsd/kern/sys_coalition.c b/bsd/kern/sys_coalition.c
+index 00f1930..be5ce25 100644
+--- a/bsd/kern/sys_coalition.c
++++ b/bsd/kern/sys_coalition.c
+@@ -39,6 +39,7 @@
+ #include <sys/errno.h>
+ #include <sys/kauth.h>
+ #include <sys/kernel.h>
++#include <sys/proc.h>
+ #include <sys/sysproto.h>
+ #include <sys/systm.h>
+ #include <sys/ubc.h> /* mach_to_bsd_errno */
+@@ -306,6 +307,13 @@ coalition_info_set_name_internal(coalition_t coal, user_addr_t buffer, user_size
+ 	}
+ 	struct thread_group *tg = coalition_get_thread_group(coal);
+ 	thread_group_set_name(tg, name);
++	/* Only the system launchd's coalition label can select stricter timer policy. */
++	if (proc_isinitproc(current_proc()) &&
++	    (strcmp(name, "WindowServer") == 0 || strcmp(name, "com.apple.WindowServer") == 0 ||
++	    strcmp(name, "backboardd") == 0 || strcmp(name, "com.apple.backboardd") == 0 ||
++	    strcmp(name, "SpringBoard") == 0 || strcmp(name, "com.apple.SpringBoard") == 0)) {
++		thread_group_mark_ui_critical(tg);
++	}
+ 	return error;
+ }
+ 
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index 5ff055f..ab8497f 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -341,6 +341,28 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
+ 	thread_group_release(tg);
+ }
+ 
++void
++thread_group_mark_ui_critical(struct thread_group *tg)
++{
++	if (tg == NULL || tg == tg_system) {
++		return;
++	}
++	thread_group_flags_update_lock();
++	uint32_t add = THREAD_GROUP_FLAGS_STRICT_TIMERS;
++	if ((tg->tg_flags & THREAD_GROUP_EXCLUSIVE_FLAGS_MASK) == THREAD_GROUP_FLAGS_DEFAULT) {
++		add |= THREAD_GROUP_FLAGS_CRITICAL;
++	}
++	if ((tg->tg_flags & add) != add) {
++		__kdebug_only uint64_t old_flags = tg->tg_flags;
++		tg->tg_flags |= add;
++		assert(thread_group_valid_flags(tg->tg_flags));
++		machine_thread_group_flags_update(tg, tg->tg_flags);
++		KDBG(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_FLAGS),
++		    tg->tg_id, tg->tg_flags, old_flags);
++	}
++	thread_group_flags_update_unlock();
++}
++
+ void
+ thread_group_set_flags(struct thread_group *tg, uint32_t flags)
+ {
+diff --git a/osfmk/kern/thread_group.h b/osfmk/kern/thread_group.h
+index 803ba82..f11863b 100644
+--- a/osfmk/kern/thread_group.h
++++ b/osfmk/kern/thread_group.h
+@@ -123,6 +123,7 @@ void            thread_group_resync(boolean_t create);
+ struct thread_group *thread_group_create_and_retain(uint32_t flags);
+ void            thread_group_init_thread(thread_t t, task_t task);
+ void            thread_group_set_name(struct thread_group *tg, const char *name);
++void            thread_group_mark_ui_critical(struct thread_group *tg);
+ void            thread_group_flags_update_lock(void);
+ void            thread_group_flags_update_unlock(void);
+ void            thread_group_set_flags(struct thread_group *tg, uint32_t flags);
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index 8e22ab1..8943ed7 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -172,6 +172,7 @@ struct work_interval {
+ 
+ #if CONFIG_THREAD_GROUPS
+ 	uint32_t wi_group_flags;
++	uint32_t wi_default_tg_flags;
+ 	struct thread_group *wi_group;  /* holds +1 ref on group */
+ #endif /* CONFIG_THREAD_GROUPS */
+ 
+@@ -1091,6 +1092,24 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
+ /* Start at 1, 0 is not a valid work interval ID */
+ static _Atomic uint64_t unique_work_interval_id = 1;
+ 
++#if CONFIG_THREAD_GROUPS
++static uint32_t
++work_interval_default_thread_group_flags(thread_t thread, uint32_t create_flags)
++{
++	const uint32_t ui_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
++	struct thread_group *home_group = thread_group_get_home_group(thread);
++	uint32_t inherited = home_group == NULL ? 0 : thread_group_get_flags(home_group) & ui_flags;
++	uint32_t wi_type = create_flags & WORK_INTERVAL_TYPE_MASK;
++
++	/* Piano permits work-interval creation by apps. The requested type alone grants no flags. */
++	if (inherited &&
++	    (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER || wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR)) {
++		return ui_flags;
++	}
++	return inherited;
++}
++#endif /* CONFIG_THREAD_GROUPS */
++
+ kern_return_t
+ kern_work_interval_create(thread_t thread,
+     struct kern_work_interval_create_args *create_params)
+@@ -1186,6 +1205,10 @@ kern_work_interval_create(thread_t thread,
+ 	__kdebug_only uint64_t tg_id = 0;
+ #if CONFIG_THREAD_GROUPS
+ 	struct thread_group *tg;
++	if (create_flags & WORK_INTERVAL_FLAG_GROUP) {
++		/* Capture the creator's policy before a port holder can set a workload ID. */
++		work_interval->wi_default_tg_flags = work_interval_default_thread_group_flags(thread, create_flags);
++	}
+ 	if ((create_flags &
+ 	    (WORK_INTERVAL_FLAG_GROUP | WORK_INTERVAL_FLAG_HAS_WORKLOAD_ID)) ==
+ 	    (WORK_INTERVAL_FLAG_GROUP | WORK_INTERVAL_FLAG_HAS_WORKLOAD_ID)) {
+@@ -1199,7 +1222,7 @@ kern_work_interval_create(thread_t thread,
+ 		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
+ 		    work_interval->wi_creator_pid);
+ 
+-		tg = thread_group_create_and_retain(THREAD_GROUP_FLAGS_DEFAULT);
++		tg = thread_group_create_and_retain(work_interval->wi_default_tg_flags);
+ 
+ 		thread_group_set_name(tg, name);
+ 
+@@ -1417,12 +1440,11 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+ 
+ 		/*
+ 		 * If the workload config wasn't even loaded then fallback to
+-		 * older behaviour where the new thread group gets the default
+-		 * thread group flags (when WORK_INTERVAL_FLAG_GROUP is set).
++		 * the creator's default thread group flags.
+ 		 */
+ #if CONFIG_THREAD_GROUPS
+ 		if (!wc_avail) {
+-			tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++			tg_flags = work_interval->wi_default_tg_flags;
+ 		} else {
+ 			struct thread_group *home_group =
+ 			    thread_group_get_home_group(current_thread());
+@@ -1449,7 +1471,7 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+ 			/* Perform deferred thread group creation, now that tgflags are known */
+ 			struct thread_group *tg;
+ 			tg = thread_group_create_and_retain(tg_flags == THREAD_GROUP_FLAGS_ABSENT ?
+-			    THREAD_GROUP_FLAGS_DEFAULT : tg_flags);
++			    work_interval->wi_default_tg_flags : tg_flags);
+ 
+ 			char tgname[THREAD_GROUP_MAXNAME] = "";
+ 			snprintf(tgname, sizeof(tgname), "WI%lld %s", work_interval->wi_id,
