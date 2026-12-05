@@ -98,6 +98,7 @@ struct A830RecoveryOps {
     IOReturn (*qualificationQuiesce)(void *context)=nullptr;
     bool (*qualificationGxOff)(void *context)=nullptr;
     void (*qualificationStage)(void *context,const char *stage,IOReturn result)=nullptr;
+    /* Reap completed work before checking if any cancelled job still needs a restart. */
     bool (*cancelledJobs)(void *context)=nullptr;
     IOReturn (*discardInflight)(void *context)=nullptr; // legacy mode, after reset and before reopen
     bool (*cxAccessible)(void *context)=nullptr;       // hardware preflight for CX-aperture access

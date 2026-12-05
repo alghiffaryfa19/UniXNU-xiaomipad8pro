@@ -259,11 +259,13 @@ public:
     void resume();
     bool halted() const {return __atomic_load_n(&halted_,__ATOMIC_ACQUIRE);}
     IOReturn recover(NativeAdrenoRangeMask *abandoned_ranges);
-    /* Closing a client marks its jobs by context. Their DMA references stay pinned until completion or a stopped GPU. */
+    /* Reap completed work, then mark the closing context's outstanding jobs. Their DMA references stay pinned until
+     * completion or a stopped GPU. */
     bool cancelContext(uint32_t context);
     /* Invalidate the owner and cancel its jobs if it still has work from the fault's fence interval. */
     bool cancelFaultedContext(uint32_t context,uint32_t completed,uint32_t issued,NativeAdrenoStatus &status);
-    bool hasCancelledJobs() const;
+    /* Reap again before deciding whether cancellation still needs recovery. */
+    bool hasCancelledJobs();
     /* UniXNU-piano (2026-11-22, replay; NativeAdrenoSubmitPlan above). plan(): once the GPU stopped (no fence moves any more), while
      * halted: the jobs the CP passed retire, the culprit is found (charge: the job at the completed fence + 1, never a kernel fence) and
      * *out says what the restart does; nothing is dropped yet. replay(): after the CP restarted at out->restart (NativeAdrenoRing::

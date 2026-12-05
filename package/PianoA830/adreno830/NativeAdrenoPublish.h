@@ -20,6 +20,9 @@ class IOUserClient;
 class IOMemoryDescriptor;
 class OSDictionary;
 
+/* IOUserClient::clientDied and an explicit close both drain the connection's ring jobs. */
+inline constexpr uint32_t NativeAdrenoClientCloseTimeoutUs=2000000;
+
 /* GPU windows of the client slots (ARCHITECTURE 6.2), chosen from the published DeviceInfo VA. Every connection maps into the one GPU
  * address space (one SMMU context), so the windows never overlap (a GPU page fault names its connection by the faulting address) and
  * together they are the aperture's client range, but for the gaps of the 16 GiB table; more slots means smaller windows. 4 GiB aperture (va_start + va_size up to 4 GiB,
