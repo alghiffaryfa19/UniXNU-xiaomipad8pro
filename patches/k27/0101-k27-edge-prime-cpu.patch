@@ -55,7 +55,7 @@ index b2aae03..e3f5531 100644
 +#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
 +#include "piano_prime_idle.h"
 +
-+TUNABLE(int, piano_prime_requested, "edge-prime-cpu", -1);
++TUNABLE(int, piano_prime_requested, "edge-prime-cpu", 7);
 +SECURITY_READ_ONLY_LATE(static int) piano_prime_cpu = -1;
 +uint64_t piano_prime_idle_picks;
 +#endif

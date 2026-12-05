@@ -17,7 +17,7 @@ class KernelSourceTest(unittest.TestCase):
         return (self.xnu / path).read_text()
 
     def tunable(self, text, name, option):
-        self.assertRegex(text, rf'TUNABLE\(bool, {name},\s*"{option}", false\);')
+        self.assertRegex(text, rf'TUNABLE\(bool, {name},\s*"{option}", true\);')
 
     def compile_and_run(self, text):
         with tempfile.TemporaryDirectory(prefix='piano-vm-core-') as scratch:

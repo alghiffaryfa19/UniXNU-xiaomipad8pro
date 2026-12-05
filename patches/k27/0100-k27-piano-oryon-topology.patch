@@ -69,9 +69,9 @@ index 9062af8..36ab341 100644
  	err = SecureDTLookupEntry(NULL, "/cpus", &entry);
  	assert(err == kSuccess);
 +#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
-+	int oryon = 0;
++	int oryon = 1;
++	PE_parse_boot_argn("piano-oryon-topology", &oryon, sizeof(oryon));
 +	piano_oryon_topology = !cpu_config_modified &&
-+	    PE_parse_boot_argn("piano-oryon-topology", &oryon, sizeof(oryon)) &&
 +	    oryon == 1 && piano_oryon_adt_matches(entry);
 +#endif
  

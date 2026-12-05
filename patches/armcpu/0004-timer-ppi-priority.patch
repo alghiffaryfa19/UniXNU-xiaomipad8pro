@@ -34,7 +34,7 @@ index 69d0fe0..4062ee3 100644
    }
 @@ -458,2 +473,5 @@ bool ArmCpu::start (IOService *provider)
    } else {
-+    unsigned timerPriority = 0;
++    unsigned timerPriority = 1;
 +    PE_parse_boot_argn ("armcpu-timer-priority", &timerPriority, sizeof (timerPriority));
 +    gRaiseTimerPriority = timerPriority == 1;
      uint64_t idleLatencyUs = 0;

@@ -7,7 +7,7 @@ index c082d1a..134ccbe 100644
  sched_cond_atomic_t vm_pageout_gc_cond;
  #if CONFIG_VPS_DYNAMIC_PRIO
 +#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
-+TUNABLE(bool, piano_vm_pageout_balance, "piano-vm-pageout-balance", false);
++TUNABLE(bool, piano_vm_pageout_balance, "piano-vm-pageout-balance", true);
 +#endif
 +
  TUNABLE(bool, vps_dynamic_priority_enabled, "vps_dynamic_priority_enabled", false);

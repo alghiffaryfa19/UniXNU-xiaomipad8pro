@@ -21,7 +21,7 @@ index 4371c8c..59cc921 100644
  	return KERN_SUCCESS;
  }
  
-+TUNABLE(bool, piano_vm_nested_noop, "piano-vm-nested-noop", false);
++TUNABLE(bool, piano_vm_nested_noop, "piano-vm-nested-noop", true);
 +uint64_t piano_vm_nested_noop_skips;
 +
 +static inline bool

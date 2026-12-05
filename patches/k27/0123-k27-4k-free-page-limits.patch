@@ -3,11 +3,11 @@ index 134ccbe..9c43e5b 100644
 --- a/osfmk/vm/vm_pageout.c
 +++ b/osfmk/vm/vm_pageout.c
 @@ -167,6 +167,10 @@ sched_cond_atomic_t vm_pageout_gc_cond;
- TUNABLE(bool, piano_vm_pageout_balance, "piano-vm-pageout-balance", false);
+ TUNABLE(bool, piano_vm_pageout_balance, "piano-vm-pageout-balance", true);
  #endif
  
 +#if XNU_TARGET_OS_OSX
-+TUNABLE(bool, piano_vm_4k_free_limits, "piano-vm-4k-free-limits", false);
++TUNABLE(bool, piano_vm_4k_free_limits, "piano-vm-4k-free-limits", true);
 +#endif
 +
  TUNABLE(bool, vps_dynamic_priority_enabled, "vps_dynamic_priority_enabled", false);

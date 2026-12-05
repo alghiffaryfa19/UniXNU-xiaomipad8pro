@@ -15,7 +15,7 @@ index 6f8a417..ce3f3da 100644
  static int memorystatus_highwater_enabled = 1;  /* Update the cached memlimit data. */
  
 +#if VM_PRESSURE_EVENTS
-+TUNABLE(bool, piano_vm_clean_warn, "piano-vm-clean-warn", false);
++TUNABLE(bool, piano_vm_clean_warn, "piano-vm-clean-warn", true);
 +static uint64_t piano_vm_clean_warn_attempts;
 +SYSCTL_QUAD(_vm, OID_AUTO, piano_vm_clean_warn_attempts, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &piano_vm_clean_warn_attempts, "Inactive-limit warning attempts at dirty-to-clean transitions");

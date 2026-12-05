@@ -18,7 +18,7 @@ index 9fece58..69d0fe0 100644
  bool ArmCpu::start (IOService *provider)
 @@ -450,2 +458,5 @@ bool ArmCpu::start (IOService *provider)
    } else {
-+    uint64_t idleLatencyUs = 0;
++    uint64_t idleLatencyUs = 130;
 +    PE_parse_boot_argn ("armcpu-idle-latency-us", &idleLatencyUs, sizeof (idleLatencyUs));
 +    gIdleLatencyNs = idleLatencyNs (idleLatencyUs);
      uint64_t bootMpidr;

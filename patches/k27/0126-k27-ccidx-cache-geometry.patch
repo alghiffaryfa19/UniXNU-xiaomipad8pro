@@ -66,9 +66,9 @@ index 2b838e7..a3867b5 100644
  {
  	arm_cache_clidr_info_t arm_cache_clidr_info;
 -	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
-+	unsigned int enabled = 0;
-+	const bool ccidx = PE_parse_boot_argn("piano-cache-ccidx", &enabled, sizeof(enabled)) &&
-+	    enabled == 1 && arm64_ccidx_supported(__builtin_arm_rsr64("ID_AA64MMFR2_EL1"));
++	unsigned int enabled = 1;
++	PE_parse_boot_argn("piano-cache-ccidx", &enabled, sizeof(enabled));
++	const bool ccidx = enabled == 1 && arm64_ccidx_supported(__builtin_arm_rsr64("ID_AA64MMFR2_EL1"));
  
  	/*
  	 * We only need to parse cache geometry parameters once per cluster type.

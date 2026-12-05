@@ -13,7 +13,7 @@ index ce3f3da..ae1d313 100644
 +};
 +
 +#if VM_PRESSURE_EVENTS
-+TUNABLE(bool, piano_vm_idle_pressure_warn, "piano-vm-idle-pressure-warn", false);
++TUNABLE(bool, piano_vm_idle_pressure_warn, "piano-vm-idle-pressure-warn", true);
 +static uint64_t piano_vm_idle_pressure_notes;
 +SYSCTL_QUAD(_vm, OID_AUTO, piano_vm_idle_pressure_notes, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &piano_vm_idle_pressure_notes, "Pressure warnings delivered when system processes enter the stuck aging band");

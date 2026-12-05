@@ -64,7 +64,7 @@ index 3bbd1c0..27d7f84 100644
  static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
 @@ -473,2 +515,9 @@ bool ArmCpu::start (IOService *provider)
    } else {
-+    unsigned timerStats = 0;
++    unsigned timerStats = 1;
 +    PE_parse_boot_argn ("armcpu-timer-stats", &timerStats, sizeof (timerStats));
 +    if (timerStats == 1 && armcpu_timer_deadline != nullptr) {
 +      uint64_t hz;

@@ -89,9 +89,9 @@ index b5b3ba9..874cc0b 100644
 +void
 +piano_icache_pipt_bootstrap(unsigned int max_cpu, unsigned int boot_cpu)
 +{
-+	unsigned int enabled = 0;
-+	if (!PE_parse_boot_argn("piano-icache-pipt", &enabled, sizeof(enabled)) ||
-+	    enabled != 1 || max_cpu >= 64) {
++	unsigned int enabled = 1;
++	PE_parse_boot_argn("piano-icache-pipt", &enabled, sizeof(enabled));
++	if (enabled != 1 || max_cpu >= 64) {
 +		return;
 +	}
 +

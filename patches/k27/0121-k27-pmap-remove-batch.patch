@@ -32,7 +32,7 @@ index ad6e887..b36233e 100644
   *	rounded to the hardware page size.
   */
 +#if !XNU_TARGET_OS_XR
-+TUNABLE(bool, piano_pmap_remove_batch, "piano-pmap-remove-batch", false);
++TUNABLE(bool, piano_pmap_remove_batch, "piano-pmap-remove-batch", true);
 +#endif
 +
 +unsigned int

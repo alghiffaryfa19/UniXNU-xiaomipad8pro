@@ -31,7 +31,7 @@ index 9c43e5b..614fcb9 100644
  
  
 +#if XNU_TARGET_OS_OSX
-+TUNABLE(bool, piano_vm_idle_compress, "piano-vm-idle-compress", false);
++TUNABLE(bool, piano_vm_idle_compress, "piano-vm-idle-compress", true);
 +static size_t vm_pageout_idle_compress_budget(size_t remaining);
 +#endif
 +
