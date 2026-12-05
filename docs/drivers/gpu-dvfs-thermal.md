@@ -1,14 +1,15 @@
 # Adreno 830 DVFS, thermal guard and Energy Mode budget
 
-Analysis date: 2026-11-27. Target: Xiaomi Pad 8 Pro (`piano`, SM8750). Source baseline:
-`7e17a4baa3e0df3a5b9f3f0ee2a14f178f7d7093`. This is static analysis and an observation proposal;
-no tablet access, image build, policy change or installation is part of this work.
+Goal 12 host audit updated 2026-11-28 for Xiaomi Pad 8 Pro (`piano`, SM8750). The driver is `package/PianoA830`.
+The original policy analysis used `7e17a4baa3e0df3a5b9f3f0ee2a14f178f7d7093`. The audit below checks source at
+`7d3fd2e9` and uses published hardware results. The two [governor and guard fixes](#host-findings-in-the-governor-and-guard)
+have host validation. Live tablet qualification of the fixes is pending.
 
-The installed `v13.1y12q` ten-minute Metal run supports smooth **967–1050 MHz** operation under its recorded
-conditions. The full table reaches **1100 MHz**, but temperature and independent ceilings decide how much is available.
-The default GPU skin table is **docked even on battery**: source changes and Energy Mode do not select another table.
-There is no shared watt budget for GPU, CPU, display and charging in the inspected policy path. Those two gaps prevent
-extending the installed result to battery-only high-refresh sustain or simultaneous fast charging.
+The installed `v13.1y12q` ten-minute Metal run supports **967–1050 MHz** rendering at about 60 completions/s under its recorded
+conditions. The daily curve already allows **1100 MHz** under its guards. That run sampled a peak of **1050 MHz** and yielded zero
+positive drawable timestamps. Later builds verify 120 Hz scanout, and Goal 12 still needs presented-frame evidence at both rates.
+The December 5 K2V candidate selects its GPU envelope from the keyboard cover on either power source.
+The installed run predates this change. Battery-only high-refresh sustain and simultaneous fast charging still lack paired measurements.
 
 ## Evidence and reference boundary
 
@@ -75,6 +76,20 @@ floor**, ACD enabled, HFI profile options 0, rails enabled and host DDR boot/flo
 safety floor even though ordinary preset demand starts at 222 MHz. Any explicitly supplied preset argument disables the
 whole preset; partial experimental arguments cannot be assumed to inherit the other defaults.
 
+| Boot path | Frequency admission |
+| --- | --- |
+| Driver activation | `piano-gpu` defaults to 0 (off). Level 1 surveys through S0. Level 2 proceeds through S10 and enables the Android preset by default. |
+| Plain legacy Annibale bring-up | `piano-gpu-android-curve=0` with otherwise default knobs sends the three-level 160/222/342 MHz table. An explicit `piano-gpu-maxlevel` selects the full selected table and supplies a ceiling. `piano-gpu-dcvs-max` also limits the requested maximum. A raised cap can exercise the ordinary governor outside the guarded fullopp contract. |
+| Bounded R3a, 607 MHz | `maxlevel=7` plus `dcvs-max=607` selects qualification. Profile 1, common table (`speedbin=0`), ACD off, `hfi=0`, `rails=1`, DDR boot/floor 11, DCVS on, 160 MHz demand floor and `piano-gpu-idle=1` are required. Manual arming, a ≤602 s window and a 2.5 s lease apply. Raw GPU ≥70 °C or msm/quiet ≥65/40 °C exits the armed run. |
+| R3b engineering, 607/660/734 MHz | `piano-gpu-r3b=1` and explicit matched level/MHz pairs 7/607, 8/660 or 9/734. The common-table requirements still apply. Soft/cool/hard die points are 80/75/85 °C. The 62/37 °C msm/quiet hold releases after two advancing rounds at or below 60/35 °C. Board hard trips remain 65/40 °C. The manual permit uses a 250 ms lease. The bounded residency path accepts a 607 MHz demand floor and sets a 625 s permit at the selected top. |
+| R3b fullopp, 607 through 1100 MHz | `piano-gpu-fullopp=1` and `piano-gpu-r3b=1`, an explicit matched level/MHz pair (7–14), and the `0xe8` bin-2 fuse with `speedbin=1`. Profile 1, `hfi=0`, `rails=1`, DDR boot/floor 11, DCVS on, an allowed 160/222 MHz floor and idle mode 1 are required. Tops 10–14 require `piano-gpu-acd=1` in S0 and working ACD in S10. With `piano-gpu-daily=1`, two cool advancing board rounds auto-arm the guard. Otherwise the permit is manual and bounded. The preset supplies the daily, fullopp and governor-2 settings together. |
+
+The abbreviated knobs in the table take the `piano-gpu-` prefix. The top predicate is shared by the board's C5 log allocation
+and S0/S10. S0 rejects an invalid fullopp fuse/table contract, including the common prefix or bin 1. It checks 14 active rows, 15 GX
+entries including off, three CX entries, 58 perf dwords, level 1 as initial and 12 DDR rows. The legacy qualification requires 11
+active rows, 12 GX entries and 49 perf dwords. Firmware length and SHA-256 validation plus the SoC check run before S1.
+[Top selection](../../package/PianoA830/adreno830/A830QualificationTop.h) · [S0/S10 checks](../../package/PianoA830/adreno830/Adreno830Start.cpp) · [Legacy defaults](../../package/PianoA830/adreno830/Adreno830Board.h)
+
 At S0, `A830Votes::build` parses command-db resource tables. `arcVote` rounds the requested corner up to an available
 primary `gfx.lvl` corner, then selects the secondary `gmxc.lvl` (or non-dummy fallback `mx.lvl`) against that rounded
 corner. The vote encodes corner and both indices. Consequently `0x1c0` can round to `0x1c4` when that is the available
@@ -88,12 +103,25 @@ profiles differ in no-AB encoding; `A830Votes::bwWord` and `A830Dcvs::vote` must
 actually initialize and be acknowledged: `A830Dcvs::setAcd(false)` clamps to **734 MHz** despite a higher requested maximum.
 Firmware tables persist across slumber/recovery; a demand vote does not construct a new rail table.
 
+On the fullopp path, 607→660 keeps DDR bus 6 and raises the requested GX corner from `0x80` to `0x90`. 734 moves to
+`0xc0` and bus 8. 832/900 use bus 10 and require ACD. 967–1100 share bus 11 and use distinct GX corners. S1 establishes
+host MX then CX at their table tops and S2 places the boot DDR vote before M9. S5 can lower the DDR floor after M9
+in other profiles. Fullopp keeps host DDR 11.
+`stagePower` requires an AOP QMP success for `acd_ready`. HFI M3 must accept feature enable and the ACD table before
+`acd_running`. `stageGmu` can retry startup with ACD off after an M3 refusal. First M9 is level 1/bus 2. The Annibale
+profile sends the bus index alone for no AB, irrespective of the queue-layout fallback. `perfVoteLocked` records the
+effective level/bus only after the matching ACK. A restart resends the saved tables and applies the R3b limiter at M9.
+Command-db lookup refuses a too-low primary maximum. Secondary, MX dependency and optional BX lookups can saturate at
+the resource's last index. Those encodings and ACKs establish the request path. Physical corner margin, clock settling
+and on-load supply behavior remain hardware questions.
+[Table encoder](../../package/PianoA830/adreno830/A830Votes.cpp) · [Host RPMh transport](../../package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c) · [GMU start and restart](../../package/PianoA830/adreno830/Adreno830Start.cpp) · [HFI transport](../../package/PianoA830/adreno830/A830Hfi.cpp)
+
 ## Closed-loop path and guard ownership
 
 The demand loop is in [A830Dcvs.cpp](../../package/PianoA830/adreno830/A830Dcvs.cpp), `window`, `decide`, `wanted`,
 `ceiling`, `steer`, `vote`, `serviceTick`. `Adreno830Start.cpp` configures governor 2 with **10 ms timer windows**, an
 **80 ms idle rule**, and no separate 734 MHz sustain ceiling (`sustainKhz=0`). The GMU busy-counter delta and elapsed
-window produce busy permille. Demand is current kHz × busy / 750. At 900 permille busy the upward decision takes at least
+window produce busy permille. Demand is current kHz × busy / 750. At 900 permille busy the upward decision asks for at least
 two levels, with a 1.25 demand margin; ordinary increases use 1.10. Decreases require 4 windows, or 6 after a raise, with
 the configured down margin. The accumulated 50 ms busy-burst rule can request the top. Input/wake/launch floors remain
 requests under every ceiling. These constants are native KGSL-style behavior, not proof of an identical stock governor.
@@ -146,22 +174,39 @@ still require evidence.
 `A830R3bThermal::skinTick` uses the **virtual board-derived skin proxy**, not a calibrated enclosure surface reading.
 `Perf.h::virtualSkin` computes 0.500 × battery + 0.131 × quiet − 0.009 × charger + 0.089 × Wi-Fi + 0.232 × msm + 1.6 °C.
 All five inputs are required except the documented fresh DSP-held charger-pin case, which renormalizes the other four
-weights to the original total weight. XO is an additional mandatory guard input.
+weights to the original total weight. XO is also required to relax the skin cap.
 
 | Table | Entry temperature → maximum GMU level (MHz) | Release rule |
 | --- | --- | --- |
 | 0, Android normal / mobile comparison | ≥ 25 °C → 13 (1050); ≥ 45 °C → 9 (734); below both unlatched triggers → 14 (1100) | First row clears strictly below 23 °C; second strictly below 42 °C. |
-| 1, docked, default | ≥ 35 → 13 (1050); ≥ 45 → 12 (967); ≥ 47 → 11 (900); ≥ 49 → 10 (832); ≥ 51 → 9 (734); ≥ 53 → 7 (607); ≥ 55 °C → 6 (525) | Each band clears strictly below its trigger minus 2 °C: 33, 43, 45, 47, 49, 51, 53 °C. Before the first band, cap 14. The table intentionally skips level 8 at 53 °C. |
-| 2, hardware safety envelope (combined8; while PianoThermal's `machdep.piano_cpufreq_skin_policy` reads 1, the default) | below 42 → 14 (1100); ≥ 42 → 13 (1050); ≥ 43 → 12 (967); ≥ 44 → 10 (832); ≥ 44.5 → 9 (734); **≥ 45 → 7 (607)**; ≥ 47 °C → 3 (342) | Each rung clears strictly below its trigger minus 1 °C (41, 42, 43, 43.5, 44, 45 °C), the CPU curve's points ([thermal.md](thermal.md) §16). No usable reading caps 7 (607), not 9. |
+| 1, manual docked | 35/45/47/49/51/53/55 °C → levels 13/12/11/10/9/7/6 (1050/967/900/832/734/607/525 MHz) | Clear strictly below 33/43/45/47/49/51/53 °C. |
+| 2, handheld envelope | 42/43/44/44.5/45/47 °C → levels 13/12/10/9/9/7 (1050/967/832/734/734/607 MHz) | Clear strictly below 41/42/43/43.5/44/45 °C. Fault ceiling 9. |
+| 3, docked envelope | 46/48/50/53/56 °C → levels 13/11/9/7/3 (1050/900/734/607/342 MHz) | Clear strictly below 44/46/48/51/54 °C. Fault ceiling 9. |
 
-All tables keep the same die ladder, XO limits and exits (table 2's fault cap is 607). Tables 0 and 1 are not automatically tied to
-AC or battery; table 2 follows PianoThermal's skin policy (`piano_skin_temps` version 2, `A830R3bThermal::selectTable` each guard
-round; a round without a reading keeps the last policy read), whatever `machdep.piano_gpu_skin_table` says.
-`PianoA830::start` defaults `piano-gpu-skin-table` to 1; `sysctlGpuSkinTable` exposes
-`machdep.piano_gpu_skin_table`. The agent and `pianopolicy::Engine` do not write that selector. Thus unplugging AC can leave
-the 967 MHz band active at 45–46.9 °C, whereas **explicitly selected** table 0 would cap at 734 MHz. Energy Mode High Power
-does not bypass either table; Low Power supplies a still-lower independent slot. Automatic source-to-table selection is
-`ours-missing`, not a claim that the mobile table is absent.
+With no skin rung latched, tables 2 and 3 admit level 14 (1100 MHz). In either profile an invalid skin or XO reading caps at 734 MHz or the tighter cap already held. During an envelope profile switch, previously engaged rungs of the departing profile must clear on valid readings before the cap can rise. Newly hot rungs of the selected table can tighten immediately.
+
+With `machdep.piano_cpufreq_skin_policy=1` (default), the GPU uses table 2 or 3. Root can set `machdep.piano_gpu_skin_profile` to 0 (automatic, default), 1 (handheld) or 2 (docked). Automatic selects docked only when PianoKeyboard publishes `piano-keyboard-attached=1`. An absent service or property selects handheld. External power and generic USB/Bluetooth input do not select the profile. The CPU envelope stays on its own curve. With skin policy 0, the GPU uses `machdep.piano_gpu_skin_table` directly (0 Android normal, 1 manual docked, boot default 1). A failed thermal read retains the last observed policy. `R3b LV` reports `tab`, `profile` and `mode`. `machdep.piano_gpu_state` reports the active table, selected profile, override mode, band and outstanding band from the previous profile.
+
+### Pack temperature and the GPU ceiling
+
+PianoThermal takes the higher fresh reading from the ADC pack thermistor and PianoPower's warmest gauge/thermistor/firmware reading. At 50/52/54/56/58 °C it caps the GPU at levels 13/11/9/7/3 respectively. Rung zero leaves the pack ceiling open. The thresholds apply on AC and battery, and clear strictly below 48/50/52/54/56 °C. A missing reading holds the previous rung and removes the performance floor. The existing 45 °C floor removal, CPU hot and critical actions, and independent Low Power and low-SOC limits still apply. PianoA830 takes the minimum of the pack, skin, die and other active ceilings, including in High Power.
+
+`machdep.piano_gpu_battery_state` reports pack milli-°C, the winning source (both on a tie), effective guard enable, rung 0–5 and level. An unavailable sample reads `pack_mC=unknown source=missing`. Root `machdep.piano_cpufreq_battery_guard=0` disables the CPU and GPU battery guard on the next policy tick. The ladder keeps sampling while disabled so re-enabling it immediately restores any held rung. Charge policy continues independently.
+
+### Comparison with Xiaomi HyperOS 3.0.303 on piano
+
+| Stock Android row | K2V thermal candidate | Same or different, and why |
+| --- | --- | --- |
+| Qualcomm bin 2, fuse 0xe8, 14 OPPs up to 1100 MHz. Xiaomi virtual skin uses weights 500/131/−9/89/232, offset +1.6 °C. | Same OPPs and virtual sensor. | Same. The proxy is not a measurement of the back surface. |
+| Normal scene 25/23 °C → 1050 MHz, 45/42 °C → 734 MHz. Video also reaches 734 MHz at 45 °C. | Table 0 mirrors normal. Handheld allows 1100 below 42 °C, then 1050/967/832/734 on approach. The 45 °C rung is 734. | Same normal table and 45 °C frequency. Handheld fixes the always-on 25 °C cap while using smaller steps before the touch ceiling. Its inherited release points retain the CPU envelope's approach hysteresis. |
+| Normal stays at 734 MHz above 45 °C. Class0/videochat reaches 607 MHz at 45 °C. | Handheld reaches 607 MHz at 47 °C, fault caps at 734 or lower. | Different. The emergency rung adds margin near the held-surface limit. The fault cap uses the normal-scene ceiling. |
+| Gaming scenes cap at 832 MHz from 43, 46 or 48 °C. Nolimits allows 1100 below 51 °C and 1050 from 51 until below 49 °C. | Docked allows 1100 below 46 °C, then 1050 at 46 and 900 at 48. | Different. The cover selects a hands-off profile and fixes the K2V handheld clamp on a dock. The two earlier steps moderate load before stock nolimits acts. |
+| Normal stays at 734 MHz, nolimits at 1050. Normal also caps the backlight from virtual 51 °C. | Docked reaches 734/607/342 at 50/53/56 °C. | Different. The 50 °C step restricts prolonged board heating near the display threshold. The two hotter steps further reduce load. |
+| Recharge GPU row 15/40/45 °C → 832/734/525 MHz. Chg-only GPU row 15/13 °C → 832. Both use virtual skin. Stock has no direct pack-temperature GPU ceiling. Battery HAL severity at 80/90 °C. | Pack adds 1050/900/734/607/342 at 50/52/54/56/58 °C, in addition to the active skin cap. | Different. An independent pack limit is more conservative than stock. Five rungs fix the old single 48 °C → 342 MHz drop while progressively reducing heat from the SoC. |
+| MCA JEITA 18–48 °C 8000 mA/4480 mV, 48–55 °C 4520 mA/4060 mV, stop at 55. Stock virtual-skin MONITOR-BAT reduces charge current. Connector anti-burn 65/55 °C. | Same firmware. Existing host charge steps 42/45/48/55 °C, HV 15–45 °C, connector 60/50, charger 85/75. | Same firmware and charge stop. The additional host derates and earlier connector hold protect charging independently of either GPU table. |
+| XO 78/70 °C caps at 734 MHz, 90 °C hot trip. Qualcomm GPU tj_cfg 95/90 °C. | Same XO thresholds and die ladder. Existing raw die guard exits at 100 °C and halts at 105 °C. | Same XO and junction anchors. The earlier independent hard exits add protection before the stock 115/125 °C reset monitors. |
+
+Stock evidence comes from the decrypted piano scene extraction in `20261117-chain-re/ANDROID-REF-THERMAL-GPU.md` §§1–2, the MCA table in `20261129-skin-bands/THERMAL-ENVELOPE.md` §3, and the stock capture's `odm/etc/thermal-chg-only.conf` lines 1–7, 36–43 and 54–61 and `dumpsys/thermalservice.txt` lines 94 and 98. The December 5 REA skin-band and battery-guard Fix-image gates specify the candidate rows. Pack protection IC trip temperature and the actual back-surface temperature under this load remain unmeasured.
 
 ### Incomplete TSENS/ADC coverage and recovery
 
@@ -196,13 +241,12 @@ Charging roles and CPU skin allow three periods (15 s at the usual 5 s period); 
 and GPU skin allow two (10 s). The GPU guard additionally requires the board API period to equal 5000 ms and both sample
 timestamps to advance for fresh rounds. An API returning successfully is not the same as valid data.
 
-Missing skin or XO clamps to **734 MHz or the previous lower skin cap**, preserves hysteresis across table changes and
-blocks upward ladder recovery; fresh valid evidence is needed to relax it. Missing msm/quiet or one of eight GPU zones
-is stronger: it breaks health and revokes the permit. With CPU skin protection enabled, missing skin caps cpu0–5 at
-748.8 MHz and cpu6–7 at 1017.6 MHz in every Energy Mode, and suppresses bursts/launch/input boosts. These fallbacks are
-implemented, including partial-coverage handling; they are not an unimplemented feature merely because the heading says
-“incomplete coverage.” Existing host fixtures include `thermal_host.cpp::testSensorFaults`,
-`adc_host.cpp::testSnapshotFaults` and `test_a830r3b.cpp` table/fault cases. They were inspected, not rerun for this doc edit.
+Missing skin or XO clamps to **734 MHz or lower**. Either valid input can tighten the cap. The previous lower cap holds
+while either input is invalid, including across table changes. Release and upward ladder recovery require valid skin
+and XO. Missing msm/quiet or one of eight GPU zones breaks health and revokes the permit. With CPU skin protection
+enabled, missing skin caps cpu0–5 at 748.8 MHz and cpu6–7 at 1017.6 MHz in every Energy Mode and suppresses
+bursts/launch/input boosts. Host fixtures for these fallbacks and partial coverage include `thermal_host.cpp::testSensorFaults`,
+`adc_host.cpp::testSnapshotFaults` and `test_a830r3b.cpp` table/fault cases.
 
 Residual limits: the GPU thread reuses its skin snapshot between API refreshes without rechecking its ages each 100 ms
 round; detection of expiration therefore includes refresh/scheduling delay. The two-period ADC rule does not make skin
@@ -243,9 +287,10 @@ and the documented daily `piano-policy-profile=2` behavior (`lpmOnly`). An expli
 | Automatic | Profile 2 / normal scene, skin steps and bounded onset/launch/input boosts | Cleared (0) | With profile policy 2, Balanced on battery too. Under the older source-driven policy, battery/unknown selects Saver instead. |
 | High Power | Profile 3 / fullopp nolimits scene: top request 3532.8 / 4320 MHz below 51 °C virtual skin; from 51 °C cap 748.8 / 1017.6, clear below 50 °C | Cleared (0) | Available on either source when PianoThermal advertises profile 3; otherwise Balanced fallback. GPU guard is unchanged. |
 
-PianoThermal also reports a GPU power policy state to PianoA830 (`piano-gpu-power-state`, `Governor.h::gpuPowerState`):
+PianoThermal also reports a GPU power policy state to PianoA830 (`piano-gpu-power-state`, `Perf.h::gpuPowerState` of the same
+`Perf.h::PowerState` the CPU's floor and cap use: one computation, one PianoPower read, one battery-balance latch):
 Low Power on any source selects a 342 MHz ceiling in slot 3 (`machdep.piano_gpu_lpm_cap`); battery with High Power, or
-external power with a charger capability of 10 W or more for 5 s (`chargerCapabilityMw`, `InputPowerLatch`, off under 8 W),
+external power while the battery is not draining (ac-strong: `perf::BalanceGate`, `perf::acReleased`; a source of 5 W or more),
 selects a 607 MHz floor held 80 ms after
 each submission (`machdep.piano_gpu_ac_floor`, `A830Dcvs::wanted`); otherwise the governor alone. On battery under 30 % state of charge
 (`machdep.piano_gpu_battery_strict_pct`, left at 33 %) the Low Power ceiling applies whatever the mode. The floor sits under every
@@ -309,8 +354,11 @@ an AC contract, per-pack temperatures/current or battery-only control. A docked 
 
 ## High OPP, 120 Hz and charging interaction
 
-The installed build remains 60 Hz. M3's prospective daily 120 Hz use is separate from already recorded RAM timing
-experiments; neither should be presented as installed 120 fps qualification. At 3200 × 2136 × 4 bytes, scanout alone is
+The y12q sustain baseline used 60 Hz. The later installed y12v run verified **120.013 Hz** on both links. The combined
+y12w RAM soak also reports 60/120 fps in PianoGpuBench, with distinct positive drawable timestamps still unverified.
+[Installed y12v results](../results-2026-11-27.md#installed-v131y12v-esp-only-update-post-install-webgpu-and-cold-reboot-check-owner-1225-round-1) · [Combined RAM soak](../results-2026-11-27.md#round-2-combined-ram-qualification-v131y12w-combo-qual1-owner-1355--owner-1225)
+
+At 3200 × 2136 × 4 bytes, scanout alone is
 **3.281 GB/s at 120 Hz**, versus 1.640 GB/s at 60 Hz, before composition, render targets and other masters. This is a byte-rate
 calculation, not measured DRAM traffic. `PianoA830.cpp::adreno830_board_idle` uses `A830IdleScanoutLevel` with twice the 120 Hz
 active read rate and selects DDR level 5 (6,671,875 kB/s) as its default idle display floor; explicit floor arguments and
@@ -318,10 +366,15 @@ other shared votes can keep it higher. Levels 12–14 already request nominal DD
 that group does not create another listed bandwidth step or prove extra fabric capacity.
 
 [M3](dpu-m3.md), [bandwidth analysis](dpu-m3-bandwidth.md) and [120 Hz throughput](m120-throughput.md) distinguish
-physical link timing, acknowledged interconnect votes, new-surface throughput and drawable feedback. The later RAM
-throughput analysis reports about 51/s app cadence and level 12/967 MHz under a skin band despite 120 Hz timing, with
-presentation still unresolved. Its capture and workload differ from the installed sustain run. An 8.33 ms refresh period
-cannot be validated by the installed run's approximately 20 ms completion p99 or by a single GPU execution percentile.
+physical link timing, acknowledged interconnect votes, new-surface throughput and drawable feedback. In the m120d RAM
+capture, hardware scanned at 119.994 Hz while the app callback stream ran at **50.71/s**. All **3042** drawable timestamps
+were zero. The final loaded window had **511/511** queued-fence fallbacks, a **10.74 ms** mean global fence wait and a
+**6.10 ms** mean flush-to-latch wait. The global wait covers a retirement target that can include work for other surfaces.
+The older m3-120 probe observed 967–1050 MHz at the docked skin cap with sub-millisecond GPU service for the app pass,
+while the overall producer/presentation path missed the 8.33 ms period. The captures use different builds and workloads.
+They leave DVFS causality and the first missing frame-info/admission predicate open.
+[RAM capture summary](../results-2026-11-27.md#120-hz-pipe--presented-time-probe-ram-v131y12t-m120d) · [Stage timing and fence attribution](m120-throughput.md#what-stage-fence-actually-measures) · [Drawable feedback audit](presented-time.md)
+
 Doubling actual new-frame work may raise GPU/CPU/DDR duty, shorten idle periods and heat the board sooner; it need not
 double power. No inspected governor explicitly reserves a thermal budget when refresh rises.
 
@@ -352,6 +405,26 @@ allowance without fresh cool connector, charger and skin evidence. PPS skin ≥ 
 stops PPS until below 42 °C. Those optional PPS rules are not a fixed-PD GPU budget, nor permission to enable PPS.
 At the sustain run's 45.8 °C proxy, the PPS rule would already be restrictive if that separate path were active.
 
+## Host findings in the governor and guard
+
+Two focused replays reproduced the governor and guard defects over host doubles. The fixed paths pass the same
+demand and thermal bounds under ASan/UBSan and `-Wall -Wextra -Werror`. Live tablet qualification and attribution
+of either sequence to a hardware thermal or frame-time event remain pending.
+
+| Path | Status | Reproduction and correction |
+| --- | --- | --- |
+| Demand across a concurrent cap release | `ours-OK` host regression | With a 443 MHz floor (level 5), the old `A830Dcvs::wanted` compared demand with cap 4 (389 MHz) and returned cap 9 (734 MHz) after a release between its two `ceiling()` calls. `wanted` and `decide` now each take the minimum against a single ceiling read. The release replay votes 389 MHz between 10 ms windows and 443 MHz when a window is due. The power and HFI checks can still tighten each vote. |
+| Hot skin when XO becomes invalid | `ours-OK` host regression | With the docked table at 34 °C and valid XO, cap 14 applies. At 55 °C with only XO invalid, the old `A830R3bThermal::skinTick` skipped the valid skin band and fell back to cap 9 (734 MHz). `fillSkinTemps` supplies valid virtual skin independently of XO. The guard now applies the band immediately at cap 6 (525 MHz) and holds it through cooler invalid-XO readings. Both inputs must be valid for release, and valid XO ≥90 °C still triggers the hard exit independently. |
+| Timing across HFI ACK | `ours-missing` ACK-edge residency | `A830Dcvs::vote` updates the level after the ACK but calls `account(now)` with the service tick's pre-send timestamp. The successful new level can therefore be credited for the mutex/transaction wait. The service loop also detects restart votes at its next observation. Use HFI ACK timestamps for transition attribution before relating residency or a stall to one OPP. |
+| Demand and thermal hysteresis | `ours-OK` modeled | `decide` uses load-window streaks for demotion (four windows, six after an upward decision), with a separate idle reset. `A830R3bThermal::tick` uses elapsed time for the soft ladder and continuous cool recovery, with a separate sticky hard path. No source evidence ties the existing window length, margins or temperature points to the 120 Hz bottleneck. |
+| Runtime low, wake M9 and recovery | `ours-OK` host path, `unknown` hardware bound | The power and HFI locks serialize votes and restarts. A low ACK updates level/bus, a sleeping GPU defers the low proof to M9, and a refused or missing runtime ACK takes recovery. A tighter cap after an enqueue can still leave an earlier high vote in flight until the transaction returns or recovery completes. The daily path lacks the bounded qualification's five-second unsafe deadline. The firmware's physical low latency remains unmeasured here. |
+
+`testCapReleaseKeepsDemandBound` publishes the relaxed cap on the second DCVS guard lookup and checks the outgoing
+vote on a 1 ms inter-window steer and a 10 ms window decision. `testHotSkinWithInvalidXo` removes only the XO validity
+bit from the ADC sample, then drives the daily guard and governor through the published skin snapshot. It checks the
+outgoing vote, docked hysteresis at 53 °C, and release after both inputs are valid and cool.
+[Governor source](../../package/PianoA830/adreno830/A830Dcvs.cpp) · [Governor host fixture](../../package/PianoA830/adreno830/tests/test_a830dcvs.cpp) · [Skin guard](../../package/PianoA830/adreno830/A830R3bThermal.h) · [Snapshot producer](../../package/PianoThermal/BoardTemps.h) · [Board host fixture](../../package/PianoA830/board/tests/test_gpu_dvfs_thermal.cpp) · [HFI host fixture](../../package/PianoA830/adreno830/tests/test_a830hfi.cpp)
+
 ## Path & Check Matrix
 
 `ours-OK` means the named native path exists and its stated contract is supported by source (hardware evidence is named
@@ -362,9 +435,12 @@ available source or published capture does not establish the property. No status
 | --- | --- | --- |
 | Board identity and full 160–1100 MHz table | `ours-OK` | `PianoGpuInputs.h::PIANO_GPU_BIN2_LEVELS`; `A830Votes.cpp::selectLevels`; `gpu.md` records fuse `0xe8`. Bin/table selection is not a live clock measurement. |
 | 1050 MHz bin versus 1100 MHz bin and active-level numbering | `ours-OK` | `PianoGpuInputs.h::PIANO_GPU_BIN1_COUNT`, `PIANO_GPU_BIN2_COUNT`; `A830Votes.cpp::copyLevels`; level 0 is off. |
+| Bring-up, pinned firmware, admitted config and qualification log | `ours-OK` | `PianoA830::probe` / `start`; `A830QualificationTop.h`; `Adreno830Start.cpp::validateBoard`, `stageInputs`, `stageDcvs`. A wrong fuse or missing matched vote table/log stops guarded startup. |
 | Default curve, 222 MHz demand floor, safety floor 160 MHz | `ours-OK` | `PianoGpuAndroidPreset.h::kAndroidCurve`, `presetActive`; `A830PowerState.h::limitQualification`. Explicit args disable the whole preset. |
 | GX/CX/MX/BX and DDR/CNOC firmware contracts | `ours-OK` | `A830Votes.cpp::arcVote`, `dependencyVote`, `voteTables`, `bwMessage`; command-db-derived rounding and separate GMU/host encoders. |
+| Host rail and bandwidth ownership | `ours-OK` | `Adreno830Start.cpp::stagePower`, `stageSecureCx`, `gmuStartOnce`; `Sm8750Rpmh.c::Sm8750RpmhHostRails` and `Sm8750RpmhHostDdr`; S1 host MX/CX, S2 host CNOC and DDR, and the S5 floor handoff. |
 | ACD handshake and ACD-off ceiling | `ours-OK` | `A830Hfi.cpp::A830Hfi::start`, `acdLocked`; `A830Dcvs.cpp::setAcd`; no ACD means ≤ 734 MHz. |
+| Physical voltage, frequency, DDR service and transient current margin at each newly qualified tier | `unknown` | AOP, RPMh and GMU ACKs establish acceptance of the encoded votes. S2 reads `SW_FUSE_FREQ_LIMIT_STATUS` for diagnostics. The capture still needs physical clock and margin evidence, including any independent silicon/firmware clamp. |
 | Demand measurement and bounded request | `ours-OK` | `A830Dcvs.cpp::window`, `decide`, `wanted`; `Adreno830Start.cpp::stageDcvs` configures governor 2. |
 | Independent clients cannot clear each other's ceiling | `ours-OK` | `PianoGpuCeiling.h::CeilingSlots::set`; `PianoA830.cpp::ceilingSet`; thermal slot 0 / profile slot 1. |
 | Cap remains across wake, power-lock waits and HFI enqueue | `ours-OK` | `A830PowerState.h::limitQualification`; `A830Dcvs.cpp::vote`; `A830Hfi.cpp::perfVoteLocked`. |
@@ -374,11 +450,14 @@ available source or published capture does not establish the property. No status
 | Missing CPU zone and incomplete all-zone GPU fallback | `ours-OK` | `Governor.h::thermal`; `Policy.h::PolicyEvent::gpuLimited`; `PianoThermal.cpp::protect`, gated by thermal level 2; `thermal_host.cpp::testSensorFaults`. |
 | Eleven ADC channels and age across suspend | `ours-OK` | `AdcChannels.h::kChannels`; `PianoThermalAdc.cpp::sampleUs`; `BoardTemps.h::sampleAgeMs`, `usableSample`, `fillBoardTemps`. |
 | GPU msm/quiet freshness, fixed period and lease | `ours-OK` | `BoardTemps.h::fillGpuTemps`; `A830R3bThermal.h::tick`; `A830Qualification.h::checkLease`; stale health revokes high operation. |
-| Virtual skin, charger-pin exception and required XO | `ours-OK` | `Perf.h::virtualSkin`; `BoardTemps.h::fillSkinTemps`; `A830R3bThermal.h::skinTick`; `adc_host.cpp::testSnapshotFaults`. |
+| Virtual skin, charger-pin exception and XO validity for release | `ours-OK` | `Perf.h::virtualSkin`; `BoardTemps.h::fillSkinTemps`; `A830R3bThermal.h::skinTick`; `adc_host.cpp::testSnapshotFaults`. |
 | Missing skin/XO cannot relax a previous lower band | `ours-OK` | `A830R3bThermal.h::skinTick`; retains previous lower skin cap across invalid input and table changes. |
+| Newly hot virtual skin with XO invalid | `ours-OK` host path | `A830R3bThermal.h::skinTick` applies valid skin tightening independently of XO. The docked 55 °C replay votes 525 MHz. |
+| Demand across a concurrent cap release | `ours-OK` host path | `A830Dcvs.cpp::wanted` and `decide` use a single ceiling read per clamp. The release replay stays at or below 443 MHz. |
+| ACK-edge residency | `ours-missing` | `A830Dcvs.cpp::vote` accounts the new level from the service tick timestamp. Its impact on a specific tablet capture remains unknown. |
 | CPU skin failure across all Energy Modes | `ours-OK` | `Perf.h::skinFaultCap`; `PianoThermal.cpp::cpuTick` final invalid-skin clamp; `Burst::tick` requires valid skin. |
 | Docked and mobile table implementations | `ours-OK` | `A830R3bThermal.h::Docked`, `skinTick`; `PianoA830.cpp::sysctlGpuSkinTable`. Bands are proxy temperatures. |
-| Automatic AC/battery selection of GPU skin table | `ours-missing` | `PianoA830.cpp::start` defaults to 1; `PianoPolicy/Policy.h::Engine::step` emits profiles/ceilings; agent `energy_modes` writes LPM/HPM only. No source-to-table action in this path. |
+| Automatic GPU envelope profile | `ours-OK` host | PianoKeyboard attachment selects table 3. A missing/detached cover selects 2. Confirm the physical edge on the tablet. |
 | Powerd Low/Auto/High → profile and GPU slot | `ours-OK` | Agent `energy_modes`; `PianoPolicy/Policy.h::view`, `Engine::step`; `PianoPolicy.cpp::gpuCall`; installed mode plumbing recorded in `thermal.md`. |
 | System Settings picker reaching the same mode states | `unknown` | `thermal.md` daily status reports `pmset` verification and pending hands-on picker evidence. |
 | CPU scene/power/hard/die caps → CPUCP | `ours-OK` | `Perf.h::sceneTable`, `SocLimit`; `Governor.h::ceilingFor`; `PianoThermal.cpp::cpuTick`, `cpuApply`; `Scmi.h::Channel::call`, `levelSet`, `levelGet`. |
@@ -387,8 +466,10 @@ available source or published capture does not establish the property. No status
 | Physical fault-to-low bound for every sensor/transport failure | `unknown` | `A830Qualification.h::deadlineMissed` disables the qualification-only deadline in daily mode; `A830Recovery.h::strictMode` excludes daily; `qualificationThread` refreshes skin less often than die. No complete hardware fault timing capture supplied. |
 | Voted-frequency / cap / binding / fault visibility | `ours-OK` | `PianoA830.cpp::sysctlGpuState`, `sysctlGpuRecovery`; `Adreno830Start.cpp::qualificationThread`; `A830Bind.h::a830BindWhy`. State cap omits transient boost cap. |
 | Installed ten-minute 967–1050 MHz continuity | `ours-OK` | `results-2026-11-27.md`, `inst-y12q-obs4`: 591 samples, peak level 13, zero faults/recoveries. Scope and absent wrapper receipt are explicit above. |
+| 607 MHz qualification and 734 MHz dwell | `ours-OK` for published runs | y12t-qual1 reported 607 PASS. The older RAM 3D baseline recorded 534 of 600 s at 734 MHz. These were different workloads and configurations. [607 RAM results](../results-2026-11-27.md#ram-qualification) · [734 RAM baseline](../tools/metal-sustain.md#measured-results) |
+| 660/832/900 isolated transition results and 1100 MHz sustain | `unknown` for the proposed comparisons | The R3b host fixture exercises 660/734 and all fullopp levels. The cited daily sustain sample reaches 1050 MHz. Per-tier ACK/residency, guard limits and error/cadence data are needed for an isolated tier verdict. [R3b host replay](../../package/PianoA830/adreno830/tests/test_a830r3b.cpp) |
 | Same workload sustained on battery and on confirmed charging AC | `unknown` | Installed published results omit paired source/contract/pack evidence. `PianoThermal.cpp::readPowerSource` alone reads connectivity, not spare watts. |
-| 120 Hz physical timing → 120 new presented frames/s | `unknown` | `dpu-m3.md`, `m120-throughput.md`, `presented-time.md`; physical timing, producer completion and presentation are separate populations. |
+| Positive drawable presentation series at 60 and 120 Hz | `ours-missing` in the cited runs | Physical timing and producer completion have evidence. y12q sustain and m120d supply zero positive timestamps. The failing hop and cause remain `unknown`. [Frame-time grading](../tools/frametime.md#proposed-goal-12-gate) · [Presentation analysis](presented-time.md) |
 | Shared GPU/CPU/display/charging watt allocator | `ours-missing` | `A830Dcvs.cpp::ceiling`; `Governor.h::ceilingFor`; `PianoPolicy/Policy.h::view`; `ChargePolicy.c::piano_charge_decide` enforce independent caps, without a common energy allocation. |
 | CPU physical cap after SCMI transport failure | `unknown` | `Scmi.h::Channel::call`, `lastError`; `PianoThermal.cpp::cpuTick`, `cpuApply` stop messages/retain the last state on failure. No physical low-clock receipt follows from the governor's logical cap alone. |
 | 80/75 hold and CP-off buck observation invariants | `ours-OK` | `ChargePolicy.c::piano_charge_soc_hold`, `protection`, `strict_voltage_ready`; `PianoPower.cpp::readArgs`; `charging-policy.md` installed status. |
@@ -447,19 +528,55 @@ Expected thermal fallback behavior can first be checked in the existing host fix
 A battery/AC comparison that ends because of heat or missing telemetry is useful evidence and does not justify changing
 caps. The 60 Hz result alone cannot release a 120 Hz plus charging gate.
 
+## Host verification
+
+- With the new regressions applied to the original driver sources, both ceiling assertions failed. The fixed daily
+  thermal fixture passed the ADC-to-vote replay under ASan/UBSan and `-Wall -Wextra -Werror`. The ADC snapshot suite,
+  GPU qualification grader, XNU GPU write-combining checks and ABI v2 host handshake also passed.
+  [Board host fixture](../../package/PianoA830/board/tests/test_gpu_dvfs_thermal.cpp) · [ADC host fixture](../../package/PianoThermal/tests/adc_host.cpp) · [GPU qualification grader](../../tooling/native/tests/test_gpu_qualification.py) · [GPU write-combining check](../../tooling/k27/test-piano-gpu-wc.py)
+  · [ABI host handshake](../../tooling/k27/check-a830-abi-host.py)
+- The local A830 wrapper passed both upstream and `ADRENO830_MACOS` builds with ASan/UBSan and
+  `-Wall -Wextra -Werror`. It reported 59 passes, four known fixture exceptions and zero unexpected failures per variant.
+  The exceptions were the unavailable upstream Mesa register export and three comparisons against the 13T firmware
+  hashes. The standalone object check was skipped because it requires a UniXNU driver build tree. All nine board
+  suites and both macOS structural checks passed. The SM8750 power test rejected all 26 mutants.
+  [A830 host wrapper](../../tooling/k27/run-a830-host-tests.py)
+- The k27 native build checked the board input and all four piano firmware pins, compiled 55 arm64e objects, and
+  resolved the kext imports. The privacy scan and documentation links check passed.
+  [Native kext recipe](../../tooling/k27/build-native-piano-a830.sh) · [Privacy scan](../../scripts/ci/privacy-scan.py) · [Documentation link check](../../scripts/ci/test-doc-links.py)
+
+The original audit also passed the display, thermal, policy, frame-time and sustain graders, plus the Turnip/Metal
+host simulators, cache fallback and ANGLE family tests with their matching bundles.
+[Frame-time host runner](../../tooling/native/piano-frametime/run-tests.sh) · [Turnip host simulator](../../tooling/metal/check-turnip-a830-host.py)
+
 ## Fix-image gate
 
-Status: HOLD
+**HOLD** on higher-tier promotion or raising the floor, relaxing guard limits, and attributing 120 Hz smoothness to an OPP
+change. The existing 607 MHz RAM result and the 967–1050 MHz completion baseline stand. Live tablet qualification
+of the host-verified governor and guard fixes is pending.
 
-Scope: Analysis only. No policy changes, source fixes, image builds, tablet operations, installation or push.
-
-Path: Metal/GMU demand → intersected GPU ceilings → power/HFI clamp and ACK → independent TSENS/ADC guard;
-powerd Energy Mode → agent → PianoPolicy → CPUCP profile and GPU slot; charging remains a separate guarded loop.
-
-Checks: Source paths and installed 60 Hz sustain evidence support the bounded `ours-OK` rows. Automatic source-dependent
-GPU table selection and a shared watt allocator are `ours-missing`. Battery-only versus charging sustain, complete physical
-fault-response timing, pack margin and 120 Hz presented throughput remain `unknown`.
-
-Next evidence: A separately authorized, bounded, read-only-first RAM comparison with fresh TSENS/ADC/pack telemetry,
-source/contract attribution, cap ownership, mode transitions and complete workload receipts. Preserve pack < 45 °C,
-80/75 hold and CP-off throughout. This document proposes no fix image and does not release any existing gate.
+1. For a separately authorized RAM session, first collect the bounded read-only baseline above. Keep the same build,
+   fullopp firmware/profile, ACD state, skin table, energy mode, power source, brightness and workload within each
+   pair. Record both INTF rates and the published fixed mode. Run one pair at a verified 60 Hz and another at a
+   verified 120 Hz. Keep the existing 120 Hz presentation and throughput holds in force. Use the existing cap slot only
+   in an authorized comparison. It can constrain demand to 607 MHz and then to the adjacent tested tier while every
+   lower guard remains binding. Grade a run at the actual ACKed levels. A lower binding cap or demand that never reaches
+   the target leaves that tier unobserved. Preserve per-tier requested/ACKed level and bus, time at level, cap owner, die,
+   skin/XO validity, ADC age, recovery/underrun deltas and a complete exit receipt. Evidence at one tier applies to that
+   tested configuration.
+2. Keep the clean 60 Hz workload as the thermal/completion control. Compare equivalent load transitions and a bounded
+   sustain at the candidate cap, including cooldown and clean descent. Verify cap handoff across votes and any naturally
+   occurring resume. Record AOP/ACD initialization and per-tier HFI receipts on a common time base when attributing a
+   frame or a fault to an OPP. Host regressions cover mixed sensor validity and cap release before a vote. The physical
+   response to an in-flight HFI vote remains unmeasured. Any deliberate transport/fault exercise needs its own reviewed RAM
+   protocol with a physical low/off receipt. Stop on the temperature, validity or fault conditions in the checklist above.
+3. For the desktop gate, apply the existing light-load criteria to distinct positive drawable timestamps for both modes
+   (p95/p99 ≤20.0 ms at 60 Hz and ≤10.0 ms at 120 Hz), with corroborating new-surface cadence and both physical links.
+   Preserve missed, off-grid and edge-gap counts. Collect the scheduled callback, submit, GPU start/end and completion
+   times alongside the DPU flip and present records. A zero/duplicate-only presentation series leaves this gate open.
+   For 120 Hz, join the same swap across queue admission, fence target/retirement, actual latch and CA drawable receipt
+   before attributing a missed period to DVFS. The existing 3D sustain grader measures a separate completion floor.
+   [Desktop frame-time criteria](../tools/frametime.md#proposed-goal-12-gate) · [120 Hz attribution questions](m120-throughput.md#exact-next-diagnostic-questions) · [Drawable receipt questions](presented-time.md#exact-next-read-only-questions)
+4. Repeat suitability checks on battery and confirmed fixed-PD buck as distinct conditions, including the already-held
+   versus actively charging state. Keep both packs and battery NTC strictly below 45 °C, 80/75% charge hold and CP off.
+   Physical voltage/temperature margin and a measured cadence gain are required before changing an opening rule.

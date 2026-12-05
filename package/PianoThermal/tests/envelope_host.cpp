@@ -121,8 +121,9 @@ static void testBatteryGuard()
   int32_t t = 0;
   CHECK(!batteryTemp(false, 0, false, 0, t));
   CHECK(batteryTemp(true, 41000, false, 0, t) && t == 41000);
-  CHECK(batteryTemp(true, 41000, true, 43500, t) && t == 43500);       // the warmer counts
-  CHECK(batteryTemp(true, 46000, true, 43500, t) && t == 46000);
+  CHECK(batteryTemp(true, 41000, true, 43500, t) == 2 && t == 43500);       // the warmer counts
+  CHECK(batteryTemp(true, 46000, true, 43500, t) == 1 && t == 46000);
+  CHECK(batteryTemp(true, 50000, true, 50000, t) == 3 && t == 50000);
   CHECK(batteryTemp(false, 46000, true, 130000, t) == false);          // out of range: none
   CHECK(batteryTemp(true, 130000, true, 39000, t) && t == 39000);
   BatteryGuard g;
@@ -304,7 +305,7 @@ static void testModel()
 
 // combined8 (THERMAL-ENVELOPE.md 4.4 item 3): the GPU's power state under the battery guard (PianoThermal.cpp gpuPowerStateReport):
 // normal = Perf.h gpuPowerState exactly (the guard off reads normal: today), warm = the demoted state (no GPU floor where the CPU loses
-// its floor), hot and critical = the Low Power ceiling in every state; the demotion is idempotent (the battery-strict branch is demoted
+// its floor), hot and critical keep the floor off; the demotion is idempotent (the battery-strict branch is demoted
 // again); the CPU's floor and the GPU's floor go off together.
 static void testGpuPowerState()
 {
@@ -312,8 +313,8 @@ static void testGpuPowerState()
                             PowerState::lowPower, PowerState::batteryLow};
   for (const PowerState s : all) {
     CHECK(gpuPowerStateGuarded(s, BatteryHeat::normal) == gpuPowerState(s));
-    CHECK(gpuPowerStateGuarded(s, BatteryHeat::hot) == GpuPowerState::lowCap);
-    CHECK(gpuPowerStateGuarded(s, BatteryHeat::critical) == GpuPowerState::lowCap);
+    CHECK(gpuPowerStateGuarded(s, BatteryHeat::hot) == gpuPowerState(batteryDemoted(s, BatteryHeat::hot)));
+    CHECK(gpuPowerStateGuarded(s, BatteryHeat::critical) == gpuPowerState(batteryDemoted(s, BatteryHeat::critical)));
     const GpuPowerState warm = gpuPowerStateGuarded(s, BatteryHeat::warm);
     CHECK(warm != GpuPowerState::floor);                                             // warm: never a floor
     CHECK(warm == gpuPowerState(batteryDemoted(s, BatteryHeat::warm)));
@@ -325,7 +326,7 @@ static void testGpuPowerState()
       const PowerState d = batteryDemoted(s, h);
       const bool cpuFloor = perfFloorKhz(1, 1958, 1555, d, false, true) != 0;
       const bool gpuFloor = gpuPowerStateGuarded(s, h) == GpuPowerState::floor;
-      CHECK(cpuFloor == gpuFloor || (h >= BatteryHeat::hot && !gpuFloor));
+      CHECK(cpuFloor == gpuFloor);
       // never a floor and never more than the governor from warm up
       if (h != BatteryHeat::normal) CHECK(!gpuFloor);
     }
@@ -338,9 +339,9 @@ static void testGpuPowerState()
   BatteryGuard g;
   struct Row { int32_t milli; GpuPowerState want; };
   const Row rows[] = {{40000, GpuPowerState::floor},  {44999, GpuPowerState::floor},    {45000, GpuPowerState::governor},
-                      {43000, GpuPowerState::governor}, {42999, GpuPowerState::floor},  {48000, GpuPowerState::lowCap},
-                      {45000, GpuPowerState::lowCap},  {44999, GpuPowerState::governor}, {55000, GpuPowerState::lowCap},
-                      {50000, GpuPowerState::lowCap},  {49999, GpuPowerState::lowCap},   {44999, GpuPowerState::governor},
+                      {43000, GpuPowerState::governor}, {42999, GpuPowerState::floor},  {48000, GpuPowerState::governor},
+                      {45000, GpuPowerState::governor},  {44999, GpuPowerState::governor}, {55000, GpuPowerState::governor},
+                      {50000, GpuPowerState::governor},  {49999, GpuPowerState::governor},   {44999, GpuPowerState::governor},
                       {42999, GpuPowerState::floor}};
   for (const Row &r : rows) CHECK(gpuPowerStateGuarded(PowerState::acStrong, g.update(true, r.milli)) == r.want);
   CHECK(gpuPowerStateGuarded(PowerState::acStrong, g.update(false, 0)) == GpuPowerState::governor);   // no reading: no floor
@@ -360,7 +361,7 @@ static void testDarkIdle()
     const GpuPowerState g = gpuPowerStateGuarded(s, BatteryHeat::normal);
     CHECK(darkGpuPowerState(g, true) == (g == GpuPowerState::floor ? GpuPowerState::governor : g));
     CHECK(darkGpuPowerState(g, false) == g);
-    CHECK(darkGpuPowerState(gpuPowerStateGuarded(s, BatteryHeat::hot), true) == GpuPowerState::lowCap);   // a ceiling stays
+    CHECK(darkGpuPowerState(gpuPowerStateGuarded(s, BatteryHeat::hot), true) == gpuPowerState(batteryDemoted(s, BatteryHeat::hot)));   // a ceiling stays
   }
   CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acStrong, true, true, false) == 1958000);   // lit: back
   CHECK(pianodark::cpuTickMs(20, true, true) == pianodark::kCpuTickMs && pianodark::cpuTickMs(20, false, true) == 20);

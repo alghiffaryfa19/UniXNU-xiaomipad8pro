@@ -71,30 +71,20 @@ int main()
       CHECK(strict == kPowerLowCap && powerFloorMhz(strict, 607) == 0 && powerCapMhz(strict, 342) == 342);   // cap, no floor
     }
   }
-  // combined8: the battery guard (PianoThermal's machdep.piano_cpufreq_battery_guard; param4 of piano-gpu-power-state): normal and warm
-  // change nothing here (PianoThermal already reported warm's demoted state), hot and critical force the Low Power ceiling in every
-  // state and hold it at 342 MHz or lower, also with machdep.piano_gpu_lpm_cap 0 (off) or above 342; no floor with it.
-  {
-    CHECK(batteryHeatValid(kBatteryNormal) && batteryHeatValid(kBatteryCritical) && !batteryHeatValid(4) && !batteryHeatValid(~0ul));
-    for (uint32_t reported : {uint32_t(kPowerGovernor), uint32_t(kPowerFloor), uint32_t(kPowerLowCap)})
-      for (bool strict : {false, true})
-        for (uint32_t heat : {uint32_t(kBatteryNormal), uint32_t(kBatteryWarm), uint32_t(kBatteryHot), uint32_t(kBatteryCritical)})
-          for (uint32_t lpm : {0u, 160u, 222u, 341u, 342u, 343u, 607u, 1100u}) {
-            const uint32_t state = powerStateEffective(reported, strict, heat);
-            const uint32_t cap = batteryGuardCapMhz(state, powerCapMhz(state, lpm), heat);
-            const uint32_t floor = powerFloorMhz(state, 607);
-            if (heat >= kBatteryHot) {
-              CHECK(state == kPowerLowCap && floor == 0 && cap && cap <= kLowCapDefaultMhz);
-              CHECK(cap == (lpm && lpm < kLowCapDefaultMhz && lowCapValid(lpm) ? lpm : kLowCapDefaultMhz));
-            } else {
-              CHECK(state == powerStateEffective(reported, strict));                 // the state as before
-              CHECK(cap == powerCapMhz(state, lpm));                                 // the ceiling as before (0 off stays off)
-            }
-            CHECK(powerStateEffective(reported, strict, kBatteryNormal) == powerStateEffective(reported, strict));
-          }
-    // the default argument is the guard's "normal": every caller before it is unchanged
-    CHECK(powerStateEffective(kPowerFloor, false) == kPowerFloor && batteryGuardCapMhz(kPowerFloor, 0, kBatteryHot) == 0);
+  // Low SOC retains its own cap. Pack heat can only remove a floor from the power state.
+  for (uint32_t heat : {kBatteryWarm, kBatteryHot, kBatteryCritical}) {
+    CHECK(powerStateEffective(kPowerFloor, false, heat) == kPowerGovernor);
+    CHECK(powerStateEffective(kPowerGovernor, false, heat) == kPowerGovernor);
+    CHECK(powerStateEffective(kPowerLowCap, false, heat) == kPowerLowCap);
+    CHECK(powerStateEffective(kPowerFloor, true, heat) == kPowerLowCap);
   }
+  CeilingSlots packTest = s;
+  CHECK(!packTest.set(kCeilingPack, 0, &changed));  // the four public slots cannot write the pack cap
+  packTest.setPack(900000, &changed);
+  CHECK(!changed && packTest.effective == 222000);
+  CHECK(packTest.set(kCeilingThermal, 0, &changed) && changed && packTest.effective == 900000 && packTest.holder() == kCeilingPack);
+  packTest.setPack(0, &changed);
+  CHECK(changed && !packTest.effective && packTest.holder() == kCeilingClients);
   // The fence model picks the defaults: 120 Hz floor = the lowest daily level at 4 ms or less; 60 Hz ceiling = the lowest level
   // that keeps two heartbeats in every latch phase with 1 ms of margin.
   {

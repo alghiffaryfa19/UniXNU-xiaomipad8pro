@@ -92,13 +92,13 @@ inline const char *batteryHeatName(BatteryHeat h)
 constexpr int32_t kBatteryTrigMilli[4] = {0, 45000, 48000, 55000}, kBatteryClearMilli[4] = {0, 43000, 45000, 50000};
 constexpr uint32_t kBatteryCriticalMhz[2] = {384, 1017};
 
-// The battery's temperature from its two sources (milli-C; false when neither is valid).
-inline bool batteryTemp(bool adcValid, int32_t adcMilli, bool chargeValid, int32_t chargeMilli, int32_t &out)
+// The warmest fresh pack reading in milli-C. Return its source: 1 ADC, 2 PianoPower, 3 tied, 0 missing.
+inline unsigned batteryTemp(bool adcValid, int32_t adcMilli, bool chargeValid, int32_t chargeMilli, int32_t &out)
 {
   const bool a = adcValid && adcMilli >= -40000 && adcMilli <= 125000, c = chargeValid && chargeMilli >= -40000 && chargeMilli <= 125000;
   if (!a && !c) return false;
   out = a && c ? (adcMilli > chargeMilli ? adcMilli : chargeMilli) : a ? adcMilli : chargeMilli;
-  return true;
+  return unsigned(a && adcMilli == out) | (unsigned(c && chargeMilli == out) << 1);
 }
 
 class BatteryGuard {
@@ -132,13 +132,10 @@ inline PowerState batteryDemoted(PowerState s, BatteryHeat h)
   return s;
 }
 inline bool batteryHoldsBoosts(BatteryHeat h) { return h >= BatteryHeat::hot; }
-// The GPU's power state under the battery guard (docs/drivers/thermal.md section 16; PianoThermal.cpp gpuPowerStateReport, PianoA830's
-// "piano-gpu-power-state"): from the demoted state (warm and up: no floor, as the CPU's), and from hot (48 C) up the Low Power ceiling in
-// every Energy Mode (PianoA830 holds it at 342 MHz or lower and never off: PianoGpuCeiling.h batteryGuardCapMhz). Normal = Perf.h
-// gpuPowerState unchanged.
+// At warm and above both performance floors go away. The pack GPU ladder has a separate ceiling.
 inline GpuPowerState gpuPowerStateGuarded(PowerState s, BatteryHeat h)
 {
-  return h >= BatteryHeat::hot ? GpuPowerState::lowCap : gpuPowerState(batteryDemoted(s, h));
+  return gpuPowerState(batteryDemoted(s, h));
 }
 // The guard's cap for one cluster in MHz (0 none; the caller's capKhz admits the whole MHz): hot = the Low Power cap (lpmP / lpmE;
 // with the switch 0 the Power Saver caps saverP / saverE), critical = the slowest levels.
