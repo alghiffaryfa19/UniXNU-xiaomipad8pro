@@ -335,6 +335,12 @@ static void testGpuPowerState()
   CHECK(gpuPowerStateGuarded(PowerState::acStrong, BatteryHeat::warm) == GpuPowerState::governor);
   CHECK(gpuPowerStateGuarded(PowerState::batteryHigh, BatteryHeat::warm) == GpuPowerState::governor);
   CHECK(gpuPowerStateGuarded(PowerState::lowPower, BatteryHeat::warm) == GpuPowerState::lowCap);
+  CHECK(gpuPowerStateGuarded(PowerState::acWeak, BatteryHeat::normal, true) == GpuPowerState::floor);
+  CHECK(darkGpuPowerState(gpuPowerStateGuarded(PowerState::acWeak, BatteryHeat::normal, true), true) == GpuPowerState::governor);
+  for (const BatteryHeat h : {BatteryHeat::warm, BatteryHeat::hot, BatteryHeat::critical}) {
+    CHECK(gpuPowerStateGuarded(PowerState::acWeak, h, true) == GpuPowerState::governor);
+    CHECK(gpuPowerStateGuarded(PowerState::acStrong, h, true) == GpuPowerState::governor);
+  }
   // the guard's levels through the hysteresis, with the GPU state on an ac-strong charger
   BatteryGuard g;
   struct Row { int32_t milli; GpuPowerState want; };

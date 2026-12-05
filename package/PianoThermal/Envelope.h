@@ -133,9 +133,9 @@ inline PowerState batteryDemoted(PowerState s, BatteryHeat h)
 }
 inline bool batteryHoldsBoosts(BatteryHeat h) { return h >= BatteryHeat::hot; }
 // At warm and above both performance floors go away. The pack GPU ladder has a separate ceiling.
-inline GpuPowerState gpuPowerStateGuarded(PowerState s, BatteryHeat h)
+inline GpuPowerState gpuPowerStateGuarded(PowerState s, BatteryHeat h, bool highPower = false)
 {
-  return gpuPowerState(batteryDemoted(s, h));
+  return gpuPowerState(batteryDemoted(s, h), highPower && h == BatteryHeat::normal);
 }
 // The guard's cap for one cluster in MHz (0 none; the caller's capKhz admits the whole MHz): hot = the Low Power cap (lpmP / lpmE;
 // with the switch 0 the Power Saver caps saverP / saverE), critical = the slowest levels.

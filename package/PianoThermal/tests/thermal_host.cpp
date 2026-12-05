@@ -28,8 +28,8 @@
 #include <vector>
 
 using namespace pianothermal;
-static int failures;
-#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+static int failures, checks;
+#define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 // ------------------------------------------------------------------------------------------------------------- decode
 static uint32_t statusWord(int32_t deci, bool valid) { return (uint32_t(deci) & 0xfff) | (valid ? kStatusValid : 0); }
@@ -220,6 +220,15 @@ static void testPolicy()
     CHECK(e.after == State::passive && e.criticalPending);
   }
   CHECK(f.step(1, 1, 1200).after == State::critical);      // 50 x 20 ms after the first
+  Scene stalled;
+  PolicyConfig stallConfig;
+  stallConfig.criticalMaxGapMs = 100;
+  stalled.p = Policy(stallConfig);
+  CHECK(stalled.step(1, 1, 1150).criticalPending);
+  CHECK(stalled.step(1, 1, 1150).criticalPending);  // An unobserved 1 s gap cannot prove continuous heat.
+  stalled.stepMs = 100;
+  for (unsigned i = 0; i < 9; ++i) CHECK(stalled.step(1, 1, 1150).criticalPending);
+  CHECK(stalled.step(1, 1, 1150).after == State::critical);
   // unknown: no usable sensor for 5 s (and two updates); the state is kept meanwhile
   Scene z;
   CHECK(z.step(0, 5, 900).after == State::warm);
@@ -504,7 +513,7 @@ static void testScmi()
     cp.setStatus = -3;
     CHECK(scmi::levelSet(ch, dom, 1, 2) == -3 && !ch.lastError && ch.failures == 2);
   }
-  // transport failures, bounded in (virtual) time and sticky
+  // Transport failures are bounded. A valid response clears the transport error.
   struct Case {
     bool neverFree, neverAnswer, errorBit, wrongHeader;
     int32_t expect;
@@ -534,6 +543,18 @@ static void testScmi()
     unsigned n = 1;
     CHECK(ch.call(scmi::kVersion, nullptr, 0, out, &n) == scmi::kErrBusy && cp.rings == 0 && cp.writes.empty());
     CHECK(cp.now >= ch.freeWaitUs && cp.now <= ch.freeWaitUs + 20);
+    cp.mem[scmi::kChanStatus / 4] = scmi::kStatusFree;
+    n = 1;
+    CHECK(!ch.call(scmi::kVersion, nullptr, 0, out, &n) && !ch.lastError && n == 1);
+  }
+  {
+    Cpucp cp;
+    cp.neverAnswer = true;
+    scmi::Channel ch;
+    ch.io = cp.io();
+    ch.io.nowUs = [](void *) -> uint64_t { return 0; };
+    CHECK(ch.call(scmi::kVersion, nullptr, 0, nullptr, nullptr) == scmi::kErrTimeout);
+    CHECK(cp.now == ch.replyWaitUs + 5 && cp.rings == 1);
   }
   {
     scmi::Channel ch;   // no io
@@ -581,6 +602,15 @@ static void testLoadWindow()
   // the 10 ms scheduler-tick quantisation of the idle time (PianoThermal.cpp idleNs) shows as up to 10 % on an idle core; no wrap when
   // a later reading's idle exceeds the wall time
   CHECK(c.read(700 * ms, 455 * ms + 90 * ms, 2 * ms, false) == 100 && c.read(800 * ms, 545 * ms + 110 * ms, 2 * ms, false) == 0);
+  CHECK(c.read(900 * ms, 0, 2 * ms, false) == -1);                   // idle counter wrapped or reset
+  CHECK(c.read(1000 * ms, 99 * ms, 3 * ms, false) == 0);
+  CHECK(c.read(1100 * ms, 199 * ms, 0, false) == -1);                // self-time counter reset
+  CHECK(c.read(1200 * ms, 299 * ms, 0, false) == 0);
+  CHECK(c.read(60000 * ms, 299 * ms, 0, true) == -1);                // first reading after wake
+  CHECK(c.read(60100 * ms, 399 * ms, 0, false) == 0);
+  CHECK(c.read(60000 * ms, 400 * ms, 0, false) == -1);               // backwards wall clock
+  CHECK(c.read(60100 * ms, 500 * ms, 0, false) == 0);
+  CHECK(busyPermille(UINT64_MAX, 0) == 1000);
   // the governor: a tick without a busy figure is no decision (enforce only); the old code made it a 0 % tick, a step down
   GovernorConfig gv;
   gv.externalKhz = capKhz(4089);
@@ -622,6 +652,10 @@ static void testGovernor()
   g.thermal(cool(), t += 2000);
   g.thermal(cool(), t += 2000);
   CHECK(g.limit() == 1 && g.thermal(none, t += 1) && g.limit() == 0);   // no reading: the slowest at once
+  CHECK(!g.thermal(cool(), t += 20));
+  g.resetCooling();   // A cool poll before sleep does not start the post-wake dwell.
+  CHECK(!g.thermal(cool(), t += 1000) && !g.thermal(cool(), t += 999));
+  CHECK(g.thermal(cool(), t += 1) && g.limit() == 1);
   // report: never moves
   g.init(CpuMode::report, gc, kNcc1, 16, 14, 15);
   g.thermal(cut(), 5000);
@@ -682,6 +716,147 @@ static void testGovernor()
   g.init(CpuMode::govern, none2, kNcc1, 16, 14, 0);
   for (int i = 0; i < 20; ++i) g.tick(tick(1000));
   CHECK(g.level() == 14);
+}
+
+static void testScmiRetry()
+{
+  Cpucp firmware;
+  scmi::Channel channel;
+  channel.io = firmware.io();
+  scmi::Domain domain;
+  CHECK(scmi::describeDomain(channel, firmware.version, 1, domain) == 0);
+  auto &current = firmware.current[1];
+  current = domain.sustained;
+  const unsigned high = current;
+  const unsigned middle = 2;
+  const uint64_t gap = ScmiRetry::kBackoffNs;
+  uint64_t now = 0;
+  ScmiRetry retry, otherDomain;
+  firmware.setStatus = -3;
+  for (unsigned i = 1; i <= ScmiRetry::kRefusalLimit; ++i) {
+    CHECK(retry.shouldRequest(current, 0, high, now));
+    CHECK(scmi::levelSet(channel, domain, 1, 0) == -3 && !channel.lastError);
+    CHECK(retry.refused(now) == (i == ScmiRetry::kRefusalLimit));
+    if (i < ScmiRetry::kRefusalLimit) ++now;
+  }
+  CHECK(current == high);
+  CHECK(!retry.shouldRequest(current, 0, high, now - 1));
+  CHECK(!retry.shouldRequest(current, 0, high, now + gap - 1));
+  CHECK(otherDomain.shouldRequest(current, 0, high, now));
+  CHECK(!otherDomain.shouldRequest(current, middle + 1, middle, now));
+  CHECK(retry.shouldRequest(current, 0, high, now + gap));
+  CHECK(!retry.shouldRequest(current, current, high, now + gap));
+  firmware.setStatus = 0;
+  CHECK(scmi::levelSet(channel, domain, 1, 0) == 0 && current == 0);
+  ScmiRetry recovered = retry;
+  recovered.accepted();
+  CHECK(recovered.shouldRequest(current, middle, high, now));
+  current = high;
+  firmware.setStatus = -3;
+  CHECK(scmi::levelSet(channel, domain, 1, 0) == -3 && current == high);
+  CHECK(!retry.refused(now += gap));
+  CHECK(!retry.shouldRequest(current, 0, high, now + gap - 1));
+  CHECK(!retry.shouldRequest(current, middle + 1, middle, now));
+  CHECK(retry.shouldRequest(current, middle, middle, now));         // passive / source ceiling
+  CHECK(retry.shouldRequest(current, 0, 0, now));                    // hard thermal cut
+  CHECK(scmi::levelSet(channel, domain, 1, 0) == -3 && !channel.lastError);
+  CHECK(!retry.refused(++now) && retry.shouldRequest(current, 0, 0, now));
+  firmware.setStatus = 0;
+  CHECK(scmi::levelSet(channel, domain, 1, 0) == 0 && current == 0);
+  retry.accepted();
+  CHECK(retry.shouldRequest(current, middle, high, now));           // recovery without reboot
+  // Isolated refusals never accumulate into a lockout.
+  for (unsigned i = 0; i < 2 * ScmiRetry::kRefusalLimit; ++i) {
+    CHECK(!retry.refused(now));
+    CHECK(retry.shouldRequest(current, middle, high, now));
+    retry.accepted();
+  }
+
+  // A lost acknowledgement can leave the CPU at the requested high OPP with the cache still at zero.
+  firmware.wrongHeader = true;
+  const unsigned cached = current;
+  CHECK(scmi::levelSet(channel, domain, 1, high) == scmi::kErrWrongAnswer && current == high);
+  retry.transportFailed(now, high);
+  CHECK(retry.exceedsCeiling(cached, middle));
+  CHECK(retry.shouldRequest(cached, cached, middle, now));          // limit violation despite target == cached
+  CHECK(!retry.shouldRequest(cached, high, high, now + gap - 1));
+  firmware.wrongHeader = false;
+  CHECK(!scmi::levelSet(channel, domain, 1, cached) && !channel.lastError && current == cached);
+  retry.accepted();
+  CHECK(!retry.exceedsCeiling(cached, middle) && retry.shouldRequest(cached, middle, high, now));
+  retry.transportFailed(now, high);
+  retry.rebase(10);
+  CHECK(!retry.shouldRequest(cached, high, high, 10 + gap - 1));
+  CHECK(retry.shouldRequest(cached, high, high, 10 + gap));
+  CHECK(retry.shouldRequest(cached, 0, 0, 10));
+}
+
+static void testThermalBoostHandoffs()
+{
+  const uint32_t levels[] = {384000, 748800, 1363200, 1785600, 2400000, 2745600, 3532800};
+  Governor g;
+  GovernorConfig config;
+  g.init(CpuMode::report, config, levels, 7, 6, 5);
+  ScmiRetry retry;
+  for (unsigned i = 0; i < ScmiRetry::kRefusalLimit; ++i) retry.refused(100);
+  const unsigned boostCap = g.boostLevel(0, 4);
+  CHECK(boostCap == 4 && g.limit() == 6);
+  CHECK(retry.shouldRequest(5, boostCap, boostCap, 100));            // sticky heat step below the die limit
+  CHECK(boostStep(10, 100, false, true) == BoostStep::end);
+  CHECK(boostStep(10, 100, true, true) == BoostStep::none);
+  CHECK(g.thermal(cut(), 110));
+  CHECK(g.boostRestoreLevel(5) == 0 && retry.shouldRequest(4, 0, 0, 100));
+  CHECK(!g.thermal(cool(), 120));
+  CHECK(!g.thermal(cool(), 10));                                      // a clock jump cannot release a hot cap
+  CHECK(!g.thermal(cool(), 1009));
+  CHECK(g.thermal(cool(), 1010) && g.boostRestoreLevel(5) == 1);
+
+  perf::BurstConfig bc{levels[6], 100, 50, 48000};
+  perf::Burst burst;
+  CHECK(!burst.tick(bc, 100, true, true, true, 47000, false));        // sensor-only poll cannot start a burst
+  CHECK(burst.tick(bc, 101, true, true, true, 47000));
+  CHECK(!burst.tick(bc, 102, true, true, true, 48000, false));        // hard skin cutoff between load ticks
+  perf::SocLimit soc;
+  CHECK(soc.update(1) == 2);
+  g.init(CpuMode::govern, config, levels, 7, 6, 5);
+  g.setRuntimeCaps(false, 0, perf::fullCapKhz(levels[4], soc.khz(0)));
+  const unsigned ceiling = g.ceiling(PowerSource::battery);
+  CHECK(g.khz(ceiling) == 1363200 && retry.shouldRequest(5, g.enforce(PowerSource::battery), ceiling, 100));
+  CHECK(!burst.tick(bc, 160, false, true, true, 40000));
+  CHECK(burst.tick(bc, 161, true, true, true, 40000));
+  CHECK(!burst.tick(bc, 261, true, true, true, 40000, false));        // expiry between load ticks
+  CHECK(!burst.tick(bc, 311, false, true, true, 40000));
+  CHECK(burst.tick(bc, 312, true, true, true, 40000));
+  CHECK(!burst.tick(bc, 30, true, true, true, 40000, false));         // backwards clock expires the old window
+  CHECK(burst.openMs(30) == 101);
+  burst.cancel(31);
+  CHECK(!burst.tick(bc, 100, true, true, true, 40000, false));        // first poll after wake only rebases
+}
+
+static void testWakeLoadHistory()
+{
+  GovernorConfig config;
+  config.downTicks = 2;
+  Governor g;
+  g.init(CpuMode::govern, config, kNcc1, 16, 14, 14);
+  CHECK(g.tick(tick(600, PowerSource::external)) == 14 && g.rawWant() > 0);
+  perf::WaltCore walt;
+  CHECK(walt.push(4089600) == 4089600 && walt.push(0) == 2044800);
+  perf::Burst burst;
+  perf::BurstConfig boost;
+  boost.khz = 4089600;
+  CHECK(burst.tick(boost, 10, g.rawWant() > 0, true, true, 30000));
+  g.resetLoadHistory();
+  walt.reset();
+  CHECK(g.rawWant() == 0);
+  CHECK(!burst.tick(boost, 20, g.rawWant() > 0, true, true, 30000));
+  CHECK(g.enforce(PowerSource::external) == 14);                    // no cross-sleep load decision
+  CHECK(walt.push(0) == 0);
+  CHECK(g.tick(tick(0, PowerSource::external)) == 14);              // first post-wake low sample
+  CHECK(g.tick(tick(0, PowerSource::external)) == 0);               // drops directly to floor
+  CHECK(g.thermal(cut(), 100));
+  g.resetLoadHistory();
+  CHECK(g.limit() == 0 && g.enforce(PowerSource::external) == 0);
 }
 
 // ------------------------------------------------------------------------------------------------------------- profile, sleep
@@ -774,38 +949,30 @@ static void testProfileAndSleep()
   const PowerSource sources[3] = {PowerSource::unknown, PowerSource::battery, PowerSource::external};
   for (PowerSource p : sources) {
     CHECK(profilePower(p, Profile::bySource) == p);
-    // The GPU's power policy state, each of the four owner states on each source, with and without the 10 W latch.
-    for (bool latched : {false, true}) {
-      CHECK(gpuPowerState(p, Profile::saver, latched) == GpuPowerState::lowCap);            // low-power: the ceiling, any source
-      for (Profile q : {Profile::bySource, Profile::balanced, Profile::performance}) {
-        const GpuPowerState want =
-            p == PowerSource::external ? (latched ? GpuPowerState::floor : GpuPowerState::governor)   // ac-strong / ac-weak
-            : p == PowerSource::battery && q == Profile::performance ? GpuPowerState::floor          // battery-high
-                                                                     : GpuPowerState::governor;      // battery-auto, unknown
-        CHECK(gpuPowerState(p, q, latched) == want);
+    // The GPU's power policy state (combined7: Perf.h gpuPowerState of the CPU's PowerState, one computation for both), each of the
+    // owner states on each source, released or not on external power (BalanceGate, testBalanceGate; Perf.h acReleased). The values
+    // are PianoA830's PianoGpuCeiling.h kPowerGovernor 0 / kPowerFloor 1 / kPowerLowCap 2.
+    CHECK(uint8_t(perf::GpuPowerState::governor) == 0 && uint8_t(perf::GpuPowerState::floor) == 1 &&
+          uint8_t(perf::GpuPowerState::lowCap) == 2);
+    for (bool strong : {false, true}) {
+      for (Profile q : {Profile::saver, Profile::bySource, Profile::balanced, Profile::performance}) {
+        // PianoThermal's highNow (AndroidCpuSelection.highPower, not armed: High Power)
+        const bool high = androidCpuSelection(AndroidCpuInput{false, false, false, false, false, false, p, q, -1}).highPower;
+        const bool gpuHigh = q == Profile::performance;
+        CHECK(high == gpuHigh);
+        const perf::PowerState st = perf::powerState(p == PowerSource::external, p == PowerSource::battery, strong,
+                                                     q == Profile::saver, high);
+        const perf::GpuPowerState want =
+            q == Profile::saver ? perf::GpuPowerState::lowCap                                                     // low-power, any source
+            : p == PowerSource::external ? (strong || gpuHigh ? perf::GpuPowerState::floor : perf::GpuPowerState::governor)
+            : p == PowerSource::battery && q == Profile::performance ? perf::GpuPowerState::floor               // battery-high
+                                                                     : perf::GpuPowerState::governor;           // battery-auto, unknown
+        CHECK(perf::gpuPowerState(st, gpuHigh) == want);
+        // the CPU's battery-low maps to the ceiling (PianoThermal sends the state underneath it: PianoA830 has its own rule)
+        if (p == PowerSource::battery)
+          CHECK(perf::gpuPowerState(perf::powerState(false, true, strong, q == Profile::saver, high, true), gpuHigh) ==
+                perf::GpuPowerState::lowCap);
       }
-    }
-    // The charger's capability: the contract or bus voltage x input limit, the larger; never the live draw.
-    CHECK(chargerCapabilityMw(9000, 3000, true, 9000, 3000) == 27000);
-    CHECK(chargerCapabilityMw(5000, 500, true, 20000, 3250) == 65000);       // the contract while the bus is still at 5 V
-    CHECK(chargerCapabilityMw(9000, 2000, false, 20000, 3250) == 18000);     // contract not valid: the bus only
-    CHECK(chargerCapabilityMw(5000, 1500, false, 0, 0) == 7500);             // a 7.5 W source: ac-weak
-    CHECK(chargerCapabilityMw(0, 3000, false, 0, 0) == -1 && chargerCapabilityMw(5000, 0, false, 0, 0) == -1);
-    CHECK(chargerCapabilityMw(3999, 3000, true, 3999, 3000) == -1 && chargerCapabilityMw(60000, 3000, true, 9000, 20000) == -1);
-    {
-      const bool ext = p == PowerSource::external;
-      const uint64_t s = 1000000000ull;
-      InputPowerLatch l;
-      CHECK(!l.update(ext, 12000, 0) && !l.update(ext, 12000, 4 * s + 999999999ull));   // 10 W or more, but not yet 5 s
-      CHECK(l.update(ext, 10000, 5 * s) == ext);                                          // 5 s: on (external only)
-      CHECK(l.update(ext, 9000, 6 * s) == ext && l.update(ext, 8000, 7 * s) == ext);      // 8..10 W: a latched state stays
-      CHECK(!l.update(ext, 7999, 8 * s));                                                 // under 8 W: off at once
-      CHECK(!l.update(ext, 9500, 9 * s) && !l.update(ext, 9500, 60 * s));                 // 8..10 W never turns it on
-      CHECK(!l.update(ext, 15000, 61 * s) && !l.update(ext, 9999, 63 * s));               // a dip restarts the 5 s
-      CHECK(!l.update(ext, 15000, 64 * s) && !l.update(ext, 15000, 68 * s) && l.update(ext, 15000, 69 * s) == ext);
-      CHECK(!l.update(ext, -1, 70 * s));                                                  // no reading: off
-      CHECK(!l.update(ext, 15000, 71 * s) && l.update(ext, 15000, 76 * s) == ext);
-      CHECK(!l.update(false, 15000, 77 * s));                                             // unplugged: off whatever is read
     }
     CHECK(profilePower(p, Profile::saver) == PowerSource::battery);
     CHECK(profilePower(p, Profile::balanced) == PowerSource::external);
@@ -1164,6 +1331,56 @@ static void testAndroidCpuStep()
   g.selectAndroidCap(kAndroidNextKhz[1]);
   CHECK(g.khz(g.tick(tick(1000, PowerSource::external))) == 2649600);
 
+  // Performance profiles cannot override the measured-power and LPM gates of the armed experiment.
+  for (unsigned d = 0; d < 2; ++d) {
+    const uint32_t *levels = d ? prime : little;
+    config.capKhz = kAndroidBaseKhz[d];
+    config.batteryKhz = levels[1];
+    g.init(CpuMode::govern, config, levels, d ? 6 : 5, 4, 4);
+    g.setRuntimeCaps(false, 0, levels[4], true);
+    for (Profile profile : {Profile::balanced, Profile::performance}) {
+      in = {true, true, true, true, false, false, PowerSource::external, profile, 0};
+      auto apply = [&] {
+        const auto state = androidCpuSelection(in, true);
+        g.selectAndroidCap(state.enabled ? kAndroidNextKhz[d] : kAndroidBaseKhz[d]);
+        return g.khz(g.ceiling(state.power));
+      };
+      CHECK(apply() == kAndroidNextKhz[d]);
+      in.requested = false;
+      CHECK(apply() == kAndroidBaseKhz[d]);
+      g.setRuntimeCaps(true, levels[4], 0);
+      CHECK(apply() == kAndroidBaseKhz[d]);                          // a higher legacy cap cannot replace the base pair
+      g.setRuntimeCaps(true, levels[1], 0);
+      CHECK(apply() == levels[1]);                                   // keep a stricter legacy cap
+      g.setRuntimeCaps(false, 0, levels[4], true);
+      in.requested = true;
+      in.lpm = 1;
+      CHECK(apply() == levels[1]);
+      CHECK(!androidCpuSelection(in, true).highPower);
+      in.lpm = -1;
+      CHECK(apply() == levels[1] && !androidCpuSelection(in, true).highPower);
+      in.source = PowerSource::battery;
+      in.lpm = 0;
+      CHECK(apply() == levels[1]);
+      in.source = PowerSource::unknown;
+      CHECK(apply() == levels[1]);
+      in.armed = false;
+      CHECK(androidCpuSelection(in, true).power == PowerSource::external);
+      CHECK(androidCpuSelection(in, false).power == PowerSource::unknown);
+      in.armed = true;
+      in.source = PowerSource::external;
+      CHECK(androidCpuSelection(in, true).highPower == (profile == Profile::performance));
+      perf::SocLimit soc;
+      CHECK(soc.update(1) == 2);
+      g.setRuntimeCaps(false, 0, perf::fullCapKhz(levels[4], soc.khz(d)));
+      CHECK(apply() <= soc.khz(d));
+      g.setRuntimeCaps(false, 0, levels[4], true);
+      CHECK(apply() == kAndroidNextKhz[d]);
+    }
+    g.thermal(cut(), 1000);
+    CHECK(g.ceiling(PowerSource::external) == 0);
+  }
+
   Cpucp firmware;
   firmware.khz[0].assign(little, little + 5);
   firmware.khz[1].assign(prime, prime + 6);
@@ -1347,9 +1564,19 @@ static void testBoosts()
   CHECK(!isAppLaunchPath("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent"));
   CHECK(!isAppLaunchPath("/Applications/X.app/Contents/XPCServices/Y.xpc/Contents/MacOS/Y"));
   CHECK(!isAppLaunchPath(nullptr));
+  // 2026-11-29 (w7): System Settings panes are ExtensionKit .appex launches; a framework's or an XPC service's stay out; appex=false: .app only
+  CHECK(isAppLaunchPath("/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings"));
+  CHECK(isAppLaunchPath("/Applications/X.app/Contents/PlugIns/Share.appex/Contents/MacOS/Share"));
+  CHECK(!isAppLaunchPath("/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings", false));
+  CHECK(isAppLaunchPath("/System/Applications/Calculator.app/Contents/MacOS/Calculator", false));
+  CHECK(!isAppLaunchPath("/System/Library/PrivateFrameworks/X.framework/PlugIns/Y.appex/Contents/MacOS/Y"));
+  CHECK(!isAppLaunchPath("/Applications/X.app/Contents/XPCServices/Y.xpc/Contents/MacOS/Y", true));
+  CHECK(!isAppLaunchPath("/tmp/x.appexe/Contents/MacOS/y"));
   char n[40];
   appName("/System/Applications/Utilities/Activity Monitor.app/Contents/MacOS/Activity Monitor", n, sizeof n);
   CHECK(!strcmp(n, "Activity Monitor"));
+  appName("/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings", n, sizeof n);
+  CHECK(!strcmp(n, "DesktopSettings"));
   appName("/usr/bin/true", n, sizeof n);
   CHECK(!n[0]);
   appName("/Applications/A.app/Contents/MacOS/A", n, 2);
@@ -1358,9 +1585,24 @@ static void testBoosts()
   CHECK(boostAt(10000000000ull, 9000000000ull, 1500, 9990000000ull, 200) == BoostKind::launch);
   CHECK(boostAt(10600000000ull, 9000000000ull, 1500, 10500000000ull, 200) == BoostKind::input);
   CHECK(boostAt(10800000000ull, 9000000000ull, 1500, 10500000000ull, 200) == BoostKind::none);
-  CHECK(boostAt(10000000000ull, 10000000500ull, 1500, 0, 200) == BoostKind::launch);
+  CHECK(boostAt(10000000000ull, 10000000500ull, 1500, 0, 200) == BoostKind::none);
   CHECK(boostAt(10000000000ull, 0, 1500, 0, 200) == BoostKind::none);
   CHECK(boostAt(10000000000ull, 9000000000ull, 0, 0, 200) == BoostKind::none);
+  const uint64_t event = 9000000000ull, end = event + 1500000000ull;
+  CHECK(gpuBoostHoldMs(event, event, 1500) == 1500);
+  CHECK(gpuBoostHoldMs(event - 1, event, 1500) == 0);
+  CHECK(gpuBoostHoldMs(event + 250000000ull, event, 1500) == 1250);
+  CHECK(gpuBoostHoldMs(end - 1999999, event, 1500) == 1);
+  CHECK(gpuBoostHoldMs(end - 1000000, event, 1500) == 1);
+  CHECK(gpuBoostHoldMs(end - 999999, event, 1500) == 0);
+  CHECK(boostAt(end - 1, event, 1500, 0, 200) == BoostKind::launch);
+  CHECK(gpuBoostHoldMs(end, event, 1500) == 0);
+  CHECK(gpuBoostHoldMs(end + 1, event, 1500) == 0);
+  CHECK(gpuBoostHoldMs(event, 0, 1500) == 0);
+  CHECK(gpuBoostHoldMs(event, event, 0) == 0);
+  CHECK(gpuBoostHoldMs(event + 150000000ull, event, 200) == 50);
+  CHECK(gpuBoostHoldMs(UINT64_MAX, UINT64_MAX - 1000000ull, 2) == 1);
+  CHECK(gpuBoostHoldMs(event, event, UINT32_MAX) == UINT32_MAX);
   // the Governor's boost floor: applied at once by enforce, under the ceiling and the thermal limit, gone when cleared
   const uint32_t ncc1[] = {1017600, 1209600, 1401600, 1689600, 1958400, 2246400, 2438400, 2649600, 2841600, 3072000, 3283200,
                            3513600, 3801600, 4089600, 4204800, 4320000};
@@ -2228,6 +2470,9 @@ int main(int argc, char **argv)
   testActivityCadence();
   testLoadWindow();
   testGovernor();
+  testScmiRetry();
+  testThermalBoostHandoffs();
+  testWakeLoadHistory();
   testAndroidCpuStep();
   testBoost();
   testProfileAndSleep();
@@ -2240,9 +2485,9 @@ int main(int argc, char **argv)
   testLaunchClamp();
   testPowerStates();
   if (failures) {
-    std::printf("thermal_host: %d FAILED\n", failures);
+    std::printf("thermal_host: %d of %d checks FAILED\n", failures, checks);
     return 1;
   }
-  std::printf("thermal_host: all passed\n");
+  std::printf("thermal_host: all %d checks passed\n", checks);
   return 0;
 }
