@@ -113,6 +113,16 @@ ABI: `NativeAdrenoABI.h` from `package/PianoA830/` when the kernel side has it, 
 lacks, `NativeAdrenoParamsOwnedCoherent` (Adreno740's v2 flag for IO-coherent BOs, value 2), added by
 `tooling/metal/turnip-a830/NativeAdrenoABICompat.h`. Adreno830 never sets it, so CPU views of BOs stay write-combined.
 
+Turnip uses selectors 1–16 with either setting of `piano-gpu-abi-ext`. The optional NativeMetal extension uses the same `0x4147`
+client and NTNL tunnel. Check Query flags `0x08` and `0x10` for the fixed manifest and its tagged-entry/surface-generation support.
+Each Method 19 request has room for 128 IBs. Split a larger workload and use the returned fences to chain requests. See the
+[PianoA830 ABI](gpu.md#5-iokit-family--abi) for the wire records and the A830's FIFO and cache behavior.
+
+NativeMetal's XNU backend at `b17c4b7` accepts A740 and A750 chip IDs. A830 needs its own chip support and Gen8 command emission.
+The backend can fall back from variable-length Method 21 to fixed Method 19 and from the shared `STAT` page to fence calls.
+PianoA830 uses its existing cache maintenance for both plain and manifest submissions. The type-0 OpenGL drawable broker is a
+separate client contract.
+
 ### 2. Build, check, stage
 
 ```sh
