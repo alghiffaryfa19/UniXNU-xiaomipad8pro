@@ -326,6 +326,66 @@ int main(void) {
 ''')
 
 
+class NestedProtectTests(KernelSourceTest):
+    def test_only_exact_read_protections_on_sealed_nested_mappings(self):
+        src = self.source('osfmk/vm/vm_map.c')
+        self.tunable(src, 'piano_vm_nested_noop', 'piano-vm-nested-noop')
+        guards = src.index('static inline bool\npiano_vm_nested_protect_noop')
+        end = src.index('\n/*', guards)
+        request = src.index('const bool preserve_nested =')
+        request_end = src.index(';', request) + 1
+        self.assertRegex(src, r'preflight == KERN_SUCCESS && preserve_nested &&\s+'
+                         r'piano_vm_nested_protect_noop\([^\n]+\)\) \{\s+return VMRL_ERR_SKIP_PREPARE;')
+        self.compile_and_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+typedef unsigned int vm_prot_t;
+#define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
+#define VM_PROT_EXECUTE 4
+#define VM_PROT_COPY 16
+typedef struct map { int pmap; bool sealed; } *vm_map_t;
+typedef struct entry {
+    bool is_sub_map, use_pmap;
+    int wired_count;
+    vm_prot_t protection;
+    vm_map_t submap;
+} *vm_map_entry_t;
+static struct map kern = {1, false};
+#define kernel_map (&kern)
+#define kernel_pmap 1
+#define VME_SUBMAP(e) ((e)->submap)
+#define vm_map_is_sealed(m) ((m)->sealed)
+''' + src[guards:end] + r'''
+static bool qualifies(bool piano_vm_nested_noop, bool set_max, vm_prot_t new_prot) {
+    ''' + src[request:request_end] + r'''
+    return preserve_nested;
+}
+int main(void) {
+    struct map user = {2, false};
+    struct map submap = {3, true};
+    struct entry entry = {true, true, 0, VM_PROT_READ, &submap};
+    assert(!qualifies(false, false, VM_PROT_READ));
+    assert(qualifies(true, false, VM_PROT_READ));
+    assert(qualifies(true, false, VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(!qualifies(true, false, VM_PROT_READ | VM_PROT_COPY));
+    assert(!qualifies(true, false, VM_PROT_READ | VM_PROT_WRITE));
+    assert(!qualifies(true, true, VM_PROT_READ));
+    assert(piano_vm_nested_protect_noop(&user, &entry, VM_PROT_READ));
+    assert(!piano_vm_nested_protect_noop(kernel_map, &entry, VM_PROT_READ));
+    assert(!piano_vm_nested_protect_noop(&user, &entry, VM_PROT_EXECUTE));
+    entry.wired_count = 1;
+    assert(!piano_vm_nested_protect_noop(&user, &entry, VM_PROT_READ));
+    entry.wired_count = 0;
+    submap.sealed = false;
+    assert(!piano_vm_nested_protect_noop(&user, &entry, VM_PROT_READ));
+    submap.sealed = true;
+    entry.use_pmap = false;
+    assert(!piano_vm_nested_protect_noop(&user, &entry, VM_PROT_READ));
+}
+''')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)

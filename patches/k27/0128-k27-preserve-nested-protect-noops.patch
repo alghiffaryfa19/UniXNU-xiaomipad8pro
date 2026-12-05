@@ -1,0 +1,74 @@
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 59e16f2..02027a4 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -4649,6 +4649,10 @@ SYSCTL_INT(_vm, OID_AUTO, vm_copy_src_large, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_ma
+ SYSCTL_SCALABLE_COUNTER(_vm, vm_page_internal_count, vm_page_internal_count, "");
+ SYSCTL_SCALABLE_COUNTER(_vm, vm_page_external_count, vm_page_external_count, "");
+ 
++extern uint64_t piano_vm_nested_noop_skips;
++SYSCTL_QUAD(_vm, OID_AUTO, piano_vm_nested_noop_skips, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_nested_noop_skips, "Plain protection no-ops that preserved sealed nested mappings");
++
+ #if defined(__arm64__)
+ extern unsigned int piano_ccidx_used;
+ SYSCTL_UINT(_vm, OID_AUTO, piano_ccidx_used, CTLFLAG_RD | CTLFLAG_LOCKED,
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index 4371c8c..59cc921 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -5720,6 +5720,17 @@ vm_map_protect_sanitize(
+ 	return KERN_SUCCESS;
+ }
+ 
++TUNABLE(bool, piano_vm_nested_noop, "piano-vm-nested-noop", false);
++uint64_t piano_vm_nested_noop_skips;
++
++static inline bool
++piano_vm_nested_protect_noop(vm_map_t map, vm_map_entry_t entry, vm_prot_t prot)
++{
++	return map != kernel_map && map->pmap != kernel_pmap &&
++	       entry->is_sub_map && entry->use_pmap && !entry->wired_count &&
++	       entry->protection == prot && vm_map_is_sealed(VME_SUBMAP(entry));
++}
++
+ /*
+  * Run the preflight for vm_map_protect. This function is responsible for making
+  * sure an entry is valid to change the protections to *new_prot_p.
+@@ -5862,6 +5873,10 @@ vm_map_protect(
+ 		return kr;
+ 	}
+ 
++	/* Restrict the fast path to unmodified R/RX requests. COPY remaps normally. */
++	const bool preserve_nested = piano_vm_nested_noop && !set_max &&
++	    (new_prot == VM_PROT_READ || new_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
++
+ 	if (new_prot & VM_PROT_COPY) {
+ 		vm_map_offset_t         new_start;
+ 		vm_prot_t               cur_prot, max_prot;
+@@ -5966,7 +5981,12 @@ vm_map_protect(
+ 	}
+ 
+ 	vm_map_lock_ctx_set_preflight(ctx, ^kern_return_t (vm_map_lock_ctx_t vctx, vm_map_entry_t vme) {
+-		return vm_map_protect_preflight(vctx, vme, set_max, &new_prot /*in/out*/);
++		kern_return_t preflight = vm_map_protect_preflight(vctx, vme, set_max, &new_prot);
++		if (preflight == KERN_SUCCESS && preserve_nested &&
++		    piano_vm_nested_protect_noop(vm_map_lock_ctx_get_map(vctx), vme, new_prot)) {
++			return VMRL_ERR_SKIP_PREPARE;
++		}
++		return preflight;
+ 	});
+ 
+ 	/*
+@@ -6013,6 +6033,11 @@ vm_map_protect(
+ 		}
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++		if (preserve_nested && piano_vm_nested_protect_noop(cur_map, entry, new_prot)) {
++			os_atomic_inc(&piano_vm_nested_noop_skips, relaxed);
++			continue;
++		}
++
+ 		if (entry->is_sub_map) {
+ 			/* range lock did unnest if needed */
+ 			assert(!entry->use_pmap);
