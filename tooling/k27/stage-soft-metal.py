@@ -128,14 +128,23 @@ def run(*command, **kw):
     return subprocess.run(command, check=True, **kw)
 
 
-def set_boot_commands(job, commands, early=()):
-    """The seed's boot job, rewritten in place (same file, same owner): EARLY, then settime.sh, then COMMANDS."""
+def set_boot_commands(job, commands, early=(), *, log_stream=None, log_errors=None):
+    """Rewrite the seed's boot job in place: EARLY, settime.sh, COMMANDS, then the log watcher if requested."""
     if not job.is_file():
         raise SystemExit(f'{job}: the seed has no boot job to extend; a new plist would not be root\'s and launchd would refuse it')
     record = plistlib.loads(job.read_bytes())
     arguments = record.get('ProgramArguments', [])
     if len(arguments) != 3 or arguments[0] != '/bin/sh' or SETTIME not in arguments[2]:
         raise SystemExit(f'{job}: not the expected boot job ({arguments}); check it by hand')
+    if log_stream or log_errors:
+        predicate = log_stream or f'({log_errors}) AND (messageType == error OR messageType == fault)'
+        info = ' --info' if log_stream else ''
+        # One write per line (printf, a shell builtin), the header line left out.
+        lines = 'while IFS= read -r line; do case $line in Timestamp*) ;; *) printf "%.150s\\n" "$line" ;; esac; done'
+        commands = [*commands, "trap 'exit 0' TERM INT HUP; "
+                    f'while :; do log show --last 25s{info} --style compact --predicate {shlex.quote(predicate)} 2>/dev/null | {lines}; '
+                    'sleep 20 & wait "$!"; done']
+        record['ExitTimeOut'] = 5
     script = '; '.join([*early, SETTIME, *commands])
     record['ProgramArguments'] = ['/bin/sh', '-c', script]
     job.write_bytes(plistlib.dumps(record, fmt=plistlib.FMT_XML))
@@ -182,13 +191,6 @@ def main():
         early.append(REDUCE_TRANSPARENCY)
     if a.log_stream and a.log_errors:
         raise SystemExit('--log-stream or --log-errors, not both')
-    if a.log_stream or a.log_errors:
-        predicate = a.log_stream or f'({a.log_errors}) AND (messageType == error OR messageType == fault)'
-        info = ' --info' if a.log_stream else ''
-        # one write per line (printf, a shell builtin), the header line left out
-        lines = 'while IFS= read -r line; do case $line in Timestamp*) ;; *) printf "%.150s\\n" "$line" ;; esac; done'
-        commands += [f'while :; do log show --last 25s{info} --style compact --predicate {shlex.quote(predicate)} 2>/dev/null | {lines}; '
-                     'sleep 20; done']
     bundle = a.bundle.resolve()
     if not (bundle / 'Contents/Info.plist').is_file():
         raise SystemExit(f'{bundle}: not a bundle (Contents/Info.plist)')
@@ -237,8 +239,9 @@ def main():
                     os.chmod(target_file, 0o644)
                     subprocess.run(['xattr', '-c', str(target_file)], check=False)
                     print(f'{volume}: /{dest} <- {source} ({target_file.stat().st_size} bytes)')
-                if commands or early:
-                    print(f'/{BOOT_JOB} runs: ' + set_boot_commands(mount / BOOT_JOB, commands, early))
+                if commands or early or a.log_stream or a.log_errors:
+                    script = set_boot_commands(mount / BOOT_JOB, commands, early, log_stream=a.log_stream, log_errors=a.log_errors)
+                    print(f'/{BOOT_JOB} runs: {script}')
             finally:
                 run('diskutil', 'unmount', str(mount), stdout=subprocess.DEVNULL)
         finally:
