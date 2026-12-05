@@ -448,6 +448,29 @@ void testStaleIrqDrain()
   CHECK(!storm.probeNext());
 }
 
+void testStaleIrqBackoff()
+{
+  StaleIrq storm;
+  for (unsigned i = 1; i <= 100; ++i) {
+    storm.observed(FrameResult::duplicate, i * 16);
+    CHECK(storm.backoffMs() == (i < 16 ? 0u : i < 32 ? 16u : 32u));
+  }
+  CHECK(storm.wakeCue(true, true, true) == ReadOn::none);
+  storm.peekAfterWait = true;
+  CHECK(storm.wakeCue(true, true, true) == ReadOn::edge);   // a pulse while delivery is masked
+  CHECK(storm.wakeCue(true, true, true) == ReadOn::none);
+  storm.peekAfterWait = true;
+  CHECK(storm.wakeCue(true, false, true) == ReadOn::level);   // pin still high at the end of 16 ms
+  storm.peekAfterWait = true;
+  CHECK(storm.wakeCue(true, false, false) == ReadOn::wakePeek);   // one chance to recover a frame without the latch
+  CHECK(storm.wakeCue(true, false, false) == ReadOn::none);
+  storm.peekAfterWait = true;
+  CHECK(storm.wakeCue(false, true, true) == ReadOn::none);   // dark/system off/fallback wins
+  storm.peekAfterWait = true;
+  storm.reset();
+  CHECK(storm.backoffMs() == 0 && storm.wakeCue(true, false, false) == ReadOn::none);
+}
+
 void testBringUpBits()
 {
   Rig r(true);
@@ -2376,6 +2399,7 @@ int main(int argc, char **argv)
   testParse();
   testBringUpBytes();
   testStaleIrqDrain();
+  testStaleIrqBackoff();
   testBringUpBits();
   testRealImages(argc, argv);
   testMatrix();

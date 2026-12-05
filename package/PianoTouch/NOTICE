@@ -4,3 +4,7 @@ The stale touch IRQ handling adapts the mechanism and thresholds from UniXNU-she
 commit 0b165bdcd5d7dd4496ca7decbbcbdbb9a2d2da0c (package/TouchProbe.cpp,
 BSD-2-Clause-Patent). The wire format and IRQ configuration follow Piano's
 existing NT36532E transport and SM8750 TLMM support.
+
+The wake peek follows UniXNU-sheng commit
+6e9b1663c39906e1758e2f6d2febfbfaf5286661 (package/TouchProbe.cpp,
+BSD-2-Clause-Patent), using the portable header probe for every configuration.
