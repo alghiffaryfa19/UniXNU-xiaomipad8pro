@@ -139,6 +139,16 @@ inline uint32_t pollPeriodMs(Poll p, uint32_t baseMs, uint32_t warmMs, uint32_t 
   return baseMs;
 }
 
+// Only a cool, quiet base tier with complete interrupt and sample coverage
+// can extend the sweep interval. All other tiers retain the caller's period.
+inline uint32_t sensorSweepPeriodMs(uint32_t regularMs, bool enabled, Poll polled, Poll irqTier, bool fresh,
+                                    bool irqCovered, bool idle)
+{
+  constexpr uint32_t kIrqWatchdogMs = 250;
+  return enabled && polled == Poll::base && irqTier == Poll::base && fresh && irqCovered && idle &&
+      regularMs < kIrqWatchdogMs ? kIrqWatchdogMs : regularMs;
+}
+
 }  // namespace pianothermal
 
 #endif

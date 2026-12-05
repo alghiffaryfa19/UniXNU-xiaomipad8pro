@@ -387,6 +387,36 @@ static void testTiers()
   CHECK(!sc.model.runaway && !sc.model.badWrite && !u.model.badWrite);
 }
 
+static void testIdleSweeps()
+{
+  Scene sc;
+  sc.cfg.governing = true;
+  CHECK(sc.start());
+  CHECK(sc.mc.fullUpperCoverage(850));
+  CHECK(!sc.mc.fullUpperCoverage(849));
+  CHECK(sensorSweepPeriodMs(100, true, Poll::base, Poll::base, true, sc.mc.fullUpperCoverage(850), true) == 250);
+  CHECK(sensorSweepPeriodMs(300, true, Poll::base, Poll::base, true, true, true) == 300);
+  CHECK(sensorSweepPeriodMs(100, false, Poll::base, Poll::base, true, true, true) == 100);
+  CHECK(sensorSweepPeriodMs(100, true, Poll::clock, Poll::base, true, true, true) == 100);
+  CHECK(sensorSweepPeriodMs(100, true, Poll::warm, Poll::base, true, true, true) == 100);
+  CHECK(sensorSweepPeriodMs(100, true, Poll::base, Poll::base, false, true, true) == 100);
+  CHECK(sensorSweepPeriodMs(100, true, Poll::base, Poll::base, true, false, true) == 100);
+  CHECK(sensorSweepPeriodMs(100, true, Poll::base, Poll::base, true, true, false) == 100);
+  CHECK(sensorSweepPeriodMs(5, true, Poll::base, Poll::fast, true, true, true) == 5);
+  CHECK(sc.mc.suspendPrepare(kEnv) == 4 && !sc.mc.fullUpperCoverage(850));
+  CHECK(sc.mc.suspendFinish(kEnv) && sc.mc.fullUpperCoverage(850));
+  sc.model.set(0, 7, 860);
+  sc.poll(1);
+  CHECK(!sc.mc.fullUpperCoverage(850) && sc.mc.holding(sc.model.nowMs));
+  sc.model.set(0, 7, 690);
+  sc.poll(1);
+  CHECK(sc.mc.fullUpperCoverage(850) && sc.mc.holding(sc.model.nowMs));
+
+  Scene partial;
+  partial.model.ctl[2].valid[9] = false;
+  CHECK(partial.start() && partial.mc.rest() && !partial.mc.fullUpperCoverage(850));
+}
+
 static void testMisses()
 {
   Scene sc;
@@ -651,6 +681,7 @@ int main(int argc, char **argv)
     testStart();
     testTiers();
     testMisses();
+  testIdleSweeps();
     testProofFails();
     testStorms();
     testSuspend();

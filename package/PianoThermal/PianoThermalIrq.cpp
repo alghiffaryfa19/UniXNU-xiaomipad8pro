@@ -282,6 +282,15 @@ bool pianothermal::irq::hookPending()
   return false;
 }
 
+bool pianothermal::irq::hookCoversSensors(int32_t maxUpperDeci)
+{
+  if (!gLock) return false;
+  const uintptr_t token = envLock(nullptr);
+  const bool covered = gMachine.fullUpperCoverage(maxUpperDeci);
+  envUnlock(nullptr, token);
+  return covered && !hookPending();
+}
+
 void pianothermal::irq::hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch)
 {
   if (stop && *stop) return;

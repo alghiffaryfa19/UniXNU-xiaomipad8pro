@@ -32,6 +32,7 @@ bool hookSleep(uint32_t ms, const volatile bool *stop);
 // received while working, even when the TSENS IRQ path is unavailable.
 uint32_t hookEpoch();
 bool hookPending();
+bool hookCoversSensors(int32_t maxUpperDeci);
 void hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch);
 // Ends a hookSleep in progress (any context).
 void hookKick();

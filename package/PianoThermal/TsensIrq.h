@@ -156,6 +156,16 @@ class Machine {
   bool live() const { return phase_ == Phase::live; }
   bool rest() const { return phase_ == Phase::live && rest_; }
   bool holding(uint64_t nowMs) const { return phase_ == Phase::live && nowMs < holdUntilMs_; }
+  bool fullUpperCoverage(int32_t maxUpperDeci) const
+  {
+    if (!rest() || suspended_ || cfg_.upperDeci > maxUpperDeci) return false;
+    for (unsigned c = 0; c < kControllers; ++c) {
+      const Ctl &k = ctl_[c];
+      const unsigned n = kMap[c].count;
+      if (!k.attached || k.armed != sensorMask(n) || (k.lastMask & upperIntBits(n))) return false;
+    }
+    return true;
+  }
   const char *why() const { return why_; }
   const Config &config() const { return cfg_; }
 
