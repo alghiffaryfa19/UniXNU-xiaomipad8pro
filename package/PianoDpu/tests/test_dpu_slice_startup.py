@@ -20,6 +20,17 @@ panel_wake = slices.split('bool panelWake()\n{', 1)[1].split('\n}', 1)[0]
 assert 'gPanelOptions.videoOnly = gA.panelVideoOnly;' in panel_start
 assert 'panel::panelOn(gIo, gPath, gPanelOptions, gEnginesStopped, gPanelFetch, trace)' in panel_wake
 assert 'r.scanoutRestored && reread("the wake")' in panel_wake
+flip = (package / 'DpuFlip.cpp').read_text()
+panel_begin = flip.split('bool flipPanelBegin(bool requireShadow)', 1)[1].split('\n}', 1)[0]
+assert panel_begin.index('IOLockLock(lock)') < panel_begin.index('!flipClearCursor()') < panel_begin.index('gPanelPaused = true')
+for method, transaction in [('bool doSwitch(', 'refresh::switchTo('),
+                            ('IOReturn doModeSwitch(', 'modes::switchRuntime('),
+                            ('IdleOutcome doIdleSwitch(', 'modes::switchRuntime(')]:
+    body = slices.split(method, 1)[1].split('\n}', 1)[0]
+    assert body.index('IOLockLock(flipLock)') < body.index('!flipClearCursor()') < body.index(transaction)
+gop = (package.parent / 'NativeGopDisplay' / 'NativeGopDisplay.cpp').read_text()
+power = gop.split('void NativeGopDisplay::publishDisplayPower(bool on)', 1)[1].split('\n}', 1)[0]
+assert power.index('PianoDpuCursorOp::displayOff') < power.index('darkIdleDark()')
 
 publish = slices.split('void publishPanelTrace()\n{', 1)[1].split('\n}', 1)[0]
 rows = publish.split('for (unsigned i = 0; i < count; ++i)', 1)[1]
@@ -32,4 +43,4 @@ row = row_format % (u32_max, 'after-enable', u32_max, u64_max, *((u32_max,) * 10
 assert len(row) + 1 <= line_capacity  # One byte for NUL in the buffer or newline in OSData.
 assert 'OSData::withCapacity((count + 6) * sizeof line)' in publish
 assert 'setProperty("piano-dpu-panel-trace", dump)' in publish
-print('PianoDpu startup: boot options initialized before either worker starts and host trace rows fit')
+print('PianoDpu startup: boot options, cursor retirement before timing/off changes and trace row bounds passed')

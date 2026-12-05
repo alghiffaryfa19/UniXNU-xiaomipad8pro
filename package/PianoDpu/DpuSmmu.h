@@ -11,6 +11,7 @@
 //   DDR below 4 GiB stays reachable as before); L2[128 + k] -> L3 table k for the surface windows: kSlots slots of 32 MiB at IOVA
 //   0x10000000 + 32 MiB * n (one 3200x2136 surface is 6675 pages of 4 KiB), mapped read-only (the DPU only reads a surface), each
 //   followed by a guard of 4 pages on a zeroed scratch page (a fetch burst past the last row reads zeros instead of faulting).
+//   One additional L3 page holds the cursor's current and replacement mappings, each with the same guard.
 // Format: chosen at run time from what the bank is (CBAR type 1: stage 1, stage 2 bypass, AArch64 descriptors with CBA2R VA64 = 1,
 // MAIR0 attribute 0 = Normal non-cacheable; CBAR type 0: stage 2 only, MemAttr Normal non-cacheable). Nested banks (type 3) and
 // stage 1 with stage 2 fault (type 2) are refused, as are AArch32 banks (VA64 = 0).
@@ -79,12 +80,21 @@ constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 8192 PTEs a 
 constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 16 level-3 tables (2 MiB each) a slot
 constexpr unsigned kGuardPages = 4;                              // one 16 KiB scratch page after every surface
 constexpr unsigned kL1Page = 0, kL2Page = 1, kL3FirstPage = 2;
-constexpr unsigned kTablePages = kL3FirstPage + kSlots * kL3PerSlot;   // 66 pages, 264 KiB, physically contiguous
+// The fifth window has two guarded mappings. The second lets a glyph change
+// latch with the frame while the outgoing glyph is still pinned.
+constexpr unsigned kCursorSlots = 2, kCursorPages = 32;
+constexpr unsigned kCursorL3Page = kL3FirstPage + kSlots * kL3PerSlot;
+constexpr unsigned kTablePages = kCursorL3Page + 1;
 constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
 constexpr uint64_t kIdentityBase = 0x80000000ull, kIdentityEnd = 0x100000000ull;
 constexpr uint32_t slotIova(unsigned slot) { return kWindowBase + kSlotBytes * slot; }
-static_assert(slotIova(kSlots) <= 0x80000000u, "the windows stay below 2 GiB, out of the identity range");
-static_assert((kWindowBase >> 30) == 0 && ((slotIova(kSlots) - 1) >> 30) == 0, "every window under L1[0]");
+constexpr uint32_t windowIova(unsigned slot)
+{
+  return slot < kSlots ? slotIova(slot) : slotIova(kSlots) + (slot - kSlots) * kCursorPages * 4096u;
+}
+constexpr unsigned windowPages(unsigned slot) { return slot < kSlots ? kSlotPages : kCursorPages; }
+static_assert(kCursorSlots * kCursorPages <= 512);
+static_assert((kWindowBase >> 30) == 0 && ((windowIova(kSlots + kCursorSlots) - 1) >> 30) == 0);
 
 struct Tables {
   uint64_t *cpu = nullptr;   // kTablePages * 512 descriptors as the CPU writes them (cacheable; cleaned before the SMMU walks)
@@ -93,6 +103,10 @@ struct Tables {
   uint64_t *page(unsigned i) const { return cpu + 512 * size_t(i); }
   uint64_t pagePa(unsigned i) const { return pa + 4096ull * i; }
   uint64_t *slotL3(unsigned slot) const { return page(kL3FirstPage + kL3PerSlot * slot); }
+  uint64_t *windowL3(unsigned slot) const
+  {
+    return slot < kSlots ? slotL3(slot) : page(kCursorL3Page) + (slot - kSlots) * kCursorPages;
+  }
 };
 
 // Everything zeroed, then the identity blocks and the window's tables; the whole buffer cleaned.
@@ -104,7 +118,7 @@ void buildTables(Tables &t, Clean clean)
   l1[0] = tableDesc(t.pagePa(kL2Page));
   l1[2] = blockDesc(t.stage, kIdentityBase, true);
   l1[3] = blockDesc(t.stage, kIdentityBase + 0x40000000ull, true);
-  for (unsigned k = 0; k < kSlots * kL3PerSlot; ++k) l2[(kWindowBase >> 21) + k] = tableDesc(t.pagePa(kL3FirstPage + k));
+  for (unsigned k = 0; k <= kSlots * kL3PerSlot; ++k) l2[(kWindowBase >> 21) + k] = tableDesc(t.pagePa(kL3FirstPage + k));
   clean(t.cpu, size_t(kTableBytes));
 }
 
@@ -113,8 +127,8 @@ void buildTables(Tables &t, Clean clean)
 template <class Clean>
 bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
 {
-  if (slot >= kSlots || !count || count + kGuardPages > kSlotPages) {
-    *why = "does not fit a 32 MiB window";
+  if (slot >= kSlots + kCursorSlots || !count || count > windowPages(slot) - kGuardPages) {
+    *why = "does not fit its window";
     return false;
   }
   for (unsigned i = 0; i < count; ++i)
@@ -126,21 +140,21 @@ bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, ui
     *why = "the guard page";
     return false;
   }
-  uint64_t *l3 = t.slotL3(slot);
-  for (unsigned i = 0; i < kSlotPages; ++i)
+  uint64_t *l3 = t.windowL3(slot);
+  for (unsigned i = 0; i < windowPages(slot); ++i)
     l3[i] = i < count ? pageDesc(t.stage, pages[i], false)
                       : i < count + kGuardPages ? pageDesc(t.stage, guardPa + 4096ull * (i - count), false) : 0;
-  clean(l3, size_t(kSlotPages) * 8);
+  clean(l3, size_t(windowPages(slot)) * 8);
   return true;
 }
 
 template <class Clean>
 void unmapSlot(Tables &t, unsigned slot, Clean clean)
 {
-  if (slot >= kSlots) return;
-  uint64_t *l3 = t.slotL3(slot);
-  for (unsigned i = 0; i < kSlotPages; ++i) l3[i] = 0;
-  clean(l3, size_t(kSlotPages) * 8);
+  if (slot >= kSlots + kCursorSlots) return;
+  uint64_t *l3 = t.windowL3(slot);
+  for (unsigned i = 0; i < windowPages(slot); ++i) l3[i] = 0;
+  clean(l3, size_t(windowPages(slot)) * 8);
 }
 
 // The translation our own tables give an IOVA (the survey's walk over the CPU's view): the self-check before a flip.

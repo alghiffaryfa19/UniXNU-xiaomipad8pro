@@ -24,7 +24,8 @@
 //   - the fixed refresh contract (GopRefresh.h, native-gop-display-120=1): the 32.32 periods against the family's own constants (60 Hz
 //     0x04444444, 24 Hz 0x0aaaaaaa), 120 Hz min = max = 0x02222222 and 8333333 ns, the accepted range, and the VBL tick's absolute
 //     deadlines (phase kept across mid-period re-arms, missed ticks skipped without a burst, a fresh grid after a long stall).
-//   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_host.cpp -o /tmp/gop_host && /tmp/gop_host
+//   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_host.cpp -o /tmp/gop_host && /tmp/gop_host
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -33,12 +34,15 @@
 #include <map>
 #include <queue>
 #include <random>
+#include <thread>
 #include <vector>
 #include "../CopyRows.h"
 #include "GopCompose.h"
 #include "GopFence.h"
+#include "GopModes.h"
 #include "GopRefresh.h"
 #include "GopShotDiagnostics.h"
+#include "GopSubmitDiagnostics.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"           // pianoPrepareSurface: how the copy's kept maps prepare a surface
 #include "../../PianoDpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
 
@@ -319,19 +323,48 @@ static void testParallelRows()
   for (uint32_t y = 0; y < height; y++)
     composeRow(serial.data() + size_t(y) * width, scratch.data(), int32_t(y), 0, int32_t(width), &baseRows, &cursorRows, overlay, on,
                tables);
-  for (unsigned workers : {1u, 2u, 4u, 6u}) {
-    std::fill(sliced.begin(), sliced.end(), 0xdeadbeefu);
-    const unsigned n = gopcopy::sliceCount(whole.y, whole.bottom(), workers);
-    for (unsigned i = 0; i < n; i++) {
-      const gopcopy::RowSlice s = gopcopy::sliceAt(whole.y, whole.bottom(), workers, i);
-      std::vector<uint32_t> line(width);
-      std::vector<uint8_t> workerScratch(width * 8);
-      for (int32_t y = s.y0; y < s.y1; y++) {
-        composeRow(line.data(), workerScratch.data(), int32_t(y), 0, int32_t(width), &baseRows, &cursorRows, overlay, on, tables);
-        memcpy(sliced.data() + size_t(y) * width, line.data(), width * sizeof(uint32_t));
+  auto copyPlan = [&](const gopcopy::Schedule &schedule, std::vector<unsigned> &visits, unsigned failedStarts = 0) {
+    auto copyWorker = [&](unsigned i, std::vector<uint32_t> &line, std::vector<uint8_t> &workerScratch) {
+      CHECK(schedule.copyWorker(i, [&](const Rect &band) {
+        for (int32_t y = band.y; y < band.bottom(); y++) {
+          composeRow(line.data(), workerScratch.data(), y, band.x, int32_t(band.right()), &baseRows, &cursorRows, overlay, on, tables);
+          const size_t start = size_t(y) * width + band.x;
+          memcpy(sliced.data() + start, line.data() + band.x, size_t(band.w) * sizeof(uint32_t));
+          for (int32_t x = 0; x < band.w; ++x)
+            ++visits[start + x];
+        }
+        return true;
+      }));
+    };
+    std::vector<uint32_t> callerLine(width);
+    std::vector<uint8_t> callerScratch(width * 8);
+    std::vector<unsigned> pending;
+    schedule.runWorkers([&](unsigned i) {
+      if (failedStarts & (1u << i))
+        return false;
+      pending.push_back(i);
+      return true;
+    }, [&](unsigned i) {
+      copyWorker(i, callerLine, callerScratch);
+    }, [&] {
+      // Finish successful starts in reverse order, after any caller fallback.
+      for (auto i = pending.rbegin(); i != pending.rend(); ++i) {
+        std::vector<uint32_t> line(width);
+        std::vector<uint8_t> workerScratch(width * 8);
+        copyWorker(*i, line, workerScratch);
       }
-    }
+    });
+  };
+  Plan full;
+  addRect(full, whole);
+  for (unsigned workers = 1; workers <= gopcopy::kMaxWorkers; ++workers) {
+    std::fill(sliced.begin(), sliced.end(), 0xdeadbeefu);
+    std::vector<unsigned> visits(serial.size());
+    const auto schedule = gopcopy::schedule(full, workers);
+    CHECK(schedule.workers == workers && schedule.count == workers);
+    copyPlan(schedule, visits);
     CHECK(sliced == serial);
+    CHECK(std::all_of(visits.begin(), visits.end(), [](unsigned n) { return n == 1; }));
   }
 
   // The production sampler runs after all row bands join and reads complete scanout rows.
@@ -345,6 +378,149 @@ static void testParallelRows()
       joinedLit += (p & 0x00ffffffu) != 0;
     }
   CHECK(joinedSamples != 0 && joinedLit * 2 >= joinedSamples);
+
+  // Dirty frame and a cursor jump across the display. All 18 bands at
+  // six workers are needed, including the old scheduler's dropped tail.
+  PanelState panel;
+  panel.current = true;
+  panel.cursor = {37, 0, 12, 8};
+  Job job;
+  job.kind = Job::kFull;
+  job.frameAll = false;
+  job.frameDamage = {22, 16, 11, 9};
+  job.overlayChanged = true;
+  const Plan damage = planJob(panel, job, on, whole, true);
+  CHECK(damage.count == 3 && damage.damage && !damage.full);
+  Plan shortPlan;
+  addRect(shortPlan, {2, 3, 11, 1});
+  addRect(shortPlan, {25, 3, 8, 2});
+  addRect(shortPlan, {44, 3, 9, 1});
+  for (const Plan &plan : {damage, shortPlan}) {
+    std::vector<uint32_t> expected(serial.size(), 0xdeadbeefu);
+    std::vector<unsigned> expectedVisits(serial.size());
+    for (unsigned i = 0; i < plan.count; ++i) {
+      const Rect &rect = plan.rect[i];
+      for (int32_t y = rect.y; y < rect.bottom(); ++y)
+        for (int32_t x = rect.x; x < rect.right(); ++x) {
+          const size_t pixel = size_t(y) * width + x;
+          expected[pixel] = serial[pixel];
+          expectedVisits[pixel] = 1;
+        }
+    }
+    for (unsigned workers = 1; workers <= gopcopy::kMaxWorkers; ++workers) {
+      std::fill(sliced.begin(), sliced.end(), 0xdeadbeefu);
+      std::vector<unsigned> visits(serial.size());
+      const auto schedule = gopcopy::schedule(plan, workers);
+      const unsigned bands = plan.damage ? 3 * workers : workers == 1 ? 3 : 4;
+      CHECK(schedule.count == bands && schedule.workers == std::min(workers, bands));
+      copyPlan(schedule, visits);
+      CHECK(sliced == expected && visits == expectedVisits);
+      if (bands == 18) {
+        // Missing helper workspaces and failed thread starts both leave the
+        // assignment with the caller. Include loss of every helper.
+        for (unsigned failed = 2; failed < (1u << workers); failed += 2) {
+          std::fill(sliced.begin(), sliced.end(), 0xdeadbeefu);
+          std::fill(visits.begin(), visits.end(), 0);
+          copyPlan(schedule, visits, failed);
+          CHECK(sliced == expected && visits == expectedVisits);
+        }
+      }
+    }
+  }
+  const auto six = gopcopy::schedule(damage, 6);
+  unsigned attempts = 0;
+  CHECK(!six.copyWorker(0, [&](const Rect &) { return ++attempts < 2; }));
+  CHECK(attempts == 2);
+  CHECK(gopcopy::schedule({}, 6).workers == 0);
+  CHECK(gopcopy::schedule(full, 0).workers == 4 && gopcopy::schedule(full, 7).workers == 4);
+}
+
+static void testCopyBandEdges()
+{
+  constexpr int32_t nativeWidth = 19, nativeHeight = 13;
+  static Tables tables;
+  tables.init();
+  for (unsigned rotation = 0; rotation < 4; ++rotation) {
+    const int32_t width = rotation % 2 ? nativeHeight : nativeWidth;
+    const int32_t height = rotation % 2 ? nativeWidth : nativeHeight;
+    auto rotate = [rotation](const Rect &r) -> Rect {
+      switch (rotation) {
+      case 1: return {nativeHeight - r.y - r.h, r.x, r.h, r.w};
+      case 2: return {nativeWidth - r.x - r.w, nativeHeight - r.y - r.h, r.w, r.h};
+      case 3: return {r.y, nativeWidth - r.x - r.w, r.h, r.w};
+      default: return r;
+      }
+    };
+    const Rect whole = panelRect(width, height);
+    const Rect glyph = rotate({-1, 3, 4, 4});
+    const Overlay overlay{true, glyph.x, glyph.y, {0, 0, glyph.w, glyph.h}};
+    const Rect on = overlayOnPanel(overlay, width, height);
+    PanelState panel;
+    panel.current = true;
+    panel.cursor = rotate({2, 5, 4, 4});
+    Job job;
+    job.kind = Job::kFull;
+    job.frameAll = false;
+    job.overlayChanged = true;
+
+    // Unaligned RGhA source rows with no trailing padding, a clipped cursor,
+    // and a destination whose entire padding is compared with the reference.
+    const size_t srcStride = 8 * width + 3, dstStride = 4 * width + 7;
+    std::vector<uint8_t> source(1 + srcStride * (height - 1) + 8 * width);
+    for (int32_t y = 0; y < height; ++y)
+      for (int32_t x = 0; x < width; ++x) {
+        const uint64_t half = 0x3c00340038003000ULL + uint64_t(x + width * y) * 4;
+        memcpy(source.data() + 1 + y * srcStride + 8 * x, &half, sizeof(half));
+      }
+    const RowSource base{source.data() + 1, srcStride, uint32_t(width), uint32_t(height), kFormatRGhA};
+    uint32_t cursorPixels[16];
+    std::fill_n(cursorPixels, 16, 0x80402010u);
+    const RowSource cursor{reinterpret_cast<const uint8_t *>(cursorPixels), 16, 4, 4, kFormatBGRA};
+    for (const Rect &dirty : {rotate({-2, 2, 10, 6}), rotate({18, 12, 1, 1}), Rect{}}) {
+      job.frameDamage = dirty;
+      const Plan plan = planJob(panel, job, on, whole, true);
+      std::vector<uint8_t> expected(dstStride * height, 0xa5), actual(expected);
+      std::vector<uint32_t> line(width);
+      std::vector<uint8_t> scratch(width * 8);
+      for (int32_t y = 0; y < height; ++y) {
+        composeRow(line.data(), scratch.data(), y, 0, width, &base, &cursor, overlay, on, tables);
+        for (int32_t x = 0; x < width; ++x) {
+          unsigned visits = 0;
+          for (unsigned i = 0; i < plan.count; ++i)
+            visits += inside(plan.rect[i], x, y);
+          CHECK(visits <= 1);
+          CHECK(visits || !(inside(dirty, x, y) || inside(panel.cursor, x, y) || inside(on, x, y)));
+          if (visits)
+            memcpy(expected.data() + y * dstStride + 4 * x, line.data() + x, 4);
+        }
+      }
+      for (unsigned workers = 1; workers <= gopcopy::kMaxWorkers; ++workers) {
+        std::fill(actual.begin(), actual.end(), 0xa5);
+        const auto schedule = gopcopy::schedule(plan, workers);
+        auto copy = [&](unsigned i) {
+          std::vector<uint32_t> workerLine(width);
+          std::vector<uint8_t> workerScratch(width * 8);
+          schedule.copyWorker(i, [&](const Rect &band) {
+            for (int32_t y = band.y; y < band.bottom(); ++y) {
+              composeRow(workerLine.data(), workerScratch.data(), y, band.x, int32_t(band.right()), &base, &cursor,
+                         overlay, on, tables);
+              memcpy(actual.data() + y * dstStride + 4 * band.x, workerLine.data() + band.x, 4 * band.w);
+            }
+            return true;
+          });
+        };
+        std::vector<std::thread> helpers;
+        schedule.runWorkers([&](unsigned i) {
+          helpers.emplace_back(copy, i);
+          return true;
+        }, copy, [&] {
+          for (auto i = helpers.rbegin(); i != helpers.rend(); ++i)
+            i->join();
+        });
+        CHECK(actual == expected);
+      }
+    }
+  }
 }
 
 // The reference: pixel by pixel from the definitions (base converted, black outside it, the glyph blended where it lies).
@@ -1958,6 +2134,42 @@ static void testRefreshContract()
     CHECK(prev == P * 1200 && due == P * 1201);
 }
 
+static void testDigitalModes()
+{
+    using namespace gopmodes;
+    using namespace goprefresh;
+    for (unsigned arg : {0u, 1u, 2u, UINT32_MAX})
+        for (unsigned abi : {1u, 2u})
+            for (bool external : {false, true})
+                for (unsigned hz : {60u, 120u, 144u})
+                    for (bool builtin : {false, true})
+                        for (bool direct : {false, true})
+                            CHECK(wantsPair(arg, abi, external, hz, builtin, direct) ==
+                                  (arg == 1 && abi == 2 && !external && hz == 120 && (builtin || !direct)));
+    CHECK(!readyPair(false, true, 120) && !readyPair(true, false, 120) && !readyPair(true, true, 60) && readyPair(true, true, 120));
+    for (unsigned hz : {60u, 120u, 144u}) {
+        CHECK(count(false) == 1 && timing(false, hz, 0).id == 1000 && timing(false, hz, 0).hz == hz);
+        CHECK(select(false, hz, 100, 1000).action == Action::unchanged);
+        CHECK(select(false, hz, 100, 1001).action == Action::badTiming);
+        CHECK(select(false, hz, 101, 1000).action == Action::badColor);
+    }
+    CHECK(count(true) == 2 && timing(true, 60, 0).hz == 120 && timing(true, 120, 1).hz == 60);
+    CHECK(kPair[0].id == 1000 && kPair[1].id == 1001);
+
+    uint64_t properties[2][kWords];
+    const auto toAbs = [](uint64_t ns) { return ns * 24 / 1000; };
+    for (unsigned i = 0; i < count(true); ++i) {
+        CHECK(fixedAttributes(kPair[i].hz, toAbs, properties[i]));
+        CHECK(properties[i][kMinFixed] == properties[i][kMaxFixed]);
+        CHECK(properties[i][kMinAbs] == properties[i][kMaxAbs]);
+        CHECK(!properties[i][kStepFixed] && !properties[i][kStepAbs]);
+    }
+    CHECK(properties[0][kMinFixed] == 0x02222222 && properties[1][kMinFixed] == 0x04444444);
+    CHECK(modeDeadline(321000, 100000, properties[1][kMinAbs]) == 499999);
+    CHECK(modeDeadline(321000, 100000, properties[0][kMinAbs]) == 299999);
+    CHECK(modeDeadline(0, 100000, properties[1][kMinAbs]) == 0);
+}
+
 static void testFencePoll()
 {
     using namespace gopfence;
@@ -2050,14 +2262,115 @@ static void testShotBusyDiagnostics()
     CHECK(counts.byReason[unsigned(BusyReason::finalEpoch)] == 1);
 }
 
+static void testSubmitDiagnosticAndLayout()
+{
+    uint8_t bytes[0x831] = {};
+    uint8_t *record = bytes + 1;
+    const uint32_t original = 0x12345679, actual = 0xfedcba83;
+    std::memcpy(record + 0x98, &original, sizeof original);
+    std::memcpy(record + 0xd8, &actual, sizeof actual);
+    CHECK(gopsubmit::diagnosticID(record, 2) == actual && gopsubmit::diagnosticID(record, 1) == original);
+    gopsubmit::SubmitTimes submitTimes;
+    submitTimes.record(gopsubmit::diagnosticID(record, 2), 4242);
+    CHECK(submitTimes.peek(original) == 0);
+    CHECK(submitTimes.peek(actual) == 4242 && submitTimes.peek(actual) == 4242);
+    CHECK(submitTimes.take(original) == 0);
+    CHECK(submitTimes.take(actual) == 4242);
+    CHECK(submitTimes.peek(actual) == 0);
+    CHECK(submitTimes.take(actual) == 0);
+
+    const uint32_t colliding = actual + 16;
+    submitTimes.record(actual, 5000);
+    submitTimes.record(colliding, 6000);
+    CHECK(submitTimes.take(actual) == 0);
+    CHECK(submitTimes.take(colliding) == 6000);
+    CHECK(submitTimes.take(colliding) == 0);
+
+    submitTimes.record(UINT32_MAX, 7000);
+    submitTimes.record(0, 8000);
+    CHECK(submitTimes.take(UINT32_MAX) == 7000);
+    CHECK(submitTimes.take(0) == 8000);
+    CHECK(submitTimes.take(0) == 0);
+
+    const FrameLayout landscape{3200, 2136, 12800, 64, kFormatBGRALossless, 1};
+    const FrameLayout portrait{2136, 3200, 8576, 64, kFormatBGRALossless, 1};
+    CHECK(landscape != portrait);
+    auto changed = landscape;
+    changed.offset += 64;
+    CHECK(landscape != changed);
+    changed = landscape;
+    changed.format ^= 64;
+    changed.rowBytes ^= 64;
+    CHECK((landscape.format ^ landscape.rowBytes) == (changed.format ^ changed.rowBytes) && landscape != changed);
+}
+
+static void testHardwareCursorFallback()
+{
+    using namespace gopcompose;
+    const Rect bounds = panelRect(3200, 2136), glyph{1561, 100, 48, 32};
+    int frame = 0;
+    Pipeline pipe;
+    LayerChange change;
+    SwapLayers layers{};
+    layers.mask = 1;
+    layers.surface[0] = &frame;
+    auto job = pipe.swapJob(layers, false, 0, true, &change);
+    PanelState panel{.flipped = true, .current = false, .cursor = {}, .sinceFull = {}};
+    CHECK(cursorWork(true, panel, job, true) == CursorWork::frame);
+    const Plan oldVisible = planJob(panel, job, glyph, bounds);
+    CHECK(oldVisible.count == 1 && oldVisible.rect[0] == bounds && oldVisible.cursorForced && !oldVisible.tryFlip &&
+          oldVisible.full && oldVisible.bootBack);
+    const Plan oldHidden = planJob(panel, job, {}, bounds);
+    CHECK(oldHidden.tryFlip && !oldHidden.cursorForced);
+    const Job frameJob = job;
+    CHECK(cursorWork(false, panel, job, true) == CursorWork::legacy);
+    const auto fallback = [&](bool enabled, PianoDpuCursorResult result) {
+        const auto work = cursorWork(enabled, panel, job, true);
+        if (work == CursorWork::frame && result == PianoDpuCursorResult::shown) {
+            Plan hardware;
+            hardware.tryFlip = true;
+            return hardware;
+        }
+        return planJob(panel, job, glyph, bounds);
+    };
+    const auto same = [&](const Plan &p) {
+        CHECK(p.count == oldVisible.count && p.rect[0] == oldVisible.rect[0] && p.tryFlip == oldVisible.tryFlip &&
+              p.bootBack == oldVisible.bootBack && p.damage == oldVisible.damage && p.frameRect == oldVisible.frameRect &&
+              p.full == oldVisible.full && p.cursorForced == oldVisible.cursorForced);
+    };
+    same(fallback(false, PianoDpuCursorResult::shown));
+    for (unsigned i = 1; i < unsigned(PianoDpuCursorResult::count); ++i) same(fallback(true, PianoDpuCursorResult(i)));
+    CHECK(fallback(true, PianoDpuCursorResult::shown).count == 0);
+    layers.mask = 2;
+    layers.surface[1] = &frame;
+    job = pipe.swapJob(layers, false, 0, true, &change);
+    CHECK(cursorWork(true, panel, job, change.overlay) == CursorWork::update);
+    const Job withShow = mergeJobs(frameJob, job);
+    CHECK(withShow.kind == Job::kFull && withShow.overlay == &frame && withShow.overlayChanged);
+    layers.surface[1] = nullptr;
+    job = pipe.swapJob(layers, false, 0, true, &change);
+    CHECK(cursorWork(true, panel, job, change.overlay) == CursorWork::update);
+    const Job withHide = mergeJobs(withShow, job);
+    CHECK(withHide.kind == Job::kFull && !withHide.overlay && withHide.overlayChanged);
+    panel.flipped = false;
+    panel.current = true;
+    panel.cursor = glyph;
+    CHECK(cursorWork(true, panel, job, change.overlay) == CursorWork::shadow);
+    CHECK(cursorWork(false, panel, job, change.overlay) == CursorWork::legacy);
+    CHECK(planJob(panel, job, {}, bounds).rect[0] == glyph);
+}
+
 int main()
 {
     testShotBusyDiagnostics();
+    testSubmitDiagnosticAndLayout();
     testRefreshContract();
+    testDigitalModes();
     testFencePoll();
     testColorLog();
   testGeometry();
   testParallelRows();
+  testCopyBandEdges();
   testPixels();
   testFlipLayout();
   testOverlay();
@@ -2070,6 +2383,7 @@ int main()
   testSimulation();
   testStartFill();
   testSharedPrepare();
+  testHardwareCursorFallback();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
 }
