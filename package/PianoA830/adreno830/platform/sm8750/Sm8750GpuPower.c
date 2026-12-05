@@ -379,7 +379,7 @@ Sm8750GpuPowerStatus Sm8750GpuPowerOff(const Sm8750GpuPowerIo *io, Sm8750GpuPowe
     if ((s = update(c, Sm8750GpuGpuCc, CxGdscr, GdscSwCollapse, GdscSwCollapse)) || (s = wait_us(c, 500)) ||
         (s = rd(c, Sm8750GpuGpuCc, CxCfgGdscr, &value)))
         return s;
-    if (value == UINT32_MAX || !(value & GdscPowerDownComplete))
+    if (!(value & GdscPowerDownComplete))
         trace->warnings |= Sm8750GpuOffCxStillOn;
 
     trace->step = Sm8750GpuStepOffDone;
