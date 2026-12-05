@@ -161,6 +161,45 @@ void receiverArmAndDispatch()
   CHECK(refused.enabled == 0 && refused.disableWrites == 1 && refused.msix.read() == Msix::off);
 }
 
+void receiverSplitDp()
+{
+  using namespace pianowifi;
+  FakeReceiver rx;
+  CHECK(rx.arm(1));
+  rx.msix.setSplitDp(true);
+  rx.raise(4);   // a residual message on the old shared DP vector
+  rx.dispatch();
+  CHECK(rx.acked == 0x10u && rx.status == 0 && rx.wakes == 0 && rx.msix.isProbing());
+  CHECK(rx.msix.unassignedIrqs == 1 && rx.msix.unassignedBits == 0x10u);
+  rx.dispatch();
+  CHECK(rx.msix.unassignedIrqs == 1 && rx.msix.strays == 2);
+
+  // Each latched bit is counted independently. A snapshot with two DP bits and CE still wakes once.
+  rx.raise(5);
+  rx.raise(9);
+  rx.raise(3);
+  rx.raise(31);
+  rx.dispatch();
+  CHECK(rx.acked == 0x80000228u && rx.status == 0 && rx.wakes == 1 && rx.msix.isLive());
+  CHECK(rx.msix.dpIrqCount() == 1 && rx.msix.irqCount() == 1);
+  CHECK(rx.msix.dpRingIrqCount(DpMsiRing::tcl) == 1 && rx.msix.dpRingIrqCount(DpMsiRing::rel3) == 1);
+  CHECK(rx.msix.dpRingIrqCount(DpMsiRing::reo) == 0);
+  CHECK(rx.msix.unassignedIrqs == 2 && rx.msix.unassignedBits == 0x80000010u && rx.guard.count == 3);
+  for (unsigned vector = 5; vector <= 9; ++vector) {
+    rx.raise(vector);
+    rx.dispatch();
+  }
+  CHECK(rx.msix.dpIrqCount() == 6 && rx.wakes == 6);
+  for (unsigned ring = 0; ring < kDpMsiRingCount; ++ring) {
+    CHECK(rx.msix.dpRingIrqCount(DpMsiRing(ring)) == (ring == 0 || ring == 4 ? 2 : 1));
+  }
+  rx.msix.setSplitDp(false);
+  rx.raise(9);
+  rx.dispatch();
+  CHECK(rx.msix.dpIrqCount() == 6 && rx.wakes == 6 && rx.msix.unassignedIrqs == 3);
+  CHECK(rx.msix.unassignedBits == 0x80000210u);
+}
+
 // ---- the ring words: the fields ath12k programs, as this driver's users meet them ----
 void ringWords()
 {
@@ -720,6 +759,40 @@ void routeProgram()
   }
 }
 
+void routeSplitDp()
+{
+  using namespace pianowifi;
+  auto program = [](FakeBus &bus, bool splitDp) {
+    return msixProgramRoute(0x50, 0x60, uint16_t(bus.cfgRd(0x60) >> 16), bus.mx(), kMsixTargetAddr, FakeBus::kBarBytes,
+                            [&](uint32_t off) { return bus.cfgRd(off); },
+                            [&](uint32_t off, uint32_t v) { bus.cfgWr(off, v); },
+                            [&](uint32_t off) { return bus.barRd(off); },
+                            [&](uint32_t off, uint32_t v) { bus.barWr(off, v); }, splitDp);
+  };
+  FakeBus small;
+  small.endpoint();
+  small.cfg.set(0x60, capWord(0, 0x11, 0x0008));   // nine entries leave out vector 9
+  CHECK(program(small, true) && small.journal.empty());
+  CHECK(!program(small, false));
+
+  FakeBus shared, split;
+  for (FakeBus *bus : {&shared, &split}) {
+    bus->endpoint();
+    bus->cfg.set(0x60, capWord(0, 0x11, 0x001f));   // 32 advertised, writes bounded at 16
+    CHECK(!program(*bus, bus == &split));
+  }
+  CHECK(shared.bar == split.bar && shared.journal.size() == 16 * 4 + 2 && split.journal.size() == shared.journal.size());
+  for (unsigned i = 0; i < shared.journal.size() && i < split.journal.size(); ++i) {
+    const auto &a = shared.journal[i], &b = split.journal[i];
+    CHECK(a.cfgSpace == b.cfgSpace && a.off == b.off && a.value == b.value);
+  }
+  for (unsigned vector = 5; vector <= 9; ++vector) {
+    const uint32_t at = 0x2000 + vector * kMsixEntryBytes;
+    CHECK(split.barRd(at) == 0x40100000u && split.barRd(at + 4) == 0);
+    CHECK(split.barRd(at + 8) == vector && split.barRd(at + 12) == 0);
+  }
+}
+
 // ---- the rollback (WifiMsix.h msixRestoreRoute): MSI-X off and CONFIRMED before the peer's re-arm step ----
 void routeRollback()
 {
@@ -810,6 +883,7 @@ int main()
 {
   receiverFacts();
   receiverArmAndDispatch();
+  receiverSplitDp();
   ringWords();
   ringProgram();
   lowThresholdWakeRefills();
@@ -817,6 +891,7 @@ int main()
   msixCapDecodeAndBounds();
   entryWords();
   routeProgram();
+  routeSplitDp();
   routeRollback();
   msiReArm();
 
@@ -922,7 +997,7 @@ int main()
     // strays count and the probe expiry never lands on a live phase
     pianowifi::Msix m;
     m.begin(true, 0);
-    for (unsigned i = 0; i < 5; ++i) m.stray();
+    for (unsigned i = 0; i < 5; ++i) m.stray(0);
     CHECK(m.isProbing() && m.strays == 5);
     m.delivered(1u << pianowifi::kMsixVecBhi);
     CHECK(m.isLive());

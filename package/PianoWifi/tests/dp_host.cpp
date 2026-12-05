@@ -171,10 +171,10 @@ static void testAttribution()
   };
   const uint32_t dpBit = 1u << kMsixVecDp, ceBit = 1u << kMsixVecCe;
   interrupt(ceBit);
-  CHECK(poll() == 0 && dp.emptyInterruptTurns == 0 && msix.dpIrqs == 0);
+  CHECK(poll() == 0 && dp.emptyInterruptTurns == 0 && msix.dpIrqCount() == 0);
   interrupt(dpBit);
   interrupt(dpBit | ceBit);
-  CHECK(poll() == 0 && dp.emptyInterruptTurns == 1 && msix.dpIrqs == 2);
+  CHECK(poll() == 0 && dp.emptyInterruptTurns == 1 && msix.dpIrqCount() == 2);
   CHECK(poll() == 0 && dp.emptyInterruptTurns == 1);
 
   // Hardware advances TCL's tail before a completion is visible. Count that work once, including across a wrap.
@@ -183,7 +183,8 @@ static void testAttribution()
   *dp.tcl.theirs = 2 * dp.tcl.words;
   interrupt(dpBit);
   CHECK(poll() == 0 && dp.emptyInterruptTurns == 1);
-  CHECK(dp.tclActivity.entries == 3 && dp.tclActivity.workTurns == 1 && dp.tclActivity.head == 3 && dp.tclActivity.tail == 2);
+  const DpRingActivity &tcl = dp.activity(DpMsiRing::tcl);
+  CHECK(tcl.entries == 3 && tcl.workTurns == 1 && tcl.head == 3 && tcl.tail == 2);
 
   auto reap = [&](CeRing &ring, const DpRingActivity &activity) {
     ring.ours = ring.entries - 1;
@@ -193,13 +194,77 @@ static void testAttribution()
     CHECK(activity.entries == 2 && activity.workTurns == 1 && activity.head == 1 && activity.tail == ring.entries - 1);
     CHECK(poll() == 0 && activity.entries == 2 && activity.workTurns == 1 && activity.head == 1 && activity.tail == 1);
   };
-  reap(dp.txComp, dp.txCompActivity);
-  reap(dp.reo, dp.reoActivity);
-  reap(dp.reoExc, dp.reoExcActivity);
-  reap(dp.rel3, dp.rel3Activity);
-  CHECK(msix.dpIrqs == 7 && msix.irqCount() == 8);
-  CHECK(dp.tclActivity.entries == 3 && dp.tclActivity.workTurns == 1);
-  CHECK(dp.txCompActivity.entries == 2 && dp.reoActivity.entries == 2 && dp.reoExcActivity.entries == 2 && dp.rel3Activity.entries == 2);
+  reap(dp.txComp, dp.activity(DpMsiRing::txComp));
+  reap(dp.reo, dp.activity(DpMsiRing::reo));
+  reap(dp.reoExc, dp.activity(DpMsiRing::reoExc));
+  reap(dp.rel3, dp.activity(DpMsiRing::rel3));
+  CHECK(msix.dpIrqCount() == 7 && msix.irqCount() == 8);
+  CHECK(tcl.entries == 3 && tcl.workTurns == 1);
+  for (unsigned i = 0; i < kDpMsiRingCount; ++i) {
+    CHECK(msix.dpRingIrqCount(DpMsiRing(i)) == 0 && dp.ringActivity[i].emptyIrqTurns == 0);
+  }
+  free(window);
+}
+
+static void testSplitRingMsi()
+{
+  const uint32_t bytes = 2u << 20;
+  auto *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
+  Arena arena;
+  arenaInit(arena, window, 0x2000'0000ull, bytes);
+  Dp dp;
+  CHECK(dpPlan(dp, arena, nullptr));
+  const CeRing *const rings[] = {&dp.tcl, &dp.txComp, &dp.reo, &dp.reoExc, &dp.rel3};
+  const uint32_t setups[] = {0x03e80800, 0x007d0800, 0x00190400, 0x00200008, 0x00190400};
+  Chip shared;
+  dpProgram(dp, ChipIo{&shared, chipRead, chipWrite}, true, false);
+  auto expectedWrites = shared.writes;
+  for (unsigned i = 0; i < kDpMsiRingCount; ++i) {
+    const uint32_t r0 = rings[i]->r0;
+    CHECK(shared.regs.at(r0 + (i == 0 ? kSrcRingConsumerInt0 : kDstRingProducerInt)) == setups[i]);
+    CHECK(shared.regs.at(r0 + kRingMsiBaseLo) == 0x40100000u);
+    CHECK(shared.regs.at(r0 + kRingMsiBaseHi) == 0x100u);
+    CHECK(shared.regs.at(r0 + kRingMsiData) == 4);
+    unsigned writes = 0;
+    for (auto &write : expectedWrites) {
+      if (write.first != r0 + kRingMsiData) continue;
+      write.second = 5 + i;
+      ++writes;
+    }
+    CHECK(writes == 1);
+  }
+  Chip polled;
+  dpProgram(dp, ChipIo{&polled, chipRead, chipWrite}, false, true);
+  for (const CeRing *r : rings) CHECK(!written(polled, r->r0 + kRingMsiData));
+
+  Chip split;
+  ChipIo io{&split, chipRead, chipWrite};
+  Msix msix;
+  msix.setSplitDp(true);
+  auto interrupt = [&](uint32_t status) { msixDispatch(msix, status, [](uint32_t) {}, [] {}, [] {}); };
+  interrupt(1u << 9);    // carried over from an earlier plan
+  dpStartIrqSample(dp, msix);
+  dpProgram(dp, io, true, true);
+  CHECK(split.writes == expectedWrites);
+  for (unsigned i = 0; i < kDpMsiRingCount; ++i) {
+    CHECK(dp.ringActivity[i].msiData == int(5 + i) && dp.ringActivity[i].intSetup == setups[i]);
+  }
+  split.writes.clear();
+  auto poll = [&] { return dpPoll(dp, io, [](uint32_t, const uint8_t *, uint32_t) {}, DpIgnoreRx{}, &msix); };
+  CHECK(poll() == 0 && dp.activity(DpMsiRing::rel3).emptyIrqTurns == 0);
+  interrupt((1u << 5) | (1u << 9));
+  interrupt(1u << 9);
+  CHECK(poll() == 0 && split.writes.empty());
+  CHECK(dp.emptyInterruptTurns == 1 && dp.activity(DpMsiRing::tcl).emptyIrqTurns == 1);
+  CHECK(dp.activity(DpMsiRing::rel3).emptyIrqTurns == 1);
+  CHECK(poll() == 0 && dp.activity(DpMsiRing::rel3).emptyIrqTurns == 1);
+
+  // Work on REO2SW1 and a simultaneous empty WBM2SW3 interrupt remain distinguishable.
+  *dp.reo.theirs = dp.reo.words;
+  interrupt((1u << 7) | (1u << 9));
+  CHECK(poll() == 1 && dp.emptyInterruptTurns == 1);
+  CHECK(dp.activity(DpMsiRing::reo).entries == 1 && dp.activity(DpMsiRing::reo).emptyIrqTurns == 0);
+  CHECK(dp.activity(DpMsiRing::rel3).emptyIrqTurns == 2);
   free(window);
 }
 
@@ -207,6 +272,7 @@ int main()
 {
   testTxOutcomes();
   testAttribution();
+  testSplitRingMsi();
   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
   const uint32_t bytes = 8u << 20;
   uint8_t *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));

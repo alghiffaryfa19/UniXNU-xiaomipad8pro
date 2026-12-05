@@ -29,7 +29,9 @@
 //   divided by eight, the SRC ring's as microseconds). ath12k's mitigation for the users: transmit 1000 us / 256 entries,
 //   receive 200 us / 128, everything else 256 us / 1 — the batch counter counts ring words (entries * entry words).
 //   the vectors of this driver (INTR0 bits, one shared line): 0 BHI, 1 the MHI control event ring, 2 the MHI data event
-//   ring (both WifiMhi.h's), 3 every copy-engine ring, 4 every data-path ring — ath12k's own WCN7850 "one MSI" summary
+//   ring (both WifiMhi.h's), 3 every copy-engine ring, 4 the shared data-path vector. With piano-wifi-msi-rings=1,
+//   bits 5..9 identify the rings and bit 4 becomes unassigned so residual traffic on it is visible.
+//   ath12k's own WCN7850 "one MSI" summary
 //   (pci.c msi_config_one_msi: MHI, CE, WAKE and DP all on base vector 0) needs per-user vectors only to spread its NAPI
 //   groups; this driver's whole data path already runs on the ladder's one thread, so the receiver's status word is read,
 //   cleared and turned into one wake.
@@ -63,17 +65,25 @@ constexpr uint32_t kMsixVecCtrl(unsigned data) { return data / 32u; }
 constexpr uint32_t kMsixVecBit(unsigned data) { return data % 32u; }
 constexpr uint32_t kMsixVecData(unsigned bit) { return bit; }   // this driver's vectors are all inside group 0
 
-// This driver's vectors (INTR0 bits): WifiMhi.h owns 0..2, the rings here get the next two.
+// This driver's vectors (INTR0 bits): WifiMhi.h owns 0..2 and CE uses 3.
 constexpr uint32_t kMsixVecBhi = 0, kMsixVecMhiCtrl = 1, kMsixVecMhiData = 2, kMsixVecCe = 3, kMsixVecDp = 4;
-constexpr uint32_t kMsixUsedBits = (1u << kMsixVecBhi) | (1u << kMsixVecMhiCtrl) | (1u << kMsixVecMhiData) |
-                                   (1u << kMsixVecCe) | (1u << kMsixVecDp);
+constexpr uint32_t kMsixNonDpBits = (1u << kMsixVecBhi) | (1u << kMsixVecMhiCtrl) | (1u << kMsixVecMhiData) |
+                                    (1u << kMsixVecCe);
+enum class DpMsiRing : unsigned { tcl, txComp, reo, reoExc, rel3, count };
+constexpr unsigned kDpMsiRingCount = unsigned(DpMsiRing::count);
+constexpr unsigned kMsixVecDpRingFirst = kMsixVecDp + 1;
+constexpr unsigned kMsixSplitDpEntries = kMsixVecDpRingFirst + kDpMsiRingCount;
+constexpr uint32_t kMsixSharedDpBit = 1u << kMsixVecDp;
+constexpr uint32_t kMsixSplitDpBits = ((1u << kDpMsiRingCount) - 1) << kMsixVecDpRingFirst;
+constexpr uint32_t msixDpVector(DpMsiRing ring, bool split) { return split ? kMsixVecDpRingFirst + unsigned(ring) : kMsixVecDp; }
 
 // ---- the endpoint's MSI-X capability (PCI cap 0x11), decoded; its table as this driver programs it ----
 // The endpoint's table entries name the receiver's address with data = the entry's index. With the table programmed,
 // MSI-X is enabled and legacy MSI is disabled. The config-space and BAR0 accesses live in PianoWifi.cpp
 // (msixMissionRoute). Host tests: tests/msix_host.cpp.
 constexpr uint32_t kMsixEntryBytes = 16;      // four dwords: addr low, addr high, data, vector control
-constexpr uint32_t kMsixTableMaxEntries = 16; // this driver's five vectors need entries 0..4; 16 bounds the writes
+constexpr uint32_t kMsixTableMaxEntries = 16; // bounds the writes and covers both DP layouts
+static_assert(kMsixSplitDpEntries <= kMsixTableMaxEntries && kMsixSplitDpEntries <= kMsixMsiVectorCount);
 struct MsixCapInfo {
   bool present = false;
   bool enabled = false, funcMask = false;
@@ -133,9 +143,11 @@ inline MsixEntryWords msixEntryWords(uint64_t targetAddr, uint32_t vector)
 // and confirmed, MSI re-armed) and lets the probe and its miss machine judge.
 template <class CfgRd, class CfgWr, class BarRd, class BarWr>
 inline const char *msixProgramRoute(uint32_t msiCap, uint32_t msixCap, uint16_t mxCtl, const MsixCapInfo &mx,
-                                    uint64_t targetAddr, uint32_t barBytes, CfgRd cfgRd, CfgWr cfgWr, BarRd barRd, BarWr barWr)
+                                    uint64_t targetAddr, uint32_t barBytes, CfgRd cfgRd, CfgWr cfgWr, BarRd barRd, BarWr barWr,
+                                    bool splitDp = false)
 {
   const uint32_t entries = msixProgramCount(mx.tableSize);
+  if (splitDp && entries < kMsixSplitDpEntries) return "the MSI-X table has too few entries for per-ring DP MSI";
   if (!msixTableInBar0(mx, entries, barBytes)) return "the table is not inside the mapped BAR0";
   // The two capabilities are still themselves before anything is written: a config space that moved is not one to program.
   if (msiCap && (cfgRd(msiCap) & 0xffu) != kCapIdMsi) return "the MSI capability is gone";
@@ -251,6 +263,10 @@ struct Msix {
   uint32_t probeFrom = 0;              // the ladder thread only, from begin() to the probe's end
   volatile uint32_t irqs = 0;          // delivered interrupts (the handler)
   volatile uint64_t dpIrqs = 0;        // DP-bearing deliveries since boot, written by the single SPI handler
+  volatile uint64_t dpRingIrqs[kDpMsiRingCount] = {};
+  volatile uint64_t unassignedIrqs = 0;  // deliveries with at least one unassigned group-0 bit
+  volatile uint32_t unassignedBits = 0;  // union of those bits since boot
+  volatile uint32_t dpBits = kMsixSharedDpBit;
   volatile uint32_t strays = 0;        // interrupts with no status or with unassigned vector bits (the handler)
   uint32_t timeouts = 0, misses = 0;   // the ladder thread only
   volatile uint32_t missRun = 0;       // the handler clears it, the ladder's timeouts raise it
@@ -264,6 +280,14 @@ struct Msix {
   void setPhase(Phase p) { __atomic_store_n(&phase, uint32_t(p), __ATOMIC_RELEASE); }
   bool probingExpired(uint32_t nowMs) const { return isProbing() && nowMs - probeFrom >= kMsixProbeWindowMs; }
   uint32_t irqCount() const { return __atomic_load_n(&irqs, __ATOMIC_ACQUIRE); }
+  uint64_t dpIrqCount() const { return __atomic_load_n(&dpIrqs, __ATOMIC_ACQUIRE); }
+  uint64_t dpRingIrqCount(DpMsiRing ring) const { return __atomic_load_n(&dpRingIrqs[unsigned(ring)], __ATOMIC_RELAXED); }
+  uint32_t dpMask() const { return __atomic_load_n(&dpBits, __ATOMIC_ACQUIRE); }
+  bool splitDp() const { return dpMask() == kMsixSplitDpBits; }
+  void setSplitDp(bool split)
+  {
+    __atomic_store_n(&dpBits, split ? kMsixSplitDpBits : kMsixSharedDpBit, __ATOMIC_RELEASE);
+  }
 
   void begin(bool requested, uint32_t nowMs)
   {
@@ -283,9 +307,20 @@ struct Msix {
   }
 
   // An interrupt arrived and its status word had bits (the handler). True when this ends the probe as live.
-  bool delivered(uint32_t status)
+  bool delivered(uint32_t status, uint32_t dpMask = kMsixSharedDpBit)
   {
-    if (status & (1u << kMsixVecDp)) dpIrqs = dpIrqs + 1;
+    uint32_t dpStatus = status & dpMask;
+    if (dpStatus) {
+      if (dpMask == kMsixSplitDpBits) {
+        dpStatus >>= kMsixVecDpRingFirst;
+        while (dpStatus) {
+          const unsigned ring = unsigned(__builtin_ctz(dpStatus));
+          __atomic_add_fetch(&dpRingIrqs[ring], 1, __ATOMIC_RELAXED);
+          dpStatus &= dpStatus - 1;
+        }
+      }
+      __atomic_add_fetch(&dpIrqs, 1, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&lastBits, status, __ATOMIC_RELAXED);
     __atomic_add_fetch(&irqs, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&missRun, 0u, __ATOMIC_RELEASE);
@@ -296,7 +331,14 @@ struct Msix {
     return false;
   }
   // An empty status word or an unassigned vector reached the line; the SPI line's guard does the disabling.
-  void stray() { __atomic_add_fetch(&strays, 1u, __ATOMIC_RELAXED); }
+  void stray(uint32_t unassigned)
+  {
+    if (unassigned) {
+      __atomic_or_fetch(&unassignedBits, unassigned, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&unassignedIrqs, 1, __ATOMIC_RELAXED);
+    }
+    __atomic_add_fetch(&strays, 1u, __ATOMIC_RELAXED);
+  }
 
   // A live slice ran out with no delivered interrupt (the ladder's thread). `work`: the rings moved since the previous
   // look (completions arrived that no interrupt reported). Returns the phase after it.
@@ -346,13 +388,16 @@ template <class Ack, class Stray, class Wake>
 inline void msixDispatch(Msix &msix, uint32_t status, Ack ack, Stray stray, Wake wake)
 {
   if (status) ack(status);
-  if (!status || (status & ~kMsixUsedBits)) {
-    msix.stray();
+  const uint32_t dpMask = msix.dpMask();
+  const uint32_t usedBits = kMsixNonDpBits | dpMask;
+  const uint32_t unassigned = status & ~usedBits;
+  if (!status || unassigned) {
+    msix.stray(unassigned);
     stray();
   }
-  const uint32_t used = status & kMsixUsedBits;
+  const uint32_t used = status & usedBits;
   if (used) {
-    msix.delivered(used);
+    msix.delivered(used, dpMask);
     wake();
   }
 }
