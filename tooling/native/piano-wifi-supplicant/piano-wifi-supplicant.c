@@ -20,8 +20,7 @@
 // curve, the reflection rule) before the keys derive, and the client's confirm answers it as AUTH_TX with the exchange's
 // PMKID riding it; the peer's confirm arrives as AUTH_RX and is verified. The same association's later LINK refreshes the
 // cached RSN elements (the association request's 40-byte element carries the PMKID: message 2 must send exactly those
-// bytes). A raw 64-hex PMK runs the four-way directly -- that lane has no passphrase and no exchange, and is what the
-// self-test drives. A wrong MIC on message 3 after three tries, or no message 1 within 10 s, ends the association (LEAVE).
+// bytes). The verified exchange supplies its PMK to the four-way. A wrong MIC on message 3 after three tries, or no message 1 within 10 s, ends the association (LEAVE).
 // Crypto: CommonCrypto (PBKDF2-HMAC-SHA1, HMAC-SHA1/SHA256, AES key wrap) and the self-contained P-256 of SaeP256.h, the
 // system's own library and this repository's only new math.
 //
@@ -216,7 +215,7 @@ struct handshake {
                                     // = HMAC-SHA256 for AKM 8)
   uint8_t ptk[48];                  // KCK 16, KEK 16, TK 16 (CCMP-128)
   struct sae sae;                   // the SAE exchange of a WPA3 association (commit ready, then KCK/PMK)
-  bool sae_commit;
+  bool sae_commit, sae_verified;
   uint8_t ap_rsn[64], own_rsn[64];
   size_t ap_rsn_len, own_rsn_len;
   uint8_t pairwise, group;
@@ -361,7 +360,9 @@ static int on_auth_rx(struct handshake *h, const struct piano_wifi_8021x_auth *a
   }
   if (a->transaction == PIANO_WIFI_8021X_AUTH_TX_CONFIRM) {
     if (a->payload_len != PIANO_WIFI_8021X_AUTH_CONFIRM_BYTES || h->sae.state < 2) return -1;
-    return sae_check_confirm(&h->sae, a->payload) != 0 ? -1 : 0;
+    if (sae_check_confirm(&h->sae, a->payload) != 0) return -1;
+    h->sae_verified = true;
+    return 0;
   }
   return 0;
 }
@@ -370,6 +371,11 @@ static int on_auth_rx(struct handshake *h, const struct piano_wifi_8021x_auth *a
 static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f, size_t len, send_fn send, void *ctx)
 {
   int sha256 = h->akm == 8;
+  if (sha256) {
+    if (!h->sae_verified) return 0;
+    pmk = h->sae.pmk;
+  }
+  if (!pmk) return 0;
   if (len < K_DATA || f[1] != 3 || f[K_DESC] != 2) { say("an EAPOL frame of %zu bytes that is not an RSN key frame: ignored", len); return 0; }
   uint16_t info = be16(f + K_INFO), data_len = be16(f + K_DATALEN);
   if ((size_t)K_DATA + data_len > len || (info & KI_VERSION) != h->key_ver) { say("a key frame of %zu bytes with key data %u or descriptor version %u: ignored", len, data_len, info & KI_VERSION); return 0; }
@@ -584,7 +590,7 @@ static bool load_pmk(const char *path, struct pmk_state *ps)
   bool stamped = lstat(path, &st) == 0;
   if (stamped && ps->got && st.st_ino == ps->ino && st.st_size == ps->size && st.st_mtimespec.tv_sec == ps->mtime.tv_sec &&
       st.st_mtimespec.tv_nsec == ps->mtime.tv_nsec)
-    return ps->have;
+    return true;
   wipe(ps->pmk, sizeof ps->pmk);
   wipe(ps->sae_psk, sizeof ps->sae_psk);
   ps->have = false;
@@ -599,7 +605,7 @@ static bool load_pmk(const char *path, struct pmk_state *ps)
   ps->ino = st.st_ino;
   ps->size = st.st_size;
   ps->mtime = st.st_mtimespec;
-  return ps->have;
+  return true;
 }
 
 // A menu association has no profile file.  The kext sends the validated
@@ -790,6 +796,8 @@ static int run(const char *profile_path, bool once)
       } else if (l.state == PIANO_WIFI_8021X_STATE_IDLE) {
         say("not associated (generation %u, reason %u)", l.generation, l.reason);
         wipe(h.ptk, sizeof h.ptk);
+        sae_clear(&h.sae);
+        h.sae_commit = h.sae_verified = false;
         h.state = 0; associated_at = 0;
         if (once && h.generation) break;
       }
@@ -797,15 +805,15 @@ static int run(const char *profile_path, bool once)
       struct piano_wifi_8021x_eapol e;
       memcpy(&e, body, sizeof e);
       if (e.generation != h.generation || sizeof e + e.pdu_len > body_len) continue;
-      if (!ps.have && menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
-      if (!ps.have && !load_pmk(profile_path, &ps)) {   // the profile may have come after the association
-        if (nopmk_generation != h.generation) {
+      if (h.akm != 8 && !ps.have) {   // a PSK profile may have come after the association
+        if (menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
+        else load_pmk(profile_path, &ps);
+        if (!ps.have && nopmk_generation != h.generation) {
           say("an EAPOL frame came, but there is no usable join profile: dropped (generation %u)", h.generation);
           nopmk_generation = h.generation;
         }
-        continue;
       }
-      int rc = on_eapol(ps.pmk, &h, body + sizeof e, e.pdu_len, sock_send, NULL);
+      int rc = on_eapol(ps.have ? ps.pmk : NULL, &h, body + sizeof e, e.pdu_len, sock_send, NULL);
       if (rc == 1) {
         int ra = send_request(sock_send, NULL, PIANO_WIFI_8021X_AUTHORIZE, h.generation, 0);
         say("authorize sent: %d", ra);
@@ -832,7 +840,7 @@ static int run(const char *profile_path, bool once)
     }
     wipe(msg, sizeof msg);
   }
-  wipe(ps.pmk, sizeof ps.pmk);
+  wipe(&ps, sizeof ps);
   wipe(&menu_profile, sizeof menu_profile);
   wipe(&h, sizeof h);
   return 0;
@@ -1202,7 +1210,20 @@ static int self_test(void)
     check(sae_write_confirm(&sp, pc) == 0, "the model peer writes its confirm");
     struct piano_wifi_8021x_auth rx2 = { .generation = 21, .transaction = PIANO_WIFI_8021X_AUTH_TX_CONFIRM, .payload_len = 34 };
     memcpy(rx2.payload, pc, 34);
+    const uint8_t unrelated_pmk[32] = {0};
+    const uint8_t first_replay[8] = {0, 0, 0, 0, 0, 0, 0, 1};
+    uint8_t first[K_DATA];
+    size_t first_len = build_key(first, 0, KI_PAIRWISE | KI_ACK, first_replay, rand_b, NULL, 0, unrelated_pmk, 1);
+    struct model relay_eapol = {0};
+    check(on_eapol(unrelated_pmk, &hr, first, first_len, model_send, &relay_eapol) == 0 &&
+          relay_eapol.eapol_tx == 0, "EAPOL cannot use a profile PMK before the peer confirm verifies");
     check(on_auth_rx(&hr, &rx2, model_send, &m) == 0, "the peer's confirm verifies");
+    check(on_eapol(unrelated_pmk, &hr, first, first_len, model_send, &relay_eapol) == 0 &&
+          relay_eapol.eapol_tx == 1, "the verified exchange answers EAPOL message 1");
+    struct handshake expected = hr;
+    derive_ptk(sp.pmk, &expected);
+    check(!memcmp(hr.ptk, expected.ptk, sizeof hr.ptk), "EAPOL derives its PTK from the authenticated peer's PMK");
+    wipe(&expected, sizeof expected);
     before = m.auth_tx;
     rx2.payload[10] ^= 1;
     check(on_auth_rx(&hr, &rx2, model_send, &m) < 0, "a tampered peer confirm leaves");
@@ -1252,6 +1273,8 @@ static int self_test(void)
   memcpy(h8.spa, sta_mac, 6);
   h8.akm = 8;
   h8.key_ver = 0;
+  h8.sae_verified = true;
+  memcpy(h8.sae.pmk, pmk8, sizeof pmk8);
   const uint8_t rsn8[] = {48, 14, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 8, 0x00, 0xc0};
   memcpy(h8.ap_rsn, rsn8, sizeof rsn8); h8.ap_rsn_len = sizeof rsn8;
   memcpy(h8.own_rsn, rsn8, sizeof rsn8); h8.own_rsn_len = sizeof rsn8;
