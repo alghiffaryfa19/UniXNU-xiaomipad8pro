@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 5 Dec 2026 23:16:00 +0800
+Subject: [PATCH] k27: report boot memory on the console when requested
+
+Adapt the [mem] row from UniXNU-sheng a3147dd to Piano's console.
+Use the existing VM checkpoint before launchd and the kernel's page
+size. Emit the row only with piano-mem-row=1. The raw page counts
+are diagnostic samples and may reflect concurrent VM activity.
+---
+ osfmk/vm/vm_resident.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2102,6 +2102,22 @@ vm_init_before_launchd(void)
+ 	vm_page_lockspin_queues();
+ 	vm_page_wire_count_on_boot = vm_page_wire_count;
+ 	vm_page_unlock_queues();
++
++	int64_t enabled = 0;
++	if (!PE_parse_boot_argn("piano-mem-row", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++
++	/* Use the wired count recorded above and sample the other queues without locks. */
++	const unsigned int wire = vm_page_wire_count_on_boot;
++	const unsigned int active = os_atomic_load(&vm_page_active_count, relaxed);
++	const unsigned int inactive = os_atomic_load(&vm_page_inactive_count, relaxed);
++	const unsigned int free_pages = os_atomic_load(&vm_page_free_count, relaxed);
++	const unsigned int mib_shift = 20 - page_shift;
++	printf("[mem] max=%lluMiB actual=%lluMiB sane=%lluMiB | "
++	    "wire=%u(%uMiB) active=%u(%uMiB) inactive=%u(%uMiB) free=%u(%uMiB)\n",
++	    (unsigned long long)(max_mem >> 20), (unsigned long long)(max_mem_actual >> 20), (unsigned long long)(sane_size >> 20),
++	    wire, wire >> mib_shift, active, active >> mib_shift, inactive, inactive >> mib_shift, free_pages, free_pages >> mib_shift);
+ }
+ 
+ 
