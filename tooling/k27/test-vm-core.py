@@ -276,6 +276,33 @@ int main(void) {
 ''')
 
 
+class CCIDXTests(KernelSourceTest):
+    def test_geometry_uses_the_version_advertised_by_mmfr2(self):
+        src = self.source('osfmk/arm/cpuid.c')
+        self.assertIn('PE_parse_boot_argn("piano-cache-ccidx", &enabled, sizeof(enabled))', src)
+        start = src.index('static bool\narm64_ccidx_supported')
+        stop = src.index('static void\narm64_read_ccsidr_geometry', start)
+        self.compile_and_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+''' + src[start:stop] + r'''
+int main(void) {
+    uint32_t line, ways, sets, type;
+    assert(!arm64_ccidx_supported(0));
+    assert(arm64_ccidx_supported(1ULL << 20));
+    assert(!arm64_ccidx_supported(2ULL << 20));
+    const uint64_t legacy = (4ULL << 28) | (63ULL << 13) | (15ULL << 3) | 2;
+    arm64_decode_ccsidr_geometry(legacy, false, &line, &ways, &sets, &type);
+    assert(line == 64 && ways == 16 && sets == 64 && type == 4);
+    const uint64_t ccidx = (2047ULL << 32) | (2048ULL << 3) | 2;
+    arm64_decode_ccsidr_geometry(ccidx, true, &line, &ways, &sets, &type);
+    assert(line == 64 && ways == 2049 && sets == 2048 && type == 0);
+    arm64_decode_ccsidr_geometry(ccidx, true, &line, &ways, &sets, 0);
+}
+''')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)
