@@ -17,5 +17,8 @@ NativeGopDisplay.cpp and GopFrameInfo.h adapt legacy frame-info and
 release-buffer notification behavior from GopFramebuffer's NativeLegacyDisplay.cpp
 (https://github.com/UniXNU/GopFramebuffer), commits
 a5bb76c1fe7266ef2230ac96c4e3fd81639445bc and d0848aa9d5eea9fd0796fe976d5f100d8432a98a.
+
+NativeGopDisplay.cpp adapts the console handoff from GopFramebuffer
+(https://github.com/UniXNU/GopFramebuffer), commit e9ed76396ef8e45fcfbbf3d58ed4aa4c6ed1e87c.
 Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
 BSD-2-Clause-Patent. See LICENSE for the license terms.
