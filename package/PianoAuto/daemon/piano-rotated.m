@@ -23,7 +23,7 @@
 //            (machdep.piano_audio_miplay, root-only) is none of this run's business. Without PianoAudio (unreadable or ENXIO),
 //            or with its MIPLAY off (the read answers -1), the pushes end for the run; a refused write says so and the next
 //            rotation tries again. Nothing of this at level 1 (observe).
-// The default is level 2. Set piano-rotate=0 to disable rotation (sysctl kern.piano_bootargs):
+// Nothing runs unless the kernel boot argument piano-rotate is 1 or more (sysctl kern.piano_bootargs):
 //   piano-rotate=1   observe: inputs and decisions logged, nothing changed
 //   piano-rotate=2   + WindowServer's rotation
 //   piano-rotate=3   + PianoTouch told
@@ -770,7 +770,7 @@ static void probe(void)
     CGDirectDisplayID ids[8];
     uint32_t n = 0;
     if (CGGetOnlineDisplayList(8, ids, &n) != kCGErrorSuccess) n = 0;
-    printf("piano-rotated --probe: level %d (boot arguments: piano-rotate=%ld), test edges %d\n", gLevel, bootNumber("piano-rotate", 2, 0, 3),
+    printf("piano-rotated --probe: level %d (boot arguments: piano-rotate=%ld), test edges %d\n", gLevel, bootNumber("piano-rotate", 0, 0, 3),
            gTestEdges);
     const CGDirectDisplayID d = panelDisplay();
     for (uint32_t i = 0; i < n; ++i) {
@@ -869,7 +869,7 @@ int main(int argc, char **argv)
             }
         }
         readBootArgs();
-        gLevel = level >= 0 ? level : (int)bootNumber("piano-rotate", 2, 0, 3);
+        gLevel = level >= 0 ? level : (int)bootNumber("piano-rotate", 0, 0, 3);
         if (!gLevel && !doProbe && set < 0) {
             note("piano-rotate is 0 or absent: not running");
             return 0;

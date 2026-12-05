@@ -143,7 +143,7 @@ void readArgs()
   gArgs.backlight = bootArg("piano-backlight", pianoboot::kDefaultBacklightLevel);         // PianoBacklight's level: its automatic mode needs 2
   gArgs.backlightAuto = bootArg("piano-backlight-auto", 0);
   gArgs.backlightAndroid = bootArg("piano-backlight-android", 1) == 1;
-  gArgs.rotateAgent = bootArg("piano-rotate", 2);          // piano-rotated exits at 0
+  gArgs.rotateAgent = bootArg("piano-rotate", 0);          // piano-rotated exits at 0
   gArgs.rotateTest = bootArg("piano-rotate-test", 0);      // 1: the agent takes its edges from a preference, not from here
   SfxAxes gyro, mag;
   sfx_axes_identity(&gArgs.axes);
