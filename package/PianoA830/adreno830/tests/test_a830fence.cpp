@@ -182,6 +182,66 @@ void pollingWithoutInterrupt()
     EXPECT(s.late && s.slices>=3 && s.blocks==s.slices && !s.woken);
 }
 
+void displayWatch()
+{
+    constexpr uint64_t guard=2000000000ull;
+    Rig *rig=fresh(true,0,0,0,UINT32_MAX-3);
+    auto &fence=rig->fence;
+    auto waitArmed=[&] {
+        for(unsigned i=0;i<5000 && !a830HostWaiting(fence.displayWatchEvent());++i)
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        EXPECT(a830HostWaiting(fence.displayWatchEvent())==1);
+    };
+    EXPECT(fence.watchDisplay(UINT32_MAX-3,guard)==kIOReturnSuccess);
+    IOReturn result=kIOReturnNotReady;
+    std::thread waiter([&] {result=fence.watchDisplay(1,guard);});
+    waitArmed();
+    EXPECT(fence.watchDisplay(2,guard)==kIOReturnBusy);
+    complete(rig,UINT32_MAX);
+    EXPECT(a830HostWaiting(fence.displayWatchEvent())==1);  /* an earlier IRQ leaves the watch armed */
+    complete(rig,1);
+    waiter.join();
+    EXPECT(result==kIOReturnSuccess && !a830HostWaiting(fence.displayWatchEvent()));
+
+    EXPECT(fence.watchDisplay(2,1000000)==kIOReturnTimeout);
+    waiter=std::thread([&] {result=fence.watchDisplay(2,guard);});
+    waitArmed();
+    fence.forceComplete(2);
+    waiter.join();
+    EXPECT(result==kIOReturnSuccess);
+
+    waiter=std::thread([&] {result=fence.watchDisplay(3,guard);});
+    waitArmed();
+    fence.markLost();
+    waiter.join();
+    EXPECT(result==kA830NotResponding);
+    fence.clearLost();
+    waiter=std::thread([&] {result=fence.watchDisplay(3,guard);});
+    waitArmed();
+    a830HostAbort(waiter.get_id());
+    waiter.join();
+    EXPECT(result==kIOReturnUnsupported);
+
+    constexpr uint32_t rounds=1024;
+    std::atomic<uint32_t> next{0};
+    std::thread gpu([&] {
+        for(uint32_t i=1;i<=rounds;++i) {
+            while(next.load(std::memory_order_acquire)<i)std::this_thread::yield();
+            complete(rig,i+2);
+        }
+    });
+    unsigned failed=0;
+    for(uint32_t i=1;i<=rounds;++i) {
+        next.store(i,std::memory_order_release);
+        failed+=fence.watchDisplay(i+2,guard)!=kIOReturnSuccess;
+    }
+    gpu.join();
+    EXPECT(!failed);
+    rig=fresh(false);
+    EXPECT(rig->fence.watchDisplay(1,guard)==kIOReturnUnsupported);
+    std::puts("PASS: display watch covers fence wrap, early IRQs, race, busy, timeouts, recovery, interruption and polling fallback");
+}
+
 void interruptedReturnsTimeout()
 {
     Rig *rig=fresh();
@@ -831,6 +891,7 @@ int main()
     noMmioWhileWaiting();
     lateWithoutInterrupt();
     pollingWithoutInterrupt();
+    displayWatch();
     interruptedReturnsTimeout();
     closingAndLost();
     recoveryCompletesWaiters();

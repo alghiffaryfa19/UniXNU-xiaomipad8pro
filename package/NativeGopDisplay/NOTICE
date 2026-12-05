@@ -8,5 +8,9 @@ and a7bb323b for the period estimator).
 NativeGOPWire.h is copied verbatim and NativeGOPPresenter.cpp adapts the hand-off
 from GopFramebuffer (https://github.com/UniXNU/GopFramebuffer), commit
 2bb3503f0d6206a14011abe5104448e82700f19d.
+
+NativeGopDisplay.cpp adapts the IRQ fence wait and timeout fallback from
+UniXNU/GopFramebuffer (https://github.com/UniXNU/GopFramebuffer), commit
+558108cdb290a1dc331b27312b5964eba268bd58, NativeLegacyDisplay.cpp.
 Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
 BSD-2-Clause-Patent. See LICENSE for the license terms.

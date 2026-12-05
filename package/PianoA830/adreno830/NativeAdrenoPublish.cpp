@@ -2995,6 +2995,12 @@ extern "C" IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t time
     A830Fence *const fence=A830Fence::instance();
     return fence?fence->watchDisplay(seq,timeout_ns,wake):kIOReturnUnsupported;
 }
+extern "C" IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t timeout_ns)
+{
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || recovering() || lost())return kIOReturnNotReady;
+    A830Fence *const fence=A830Fence::instance();
+    return fence?fence->watchDisplay(seq,timeout_ns):kIOReturnUnsupported;
+}
 /* UniXNU-piano (macOS 27): the hang verdict's snapshot (A830Recovery::capture plus the orchestrator's CP pipe and SMMU registers) as
  * three console lines, what a hang after login has to be read from: the cause, the fences, the ring pointers, where BR's IB1/IB2 stood,
  * the pipes' fault and protect status and the GPU bank's last fault. Once per recovery or loss (A830Recovery: two recoveries a minute). */

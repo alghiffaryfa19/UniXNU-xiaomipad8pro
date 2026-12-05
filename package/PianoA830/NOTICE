@@ -22,3 +22,8 @@ NativeAdrenoCpu.cpp adapts cross-span physical cache maintenance from
 UniXNU/Adreno740 (https://github.com/UniXNU/Adreno740), commit
 60668d76a1f1868cec4537a919ac724194b4dbab, NativeAdrenoCpu.cpp.
 Copyright (c) 2026 NativeAdreno contributors. MIT license in adreno830/LICENSE.
+
+The A830 one-shot display fence watch is adapted from UniXNU/Adreno740
+(https://github.com/UniXNU/Adreno740), commit
+e1cca22db7d59601a71011082025bf989e6729e8, NativeAdrenoSubmit.cpp.
+Copyright (c) 2026 NativeAdreno contributors. MIT license in adreno830/LICENSE.
