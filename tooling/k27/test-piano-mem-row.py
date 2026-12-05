@@ -14,7 +14,7 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[2]
-PATCH = REPO / 'patches/k27/0100-k27-piano-boot-memory-row.patch'
+PATCH = REPO / 'patches/k27/0105-k27-piano-boot-memory-row.patch'
 SOURCE = Path('osfmk/vm/vm_resident.c')
 BASE_CHECKPOINT = '''void
 vm_init_before_launchd(void)
@@ -96,10 +96,10 @@ def run_checkpoint(executable, arg='', shift=12):
 
 
 class BootMemoryRowTests(unittest.TestCase):
-    def test_default_console_bytes_match_parent(self):
+    def test_disabled_console_bytes_match_parent(self):
         before = run_checkpoint(self.parent)
         self.assertEqual(before, b'before VM checkpoint\nafter VM checkpoint\n')
-        for value in ('', '0', '2', '-1', '4294967297'):
+        for value in ('0', '2', '-1', '4294967297'):
             with self.subTest(value=value):
                 self.assertEqual(run_checkpoint(self.candidate, value), before)
 
@@ -107,7 +107,8 @@ class BootMemoryRowTests(unittest.TestCase):
         before, after = run_checkpoint(self.parent).splitlines(keepends=True)
         for shift, row in ((12, MEM_4K), (14, MEM_16K)):
             with self.subTest(page_shift=shift):
-                self.assertEqual(run_checkpoint(self.candidate, '1', shift), before + row + after)
+                for value in ('', '1'):
+                    self.assertEqual(run_checkpoint(self.candidate, value, shift), before + row + after)
 
     def test_existing_console_decoder_carries_row(self):
         output = run_checkpoint(self.candidate, '1')
@@ -125,7 +126,7 @@ class BootMemoryRowTests(unittest.TestCase):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('xnu', type=Path, nargs='?', help='read-only XNU source before patch 0100')
+    parser.add_argument('xnu', type=Path, nargs='?', help='read-only XNU source before patch 0105')
     parser.add_argument('--parent', action='store_true', help='run the same regression on the unpatched source')
     parser.add_argument('--sanitize', action='store_true', help='build with ASan and UBSan')
     args = parser.parse_args()
