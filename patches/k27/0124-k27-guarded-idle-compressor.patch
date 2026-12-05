@@ -1,0 +1,226 @@
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index c2c2be3..b695321 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -4649,6 +4649,19 @@ SYSCTL_INT(_vm, OID_AUTO, vm_copy_src_large, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_ma
+ SYSCTL_SCALABLE_COUNTER(_vm, vm_page_internal_count, vm_page_internal_count, "");
+ SYSCTL_SCALABLE_COUNTER(_vm, vm_page_external_count, vm_page_external_count, "");
+ 
++#if XNU_TARGET_OS_OSX
++extern uint64_t piano_idle_compress_runs;
++extern uint64_t piano_idle_compress_queued;
++extern unsigned int piano_idle_compress_state;
++
++SYSCTL_UINT(_vm, OID_AUTO, piano_idle_compress_state, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_idle_compress_state, 0, "0 off, 1 unavailable, 2 started");
++SYSCTL_QUAD(_vm, OID_AUTO, piano_idle_compress_runs, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_idle_compress_runs, "Idle compressor scans");
++SYSCTL_QUAD(_vm, OID_AUTO, piano_idle_compress_queued, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_idle_compress_queued, "Pages queued by idle compressor");
++#endif
++
+ SYSCTL_INT(_vm, OID_AUTO, vm_page_filecache_min, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_pageout_state.vm_page_filecache_min, 0, "");
+ SYSCTL_INT(_vm, OID_AUTO, vm_page_xpmapped_min, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_pageout_state.vm_page_xpmapped_min, 0, "");
+ 
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 9c43e5b..614fcb9 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -1391,8 +1391,13 @@ vm_task_set_selfdonate_pages(task_t task, bool donate)
+ 
+ 
+ 
++#if XNU_TARGET_OS_OSX
++TUNABLE(bool, piano_vm_idle_compress, "piano-vm-idle-compress", false);
++static size_t vm_pageout_idle_compress_budget(size_t remaining);
++#endif
++
+ static size_t
+-vm_pageout_page_queue(vm_page_queue_head_t *, size_t, bool);
++vm_pageout_page_queue(vm_page_queue_head_t *, size_t, bool, bool);
+ 
+ /*
+  * condition variable used to make sure there is
+@@ -1415,9 +1420,9 @@ vm_pageout_anonymous_pages()
+ 		vm_pageout_anonymous_pages_active = TRUE;
+ 		vm_page_unlock_queues();
+ 
+-		throttled_pages_moved = vm_pageout_page_queue(&vm_page_queue_throttled, vm_page_throttled_count, false);
+-		anonymous_pages_moved = vm_pageout_page_queue(&vm_page_queue_anonymous, vm_page_anonymous_count, false);
+-		active_pages_moved = vm_pageout_page_queue(&vm_page_queue_active, vm_page_active_count, false);
++		throttled_pages_moved = vm_pageout_page_queue(&vm_page_queue_throttled, vm_page_throttled_count, false, false);
++		anonymous_pages_moved = vm_pageout_page_queue(&vm_page_queue_anonymous, vm_page_anonymous_count, false, false);
++		active_pages_moved = vm_pageout_page_queue(&vm_page_queue_active, vm_page_active_count, false, false);
+ 
+ 		os_log(OS_LOG_DEFAULT,
+ 		    "%s: throttled pages moved: %zu, anonymous pages moved: %zu, active pages moved: %zu",
+@@ -1438,7 +1443,7 @@ vm_pageout_anonymous_pages()
+ 
+ 
+ size_t
+-vm_pageout_page_queue(vm_page_queue_head_t *q, size_t qcount, bool perf_test)
++vm_pageout_page_queue(vm_page_queue_head_t *q, size_t qcount, bool perf_test, bool idle __unused)
+ {
+ 	vm_page_t       m;
+ 	vm_object_t     t_object = NULL;
+@@ -1468,6 +1473,12 @@ vm_pageout_page_queue(vm_page_queue_head_t *q, size_t qcount, bool perf_test)
+ 	while (qcount && !vm_page_queue_empty(q)) {
+ 		LCK_MTX_ASSERT(&vm_page_queue_lock, LCK_MTX_ASSERT_OWNED);
+ 
++#if XNU_TARGET_OS_OSX
++		if (idle && (VM_PAGE_Q_THROTTLED(iq) || vm_pageout_idle_compress_budget(qcount) == 0)) {
++			break;
++		}
++#endif
++
+ 		if (VM_PAGE_Q_THROTTLED(iq)) {
+ 			if (l_object != NULL) {
+ 				vm_object_unlock(l_object);
+@@ -6040,6 +6051,128 @@ vm_pageout(void)
+ 
+ 
+ 
++#if XNU_TARGET_OS_OSX
++/* The worker submits only to the in-core compressor. All sizes are policy budgets. */
++#define PIANO_IDLE_COMPRESS_SCAN_PAGES 32768u
++#define PIANO_IDLE_COMPRESS_CHUNK_PAGES 4096u
++#define PIANO_IDLE_COMPRESS_TARGET_MIB 3200u
++#define PIANO_IDLE_COMPRESS_MAX_MIB 1024u
++
++uint64_t piano_idle_compress_runs;
++uint64_t piano_idle_compress_queued;
++unsigned int piano_idle_compress_state;
++
++static bool
++vm_pageout_idle_compress_ready(void)
++{
++	return PAGE_SHIFT == 12 && max_mem > (4ULL << 30) &&
++	       VM_CONFIG_COMPRESSOR_IS_ACTIVE && !VM_CONFIG_SWAP_IS_ACTIVE;
++}
++
++/* Called under the page-queues lock. Include pages already queued to the compressor. */
++static size_t
++vm_pageout_idle_compress_budget(size_t remaining)
++{
++	if (hibernation_vmqueues_inspection || hibernate_cleaning_in_progress ||
++	    VM_CONFIG_SWAP_IS_ACTIVE || vm_page_free_count < vm_page_free_target ||
++	    vm_compressor_low_on_space() || vm_compressor_out_of_space()) {
++		return 0;
++	}
++
++	const uint64_t internal = vm_page_pageable_internal_count;
++	const uint64_t purgeable = counter_load(&vm_page_purgeable_count);
++	const uint64_t compressed = VM_PAGE_COMPRESSOR_COUNT;
++	const uint64_t in_flight = vm_pageout_queue_internal.pgo_laundry;
++	const uint64_t used = vm_page_wire_count + compressed +
++	    (internal > purgeable ? internal - purgeable : 0);
++	const uint64_t cap = ((uint64_t)PIANO_IDLE_COMPRESS_MAX_MIB << 20) >> PAGE_SHIFT;
++
++	if (used <= (((uint64_t)PIANO_IDLE_COMPRESS_TARGET_MIB << 20) >> PAGE_SHIFT) ||
++	    compressed + in_flight >= cap) {
++		return 0;
++	}
++	return MIN(MIN(remaining, PIANO_IDLE_COMPRESS_CHUNK_PAGES), cap - compressed - in_flight);
++}
++
++static void
++vm_pageout_idle_compress_sleep(unsigned int seconds)
++{
++	assert_wait_timeout((event_t)&piano_idle_compress_state, THREAD_UNINT, seconds, NSEC_PER_SEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++OS_NORETURN
++static void
++vm_pageout_idle_compress_thread(void *arg __unused, wait_result_t result __unused)
++{
++	unsigned int empty_runs = 0;
++	thread_set_thread_name(current_thread(), "VM_idle_compress");
++	vm_pageout_idle_compress_sleep(30);
++
++	for (;;) {
++		vm_page_lock_queues();
++		if (vm_pageout_anonymous_pages_active ||
++		    vm_pageout_idle_compress_budget(PIANO_IDLE_COMPRESS_SCAN_PAGES) == 0) {
++			vm_page_unlock_queues();
++			empty_runs = 0;
++			vm_pageout_idle_compress_sleep(5);
++			continue;
++		}
++		vm_pageout_anonymous_pages_active = TRUE;
++		struct {
++			vm_page_queue_head_t *queue;
++			size_t pages;
++		} candidates[] = {
++			{ &vm_page_queue_throttled, vm_page_throttled_count },
++			{ &vm_page_queue_anonymous, vm_page_anonymous_count },
++			{ &vm_page_queue_active, vm_page_active_count },
++		};
++		size_t remaining = PIANO_IDLE_COMPRESS_SCAN_PAGES;
++		size_t moved = 0;
++
++		for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
++			while (candidates[i].pages != 0 && remaining != 0) {
++				size_t budget = vm_pageout_idle_compress_budget(
++				    MIN(remaining, candidates[i].pages));
++				if (budget == 0) {
++					break;
++				}
++				vm_page_unlock_queues();
++				moved += vm_pageout_page_queue(candidates[i].queue, budget, false, true);
++				vm_page_lock_queues();
++				remaining -= budget;
++				candidates[i].pages -= budget;
++			}
++		}
++		vm_pageout_anonymous_pages_active = FALSE;
++		vm_page_unlock_queues();
++
++		os_atomic_inc(&piano_idle_compress_runs, relaxed);
++		os_atomic_add(&piano_idle_compress_queued, moved, relaxed);
++		empty_runs = moved > 0 ? 0 : MIN(empty_runs + 1, 12u);
++		vm_pageout_idle_compress_sleep(empty_runs == 12 ? 15 : 3);
++	}
++}
++
++static void
++vm_pageout_idle_compress_start(void)
++{
++	if (!piano_vm_idle_compress) {
++		return;
++	}
++	piano_idle_compress_state = 1;
++	if (!vm_pageout_idle_compress_ready()) {
++		return;
++	}
++	thread_t worker;
++	if (kernel_thread_start_priority(vm_pageout_idle_compress_thread, NULL,
++	    MAXPRI_THROTTLE, &worker) == KERN_SUCCESS) {
++		thread_deallocate(worker);
++		piano_idle_compress_state = 2;
++	}
++}
++#endif /* XNU_TARGET_OS_OSX */
++
+ kern_return_t
+ vm_pageout_internal_start(void)
+ {
+@@ -6123,6 +6256,9 @@ vm_pageout_internal_start(void)
+ 			panic("vm_pageout: Unable to create compressor thread no. %d (%d)\n", i, result);
+ 		}
+ 	}
++#if XNU_TARGET_OS_OSX
++	vm_pageout_idle_compress_start();
++#endif
+ 	return result;
+ }
+ 
+@@ -11017,7 +11153,7 @@ run_compressor_perf_test(
+ 	compressed_bytes_start = os_atomic_load(&c_segment_compressed_bytes, relaxed);
+ 	vm_page_unlock_queues();
+ 
+-	page_count = vm_pageout_page_queue(&compressor_perf_test_queue, page_count, true);
++	page_count = vm_pageout_page_queue(&compressor_perf_test_queue, page_count, true, false);
+ 
+ 	vm_page_lock_queues();
+ 	compressor_perf_test_start = mach_absolute_time();

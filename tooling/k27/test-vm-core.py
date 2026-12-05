@@ -155,6 +155,67 @@ int main(void) {
 ''')
 
 
+class IdleCompressorTests(KernelSourceTest):
+    def test_runtime_4k_and_bounded_headroom(self):
+        src = self.source('osfmk/vm/vm_pageout.c')
+        self.tunable(src, 'piano_vm_idle_compress', 'piano-vm-idle-compress')
+        start = src.index('#define PIANO_IDLE_COMPRESS_SCAN_PAGES')
+        end = src.index('uint64_t piano_idle_compress_runs;', start)
+        guards = src.index('static bool\nvm_pageout_idle_compress_ready(void)', end)
+        end_guards = src.index('static void\nvm_pageout_idle_compress_sleep(', guards)
+        self.compile_and_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#define MIN(a, b) (((a) < (b)) ? (a) : (b))
+#define counter_load(p) (*(p))
+static unsigned PAGE_SHIFT = 12;
+static uint64_t max_mem = 13ULL << 30;
+static bool VM_CONFIG_COMPRESSOR_IS_ACTIVE = true, VM_CONFIG_SWAP_IS_ACTIVE;
+static bool hibernation_vmqueues_inspection, hibernate_cleaning_in_progress;
+static bool low, full;
+static bool vm_compressor_low_on_space(void) { return low; }
+static bool vm_compressor_out_of_space(void) { return full; }
+static uint64_t vm_page_free_count = 16384, vm_page_free_target = 16000;
+static uint64_t vm_page_pageable_internal_count = 819201, vm_page_purgeable_count;
+static uint64_t vm_page_wire_count, VM_PAGE_COMPRESSOR_COUNT;
+static struct { uint64_t pgo_laundry; } vm_pageout_queue_internal;
+''' + src[start:end] + src[guards:end_guards] + r'''
+int main(void) {
+    assert(PIANO_IDLE_COMPRESS_SCAN_PAGES == 32768);
+    assert(vm_pageout_idle_compress_ready());
+    PAGE_SHIFT = 14;
+    assert(!vm_pageout_idle_compress_ready());
+    PAGE_SHIFT = 12;
+    assert(vm_pageout_idle_compress_budget(32768) == 4096);
+    assert(vm_pageout_idle_compress_budget(5) == 5);
+    VM_CONFIG_SWAP_IS_ACTIVE = true;
+    assert(!vm_pageout_idle_compress_ready() && vm_pageout_idle_compress_budget(1) == 0);
+    VM_CONFIG_SWAP_IS_ACTIVE = false;
+    hibernation_vmqueues_inspection = true;
+    assert(vm_pageout_idle_compress_budget(1) == 0);
+    hibernation_vmqueues_inspection = false;
+    vm_page_free_count = 15999;
+    assert(vm_pageout_idle_compress_budget(1) == 0);
+    vm_page_free_count = 16000;
+    low = true;
+    assert(vm_pageout_idle_compress_budget(1) == 0);
+    low = false;
+    full = true;
+    assert(vm_pageout_idle_compress_budget(1) == 0);
+    full = false;
+    vm_page_purgeable_count = 1;
+    assert(vm_pageout_idle_compress_budget(1) == 0);
+    VM_PAGE_COMPRESSOR_COUNT = 262130;
+    vm_pageout_queue_internal.pgo_laundry = 10;
+    assert(vm_pageout_idle_compress_budget(4096) == 4);
+    vm_pageout_queue_internal.pgo_laundry = 14;
+    assert(vm_pageout_idle_compress_budget(4096) == 0);
+}
+''')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)
