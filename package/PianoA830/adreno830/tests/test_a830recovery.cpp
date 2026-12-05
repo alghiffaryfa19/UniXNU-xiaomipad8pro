@@ -11,6 +11,7 @@
  * the OOB_GPU the restart kept. */
 #include "A830PowerFakes.h"
 #include "NativeAdrenoPublish.h"
+#include <cstring>
 
 static A830PowerState gPower;
 static A830Recovery gRecovery;
@@ -169,6 +170,18 @@ static void testCauseMatrix()
     CHECK(!A830FaultBlamesClient(A830FaultNone) && !A830FaultBlamesClient(A830FaultCount));
     boot();
     CHECK(gRecovery.recover(A830FaultNone,0)==kIOReturnBadArgument && gRecovery.recover(A830FaultCount,0)==kIOReturnBadArgument);
+}
+
+static void testCauseNames()
+{
+    for(unsigned cause=A830FaultNone;cause<=A830FaultCount;++cause) {
+        const char *name=A830FaultCauseName(uint8_t(cause));
+        CHECK(name && *name && !std::strchr(name,'?') && std::strcmp(name,"unknown cause"));
+    }
+    CHECK(!std::strcmp(A830FaultCauseName(A830FaultClientExit),"client exit"));
+    CHECK(!std::strcmp(A830FaultCauseName(A830FaultCount),"publishing"));
+    CHECK(!std::strcmp(A830FaultCauseName(A830FaultCount+1),"unknown cause"));
+    CHECK(!std::strcmp(A830FaultCauseName(UINT8_MAX),"unknown cause"));
 }
 
 static void testFailedRecovery()
@@ -533,6 +546,7 @@ int main()
     testGxOff();
     testRateLimit();
     testCauseMatrix();
+    testCauseNames();
     testFailedRecovery();
     testColdRecovery();
     testReports();

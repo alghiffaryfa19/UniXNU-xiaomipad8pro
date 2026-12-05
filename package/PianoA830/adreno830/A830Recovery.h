@@ -52,6 +52,14 @@ static inline bool A830ContextReset(uint8_t cause)
 /* The gate of the ABI shell (NativeAdrenoPublish/UserClient). */
 enum A830Gate : uint8_t {A830GateOpen,A830GateRecovering,A830GateLost};
 
+static inline const char *A830FaultCauseName(uint8_t cause)
+{
+    static constexpr const char *names[]={"none","hang detect","CP HW error","watchdog: no progress","GMU fault",
+        "GMU watchdog","WPTR fence","self-test","slumber","wake","HFI","client exit","publishing"};
+    static_assert(sizeof names/sizeof names[0]==A830FaultCount+1,"cover each fault and the publishing sentinel");
+    return cause<=A830FaultCount?names[cause]:"unknown cause";
+}
+
 /* Whether a fault is one a client's job can cause, so the hang is charged to the process whose job the CP stood in
  * (native_adreno_recovery_begin, NativeAdrenoClientHangLimit): RBBM HANG_DETECT, CP_HW_ERROR (a protected register or an
  * illegal packet in an IB) and the software watchdog. A GMU fault or watchdog bite, an HFI exchange, the fenced WPTR write,
