@@ -61,6 +61,7 @@ package/PianoPower/tests/rsc_irq_handoff_host.cpp    # SUITE: package/PianoPower
 package/PianoPower/tests/rsc_irq_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/ports_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/power_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/rsc_irq_attach_host.cpp     # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/trace_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/ubuntu_charge_host.cpp      # SUITE: package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/usbc_host.cpp               # SUITE: package/PianoPower/tests/run-platform-host.sh

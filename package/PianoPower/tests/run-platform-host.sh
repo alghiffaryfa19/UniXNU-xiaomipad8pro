@@ -51,3 +51,11 @@ run power_host.cpp PianoMca ChargePolicy QcomQrtr
 run trace_host.cpp
 run usbc_host.cpp UsbcRelay PianoMca
 run arbiter_host.cpp
+
+# Compile the actual attach path with host substitutes for MMIO, sleep and logging.
+sed -n '/^inline bool ensure(const char \*who)$/,/^}$/p' "$P/../include/PianoRscIrq.h" > "$T/RscEnsureSource.inc"
+"${cxx[@]}" "$P/tests/rsc_irq_attach_host.cpp" -o "$T/rsc_irq_attach_host"
+# Each case starts a fresh process so ensure's one-shot reader state starts clear.
+for scenario in 0 1 2 3 4 5 6 7 8; do
+    "$T/rsc_irq_attach_host" "$scenario"
+done

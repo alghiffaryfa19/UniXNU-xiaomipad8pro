@@ -161,7 +161,12 @@ inline bool ensure(const char *who)
     if (__atomic_compare_exchange_n(&piano_rsc_irq_owner, &expected, kOwnerTag, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
       Line &l = line();
       l.va = pianoirq::mapDevice(kRscDrv2, kRscBytes);
-      const IOReturn r = l.va ? l.spi.attach(pianoirq::intid(kSpiRscDrv2), false, handler, nullptr) : kIOReturnNoMemory;
+      IOReturn r = l.va ? l.spi.attach(pianoirq::intid(kSpiRscDrv2), false, handler, nullptr) : kIOReturnNoMemory;
+      // ArmCpu may still be bringing up the GIC. Keep ownership while it becomes ready.
+      for (unsigned t = 0; r == kIOReturnNotReady && ++t < 200;) {
+        IOSleep(10);
+        r = l.spi.attach(pianoirq::intid(kSpiRscDrv2), false, handler, nullptr);
+      }
       const bool up = r == kIOReturnSuccess;
       __atomic_store_n(&piano_rsc_irq_state, up ? 1u : 2u, __ATOMIC_RELEASE);
       IOLog("piano-rsc: %s %s the apps RSC DRV-2 done line (SPI %u, INTID %u, level): %#x; the TCS pollers wait%s\n", who,
