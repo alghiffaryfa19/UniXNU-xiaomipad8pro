@@ -131,13 +131,13 @@ static void run(bool oldMapping, bool restoreTimeout)
     owner.armed=-1; // the worker consumed the first FBD and returned its loan
   }
   core.hw.timeout=true;
-  const int fallback=piano_video_native_output_arm(sid,2,&next,42);
-  assert(fallback==1&&owner.tx.armed==kDirectArenaSlot&&!owner.tx.r.error);
+  const unsigned previousArm=owner.tx.armed;
+  const int failed=piano_video_native_output_arm(sid,2,&next,42);
+  assert(failed==kErrSmmu&&owner.tx.r.error==kErrSmmu&&owner.tx.armed==previousArm);
   assert(next.wires==1&&next.refs==2&&old.wires==unsigned(oldMapping));
   assert(vsmmu::walk(core.tables,slot0.iova())==arena[slot0.off/4096]);
   assert(vsmmu::walk(core.tables,slot1.iova())==next.page);
-  owner.armed=-1;
-  assert(piano_video_native_output_arm(sid,3,&later,43)==1&&owner.tx.armed==0&&!later.wires);
+  assert(piano_video_native_output_arm(sid,3,&later,43)==kErrSmmu&&owner.tx.armed==previousArm&&!later.wires);
   assert(next.wires==1&&gDirectStats.tlbFailures==1);
   core.hw.timeout=restoreTimeout;
   const int rc=directRelease(owner); // native close has confirmed the HFI fence
@@ -154,7 +154,7 @@ static void run(bool oldMapping, bool restoreTimeout)
 int main()
 {
   for(bool oldMapping:{false,true})for(bool restoreTimeout:{false,true})run(oldMapping,restoreTimeout);
-  std::puts("direct fallback PASS: four install/eviction and restore-timeout combinations");
+  std::puts("direct retarget failure PASS: four install/eviction and restore-timeout combinations");
 }
 ''')
 binary = build / 'direct_fallback_host'
