@@ -20,6 +20,7 @@
 //   bool dmaAlloc(Dma &d) / void dmaFree(Dma &d)   V3's memory (below); zeroed, the tables cleaned by cleanToPoc
 // The includer declares snprintf (libkern/libkern.h in the kernel, <stdio.h> on the host).
 #pragma once
+#include "VideoDecodeControls.h"
 #include <stdint.h>
 #include "VideoFirmware.h"
 #include "VideoHfi.h"
@@ -650,12 +651,16 @@ class Bringup {
   int send(uint32_t bytes, const char *what)
   {
     const unsigned seq = ++txEvents;
-    const uint32_t h = hfi::qhdr(hfi::kCmdq), beforeR = mem.ld(h + hfi::kQRead), beforeW = mem.ld(h + hfi::kQWrite);
-    packetTrace("TX", seq, tx, bytes);
+    const uint32_t h = hfi::qhdr(hfi::kCmdq);
+    const bool trace = opt.level != 6 || frameLogging();
+    const uint32_t beforeR = trace ? mem.ld(h + hfi::kQRead) : 0, beforeW = trace ? mem.ld(h + hfi::kQWrite) : 0;
+    if (trace) packetTrace("TX", seq, tx, bytes);
     const int rc = hfi::write(mem, hfi::kCmdq, tx, bytes, [this] { hw.barrier(); });
     if (opt.level != 6 || rc) {
+      if (!trace) packetTrace("TX", seq, tx, bytes);
       hw.note("hfi: %s: %u bytes, header %u, %u packet(s)%s", what, bytes, tx[2], tx[7], rc ? ": the command queue has no room" : "");
-      hw.note("V3 TX %u %s result %d cmd read %u->%u write %u->%u", seq, what, rc, beforeR, mem.ld(h + hfi::kQRead), beforeW, mem.ld(h + hfi::kQWrite));
+      if (!trace) hw.note("V3 TX %u %s result %d cmd read %u write %u", seq, what, rc, mem.ld(h + hfi::kQRead), mem.ld(h + hfi::kQWrite));
+      else hw.note("V3 TX %u %s result %d cmd read %u->%u write %u->%u", seq, what, rc, beforeR, mem.ld(h + hfi::kQRead), beforeW, mem.ld(h + hfi::kQWrite));
     }
     if (rc) return kErrHfi;
     ring();
@@ -669,10 +674,12 @@ class Bringup {
       ++dbgChecks;
       const int rc = hfi::read(mem, hfi::kDbgq, rx, sizeof rx, &bytes, [this] { hw.barrier(); });
       if (rc == 1) return;
-      hw.note("V3 DBG read result %d bytes %u size %u level %08x", rc, bytes, bytes >= 4 ? rx[0] : 0, bytes >= 8 ? rx[1] : 0);
-      if (rc || !hfi::debugText(rx, bytes, line, sizeof line)) { ++dbgErrors; continue; }
+      const bool trace = opt.level != 6 || frameLogging() || (bytes >= 8 && (rx[1] & 0x18)); // HFI ERROR/FATAL
+      const bool valid = !rc && hfi::validDebugText(rx, bytes);
+      if (!valid || trace) hw.note("V3 DBG read result %d bytes %u size %u level %08x", rc, bytes, bytes >= 4 ? rx[0] : 0, bytes >= 8 ? rx[1] : 0);
+      if (!valid) { ++dbgErrors; continue; }
       ++rep.debugLines;
-      if (rep.debugLines <= 32 || rep.debugLines % 64 == 0) hw.note("fw: %s", line);
+      if (trace && (rep.debugLines <= 32 || rep.debugLines % 64 == 0) && hfi::debugText(rx, bytes, line, sizeof line)) hw.note("fw: %s", line);
     }
   }
   // Keep partial INIT/version evidence even when the other answer never arrives.

@@ -20,12 +20,12 @@ for name, clip in reference['clips'].items():
     movie = folder / (name + '.mp4')
     data = movie.read_bytes()
     assert len(data) == clip['file_bytes'] and hashlib.sha256(data).hexdigest() == clip['file_sha256']
-    # Daily admission declines UHD even with a valid wide reservation.
+    # The 1080p envelope (no wide reservation) declines at admission, before any sample.
     narrow = subprocess.run([audit, '--all', str(movie.resolve())], capture_output=True, text=True)
     assert narrow.returncode == 1, narrow.stdout
     assert re.search(r'V8_AUDIT_REJECT stage=avc-native-envelope dimensions=%dx%d' % (clip['width'], clip['height']), narrow.stdout)
-    opted = subprocess.run([audit, '--all', '--wide', str(movie.resolve())], capture_output=True, text=True, check=True)
-    assert f"V8_AUDIT_PASS samples={clip['frames']}" in opted.stdout
+    untimed = subprocess.run([audit, '--all', '--wide', str(movie.resolve())], capture_output=True, text=True)
+    assert untimed.returncode == 0 and f"V8_AUDIT_PASS samples={clip['frames']}" in untimed.stdout
     # Keep the original pixel references. Re-encode the same pattern with a declared fixed VUI.
     with tempfile.TemporaryDirectory() as scratch:
         encode = runpy.run_path(str(folder / 'generate.py'))['encode']
@@ -49,3 +49,19 @@ for name, clip in reference['clips'].items():
         assert hashlib.sha256(pixels[i * frame:(i + 1) * frame]).hexdigest() == truth['sha256']
     print(f'AVC_4K_FILES_PASS {name} {width}x{height} coded {coded_w}x{coded_h} level {level} refs {refs} dpb {dpb} '
           f'samples={len(packets)} largest_au={largest} narrow=avc-native-envelope software_NV12={clip["frames"]} no_VT_session=1')
+
+# Ordinary hardware-encoder streams without a coded clock, plus the same
+# Main10 pictures at 240 fps with container-only and explicit HEVC timing.
+fixtures = sorted((folder.parent / 'untimed-uhd').glob('*.mp4'))
+assert {m.stem for m in fixtures} == {'avc-30', 'avc-60', 'hevc10-30', 'hevc10-60', 'hevc10-240', 'hevc10-240-known'}
+for movie in fixtures:
+    result = subprocess.run([audit, '--all', '--wide', '--cadence', movie.resolve()], capture_output=True, text=True)
+    if movie.stem.endswith('known'):
+        assert result.returncode == 1 and 'stage=coded-rate-high' in result.stdout
+    else:
+        assert 'START_RATE 0/0 none' in result.stdout, result.stdout
+        if movie.stem.endswith('240'):
+            assert result.returncode == 1 and 'stage=declined-rate-measured frame=33' in result.stdout
+        else:
+            assert result.returncode == 0 and 'AUDIT_PASS samples=48' in result.stdout
+    print('UHD_CADENCE_FIXTURE_PASS', movie.stem)

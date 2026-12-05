@@ -98,10 +98,14 @@ struct Peer {
   bool opened = false, input = false, raw = false, resumed = false;
   bool hevc = false, everyRaw = false;   // everyRaw: an FBD for each queued RAW (direct output queues one at a time)
   bool vp9 = false;
+  bool av1 = false, drc = false;   // drc marks Resume after a midstream SETTINGS_CHANGE
   bool deferFbd = false;   // hold the FBD replies for IrqModel's scheduled completion (K11 #32)
   uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
+  uint32_t vp9Level = 3, av1Level = 0, filmGrain = 0, superBlock = 0, drcResumes = 0;
   HevcGeometry hg;
   Vp9Geometry vg;
+  Av1Geometry ag;
+  std::vector<uint32_t> partialSizes;
   std::vector<std::vector<uint32_t>> properties, subscriptions;
   std::vector<uint32_t> uc;
   std::vector<uint8_t> arena;
@@ -178,7 +182,11 @@ struct Peer {
       return 0;
     }
     if (type == 0x01000008) {
-      CHECK(port == 1 && flags == 3 && payload == 1 && p[8] == 0x0100000c && releaseCount == (vp9 ? 2u : hevc ? 4u : 5u));
+      CHECK(port == 1 && flags == 3 && payload == 1 && p[8] == 0x0100000c);
+      if (drc)
+        ++drcResumes;
+      else
+        CHECK(releaseCount == (vp9 ? 2u : (hevc || av1) ? 4u : 5u));
       resumed = true;
       for (const auto &b : pendingReleases)
         reply({packet(0x01000009, 0, 1, 5, b)});
@@ -192,7 +200,7 @@ struct Peer {
       std::vector<uint32_t> b(p + 8, p + 24);
       const uint32_t bt = b[0];
       CHECK((b[10] & 0x200) != 0 && b[3] == 0 && b[4] == 0 && b[6] == 0);
-      CHECK(b[2] >= kArenaBase && uint64_t(b[2]) + b[5] <= kArenaBase + (hevc || vp9 ? kArenaBytes : 64*1024*1024));
+      CHECK(b[2] >= kArenaBase && uint64_t(b[2]) + b[5] <= kArenaBase + (hevc || vp9 || av1 ? kArenaBytes : 64*1024*1024));
       if (b[10] & 1) {
         CHECK(flags == 3);
         ++releaseCount;
@@ -204,36 +212,49 @@ struct Peer {
       if (bt == 10)
         comvSizes.push_back(b[5]);
       if (bt == 5) {
-        CHECK(b[5] == 196608);
+        if (av1)
+          partialSizes.push_back(b[5]);
+        else
+          CHECK(b[5] == 196608);
         ++partial;
       }
       if (bt == 6) {
-        CHECK(raw && resumed && b[5] == (vp9 ? vg.dpb : hevc ? hg.dpb : 155648));
+        CHECK(raw && resumed && b[5] == (av1 ? ag.dpb : vp9 ? vg.dpb : hevc ? hg.dpb : 155648));
         ++dpbs;
       }
       if (bt == 2) {
-        CHECK(raw && resumed && b[5] == (vp9 ? vg.raw : hevc ? hg.raw : 147456) && b[7] == 0);
+        const uint32_t rawBytes = av1 ? ag.raw : vp9 ? vg.raw : hevc ? hg.raw : 147456;
+        CHECK(raw && resumed && b[5] == rawBytes && b[7] == 0);
         raws.push_back(b);
-        if((hevc||vp9) && (everyRaw || raws.size()==firmwareMinimum)) {
-          b[7]=(hevcPicture&0x40)?0:(vp9?vg.raw:hg.raw);b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
+        if ((hevc || vp9 || av1) && (everyRaw || raws.size() == firmwareMinimum)) {
+          b[7]=(hevcPicture&0x40)?0:rawBytes;b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
           post({packet(0x01000009,0,2,5,b),packet(0x03000162,0,2,1,{hevcPicture})});
         }
       }
       if (bt == 1) {
-        CHECK(input && !raw && b[5] == (vp9 ? 14155776 : 7077888) && b[7] == expectedInput.size() && b[8] == uint32_t(expectedToken) && b[9] == uint32_t(expectedToken >> 32));
+        CHECK(input && (!raw || (av1 && inputCount)) && b[5] == (vp9 ? 14155776 : 7077888) &&
+              b[7] == expectedInput.size() && b[8] == uint32_t(expectedToken) && b[9] == uint32_t(expectedToken >> 32));
         CHECK(std::memcmp(arena.data() + b[2] - kArenaBase, expectedInput.data(), expectedInput.size()) == 0);
         ++inputCount;
         b[7] = 0;
         b[8] = b[9] = 0; // input completion metadata is not an echoed-timestamp contract; RAW is correlated strictly
         reply({packet(type, 0, 1, 5, b)});
-        if (!dropPsc && vp9)
+        if (!dropPsc && av1)
+          // AV1 reports TIER and SIGNAL_COLOR_INFO with its volatile caps. The coded 736 frame crops to 720.
+          reply({packet(0x0100000c,0,1,0),packet(0x03000103,0,1,1,{(ag.width<<16)|ag.height}),
+            packet(0x03000105,0,1,13,{0,16}),packet(0x0300010f,0,1,1,{(depth<<16)|depth}),
+            packet(0x03000124,0,1,1,{firmwareMinimum}),packet(0x03000107,0,1,9,{0}),
+            packet(0x03000108,0,1,9,{av1Level}),packet(kHevcTier,0,1,9,{0}),
+            packet(0x03000155,0,1,10,{0x14000003}),packet(0x03000180,0,1,9,{filmGrain}),
+            packet(0x03000181,0,1,9,{superBlock})});
+        else if (!dropPsc && vp9)
           // The VP9 PSC: BITSTREAM_RESOLUTION, CROP_OFFSETS, LUMA_CHROMA_BIT_DEPTH, BUFFER_FW_MIN_OUTPUT_COUNT,
           // PROFILE and LEVEL. No CODED_FRAMES, no POC, no color, no tier. The coded 736 frame crops 16 bottom rows
           // to the session's active 720.
           reply({packet(0x0100000c,0,1,0),packet(0x03000103,0,1,1,{(vg.width<<16)|vg.height}),
             packet(0x03000105,0,1,13,{0,16}),packet(0x0300010f,0,1,1,{(depth<<16)|depth}),
             packet(0x03000124,0,1,1,{firmwareMinimum}),packet(0x03000107,0,1,9,{depth==10?2u:0u}),
-            packet(0x03000108,0,1,9,{3})});
+            packet(0x03000108,0,1,9,{vp9Level})});
         else if (!dropPsc && hevc)
           reply({packet(0x0100000c,0,1,0),packet(0x03000103,0,1,1,{(hg.width<<16)|hg.height}),
             packet(0x03000105,0,1,13,{0,0}),packet(0x0300010f,0,1,1,{(depth<<16)|depth}),
@@ -306,8 +327,13 @@ struct Peer {
       CHECK(flags == 3 && payload == 11 && (p[8] == 1 || p[8] == 2));
       subscriptions.emplace_back(p+8,p+p[0]/4);
     } else {
-      CHECK(type > 0x03000000 && type < 0x03ffffff && flags == 0);
-      properties.push_back({type,port,payload,p[8],p[0]>=40?p[9]:0});
+      CHECK(type > 0x03000000 && type < 0x03ffffff);
+      if (type == 0x0300010a && flags == 3) {
+        auto ack = packet(type, 1, 0, 0);
+        ack[5] = p[5];
+        reply({ack});
+      } else CHECK(flags == 0);
+      properties.push_back({type,port,payload,p[8],p[0]>=40?p[9]:0,p[0]>=44?p[10]:0,p[0]>=48?p[11]:0});
     }
     return 0;
   }

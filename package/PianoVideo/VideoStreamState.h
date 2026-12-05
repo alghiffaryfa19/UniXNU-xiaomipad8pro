@@ -8,7 +8,9 @@ namespace pianovideo { namespace stream {
 // output on an 11-picture DPB deadlocks an 8-picture ledger. The staging allocation is per
 // accepted frame, so AVC/HEVC/VP9 only gain headroom (their sessions never fill it).
 constexpr unsigned Credits = 11, Inputs = 2, Raws = 64;
-// Reply to at most four dfrm requests ahead of their Demt acknowledgements.
+// Linux iris feeds each VB2 QBUF to firmware. EBD frees either of our two
+// input DMA slots independently of picture delivery. Four published AUs fit
+// the 11 frame credits and the 64-slot RAW ledger without enlarging the arena.
 // The next request can reserve a credit but stays Admitting until its reply;
 // selector3 must return so the earlier frames' guest replies remain routable.
 constexpr unsigned PublishedWindow = 4;
@@ -56,7 +58,7 @@ struct Completion {
   }
 };
 struct Record {
-  uint64_t token = 0, serial = 0;
+  uint64_t token = 0, serial = 0, submittedUs = 0;
   uint32_t flags = 0;
   Phase phase = Phase::Free;
   Completion completion;
@@ -127,7 +129,7 @@ struct Ledger {
     barrier=0;draining=ack=last=paused=false;
   }
 };
-// One guest request at a time. The transport assigns IDs across sessions.
+// One outstanding guest request per slot. The transport assigns IDs across sessions.
 // No blocking wait is required to keep pumping firmware.
 struct Guest {
   uint64_t request=0, deadline=0;

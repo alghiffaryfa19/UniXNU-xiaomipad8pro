@@ -214,13 +214,13 @@ inline uint64_t walk(const Tables &t, uint32_t iova)
 // The bank programmed completely, translation on, then each stream's S2CR and SMR; TLBs maintained. nullptr on success, else what
 // failed (the caller then tears down what was written). The Ops write offsets from kSmmu (logged once each).
 template <class O>
-bool tlbSync(O &ops, uint32_t cb)
+bool tlbSync(O &ops, uint32_t cb, bool trace = true)
 {
-  ops.wr(kSmmu + cb + kTlbiAll, 0xffffffffu, "smmu bank TLBIALL");
-  ops.wr(kSmmu + cb + kTlbSync, 0xffffffffu, "smmu bank TLBSYNC");
+  ops.wr(kSmmu + cb + kTlbiAll, 0xffffffffu, "smmu bank TLBIALL", trace);
+  ops.wr(kSmmu + cb + kTlbSync, 0xffffffffu, "smmu bank TLBSYNC", trace);
   uint32_t last = 0;
   const bool ok = ops.poll(kSmmu + cb + kTlbStatus, 1, 0, kSyncPolls, 1, &last);
-  ops.hw.note("smmu: bank sync cb %#x result %u status %08x", cb, unsigned(ok), last);
+  if (!ok || trace) ops.hw.note("smmu: bank sync cb %#x result %u status %08x", cb, unsigned(ok), last);
   return ok;
 }
 template <class O>

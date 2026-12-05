@@ -16,25 +16,37 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <sys/proc.h>
+#include <sys/codesign.h>
+#include <sys/ubc.h>
+#include <sys/vnode.h>
 #include <kern/task.h>
 #include "PianoVideoVTContract.h"
+#include "PianoVideoVTEncodeWire.h"
+
+#include "PianoVideoVTClient.h"
+#include "../VideoDecodeControls.h"
+using pianovideo::frameLogging;
+namespace vtclient = pianovideo::vtclient;
+extern "C" vnode_t proc_getexecutablevnode(proc_t);
 
 extern kmod_info_t g_kernel_kmod_info;
 static IOBufferMemoryDescriptor *capture;
 extern "C" {
-void *droidvm_vthost_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid);
+void *droidvm_vthost_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid, vtclient::Identity identity);
 bool droidvm_vthost_available(void);
 void droidvm_vthost_client_close(void *host);
+void droidvm_vthost_uuid_removed(void *host, const uint8_t *uuid);
 int droidvm_vthost_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount);
 volatile uint32_t droidvm_vtpv_sent, droidvm_vtpv_dropped;
 }
 
 namespace {
+namespace contract = pianovideo::vtcontract;
 constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
-constexpr uint64_t MaxSendBytes = pianovideo::vtcontract::kMaxMessageBytes;    // a message's limit (a compressed frame and its attachments)
+constexpr uint64_t MaxSendBytes = contract::kMaxMessageBytes;
 constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
-constexpr uint32_t MaxSurfaces = 5;
+constexpr unsigned MaxSurfaces = contract::kMaxSidebandSurfaces;
 constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
 
 uint32_t big32(const uint8_t *p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
@@ -69,6 +81,7 @@ static IOLock *captureLock;
 static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direction) {
     if (!capture || !captureLock || length < HeaderBytes) return;
     const uint32_t type = big32(bytes + 8);
+    if (direction == 1 && type == vtwire::cc("Eemt")) return; // encoded media stays in the reply queue
     IOLockLock(captureLock);
     uint8_t *region = static_cast<uint8_t *>(capture->getBytesNoCopy());
     for (unsigned i = 0; i < CaptureEntries; ++i) {
@@ -87,21 +100,14 @@ static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direc
     IOLockUnlock(captureLock);
 }
 
-// LT-B5 B1 (private evidence notes ANALYSIS section 12): Safari's GPU process may open this service only on a virtual
-// device (GPUProcess.sb (system-attribute virtual-device)), which piano is not. With boot-arg piano-video-vt-grant=1 the service names
-// "com.apple.WebKit" in NativeSandboxGrantProcess (the k27 kernel's per-service grant: is_io_service_open_extended skips the MACF open
-// checks for a process whose first 16 name characters match). The kernel compares only 16 characters, which also covers WebContent and
-// Networking, so the user client then admits a com.apple.WebKit* process only if it holds the GPU process's own entitlement
-// (com.apple.rootless.storage.WebKitGPUSandbox: on WebKit.GPU.xpc, not on WebContent / Networking, checked on 27.2).
+// The PV service publishes one WebKit family name. initWithTask authenticates
+// its GPU process before allocating any transport resources.
 static bool pianoVtGrant() {
     static int grant = -1;
     // default ON since y12i (Safari hardware decode qualified: v131y12i-qual1/qual3); piano-video-vt-grant=0 turns it off
     if (grant < 0) { uint32_t v = 1; PE_parse_boot_argn("piano-video-vt-grant", &v, sizeof v); grant = v == 1; }
     return grant == 1;
 }
-static constexpr const char PianoVtGrantPrefix[] = "com.apple.WebKit";            // 16 characters: the kernel's compare length
-static constexpr const char PianoVtGrantEntitlement[] = "com.apple.rootless.storage.WebKitGPUSandbox";
-
 class AppleVideoToolboxParavirtualizationDriver : public IOService {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationDriver)
 public:
@@ -113,9 +119,9 @@ public:
         // registry records exactly what this service implements; IOUserClientClass is consumed by IOServiceOpen.
         setProperty("piano-video-vt-guest-gate", "IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0)");
         if (pianoVtGrant()) {
-            setProperty("NativeSandboxGrantProcess", PianoVtGrantPrefix);
-            IOLog("PianoVideoVT G1: sandbox grant %s (16-char kernel match), admitted only with %s\n", PianoVtGrantPrefix,
-                  PianoVtGrantEntitlement);
+            setProperty("NativeSandboxGrantProcess", vtclient::GrantName);
+            IOLog("PianoVideoVT G1: sandbox grant %s (16-char kernel match), admitted only with %s\n", vtclient::GrantName,
+                  vtclient::GpuEntitlement);
         }
         IOLog("PianoVideo: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
         // Synchronously: a process that writes kern.piano_video_vt finds the service as soon as the write returns.
@@ -132,6 +138,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     task_t owner;
     int ownerPid;
     char ownerName[32];
+    vtclient::Identity identity;
     IOLock *lock;
     IOBufferMemoryDescriptor *send;
     IOMemoryMap *sendMap;
@@ -168,13 +175,23 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
         ownerPid = proc_pid(process);
         proc_name(ownerPid,ownerName,sizeof ownerName);
     }
-    if (pianoVtGrant() && !strncmp(ownerName, PianoVtGrantPrefix, sizeof PianoVtGrantPrefix - 1)) {
-        OSObject *entitled = task ? IOUserClient::copyClientEntitlement(task, PianoVtGrantEntitlement) : nullptr;
-        const bool gpu = entitled == kOSBooleanTrue;
-        if (entitled) entitled->release();
-        IOLog("PianoVideoVT G1: %s pid %d name %s (WebKit GPU entitlement %d)\n", gpu ? "admitted" : "refused", ownerPid, ownerName,
-              gpu);
-        if (!gpu) return false;
+    const bool webKit = vtclient::grantName(ownerName) || (process && vtclient::grantName(proc_best_name(process)));
+    OSObject *entitled = webKit ? IOUserClient::copyClientEntitlement(task, vtclient::GpuEntitlement) : nullptr;
+    const char *signingId = process ? cs_identity_get(process) : nullptr;
+    // The Chrome GPU, renderer and utility helpers share a short process name.
+    // Read the full executable name from the owning task, including Aperitif GPU.
+    vnode_t executable = vtclient::equals(signingId, "com.google.Chrome.helper") ? proc_getexecutablevnode(process) : nullptr;
+    const char *basename = executable ? vnode_getname(executable) : nullptr;
+    identity = vtclient::identify(webKit, entitled == kOSBooleanTrue, process && csproc_get_platform_binary(process),
+                                  signingId, executable ? csproc_get_teamid(process) : nullptr, basename);
+    if (basename) vnode_putname(basename);
+    if (executable) vnode_put(executable);
+    if (entitled) entitled->release();
+    if (webKit && pianoVtGrant()) {
+        const bool allowed = identity.qualifiesForGrant();
+        IOLog("PianoVideoVT G1: %s pid %d name %s (WebKit GPU identity and entitlement %d)\n",
+              allowed ? "admitted" : "refused", ownerPid, ownerName, allowed);
+        if (!allowed) return false;
     }
     setProperty("piano-video-owner-pid",uint64_t(ownerPid),32);
     setProperty("piano-video-owner-name",ownerName);
@@ -188,7 +205,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
     droidvm_vtpv_opens = droidvm_vtpv_opens + 1;
     IOLog("PianoVideo: vt user client opened by pid %d (count %u)\n", ownerPid, droidvm_vtpv_opens);
     IOLog("PianoVideoVT V9c: owner pid %d name %s source owning-task\n",ownerPid,ownerName);
-    host = droidvm_vthost_client_open(this, sendToGuest, owner, ownerPid);
+    host = droidvm_vthost_client_open(this, sendToGuest, owner, ownerPid, identity);
     return host != nullptr;
 }
 
@@ -221,12 +238,19 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
     if (size > MaxSendBytes + page_size) { droidvm_vtpv_buffer_fail = 5; return kIOReturnNoMemory; }
     if (!queue) {
-        queue = IOSharedDataQueue::withCapacity(QueueBytes);
-        if (!queue) { droidvm_vtpv_buffer_fail = 1; return kIOReturnNoMemory; }
-        IOMemoryDescriptor *memory = queue->getMemoryDescriptor();
+        IOSharedDataQueue *candidate = IOSharedDataQueue::withCapacity(QueueBytes);
+        if (!candidate) { droidvm_vtpv_buffer_fail = 1; return kIOReturnNoMemory; }
+        IOMemoryDescriptor *memory = candidate->getMemoryDescriptor();
         queueMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
         OSSafeReleaseNULL(memory);
-        if (!queueMap) { droidvm_vtpv_buffer_fail = 2; return kIOReturnNoMemory; }
+        if (!queueMap) {
+            candidate->release();
+            droidvm_vtpv_buffer_fail = 2;
+            return kIOReturnNoMemory;
+        }
+        IOLockLock(sendLock);
+        queue = candidate;
+        IOLockUnlock(sendLock);
     }
     if (!send || size > capacity) {
         IOBufferMemoryDescriptor *buffer =
@@ -255,7 +279,8 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
 // to the native frontend without waiting for any guest reply.
 IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length, const uint64_t *surfaces, unsigned count,
                                                                uint64_t *status) {
-    IOLog("PianoVideoVT V5c: send-event pid %d bytes %llu capacity %llu surfaces %u decision received\n",ownerPid,length,capacity,count);
+    if (frameLogging())
+      IOLog("PianoVideoVT V5c: send-event pid %d bytes %llu capacity %llu surfaces %u decision received\n",ownerPid,length,capacity,count);
     if (!send || length < HeaderBytes || length > capacity || length > MaxSendBytes) {
         droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
         IOLog("PianoVideoVT V5c: send-event decision envelope-rejected status %08x\n",kIOReturnBadArgument);
@@ -271,8 +296,10 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         IOLog("PianoVideoVT V5c: send-event decision header-rejected status %08x\n",kIOReturnBadArgument);
         IOFree(bytes, length); return kIOReturnBadArgument;
     }
-    IOLog("PianoVideoVT V5c: send-event type %08x flags %u request %llu bytes %llu decision snapshot\n",checked.type,checked.flags,checked.request,length);
-    if (!pianovideo::vtcontract::message(bytes, uint32_t(length))) {
+    const bool trace = frameLogging();
+    if (trace)
+        IOLog("PianoVideoVT V5c: send-event type %08x flags %u request %llu bytes %llu decision snapshot\n",checked.type,checked.flags,checked.request,length);
+    if (!contract::message(bytes, uint32_t(length))) {
         IOLog("PianoVideoVT V5c: send-event request %llu decision atom-layout-rejected status %08x\n",checked.request,kIOReturnBadArgument);
         IOFree(bytes, length); return kIOReturnBadArgument;
     }
@@ -281,28 +308,33 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     if (!owned) { IOLog("PianoVideoVT V5c: send-event request %llu decision uuid-rejected status %08x\n",checked.request,kIOReturnNotPermitted);IOFree(bytes, length); return kIOReturnNotPermitted; }
     uint32_t ids[MaxSurfaces];
     unsigned surfaceCount = 0;
-    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) {
-        if (surfaces[i] > UINT32_MAX) { IOFree(bytes, length); return kIOReturnBadArgument; }
-        ids[surfaceCount++] = uint32_t(surfaces[i]);
+    const bool strictPadding = pianovideo::vtencode::operation(checked.type) && piano_video_native_encoder_enabled();
+    if (!contract::sidebandSurfaces(surfaces, count, strictPadding, ids, surfaceCount)) {
+        IOFree(bytes, length);
+        return kIOReturnBadArgument;
     }
     const uint32_t seq = droidvm_vtpv_messages;
-    droidvm_vtpv_record &r = droidvm_vtpv_log[seq % LogEntries];
-    r.seq = seq;
-    r.pid = uint32_t(ownerPid);
-    r.length = uint32_t(length);
-    r.type = big32(bytes + 8);
-    r.flags = big32(bytes + 12);
-    memcpy(r.uuid, bytes + 16, sizeof r.uuid);
-    r.request = big64(bytes + 32);
-    r.surface_count = surfaceCount;
-    for (unsigned i = 0; i < surfaceCount; ++i) r.surfaces[i] = ids[i];
-    memset(r.payload, 0, sizeof r.payload);
-    memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
-    captureMessage(bytes, uint32_t(length), 0);
+    if (trace) {
+        droidvm_vtpv_record &r = droidvm_vtpv_log[seq % LogEntries];
+        r.seq = seq;
+        r.pid = uint32_t(ownerPid);
+        r.length = uint32_t(length);
+        r.type = big32(bytes + 8);
+        r.flags = big32(bytes + 12);
+        memcpy(r.uuid, bytes + 16, sizeof r.uuid);
+        r.request = big64(bytes + 32);
+        r.surface_count = surfaceCount;
+        for (unsigned i = 0; i < surfaceCount; ++i) r.surfaces[i] = ids[i];
+        memset(r.payload, 0, sizeof r.payload);
+        memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
+        captureMessage(bytes, uint32_t(length), 0);
+    }
     droidvm_vtpv_messages = seq + 1;
-    IOLog("PianoVideo: vt message %c%c%c%c received count %u\n", char(r.type >> 24), char(r.type >> 16), char(r.type >> 8), char(r.type), droidvm_vtpv_messages);
+    if (trace)
+        IOLog("PianoVideo: vt message %c%c%c%c received count %u\n", char(checked.type >> 24), char(checked.type >> 16), char(checked.type >> 8), char(checked.type), droidvm_vtpv_messages);
     const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, surfaceCount) : -1;
-    IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
+    if (rc || trace)
+        IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
     IOFree(bytes, length);
     *status = uint64_t(int64_t(rc));
     if (rc) droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
@@ -312,12 +344,15 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
 // A message to the guest, into its queue (whose notification wakes the framework's dequeue loop).
 bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport, const uint8_t *bytes, uint32_t size) {
     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
-    captureMessage(bytes, size, 1);
+    const bool trace = frameLogging();
+    if (trace) captureMessage(bytes, size, 1);
     IOLockLock(self->sendLock);
     const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
     IOLockUnlock(self->sendLock);
-    vtwire::Header h;const bool valid=vtwire::header(bytes,size,h);
-    IOLog("PianoVideoVT V5c: reply-queue type %08x flags %u request %llu bytes %u decision %s\n",valid?h.type:0,valid?h.flags:0,valid?h.request:0,size,sent?"enqueued":"dropped");
+    if (!sent || trace) {
+        vtwire::Header h;const bool valid=vtwire::header(bytes,size,h);
+        IOLog("PianoVideoVT V5c: reply-queue type %08x flags %u request %llu bytes %u decision %s\n",valid?h.type:0,valid?h.flags:0,valid?h.request:0,size,sent?"enqueued":"dropped");
+    }
     if (sent) droidvm_vtpv_sent = droidvm_vtpv_sent + 1;
     else { droidvm_vtpv_dropped = droidvm_vtpv_dropped + 1; IOLog("PianoVideoVT V5a: transport DROP size %u\n", size); }
     return sent;
@@ -326,11 +361,19 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
 IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                                                        IOExternalMethodDispatch *, OSObject *, void *) {
     if (selector < 8) droidvm_vtpv_selectors[selector] = droidvm_vtpv_selectors[selector] + 1;
+    if (!a) return kIOReturnBadArgument;
     IOReturn result = kIOReturnUnsupported;
     IOLockLock(lock);
+    if (!host) {
+        IOLockUnlock(lock);
+        return kIOReturnNotOpen;
+    }
     switch (selector) {
     case 0:
-        if (a->scalarInputCount != 1 || a->scalarOutputCount < 3) { result = kIOReturnBadArgument; break; }
+        if (a->scalarInputCount != 1 || !a->scalarInput || a->scalarOutputCount < 3 || !a->scalarOutput) {
+            result = kIOReturnBadArgument;
+            break;
+        }
         result = buffers(a->scalarInput[0], a->scalarOutput);
         if (!result) a->scalarOutputCount = 3;
         break;
@@ -346,13 +389,14 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
             }
           } else {
             if (found == uuidCount) { result = kIOReturnBadArgument; break; }
+            droidvm_vthost_uuid_removed(host, uuids[found]);
             memcpy(uuids[found], uuids[--uuidCount], 16);
           }
           result = kIOReturnSuccess;
         }
         break;
     case 3:
-        if (a->scalarInputCount < 1 || a->scalarInputCount > 1 + MaxSurfaces || a->scalarOutputCount < 1) {
+        if (!contract::sendScalars(a->scalarInput, a->scalarInputCount, a->scalarOutput, a->scalarOutputCount)) {
             IOLog("PianoVideoVT V5c: send-event decision scalar-shape-rejected inputs %u outputs %u status %08x\n",a->scalarInputCount,a->scalarOutputCount,kIOReturnBadArgument);
             result = kIOReturnBadArgument;
             break;
@@ -361,7 +405,12 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
         if (!result) a->scalarOutputCount = 1;
         break;
     case 4:
-        IOLog("PianoVideoVT V5c: reply-queue event drained-ack status 0\n");
+        if (a->scalarInputCount || a->scalarOutputCount || a->structureInputSize || a->structureOutputSize) {
+            result = kIOReturnBadArgument;
+            break;
+        }
+        if (frameLogging())
+          IOLog("PianoVideoVT V5c: reply-queue event drained-ack status 0\n");
         result = kIOReturnSuccess;
         break;
     }
@@ -375,11 +424,11 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
     if (type != 0) { droidvm_vtpv_notify_result = uint32_t(kIOReturnBadArgument); return kIOReturnBadArgument; }
     IOLockLock(lock);
     IOReturn result = kIOReturnNotReady;
-    if (!queue) {
+    if (host && !queue) {
         uint64_t out[3];
         result = buffers(FirstSendBytes, out);
     }
-    if (queue) {
+    if (host && queue) {
         queue->setNotificationPort(port);
         result = kIOReturnSuccess;
     }

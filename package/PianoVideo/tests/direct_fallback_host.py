@@ -17,6 +17,7 @@ def section(first, end):
 
 unit = build / 'direct_fallback.cpp'
 unit.write_text('''
+#include "VideoDecodeControls.h"
 #include "VideoDirect.h"
 #include "VideoStreamState.h"
 #include <cassert>

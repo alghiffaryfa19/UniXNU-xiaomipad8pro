@@ -263,9 +263,10 @@ inline bool parse(const uint32_t *buf, uint32_t bytes, Reply &r)
 }
 // A debug queue message: {size, debug_level, reserved[2]} then the text from byte 17 (iris_hfi_gen2_flush_debug_queue), copied
 // printable-only into line (at most cap - 1 characters). False when the message is too short.
+inline bool validDebugText(const uint32_t *buf, uint32_t bytes) { return bytes >= 16 && buf[0] >= 16 && buf[0] <= bytes; }
 inline bool debugText(const uint32_t *buf, uint32_t bytes, char *line, uint32_t cap)
 {
-  if (bytes < 16 || buf[0] < 16 || buf[0] > bytes || !cap) return false;
+  if (!validDebugText(buf, bytes) || !cap) return false;
   const uint8_t *s = reinterpret_cast<const uint8_t *>(buf);
   uint32_t n = 0;
   for (uint32_t i = 17; i < buf[0] && n + 1 < cap; ++i) {

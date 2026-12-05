@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 #include "VideoDirect.h"
+#include "VideoDecodeControls.h"
 using namespace pianovideo;
 using namespace pianovideo::session;
 static unsigned failures = 0;
@@ -178,8 +179,35 @@ static void slotTests()
   CHECK(s.choose(5, 8, busy) == -1);
 }
 
+static void syncTraceTests()
+{
+  struct Hardware {
+    uint64_t addresses[2] = {};
+    unsigned writes=0, logs=0;
+    uint32_t status=0;
+    void wr(uint64_t addr,uint32_t value){CHECK(writes<2 && value==0xffffffffu);addresses[writes++]=addr;}
+    uint32_t rd(uint64_t){return status;}
+    void delayUs(unsigned){}
+    void note(const char *,...){++logs;}
+  };
+  for(bool quiet:{true,false}) for(bool fail:{false,true}){
+    Hardware hw;
+    WriteLog log{};
+    Ops<Hardware> ops(hw,log);
+    ops.traceSmmu=true;
+    hw.status=fail;
+    decodeQuiet=quiet;
+    const uint32_t bank=0x10000;
+    CHECK(vsmmu::tlbSync(ops,bank,frameLogging())==!fail);
+    CHECK(hw.writes==2 && hw.addresses[0]==kSmmu+bank+vsmmu::kTlbiAll && hw.addresses[1]==kSmmu+bank+vsmmu::kTlbSync);
+    CHECK(ops.smmuStores==2 && log.logged==2 && ops.polls==1 && ops.timeouts==unsigned(fail));
+    CHECK(hw.logs==(quiet?unsigned(fail):5u));
+  }
+  decodeQuiet=1;
+}
 int main()
 {
+  syncTraceTests();
   attributeTests();
   planTests();
   retargetTests();

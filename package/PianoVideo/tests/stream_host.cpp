@@ -64,6 +64,9 @@ struct Peer {
   unsigned settingsResume=0,drainInputResume=0,drainRawResume=0;
   uint32_t pscPoc=0,pscProfile=2,pscLevel=4;
   uint32_t pscResolution=0x014000f0,pscDepth=0x00080008,pscCoded=1,pscCrop0=0,pscCrop1=0;
+  unsigned stageWrites=0, appliedStage=0, rejectStageAt=0;
+  bool rejectFallback=false, staleStageAck=false, dropStageAck=false, bundleFatal=false, capturedStage=false;
+  uint32_t rejectFlags=kHfiFwSessionError;
   bool omitOptional=false;
   unsigned decodeOrderProperties=0;
   bool watchdogOnStop=false,watchdogOnClose=false;
@@ -99,7 +102,7 @@ struct Peer {
     CHECK(index<raws.size()&&!raws[index].empty());
     if(index>=raws.size()||raws[index].empty())return;
     CHECK(rawPending[index]||unknown);auto b=raws[index];rawPending[index]=false;
-    b[7]=kRawBytes;b[8]=uint32_t(token);b[9]=uint32_t(token>>32);b[10]=flags;
+    b[7]=b[5];b[8]=uint32_t(token);b[9]=uint32_t(token>>32);b[10]=flags;
     // Distinguish every output's active rows; consumer can prove retained RAW
     // did not change while other slots were pumped and recycled.
     auto *base=arena.data()+b[2]-kArenaBase;
@@ -153,6 +156,26 @@ struct Peer {
     }
     if(type==Stop){CHECK(flags==7);++stops;if(watchdogOnStop)ops.watchdog=true;if(!dropStop)reply({packet(Stop,1,port,0)});return 0;}
     if(type==Close){if(watchdogOnClose)ops.watchdog=true;CHECK(flags==7&&port==0);++closes;if(!dropClose){reply({packet(Close,1,0,0)});if(lateClose)reply({packet(0x03000162,0,2,1,{2})});}return 0;}
+    if(type==0x0300010a){
+      ++stageWrites;
+      CHECK(port==0 && payload==1 && (p[8]==1 || p[8]==2));
+      const bool reject=stageWrites==rejectStageAt || (p[8]==1 && rejectFallback);
+      CHECK(flags==0 || flags==3);
+      if(capturedStage && stageWrites==1) {
+        // Device 2, RX seq 2. The property packet is nine words including status 0.
+        const uint32_t message[]={68,0x56360001,20,0,0,0,0,1,
+                                  36,0x0300010a,1,1,0,27,0,0,0};
+        CHECK(sid==message[1] && data[2]==message[2] && p[5]==message[13] && p[8]==2 && flags==3);
+        CHECK(!hfi::write(mem,hfi::kMsgq,message,sizeof message,[]{}));
+      } else if ((flags || reject) && !dropStageAck) {
+        auto ack=packet(type,reject ? rejectFlags : kHfiFwSuccess,0,1,{0});
+        ack[5]=p[5]+unsigned(staleStageAck);
+        if(bundleFatal)reply({ack,packet(0x04000003,4,0,0)});
+        else reply({ack});
+      }
+      if(!reject)appliedStage=p[8];
+      return 0;
+    }
     if(type==0x03000193)comvCounts.push_back(p[8]);
     if(type==0x0300015b&&port==1){CHECK(p[8]==1&&payload==1&&etbs==0);++decodeOrderProperties;}
     if(type==Subscribe)CHECK(flags==3&&payload==11);
@@ -170,6 +193,257 @@ struct Fixture {
   void drain() {CHECK(tx.beginDrain()==0);pump();CHECK(tx.drainStatus()==1);}
   void close() {CHECK(tx.shutdown()==0);CHECK(peer.stops==2&&peer.closes==1&&tx.r.closed);}
 };
+static void stageGeometry(Fixture &f, unsigned width, unsigned height)
+{
+  CHECK(f.layout.init(width, height));
+  f.tx.activeWidth = width;
+  f.tx.activeHeight = height;
+  f.peer.pscResolution = f.tx.psc.resolution = (width << 16) | height;
+  f.tx.initialPsc = f.tx.psc;
+  f.tx.sessionId = f.sid;
+}
+
+static Words writes(const Peer &peer, unsigned type, unsigned port, size_t first)
+{
+  Words values;
+  for (size_t i = first; i < peer.wire.size(); ++i) {
+    const auto &cmd = peer.wire[i];
+    if (cmd[9] == type && cmd[12] == port)
+      values.push_back(cmd[16]);
+  }
+  return values;
+}
+
+static void stageTranscripts()
+{
+  struct Size { unsigned width, height, control, stage; };
+  for (const auto size : {Size{640,480,0,1}, {1280,720,0,2}, {1920,1088,0,2}, {3840,2160,0,2},
+        {1280,480,0,2}, {480,1280,0,2}, {960,960,0,2}, {1264,720,0,1},
+        {1278,718,0,2}, {1280,720,1,1}, {640,480,2,2}}) {
+    Fixture f;
+    stageGeometry(f, size.width, size.height);
+    decodeStageOverride = size.control;
+    CHECK(!f.tx.prepareInput());
+    CHECK(writes(f.peer, 0x0300010a, 0, 0) == Words{size.stage});
+    CHECK(writes(f.peer, 0x0300010b, 0, 0) == Words{4});
+    CHECK(writes(f.peer, 0x03000123, 1, 0) == Words{64});
+    CHECK(writes(f.peer, 0x0300015b, 1, 0) == Words{1});
+    const size_t start = f.peer.wire.size();
+    decodeStageOverride = size.stage == 1 ? 2 : 1;
+    f.start(1);
+    CHECK(writes(f.peer, 0x0300010a, 0, start) == Words{size.stage});
+    CHECK(writes(f.peer, 0x0300010b, 0, start) == Words{4});
+    CHECK(writes(f.peer, 0x03000123, 1, start).empty());
+    f.peer.output(1); f.pump(); f.releaseAll(); f.close();
+  }
+  decodeStageOverride = 0;
+  // VP9/AV1 use a 32-aligned reservation but Linux S_FMT aligns these
+  // source formats to 16. A narrow picture must not inherit the arena width.
+  for (bool av1 : {false,true}) {
+    Fixture f;
+    CHECK(av1 ? f.layout.initAv1(1280,480,8) : f.layout.initVp9(1280,480,8));
+    f.tx.activeWidth=1264; f.tx.activeHeight=480;
+    f.tx.psc.resolution=(1280u<<16)|480; f.tx.psc.crop[1]=16u<<16;
+    f.tx.initialPsc=f.tx.psc;
+    CHECK(!f.tx.prepareInput());
+    CHECK(writes(f.peer,0x0300010a,0,0)==Words{1});
+    CHECK(!f.tx.shutdown(true));
+  }
+  // Same visible picture, two valid coded representations straddling the
+  // boundary. The replay must select from the returned source geometry.
+  Fixture f;
+  stageGeometry(f,1280,480);
+  f.tx.activeWidth = 1264; f.tx.psc.crop[1] = 16u << 16; f.tx.initialPsc = f.tx.psc;
+  f.peer.pscResolution = (1264u << 16) | 480;
+  f.start(1);
+  CHECK(writes(f.peer,0x0300010a,0,0) == Words({2,1}));
+  f.peer.output(1); f.pump(); f.releaseAll(); f.close();
+}
+
+static void stageRejection()
+{
+  {
+    Fixture f;
+    f.sid=0x56360001; f.peer.ids={3,10}; f.peer.capturedStage=true;
+    stageGeometry(f,3840,2160);
+    f.start(1);
+    CHECK(writes(f.peer,kStageProperty,0,0)==Words({2,2}));
+    CHECK(!f.tx.stageFallback && f.tx.r.ebd==1 && f.peer.appliedStage==2);
+    f.peer.output(1); f.pump(); f.releaseAll(); CHECK(f.tx.r.decoded==1); f.close();
+  }
+  for (unsigned linuxFlags : {0u,1u}) {
+    decodeStageLinuxFlags=linuxFlags;
+    Fixture f;
+    stageGeometry(f,1280,720);
+    CHECK(!f.tx.prepareInput());
+    decodeStageLinuxFlags=1-linuxFlags;
+    f.start(1);
+    for(const auto &cmd:f.peer.wire)
+      if(cmd[9]==kStageProperty) CHECK(cmd[10]==(linuxFlags?0u:3u));
+    f.peer.output(1); f.pump(); f.releaseAll(); f.close();
+  }
+  for (unsigned linuxFlags : {0u,1u}) for (uint32_t flags : {4u,5u,8u,9u,12u})
+  for (unsigned rejectAt : {1u,2u}) {
+    decodeStageLinuxFlags=linuxFlags;
+    Fixture f;
+    stageGeometry(f,1280,720);
+    f.peer.rejectStageAt = rejectAt; f.peer.rejectFlags=flags;
+    f.start(1);
+    const Words expected = rejectAt == 1 ? Words{2,1,1} : Words{2,2,1};
+    CHECK(writes(f.peer,0x0300010a,0,0) == expected);
+    const auto logged = f.peer.hw.log.find("retry STAGE_1");
+    CHECK(logged != std::string::npos && f.peer.hw.log.find("retry STAGE_1",logged+1) == std::string::npos);
+    f.peer.output(1); f.pump(); f.releaseAll();
+    CHECK(f.tx.stageFallback && f.peer.appliedStage == 1 && f.tx.r.decoded == 1 && !f.tx.r.error);
+    f.close();
+  }
+  { // Both no-response writes are already on the wire when OPEN's refusal arrives.
+    Fixture f;
+    decodeStageLinuxFlags=1;
+    stageGeometry(f,1280,720); f.start(1);
+    Words ids;
+    for (const auto &cmd:f.peer.wire) if (cmd[9]==kStageProperty) ids.push_back(cmd[13]);
+    CHECK(ids.size()==2);
+    for (const auto id:ids) {
+      auto nack=Peer::packet(kStageProperty,kHfiFwSessionError,0,1,{0});
+      nack[5]=id; f.peer.reply({nack}); f.pump();
+    }
+    CHECK(writes(f.peer,kStageProperty,0,0)==Words({2,2,1}) && f.peer.opens==1);
+    f.peer.output(1); f.pump(); f.releaseAll(); f.close();
+  }
+  decodeStageLinuxFlags=0;
+  for (unsigned fault = 0; fault != 4; ++fault) {
+    Fixture f;
+    stageGeometry(f,1280,720);
+    CHECK(!f.tx.prepareInput());
+    f.peer.rejectStageAt = 2;
+    f.peer.rejectFallback = fault == 0;
+    f.peer.dropStageAck = fault == 1;
+    f.peer.staleStageAck = fault == 2;
+    f.peer.bundleFatal = fault == 3;
+    CHECK(f.tx.nativeInput(f.sid,kAccessUnit,sizeof kAccessUnit,1));
+    CHECK(f.tx.transaction() < 0 && f.tx.r.error);
+    CHECK(!f.peer.settingsResume && !f.tx.rawStarted && !f.tx.r.decoded);
+    CHECK(f.peer.stageWrites == (fault == 0 ? 3u : 2u));
+    if (fault==0) {
+      CHECK(f.tx.r.error==kErrStageRejected);
+      stream::Owner lease; uint32_t sid=0,next=0;
+      CHECK(!lease.acquire(&sid) && lease.start(sid) && !lease.closing(sid,false));
+      const int rc=f.tx.closeRejectedStage(); lease.closed(rc!=0,rc);
+      CHECK(!rc && f.tx.r.closed && f.peer.closes==1 && !lease.acquire(&next) && next!=sid);
+    }
+  }
+}
+
+// Flood at the observed EBD-gated handoff. Each successful EBD makes the next
+// input eligible two ticks later; only the modeled firmware service changes.
+// A bounded four-frame downstream window retires on ordered output.
+static std::vector<Words> stageCadence(unsigned stage, bool quiet)
+{
+  Fixture f;
+  stageGeometry(f,1280,720);
+  decodeStageOverride = stage;
+  decodeQuiet = quiet;
+  f.peer.autoEbd = false;
+  f.start(1);
+  struct Work { unsigned slot, ebd, fbd; };
+  std::vector<Work> jobs;
+  unsigned issued = 1, returned = 0, nextSubmit = 0;
+  bool ranAhead = false;
+  auto schedule = [&](unsigned tick, unsigned slot) {
+    const bool split = f.peer.appliedStage == 2;
+    const unsigned parser = tick + (split ? 1 : 17);
+    const unsigned fbd = split ? std::max(tick, jobs.empty()?0u:jobs.back().fbd) + 8 : parser;
+    jobs.push_back({slot,parser,fbd});
+  };
+  schedule(0,0);
+  Words submits{0};
+  for (unsigned tick = 1; tick <= 600 && returned < 24; ++tick) {
+    f.peer.hw.clock += 1000;
+    for (unsigned i=0; i<jobs.size(); ++i) {
+      const auto &job = jobs[i];
+      if (job.ebd == tick) {
+        CHECK(f.tx.ledger.inputOwned[job.slot]);
+        f.peer.ebd(job.slot); f.pump();
+        CHECK(!f.tx.ledger.inputOwned[job.slot]);
+        nextSubmit = tick + 2;
+      }
+      if (job.fbd == tick) {
+        f.peer.output(i+1); f.pump();
+        SelfTest<Peer>::OutputFrame frame;
+        CHECK(f.tx.popOutput(frame) && frame.token == ++returned && frame.token == i+1);
+        CHECK(!f.tx.releaseOutput(frame.index,frame.token));
+      }
+    }
+    if (issued < 24 && nextSubmit && tick >= nextSubmit && issued-returned < stream::PublishedWindow) {
+      const int slot = f.tx.ledger.freeInput();
+      CHECK(slot >= 0);
+      CHECK(!f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,++issued));
+      for (const auto &job : jobs) if (job.slot == unsigned(slot) && tick < job.fbd) ranAhead = true;
+      schedule(tick,unsigned(slot));
+      submits.push_back(tick);
+      nextSubmit = 0;
+    }
+  }
+  CHECK(issued == 24 && returned == 24 && ranAhead == (stage == 2));
+  CHECK(f.tx.r.etb == 24 && f.tx.r.ebd == 24 && f.tx.r.decoded == 24 && f.tx.ledger.retired == 24);
+  CHECK(f.tx.ledger.inputsEmpty() && f.tx.ledger.loansEmpty() && !f.tx.ledger.pending && !f.tx.r.corrupt);
+  unsigned interval = 0;
+  for (size_t i = submits.size()-8; i < submits.size(); ++i) {
+    interval = submits[i]-submits[i-1];
+    CHECK(stage == 2 ? interval <= 11 : interval >= 16 && interval <= 20);
+  }
+  f.drain(); f.close();
+  CHECK((f.peer.hw.log.find("V6 EBD session") == std::string::npos) == quiet);
+  CHECK(f.peer.hw.log.find("persistent OPEN ready") != std::string::npos);
+  CHECK(f.peer.hw.log.find("session end closed 1") != std::string::npos);
+  std::printf("STAGE %u quiet %u: modeled cadence %u ms, ordered FBD and EBD 24/24\n",stage,quiet,interval);
+  decodeQuiet = 1;decodeStageOverride = 0;
+  return f.peer.wire;
+}
+
+static void latencyAccounting() {
+  timing::Histogram hist;
+  for (unsigned i=0; i+1<timing::buckets; ++i) {
+    hist.add(timing::AckAccept, 7, 7+timing::upperUs[i]);
+    hist.add(timing::ReadyAck, 7, 8+timing::upperUs[i]);
+  }
+  for (unsigned i=0; i<timing::buckets; ++i) {
+    CHECK(hist.counts[timing::AckAccept][i] == unsigned(i+1<timing::buckets));
+    CHECK(hist.counts[timing::ReadyAck][i] == unsigned(i>0));
+  }
+  Fixture f;
+  stageGeometry(f,1280,720);
+  f.peer.autoEbd=false;
+  f.peer.hw.clock=10000;
+  f.tx.submission={&hist,9750};
+  f.start(91);
+  const uint64_t first=f.tx.ledger.find(91)->submittedUs;
+  CHECK(first==10000 && hist.counts[timing::AcceptSubmit][0]==1);
+  f.peer.hw.clock=first+1000;
+  f.tx.submission.acceptedUs=first;
+  CHECK(!f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,33));
+  CHECK(f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,42)==1);
+  // FBD may retire before EBD. The input timestamp must survive retirement.
+  f.peer.hw.clock=first+12000;
+  f.peer.output(91);f.pump();
+  SelfTest<Peer>::OutputFrame output;
+  CHECK(f.tx.popOutput(output) && output.token==91 && output.fbdUs==first+12000);
+  CHECK(!f.tx.releaseOutput(output.index,91));
+  f.peer.hw.clock=first+16000;f.peer.ebd(0);f.pump();
+  f.peer.hw.clock=first+16001;f.peer.ebd(1);f.pump();
+  f.peer.output(33);f.pump();f.releaseAll();
+  CHECK(hist.counts[timing::AcceptSubmit][2]==1 && hist.counts[timing::SubmitInterval][2]==1);
+  CHECK(hist.counts[timing::SubmitFbd][6]==1 && hist.counts[timing::SubmitFbd][7]==1);
+  CHECK(hist.counts[timing::SubmitEbd][7]==2);
+  unsigned events=0;
+  for(auto stage:{timing::AcceptSubmit,timing::SubmitInterval,timing::SubmitEbd,timing::SubmitFbd})
+    for(auto count:hist.counts[stage]) events+=count;
+  CHECK(events==7);
+  f.close();
+  std::puts("Latency histogram HFI: first ETB, back-pressure, FBD-before-EBD, token/slot pairing and inclusive buckets");
+}
+
 static void preparedInputTests() {
   // Session creation may finish well before its first compressed sample. It
   // must not decode the default fixture, start output, or acquire a credit.
@@ -808,7 +1082,13 @@ static void passiveHardwareTests() {
   // Corrupt indices/size must never authorize an out-of-bounds pending-head read.
   m.mem.st(hfi::qhdr(0)+hfi::kQRead,size);diagnostic::Hardware bad;bad.capture(m);CHECK(!bad.headWords[0]);
 }
-int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTests();
+int main() {
+  CHECK(!frameLogging());
+  latencyAccounting();stageTranscripts(); stageRejection();
+  for (unsigned stage : {1u,2u}) CHECK(stageCadence(stage,false) == stageCadence(stage,true));
+  preparedInputTests();
+  decodeQuiet=0;productionWorkTests();decodeQuiet=1;
+  nativeCleanupFailureTests();
   stockReplyWindowTests();
   firstTimeoutObservationTests();passiveHardwareTests();
   ancillaryPictureTests();

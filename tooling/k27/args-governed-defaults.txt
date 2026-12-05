@@ -138,7 +138,7 @@ data-store-split|A|8|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batc
 piano-extra-ram|A|1|package/include/PianoExtraRamKernel.h:31|uint32_t master = (1), driver = 0, testArg = 1;
 piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:176|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
 piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:182|bootArg\("piano-video-extra-ram-hevc", (1)\)
-piano-video-wide-decode|A|0|package/PianoVideo/PianoVideo.cpp:177|bootArg\("piano-video-wide-decode", (0)\) == 1|wide decode qualification boot
+piano-video-wide-decode|A|1|package/PianoVideo/PianoVideo.cpp:189|bootArg\("piano-video-wide-decode", (1)\) == 1|validated wide decode and read-write sysctl for new sessions
 piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:187|clampArg\("piano-video-au-4m", (1), 1\)
 piano-gpu-hang-ms|A|10000|package/PianoA830/board/PianoA830.cpp:670|bootArg\("piano-gpu-hang-ms", (10000)\)
 piano-gpu-idle-votes|A|3|package/PianoA830/board/PianoA830.cpp:804|bootArg\("piano-gpu-idle-votes", (3)\)

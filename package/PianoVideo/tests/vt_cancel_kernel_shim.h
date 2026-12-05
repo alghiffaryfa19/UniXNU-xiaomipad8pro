@@ -69,8 +69,7 @@ inline int kernel_thread_start(void (*f)(void *,wait_result_t),void *p,thread_t 
 inline bool PE_parse_boot_argn(const char *,void *,size_t){return false;}
 extern "C" inline int proc_selfpid(){return 1;}
 extern "C" inline task_t proc_task(proc_t){return nullptr;}
-inline const char *hostProcessName = "";
-inline int proc_name(int,void *buffer,int size){return std::snprintf(static_cast<char *>(buffer),size,"%s",hostProcessName);}
+inline int proc_name(int,void *,int){return 0;}
 inline proc_t proc_find(int){return nullptr;}
 inline void proc_rele(proc_t){}
 // Hashes are diagnostic only. Allow a stub digest when driving wire admission.

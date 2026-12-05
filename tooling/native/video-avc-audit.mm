@@ -16,8 +16,8 @@ static std::string digest(const std::vector<uint8_t> &b) {
   uint8_t d[32];CC_SHA256(b.data(),CC_LONG(b.size()),d);char text[65];
   for(unsigned i=0;i<32;++i)snprintf(text+2*i,3,"%02x",d[i]);return text;
 }
-// Simulate a validated wide arena in both modes. --wide selects the qualification boot policy.
-static bool audit(NSString *path, bool allSamples, bool optIn) {
+// wide: the 4K envelopes (AVC-4K.md: HEVC 3840x2160 and AVC 4096x2160), as with the wide boot reservation.
+static bool audit(NSString *path, bool allSamples, bool wide, bool measure) {
   AVURLAsset *asset=[AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:@{AVURLAssetPreferPreciseDurationAndTimingKey:@YES}];
   NSArray<AVAssetTrack *> *tracks=[asset tracksWithMediaType:AVMediaTypeVideo];if(tracks.count!=1)return false;
   NSError *error=nil;AVAssetReader *reader=[[AVAssetReader alloc] initWithAsset:asset error:&error];
@@ -25,6 +25,7 @@ static bool audit(NSString *path, bool allSamples, bool optIn) {
   output.alwaysCopiesSampleData=YES;if(!reader||![reader canAddOutput:output])return false;
   [reader addOutput:output];if(![reader startReading])return false;
   pianovideo::codec::Config config;unsigned count=0,markers=0;CMTime previous=kCMTimeInvalid;
+  pianovideo::Cadence cadence;
   while(CMSampleBufferRef sample=[output copyNextSampleBuffer]) {
     CMBlockBufferRef data=CMSampleBufferGetDataBuffer(sample);auto format=CMSampleBufferGetFormatDescription(sample);
     if(!data&&!format&&CMSampleBufferGetNumSamples(sample)==0){CFRelease(sample);if(++markers>8)return false;continue;}
@@ -38,11 +39,11 @@ static bool audit(NSString *path, bool allSamples, bool optIn) {
     auto *p=message.data()+w::HeaderBytes;w::put32(p,uint32_t(bytes+16));w::put32(p+4,w::cc("para"));w::put32(p+8,w::cc(",fds"));w::put32(p+12,w::cc("=fds"));
     rc=CMBlockBufferCopyDataBytes(description,0,bytes,p+16);CFRelease(description);
     c::FormatReport report;pianovideo::codec::Config incoming;
-    if(rc||!c::formatRequest(message.data(),uint32_t(message.size()),report,&incoming,true,true,optIn)){
+    if(rc||!c::formatRequest(message.data(),uint32_t(message.size()),report,&incoming,wide,wide)){
       printf("V8_AUDIT_REJECT stage=%s dimensions=%ux%u\n",report.decision,report.width,report.height);CFRelease(sample);return false;
     }
     if(!count){config=incoming;
-      printf("START_RATE %u/%llu %s\n",report.rate.num,(unsigned long long)report.rate.den,report.rate.source);
+      printf("START_RATE %u/%llu %s workload=%llu\n",report.rate.num,(unsigned long long)report.rate.den,report.rate.source,(unsigned long long)report.rate.workload);
       printf("%s_FORMAT active=%ux%u coded=%ux%u crop=%u,%u,%u,%u profile=%u level=%u refs=%u reorder=%u dpb=%u\n",config.isHevc()?"V9":"V8",
       config.s.width,config.s.height,config.s.codedWidth,config.s.codedHeight,config.s.left,config.s.top,config.s.right,config.s.bottom,
       config.s.profile,config.s.level,config.s.refs,config.s.maxReorder,config.s.maxDpb);
@@ -54,6 +55,16 @@ static bool audit(NSString *path, bool allSamples, bool optIn) {
     if(!n){printf("V8_AUDIT_REJECT packet=%u stage=AU\n",count);CFRelease(sample);return false;}normalized.resize(n);
     const CMTime pts=CMSampleBufferGetOutputPresentationTimeStamp(sample),dts=CMSampleBufferGetDecodeTimeStamp(sample);
     if(!CMTIME_IS_NUMERIC(pts)||!CMTIME_IS_NUMERIC(dts)||(CMTIME_IS_VALID(previous)&&CMTimeCompare(previous,dts)>=0)){CFRelease(sample);return false;}
+    if(measure){
+      pianovideo::FrameClock clock;
+      static_assert(sizeof(CMTime)==24);
+      if (!clock.read(reinterpret_cast<const uint8_t *>(&dts),pianovideo::FrameClock::Decode)) return false;
+      uint32_t fps;
+      if(cadence.observe(clock,fps)){
+        printf("V8_AUDIT_REJECT stage=declined-rate-measured frame=%u millifps=%u\n",count+1,fps);
+        CFRelease(sample);return false;
+      }
+    }
     previous=dts;
     printf("%s_PACKET index=%u bytes=%zu compressed_sha=%s normalized_bytes=%u normalized_sha=%s pts=%lld/90000 dts=%lld/90000\n",config.isHevc()?"V9":"V8",count,compressed.size(),digest(compressed).c_str(),n,digest(normalized).c_str(),
       CMTimeConvertScale(pts,90000,kCMTimeRoundingMethod_Default).value,CMTimeConvertScale(dts,90000,kCMTimeRoundingMethod_Default).value);
@@ -64,11 +75,11 @@ static bool audit(NSString *path, bool allSamples, bool optIn) {
 }
 int main(int argc,char **argv){
   if(argc<2)return 2;setvbuf(stdout,nullptr,_IOLBF,0);
-  bool allSamples=false,wide=false;int first=1;
+  bool allSamples=false,wide=false,measure=false;int first=1;
   for(;first<argc&&argv[first][0]=='-';++first){
-    if(!strcmp(argv[first],"--all"))allSamples=true;else if(!strcmp(argv[first],"--wide"))wide=true;else return 2;
+    if(!strcmp(argv[first],"--all"))allSamples=true;else if(!strcmp(argv[first],"--wide"))wide=true;else if(!strcmp(argv[first],"--cadence"))measure=true;else return 2;
   }
   if(first>=argc)return 2;
-  @autoreleasepool {for(int i=first;i<argc;++i)if(!audit([NSString stringWithUTF8String:argv[i]],allSamples,wide))return 1;}
+  @autoreleasepool {for(int i=first;i<argc;++i)if(!audit([NSString stringWithUTF8String:argv[i]],allSamples,wide,measure))return 1;}
   return 0;
 }

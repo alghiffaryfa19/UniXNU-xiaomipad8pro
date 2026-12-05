@@ -380,7 +380,7 @@ struct Transport {
   uint64_t lastHostRequest = 0;
 
   Transport() {
-    client = static_cast<Client *>(droidvm_vthost_client_open(this, enqueue, nullptr, 1));
+    client = static_cast<Client *>(droidvm_vthost_client_open(this, enqueue, nullptr, 1, {}));
     assert(client);
   }
   ~Transport() {

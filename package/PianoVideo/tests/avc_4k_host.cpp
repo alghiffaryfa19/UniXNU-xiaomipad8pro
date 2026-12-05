@@ -85,11 +85,11 @@ Verdict verdict(const Stream &s, codec::Config &cfg) {
   // The HEVC switch alone never widens AVC.
   codec::Config other;
   vtcontract::FormatReport hevcOnly;
-  CHECK(vtcontract::formatRequest(start.data(), uint32_t(start.size()), hevcOnly, &other, true, false, true) == v.narrow);
-  v.wide = vtcontract::formatRequest(start.data(), uint32_t(start.size()), wide, &cfg, true, true, true);
+  CHECK(vtcontract::formatRequest(start.data(), uint32_t(start.size()), hevcOnly, &other, true, false) == v.narrow);
+  v.wide = vtcontract::formatRequest(start.data(), uint32_t(start.size()), wide, &cfg, true, true);
   const auto compatible = formatMessage(s, cc("dcan"));
   codec::Config candidate;
-  CHECK(vtcontract::formatRequest(compatible.data(), uint32_t(compatible.size()), can, &candidate, true, true, true) == v.wide);
+  CHECK(vtcontract::formatRequest(compatible.data(), uint32_t(compatible.size()), can, &candidate, true, true) == v.wide);
   CHECK(!strcmp(can.decision, wide.decision));
   if (v.wide) CHECK(cfg.same(candidate));
   v.narrowDecision = narrow.decision;
@@ -138,7 +138,7 @@ void admission() {
       CHECK(!cfg.isHevc() && cfg.depth == 8 && cfg.pixelFormat() == cc("420v") && cfg.format() == cc("avc1"));
       CHECK(cfg.s.width == c.s.width && cfg.s.height == c.s.height && cfg.s.codedWidth == c.s.codedWidth &&
             cfg.s.codedHeight == c.s.codedHeight && cfg.s.level == c.s.level && cfg.s.refs == c.s.refs);
-      CHECK(codec::nativeAdmitted(cfg, true, true) && codec::nativeAdmitted(cfg) == c.narrow);
+      CHECK(codec::nativeAdmitted(cfg, true) && codec::nativeAdmitted(cfg) == c.narrow);
       CHECK(cfg.hfiLevel() == (c.s.level == 50 ? 14u : c.s.level == 51 ? 15u : c.s.level == 52 ? 16u : cfg.hfiLevel()));
       CHECK(cfg.hfiProfile() == (c.s.profile == 100 ? 4u : c.s.profile == 77 ? 2u : 0u));
     }
