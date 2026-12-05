@@ -37,15 +37,32 @@ cat > "$out/piano-osk-watch" <<'SHIM'
 #!/bin/bash
 # a piano-osk-watch stand-in: the subcommand into PIANO_OSK_WATCH_LOG, an overridable verdict
 printf '%s\n' "$*" >> "$PIANO_OSK_WATCH_LOG"
-[ "$1" != --run ] || exit 0
+[ "$1" != --run ] || exec "$(dirname "$0")/osk_daemon_host" --run
 case "${PIANO_OSK_WATCH_VERDICT:-ok}" in
   ok) [ "$2" = status ] && { echo "uac_dlopen=ok"; echo "loginwindow_features=(virtualKeyboard)"; } || echo "loginwindow_feature=$2 (UANVRAM accepted)"
       exit 0 ;;
-  empty) [ "$2" != status ] || echo "loginwindow_features=()"; exit 0 ;;
+  writable)
+    if [ "$2" = on ]; then
+      touch "$PIANO_OSK_STORE"
+    elif [ -f "$PIANO_OSK_STORE" ]; then
+      echo "loginwindow_features=(virtualKeyboard)"
+    else
+      echo "loginwindow_features=()"
+    fi ;;
+  empty) if [ "$2" = status ]; then echo "loginwindow_features=()"; else echo "loginwindow_feature=on (UANVRAM accepted)"; fi ;;
+  broken) exit 70 ;;
   absent) echo "loginwindow_feature=unavailable (UniversalAccessCore or UANVRAM absent on this build)"; exit 69 ;;
 esac
 SHIM
-chmod +x "$out/piano-osk-watch" "$out/activateSettings"
+cat > "$out/launchctl" <<'SHIM'
+#!/bin/sh
+[ "$1" = managername ] || exit 64
+echo "${PIANO_OSK_SHIM_SESSION:-Aqua}"
+SHIM
+chmod +x "$out/piano-osk-watch" "$out/activateSettings" "$out/launchctl"
+export PIANO_OSK_LAUNCHCTL_BIN="$out/launchctl"
+export PIANO_OSK_LOGGER_BIN=/bin/echo
+export PIANO_OSK_STORE="$out/feature-store"
 export PIANO_OSK_DEFAULTS_BIN="$out/defaults"
 export PIANO_OSK_ACTIVATE_BIN="$out/activateSettings"
 export PIANO_OSK_WATCH_BIN="$out/piano-osk-watch"
@@ -99,7 +116,7 @@ grep -q "loginwindow_feature=on (UANVRAM accepted)" "$out/e1"
 "$setup" --enable >"$out/e2"
 [ "$(grep -c 'already set' "$out/e2")" -eq 2 ]
 [ "$(writes)" -eq 2 ]
-[ "$(wc -l < "$PIANO_OSK_ACTIVATE_LOG" | tr -d ' ')" -eq 2 ]
+[ "$(wc -l < "$PIANO_OSK_ACTIVATE_LOG" | tr -d ' ')" -eq 1 ]
 [ "$(watchcalls)" -eq 3 ]
 
 # 5. --check now exits 0 with verdict=enabled.
@@ -140,32 +157,129 @@ rc=0
 "$setup" --bogus >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 64 ]
 
-# First boot must verify the store. A rejected write leaves no success marker.
 export PIANO_OSK_WATCH_BIN="$out/piano-osk-watch"
-export PIANO_OSK_WATCH_VERDICT=absent
-expect_fail "$out/boot1" /bin/sh ../piano-osk-first-boot.sh
+boot() { /bin/sh ../piano-osk-first-boot.sh; }
+pref() { "$out/defaults" read "$1" "$2"; }
+seed() { printf '%s %s=%s\n' "$1" "$2" "$3" >> "$PIANO_OSK_SHIM_STATE"; }
+activations() { grep -cx -- '-u' "$PIANO_OSK_ACTIVATE_LOG" || true; }
+own=com.unixnu.piano
+ua=com.apple.universalaccess
+
+for verdict in ok writable empty absent; do
+  : > "$PIANO_OSK_SHIM_STATE"
+  : > "$PIANO_OSK_WATCH_LOG"
+  export PIANO_OSK_WATCH_VERDICT=$verdict
+  boot >"$out/first"
+  case "$verdict" in
+    ok|writable) result=reached; stamp=oskLoginWindowProvisioned ;;
+    empty|absent) result=unreachable; stamp=oskLoginWindowUnavailable ;;
+  esac
+  [ "$(wc -l < "$out/first")" -eq 1 ]
+  grep -q "loginwindow_feature=$result" "$out/first"
+  [ "$(pref "$own" "$stamp")" = 1 ]
+  calls=$(watchcalls)
+  before=$(writes)
+  boot >"$out/second"
+  [ ! -s "$out/second" ] && [ "$calls" -eq "$(watchcalls)" ] && [ "$before" -eq "$(writes)" ] || exit 1
+done
+echo "First boot: already present, accepted, rejected at readback and unavailable API each logged once; 4 second starts silent"
+
+# A broken helper defers to the next boot. It cannot permanently mark the feature unavailable.
+: > "$PIANO_OSK_SHIM_STATE"
+PIANO_OSK_WATCH_VERDICT=broken boot >"$out/broken"
+grep -q 'deferred until next boot (helper exit 70)' "$out/broken"
+[ ! -s "$PIANO_OSK_SHIM_STATE" ]
+
+# Legacy ignores a previous unreachable verdict and returns the original readback failure on each start.
+seed "$own" oskLoginWindowUnavailable 1
+seed "$own" oskLegacyRestart 1
 export PIANO_OSK_WATCH_VERDICT=empty
-expect_fail "$out/empty" /bin/sh ../piano-osk-first-boot.sh
-if grep -q oskLoginWindowProvisioned "$PIANO_OSK_SHIM_STATE"; then exit 1; fi
+for attempt in 1 2; do
+  rc=0; boot >"$out/legacy-boot" || rc=$?
+  [ "$rc" = 1 ]
+  grep -q 'UANVRAM accepted' "$out/legacy-boot"
+done
 unset PIANO_OSK_WATCH_VERDICT
-/bin/sh ../piano-osk-first-boot.sh
-calls=$(watchcalls)
-/bin/sh ../piano-osk-first-boot.sh
-[ "$calls" -eq "$(watchcalls)" ]
-grep -q 'oskLoginWindowProvisioned=1' "$PIANO_OSK_SHIM_STATE"
 
-# The first Aqua session enables the user's prefs and Pinyin before --run.
-# A later login respects changes to the prefs and the user's input-source list.
-printf '#!/bin/sh\necho pinyin >> "$PIANO_OSK_ACTIVATE_LOG"\n' > "$out/pinyin"
+printf '#!/bin/sh\necho pinyin >> "$PIANO_OSK_PINYIN_LOG"\n' > "$out/pinyin"
 chmod +x "$out/pinyin"
-export PIANO_OSK_PINYIN_BIN="$out/pinyin"
-"$setup" --watch-session
-grep -qx -- '--run' "$PIANO_OSK_WATCH_LOG"
-[ "$calls" -eq "$(watchcalls)" ]
-if [ "$EUID" != 0 ]; then [ "$(grep -cx pinyin "$PIANO_OSK_ACTIVATE_LOG")" = 1 ]; fi
-writesBefore=$(writes)
-"$setup" --watch-session
-[ "$(writes)" = "$writesBefore" ]
-if [ "$EUID" != 0 ]; then [ "$(grep -cx pinyin "$PIANO_OSK_ACTIVATE_LOG")" = 1 ]; fi
+export PIANO_OSK_PINYIN_BIN="$out/pinyin" PIANO_OSK_PINYIN_LOG="$out/pinyin.log"
+export PIANO_OSK_LIVE_LOG="$out/live.log"
 
-echo "piano-osk host suite: policy, daemon harness, setup dry-run/enable/idempotence/check/disable with the login-window attempt and its degrades passed (0 real writes)"
+# Exercise the staged entry all the way into the native run loop. A cover can
+# already be attached on first provisioning, including with an empty stamp.
+session_state() {
+  : > "$PIANO_OSK_SHIM_STATE"
+  : > "$PIANO_OSK_ACTIVATE_LOG"
+  : > "$PIANO_OSK_PINYIN_LOG"
+  : > "$PIANO_OSK_LIVE_LOG"
+  seed "$own" oskFloatingButton 0
+  seed "$ua" virtualKeyboardOnOff "$1"
+  seed "$ua" dwellEnabled "$2"
+}
+for cover in 1 -1; do
+  export PIANO_OSK_SHIM_COVER=$cover
+  want=1; [ "$cover" != 1 ] || want=0
+  session_state "$want" 0
+  for ((i=0; i<100; i++)); do "$setup" --watch-session > "$out/session"; done
+  [ "$(activations)" -eq 0 ]
+  [ ! -s "$PIANO_OSK_LIVE_LOG" ]
+  [ "$(pref "$own" oskSessionProvisioned)" = 1 ]
+  [ "$(grep -cx "$own oskSessionProvisioned=1" "$PIANO_OSK_SHIM_STATE")" = 1 ]
+  if [ "$EUID" != 0 ]; then [ "$(wc -l < "$PIANO_OSK_PINYIN_LOG")" -eq 1 ]; fi
+  echo "Aqua cover=$cover: 100/100 starts reached event loop, exited 0 on request, 0 activations, 1 session stamp"
+
+  session_state "$((1-want))" 1
+  "$setup" --watch-session > "$out/session"
+  [ "$(activations)" -eq 1 ] && [ "$(pref "$ua" virtualKeyboardOnOff)" = "$want" ] || exit 1
+  [ "$(cat "$PIANO_OSK_LIVE_LOG")" = "$want" ]
+  [ "$(pref "$ua" dwellEnabled)" = 0 ] && [ "$(pref "$own" oskSessionProvisioned)" = 1 ] || exit 1
+done
+session_state 1 0
+PIANO_OSK_SHIM_COVER=0 PIANO_OSK_SHIM_EDGES=1 "$setup" --watch-session > "$out/edges"
+[ "$(activations)" -eq 2 ]
+[ "$(cat "$PIANO_OSK_LIVE_LOG")" = $'0\n1' ]
+echo "Changed first start: 1 activation in each cover state; attach and detach: 1 each; cover driver re-matched in the same loop"
+
+session_state 1 1
+"$setup" --watch-session > "$out/dwell"
+[ "$(pref "$ua" dwellEnabled)" = 0 ] && [ "$(pref "$own" oskSessionProvisioned)" = 1 ] || exit 1
+[ "$(activations)" = 0 ] && [ ! -s "$PIANO_OSK_LIVE_LOG" ] || exit 1
+
+session_state 0 1
+before=$(writes)
+for session in LoginWindow Background; do
+  export PIANO_OSK_SHIM_SESSION=$session
+  "$setup" --watch-session
+  "$out/osk_daemon_host" --run
+done
+unset PIANO_OSK_SHIM_SESSION
+[ "$(writes)" = "$before" ] && [ "$(activations)" = 0 ] && [ ! -s "$PIANO_OSK_PINYIN_LOG" ] || exit 1
+echo "LoginWindow and Background: wrapper and direct --run exited 0 before provisioning or event loop"
+
+# Respect opt-out and a later user change to dwell once the stamp exists.
+session_state 0 1
+seed "$own" oskAutoToggle 0
+"$setup" --watch-session > "$out/optout"
+[ "$(activations)" = 0 ] && ! pref "$own" oskSessionProvisioned || exit 1
+seed "$own" oskAutoToggle 1
+seed "$own" oskSessionProvisioned 1
+"$setup" --watch-session > "$out/stamped"
+[ "$(activations)" = 1 ] && [ "$(pref "$ua" dwellEnabled)" = 1 ] || exit 1
+
+# Direct session setup with both keys already correct must also record completion.
+session_state 1 0
+"$setup" --enable --session-prefs > "$out/direct"
+[ "$(activations)" = 0 ] && [ "$(pref "$own" oskSessionProvisioned)" = 1 ] || exit 1
+
+# With legacy enabled the original first setup activates even when both keys match,
+# then the watcher applies its first observation. A stamped restart repeats that observation.
+session_state 1 0
+seed "$own" oskLegacyRestart 1
+"$setup" --watch-session > "$out/legacy-start"
+[ "$(activations)" = 2 ]
+"$setup" --watch-session > "$out/legacy-restart"
+[ "$(activations)" = 3 ]
+echo "Legacy restored: first-boot readback exit 1 twice; unchanged Aqua setup + initial observation activated twice, stamped restart once"
+
+echo "piano-osk host suite passed"

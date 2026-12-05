@@ -22,6 +22,9 @@
 #   piano-osk-setup.sh --dry-run   with --enable/--disable: print the commands instead of running them
 #
 #   piano-osk-setup.sh --watch-session   launchd entry point: provision once, then exec the watcher
+#   defaults write com.unixnu.piano oskLegacyRestart -bool true
+# restores the former session startup, unconditional apply and launchd retry behavior on next launch.
+# Use the same command as root for the first-boot and LoginWindow jobs.
 #
 # Host-test hooks (leave unset otherwise): PIANO_OSK_DEFAULTS_BIN, PIANO_OSK_ACTIVATE_BIN and PIANO_OSK_WATCH_BIN
 # override the binaries.
@@ -37,6 +40,7 @@ WATCH_BIN="${PIANO_OSK_WATCH_BIN:-/usr/local/libexec/piano-osk-watch}"
 MODE=enable
 DRY_RUN=0
 SESSION_PREFS=0
+KEYBOARD_CHANGED=0
 
 usage() {
   echo "usage: piano-osk-setup.sh [--enable | --disable | --check] [--dry-run]" >&2
@@ -77,6 +81,16 @@ set_key() {
   else
     echo "$domain $key=$value (was: ${current:-unset})"
     run "$DEFAULTS_BIN" write "$domain" "$key" -bool "$value"
+    if [ "$domain" = "$UA_DOMAIN" ] && [ "$key" = "$UA_KEY" ]; then KEYBOARD_CHANGED=1; fi
+  fi
+}
+
+activate_changes() {
+  if [ "$KEYBOARD_CHANGED" = 0 ] && [ "$legacy" != 1 ]; then return 0; fi
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "would: $ACTIVATE_BIN -u"
+  elif [ -x "$ACTIVATE_BIN" ]; then
+    "$ACTIVATE_BIN" -u >/dev/null 2>&1 || true
   fi
 }
 
@@ -93,15 +107,20 @@ loginwindow_feature() {
   fi
 }
 
+legacy=$(read_key com.unixnu.piano oskLegacyRestart)
 case "$MODE" in
   watch-session)
-    # Serialize setup with the first HID observation. Otherwise setup could show
-    # the panel just after the watcher hid it for a working keyboard.
-    if [ "$(read_key com.unixnu.piano oskSessionProvisioned)" != 1 ] &&
+    # In Aqua the watcher provisions at its first known physical state, so an
+    # attached cover can start hidden without a temporary show and two applies.
+    if [ "$legacy" = 1 ] && [ "$(read_key com.unixnu.piano oskSessionProvisioned)" != 1 ] &&
        [ "$(read_key com.unixnu.piano oskAutoToggle)" != 0 ]; then
       /bin/bash "$0" --enable --session-prefs && set_key com.unixnu.piano oskSessionProvisioned 1
     fi
     if [ "$EUID" != 0 ] && [ "$(read_key com.unixnu.piano oskPinyinProvisioned)" != 1 ]; then
+      if [ "$legacy" != 1 ]; then
+        manager=$("${PIANO_OSK_LAUNCHCTL_BIN:-/bin/launchctl}" managername) || exit 0
+        [ "$manager" = Aqua ] || exit 0
+      fi
       "${PIANO_OSK_PINYIN_BIN:-/usr/local/libexec/piano-osk-pinyin}" && set_key com.unixnu.piano oskPinyinProvisioned 1
     fi
     # A missing input method must not keep the touch keyboard from starting.
@@ -127,26 +146,17 @@ case "$MODE" in
   enable)
     set_key "$UA_DOMAIN" "$UA_KEY" 1
     set_key "$UA_DOMAIN" "$DWELL_KEY" 0
-    if [ "$DRY_RUN" != 1 ]; then
-      # universalaccessd applies the change at once (ANALYSIS.md section 6); never fail the script over it
-      if [ -x "$ACTIVATE_BIN" ]; then
-        "$ACTIVATE_BIN" -u >/dev/null 2>&1 || true
-      fi
-    else
-      echo "would: $ACTIVATE_BIN -u"
+    activate_changes
+    if [ "$SESSION_PREFS" = 0 ]; then
+      loginwindow_feature on
+    elif [ "$legacy" != 1 ]; then
+      set_key com.unixnu.piano oskSessionProvisioned 1
     fi
-    if [ "$SESSION_PREFS" = 0 ]; then loginwindow_feature on; fi
     echo "enabled=1"
     ;;
   disable)
     set_key "$UA_DOMAIN" "$UA_KEY" 0
-    if [ "$DRY_RUN" != 1 ]; then
-      if [ -x "$ACTIVATE_BIN" ]; then
-        "$ACTIVATE_BIN" -u >/dev/null 2>&1 || true
-      fi
-    else
-      echo "would: $ACTIVATE_BIN -u"
-    fi
+    activate_changes
     loginwindow_feature off
     echo "enabled=0"
     ;;
