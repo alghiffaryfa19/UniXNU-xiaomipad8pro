@@ -1,0 +1,4 @@
+DpuLatchSchedule.h adapts NativeLatchSchedule.h from GopFramebuffer
+(https://github.com/UniXNU/GopFramebuffer), commit 14894a44020d1d63067336159d1391e94021ddd8.
+Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
+BSD-2-Clause-Patent. See LICENSE for the license terms.
