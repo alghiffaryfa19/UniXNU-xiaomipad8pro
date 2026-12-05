@@ -36,7 +36,8 @@ struct Stream {
     s.put(0, 1); s.put(0, 1); // aspect ratio, overscan
     s.put(1, 1); s.put(5, 3); s.put(0, 1); s.put(1, 1); s.put(1, 8); s.put(1, 8); s.put(1, 8);  // BT.709 limited range
     s.put(0, 1);              // chroma location
-    s.put(1, 1); s.put(tick, 32); s.put(scale, 32); s.put(fixed, 1);  // timing
+    s.put(scale != 0, 1);
+    if (scale) { s.put(tick, 32); s.put(scale, 32); s.put(fixed, 1); }
     s.put(0, 1); s.put(0, 1); s.put(0, 1);  // NAL HRD, VCL HRD, pic_struct
     s.put(dpb >= 0, 1);
     if (dpb >= 0) { s.put(1, 1); s.ue(2); s.ue(1); s.ue(16); s.ue(16); s.ue(dpb < 2 ? uint32_t(dpb) : 2); s.ue(uint32_t(dpb)); }

@@ -27,6 +27,8 @@ struct Frame {
 };
 } }
 extern "C" {
+// Set once from the boot arguments before VT is attached.
+extern bool piano_video_wide_decode;
 bool piano_video_native_ready(void);
 bool piano_video_native_wide_hevc(void);
 // The wide reservation and machdep.piano_video_avc_wide: AVC to 4096x2160 level 5.2 (AVC-4K.md).

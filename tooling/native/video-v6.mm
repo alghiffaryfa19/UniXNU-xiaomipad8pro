@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
-// Bounded AVC streaming qualification, never a default decoder registration.
+// Bounded AVC streaming and 4K Main10 qualification.
 // --self-test audits CoreMedia and, when exported, the private PV serializer.
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
@@ -23,6 +23,7 @@
 #include "vt/PianoVideoVTContract.h"
 namespace {
 namespace contract = pianovideo::vtcontract;
+constexpr unsigned kHevcWidth=3840, kHevcHeight=2160, kHevcFrames=12, kFrameTicks=3000;
 std::atomic<unsigned> failures{0};
 unsigned serializerAudits=0,serializerSkips=0;
 bool check(const char *stage, bool good, int status = 0) {
@@ -33,22 +34,33 @@ bool check(const char *stage, bool good, int status = 0) {
 uint64_t nowUs() { static mach_timebase_info_data_t t = []{mach_timebase_info_data_t v;mach_timebase_info(&v);return v;}();return mach_absolute_time()*t.numer/t.denom/1000; }
 void timeout(int) { const char m[]="video-v6: FAIL process-timeout status=124\n";(void)!write(1,m,sizeof m-1);_exit(124); }
 std::string hash(const void *p,size_t n) { uint8_t d[32];CC_SHA256(p,CC_LONG(n),d);char h[65];for(unsigned i=0;i<32;++i)std::snprintf(h+2*i,3,"%02x",d[i]);return h; }
-std::string imageHash(CVImageBufferRef image) {
-  if (!image || CVPixelBufferGetPixelFormatType(image)!=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-      CVPixelBufferGetWidth(image)!=320 || CVPixelBufferGetHeight(image)!=240 ||
-      CVPixelBufferGetPlaneCount(image)!=2 || !CVPixelBufferGetIOSurface(image) ||
-      CVPixelBufferGetWidthOfPlane(image,0)!=320 || CVPixelBufferGetHeightOfPlane(image,0)!=240 ||
-      CVPixelBufferGetWidthOfPlane(image,1)!=160 || CVPixelBufferGetHeightOfPlane(image,1)!=120) return {};
-  if(CVPixelBufferLockBaseAddress(image,kCVPixelBufferLock_ReadOnly))return {};
-  CC_SHA256_CTX ctx;CC_SHA256_Init(&ctx);bool good=true;
+struct Plane { const uint8_t *base; size_t stride; };
+std::string activeHash(const Plane (&planes)[2], unsigned rowBytes, unsigned height) {
+  CC_SHA256_CTX ctx;CC_SHA256_Init(&ctx);
   for(unsigned p=0;p<2;++p) {
-    auto *base=static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(image,p));
-    const size_t stride=CVPixelBufferGetBytesPerRowOfPlane(image,p);
-    if(!base||stride<320){good=false;break;}
-    for(unsigned y=0;y<(p?120:240);++y)CC_SHA256_Update(&ctx,base+y*stride,320);
+    const auto [base,stride]=planes[p];
+    if(!base||stride<rowBytes)return {};
+    for(unsigned y=0;y<(p?height/2:height);++y)CC_SHA256_Update(&ctx,base+y*stride,rowBytes);
   }
-  uint8_t d[32];CC_SHA256_Final(d,&ctx);if(CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly))good=false;
-  char h[65];for(unsigned i=0;i<32;++i)std::snprintf(h+2*i,3,"%02x",d[i]);return good?std::string(h):std::string();
+  uint8_t d[32];CC_SHA256_Final(d,&ctx);
+  char h[65];for(unsigned i=0;i<32;++i)std::snprintf(h+2*i,3,"%02x",d[i]);return h;
+}
+std::string imageHash(CVImageBufferRef image, unsigned width=320, unsigned height=240,
+                      OSType format=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+  const unsigned rowBytes=width*(format==kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange?2:1);
+  if (!image || CVPixelBufferGetPixelFormatType(image)!=format ||
+      CVPixelBufferGetWidth(image)!=width || CVPixelBufferGetHeight(image)!=height ||
+      CVPixelBufferGetPlaneCount(image)!=2 || !CVPixelBufferGetIOSurface(image) ||
+      CVPixelBufferGetWidthOfPlane(image,0)!=width || CVPixelBufferGetHeightOfPlane(image,0)!=height ||
+      CVPixelBufferGetWidthOfPlane(image,1)!=width/2 || CVPixelBufferGetHeightOfPlane(image,1)!=height/2) return {};
+  if(CVPixelBufferLockBaseAddress(image,kCVPixelBufferLock_ReadOnly))return {};
+  Plane planes[2];
+  for(unsigned p=0;p<2;++p) {
+    planes[p]={static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(image,p)),
+               CVPixelBufferGetBytesPerRowOfPlane(image,p)};
+  }
+  const auto sha=activeHash(planes,rowBytes,height);
+  return CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly)?std::string():sha;
 }
 struct Clip {
   const char *name = nullptr;
@@ -73,32 +85,41 @@ bool nals(const std::vector<uint8_t>& v,bool &idr,bool &reference) {
   }
   return picture;
 }
-NSDictionary *manifest(NSString *folder) {
-  NSData *data=[NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:@"manifest.json"]];NSError *error=nil;
+NSDictionary *manifest(NSString *folder, NSString *name=@"manifest.json") {
+  NSData *data=[NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:name]];NSError *error=nil;
   id value=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:&error]:nil;
   if(!check("manifest-json",[value isKindOfClass:[NSDictionary class]]))return nil;return value;
+}
+bool editBoundary(CMSampleBufferRef sample) {
+  // AVAssetReader may emit zero-sample edit-boundary notifications before media.
+  return CMSampleBufferGetNumSamples(sample)==0 && !CMSampleBufferGetDataBuffer(sample) &&
+    !CMSampleBufferGetFormatDescription(sample) &&
+    (CFEqual(CMGetAttachment(sample,CFSTR("EditBoundary"),nullptr) ?: kCFBooleanFalse,kCFBooleanTrue) ||
+     CFEqual(CMGetAttachment(sample,CFSTR("DrainAfterDecoding"),nullptr) ?: kCFBooleanFalse,kCFBooleanTrue) ||
+     CMGetAttachment(sample,CFSTR("PostNotificationWhenConsumed"),nullptr) ||
+     CFEqual(CMGetAttachment(sample,CFSTR("EmptyMedia"),nullptr) ?: kCFBooleanFalse,kCFBooleanTrue));
+}
+AVAssetReader *compressedReader(NSString *file, AVAssetReaderTrackOutput *__strong &output) {
+  AVURLAsset *asset=[AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:file] options:@{AVURLAssetPreferPreciseDurationAndTimingKey:@YES}];
+  NSArray<AVAssetTrack *> *tracks=[asset tracksWithMediaType:AVMediaTypeVideo];
+  if(!check("one-video-track",tracks.count==1))return nil;
+  AVAssetReader *reader=[[AVAssetReader alloc] initWithAsset:asset error:nullptr];
+  output=[[AVAssetReaderTrackOutput alloc] initWithTrack:tracks[0] outputSettings:nil];
+  output.alwaysCopiesSampleData=YES;
+  if(!check("compressed-reader",reader&&[reader canAddOutput:output]))return nil;
+  [reader addOutput:output];
+  return check("reader-start",[reader startReading])?reader:nil;
 }
 bool load(NSString *folder,NSDictionary *m,const char *name,Clip &clip) {
   clip.name=name;NSString *key=[NSString stringWithUTF8String:name];NSDictionary *ref=m[@"fixtures"][key];
   NSString *file=[folder stringByAppendingPathComponent:[key stringByAppendingString:@".mp4"]];NSData *data=[NSData dataWithContentsOfFile:file];
   if(!check("fixture-file-sha",data && hash(data.bytes,data.length)==[ref[@"file_sha256"] UTF8String]))return false;
-  AVURLAsset *asset=[AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:file] options:@{AVURLAssetPreferPreciseDurationAndTimingKey:@YES}];
-  NSArray<AVAssetTrack *> *tracks=[asset tracksWithMediaType:AVMediaTypeVideo];if(!check("one-video-track",tracks.count==1))return false;
-  NSError *error=nil;AVAssetReader *reader=[[AVAssetReader alloc] initWithAsset:asset error:&error];
-  AVAssetReaderTrackOutput *output=[[AVAssetReaderTrackOutput alloc] initWithTrack:tracks[0] outputSettings:nil];
-  output.alwaysCopiesSampleData=YES;if(!check("compressed-reader",reader&&[reader canAddOutput:output]))return false;
-  [reader addOutput:output];if(!check("reader-start",[reader startReading]))return false;
+  AVAssetReaderTrackOutput *output=nil;
+  AVAssetReader *reader=compressedReader(file,output);if(!reader)return false;
   NSArray *packets=ref[@"packets"],*gold=ref[@"output"];
   bool ok=true;int64_t mediaOffset=0;unsigned i=0,editMarkers=0;CMTime previous=kCMTimeInvalid;
   while(CMSampleBufferRef sample=[output copyNextSampleBuffer]) {
-    // AVAssetReader emits zero-sample edit-boundary notifications before
-    // media. They are container events, never AVC AUs sent to the decoder.
-    if(CMSampleBufferGetNumSamples(sample)==0 && !CMSampleBufferGetDataBuffer(sample) &&
-       !CMSampleBufferGetFormatDescription(sample) &&
-       (CFEqual(CMGetAttachment(sample,CFSTR("EditBoundary"),nullptr) ?: kCFBooleanFalse,kCFBooleanTrue) ||
-        CFEqual(CMGetAttachment(sample,CFSTR("DrainAfterDecoding"),nullptr) ?: kCFBooleanFalse,kCFBooleanTrue) ||
-        CMGetAttachment(sample,CFSTR("PostNotificationWhenConsumed"),nullptr) ||
-        CFEqual(CMGetAttachment(sample,CFSTR("EmptyMedia"),nullptr) ?: kCFBooleanFalse,kCFBooleanTrue))) {
+    if(editBoundary(sample)) {
       ++editMarkers;CFRelease(sample);if(editMarkers>8){ok=false;break;}continue;
     }
     const auto bytes=compressed(sample);CMTime p=CMSampleBufferGetPresentationTimeStamp(sample),d=CMSampleBufferGetDecodeTimeStamp(sample);
@@ -135,6 +156,73 @@ std::vector<uint8_t> formatWire(CMVideoFormatDescriptionRef format) {
 std::vector<uint8_t> wire(uint32_t type,uint32_t key,uint32_t kind,const std::vector<uint8_t>& value) {
   using namespace vtwire;std::vector<uint8_t> m(HeaderBytes+16+value.size());uint8_t uuid[16]={};Writer w(m.data(),uint32_t(m.size()));w.header(type,FlagRequest,uuid,103);
   uint8_t *p=m.data()+HeaderBytes;put32(p,uint32_t(16+value.size()));put32(p+4,cc("para"));put32(p+8,key);put32(p+12,kind);memcpy(p+16,value.data(),value.size());return m;
+}
+const char *shaText(id value) {
+  if(![value isKindOfClass:[NSString class]]||[value length]!=64)return nullptr;
+  const char *sha=[value UTF8String];
+  return sha&&std::strspn(sha,"0123456789abcdef")==64?sha:nullptr;
+}
+bool loadHevc(NSString *folder, Clip &clip) {
+  NSDictionary *ref=manifest(folder,@"reference.json");
+  if(!ref)return false;
+  const char *fileSha=shaText(ref[@"file_sha256"]);
+  NSString *file=[folder stringByAppendingPathComponent:@"main10-4k.mp4"];
+  NSData *data=[NSData dataWithContentsOfFile:file];
+  if(!check("hevc-fixture-sha",data && data.length<1024*1024 && fileSha &&
+      [ref[@"file_bytes"] isEqual:@(data.length)] && hash(data.bytes,data.length)==fileSha))return false;
+  std::printf("video-v6: hevc-fixture bytes=%zu sha256=%s\n",size_t(data.length),fileSha);
+  NSArray *gold=ref[@"frames"];
+  if(!check("hevc-reference", [gold isKindOfClass:[NSArray class]] && gold.count==kHevcFrames &&
+      [ref[@"frame_bytes"] isEqual:@(kHevcWidth*kHevcHeight*3)] && shaText(ref[@"p010_sha256"])))return false;
+  AVAssetReaderTrackOutput *output=nil;
+  AVAssetReader *reader=compressedReader(file,output);if(!reader)return false;
+  pianovideo::codec::Config config;
+  std::vector<uint8_t> normalized(contract::kMaxAuBytes);
+  unsigned markers=0;
+  while(CMSampleBufferRef sample=[output copyNextSampleBuffer]) {
+    if(editBoundary(sample)) {
+      CFRelease(sample);
+      if(++markers>8)break;
+      continue;
+    }
+    const unsigned i=unsigned(clip.samples.size());
+    clip.samples.push_back(sample);
+    auto description=CMSampleBufferGetFormatDescription(sample);
+    if(!check("hevc-sample",i<kHevcFrames && description && CMSampleBufferGetNumSamples(sample)==1))return false;
+    if(!clip.format) {
+      clip.format=(CMVideoFormatDescriptionRef)CFRetain(description);
+      auto fmt=formatWire(clip.format);
+      auto request=wire(vtwire::cc("dsta"),vtwire::cc(",fds"),vtwire::cc("=fds"),fmt);
+      contract::FormatReport report;
+      const bool accepted=contract::formatRequest(request.data(),uint32_t(request.size()),report,&config,true);
+      std::printf("video-v6: hevc-format active=%ux%u coded=%ux%u depth=%u level=%u dpb=%u reorder=%u decision=%s\n",
+        config.s.width,config.s.height,config.s.codedWidth,config.s.codedHeight,config.depth,config.s.level,
+        config.s.maxDpb,config.s.maxReorder,report.decision);
+      if(!check("hevc-mixed-only-format",accepted && config.isHevc() && config.depth==10 &&
+          config.s.width==kHevcWidth && config.s.height==kHevcHeight && config.s.level==150 &&
+          config.s.maxDpb==6 && config.s.maxReorder==0 && !pianovideo::codec::nativeAdmitted(config)))return false;
+    }
+    id frame=gold[i];
+    const int64_t ticks=int64_t(i)*kFrameTicks;
+    const CMTime pts=CMTimeMake(ticks,90000);
+    const char *sha=[frame isKindOfClass:[NSDictionary class]]?shaText(frame[@"sha256"]):nullptr;
+    auto bytes=compressed(sample);
+    pianovideo::codec::Picture picture;
+    const uint32_t normalizedSize=contract::normalize(bytes.data(),uint32_t(bytes.size()),
+        normalized.data(),uint32_t(normalized.size()),config,i==0);
+    if(!check("hevc-au-and-timing",CFEqual(clip.format,description) && sha &&
+        [frame[@"pts_90k"] isEqual:@(ticks)] &&
+        CMTimeCompare(CMSampleBufferGetOutputPresentationTimeStamp(sample),pts)==0 &&
+        CMTimeCompare(CMSampleBufferGetDecodeTimeStamp(sample),pts)==0 &&
+        CMTimeCompare(CMSampleBufferGetOutputDuration(sample),CMTimeMake(1,30))==0 &&
+        normalizedSize && pianovideo::codec::accessUnit(bytes.data(),uint32_t(bytes.size()),config,&picture) &&
+        picture.idr==(i==0)))return false;
+    std::printf("video-v6: hevc-au index=%u normalized-bytes=%u sha256=%s\n",
+        i,normalizedSize,hash(normalized.data(),normalizedSize).c_str());
+    clip.gold.emplace_back(sha);
+  }
+  return check("hevc-complete-demux",reader.status==AVAssetReaderStatusCompleted &&
+      markers<=8 && clip.gold.size()==kHevcFrames);
 }
 bool audit(Clip &clip,bool publicOnly) {
   using namespace vtwire;
@@ -201,7 +289,7 @@ struct Held { CVPixelBufferRef image=nullptr;std::string sha; };
 struct Context {
   pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
   Frame frames[64];unsigned count=0,inflight=0,high=0,callbacks=0,images=0,nulls=0,errors=0,beforeFinish=0;
-  uint64_t epoch=0,startUs=0,lastUs=0,longestUs=0,latencySum=0,maxLatency=0;bool finished=false,cancelling=false,invalidated=false;
+  uint64_t epoch=0,startUs=0,lastUs=0,longestUs=0,latencySum=0,maxLatency=0;bool finished=false,cancelling=false,invalidated=false,main10=false;
   const char *phase=nullptr;std::vector<Held> held;
   ~Context(){for(auto &h:held)if(h.image)CVPixelBufferRelease(h.image);pthread_cond_destroy(&changed);pthread_mutex_destroy(&lock);}
 };
@@ -216,7 +304,7 @@ void output(void *arg,void *source,OSStatus status,VTDecodeInfoFlags flags,CVIma
   ++frame->calls;++ctx.callbacks;check("token-exactly-once",frame->calls==1);if(frame->calls==1&&ctx.inflight)--ctx.inflight;
   const uint64_t when=nowUs(),latency=when-frame->submitUs;ctx.latencySum+=latency;ctx.maxLatency=std::max(ctx.maxLatency,latency);
   if(ctx.lastUs)ctx.longestUs=std::max(ctx.longestUs,when-ctx.lastUs);ctx.lastUs=when;
-  std::string sha;if(image)sha=imageHash(image);
+  std::string sha;if(image)sha=ctx.main10?imageHash(image,kHevcWidth,kHevcHeight,kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange):imageHash(image);
   const bool timing=CMTimeCompare(frame->pts,pts)==0&&CMTimeCompare(frame->duration,duration)==0;
   const bool good=!status&&image&&!frame->noOutput&&!frame->reject&&timing&&sha==frame->gold;
   if(image){++frame->images;++ctx.images;if(!ctx.finished)++ctx.beforeFinish;}
@@ -226,8 +314,8 @@ void output(void *arg,void *source,OSStatus status,VTDecodeInfoFlags flags,CVIma
     frame->reject?(status!=0&&!image):frame->noOutput?(!status&&!image&&timing):good,status);
   // Retain at most two delivered surfaces across subsequent pool allocations.
   // Rehash before release so RAW recycling cannot silently alter client pixels.
-  if(good&&ctx.held.size()<2){CVPixelBufferRetain(image);ctx.held.push_back({image,sha});}
-  else if(good&&ctx.callbacks%8==0)releaseHeld(ctx);
+  if(!ctx.main10&&good&&ctx.held.size()<2){CVPixelBufferRetain(image);ctx.held.push_back({image,sha});}
+  else if(!ctx.main10&&good&&ctx.callbacks%8==0)releaseHeld(ctx);
   std::printf("video-v6: frame phase=%s epoch=%llu token=%llu callback=%u status=%d flags=%u pts=%lld/%d duration=%lld/%d image=%u sha256=%s latency-us=%llu\n",
     ctx.phase,(unsigned long long)ctx.epoch,(unsigned long long)token,frame->calls,int(status),unsigned(flags),(long long)pts.value,pts.timescale,
     (long long)duration.value,duration.timescale,image!=nullptr,sha.empty()?"none":sha.c_str(),(unsigned long long)latency);
@@ -240,11 +328,16 @@ CFDictionaryRef specification() {
   const void *keys[]={kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,require,allow},*values[]={kCFBooleanTrue,kCFBooleanTrue,kCFBooleanTrue};
   return CFDictionaryCreate(kCFAllocatorDefault,keys,values,3,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
 }
-VTDecompressionSessionRef create(CMVideoFormatDescriptionRef format,CFDictionaryRef spec,Context &ctx,bool wanted=true) {
-  NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+VTDecompressionSessionRef create(CMVideoFormatDescriptionRef format,CFDictionaryRef spec,Context &ctx,bool wanted=true,
+                                 bool expectHevcDecline=false) {
+  const OSType pixelFormat=ctx.main10?kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(pixelFormat),(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
   VTDecompressionOutputCallbackRecord cb={output,&ctx};VTDecompressionSessionRef session=nullptr;const uint64_t start=nowUs();
   const OSStatus rc=VTDecompressionSessionCreate(kCFAllocatorDefault,format,spec,(__bridge CFDictionaryRef)attrs,&cb,&session);
-  check(wanted?"create-required-hardware-pv":"exclusive-second-rejected",wanted?!rc&&session:rc&&!session,rc);
+  if(expectHevcDecline)
+    check("hevc-wide-declined",!session && (rc==kVTVideoDecoderUnsupportedDataFormatErr || rc==kVTCouldNotFindVideoDecoderErr),rc);
+  else
+    check(wanted?"create-required-hardware-pv":"exclusive-second-rejected",wanted?!rc&&session:rc&&!session,rc);
   std::printf("video-v6: create phase=%s epoch=%llu elapsed-us=%llu status=%d\n",ctx.phase,(unsigned long long)ctx.epoch,(unsigned long long)(nowUs()-start),int(rc));
   if(session&&wanted){CFTypeRef hardware=nullptr;OSStatus query=VTSessionCopyProperty(session,kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,kCFAllocatorDefault,&hardware);
     check("using-hardware",!query&&hardware&&CFEqual(hardware,kCFBooleanTrue),query);if(hardware)CFRelease(hardware);}
@@ -352,6 +445,66 @@ template<class F> bool phase(const char *name,F action) {
   }
   std::printf("video-v6: phase-pass name=%s\n",name);return true;
 }
+bool testP010Hash() {
+  constexpr unsigned width=4,height=4,rowBytes=width*2;
+  uint8_t packed[width*height*3];
+  for(size_t i=0;i<sizeof packed;++i)packed[i]=uint8_t(7*i);
+  uint8_t yPlane[64*height],uvPlane[96*height/2];
+  std::memset(yPlane,0xaa,sizeof yPlane);
+  std::memset(uvPlane,0xbb,sizeof uvPlane);
+  for(unsigned y=0;y<height;++y)std::memcpy(yPlane+64*y,packed+rowBytes*y,rowBytes);
+  for(unsigned y=0;y<height/2;++y)std::memcpy(uvPlane+96*y,packed+rowBytes*(height+y),rowBytes);
+  const auto expected=hash(packed,sizeof packed);
+  const Plane planes[]={{yPlane,64},{uvPlane,96}};
+  bool ok=check("host-p010-active-y-then-uv",activeHash(planes,rowBytes,height)==expected);
+  uvPlane[rowBytes-1]^=0x40;
+  ok &= check("host-p010-active-mutation",activeHash(planes,rowBytes,height)!=expected);
+  const Plane shortStride[]={{yPlane,64},{uvPlane,rowBytes-1}};
+  ok &= check("host-p010-short-stride",activeHash(shortStride,rowBytes,height).empty());
+  return ok;
+}
+bool hevcStream(Clip &clip, CFDictionaryRef spec, const char *name, uint64_t epoch) {
+  Context ctx;
+  ctx.main10=true;ctx.phase=name;ctx.epoch=epoch;ctx.count=kHevcFrames;
+  auto session=create(clip.format,spec,ctx);if(!session)return false;
+  unsigned submitted=0;
+  for(;submitted<kHevcFrames;++submitted)
+    if(!credit(ctx)||!submit(session,clip.samples[submitted],ctx,submitted,kVTDecodeFrame_EnableAsynchronousDecompression,clip.gold[submitted]))
+      break;
+  const bool drained=drain(session,ctx,"hevc-eof-drain");
+  close(session,ctx);
+  pthread_mutex_lock(&ctx.lock);
+  bool complete=submitted==kHevcFrames&&ctx.callbacks==kHevcFrames&&ctx.images==kHevcFrames&&ctx.errors==0;
+  for(unsigned i=0;i<submitted;++i)complete &= ctx.frames[i].calls==1;
+  pthread_mutex_unlock(&ctx.lock);
+  return check("hevc-all-p010-hashes",drained&&complete);
+}
+int runHevc(NSString *folder, bool selfTest, bool control) {
+  std::printf("video-v6: hevc-begin pid=%d mode=%s\n",getpid(),selfTest?"self-test":control?"control":"mixed");
+  Clip clip;
+  if(!phase("hevc-fixture",[&]{return loadHevc(folder,clip);}))return 1;
+  if(selfTest)return phase("hevc-host-p010-hash",[]{return testP010Hash();})?0:1;
+  CFDictionaryRef spec=specification();if(!spec)return 1;
+  bool ok;
+  if(control) {
+    Context ctx;
+    ctx.main10=true;ctx.phase="hevc-control";
+    ok=phase(ctx.phase,[&]{
+      auto session=create(clip.format,spec,ctx,false,true);
+      const bool declined=!session;
+      close(session,ctx);
+      return declined;
+    });
+  } else {
+    // Keep client callback identities distinct across the two sessions.
+    const uint64_t epoch=uint64_t(getpid())*2;
+    ok=phase("hevc-first",[&]{return hevcStream(clip,spec,"hevc-first",epoch);}) &&
+      phase("hevc-reopen",[&]{return hevcStream(clip,spec,"hevc-reopen",epoch+1);});
+  }
+  CFRelease(spec);
+  if(ok)std::printf("video-v6: PASS hevc-%s failures=0\n",control?"control":"mixed");
+  return ok?0:1;
+}
 int run(NSString *folder,bool qualify,bool publicOnly) {
   std::printf("video-v6: begin pid=%d stamp-us=%llu hardware-required=%u pv-required=%u\n",getpid(),(unsigned long long)nowUs(),unsigned(qualify),unsigned(qualify));
   if(!phase("rejection-contract",[]{rejectionContractTest();return true;}))return 1;
@@ -376,6 +529,15 @@ int run(NSString *folder,bool qualify,bool publicOnly) {
 }
 int main(int argc,char **argv) {
   setvbuf(stdout,nullptr,_IOLBF,0);signal(SIGALRM,timeout);alarm(300);
-  if(argc!=3||(strcmp(argv[1],"--self-test")&&strcmp(argv[1],"--self-test-public-only")&&strcmp(argv[1],"--qualify"))){std::fprintf(stderr,"usage: video-v6 --self-test|--self-test-public-only|--qualify FIXTURE_DIR\n");return 2;}
-  @autoreleasepool { return run([NSString stringWithUTF8String:argv[2]],!strcmp(argv[1],"--qualify"),!strcmp(argv[1],"--self-test-public-only")); }
+  if(argc==3) @autoreleasepool {
+    const std::string mode=argv[1];
+    NSString *folder=[NSString stringWithUTF8String:argv[2]];
+    if(mode=="--self-test-hevc"||mode=="--qualify-hevc"||mode=="--expect-hevc-decline")
+      return runHevc(folder,mode=="--self-test-hevc",mode=="--expect-hevc-decline");
+    if(mode=="--self-test"||mode=="--self-test-public-only"||mode=="--qualify")
+      return run(folder,mode=="--qualify",mode=="--self-test-public-only");
+  }
+  std::fprintf(stderr,"usage: video-v6 --self-test|--self-test-public-only|--qualify FIXTURE_DIR\n"
+                      "       video-v6 --self-test-hevc|--qualify-hevc|--expect-hevc-decline HEVC_FIXTURE_DIR\n");
+  return 2;
 }

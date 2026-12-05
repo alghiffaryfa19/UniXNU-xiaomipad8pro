@@ -311,7 +311,7 @@ struct Harness {
   size_t queued = 0, stallCount = 0;
   unsigned firstStallPoll = 0, lastStallPoll = 0;
   bool blockEmits = false;
-  void *client = droidvm_vthost_client_open(this, enqueue, &task, 23, {});
+  void *client = droidvm_vthost_client_open(this, enqueue, &task, 23);
   uint64_t rid = 1;
 
   ~Harness(){close();}

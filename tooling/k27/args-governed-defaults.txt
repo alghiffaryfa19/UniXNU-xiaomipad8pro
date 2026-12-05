@@ -136,9 +136,10 @@ data-store-write-back|A|1|package/NativeRamBlock/NativeRamBlock.cpp:859|uint32_t
 data-store-batch-publish|A|1|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = (1), batchMib = 256, splitRequest = 8, queueRequest = 0;
 data-store-split|A|8|package/NativeRamBlock/NativeRamBlock.cpp:861|uint32_t batchRequest = 1, batchMib = 256, splitRequest = (8), queueRequest = 0;
 piano-extra-ram|A|1|package/include/PianoExtraRamKernel.h:31|uint32_t master = (1), driver = 0, testArg = 1;
-piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:174|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
-piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:179|bootArg\("piano-video-extra-ram-hevc", (1)\)
-piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:184|clampArg\("piano-video-au-4m", (1), 1\)
+piano-video-extra-ram|A|1|package/PianoVideo/PianoVideo.cpp:176|gArgs\.extraRam = bootArg\("piano-video-extra-ram", (1)\)
+piano-video-extra-ram-hevc|A|1|package/PianoVideo/PianoVideo.cpp:182|bootArg\("piano-video-extra-ram-hevc", (1)\)
+piano-video-wide-decode|A|0|package/PianoVideo/PianoVideo.cpp:177|bootArg\("piano-video-wide-decode", (0)\) == 1|wide decode qualification boot
+piano-video-au-4m|A|1|package/PianoVideo/PianoVideo.cpp:187|clampArg\("piano-video-au-4m", (1), 1\)
 piano-gpu-hang-ms|A|10000|package/PianoA830/board/PianoA830.cpp:670|bootArg\("piano-gpu-hang-ms", (10000)\)
 piano-gpu-idle-votes|A|3|package/PianoA830/board/PianoA830.cpp:804|bootArg\("piano-gpu-idle-votes", (3)\)
 piano-gpu-user-vm|A|1|package/PianoA830/board/PianoA830.cpp:2737|bootArg\("piano-gpu-user-vm", (1)\)
@@ -202,7 +203,7 @@ piano-wifi|A|8|package/PianoWifi/PianoWifi.cpp:8538|bootArg\("piano-wifi", piano
 piano-wifi|A|8|package/PianoWifi/PianoWifiEthernet.cpp:521|uint32_t level = pianoboot::(kDefaultWifiLevel), takeEn0 = 0;|driver level
 piano-audio|A|10|package/PianoAudio/PianoAudio.cpp:88|bootArg\("piano-audio", pianoboot::(kDefaultAudioLevel)|driver level
 piano-policy|A|2|package/PianoPolicy/PianoPolicy.cpp:133|bootArg\("piano-policy", pianoboot::(kDefaultPolicyLevel)|driver level
-piano-video|A|6|package/PianoVideo/PianoVideo.cpp:156|bootArg\("piano-video", pianoboot::(kDefaultVideoLevel)|driver level
+piano-video|A|6|package/PianoVideo/PianoVideo.cpp:161|bootArg\("piano-video", pianoboot::(kDefaultVideoLevel)|driver level
 piano-power|A|2|package/PianoAudio/PianoAudio.cpp:102|bootArg\("piano-power", pianoboot::(kDefaultPowerLevel)|driver level
 piano-power|A|2|package/PianoDwc3/PianoDwc3.cpp:1859|bootArg\("piano-power", pianoboot::(kDefaultPowerLevel)|driver level
 piano-power|A|2|package/PianoPower/PianoPower.cpp:186|bootArg\("piano-power", pianoboot::(kDefaultPowerLevel)|driver level
@@ -213,7 +214,7 @@ piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2899|bootArg\("piano-power
 piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2997|bootArg\("piano-power", pianoboot::(kDefaultPowerLevel)|driver level
 piano-sensors|A|4|package/PianoPower/PianoAdsp.cpp:1571|uint32_t sensors = pianoboot::(kDefaultSensorsLevel);|driver level
 piano-sensors|A|4|package/PianoSensors/PianoSensors.cpp:110|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
-piano-sensors|A|4|package/PianoVideo/PianoVideo.cpp:1980|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
+piano-sensors|A|4|package/PianoVideo/PianoVideo.cpp:1981|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
 piano-bt|A|5|package/PianoBluetooth/PianoBluetooth.cpp:134|bootArg\("piano-bt", pianoboot::(kDefaultBluetoothLevel)|driver level
 piano-camera|A|5|package/PianoCamera/PianoCamera.cpp:222|bootArg\("piano-camera", pianoboot::(kDefaultCameraLevel)|driver level
 piano-input|A|2|package/PianoInput/PianoInput.cpp:131|bootArg\("piano-input", pianoboot::(kDefaultInputLevel)|driver level
@@ -245,8 +246,8 @@ piano-usbhost-handoff|A|6|package/PianoDwc3/PianoDwc3.cpp:167|bootArg\("piano-us
 piano-usbhost-back|A|3600|package/PianoUsbHost/PianoUsbHost.cpp:176|bootArg\("piano-usbhost-back", gArgs\.handoff == 6 \? (3600) : 0\)|diagnostic default=0
 data-store-large-io|A|1|package/NativeRamBlock/NativeRamBlock.cpp:896|uint32_t large = (1);\n  PE_parse_boot_argn\("data-store-large-io"|diagnostic default=0
 piano-gpu-suspend|A|1|package/PianoA830/board/PianoA830.cpp:2550|bootArg\("piano-gpu-suspend", (1)\)|diagnostic default=0
-piano-video-vt|A|1|package/PianoVideo/PianoVideo.cpp:169|bootArg\("piano-video-vt", gArgs\.level == 6 \? (1) : 0\)|diagnostic default=0
-piano-video-unload|A|1|package/PianoVideo/PianoVideo.cpp:170|bootArg\("piano-video-unload", \(gArgs\.level == 4 .* gArgs\.level == 6\) \? (1) : 0\)
+piano-video-vt|A|1|package/PianoVideo/PianoVideo.cpp:173|bootArg\("piano-video-vt", gArgs\.level == 6 \? (1) : 0\)|diagnostic default=0
+piano-video-unload|A|1|package/PianoVideo/PianoVideo.cpp:174|bootArg\("piano-video-unload", \(gArgs\.level == 4 .* gArgs\.level == 6\) \? (1) : 0\)
 piano-wifi-sbs|A|0|package/PianoWifi/PianoWifi.cpp:455|uint32_t sbs = (0);\n    PE_parse_boot_argn\("piano-wifi-sbs"|diagnostic default=2
 piano-llcc-island|A|4|package/PianoA830/board/PianoA830.cpp:1158|bootArg\("piano-llcc-island", (4)\)|diagnostic default=0xffffffff
 piano-llcc-island|A|4|package/PianoPower/PianoAdsp.cpp:1247|uint32_t island = (4);\n    PE_parse_boot_argn\("piano-llcc-island"

@@ -116,10 +116,10 @@ static unsigned avc4kFormats(bool serializer, void *createFn, void *appendFn, vo
     auto *parameter=message.data()+HeaderBytes;put32(parameter,uint32_t(16+bytes));put32(parameter+4,cc("para"));put32(parameter+8,cc(",fds"));put32(parameter+12,cc("=fds"));
     assert(!CMBlockBufferCopyDataBytes(description,0,bytes,parameter+16));CFRelease(description);
     pianovideo::codec::Config config;contract::FormatReport report;
-    const bool narrow=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config,true,false);
+    const bool narrow=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config,true,false, true);
     std::printf("AVC4K_REAL_FORMAT %ux%u envelope=1080p accepted=%u decision=%s\n",stream.width,stream.height,unsigned(narrow),report.decision);
     assert(!narrow&&!strcmp(report.decision,"avc-native-envelope"));
-    const bool wide=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config,true,true);
+    const bool wide=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config,true,true, true);
     std::printf("AVC4K_REAL_FORMAT %ux%u envelope=4K accepted=%u decision=%s coded=%ux%u level=%u\n",stream.width,stream.height,unsigned(wide),
                 report.decision,config.s.codedWidth,config.s.codedHeight,config.s.level);
     assert(wide&&config.s.width==stream.width&&config.s.height==stream.height&&config.s.codedHeight==stream.codedHeight);

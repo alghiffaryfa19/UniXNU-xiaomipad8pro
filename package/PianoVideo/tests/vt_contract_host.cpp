@@ -3,8 +3,6 @@
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -I ../vt vt_contract_host.cpp -o /tmp/vt_contract_host && /tmp/vt_contract_host
 #include "PianoVideoVTContract.h"
 #include "HEVCFixture.h"
-#include "VTFrameFixture.h"
-using namespace vtfixture;
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -49,6 +47,44 @@ static std::vector<uint8_t> picture(const avc::Config &c,unsigned type,unsigned 
 static void appendNal(std::vector<uint8_t> &out,const std::vector<uint8_t> &nal) {
   const auto at=out.size();out.resize(at+4);vtwire::put32(out.data()+at,uint32_t(nal.size()));out.insert(out.end(),nal.begin(),nal.end());
 }
+static void appendAtom(std::vector<uint8_t> &out,uint32_t kind,const void *p,uint32_t n) {
+  const auto at=out.size();out.resize(at+8+n);vtwire::put32(out.data()+at,8+n);vtwire::put32(out.data()+at+4,kind);if(n)memcpy(out.data()+at+8,p,n);
+}
+// tableMask: bit0 appends ssiz, bit1 appends stia (3 is the QuickTime/AVFoundation shape,
+// 0 is FFmpeg/mpv's: 0 size and 0 timing entries, IINA.md). duplicate repeats each emitted
+// sample-table atom; the byte-exact checks must still refuse a duplicate.
+static std::vector<uint8_t> frameRequest(const std::vector<uint8_t> &sample,uint32_t flags=1,unsigned count=1,unsigned sizeDelta=0,unsigned timingBytes=72,const std::vector<uint8_t> *format=nullptr,unsigned tableMask=3,bool duplicate=false) {
+  using namespace vtwire;
+  uint8_t uuid[16]={},head[256]={};Writer w(head,sizeof head);w.header(cc("dfrm"),FlagRequest,uuid,23);w.s64(cc(",frm"),124);w.u32(cc(",dfl"),flags);
+  std::vector<uint8_t> body;uint32_t bytes=uint32_t(sample.size())+sizeDelta;uint8_t timing[80]={};
+  uint32_t scale=90000,valid=1;memcpy(timing+24+8,&scale,4);memcpy(timing+24+12,&valid,4);
+  appendAtom(body,cc("nsmp"),&count,4);
+  if(tableMask&1){appendAtom(body,cc("ssiz"),&bytes,4);if(duplicate)appendAtom(body,cc("ssiz"),&bytes,4);}
+  if(tableMask&2){appendAtom(body,cc("stia"),timing,timingBytes);if(duplicate)appendAtom(body,cc("stia"),timing,timingBytes);}
+  if(format)appendAtom(body,cc("fdsc"),format->data(),uint32_t(format->size()));appendAtom(body,cc("sdat"),sample.data(),uint32_t(sample.size()));
+  std::vector<uint8_t> sbuf;appendAtom(sbuf,cc("sbuf"),body.data(),uint32_t(body.size()));
+  std::vector<uint8_t> request(head,head+w.size());const auto at=request.size();request.resize(at+16+sbuf.size());
+  put32(request.data()+at,uint32_t(16+sbuf.size()));put32(request.data()+at+4,cc("para"));put32(request.data()+at+8,cc(",sbf"));put32(request.data()+at+12,cc("=sbf"));memcpy(request.data()+at+16,sbuf.data(),sbuf.size());return request;
+}
+static std::vector<uint8_t> entry(unsigned key,uint32_t type,const std::vector<uint8_t> &value) {
+  std::vector<uint8_t> body;uint8_t idx[2]={uint8_t(key),uint8_t(key>>8)};
+  appendAtom(body,vtwire::cc("idxk"),idx,2);appendAtom(body,type,value.data(),uint32_t(value.size()));
+  std::vector<uint8_t> out;appendAtom(out,vtwire::cc("keyv"),body.data(),uint32_t(body.size()));return out;
+}
+static std::vector<uint8_t> sampleFormatBody(const std::vector<uint8_t> &conf,bool protection=false,bool duplicate=false,uint32_t codecType=vtwire::cc("avc1"),uint32_t width=320,uint32_t height=240,bool stringKey=false) {
+  using namespace vtwire;uint8_t plist[4096];Plist pl;int top=pl.data(conf.data(),uint32_t(conf.size()));unsigned n=pl.write(top,plist,sizeof plist);CHECK(n);
+  auto e=entry(codecType==cc("hvc1")?112:105,cc("datv"),{plist,plist+n});
+  if(stringKey){
+    Plist key;uint8_t name[128];const unsigned bytes=key.write(key.string(codecType==cc("hvc1")?"hvcC":"avcC"),name,sizeof name);
+    std::vector<uint8_t> body;appendAtom(body,cc("strk"),name,bytes);appendAtom(body,cc("datv"),plist,n);
+    e.clear();appendAtom(e,cc("keyv"),body.data(),uint32_t(body.size()));
+  }
+  auto descriptions=e;if(duplicate)descriptions.insert(descriptions.end(),e.begin(),e.end());
+  if(protection){auto sinf=entry(109,cc("datv"),{plist,plist+n});descriptions.insert(descriptions.end(),sinf.begin(),sinf.end());}
+  auto dict=entry(49,cc("dict"),descriptions);std::vector<uint8_t> extn;appendAtom(extn,cc("dict"),dict.data(),uint32_t(dict.size()));
+  std::vector<uint8_t> fdsc;uint32_t media=cc("vide"),codec=codecType,dims[2]={width,height};
+  appendAtom(fdsc,cc("mdia"),&media,4);appendAtom(fdsc,cc("codc"),&codec,4);appendAtom(fdsc,cc("vdim"),dims,8);appendAtom(fdsc,cc("extn"),extn.data(),uint32_t(extn.size()));return fdsc;
+}
 static void streamTests() {
   const auto s=makeSps(), p=makePps();auto conf=avcc(s,p);avc::Config c;
   CHECK(avc::config(conf.data(),uint32_t(conf.size()),c));CHECK(c.valid()&&c.pocType==0&&c.hfiProfile()==2&&c.hfiLevel()==4&&c.s.maxReorder==1&&c.s.maxDpb==2);
@@ -86,20 +122,12 @@ static void streamTests() {
     for(auto request:{frameRequest(sample,1,2),frameRequest(sample,1,1,1),frameRequest(sample,1,1,0,71),frameRequest(sample,1,1,0,80)})CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!report.transportReject);
     // IINA.md: FFmpeg/mpv sample buffers carry 0 size and 0 timing entries, so Apple's
     // serializer sends neither ssiz nor stia. Both are optional; when absent the sample size
-    // is the AU data length and a sample without timestamps leaves the media clock unset. Either
+    // is the AU data length and the timing stays unset (validated, never consumed). Either
     // atom alone is still checked byte-exact when present, so these shapes stay accepted.
     for(unsigned mask:{0u,1u,2u}){
       auto request=frameRequest(sample,1,1,0,72,nullptr,mask);
       CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.hasToken&&
         !strcmp(report.decision,"accept")&&report.sampleTableAbsent==(mask==0u));
-    }
-    for(unsigned mask:{0u,2u,4u,6u,14u}){
-      const auto request=frameRequest(sample,1,1,0,72,nullptr,mask);
-      CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped));
-      const auto expected=(mask&8)?FrameClock::Decode:(mask&2)?FrameClock::Presentation:
-                          (mask&4)?FrameClock::OutputPresentation:FrameClock::None;
-      CHECK(report.clock.source==expected);
-      if(mask)CHECK(report.clock.epoch==7 && report.clock.us==((mask&8)?-1000000:-500000));
     }
     // Present-but-wrong keeps today's sample-metadata refusal: wrong ssiz length, wrong stia
     // length and duplicate atoms, with or without the other atom.
@@ -206,7 +234,7 @@ static void hevcContractTests() {
       large.extensions=ext.data();large.extensionsSize=uint32_t(ext.size());
       CHECK(!vtcontract::format(large,&report,&parsed)&&!strcmp(report.decision,"hevc-native-envelope"));
       CHECK(!codec::nativeAdmitted(wide,true));
-      CHECK(!vtcontract::format(large,&report,&parsed,true) && !strcmp(report.decision,wide.s.level==183?"level-high":"level-workload"));
+      CHECK(!vtcontract::format(large,&report,&parsed,true) && !strcmp(report.decision,codec::aboveDailyLimit(wide.s) ? "hevc-native-envelope" : "coded-rate-unknown"));
     }
     hevcfixture::Fixture higher(depth,true,3840,2160,186);
     codec::Config outside;
@@ -342,12 +370,12 @@ static void hevcConfigSeiTests() {
       CHECK(!vtcontract::formatRequest(start.data(), start.size(), format, &active));
       CHECK(!strcmp(format.decision, "hevc-native-envelope"));
     }
-    CHECK(vtcontract::formatRequest(start.data(), start.size(), format, &active, wide));
+    CHECK(vtcontract::formatRequest(start.data(), start.size(), format, &active, wide, false, true));
     CHECK(active.same(control) && active.parameterBytes() == control.parameterBytes());
     // Exercise the descriptor and Config::same() predicates used by active dcan.
     for (const auto &config : {f.hvcc, fourArrays, changed.hvcc, invalid}) {
       const auto request = hevcFormatRequest(cc("dcan"), extensions(config), width, height);
-      const bool parsed = vtcontract::formatRequest(request.data(), request.size(), format, &candidate, wide);
+      const bool parsed = vtcontract::formatRequest(request.data(), request.size(), format, &candidate, wide, false, true);
       CHECK(parsed == (config != invalid));
       CHECK((parsed && active.same(candidate)) == (config == f.hvcc || config == fourArrays));
     }
@@ -356,7 +384,7 @@ static void hevcConfigSeiTests() {
       const uint8_t fullRange[] = {'n', 'c', 'l', 'x', 0, 1, 0, 1, 0, 1, 0x80};
       appendAtom(ext, kind, fullRange, kind == cc("colr") ? sizeof(fullRange) : 0);
       const auto request = hevcFormatRequest(cc("dsta"), ext, width, height);
-      CHECK(!vtcontract::formatRequest(request.data(), request.size(), format, &candidate, wide));
+      CHECK(!vtcontract::formatRequest(request.data(), request.size(), format, &candidate, wide, false, true));
       CHECK(!strcmp(format.decision, "protected-or-codec-mismatch"));
     }
 

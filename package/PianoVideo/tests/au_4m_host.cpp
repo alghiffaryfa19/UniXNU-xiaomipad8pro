@@ -167,7 +167,7 @@ static void submitGate() {
     const Bytes idr = stream.idr(0, 1400000);
     const Bytes au = avcfixture::lengthPrefixed({stream.sps, stream.pps, idr});
     CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
-    CHECK(codec::nativeAdmitted(cfg, true));   // the 4K wide admission the submit gate requires first
+    CHECK(codec::nativeAdmitted(cfg, true, true));   // the 4K wide admission the submit gate requires first
     Bytes staging(vtcontract::kMaxAuBytesWide, 0xa5);
     const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), staging.data(),
                                             vtcontract::auCapBytes(), cfg, true);   // the staging walk, cap in force
@@ -184,7 +184,7 @@ static void submitGate() {
     Bytes au;
     for (const auto &nal : {fixture.vps, fixture.sps, fixture.pps, idr}) hevcfixture::append(au, nal);
     CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
-    CHECK(codec::nativeAdmitted(cfg, true));
+    CHECK(codec::nativeAdmitted(cfg, true, true));
     Bytes staging(vtcontract::kMaxAuBytesWide, 0xa5);
     const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), staging.data(),
                                             vtcontract::auCapBytes(), cfg, true);

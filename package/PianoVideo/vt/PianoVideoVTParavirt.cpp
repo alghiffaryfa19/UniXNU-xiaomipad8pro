@@ -16,20 +16,13 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <sys/proc.h>
-#include <sys/codesign.h>
-#include <sys/ubc.h>
-#include <sys/vnode.h>
 #include <kern/task.h>
 #include "PianoVideoVTContract.h"
-
-#include "PianoVideoVTClient.h"
-namespace vtclient = pianovideo::vtclient;
-extern "C" vnode_t proc_getexecutablevnode(proc_t);
 
 extern kmod_info_t g_kernel_kmod_info;
 static IOBufferMemoryDescriptor *capture;
 extern "C" {
-void *droidvm_vthost_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid, vtclient::Identity identity);
+void *droidvm_vthost_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid);
 bool droidvm_vthost_available(void);
 void droidvm_vthost_client_close(void *host);
 int droidvm_vthost_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount);
@@ -94,14 +87,21 @@ static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direc
     IOLockUnlock(captureLock);
 }
 
-// The PV service publishes one WebKit family name. initWithTask authenticates
-// its GPU process before allocating any transport resources.
+// LT-B5 B1 (private evidence notes ANALYSIS section 12): Safari's GPU process may open this service only on a virtual
+// device (GPUProcess.sb (system-attribute virtual-device)), which piano is not. With boot-arg piano-video-vt-grant=1 the service names
+// "com.apple.WebKit" in NativeSandboxGrantProcess (the k27 kernel's per-service grant: is_io_service_open_extended skips the MACF open
+// checks for a process whose first 16 name characters match). The kernel compares only 16 characters, which also covers WebContent and
+// Networking, so the user client then admits a com.apple.WebKit* process only if it holds the GPU process's own entitlement
+// (com.apple.rootless.storage.WebKitGPUSandbox: on WebKit.GPU.xpc, not on WebContent / Networking, checked on 27.2).
 static bool pianoVtGrant() {
     static int grant = -1;
     // default ON since y12i (Safari hardware decode qualified: v131y12i-qual1/qual3); piano-video-vt-grant=0 turns it off
     if (grant < 0) { uint32_t v = 1; PE_parse_boot_argn("piano-video-vt-grant", &v, sizeof v); grant = v == 1; }
     return grant == 1;
 }
+static constexpr const char PianoVtGrantPrefix[] = "com.apple.WebKit";            // 16 characters: the kernel's compare length
+static constexpr const char PianoVtGrantEntitlement[] = "com.apple.rootless.storage.WebKitGPUSandbox";
+
 class AppleVideoToolboxParavirtualizationDriver : public IOService {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationDriver)
 public:
@@ -113,9 +113,9 @@ public:
         // registry records exactly what this service implements; IOUserClientClass is consumed by IOServiceOpen.
         setProperty("piano-video-vt-guest-gate", "IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0)");
         if (pianoVtGrant()) {
-            setProperty("NativeSandboxGrantProcess", vtclient::GrantName);
-            IOLog("PianoVideoVT G1: sandbox grant %s (16-char kernel match), admitted only with %s\n", vtclient::GrantName,
-                  vtclient::GpuEntitlement);
+            setProperty("NativeSandboxGrantProcess", PianoVtGrantPrefix);
+            IOLog("PianoVideoVT G1: sandbox grant %s (16-char kernel match), admitted only with %s\n", PianoVtGrantPrefix,
+                  PianoVtGrantEntitlement);
         }
         IOLog("PianoVideo: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
         // Synchronously: a process that writes kern.piano_video_vt finds the service as soon as the write returns.
@@ -132,7 +132,6 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     task_t owner;
     int ownerPid;
     char ownerName[32];
-    vtclient::Identity identity;
     IOLock *lock;
     IOBufferMemoryDescriptor *send;
     IOMemoryMap *sendMap;
@@ -169,23 +168,13 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
         ownerPid = proc_pid(process);
         proc_name(ownerPid,ownerName,sizeof ownerName);
     }
-    const bool webKit = vtclient::grantName(ownerName) || (process && vtclient::grantName(proc_best_name(process)));
-    OSObject *entitled = webKit ? IOUserClient::copyClientEntitlement(task, vtclient::GpuEntitlement) : nullptr;
-    const char *signingId = process ? cs_identity_get(process) : nullptr;
-    // The Chrome GPU, renderer and utility helpers share a short process name.
-    // Read the full executable name from the owning task, including Aperitif GPU.
-    vnode_t executable = vtclient::equals(signingId, "com.google.Chrome.helper") ? proc_getexecutablevnode(process) : nullptr;
-    const char *basename = executable ? vnode_getname(executable) : nullptr;
-    identity = vtclient::identify(webKit, entitled == kOSBooleanTrue, process && csproc_get_platform_binary(process),
-                                  signingId, executable ? csproc_get_teamid(process) : nullptr, basename);
-    if (basename) vnode_putname(basename);
-    if (executable) vnode_put(executable);
-    if (entitled) entitled->release();
-    if (webKit && pianoVtGrant()) {
-        const bool allowed = identity.qualifiesForGrant();
-        IOLog("PianoVideoVT G1: %s pid %d name %s (WebKit GPU identity and entitlement %d)\n",
-              allowed ? "admitted" : "refused", ownerPid, ownerName, allowed);
-        if (!allowed) return false;
+    if (pianoVtGrant() && !strncmp(ownerName, PianoVtGrantPrefix, sizeof PianoVtGrantPrefix - 1)) {
+        OSObject *entitled = task ? IOUserClient::copyClientEntitlement(task, PianoVtGrantEntitlement) : nullptr;
+        const bool gpu = entitled == kOSBooleanTrue;
+        if (entitled) entitled->release();
+        IOLog("PianoVideoVT G1: %s pid %d name %s (WebKit GPU entitlement %d)\n", gpu ? "admitted" : "refused", ownerPid, ownerName,
+              gpu);
+        if (!gpu) return false;
     }
     setProperty("piano-video-owner-pid",uint64_t(ownerPid),32);
     setProperty("piano-video-owner-name",ownerName);
@@ -199,7 +188,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
     droidvm_vtpv_opens = droidvm_vtpv_opens + 1;
     IOLog("PianoVideo: vt user client opened by pid %d (count %u)\n", ownerPid, droidvm_vtpv_opens);
     IOLog("PianoVideoVT V9c: owner pid %d name %s source owning-task\n",ownerPid,ownerName);
-    host = droidvm_vthost_client_open(this, sendToGuest, owner, ownerPid, identity);
+    host = droidvm_vthost_client_open(this, sendToGuest, owner, ownerPid);
     return host != nullptr;
 }
 

@@ -78,8 +78,8 @@ void admission(const hevcfixture::Fixture &fixture, codec::Config &cfg) {
   const auto start = formatMessage(fixture.hvcc, cc("dsta"));
   assert(!vtcontract::formatRequest(start.data(), uint32_t(start.size()), report, &cfg));
   assert(!strcmp(report.decision, "hevc-native-envelope"));
-  assert(!codec::nativeAdmitted(cfg) && codec::nativeAdmitted(cfg, true));
-  assert(vtcontract::formatRequest(start.data(), uint32_t(start.size()), report, &cfg, true));
+  assert(!codec::nativeAdmitted(cfg) && codec::nativeAdmitted(cfg, true, true));
+  assert(vtcontract::formatRequest(start.data(), uint32_t(start.size()), report, &cfg, true, false, true));
   assert(report.width == Width && report.height == Height && report.codec == cc("hvc1"));
   assert(cfg.isHevc() && cfg.depth == fixture.depth && cfg.s.profile == (fixture.depth == 8 ? 1u : 2u));
   assert(cfg.s.level == 150 && cfg.pixelFormat() == (fixture.depth == 8 ? cc("420v") : cc("x420")));
@@ -88,12 +88,12 @@ void admission(const hevcfixture::Fixture &fixture, codec::Config &cfg) {
 
   const auto compatible = formatMessage(fixture.hvcc, cc("dcan"));
   codec::Config candidate;
-  assert(vtcontract::formatRequest(compatible.data(), uint32_t(compatible.size()), report, &candidate, true));
+  assert(vtcontract::formatRequest(compatible.data(), uint32_t(compatible.size()), report, &candidate, true, false, true));
   assert(cfg.same(candidate));
   const hevcfixture::Vui rate{.ticks=1};
   hevcfixture::Fixture different(fixture.depth, true, Width, Height, 150, 0, 2, &rate);
   const auto changed = formatMessage(different.hvcc, cc("dcan"));
-  assert(vtcontract::formatRequest(changed.data(), uint32_t(changed.size()), report, &candidate, true));
+  assert(vtcontract::formatRequest(changed.data(), uint32_t(changed.size()), report, &candidate, true, false, true));
   assert(!cfg.same(candidate));
 }
 
