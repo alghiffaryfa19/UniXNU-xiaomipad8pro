@@ -128,3 +128,24 @@ Firmware (`gen80000_gmu.bin`, `_sqe.fw`, `_aqe.fw`, `_zap.mbn`) is never committ
 after checking their pinned lengths and SHA-256.
 
 License: MIT.
+
+### Windowed OpenGL on Piano
+
+SkyLight opens the accelerator with IOAccel surface type `0x20`. The boot argument
+`piano-gpu-gl-surface-client=0|1` and root-writable `machdep.piano_gpu_gl_surface_client`
+control new opens. The image defaults to 1. Set 0 to restore the foreign-type rejection.
+Existing connections keep their setting until close.
+
+Selector 7 (SetIDMode) takes a 32-bit surface ID and mode with bit `0x4000` set.
+The 27.3 IOKit helper passes two zero-extended scalar inputs and zero struct bytes.
+An eight-byte inline record containing both fields is also accepted with zero scalars. Selector 9 (SetShape) takes scalar inputs `{2,0}` and twelve bytes, a zero
+32-bit plane count followed by signed 16-bit x, y, width and height. Width and height
+must be nonnegative. Both methods are synchronous, input-only, and keep their records
+inline in the connection. The app and WindowServer own the IOSurface. Closing the port
+or losing the owning task terminates the connection.
+
+Kernel log lines beginning with `PianoA830 GL surface:` record the first successful
+SetIDMode and SetShape on each connection. Other selectors return `kIOReturnUnsupported`. The first call per
+selector logs its number and the calling task across all connections during a boot.
+All low-byte selectors have dedicated bits. The diagnostic also remembers the first
+256 distinct higher numbers, then prints one saturation notice.
