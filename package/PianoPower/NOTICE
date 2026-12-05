@@ -1,0 +1,9 @@
+UniXNU-sheng, commit 43cd7a8945fca28d84d1b6b5b549d03065761a87
+package/CpuFreqProbe.cpp is BSD-2-Clause-Patent. The CPU bandwidth demand
+tiers, immediate raises, elapsed-time release and completion-accounted
+BCM updates are adapted for Piano's shared DRV-2 voter.
+
+linux-sm8750-piano, commit 51d28211803b96101b444a762da201166cac8187
+arch/arm64/boot/dts/qcom/sm8750.dtsi and drivers/interconnect/qcom/sm8750.c
+supply the SM8750 CPU path topology, peak bandwidth OPPs, and BCM fields.
+No Linux driver code is included.

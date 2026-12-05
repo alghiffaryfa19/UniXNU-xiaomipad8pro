@@ -28,6 +28,10 @@ mkdir -p "$O/host-tests"
 "$D/package/common/tests/run.sh" >&2
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/uplow_host.cpp" -o "$O/host-tests/uplow_host"
 "$O/host-tests/uplow_host" || { echo "Error: PianoThermal uplow interrupt host tests failed" >&2; exit 1; }
+RPMH=$D/package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$RPMH" -o "$O/host-tests/Sm8750Rpmh.o"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror "$P/tests/cpu_icc_host.cpp" "$O/host-tests/Sm8750Rpmh.o" -o "$O/host-tests/cpu_icc_host"
+"$O/host-tests/cpu_icc_host" || { echo "Error: PianoThermal CPU ICC host tests failed" >&2; exit 1; }
 DTB=${PIANO_DTB:-$D/out/inputs/piano-boot.dtb}
 if [ -f "$DTB" ] && command -v dtc > /dev/null; then
   "$O/host-tests/thermal_host" --map > "$O/host-tests/map.txt"
@@ -40,9 +44,10 @@ if [ -f "$DTB" ] && command -v dtc > /dev/null; then
   python3 "$D/tooling/k27/check-tsens-irq.py" "$DTB" "$O/host-tests/uplow-map.txt" \
     || { echo "Error: TsensIrq.h's interrupt table differs from the DT's TSENS nodes" >&2; exit 1; }
 fi
-python3 "$D/tooling/k27/build-native-kext.py" PianoThermal "$P/PianoThermal.cpp" "$P/PianoThermalAdc.cpp" "$P/PianoThermalIrq.cpp" \
+python3 "$D/tooling/k27/build-native-kext.py" PianoThermal "$P/PianoThermal.cpp" "$P/PianoThermalAdc.cpp" "$P/PianoThermalIrq.cpp" "$P/PianoCpuIcc.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" --obj "${K27_OBJ:-k27-native-obj}"
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # The GPU hooks (adreno830_dcvs_park, adreno830_thermal_state) come from PianoA830, a library of the descriptor, resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _adreno830_dcvs_park \
-  --library-prefix _adreno830_thermal_state --library-prefix _piano_log_verbose --library-prefix _piano_spmi_words | cut -c1-160 >&2
+  --library-prefix _adreno830_thermal_state --library-prefix _piano_log_verbose --library-prefix _piano_spmi_words \
+  --library-prefix _Sm8750CmdDb --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhCpuIcc | cut -c1-160 >&2

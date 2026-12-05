@@ -77,6 +77,7 @@ enum {
     Sm8750RpmhLockStepUs = 10,
     Sm8750RpmhLockSteps = 200000,           /* 2 s */
     Sm8750RpmhLockOwnerGpu = 0x41383330,    /* 'A830' */
+    Sm8750RpmhLockOwnerCpu = 0x43505500,    /* 'CPU' */
 
     /* votes, ARCHITECTURE 4.3.2-4.3.3 */
     Sm8750RpmhLowSvs = 0x40,                /* RPMH_REGULATOR_LEVEL_LOW_SVS: cx/mx with pagani-gpu-rails=0 */
@@ -237,6 +238,16 @@ int Sm8750RpmhArcTop(const Sm8750RpmhArc *arc, uint32_t *hlvl);
 /* BCM_TCS_CMD: commit<<30 | valid<<29 | (x & 0x3fff)<<14 | (y & 0x3fff). */
 uint32_t Sm8750BcmCommand(int commit, int valid, uint32_t x, uint32_t y);
 
+/* A nonzero keepalive floor is also used when the bandwidth rounds to zero. */
+static inline uint32_t Sm8750BcmPeakField(uint32_t kbps, uint16_t width, uint32_t buswidth, uint32_t unit)
+{
+    const uint64_t peak = (uint64_t)kbps * width / buswidth;
+    const uint64_t vote = peak * 1000 / unit;
+    if (!vote)
+        return 1;
+    return vote > Sm8750RpmhBcmVoteMask ? Sm8750RpmhBcmVoteMask : (uint32_t)vote;
+}
+
 /* {mx, cx} when raising, {cx, mx} when lowering; waits on both. */
 int Sm8750RpmhRailRequest(const Sm8750RpmhResources *res, uint32_t mx_hlvl, uint32_t cx_hlvl, int raise,
     Sm8750RpmhRequest *out);
@@ -281,6 +292,11 @@ int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *
 void Sm8750RpmhSetIrqOnly(uint32_t irq_only);
 int Sm8750RpmhWriteActive(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
     uint32_t wait_mask, Sm8750RpmhResult *result);
+/* Install ADSP's temporary HLOS BCM requests. A null request withdraws them
+ * and restores the other HLOS votes. mask_votes identifies bit-mask BCMs by
+ * index in the request. All transactions and the merge use the DRV-2 lock. */
+int Sm8750RpmhAdspIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result);
 /* Query one validated cmd-db resource's current DRV-2 vote. Only the transport
  * registers are written. *data receives CMD_RESP_DATA on success. */
 int Sm8750RpmhReadActive(const Sm8750RpmhIo *drv2, uint32_t addr, uint32_t *data, Sm8750RpmhResult *result);
@@ -292,6 +308,12 @@ int Sm8750RpmhReadActive(const Sm8750RpmhIo *drv2, uint32_t addr, uint32_t *data
  * 0 when the lock was not taken or the version / layout is not the expected one (`result`->step says where). */
 uint32_t Sm8750RpmhAmcBcm(const Sm8750RpmhIo *drv2, Sm8750RpmhCmd *out, uint32_t max, Sm8750RpmhResult *result);
 int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, Sm8750RpmhResult *result);
+
+/* Install/replace one CPU peak-only overlay on the same HLOS voter. Null
+ * restores the other clients. Never wait for the owner lock. A retained
+ * completion is reconciled, under that lock, before the next BCM request. */
+int Sm8750RpmhCpuIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result);
 
 /* DRV-2 lock (ARCHITECTURE 4.3.4). One 32-bit word, `sm8750_rpmh_drv2_owner`, defined weak in
  * every user (this file and SOC kits/Sm8750Platform/Rpmh.h for the touch votes), so the kernel

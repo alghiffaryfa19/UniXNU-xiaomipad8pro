@@ -305,7 +305,7 @@ static uint32_t rsc_read(void *context, uint32_t reg)
 {
     Rsc *m = context;
     CHECK(!(reg & 3) && reg < 0x10000);
-    CHECK(Sm8750RpmhDrv2Owner() == Sm8750RpmhLockOwnerGpu);    /* DRV-2 is only touched under the lock */
+    CHECK(Sm8750RpmhDrv2Owner() == Sm8750RpmhLockOwnerGpu || Sm8750RpmhDrv2Owner() == Sm8750RpmhLockOwnerCpu);    /* DRV-2 is only touched under the lock */
     m->reads++;
     return m->regs[reg / 4];
 }
@@ -314,7 +314,7 @@ static void rsc_write(void *context, uint32_t reg, uint32_t value)
 {
     Rsc *m = context;
     CHECK(!(reg & 3) && reg < 0x10000);
-    CHECK(Sm8750RpmhDrv2Owner() == Sm8750RpmhLockOwnerGpu);
+    CHECK(Sm8750RpmhDrv2Owner() == Sm8750RpmhLockOwnerGpu || Sm8750RpmhDrv2Owner() == Sm8750RpmhLockOwnerCpu);
     CHECK(reg < tcs(Sm8750RpmhActiveTcs) || reg >= tcs(8));    /* sleep, wake and fast-path TCSes: never */
     CHECK(reg != Sm8750RpmhTcsBase + 4);                        /* IRQ_STATUS is read-only: cleared via IRQ_CLEAR */
     m->writes++;
@@ -1679,6 +1679,115 @@ static void test_host_suspend(void)
 }
 #endif
 
+static void test_adsp_icc(void)
+{
+    Rsc *m = rsc_new(3, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhResult r;
+    const uint32_t ddr = 0x50008, mask = 0x50010, other = 0x50000;
+    const Sm8750RpmhRequest request = {
+        .cmd = {{ddr, 0x20064064}, {mask, 0x60000001}}, .count = 2, .wait_mask = 2,
+    };
+    const Sm8750RpmhCmd gpu[] = {{ddr, 0x600280c8}, {other, 0x60000001}};
+    m->read_response = UINT32_MAX;
+    CHECK(Sm8750RpmhAdspIcc(&io, &request, 2, &r) == Sm8750RpmhIoError);
+    CHECK(m->nsent == 1 && m->sent[0].msgid[0] == Sm8750RpmhMsgIdRead);
+    CHECK(Sm8750RpmhAdspIcc(&io, NULL, 0, &r) == Sm8750RpmhOk && m->nsent == 1);
+
+    m->read_response = 0x20000002;
+    CHECK(Sm8750RpmhWriteActive(&io, gpu, 2, 3, &r) == Sm8750RpmhOk);
+    CHECK(Sm8750RpmhAdspIcc(&io, &request, 2, &r) == Sm8750RpmhOk);
+    CHECK(r.step == Sm8750RpmhStepDone && m->nsent == 5);
+    CHECK(m->sent[2].msgid[0] == Sm8750RpmhMsgIdRead && m->sent[2].addr[0] == ddr);
+    CHECK(m->sent[3].msgid[0] == Sm8750RpmhMsgIdRead && m->sent[3].addr[0] == mask);
+    check_sent(&m->sent[4], 2, 2, (const uint32_t[]){ddr, mask}, (const uint32_t[]){0x20064064, 0x60000003});
+
+    CHECK(Sm8750RpmhWriteActive(&io, gpu, 2, 3, &r) == Sm8750RpmhOk);
+    check_sent(&m->sent[5], 2, 3, (const uint32_t[]){ddr, other}, (const uint32_t[]){0x6008c0c8, gpu[1].data});
+    CHECK(Sm8750RpmhAdspIcc(&io, NULL, 0, &r) == Sm8750RpmhOk);
+    check_sent(&m->sent[6], 2, 2, (const uint32_t[]){ddr, mask}, (const uint32_t[]){0x200280c8, 0x60000002});
+    CHECK(Sm8750RpmhWriteActive(&io, gpu, 2, 3, &r) == Sm8750RpmhOk);
+    CHECK(!memcmp(&m->sent[1], &m->sent[7], sizeof(Sent)));
+    free(m);
+}
+
+static void test_cpu_icc(void)
+{
+    Rsc *m = rsc_new(3, 16);
+    const Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhResult r;
+    const uint32_t ddr = 0x50008, mask = 0x50010;
+    const uint32_t addresses[] = {ddr, mask};
+    Sm8750RpmhRequest mid = {.count = 2, .wait_mask = 2};
+    mid.cmd[0] = (Sm8750RpmhCmd){ddr, Sm8750BcmCommand(0, 1, 0, 200)};
+    mid.cmd[1] = (Sm8750RpmhCmd){mask, Sm8750BcmCommand(1, 1, 0, 1)};
+    Sm8750RpmhRequest high = mid, adsp = mid, invalid = mid;
+    high.cmd[0].data = Sm8750BcmCommand(0, 1, 0, 400);
+    adsp.cmd[0].data = Sm8750BcmCommand(0, 1, 25, 150);
+    adsp.cmd[1].data = Sm8750BcmCommand(1, 1, 0, 2);
+    invalid.cmd[0].data = adsp.cmd[0].data;
+    const Sm8750RpmhCmd gpu[] = {{ddr, Sm8750BcmCommand(1, 1, 10, 300)}};
+    const Sm8750RpmhCmd gpu2[] = {{ddr, Sm8750BcmCommand(1, 1, 20, 350)}};
+    CHECK(Sm8750RpmhCpuIcc(&io, &invalid, 2, &r) == Sm8750RpmhArgument && !m->nsent);
+    CHECK(Sm8750RpmhCpuIcc(&io, NULL, 0, &r) == Sm8750RpmhOk && !m->nsent);
+
+    CHECK(touch_try_cas() && Sm8750RpmhCpuIcc(&io, &mid, 2, &r) == Sm8750RpmhBusy && !m->nsent && !m->now);
+    touch_release();
+    const uint32_t stale = tcs(0);
+    m->regs[(stale + m->enable) / 4] = 1;
+    m->regs[(stale + m->msg + 4) / 4] = ddr;
+    CHECK(Sm8750RpmhCpuIcc(&io, &mid, 2, &r) == Sm8750RpmhBusy && !m->nsent);
+    m->regs[(stale + m->enable) / 4] = 0;
+
+    /* The CPU joins early. ADSP can add/remove its own vote while CPU stays. */
+    m->read_response = 0x20000002;
+    CHECK(Sm8750RpmhCpuIcc(&io, &mid, 2, &r) == Sm8750RpmhOk && m->nsent == 3);
+    check_sent(&m->sent[2], 2, 2, addresses, (const uint32_t[]){Sm8750BcmCommand(0, 1, 0, 200), 0x60000003});
+    CHECK(Sm8750RpmhCpuIcc(&io, &mid, 2, &r) == Sm8750RpmhOk && m->nsent == 3);
+    CHECK(Sm8750RpmhAdspIcc(&io, &adsp, 2, &r) == Sm8750RpmhOk && m->nsent == 4);
+    check_sent(&m->sent[3], 2, 2, addresses, (const uint32_t[]){Sm8750BcmCommand(0, 1, 25, 200), 0x60000003});
+    CHECK(Sm8750RpmhWriteActive(&io, gpu, 1, 1, &r) == Sm8750RpmhOk);
+    check_sent(&m->sent[4], 1, 1, addresses, (const uint32_t[]){Sm8750BcmCommand(1, 1, 35, 300)});
+
+    /* A delayed CPU raise stays pending. Never send an overlapping GPU/ADSP
+     * replacement until the old request is known complete. */
+    m->complete_ms = 10;
+    CHECK(Sm8750RpmhCpuIcc(&io, &high, 2, &r) == Sm8750RpmhTimeout && r.polls == 8);
+    CHECK(m->nsent == 6 && !Sm8750RpmhDrv2Owner());
+    CHECK(Sm8750RpmhWriteActive(&io, gpu2, 1, 1, &r) == Sm8750RpmhBusy && m->nsent == 6);
+    CHECK(Sm8750RpmhAdspIcc(&io, NULL, 0, &r) == Sm8750RpmhBusy && m->nsent == 6);
+    // The model advances one TCS at a time. Hold the outstanding slot's
+    // registers while the unrelated BCM completes in another slot.
+    const unsigned retained = m->pending;
+    const uint64_t started = m->triggered_at;
+    m->pending = ~0u;
+    m->complete_ms = 1;
+    const Sm8750RpmhCmd display[] = {{0x50020, 0x60000001}};
+    CHECK(Sm8750RpmhWriteActive(&io, display, 1, 1, &r) == Sm8750RpmhOk && r.tcs != retained);
+    CHECK(m->nsent == 7 && m->regs[(stale + m->enable) / 4] == 3);
+    m->pending = retained;
+    m->triggered_at = started;
+    m->complete_ms = 10;
+    rsc_delay(m, 1000);
+    m->complete_ms = 1;
+    CHECK(Sm8750RpmhCpuIcc(&io, &high, 2, &r) == Sm8750RpmhOk && m->nsent == 7);
+    CHECK(!m->regs[(stale + m->enable) / 4] && !m->regs[(stale + m->control) / 4]);
+    CHECK(Sm8750RpmhAdspIcc(&io, NULL, 0, &r) == Sm8750RpmhOk);
+    check_sent(&m->sent[7], 2, 2, addresses, (const uint32_t[]){Sm8750BcmCommand(0, 1, 10, 400), 0x60000003});
+
+    /* A late GPU write also advances the underlying word before CPU release. */
+    m->complete_ms = Sm8750RpmhPolls + 1;
+    CHECK(Sm8750RpmhWriteActive(&io, gpu2, 1, 1, &r) == Sm8750RpmhTimeout);
+    CHECK(Sm8750RpmhCpuIcc(&io, NULL, 0, &r) == Sm8750RpmhBusy && m->nsent == 9);
+    rsc_delay(m, 1000);
+    m->complete_ms = 1;
+    CHECK(Sm8750RpmhCpuIcc(&io, NULL, 0, &r) == Sm8750RpmhOk);
+    check_sent(&m->sent[9], 2, 2, addresses, (const uint32_t[]){Sm8750BcmCommand(0, 1, 20, 350), 0x60000002});
+    CHECK(Sm8750RpmhCpuIcc(&io, NULL, 0, &r) == Sm8750RpmhOk && m->nsent == 10);
+    free(m);
+    puts("PASS: CPU ICC merge, retained completion and restoration");
+}
+
 int main(void)
 {
     test_cmd_db_copy();
@@ -1693,6 +1802,7 @@ int main(void)
     test_tcs_sequence(3, 0);
     test_tcs_read(2);
     test_tcs_read(3);
+    test_adsp_icc();
     test_amc_bcm(2);
     test_amc_bcm(3);
     test_tcs_busy();
@@ -1714,6 +1824,7 @@ int main(void)
     test_host_ddr_floor_retries_failed_release();
     test_host_suspend();
 #endif
+    test_cpu_icc();
     puts("PASS: SM8750 RPMh cmd-db lookups, DRV-2 ACTIVE TCS protocol, DRV-2 lock and host vote policy");
     return 0;
 }

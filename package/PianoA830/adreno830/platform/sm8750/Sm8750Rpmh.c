@@ -354,13 +354,8 @@ static int ddr_request(const Sm8750RpmhResources *res, uint32_t kbps, BcmUse use
         } else if (!kbps && use == GmuTable) {
             data = Sm8750BcmCommand(commit, 0, 0, 0);
         } else {                            /* host SH0/MC0 are keepalive: never below x = y = 1 */
-            uint64_t peak = (uint64_t)kbps * bcm[i]->width / buswidth[i];
-            uint64_t vote = peak * 1000 / bcm[i]->unit;
-            if (!vote)
-                vote = 1;
-            if (vote > Sm8750RpmhBcmVoteMask)
-                vote = Sm8750RpmhBcmVoteMask;
-            data = Sm8750BcmCommand(commit, 1, (uint32_t)vote, (uint32_t)vote);
+            const uint32_t vote = Sm8750BcmPeakField(kbps, bcm[i]->width, buswidth[i], bcm[i]->unit);
+            data = Sm8750BcmCommand(commit, 1, vote, vote);
         }
         out->cmd[i].addr = bcm[i]->addr;
         out->cmd[i].data = data;
@@ -439,7 +434,7 @@ static uint32_t RpmhIrqOnly = 1;
 
 void Sm8750RpmhSetIrqOnly(uint32_t irq_only)
 {
-    RpmhIrqOnly = irq_only ? 1u : 0u;
+    __atomic_store_n(&RpmhIrqOnly, irq_only ? 1u : 0u, __ATOMIC_RELAXED);
 }
 
 typedef struct {
@@ -449,6 +444,7 @@ typedef struct {
 typedef struct {
     const Sm8750RpmhIo *io;
     Sm8750RpmhResult *result;
+    uint32_t irq_only, completed;
 } Ctx;
 
 static uint32_t rd(Ctx *c, uint32_t reg)
@@ -495,7 +491,40 @@ static int command_ok(const Sm8750RpmhCmd *cmd)
     }
 }
 
-static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, uint32_t *response)
+static Layout active_layout(uint32_t hardware)
+{
+    /* Linux rpmh_rsc_reg_offset_ver_2_7 / _ver_3_0 */
+    return ((hardware >> 16) & 0xff) == 2 ? (Layout){0x10, 0x14, 0x18, 0x1c, 0x30, 20}
+                                         : (Layout){0x20, 0x24, 0x28, 0x2c, 0x34, 24};
+}
+
+static int tcs_complete(Ctx *c, Layout l, uint32_t base, uint32_t bit, unsigned n, uint32_t irq_only)
+{
+    Sm8750RpmhResult *r = c->result;
+    r->status = rd(c, base + l.status);
+    r->irq_status = rd(c, RscIrqStatus);
+    int done = irq_only ? (r->irq_status & bit) != 0 : r->status == 1;
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t v = rd(c, base + l.msgid + 12 + i * l.stride);
+        r->command[i] = v;
+        if (!irq_only)
+            done &= v != 0xffffffffu && (v & Sm8750RpmhCmdComplete) == Sm8750RpmhCmdComplete;
+    }
+    return done;
+}
+
+static int clean_tcs(Ctx *c, Layout l, uint32_t base, uint32_t bit, uint32_t original_irq)
+{
+    if (wr_checked(c, base + l.control, Sm8750RpmhAmcEnable) || wr_checked(c, base + l.control, 0) ||
+        wr_checked(c, base + l.enable, 0) || wr_checked(c, base + l.wait, 0))
+        return Sm8750RpmhIoError;
+    wr(c, RscIrqClear, bit);
+    const uint32_t current = rd(c, RscIrqEnable);
+    return wr_checked(c, RscIrqEnable, (current & ~bit) | (original_irq & bit));
+}
+
+static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, uint32_t *response,
+    uint32_t max_polls)
 {
     Sm8750RpmhResult *r = c->result;
     r->step = Sm8750RpmhStepHardware;
@@ -505,8 +534,7 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
     uint32_t ncmd = (r->config >> 27) & 0x1f;
     if ((major != 2 && major != 3) || ntcs < 3 || ntcs > 16 || ncmd < 3 || ncmd > 16 || n > ncmd)
         return Sm8750RpmhUnsupported;
-    /* Linux rpmh_rsc_reg_offset_ver_2_7 / _ver_3_0 */
-    const Layout l = major == 2 ? (Layout){0x10, 0x14, 0x18, 0x1c, 0x30, 20} : (Layout){0x20, 0x24, 0x28, 0x2c, 0x34, 24};
+    const Layout l = active_layout(r->hardware);
 
     r->step = Sm8750RpmhStepSelect;
     uint32_t slot;
@@ -527,9 +555,10 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
 
     r->step = Sm8750RpmhStepIrqMask;
     const uint32_t irq = r->irq_enable = rd(c, RscIrqEnable);
+    c->irq_only = __atomic_load_n(&RpmhIrqOnly, __ATOMIC_RELAXED);
     /* The TCS's own IRQ_STATUS bit is the completion source (RpmhIrqOnly): arm it — 0 keeps the
      * old rule and masks it, as Linux's disable does for its interrupt-free callers. */
-    int rc = wr_checked(c, RscIrqEnable, RpmhIrqOnly ? (irq | bit) : (irq & ~bit));
+    int rc = wr_checked(c, RscIrqEnable, c->irq_only ? (irq | bit) : (irq & ~bit));
     if (rc)
         return rc;
 
@@ -553,19 +582,11 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
         wr(c, base + l.control, Sm8750RpmhAmcEnable | Sm8750RpmhAmcTrigger);
         r->step = Sm8750RpmhStepPoll;
         rc = Sm8750RpmhTimeout;
-        for (uint32_t p = 0; p < Sm8750RpmhPolls; p++) {
+        for (uint32_t p = 0; p < max_polls; p++) {
             c->io->delay(c->io->context, Sm8750RpmhPollUs);
             r->polls = p + 1;
-            r->status = rd(c, base + l.status);
-            r->irq_status = rd(c, RscIrqStatus);    /* the completion bit; recorded for the timeout evidence too */
-            int done = RpmhIrqOnly ? (r->irq_status & bit) != 0 : r->status == 1;
-            for (unsigned i = 0; i < n; i++) {
-                uint32_t v = rd(c, base + l.msgid + 12 + i * l.stride);
-                r->command[i] = v;
-                if (!RpmhIrqOnly)
-                    done &= v != 0xffffffffu && (v & Sm8750RpmhCmdComplete) == Sm8750RpmhCmdComplete;
-            }
-            if (done) {
+            if (tcs_complete(c, l, base, bit, n, c->irq_only)) {
+                c->completed = 1;
                 rc = Sm8750RpmhOk;
                 break;
             }
@@ -584,17 +605,270 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
     /* Only an untriggered or a completed TCS goes back to the pool. */
     const uint32_t failed_step = r->step;
     r->step = Sm8750RpmhStepCleanup;
-    if (wr_checked(c, base + l.control, Sm8750RpmhAmcEnable) || wr_checked(c, base + l.control, 0) ||
-        wr_checked(c, base + l.enable, 0) || wr_checked(c, base + l.wait, 0))
-        return Sm8750RpmhIoError;
-    wr(c, RscIrqClear, bit);
-    uint32_t current = rd(c, RscIrqEnable);
-    if (wr_checked(c, RscIrqEnable, (current & ~bit) | (irq & bit)))
+    if (clean_tcs(c, l, base, bit, irq))
         return Sm8750RpmhIoError;
     r->step = rc ? failed_step : (uint32_t)Sm8750RpmhStepDone;
     if (!rc && response)
         *response = reply;
     return rc;
+}
+
+/* DRV-2 holds one delivered word per BCM. Keep the underlying word (GPU or
+ * boot) plus the temporary ADSP and CPU requests under the same owner lock. */
+typedef struct {
+    Sm8750RpmhRequest vote;
+    uint32_t mask_votes, base[Sm8750RpmhMaxCommands];
+} IccOverlay;
+
+typedef struct {
+    IccOverlay adsp, cpu;
+} IccState;
+
+static IccState Icc;
+static int CpuIccQualified;    /* stays set once the opt-in CPU caller has joined */
+static struct {
+    unsigned count;
+    uint32_t irq_only;
+    uint32_t addresses[Sm8750RpmhMaxCommands];
+    Sm8750RpmhResult transfer;
+    IccState next;
+} IccPending;
+
+static int overlay_index(const IccOverlay *overlay, uint32_t addr)
+{
+    for (unsigned i = 0; i < overlay->vote.count; i++)
+        if (overlay->vote.cmd[i].addr == addr)
+            return (int)i;
+    return -1;
+}
+
+static uint32_t overlay_word(const IccOverlay *overlay, uint32_t addr, uint32_t base)
+{
+    const int at = overlay_index(overlay, addr);
+    if (at < 0)
+        return base;
+    const uint32_t vote = overlay->vote.cmd[at].data, commit = base & (1u << 30);
+    if (!(base & (1u << 29)))
+        return Sm8750BcmCommand(commit, 1, vote >> 14, vote);
+    if (overlay->mask_votes & (1u << at))
+        return Sm8750BcmCommand(commit, 1, 0, vote | base);
+
+    const uint32_t mask = Sm8750RpmhBcmVoteMask;
+    const uint32_t x = ((base >> 14) & mask) + ((vote >> 14) & mask);
+    const uint32_t peak = vote & mask, base_peak = base & mask;
+    return Sm8750BcmCommand(commit, 1, x > mask ? mask : x, peak > base_peak ? peak : base_peak);
+}
+
+static uint32_t compose_word(const IccState *state, uint32_t addr, uint32_t base)
+{
+    return overlay_word(&state->cpu, addr, overlay_word(&state->adsp, addr, base));
+}
+
+/* A late response must be consumed before another BCM write can supersede it.
+ * The TCS stays reserved while other, non-BCM DRV-2 users can take the lock. */
+static int reap_icc(Ctx *c)
+{
+    if (!IccPending.count)
+        return 0;
+    const Sm8750RpmhResult transfer = IccPending.transfer;
+    const Layout l = active_layout(transfer.hardware);
+    const uint32_t base = Sm8750RpmhTcsBase + transfer.tcs * Sm8750RpmhTcsStride, bit = 1u << transfer.tcs;
+    if (!tcs_complete(c, l, base, bit, IccPending.count, IccPending.irq_only))
+        return Sm8750RpmhBusy;
+
+    Icc = IccPending.next;
+    IccPending.count = 0;
+    return clean_tcs(c, l, base, bit, transfer.irq_enable);
+}
+
+static int overlaps_icc(const Sm8750RpmhCmd *cmds, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) {
+        const uint32_t addr = cmds[i].addr;
+        if (overlay_index(&Icc.adsp, addr) >= 0 || overlay_index(&Icc.cpu, addr) >= 0)
+            return 1;
+        for (unsigned j = 0; j < IccPending.count; j++)
+            if (addr == IccPending.addresses[j])
+                return 1;
+    }
+    return 0;
+}
+
+static int transact_icc(Ctx *ctx, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, uint32_t *response,
+    const IccState *next, unsigned max_polls)
+{
+    const int rc = transact(ctx, cmds, n, wait_mask, response, max_polls);
+    if (CpuIccQualified && rc == Sm8750RpmhTimeout) {
+        IccPending.count = n;
+        IccPending.irq_only = ctx->irq_only;
+        for (unsigned i = 0; i < n; i++)
+            IccPending.addresses[i] = cmds[i].addr;
+        IccPending.transfer = *ctx->result;
+        IccPending.next = next ? *next : Icc;
+    } else if (next && (!rc || (CpuIccQualified && ctx->completed))) {
+        Icc = *next;
+    }
+    return rc;
+}
+
+/* A timed-out legacy BCM write can leave an untracked baseline even after
+ * hardware responds. Establish CPU ownership only with no older retained
+ * transaction touching this path. */
+static int check_cpu_path(Ctx *c, const Sm8750RpmhRequest *request)
+{
+    const uint32_t hardware = rd(c, RscId), config = rd(c, RscConfig);
+    const uint32_t major = (hardware >> 16) & 0xff, ntcs = (config >> (6 * RscDrvId)) & 0x3f;
+    const uint32_t ncmd = (config >> 27) & 0x1f;
+    if ((major != 2 && major != 3) || ntcs < Sm8750RpmhActiveTcs || ntcs > 16 || ncmd < request->count || ncmd > 16)
+        return Sm8750RpmhUnsupported;
+    const Layout l = active_layout(hardware);
+    for (unsigned slot = 0; slot < Sm8750RpmhActiveTcs; slot++) {
+        const uint32_t base = Sm8750RpmhTcsBase + slot * Sm8750RpmhTcsStride;
+        const uint32_t enabled = rd(c, base + l.enable);
+        for (unsigned i = 0; i < ncmd; i++) {
+            if (!(enabled & (1u << i)))
+                continue;
+            const uint32_t addr = rd(c, base + l.msgid + 4 + i * l.stride);
+            for (unsigned j = 0; j < request->count; j++)
+                if (request->cmd[j].addr == addr)
+                    return Sm8750RpmhBusy;
+        }
+    }
+    return 0;
+}
+
+static int valid_icc(const Sm8750RpmhRequest *request, uint32_t mask_votes, int cpu)
+{
+    const unsigned n = request->count;
+    if (!n || n > Sm8750RpmhMaxCommands || !request->wait_mask || ((mask_votes | request->wait_mask) >> n))
+        return 0;
+    for (unsigned i = 0; i < n; i++) {
+        const Sm8750RpmhCmd *cmd = &request->cmd[i];
+        if ((cmd->addr >> 16) != Sm8750CmdDbSlaveBcm || !command_ok(cmd))
+            return 0;
+        if (cpu) {
+            const uint32_t field = cmd->data & Sm8750RpmhBcmVoteMask;
+            if (!(cmd->data & (1u << 29)) || (cmd->data & (Sm8750RpmhBcmVoteMask << 14)) ||
+                !!(cmd->data & (1u << 30)) != !!(request->wait_mask & (1u << i)) ||
+                ((mask_votes & (1u << i)) ? field != 1 : !field))
+                return 0;
+            for (unsigned j = 0; j < i; j++)
+                if (request->cmd[j].addr == cmd->addr)
+                    return 0;
+        }
+    }
+    return 1;
+}
+
+static int update_overlay(Ctx *ctx, const Sm8750RpmhRequest *request, uint32_t mask_votes, int cpu)
+{
+    enum { CpuIccPolls = 8 };    /* CPU's worker retries later without holding DRV-2 */
+    const unsigned max_polls = cpu ? CpuIccPolls : Sm8750RpmhPolls;
+    int rc = reap_icc(ctx);
+    if (rc)
+        return rc;
+    if (cpu && request && !Icc.cpu.vote.count) {
+        rc = check_cpu_path(ctx, request);
+        if (rc)
+            return rc;
+        CpuIccQualified = 1;
+    }
+
+    const IccOverlay *old = cpu ? &Icc.cpu : &Icc.adsp;
+    const IccOverlay *other = cpu ? &Icc.adsp : &Icc.cpu;
+    IccState next = Icc;
+    IccOverlay *overlay = cpu ? &next.cpu : &next.adsp;
+    if (request && old->vote.count) {
+        if (!cpu)
+            return Sm8750RpmhBusy;
+        if (request->count != old->vote.count || request->wait_mask != old->vote.wait_mask || mask_votes != old->mask_votes)
+            return Sm8750RpmhArgument;
+        int same = 1;
+        for (unsigned i = 0; i < request->count; i++) {
+            if (request->cmd[i].addr != old->vote.cmd[i].addr)
+                return Sm8750RpmhArgument;
+            same &= request->cmd[i].data == old->vote.cmd[i].data;
+        }
+        if (same)
+            return Sm8750RpmhOk;
+    } else if (request) {
+        for (unsigned i = 0; i < request->count; i++) {
+            const uint32_t addr = request->cmd[i].addr;
+            const int at = overlay_index(other, addr);
+            if (at >= 0) {
+                overlay->base[i] = other->base[at];
+                continue;
+            }
+            Sm8750RpmhResult result = {0};
+            Ctx reader = {.io = ctx->io, .result = &result};
+            rc = transact_icc(&reader, &request->cmd[i], 1, 1, &overlay->base[i], NULL, max_polls);
+            if (!rc && !command_ok(&(Sm8750RpmhCmd){addr, overlay->base[i]}))
+                rc = Sm8750RpmhIoError;
+            if (rc) {
+                *ctx->result = result;
+                return rc;
+            }
+        }
+    } else if (!old->vote.count) {
+        return Sm8750RpmhOk;
+    }
+
+    Sm8750RpmhRequest merged = request ? *request : old->vote;
+    if (request) {
+        overlay->vote = *request;
+        overlay->mask_votes = mask_votes;
+    } else {
+        overlay->vote.count = 0;
+    }
+    for (unsigned i = 0; i < merged.count; i++) {
+        const uint32_t commit = merged.cmd[i].data & (1u << 30);
+        const uint32_t base = (overlay->base[i] & 0x3fffffffu) | commit;
+        merged.cmd[i].data = compose_word(&next, merged.cmd[i].addr, base);
+    }
+    rc = transact_icc(ctx, merged.cmd, merged.count, merged.wait_mask, NULL, &next, max_polls);
+    /* Preserve legacy ADSP behaviour while the optional CPU client is absent. */
+    if (!CpuIccQualified && request && rc && ctx->result->step >= Sm8750RpmhStepTrigger)
+        Icc = next;
+    return rc;
+}
+
+static int set_icc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result, int cpu)
+{
+    if (!result)
+        return Sm8750RpmhArgument;
+    *result = (Sm8750RpmhResult){0};
+    result->tcs = UINT32_MAX;
+    if (!drv2 || !drv2->read || !drv2->write || !drv2->delay || (request && !valid_icc(request, mask_votes, cpu)))
+        return Sm8750RpmhArgument;
+
+    result->step = Sm8750RpmhStepLock;
+    if (cpu) {
+        uint32_t free = 0;
+        if (!__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &free, Sm8750RpmhLockOwnerCpu, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return Sm8750RpmhBusy;
+    } else {
+        const int rc = Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &result->lock_waits);
+        if (rc)
+            return rc;
+    }
+    Ctx ctx = {.io = drv2, .result = result};
+    const int rc = update_overlay(&ctx, request, mask_votes, cpu);
+    Sm8750RpmhDrv2Release();
+    return rc;
+}
+
+int Sm8750RpmhAdspIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result)
+{
+    return set_icc(drv2, request, mask_votes, result, 0);
+}
+
+int Sm8750RpmhCpuIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result)
+{
+    return set_icc(drv2, request, mask_votes, result, 1);
 }
 
 static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
@@ -615,8 +889,34 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
     int rc = Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &result->lock_waits);
     if (rc)
         return rc;
-    Ctx ctx = {drv2, result};
-    rc = transact(&ctx, cmds, n, wait_mask, response);
+    Ctx ctx = {.io = drv2, .result = result};
+    int bcm = 0;
+    for (unsigned i = 0; i < n; i++)
+        bcm |= (cmds[i].addr >> 16) == Sm8750CmdDbSlaveBcm;
+    if (bcm)
+        rc = reap_icc(&ctx);
+    if (rc == Sm8750RpmhBusy && !overlaps_icc(cmds, n)) {
+        /* A different resource can use a different TCS. Keep the retained
+         * slot and its proposed overlay state unchanged. */
+        rc = transact(&ctx, cmds, n, wait_mask, response, Sm8750RpmhPolls);
+    } else if (!rc && (!bcm || response || (!Icc.adsp.vote.count && !Icc.cpu.vote.count))) {
+        if (bcm)
+            rc = transact_icc(&ctx, cmds, n, wait_mask, response, NULL, Sm8750RpmhPolls);
+        else
+            rc = transact(&ctx, cmds, n, wait_mask, response, Sm8750RpmhPolls);
+    } else if (!rc) {
+        IccState next = Icc;
+        Sm8750RpmhCmd merged[Sm8750RpmhMaxCommands];
+        for (unsigned i = 0; i < n; i++) {
+            merged[i] = cmds[i];
+            merged[i].data = compose_word(&Icc, cmds[i].addr, cmds[i].data);
+            const int adsp = overlay_index(&Icc.adsp, cmds[i].addr);
+            const int cpu = overlay_index(&Icc.cpu, cmds[i].addr);
+            if (adsp >= 0) next.adsp.base[adsp] = cmds[i].data;
+            if (cpu >= 0) next.cpu.base[cpu] = cmds[i].data;
+        }
+        rc = transact_icc(&ctx, merged, n, wait_mask, NULL, &next, Sm8750RpmhPolls);
+    }
     Sm8750RpmhDrv2Release();
     return rc;
 }
@@ -652,7 +952,7 @@ uint32_t Sm8750RpmhAmcBcm(const Sm8750RpmhIo *drv2, Sm8750RpmhCmd *out, uint32_t
     r->step = Sm8750RpmhStepLock;
     if (Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &r->lock_waits))
         return 0;
-    Ctx c = {drv2, r};
+    Ctx c = {.io = drv2, .result = r};
     r->step = Sm8750RpmhStepHardware;
     r->hardware = rd(&c, RscId);
     r->config = rd(&c, RscConfig);
