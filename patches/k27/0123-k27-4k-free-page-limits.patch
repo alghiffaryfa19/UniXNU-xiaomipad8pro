@@ -1,0 +1,71 @@
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 134ccbe..9c43e5b 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -167,6 +167,10 @@ sched_cond_atomic_t vm_pageout_gc_cond;
+ TUNABLE(bool, piano_vm_pageout_balance, "piano-vm-pageout-balance", false);
+ #endif
+ 
++#if XNU_TARGET_OS_OSX
++TUNABLE(bool, piano_vm_4k_free_limits, "piano-vm-4k-free-limits", false);
++#endif
++
+ TUNABLE(bool, vps_dynamic_priority_enabled, "vps_dynamic_priority_enabled", false);
+ #else
+ const bool vps_dynamic_priority_enabled = false;
+@@ -4401,16 +4405,31 @@ vm_page_free_reserve(
+ 	int pages)
+ {
+ 	int             free_after_reserve;
++#if XNU_TARGET_OS_OSX
++	/*
++	 * On arm64 without __ARM_16K_PG__, PAGE_SHIFT is a runtime variable (12 on 4 KiB).
++	 * Scale macOS page-count ceilings 4x on 4 KiB pages to match Apple Silicon 16 KiB
++	 * byte budgets (27 / 55 / 64 MiB) instead of shrinking to 6.6 / 13.7 / 15.6 MiB.
++	 */
++	const unsigned int free_limit_scale = (piano_vm_4k_free_limits && PAGE_SHIFT == 12) ? 4u : 1u;
++	const unsigned int free_reserved_limit = VM_PAGE_FREE_RESERVED_LIMIT * free_limit_scale;
++	const unsigned int free_min_limit = VM_PAGE_FREE_MIN_LIMIT * free_limit_scale;
++	const unsigned int free_target_limit = VM_PAGE_FREE_TARGET_LIMIT * free_limit_scale;
++#else
++	const unsigned int free_reserved_limit = VM_PAGE_FREE_RESERVED_LIMIT;
++	const unsigned int free_min_limit = VM_PAGE_FREE_MIN_LIMIT;
++	const unsigned int free_target_limit = VM_PAGE_FREE_TARGET_LIMIT;
++#endif
+ 
+ 	if (VM_CONFIG_COMPRESSOR_IS_PRESENT) {
+-		if ((vm_page_free_reserved + pages + COMPRESSOR_FREE_RESERVED_LIMIT) >= (VM_PAGE_FREE_RESERVED_LIMIT + COMPRESSOR_FREE_RESERVED_LIMIT)) {
+-			vm_page_free_reserved = VM_PAGE_FREE_RESERVED_LIMIT + COMPRESSOR_FREE_RESERVED_LIMIT;
++		if ((vm_page_free_reserved + pages + COMPRESSOR_FREE_RESERVED_LIMIT) >= (free_reserved_limit + COMPRESSOR_FREE_RESERVED_LIMIT)) {
++			vm_page_free_reserved = free_reserved_limit + COMPRESSOR_FREE_RESERVED_LIMIT;
+ 		} else {
+ 			vm_page_free_reserved += (pages + COMPRESSOR_FREE_RESERVED_LIMIT);
+ 		}
+ 	} else {
+-		if ((vm_page_free_reserved + pages) >= VM_PAGE_FREE_RESERVED_LIMIT) {
+-			vm_page_free_reserved = VM_PAGE_FREE_RESERVED_LIMIT;
++		if ((vm_page_free_reserved + pages) >= free_reserved_limit) {
++			vm_page_free_reserved = free_reserved_limit;
+ 		} else {
+ 			vm_page_free_reserved += pages;
+ 		}
+@@ -4420,15 +4439,15 @@ vm_page_free_reserve(
+ 	vm_page_free_min = vm_page_free_reserved +
+ 	    VM_PAGE_FREE_MIN(free_after_reserve);
+ 
+-	if (vm_page_free_min > VM_PAGE_FREE_MIN_LIMIT) {
+-		vm_page_free_min = VM_PAGE_FREE_MIN_LIMIT;
++	if (vm_page_free_min > free_min_limit) {
++		vm_page_free_min = free_min_limit;
+ 	}
+ 
+ 	vm_page_free_target = vm_page_free_reserved +
+ 	    VM_PAGE_FREE_TARGET(free_after_reserve);
+ 
+-	if (vm_page_free_target > VM_PAGE_FREE_TARGET_LIMIT) {
+-		vm_page_free_target = VM_PAGE_FREE_TARGET_LIMIT;
++	if (vm_page_free_target > free_target_limit) {
++		vm_page_free_target = free_target_limit;
+ 	}
+ 
+ 	if (vm_page_free_target < vm_page_free_min + 5) {

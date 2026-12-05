@@ -129,6 +129,32 @@ int main(void) {
 ''')
 
 
+class FreeLimitsTests(KernelSourceTest):
+    def test_only_opted_in_runtime_4k_gets_16k_byte_caps(self):
+        src = self.source('osfmk/vm/vm_pageout.c')
+        self.tunable(src, 'piano_vm_4k_free_limits', 'piano-vm-4k-free-limits')
+        start = src.index('const unsigned int free_limit_scale')
+        end = src.index('#else', start)
+        self.compile_and_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#define VM_PAGE_FREE_RESERVED_LIMIT 1700
+#define VM_PAGE_FREE_MIN_LIMIT 3500
+#define VM_PAGE_FREE_TARGET_LIMIT 4000
+static void check(bool piano_vm_4k_free_limits, unsigned int PAGE_SHIFT, unsigned int scale) {
+''' + src[start:end] + r'''
+    assert(free_reserved_limit == 1700 * scale);
+    assert(free_min_limit == 3500 * scale);
+    assert(free_target_limit == 4000 * scale);
+}
+int main(void) {
+    check(false, 12, 1);
+    check(true, 12, 4);
+    check(true, 14, 1);
+}
+''')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)
