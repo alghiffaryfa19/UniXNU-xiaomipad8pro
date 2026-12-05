@@ -237,16 +237,28 @@ static NSDictionary *snapshot(NSDictionary *tree, NSUInteger joinDepth) {
     return receipt;
 }
 
-static BOOL nativeBoot(NSString *args) {
+static BOOL nativeBoot(NSString *args, int effective) {
     NSArray *words = [args componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    return [words containsObject:@"piano-wifi-native-boot=1"] && ![words containsObject:@"piano-wifi-en0=0"];
+    return ![words containsObject:@"piano-wifi-en0=0"] &&
+           (effective < 0 ? [words containsObject:@"piano-wifi-native-boot=1"] : effective == 1);
 }
 
 #ifndef PIANO_FIXTURE
+static int nativeBootState(void) {
+    int value;
+    size_t size = sizeof(value);
+    if (sysctlbyname("machdep.piano_wifi_native_boot", &value, &size, NULL, 0) != 0 || size != sizeof(value))
+        return -1;
+    return value == 0 || value == 1 ? value : -1;
+}
+
 static NSString *bootargs(void) {
     char buf[4096] = {0};
-    size_t size = sizeof(buf) - 1;
-    require(sysctlbyname("kern.bootargs", buf, &size, NULL, 0) == 0, @"could not read boot arguments");
+    size_t size = sizeof(buf);
+    if (sysctlbyname("kern.piano_bootargs", buf, &size, NULL, 0) != 0) {
+        size = sizeof(buf);
+        require(sysctlbyname("kern.bootargs", buf, &size, NULL, 0) == 0, @"could not read boot arguments");
+    }
     return [NSString stringWithUTF8String:buf];
 }
 
@@ -358,7 +370,8 @@ static NSString *repair(SCPreferencesRef prefs, NSString *revert, NSString *__st
 }
 
 static int run(NSString *revert, BOOL live, CFStringRef prefsID, NSTimeInterval timeout, NSString *__strong *decision, NSString *__strong *backup) {
-    if (!nativeBoot(bootargs())) {
+    int effective = nativeBootState();
+    if (!nativeBoot(bootargs(), effective)) {
         *decision = @"skipped: native en0 Wi-Fi boot is disabled";
         return live ? 1 : 0;
     }
@@ -374,7 +387,11 @@ static int run(NSString *revert, BOOL live, CFStringRef prefsID, NSTimeInterval 
                         @try {
                             if (wifiOwnsEn0()) {
                                 NSString *result = repair(prefs, revert, backup);
-                                if (result) { *decision = result; return 0; }
+                                if (result) {
+                                    NSString *source = effective == 1 ? @"machdep.piano_wifi_native_boot" : @"boot argument";
+                                    *decision = [NSString stringWithFormat:@"%@; native boot confirmed by %@", result, source];
+                                    return 0;
+                                }
                                 waiting = @"current-set en0 service";
                             }
                         } @finally { SCPreferencesUnlock(prefs); }

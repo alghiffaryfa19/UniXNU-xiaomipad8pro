@@ -10,6 +10,10 @@ static NSString *fixture;
 static int directoryFD;
 static NSString *setting(NSString *key) { return NSProcessInfo.processInfo.environment[key]; }
 static NSString *bootargs(void) { return setting(@"TEST_BOOTARGS"); }
+static int nativeBootState(void) {
+    NSString *value = setting(@"TEST_NATIVE_BOOT");
+    return value ? value.intValue : -1;
+}
 static BOOL wifiOwnsEn0(void) {
     static NSInteger probes = 0;
     NSInteger hold = setting(@"TEST_PLACEHOLDER_PROBES").integerValue;

@@ -118,6 +118,17 @@ class Retype(unittest.TestCase):
         self.assertFalse(self.backups.exists())
         self.assertFalse(self.trace.exists())
 
+    def test_effective_native_boot_without_a_boot_token(self):
+        _, decision = self.invoke(boot=True, TEST_BOOTARGS='', TEST_NATIVE_BOOT='1')
+        self.assertIn('native boot confirmed by machdep.piano_wifi_native_boot', decision)
+        self.assertEqual(read_plist(self.prefs), self.expected)
+
+    def test_effective_native_boot_off_overrides_boot_token(self):
+        self.no_write(self.fresh, 'skipped', boot=True, ok=True, TEST_NATIVE_BOOT='0')
+
+    def test_en0_disabled_overrides_effective_native_boot(self):
+        self.no_write(self.fresh, 'skipped', boot=True, ok=True, TEST_BOOTARGS='piano-wifi-en0=0', TEST_NATIVE_BOOT='1')
+
     def test_evidence_round_trip(self):
         before = self.prefs.read_bytes()
         snapshot, decision = self.invoke()
