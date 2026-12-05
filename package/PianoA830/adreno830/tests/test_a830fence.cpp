@@ -13,6 +13,7 @@
 #include "A830Irq.h"
 #include "Adreno830Status.h"
 #include "NativeAdrenoRing.h"
+#include "../../../include/PianoDisplayProducer.h"
 #include <atomic>
 #include <chrono>
 #include <random>
@@ -184,6 +185,7 @@ void pollingWithoutInterrupt()
 
 void displayWatch()
 {
+    using pianodisplay::FenceWake;
     constexpr uint64_t guard=2000000000ull;
     Rig *rig=fresh(true,0,0,0,UINT32_MAX-3);
     auto &fence=rig->fence;
@@ -192,16 +194,18 @@ void displayWatch()
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         EXPECT(a830HostWaiting(fence.displayWatchEvent())==1);
     };
-    EXPECT(fence.watchDisplay(UINT32_MAX-3,guard)==kIOReturnSuccess);
+    FenceWake wake=FenceWake::Slice;
+    EXPECT(fence.watchDisplay(UINT32_MAX-3,guard,&wake)==kIOReturnSuccess && wake==FenceWake::Ready);
     IOReturn result=kIOReturnNotReady;
-    std::thread waiter([&] {result=fence.watchDisplay(1,guard);});
+    std::thread waiter([&] {result=fence.watchDisplay(1,guard,&wake);});
     waitArmed();
     EXPECT(fence.watchDisplay(2,guard)==kIOReturnBusy);
     complete(rig,UINT32_MAX);
     EXPECT(a830HostWaiting(fence.displayWatchEvent())==1);  /* an earlier IRQ leaves the watch armed */
     complete(rig,1);
     waiter.join();
-    EXPECT(result==kIOReturnSuccess && !a830HostWaiting(fence.displayWatchEvent()));
+    /* Retirement can also win the recheck after arming and before the thread blocks. */
+    EXPECT(result==kIOReturnSuccess && wake!=FenceWake::Slice && !a830HostWaiting(fence.displayWatchEvent()));
 
     EXPECT(fence.watchDisplay(2,1000000)==kIOReturnTimeout);
     waiter=std::thread([&] {result=fence.watchDisplay(2,guard);});

@@ -19,6 +19,7 @@ class IOService;
 class IOUserClient;
 class IOMemoryDescriptor;
 class OSDictionary;
+namespace pianodisplay { enum class FenceWake : uint32_t; }
 
 /* IOUserClient::clientDied and an explicit close both drain the connection's ring jobs. */
 inline constexpr uint32_t NativeAdrenoClientCloseTimeoutUs=2000000;
@@ -754,8 +755,8 @@ uint32_t native_adreno_coherent_imports(void);
 /* gpu-gap A (20261130-ui-perf/ANALYSIS.md, machdep.piano_gpu_fence_event): the display's fence wait on the completion event,
  * the 1 ms poll as the bounded timeout (NativeAdrenoPublish.cpp; the board's callPlatformFunction
  * "native-adreno-fence-event-wait" runs it). kIOReturnUnsupported with the switch off or before the fence started. */
-IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns);
-IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t timeout_ns);
+IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
+IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 /* The promise behind the plugin's seed rule (AdrenoMetal SurfaceMaintenance.h, METAL2VULKAN_SURFACE_CLEAN=seed), a property of the accelerator and
  * the published service, value 1: NativeAdrenoVm::mapLocked cleans and invalidates an import's pages through their physical addresses, once,
  * after the pin and before the GPU can see them, so lines the zero fill or the pages' last owner left dirty are gone before the first GPU
