@@ -1,0 +1,208 @@
+diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
+index d4bb03e..d35ec3c 100644
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -742,6 +742,9 @@ vm_map_offset_t ml_get_max_offset(
+ #endif
+ 
+ extern void     ml_cpu_init_completed(void);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++extern bool     piano_oryon_topology;
++#endif
+ extern void     ml_cpu_up(void);
+ extern void     ml_cpu_down(void);
+ extern int      ml_find_next_up_processor(void);
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 9062af8..36ab341 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1887,6 +1887,10 @@ ml_init_timebase(
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++#include "piano_oryon_topology.h"
++#endif
++
+ #define ML_READPROP_MANDATORY UINT64_MAX
+ 
+ static uint64_t
+@@ -2001,6 +2005,36 @@ ml_read_chip_revision(unsigned int *rev __unused)
+ #endif
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++/* The ADT opts Piano into the experiment, and the boot argument enables it. */
++SECURITY_READ_ONLY_LATE(bool) piano_oryon_topology;
++
++static bool
++piano_oryon_adt_matches(DTEntry cpus)
++{
++	OpaqueDTEntryIterator iter;
++	DTEntry child;
++	uint32_t ids[8];
++	unsigned count = 0;
++	if (SecureDTInitEntryIterator(cpus, &iter) != kSuccess) {
++		return false;
++	}
++	while (SecureDTIterateEntries(&iter, &child) == kSuccess) {
++		void const *type, *reg;
++		unsigned size;
++		if (count == sizeof(ids) / sizeof(ids[0]) ||
++		    SecureDTGetProperty(child, "piano-oryon-cluster-type", &type, &size) != kSuccess ||
++		    size != sizeof(uint32_t) || *(uint32_t const *)type != 'P' ||
++		    SecureDTGetProperty(child, "reg", &reg, &size) != kSuccess ||
++		    size != sizeof(uint32_t)) {
++			return false;
++		}
++		ids[count++] = *(uint32_t const *)reg;
++	}
++	return piano_oryon_affinities_match(ids, count);
++}
++#endif
++
+ void
+ ml_parse_cpu_topology(void)
+ {
+@@ -2029,6 +2063,12 @@ ml_parse_cpu_topology(void)
+ 
+ 	err = SecureDTLookupEntry(NULL, "/cpus", &entry);
+ 	assert(err == kSuccess);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++	int oryon = 0;
++	piano_oryon_topology = !cpu_config_modified &&
++	    PE_parse_boot_argn("piano-oryon-topology", &oryon, sizeof(oryon)) &&
++	    oryon == 1 && piano_oryon_adt_matches(entry);
++#endif
+ 
+ 	err = SecureDTInitEntryIterator(entry, &iter);
+ 	assert(err == kSuccess);
+@@ -2090,6 +2130,11 @@ ml_parse_cpu_topology(void)
+ 		cpu->cluster_type = CLUSTER_TYPE_SMP;
+ 
+ 		int cluster_type = (int)ml_readprop(child, "cluster-type", 0);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++		if (piano_oryon_topology) {
++			cluster_type = 'P';
++		}
++#endif
+ 		if (cluster_type == 'E') {
+ 			cpu->cluster_type = CLUSTER_TYPE_E;
+ 		} else if (cluster_type == 'M') {
+@@ -2113,6 +2158,11 @@ ml_parse_cpu_topology(void)
+ 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
+ #else
+ 		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++		if (piano_oryon_topology) {
++			phys_cluster_id = piano_oryon_cluster_id(cpu->phys_id);
++		}
++#endif
+ #endif
+ 		assert(phys_cluster_id <= MAX_CPU_CLUSTER_PHY_ID);
+ 		cpu->cluster_id = ((cluster_phys_to_logical[phys_cluster_id] == -1) ?
+@@ -2151,9 +2201,14 @@ ml_parse_cpu_topology(void)
+ #endif
+ 
+ 		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", MPIDR_CLUSTER_ID(cpu->phys_id));
+-		cluster->die_cluster_id = cpu->die_cluster_id;
+-
+ 		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", MPIDR_CPU_ID(cpu->phys_id));
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++		if (piano_oryon_topology) {
++			cpu->die_cluster_id = phys_cluster_id;
++			cpu->cluster_core_id = (cpu->phys_id & MPIDR_AFF1_MASK) >> MPIDR_AFF1_SHIFT;
++		}
++#endif
++		cluster->die_cluster_id = cpu->die_cluster_id;
+ 
+ 		cpu->cpu_pset_id = PSET_ID_INVALID; /* initialized by ml_bootstrap_processors() */
+ 
+diff --git a/osfmk/arm64/piano_oryon_topology.h b/osfmk/arm64/piano_oryon_topology.h
+new file mode 100644
+index 0000000..20709ef
+--- /dev/null
++++ b/osfmk/arm64/piano_oryon_topology.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef PIANO_ORYON_TOPOLOGY_H
++#define PIANO_ORYON_TOPOLOGY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Linux sm8750.dtsi, /cpus: 6 Oryons at Aff2=0, then 2 at Aff2=1.
++ * Aff1 enumerates cores in each cluster, and Aff0 is zero. */
++static inline unsigned
++piano_oryon_cluster_id(uint32_t affinity)
++{
++	return (affinity >> 16) & 0xff;
++}
++
++static inline bool
++piano_oryon_affinities_match(const uint32_t *ids, unsigned count)
++{
++	static const uint32_t sm8750_ids[] = {
++		0x00000, 0x00100, 0x00200, 0x00300, 0x00400, 0x00500, 0x10000, 0x10100,
++	};
++
++	if (count != sizeof(sm8750_ids) / sizeof(sm8750_ids[0])) {
++		return false;
++	}
++	for (unsigned i = 0; i < count; ++i) {
++		if (ids[i] != sm8750_ids[i]) {
++			return false;
++		}
++	}
++	return true;
++}
++
++#endif /* PIANO_ORYON_TOPOLOGY_H */
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index d5aa40e..61368d7 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -601,6 +601,13 @@ sched_amp_thread_update_scan(sched_update_scan_context_t scan_context)
+ static bool
+ pcores_recommended(thread_t thread)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/* Both physical P-clusters share a node. The generic chooser finds
++	 * an available pset in that node without consulting the E set. */
++	if (piano_oryon_topology) {
++		return true;
++	}
++#endif
+ 	if (!pcore_set) {
+ 		return false;
+ 	}
+@@ -691,6 +698,11 @@ sched_amp_thread_group_recommendation_change(struct thread_group *tg, cluster_ty
+ static bool
+ sched_amp_thread_eligible_for_pset(thread_t thread, processor_set_t pset)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (piano_oryon_topology) {
++		return pset->pset_type == PSET_AMP_P;
++	}
++#endif
+ 	if (recommended_pset_type(thread) == PSET_AMP_P) {
+ 		/* P-recommended threads are eligible to execute on either E or P clusters */
+ 		return true;
+diff --git a/osfmk/kern/sched_amp_common.c b/osfmk/kern/sched_amp_common.c
+index ba68df4..986abea 100644
+--- a/osfmk/kern/sched_amp_common.c
++++ b/osfmk/kern/sched_amp_common.c
+@@ -466,6 +466,13 @@ sched_amp_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sched
+ uint32_t
+ sched_amp_qos_max_parallelism(int qos, uint64_t options)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (piano_oryon_topology) {
++		return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ?
++		       ml_get_cluster_number_type(CLUSTER_TYPE_P) :
++		       ml_get_cpu_number_type(CLUSTER_TYPE_P, true, false);
++	}
++#endif
+ 	uint32_t ecount = ecore_set ? ecore_set->cpu_set_count : 0;
+ 	uint32_t pcount = pcore_set ? pcore_set->cpu_set_count : 0;
+ 

@@ -72,7 +72,7 @@ PRAM_BASE, PRAM_SIZE = 0xbffe00000, 0x100000
 
 
 @contextlib.contextmanager
-def adt_deltas(extra):
+def adt_deltas(extra, oryon_topology=False):
     """generate() with the repository's generator deltas: more /arm-io children (UniXNU's generator makes /arm-io from the
     DTS's unixnu,adt-name entries only) and the root /pram (its root-level toml whitelist is defaults/options/product/buttons),
     through its module-level node(), which this wraps for the duration."""
@@ -81,6 +81,10 @@ def adt_deltas(extra):
     def node(name, properties=(), children=()):
         if name == 'arm-io' and extra:
             return original(name, properties, [*children, *extra])
+        if oryon_topology and dict(properties).get('device_type') == b'cpu\0':
+            # The legacy per-CPU E/P properties also work with kernels before the opt-in.
+            kind = ('piano-oryon-cluster-type', struct.pack('<I', ord('P')))
+            return original(name, [*properties, kind], children)
         if name == 'device-tree':
             pram = original('pram', [('reg', struct.pack('<QQ', PRAM_BASE, PRAM_SIZE))])
             return original(name, properties, [*children, pram])
@@ -222,7 +226,7 @@ def main():
     extra.append(devicetree.node('bluetooth', [('device_type', b'bluetooth\0'),
                                               ('transport-encoding', struct.pack('<I', 1)),
                                               ('transport-speed', struct.pack('<I', 3200000))]))
-    with adt_deltas(extra):
+    with adt_deltas(extra, oryon_topology=a.psci_method != 'hvc'):
         tree = generate(dtb, config, unique_chip_id=a.unique_chip_id, data=a.data, trust=a.trust, addon=a.addon)
     if a.extra_ram:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
