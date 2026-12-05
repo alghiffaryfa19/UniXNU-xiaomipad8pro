@@ -1,4 +1,7 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT
+ * ABI extension records from UniXNU/Adreno740 a8a41de.
+ * Copyright (c) 2026 NativeAdreno contributors
+ */
 #ifndef NATIVE_ADRENO_ABI_H
 #define NATIVE_ADRENO_ABI_H
 #include <stdint.h>
@@ -30,6 +33,7 @@ enum {
     NativeAdrenoMethodBoCpuUnmap = 14,
     NativeAdrenoMethodGetDeviceInfo = 15,
     NativeAdrenoMethodBoImport = 16,
+    NativeAdrenoMethodSetPriority = 17,
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8
 };
@@ -116,6 +120,11 @@ struct NativeAdrenoAbiBoCpuUnmap {
     uint32_t token;               /* exactly the token returned by map */
     uint32_t reserved;            /* zero */
 };
+/* The Metal queue priorities requested for foreground and background GPU roles. */
+struct NativeAdrenoAbiPriority {
+    uint32_t foreground;          /* 0..5, 3 refused */
+    uint32_t background;          /* 0..5 */
+};
 struct NativeAdrenoAbiQueue {
     uint64_t queue;               /* zero for create, an open id for close */
 };
@@ -147,6 +156,8 @@ struct NativeAdrenoAbiDeviceInfo {
     uint32_t reserved;            /* zero */
 };
 #if defined(__cplusplus)
+static_assert(sizeof(NativeAdrenoAbiPriority) == 8 && __builtin_offsetof(NativeAdrenoAbiPriority, background) == 4,
+              "ABI priority layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
 static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
 static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");

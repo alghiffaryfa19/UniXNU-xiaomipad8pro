@@ -321,6 +321,7 @@ IOReturn NativeAdrenoUserClient::close()
     fifo_head_=fifo_count_=fresh_=0;
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
     keep_objects_=keep_spans_=keep_pool_=0;source_=NativeAdrenoRingSourceExternal;
+    abi_extensions_=false;priority_={1,3};
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     return kIOReturnSuccess;
 }
@@ -823,6 +824,7 @@ size_t NativeAdrenoUserClient::inputSize(uint32_t method)
     case NativeAdrenoMethodBoAlloc:return sizeof(NativeAdrenoAbiBoAlloc);
     case NativeAdrenoMethodBoMap:return sizeof(NativeAdrenoAbiBoMap);
     case NativeAdrenoMethodBoImport:return sizeof(NativeAdrenoAbiBoImport);
+    case NativeAdrenoMethodSetPriority:return sizeof(NativeAdrenoAbiPriority);
     case NativeAdrenoMethodBoFree:return sizeof(NativeAdrenoAbiBoFree);
     case NativeAdrenoMethodSubmit:return sizeof(NativeAdrenoAbiSubmit);
     case NativeAdrenoMethodSetMetadata:
@@ -842,6 +844,7 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
     case NativeAdrenoMethodBoAlloc:return sizeof(NativeAdrenoAbiBoAllocReply);
     case NativeAdrenoMethodBoMap:return sizeof(NativeAdrenoAbiBoMapReply);
     case NativeAdrenoMethodBoFree:return 0;
+    case NativeAdrenoMethodSetPriority:return 0;
     case NativeAdrenoMethodSubmit:return sizeof(NativeAdrenoAbiSubmitReply);
     case NativeAdrenoMethodWaitFence:return 0;
     case NativeAdrenoMethodGetTimestamp:return sizeof(NativeAdrenoAbiTimestamp);
@@ -860,6 +863,7 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
 IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     size_t input_size,void *output,size_t output_size,const NativeAdrenoRingClock *clock)
 {
+    if(!abi_extensions_ && isAbiExtension(method))return kIOReturnUnsupported;
 #ifdef ADRENO830_MACOS
     if(method==NativeAdrenoMethodBoAlloc)alloc_refusal_={};
     if(method==NativeAdrenoMethodBoMap)map_refusal_={};
@@ -889,6 +893,14 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     case NativeAdrenoMethodBoImport:
         status=kIOReturnUnsupported;   /* needs the calling task: the IOKit wrapper calls importBo itself */
         break;
+    case NativeAdrenoMethodSetPriority: {
+        NativeAdrenoAbiPriority request{};
+        memcpy(&request,input,sizeof(request));
+        if(!open_)status=kIOReturnNotReady;
+        else if(request.foreground>5 || request.background>5 || request.foreground==3)status=kIOReturnBadArgument;
+        else priority_=request;    /* The one ring keeps FIFO order across all priorities. */
+        break;
+    }
     case NativeAdrenoMethodBoMap: {
         NativeAdrenoAbiBoMap request{};
         memcpy(&request,input,sizeof(request));
