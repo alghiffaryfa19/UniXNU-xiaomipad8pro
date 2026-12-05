@@ -1,0 +1,141 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 3bbd1c0..27d7f84 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -7,2 +7,3 @@
+ #include <libkern/c++/OSSymbol.h>
++#include <mach/mach_time.h>
+ #include <machine/machine_routines.h>
+@@ -23,2 +24,4 @@ extern "C" kern_return_t thread_terminate (thread_t);
+ extern "C" {
++// Populated by rtclock_early_init on kernels that expose the deadline.
++uint64_t (*armcpu_timer_deadline) (void) = nullptr;
+ volatile uint32_t armcpu_registered = 0;
+@@ -33,2 +36,3 @@ volatile uint32_t armcpu_gic_boot[8];
+ volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
++static uint64_t gTimerStatsHz = 0;         // CNTFRQ_EL0 when armcpu-timer-stats=1
+ static bool gRaiseTimerPriority = false;    // armcpu-timer-priority=1
+@@ -76,2 +80,3 @@ class ArmCpu : public IOCPU {
+   static void drainPending (void);
++  static void idleNotify (cpu_id_t cpu, boolean_t entering, uint64_t *timeout);
+   bool prepareGic (void);
+@@ -100,2 +105,3 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
+ static constexpr uint32_t kVirtualTimerIntid = 27;
++
+ static constexpr unsigned kGicPriorityBase = 0x400; // GICR_IPRIORITYR0
+@@ -114,2 +120,38 @@ static constexpr uint32_t redistributorPriority (unsigned offset, bool raiseTime
+ 
++// One writer per core. Sysctl readers sample the fields independently.
++struct alignas (128) ArmCpuTimerStats {
++  uint64_t count[2][4];
++  uint32_t most[2];
++  bool pendingAtIdleExit;
++};
++static ArmCpuTimerStats gTimerStats[ARMCPU_SMP_SLOTS];
++
++static constexpr uint32_t timerLateTicks (uint64_t now, uint64_t deadline)
++{
++  if (deadline == 0 || now <= deadline) { return 0; }
++  const uint64_t elapsed = now - deadline;
++  return elapsed > 0xffffffffU ? 0xffffffffU : static_cast<uint32_t> (elapsed);
++}
++
++static constexpr unsigned timerLateBucket (uint64_t ticks, uint64_t hz)
++{
++  if (ticks * 20000 < hz) { return 0; } // <50 us
++  if (ticks * 5000 < hz) { return 1; }  // <200 us
++  return ticks * 1000 < hz ? 2 : 3;     // <1 ms, or later
++}
++
++static void recordTimerInterrupt (ArmCpuTimerStats &stats, bool fromIdle)
++{
++  const uint64_t deadline = armcpu_timer_deadline ();
++  const uint32_t ticks = timerLateTicks (mach_absolute_time (), deadline);
++  const unsigned row = fromIdle ? 1 : 0;
++  uint64_t &count = stats.count[row][timerLateBucket (ticks, gTimerStatsHz)];
++  __atomic_store_n (&count, __atomic_load_n (&count, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
++  uint32_t &most = stats.most[row];
++  if (ticks > __atomic_load_n (&most, __ATOMIC_RELAXED)) {
++    __atomic_store_n (&most, ticks, __ATOMIC_RELAXED);
++  }
++}
++
++
+ static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+@@ -473,2 +515,9 @@ bool ArmCpu::start (IOService *provider)
+   } else {
++    unsigned timerStats = 0;
++    PE_parse_boot_argn ("armcpu-timer-stats", &timerStats, sizeof (timerStats));
++    if (timerStats == 1 && armcpu_timer_deadline != nullptr) {
++      uint64_t hz;
++      __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
++      __atomic_store_n (&gTimerStatsHz, hz, __ATOMIC_RELAXED);
++    }
+     unsigned timerPriority = 0;
+@@ -495,2 +544,3 @@ bool ArmCpu::start (IOService *provider)
+   info.powergate_latency = gIdleLatencyNs;
++  if (gTimerStatsHz != 0) { info.processor_idle = &ArmCpu::idleNotify; }
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
+@@ -549,2 +599,3 @@ bool ArmCpu::finishSecondary (void)
+   info.powergate_latency = gIdleLatencyNs;
++  if (gTimerStatsHz != 0) { info.processor_idle = &ArmCpu::idleNotify; }
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
+@@ -661,2 +712,14 @@ void ArmCpu::initCPU (bool boot)
+ 
++void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t entering, uint64_t *)
++{
++  const ArmCpu *self = static_cast<const ArmCpu *> (cpu);
++  ArmCpuTimerStats &stats = gTimerStats[self->logicalId & (ARMCPU_SMP_SLOTS - 1)];
++  uint64_t control = 0;
++  if (!entering) { __asm__ volatile ("mrs %0, cntv_ctl_el0" : "=r" (control)); }
++  // Count an idle wake only when the timer was enabled, unmasked and pending
++  // at idle exit, and the first interrupt we acknowledge is the virtual timer.
++  constexpr uint64_t enable = 1, mask = 2, pending = 4;
++  stats.pendingAtIdleExit = (control & (enable | mask | pending)) == (enable | pending);
++}
++
+ void ArmCpu::dispatch (void *target, void *, void *, int)
+@@ -673,2 +736,8 @@ void ArmCpu::interrupt (void)
+     __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (id));
++    bool fromIdle = false;
++    if (gTimerStatsHz != 0 && (id & 0xffffff) < 1020) {
++      ArmCpuTimerStats &stats = gTimerStats[logicalId & (ARMCPU_SMP_SLOTS - 1)];
++      fromIdle = stats.pendingAtIdleExit;
++      stats.pendingAtIdleExit = false;
++    }
+     armcpu_irq_id=static_cast<uint32_t>(id & 0xffffff);
+@@ -687,2 +756,5 @@ void ArmCpu::interrupt (void)
+       armcpu_irq_phase=2;
++      if (gTimerStatsHz != 0) {
++        recordTimerInterrupt (gTimerStats[logicalId & (ARMCPU_SMP_SLOTS - 1)], fromIdle);
++      }
+       rtclock_intr (0);
+@@ -718,2 +790,28 @@ void ArmCpu::interrupt (void)
+ 
++extern "C" size_t armcpu_timer_stats_format (char *buffer, size_t size)
++{
++  const uint64_t hz = __atomic_load_n (&gTimerStatsHz, __ATOMIC_RELAXED);
++  if (hz == 0 || size == 0) { return 0; }
++  snprintf (buffer, size, "hz=%llu ipi_sent=%llu ipi_taken=%llu\n",
++            static_cast<unsigned long long> (hz),
++            static_cast<unsigned long long> (__atomic_load_n (&armcpu_ipi_sent, __ATOMIC_RELAXED)),
++            static_cast<unsigned long long> (__atomic_load_n (&armcpu_ipi_interrupts, __ATOMIC_RELAXED)));
++  size_t used = strnlen (buffer, size);
++  for (unsigned cpu = 0; cpu < ARMCPU_SMP_SLOTS && used < size - 1; ++cpu) {
++    const ArmCpuTimerStats &stats = gTimerStats[cpu];
++    for (unsigned row = 0; row < 2 && used < size - 1; ++row) {
++      const uint64_t most = __atomic_load_n (&stats.most[row], __ATOMIC_RELAXED);
++      snprintf (buffer + used, size - used, "cpu%u %s %llu/%llu/%llu/%llu max_us=%llu\n",
++                cpu, row == 0 ? "awake" : "idle",
++                static_cast<unsigned long long> (__atomic_load_n (&stats.count[row][0], __ATOMIC_RELAXED)),
++                static_cast<unsigned long long> (__atomic_load_n (&stats.count[row][1], __ATOMIC_RELAXED)),
++                static_cast<unsigned long long> (__atomic_load_n (&stats.count[row][2], __ATOMIC_RELAXED)),
++                static_cast<unsigned long long> (__atomic_load_n (&stats.count[row][3], __ATOMIC_RELAXED)),
++                static_cast<unsigned long long> (most * 1000000 / hz));
++      used += strnlen (buffer + used, size - used);
++    }
++  }
++  return used;
++}
++
+ void ArmCpu::signalCPU (IOCPU *target)

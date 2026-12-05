@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <build@piano.invalid>
+Date: Sat, 5 Dec 2026 21:45:45 +0800
+Subject: [PATCH] Expose opt-in ArmCpu timer lateness and IPI totals
+
+---
+ bsd/dev/arm64/sysctl.c | 22 ++++++++++++++++++++++
+ osfmk/arm/rtclock.c    | 15 +++++++++++++++
+ 2 files changed, 37 insertions(+)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 5f5d2fe..a75fa4e 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -33,6 +33,28 @@ extern uint64_t virt_idle_exit[4];
+ SYSCTL_QUAD(_machdep, OID_AUTO, piano_idle_proximate_returns,
+     CTLFLAG_RD | CTLFLAG_LOCKED, &virt_idle_exit[2],
+     "Idle entries that returned to the scheduler for a proximate timer");
++
++extern size_t armcpu_timer_stats_format(char *buffer, size_t size);
++
++static int
++sysctl_armcpu_timer_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	const size_t size = 2048;
++	char *buffer = kalloc_data(size, Z_WAITOK);
++	if (buffer == NULL) {
++		return ENOMEM;
++	}
++	const size_t used = armcpu_timer_stats_format(buffer, size);
++	const int error = used != 0 ? SYSCTL_OUT(req, buffer, used + 1) : ENOENT;
++	kfree_data(buffer, size);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, armcpu_timer_stats,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
++    0, 0, sysctl_armcpu_timer_stats, "A",
++    "Virtual timer interrupt lateness and IPI totals");
+ #endif
+ 
+ #if DEVELOPMENT || DEBUG
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index a17a07d..ddfe611 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -78,12 +78,27 @@ timebase_callback(struct timebase_freq_t * freq);
+ uint32_t timebase_validation = 0;
+ #endif
+ 
++#if XNU_ARMCPU
++extern uint64_t (*armcpu_timer_deadline)(void);
++
++/* The reset-vector path reprograms the virtual timer from rtcPop. Read that
++ * deadline so it survives timer rearming and idle-pop advance. */
++static uint64_t
++rtclock_armcpu_deadline(void)
++{
++	return getCpuDatap()->rtcPop;
++}
++#endif
++
+ /*
+  * Configure the real-time clock device at boot
+  */
+ void
+ rtclock_early_init(void)
+ {
++#if XNU_ARMCPU
++	armcpu_timer_deadline = rtclock_armcpu_deadline;
++#endif
+ 	PE_register_timebase_callback(timebase_callback);
+ #if DEVELOPMENT || DEBUG
+ 	uint32_t tmp_mv = 1;
