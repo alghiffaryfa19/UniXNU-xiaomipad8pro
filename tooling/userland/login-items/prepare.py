@@ -6,55 +6,93 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import stage
 
 
+def released_monitor(monitor_files, by_dest):
+    """Reuse the sealed app when the release already carries the expected resources."""
+    if not all(f['dest'] in by_dest and by_dest[f['dest']][0][1] == 'file' for f in monitor_files):
+        return {}
+    data = {f['dest']: by_dest[f['dest']][1] for f in monitor_files}
+    if any(data[f['dest']] != (stage.D / f['sources'][0]).read_bytes()
+           for f in monitor_files if f['build'] == 'copy'):
+        return {}
+    with tempfile.TemporaryDirectory(prefix='piano-monitor-seal-') as scratch:
+        paths = {f['dest'].removeprefix('/Applications/'): (data[f['dest']], int(f['mode'], 8)) for f in monitor_files}
+        stage.sync_tree(Path(scratch), paths)
+        subprocess.run(['/usr/bin/codesign', '--verify', '--strict', Path(scratch) / 'PianoMonitor.app'],
+                       check=True, timeout=30)
+    return data
+
+
 def prepare(source, output, trust):
     plan = stage.load_manifest(stage.D / 'configs/userland.toml')
     rows, files = stage.read_staging(source)
     by_dest = {row[8]: (row, files[row[7]]) for row in rows}
-    agents = {f['name']: f for u in plan['units'] for f in u['files'] if stage.BUNDLED_AGENT.fullmatch(f['dest'])}
-    legacy = {f'/Library/LaunchAgents/{name}' for name in agents} | {'/Library/LaunchAgents/com.unixnu.piano-monitor.plist'}
-    if not all(path in by_dest for path in legacy):
-        raise SystemExit('expected the complete legacy Piano login layer; use the normal stager for a fresh install')
-    flags = {f['unit']: by_dest['/Library/LaunchAgents/' + name][0][2] == '1' for name, f in agents.items()}
-    flags['piano-monitor-app'] = by_dest['/Library/LaunchAgents/com.unixnu.piano-monitor.plist'][0][2] == '1'
+    all_files = [f for unit in plan['units'] for f in unit['files']]
+    monitor_files = [f for f in all_files if f['unit'] == 'piano-monitor-app' or stage.BUNDLED_AGENT.fullmatch(f['dest'])]
+    loose = {f['dest']: '/Library/LaunchAgents/' + f['name'] for f in monitor_files if stage.BUNDLED_AGENT.fullmatch(f['dest'])}
+    loose[stage.MONITOR] = '/Library/LaunchAgents/com.unixnu.piano-monitor.plist'
+    legacy = set(loose.values())
+    if not (legacy <= by_dest.keys() or all(f['dest'] in by_dest for f in monitor_files)):
+        raise SystemExit('expected the legacy Piano login layer or a complete Piano Monitor app')
+    sealed = released_monitor(monitor_files, by_dest)
+
+    # Typed rows carry the profile. A generic pad-install app row says only
+    # that the file is present, including the default-off Core Image agent.
+    flags = {unit['name']: unit['on'] for unit in plan['units']}
+    for f in monitor_files:
+        dest = f['dest']
+        if dest not in loose:
+            continue
+        current = by_dest.get(dest)
+        old = by_dest.get(loose[dest])
+        if current and current[0][0] != 'pad-install':
+            flags[f['unit']] = current[0][2] == '1'
+        elif old:
+            flags[f['unit']] = old[0][2] == '1' and not plistlib.loads(old[1]).get('Disabled', False)
     selected = {}
-    for u in plan['units']:
-        for f in u['files']:
-            if (u['name'] in ('piano-first-login', 'piano-monitor-app') or stage.BUNDLED_AGENT.fullmatch(f['dest'])
-                    or f['dest'].endswith('-loginwindow.plist')):
-                data = stage.build_file(f, output.parent / 'build').read_bytes()
-                selected[f['dest']] = (dict(f, on=flags.get(u['name'], u['on']), sha256=stage.sha(data)), data)
-                if f['kind'] in ('agent', 'daemon'):
-                    info, data = selected[f['dest']]
-                    job = plistlib.loads(data)
-                    info['label'] = job['Label']
-                    if not info['on']:
-                        job['Disabled'] = True
-                        data = plistlib.dumps(job)
-                        info['sha256'] = stage.sha(data)
-                        selected[f['dest']] = info, data
+    for f in all_files:
+        dest, unit = f['dest'], f['unit']
+        if f not in monitor_files and unit != 'piano-first-login' and not dest.endswith('-loginwindow.plist'):
+            continue
+        data = sealed[dest] if dest in sealed else stage.build_file(f, output.parent / 'build').read_bytes()
+        info = dict(f, on=flags[unit])
+        if f['kind'] in ('agent', 'daemon'):
+            job = plistlib.loads(data)
+            info['label'] = job['Label']
+            if not info['on']:
+                job['Disabled'] = True
+                data = plistlib.dumps(job)
+        selected[dest] = (dict(info, sha256=stage.sha(data)), data)
     built = []
-    scripts = {dest: data.partition(b'\n')[0] for dest, (row, data) in by_dest.items()
-               if data.startswith(b'#!') and int(row[3], 8) & 0o111}
+    executables = {dest: data for dest, (row, data) in by_dest.items() if row[1] == 'file' and int(row[3], 8) & 0o111}
+    scripts = {dest: data.partition(b'\n')[0] for dest, data in executables.items() if data.startswith(b'#!')}
     for dest, (row, data) in by_dest.items():
         if dest in selected or dest in legacy:
             continue
         unit, kind, on, mode, user, group, _, staged, _, label = row
-        if kind == 'daemon' and dest.startswith('/Library/LaunchDaemons/com.unixnu.'):
+        if kind in ('daemon', 'file') and re.fullmatch(r'/Library/LaunchDaemons/com\.unixnu\.[\w.-]+\.plist', dest):
             job = plistlib.loads(data)
             argv = job.get('ProgramArguments', [])
+            wrapped = ('Program' not in job and argv[:3] == ['/bin/sh', '-c', 'exec "$0" "$@"']
+                       and len(argv) > 3 and argv[3] in executables)
             # Unwrap only the exact trampoline emitted by the previous stager.
-            if argv[:3] == ['/bin/sh', '-c', 'exec "$0" "$@"'] and len(argv) > 3 and argv[3] in by_dest:
+            if wrapped:
                 job['ProgramArguments'] = argv[3:]
+            if wrapped or stage.name_script(job, scripts):
                 data = plistlib.dumps(job)
-            elif stage.name_script(job, scripts):
-                data = plistlib.dumps(job)
+                if kind == 'file' and (mode, user, group, job.get('Label')) == ('0644', 'root', 'wheel', Path(dest).stem):
+                    # Legacy overlays wrote launchd plists as ordinary files.
+                    # Mark the converted job so a live install reloads it.
+                    kind, label = 'daemon', job['Label']
+                    on = '0' if job.get('Disabled', False) else on
         built.append((dict(unit=unit, kind=kind, on=on == '1', mode=mode, owner=f'{user}:{group}', staged=staged,
                            dest=dest, name=Path(dest).name, label=label, sha256=stage.sha(data)), data))
     built.extend(selected.values())

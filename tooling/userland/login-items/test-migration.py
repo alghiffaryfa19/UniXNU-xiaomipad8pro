@@ -86,6 +86,8 @@ def exercise(source, update, temp):
     # Compare shipped launch behavior with the actual pre-migration bytes.
     forward_rows, forward_files = stage.read_staging(update / 'staging')
     forward = {row[8]: forward_files[row[7]] for row in forward_rows}
+    old_files = {row[8]: files[row[7]] for row in rows}
+    assert not loose & forward.keys()
     for row in rows:
         name = Path(row[8]).name
         if row[8] not in loose or name == 'com.unixnu.piano-monitor.plist':
@@ -98,15 +100,25 @@ def exercise(source, update, temp):
             argv = argv[1:]
         new = plistlib.loads(forward[stage.AGENT_DIR + name])
         assert new['BundleProgram'] == 'Contents/MacOS/PianoMonitor'
-        assert new['ProgramArguments'] == ['PianoMonitor', '--run-agent', *argv]
+        # The carried app is already the release's Aqua implementation. One
+        # older loose OSK job uses the native watcher instead of its script.
+        prior_bundle = old_files.get(stage.AGENT_DIR + name)
+        if prior_bundle is not None:
+            assert forward[stage.AGENT_DIR + name] == prior_bundle
+        else:
+            assert new['ProgramArguments'] == ['PianoMonitor', '--run-agent', *argv]
         assert new['LimitLoadToSessionType'] == 'Aqua'
-        for key in ('Label', 'RunAtLoad', 'KeepAlive', 'ProcessType', 'ThrottleInterval'):
-            assert new.get(key) == old.get(key), (name, key)
+        assert new['Label'] == old['Label']
+        if prior_bundle is None:
+            for key in ('RunAtLoad', 'KeepAlive', 'ProcessType', 'ThrottleInterval'):
+                assert new.get(key) == old.get(key), (name, key)
         if 'LoginWindow' in old['LimitLoadToSessionType']:
             prelogin = plistlib.loads(forward[row[8].replace('.plist', '-loginwindow.plist')])
-            assert prelogin['LimitLoadToSessionType'] == 'LoginWindow' and prelogin['ProgramArguments'] == argv
+            assert prelogin['LimitLoadToSessionType'] == 'LoginWindow'
+            assert prelogin['AssociatedBundleIdentifiers'] == ['com.unixnu.piano-monitor']
+            assert prelogin['ProgramArguments'] == new['ProgramArguments'][2:]
             for key in ('RunAtLoad', 'KeepAlive', 'ProcessType', 'ThrottleInterval'):
-                assert prelogin.get(key) == old.get(key)
+                assert prelogin.get(key) == new.get(key)
     apply()
     assert not any(root(d).exists() for d in loose) and not calls.exists()
     assert (state / 'login-items/pending/501').exists()
@@ -124,7 +136,8 @@ def exercise(source, update, temp):
     (launch / 'open-failed').unlink()
     run([worker])
     desired = set(calls.read_text().splitlines()[-1].split()[1:])
-    assert desired == {'main'} | {Path(d).name for d in loose if not d.endswith(('monitor.plist', 'compat.plist'))}
+    assert desired == {'main'} | {
+        Path(r[8]).name for r in forward_rows if r[2] == '1' and stage.BUNDLED_AGENT.fullmatch(r[8])}
     assert (state / 'login-items/done/501').exists() and not (state / 'login-items/pending/501').exists()
     before = calls.read_bytes()
     for _ in range(2):
