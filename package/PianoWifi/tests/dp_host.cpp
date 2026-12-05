@@ -268,11 +268,31 @@ static void testSplitRingMsi()
   free(window);
 }
 
+static void testRxReportCadence()
+{
+  DpRxReport report;
+  CHECK(!report.sample(1000, false, 50000));
+  CHECK(!report.sample(2000, true, 50000));
+  CHECK(!report.sample(31999, true, 70000));
+  CHECK(report.sample(32000, true, 70000) == 20000);
+  CHECK(report.firmwareDue(32000, 20000) && !report.firmwareDue(32000, 19999));
+  report.firmwareAttempt(32000);
+  CHECK(!report.sample(62000, true, 70000));   // no RX since the previous sample
+  CHECK(report.sample(92000, true, 90000) == 20000);
+  CHECK(!report.firmwareDue(92000, 20000));
+  CHECK(!report.sample(93000, false, 0));       // disconnect or live disable
+  CHECK(!report.sample(122000, true, UINT32_MAX - 1));
+  CHECK(!report.firmwareDue(151999, 20000));
+  CHECK(report.sample(152000, true, 2) == 4);  // wrapping RX counter
+  CHECK(report.firmwareDue(152000, 20000));    // toggling never resets the firmware cooldown
+}
+
 int main()
 {
   testTxOutcomes();
   testAttribution();
   testSplitRingMsi();
+  testRxReportCadence();
   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
   const uint32_t bytes = 8u << 20;
   uint8_t *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
@@ -527,7 +547,7 @@ int main()
     uint8_t *g = dp.reoExc.va + 3 * dp.reoExc.words * 4;   // an MSDU buffer itself
     put32(g, uint32_t(rx.refillBus[33]));
     put32(g + 4, (uint32_t(rx.refillBus[33] >> 32) & 0xffu) | kDpRbmSw1 << 8 | 33u << 12);
-    put32(g + 28, 0);
+    put32(g + 28, 31u << kDpReoErrShift);
     *dp.reoExc.theirs = 4 * dp.reoExc.words;
     const uint32_t posted = rx.refillPosted;
     CeRing &release = dp.linkReturn;
@@ -537,14 +557,18 @@ int main()
     release.ours = release.entries - 1;
     *release.theirs = 0;
     const uint32_t tpReg = dp.reoExc.r2 + 4;
-    CHECK(dpPoll(dp, io, deliver) == 0);
+    DpRxExceptions rxExceptions;
+    const auto poll = [&] { return dpPoll(dp, io, deliver, DpIgnoreRx{}, nullptr, &rxExceptions); };
+    CHECK(poll() == 0 && rxExceptions.push[2] == 0);
     CHECK(dp.reoExc.ours == 1 && chip.regs[tpReg] == dp.reoExc.words && rx.refillPosted == posted);
     CHECK(dp.exceptionLinksReturned == 0 && dp.exceptionReturnFull == 1);
     uint8_t *cmd = release.va + release.ours * release.words * 4;
     std::memset(cmd, 0xff, release.words * 4);
     *release.theirs = release.words;
     const size_t firstWrite = chip.writes.size();
-    CHECK(dpPoll(dp, io, deliver) == 3);
+    CHECK(poll() == 3);
+    CHECK(rxExceptions.push[0] == 2 && rxExceptions.push[1] == 0 && rxExceptions.push[2] == 1);
+    CHECK(rxExceptions.error[0] == 1 && rxExceptions.error[31] == 1);
     CHECK(dp.st.excEntries == 4 && dp.st.excLinks == 1 && dp.st.excLinkForeign == 1);
     CHECK(dp.st.excBufRecycled == 3 && rx.refillPosted == posted + 3);
     CHECK(release.ours == 0 && dp.exceptionLinksReturned == 1 && dp.exceptionReturnFull == 1);
@@ -553,7 +577,8 @@ int main()
     CHECK(chip.writes.size() == firstWrite + 2);
     CHECK(chip.writes[firstWrite] == std::make_pair(release.r2, 0u));
     CHECK(chip.writes[firstWrite + 1] == std::make_pair(tpReg, 4 * dp.reoExc.words));
-    CHECK(dpPoll(dp, io, deliver) == 0 && dp.exceptionLinksReturned == 1 && dp.exceptionLinksConsumed == 1);
+    CHECK(poll() == 0 && dp.exceptionLinksReturned == 1 && dp.exceptionLinksConsumed == 1);
+    CHECK(rxExceptions.push[0] == 2 && rxExceptions.push[2] == 1);
     *release.theirs = 0;   // WBM consumed the rest of the entries, through wrap.
     CHECK(dpPoll(dp, io, deliver) == 0 && dp.exceptionLinksConsumed == release.entries);
     CHECK(dpPoll(dp, io, deliver) == 0 && dp.exceptionLinksConsumed == release.entries);

@@ -611,6 +611,35 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
 // What a received frame is to the owner: 0 an 802.3 frame for en0, 1 an EAPOL frame (for the 802.1X path).
 enum DpRxKind : uint32_t { kDpRxEthernet = 0, kDpRxEapol = 1 };
 
+struct DpRxExceptions {
+  uint32_t push[4] = {}, error[32] = {};
+};
+
+struct DpRxReport {
+  uint64_t nextHost = 0, nextFirmware = 0;
+  uint32_t lastFrames = 0;
+
+  uint32_t sample(uint64_t now, bool active, uint32_t frames)
+  {
+    if (!active) {
+      nextHost = 0;
+      return 0;
+    }
+    if (now < nextHost) return 0;
+    const uint32_t received = nextHost ? frames - lastFrames : 0;
+    lastFrames = frames;
+    nextHost = now + 30000;
+    return received;
+  }
+
+  bool firmwareDue(uint64_t now, uint32_t received) const
+  {
+    return received >= 20000 && now >= nextFirmware;
+  }
+
+  void firmwareAttempt(uint64_t now) { nextFirmware = now + 120000; }
+};
+
 namespace dpdetail {
 // One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, one buffer, Ethernet II, a
 // length that fits), then deliver(kind, frame, length). `first`/`last`/`continuation` are the MSDU's place in its MPDU, as the
@@ -675,7 +704,8 @@ inline uint32_t dpRingAdvance(uint32_t from, uint32_t to, uint32_t entries)
 }
 
 template <class Deliver, class Observe = DpIgnoreRx>
-inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observe = {}, const Msix *msix = nullptr)
+inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observe = {}, const Msix *msix = nullptr,
+                       DpRxExceptions *rxExceptions = nullptr)
 {
   using namespace dpdetail;
   uint32_t seen = 0;
@@ -820,6 +850,10 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       }
       dp.st.lastPushReason = (info0 >> kDpReoPushShift) & 0x3u;
       dp.st.lastErrorCode = (info0 >> kDpReoErrShift) & 0x1fu;
+      if (rxExceptions) {
+        ++rxExceptions->push[dp.st.lastPushReason];
+        if (dp.st.lastPushReason == 0) ++rxExceptions->error[dp.st.lastErrorCode];
+      }
       r.ours = (r.ours + 1) % r.entries;
       ++seen;
       ++dp.st.excEntries;
