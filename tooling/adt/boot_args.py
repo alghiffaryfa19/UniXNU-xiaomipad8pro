@@ -109,7 +109,7 @@ def movable(arg):
 
 
 def line_max(args):
-    mode = next((word for word in reversed(args) if name_of(word) == LONG_ARG), None)
+    mode = next((word for word in reversed(args) if name_of(word) == LONG_ARG), f'{LONG_ARG}=1')
     return LONG_LINE_MAX if mode == f'{LONG_ARG}=1' else LINE_MAX - 1
 
 
