@@ -87,8 +87,75 @@ static std::vector<uint8_t> ethFrame(uint16_t type, uint32_t payload, uint8_t fi
   return f;
 }
 
+static void testAttribution()
+{
+  const uint32_t bytes = 2u << 20;
+  auto *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
+  Arena arena;
+  arenaInit(arena, window, 0x2000'0000ull, bytes);
+  Dp dp;
+  CHECK(dpPlan(dp, arena, nullptr));
+  Chip chip;
+  ChipIo io{&chip, chipRead, chipWrite};
+  constexpr uint32_t agingBits = kDpReoGenAgingList | kDpReoGenAgingFlush;
+  chip.regs[kDpReoGenEnable] = 0x501;
+  dpProgram(dp, io, true);
+  const auto on = chip.regs;
+  CHECK(dp.reoAging == 1 && chip.regs[kDpReoGenEnable] == (0x501 | agingBits));
+  chip.writes.clear();
+  dpSetReoAging(dp, io, false);
+  CHECK(dp.reoAging == 0 && chip.writes.size() == 1 && chip.writes.front() == std::make_pair(kDpReoGenEnable, 0x501u));
+  auto off = on;
+  off[kDpReoGenEnable] &= ~agingBits;
+  CHECK(chip.regs == off);
+  chip.writes.clear();
+  dpSetReoAging(dp, io, true);
+  CHECK(dp.reoAging == 1 && chip.writes.size() == 1 && chip.writes.front() == std::make_pair(kDpReoGenEnable, 0x501 | agingBits));
+  CHECK(chip.regs == on);
+
+  Msix msix;
+  msix.begin(true, 0);
+  auto interrupt = [&](uint32_t status) { msixDispatch(msix, status, [](uint32_t) {}, [] {}, [] {}); };
+  auto poll = [&] {
+    return dpPoll(dp, io, [](uint32_t, const uint8_t *, uint32_t) { CHECK(false); }, DpIgnoreRx{}, &msix);
+  };
+  const uint32_t dpBit = 1u << kMsixVecDp, ceBit = 1u << kMsixVecCe;
+  interrupt(ceBit);
+  CHECK(poll() == 0 && dp.emptyInterruptTurns == 0 && msix.dpIrqs == 0);
+  interrupt(dpBit);
+  interrupt(dpBit | ceBit);
+  CHECK(poll() == 0 && dp.emptyInterruptTurns == 1 && msix.dpIrqs == 2);
+  CHECK(poll() == 0 && dp.emptyInterruptTurns == 1);
+
+  // Hardware advances TCL's tail before a completion is visible. Count that work once, including across a wrap.
+  dp.tcl.taken = dp.tcl.entries - 1;
+  dp.tcl.ours = 3;
+  *dp.tcl.theirs = 2 * dp.tcl.words;
+  interrupt(dpBit);
+  CHECK(poll() == 0 && dp.emptyInterruptTurns == 1);
+  CHECK(dp.tclActivity.entries == 3 && dp.tclActivity.workTurns == 1 && dp.tclActivity.head == 3 && dp.tclActivity.tail == 2);
+
+  auto reap = [&](CeRing &ring, const DpRingActivity &activity) {
+    ring.ours = ring.entries - 1;
+    *ring.theirs = ring.words;
+    interrupt(dpBit);
+    CHECK(poll() == 2 && dp.emptyInterruptTurns == 1);
+    CHECK(activity.entries == 2 && activity.workTurns == 1 && activity.head == 1 && activity.tail == ring.entries - 1);
+    CHECK(poll() == 0 && activity.entries == 2 && activity.workTurns == 1 && activity.head == 1 && activity.tail == 1);
+  };
+  reap(dp.txComp, dp.txCompActivity);
+  reap(dp.reo, dp.reoActivity);
+  reap(dp.reoExc, dp.reoExcActivity);
+  reap(dp.rel3, dp.rel3Activity);
+  CHECK(msix.dpIrqs == 7 && msix.irqCount() == 8);
+  CHECK(dp.tclActivity.entries == 3 && dp.tclActivity.workTurns == 1);
+  CHECK(dp.txCompActivity.entries == 2 && dp.reoActivity.entries == 2 && dp.reoExcActivity.entries == 2 && dp.rel3Activity.entries == 2);
+  free(window);
+}
+
 int main()
 {
+  testAttribution();
   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
   const uint32_t bytes = 8u << 20;
   uint8_t *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));

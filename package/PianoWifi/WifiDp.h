@@ -87,6 +87,23 @@ struct DpStats {
   uint32_t txUnicastAcked = 0, lastTxReason = 0, lastTxSource = 0;
 };
 
+// The worker writes these counters and the sysctl takes a best-effort snapshot.
+// Head and tail are entry indices sampled at the start of each ring's poll.
+struct DpRingActivity {
+  volatile uint64_t entries = 0, workTurns = 0;
+  volatile uint32_t head = 0, tail = 0;
+
+  void record(uint32_t headSlot, uint32_t tailSlot, uint32_t reaped)
+  {
+    head = headSlot;
+    tail = tailSlot;
+    if (reaped) {
+      entries = entries + reaped;
+      workTurns = workTurns + 1;
+    }
+  }
+};
+
 struct Dp {
   CeRing tcl, txComp, reo, reoExc, rel3, idle, reoCmd, reoStatus;
   uint8_t *linkVa = nullptr;
@@ -101,6 +118,10 @@ struct Dp {
   uint32_t probeGen = 0, probeIdleMisc = 0;          // block 0's two reads
   uint32_t blocksDone = 0;                           // how many of dpProgramBlocks' blocks ran
   DpStats st;
+  DpRingActivity tclActivity, txCompActivity, reoActivity, reoExcActivity, rel3Activity;
+  uint64_t lastDpIrqs = 0;
+  volatile uint64_t emptyInterruptTurns = 0;
+  volatile int reoAging = -1;          // programmed state, or -1 before ring programming
 };
 
 namespace dpdetail {
@@ -303,9 +324,17 @@ inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block, bool msix = false
 // The rings' registers, the idle link ring filled with every link descriptor, and the reorder unit's set-up, block by block.
 // `trace(ctx, block)` runs before each block's first access (the owner logs it and lets the console take the line); blocks
 // above `lastBlock` are left out, and then the data path is not "programmed" (nothing polls a half-made set of rings).
-// `msix` (the MSI wake, WifiMsix.h): the five data rings carry their MSI1 words and their interrupt mitigation — the
-// transmit rings ath12k's tx user (1000 us / 256 entries), the receive ones its rx user (200 us / 128), the exception and
-// release rings its "other" (256 us / 1); the idle link ring never interrupts (the WBM keeps it fed continuously).
+// Only change the two enable bits. Keep the thresholds and the other REO setup for both settings.
+inline void dpSetReoAging(Dp &dp, const ChipIo &io, bool enabled)
+{
+  constexpr uint32_t mask = kDpReoGenAgingList | kDpReoGenAgingFlush;
+  const uint32_t gen = io.read(io.ctx, kDpReoGenEnable);
+  dpdetail::write(dp, io, kDpReoGenEnable, enabled ? gen | mask : gen & ~mask);
+  dp.reoAging = enabled ? 1 : 0;
+}
+
+// With the MSI wake (WifiMsix.h), five data rings share the DP vector. TCL and TX completion use 1000 us / 256 entries,
+// REO2SW1 and WBM2SW3 use 200 us / 128, and the exception ring uses 256 us / 1. The idle link ring has no MSI.
 template <class Trace>
 inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace trace, bool msix = false)
 {
@@ -371,9 +400,8 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
     case kDpBlockReoSetup: {
       program(dp, io, dp.reoStatus, false);
       program(dp, io, dp.reoCmd, true, false, nullptr, kRingMiscNoRingId);
-      // aging on, fragments and BARs to the exception ring, the aging thresholds, every hash entry to REO2SW1
-      const uint32_t gen = io.read(io.ctx, kDpReoGenEnable);
-      write(dp, io, kDpReoGenEnable, gen | kDpReoGenAgingList | kDpReoGenAgingFlush);
+      // Fragments and BARs to the exception ring, the aging thresholds, every hash entry to REO2SW1.
+      dpSetReoAging(dp, io, true);
       const uint32_t misc = io.read(io.ctx, kDpReoMiscCtrl) & ~(kDpReoMiscFragMask | kDpReoMiscBarMask);
       write(dp, io, kDpReoMiscCtrl, misc | kDpRingIdReo2Sw0 << 17 | kDpRingIdReo2Sw0 << 21);
       write(dp, io, kDpReoAgingIx0 + 0, kDpReoAgingBeUs);
@@ -591,12 +619,25 @@ struct DpIgnoreRx {
   void operator()(const uint8_t *, uint16_t, const uint8_t *, uint32_t) const {}
 };
 
+inline uint32_t dpRingAdvance(uint32_t from, uint32_t to, uint32_t entries)
+{
+  return to >= from ? to - from : entries - from + to;
+}
+
 template <class Deliver, class Observe = DpIgnoreRx>
-inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observe = {})
+inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observe = {}, const Msix *msix = nullptr)
 {
   using namespace dpdetail;
   uint32_t seen = 0;
   if (!dp.programmed) return 0;
+  const uint64_t irqs = msix ? msix->dpIrqs : dp.lastDpIrqs;
+  // TCL is a source ring. Hardware reaps its entries and advances the tail. At most 32 TX buffers are outstanding
+  // between completion polls, so the consumer cannot make a full lap of the 64-entry ring here.
+  CeRing &tcl = dp.tcl;
+  const uint32_t tclTail = slotOf(tcl, *tcl.theirs);
+  const uint32_t tclReaped = dpRingAdvance(tcl.taken, tclTail, tcl.entries);
+  dp.tclActivity.record(tcl.ours, tclTail, tclReaped);
+  tcl.taken = tclTail;
   // The command requests status without waiting for it, as in ath12k/wifi7/dp_rx.c:148-172. Keep the status ring drained.
   {
     CeRing &r = dp.reoStatus;
@@ -619,6 +660,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
   {
     CeRing &r = dp.txComp;
     const uint32_t head = slotOf(r, load(r.theirs));
+    const uint32_t tail = r.ours;
     bool moved = false;
     while (r.ours != head) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
@@ -647,11 +689,13 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       ++seen;
     }
     if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);
+    dp.txCompActivity.record(head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
   // ---- received MSDUs
   {
     CeRing &r = dp.reo;
     const uint32_t head = slotOf(r, load(r.theirs));
+    const uint32_t tail = r.ours;
     bool moved = false;
     while (r.ours != head) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
@@ -682,6 +726,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       publishBarrier();
       write(dp, io, r.r2 + 4, r.ours * r.words);
     }
+    dp.reoActivity.record(head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
   // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's) whose MSDU
@@ -692,6 +737,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
   {
     CeRing &r = dp.reoExc;
     const uint32_t head = slotOf(r, load(r.theirs));
+    const uint32_t tail = r.ours;
     bool moved = false;
     while (r.ours != head) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
@@ -732,11 +778,13 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       publishBarrier();
       write(dp, io, r.r2 + 4, r.ours * r.words);
     }
+    dp.reoExcActivity.record(head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
   // ---- released receive buffers (ring 3, this chip's host's receive error ring)
   {
     CeRing &r = dp.rel3;
     const uint32_t head = slotOf(r, load(r.theirs));
+    const uint32_t tail = r.ours;
     bool moved = false;
     while (r.ours != head) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
@@ -793,7 +841,10 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       publishBarrier();
       write(dp, io, r.r2 + 4, r.ours * r.words);
     }
+    dp.rel3Activity.record(head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
+  if (irqs != dp.lastDpIrqs && !seen && !tclReaped) dp.emptyInterruptTurns = dp.emptyInterruptTurns + 1;
+  dp.lastDpIrqs = irqs;
   return seen;
 }
 

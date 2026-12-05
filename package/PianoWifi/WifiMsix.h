@@ -250,6 +250,7 @@ struct Msix {
   uint32_t missLimit = kMsixMissLimit;
   uint32_t probeFrom = 0;              // the ladder thread only, from begin() to the probe's end
   volatile uint32_t irqs = 0;          // delivered interrupts (the handler)
+  volatile uint64_t dpIrqs = 0;        // DP-bearing deliveries since boot, written by the single SPI handler
   volatile uint32_t strays = 0;        // interrupts with no status or with unassigned vector bits (the handler)
   uint32_t timeouts = 0, misses = 0;   // the ladder thread only
   volatile uint32_t missRun = 0;       // the handler clears it, the ladder's timeouts raise it
@@ -284,6 +285,7 @@ struct Msix {
   // An interrupt arrived and its status word had bits (the handler). True when this ends the probe as live.
   bool delivered(uint32_t status)
   {
+    if (status & (1u << kMsixVecDp)) dpIrqs = dpIrqs + 1;
     __atomic_store_n(&lastBits, status, __ATOMIC_RELAXED);
     __atomic_add_fetch(&irqs, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&missRun, 0u, __ATOMIC_RELEASE);
