@@ -372,6 +372,46 @@ struct Cpucp {
   }
 };
 
+static void testScmiSleep()
+{
+  Cpucp firmware;
+  scmi::Channel ch;
+  ch.io = firmware.io();
+  ch.io.sleep = [](void *c, uint32_t ms) {
+    auto &fw = *static_cast<Cpucp *>(c);
+    fw.now += uint64_t(ms) * 1000;
+    fw.neverAnswer = false;
+    fw.serve();
+    --fw.rings;  // firmware consumed the original doorbell
+  };
+  scmi::Domain domain;
+  CHECK(scmi::describeDomain(ch, firmware.version, 0, domain) == 0);
+  CHECK(scmi::levelSet(ch, domain, 0, 1, true) == 0 && ch.levelSetSleeps == 0 && ch.levelSetSpinUs == 0);
+
+  firmware.neverAnswer = true;
+  const unsigned rings = firmware.rings;
+  CHECK(scmi::levelSet(ch, domain, 0, 2, true) == 0 && firmware.current[0] == 2);
+  CHECK(ch.levelSetSleeps == 1 && ch.levelSetSpinUs == 50 && firmware.rings == rings + 1);
+
+  firmware.neverAnswer = true;
+  firmware.wrongHeader = true;
+  CHECK(scmi::levelSet(ch, domain, 0, 3, true) == scmi::kErrWrongAnswer && ch.levelSetSleeps == 2);
+
+  firmware.neverAnswer = true;
+  ch.replyWaitUs = 1000;
+  CHECK(scmi::levelSet(ch, domain, 0, 4) == scmi::kErrTimeout && ch.levelSetSleeps == 2 && ch.levelSetSpinUs == 1100);
+  firmware.mem[scmi::kChanStatus / 4] = scmi::kStatusFree;
+  firmware.neverAnswer = false;
+  firmware.wrongHeader = false;
+  CHECK(scmi::levelSet(ch, domain, 0, 5) == 0 && firmware.current[0] == 5);
+
+  firmware.neverAnswer = true;
+  ch.replyWaitUs = 3050;
+  ch.io.sleep = [](void *c, uint32_t ms) { static_cast<Cpucp *>(c)->now += uint64_t(ms) * 1000; };
+  CHECK(scmi::levelSet(ch, domain, 0, 6, true) == scmi::kErrTimeout);
+  CHECK(ch.levelSetSleeps == 5 && ch.levelSetSpinUs == 1150 && firmware.current[0] == 5);
+}
+
 static void testScmi()
 {
   CHECK(scmi::header(scmi::kLevelSet, scmi::kProtocolPerf, 0x3ff) == (0x7u | 0x13u << 10 | 0x3ffu << 18));
@@ -2149,6 +2189,7 @@ int main(int argc, char **argv)
   testPoll();
   testPolicy();
   testScmi();
+  testScmiSleep();
   testLoadWindow();
   testGovernor();
   testAndroidCpuStep();

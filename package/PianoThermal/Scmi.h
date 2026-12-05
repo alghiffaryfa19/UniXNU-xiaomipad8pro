@@ -60,6 +60,8 @@ enum : int32_t {
   kErrNoChannel = -105,
 };
 
+inline bool transportFailure(int32_t status) { return status <= kErrBusy && status >= kErrShort; }
+
 inline const char *statusName(int32_t s)
 {
   switch (s) {
@@ -105,6 +107,7 @@ struct Io {
   void (*ring)(void *context);                 // the doorbell (after a barrier)
   uint64_t (*nowUs)(void *context);
   void (*pause)(void *context, uint32_t us);   // short wait while polling
+  void (*sleep)(void *context, uint32_t ms) = nullptr;  // optional thread-context wait
 };
 
 class Channel {
@@ -115,13 +118,13 @@ class Channel {
   uint32_t messages = 0, failures = 0, maxUs = 0;
   uint64_t totalUs = 0;
   int32_t lastError = 0;
+  uint64_t levelSetSpinUs = 0, levelSetSleeps = 0;
 
   bool ready() const { return io.read && io.write && io.ring && io.nowUs && io.pause; }
 
   // One command of protocol 0x13: in[0..inWords) out; on return *outWords (at most what it was) return words after the status in
-  // out. The SCMI status, or one of kErr*. A transport failure (busy, timeout, channel error, wrong answer) is sticky in
-  // lastError so the caller can stop using the channel.
-  int32_t call(uint8_t message, const uint32_t *in, unsigned inWords, uint32_t *out, unsigned *outWords)
+  // out. The SCMI status, or one of kErr*. lastError records a transport failure until the next valid response.
+  int32_t call(uint8_t message, const uint32_t *in, unsigned inWords, uint32_t *out, unsigned *outWords, bool sleepAfterSpin = false)
   {
     unsigned room = outWords ? *outWords : 0;
     if (outWords) *outWords = 0;
@@ -130,7 +133,9 @@ class Channel {
     const uint64_t start = io.nowUs(io.context);
     const uint32_t h = header(message, kProtocolPerf, token_++);
     int32_t result = 0;
-    if (!waitFree(start, freeWaitUs)) {
+    const bool levelSet = message == kLevelSet;
+    const bool maySleep = levelSet && sleepAfterSpin && io.sleep;
+    if (!waitFree(start, freeWaitUs, levelSet, maySleep)) {
       result = kErrBusy;
     } else {
       io.write(io.context, kChanStatus, 0);   // ours now: not free, no error
@@ -139,7 +144,7 @@ class Channel {
       io.write(io.context, kHeader, h);
       for (unsigned i = 0; i < inWords; ++i) io.write(io.context, kPayload + 4 * i, in[i]);
       io.ring(io.context);
-      if (!waitFree(io.nowUs(io.context), replyWaitUs)) {
+      if (!waitFree(io.nowUs(io.context), replyWaitUs, levelSet, maySleep)) {
         result = kErrTimeout;
       } else if (io.read(io.context, kChanStatus) & kStatusError) {
         result = kErrChannel;
@@ -155,22 +160,34 @@ class Channel {
         result = length >= 8 ? int32_t(io.read(io.context, kPayload)) : kErrShort;
       }
     }
-    const uint64_t us = io.nowUs(io.context) - start;
+    const uint64_t now = io.nowUs(io.context);
+    const uint64_t us = now >= start ? now - start : 0;
     ++messages;
     totalUs += us;
     if (us > maxUs) maxUs = uint32_t(us);
     if (result != 0) ++failures;
-    if (result <= kErrBusy && result >= kErrWrongAnswer) lastError = result;
+    lastError = transportFailure(result) ? result : 0;
     return result;
   }
 
  private:
-  bool waitFree(uint64_t from, uint32_t limitUs)
+  bool waitFree(uint64_t from, uint32_t limitUs, bool countSet, bool maySleep)
   {
-    for (;;) {
+    constexpr uint32_t kSpinStepUs = 10, kSpinBudgetUs = 50, kSleepStepUs = 1000;
+    for (uint64_t waited = 0;;) {
       if (io.read(io.context, kChanStatus) & kStatusFree) return true;
-      if (io.nowUs(io.context) - from >= limitUs) return false;
-      io.pause(io.context, 10);
+      const uint64_t now = io.nowUs(io.context);
+      if (waited >= limitUs || now < from || now - from >= limitUs) return false;
+      const uint64_t elapsed = now - from > waited ? now - from : waited;
+      if (maySleep && elapsed >= kSpinBudgetUs && limitUs - elapsed >= kSleepStepUs) {
+        ++levelSetSleeps;
+        io.sleep(io.context, 1);
+        waited += kSleepStepUs;
+      } else {
+        if (countSet) levelSetSpinUs += kSpinStepUs;
+        io.pause(io.context, kSpinStepUs);
+        waited += kSpinStepUs;
+      }
     }
   }
   uint32_t token_ = 0;
@@ -310,12 +327,12 @@ inline int32_t levelGet(Channel &ch, const Domain &d, uint32_t domain, int &inde
   return 0;
 }
 
-inline int32_t levelSet(Channel &ch, const Domain &d, uint32_t domain, unsigned index)
+inline int32_t levelSet(Channel &ch, const Domain &d, uint32_t domain, unsigned index, bool sleepAfterSpin = false)
 {
   if (index >= d.count) return -2;
   const uint32_t in[2] = {domain, d.levels[index].key};
   unsigned n = 0;
-  return ch.call(kLevelSet, in, 2, nullptr, &n);
+  return ch.call(kLevelSet, in, 2, nullptr, &n, sleepAfterSpin);
 }
 
 // The fastest level at or under khz (0 when even the slowest is faster), the slowest at or over khz (the fastest when none is).
