@@ -12,6 +12,17 @@ volatile uint32_t native_adreno_meter_calls[Adreno830CallKinds],native_adreno_me
 volatile uint32_t native_adreno_meter_zero[2],native_adreno_meter_contig[3],native_adreno_meter_fence;
 }
 void NativeAdrenoMemory::setKopt(uint32_t bits) {native_adreno_kopt=bits;}
+namespace {
+NativeAdrenoPhysicalSpanMaintenance gPhysicalSpanMaintenance;
+}
+void NativeAdrenoMemory::setPhysicalSpanMaintenance(NativeAdrenoPhysicalSpanMaintenance maintain)
+{
+    __atomic_store_n(&gPhysicalSpanMaintenance,maintain,__ATOMIC_RELEASE);
+}
+bool NativeAdrenoMemory::physicalSpanMaintenanceEnabled()
+{
+    return __atomic_load_n(&gPhysicalSpanMaintenance,__ATOMIC_ACQUIRE)!=nullptr;
+}
 #include "NativeAdrenoPoolBypass.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -1132,6 +1143,8 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes)
  * [offset, offset+bytes) by physical address. */
 IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
 {
+    const auto maintain=__atomic_load_n(&gPhysicalSpanMaintenance,__ATOMIC_ACQUIRE);
+    if(maintain && span_count_>1)return maintain(spans_,span_count_,offset,bytes,op);
     for(size_t i=0;i<span_count_;++i) {
         const NativeAdrenoPhysicalSpan &span=spans_[i];
         const size_t begin=offset>span.offset?offset:span.offset;

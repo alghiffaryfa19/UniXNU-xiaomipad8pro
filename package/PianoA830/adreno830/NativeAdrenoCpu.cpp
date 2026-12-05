@@ -85,9 +85,26 @@ struct CpuRuns {
     NativeAdrenoCacheOperation op;
     void pin() {disable_preemption();}
     void unpin() {enable_preemption();}
-    size_t lineBytes() {uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));return (size_t)4<<((ctr>>16)&15);}
-    void barrier() {__asm__ volatile("dsb sy":::"memory");}
+    size_t lineBytes() {
+        uint64_t ctr;
+#ifdef ADRENO830_HOST_TEST
+        ctr=host_ctr_el0();
+#else
+        __asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));
+#endif
+        return size_t(4)<<((ctr>>16)&15);
+    }
+    void barrier() {
+#ifdef ADRENO830_HOST_TEST
+        if(host_cache_barrier)host_cache_barrier();
+#endif
+        __asm__ volatile("dsb sy":::"memory");
+    }
     void maintain(uintptr_t address) {
+#ifdef ADRENO830_HOST_TEST
+        if(host_cache_line)host_cache_line(op,address);
+        if(op==NativeAdrenoInvalidate)return;   /* dc ivac requires EL1. */
+#endif
         if(op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
         else if(op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
         else __asm__ volatile("dc ivac, %0"::"r"(address):"memory");
@@ -131,6 +148,9 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
         #endif
         const size_t line=(size_t)4<<((ctr>>16)&15);
         if(line>4096) {enable_preemption();return kIOReturnUnsupported;}
+#ifdef ADRENO830_HOST_TEST
+        if(host_cache_barrier)host_cache_barrier();
+#endif
         __asm__ volatile("dsb sy":::"memory");
         for(unsigned run=0;run<64 && offset<bytes;++run,offset+=4096) {
             /* A page outside the kernel's DRAM is device memory (the firmware framebuffer the display hand-off imports): the CPU maps it
@@ -156,13 +176,94 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
             const vm_offset_t alias=phystokv(page);
             if(!alias) {__asm__ volatile("dsb sy":::"memory");enable_preemption();return kIOReturnUnsupported;}
             for(uintptr_t address=alias,end=alias+4096;address<end;address+=line) {
+#ifdef ADRENO830_HOST_TEST
+                if(host_cache_line)host_cache_line(op,address);
+                if(op==NativeAdrenoInvalidate)continue;
+#endif
                 if(op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
                 else if(op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
                 else __asm__ volatile("dc ivac, %0"::"r"(address):"memory");
             }
         }
+#ifdef ADRENO830_HOST_TEST
+        if(host_cache_barrier)host_cache_barrier();
+#endif
         __asm__ volatile("dsb sy":::"memory");
         enable_preemption();
+    }
+    noteMaintenance(began,bytes);
+    return kIOReturnSuccess;
+}
+namespace {
+constexpr size_t kPageBytes=4096;
+constexpr size_t kBatchPages=NativeAdrenoMaintainRunBytes/kPageBytes;
+struct CacheRange {
+    uintptr_t address;
+    size_t bytes;
+};
+IOReturn maintainPhysicalBatch(const CacheRange *ranges,size_t count,NativeAdrenoCacheOperation op)
+{
+    CpuRuns cpu{op};
+    cpu.pin();
+    const size_t line=cpu.lineBytes();
+    if(line>kPageBytes) {cpu.unpin();return kIOReturnUnsupported;}
+    cpu.barrier();
+    for(size_t i=0;i<count;++i) {
+        const uintptr_t end=ranges[i].address+ranges[i].bytes;
+        for(uintptr_t at=ranges[i].address;at<end;at+=line)cpu.maintain(at);
+    }
+    cpu.barrier();
+    cpu.unpin();
+    return kIOReturnSuccess;
+}
+}
+/* The SM8750 physical aperture is permanent. Collect its aliases across BO
+ * spans, then pin the issuing CPU for each bounded batch of cache operations. */
+IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,
+    NativeAdrenoCacheOperation op)
+{
+    if(!spans || !count || !bytes || ((offset|bytes)&(kPageBytes-1)) || offset>SIZE_MAX-bytes ||
+        op<NativeAdrenoClean || op>NativeAdrenoInvalidate)return kIOReturnBadArgument;
+    const uint64_t began=mach_absolute_time();
+    const size_t end=offset+bytes;
+    CacheRange ranges[kBatchPages];
+    size_t used=0,pages=0;
+    bool maintained=false;
+    for(size_t i=0;i<count && offset<end;++i) {
+        const auto &span=spans[i];
+        if(!span.physical || !span.bytes || ((span.offset|span.physical|span.bytes)&(kPageBytes-1)) ||
+            span.physical>UINT64_MAX-span.bytes || span.offset>offset)return kIOReturnBadArgument;
+        for(uint64_t within=offset-span.offset;within<span.bytes && offset<end;within+=kPageBytes,offset+=kPageBytes) {
+            const uint64_t page=span.physical+within;
+            if(page<gPhysBase || page-gPhysBase>=gPhysSize) {
+                if(!dramPageValid(page))continue;   /* The device mapping is uncached. */
+                if(used) {
+                    const IOReturn status=maintainPhysicalBatch(ranges,used,op);
+                    if(status)return status;
+                }
+                /* Keep the existing published extra-RAM refusal and its diagnostic. */
+                return NativeAdrenoMaintainPhysicalPages(page,kPageBytes,op);
+            }
+            const uintptr_t alias=phystokv(page);
+            if(!alias || (alias&(kPageBytes-1)) || alias>UINTPTR_MAX-kPageBytes) {
+                if(used)(void)maintainPhysicalBatch(ranges,used,op);
+                return kIOReturnUnsupported;
+            }
+            if(used && ranges[used-1].address+ranges[used-1].bytes==alias)ranges[used-1].bytes+=kPageBytes;
+            else ranges[used++]={alias,kPageBytes};
+            if(++pages==kBatchPages) {
+                const IOReturn status=maintainPhysicalBatch(ranges,used,op);
+                if(status)return status;
+                maintained=true;
+                used=pages=0;
+            }
+        }
+    }
+    if(offset!=end)return kIOReturnBadArgument;
+    if(used || !maintained) {
+        /* An all-device range still gets the barrier pair of the physical path. */
+        const IOReturn status=maintainPhysicalBatch(ranges,used,op);
+        if(status)return status;
     }
     noteMaintenance(began,bytes);
     return kIOReturnSuccess;

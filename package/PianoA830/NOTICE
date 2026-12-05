@@ -17,3 +17,8 @@ The visibility-pipe watchdog rule is adapted from UniXNU/Adreno740
 (https://github.com/UniXNU/Adreno740), commit
 87371ec5016d80f27bb7bdd83e6ba4ff427a3956, NativeAdrenoRing.cpp and
 NativeAdrenoSubmit.cpp, using Gen8 registers. MIT license in adreno830/LICENSE.
+
+NativeAdrenoCpu.cpp adapts cross-span physical cache maintenance from
+UniXNU/Adreno740 (https://github.com/UniXNU/Adreno740), commit
+60668d76a1f1868cec4537a919ac724194b4dbab, NativeAdrenoCpu.cpp.
+Copyright (c) 2026 NativeAdreno contributors. MIT license in adreno830/LICENSE.

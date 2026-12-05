@@ -534,9 +534,37 @@ static void importFailureStages()
     std::puts("PASS: per-object import failure stages survive cleanup and a later successful import");
 }
 
+static void physicalBatchDispatch()
+{
+    reset();
+    NativeAdrenoMemory memory;
+    constexpr size_t page=4096;
+    constexpr size_t bytes=70*page;
+    CHECK(memory.importTask(reinterpret_cast<void *>(2),0x200000,bytes,36,bytes)==kIOReturnSuccess);
+    CHECK(memory.spanCount()==70 && !NativeAdrenoMemory::physicalSpanMaintenanceEnabled());
+    CHECK(memory.publishForDevice(page,bytes-2*page,false)==kIOReturnSuccess);
+    CHECK(fixture.physical_calls==68 && fixture.physical_bytes==bytes-2*page);
+    const auto batch=[](const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t length,
+                         NativeAdrenoCacheOperation op) -> IOReturn {
+        CHECK(count==70 && spans[0].offset==0 && spans[69].offset==69*page);
+        CHECK(offset==page && length==bytes-2*page && op==NativeAdrenoCleanInvalidate);
+        ++fixture.physical_calls;
+        fixture.physical_bytes+=length;
+        return kIOReturnUnsupported;   /* the caller must propagate the batch's failure */
+    };
+    NativeAdrenoMemory::setPhysicalSpanMaintenance(batch);
+    CHECK(memory.acquireDeviceWrites(page,bytes-2*page)==kIOReturnUnsupported);
+    CHECK(NativeAdrenoMemory::physicalSpanMaintenanceEnabled() && fixture.physical_calls==69);
+    NativeAdrenoMemory::setPhysicalSpanMaintenance(nullptr);
+    CHECK(memory.acquireDeviceWrites(page,bytes-2*page)==kIOReturnSuccess);
+    CHECK(!NativeAdrenoMemory::physicalSpanMaintenanceEnabled() && fixture.physical_calls==137);
+    CHECK(fixture.physical_bytes==3*(bytes-2*page) && memory.release()==kIOReturnSuccess);
+    std::puts("PASS: scattered import uses legacy physical calls at default and after rollback, and propagates a batch failure when enabled");
+}
+
 int main()
 {
-    unmappedBacking();importFailureStages();
+    unmappedBacking();importFailureStages();physicalBatchDispatch();
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
     const unsigned scanout=scanoutImports(),pool=bestEffortPool(),threaded=poolThreads(),extents=poolExtents(),runs=maintenanceRuns();
 #ifdef ADRENO830_MACOS

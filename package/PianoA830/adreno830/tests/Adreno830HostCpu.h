@@ -14,9 +14,10 @@ constexpr uint64_t PAGE_SIZE=4096;
 inline uint64_t page_size=4096;
 inline void *kernel_map=reinterpret_cast<void *>(2);
 inline uint64_t vm_map_page_size(void *){return 4096;}
-/* The CTR_EL0 read: this kernel traps mrs of it at EL0 and Apple's CTR is non-standard, so the host run gets the
- * value from the test (the tablet's line-size layout, IminLine at bits 19:16, kept in the double's formula). */
+/* The host kernel traps this CTR_EL0 read at EL0. DminLine is at bits 19:16. */
 extern "C" uint64_t host_ctr_el0(void);
+inline void (*host_cache_barrier)()=nullptr;
+inline void (*host_cache_line)(unsigned,uintptr_t)=nullptr;
 /* The CPU is pinned while a run of cache operations issues; the double counts the pins so a test watches the balance. */
 inline int host_preemption_pins=0;
 inline void disable_preemption(){__atomic_add_fetch(&host_preemption_pins,1,__ATOMIC_RELAXED);}

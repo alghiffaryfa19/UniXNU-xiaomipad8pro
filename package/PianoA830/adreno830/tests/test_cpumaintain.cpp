@@ -19,19 +19,27 @@
 /* The board's window: XNU's own DRAM 0x8c0000000..0xc00000000 (dts/piano.dts memory@8c0000000), what phystokv covers. */
 extern "C" uint64_t gPhysBase=0x8c0000000ull,gPhysSize=0x340000000ull;
 /* The kernel's physical-to-virtual alias, doubled: every in-window page maps into this host buffer, where the maintenance
- * runs the cache instructions for real (the host is arm64). Pages outside the window get 0: the kernel's phystokv faults
- * on them, and the maintenance path never asks for one after the classification. */
-namespace { char *alias=nullptr; unsigned phystokv_calls=0; }
-constexpr size_t kAliasBytes=2*4096;
+ * runs the cache instructions for real (the host is arm64). The kernel's phystokv faults on pages outside the window,
+ * so the double fails the test if the driver asks for one. */
+namespace {
+char *alias=nullptr;
+unsigned phystokv_calls=0,barriers=0;
+uint64_t invalid_alias_page=0;
+size_t line_bytes=64;
+std::vector<std::pair<unsigned,uintptr_t>> cache_lines;
+}
+constexpr size_t kFramePages=(3200*2136*4+4095)/4096;   /* packed BGRA at the panel's dimensions */
+constexpr size_t kAliasBytes=2*kFramePages*4096;
 extern "C" vm_offset_t phystokv(uint64_t pa)
 {
+    CHECK(pa>=gPhysBase && pa-gPhysBase<gPhysSize);
     ++phystokv_calls;
+    if(pa==invalid_alias_page)return 0;
     return reinterpret_cast<vm_offset_t>(alias)+(pa-gPhysBase)%kAliasBytes;
 }
 extern "C" uint64_t mach_absolute_time(void) {static uint64_t now;return ++now;}
-/* The CTR read the maintenance takes per run: the tablet's layout (IminLine at bits 19:16) with a 64-byte line, so the
- * host run walks the alias on real cache lines like the tablet does. */
-extern "C" uint64_t host_ctr_el0(void) {return 4ull<<16;}
+/* DminLine defaults to 64 bytes. A line larger than 4 KiB tests refusal before any cache instruction. */
+extern "C" uint64_t host_ctr_el0(void) {return uint64_t(__builtin_ctzl(line_bytes/4))<<16;}
 extern "C" void pmap_set_cache_attributes(ppnum_t,unsigned) {}
 extern "C" unsigned pmap_cache_attributes(ppnum_t) {return VM_WIMG_WCOMB;}
 extern "C" volatile uint32_t native_adreno_kopt=NativeAdrenoKoptAll;   /* NativeAdrenoKoptOn reads it; defined elsewhere on the tablet */
@@ -81,6 +89,78 @@ static unsigned maintain(uint64_t pa,size_t bytes,NativeAdrenoCacheOperation op,
     CHECK(passes==passes_before+1 && __atomic_load_n(&native_adreno_cache_stats[1],__ATOMIC_RELAXED)==bytes_before+bytes);
     return phystokv_calls;
 }
+
+static void traceStart()
+{
+    barriers=0;
+    cache_lines.clear();
+    host_cache_barrier=[] {CHECK(host_preemption_pins==1);++barriers;};
+    host_cache_line=[](unsigned op,uintptr_t at) {CHECK(host_preemption_pins==1);cache_lines.emplace_back(op,at);};
+}
+static void traceStop()
+{
+    CHECK(host_preemption_pins==0);
+    host_cache_line=nullptr;
+    host_cache_barrier=nullptr;
+}
+static void crossSpanBatches()
+{
+    std::vector<NativeAdrenoPhysicalSpan> spans;
+    for(size_t page=0;page<kFramePages;++page)spans.push_back({page*4096,gPhysBase+page*8192,4096});
+    traceStart();
+    for(const auto &span:spans)
+        CHECK(NativeAdrenoMaintainPhysicalPages(span.physical,span.bytes,NativeAdrenoCleanInvalidate)==kIOReturnSuccess);
+    CHECK(barriers==2*kFramePages && cache_lines.size()==kFramePages*4096/line_bytes);
+    const auto legacy=cache_lines;
+    const unsigned legacy_barriers=barriers;
+    traceStart();
+    CHECK(NativeAdrenoMaintainPhysicalSpans(spans.data(),spans.size(),0,kFramePages*4096,NativeAdrenoCleanInvalidate)==kIOReturnSuccess);
+    CHECK(cache_lines==legacy && barriers==2*((kFramePages+63)/64));
+    std::printf("Physical cache ops per fragmented surface pass: dc %zu -> %zu, dsb %u -> %u (one 3200x2136 BGRA frame)\n",
+                legacy.size(),cache_lines.size(),legacy_barriers,barriers);
+
+    /* A subrange starts inside the first span, crosses a contiguous alias at its boundary, and ends before the last page. */
+    const NativeAdrenoPhysicalSpan adjacent[]={{0,gPhysBase,8192},{8192,gPhysBase+8192,8192}};
+    for(auto op:{NativeAdrenoClean,NativeAdrenoCleanInvalidate,NativeAdrenoInvalidate}) {
+        traceStart();
+        CHECK(NativeAdrenoMaintainPhysicalSpans(adjacent,2,4096,8192,op)==kIOReturnSuccess);
+        CHECK(barriers==2 && cache_lines.size()==8192/line_bytes);
+        for(size_t i=0;i<cache_lines.size();++i)
+            CHECK(cache_lines[i]==std::make_pair(unsigned(op),reinterpret_cast<uintptr_t>(alias)+4096+i*line_bytes));
+    }
+
+    const NativeAdrenoPhysicalSpan mixed[]={{0,gPhysBase,4096},{4096,kSplash.base,4096},{8192,gPhysBase+8192,4096}};
+    traceStart();
+    CHECK(NativeAdrenoMaintainPhysicalSpans(mixed,3,0,12288,NativeAdrenoClean)==kIOReturnSuccess);
+    CHECK(barriers==2 && cache_lines.size()==8192/line_bytes);
+    CHECK(cache_lines[4096/line_bytes].second==reinterpret_cast<uintptr_t>(alias)+8192);
+    traceStart();
+    CHECK(NativeAdrenoMaintainPhysicalSpans(mixed+1,1,4096,4096,NativeAdrenoClean)==kIOReturnSuccess);
+    CHECK(barriers==2 && cache_lines.empty());
+
+    const NativeAdrenoPhysicalSpan blocked[]={{0,gPhysBase,4096},{4096,kModem.base,4096},{8192,gPhysBase+8192,4096}};
+    const unsigned previous_refusals=refusals();
+    traceStart();
+    CHECK(NativeAdrenoMaintainPhysicalSpans(blocked,3,0,12288,NativeAdrenoClean)==kIOReturnUnsupported);
+    CHECK(refusals()==previous_refusals+1 && cache_lines.size()==4096/line_bytes);
+    invalid_alias_page=gPhysBase+8192;
+    traceStart();
+    CHECK(NativeAdrenoMaintainPhysicalSpans(mixed,3,0,12288,NativeAdrenoClean)==kIOReturnUnsupported);
+    CHECK(cache_lines.size()==4096/line_bytes);
+    invalid_alias_page=0;
+    line_bytes=8192;
+    traceStart();
+    CHECK(NativeAdrenoMaintainPhysicalSpans(mixed,3,0,12288,NativeAdrenoClean)==kIOReturnUnsupported);
+    CHECK(barriers==0 && cache_lines.empty());
+    line_bytes=64;
+    traceStop();
+    const NativeAdrenoPhysicalSpan broken[]={{0,gPhysBase,4096},{8192,gPhysBase+4096,4096}};
+    CHECK(NativeAdrenoMaintainPhysicalSpans(broken,2,0,12288,NativeAdrenoClean)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoMaintainPhysicalSpans(adjacent,2,0,20480,NativeAdrenoClean)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoMaintainPhysicalSpans(adjacent,2,SIZE_MAX-4095,8192,NativeAdrenoClean)==kIOReturnBadArgument);
+    std::puts("PASS: 12 cross-span cache cases (identical line trace, barrier count, subranges, device and extra RAM, and refusals)");
+}
+
 int main()
 {
     if(posix_memalign(reinterpret_cast<void **>(&alias),4096,kAliasBytes))std::abort();
@@ -118,8 +198,7 @@ int main()
 
     /* In-window pages: maintained as before — phystokv is asked for every page, the cache operations run on the alias,
      * the pass counters move, the CPU pin balances across the runs (70 pages is two runs of the 64-page cap).
-     * (This kernel traps dc ivac at EL0, so the host run uses Clean and CleanInvalidate; Invalidate is still refused
-     * before any instruction on a published page.) */
+     * (The host runs Clean and CleanInvalidate. The cross-span test traces Invalidate without executing it at EL0.) */
     CHECK(maintain(gPhysBase+0x100000,2*4096ull,NativeAdrenoClean,kIOReturnSuccess)==2);
     CHECK(maintain(gPhysBase+0x100000,4096ull,NativeAdrenoCleanInvalidate,kIOReturnSuccess)==1);
     CHECK(maintain(gPhysBase+0x100000,70*4096ull,NativeAdrenoCleanInvalidate,kIOReturnSuccess)==70);
@@ -154,6 +233,8 @@ int main()
     CHECK(NativeAdrenoSetPagesCacheMode(inw,1,true)==kIOReturnSuccess);
     CHECK(NativeAdrenoReassertWriteCombined(inw,1,&reset)==kIOReturnSuccess);
 
+    crossSpanBatches();
+    std::free(alias);
     std::printf("PASS: physical maintenance classifies pages outside the kernel window: 5 published-DRAM spans refused "
                 "loudly (record interior, region1, stage-3, record end, mixed span), 5 device-memory spans skipped "
                 "silently (splash, region1 hole, past-record, nothing-published, far PA), 4 in-window maintenance runs "
