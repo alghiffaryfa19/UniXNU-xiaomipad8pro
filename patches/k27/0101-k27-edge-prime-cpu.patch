@@ -1,0 +1,134 @@
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index dca63a2..d54fec8 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -153,6 +153,12 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_level,
+     0, 0, sysctl_piano_cpuidle_level, "I",
+     "piano-cpuidle: the deepest level in force (0 WFI .. the boot argument's level)");
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++extern uint64_t piano_prime_idle_picks;
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_idle_picks, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_prime_idle_picks, "Times edge-prime-cpu selected an eligible idle Prime core");
++#endif
++
+ /* piano (k27 0062): suspend-to-idle, its count, last duration and wake reasons */
+ extern size_t piano_sleep_format(char *buf, size_t len);
+ 
+diff --git a/osfmk/kern/piano_prime_idle.h b/osfmk/kern/piano_prime_idle.h
+new file mode 100644
+index 0000000..a5ec7b6
+--- /dev/null
++++ b/osfmk/kern/piano_prime_idle.h
+@@ -0,0 +1,23 @@
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef PIANO_PRIME_IDLE_H
++#define PIANO_PRIME_IDLE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Linux sm8750.dtsi /cpus: the two Aff2=1 Oryons in SCMI domain 1. */
++static inline bool
++piano_is_prime_affinity(uint32_t affinity)
++{
++	return affinity == 0x10000 || affinity == 0x10100;
++}
++
++static inline bool
++piano_prime_is_candidate(bool performance_pset, uint64_t candidates, int cpu)
++{
++	return performance_pset && cpu >= 0 && cpu < 64 &&
++	       (candidates & (UINT64_C(1) << cpu)) != 0;
++}
++
++#endif /* PIANO_PRIME_IDLE_H */
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index b2aae03..e3f5531 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -167,6 +167,35 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
+ #define         MAX_POLL_QUANTA                 2
+ TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++#include "piano_prime_idle.h"
++
++TUNABLE(int, piano_prime_requested, "edge-prime-cpu", -1);
++SECURITY_READ_ONLY_LATE(static int) piano_prime_cpu = -1;
++uint64_t piano_prime_idle_picks;
++#endif
++
++static inline int
++sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next)
++{
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++	if (piano_prime_is_candidate(pset->pset_type == PSET_AMP_P, map, piano_prime_cpu)) {
++		os_atomic_inc(&piano_prime_idle_picks, relaxed);
++		return piano_prime_cpu;
++	}
++#else
++	(void)pset;
++#endif
++
++	if (use_next) {
++		int cpuid = lsb_next(map, last_chosen);
++		if (cpuid >= 0) {
++			return cpuid;
++		}
++	}
++	return lsb_first(map);
++}
++
+ #define         SCHED_POLL_YIELD_SHIFT          4               /* 1/16 */
+ int             sched_poll_yield_shift = SCHED_POLL_YIELD_SHIFT;
+ 
+@@ -468,6 +497,14 @@ sched_init(void)
+ 
+ 	/* Create virtual psets from hardware clusters. */
+ 	const ml_topology_info_t * topology_info = ml_get_topology_info();
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (piano_prime_requested >= 0 && (unsigned)piano_prime_requested < topology_info->num_cpus) {
++		unsigned affinity = topology_info->cpus[piano_prime_requested].phys_id;
++		if (piano_is_prime_affinity(affinity)) {
++			piano_prime_cpu = piano_prime_requested;
++		}
++	}
++#endif
+ 	for (uint32_t cluster_id = 0; cluster_id < topology_info->num_clusters; cluster_id++) {
+ 		if (cluster_id == topology_info->boot_cluster->cluster_id) {
+ 			continue; /* boot cluster handled in processor_bootstrap() */
+@@ -5219,10 +5256,7 @@ choose_processor(
+ 		/*
+ 		 * Look at the preferred cores first.
+ 		 */
+-		int cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
+-		if (cpuid < 0) {
+-			cpuid = lsb_first(preferred_idle_map);
+-		}
++		int cpuid = sched_pick_idle_cpu(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			pset->cpu_preferred_last_chosen = cpuid;
+@@ -5234,10 +5268,7 @@ choose_processor(
+ 		 */
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+-			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+-			if (cpuid < 0) {
+-				cpuid = lsb_first(non_avoided_idle_map);
+-			}
++			cpuid = sched_pick_idle_cpu(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
+ 			if (cpuid >= 0) {
+ 				processor = processor_array[cpuid];
+ 				pset->cpu_preferred_last_chosen = cpuid;
+@@ -5248,7 +5279,7 @@ choose_processor(
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
+-		cpuid = lsb_first(idle_map);
++		cpuid = sched_pick_idle_cpu(pset, idle_map, -1, false);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
