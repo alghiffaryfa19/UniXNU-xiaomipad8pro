@@ -173,6 +173,7 @@ class NativeAdrenoSubmit final {
     size_t outstandingLocked() const;
     IOReturn releaseLocked(Job &);
     IOReturn retireCompletedLocked();
+    bool cancelContextLocked(uint32_t context);
     IOReturn poison();
     void dropReferences(const uint64_t *handles,size_t count);
     /* The CP's completed fence (memptrs + 4) and a fence's state without waiting: Complete, Timeout (not yet) or Argument (never
@@ -257,6 +258,8 @@ public:
     IOReturn recover(NativeAdrenoRangeMask *abandoned_ranges);
     /* Closing a client marks its jobs by context. Their DMA references stay pinned until completion or a stopped GPU. */
     bool cancelContext(uint32_t context);
+    /* Invalidate the owner and cancel its jobs if it still has work from the fault's fence interval. */
+    bool cancelFaultedContext(uint32_t context,uint32_t completed,uint32_t issued,NativeAdrenoStatus &status);
     bool hasCancelledJobs() const;
     /* UniXNU-piano (2026-11-22, replay; NativeAdrenoSubmitPlan above). plan(): once the GPU stopped (no fence moves any more), while
      * halted: the jobs the CP passed retire, the culprit is found (charge: the job at the completed fence + 1, never a kernel fence) and

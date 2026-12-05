@@ -658,7 +658,7 @@ bool A830Smmu::pushFault(const A830SmmuFault &fault)
         }
     }
 }
-void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued)
+void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries)
 {
     const uint32_t off=cbOffset(b.cb);
     A830SmmuFault fault{};
@@ -667,7 +667,7 @@ void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_
     (void)read32(off+A830_SMMU_CB_FSYNR0,&fault.fsynr0);(void)read32(off+A830_SMMU_CB_FSYNR1,&fault.fsynr1);
     (void)read32(A830_SMMU_GR1_CBFRSYNRA(b.cb),&frsynra);
     fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;fault.polled=polled;
-    fault.sampled=sampled;fault.completed=completed;fault.issued=issued;
+    fault.sampled=sampled;fault.completed=completed;fault.issued=issued;fault.recoveries=recoveries;
     (void)pushFault(fault);
     /* Written back to clear; a stalled transaction (stall mode only) is terminated. */
     (void)write32(off+A830_SMMU_CB_FSR,fsr);
@@ -700,6 +700,7 @@ void A830Smmu::contextIrq(void *context)
     /* The jobs in flight right now, before any register read (M14 P0): the faulting one is among them unless it completed in the
      * few microseconds since the fault. */
     uint32_t completed=0,issued=0;
+    const uint32_t recoveries=s->config_.status?__atomic_load_n(&s->config_.status->recoveries,__ATOMIC_RELAXED):0;
     const bool sampled=s->config_.platform.fences!=nullptr;
     if(sampled)s->config_.platform.fences(s->config_.platform.cookie,&completed,&issued);
     const uint32_t off=s->cbOffset(b->cb);
@@ -710,7 +711,7 @@ void A830Smmu::contextIrq(void *context)
         /* A value from before this driver enabled the bank: cleared, neither recorded nor counted. */
         (void)s->write32(off+A830_SMMU_CB_FSR,fsr);(void)s->barrier();
     } else {
-        s->recordFault(*b,fsr,false,sampled,completed,issued);
+        s->recordFault(*b,fsr,false,sampled,completed,issued,recoveries);
         if(s->config_.platform.fault_notify)s->config_.platform.fault_notify(s->config_.platform.cookie);
     }
     uint32_t again=0;
@@ -743,11 +744,15 @@ void A830Smmu::poll()
     for(uint8_t cb:banks) {
         Bank &b=banks_[cb];
         if(!b.reset || (b.irq_attached && !b.irq_off))continue;
+        const uint32_t recoveries=config_.status?__atomic_load_n(&config_.status->recoveries,__ATOMIC_RELAXED):0;
         const uint32_t off=cbOffset(cb);
         uint32_t fsr=0;
         if(read32(off+A830_SMMU_CB_FSR,&fsr) || !(fsr&kFault))continue;
         if(__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE)) {
-            recordFault(b,fsr,true);
+            uint32_t completed=0,issued=0;
+            const bool sampled=cb==config_.cb_gpu && config_.platform.fences;
+            if(sampled)config_.platform.fences(config_.platform.cookie,&completed,&issued);
+            recordFault(b,fsr,true,sampled,completed,issued,recoveries);
             if(config_.platform.fault_notify)config_.platform.fault_notify(config_.platform.cookie);
         } else {(void)write32(off+A830_SMMU_CB_FSR,fsr);(void)barrier();}
     }

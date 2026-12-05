@@ -66,14 +66,10 @@ struct NativeAdrenoRecoveryGate {
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* An SMMU context fault on the GPU bank (CB0) at GPU address far: the connection whose window holds far gets faults += 1 (that
- * process alone loses its device; the GPU keeps serving everybody else). Returns true when a connection took it, false for an
- * address below 0x20000000 (kernel buffers), outside every window, or in a free window: those are only recorded (smmu_faults in
- * adreno830_status is the SMMU code's). Faults on the GMU bank (CB2) must not come here. Never makes the device lost. completed and
- * issued: the completed fence and the last one issued as the interrupt's top half read them (sampled; false for a fault the poll
- * found): the jobs in flight between them are compared with the FAR window and counted (M14 P0, NativeAdrenoFaultVerdictFor,
- * native_adreno_fault_attribution), never charged. */
-bool native_adreno_note_page_fault(uint64_t far,uint32_t completed,uint32_t issued,bool sampled);
+/* Record a CB0 fault. A connection whose window holds FAR gets a fault. For FAR outside the windows, a unique active IB owner
+ * with work in the sampled fence interval can be invalidated and its jobs cancelled before replay. */
+struct A830SmmuFault;
+void native_adreno_note_page_fault(const struct A830SmmuFault &fault);
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (2026-11-21, 20261121-ws-crash CROSS-WINDOW.txt 4(a) D2): the state at the bottom half that found a CB0 fault (the poll:
  * up to a tick after the fault, FAR is sticky and the GPU kept running), for its "gpu fault detail" lines: the fences now and, when GX

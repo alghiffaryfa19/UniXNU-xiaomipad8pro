@@ -152,7 +152,8 @@ static void testCauseMatrix()
                         {A830FaultGmuWatchdog,A830ReasonGmuFault,false,false},{A830FaultWptrFence,A830ReasonTimeout,false,false},
                         {A830FaultSelfTest,A830ReasonHang,true,false},{A830FaultSlumber,A830ReasonUnexpectedState,false,false},
                         {A830FaultWake,A830ReasonUnexpectedState,false,false},{A830FaultHfi,A830ReasonHfiStatus,false,false},
-                        {A830FaultClientExit,A830ReasonUnexpectedState,false,false}};
+                        {A830FaultClientExit,A830ReasonUnexpectedState,false,false},
+                        {A830FaultPageFault,A830ReasonSmmuFault,false,false}};
     static_assert(sizeof cases/sizeof cases[0]==A830FaultCount-1,"every cause");
     for(const Case &c:cases) {
         boot();

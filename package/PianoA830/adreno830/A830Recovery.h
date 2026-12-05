@@ -10,7 +10,8 @@
  * GMU off, and reads the last completed fence. A client-caused hang invalidates the connection owning the next submit.
  * S4/S5 restart the GMU, S6 resets the ring at the restart fence, and S7 leaves secure mode. After IRQ restore, replay
  * resubmits innocent jobs with their original fences. Subsequent work of the invalidated context supplies fence progress
- * only. Driver-originated faults can restart the ring without charging a client. CB0 page faults have separate attribution.
+ * only. Driver-originated faults can restart the ring without charging a client. A CB0 fault attributed by its IBs cancels
+ * that context before the reset and uses the same replay as a client exit.
  * The Open gate retries orphan teardown while holding the slot lock. An unsafe replay, failed restart, or exhausted
  * recovery budget reaches loseLocked, which publishes global loss. A client exit or reviveTick can retry the restart.
  * piano-gpu-recovery-replay=0 selects the legacy policy of failing every in-flight job on a hang.
@@ -41,6 +42,12 @@ struct A830HangSnapshot {
 /* One pipe's IB1 and IB2 (CP_IB1/IB2_BASE and _REM_SIZE through CP_APERTURE_CNTL_HOST): base and the dwords left. A830Recovery::readIbs
  * fills it, for the hang snapshot (BR) and the fault detail (UniXNU-piano, 2026-11-21: BR and BV at the poll that finds a CB0 fault). */
 struct A830IbState {uint64_t ib1Base,ib2Base;uint32_t ib1Rem,ib2Rem;};
+using A830PageFaultContain = bool (*)(void *context,const uint64_t (&ibs)[4]);
+
+static inline bool A830ContextReset(uint8_t cause)
+{
+    return cause==A830FaultClientExit || cause==A830FaultPageFault;
+}
 
 /* The gate of the ABI shell (NativeAdrenoPublish/UserClient). */
 enum A830Gate : uint8_t {A830GateOpen,A830GateRecovering,A830GateLost};
@@ -137,6 +144,8 @@ public:
     static constexpr uint64_t ReviveDelayNs=60000000000ull;
     /* Thread context, without client or publish locks. The caller has stopped admission to the closed context. */
     IOReturn recoverClientExit();
+    /* Thread context. If the callback cancels the identified context, reset and replay the other jobs. */
+    bool recoverPageFault(uint64_t far,uint32_t recoveries,void *context,A830PageFaultContain contain);
     /* Synchronous recovery of `cause` (takes the power mutex). */
     IOReturn recover(uint8_t cause,uint64_t detail);
     /* Final loss without a recovery attempt (also the M7-M9 path). Takes the power mutex. */
@@ -172,9 +181,8 @@ public:
     uint32_t haltGbif(bool gx);
     /* Capture the global registers (GX ones only when GFX_PWR_CLK_STATUS says GX is on). */
     void capture(uint8_t cause,uint64_t detail,A830HangSnapshot *out);
-    /* A pipe's (A8XX_PIPE_BR, A8XX_PIPE_BV) IB1/IB2 through the readPipe hook; the caller holds GX up (GX registers). A read that
-     * fails leaves its field 0; without the hook (before init) everything is 0. Any thread context (readPipe takes the MMIO lock). */
-    void readIbs(uint8_t pipe,A830IbState *out) const;
+    /* Read a pipe's IB1/IB2 through the readPipe hook while the caller holds GX up. Returns true when all fields were read. */
+    bool readIbs(uint8_t pipe,A830IbState *out) const;
 
 private:
     static constexpr uint8_t Publishing=A830FaultCount;
@@ -211,7 +219,7 @@ private:
     bool qualification_=false,qualificationClosed_=false,qualificationR3b_=false,daily_=false;
     bool strictMode() const {return qualificationR3b_ && !daily_;}
     bool closesQualification(uint8_t cause) const
-    {return qualification_ && !(daily_ && (A830FaultBlamesClient(cause) || cause==A830FaultClientExit));}
+    {return qualification_ && !(daily_ && (A830FaultBlamesClient(cause) || A830ContextReset(cause)));}
     uint64_t protectionAt_=0;
     uint32_t lowRequest_=0;
     bool safeOff_=false;
@@ -234,6 +242,7 @@ extern "C" {
  * self-test): forwards to the recovery of the running device; a no-op before S10. Interrupt-safe. */
 void adreno830_recovery_report(uint8_t cause,uint64_t detail);
 IOReturn adreno830_recovery_client_exit(void);
+bool adreno830_recovery_page_fault(uint64_t far,uint32_t recoveries,void *context,A830PageFaultContain contain);
 /* 0 open, 1 recovering, 2 lost (A830Gate): what the ABI shell checks before a submission or a new connection. */
 uint8_t adreno830_recovery_gate(void);
 /* Handoff to the ABI gate, from report publication until the worker has stopped admission. */

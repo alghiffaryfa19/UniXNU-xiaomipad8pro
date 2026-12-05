@@ -30,6 +30,7 @@ uint16_t A830Recovery::reasonOf(uint8_t cause)
     switch(cause) {
     case A830FaultHang: case A830FaultWatchdog: case A830FaultSelfTest: return A830ReasonHang;
     case A830FaultCpHwError: return A830ReasonCpFault;
+    case A830FaultPageFault: return A830ReasonSmmuFault;
     case A830FaultGmu: case A830FaultGmuWatchdog: return A830ReasonGmuFault;
     case A830FaultWptrFence: return A830ReasonTimeout;
     case A830FaultHfi: return A830ReasonHfiStatus;
@@ -193,6 +194,33 @@ IOReturn A830Recovery::recoverClientExit()
     return result;
 }
 
+bool A830Recovery::recoverPageFault(uint64_t far,uint32_t recoveries,void *context,A830PageFaultContain contain)
+{
+    if(!initialized_ || !config_.enabled || strictMode() || !rops_.plan || !rops_.replay)return false;
+    power_->lock();
+    bool charged=false;
+    const uint8_t pending=__atomic_load_n(&pendingCause_,__ATOMIC_ACQUIRE);
+    // An identified IB owner takes precedence over a pending hang report's fence-based guess.
+    // A reset can restart innocent work at the same fence. An older fault cannot name its owner.
+    if(!shutdownRequested() && !lost() && (pending==A830FaultNone || A830FaultBlamesClient(pending)) &&
+       recoveries==__atomic_load_n(&adreno830_status.recoveries,__ATOMIC_RELAXED) && power_->accessBegin(true)) {
+        A830IbState ibs[2]{};
+        const bool readable=power_->cxOn() &&
+            !(rd(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GFX_PWR_CLK_STATUS))&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF) &&
+            readIbs(A8XX_PIPE_BR,&ibs[0]) && readIbs(A8XX_PIPE_BV,&ibs[1]);
+        power_->accessEnd(true);
+        // Base registers can retain an address after its indirect buffer has finished.
+        const uint64_t active[4]={ibs[0].ib1Rem?ibs[0].ib1Base:0,ibs[0].ib2Rem?ibs[0].ib2Base:0,
+                                  ibs[1].ib1Rem?ibs[1].ib1Base:0,ibs[1].ib2Rem?ibs[1].ib2Base:0};
+        if(readable && contain(context,active)) {
+            charged=true;
+            recoverNowLocked(A830FaultPageFault,far);
+        }
+    }
+    power_->unlock();
+    return charged;
+}
+
 IOReturn A830Recovery::recover(uint8_t cause,uint64_t detail)
 {
     if(shutdownRequested() || !initialized_ || cause==A830FaultNone || cause>=A830FaultCount)return kIOReturnBadArgument;
@@ -339,21 +367,22 @@ void A830Recovery::capture(uint8_t cause,uint64_t detail,A830HangSnapshot *out)
     if(s.aoStatus)adreno830_status_sticky(A830StickyGmuAo,s.aoStatus);
 }
 
-void A830Recovery::readIbs(uint8_t pipe,A830IbState *out) const
+bool A830Recovery::readIbs(uint8_t pipe,A830IbState *out) const
 {
-    if(!out)return;
+    if(!out)return false;
     *out={};
-    if(!rops_.readPipe)return;
+    if(!rops_.readPipe)return false;
+    const auto read=[&](uint32_t reg,uint32_t *value) {
+        return rops_.readPipe(rops_.context,pipe,reg,value)==kIOReturnSuccess;
+    };
     uint32_t lo=0,hi=0;
-    if(rops_.readPipe(rops_.context,pipe,A8XX_CP_IB1_BASE,&lo)==kIOReturnSuccess &&
-       rops_.readPipe(rops_.context,pipe,A8XX_CP_IB1_BASE_HI,&hi)==kIOReturnSuccess)
-        out->ib1Base=uint64_t(hi)<<32|lo;
-    rops_.readPipe(rops_.context,pipe,A8XX_CP_IB1_REM_SIZE,&out->ib1Rem);
-    lo=hi=0;
-    if(rops_.readPipe(rops_.context,pipe,A8XX_CP_IB2_BASE,&lo)==kIOReturnSuccess &&
-       rops_.readPipe(rops_.context,pipe,A8XX_CP_IB2_BASE_HI,&hi)==kIOReturnSuccess)
-        out->ib2Base=uint64_t(hi)<<32|lo;
-    rops_.readPipe(rops_.context,pipe,A8XX_CP_IB2_REM_SIZE,&out->ib2Rem);
+    const bool ib1=read(A8XX_CP_IB1_BASE,&lo) && read(A8XX_CP_IB1_BASE_HI,&hi);
+    if(ib1)out->ib1Base=uint64_t(hi)<<32|lo;
+    const bool rem1=read(A8XX_CP_IB1_REM_SIZE,&out->ib1Rem);
+    const bool ib2=read(A8XX_CP_IB2_BASE,&lo) && read(A8XX_CP_IB2_BASE_HI,&hi);
+    if(ib2)out->ib2Base=uint64_t(hi)<<32|lo;
+    const bool rem2=read(A8XX_CP_IB2_REM_SIZE,&out->ib2Rem);
+    return ib1 && rem1 && ib2 && rem2;
 }
 
 void A830Recovery::loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn result)
@@ -412,7 +441,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
      * the daily mode (the daily line's recovery); never in the strict qualification mode (R3b without daily), whose recovery is the
      * minimal snapshot and the safe-off exit with every job in flight failed, as before. */
     const bool replay=rops_.plan && rops_.replay && !strictMode() &&
-        (cause==A830FaultClientExit || revive || (config_.replay && __atomic_load_n(&gReplayWanted,__ATOMIC_ACQUIRE)));
+        (A830ContextReset(cause) || revive || (config_.replay && __atomic_load_n(&gReplayWanted,__ATOMIC_ACQUIRE)));
     __atomic_store_n(&replaying_,replay,__ATOMIC_RELEASE);
     __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
     const uint64_t begin=env_.nowNs(env_.context);
@@ -439,7 +468,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
     adreno830_status_recovering(A830SRunning,uint32_t((env_.nowNs(env_.context)-begin)/NsPerMs));
     /* Context cancellation is a controlled reset. Counting it against the fault budget could lose every live client on exit. */
     const bool restartAllowed=config_.enabled &&
-        (cause==A830FaultClientExit || allowed(begin) || (revive && !strictMode()));
+        (A830ContextReset(cause) || allowed(begin) || (revive && !strictMode()));
     if(!qualification_ && !restartAllowed) {
         /* Final: the Lost gate faults every connection, so every job in flight is lost with it. */
         if(replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);
@@ -607,6 +636,12 @@ extern "C" IOReturn adreno830_recovery_client_exit(void)
 {
     A830Recovery *recovery=__atomic_load_n(&gRecovery,__ATOMIC_ACQUIRE);
     return recovery?recovery->recoverClientExit():kIOReturnNotReady;
+}
+
+extern "C" bool adreno830_recovery_page_fault(uint64_t far,uint32_t recoveries,void *context,A830PageFaultContain contain)
+{
+    A830Recovery *recovery=__atomic_load_n(&gRecovery,__ATOMIC_ACQUIRE);
+    return recovery && recovery->recoverPageFault(far,recoveries,context,contain);
 }
 
 extern "C" bool adreno830_recovery_report_pending(void)

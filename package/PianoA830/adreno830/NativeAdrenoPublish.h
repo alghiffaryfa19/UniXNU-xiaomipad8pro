@@ -266,6 +266,20 @@ static inline unsigned NativeAdrenoClientSlotAt(const NativeAdrenoClientWindow *
         if(address>=windows[s].start && address-windows[s].start<windows[s].bytes)return s;
     return NativeAdrenoMaxClients;
 }
+/* An out-of-window fault may be attributed to the single window named by the active BR/BV IB bases. */
+static inline unsigned NativeAdrenoFaultIbSlot(const NativeAdrenoClientWindow *windows,unsigned farSlot,const uint64_t (&ibs)[4])
+{
+    if(farSlot<NativeAdrenoMaxClients)return NativeAdrenoMaxClients;
+    unsigned owner=NativeAdrenoMaxClients;
+    for(uint64_t base:ibs) {
+        if(!base)continue;
+        const unsigned slot=NativeAdrenoClientSlotAt(windows,base);
+        if(slot==NativeAdrenoMaxClients)continue;
+        if(owner!=NativeAdrenoMaxClients && owner!=slot)return NativeAdrenoMaxClients;
+        owner=slot;
+    }
+    return owner;
+}
 /* What the jobs in flight at a CB0 page fault say next to its FAR window (M14 P0, ARCHITECTURE 4.12.3): a verdict that is counted
  * (native_adreno_fault_attribution, the meter line's pf), never charged. ranges: the client ranges of the fences in (completed, issued]
  * the interrupt's top half read (NativeAdrenoSubmit::rangesInFlight; known: that answer exists). Every client switch drains the ring, so

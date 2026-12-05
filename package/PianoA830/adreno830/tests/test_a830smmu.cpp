@@ -374,9 +374,8 @@ static void takeOverCases(uint32_t aperture_gib)
         A830SmmuFaultLine(line,one);
         CHECK(!strncmp(line,"gpu fault cb12 far ",19));
     }
-    /* The interrupt's fault carries the ring's fences, read before any register (M14 P0); the poll's carries none. */
-    if(annibale())CHECK(!seen[0].sampled && !seen[0].completed && !seen[0].issued && !host.fence_reads);
-    else CHECK(seen[0].sampled && seen[0].completed==7 && seen[0].issued==9 && host.fence_reads==1);
+    /* Both paths carry the ring's fences. The polled record still identifies its source. */
+    CHECK(seen[0].polled==annibale() && seen[0].sampled && seen[0].completed==7 && seen[0].issued==9 && host.fence_reads==1);
     model.fault(0,0x2,0x20002000,0);   /* still pending while the VM maps and unmaps: nothing polls it */
     CHECK(!big.allocate(0x202000,36,false,0x202000));   /* 514 pages: more than the 512 a page-by-page invalidation covers */
     uint64_t bigHandle=0;

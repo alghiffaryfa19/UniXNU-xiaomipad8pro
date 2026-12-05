@@ -79,8 +79,9 @@ struct A830SmmuFault {
     uint16_t sid;                     /* CBFRSYNRA[15:0] */
     uint8_t cb;
     uint8_t polled;                   /* 1: found by poll(), not by the interrupt */
-    uint8_t sampled;                  /* 1: the interrupt read the ring's fences below before anything else (platform.fences) */
-    uint32_t completed,issued;        /* the completed fence and the last one issued then: the jobs in flight at the fault (M14 P0) */
+    uint8_t sampled;                  /* 1: platform.fences supplied the ring's fences at discovery */
+    uint32_t completed,issued;        /* completed fence and last one issued at the IRQ or poll */
+    uint32_t recoveries;              /* recovery count before sampling the fences */
 };
 enum : unsigned {A830SmmuFaultRing=32};
 /* One fault in a log line (the bottom half's sink, the first A830SmmuFaultLines of a boot of the GPU's bank and of the others', adreno830_status_diag_lines:
@@ -214,7 +215,7 @@ private:
     int streamIndex(const A830SmmuStream &stream) const;
     IOReturn tlbSyncAt(uint32_t cb_offset);
     IOReturn stopBank(unsigned cb);
-    void recordFault(Bank &bank,uint32_t fsr,bool polled,bool sampled=false,uint32_t completed=0,uint32_t issued=0);
+    void recordFault(Bank &bank,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries);
     bool pushFault(const A830SmmuFault &fault);
     void noteSticky(unsigned cb,uint32_t fsr);
     void stormGuard(Bank &bank,bool progress);
