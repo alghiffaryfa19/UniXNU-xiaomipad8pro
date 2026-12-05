@@ -8,6 +8,7 @@ namespace goptimed {
 struct Clock {
     uint64_t nowAbsolute, nowContinuous;
     uint64_t lastFrameEnd, period, horizon, accepted;
+    bool periodCalibrated = false;
 };
 
 enum class Decision { Due, Early, NeedsPhase, OrdinaryUnphased, LatchEscape };
@@ -27,13 +28,33 @@ constexpr bool consecutive(uint64_t now, uint64_t last, uint64_t nominal)
 
 struct VblankPhase {
     uint64_t last = 0, anchor = 0;
+    uint64_t spanStart = 0, measuredPeriod = 0;
+    unsigned spanFrames = 0;
 
-    void observe(uint64_t stamp, uint64_t nominal)
+    bool observe(uint64_t stamp, uint64_t nominal, bool estimate = false)
     {
         if (stamp == last)
-            return;
-        anchor = consecutive(stamp, last, nominal) ? stamp : 0;
+            return false;
+        const uint64_t previous = last;
         last = stamp;
+        if (!consecutive(stamp, previous, nominal)) {
+            anchor = spanStart = measuredPeriod = 0;
+            spanFrames = 0;
+            return false;
+        }
+        anchor = stamp;
+        if (!estimate)
+            return false;
+        if (!spanFrames)
+            spanStart = previous;
+        // Only the endpoint IRQ latencies affect this average.
+        constexpr unsigned kSpanFrames = 64;
+        if (++spanFrames < kSpanFrames)
+            return false;
+        const uint64_t average = (stamp - spanStart + kSpanFrames / 2) / kSpanFrames;
+        measuredPeriod = measuredPeriod ? (3 * measuredPeriod + average + 2) / 4 : average;
+        spanFrames = 0;
+        return true;
     }
 
     // A new swap can rearm the watchdog before it fires. Expire the phase
@@ -62,13 +83,14 @@ inline Decision decide(uint64_t requestedContinuous, const Clock &c)
     const bool ordinary = c.accepted && (requested <= c.accepted || requested - c.accepted <= span);
     const uint64_t elapsed = lastFrameEnd ? c.nowAbsolute - lastFrameEnd : 0;
     const uint64_t agePeriods = elapsed / c.period;
-    if (!lastFrameEnd || agePeriods >= 16)
+    const uint64_t maxAge = c.periodCalibrated ? 120 : 16;
+    if (!lastFrameEnd || agePeriods >= maxAge)
         return ordinary ? Decision::OrdinaryUnphased : Decision::NeedsPhase;
 
     const uint64_t untilNext = c.period - elapsed % c.period;
     if (agePeriods) {
         const uint64_t sinceEdge = elapsed % c.period;
-        const uint64_t uncertainty = agePeriods * (c.period / 512);
+        const uint64_t uncertainty = agePeriods * (c.period / (c.periodCalibrated ? 4096 : 512));
         if (sinceEdge <= uncertainty || untilNext <= uncertainty)
             return ordinary ? Decision::OrdinaryUnphased : Decision::NeedsPhase;
     }

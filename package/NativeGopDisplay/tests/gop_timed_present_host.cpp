@@ -77,10 +77,68 @@ static void testVblankPhase()
     assert(!phase.anchor);
 }
 
+static void testPeriodEstimator()
+{
+    constexpr uint64_t actual = P + 80;
+    VblankPhase phase;
+    assert(!phase.observe(edge, P, true));
+    for (unsigned i = 1; i < 64; ++i) {
+        const uint64_t stamp = i % 2 ? edge + i * actual + 1000 : edge + i * actual - 1000;
+        assert(!phase.observe(stamp, P, true));
+        assert(!phase.observe(stamp, P, true));   // coalesced callback reusing the same sample
+        assert(phase.measuredPeriod == 0);
+    }
+    uint64_t stamp = edge + 64 * actual;
+    assert(phase.observe(stamp, P, true));
+    assert(phase.measuredPeriod == actual);
+
+    for (unsigned i = 1; i <= 64; ++i) {
+        stamp += actual + 8;
+        assert(phase.observe(stamp, P, true) == (i == 64));
+    }
+    assert(phase.measuredPeriod == actual + 2);
+    stamp += 2 * P;   // a lost sample or a 60 Hz interval invalidates this calibration
+    assert(!phase.observe(stamp, P, true));
+    assert(!phase.anchor && !phase.measuredPeriod);
+    for (unsigned i = 1; i <= 64; ++i) {
+        stamp += actual;
+        assert(phase.observe(stamp, P, true) == (i == 64));
+    }
+    phase.reset();
+    assert(!phase.anchor && !phase.measuredPeriod);
+    for (unsigned i = 0; i <= 64; ++i)
+        assert(!phase.observe(edge + i * actual, P));
+    assert(phase.anchor && !phase.measuredPeriod);
+}
+
+static void testCalibratedPrediction()
+{
+    const uint64_t now = edge + 20 * P + P / 4;
+    Clock clock{now, now, edge, P, H, now, true};
+    const uint64_t target = edge + 21 * P + P / 4;
+    assert(decide(target, clock) == Decision::Due);
+    clock.periodCalibrated = false;
+    assert(decide(target, clock) == Decision::OrdinaryUnphased);
+    clock.periodCalibrated = true;
+    clock.nowAbsolute = clock.nowContinuous = edge + 120 * P;
+    assert(decide(clock.nowAbsolute + 2 * P, clock) == Decision::NeedsPhase);
+
+    // A nominal phase near an extrapolated edge is ambiguous. The same
+    // sample has enough margin when the clock is calibrated.
+    clock.nowAbsolute = clock.nowContinuous = edge + 2 * P + P / 1024;
+    clock.accepted = 0;
+    const uint64_t nearEdge = edge + 3 * P;
+    assert(decide(nearEdge, clock) == Decision::Due);
+    clock.periodCalibrated = false;
+    assert(decide(nearEdge, clock) == Decision::NeedsPhase);
+}
+
 int main()
 {
     testRequestedTime();
     testPhaseDecision();
     testVblankPhase();
-    std::puts("NativeGopDisplay timed-present: 3 cases passed");
+    testPeriodEstimator();
+    testCalibratedPrediction();
+    std::puts("NativeGopDisplay timed-present: 5 cases passed");
 }
