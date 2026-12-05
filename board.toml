@@ -61,6 +61,12 @@
 # adds them for the k27 image), one CPU until ArmCpu's PSCI CPU_ON has been seen on the panel.
 "kernel_args" = ["-v", "serial=0", "debug=0x14e", "cpus=1", "kt_fixed_zones=240", "-no_slto_panic", "offline-legacy-gop=1", "disable-watchdogd=1", "timebase-hz=24000000"]
 
+[payload.runtime]
+# Keep UniXNU's IPSW runtime builder disabled. Use tooling/userland/stage.py --board-runtime OS_PROFILE.
+# The manifest supplies the Piano Wi-Fi and audio tools. KC firmware pins still drive firmware placement.
+enabled = false
+userland_manifest = "configs/userland.toml"
+
 ["payload"."adt"]
 # The VM's identity (VirtualMac2,1 board, chip 0x8011) until WindowServer is tried with another one (plan R8).
 "chip_id" = "8011"
@@ -128,3 +134,7 @@
 
 ["package"."defconfig"]
 "macos-27.3-26C5035r" = "piano_macos_defconfig"
+
+[os_overrides."macos-27.3-26C5035r".payload.runtime.launchd_job_environment."com.unixnu.piano-data-concurrent"]
+# Spell out the existing wait limit for this profile's resumed Data store.
+PIANO_DC_WAIT = "180"

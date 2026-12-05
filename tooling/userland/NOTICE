@@ -1,0 +1,6 @@
+The board runtime configuration and per-OS launchd environment were adapted in
+concept from UniXNU/UniXNU-sheng (https://github.com/UniXNU/UniXNU-sheng),
+commit b17452ee554436f417aa2fa8f89714e2332c236d, board.toml, and UniXNU/UniXNU
+(https://github.com/UniXNU/UniXNU), commit f383c9fad229bee0e9b2161fd05c6eaf78bc858e,
+scripts/build-boot-runtime.py. Piano implements the configuration in its existing
+userland stager.
