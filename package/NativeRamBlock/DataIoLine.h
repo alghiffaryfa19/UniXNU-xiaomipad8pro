@@ -7,7 +7,7 @@
 // consumers (piano-data-concurrent before 2026-11-29, host bench and qualification scripts) match `store_state=N$`. New
 // counters go BEFORE it, never after: a field appended after store_state silently disabled the boot-time concurrent switch on
 // 2026-11-29 (combined10). The buffer must also hold the whole line: a truncated line loses the last field first.
-#define PIANO_DATA_IO_LINE_MAX 3200
+#define PIANO_DATA_IO_LINE_MAX 3800
 #define PIANO_DATA_IO_FORMAT \
   "mode=%s depth=%u inflight_max=%u waits=%llu bitmap_publications=%llu write_back=%u dirty=%u fua=%llu cached=%llu " \
   "fua_ticks=%llu cached_ticks=%llu flushes=%llu barriers=%llu forced=%llu queue=%u readers=%d writers=%d " \
@@ -21,5 +21,8 @@
   "store_rd=%llu/%lluus store_wr=%llu/%lluus store_sync=%llu/%lluus store_max=%lluus stages=%u open=%u " \
   "depth_poll=%u depth_live=%u small_reserve=%u small_waits=%llu reserved_takes=%llu open_changes=%llu ufs_irq=%d " \
   "split_sets=%u/%u split_peak=%u async_large=%u/%u large_handed=%llu large_inline=%llu large_queue_us=%llu " \
-  "large_peak=%u large_publishes=%llu store_state=%u"
+  "large_peak=%u large_publishes=%llu zero_copy=%u zero_copy_cmds=%llu " \
+  "volatile_pages=%llu resident_mib=%llu held_mib=%llu peak_mib=%llu budget_mib=%llu unmapped_pages=%llu " \
+  "refused_space=%llu refused_memory=%llu volatile_waits=%llu chunk_failures=%llu ready_mib=%llu reserve_mib=%llu " \
+  "fallback_chunks=%llu exhausted_rounds=%llu store_state=%u"
 #define PIANO_DATA_IO_LAST_FIELD "store_state="

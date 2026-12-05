@@ -16,6 +16,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
+#include <PianoLogVerbose.h>
 #include <mach/vm_param.h>   // max_mem: the pool's default
 #include <string.h>
 #include "Adreno830Board.h"
@@ -163,6 +164,10 @@ bool bootArgument(void *, const char *name, uint32_t *value)
   if (PE_parse_boot_argn(name, value, sizeof *value)) {
     // piano-gpu-trace=3 is the board's synchronous printing (PianoA830.cpp); the driver's trace counts runs as with 1.
     if (!strcmp(name, "piano-gpu-trace") && *value == 3) *value = 1;
+    return true;
+  }
+  if (!strcmp(name, "piano-gpu-trace")) {
+    *value = pianolog::piano_log_verbose();
     return true;
   }
   // gpu/throttle1: the Android-curve preset (PianoGpuAndroidPreset.h) when no GPU qualification argument is given

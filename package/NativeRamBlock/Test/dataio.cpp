@@ -37,7 +37,8 @@ static unsigned failures = 0, checks = 0;
     u64(85), u64(86), u32(87), u32(88), u32(89), u32(90), \
     u32(91), u64(92), u64(93), u64(94), i32(95), u32(96), \
     u32(97), u32(98), u32(99), u32(100), u64(101), u64(102), \
-    u64(103), u32(104), u64(105), u32(2)
+    u64(103), u32(104), u64(105), u32(106), u64(107), u64(108), u64(109), u64(110), u64(111), \
+    u64(112), u64(113), u64(114), u64(115), u64(116), u64(117), u64(118), u64(119), u64(120), u64(121), u32(2)
 
 static std::string format(int kind, unsigned state)
 {
@@ -89,6 +90,7 @@ int main()
   CHECK(s.size() > 2 && s.compare(s.size() - strlen(" store_state=2"), std::string::npos, " store_state=2") == 0);
   CHECK(s.rfind("mode=single-gate depth=", 0) == 0);
   CHECK(s.find(" large_publishes=") != std::string::npos && s.find(" large_publishes=") < s.rfind(" store_state="));
+  CHECK(s.find(" zero_copy_cmds=") != std::string::npos && s.find(" zero_copy_cmds=") < s.rfind(" store_state="));
   if (failures) { printf("%u of %u checks failed\n", failures, checks); return 1; }
   printf("%u checks passed\n", checks);
   return 0;

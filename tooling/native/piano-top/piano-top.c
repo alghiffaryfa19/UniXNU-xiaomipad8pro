@@ -145,7 +145,7 @@ static void json_str(const char *s)
 
 static int sample(int json, int show_policy, struct monitor_battery *force_ireg)
 {
-  char cputxt[2400] = "", gputxt[320] = "", policytxt[1400] = "";
+  char cputxt[3200] = "", gputxt[320] = "", policytxt[1400] = "";
   const int have_cpu = sysctl_str("machdep.piano_cpufreq_state", cputxt, sizeof cputxt) >= 0;
   const int have_gpu = sysctl_str("machdep.piano_gpu_state", gputxt, sizeof gputxt) >= 0;
   const int have_policy = sysctl_str("machdep.piano_policy", policytxt, sizeof policytxt) >= 0;
