@@ -114,6 +114,7 @@ class Controller {
     armed_ = true;
   }
   bool armed() const { return armed_; }
+  void holdFixed(unsigned hz) { armed_ = false; hz_ = hz; }
 
   // Each event returns true when the rate should rise now (the caller wakes the deciding thread).
   bool frame(uint64_t nowMs)
@@ -151,7 +152,8 @@ class Controller {
 
   Decision decide(uint64_t nowMs) const
   {
-    if (broken_ || !armed_ || !bits()) return {kHighHz, 0, Reason::off};
+    if (!armed_) return {hz_, 0, Reason::off};
+    if (broken_ || !bits()) return {kHighHz, 0, Reason::off};
     if (!displayOn_ && (bits() & kBitDark)) {
       // Input while dark (a key that will wake the display) holds 120 Hz for idleMs; frames while dark do not. Not in the display-off
       // mode: there only the display coming on raises the rate (after the GPU's DDR vote is back up).
