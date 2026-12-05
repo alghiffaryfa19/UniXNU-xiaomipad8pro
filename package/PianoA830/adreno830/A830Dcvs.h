@@ -137,6 +137,7 @@ struct A830DcvsConfig {
     /* UniXNU-piano (A830Idle.h, piano-gpu-idle >= 1): the window while the governor idles at the floor (0: windowMs); a submission wakes
      * the thread anyway (noteSubmit). */
     uint32_t idleWindowMs=0;
+    bool activeIdleMin=false;          /* Allow the lowest GMU level at active idle below the normal demand floor. */
 #endif
     uint32_t residencyMs=10000;         /* residency window of the DCVS row */
     /* annibale profile (kernel-sequences 13, section 14 row 38) */
@@ -188,6 +189,10 @@ struct A830DcvsStats {
     uint32_t residency[Adreno830LevelMax + 1];   /* permille of the last residency window, by GMU level */
     bool annibale;                      /* the annibale profile was in effect at init() */
     bool thermalHot;                    /* annibale: held at 160 MHz by the 70/60 C rule */
+    /* gpu-thermal-latch: the service thread's gpuss zone filter (Sm8750TsensZonesFilter): excluded / missing masks, episodes,
+     * exclusions */
+    uint8_t faultedZones,missingZones;
+    uint32_t zoneEpisodes,zoneExclusions;
     bool votesStopped;                  /* annibale: an unacknowledged vote ended the frequency changes */
     /* the design profile's thermal loop (4.16) */
     int32_t filteredDeci;               /* filtered hottest sensor (0 before a reading) */
@@ -238,7 +243,7 @@ public:
     bool darkPark() const {return __atomic_load_n(&darkPark_,__ATOMIC_ACQUIRE);}
     uint32_t darkParks() const {return __atomic_load_n(&darkParks_,__ATOMIC_RELAXED);}
     /* UniXNU-piano: the external ceiling (adreno830_dcvs_set_ceiling) changed: apply it at the next tick, which this wakes. */
-    void noteCeiling();
+    void noteCeiling(bool wake=true);
     uint8_t externalCeiling() const {return externalCeiling_;}
 #endif
 
@@ -265,8 +270,16 @@ private:
     void window(uint64_t now);
     uint8_t decide(uint64_t now,uint32_t busyPermille,bool active);
     void steer(uint64_t now);
-    uint8_t wanted(uint64_t now) const;   /* governor level with the running boosts, under the ceilings */
-    void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
+    uint8_t wanted(uint64_t now,bool idleMin=false) const;   /* governor level with the running boosts, under the ceilings */
+    void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,bool idleMin=false);
+    uint32_t voteBandwidth(uint8_t bus,uint32_t busyPermille) const;
+    void acknowledgeVote(uint8_t &level,uint8_t &bus);
+    void reportQualificationVoteFault(uint8_t level,uint8_t bus,IOReturn result);
+    void syncVoted(uint64_t now);
+#ifdef ADRENO830_MACOS
+    bool activeIdleDue(uint64_t now) const;
+    IOReturn restoreActiveIdle();   /* power mutex held, before a submit holder is admitted */
+#endif
     uint8_t fixedLevel() const;
     void updateWakeTargets();
     void sampleThermal(uint64_t now);
@@ -287,6 +300,7 @@ private:
     A830Recovery *recovery_=nullptr;
     const Sm8750TsensIo *tsens_=nullptr;
     Sm8750Thermal thermal_{};
+    Sm8750TsensZones zones_{};               /* gpu-thermal-latch: this thread's per-zone filter */
     A830DcvsStats stats_{};
     bool initialized_=false,started_=false;
     bool forceVote_=false;
@@ -330,6 +344,10 @@ private:
     bool touchPrimed_=false;
 #ifdef ADRENO830_MACOS
     uint8_t externalCeiling_=0;         /* UniXNU-piano: the level of adreno830_dcvs_set_ceiling's kHz, 0 = none */
+    uint8_t activeIdleFloor_=0;         /* Immutable demand floor for the submit-side restore, 0 when disabled. */
+    uint64_t activeIdleQuietSince_=0;    /* First quiet tick since observing holders, work in flight, or slumber. */
+    uint8_t displayFloor_=0;
+    uint64_t lastLightNs_=0;
 #endif
     /* periodic */
     uint64_t nextStatus_=0,nextWatchdog_=0,residencyStart_=0,statusStart_=0,statusBusyNs_=0,statusNs_=0,lastAccount_=0;
@@ -366,6 +384,7 @@ void adreno830_dcvs_submit(void);
  * so the SoC and the DRAM stacked on it cool down before the reset (a hot DRAM loses more of the log across it). Interrupt
  * safe; BootProgress carries a weak empty default. */
 void adreno830_dcvs_park(void);
+bool adreno830_dcvs_park_requested(void);
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (docs/drivers/thermal.md §10.5): a reversible ceiling, kHz (the highest level at or below it, the lowest level when
  * none is), 0 clears it; PianoThermal's passive trip (PianoA830's "piano-gpu-ceiling" platform function) and later macOS Low Power

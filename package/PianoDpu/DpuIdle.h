@@ -117,7 +117,8 @@ class Controller {
   void holdFixed(unsigned hz) { armed_ = false; hz_ = hz; }
 
   // Each event returns true when the rate should rise now (the caller wakes the deciding thread).
-  bool frame(uint64_t nowMs)
+  // The GPU can also ask whether this frame completes a burst with the display on.
+  bool frame(uint64_t nowMs, bool *litBurst = nullptr)
   {
     ++frames_;
     cring_[chead_] = nowMs;
@@ -126,6 +127,7 @@ class Controller {
     head_ = (head_ + 1) % kBurstFrames;
     if (count_ < kBurstFrames) ++count_;
     const bool burst = count_ >= kBurstFrames && nowMs - ring_[head_] <= kBurstWindowMs;   // ring_[head_]: the oldest of the last N
+    if (litBurst) *litBurst = displayOn_ && burst && ring_[head_] > displayMs_;
     if ((s_.bits & kBitBurst) && !burst) return false;
     activity(nowMs, Reason::frame);
     if (hz_ == kHighHz || (!displayOn_ && (bits() & kBitDark))) return false;   // frames while dark do not raise (decide ignores them)
