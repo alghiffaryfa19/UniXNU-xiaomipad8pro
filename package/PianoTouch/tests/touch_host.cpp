@@ -389,6 +389,65 @@ void testBringUpBytes()
   }
 }
 
+void testStaleIrqDrain()
+{
+  Rig r(false);
+  bringUp(r, syntheticImage(false, 12), "stale IRQ");
+  const auto zero = [](uint32_t, uint32_t) { return 0; };
+  r.m.counter = 0xffff;
+  r.m.produce(3, zero);
+  FrameSequence seq{0xffff, true};
+  r.bb.maxLen = 0;
+  CHECK(peekFrame(r.c, seq) == FramePeek::duplicate && r.bb.maxLen == kTransportBytes + kChecksumPrefixBytes + 1);
+  r.m.produce(3, zero);
+  CHECK(peekFrame(r.c, seq) == FramePeek::fresh && seq.last == 0xffff);
+  r.m.produce(3, zero, false, 0x77);
+  CHECK(peekFrame(r.c, seq) == FramePeek::unusable);
+  r.m.produce(3, zero, false, 0xfd);
+  CHECK(peekFrame(r.c, seq) == FramePeek::unusable);
+  r.m.counter = 0xfffe;
+  r.m.produce(3, zero);
+  CHECK(peekFrame(r.c, seq) == FramePeek::unusable);   // backwards
+  r.m.counter = 0;
+  r.m.produce(3, zero);
+  const uint32_t header = r.c.eventBuf + kTransportBytes - 1;
+  r.m.mem[header] = 0;
+  CHECK(peekFrame(r.c, seq) == FramePeek::unusable);
+  r.m.mem[header] = 0xa5;
+  r.m.mem[header + 12] ^= 1;
+  CHECK(peekFrame(r.c, seq) == FramePeek::unusable);   // torn header
+  const uint32_t txBytes = r.c.txBytes;
+  r.c.txBytes = kTransportBytes;
+  r.bb.maxLen = 0;
+  CHECK(peekFrame(r.c, seq) == FramePeek::unusable && r.bb.maxLen == 0);
+  r.c.txBytes = txBytes;
+  r.c.bus.xfer = [](void *, const uint8_t *, uint8_t *, uint32_t) { return -5; };
+  CHECK(peekFrame(r.c, seq) == FramePeek::unusable);
+
+  StaleIrq storm;
+  unsigned drains = 0;
+  for (unsigned i = 1; i <= 100; ++i) {
+    CHECK(storm.probeNext() == (i != 1 && i != 8));
+    if (storm.drainNext()) {
+      CHECK(i == 8);
+      ++drains;
+    }
+    storm.observed(FrameResult::duplicate, i * 50);
+  }
+  CHECK(drains == 1);
+  storm.expire(5400);
+  CHECK(storm.probeNext());
+  storm.expire(5401);
+  CHECK(!storm.probeNext());
+  for (unsigned i = 0; i < 7; ++i) storm.observed(FrameResult::duplicate, 5500 + i);
+  CHECK(storm.drainNext());
+  storm.observed(FrameResult::usable, 5507);   // a drain can return a fresh frame
+  CHECK(!storm.probeNext() && !storm.drainNext());
+  storm.observed(FrameResult::duplicate, 5508);
+  storm.observed(FrameResult::watchdog, 5509);
+  CHECK(!storm.probeNext());
+}
+
 void testBringUpBits()
 {
   Rig r(true);
@@ -2316,6 +2375,7 @@ int main(int argc, char **argv)
 {
   testParse();
   testBringUpBytes();
+  testStaleIrqDrain();
   testBringUpBits();
   testRealImages(argc, argv);
   testMatrix();

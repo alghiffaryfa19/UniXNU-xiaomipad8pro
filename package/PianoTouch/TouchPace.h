@@ -25,7 +25,7 @@
 //     (the edges before it were the old firmware's);
 //   - the controller quiet (Quiet: no edge for kQuietMs): a reference still being learned is formed from its frames so far
 //     (TouchMatrix.h matrixSettle);
-//   - a contact or a gesture without a decoded frame for kStallMs: silence counts as the lift; unusable frames cancel it.
+//   - a contact or a gesture without a decoded frame for kStallMs: finish a lift only after a decoded clear frame; otherwise cancel.
 //   - piano-touch-noedge=MS (25..200; default 0): the reads without an announced frame of before (busy MS after the last read,
 //     at rest the idle period + kNoEdgeRestMs, the display off every kMutedReadMs), only for an A/B; gpio162 not mapped (no
 //     latch): every kNoEdgeOldMs, as the level-1 loop.
@@ -73,6 +73,15 @@ struct Quiet {
     lastEdgeMs = nowMs;
   }
 };
+// Whether the loop reads at the busy pace (every announced frame at once): a contact or a gesture, the decoder learning, watchdog
+// frames, and (with gpio162's latch) the controller still active, until it has announced no frame for kQuietMs, as Ubuntu's IRQ
+// thread reads every frame the controller announces. The w49-r5u6 runs of 2026-12-06 (both pads): after a lift and kHoldMs the
+// controller went on scanning at ~100 Hz without waiting for reads; the rest pace's late reads landed mid-rewrite (~47 % bad
+// checksums), every bad frame dropped the forming contact, and the controller never went quiet again: touch dead.
+inline bool paceBusy(bool contact, bool learning, bool watchdog, bool latch, const Quiet &q)
+{
+  return contact || learning || watchdog || (latch && !q.quiet);
+}
 constexpr uint32_t kNoEdgeBusyMs = 50, kNoEdgeMinMs = 25, kNoEdgeRestMs = 50, kNoEdgeOldMs = 200, kMutedReadMs = 200;
 // An announced frame waits at most this long for its read (the idle period is at most kIdleReadMaxMs, the display off kMutedReadMs).
 constexpr uint32_t kMaxWaitMs = kIdleReadMaxMs > kMutedReadMs ? kIdleReadMaxMs : kMutedReadMs;
@@ -105,7 +114,7 @@ inline TouchPace touchPace(uint32_t idleMs, uint64_t startMs, uint32_t blindMs =
 }
 
 // What a frame read starts on (none: not now).
-enum class ReadOn : uint8_t { none, edge, level, blind };
+enum class ReadOn : uint8_t { none, edge, level, blind, wakePeek };
 struct ReadCue {
   bool edge;          // a latched rising edge not read yet: a frame the controller announced
   bool level;         // no edge, but the line high kNoEdgeMinMs or more after the last read started (its edge was missed)
@@ -127,18 +136,30 @@ inline ReadOn readOn(const TouchPace &p, const ReadCue &c)
 }
 inline const char *readOnName(ReadOn r)
 {
-  return r == ReadOn::edge ? "on an edge" : r == ReadOn::level ? "on the line still high" : r == ReadOn::blind ? "without either" : "none";
+  return r == ReadOn::edge ? "on an edge" : r == ReadOn::level ? "on the line still high" :
+         r == ReadOn::blind ? "without either" : r == ReadOn::wakePeek ? "after a fresh wake peek" : "none";
 }
 
 // A contact or a gesture that got no frame for kStallMs: released (frames lost).
 inline bool stalled(bool live, uint64_t nowMs, uint64_t lastReadMs) { return live && nowMs >= lastReadMs && nowMs - lastReadMs >= kStallMs; }
 
 enum class StallAction : uint8_t { none, lift, cancel };
-inline StallAction contactStall(bool live, uint64_t nowMs, uint64_t lastDecodedMs, bool lastReadDecoded)
-{
-  if (!stalled(live, nowMs, lastDecodedMs)) return StallAction::none;
-  return lastReadDecoded ? StallAction::lift : StallAction::cancel;
-}
+struct ContactStall {
+  uint64_t lastDecodedMs = 0;
+  bool clear = false;
+
+  // Only fresh decoded contact data can change the deadline or confirm a lift.
+  void decoded(uint64_t nowMs, unsigned points)
+  {
+    lastDecodedMs = nowMs;
+    clear = points == 0;
+  }
+  StallAction action(bool live, uint64_t nowMs) const
+  {
+    if (!stalled(live, nowMs, lastDecodedMs)) return StallAction::none;
+    return clear ? StallAction::lift : StallAction::cancel;
+  }
+};
 
 // The watchdog's download again: at once, unless the last one for it was less than kWatchdogRetryMs ago (then at that time).
 // Never given up.
@@ -147,11 +168,109 @@ struct WatchdogRecovery {
   uint64_t lastMs = 0;    // the last download for the watchdog
   uint32_t downloads = 0;
   // A run of watchdog frames now: whether to download now (false: wait, the loop asks again with the next watchdog frame).
-  bool due(uint64_t nowMs) const { return !downloads || nowMs - lastMs >= kWatchdogRetryMs; }
+  bool due(uint64_t nowMs) const { return !downloads || (nowMs >= lastMs && nowMs - lastMs >= kWatchdogRetryMs); }
   void downloaded(uint64_t nowMs)
   {
     lastMs = nowMs;
     ++downloads;
+  }
+};
+
+// A corrupt/missing transfer breaks the watchdog signature run, but still counts toward the SPI fault limit.
+enum class FrameResult : uint8_t { usable, duplicate, handshake, watchdog, invalid };
+// Stale observations must be close enough to fall within successive idle checks. Start with a checked full
+// frame. The eighth observation uses a full read again to drain the event buffer, and can also deliver fresh input.
+struct StaleIrq {
+  static constexpr unsigned kDrainAt = 8;
+  static constexpr unsigned kBackoffAt = 16, kLongBackoffAt = 32;
+  static constexpr uint32_t kMaxGapMs = 2 * kIdleReadMaxMs, kDozeIdleMs = 3000;
+  unsigned run = 0;
+  uint64_t lastMs = 0;
+  bool peekAfterWait = false;
+  bool reDozed = false;
+
+  void reset() { *this = {}; }
+  void expire(uint64_t now) { if (run && (now < lastMs || now - lastMs > kMaxGapMs)) reset(); }
+  bool drainNext() const { return run == kDrainAt - 1; }
+  bool probeNext() const { return run && !drainNext(); }
+  uint32_t backoffMs() const { return run >= kLongBackoffAt ? 32 : run >= kBackoffAt ? 16 : 0; }
+  bool reDozeDue(uint64_t now, uint64_t lastInteraction) const
+  {
+    return run >= kBackoffAt && !reDozed && now >= lastInteraction && now - lastInteraction >= kDozeIdleMs;
+  }
+
+  // The masked GPIO still records edges. Prefer that evidence and peek without it only after a completed pause.
+  ReadOn wakeCue(bool enabled, bool latched, bool high)
+  {
+    if (!peekAfterWait) return ReadOn::none;
+    peekAfterWait = false;
+    if (!enabled) return ReadOn::none;
+    return latched ? ReadOn::edge : high ? ReadOn::level : ReadOn::wakePeek;
+  }
+
+  void observed(FrameResult result, uint64_t now)
+  {
+    if (result != FrameResult::duplicate) {
+      reset();
+      return;
+    }
+    if (run < kLongBackoffAt) ++run;
+    lastMs = now;
+  }
+};
+
+// Observe the command acknowledgement on the frame thread without blocking touch input on a command poll.
+struct StormDoze {
+  enum class Ack : uint8_t { wait, done, failed };
+  uint64_t pollMs = 0, deadlineMs = 0;
+
+  bool pending() const { return pollMs != 0; }
+  bool due(uint64_t now) const { return pending() && now >= pollMs; }
+  void sent(uint64_t now) { pollMs = now + 10; deadlineMs = now + 110; }
+  void cancel() { pollMs = 0; }
+
+  Ack observed(uint64_t now, bool readOk, uint8_t status)
+  {
+    if (readOk && status && now < deadlineMs) {
+      pollMs = now + 10;
+      return Ack::wait;
+    }
+    cancel();
+    return readOk && !status ? Ack::done : Ack::failed;
+  }
+};
+
+// A duplicate cannot advance the tracker or its stall deadline. A stream of duplicates still counts toward transport recovery.
+inline bool interruptsContact(FrameResult result) { return result != FrameResult::usable && result != FrameResult::duplicate; }
+constexpr unsigned kFrameFaultRun = 50;
+struct FrameRecovery {
+  unsigned faults = 0, watchdog = 0;
+  bool pending = false;
+  WatchdogRecovery retry;
+
+  void observed(FrameResult result)
+  {
+    if (result == FrameResult::usable) {
+      faults = watchdog = 0;
+      pending = false;
+      return;
+    }
+    if (faults < kFrameFaultRun) ++faults;
+    if (result != FrameResult::watchdog) watchdog = 0;
+    else if (watchdog < kWatchdogRun) ++watchdog;
+    pending = pending || watchdog >= kWatchdogRun || faults >= kFrameFaultRun;
+  }
+  bool due(uint64_t now, bool reporting) const { return reporting && pending && retry.due(now); }
+  void finished(uint64_t now, bool recovered)
+  {
+    retry.downloaded(now);
+    faults = watchdog = 0;
+    pending = !recovered;
+  }
+  void resumed(bool recovered)
+  {
+    faults = watchdog = 0;
+    pending = !recovered;
   }
 };
 
@@ -181,7 +300,7 @@ struct StartGrace {
   // Whether a read still needs an edge or the line's level; the grace ends by itself after kStartGraceMs.
   bool holds(uint64_t nowMs)
   {
-    if (waiting && nowMs - sinceMs >= kStartGraceMs) {
+    if (waiting && nowMs >= sinceMs && nowMs - sinceMs >= kStartGraceMs) {
       waiting = false;
       ++expired;
     }

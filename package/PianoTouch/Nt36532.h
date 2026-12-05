@@ -52,6 +52,7 @@ constexpr uint32_t kEventCascadeE = 0x11c400, kEventSingle = 0x125800, kPollInfo
 enum : uint8_t { kEvHostCmd = 0x50, kEvResetComplete = 0x60, kEvFwInfo = 0x78 };
 enum : uint8_t { kResetStateInit = 0xa0, kResetStateCalibrated = 0xa3, kResetStateMax = 0xaf };
 enum : uint8_t { kCmdOpMode = 0x01, kCmdStylus = 0x04, kCmdIdleBaseline = 0x19 };
+constexpr uint16_t kIdleOpMode = 2;
 // The idle-baseline command's value: 1 as the stock driver (nvt_xm_htc_set_idle_baseline_update) and piano's Ubuntu send it; 0 (sheng's,
 // ShengNovatekTouch) was sent here until 2026-11-12.
 constexpr uint16_t kIdleBaselineUpdate = 1;
@@ -61,6 +62,7 @@ struct HwRegs {
 constexpr HwRegs kHwRegs[3] = {{0x1fb104, 0x1fb43e}, {0x3f004, 0x3f0fe}, {0x1f64e, 0x1f01a}};
 
 constexpr uint32_t kTransportBytes = 257;          // frame[0..256]: the zero byte and the transport block
+constexpr uint32_t kPacketHeaderBytes = 64;
 constexpr uint32_t kDefaultPayload = 5160, kMaxFrame = 8192, kMaxPayload = kMaxFrame - kTransportBytes - 1;
 constexpr uint32_t kMaxPartitions = 32, kImageMin = 0x2000, kImageMax = 0x100000;
 
@@ -88,7 +90,7 @@ struct Image {
 inline uint32_t crc32Words(const uint8_t *d, uint32_t len, uint32_t avail)
 {
   uint32_t sum = 0xffffffffu;
-  const uint32_t words = (len + 4) / 4;
+  const uint32_t words = len / 4 + 1;
   for (uint32_t i = 0; i < words; ++i) {
     uint32_t w = 0;
     for (unsigned b = 0; b < 4; ++b)
@@ -132,7 +134,7 @@ inline int parseImage(const uint8_t *d, uint32_t bytes, Image &im)
       p.bin = le32(d + l * 12);
       p.sram = le32(d + 4 + l * 12);
       p.size = le32(d + 8 + l * 12);
-      if (uint64_t(p.bin) + (p.size + 4) / 4 * 4 > bytes) return kErrImage;
+      if (uint64_t(p.bin) + (uint64_t(p.size) + 4) / 4 * 4 > bytes) return kErrImage;
       p.crc = crc32Words(d + p.bin, p.size, bytes - p.bin);
     } else {
       // A record after the header keeps the previous position unless a cascaded second header sits at end - 0x10.
@@ -287,7 +289,10 @@ inline int resetState(Chip &c, uint8_t *state)
 // The host download with the hardware CRC check; kOk once the reset state is 0xa0..0xaf. Three attempts.
 inline int download(Chip &c, const Image &im, const uint8_t *fw, uint32_t fwBytes)
 {
-  if (!c.eventBuf || im.count < 2 || !fw) return kErrParam;
+  if (!c.eventBuf || im.count < 2 || im.count > kMaxPartitions || !fw || !c.tx || c.txBytes < 3 ||
+      !c.bus.maxWrite) return kErrParam;
+  for (uint32_t i = 0; i < im.count; ++i)
+    if (uint64_t(im.part[i].bin) + im.part[i].size > fwBytes) return kErrImage;
   int rc = kErrTimeout;
   for (c.attempt = 1; c.attempt <= 3; ++c.attempt) {
     c.written = 0;
@@ -361,13 +366,19 @@ inline int download(Chip &c, const Image &im, const uint8_t *fw, uint32_t fwByte
   return rc ? rc : kErrTimeout;
 }
 
-// A host command {0xbf, cmd, 0, value LE16} at event + 0x50; kOk when the firmware has cleared its first byte (5 tries, 20 ms).
+// A host command {0xbf, cmd, 0, value LE16} at event + 0x50.
+inline int sendHostCommand(Chip &c, uint8_t cmd, uint16_t value)
+{
+  const uint8_t b[5] = {0xbf, cmd, 0x00, uint8_t(value), uint8_t(value >> 8)};
+  return write(c, c.eventBuf + kEvHostCmd, b, sizeof b);
+}
+
+// kOk when the firmware has cleared the first byte (5 tries, 20 ms).
 inline int hostCommand(Chip &c, uint8_t cmd, uint16_t value)
 {
   sleepMs(c, 35);
   for (unsigned t = 0; t < 5; ++t) {
-    const uint8_t b[5] = {0xbf, cmd, 0x00, uint8_t(value), uint8_t(value >> 8)};
-    if (int r = write(c, c.eventBuf + kEvHostCmd, b, 5)) return r;
+    if (int r = sendHostCommand(c, cmd, value)) return r;
     sleepMs(c, 20);
     uint8_t st = 0xff;
     if (int r = read(c, c.eventBuf + kEvHostCmd, &st, 1)) return r;
@@ -389,7 +400,7 @@ inline int start(Chip &c, bool baseline, uint32_t mode, bool stylusOff = true)
   if (c.pollInfo) {
     if (int r = read(c, c.pollInfo, b, 40)) return r;
     c.payloadReported = uint32_t(b[2]) | uint32_t(b[3]) << 8;
-    if (c.payloadReported >= 64 && c.payloadReported <= kMaxPayload) c.payload = c.payloadReported;
+    if (c.payloadReported >= kPacketHeaderBytes && c.payloadReported <= kMaxPayload) c.payload = c.payloadReported;
   }
   if (int r = read(c, c.eventBuf + kEvFwInfo, b, 38)) return r;
   c.fwVersion = b[0];
@@ -427,42 +438,97 @@ inline int probeState(Chip &c, bool *kept)
 
 inline uint32_t frameBytes(const Chip &c) { return kTransportBytes + c.payload; }
 // frame[0] = 0, frame[1..] = the event buffer from its first byte (the vendor driver's layout, which the packet offsets are on).
-inline int readFrame(Chip &c, uint8_t *frame)
+inline int readFrame(Chip &c, uint8_t *frame, uint32_t capacity)
 {
+  if (!frame || c.payload < kPacketHeaderBytes || c.payload > kMaxPayload || capacity < frameBytes(c)) return kErrParam;
   frame[0] = 0;
   return read(c, c.eventBuf, frame + 1, frameBytes(c) - 1);
 }
 
 // ------------------------------------------------------------------------------------------------------------- the frames
-enum class FrameKind : uint8_t { data, handshake, watchdog };
-inline FrameKind frameKind(const uint8_t *frame)
+enum class FrameKind : uint8_t { data, handshake, watchdog, truncated };
+inline FrameKind transportKind(const uint8_t *prefix)
 {
   bool hand = true, wdt = true;
-  for (unsigned i = 1; i < 7; ++i) {
-    if (frame[i] != 0x77) hand = false;
-    if (frame[i] != 0xfd && frame[i] != 0xfe) wdt = false;
+  for (unsigned i = 0; i < 6; ++i) {
+    if (prefix[i] != 0x77) hand = false;
+    if (prefix[i] != 0xfd && prefix[i] != 0xfe) wdt = false;
   }
-  return hand ? FrameKind::handshake : wdt ? FrameKind::watchdog : FrameKind::data;
+  if (hand) return FrameKind::handshake;
+  if (wdt) return FrameKind::watchdog;
+  return FrameKind::data;
+}
+inline FrameKind frameKind(const uint8_t *frame, uint32_t len)
+{
+  return frame && len >= kTransportBytes + kPacketHeaderBytes ? transportKind(frame + 1) : FrameKind::truncated;
+}
+
+constexpr uint32_t kChecksumPrefixBytes = 20;
+// Covered length in words, or zero for a malformed header. len is the full payload length.
+inline uint32_t packetWords(const uint8_t *p, uint32_t len)
+{
+  if (!p || len < kChecksumPrefixBytes) return 0;
+  const uint16_t sum16 = le16(p + 4), inv16 = le16(p + 12);
+  const uint32_t words = le32(p + 8), invWords = le32(p + 16);
+  if (inv16 != uint16_t(~sum16) || invWords != ~words || words > (len - kChecksumPrefixBytes) / 4) return 0;
+  return words;
 }
 // 1 the checksum matches, 0 it does not, -1 the length fields are inconsistent (or beyond len).
 inline int packetChecksum(const uint8_t *p, uint32_t len)
 {
-  if (!p || len < 20) return -1;
-  const uint16_t sum16 = le16(p + 4), inv16 = le16(p + 12);
-  const uint32_t words = le32(p + 8), invWords = le32(p + 16);
-  if (inv16 != uint16_t(~sum16) || invWords != ~words) return -1;
-  if (!words || words > (len - 20) / 4) return -1;
+  const uint32_t words = packetWords(p, len);
+  if (!words) return -1;
   uint32_t s = 0;
-  for (uint32_t i = 0; i < words * 2; ++i) s += le16(p + 20 + i * 2);
-  return uint16_t(~s + 1) == sum16 ? 1 : 0;
+  for (uint32_t i = 0; i < words * 2; ++i) s += le16(p + kChecksumPrefixBytes + i * 2);
+  return uint16_t(~s + 1) == le16(p + 4) ? 1 : 0;
 }
 struct PacketFields {
   uint8_t marker, scanMode, cols, rows, type;
   uint16_t counter, frameNo;
 };
-inline PacketFields packetFields(const uint8_t *p)
+inline bool packetFields(const uint8_t *p, uint32_t len, PacketFields &out)
 {
-  return PacketFields{p[0], p[24], p[48], p[49], p[56], le16(p + 2), le16(p + 28)};
+  if (!p || len < kPacketHeaderBytes) return false;
+  out = PacketFields{p[0], p[24], p[48], p[49], p[56], le16(p + 2), le16(p + 28)};
+  return true;
+}
+
+// The packet counter is a 16-bit serial number. Forward gaps are allowed, including across wrap.
+struct FrameSequence {
+  uint16_t last = 0;
+  bool haveLast = false;
+  bool duplicate(uint16_t counter) const { return haveLast && counter == last; }
+  bool forward(uint16_t counter) const
+  {
+    const uint16_t delta = uint16_t(counter - last);
+    return !haveLast || (delta && delta < 0x8000);
+  }
+  bool accept(uint16_t counter, uint32_t &gaps)
+  {
+    if (!forward(counter)) return false;
+    if (haveLast && uint16_t(counter - last) != 1) ++gaps;
+    last = counter;
+    haveLast = true;
+    return true;
+  }
+};
+
+enum class FramePeek : uint8_t { unusable, duplicate, fresh };
+
+// One bounded GENI read from the usual event buffer. The transport bytes distinguish watchdogs and handshakes
+// even when the packet area still holds the last data header. Only readFrame() can validate the payload.
+inline FramePeek peekFrame(Chip &c, const FrameSequence &sequence)
+{
+  constexpr unsigned prefixBytes = kTransportBytes - 1;   // event bytes, excluding the frame's dummy byte
+  uint8_t header[prefixBytes + kChecksumPrefixBytes];
+  if (c.bus.maxRead < sizeof header || c.txBytes < sizeof header + 2 || c.rxBytes < sizeof header + 2 ||
+      read(c, c.eventBuf, header, sizeof header)) return FramePeek::unusable;
+  const uint8_t *packet = header + prefixBytes;
+  // The Piano Linux THP validator also requires the 0xa5 packet marker.
+  if (transportKind(header) != FrameKind::data || packet[0] != 0xa5 || !packetWords(packet, c.payload)) return FramePeek::unusable;
+  const uint16_t counter = le16(packet + 2);
+  if (sequence.duplicate(counter)) return FramePeek::duplicate;
+  return sequence.forward(counter) ? FramePeek::fresh : FramePeek::unusable;
 }
 
 }  // namespace pianotouch

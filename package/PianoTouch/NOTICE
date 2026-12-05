@@ -1,0 +1,6 @@
+PianoTouch is licensed under BSD-2-Clause-Patent. See LICENSE.
+
+The stale touch IRQ handling adapts the mechanism and thresholds from UniXNU-sheng
+commit 0b165bdcd5d7dd4496ca7decbbcbdbb9a2d2da0c (package/TouchProbe.cpp,
+BSD-2-Clause-Patent). The wire format and IRQ configuration follow Piano's
+existing NT36532E transport and SM8750 TLMM support.
