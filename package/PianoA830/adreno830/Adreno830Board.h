@@ -181,7 +181,6 @@ static inline void Adreno830KnobDefaults(Adreno830Board::Adreno830Knobs *knobs)
      * back to 64, 16, then 4 GiB. pagani-gpu-va=64 is the 2026-11-22 table (1 GiB ordinary windows), the A/B switch. */
     knobs->va=256;
 #endif
-    knobs->ahbto=1;knobs->cohtest=1;knobs->ifpc=1;knobs->irq=1;knobs->llcc=1;
     knobs->profile=A830ProfileAnnibale;knobs->hwsched=0;knobs->trace=1;knobs->ttarget=95;knobs->kopt=NativeAdrenoKoptSupported;
 }
 
