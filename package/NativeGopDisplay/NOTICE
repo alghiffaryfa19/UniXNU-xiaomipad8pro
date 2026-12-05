@@ -4,3 +4,9 @@ Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
 BSD-2-Clause-Patent. See LICENSE for the license terms.
 Upstream credits ios-on-switch-lmao (e4b1b529 for the latch-up escape
 and a7bb323b for the period estimator).
+
+NativeGOPWire.h is copied verbatim and NativeGOPPresenter.cpp adapts the hand-off
+from GopFramebuffer (https://github.com/UniXNU/GopFramebuffer), commit
+2bb3503f0d6206a14011abe5104448e82700f19d.
+Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
+BSD-2-Clause-Patent. See LICENSE for the license terms.
