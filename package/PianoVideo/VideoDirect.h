@@ -56,7 +56,8 @@ inline DirectPlan directPlan(const DirectSurface &s, uint32_t stride, uint32_t s
 
 // Rewrite one RAW slot's leaves: the first `count` name `foreign` frames, the rest the arena's own. count 0 restores the
 // slot. The caller guarantees the firmware does not own the buffer, then cleans the changed table lines and synchronizes
-// the bank's TLB before queueing it again. False (nothing changed) for anything but an XNU frame.
+// the bank's TLB before queueing it again. When supplied, leaves is set once the table was written, even if the
+// resulting walk fails verification. The caller must keep the named pages wired in that case.
 inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b, const uint64_t *arenaPages,
                         const uint64_t *foreign, unsigned count, unsigned *firstLeaf = nullptr, unsigned *leaves = nullptr)
 {
@@ -75,10 +76,10 @@ inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b,
     const uint64_t want = vsmmu::pageDesc(i < count ? foreign[i] : arenaPages[first + i]);
     if (leaf != want) leaf = want;
   }
-  for (unsigned i = 0; i < pages; ++i)
-    if (vsmmu::walk(t, b.iova() + 4096 * i) != (i < count ? foreign[i] : arenaPages[first + i])) return false;
   if (firstLeaf) *firstLeaf = vsmmu::kTablePages * 512 + first;
   if (leaves) *leaves = pages;
+  for (unsigned i = 0; i < pages; ++i)
+    if (vsmmu::walk(t, b.iova() + 4096 * i) != (i < count ? foreign[i] : arenaPages[first + i])) return false;
   return true;
 }
 
