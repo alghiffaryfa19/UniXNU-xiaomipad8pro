@@ -268,7 +268,7 @@ public:
 #endif
     /* Set at connection mount, before the connection starts serving requests. */
     void enableAbiExtensions(bool enabled) {abi_extensions_=enabled;}
-    static bool isAbiExtension(uint32_t method) {return method>=NativeAdrenoMethodSetPriority && method<=NativeAdrenoMethodSubmitManifest;}
+    static bool isAbiExtension(uint32_t method) {return method>=NativeAdrenoMethodSetPriority && method<=NativeAdrenoMethodGetSurfaceGen;}
     static bool isSubmit(uint32_t method) {return method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest;}
     NativeAdrenoAbiPriority priority() const {return priority_;}
     IOReturn query(NativeAdrenoAbiParams *);

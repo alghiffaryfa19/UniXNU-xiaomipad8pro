@@ -145,6 +145,8 @@ class NativeAdrenoSubmit final {
     NativeAdrenoSubmitLocks locks_{};
     NativeAdrenoSubmitStats stats_{};
     bool attached_=false,poisoned_=false,halted_=false;
+    uint32_t surface_epoch_=0;   /* Ring lock. 0 disables Method 20 tracking. */
+    void advanceSurfaceEpochLocked();
     /* submit()'s distinct buffers and ring words, used under the Ring lock: too large for the kernel stack at 128 IBs */
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
     uint32_t scratch_words_[NativeAdrenoSubmitJobWords]{};
@@ -186,6 +188,10 @@ public:
     IOReturn detach();
     /* Installs (or with null clears) the lock hooks; only while no job is outstanding. */
     IOReturn attachLocks(const NativeAdrenoSubmitLocks *);
+    /* Enable before serving clients. Every possible GPU write invalidates all imported physical ranges. */
+    void enableSurfaceGeneration();
+    void surfaceMappingChanged();
+    uint64_t querySurfaceGen() const;
     void lock(NativeAdrenoSubmitLock which) const {if(locks_.lock)locks_.lock(locks_.cookie,which);}
     void unlock(NativeAdrenoSubmitLock which) const {if(locks_.unlock)locks_.unlock(locks_.cookie,which);}
     /* One submission into the ring for client range queue / NativeAdrenoSubmitRangeQueues (0..NativeAdrenoSubmitRanges - 1, i.e. 0..63;

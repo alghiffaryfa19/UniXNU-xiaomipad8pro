@@ -36,6 +36,7 @@ enum {
     NativeAdrenoMethodSetPriority = 17,
     NativeAdrenoMethodNote = 18,
     NativeAdrenoMethodSubmitManifest = 19,
+    NativeAdrenoMethodGetSurfaceGen = 20,
     NativeAdrenoAbiMaxManifestAccesses = 40,
     NativeAdrenoAbiMaxManifestLegacyAccesses = 60,
     NativeAdrenoAbiMetadataBytes = 64,
@@ -51,7 +52,8 @@ struct NativeAdrenoAbiParams {
 enum {
     NativeAdrenoParamsHostImport = 1, /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsGpuPrivate = 4, /* a qualified R1 tier accepts GPU-private BoAlloc requests */
-    NativeAdrenoParamsSubmitManifest = 8
+    NativeAdrenoParamsSubmitManifest = 8,      /* fixed Method 19 */
+    NativeAdrenoParamsSubmitManifestSeed = 16  /* tagged Method 19 entries and Method 20 */
 };
 enum { NativeAdrenoBoAllocGpuPrivate = 4 };
 struct NativeAdrenoAbiBoAlloc {
@@ -125,6 +127,12 @@ struct NativeAdrenoAbiSubmitManifest {
     uint64_t manifest_seq;
     /* With HasCpuTags clear, these same 960 bytes contain up to 60 legacy entries. */
     struct NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxManifestAccesses];
+};
+struct NativeAdrenoAbiSurfaceGenQuery {
+    uint64_t handle;
+};
+struct NativeAdrenoAbiSurfaceGenReply {
+    uint64_t gen;                 /* high 32 bits: conservative write epoch; 0 if unavailable */
 };
 struct NativeAdrenoAbiMetadata {
     uint64_t handle;              /* object identity */
@@ -208,6 +216,8 @@ static_assert(sizeof(NativeAdrenoAbiSubmitAccessLegacy) * NativeAdrenoAbiMaxMani
 static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitManifest, manifest_flags) == 3104 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitManifest, accesses) == 3120, "ABI submit manifest layout");
+static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8 && sizeof(NativeAdrenoAbiSurfaceGenReply) == 8,
+              "ABI surface generation layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
 static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
 static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");
