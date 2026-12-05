@@ -471,6 +471,44 @@ void testStaleIrqBackoff()
   CHECK(storm.backoffMs() == 0 && storm.wakeCue(true, false, false) == ReadOn::none);
 }
 
+void testStaleIrqReDoze()
+{
+  StaleIrq storm;
+  for (unsigned i = 1; i < 16; ++i) storm.observed(FrameResult::duplicate, 3983 + i);
+  CHECK(!storm.reDozeDue(4000, 1000));
+  storm.observed(FrameResult::duplicate, 3999);
+  CHECK(!storm.reDozeDue(3999, 1000));
+  CHECK(storm.reDozeDue(4000, 1000));
+  storm.reDozed = true;
+  CHECK(!storm.reDozeDue(4001, 1000));
+  storm.observed(FrameResult::usable, 4002);
+  for (unsigned i = 0; i < 16; ++i) storm.observed(FrameResult::duplicate, 4003 + i);
+  CHECK(!storm.reDozeDue(4019, 4002));   // fresh contact delays the next command
+  for (uint64_t now = 4050; now < 7002; now += 32) storm.observed(FrameResult::duplicate, now);
+  CHECK(storm.reDozeDue(7002, 4002));
+
+  Rig r(false);
+  bringUp(r, syntheticImage(false, 13), "storm re-doze");
+  StormDoze ack;
+  const unsigned slept = r.bb.sleptMs;
+  CHECK(sendHostCommand(r.c, kCmdOpMode, kIdleOpMode) == kOk);
+  CHECK(r.m.hostCmds.size() == 4 && r.m.hostCmds.back() == std::make_pair(uint8_t(1), uint16_t(2)));
+  CHECK(r.bb.sleptMs == slept);
+  ack.sent(100);
+  CHECK(!ack.due(109) && ack.due(110));
+  uint8_t status = 0xff;
+  CHECK(read(r.c, r.c.eventBuf + kEvHostCmd, &status, 1) == kOk);
+  CHECK(ack.observed(116, true, status) == StormDoze::Ack::done && !ack.pending());
+  ack.sent(200);
+  CHECK(ack.observed(216, true, 0xbf) == StormDoze::Ack::wait && !ack.due(225) && ack.due(226));
+  CHECK(ack.observed(310, true, 0xbf) == StormDoze::Ack::failed && !ack.pending());
+  ack.sent(400);
+  CHECK(ack.observed(416, false, 0) == StormDoze::Ack::failed && !ack.pending());
+  ack.sent(500);
+  ack.cancel();
+  CHECK(!ack.due(516));
+}
+
 void testBringUpBits()
 {
   Rig r(true);
@@ -2400,6 +2438,7 @@ int main(int argc, char **argv)
   testBringUpBytes();
   testStaleIrqDrain();
   testStaleIrqBackoff();
+  testStaleIrqReDoze();
   testBringUpBits();
   testRealImages(argc, argv);
   testMatrix();
