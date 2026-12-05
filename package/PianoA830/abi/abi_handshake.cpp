@@ -3,7 +3,7 @@
  * IOKit: on the host against Adreno830's host simulator (tests/hostsim: host_gpu_service + host_iokit_shim, HOSTSIM_GPU=a830), built
  * and run by tooling/k27/check-a830-abi-host.py. Open the accelerator with type 0x4147, find an admitted selector with the tunnel
  * probe, then through the tunnel: Query (abi_version 2), GetDeviceInfo (the A830's facts), CreateQueue, BoAlloc/BoMap at va_start,
- * BoCpuMap + IOConnectMapMemory64, one Submit of a small IB, WaitFence, GetTimestamp, GetStatus, unmap/free/close. Then the v1 records
+ * BoCpuMap + IOConnectMapMemory64, sustained Submit and WaitFence, GetTimestamp, GetStatus, unmap/free/close. Then the v1 records
  * a Turnip built against the VM's ABI would send (a 416-byte Submit) must be refused. Prints one PASS line or the first failure. */
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
@@ -18,13 +18,14 @@ enum { TunnelMagic = 0x4e544e4c };
 
 static kern_return_t call(uint32_t method, const void *in, size_t in_size, void *out, size_t out_size)
 {
-  uint8_t buffer[8 + sizeof(struct NativeAdrenoAbiSubmit) + 64];
-  if (in_size + 8 > sizeof buffer) return kIOReturnBadArgument;
-  ((uint32_t *)buffer)[0] = TunnelMagic;
-  ((uint32_t *)buffer)[1] = method;
-  if (in_size) memcpy(buffer + 8, in, in_size);
+  const uint32_t header[] = {TunnelMagic, method};
+  alignas(uint64_t) uint8_t buffer[sizeof header + sizeof(struct NativeAdrenoAbiSubmitManifest)];
+  if (in_size > sizeof buffer - sizeof header) return kIOReturnBadArgument;
+  memcpy(buffer, header, sizeof header);
+  if (in_size) memcpy(buffer + sizeof header, in, in_size);
   size_t got = out_size;
-  return IOConnectCallStructMethod(conn, admitted, buffer, in_size + 8, out, out ? &got : NULL);
+  const kern_return_t status = IOConnectCallStructMethod(conn, admitted, buffer, in_size + sizeof header, out, out ? &got : NULL);
+  return status == KERN_SUCCESS && got != out_size ? kIOReturnIOError : status;
 }
 
 #define REQUIRE(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL: " __VA_ARGS__); fprintf(stderr, "\n"); return 1; } } while (0)
@@ -80,10 +81,22 @@ int main(void)
   submit.buffers[0].iova = mapped.iova;
   submit.buffers[0].bytes = 64;
   struct NativeAdrenoAbiSubmitReply fence = {};
-  REQUIRE(call(NativeAdrenoMethodSubmit, &submit, sizeof submit, &fence, sizeof fence) == KERN_SUCCESS && fence.fence, "Submit (%zu bytes)",
-          sizeof submit);
-  struct NativeAdrenoAbiWaitFence wait = {fence.fence, 1000000000ull};
-  REQUIRE(call(NativeAdrenoMethodWaitFence, &wait, sizeof wait, NULL, 0) == KERN_SUCCESS, "WaitFence %llu", (unsigned long long)fence.fence);
+  constexpr unsigned frames = 256;
+  constexpr unsigned depth = 3;
+  uint64_t pending[depth] = {};
+  for (unsigned i = 0; i < frames + depth; ++i) {
+    if (i >= depth) {
+      struct NativeAdrenoAbiWaitFence wait = {pending[i % depth], 1000000000ull};
+      REQUIRE(call(NativeAdrenoMethodWaitFence, &wait, sizeof wait, NULL, 0) == KERN_SUCCESS,
+              "WaitFence %llu", (unsigned long long)wait.fence);
+    }
+    if (i < frames) {
+      const uint64_t previous = fence.fence;
+      REQUIRE(call(NativeAdrenoMethodSubmit, &submit, sizeof submit, &fence, sizeof fence) == KERN_SUCCESS &&
+              fence.fence > previous && fence.fence <= UINT32_MAX, "frame %u Submit (%zu bytes)", i, sizeof submit);
+      pending[i % depth] = fence.fence;
+    }
+  }
   struct NativeAdrenoAbiTimestamp stamp = {};
   REQUIRE(call(NativeAdrenoMethodGetTimestamp, NULL, 0, &stamp, sizeof stamp) == KERN_SUCCESS, "GetTimestamp");
   struct NativeAdrenoAbiStatus status = {};
@@ -95,18 +108,43 @@ int main(void)
   /* What a v1 Turnip sends: a 416-byte Submit (16 buffers) must be refused, never read as v2. */
   REQUIRE(call(NativeAdrenoMethodSubmit, &submit, 32 + 24 * 16, &fence, sizeof fence) != KERN_SUCCESS, "a v1 (416-byte) Submit was accepted");
 
-  IOConnectUnmapMemory64(conn, lease.token, mach_task_self(), address);
+  const char *extensions = getenv("HOSTSIM_GPU_ABI_EXT");
+  const bool enabled = extensions && !strcmp(extensions, "1");
+  constexpr uint32_t caps = NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed;
+  REQUIRE((params.flags & caps) == (enabled ? caps : 0), "Query extension flags %#x", params.flags);
+  const kern_return_t expected = enabled ? KERN_SUCCESS : kIOReturnUnsupported;
+  const NativeAdrenoAbiPriority priority{1, 3};
+  const NativeAdrenoAbiNote note{NativeAdrenoNotePass, 1, {UINT32_C(0xa830)}};
+  const NativeAdrenoAbiSurfaceGenQuery query{bo.handle};
+  NativeAdrenoAbiSurfaceGenReply gen{UINT64_MAX};
+  REQUIRE(call(NativeAdrenoMethodSetPriority, &priority, sizeof priority, NULL, 0) == expected, "SetPriority");
+  REQUIRE(call(NativeAdrenoMethodNote, &note, sizeof note, NULL, 0) == expected, "Note");
+  REQUIRE(call(NativeAdrenoMethodGetSurfaceGen, &query, sizeof query, &gen, sizeof gen) == expected &&
+          gen.gen == (enabled ? 0 : UINT64_MAX), "GetSurfaceGen of an owned BO");
+  NativeAdrenoAbiSubmitManifest manifest{};
+  manifest.base = submit;
+  NativeAdrenoAbiSubmitReply manifest_reply{UINT64_MAX};
+  REQUIRE(call(NativeAdrenoMethodSubmitManifest, &manifest, sizeof manifest, &manifest_reply, sizeof manifest_reply) == expected,
+          "SubmitManifest");
+  if (enabled) {
+    REQUIRE(manifest_reply.fence > fence.fence && manifest_reply.fence <= UINT32_MAX, "manifest fence sequence");
+    const NativeAdrenoAbiWaitFence wait{manifest_reply.fence, 1000000000ull};
+    REQUIRE(call(NativeAdrenoMethodWaitFence, &wait, sizeof wait, NULL, 0) == KERN_SUCCESS, "manifest fence retirement");
+  } else REQUIRE(manifest_reply.fence == UINT64_MAX, "disabled manifest changed output bytes");
+
+  REQUIRE(IOConnectUnmapMemory64(conn, lease.token, mach_task_self(), address) == KERN_SUCCESS, "unmap CPU view");
   struct NativeAdrenoAbiBoCpuUnmap unmap = {bo.handle, lease.token, 0};
   REQUIRE(call(NativeAdrenoMethodBoCpuUnmap, &unmap, sizeof unmap, NULL, 0) == KERN_SUCCESS, "BoCpuUnmap");
   struct NativeAdrenoAbiBoFree freeing = {bo.handle};
   REQUIRE(call(NativeAdrenoMethodBoFree, &freeing, sizeof freeing, NULL, 0) == KERN_SUCCESS, "BoFree");
   REQUIRE(call(NativeAdrenoMethodCloseQueue, &queue, sizeof queue, NULL, 0) == KERN_SUCCESS, "CloseQueue");
-  IOServiceClose(conn);
+  REQUIRE(IOServiceClose(conn) == KERN_SUCCESS, "IOServiceClose");
   printf("PASS: NativeAdreno ABI v2 handshake over IOKit (%s, open 0x4147, tunnel selector %u): Query v%u (in %u / out %u bits, max BO %llu MiB), "
-         "DeviceInfo chip %#x GMEM %u KiB VA %#llx+%#llx HBB %u UBWC %u flags %#x, queue, 64 KiB BO at %#llx, CPU lease, Submit %zu bytes -> "
+         "DeviceInfo chip %#x GMEM %u KiB VA %#llx+%#llx HBB %u UBWC %u flags %#x, queue, 64 KiB BO at %#llx, CPU lease, %u submits of %zu bytes -> "
          "fence %llu retired, timestamp, status; a v1 416-byte Submit refused\n",
          name, admitted, params.abi_version, params.input_bits, params.output_bits, (unsigned long long)(params.max_bo_bytes >> 20), info.chip_id,
          info.gmem_bytes >> 10, (unsigned long long)info.va_start, (unsigned long long)info.va_size, info.highest_bank_bit, info.ubwc_version,
-         info.flags, (unsigned long long)mapped.iova, sizeof submit, (unsigned long long)fence.fence);
+         info.flags, (unsigned long long)mapped.iova, frames, sizeof submit, (unsigned long long)fence.fence);
+  printf("PASS: plug-in selectors 17–20 over the ABI v2 tunnel with extensions %s\n", enabled ? "enabled" : "disabled");
   return 0;
 }

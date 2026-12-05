@@ -14,6 +14,7 @@
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
 #include "NativeAdrenoTimer.h"
+#include "Adreno830Status.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,9 @@ IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation
 /* The kernel's process query the user client records with each import (BSD proc_selfpid). */
 extern "C" int proc_selfpid(void);
 extern "C" int proc_selfpid(void) {return 100;}
+extern "C" {
+volatile uint32_t adreno830_ext_inflight=0,adreno830_gap_jobs_peak=0;
+}
 
 namespace {
 constexpr size_t kSmmuBytes=0x40000;
@@ -57,6 +61,11 @@ bool a830()
 {
     static const int chosen=[] {const char *gpu=std::getenv("HOSTSIM_GPU");return gpu && !std::strcmp(gpu,"a830")?1:0;}();
     return chosen!=0;
+}
+bool abiExtensions()
+{
+    const char *enabled=std::getenv("HOSTSIM_GPU_ABI_EXT");
+    return a830() && enabled && !std::strcmp(enabled,"1");
 }
 /* UniXNU-piano (2026-11-12): HOSTSIM_VA=16 (a830 only): the 16 GiB aperture piano's kernel runs with (pagani-gpu-va 16: a 34-bit
  * input, 8209 table pages) and its client window table (NativeAdrenoClientWindows16G; with ADRENO830_MACOS macOS's: the render server
@@ -162,6 +171,7 @@ bool build() {
         GpuMemptrsIova)!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: ring attach failed\n");return false;}
     context->vm()->setFenceSource(ring.memptrs()+1);
     if(execbuf.attach(context->vm(),&ring)!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: submit attach failed\n");return false;}
+    if(abiExtensions())execbuf.enableSurfaceGeneration();
     if(timer.attach(&timeio,a830()?NativeAdrenoTimeGmu:NativeAdrenoTimeCp)!=kIOReturnSuccess)return false;
     submissions=0;memptrs[0]=0;memptrs[1]=0;
     built=true;
@@ -190,6 +200,7 @@ int host_gpu_open() {
     IOReturn st=client.open(NativeAdrenoAbiVersion,context->vm(),&execbuf,&ring,input_bits,context->outputBits(),
         a830()?terms.objects:NativeAdrenoClientMaxObjects);
     if(st) {std::fprintf(stderr,"host gpu: client open failed %d\n",st);return kIOReturnNotReady;}
+    client.enableAbiExtensions(abiExtensions());
     std::setvbuf(stderr,nullptr,_IONBF,0);
     client.attachTimer(&timer);
     if(a830()) {
@@ -236,7 +247,7 @@ int host_gpu_call(uint32_t method,const void *in,size_t in_size,void *out,size_t
         return translate(status);
     }
     IOReturn status;
-    if(method==NativeAdrenoMethodSubmit) {
+    if(NativeAdrenoUserClient::isSubmit(method)) {
         /* The kernel's bounded wait (ARCHITECTURE 5.4): the service lock is dropped while the caller sleeps for ring room. */
         status=NativeAdrenoSubmitWithRetry(
             [&](uint32_t *retry_fence) {

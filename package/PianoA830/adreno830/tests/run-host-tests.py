@@ -303,6 +303,8 @@ def main():
             print(f'  ({name}: {note})')
         if name != 'test_sha256':
             runner.check(name, binary, expected)
+            if name == 'test_userclient':
+                runner.check(name, binary, None, ['--abi-extensions'], label='test_userclient (ABI extensions)')
             continue
         runner.check(name, binary, 'PASS: 4 FIPS vectors; no firmware path supplied', label='test_sha256 (vectors)')
         if not args.firmware:
