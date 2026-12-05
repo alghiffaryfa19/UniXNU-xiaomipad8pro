@@ -223,6 +223,12 @@ extern "C" IOReturn piano_a830_board_start(unsigned level)
   piano_a830_note("board: SMEM socinfo id %u, board soc_id %u (boot DT %u, DT SoCs " PIANO_GPU_SOC_IDS_TEXT ")", smemId, board.soc_id,
                   PIANO_GPU_SOC_ID);
   Adreno830ParseKnobs(&board, bootArgument, nullptr);
+  if (!(board.flags & (1u << Adreno830KnobIrq))) {
+    board.knobs.irq = 1;
+    board.flags |= 1u << Adreno830KnobIrq;
+  }
+  board.input_floor_mhz = 607;
+  bootArgument(nullptr, "piano-gpu-input-floor", &board.input_floor_mhz);
   // GH6 (a), read once: the RSC completion rule this driver shares with the other DRV-2 users (PianoRpmhIrqOnly.h).
   uint32_t irqOnly = 1;
   bootArgument(nullptr, PIANO_RPMH_IRQ_ONLY_ARG, &irqOnly);
