@@ -1,0 +1,306 @@
+diff --git a/installer/pad_userland.py b/installer/pad_userland.py
+index a2b3f62..d111836 100644
+--- a/installer/pad_userland.py
++++ b/installer/pad_userland.py
+@@ -32,6 +32,11 @@ LIVE_SCRIPT_BASES = {
+     "df13f774ec938d68b66a5e650a46d4c907091d203c0e7b78600846edef8b287d",
+ }
+ LIVE_SCRIPT_SHA = "ddb780ff3ed1df0f3953bedb75b91640eee9310a53c024ca6bed750bcc043ba6"
++# Round 4 explicitly pinned the release script that predates the launchd wait.
++# Use its fixed counterpart for live deployment of that release, while keeping
++# the staged bytes pinned by its release and rollback manifests.
++RELEASE_SCRIPT_BASE = "a6e1ca5c5f5ecc0bada4c566ae1ff20cb071c327e33f7c2f754bdad98bbbffb3"
++RELEASE_SCRIPT_SHA = "4c3c1dbab8aa80b124c8fb947ce9f2fe9a6e0875a951fe6089dc84cc2ef29553"
+
+
+ @dataclass(frozen=True)
+@@ -567,6 +572,27 @@ def read_login_secret(path):
+     return secret
+
+
++def login_focus(run, session, log, mode, pid=""):
++    probe = LOGGED_OUT_SHELL + r'''
++login_pid() { /usr/bin/pgrep -x -u 0 loginwindow; }
++logged_out "$1" || exit 1
++current=$(login_pid) || { echo 'focus_probe=loginwindow-process-unavailable'; exit 1; }
++case "$current" in ''|0*|*[!0-9]*) echo 'focus_probe=loginwindow-process-ambiguous'; exit 1;; esac
++[ -z "$3" ] || [ "$current" = "$3" ] || { echo 'focus_probe=loginwindow-process-changed'; exit 1; }
++/usr/local/libexec/piano-login-readiness "$2" 501 "$current" || exit $?
++logged_out "$1" && [ "$(login_pid)" = "$current" ] || { echo 'focus_probe=loginwindow-session-changed'; exit 1; }
++printf 'PIANO_LOGIN_FOCUS_PID\t%s\n' "$current"
++'''
++    command = shlex.join(["/bin/sh", "-c", probe, "pad-login-focus", session, mode, pid])
++    result = run.remote(command, log, timeout=15, sudo=True)
++    lines = result.stdout.splitlines()
++    pids = [match[1] for line in lines if (match := re.fullmatch(r"PIANO_LOGIN_FOCUS_PID\t([1-9][0-9]*)", line))]
++    proof = ("selected_login_account=yes", "focused_password_field=yes")
++    if result.returncode == 0 and len(pids) == 1 and all(lines.count(marker) == 1 for marker in proof):
++        return pids[0]
++    return None
++
++
+ def keyboard_login(run, session, log):
+     command = [sys.executable, "-B", run.repo / "tooling/native/piano-input.py", "--device", run.args.input_device]
+
+@@ -580,12 +606,13 @@ def keyboard_login(run, session, log):
+         return False
+     send("key", "shift")
+     time.sleep(6)
+-    if not at_login_window(run, session, log):
++    login_pid = login_focus(run, session, log, "prepare")
++    if not login_pid:
+         return False
+     send("key", "cmd+a")
+     send("key", "delete")
+     time.sleep(1)
+-    if not at_login_window(run, session, log):
++    if login_focus(run, session, log, "ready", login_pid) != login_pid:
+         return False
+     send("--delay", "40", "type", "--stdin", "--enter", password=secret)
+     return True
+@@ -608,9 +635,9 @@ def login_with_retry(run, session, log):
+         run.log(f"Attempting keyboard login ({attempt}/2).")
+         try:
+             if keyboard_login(run, session, log):
+-                run.log("Keyboard input submitted. Waiting for console UID 501 and Finder.")
++                run.log("HID reports acknowledged after secure focus proof. Waiting for console UID 501 and Finder.")
+             else:
+-                run.log("Console no longer confirmed at the login window. Keyboard input withheld.")
++                run.log(f"Login window or secure field unconfirmed. Password withheld. See {log}.")
+         except (ValueError, OSError, subprocess.SubprocessError):
+             run.log("Keyboard helper did not complete. Checking the console and Finder.")
+         deadline = time.monotonic() + 45
+@@ -659,6 +686,7 @@ sums_sha=$4
+ mode=${5:-deploy}
+ preserve_on_error=${6:-0}
+ export PAD_INSTALL_AUTO_USER=${7:-}
++want_installer=${8:-}
+ state=/private/var/db/piano-userland
+ ''' + STAGE_SHELL + r'''
+ bindfs_snapshot() {
+@@ -799,6 +827,25 @@ for name in manifest.tsv SHA256SUMS; do
+ done
+ (cd "$work/staged" && /usr/bin/shasum -a 256 -c --quiet SHA256SUMS)
+ if [ "$mode" = deploy ]; then
++    live="$s/install.sh"
++    candidate="$work/staged/install.sh"
++    export PAD_INSTALL_LEGACY_LIVE=1
++    if [ -f "$work/upload/live-install.sh" ]; then
++        live="$work/upload/live-install.sh"
++        candidate="$live"
++    fi
++    stage_file "$candidate"
++    installer_sha=$(sum "$candidate")
++    [ -z "$want_installer" ] || test "$installer_sha" = "$want_installer" || {
++        echo 'Live installer SHA-256 differs from the planned script'; exit 1;
++    }
++    if [ "$candidate" = "$work/upload/live-install.sh" ]; then
++        case "$installer_sha" in
++            ''' + LIVE_SCRIPT_SHA + r''') PAD_INSTALL_LEGACY_LIVE=0;;
++            ''' + RELEASE_SCRIPT_SHA + r''') ;;
++            *) echo 'Unrecognized live installer'; exit 1;;
++        esac
++    fi
+     # The installed script treats console UID 0 as no GUI session. At the login
+     # window _windowserver can own the console with no usable gui/88 domain.
+     # Apply that same deferral to the console UID lookup in this invocation only.
+@@ -863,13 +910,7 @@ fi
+ /bin/mv "$s" "$saved/stage"
+ /bin/mv "$work/staged" "$s"
+ if [ "$mode" = deploy ]; then
+-    live="$s/install.sh"
+-    export PAD_INSTALL_LEGACY_LIVE=1
+-    if [ -f "$work/upload/live-install.sh" ]; then
+-        live="$work/upload/live-install.sh"
+-        test "$(sum "$live")" = ''' + LIVE_SCRIPT_SHA + r'''
+-        PAD_INSTALL_LEGACY_LIVE=0
+-    fi
++    printf 'PIANO_DEPLOY_INSTALLER_SHA256\t%s\n' "$installer_sha"
+     PATH="$work/bin:$PATH" PIANO_USERLAND_LOCK_HELD="$state/install.lock" PIANO_USERLAND_STAGE="$s" /bin/sh "$live" --live
+     while IFS="$tab" read -r rel file_mode owner dest sha; do
+         test -f "$dest" && test ! -L "$dest" && test "$(sum "$dest")" = "$sha"
+@@ -922,11 +963,25 @@ def upload_stage(run, root, metadata, manifest, sums, updates, destinations, mod
+     # The stage swap already snapshots and restores install.sh with its checksums.
+     (root / "destinations").write_text("".join(dest + "\n" for dest in destinations if dest != STAGE_INSTALLER))
+     archive = root / "deployment.tar"
++    installer_sha = ""
++    live = None
++    if mode == "deploy":
++        installer_sha = parse_checksums(sums)[0]["install.sh"]
++        sources = ()
++        if installer_sha in LIVE_SCRIPT_BASES:
++            sources = (Path(__file__).with_name("tablet") / "install.sh",)
++            installer_sha = LIVE_SCRIPT_SHA
++        elif installer_sha == RELEASE_SCRIPT_BASE:
++            release_script = Path("tooling/userland/install.sh")
++            sources = (Path(__file__).resolve().parents[1] / release_script, run.repo / release_script)
++            installer_sha = RELEASE_SCRIPT_SHA
++        if sources:
++            live = next((path for path in sources if path.is_file() and not path.is_symlink()
++                         and sum_file(path) == installer_sha), None)
++            check(live is not None, f"Missing live installer with SHA-256 {installer_sha}: "
++                  + ", ".join(str(path) for path in sources))
+     with tarfile.open(archive, "w") as bundle:
+-        if mode == "deploy" and parse_checksums(sums)[0]["install.sh"] in LIVE_SCRIPT_BASES:
+-            live = Path(__file__).with_name("tablet") / "install.sh"
+-            check(live.is_file() and not live.is_symlink() and sum_file(live) == LIVE_SCRIPT_SHA,
+-                  f"Missing live installer or unexpected SHA-256: {live}")
++        if live is not None:
+             bundle.add(live, arcname="live-install.sh")
+         for name in ("manifest.tsv", "SHA256SUMS", "updates.tsv", "destinations"):
+             bundle.add(root / name, arcname=name)
+@@ -954,7 +1009,7 @@ def upload_stage(run, root, metadata, manifest, sums, updates, destinations, mod
+             script = ('[ "$(/usr/sbin/sysctl -n kern.bootsessionuuid)" = ' + shlex.quote(boot_session)
+                       + ' ] || { echo "Boot changed before userland application" >&2; exit 1; }\n' + script)
+         action = shlex.join(["/bin/sh", "-c", script, "pad-install", remote_tar, sum_file(archive), *hashes, mode,
+-                             str(int(preserve_on_error)), auto_user])
++                             str(int(preserve_on_error)), auto_user, installer_sha])
+         result = run.remote(f"{action} > {shlex.quote(upload + '/apply.log')}", log, timeout=600, sudo=True)
+         clean = result.returncode not in (124, 255)
+         evidence = run.remote(f"/bin/cat {shlex.quote(upload + '/apply.log')}", log)
+diff --git a/installer/tests/fake-command.py b/installer/tests/fake-command.py
+index 558f9ca..67c46c2 100644
+--- a/installer/tests/fake-command.py
++++ b/installer/tests/fake-command.py
+@@ -310,6 +310,14 @@ elif name == "ssh":
+         if not state.get("login_window"):
+             sys.exit(1)
+         print("PIANO_LOGIN_WINDOW")
++    elif "pad-login-focus" in command:
++        assert sys.stdin.buffer.read() == b"fake-test-secret\n"
++        session, mode, pid = shlex.split(command)[-3:]
++        assert session == boot_session() and (mode, pid) in (("prepare", ""), ("ready", "166"))
++        if not state.get("login_window"):
++            sys.exit(1)
++        print("focus_probe=secure-focus-confirmed\nselected_login_account=yes\nfocused_password_field=yes")
++        print("PIANO_LOGIN_FOCUS_PID\t166")
+     elif "pad-login-ready" in command:
+         assert shlex.split(command)[-1] == boot_session()
+         assert "stat -f %u /dev/console" in command and "pgrep -x -u 501 Finder" in command
+diff --git a/installer/tests/test_aqua_deploy.py b/installer/tests/test_aqua_deploy.py
+index c14a449..79b176e 100644
+--- a/installer/tests/test_aqua_deploy.py
++++ b/installer/tests/test_aqua_deploy.py
+@@ -8,7 +8,7 @@ import subprocess
+ import tempfile
+ from types import SimpleNamespace
+ import unittest
+-from unittest.mock import patch
++from unittest.mock import Mock, patch
+
+ from pad_userland import (
+     BINDFS_SOURCES, AquaSession, STAGE, check_deployed_agents, checksum_text, deploy, finder_ready, keyboard_login,
+@@ -92,6 +92,7 @@ class AquaDeployTests(unittest.TestCase):
+         (self.tablet / self.upload[1:]).mkdir(parents=True)
+         self.logs = []
+         self.args = SimpleNamespace(login_secret=None)
++        self.repo = HERE.parents[1]
+         self.env = dict(os.environ, PIANO_USERLAND_ROOT=str(self.tablet), PIANO_USERLAND_NOCHOWN="1",
+                         TABLET=str(self.tablet), AUTO="leo", OWNER_AT="0", GUI_AT="0", GUI_PROBE_ERROR="0",
+                         FAIL_DOMAIN="", LOGOUT_AT_BOOTSTRAP="0", ABSENT_CODE="112")
+@@ -114,6 +115,7 @@ machdep.piano_dpu_idle_state) echo "content_frames=9 frames=${{STATIC_FRAMES:-$(
+ esac
+ ''')
+         self.tool("pgrep", '''#!/bin/sh
++if [ "$*" = '-x -u 0 loginwindow' ]; then echo "${LOGIN_PID:-166}"; exit 0; fi
+ [ "$1" = -x ] && [ "$2" != "${MISSING_PROCESS:-}" ] || exit 1
+ case "$2" in WindowServer|loginwindow|SecurityAgent) echo 166;; *) exit 1;; esac
+ ''')
+@@ -169,7 +171,7 @@ esac
+         command = command.replace('        safe_parents "$path"',
+                                   '        path="$TABLET$path"\n        safe_parents "$path"')
+         for path in ("/usr/bin/stat", "/usr/bin/defaults", "/bin/launchctl", "/bin/sleep", "/usr/sbin/sysctl",
+-                     "/usr/bin/pgrep", "/bin/ps"):
++                     "/usr/bin/pgrep", "/bin/ps", "/usr/local/libexec/piano-login-readiness"):
+             command = command.replace(path, str(self.bin / Path(path).name))
+         command = command.replace("-o root -g wheel", "")
+         result = subprocess.run(["/bin/sh", "-c", command], env=self.env, stdin=source or subprocess.DEVNULL,
+@@ -312,17 +314,45 @@ mkdir -p "$TABLET/loaded/gui/501"; touch "$TABLET/loaded/gui/501/{AGENT}"
+             qualify_jobs(manifest, AquaSession("", None, agent))
+
+     def test_keyboard_withholds_secret_if_login_window_changes(self):
+-        self.repo = self.tablet
++        self.env["AT_WINDOW"] = "1"
+         self.args.input_device = "/fixture/input"
+         self.args.login_secret = self.tablet / "password"
+         self.args.login_secret.write_bytes(b"fixture-password\n")
+-        with patch("pad_userland.at_login_window", side_effect=[True, True, False]), \
+-                patch("pad_userland.time.sleep") as sleep, patch("pad_userland.subprocess.run") as send:
+-            keyboard_login(self, BOOT.session, self.run / "agents.log")
++        self.tool("piano-login-readiness", '''#!/bin/sh
++[ "$*" = 'prepare 501 166' ] || exit 1
++printf 'selected_login_account=yes\nfocused_password_field=yes\n'
++''')
++        send = Mock()
++
++        def sleep_at_window(seconds):
++            if seconds == 1:
++                self.env["LOGIN_PID"] = "167"
++
++        with patch("pad_userland.time.sleep", side_effect=sleep_at_window) as sleep, \
++                patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
++            self.assertFalse(keyboard_login(self, BOOT.session, self.run / "agents.log"))
+         self.assertEqual([call.args[0] for call in sleep.call_args_list], [6, 1])
+         self.assertEqual([call.args[0][-2:] for call in send.call_args_list],
+                          [["key", "shift"], ["key", "cmd+a"], ["key", "delete"]])
+         self.assertTrue(all(call.kwargs["input"] is None for call in send.call_args_list))
++        self.assertIn("focus_probe=loginwindow-process-changed", (self.run / "agents.log").read_text())
++
++    def test_keyboard_withholds_secret_and_field_clear_when_focus_is_unconfirmed(self):
++        self.env["AT_WINDOW"] = "1"
++        self.args.input_device = "/fixture/input"
++        self.args.login_secret = self.tablet / "password"
++        self.args.login_secret.write_bytes(b"fixture-password\n")
++        self.tool("piano-login-readiness", '''#!/bin/sh
++printf 'focus_probe=focus-text\nfocus_probe=account-or-field-unconfirmed\n'
++exit 1
++''')
++        send = Mock()
++        with patch("pad_userland.time.sleep"), \
++                patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
++            self.assertFalse(keyboard_login(self, BOOT.session, self.run / "agents.log"))
++        self.assertEqual([call.args[0][-2:] for call in send.call_args_list], [["key", "shift"]])
++        self.assertTrue(all(call.kwargs["input"] is None for call in send.call_args_list))
++        self.assertIn("focus_probe=focus-text", (self.run / "agents.log").read_text())
+
+     def test_login_ready_requires_same_boot_uid_501_and_its_finder(self):
+         self.tool("pgrep", '#!/bin/sh\n[ "$*" = "-x -u 501 Finder" ] && [ "$FINDER" = 1 ]\n')
+@@ -512,6 +542,25 @@ echo "The domain/default pair of ($2, autoLoginUser) does not exist" >&2; exit 1
+         self.assertTrue(calls[-1].startswith("bootstrap system "))
+         self.assertIn(f"{DAEMON}: reloaded in system", (self.run / "userland/ssh.log").read_text())
+
++    def test_pinned_round4_stage_runs_the_fixed_release_script(self):
++        script = self.stage / "install.sh"
++        old = sum_file(script)
++        stale = b"exit 77\n"
++        script.write_bytes(stale)
++        base = sum_file(script)
++        sums = self.stage / "SHA256SUMS"
++        sums.write_text(sums.read_text().replace(old, base))
++        self.env.update(BOOTOUT_DELAY="3", AT_WINDOW="1")
++        self.running_job("system", DAEMON)
++        with patch("pad_userland.RELEASE_SCRIPT_BASE", base, create=True):
++            self.install()
++        sha = sum_file(self.repo / "tooling/userland/install.sh")
++        log = (self.run / "userland/ssh.log").read_text()
++        self.assertIn(f"PIANO_DEPLOY_INSTALLER_SHA256\t{sha}", log)
++        self.assertIn(f"{DAEMON}: reloaded in system", log)
++        self.assertEqual(script.read_bytes(), stale)
++        self.assertIn(f"{base}  install.sh", sums.read_text())
++
+     def test_live_installer_retries_gui_bootstrap_in_progress(self):
+         self.env.update(BOOTOUT_DELAY="2", BOOTSTRAP_FAILURES="3", BOOTSTRAP_STATUS="1",
+                         BOOTSTRAP_ERROR="Bootstrap failed: operation in progress")
+diff --git a/installer/tests/test_pad_install.py b/installer/tests/test_pad_install.py
+index aea529c..e0f426b 100644
+--- a/installer/tests/test_pad_install.py
++++ b/installer/tests/test_pad_install.py
+@@ -1780,7 +1780,7 @@ finally:
+         self.assertEqual(len(self.calls("writer2")), 1)
+         commands = (shlex.split(row[1][-1]) for row in self.calls("ssh"))
+         apply = next(args for args in commands if "pad-install" in args)
+-        self.assertEqual(apply[-5:-2], ["deploy", "1", ""])
++        self.assertEqual(apply[-6:-2], ["deploy", "1", "", "a" * 64])
+
+     def test_windowserver_console_owner_does_not_count_as_a_logged_in_user(self):
+         self.setup_image()
