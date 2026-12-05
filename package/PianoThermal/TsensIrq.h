@@ -22,9 +22,9 @@
 //     fast-clock rule stand down (the upper interrupt stands in for them) and the base poll relaxes to 5 s (or the report period);
 //     an upper interrupt holds the fast tier (10 ms) for 1 s, then today's tiers apply until every sensor is under 70 C again.
 //   - a poll that finds an armed sensor 2 C past its threshold with no interrupt is suspect: fast polling for 50 ms of grace, then
-//     a miss (the sensor changes state by the poll); 3 misses in a row, 40 interrupts in 10 s, or the line's storm guard: off for the
-//     boot, logged once, every uplow interrupt masked, thresholds and TM_INT_EN back as found, the lines disabled at the GIC: today's
-//     polling.
+//     a miss (the sensor changes state by the poll). Three misses in a row, more than 40 late or spurious interrupts in 10 s, or
+//     the line's storm guard turn the path off for the boot. The fallback is logged once, masks every uplow interrupt, restores
+//     thresholds and TM_INT_EN, and disables the lines at the GIC before returning to today's polling.
 //   - the critical thresholds, the critical interrupts (0x14/0x18/0x1c) and SROT are never written.
 #ifndef PIANO_THERMAL_TSENS_IRQ_H
 #define PIANO_THERMAL_TSENS_IRQ_H
@@ -113,7 +113,7 @@ struct Config {
   uint32_t graceMs = 50;          // a suspect reading becomes a miss after this without its interrupt
   int32_t missMarginDeci = 20;    // suspect: this far past the threshold
   uint32_t missLimit = 3;         // misses in a row: off
-  uint32_t stormWindowMs = 10000, stormLimit = 40;   // interrupts per window: off
+  uint32_t stormWindowMs = 10000, stormLimit = 40;   // late or spurious interrupts per window
   uint32_t testDeci = 0;          // piano-thermal-irq-test: one sensor per controller, its upper threshold this far above its reading
   uint32_t testMs = 120000;
   uint32_t logEvents = 16;        // events logged one by one, then every 100th
@@ -294,7 +294,7 @@ class Machine {
       return;
     }
     if (storm_.tripped) {
-      fail(env, nowMs, "stormy: more than %u threshold interrupts in %u s", cfg_.stormLimit, cfg_.stormWindowMs / 1000);
+      fail(env, nowMs, "stormy: more than %u late or spurious threshold interrupts in %u s", cfg_.stormLimit, cfg_.stormWindowMs / 1000);
       return;
     }
     for (unsigned c = 0; c < kControllers; ++c)
@@ -492,7 +492,6 @@ class Machine {
       for (unsigned up = 0; up < 2; ++up) {
         if (!(ev & (up ? upperBit(s) : lowerBit(s)))) continue;
         ++events_;
-        storm_.stray(nowMs);
         delivered = true;
         k.suspectMs[s] = 0;
         if (up) ++upper_;
@@ -503,10 +502,12 @@ class Machine {
         }
         if (!(k.armed & b) || bool(k.high & b) == bool(up)) {   // not ours, or the state already changed (a late or repeated one)
           ++late_;
+          storm_.stray(nowMs);
           continue;
         }
         if (usable && (up ? d < cfg_.lowerDeci : d > cfg_.upperDeci)) {   // spurious: the reading says the other side; re-armed
           ++spurious_;
+          storm_.stray(nowMs);
           if (logged_ < cfg_.logEvents) {
             ++logged_;
             env.note(env.context, "[%llus] uplow: tsens%u s%u %s %s interrupt at %s C: spurious (re-armed)", (unsigned long long)(nowMs / 1000),

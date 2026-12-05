@@ -7,8 +7,8 @@
 // over to while the path is live (an interrupt or the system-sleep park request ends it), the wake-up line, the IORegistry
 // property UplowIrq. docs/drivers/thermal.md section 13.
 //   piano-thermal-irq=0            off for the boot: today's polling, nothing attached or written
-//   (default, no argument)         the path: a proof on each controller at the first poll, then the interrupts; any failure, a
-//                                  missed or stormy interrupt: off for the boot, logged once, today's polling
+//   (default, no argument)         prove each controller at the first poll, then use interrupts. Proof or attach failure, repeated
+//                                  misses, a stray-line storm or too many late or spurious events fall back to polling for the boot.
 //   piano-thermal-irq-up / -down   the window, C (85 / 70; up 50..104, down 30..up-5)
 //   piano-thermal-irq-poll-ms      the base poll at rest (5000; 1000..60000; 0: only the report's polls, piano-thermal-log-s)
 //   piano-thermal-irq-hold-ms      the fast tier after an upper interrupt (1000; 100..10000)
