@@ -1,0 +1,5 @@
+UniXNU-sheng, commit 43cd7a8945fca28d84d1b6b5b549d03065761a87
+package/CpuFreqProbe.cpp is BSD-2-Clause-Patent. The activity-dependent
+load cadence and time-based downward hysteresis are adapted from that
+governor. The Piano implementation uses its existing HID and exec events,
+SCMI firmware tables, and thermal policies.

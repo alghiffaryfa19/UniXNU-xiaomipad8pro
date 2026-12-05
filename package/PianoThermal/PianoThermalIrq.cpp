@@ -268,15 +268,31 @@ bool pianothermal::irq::hookSleep(uint32_t ms, const volatile bool *stop)
     if (gMachine.phase() == uplow::Phase::failed) gWakes.count(pianoirq::Woke::timeout);
     return false;
   }
-  // gSeen is from before this poll's records were taken: an interrupt or a kick since then ends the wait at once
-  if (stop && *stop) return true;
+  hookSleep(ms, stop, gSeen);
+  return true;
+}
+
+uint32_t pianothermal::irq::hookEpoch() { return gWake.now(); }
+
+bool pianothermal::irq::hookPending()
+{
+  if (!gMachine.live()) return false;
+  for (unsigned c = 0; c < kControllers; ++c)
+    if (__atomic_load_n(&gCtl[c].events, __ATOMIC_ACQUIRE) || (gMachine.attached(c) && !gCtl[c].line.live())) return true;
+  return false;
+}
+
+void pianothermal::irq::hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch)
+{
+  if (stop && *stop) return;
   const bool rest = gMachine.rest();
   const uint64_t t0 = nowMsBoot(), handled = __atomic_load_n(&gHandled, __ATOMIC_ACQUIRE);
-  const bool woke = gWake.wait(gSeen, ms);
+  const bool woke = gWake.wait(epoch, ms);
   if (rest) gRestMs += nowMsBoot() - t0;
-  const bool byIrq = __atomic_load_n(&gHandled, __ATOMIC_ACQUIRE) != handled;
-  gWakes.count(byIrq ? pianoirq::Woke::irq : woke ? pianoirq::Woke::kick : pianoirq::Woke::timeout);
-  return true;
+  if (gLevel) {
+    const bool byIrq = __atomic_load_n(&gHandled, __ATOMIC_ACQUIRE) != handled;
+    gWakes.count(byIrq ? pianoirq::Woke::irq : woke ? pianoirq::Woke::kick : pianoirq::Woke::timeout);
+  }
 }
 void pianothermal::irq::hookKick() { gWake.kick(); }
 

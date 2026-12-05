@@ -28,6 +28,11 @@ bool hookHolding(uint64_t nowMs);
 // The poll thread's wait while the interrupt is live: up to ms, ended at once by an uplow interrupt or when *stop is set (the
 // system-sleep park request, which also calls hookKick). False when the path is not live: the caller waits its own way (today's).
 bool hookSleep(uint32_t ms, const volatile bool *stop);
+// The governor captures this before handling work. The wait then also handles events
+// received while working, even when the TSENS IRQ path is unavailable.
+uint32_t hookEpoch();
+bool hookPending();
+void hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch);
 // Ends a hookSleep in progress (any context).
 void hookKick();
 // The suspend hooks while the interrupt is live: every lower interrupt masked, the upper ones kept armed; the number of controllers,

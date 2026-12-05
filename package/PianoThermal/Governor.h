@@ -51,57 +51,6 @@ inline PowerSource profilePower(PowerSource measured, Profile p)
          : p == Profile::balanced || p == Profile::performance ? PowerSource::external
                                                                 : measured;
 }
-// PianoA830's power policy state (its PianoGpuCeiling.h; owner 2026-11-29 12:00, the same five states as the CPU side), from the
-// measured source, the Energy Mode profile and the charger's CAPABILITY (chargerCapabilityMw: what the source can give, not the
-// live draw, which is only 2-8 W at the 80 % hold):
-//   low-power     Low Power (Profile::saver as PianoPolicy sets it for Low Power Mode), any source: lowCap, a ceiling;
-//   ac-strong     external power whose capability was kGpuInputOnMw or more for kGpuInputOnNs, until it is under kGpuInputOffMw,
-//                 unreadable or unplugged (InputPowerLatch), any Energy Mode but Low Power: floor;
-//   battery-high  battery with High Power: floor;
-//   ac-weak, battery-auto, and a source not known yet: governor (the GPU governor alone, as before).
-// The capability in mW from PianoPower's PianoCharge dictionary: the negotiated contract (ContractMV x ContractMA while
-// ContractValid) or the bus voltage times the input current limit in force (VBUS x AppliedICL), the larger; -1 without either.
-inline int32_t chargerCapabilityMw(uint32_t vbusMv, uint32_t appliedIclMa, bool contractValid, uint32_t contractMv, uint32_t contractMa)
-{
-  int64_t best = -1;
-  if (contractValid && contractMv >= 4000 && contractMv <= 50000 && contractMa > 0 && contractMa <= 10000)
-    best = int64_t(contractMv) * contractMa / 1000;
-  if (vbusMv >= 4000 && vbusMv <= 50000 && appliedIclMa > 0 && appliedIclMa <= 10000) {
-    const int64_t bus = int64_t(vbusMv) * appliedIclMa / 1000;
-    if (bus > best) best = bus;
-  }
-  return int32_t(best);
-}
-enum class GpuPowerState : uint8_t { governor = 0, floor = 1, lowCap = 2 };
-constexpr int32_t kGpuInputOnMw = 10000, kGpuInputOffMw = 8000;
-constexpr uint64_t kGpuInputOnNs = 5000000000ull;
-struct InputPowerLatch {
-  bool on = false;
-  bool above = false;
-  uint64_t aboveSinceNs = 0;
-  // inputMw < 0: no reading. Returns the latched state.
-  bool update(bool external, int32_t inputMw, uint64_t nowNs)
-  {
-    if (!external || inputMw < kGpuInputOffMw) {
-      on = above = false;
-    } else if (inputMw < kGpuInputOnMw) {
-      above = false;   // between the thresholds: a latched state stays, the 5 s start over
-    } else {
-      if (!above) {
-        above = true;
-        aboveSinceNs = nowNs;
-      }
-      if (nowNs - aboveSinceNs >= kGpuInputOnNs) on = true;
-    }
-    return on;
-  }
-};
-inline GpuPowerState gpuPowerState(PowerSource measured, Profile p, bool inputLatched)
-{
-  if (p == Profile::saver) return GpuPowerState::lowCap;
-  if (measured == PowerSource::external) return inputLatched ? GpuPowerState::floor : GpuPowerState::governor;
-  return measured == PowerSource::battery && p == Profile::performance ? GpuPowerState::floor : GpuPowerState::governor;
-}
 inline const char *profileName(Profile p)
 {
   return p == Profile::saver ? "Power Saver" : p == Profile::balanced ? "Balanced" : p == Profile::performance ? "High Power"
@@ -129,15 +78,16 @@ struct AndroidCpuInput {
 struct AndroidCpuSelection {
   bool enabled;
   PowerSource power;
+  bool highPower;
 };
 
-inline AndroidCpuSelection androidCpuSelection(const AndroidCpuInput &in)
+inline AndroidCpuSelection androidCpuSelection(const AndroidCpuInput &in, bool perfMode = true)
 {
-  PowerSource power = profilePower(in.source, in.profile);
-  if (in.armed && (in.source != PowerSource::external || in.lpm == 1)) power = PowerSource::battery;
+  PowerSource power = in.armed || perfMode ? profilePower(in.source, in.profile) : in.source;
+  if (in.armed && (in.source != PowerSource::external || in.lpm != 0)) power = PowerSource::battery;
   const bool enabled = in.armed && in.requested && in.domains && in.valid && !in.boost && !in.sleeping &&
       in.source == PowerSource::external && power == PowerSource::external && in.lpm == 0;
-  return {enabled, power};
+  return {enabled, power, in.profile == Profile::performance && (!in.armed || power == PowerSource::external)};
 }
 
 // A system sleep (docs/power.md 4, PianoPowerContract.h): off parks the thread (no SCMI request, no TSENS read in flight) and, with
@@ -184,6 +134,43 @@ class SleepPlan {
   uint32_t wakes_ = 0;
 };
 
+// HID/app events can interrupt the worker's wait. Unsignalled load is still sampled,
+// at most 100 ms apart when lit with the default active tick. Dark keeps its existing tick.
+class ActivityCadence {
+ public:
+  static constexpr uint32_t kIdleMs = 100;
+  static constexpr uint64_t kLoadHoldNs = 200000000ull;
+
+  void observe(uint64_t now, int32_t domain0, int32_t domain1)
+  {
+    // The first observation after a missing window gets the active cadence too.
+    if (domain0 < 0 || domain1 < 0 || domain0 >= 350 || domain1 >= 350) lastBusyNs_ = now;
+  }
+  void reset() { lastBusyNs_ = 0; }
+  uint32_t period(uint64_t now, uint32_t activeMs, uint64_t inputNs, uint32_t inputMs,
+                  uint64_t launchNs, uint32_t launchMs) const
+  {
+    if (activeMs >= kIdleMs || recent(now, lastBusyNs_, kLoadHoldNs) ||
+        recent(now, inputNs, uint64_t(inputMs) * 1000000ull) || recent(now, launchNs, uint64_t(launchMs) * 1000000ull))
+      return activeMs;
+    return kIdleMs;
+  }
+
+ private:
+  static bool recent(uint64_t now, uint64_t event, uint64_t duration)
+  {
+    return event && duration && (event > now || now - event < duration);
+  }
+  uint64_t lastBusyNs_ = 0;
+};
+
+inline uint32_t pollDelayMs(uint64_t now, uint64_t last, uint32_t periodMs)
+{
+  if (now < last) return 1;
+  const uint64_t elapsed = (now - last) / 1000000ull;
+  return elapsed >= periodMs ? 1 : periodMs - uint32_t(elapsed);
+}
+
 struct GovernorConfig {
   uint32_t capKhz = 0;          // 0: none (fixed mode needs one; PianoThermal.cpp gives the default)
   uint32_t batteryKhz = 0, externalKhz = 0;   // 0: none
@@ -198,6 +185,7 @@ struct TickInput {
   uint32_t busyPermille;   // governor only
   PowerSource power;
   uint32_t demandKhz = 0;  // the WALT-like demand (Perf.h WaltCore; kHz-equivalent work): when set, the need is demand / target
+  uint64_t windowNs = 0, downHoldNs = 0;  // adaptive perf: elapsed time, rather than a fixed number of equal-size windows
 };
 
 // The cluster's temperature against its trips (Cluster.h computes it from a poll).
@@ -206,6 +194,48 @@ struct ThermalInput {
   int32_t hotExcessDeci;     // max over the sensors of reading - passive trip: >= 0 is at or over the trip
   int32_t releaseExcessDeci; // max over the sensors of reading - (passive trip - hysteresis): < 0 is under the release point
   bool cut;                  // a sensor at the critical threshold, or PianoThermal's critical state
+};
+
+// Back off after consecutive firmware refusals. A limit violation always gets an immediate request.
+class ScmiRetry {
+ public:
+  static constexpr unsigned kRefusalLimit = 20;
+  static constexpr uint64_t kBackoffNs = 1000000000ull;
+
+  bool exceedsCeiling(unsigned current, unsigned ceiling) const { return current > ceiling || possibleLevel_ > ceiling; }
+
+  bool shouldRequest(unsigned current, unsigned target, unsigned ceiling, uint64_t nowNs) const
+  {
+    return target <= ceiling && (current != target || uncertain_) && (exceedsCeiling(current, ceiling) ||
+        consecutive_ < kRefusalLimit || (nowNs >= lastRefusalNs_ && nowNs - lastRefusalNs_ >= kBackoffNs));
+  }
+
+  // True on entry to backoff, for the log. A failed retry starts a fresh interval.
+  bool refused(uint64_t nowNs)
+  {
+    lastRefusalNs_ = nowNs;
+    if (consecutive_ == kRefusalLimit) return false;
+    return ++consecutive_ == kRefusalLimit;
+  }
+
+  // The firmware may have acted even if the reply was lost. Back off ordinary requests immediately.
+  void transportFailed(uint64_t nowNs, unsigned attempted)
+  {
+    uncertain_ = true;
+    if (attempted > possibleLevel_) possibleLevel_ = attempted;
+    lastRefusalNs_ = nowNs;
+    consecutive_ = kRefusalLimit;
+  }
+
+  void observed() { uncertain_ = false; possibleLevel_ = 0; }
+  bool uncertain() const { return uncertain_; }
+  void accepted() { consecutive_ = 0; observed(); }
+  void rebase(uint64_t nowNs) { lastRefusalNs_ = nowNs; }
+
+ private:
+  uint64_t lastRefusalNs_ = 0;
+  unsigned consecutive_ = 0, possibleLevel_ = 0;
+  bool uncertain_ = false;
 };
 
 class Governor {
@@ -224,8 +254,7 @@ class Governor {
     sustained_ = uint8_t(sustained < count_ ? sustained : count_ - 1u);
     level_ = uint8_t(boot < count_ ? boot : 0);
     limit_ = uint8_t(count_ - 1);
-    lowTicks_ = 0;
-    pending_ = 0;
+    clearDown();
     downAtMs_ = upAtMs_ = 0;
     coolSinceMs_ = 0;
     cooling_ = false;
@@ -240,13 +269,13 @@ class Governor {
       limit_ = 0;
       cooling_ = false;
     } else if (in.hotExcessDeci >= 0) {
-      if (limit_ > 0 && (!downAtMs_ || nowMs - downAtMs_ >= config_.stepMs)) {
+      if (limit_ > 0 && (!downAtMs_ || nowMs < downAtMs_ || nowMs - downAtMs_ >= config_.stepMs)) {
         --limit_;
         downAtMs_ = nowMs;
       }
       cooling_ = false;
     } else if (in.releaseExcessDeci < 0 && limit_ < top) {
-      if (!cooling_) {
+      if (!cooling_ || nowMs < coolSinceMs_) {
         cooling_ = true;
         coolSinceMs_ = nowMs;
       } else if (nowMs - coolSinceMs_ >= config_.riseMs) {
@@ -282,18 +311,17 @@ class Governor {
     if (want > top) want = top;
     if (want > level_) {
       level_ = uint8_t(want);
-      lowTicks_ = 0;
-      pending_ = 0;
+      clearDown();
     } else if (want < level_) {
       if (!lowTicks_ || want > pending_) pending_ = uint8_t(want);
-      if (++lowTicks_ >= config_.downTicks) {
+      ++lowTicks_;
+      lowTimeNs_ += in.windowNs;
+      if (in.windowNs ? lowTimeNs_ >= in.downHoldNs : lowTicks_ >= config_.downTicks) {
         level_ = pending_;
-        lowTicks_ = 0;
-        pending_ = 0;
+        clearDown();
       }
     } else {
-      lowTicks_ = 0;
-      pending_ = 0;
+      clearDown();
     }
     if (level_ > top) level_ = uint8_t(top);
     return level_;
@@ -311,8 +339,7 @@ class Governor {
       const unsigned b = floorLevel() < top ? floorLevel() : top;
       if (level_ < b) {
         level_ = uint8_t(b);
-        lowTicks_ = 0;
-        pending_ = 0;
+        clearDown();
       }
     }
     return level_;
@@ -330,6 +357,7 @@ class Governor {
       if (l < top) top = l;
     };
     clampTo(androidCapKhz_ ? androidCapKhz_ : hardSet_ ? hardKhz_ : config_.capKhz);
+    if (androidCapKhz_ && hardSet_ && hardKhz_ < config_.capKhz) clampTo(hardKhz_);
     if (mode_ == CpuMode::govern) clampTo(power == PowerSource::external ? config_.externalKhz : config_.batteryKhz);
     if (mode_ == CpuMode::govern) clampTo(perfKhz);
     if (limit_ < top) top = limit_;
@@ -347,6 +375,8 @@ class Governor {
   void setDownTicks(uint32_t n) { config_.downTicks = n ? n : 1; }
   // the thermal limit's release rate (one level up per riseMs under the release point; the full table's Android rule: faster)
   void setRiseMs(uint32_t ms) { config_.riseMs = ms ? ms : 1; }
+  void resetCooling() { cooling_ = false; }
+  void resetLoadHistory() { rawWant_ = 0; clearDown(); }
   unsigned rawWant() const { return rawWant_; }
   uint32_t perfKhz() const { return perfKhz_; }
   unsigned floorLevel() const
@@ -372,6 +402,7 @@ class Governor {
     return limit_ < top ? limit_ : top;
   }
   unsigned boostLevel(uint32_t capKhz) const { return boostLevel(capKhz, count_ - 1u); }
+  unsigned boostRestoreLevel(unsigned boot) const { return boot < limit_ ? boot : limit_; }
   unsigned sustained() const { return sustained_; }
   unsigned level() const { return level_; }
   unsigned limit() const { return limit_; }
@@ -411,6 +442,8 @@ class Governor {
   uint32_t khz_[kMax] = {};
   uint8_t count_ = 1, sustained_ = 0, level_ = 0, limit_ = 0, pending_ = 0, rawWant_ = 0;
   uint32_t lowTicks_ = 0;
+  uint64_t lowTimeNs_ = 0;
+  void clearDown() { lowTicks_ = pending_ = 0; lowTimeNs_ = 0; }
   uint64_t downAtMs_ = 0, upAtMs_ = 0, coolSinceMs_ = 0;
   bool cooling_ = false;
 };
@@ -418,10 +451,10 @@ class Governor {
 // The boot boost (piano-cpufreq-boost=S) of one domain at a poll at uptime nowMs: boost (send boostLevel) until endMs, then end
 // once (report mode back to the level the boot stages left, the other modes on from where the domain is), then none. endMs 0: off.
 enum class BoostStep : uint8_t { none, boost, end };
-inline BoostStep boostStep(uint64_t nowMs, uint64_t endMs, bool ended)
+inline BoostStep boostStep(uint64_t nowMs, uint64_t endMs, bool ended, bool interrupted = false)
 {
   if (!endMs || ended) return BoostStep::none;
-  return nowMs < endMs ? BoostStep::boost : BoostStep::end;
+  return !interrupted && nowMs < endMs ? BoostStep::boost : BoostStep::end;
 }
 
 // The boot boost's own thermal back-off (2026-11-15, ufs5r3: the ufs5 rerun's 120-s boost peaked at 97.3 C against the 92 C
@@ -447,7 +480,8 @@ inline BoostBackoffEvent boostBackoff(BoostBackoff &b, int32_t hottestDeci, uint
     b.endedDeci = hottestDeci;
     return BoostBackoffEvent::end;
   }
-  if (b.stepDeci > 0 && hottestDeci >= b.stepDeci && (!b.lastStepMs || nowMs - b.lastStepMs >= b.stepMs)) {
+  if (b.stepDeci > 0 && hottestDeci >= b.stepDeci &&
+      (!b.lastStepMs || nowMs < b.lastStepMs || nowMs - b.lastStepMs >= b.stepMs)) {
     b.lastStepMs = nowMs;
     return BoostBackoffEvent::step;
   }
@@ -463,25 +497,23 @@ inline uint32_t busyPermilleExcluding(uint64_t wall, uint64_t idle, uint64_t sel
   if (idle >= wall) return 0;
   const uint64_t used = wall - idle;
   if (self >= used) return 0;
-  return uint32_t((used - self) * 1000 / wall);
+  const uint64_t busy = used - self;
+  if (busy > UINT64_MAX / 1000) return uint32_t((busy >> 10) * 1000 / (wall >> 10));
+  return uint32_t(busy * 1000 / wall);
 }
 inline uint32_t busyPermille(uint64_t wall, uint64_t idle) { return busyPermilleExcluding(wall, idle, 0); }
 
 // One core's load window between two readings (PianoThermal.cpp domainBusy): its idle time and PianoThermal's own time on it, both
 // cumulative, in ns. read() returns the window's busy per mille with the own time left out, or -1 when there is no window: the
-// first reading, a reading after a failed one, or one with rebase set (the per-core clock measurement ran on every core in the
-// window, so the window is dropped and the reading only starts the next).
+// first reading, a reading after a failure or counter discontinuity, or one with rebase set after wake or a clock measurement.
 struct CoreLoad {
   uint64_t idleNs = 0, selfNs = 0, atNs = 0;
   bool ok = false;
   int32_t read(uint64_t nowNs, uint64_t idleNow, uint64_t selfNow, bool rebase)
   {
     int32_t busy = -1;
-    if (ok && !rebase && nowNs > atNs) {
-      const uint64_t di = idleNow >= idleNs ? idleNow - idleNs : 0;
-      const uint64_t ds = selfNow >= selfNs ? selfNow - selfNs : 0;
-      busy = int32_t(busyPermilleExcluding(nowNs - atNs, di, ds));
-    }
+    if (ok && !rebase && nowNs > atNs && idleNow >= idleNs && selfNow >= selfNs)
+      busy = int32_t(busyPermilleExcluding(nowNs - atNs, idleNow - idleNs, selfNow - selfNs));
     idleNs = idleNow;
     selfNs = selfNow;
     atNs = nowNs;

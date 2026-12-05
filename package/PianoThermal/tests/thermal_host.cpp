@@ -372,6 +372,41 @@ struct Cpucp {
   }
 };
 
+static void testActivityCadence()
+{
+  constexpr uint64_t ms = 1000000ull;
+  ActivityCadence cadence;
+  CHECK(cadence.period(100 * ms, 20, 0, 0, 0, 0) == 100);
+  CHECK(cadence.period(100 * ms, 250, 100 * ms, 200, 0, 0) == 250);
+  CHECK(cadence.period(100 * ms, 20, 100 * ms, 200, 0, 0) == 20);
+  CHECK(cadence.period(300 * ms, 20, 100 * ms, 200, 0, 0) == 100);
+  CHECK(cadence.period(800 * ms, 20, 0, 0, 300 * ms, 600) == 20);
+  cadence.observe(800 * ms, 349, 10);
+  CHECK(cadence.period(800 * ms, 20, 0, 0, 0, 0) == 100);
+  cadence.observe(900 * ms, 10, 350);
+  CHECK(cadence.period(1099 * ms, 20, 0, 0, 0, 0) == 20);
+  CHECK(cadence.period(1100 * ms, 20, 0, 0, 0, 0) == 100);
+  cadence.observe(1100 * ms, -1, 0);
+  CHECK(cadence.period(1101 * ms, 20, 0, 0, 0, 0) == 20);
+  cadence.reset();
+  CHECK(cadence.period(1101 * ms, 20, 0, 0, 0, 0) == 100);
+  CHECK(pollDelayMs(40 * ms + 900000, 20 * ms, 100) == 80);
+  CHECK(pollDelayMs(120 * ms, 20 * ms, 100) == 1);
+  CHECK(pollDelayMs(10 * ms, 20 * ms, 100) == 1);
+
+  constexpr uint32_t khz[] = {384000, 960000, 1958000};
+  Governor g;
+  g.init(CpuMode::govern, {}, khz, 3, 2, 2);
+  CHECK(g.tick({0, PowerSource::external, 0, 20 * ms, 100 * ms}) == 2);
+  CHECK(g.tick({0, PowerSource::external, 0, 79 * ms, 100 * ms}) == 2);
+  CHECK(g.tick({0, PowerSource::external, 0, ms, 100 * ms}) == 0);
+  g.setLevel(2);
+  CHECK(g.tick({0, PowerSource::external, 0, 80 * ms, 100 * ms}) == 2);
+  g.resetLoadHistory();
+  CHECK(g.tick({0, PowerSource::external, 0, 20 * ms, 100 * ms}) == 2);
+  CHECK(g.tick({0, PowerSource::external, 0, 20 * ms, 0}) == 0);
+}
+
 static void testScmiSleep()
 {
   Cpucp firmware;
@@ -2190,6 +2225,7 @@ int main(int argc, char **argv)
   testPolicy();
   testScmi();
   testScmiSleep();
+  testActivityCadence();
   testLoadWindow();
   testGovernor();
   testAndroidCpuStep();
