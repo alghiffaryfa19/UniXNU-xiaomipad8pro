@@ -53,6 +53,15 @@ struct piano_wifi_net_client {
 /* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
  * this returns (the link callback first, with the state at that moment). */
 int piano_wifi_net_attach(const struct piano_wifi_net_client *client);
+/* Optional receive path. `input` replaces the immediate callback for one radio poll.
+ * `finish` closes that poll and reports the signal, or retracts quality when disabled.
+ * Callbacks follow the same lifetime and serialization as the client's link callback. */
+struct piano_wifi_net_rx_batch {
+  void (*input)(void *ctx, const uint8_t *frame, uint32_t length);
+  void (*finish)(void *ctx, int enabled, int rssi_dbm);
+};
+int piano_wifi_net_attach_rx_batch(const struct piano_wifi_net_client *client,
+                                  const struct piano_wifi_net_rx_batch *rx);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void piano_wifi_net_detach(void *ctx);
 /* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer
