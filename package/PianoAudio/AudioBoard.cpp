@@ -709,12 +709,12 @@ void spkLoad(AudioSessionOps &ops)
   ops.spk_params_bytes = ops.spk_re25_bytes = 0;
   ops.spk_why = gSpkText;
   PianoFirmwarePin params{}, re25{};
-  const bool paramsPresent = audioUnitPin("piano-spk-prot-pin", "PianoAudio/spk-prot.bin", 0, params);
-  const bool re25Present = audioUnitPin("piano-spk-re25-pin", "PianoAudio/spk-re25.bin", 16, re25);
+  audioUnitPin("piano-spk-prot-pin", "PianoAudio/spk-prot.bin", 0, params);
+  audioUnitPin("piano-spk-re25-pin", "PianoAudio/spk-re25.bin", 16, re25);
   const uint8_t *paramsEmbedded = nullptr, *re25Embedded = nullptr;
   uint64_t paramsBytes = 0, re25Bytes = 0;
 #if PIANO_AUDIO_SPK_FILES
-  if (!paramsPresent && !re25Present) {
+  if (!params.size && !re25.size) {
     params = piano_fw_pianoaudio_spk_prot_pin;
     re25 = piano_fw_pianoaudio_spk_re25_pin;
     paramsEmbedded = piano_fw_pianoaudio_spk_prot;
