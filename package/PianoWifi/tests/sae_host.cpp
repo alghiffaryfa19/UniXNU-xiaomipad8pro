@@ -1535,6 +1535,35 @@ static void testAssociationGeneration()
 // The group-addressed ends of a PMF association (the review's sixth P1): the MMIE read, its BIP-CMAC-128 MIC verified
 // with the IGTK, the IPN's replay refused — and an unauthenticated teardown never through it. The primitive is pinned on
 // RFC 4493's own vectors first.
+static std::vector<uint8_t> bipTestFrame(uint8_t subtype, uint16_t reason, uint8_t keyId, const uint8_t ipn[6],
+                                         const uint8_t *mic)
+{
+  std::vector<uint8_t> frame(kBipFrameMin, 0);
+  frame[0] = subtype;
+  std::memset(frame.data() + 4, 0xff, 6);
+  std::memcpy(frame.data() + 10, kAp5, 6);
+  std::memcpy(frame.data() + 16, kAp5, 6);
+  frame[24] = uint8_t(reason);
+  frame[25] = uint8_t(reason >> 8);
+  frame[26] = 76;
+  frame[27] = 16;
+  frame[28] = keyId;
+  std::memcpy(frame.data() + 30, ipn, 6);
+  if (mic) std::memcpy(frame.data() + 36, mic, 8);
+  return frame;
+}
+
+static std::vector<uint8_t> bipTestMic(const uint8_t key[16], const std::vector<uint8_t> &frame)
+{
+  std::vector<uint8_t> data = {frame[0], uint8_t(frame[1] & ~0x38u)};
+  data.insert(data.end(), frame.begin() + 4, frame.begin() + 22);
+  data.insert(data.end(), frame.begin() + 24, frame.end() - 8);
+  data.resize(data.size() + 8, 0);
+  uint8_t tag[16];
+  bipCmac(key, data.data(), uint32_t(data.size()), tag);
+  return std::vector<uint8_t>(tag, tag + 8);
+}
+
 static void testBipReceiveRule()
 {
   const uint8_t rfcKey[16] = {0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c};
@@ -1561,33 +1590,18 @@ static void testBipReceiveRule()
 
   // a broadcast deauthentication's MMIE (element 76, 18 bytes: control, MIC, IPN), the MIC as BIP builds it
   const uint8_t igtk[16] = {0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f};
-  auto groupEnd = [&](uint8_t subtype, uint16_t reason, uint8_t keyId, const uint8_t *ipn6, const uint8_t *micIn) {
-    std::vector<uint8_t> f(kBipFrameMin, 0);
-    f[0] = subtype;
-    for (unsigned i = 0; i < 6; ++i) {
-      f[4 + i] = 0xff;
-      f[10 + i] = kAp5[i];
-      f[16 + i] = kAp5[i];
-    }
-    f[24] = uint8_t(reason);
-    f[25] = uint8_t(reason >> 8);
-    f[26] = 76;
-    f[27] = 18;
-    f[28] = uint8_t(keyId & 7);   // the control: the key id in the low three bits of its first byte
-    f[29] = 0;
-    if (micIn) std::memcpy(f.data() + 30, micIn, kBipMicBytes);
-    if (ipn6) std::memcpy(f.data() + 38, ipn6, kBipIpnBytes);
-    return f;
+  // Complete CMAC-128 MMIE, with an independently generated OpenSSL tag over the IEEE BIP AAD and body.
+  const uint8_t onAir[] = {
+    0xc0,0x38,0,0, 0xff,0xff,0xff,0xff,0xff,0xff,
+    0x3c,0x52,0xa1,0x10,0x20,0x30, 0x3c,0x52,0xa1,0x10,0x20,0x30, 0x10,0,
+    3,0, 76,16, 4,0, 2,0,0,0,0,0, 0x2a,0xa9,0x93,0x85,0xe0,0xc7,0x90,0x4e,
   };
-  auto micOf = [&](const std::vector<uint8_t> &f) {   // CMAC(IGTK, TA || frame as far as the MMIE, MIC zeroed), 8 bytes
-    std::vector<uint8_t> data(f.begin() + 10, f.begin() + 16);
-    std::vector<uint8_t> zeroed(f.begin(), f.begin() + kBipFrameMin);
-    std::fill(zeroed.begin() + 30, zeroed.begin() + 38, 0);
-    data.insert(data.end(), zeroed.begin(), zeroed.end());
-    uint8_t t[16];
-    bipCmac(igtk, data.data(), uint32_t(data.size()), t);
-    return std::vector<uint8_t>(t, t + kBipMicBytes);
-  };
+  Sta peer;
+  peer.pmf.have = true;
+  peer.pmf.keyId = 4;
+  std::memcpy(peer.pmf.key, igtk, sizeof igtk);
+  CHECK(staPmfEndAllowed(peer, onAir, sizeof onAir, true));
+  CHECK(peer.pmf.ipn[0] == 2 && !staPmfEndAllowed(peer, onAir, sizeof onAir, true));
   auto armed = [&]() {
     Sta s;
     s.saeActive = true;
@@ -1600,9 +1614,9 @@ static void testBipReceiveRule()
   };
   // a whole frame of the access point's: the right MIC, a newer IPN — allowed, and the IPN moves with it
   const uint8_t ipn2[6] = {2, 0, 0, 0, 0, 0};
-  std::vector<uint8_t> good = groupEnd(kDot11Deauth, 3, 4, ipn2, nullptr);
-  const std::vector<uint8_t> mic = micOf(good);
-  std::memcpy(good.data() + 30, mic.data(), kBipMicBytes);
+  std::vector<uint8_t> good = bipTestFrame(kDot11Deauth, 3, 4, ipn2, nullptr);
+  const std::vector<uint8_t> mic = bipTestMic(igtk, good);
+  std::memcpy(good.data() + 36, mic.data(), kBipMicBytes);
   {
     Sta s = armed();
     CHECK(staPmfEndAllowed(s, good.data(), uint32_t(good.size()), true));
@@ -1610,11 +1624,22 @@ static void testBipReceiveRule()
   }
   // a disassociation carries its MMIE the same way
   {
-    std::vector<uint8_t> away = groupEnd(kDot11Disassoc, 8, 4, ipn2, nullptr);
-    const std::vector<uint8_t> m2 = micOf(away);
-    std::memcpy(away.data() + 30, m2.data(), kBipMicBytes);
+    std::vector<uint8_t> away = bipTestFrame(kDot11Disassoc, 8, 4, ipn2, nullptr);
+    const std::vector<uint8_t> m2 = bipTestMic(igtk, away);
+    std::memcpy(away.data() + 36, m2.data(), kBipMicBytes);
     Sta s = armed();
     CHECK(staPmfEndAllowed(s, away.data(), uint32_t(away.size()), true));
+  }
+  {
+    auto extra = bipTestFrame(kDot11Deauth, 3, 4, ipn2, nullptr);
+    extra.insert(extra.begin() + 26, {221, 3, 0x01, 0x02, 0x03});
+    const auto tag = bipTestMic(igtk, extra);
+    std::memcpy(extra.data() + extra.size() - 8, tag.data(), 8);
+    Sta s = armed();
+    CHECK(staPmfEndAllowed(s, extra.data(), uint32_t(extra.size()), true));
+    extra[34] = 1;   // high byte of the final MMIE's key ID
+    Sta another = armed();
+    CHECK(!staPmfEndAllowed(another, extra.data(), uint32_t(extra.size()), true));
   }
   // a replay of the accepted one is refused, whatever its MIC says
   {
@@ -1631,13 +1656,13 @@ static void testBipReceiveRule()
   // the wrong key's id, a MIC that is not the IGTK's, no MMIE at all, another element's id, a cut frame
   {
     Sta s = armed();
-    std::vector<uint8_t> otherId = groupEnd(kDot11Deauth, 3, 5, ipn2, mic.data());
+    std::vector<uint8_t> otherId = bipTestFrame(kDot11Deauth, 3, 5, ipn2, mic.data());
     CHECK(!staPmfEndAllowed(s, otherId.data(), uint32_t(otherId.size()), true));
   }
   {
     Sta s = armed();
-    std::vector<uint8_t> tampered = groupEnd(kDot11Deauth, 3, 4, ipn2, mic.data());
-    tampered[33] ^= 0x40;
+    std::vector<uint8_t> tampered = bipTestFrame(kDot11Deauth, 3, 4, ipn2, mic.data());
+    tampered[39] ^= 0x40;
     CHECK(!staPmfEndAllowed(s, tampered.data(), uint32_t(tampered.size()), true));
   }
   {
@@ -1648,7 +1673,7 @@ static void testBipReceiveRule()
   }
   {
     Sta s = armed();
-    std::vector<uint8_t> wrongElement = groupEnd(kDot11Deauth, 3, 4, ipn2, mic.data());
+    std::vector<uint8_t> wrongElement = bipTestFrame(kDot11Deauth, 3, 4, ipn2, mic.data());
     wrongElement[26] = 77;
     CHECK(!staPmfEndAllowed(s, wrongElement.data(), uint32_t(wrongElement.size()), true));
   }
@@ -1685,33 +1710,6 @@ static void testPmfJoinReceive()
   o.stepMs = 500;
   o.scanWaitMs = 1000;
   const uint8_t igtk[16] = {0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f};
-  auto groupEnd = [&](uint16_t reason, uint8_t keyId, const uint8_t *ipn6, const uint8_t *micIn) {
-    std::vector<uint8_t> f(kBipFrameMin, 0);
-    f[0] = kDot11Deauth;
-    for (unsigned i = 0; i < 6; ++i) {
-      f[4 + i] = 0xff;
-      f[10 + i] = kAp5[i];
-      f[16 + i] = kAp5[i];
-    }
-    f[24] = uint8_t(reason);
-    f[25] = uint8_t(reason >> 8);
-    f[26] = 76;
-    f[27] = 18;
-    f[28] = uint8_t(keyId & 7);   // the control: the key id in the low three bits of its first byte
-    f[29] = 0;
-    if (micIn) std::memcpy(f.data() + 30, micIn, kBipMicBytes);
-    if (ipn6) std::memcpy(f.data() + 38, ipn6, kBipIpnBytes);
-    return f;
-  };
-  auto micOf = [&](const std::vector<uint8_t> &f) {
-    std::vector<uint8_t> data(f.begin() + 10, f.begin() + 16);
-    std::vector<uint8_t> zeroed(f.begin(), f.begin() + kBipFrameMin);
-    std::fill(zeroed.begin() + 30, zeroed.begin() + 38, 0);
-    data.insert(data.end(), zeroed.begin(), zeroed.end());
-    uint8_t t[16];
-    bipCmac(igtk, data.data(), uint32_t(data.size()), t);
-    return std::vector<uint8_t>(t, t + kBipMicBytes);
-  };
   {
     Model m;
     m.saeNetworks();
@@ -1740,14 +1738,14 @@ static void testPmfJoinReceive()
     CHECK(m.sta.disconnect == kStaDiscNone && m.sta.pmfDrops == 1 && m.sta.step == kStaAssociated);
     // the group-addressed one without an MMIE is refused, as the one whose MIC is not the IGTK's
     const uint8_t ipn2[6] = {2, 0, 0, 0, 0, 0};
-    m.deliver(groupEnd(3, 4, ipn2, nullptr), m.startFreq);
+    m.deliver(bipTestFrame(kDot11Deauth, 3, 4, ipn2, nullptr), m.startFreq);
     CHECK(m.sta.pmfDrops == 2);
-    std::vector<uint8_t> badMic = groupEnd(3, 4, ipn2, micOf(groupEnd(3, 4, ipn2, nullptr)).data());
-    badMic[34] ^= 0x01;
+    std::vector<uint8_t> badMic = bipTestFrame(kDot11Deauth, 3, 4, ipn2, bipTestMic(igtk, bipTestFrame(kDot11Deauth, 3, 4, ipn2, nullptr)).data());
+    badMic[40] ^= 0x01;
     m.deliver(badMic, m.startFreq);
     CHECK(m.sta.pmfDrops == 3);
     // the authenticated one ends the association
-    std::vector<uint8_t> good = groupEnd(3, 4, ipn2, micOf(groupEnd(3, 4, ipn2, nullptr)).data());
+    std::vector<uint8_t> good = bipTestFrame(kDot11Deauth, 3, 4, ipn2, bipTestMic(igtk, bipTestFrame(kDot11Deauth, 3, 4, ipn2, nullptr)).data());
     m.deliver(good, m.startFreq);
     CHECK(m.sta.disconnect == kStaDiscDeauth && m.sta.pmfDrops == 3);
     m.run(6000);

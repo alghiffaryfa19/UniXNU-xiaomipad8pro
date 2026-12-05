@@ -1,38 +1,28 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi level 7, the management frame protection's receive rule (wifi-sae, opt-in piano-wifi-sae): the MMIE of a
-// group-addressed robust management frame (IEEE 802.11-2020 11.3.6 / the BIP cipher suite 00-0F-AC:6) read, and its
-// BIP-CMAC-128 integrity check made — AES-CMAC-128 (RFC 4493) over the transmit address and the frame as far as the MMIE,
-// its MIC field zeroed, keyed with the association's IGTK. A group-addressed deauthentication or disassociation of a PMF
-// association that does not pass it must never end the link (WifiSta.h's receive branch): an unauthenticated teardown is
-// exactly what management frame protection exists to refuse. Nothing here allocates, logs or sleeps; the keys are the
-// caller's and are never copied out of this file's hands.
-//
-// The whole of AES-128 here is for that one check (the firmware holds the transmit side's keys): one block cipher
-// encrypt, the RFC 4493 CMAC around it, the constant-time compares. The pinning vectors are RFC 4493's own (the host
-// tests) — nothing here comes from another driver.
+// BIP-CMAC-128 verification of group-addressed deauthentication and disassociation frames.
+// The association retains the most recent authenticated IPN.
 #pragma once
 #include <stdint.h>
-#include "WifiDot11.h"
 #include "WifiHw.h"
 
 namespace pianowifi {
 
-constexpr uint32_t kBipMicBytes = 8, kBipIpnBytes = 6, kBipMmieBytes = 18, kBipMmieAt = kDot11HeaderBytes + 2;
-constexpr uint32_t kBipFrameMin = kBipMmieAt + kBipMmieBytes;   // header, reason, the whole MMIE
+constexpr uint32_t kBipMicBytes = 8, kBipIpnBytes = 6, kBipMmieBytes = 18;
+constexpr uint32_t kBipFrameMin = kDot11HeaderBytes + 2 + kBipMmieBytes;   // header, reason, MMIE
 
-// The MMIE of a group-addressed management frame's body: element id 76, length 18, then the control (its first byte's
-// low three bits the key id: the IGTK's 4 and 5), the 8-byte MIC and the 6-byte IPN. True when one is here whole, its
-// fields out.
+// The final information element is ID 76, length 16, key ID (LE16), IPN, and the 8-byte MIC.
 inline bool bipParseMmie(const uint8_t *f, uint32_t length, uint8_t &keyId, const uint8_t *&mic, const uint8_t *&ipn)
 {
   keyId = 0;
   mic = nullptr;
   ipn = nullptr;
-  if (!f || length < kBipFrameMin) return false;
-  if (f[kBipMmieAt] != 76 || f[kBipMmieAt + 1] != kBipMmieBytes) return false;
-  keyId = uint8_t(f[kBipMmieAt + 2] & 0x7);   // the control's key id: the low three bits of its first byte
-  mic = f + kBipMmieAt + 4;
-  ipn = f + kBipMmieAt + 12;
+  if (!f || length < kBipFrameMin || length > kAssocFrameBytes) return false;
+  const uint8_t *mmie = f + length - kBipMmieBytes;
+  if (mmie[0] != 76 || mmie[1] != kBipMmieBytes - 2 || mmie[3] || (mmie[2] != 4 && mmie[2] != 5))
+    return false;
+  keyId = mmie[2];
+  ipn = mmie + 4;
+  mic = ipn + kBipIpnBytes;
   return true;
 }
 
@@ -119,12 +109,10 @@ inline void aesKey(const uint8_t key[16], uint32_t rk[44])
   }
 }
 
-}  // namespace bipdetail
-
-// AES-CMAC-128 (RFC 4493) of `data` with `key`: the 16-byte tag out.
-inline void bipCmac(const uint8_t key[16], const uint8_t *data, uint32_t length, uint8_t tag[16])
+// AES-CMAC-128 (RFC 4493). Fetch the input byte by byte to avoid copying a management frame to the stack.
+template <class Byte>
+inline void cmac(const uint8_t key[16], Byte byte, uint32_t length, uint8_t tag[16])
 {
-  using namespace bipdetail;
   uint32_t rk[44];
   aesKey(key, rk);
   uint8_t l[16] = {};
@@ -146,7 +134,7 @@ inline void bipCmac(const uint8_t key[16], const uint8_t *data, uint32_t length,
     const uint32_t at = b * 16;
     const uint32_t left = length > at ? length - at : 0;
     const uint32_t take = left < 16 ? left : 16;
-    for (uint32_t i = 0; i < take; ++i) m[i] = data[at + i];
+    for (uint32_t i = 0; i < take; ++i) m[i] = byte(at + i);
     if (b == blocks - 1) {   // the last block carries the subkey: K1 when whole, the padding and K2 when not
       if (left == 16) {
         for (uint32_t i = 0; i < 16; ++i) m[i] ^= k1[i];
@@ -162,18 +150,29 @@ inline void bipCmac(const uint8_t key[16], const uint8_t *data, uint32_t length,
   for (uint32_t i = 0; i < 16; ++i) tag[i] = t[i];
 }
 
-// The BIP MIC of a group-addressed management frame (the deauthentication and disassociation ends of a PMF association):
-// AES-CMAC with the IGTK over the transmit address and the frame from its first byte as far as the MMIE, the MMIE's MIC
-// field zeroed; the tag's first 8 bytes are the MMIE's MIC (802.11-2020 12.5.6). True when the frame's own MIC is it.
+}  // namespace bipdetail
+
+inline void bipCmac(const uint8_t key[16], const uint8_t *data, uint32_t length, uint8_t tag[16])
+{
+  bipdetail::cmac(key, [data](uint32_t i) { return data[i]; }, length, tag);
+}
+
+// BIP AAD is the masked frame control followed by A1, A2 and A3. CMAC also covers the body,
+// including the MMIE with its MIC field set to zero.
 inline bool bipMicOk(const uint8_t key[16], const uint8_t *f, uint32_t length, const uint8_t *mic)
 {
-  if (!f || length < kBipFrameMin || !mic) return false;
-  uint8_t data[kBipIpnBytes + kBipFrameMin];
-  for (uint32_t i = 0; i < 6; ++i) data[i] = f[10 + i];   // the transmit address (address 2)
-  for (uint32_t i = 0; i < kBipFrameMin; ++i) data[6 + i] = f[i];
-  for (uint32_t i = 0; i < kBipMicBytes; ++i) data[6 + kBipMmieAt + 4 + i] = 0;   // the MIC field, zeroed for the check
+  if (!f || length < kBipFrameMin || length > kAssocFrameBytes || mic != f + length - kBipMicBytes) return false;
+  constexpr uint32_t aadBytes = 20;
+  const uint32_t authenticated = aadBytes + length - kDot11HeaderBytes;
+  const auto byte = [f, authenticated](uint32_t i) -> uint8_t {
+    if (i == 0) return f[0];
+    if (i == 1) return uint8_t(f[1] & ~0x38u);   // mask Retry, Power Management and More Data
+    if (i < aadBytes) return f[i + 2];
+    if (i >= authenticated - kBipMicBytes) return 0;
+    return f[i + kDot11HeaderBytes - aadBytes];
+  };
   uint8_t tag[16];
-  bipCmac(key, data, sizeof data, tag);
+  bipdetail::cmac(key, byte, authenticated, tag);
   uint8_t diff = 0;
   for (uint32_t i = 0; i < kBipMicBytes; ++i) diff |= uint8_t(tag[i] ^ mic[i]);
   return diff == 0;
