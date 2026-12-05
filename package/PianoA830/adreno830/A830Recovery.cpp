@@ -178,7 +178,7 @@ IOReturn A830Recovery::recoverClientExit()
     if(!initialized_ || !config_.enabled || strictMode())return kIOReturnNotReady;
     power_->lock();
     IOReturn result=lost()?A830ReturnNotResponding:kIOReturnSuccess;
-    if(!lost() && rops_.cancelledJobs && rops_.cancelledJobs(rops_.context))
+    if(!lost() && !power_->guardLimit() && rops_.cancelledJobs && rops_.cancelledJobs(rops_.context))
         result=recoverNowLocked(A830FaultClientExit,0);
     /* A closed context can expedite one revive per loss episode. */
     if(lost() && !clientReviveTried_) {

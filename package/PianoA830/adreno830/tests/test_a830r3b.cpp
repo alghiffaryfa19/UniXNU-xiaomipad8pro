@@ -356,23 +356,23 @@ static void pureBoundaries() {
     b.age_ms[0]=b.age_ms[1]=10000;tickB(740,100000000,b);CHECK(qual.ready());
     b.age_ms[0]=10001;tickB(740,100000000,b);CHECK(!qual.ready());
     bootB();openB();auto s=gpu();s.valid=254;qual.tick(gEnv.now+100000000,s,board(4),true);
-    CHECK(qual.reason()==A830QualSensor && recovery.pending());
+    CHECK(qual.reason()==A830QualSensor && !recovery.pending());
     for(int bad:{-401,1251}) {
         bootB();openB();auto s=gpu();s.deci[7]=bad;qual.tick(gEnv.now+100000000,s,board(4),true);
-        CHECK(qual.reason() && recovery.pending());if(bad==1251)CHECK(unsafe==1);
+        CHECK(qual.reason() && !recovery.pending());if(bad==1251)CHECK(unsafe==1);
     }
     bootB();openB();gEnv.now+=250000000;qual.checkLease(gEnv.now);CHECK(!qual.reason());
     uint8_t l=7,bus=6;power.limitQualification(l,bus);CHECK(!qual.reason() && !power.qualificationLatched());
-    ++gEnv.now;power.setTarget(11,10);CHECK(qual.reason()==A830QualSensor && recovery.pending() && power.targetLevel()==1);
-    CHECK(power.qualificationBlocked() && gOps.gates.empty()); // retry submissions until the service verifies the ACK
+    ++gEnv.now;power.setTarget(11,10);CHECK(qual.reason()==A830QualSensor && !recovery.pending() && power.targetLevel()==1);
+    CHECK(!power.qualificationBlocked() && gOps.gates.empty());
     bootB();openB();gEnv.now+=251000000;tickB();CHECK(qual.reason()==A830QualSensor && !qual.high());
-    bootB();openB();gEnv.now+=251000000;CHECK(power.acquire()!=0);CHECK(recovery.pending());
+    bootB();openB();gEnv.now+=251000000;CHECK(power.acquire()==0);power.release();CHECK(!recovery.pending());
     bootB();raw=Sm8750TsensValidBit|850;qual.sample(gEnv.now,gpu());
-    CHECK(qual.reason()==A830QualGpuHot && recovery.pending() && power.qualificationBlocked());
+    CHECK(qual.reason()==A830QualGpuHot && !recovery.pending() && !power.qualificationBlocked());
     CHECK(recovery.runPending()==0);const auto recoveries=recovery.stats().recoveries;
     driveB(20,850);CHECK(recovery.stats().recoveries==recoveries && !recovery.lost() && dcvs.level()==1);
-    bootB();openB();tickB(1050);CHECK(unsafe==1 && recovery.pending());
-    CHECK(qual.deadlineMissed(gEnv.now+5000000000ull));
+    bootB();openB();tickB(1050);CHECK(unsafe==1 && !recovery.pending());
+    power.noteVoted(7,6);CHECK(qual.deadlineMissed(gEnv.now+5000000000ull));
     tickB(1050,100000000);CHECK(unsafe>=2); // independent of HFI/deadline/recovery state
 }
 static void stepsAndBoard() {
@@ -429,15 +429,15 @@ static void stepsAndBoard() {
 static void failuresB() {
     for(unsigned f=0;f<10;++f) {
         bootB();openB();auto b=board(100);auto s=gpu();
-        if(f==0)b.valid=1;if(f==1)b.disabled=1;if(f==2)b.state=3;if(f==3)b.period_ms=1000;
+        if(f==0)b.valid=1;if(f==1)b.disabled=1;if(f==2)b.state=3;if(f==3)b.period_ms=0;
         if(f==4)b.age_ms[0]=10001;if(f==5)b.age_ms[1]=10001;if(f==6)b.sample_us[0]=0;
         if(f==7)b.milli_c[1]=-40001;if(f==8)b.milli_c[0]=125001;if(f==9)s.valid=0;
-        gEnv.now+=100000000;qual.tick(gEnv.now,s,b,true);CHECK(qual.reason() && recovery.pending());
+        gEnv.now+=100000000;qual.tick(gEnv.now,s,b,true);CHECK(qual.reason() && !recovery.pending());
     }
     // An absolute deadline cannot be extended by repeated healthy callbacks.
     bootB();openB();const uint64_t opened=qual.openedAt();
     while(gEnv.now-opened<602000000000ull)tickB();
-    CHECK(qual.reason()==A830QualExpired && !qual.high() && recovery.pending());
+    CHECK(qual.reason()==A830QualExpired && !qual.high() && !recovery.pending());
 
     bootB();openB();driveB(90);CHECK(dcvs.level()==7);
     gOps.fail["perfVote"]=kIOReturnTimeout;dcvs.forceQualificationVote();driveB();
@@ -456,7 +456,7 @@ static void failuresB() {
         if(std::string(fail)=="gmuForceOff")CHECK(unsafe==1 && gOps.count("gmuStart")==0);
         else CHECK(recovery.safeOff());
     }
-    bootB();openB();qual.fault(A830QualSensor,gEnv.now);gEnv.now+=5000000000ull;qual.tick(gEnv.now,gpu(),board(100),true);CHECK(unsafe==1);
+    bootB();openB();power.noteVoted(7,6);qual.fault(A830QualSensor,gEnv.now);gEnv.now+=5000000000ull;qual.tick(gEnv.now,gpu(),board(100),true);CHECK(unsafe==1);
 }
 /* gpu-nolatch (the private evidence notes + the owner's 12-01 directive: no sticky GPU locks, temperature
  * throttling with hysteresis is the only protection kept): EVERY latch reason releases after its cool-down dwell - the
@@ -502,9 +502,9 @@ static void gpuhotRelease() {
     tickB(850);
     CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && power.qualificationCap()==1 && !qual.high());
     CHECK(qual.latchTrips()==1);
-    CHECK(recovery.runPending()==0 && recovery.qualificationSafeLow());   // the low transaction confirmed
+    CHECK(!recovery.pending() && power.guardLimit()==1);
     driveB(299,590);   // 29.8 s below 60 C: the dwell is not done, the latch holds
-    CHECK(power.qualificationLatched() && qual.reason()==A830QualGpuHot && dcvs.ceiling()==3);
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualGpuHot && dcvs.ceiling()==1);
     driveB(2,590);     // the dwell completes at 30.0 s; the release and the permit's re-open land on that tick
     CHECK(!power.qualificationLatched() && !qual.reason() && gLatchNotes==1 && qual.latchTrips()==1);
     CHECK(qual.high() && qual.openedAt() && qual.latchReleasedAt()<=gEnv.now);
@@ -541,7 +541,7 @@ static void gpuhotRelease() {
     bootB();openB();driveB(10);qual.latchNote(latchNoteB,nullptr);
     qual.fault(A830QualSensor,gEnv.now);
     CHECK(qual.reason()==A830QualSensor && power.qualificationLatched() && qual.latchTrips()==1);
-    CHECK(recovery.runPending()==0 && recovery.qualificationSafeLow());
+    CHECK(!recovery.pending() && power.guardLimit());
     auto bad=gpu();bad.valid=254;
     for(unsigned i=0;i<31;++i) {gEnv.now+=100000000;qual.tick(gEnv.now,bad,board(uint32_t(gEnv.now/5000000000ull)+1),true);}
     CHECK(power.qualificationLatched() && qual.reason()==A830QualSensor && dcvs.ceiling()==1);   // 3.1 s of invalid: the conservative published cap, no dwell
@@ -560,7 +560,7 @@ static void gpuhotRelease() {
     bootB();openB();const uint64_t opened=qual.openedAt();
     while(gEnv.now-opened<602000000000ull)tickB();
     CHECK(qual.reason()==A830QualExpired && power.qualificationLatched());
-    CHECK(recovery.runPending()==0 && recovery.qualificationSafeLow());
+    CHECK(!recovery.pending() && power.guardLimit());
     driveB(310,590);
     CHECK(!power.qualificationLatched() && !qual.reason() && qual.high() && qual.openedAt()>opened);   // a fresh window
     // (6) Vote releases: the unacknowledged vote's low transaction confirms, the dwell runs, the ladder climbs again
@@ -750,6 +750,10 @@ static void leaseAcrossSystemSleep() {
 #define A830_R3B_ENTRY main
 #endif
 int A830_R3B_ENTRY() {
+    bootB();openB();qual.thermal().legacyBoardFreshness=true;
+    auto slow=board(10);slow.period_ms=10000;
+    tickB(450,100000000,slow);
+    CHECK(qual.reason()==A830QualSensor && !power.qualificationBlocked());
     pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();bindNames();stepsAndBoard();failuresB();gpuhotRelease();residencyBudget();
 #ifdef ADRENO830_MACOS
     leaseAcrossSuspend();

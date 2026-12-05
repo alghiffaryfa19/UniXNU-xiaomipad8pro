@@ -2,8 +2,8 @@
 /* The R3b guard's daily mode (pagani-gpu-daily=1, A830Qualification::daily; gpu/daily1, GPU-DAILY.md): the permit arms itself
  * once the guard is ready, has no expiry, and the governor moves freely between 160 and 607 MHz under it: 40 rounds of 10 s
  * saturated / 10 s idle (800 s, past the 625 s and 602 s windows) reach 607 and the floor every round, with ordinary votes only
- * (no fault, no latch, no low transaction). The hard exits still work in daily mode (board 65 C -> the low vote, <= 342 for the
- * boot), and without daily() nothing arms by itself (the operator permit stays required).
+ * (no fault, no latch, no low transaction). The hard exits still work in daily mode (board 65 C -> a 160 MHz ceiling for the
+ * incident), and without daily() nothing arms by itself (the operator permit stays required).
  * host-test: A830Dcvs.cpp A830PowerState.cpp A830Recovery.cpp platform/sm8750/Sm8750Tsens.c */
 #define main qualificationMain
 #include "test_a830qualification.cpp"
@@ -86,9 +86,9 @@ static void dailyLatchRelease() {
     bootD(true);
     for(unsigned i=0;i<60 && !qual.high();++i)tickD();
     driveD(100,true);CHECK(dcvs.level()==7);
-    tickD(1000);   // 100 C: the guard exit, the low transaction, the latch
+    tickD(1000);   // 100 C: the guard exit and its cap
     CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && power.qualificationCap()==1 && qual.latchTrips()==1);
-    for(unsigned i=0;i<305;++i) {tickD(550);dcvs.serviceTick(gEnv.now);}   // 30.5 s at 55 C (serviceTick runs the low vote)
+    for(unsigned i=0;i<305;++i) {tickD(550);dcvs.serviceTick(gEnv.now);}   // 30.5 s at 55 C
     CHECK(!power.qualificationLatched() && !qual.reason() && qual.high() && qual.openedAt());
     driveD(120,true);CHECK(dcvs.level()==7);   // the ladder's own climb back to the top
     tickD(1000);
@@ -99,7 +99,7 @@ static void dailyLatchRelease() {
     driveD(100,true);qual.latchNote(latchNoteD,nullptr);gDailyNotes=0;
     qual.fault(A830QualSensor,gEnv.now);
     CHECK(qual.reason()==A830QualSensor && power.qualificationLatched() && qual.latchTrips()==1);
-    dcvs.serviceTick(gEnv.now);CHECK(recovery.qualificationSafeLow());   // the low transaction: the conservative cap
+    dcvs.serviceTick(gEnv.now);CHECK(dcvs.level()==1 && !recovery.pending());
     auto dead=board(uint32_t(gEnv.now/5000000000ull)+1);dead.valid=1;   // a stopped board poller: no release, keep retrying
     for(unsigned i=0;i<305;++i) {tickD(550,100000000,dead);dcvs.serviceTick(gEnv.now);}
     CHECK(power.qualificationLatched() && qual.reason()==A830QualSensor);
@@ -127,13 +127,13 @@ int main() {
     CHECK(!qual.reason() && qual.high() && !power.qualificationLatched() && lowVotes==0 && !recovery.lost());
     const uint32_t transitions=dcvs.stats().votes-votes0;
     CHECK(transitions>=80 && dcvs.stats().voteFailures==0);   /* at least one up and one down per round */
-    /* 2. a hard exit in daily mode: the board's hard line -> the low vote (confirmed) -> <= 342 for the boot */
+    /* 2. a hard exit in daily mode: the board's hard line caps ordinary votes at 160 MHz */
     driveD(100,true);CHECK(dcvs.level()==7);
     auto hot=board(uint32_t(gEnv.now/5000000000ull)+1);hot.milli_c[0]=65000;
     tickD(650,100000000,hot);
     CHECK(qual.reason()==A830QualBoardHot && power.qualificationCap()==1);
     driveD(30,true);
-    CHECK(lowVotes==1 && dcvs.level()<=3 && !recovery.lost() && !qual.high());
+    CHECK(lowVotes==0 && dcvs.level()==1 && !recovery.lost() && !qual.high());
     driveD(200,true);CHECK(dcvs.level()<=3);              /* no re-arm while the die stays at 65 C (above the 60 C release line) */
     /* 3. without daily(): ready, but nothing arms by itself */
     bootD(false);
@@ -143,7 +143,7 @@ int main() {
     dailyLatchRelease();
     dailyRecovery();
     std::printf("PASS: R3b daily mode: auto-armed, no expiry over 800 s, 40 x (607 and the floor) with %u ordinary votes, 0 faults; "
-                "a board hard exit still takes the low vote (<= 342 for the boot); no auto-arm without daily(); gpu-nolatch: the GpuHot "
+                "a board hard exit caps at 160 MHz with admission open; no auto-arm without daily(); gpu-nolatch: the GpuHot "
                 "and Sensor latches release after the 30 s cool-down dwell and re-arm, a re-trip latches again; daily recovery: a watchdog "
                 "hang restarts without strict/latch/unsafe and 607 comes back, a failed restart is lost without the unsafe exit, an "
                 "unacknowledged vote recovers to <= 342 without strict/unsafe, no protection deadline\n",

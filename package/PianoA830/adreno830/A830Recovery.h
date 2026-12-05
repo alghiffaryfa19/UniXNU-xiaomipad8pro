@@ -164,7 +164,7 @@ public:
     /* Daily mode (pagani-gpu-daily=1, gpu-daily2 after gpu-daily1): recovery is the daily line's. A GPU hang/watchdog/CP error
      * keeps the guard open (no close, no latch) and restarts the GPU; no recovery uses the strict force-off; a failed force-off or
      * restart declares the GPU lost instead of the native unsafe exit (PianoThermal's independent shutdown stays). The guard's own
-     * exits still take the low transaction (an ordinary blocking 160 MHz vote); raw 105 C stays the only native unsafe exit. */
+     * thermal exits cap ordinary votes at 160 MHz; raw 105 C stays the only native unsafe exit. */
     void qualificationDaily() {daily_=true;}
     bool qualificationIsDaily() const {return daily_;}
     bool safeOff() const {return __atomic_load_n(&safeOff_,__ATOMIC_ACQUIRE);}

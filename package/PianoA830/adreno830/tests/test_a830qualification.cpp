@@ -115,12 +115,12 @@ int main() {
     CHECK(recovery.lost() && recovery.safeOff() && gOps.gates.back()==A830GateLost); // recovery budget exhausted still powers off
     boot();openPermit();for(unsigned i=0;i<100;++i)step();
     gEnv.now+=3000000000ull;step(false);
-    CHECK(qual.reason()==A830QualSensor && power.qualificationLatched() && recovery.stats().recoveries==1);
+    CHECK(qual.reason()==A830QualSensor && power.qualificationLatched() && recovery.stats().recoveries==0);
     // A short-lived hot sample seen only by DCVS cannot reopen high when the next heartbeat is cool.
     boot();openPermit();for(unsigned i=0;i<10;++i)step();raw=Sm8750TsensValidBit|700;step(false);
     raw=Sm8750TsensValidBit|590;for(unsigned i=0;i<10;++i)step(false);
     CHECK(power.qualificationLatched() && qual.reason()==A830QualGpuHot && dcvs.ceiling()<=3);
-    // Each temperature/freshness failure closes the actual ring, requests immediate low restart and cannot re-arm.
+    // Every policy exit keeps the ring open and prevents re-arming through its dwell.
     for(unsigned fault=0;fault<9;++fault) {
         boot();openPermit();auto s=gpu();auto b=board(3);
         if(fault==0)s.max_deci=s.deci[0]=700;
@@ -133,9 +133,9 @@ int main() {
         if(fault==7)b.valid=1;
         if(fault==8)gEnv.now+=602000000000ull;
         qual.tick(gEnv.now,s,b,true);CHECK(qual.reason() && !qual.high() && !qual.arm() && power.qualificationLatched());
-        CHECK(recovery.pending() && gOps.gates.back()==A830GateRecovering);
-        CHECK(qual.deadlineMissed(gEnv.now+5000000000ull)); // independent wall deadline before service runs
-        CHECK(recovery.runPending()==kIOReturnSuccess && gOps.lastArgs.level==1 && !unsafe);
+        CHECK(!recovery.pending() && gOps.gates.empty() && !power.qualificationBlocked());
+        dcvs.serviceTick(gEnv.now);
+        CHECK(power.votedLevel()<=power.guardLimit() && !unsafe);
         CHECK(!qual.deadlineMissed(gEnv.now+5000000000ull));
     }
     // Force-off and each restart stage fail closed. A failed strict stop escalates; no new M9 follows it.

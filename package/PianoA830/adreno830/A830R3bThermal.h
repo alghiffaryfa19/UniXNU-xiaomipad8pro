@@ -124,6 +124,22 @@ struct A830R3bThermal {
         }
         if(skinCap!=before) {++skinChanges;events|=16;}
     }
+    bool legacyBoardFreshness=false; // boot-time A/B
+    bool observeBoard(uint64_t now,const piano_gpu_temps &b,bool ok,bool &fresh,bool legacyGuard=false) {
+        // PianoThermalAdc publishes 5..3600 s; fillGpuTemps clears valid after two periods.
+        // Give the independent non-advancing-round watchdog one guard tick of sampling skew.
+        const bool periodOk=legacyBoardFreshness?b.period_ms==5000:b.period_ms!=0;
+        const uint64_t ageLimit=uint64_t(b.period_ms)*2;
+        const bool board=ok && b.version==PIANO_GPU_TEMPS_VERSION && b.state==PIANO_BOARD_TEMPS_RUNNING &&
+            b.valid==3 && !b.disabled && periodOk && b.age_ms[0]<=ageLimit && b.age_ms[1]<=ageLimit &&
+            b.sample_us[0] && b.sample_us[1] && b.milli_c[0]>=-40000 && b.milli_c[0]<=125000 &&
+            b.milli_c[1]>=-40000 && b.milli_c[1]<=125000;
+        fresh=board && b.rounds!=lastRound && b.sample_us[0]>samples[0] && b.sample_us[1]>samples[1];
+        if(fresh) {lastRound=b.rounds;samples[0]=b.sample_us[0];samples[1]=b.sample_us[1];freshAt=now;}
+        if(legacyBoardFreshness && legacyGuard)return board;
+        const uint64_t window=ageLimit*1000000ull+(legacyBoardFreshness?0:Period);
+        return board && freshAt && now>=freshAt && now-freshAt<=window;
+    }
     void tick(uint64_t now,const Sm8750TsensSample &g,const piano_gpu_temps &b,bool ok,bool running,
               const piano_skin_temps *skin=nullptr) {
         events=0;halt=false;
@@ -139,13 +155,8 @@ struct A830R3bThermal {
             if(!reads || g.deci[i]>peaks[i])peaks[i]=g.deci[i];
         }
         minValid&=g.valid;++reads;++sequence;
-        const bool board=ok && b.version==PIANO_GPU_TEMPS_VERSION && b.state==PIANO_BOARD_TEMPS_RUNNING &&
-            b.valid==3 && !b.disabled && b.period_ms==5000 && b.age_ms[0]<=10000 && b.age_ms[1]<=10000 &&
-            b.sample_us[0] && b.sample_us[1] && b.milli_c[0]>=-40000 && b.milli_c[0]<=125000 &&
-            b.milli_c[1]>=-40000 && b.milli_c[1]<=125000;
-        const bool fresh=board && b.rounds!=lastRound && b.sample_us[0]>samples[0] && b.sample_us[1]>samples[1];
-        if(fresh) {lastRound=b.rounds;samples[0]=b.sample_us[0];samples[1]=b.sample_us[1];freshAt=now;}
-        const bool boardLive=board && freshAt && now>=freshAt && now-freshAt<=10000000000ull;
+        bool fresh;
+        const bool boardLive=observeBoard(now,b,ok,fresh);
         healthy=gpu && boardLive && (!last || (now>=last && gap<=Lease));
         if(android)skinTick(skin);
         const bool entry=android?healthy && raw<softDeci && !xoHard:

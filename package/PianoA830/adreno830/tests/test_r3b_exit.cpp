@@ -16,19 +16,17 @@ int main()
         b=board(25);b.milli_c[0]=65179;b.milli_c[1]=33549;b.age_ms[0]=b.age_ms[1]=37;
         tickB(780,100000000,b);
         const auto at=qual.failedAt();
-        CHECK(qual.reason()==A830QualBoardHot && at==gEnv.now && recovery.pending() && !qual.high());
-        CHECK(power.qualificationLatched() && power.qualificationBlocked() && power.qualificationEffectiveCap()==1);
+        CHECK(qual.reason()==A830QualBoardHot && at==gEnv.now && !recovery.pending() && !qual.high());
+        CHECK(power.qualificationLatched() && !power.qualificationBlocked() && power.qualificationEffectiveCap()==1);
         gOps.lastSubmitted=2;gOps.retired=1;
-        gOps.during=[](const std::string &call) {
-            if(call=="confirmLow") {CHECK(power.acquire()!=0 && power.inFlight());++gOps.retired;}
-        };
-        CHECK(recovery.runPending()==0 && recovery.qualificationSafeLow());
-        CHECK(gOps.count("confirmLow")==1 && gOps.gates.empty() && !gOps.count("gmuForceOff") && !gOps.count("snapshot"));
-        CHECK(unsafe==0 && !power.inFlight() && power.acquire()==0);
+        dcvs.serviceTick(gEnv.now);
+        CHECK(power.inFlight() && power.acquire()==0);
+        CHECK(!gOps.count("confirmLow") && gOps.gates.empty() && !gOps.count("gmuForceOff") && !unsafe);
+        ++gOps.retired;
         power.release();power.setTarget(11,10);power.setWakeTargets(11,10,11,10);
         CHECK(power.votedLevel()==1 && power.votedBus()==2 && power.targetLevel()==1 && !qual.arm());
         tickB(740,100000000,board(26));power.setTarget(11,10);
-        CHECK(power.targetLevel()==3 && qual.failedAt()==at && !qual.deadlineMissed(at+5000000000ull));
+        CHECK(power.targetLevel()==1 && qual.failedAt()==at && !qual.deadlineMissed(at+5000000000ull));
     }
 
     // Replay the idle desktop at the ordinary ADC cadence and an existing 160 MHz ACK.
@@ -40,7 +38,7 @@ int main()
     raw=Sm8750TsensValidBit|660u;
     const auto idleGpu=gpu();
     qual.tick(gEnv.now,idleGpu,idleBoard,true);
-    CHECK(power.votedLevel()==1 && !qual.ready() && !qual.high() && power.qualificationEffectiveCap()==1);
+    CHECK(power.votedLevel()==1 && !qual.ready() && !qual.high() && power.qualificationEffectiveCap()==3);
     const auto allowed=[&](uint32_t command) {return a830ExitTestAllowed(command,idleGpu,idleBoard,true,qual,power,recovery);};
     CHECK(allowed(3) && !allowed(4));
     power.noteVoted(0,0);CHECK(!allowed(3));
@@ -56,10 +54,10 @@ int main()
     CHECK(!a830ExitTestAllowed(3,idleGpu,idleBoard,false,qual,power,recovery));
 
     qual.tick(gEnv.now,idleGpu,idleBoard,true,allowed(3));
-    CHECK(!allowed(3) && !allowed(4)); // Pending low vote blocks a second command.
+    CHECK(!allowed(3) && allowed(4)); // The existing low ACK permits explicit injection.
     CHECK(qual.reason()==A830QualBoardHot && recovery.runPending()==0);
     CHECK(!allowed(3) && allowed(4));
-    CHECK(gOps.count("confirmLow")==1 && gOps.gates.empty() && !gOps.count("gmuForceOff"));
+    CHECK(gOps.count("confirmLow")==0 && gOps.gates.empty() && !gOps.count("gmuForceOff"));
     const auto at=qual.failedAt();
     gEnv.now+=60000000000ull;
     recovery.requestQualificationLow(A830QualBoardHot,gEnv.now,true);
@@ -73,19 +71,20 @@ int main()
 
     // Concurrent genuine fault takes precedence, including one published from the HFI exchange.
     bootB();qual.fault(A830QualBoardHot,gEnv.now);
-    gOps.during=[](const std::string &call) {if(call=="confirmLow")recovery.report(A830FaultGmu,0x12345678);};
+    gOps.during=[](const std::string &call) {if(call=="dropLow")recovery.report(A830FaultGmu,0x12345678);};
+    recovery.requestQualificationLow(A830QualBoardHot,gEnv.now,true);
     CHECK(recovery.runPending()==0 && recovery.snapshot().cause==A830FaultGmu && recovery.snapshot().detail==0x12345678);
     CHECK(gOps.count("gmuForceOff")==1 && gOps.count("snapshot")==0 && !unsafe);
 
     for(const char *fail:{"strictQuiesce","gmuForceOff","gmuStart","cpStart"}) {
         bootB();qual.fault(A830QualBoardHot,gEnv.now);
-        gOps.fail["confirmLow"]=kIOReturnTimeout;gOps.fail[fail]=kIOReturnIOError;
+        recovery.requestQualificationLow(A830QualBoardHot,gEnv.now,true);gOps.fail["dropLow"]=kIOReturnTimeout;gOps.fail[fail]=kIOReturnIOError;
         CHECK(recovery.runPending()!=0 && recovery.lost() && power.qualificationLatched());
         CHECK(gOps.count("gate:0")==0);
         if(std::string(fail)=="strictQuiesce")CHECK(unsafe==1 && gOps.count("gmuForceOff")==0);
     }
     bootB();CHECK(power.acquire()==0);qual.fault(A830QualBoardHot,gEnv.now);
-    gOps.fail["confirmLow"]=kIOReturnTimeout;
+    recovery.requestQualificationLow(A830QualBoardHot,gEnv.now,true);gOps.fail["dropLow"]=kIOReturnTimeout;
     CHECK(recovery.runPending()!=0 && unsafe==1 && !gOps.count("strictQuiesce") && !gOps.count("gmuForceOff"));
     power.release();
 
