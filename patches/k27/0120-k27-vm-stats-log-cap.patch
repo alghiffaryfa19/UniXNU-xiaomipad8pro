@@ -1,0 +1,48 @@
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index 891abed..b5533af 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -123,6 +123,7 @@
+ #endif
+ 
+ #include <pexpert/pexpert.h>
++#include <kern/startup.h>
+ 
+ extern bool proc_sdk_26_4_or_later(proc_t);
+ 
+@@ -818,6 +819,9 @@ out:
+ _Static_assert(HOST_VM_INFO64_COUNT <= HOST_INFO_MAX,
+     "vm_statistics64_data_t exceeds maximum host_info size");
+ 
++/* Keep the Mach reply and DTrace event for every oversized request. */
++TUNABLE(bool, piano_vm_stats_quiet, "piano-vm-stats-quiet", false);
++
+ kern_return_t
+ vm_stats(void *info, unsigned int *count)
+ {
+@@ -829,13 +833,18 @@ vm_stats(void *info, unsigned int *count)
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+ 	if (*count > HOST_VM_INFO64_COUNT) {
+-		vm_log_error("host_statistics64() count is larger than expected "
+-		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
+-		    "%s [%d] and is likely to result in memory corruption. The buffer count "
+-		    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
+-		    "used as shorthand.\n",
+-		    *count, HOST_VM_INFO64_COUNT,
+-		    task_best_name(current_task()), task_pid(current_task()));
++		static uint32_t vm_stats_bad_count_logs = 0;
++		if (!piano_vm_stats_quiet ||
++		    (os_atomic_load(&vm_stats_bad_count_logs, relaxed) < 5 &&
++		    os_atomic_inc_orig(&vm_stats_bad_count_logs, relaxed) < 5)) {
++			vm_log_error("host_statistics64() count is larger than expected "
++			    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
++			    "%s [%d] and is likely to result in memory corruption. The buffer count "
++			    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
++			    "used as shorthand.\n",
++			    *count, HOST_VM_INFO64_COUNT,
++			    task_best_name(current_task()), task_pid(current_task()));
++		}
+ 		DTRACE_VM2(vm_stats_bad_count,
+ 		    uint, *count,
+ 		    uint, HOST_VM_INFO64_COUNT);
