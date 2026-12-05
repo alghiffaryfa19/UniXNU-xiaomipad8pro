@@ -80,5 +80,33 @@ static_assert(idleLatencyNs(UINT64_MAX) == 0);
         self.assertIn('&virt_idle_exit[2]', patch)
 
 
+    def test_timer_priority_affects_only_the_virtual_ppi(self):
+        self.assertIn('gRaiseTimerPriority = timerPriority == 1;', self.text)
+        self.assertIn('write32 (sgi, offset, redistributorPriority (offset, gRaiseTimerPriority))',
+                      self.text)
+        self.assertIn('read32 (redist + 0x10000, kTimerPriorityWord)', self.text)
+        self.assertIn('if ((id & 0xffffff) == 27)', self.text)
+        policy = re.search(r'static constexpr uint32_t kVirtualTimerIntid .*?^}\n',
+                           self.text, re.MULTILINE | re.DOTALL).group()
+        fixture = self.root / 'priority.cpp'
+        fixture.write_text('#include <cstdint>\n' + policy + """
+static_assert(kVirtualTimerIntid == 16 + 11);
+static_assert(kSgiPpiEnable == 0x0800ffff);
+static_assert(kTimerPriorityWord == 0x418 && kTimerPriorityShift == 24);
+static_assert(redistributorPriority(0x418, false) == 0x80808080);
+static_assert(redistributorPriority(0x418, true) == 0x60808080);
+constexpr bool otherWordsUnchanged() {
+  for (unsigned offset = 0x400; offset < 0x420; offset += 4) {
+    if (offset != 0x418 && redistributorPriority(offset, true) != 0x80808080)
+      return false;
+  }
+  return true;
+}
+static_assert(otherWordsUnchanged());
+""")
+        subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-fsyntax-only', fixture],
+                       check=True)
+
+
 if __name__ == '__main__':
     unittest.main()

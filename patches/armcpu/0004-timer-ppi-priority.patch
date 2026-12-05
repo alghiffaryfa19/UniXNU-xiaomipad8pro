@@ -1,0 +1,47 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 69d0fe0..4062ee3 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -33,2 +33,3 @@ volatile uint32_t armcpu_gic_boot[8];
+ volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
++static bool gRaiseTimerPriority = false;    // armcpu-timer-priority=1
+ static uint32_t gIdleLatencyNs = 0;        // armcpu-idle-latency-us, set by the boot CPU
+@@ -97,3 +98,17 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
+ // Redistributor ISENABLER0: SGIs 0..15 (only SGI 0 is used by the kernel; the others let the self-SGI probe tell which INTIDs the GIC accepts) and PPI 27.
+-static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
++// SM8750's virtual timer is GIC PPI 11, translated to INTID 16 + 11.
++static constexpr uint32_t kVirtualTimerIntid = 27;
++static constexpr unsigned kGicPriorityBase = 0x400; // GICR_IPRIORITYR0
++static constexpr unsigned kTimerPriorityWord = kGicPriorityBase + (kVirtualTimerIntid & ~3U);
++static constexpr unsigned kTimerPriorityShift = (kVirtualTimerIntid % 4) * 8;
++static const uint32_t kSgiPpiEnable = 0xffffU | (1U << kVirtualTimerIntid);
++
++static constexpr uint32_t redistributorPriority (unsigned offset, bool raiseTimerPriority)
++{
++  const uint32_t defaultPriorities = 0x80808080U;
++  if (raiseTimerPriority && offset == kTimerPriorityWord) {
++    return (defaultPriorities & ~(0xffU << kTimerPriorityShift)) | (0x60U << kTimerPriorityShift);
++  }
++  return defaultPriorities;
++}
+ 
+@@ -365,4 +380,4 @@ bool ArmCpu::wakeRedistributor (bool local)
+   write32 (sgi, 0x280, 0xffffffff);
+-  for (unsigned offset = 0x400; offset < 0x420; offset += 4) {
+-    write32 (sgi, offset, 0x80808080);
++  for (unsigned offset = kGicPriorityBase; offset < kGicPriorityBase + 32; offset += 4) {
++    write32 (sgi, offset, redistributorPriority (offset, gRaiseTimerPriority));
+   }
+@@ -458,2 +473,5 @@ bool ArmCpu::start (IOService *provider)
+   } else {
++    unsigned timerPriority = 0;
++    PE_parse_boot_argn ("armcpu-timer-priority", &timerPriority, sizeof (timerPriority));
++    gRaiseTimerPriority = timerPriority == 1;
+     uint64_t idleLatencyUs = 0;
+@@ -465,2 +483,6 @@ bool ArmCpu::start (IOService *provider)
+     if ((!skipGic && !prepareGic ()) || !IOCPU::start (provider)) { return false; }
++    if (gRaiseTimerPriority && !skipGic) {
++      const uint32_t priority = read32 (redist + 0x10000, kTimerPriorityWord) >> kTimerPriorityShift;
++      IORegistryEntry::setProperty ("ArmCpuTimerPriority", priority & 0xffU, 32);
++    }
+   }
