@@ -186,7 +186,7 @@ void readArgs()
   gArgs.stop = clampArg("piano-video-stop", 0, kStepDone);
   gArgs.extraRam = bootArg("piano-video-extra-ram", 1);   // governed default: absent = 1, the RAM16G video pool switch; =0 keeps XNU memory
   __atomic_store_n(&decodeWide, bootArg("piano-video-wide-decode", 1) == 1, __ATOMIC_RELAXED);
-  __atomic_store_n(&decodeHevcL61, bootArg("piano-video-hevc-l61", 1) == 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&decodeHevcL61, bootArg("piano-video-hevc-l61", 0) == 1, __ATOMIC_RELAXED);
   gArgs.wide4k = bootArg("piano-video-4k", 1) == 1;
   // The piano-extra-ram master is absent on the governed line too: its compiled default 1 (PianoExtraRamKernel.h) applies to the
   // pool; this read carries the same default so the mixed-arena gate sees it (session::mixedArenaRequested wants all three on).
