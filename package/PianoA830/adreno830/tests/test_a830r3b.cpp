@@ -66,7 +66,7 @@ static void topLevels() {
     /* the default stays 607 */
     bootB();openB();driveB(130);CHECK(qual.thermal().step==7 && dcvs.level()==7);
 }
-/* gpu/fullopp1 (private/host-checks/20261122-gpu-fullopp/ANALYSIS.md 3.3): Android's thermal table in the guard and tops up to 14 on the
+/* gpu/fullopp1 (private evidence notes 3.3): Android's thermal table in the guard and tops up to 14 on the
  * bin-2 table: the ladder climbs to 1100 MHz when cool; the virtual skin caps 1050 from 25 C (clear < 23) and 734 from 45 C (clear < 42);
  * no usable skin reading caps 734; XO caps 734 from 78 C (clear < 70) and exits at 90 C; silicon steps down from 95 C and exits at 100 C;
  * the board thermistors neither hold nor exit (gpu-daily3c latched at msm 65.4 C where Android caps at 1050). */
@@ -154,7 +154,7 @@ static void androidProfile() {
     /* without fullopp the same readings keep the R3b-607 rules (the board hold and exit) */
     bootB();openB();auto b=board(100);b.milli_c[0]=65000;tickB(740,100000000,b);CHECK(qual.reason()==A830QualBoardHot);
 }
-/* gpu/throttle1 (private/host-checks/20261124-gpu-throttle/TABLE.md): the docked skin table, one GMU level per 2 C band; XO, no reading,
+/* gpu/throttle1 (private evidence notes): the docked skin table, one GMU level per 2 C band; XO, no reading,
  * the die ladder and the exits as in Android's table. */
 static void dockedProfile() {
     const piano_skin_temps cool=skinOf(20000);
@@ -209,8 +209,8 @@ static void dockedProfile() {
     k=skinOf(20000);driveF(60,740,&k);CHECK(dcvs.level()==14);
 }
 /* combined8 (the hardware safety envelope, docs/drivers/thermal.md section 16): the hardware safety envelope, skin table 2: no cap under
- * 42 C, the approach 42 / 43 / 44 / 44.5 C (1050 / 967 / 832 / 734), the touch-safety ceiling 45 C (607), the emergency rung 47 C (342),
- * each rung left 1 C under its trigger; no reading 607; XO, the die ladder and the exits as in the other tables; the table follows
+ * 42 C, the approach 42 / 43 / 44 / 44.5 C (1050 / 967 / 832 / 734), the touch-safety ceiling 45 C (734), the emergency rung 47 C (607),
+ * clears 41/42/43/43.5/44/45 C; no reading 734; XO, the die ladder and the exits as in the other tables; the table follows
  * PianoThermal's skin policy (piano_skin_temps version 2). */
 static void envelopeProfile() {
     const piano_skin_temps cool=skinOf(20000);
@@ -219,8 +219,8 @@ static void envelopeProfile() {
     /* up to 41.999 C: the whole table (the docked table caps 1050 from 35 C, Android's normal scene from 25 C) */
     piano_skin_temps k=skinOf(41999);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14 && dcvs.level()==14 && qual.thermal().cause==A830R3bThermal::CauseNone);
     struct Row {int32_t milli;uint8_t cap;};
-    static const Row up[]={{42000,13},{42999,13},{43000,12},{43999,12},{44000,10},{44499,10},{44500,9},{44999,9},{45000,7},
-                           {46999,7},{47000,3},{60000,3}};
+    static const Row up[]={{42000,13},{42999,13},{43000,12},{43999,12},{44000,10},{44499,10},{44500,9},{44999,9},{45000,9},
+                           {46999,9},{47000,7},{60000,7}};
     for(const Row &r:up) {
         k=skinOf(r.milli);driveF(3,740,&k);
         CHECK(qual.thermal().skinCap==r.cap && power.qualificationCap()==r.cap && dcvs.level()==r.cap && !qual.reason());
@@ -228,22 +228,22 @@ static void envelopeProfile() {
         CHECK(qual.thermal().activeBand()==qual.thermal().envBand);
     }
     /* down: each rung leaves only under its own clear point (1 C below its trigger) */
-    static const Row down[]={{45000,3},{44999,7},{44000,7},{43999,9},{43500,9},{43499,10},{43000,10},{42999,12},{42000,12},
+    static const Row down[]={{45000,7},{44999,9},{44000,9},{43999,9},{43500,9},{43499,10},{43000,10},{42999,12},{42000,12},
                              {41999,13},{41000,13},{40999,14}};
     for(const Row &r:down) {k=skinOf(r.milli);driveF(3,740,&k);CHECK(qual.thermal().skinCap==r.cap && dcvs.level()==r.cap);}
     /* a jump: 20 -> 46 C goes straight to the ceiling rung, back at once */
-    k=skinOf(46000);driveF(1,740,&k);CHECK(qual.thermal().skinCap==7 && qual.thermal().envBand==5);
+    k=skinOf(46000);driveF(1,740,&k);CHECK(qual.thermal().skinCap==9 && qual.thermal().envBand==5);
     k=skinOf(20000);driveF(1,740,&k);CHECK(qual.thermal().skinCap==14 && qual.thermal().envBand==0);
-    /* no usable reading: 607 at most (the ceiling rung; the other tables 734), and never a release from a lower rung */
-    driveF(3,740,nullptr);CHECK(qual.thermal().skinCap==7 && qual.thermal().cause==A830R3bThermal::CauseSkinUnknown && dcvs.level()==7);
+    /* no usable reading: 734 at most (the ceiling rung), and never a release from a lower rung */
+    driveF(3,740,nullptr);CHECK(qual.thermal().skinCap==9 && qual.thermal().cause==A830R3bThermal::CauseSkinUnknown && dcvs.level()==9);
     k=skinOf(20000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14 && dcvs.level()==14);
-    k=skinOf(48000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==3);
-    driveF(3,740,nullptr);CHECK(qual.thermal().skinCap==3 && dcvs.level()==3);
-    k=skinOf(20000);k.virtual_valid=0;driveF(3,740,&k);CHECK(qual.thermal().skinCap==3);
+    k=skinOf(48000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==7);
+    driveF(3,740,nullptr);CHECK(qual.thermal().skinCap==7 && dcvs.level()==7);
+    k=skinOf(20000);k.virtual_valid=0;driveF(3,740,&k);CHECK(qual.thermal().skinCap==7);
     k=skinOf(20000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14 && dcvs.level()==14);
     /* XO 78 C: 734 at most (cause xo); a rung under it wins (cause skinband) */
     k=skinOf(36000,78000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==9 && qual.thermal().cause==A830R3bThermal::CauseXo);
-    k=skinOf(45500,78000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==7 && qual.thermal().cause==A830R3bThermal::CauseSkinBand);
+    k=skinOf(47500,78000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==7 && qual.thermal().cause==A830R3bThermal::CauseSkinBand);
     k=skinOf(20000,69999);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14);
     driveF(30,740,&k);CHECK(dcvs.level()==14);
     /* the die ladder stays on top: 95 C steps down under the whole table */
@@ -275,14 +275,14 @@ static void envelopeProfile() {
         p.version=PIANO_SKIN_TEMPS_VERSION;t.selectTable(&p,3);CHECK(t.skinTable==2);
         p.skin_policy=0;t.selectTable(&p,3);CHECK(t.skinTable==0);   /* an unknown board table is Android's normal scene, as before */
     }
-    /* switching at run time at 46 C: the envelope 607, the docked table 967, Android's normal scene 734, the envelope again */
+    /* switching at run time at 46 C: the envelope 734, the docked table 967, Android's normal scene 734, the envelope again */
     bootFull();openB();driveF(240,740,&cool);
     k=skinOf(46000);k.skin_policy=1;
     auto drive=[&](unsigned n,uint32_t board) {for(unsigned i=0;i<n;++i){qual.thermal().selectTable(&k,board);driveF(1,740,&k);}};
-    drive(3,1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==7 && dcvs.level()==7);
+    drive(3,1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==9 && dcvs.level()==9);
     k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinTable==1 && qual.thermal().skinCap==12 && dcvs.level()==12);
     drive(3,0);CHECK(qual.thermal().skinTable==0 && qual.thermal().skinCap==9 && dcvs.level()==9);
-    k.skin_policy=1;drive(3,0);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==7 && dcvs.level()==7);
+    k.skin_policy=1;drive(3,0);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==9 && dcvs.level()==9);
     /* the envelope's rung is tracked whatever the table: a switch at 44.6 C starts from it (734), not from the bottom */
     k=skinOf(20000);k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinCap==14 && qual.thermal().envBand==0);
     k=skinOf(44600);k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinTable==1 && qual.thermal().skinCap==13 && qual.thermal().envBand==4);
@@ -458,7 +458,7 @@ static void failuresB() {
     }
     bootB();openB();qual.fault(A830QualSensor,gEnv.now);gEnv.now+=5000000000ull;qual.tick(gEnv.now,gpu(),board(100),true);CHECK(unsafe==1);
 }
-/* gpu-nolatch (private/host-checks/20261201-gpuhot + the owner's 12-01 directive: no sticky GPU locks, temperature
+/* gpu-nolatch (the private evidence notes + the owner's 12-01 directive: no sticky GPU locks, temperature
  * throttling with hysteresis is the only protection kept): EVERY latch reason releases after its cool-down dwell - the
  * hot reasons want the die strictly below 60 C and the exit's board source gone (the NTCs strictly under the 60/35 hold),
  * Sensor/Expired/Vote want only readings the live guard cannot immediately re-fault on; the release is gated on the low
@@ -713,7 +713,7 @@ static void leaseAcrossSystemSleep() {
     CHECK(qual.openedAt()==opened3+(gEnv.now-shut3));
     lease(nullptr,gEnv.now);
     CHECK(qual.high() && !qual.reason() && !power.qualificationLatched());
-    // (5) gpu-lease3 (private/host-checks/20261201-gpu-lease3): the tablet sequence. PianoThermal parks across the sleep, so its
+    // (5) gpu-lease3 (private evidence notes): the tablet sequence. PianoThermal parks across the sleep, so its
     // board record is still the pre-sleep round at the guard's first post-wake tick (valid=0, the age counting the sleep,
     // 32417 ms observed on c17t-2315, which latched Sensor on exactly that). With the grace: no latch, the permit stays high,
     // the ceiling is the reversible published cap (1), and PianoThermal's first fresh round hands the verdict back to the contract.
