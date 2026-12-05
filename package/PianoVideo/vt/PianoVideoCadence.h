@@ -29,6 +29,24 @@ struct FrameClock {
   }
 };
 
+// Meter offered AUs against a 4K60 budget. Keep a bounded allowance for
+// preroll and refill bursts, including offers in the same microsecond.
+struct ArrivalBudget {
+  static constexpr uint64_t rate = 60, burstFrames = 64, frameCost = 1000000;
+  uint64_t lastUs = 0, debt = 0;
+
+  bool overBudget(uint64_t nowUs) {
+    if (nowUs > lastUs) {
+      const uint64_t elapsed = nowUs - lastUs;
+      debt = elapsed > debt / rate ? 0 : debt - elapsed * rate;
+      lastUs = nowUs;
+    }
+    debt += frameCost;
+    // One microsecond of rounding must not exhaust the allowance at 60/s.
+    return debt > burstFrames * frameCost + rate;
+  }
+};
+
 struct Cadence {
   static constexpr unsigned intervals = 16;
   FrameClock::Source source = FrameClock::None;
