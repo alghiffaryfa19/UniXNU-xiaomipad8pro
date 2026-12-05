@@ -55,7 +55,7 @@ enum A830Gate : uint8_t {A830GateOpen,A830GateRecovering,A830GateLost};
 static inline const char *A830FaultCauseName(uint8_t cause)
 {
     static constexpr const char *names[]={"none","hang detect","CP HW error","watchdog: no progress","GMU fault",
-        "GMU watchdog","WPTR fence","self-test","slumber","wake","HFI","client exit","publishing"};
+        "GMU watchdog","WPTR fence","self-test","slumber","wake","HFI","client exit","page fault","publishing"};
     static_assert(sizeof names/sizeof names[0]==A830FaultCount+1,"cover each fault and the publishing sentinel");
     return cause<=A830FaultCount?names[cause]:"unknown cause";
 }

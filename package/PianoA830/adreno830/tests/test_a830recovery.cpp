@@ -179,6 +179,7 @@ static void testCauseNames()
         CHECK(name && *name && !std::strchr(name,'?') && std::strcmp(name,"unknown cause"));
     }
     CHECK(!std::strcmp(A830FaultCauseName(A830FaultClientExit),"client exit"));
+    CHECK(!std::strcmp(A830FaultCauseName(A830FaultPageFault),"page fault"));
     CHECK(!std::strcmp(A830FaultCauseName(A830FaultCount),"publishing"));
     CHECK(!std::strcmp(A830FaultCauseName(A830FaultCount+1),"unknown cause"));
     CHECK(!std::strcmp(A830FaultCauseName(UINT8_MAX),"unknown cause"));
