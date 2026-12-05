@@ -1,0 +1,41 @@
+turnip: darwin, the device teardown frees the GPU VA holes with their tree links gone; vkDestroyDevice stops faulting in rb_node_next
+
+The device's finish walked the free-range tree of the retire state with rb_tree_foreach_safe, freeing each hole while the tree still
+linked it. The walk's own update clause reads the next node after the body freed the current one (rb_tree.h:357), and rb_node_next
+(rb_tree.c:371) climbs the parent chain of the node just freed: a read of freed memory. Under ASan on the A830 host simulator it
+reports heap-use-after-free in rb_node_next at vkDestroyDevice (freed by the walk's free(), the freed hole allocated by darwin_va_add
+from an allocation with an opaque capture address). On macOS the small-block allocator writes its free-list pointers into the freed
+40-64 B payload before the walk reads them, so the parent chain is garbage: the fault is an EXC_BAD_ACCESS (pointer authentication)
+at rb_node_next+40 in darwin_device_finish+540, seen on the tablet in gfxrecon-replay, in vkmicro state 10 400 and copy 10 400, and
+in the perf9 simulator fixture (device logs end with 2-3 free GPU ranges: a hole left above and below a capture-address carve, the
+node freed at 40-64 B with the window 1-4 KiB wide). One cause, three symptoms.
+
+The fix detaches each hole from both trees (by_address and by_size) before freeing it, walking the tree first-to-last; no allocation
+or caching behaviour changes while the device lives. The walk stays reachable only at device destroy (and CreateDevice failure
+paths): the idle trim's timer is stopped before it (out of the device list, cancelled, a running handler waited for) and the trim
+handler itself never walks the hole tree, only mutates it under the retire lock. The kit's tests: the repro (evictions, an oversized
+BO, the age give-back, an idle trim and a capture-address carve, teardown with 2 holes) is clean under ASan, and the new vkmicro
+mode teardown runs 50 device create/destroy cycles with the copy workload, RESULT flushed.
+
+Against the tree after 0001-0019. MIT, as the files.
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -2559,8 +2559,17 @@
+          darwin_cache_log(retire);
+       darwin_cs_report(retire, true);   /* 0014: the counters of the whole device */
+       darwin_stats_state = NULL;
+-      rb_tree_foreach_safe(struct darwin_va_hole, hole, &retire->va.address, by_address)
++      /* Unlink every hole from both trees before freeing it. rb_tree_foreach_safe tolerates freeing the
++       * current node only when the tree is updated too: freed nodes that stay linked make the walk's next
++       * rb_node_next() read them (on the tablet the first words of a freed block are the allocator's free
++       * list: a garbage parent, a SIGSEGV at rb_node_next in the vkDestroyDevice teardown). */
++      struct rb_node *node;
++      while ((node = rb_tree_first(&retire->va.address))) {
++         struct darwin_va_hole *hole = rb_node_data(struct darwin_va_hole, node, by_address);
++         rb_tree_remove(&retire->va.address, node);
++         rb_tree_remove(&retire->va.size, &hole->by_size);
+          free(hole);
++      }
+       pthread_mutex_destroy(&retire->lock);
+       free(retire->entries);
+       free(retire->cache);

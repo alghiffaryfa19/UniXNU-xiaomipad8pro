@@ -1,0 +1,3432 @@
+Subject: [PATCH 0021] turnip: opt in to device-generated commands on Darwin A830
+
+Port Connor Abbott's Turnip work from Mesa MR !31388, head
+a60a98b0438f8c27a269c50705d1ab3d8ecacae2 (base 3effa3d53bbee7898091761fc21714a50dc5f467).
+Preserve the upstream MIT licenses. Apply after the UniXNU-piano 0001-0019
+queue on Mesa source digest 72651a5e60ee3c5451b725c30b661cbfd24fe86dd16cbb478ace837262ea304d.
+Built and tested without 0020. TU_DARWIN_DGC defaults to false.
+
+Use Mesa's existing meta device and A830 register definitions. The compute
+shader writes sequences and complete IB-chain packets. Keep concurrent
+binning off in DGC passes, preserve per-draw sysmem feedback ordering and
+bind a conservative depth state on indirect graphics pipeline switches.
+Use 32-bit patchpoint fields in both host and shader data structures.
+The non-DGC driver retains its normal shader lowering and restart behavior.
+
+diff --git a/src/freedreno/decode/cffdec.c b/src/freedreno/decode/cffdec.c
+index b21de5b67d57351da76e96f8292b2d50029ab4fd..082d812b17163657a5801d6c4f3782c876648db6 100644
+--- a/src/freedreno/decode/cffdec.c
++++ b/src/freedreno/decode/cffdec.c
+@@ -56,7 +56,7 @@ is_64b(void)
+    return options->info->chip >= 5;
+ }
+ 
+-static int draws[4];
++static int draws[5];
+ static struct {
+    uint64_t base;
+    uint32_t *host_base;
+@@ -82,7 +82,7 @@ static struct {
+     */
+    bool triggered : 1;
+    bool base_seen : 1;
+-} ibs[4];
++} ibs[5];
+ static int ib;
+ 
+ static int draw_count;
+@@ -2752,7 +2752,7 @@ cp_indirect(const uint32_t *dwords, uint32_t sizedwords, int level)
+    /* map gpuaddr back to hostptr: */
+    ptr = hostptr(ibaddr);
+ 
+-   if (ptr) {
++   if (ptr && ibsize <= hostlen(ibaddr) / 4 && ib + 1 < ARRAY_SIZE(ibs)) {
+       /* If the GPU hung within the target IB, the trigger point will be
+        * just after the current CP_INDIRECT_BUFFER.  Because the IB is
+        * executed but never returns.  Account for this by checking if
+@@ -2772,6 +2772,18 @@ cp_indirect(const uint32_t *dwords, uint32_t sizedwords, int level)
+    }
+ }
+ 
++/* A chain tail replaces its enclosing IB rather than adding a level. */
++static void
++cp_indirect_chain(const uint32_t *words, uint32_t count, int level)
++{
++   if (count != 3 || !is_64b())
++      return;
++   uint64_t address;
++   uint32_t size;
++   parse_cp_indirect(words, count, &address, &size);
++   printl(3, "%schain to %016" PRIx64 " (%u dwords)\n", levels[level], address, size);
++}
++
+ static void
+ cp_start_bin(const uint32_t *dwords, uint32_t sizedwords, int level)
+ {
+@@ -3307,6 +3319,7 @@ static const struct type3_op {
+    CP(NOP, cp_nop),
+    CP(INDIRECT_BUFFER, cp_indirect),
+    CP(INDIRECT_BUFFER_PFD, cp_indirect),
++   CP(INDIRECT_BUFFER_CHAIN, cp_indirect_chain),
+    CP(WAIT_FOR_IDLE, cp_wfi),
+    CP(REG_RMW, cp_rmw),
+    CP(REG_TO_MEM, cp_reg_mem),
+@@ -3402,6 +3415,7 @@ dump_commands(const uint32_t *dwords, uint32_t sizedwords, int level)
+ 
+    assert(ib < ARRAY_SIZE(draws));
+    draws[ib] = 0;
++   unsigned chains = 0;
+ 
+    while (dwords_left > 0) {
+ 
+@@ -3458,6 +3472,23 @@ dump_commands(const uint32_t *dwords, uint32_t sizedwords, int level)
+          current_pkt = NULL;
+          if (!quiet(2))
+             dump_hex(dwords, count, level + 1);
++         if (val == CP_INDIRECT_BUFFER_CHAIN && is_64b() &&
++             count == 4 && dwords_left == 4) {
++            uint64_t address;
++            uint32_t size;
++            parse_cp_indirect(dwords + 1, 3, &address, &size);
++            uint32_t *next = hostptr(address);
++            if (!next || size > hostlen(address) / 4 || ++chains > 4096) {
++               fprintf(stderr, "invalid or cyclic IB chain at %016" PRIx64 "\n", address);
++               return;
++            }
++            ibs[ib].base = address;
++            ibs[ib].size = size;
++            ibs[ib].host_base = next;
++            dwords = next;
++            dwords_left = size;
++            continue;
++         }
+       } else if (pkt_is_type2(dwords[0])) {
+          printl(3, "%snop\n", levels[level + 1]);
+          count = 1;
+diff --git a/src/freedreno/decode/cffdec.h b/src/freedreno/decode/cffdec.h
+index f577e9aabad2f849afca2b6d344eba04924815bd..b67449e16e7ca8faf9a138bb7c63102ec3673a09 100644
+--- a/src/freedreno/decode/cffdec.h
++++ b/src/freedreno/decode/cffdec.h
+@@ -65,7 +65,7 @@ struct cffdec_options {
+       uint32_t rem;
+       uint32_t size;
+       bool crash_found : 1;
+-   } ibs[4];
++   } ibs[5];
+ 
+    /* Ringbuffer addresses are non-contiguous so we use the host address.
+     */
+diff --git a/src/freedreno/decode/crashdec-prefetch.c b/src/freedreno/decode/crashdec-prefetch.c
+index 7aca13e2800ee18df604074181fc63678d1b9c99..4337d279bfa5fd97a3198cb8af9a9bd74310705e 100644
+--- a/src/freedreno/decode/crashdec-prefetch.c
++++ b/src/freedreno/decode/crashdec-prefetch.c
+@@ -125,6 +125,31 @@ reverse_prefetch(struct prefetch_state *s, int lvl)
+    return NULL;
+ }
+ 
++/*
++ * Check if an IB ends with a chaining packet and return the next IB.
++ */
++static bool
++check_chain(uint32_t *dwords, uint32_t sizedwords,
++            uint64_t *ibaddr, uint32_t *ibsize)
++{
++   while (sizedwords) {
++      uint32_t val, count;
++      if (pkt_is_opcode(dwords[0], &val, &count)) {
++         if (sizedwords == 4 && count == 4 && val == CP_INDIRECT_BUFFER_CHAIN) {
++            parse_cp_indirect(dwords + 1, 3, ibaddr, ibsize);
++            return true;
++         }
++      } else if (!pkt_is_regwrite(dwords[0], &val, &count)) {
++         return false;
++      }
++      if (!count || count > sizedwords)
++         return false;
++      dwords += count;
++      sizedwords -= count;
++   }
++   return false;
++}
++
+ /**
+  * Scan cmdstream looking for CP_INDIRECT_BUFFER packets, tracking history
+  * of consecutive CP_INDIRECT_BUFFER packets, until we find the one that
+@@ -140,18 +165,28 @@ scan_cmdstream(struct prefetch_state *s, int lvl, const uint32_t *dwords,
+ 
+    while (dwords_left > 0) {
+       if (pkt_is_opcode(dwords[0], &val, &count)) {
+-         if (!strcmp(pktname(val), "CP_INDIRECT_BUFFER")) {
++         if (pktname(val) && !strcmp(pktname(val), "CP_INDIRECT_BUFFER")) {
+             uint64_t ibaddr;
+             uint32_t ibsize;
+ 
+             parse_cp_indirect(&dwords[1], count - 1, &ibaddr, &ibsize);
+-            push_ib(s, &(struct ib){ ibaddr, ibsize });
+ 
+-            /* If we've found the IB indicated by CP_IBn_BASE, then we can
+-             * search backwards from here to find the SQE position:
+-             */
+-            if (ibaddr == options.ibs[lvl].base)
+-               return reverse_prefetch(s, lvl);
++            for (unsigned chains = 0; chains < 4096; chains++) {
++               push_ib(s, &(struct ib){ ibaddr, ibsize });
++
++               /* If we've found the IB indicated by CP_IBn_BASE, then we can
++                * search backwards from here to find the SQE position:
++                */
++               if (ibaddr == options.ibs[lvl].base)
++                  return reverse_prefetch(s, lvl);
++
++               uint32_t *dwords = hostptr(ibaddr);
++               if (!dwords || ibsize > hostlen(ibaddr) / 4)
++                  break;
++
++               if (!check_chain(dwords, ibsize, &ibaddr, &ibsize))
++                  break;
++            }
+ 
+             goto next_pkt;
+          }
+diff --git a/src/freedreno/registers/adreno/adreno_pm4.xml b/src/freedreno/registers/adreno/adreno_pm4.xml
+index f185b541aa70bac278473985205991b12b31a9d1..f99573f5fdf8bf4d5b36fd62f59e75edc824b7fd 100644
+--- a/src/freedreno/registers/adreno/adreno_pm4.xml
++++ b/src/freedreno/registers/adreno/adreno_pm4.xml
+@@ -334,7 +334,7 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<doc>begin/end initiator for viz query extent processing</doc>
+ 	<value name="CP_VIZ_QUERY" value="0x23" variants="A2XX-A4XX"/>
+ 	<doc>fetch state sub-blocks and initiate shader code DMAs</doc>
+-	<value name="CP_SET_STATE" value="0x25"/>
++	<value name="CP_SET_STATE" value="0x25" variants="A2XX-A5XX"/>
+ 	<doc>load constant into chip and to memory</doc>
+ 	<value name="CP_SET_CONSTANT" value="0x2d" variants="A2XX"/>
+ 	<doc>load sequencer instruction memory (pointer-based)</doc>
+@@ -523,6 +523,15 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<!-- Test specified bit in specified register and set predicate -->
+ 	<value name="CP_REG_TEST" value="0x39" variants="A5XX-"/>
+ 
++	<!--
++	Pass in a D3D12_INDEX_BUFFER_VIEW, for use with CP_DRAW_INDX
++        (which is repurposed as the "implicit index" draw) and
++        CP_DRAW_INDX_INDIRECT_IMPLICIT. It can be either direct or indirect.
++	-->
++	<value name="CP_SET_INDEX_BUFFER" value="0x20" variants="A6XX-"/>
++
++	<value name="CP_DRAW_INDX_INDIRECT_IMPLICIT" value="0x25" variants="A6XX-"/>
++
+ 	<!--
+ 	Seems to set the mode flags which control which CP_SET_DRAW_STATE
+ 	packets are executed, based on their ENABLE_MASK values
+@@ -1038,6 +1047,25 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 	</stripe>
+ </domain>
+ 
++<domain name="CP_SET_INDEX_BUFFER" width="32">
++	<reg32 offset="0" name="0">
++		<bitfield name="INDIRECT" pos="0" type="boolean"/>
++	</reg32>
++	<!--
++		The following is identical to D3D12_INDEX_BUFFER_VIEW. If
++		INDIRECT then INDEX must be the only field, and the index buffer
++		view is read from its address instead.
++	-->
++	<reg64 offset="1" name="INDEX" type="address"/>
++	<reg32 offset="3" name="SIZE" type="uint"/>
++	<reg32 offset="4" name="FORMAT" type="uint"/> <!-- DXGI_FORMAT -->
++</domain>
++
++<domain name="CP_DRAW_INDX_INDIRECT_IMPLICIT" width="32">
++	<reg32 offset="0" name="0" type="vgt_draw_initiator_a4xx"/> <!-- index type is ignored! -->
++	<reg64 offset="1" name="INDIRECT" type="address"/>
++</domain>
++
+ <domain name="CP_DRAW_AUTO" width="32">
+ 	<reg32 offset="0" name="0" type="vgt_draw_initiator_a4xx"/>
+ 	<reg32 offset="1" name="1">
+diff --git a/src/freedreno/vulkan/dgc/meson.build b/src/freedreno/vulkan/dgc/meson.build
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6b0d126cfc89476ff5df824e5a1f4ab9b961475
+--- /dev/null
++++ b/src/freedreno/vulkan/dgc/meson.build
+@@ -0,0 +1,21 @@
++# Copyright © 2023 Valve Corporation
++#
++# SPDX-License-Identifier: MIT
++
++dgc_include_dir = dir_source_root + '/src/freedreno/vulkan/dgc'
++
++dgc_includes = files(
++  'tu_dgc.h',
++)
++
++preprocess_spv = custom_target(
++    'preprocess.spv.h',
++    input : 'preprocess.comp',
++    output : 'preprocess.spv.h',
++    command : [
++      prog_glslang, '-V', '-I' + dgc_include_dir, '--target-env', 'spirv1.5',
++      '-x', '-o', '@OUTPUT@', '@INPUT@', glslang_depfile, glslang_quiet,
++    ],
++    depfile : f'preprocess.d',
++    depend_files: dgc_includes
++  )
+diff --git a/src/freedreno/vulkan/dgc/preprocess.comp b/src/freedreno/vulkan/dgc/preprocess.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cca18afdb28aceb90e8be1e7eb25468f25774be
+--- /dev/null
++++ b/src/freedreno/vulkan/dgc/preprocess.comp
+@@ -0,0 +1,229 @@
++/*
++ * Copyright © 2024 Valve Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#version 460
++
++#extension GL_GOOGLE_include_directive : require
++
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_scalar_block_layout : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++
++#include "tu_dgc.h"
++
++layout(local_size_x = 128) in;
++
++layout(push_constant) uniform CONSTS {
++   tu_dgc_args args;
++};
++
++/* Put source buffers and patchpoints in UBOs to get fast access to them via ldc. */
++layout(set = 0, binding = 0, std430) uniform SRC_BUFFERS {
++   uvec4 data[TU_DGC_BUFFER_MAX_SIZE / 16];
++} src_buffers[TU_DGC_MAX_BUFFERS];
++
++layout(set = 0, binding = 1, std430) uniform SRC_PATCHPOINTS {
++   tu_dgc_patchpoint patchpoints[TU_DGC_MAX_PATCHPOINTS];
++} src_patchpoints[TU_DGC_MAX_BUFFERS];
++
++layout(set = 0, binding = 2, std430) readonly buffer SRC_PIPELINE {
++   uint32_t data[][TU_DGC_PIPELINE_SIZE];
++} pipeline;
++
++#define CP_TYPE7_PKT 0x70000000
++
++#define CP_NOP uint32_t(0x10)
++#define CP_INDIRECT_BUFFER_CHAIN uint32_t(0x57)
++
++uint32_t
++pm4_odd_parity_bit(uint32_t val)
++{
++   /* See: http://graphics.stanford.edu/~seander/bithacks.html#ParityParallel
++    * note that we want odd parity so 0x6996 is inverted.
++    */
++   val ^= val >> 16;
++   val ^= val >> 8;
++   val ^= val >> 4;
++   val &= 0xf;
++   return (~0x6996 >> val) & 1;
++}
++
++uint32_t
++pm4_pkt7_hdr(uint32_t opcode, uint32_t cnt)
++{
++   return CP_TYPE7_PKT | cnt | (pm4_odd_parity_bit(cnt) << 15) |
++         ((opcode & 0x7f) << 16) |
++         ((pm4_odd_parity_bit(opcode) << 23));
++}
++
++struct index_buffer_command {
++   uint64_t address;
++   uint32_t size;
++   uint32_t index_type; /* may be DX or Vulkan type */
++};
++TYPE(index_buffer_command, 4);
++
++#define VK_INDEX_TYPE_UINT16 0
++#define VK_INDEX_TYPE_UINT32 1
++
++#define DXGI_FORMAT_R32_UINT 42
++#define DXGI_FORMAT_R16_UINT 57
++
++/* Return the shift to apply to the index size, which conveniently happens to
++ * be the HW format as well.
++ */
++uint parse_vulkan_index_type(index_buffer_command cmd)
++{
++   if (cmd.index_type == VK_INDEX_TYPE_UINT16)
++      return 1;
++   if (cmd.index_type == VK_INDEX_TYPE_UINT32)
++      return 2;
++   return 0;
++}
++
++uint parse_dx_index_type(index_buffer_command cmd)
++{
++   if (cmd.index_type == DXGI_FORMAT_R16_UINT)
++      return 1;
++   if (cmd.index_type == DXGI_FORMAT_R32_UINT)
++      return 2;
++   return 0;
++}
++
++void main()
++{
++   uint sequence_count =
++      uint64_t(args.sequence_count_addr) != 0 ?
++      min(DEREF(args.sequence_count_addr), args.max_sequence_count) : args.max_sequence_count;
++
++   /* One producer owns the complete CP packet, including the empty case. */
++   if (gl_GlobalInvocationID.x == 0) {
++      uint remaining = sequence_count - min(sequence_count, args.ib_sequence_offset);
++      uint size = min(remaining, args.sequences_per_ib) * args.buffer_stride[args.main_buffer];
++      if (remaining > args.sequences_per_ib)
++         size += 4;
++      uint64_t body = args.dst_buffer_addr[args.main_buffer];
++      DEREF(REF(uvec4)(args.trampoline_addr)) = uvec4(
++         pm4_pkt7_hdr(size == 0 ? CP_NOP : CP_INDIRECT_BUFFER_CHAIN, 3),
++         uint(body), uint(body >> 32), size);
++   }
++
++   uint32_t sequence_id = gl_GlobalInvocationID.x + args.ib_sequence_offset;
++
++   if (sequence_id >= sequence_count || gl_GlobalInvocationID.x >= args.sequences_per_ib)
++      return;
++
++   uint64_t src_indirect_addr = args.src_indirect_addr +
++      uint64_t(sequence_id) * uint64_t(args.src_indirect_stride);
++
++   uint pipeline_id = 0;
++   if (args.src_pipeline_offset != ~0)
++      pipeline_id = DEREF(REF(uint32_t)(src_indirect_addr + args.src_pipeline_offset * 4));
++
++   for (uint buf_idx = 0; buf_idx < args.buffer_count; buf_idx++) {
++      uint buffer_stride = args.buffer_stride[buf_idx];
++      uint64_t dst_addr_start = args.dst_buffer_addr[buf_idx] +
++         gl_GlobalInvocationID.x * buffer_stride * 4;
++      uint64_t dst_addr = dst_addr_start;
++      uint off;
++
++      /* Main vectorized loop, copy the template */
++      for (off = 0; off < buffer_stride / 4; off++, dst_addr += 16)
++         DEREF(REF(uvec4)(dst_addr)) = src_buffers[buf_idx].data[off];
++
++      /* Copy tail of 0-3 dwords */
++      for (uint i = 0; 4 * off + i < buffer_stride; i++, dst_addr += 4)
++         DEREF(REF(uint32_t)(dst_addr)) = src_buffers[buf_idx].data[off][i];
++
++      /* Apply patchpoints */
++      for (uint i = 0; i < args.patchpoint_count[buf_idx]; i++) {
++         tu_dgc_patchpoint patchpoint = src_patchpoints[buf_idx].patchpoints[i];
++         dst_addr = dst_addr_start + patchpoint.dst_offset * 4;
++
++         switch (uint(patchpoint.type)) {
++         case TU_DGC_PATCHPOINT_SRC_DIRECT: {
++            uint64_t src_addr = src_indirect_addr + patchpoint.src_offset * 4;
++            for (uint j = 0; j < patchpoint.size; j++, dst_addr += 4, src_addr += 4)
++               DEREF(REF(uint32_t)(dst_addr)) = DEREF(REF(uint32_t)(src_addr));
++            break;
++         }
++         case TU_DGC_PATCHPOINT_PIPELINE_DIRECT: {
++            for (uint j = 0; j < patchpoint.size; j++, dst_addr += 4)
++               DEREF(REF(uint32_t)(dst_addr)) = pipeline.data[pipeline_id][patchpoint.src_offset + j];
++            break;
++         }
++         case TU_DGC_PATCHPOINT_SRC_INDIRECT: {
++            uint64_t src_addr = src_indirect_addr + patchpoint.src_offset * 4;
++            DEREF(REF(uint64_t)(dst_addr)) = src_addr | (uint64_t(patchpoint.mask) << patchpoint.shift);
++            break;
++         }
++         case TU_DGC_PATCHPOINT_DST_INDIRECT: {
++            uint64_t src_addr = args.dst_buffer_addr[patchpoint.src_buffer] +
++               args.buffer_stride[patchpoint.src_buffer] * 4 * gl_GlobalInvocationID.x + patchpoint.src_offset * 4;
++            DEREF(REF(uint64_t)(dst_addr)) = src_addr | (uint64_t(patchpoint.mask) << patchpoint.shift);
++            break;
++         }
++         case TU_DGC_PATCHPOINT_PIPELINE_FIELD: {
++            uint32_t src = pipeline.data[pipeline_id][patchpoint.src_offset];
++            uint32_t orig = src_buffers[buf_idx].data[patchpoint.dst_offset / 4][patchpoint.dst_offset % 4];
++            DEREF(REF(uint32_t)(dst_addr)) = orig | (src << patchpoint.shift);
++            break;
++         }
++         case TU_DGC_PATCHPOINT_SEQUENCE_INDEX: {
++            DEREF(REF(uint32_t)(dst_addr)) = sequence_id;
++            break;
++         }
++         case TU_DGC_PATCHPOINT_INDEX_VULKAN: {
++            index_buffer_command cmd =
++               DEREF(REF(index_buffer_command)(src_indirect_addr + patchpoint.src_offset * 4));
++            uint index_type = parse_vulkan_index_type(cmd);
++            DEREF(REF(uvec3)(dst_addr)) = uvec3(
++               uint(cmd.address), uint(cmd.address >> 32), cmd.size >> index_type);
++            break;
++         }
++         case TU_DGC_PATCHPOINT_INDEX_DX: {
++            index_buffer_command cmd =
++               DEREF(REF(index_buffer_command)(src_indirect_addr + patchpoint.src_offset * 4));
++            uint index_type = parse_dx_index_type(cmd);
++            DEREF(REF(uvec3)(dst_addr)) = uvec3(
++               uint(cmd.address), uint(cmd.address >> 32), cmd.size >> index_type);
++            break;
++         }
++         case TU_DGC_PATCHPOINT_DRAW_INITIATOR_VULKAN: {
++            index_buffer_command cmd =
++               DEREF(REF(index_buffer_command)(src_indirect_addr + patchpoint.src_offset * 4));
++            uint32_t draw_initiator = pipeline.data[pipeline_id][patchpoint.src_buffer];
++            draw_initiator |= parse_vulkan_index_type(cmd) << patchpoint.shift;
++            DEREF(REF(uint32_t)(dst_addr)) = draw_initiator;
++            break;
++         }
++         case TU_DGC_PATCHPOINT_DRAW_INITIATOR_DX: {
++            index_buffer_command cmd =
++               DEREF(REF(index_buffer_command)(src_indirect_addr + patchpoint.src_offset * 4));
++            uint32_t draw_initiator = pipeline.data[pipeline_id][patchpoint.src_buffer];
++            draw_initiator |= parse_dx_index_type(cmd) << patchpoint.shift;
++            DEREF(REF(uint32_t)(dst_addr)) = draw_initiator;
++            break;
++         }
++         case TU_DGC_PATCHPOINT_MAX_DRAW_COUNT: {
++            DEREF(REF(uint32_t)(dst_addr)) = args.max_draw_count;
++            break;
++         }
++         case TU_DGC_PATCHPOINT_VBO: {
++            uint64_t src_addr = src_indirect_addr + patchpoint.src_offset * 4;
++            uint64_t vbo_addr = DEREF(REF(uint64_t)(src_addr));
++            uint32_t vbo_size = DEREF(REF(uint32_t)(src_addr + 8));
++            DEREF(REF(uint64_t)(dst_addr)) = vbo_addr;
++            DEREF(REF(uint32_t)(dst_addr + 8)) = vbo_addr != 0 ? vbo_size : 0;
++            break;
++         }
++         }
++      }
++   }
++}
+diff --git a/src/freedreno/vulkan/dgc/tu_dgc.h b/src/freedreno/vulkan/dgc/tu_dgc.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3178f892e8944b9dee08f5a673ae13087eeaf3eb
+--- /dev/null
++++ b/src/freedreno/vulkan/dgc/tu_dgc.h
+@@ -0,0 +1,159 @@
++/*
++ * Copyright © 2024 Valve Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef TU_DGC_H
++#define TU_DGC_H
++
++#ifdef VULKAN
++
++#define TYPE(type, align)                                                     \
++   layout(buffer_reference, buffer_reference_align = align, scalar) buffer type##_ref \
++   {                                                                          \
++      type value;                                                             \
++   };
++
++#define REF(type)  type##_ref
++#define DEREF(var) var.value
++
++TYPE(uint32_t, 4)
++TYPE(uint64_t, 4)
++TYPE(uvec3, 4)
++TYPE(uvec4, 4)
++
++#else
++
++#include <stdint.h>
++#define TYPE(type, align)
++#define REF(type) uint64_t
++
++#endif
++
++/* A DGC layout consists of a collection of template buffers, that represent
++ * command streams, draw parameters, etc. and a set of patchpoints. The
++ * preprocess buffer contains an array of "maxSequenceCount" buffers for each
++ * template buffer with the final data for that sequence, plus the trampoline
++ * IB. The preprocess shader takes the template buffers and a sequence of
++ * patchpoints for each destination buffer and fills out the final buffers for
++ * each sequence.
++ *
++ * The size of an IB is limited, so we have to support multiple IBs, each with
++ * its own trampoline, which means that the layout of the main command stream
++ * buffer (which the first trampoline points to) is a bit more complicated. We
++ * have to calculate how many sequences can fit in an IB and split it up into
++ * IBs, each of which ends in a trampoline pointing to the next IB:
++ *
++ * T_0 ... IB_0 T_1 -> IB_1 ... T_N -> IB_N
++ *
++ * Trampolines other than the first one (which is called from the main
++ * command stream) are at the end of the previous IB.
++ */
++
++/* Replace "size" dwords at "dst_offset" with the data at
++ * "indirectAddress + sequence_id * indirectStride + src_offset"
++ */
++#define TU_DGC_PATCHPOINT_SRC_DIRECT 0
++
++/* Replace "size" dwords at "dst_offset" with the pipeline data at
++ * "src_offset".
++ */
++#define TU_DGC_PATCHPOINT_PIPELINE_DIRECT 1
++
++/* Replace 2 dwords at "dst_offset" with the address of
++ * "indirectAddress + sequence_id * indirectStride + src_offset." Additionally
++ * OR (mask << shift), in order to construct a UBO descriptor.
++ */
++#define TU_DGC_PATCHPOINT_SRC_INDIRECT 2
++
++/* Replace 2 dwords at "dst_offset" with the address of the destination buffer
++ * "dst_buffer" for this sequence plus "src_offset." Additionally OR (mask <<
++ * shift), in order to construct a UBO descriptor.
++ */
++#define TU_DGC_PATCHPOINT_DST_INDIRECT 3
++
++/* OR the given dword at "dst_offset" with the pipeline data shifted by
++ * "shift".
++ */
++#define TU_DGC_PATCHPOINT_PIPELINE_FIELD 4
++
++/* Set the given dword to the sequence index */
++#define TU_DGC_PATCHPOINT_SEQUENCE_INDEX 5
++
++/* Read the VkBindIndexBufferIndirectCommandEXT from src_offset and set:
++ * - index base
++ * - max index (from index size and index type)
++ */
++#define TU_DGC_PATCHPOINT_INDEX_VULKAN 7
++
++/* Read the D3D12_INDEX_BUFFER_VIEW from src_offset and set:
++ * - draw initiator: patch in the index type
++ * - index base
++ * - max index (from index size and index type)
++ */
++#define TU_DGC_PATCHPOINT_INDEX_DX 8
++
++/* Read the VkBindIndexBufferIndirectCommandEXT from src_offset, read a dword
++ * from "src_buffer", and patch in the parsed index size shifted by "shift".
++ */
++#define TU_DGC_PATCHPOINT_DRAW_INITIATOR_VULKAN 9
++
++/* Read the D3D12_INDEX_BUFFER_VIEW from src_offset, read a dword from
++ * "src_buffer" pipeline, and patch in the parsed index size shifted by
++ * "shift".
++ */
++#define TU_DGC_PATCHPOINT_DRAW_INITIATOR_DX 10
++
++/* Replace with the max_draw_count argument */
++#define TU_DGC_PATCHPOINT_MAX_DRAW_COUNT 11
++
++/* Similar to a DIRECT_SRC patchpoint, but with a hardcoded size of 3, and set
++ * the last dword (the size) to 0 if the first two (the address) is 0 to make
++ * sure that robustness works correctly.
++ */
++#define TU_DGC_PATCHPOINT_VBO 12
++
++struct tu_dgc_patchpoint {
++   uint32_t src_offset;
++   uint32_t src_buffer;
++   uint32_t dst_offset;
++   uint32_t size;
++   uint32_t type;
++   uint32_t shift;
++   uint32_t mask;
++};
++
++/* For draws:
++ * - Command buffer
++ * - Push constants draw state
++ * - VBO draw state
++ * - VBO stride draw state
++ * For dispatches:
++ * - Command buffer
++ * - Push constants IB (to be consistent with draws)
++ * - Driver params UBO
++ */
++#define TU_DGC_MAX_BUFFERS 4
++#define TU_DGC_BUFFER_MAX_SIZE 2048
++#define TU_DGC_MAX_PATCHPOINTS 512
++#define TU_DGC_PIPELINE_SIZE 512
++
++struct tu_dgc_args {
++   REF(uint32_t) sequence_count_addr; /* sequenceCountAddress in the API */
++   uint64_t trampoline_addr;
++   uint64_t dst_buffer_addr[TU_DGC_MAX_BUFFERS];
++   uint64_t src_indirect_addr; /* indirectAddress in the API */
++   uint32_t src_indirect_stride; /* indirectStride in the API */
++   uint32_t max_sequence_count; /* maxSequenceCount in the API */
++   uint32_t max_draw_count; /* maxDrawCount in the API */
++   uint32_t ib_sequence_offset;
++   uint32_t sequences_per_ib;
++   uint32_t src_pipeline_offset;
++   uint32_t buffer_count;
++   uint32_t main_buffer;
++   uint32_t buffer_stride[TU_DGC_MAX_BUFFERS]; /* in dwords */
++   uint32_t patchpoint_count[TU_DGC_MAX_BUFFERS];
++};
++
++#endif
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index c0dcab15109b0bccaef050378e3653f3bf64144d..9603ebb854f90240b580c495f37eb85fd64cea5c 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -42,6 +42,7 @@ libtu_files = files(
+   'tu_cs_breadcrumbs.cc',
+   'tu_cs.cc',
+   'tu_device.cc',
++  'tu_device_generated_commands.cc',
+   'tu_descriptor_set.cc',
+   'tu_dynamic_rendering.cc',
+   'tu_event.cc',
+@@ -92,6 +93,8 @@ libtu_files += custom_target(
+ )
+ 
+ subdir('bvh')
++subdir('dgc')
++libtu_files += preprocess_spv
+ 
+ libtu_includes = [
+     inc_include,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index f3c9a30f3794b7b50958ed636c8bc597892e2732..d64179053651e759ab6c484dda1265ad83ad7508 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -24,6 +24,7 @@
+ #include "tu_clear_blit.h"
+ #include "tu_cs.h"
+ #include "tu_event.h"
++#include "tu_device_generated_commands.h"
+ #include "tu_image.h"
+ #include "tu_knl.h"
+ #include "tu_perfetto.h"
+@@ -3178,7 +3179,8 @@ tu7_emit_concurrent_binning_start(struct tu_cmd_buffer *cmd,
+                                   struct tu_cs *cs,
+                                   bool disable_cb)
+ {
+-   if (tu7_cb_disable_reason(disable_cb, cmd, "disable_cb") ||
++   if (tu7_cb_disable_reason(cmd->state.rp.has_dgc, cmd, "generated commands") ||
++       tu7_cb_disable_reason(disable_cb, cmd, "disable_cb") ||
+        /* LRZ can only be cleared via fast clear in BV. Disable CB if we can't
+         * use it.
+         */
+@@ -4753,7 +4755,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+       sp_bindless_base_reg = __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg;
+       hlsq_bindless_base_reg = REG_A6XX_HLSQ_CS_BINDLESS_BASE(0);
+ 
+-      cs = &cmd->cs;
++      cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+    }
+ 
+    if (descriptors_state->max_sets_bound > 0) {
+@@ -5929,6 +5931,12 @@ vk2tu_access(VkAccessFlags2 flags, VkAccessFlags3KHR flags2,
+              bool sparse_aliasing)
+ {
+    BITMASK_ENUM(tu_cmd_access_mask) mask = 0;
++   if ((flags & VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT) ||
++       ((stages & VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT) && (flags & VK_ACCESS_2_MEMORY_READ_BIT)))
++      mask |= TU_ACCESS_UCHE_READ | TU_ACCESS_SYSMEM_READ;
++   if ((flags & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT) ||
++       ((stages & VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT) && (flags & VK_ACCESS_2_MEMORY_WRITE_BIT)))
++      mask |= TU_ACCESS_UCHE_WRITE | TU_ACCESS_CP_WRITE;
+ 
+    if (gfx_read_access(flags, stages,
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+@@ -6191,7 +6199,8 @@ vk2tu_single_stage(struct tu_device *dev,
+       return TU_STAGE_BV_CP;
+ 
+    if (vk_stage == VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT ||
+-       vk_stage == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
++       vk_stage == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT ||
++       vk_stage == VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT)
+       return dst ? TU_STAGE_BV_CP : TU_STAGE_BR;
+ 
+    if (vk_stage == VK_PIPELINE_STAGE_2_HOST_BIT)
+@@ -6280,6 +6289,7 @@ tu_render_pass_state_merge(struct tu_render_pass_state *dst,
+                            const struct tu_render_pass_state *src)
+ {
+    dst->xfb_used |= src->xfb_used;
++   dst->has_dgc |= src->has_dgc;
+    dst->has_tess |= src->has_tess;
+    dst->has_prim_generated_query_in_rp |= src->has_prim_generated_query_in_rp;
+    dst->has_vtx_stats_query_in_rp |= src->has_vtx_stats_query_in_rp;
+@@ -7745,7 +7755,7 @@ tu7_emit_inline_ubo(struct tu_cs *cs,
+    tu_cs_emit_qw(cs, iova | ((uint64_t)A6XX_UBO_1_SIZE(size_vec4s) << 32));
+ }
+ 
+-static void
++void
+ tu_emit_inline_ubo(struct tu_cs *cs,
+                    const struct tu_const_state *const_state,
+                    const struct ir3_const_state *ir_const_state,
+@@ -7910,7 +7920,7 @@ tu7_emit_bindless_base_addresses(struct tu_cs *cs,
+    tu_cs_emit_qw(cs, iova | ((uint64_t) A6XX_UBO_1_SIZE(size_vec4s) << 32));
+ }
+ 
+-static void
++void
+ tu_emit_bindless_base_addresses(struct tu_cs *cs,
+                                 const struct tu_const_state *const_state,
+                                 const struct ir3_const_state *ir_const_state,
+@@ -7929,7 +7939,7 @@ tu_emit_bindless_base_addresses(struct tu_cs *cs,
+ }
+ 
+ template <chip CHIP>
+-static struct tu_draw_state
++struct tu_draw_state
+ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
+ {
+    uint32_t dwords = 0;
+@@ -7989,6 +7999,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
+ 
+    return tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+ }
++TU_GENX(tu_emit_consts);
+ 
+ /* Returns true if stencil may be written when depth test fails.
+  * This could be either from stencil written on depth test fail itself,
+@@ -8592,6 +8603,35 @@ tu_draw_fb_drain(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    }
+ }
+ 
++/* Prepare immutable draw words. Explicit preprocessing may use a state
++ * command buffer which has not begun rendering, so keep its drain when the
++ * shader could read the eventual attachments. The render-mode condition
++ * skips the drain for GMEM and binning. */
++void
++tu_dgc_draw_prefix(struct tu_cmd_buffer *cmd, struct tu_indirect_command_layout *layout,
++                   const struct tu_shader *fs, uint32_t *words)
++{
++   struct tu_cs cs;
++   tu_cs_init_external(&cs, cmd->device, words, words + TU_DGC_PREFIX_DWORDS, 0, false);
++   tu_cs_reserve_space(&cs, TU_DGC_PREFIX_DWORDS);
++   const auto policy = tu_get_fb_drain_policy(cmd->device->darwin_a830_fb_coherent);
++   const bool inherited = !layout->bind_pipeline && cmd->state.subpass;
++   const char *why = inherited ? tu_draw_reads_own_attachments(cmd, policy == TU_FB_DRAIN_ALL) :
++      ((fs && (fs->fs.dynamic_input_attachments_used || (fs->variant && fs->variant->num_samp))) ||
++       policy == TU_FB_DRAIN_ALL ? "generated draw with attachment feedback" : NULL);
++   if (why && policy != TU_FB_DRAIN_OFF &&
++       !(inherited && policy == TU_FB_DRAIN_A830_COHERENT && tu_can_skip_fb_drain(cmd)))
++      tu_sysmem_feedback_flush<A8XX>(cmd, &cs, why);
++   if (layout->bind_index_buffer)
++      tu_cs_emit_regs(&cs, PC_RESTART_INDEX(A8XX, .dword = UINT32_MAX));
++   const unsigned remaining = cs.end - cs.cur;
++   if (remaining) {
++      tu_cs_emit_pkt7(&cs, CP_NOP, remaining - 1);
++      for (unsigned i = 1; i < remaining; i++)
++         tu_cs_emit(&cs, 0);
++   }
++}
++
+ template <chip CHIP>
+ static VkResult
+ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8898,26 +8938,28 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    return VK_SUCCESS;
+ }
+ 
+-static uint32_t
+-tu_draw_initiator(struct tu_cmd_buffer *cmd, enum pc_di_src_sel src_sel)
++uint32_t
++tu_draw_initiator_from_state(VkPrimitiveTopology topology,
++                             unsigned patch_control_points,
++                             struct tu_shader **shaders,
++                             enum a4xx_index_size index_size,
++                             enum pc_di_src_sel src_sel)
+ {
+-   enum pc_di_primtype primtype =
+-      tu6_primtype((VkPrimitiveTopology)cmd->vk.dynamic_graphics_state.ia.primitive_topology);
++   enum pc_di_primtype primtype = tu6_primtype(topology);
+ 
+    if (primtype == DI_PT_PATCHES0)
+-      primtype = (enum pc_di_primtype) (primtype +
+-                                        cmd->vk.dynamic_graphics_state.ts.patch_control_points);
++      primtype = (enum pc_di_primtype) (primtype + patch_control_points);
+ 
+    uint32_t initiator =
+       CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(primtype) |
+       CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(src_sel) |
+-      CP_DRAW_INDX_OFFSET_0_INDEX_SIZE((enum a4xx_index_size) cmd->state.index_size) |
++      CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(index_size) |
+       CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY);
+ 
+-   if (cmd->state.shaders[MESA_SHADER_GEOMETRY]->variant)
++   if (shaders[MESA_SHADER_GEOMETRY]->variant)
+       initiator |= CP_DRAW_INDX_OFFSET_0_GS_ENABLE;
+ 
+-   const struct tu_shader *tes = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
++   const struct tu_shader *tes = shaders[MESA_SHADER_TESS_EVAL];
+    if (tes->variant) {
+       switch (tes->variant->key.tessellation) {
+       case IR3_TESS_TRIANGLES:
+@@ -8937,6 +8979,17 @@ tu_draw_initiator(struct tu_cmd_buffer *cmd, enum pc_di_src_sel src_sel)
+    return initiator;
+ }
+ 
++static uint32_t
++tu_draw_initiator(struct tu_cmd_buffer *cmd, enum pc_di_src_sel src_sel)
++{
++   return tu_draw_initiator_from_state(
++      (VkPrimitiveTopology)cmd->vk.dynamic_graphics_state.ia.primitive_topology,
++      cmd->vk.dynamic_graphics_state.ts.patch_control_points,
++      cmd->state.shaders,
++      (enum a4xx_index_size)cmd->state.index_size,
++      src_sel);
++}
++
+ 
+ static uint32_t
+ vs_params_offset(struct tu_cmd_buffer *cmd)
+@@ -9227,9 +9280,10 @@ TU_GENX(tu_CmdDrawMultiIndexedEXT);
+ static void
+ draw_wfm(struct tu_cmd_buffer *cmd)
+ {
+-   cmd->state.renderpass_cache.flush_bits |=
+-      cmd->state.renderpass_cache.pending_flush_bits & TU_CMD_FLAG_WAIT_FOR_ME;
+-   cmd->state.renderpass_cache.pending_flush_bits &= ~TU_CMD_FLAG_WAIT_FOR_ME;
++   struct tu_cache_state *cache =
++      cmd->state.pass ? &cmd->state.renderpass_cache : &cmd->state.cache;
++   cache->flush_bits |= cache->pending_flush_bits & TU_CMD_FLAG_WAIT_FOR_ME;
++   cache->pending_flush_bits &= ~TU_CMD_FLAG_WAIT_FOR_ME;
+ }
+ 
+ template <chip CHIP>
+@@ -9652,7 +9706,10 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+        (info->blocks[0] == 0 || info->blocks[1] == 0 || info->blocks[2] == 0))
+       return;
+ 
+-   struct tu_cs *cs = &cmd->cs;
++   /* Note: This can only be called inside a render pass when called by
++    * CmdExecuteGeneratedCommands() to run the preprocess shader.
++    */
++   struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+    struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+ 
+    bool emit_instrlen_workaround =
+@@ -9663,7 +9720,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+     * could be overwritten by reg stomping in a renderpass or blit.
+     */
+    if (cmd->device->dbg_renderpass_stomp_cs) {
+-      tu_cs_emit_state_ib(&cmd->cs, shader->state);
++      tu_cs_emit_state_ib(cs, shader->state);
+       cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+    }
+ 
+@@ -9692,7 +9749,10 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+    /* TODO: We could probably flush less if we add a compute_flush_bits
+     * bitfield.
+     */
+-   tu_emit_cache_flush<CHIP>(cmd);
++   if (cmd->state.pass)
++      tu_emit_cache_flush_renderpass<CHIP>(cmd);
++   else
++      tu_emit_cache_flush<CHIP>(cmd);
+ 
+    /* note: no reason to have this in a separate IB */
+    tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
+@@ -9706,7 +9766,8 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+    cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+ 
+-   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
++   if (!cmd->state.pass)
++      tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+ 
+    const uint16_t *local_size = shader->variant->local_size;
+    const uint32_t *num_groups = info->blocks;
+@@ -9972,6 +10033,125 @@ tu_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
+ }
+ TU_GENX(tu_CmdDispatchIndirect);
+ 
++template <chip CHIP>
++VKAPI_ATTR void VKAPI_CALL
++tu_CmdExecuteGeneratedCommandsEXT(
++    VkCommandBuffer                             commandBuffer,
++    VkBool32                                    isPreprocessed,
++    const VkGeneratedCommandsInfoEXT*           pGeneratedCommandsInfo)
++{
++   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(tu_indirect_command_layout, layout,
++                  pGeneratedCommandsInfo->indirectCommandsLayout);
++
++   if (cmd->state.pass)
++      cmd->state.rp.has_dgc = true;
++
++   if (!isPreprocessed) {
++      tu_preprocess<CHIP>(cmd, cmd, pGeneratedCommandsInfo);
++      if (cmd->vk.record_result != VK_SUCCESS)
++         return;
++
++   }
++
++   /* UCHE produces both packets consumed by CP and constant tables fetched
++    * by the shaders. Explicit and inline execution share these consumers. */
++   struct tu_cache_state *cache =
++      cmd->state.pass ? &cmd->state.renderpass_cache : &cmd->state.cache;
++   tu_flush_for_access(cache,
++                       (enum tu_cmd_access_mask) (TU_ACCESS_UCHE_WRITE | TU_ACCESS_CP_WRITE),
++                       (enum tu_cmd_access_mask) (TU_ACCESS_UCHE_READ | TU_ACCESS_SYSMEM_READ));
++   cache->flush_bits |=
++      TU_CMD_FLAG_WAIT_FOR_IDLE |
++      TU_CMD_FLAG_WAIT_FOR_ME;
++
++   draw_wfm(cmd);
++
++   tu_dgc_begin(cmd, pGeneratedCommandsInfo);
++
++   struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
++
++   /* With indirect execution sets, we don't know which pipeline we will use
++    * and have to conservatively use the pipeline layout, which is the same
++    * for all pipelines, to determine the push const size when emitting push
++    * constants.
++    */
++   struct tu_push_constant_range old_range;
++   if (layout->bind_pipeline) {
++      old_range = cmd->state.program.shared_consts;
++      cmd->state.program.shared_consts = (tu_push_constant_range) {
++         .lo_dwords = 0,
++         .dwords = layout->push_constant_size / 4,
++         .type = IR3_PUSH_CONSTS_SHARED_PREAMBLE,
++      };
++      if (!layout->dispatch)
++         cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
++   }
++
++   if (layout->dispatch) {
++      if (cmd->state.dirty & TU_CMD_DIRTY_COMPUTE_DESC_SETS) {
++         tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
++         tu_cs_emit_state_ib(cs, cmd->state.compute_load_state);
++      }
++
++      cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
++
++      tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
++
++      tu_emit_cache_flush<CHIP>(cmd);
++   } else {
++      if (layout->bind_pipeline)
++         tu_lrz_disable_during_renderpass<CHIP>(cmd, "GPU-selected graphics pipeline");
++
++      tu6_emit_empty_vs_params<CHIP>(cmd);
++
++      tu6_draw_common<CHIP>(cmd, cs, layout->draw_indexed, 0);
++
++      tu_emit_cache_flush_renderpass<CHIP>(cmd);
++   }
++
++   if (layout->bind_pipeline) {
++      cmd->state.program.shared_consts = old_range;
++   }
++
++   /* Call the trampoline buffer.
++    *
++    * TODO: for draw_cs (IB2), add it to the list of entries instead. This
++    * will be necessary for a6xx (to avoid IB3) and to use FSDT on a7xx (since
++    * the trampoline needs to execute in IB2 to be able to execute the IB
++    * indirectly, instead of a jump).
++    *
++    * In theory we could also include it directly in IB1, but that would
++    * require a new kernel submit ABI that uses addresses instead of BO
++    * indices and it's not as important.
++    */
++   tu_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
++   tu_cs_emit_qw(cs, pGeneratedCommandsInfo->preprocessAddress);
++   tu_cs_emit(cs, 4 /* CP_INDIRECT_BUFFER_CHAIN size */);
++
++   /* This NOP is necessary because of how the IB prefetching works: the SQE
++    * will look for another CP_INDIRECT_BUFFER packet immediately after the
++    * one above and start prefetching its contents before we encounter the
++    * CP_INDIRECT_BUFFER_CHAIN, resulting in commands fetched in the wrong
++    * order. This means we cannot have the IB above followed by another IB.
++    * The NOP acts a barrier for IB prefetching in case the next command emits
++    * an IB at the beginning.
++    */
++   tu_cs_emit_pkt7(cs, CP_NOP, 0);
++
++   tu_dgc_end(cmd, pGeneratedCommandsInfo);
++   if (layout->bind_index_buffer)
++      BITSET_SET(cmd->vk.dynamic_graphics_state.dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
++
++   if (!layout->dispatch)
++      cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE | TU_CMD_DIRTY_LRZ |
++                          TU_CMD_DIRTY_SHADER_CONSTS | TU_CMD_DIRTY_VS_PARAMS;
++   else if (layout->bind_pipeline && cmd->state.shaders[MESA_SHADER_COMPUTE])
++      tu_cs_emit_state_ib(cs, cmd->state.shaders[MESA_SHADER_COMPUTE]->state);
++}
++TU_GENX(tu_CmdExecuteGeneratedCommandsEXT);
++
++
+ void
+ tu_dispatch_unaligned(VkCommandBuffer commandBuffer,
+                       uint32_t x, uint32_t y, uint32_t z)
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 84d63ace11e73ebc753bc435c1e5ba626ef44d5f..93f1f130408f1d816c9c8bc5f70d146bfaad6b92 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -308,6 +308,7 @@ struct tu_tess_params {
+ struct tu_render_pass_state
+ {
+    bool xfb_used;
++   bool has_dgc;
+    bool has_tess;
+    bool has_prim_generated_query_in_rp;
+    bool has_vtx_stats_query_in_rp;
+@@ -815,6 +816,10 @@ void tu_emit_cache_flush_ccu(struct tu_cmd_buffer *cmd_buffer,
+                              struct tu_cs *cs,
+                              enum tu_cmd_ccu_state ccu_state);
+ 
++template <chip CHIP>
++struct tu_draw_state
++tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute);
++
+ void
+ tu_append_pre_chain(struct tu_cmd_buffer *cmd,
+                     struct tu_cmd_buffer *secondary);
+@@ -866,6 +871,28 @@ tu_flush_for_access(struct tu_cache_state *cache,
+                     enum tu_cmd_access_mask src_mask,
+                     enum tu_cmd_access_mask dst_mask);
+ 
++void
++tu_emit_bindless_base_addresses(struct tu_cs *cs,
++                                const struct tu_const_state *const_state,
++                                const struct ir3_const_state *ir_const_state,
++                                mesa_shader_stage type,
++                                struct tu_descriptor_state *descriptors);
++
++void
++tu_emit_inline_ubo(struct tu_cs *cs,
++                   const struct tu_const_state *const_state,
++                   const struct ir3_const_state *ir_const_state,
++                   unsigned constlen,
++                   mesa_shader_stage type,
++                   struct tu_descriptor_state *descriptors);
++
++uint32_t
++tu_draw_initiator_from_state(VkPrimitiveTopology topology,
++                             unsigned patch_control_points,
++                             struct tu_shader **shaders,
++                             enum a4xx_index_size index_size,
++                             enum pc_di_src_sel src_sel);
++
+ static inline struct tu_descriptor_state *
+ tu_get_descriptors_state(struct tu_cmd_buffer *cmd_buffer,
+                          VkPipelineBindPoint bind_point)
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index be6b6aff5010262989ef87792f82c7b8c271580b..45461b3c4a75de3c14910bb7b60dcb0250bef45e 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -38,6 +38,7 @@
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+ #include "tu_descriptor_set.h"
++#include "tu_device_generated_commands.h"
+ #include "tu_dynamic_rendering.h"
+ #include "tu_image.h"
+ #include "tu_pass.h"
+@@ -342,6 +343,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_descriptor_buffer = true,
+       .EXT_descriptor_indexing = true,
+       .EXT_device_address_binding_report = true,
++      .EXT_device_generated_commands = device->darwin_dgc,
+       .EXT_device_memory_report = true,
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+       .EXT_display_control = true,
+@@ -716,6 +718,10 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* VK_EXT_depth_clip_enable */
+    features->depthClipEnable = true;
+ 
++   /* VK_EXT_device_generated_commands */
++   features->deviceGeneratedCommands =
++      pdevice->darwin_dgc;
++
+    /* VK_EXT_descriptor_buffer */
+    features->descriptorBuffer = true;
+    features->descriptorBufferCaptureReplay = pdevice->has_set_iova;
+@@ -1329,6 +1335,35 @@ tu_get_properties(struct tu_physical_device *pdevice,
+    props->driverVersion = vk_get_driver_version();
+    props->vendorID = pdevice->instance->drirc.debug.force_vk_vendor != 0 ?
+                      pdevice->instance->drirc.debug.force_vk_vendor : 0x5143;
++   if (pdevice->darwin_dgc) {
++      props->maxIndirectPipelineCount = TU_DGC_MAX_PIPELINES;
++      props->maxIndirectShaderObjectCount = 0;
++      props->maxIndirectSequenceCount = 1u << 20;
++      props->maxIndirectCommandsTokenCount = 128;
++      props->maxIndirectCommandsIndirectStride = 2048;
++      props->maxIndirectCommandsTokenOffset = 2047;
++      props->supportedIndirectCommandsInputModes =
++         VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT |
++         VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT;
++      props->supportedIndirectCommandsShaderStages =
++         VK_SHADER_STAGE_COMPUTE_BIT |
++         VK_SHADER_STAGE_VERTEX_BIT |
++         VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
++         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
++         VK_SHADER_STAGE_GEOMETRY_BIT |
++         VK_SHADER_STAGE_FRAGMENT_BIT;
++      props->supportedIndirectCommandsShaderStagesPipelineBinding =
++         VK_SHADER_STAGE_COMPUTE_BIT |
++         VK_SHADER_STAGE_VERTEX_BIT |
++         VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
++         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
++         VK_SHADER_STAGE_GEOMETRY_BIT |
++         VK_SHADER_STAGE_FRAGMENT_BIT;
++      props->supportedIndirectCommandsShaderStagesShaderBinding = 0;
++      props->deviceGeneratedCommandsTransformFeedback = true;
++      props->deviceGeneratedCommandsMultiDrawIndirectCount = true;
++   }
++
+    props->deviceID = pdevice->dev_id.chip_id;
+    props->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+ 
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index c0a17d111fd1fa197727050350a9732df2e734a0..5b00e55a98a784c1c640b3419d0a9d61ec1dc5c8 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -131,6 +131,7 @@ struct tu_physical_device
+    /* Whether TU_SPARSE_VMA_MAP_ZERO can be used. */
+    bool has_sparse_prr;
+    /* Whether lazy allocations are supported. */
++   bool darwin_dgc;
+    bool has_lazy_bos;
+    uint64_t va_start;
+    uint64_t va_size;
+diff --git a/src/freedreno/vulkan/tu_device_generated_commands.cc b/src/freedreno/vulkan/tu_device_generated_commands.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac3bb50bf9a08824df7508fee89d4870b3cd2dfc
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_device_generated_commands.cc
+@@ -0,0 +1,2012 @@
++/*
++ * Copyright © 2021 Google
++ * Copyright © 2024 Valve Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "tu_cmd_buffer.h"
++#include "tu_device_generated_commands.h"
++#include "tu_device.h"
++#include "tu_descriptor_set.h"
++
++#include "common/freedreno_gpu_event.h"
++
++static const uint32_t preprocess_spv[] = {
++#include "dgc/preprocess.spv.h"
++};
++
++#define COMPUTE_DP_SIZE 8
++#define SHADER_INLINE_UBO_CMDS_SIZE (MAX_INLINE_UBOS * 6)
++#define GRAPHICS_INLINE_UBO_CMDS_SIZE (5 * SHADER_INLINE_UBO_CMDS_SIZE)
++
++struct tu_dgc_shader_draw_state {
++   uint64_t iova;
++   uint32_t word0;
++   uint32_t padding;
++};
++
++static tu_dgc_shader_draw_state
++emit_draw_state(struct tu_draw_state state)
++{
++   return (struct tu_dgc_shader_draw_state) {
++      .iova = state.iova,
++      .word0 = state.size ? CP_SET_DRAW_STATE__0_COUNT(state.size) :
++         CP_SET_DRAW_STATE__0_DISABLE,
++   };
++}
++
++struct tu_dgc_compute_pipeline_data {
++   uint64_t shader_iova;
++   uint32_t shader_size;
++   uint32_t driver_param_opcode; /* Either CP_LOAD_STATE6_FRAG or a NOP */
++   uint32_t driver_param_ubo_idx;
++   uint32_t compute_driver_params[COMPUTE_DP_SIZE];
++   uint32_t cs_ndrange_0;
++   uint32_t exec_cs_indirect_3;
++   uint32_t user_consts_size;
++   uint32_t inline_ubo_commands[SHADER_INLINE_UBO_CMDS_SIZE];
++};
++
++
++struct tu_dgc_graphics_pipeline_data {
++   /* This isn't really part of the pipeline, but just pass it here to avoid
++    * creating a new thing for cmdbuf state that must be patched in.
++    */
++   uint32_t prefix[TU_DGC_PREFIX_DWORDS];
++   uint64_t index_base;
++   uint32_t max_index;
++
++   uint32_t vs_params_offset;
++   uint32_t pc_tess_cntl;
++
++   struct tu_dgc_shader_draw_state program_config;
++   struct tu_dgc_shader_draw_state vs, vs_binning;
++   struct tu_dgc_shader_draw_state hs;
++   struct tu_dgc_shader_draw_state ds;
++   struct tu_dgc_shader_draw_state gs, gs_binning;
++   struct tu_dgc_shader_draw_state vpc;
++   struct tu_dgc_shader_draw_state fs;
++   struct tu_dgc_shader_draw_state patch_control_points, depth_state;
++
++   uint32_t draw_initiator;
++
++   uint32_t vbo_size;
++   uint32_t vbo_stride_size;
++   uint32_t user_consts_size;
++   uint32_t inline_ubo_commands[GRAPHICS_INLINE_UBO_CMDS_SIZE];
++};
++
++static_assert(sizeof(tu_dgc_compute_pipeline_data) <= TU_DGC_PIPELINE_SIZE * 4);
++static_assert(sizeof(tu_dgc_graphics_pipeline_data) <= TU_DGC_PIPELINE_SIZE * 4);
++
++static void
++emit_patchpoint(struct tu_indirect_command_layout *layout,
++                struct tu_dgc_cs *cs, unsigned dwords,
++                const struct tu_dgc_patchpoint *patchpoint)
++{
++   struct tu_dgc_patchpoint patchpoint_out = *patchpoint;
++   patchpoint_out.size = dwords;
++   patchpoint_out.dst_offset = cs->cs.cur - cs->cs.start;
++   tu_cs_emit_array(&cs->patchpoint_cs, (uint32_t *)&patchpoint_out,
++                    sizeof(patchpoint_out) / 4);
++
++}
++
++static void
++emit_direct_src_patchpoint(struct tu_indirect_command_layout *layout,
++                           struct tu_dgc_cs *cs, unsigned offset, unsigned dwords)
++{
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.src_offset = offset;
++   patchpoint.type = TU_DGC_PATCHPOINT_SRC_DIRECT;
++   emit_patchpoint(layout, cs, dwords, &patchpoint);
++   for (unsigned i = 0; i < dwords; i++)
++      tu_cs_emit(&cs->cs, 0);
++}
++
++static void
++_emit_direct_pipeline_patchpoint(struct tu_indirect_command_layout *layout,
++                                 struct tu_dgc_cs *cs,
++                                 unsigned pipeline_offset,
++                                 unsigned dwords)
++{
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.src_offset = pipeline_offset;
++   patchpoint.type = TU_DGC_PATCHPOINT_PIPELINE_DIRECT;
++   emit_patchpoint(layout, cs, dwords, &patchpoint);
++   for (unsigned i = 0; i < dwords; i++)
++      tu_cs_emit(&cs->cs, 0);
++}
++
++#define emit_direct_pipeline_patchpoint_compute(layout, cs, pipeline_field, dwords)   \
++   _emit_direct_pipeline_patchpoint(layout, cs,                               \
++                                    offsetof(struct tu_dgc_compute_pipeline_data, \
++                                             pipeline_field) / 4, dwords)
++
++#define emit_direct_pipeline_patchpoint_graphics(layout, cs, pipeline_field, dwords)   \
++   _emit_direct_pipeline_patchpoint(layout, cs,                               \
++                                    offsetof(struct tu_dgc_graphics_pipeline_data, \
++                                             pipeline_field) / 4, dwords)
++static void
++emit_indirect_src_patchpoint(struct tu_indirect_command_layout *layout,
++                             struct tu_dgc_cs *cs, unsigned offset,
++                             unsigned mask, unsigned shift)
++{
++   assert(mask <= UINT16_MAX);
++   assert(shift < 64);
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.src_offset = offset;
++   patchpoint.mask = mask;
++   patchpoint.shift = shift;
++   patchpoint.type = TU_DGC_PATCHPOINT_SRC_INDIRECT;
++   emit_patchpoint(layout, cs, 2, &patchpoint);
++   tu_cs_emit(&cs->cs, 0);
++   tu_cs_emit(&cs->cs, 0);
++}
++
++static void
++emit_indirect_dst_patchpoint(struct tu_indirect_command_layout *layout,
++                             struct tu_dgc_cs *cs, struct tu_dgc_cs *dst,
++                             unsigned offset, unsigned mask, unsigned shift)
++{
++   assert(mask <= UINT16_MAX);
++   assert(shift < 64);
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.src_offset = offset;
++   patchpoint.src_buffer = dst->idx;
++   patchpoint.mask = mask;
++   patchpoint.shift = shift;
++   patchpoint.type = TU_DGC_PATCHPOINT_DST_INDIRECT;
++   emit_patchpoint(layout, cs, 2, &patchpoint);
++   tu_cs_emit(&cs->cs, 0);
++   tu_cs_emit(&cs->cs, 0);
++}
++
++static void
++_emit_pipeline_field_patchpoint(struct tu_indirect_command_layout *layout,
++                                struct tu_dgc_cs *cs, uint32_t mask,
++                                unsigned pipeline_offset, unsigned shift)
++{
++   assert(shift < 32);
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.src_offset = pipeline_offset;
++   patchpoint.shift = shift;
++   patchpoint.type = TU_DGC_PATCHPOINT_PIPELINE_FIELD;
++   emit_patchpoint(layout, cs, 1, &patchpoint);
++   tu_cs_emit(&cs->cs, mask);
++}
++
++#define emit_pipeline_field_patchpoint_compute(layout, cs, mask, pipeline_field, shift) \
++   _emit_pipeline_field_patchpoint(layout, cs, mask,                          \
++                                   offsetof(struct tu_dgc_compute_pipeline_data, \
++                                            pipeline_field) / 4, shift)
++
++#define emit_pipeline_field_patchpoint_graphics(layout, cs, mask, pipeline_field, shift) \
++   _emit_pipeline_field_patchpoint(layout, cs, mask,                          \
++                                   offsetof(struct tu_dgc_graphics_pipeline_data, \
++                                            pipeline_field) / 4, shift)
++static void
++emit_sequence_index_patchpoint(struct tu_indirect_command_layout *layout,
++                               struct tu_dgc_cs *cs)
++{
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.type = TU_DGC_PATCHPOINT_SEQUENCE_INDEX;
++   emit_patchpoint(layout, cs, 1, &patchpoint);
++   tu_cs_emit(&cs->cs, 0);
++}
++
++static void
++emit_index_patchpoint(struct tu_indirect_command_layout *layout,
++                      struct tu_dgc_cs *cs,
++                      unsigned offset, bool dxgi_index_types)
++{
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.type =
++      dxgi_index_types ? TU_DGC_PATCHPOINT_INDEX_DX :
++      TU_DGC_PATCHPOINT_INDEX_VULKAN;
++   patchpoint.src_offset = offset;
++   emit_patchpoint(layout, cs, 3, &patchpoint);
++   tu_cs_emit(&cs->cs, 0);
++   tu_cs_emit(&cs->cs, 0);
++   tu_cs_emit(&cs->cs, 0);
++}
++
++static void
++emit_draw_initiator_patchpoint(struct tu_indirect_command_layout *layout,
++                               struct tu_dgc_cs *cs,
++                               unsigned offset, unsigned field_shift,
++                               bool dxgi_index_types)
++{
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.type =
++      dxgi_index_types ? TU_DGC_PATCHPOINT_DRAW_INITIATOR_DX :
++      TU_DGC_PATCHPOINT_DRAW_INITIATOR_VULKAN;
++   patchpoint.src_offset = offset;
++   patchpoint.shift = field_shift;
++   patchpoint.src_buffer = offsetof(struct tu_dgc_graphics_pipeline_data,
++                                    draw_initiator) / 4;
++   emit_patchpoint(layout, cs, 1, &patchpoint);
++   tu_cs_emit(&cs->cs, 0);
++}
++
++static void
++emit_max_draw_count_patchpoint(struct tu_indirect_command_layout *layout,
++                               struct tu_dgc_cs *cs)
++{
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.type = TU_DGC_PATCHPOINT_MAX_DRAW_COUNT;
++   emit_patchpoint(layout, cs, 1, &patchpoint);
++   tu_cs_emit(&cs->cs, 0);
++}
++
++static void
++emit_vbo_patchpoint(struct tu_indirect_command_layout *layout,
++                    struct tu_dgc_cs *cs, unsigned offset, unsigned dwords)
++{
++   struct tu_dgc_patchpoint patchpoint = { };
++   patchpoint.src_offset = offset;
++   patchpoint.type = TU_DGC_PATCHPOINT_VBO;
++   emit_patchpoint(layout, cs, dwords, &patchpoint);
++   for (unsigned i = 0; i < dwords; i++)
++      tu_cs_emit(&cs->cs, 0);
++}
++
++
++struct tu_dgc_builder {
++   bool dxgi_index_types;
++
++   uint32_t draw_params_offset;
++   uint32_t index_buffer_offset;
++
++   bool dispatch_copy_driver_params;
++   uint32_t dispatch_params_offset;
++
++   uint32_t vbo_offsets[MAX_VBS];
++
++   BITSET_DECLARE(push_constant_mask, MAX_PUSH_CONSTANTS_SIZE / 4);
++   BITSET_DECLARE(push_constant_seq_index_mask, MAX_PUSH_CONSTANTS_SIZE / 4);
++   uint32_t push_constant_offsets[MAX_PUSH_CONSTANTS_SIZE / 4];
++
++   VkResult result;
++};
++
++static VkResult
++tu_dgc_cs_begin(struct tu_dgc_cs *cs,
++                struct tu_indirect_command_layout *layout,
++                uint32_t dwords)
++{
++   cs->idx = layout->buffer_count++;
++   assert(layout->buffer_count <= TU_DGC_MAX_BUFFERS);
++
++   VkResult result =
++      tu_cs_begin_sub_stream_aligned(&layout->cs, DIV_ROUND_UP(dwords, 16), 16, &cs->cs);
++   if (result != VK_SUCCESS)
++      return result;
++
++   return tu_cs_begin_sub_stream_aligned(
++      &layout->patchpoint_cs,
++      DIV_ROUND_UP(sizeof(struct tu_dgc_patchpoint) * TU_DGC_MAX_PATCHPOINTS, 64), 16,
++      &cs->patchpoint_cs);
++}
++
++static void
++tu_dgc_cs_end(struct tu_dgc_cs *cs,
++              struct tu_indirect_command_layout *layout)
++{
++   layout->buffers[cs->idx] =
++      tu_cs_end_draw_state(&layout->cs, &cs->cs);
++   layout->patchpoints[cs->idx] =
++      tu_cs_end_draw_state(&layout->patchpoint_cs, &cs->patchpoint_cs);
++   assert(layout->buffers[cs->idx].size <= TU_DGC_BUFFER_MAX_SIZE / 4);
++   assert(layout->patchpoints[cs->idx].size <= TU_DGC_MAX_PATCHPOINTS *
++          (sizeof(tu_dgc_patchpoint) / 4));
++}
++
++static void
++emit_user_consts(struct tu_indirect_command_layout *layout,
++                 struct tu_dgc_builder *builder,
++                 unsigned push_const_dwords,
++                 struct tu_dgc_cs *cs)
++{
++   if (push_const_dwords) {
++      tu_cs_emit_pkt4(&cs->cs, SP_SHARED_CONSTANT_GFX_REG(A8XX, 0).reg,
++                      push_const_dwords);
++   }
++
++   for (unsigned i = 0; i < push_const_dwords;) {
++      if (!BITSET_TEST(builder->push_constant_mask, i)) {
++         tu_cs_emit(&cs->cs, 0);
++         i++;
++         continue;
++      }
++
++      unsigned offset = builder->push_constant_offsets[i];
++
++      if (BITSET_TEST(builder->push_constant_seq_index_mask, i)) {
++         emit_sequence_index_patchpoint(layout, cs);
++         i++;
++         continue;
++      }
++
++      /* Scan forward looking for a contiguous block of push constants */
++      unsigned count;
++      for (count = 1; i + count < layout->push_constant_size / 4 &&
++           BITSET_TEST(builder->push_constant_mask, i + count) &&
++           !BITSET_TEST(builder->push_constant_seq_index_mask, i + count) &&
++           builder->push_constant_offsets[i + count] == offset + count * 4;
++           count++)
++         ;
++
++      emit_direct_src_patchpoint(layout, cs, offset / 4, count);
++
++      i += count;
++   }
++
++   if (layout->dispatch) {
++      if (layout->bind_pipeline) {
++         emit_direct_pipeline_patchpoint_compute(layout, cs,
++                                                 inline_ubo_commands,
++                                                 SHADER_INLINE_UBO_CMDS_SIZE);
++      }
++   } else {
++      emit_direct_pipeline_patchpoint_graphics(layout, cs,
++                                               inline_ubo_commands,
++                                               GRAPHICS_INLINE_UBO_CMDS_SIZE);
++   }
++}
++
++/* We don't know the static push constants until preprocessing, so we have to
++ * emit this separately.
++ */
++static void
++emit_user_consts_template(struct tu_cmd_buffer *state_cmd,
++                          struct tu_indirect_command_layout *layout,
++                          unsigned push_const_dwords,
++                          struct tu_cs *cs)
++{
++   if (push_const_dwords) {
++      tu_cs_emit_pkt4(cs, SP_SHARED_CONSTANT_GFX_REG(A8XX, 0).reg,
++                      push_const_dwords);
++
++      tu_cs_emit_array(cs, state_cmd->push_constants, push_const_dwords);
++   }
++
++   if (layout->dispatch) {
++      if (layout->bind_pipeline) {
++         for (unsigned i = 0; i < SHADER_INLINE_UBO_CMDS_SIZE; i++) {
++            tu_cs_emit(cs, 0);
++         }
++      }
++   } else {
++      for (unsigned i = 0; i < GRAPHICS_INLINE_UBO_CMDS_SIZE; i++) {
++         tu_cs_emit(cs, 0);
++      }
++   }
++}
++
++static uint32_t
++user_consts_size(struct tu_indirect_command_layout *layout,
++                 unsigned push_const_dwords)
++{
++   uint32_t size =
++      push_const_dwords ? (push_const_dwords + 1) : 0;
++
++   if (layout->dispatch) {
++      if (layout->bind_pipeline) {
++         size += SHADER_INLINE_UBO_CMDS_SIZE;
++      }
++   } else {
++      size += GRAPHICS_INLINE_UBO_CMDS_SIZE;
++   }
++
++   return size;
++}
++
++static void
++emit_compute_driver_params(struct tu_indirect_command_layout *layout,
++                           struct tu_dgc_builder *builder,
++                           struct tu_dgc_cs *cs)
++{
++   emit_direct_src_patchpoint(layout, cs,
++                              builder->dispatch_params_offset / 4,
++                              sizeof(VkDispatchIndirectCommand) / 4);
++   tu_cs_emit(&cs->cs, 0);
++   emit_direct_pipeline_patchpoint_compute(layout, cs,
++                                           compute_driver_params,
++                                           COMPUTE_DP_SIZE);
++}
++
++static void
++emit_dispatch(struct tu_indirect_command_layout *layout,
++              struct tu_dgc_builder *builder,
++              struct tu_dgc_cs *cs,
++              struct tu_dgc_cs *user_consts_cs,
++              struct tu_dgc_cs *dp_cs)
++{
++   unsigned num_consts = builder->dispatch_copy_driver_params ?
++      4 + COMPUTE_DP_SIZE : 4;
++
++   emit_direct_pipeline_patchpoint_compute(layout, cs, driver_param_opcode, 1);
++   emit_pipeline_field_patchpoint_compute(layout, cs,
++      CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) |
++      CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
++      CP_LOAD_STATE6_0_STATE_BLOCK(tu6_stage2shadersb(MESA_SHADER_COMPUTE)) |
++      CP_LOAD_STATE6_0_NUM_UNIT(1),
++      driver_param_ubo_idx, CP_LOAD_STATE6_0_DST_OFF__SHIFT);
++   tu_cs_emit(&cs->cs, CP_LOAD_STATE6_1_EXT_SRC_ADDR(0));
++   tu_cs_emit(&cs->cs, CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(0));
++   int size_vec4s = DIV_ROUND_UP(num_consts, 4);
++   if (builder->dispatch_copy_driver_params) {
++      emit_indirect_dst_patchpoint(layout, cs, dp_cs, 0 /* offset */,
++                                   size_vec4s, A6XX_UBO_1_SIZE__SHIFT + 32);
++   } else {
++      emit_indirect_src_patchpoint(layout, cs,
++                                   builder->dispatch_params_offset / 4,
++                                   size_vec4s,
++                                   A6XX_UBO_1_SIZE__SHIFT + 32);
++   }
++
++   if (layout->emit_push_constants) {
++      tu_cs_emit_pkt7(&cs->cs, CP_INDIRECT_BUFFER, 3);
++      emit_indirect_dst_patchpoint(layout, cs, user_consts_cs, 0 /* offset */,
++                                   0 /* mask */, 0 /* shift */);
++      if (layout->bind_pipeline) {
++         emit_direct_pipeline_patchpoint_compute(layout, cs, user_consts_size, 1);
++      } else {
++         tu_cs_emit(&cs->cs, user_consts_cs->cs.cur - user_consts_cs->cs.start);
++      }
++   }
++
++   if (layout->bind_pipeline) {
++      tu_cs_emit_pkt7(&cs->cs, CP_INDIRECT_BUFFER, 3);
++      emit_direct_pipeline_patchpoint_compute(layout, cs, shader_iova, 3);
++
++      tu_cs_emit_pkt4(&cs->cs, SP_CS_NDRANGE_0(A8XX).reg, 1);
++      emit_direct_pipeline_patchpoint_compute(layout, cs, cs_ndrange_0, 1);
++   }
++
++   tu_cs_emit_pkt7(&cs->cs, CP_EXEC_CS_INDIRECT, 4);
++   tu_cs_emit(&cs->cs, 0);
++   emit_indirect_src_patchpoint(layout, cs,
++                                builder->dispatch_params_offset / 4, 0, 0);
++   emit_direct_pipeline_patchpoint_compute(layout, cs, exec_cs_indirect_3, 1);
++}
++
++static void
++emit_vertex_buffers(struct tu_indirect_command_layout *layout,
++                    struct tu_dgc_builder *builder,
++                    struct tu_dgc_cs *cs)
++{
++   for (unsigned i = 0; i < util_last_bit(layout->bind_vbo_mask); i++) {
++      if (layout->bind_vbo_mask & (1u << i)) {
++         tu_cs_emit_pkt4(&cs->cs, REG_A6XX_VFD_VERTEX_BUFFER_BASE(i), 3);
++         /* The beginning of VkBindVertexBufferIndirectCommandEXT matches the
++          * layout of the registers (base followed by size) but we must set
++          * the size to 0 if the base is 0.
++          */
++         emit_vbo_patchpoint(layout, cs, builder->vbo_offsets[i] / 4, 3);
++      } else {
++         tu_cs_emit_regs(&cs->cs,
++                         A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = 0),
++                         A6XX_VFD_VERTEX_BUFFER_SIZE(i, 0));
++      }
++   }
++}
++
++/* We don't know the number of vertex buffers bound and the static vertex
++ * buffers until preprocess time, so we have to generate the template
++ * separately.
++ */
++static void
++emit_vertex_buffers_template(struct tu_cmd_buffer *cmd,
++                             struct tu_indirect_command_layout *layout,
++                             struct tu_cs *cs)
++{
++   for (unsigned i = 0; i < MAX2(util_last_bit(layout->bind_vbo_mask),
++                                 cmd->state.max_vbs_bound); i++) {
++      if (layout->bind_vbo_mask & (1u << i)) {
++         tu_cs_emit_regs(cs,
++                         A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = 0),
++                         A6XX_VFD_VERTEX_BUFFER_SIZE(i, 0));
++      } else {
++         tu_cs_emit_regs(cs,
++                         A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
++                         A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
++      }
++   }
++}
++
++#define VERTEX_BUFFERS_MAX_SIZE 4 * MAX_VBS
++
++static uint32_t
++vertex_buffers_size(struct tu_indirect_command_layout *layout,
++                    struct tu_cmd_buffer *state_cmd)
++{
++   return 4 * MAX2(util_last_bit(layout->bind_vbo_mask),
++                   state_cmd->state.max_vbs_bound);
++}
++
++static void
++emit_vertex_buffers_stride(struct tu_indirect_command_layout *layout,
++                           struct tu_dgc_builder *builder,
++                           struct tu_dgc_cs *cs)
++{
++   for (unsigned i = 0; i < util_last_bit(layout->bind_vbo_mask); i++) {
++      if (layout->bind_vbo_mask & (1u << i)) {
++         tu_cs_emit_pkt4(&cs->cs, REG_A6XX_VFD_VERTEX_BUFFER_STRIDE(i), 1);
++         emit_direct_src_patchpoint(layout, cs,
++                                    (builder->vbo_offsets[i] +
++                                     offsetof(VkBindVertexBufferIndirectCommandEXT,
++                                              stride)) / 4, 1);
++      } else {
++         tu_cs_emit_regs(&cs->cs,
++                         A6XX_VFD_VERTEX_BUFFER_STRIDE(i, 0));
++      }
++   }
++}
++
++static void
++emit_vertex_buffers_stride_template(struct tu_cmd_buffer *state_cmd,
++                                    struct tu_indirect_command_layout *layout,
++                                    struct tu_cs *cs)
++{
++   uint16_t *vi_binding_strides = state_cmd->vk.dynamic_graphics_state.vi_binding_strides;
++   for (unsigned i = 0; i < MAX2(util_last_bit(layout->bind_vbo_mask),
++                                 state_cmd->state.max_vbs_bound); i++) {
++      if (layout->bind_vbo_mask & (1u << i)) {
++         tu_cs_emit_regs(cs,
++                         A6XX_VFD_VERTEX_BUFFER_STRIDE(i, 0));
++      } else {
++         tu_cs_emit_regs(cs,
++            A6XX_VFD_VERTEX_BUFFER_STRIDE(i, vi_binding_strides[i]));
++      }
++   }
++}
++
++#define VERTEX_BUFFERS_STRIDE_MAX_SIZE 2 * MAX_VBS
++
++static uint32_t
++vertex_buffers_stride_size(struct tu_indirect_command_layout *layout,
++                           struct tu_cmd_buffer *state_cmd)
++{
++   return 2 * MAX2(util_last_bit(layout->bind_vbo_mask),
++                   state_cmd->state.max_vbs_bound);
++}
++
++static void
++_emit_shader_draw_state(struct tu_indirect_command_layout *layout,
++                        struct tu_dgc_cs *cs,
++                        unsigned pipeline_offset,
++                        uint32_t sds_word)
++{
++   _emit_pipeline_field_patchpoint(layout, cs, sds_word,
++                                   pipeline_offset + 2, 0);
++   _emit_direct_pipeline_patchpoint(layout, cs, pipeline_offset, 2);
++}
++
++#define emit_shader_draw_state(layout, cs, field, sds_word)                   \
++   _emit_shader_draw_state(layout, cs,                                        \
++                           offsetof(struct tu_dgc_graphics_pipeline_data,     \
++                                    field) / 4, sds_word)
++
++static void
++emit_draw(struct tu_indirect_command_layout *layout,
++          struct tu_dgc_builder *builder,
++          struct tu_dgc_cs *cs,
++          struct tu_dgc_cs *user_consts_cs,
++          struct tu_dgc_cs *vbo_cs,
++          struct tu_dgc_cs *vbo_stride_cs)
++{
++   unsigned draw_states = 0;
++   if (layout->emit_push_constants)
++      draw_states++;
++   if (layout->bind_vbo_mask)
++      draw_states += 2;
++   if (layout->bind_pipeline)
++      draw_states += 11;
++
++   emit_direct_pipeline_patchpoint_graphics(layout, cs, prefix, TU_DGC_PREFIX_DWORDS);
++   if (draw_states)
++      tu_cs_emit_pkt7(&cs->cs, CP_SET_DRAW_STATE, 3 * draw_states);
++   if (layout->emit_push_constants) {
++      emit_pipeline_field_patchpoint_graphics(layout, cs,
++         CP_SET_DRAW_STATE__0_GMEM |
++         CP_SET_DRAW_STATE__0_SYSMEM |
++         CP_SET_DRAW_STATE__0_BINNING |
++         CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_CONST),
++         user_consts_size, CP_SET_DRAW_STATE__0_COUNT__SHIFT);
++      emit_indirect_dst_patchpoint(layout, cs, user_consts_cs, 0, 0, 0);
++   }
++   if (layout->bind_vbo_mask) {
++      emit_pipeline_field_patchpoint_graphics(layout, cs,
++         CP_SET_DRAW_STATE__0_GMEM |
++         CP_SET_DRAW_STATE__0_SYSMEM |
++         CP_SET_DRAW_STATE__0_BINNING |
++         CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_VB),
++         vbo_size, CP_SET_DRAW_STATE__0_COUNT__SHIFT);
++      emit_indirect_dst_patchpoint(layout, cs, vbo_cs, 0, 0, 0);
++
++      emit_pipeline_field_patchpoint_graphics(layout, cs,
++         CP_SET_DRAW_STATE__0_GMEM |
++         CP_SET_DRAW_STATE__0_SYSMEM |
++         CP_SET_DRAW_STATE__0_BINNING |
++         CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_DYNAMIC +
++                                       TU_DYNAMIC_STATE_VB_STRIDE),
++         vbo_stride_size, CP_SET_DRAW_STATE__0_COUNT__SHIFT);
++      emit_indirect_dst_patchpoint(layout, cs, vbo_stride_cs, 0, 0, 0);
++   }
++   if (layout->bind_pipeline) {
++      emit_shader_draw_state(layout, cs, program_config,
++                             CP_SET_DRAW_STATE__0_GMEM |
++                             CP_SET_DRAW_STATE__0_SYSMEM |
++                             CP_SET_DRAW_STATE__0_BINNING |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_PROGRAM_CONFIG));
++      emit_shader_draw_state(layout, cs, vs,
++                             CP_SET_DRAW_STATE__0_GMEM |
++                             CP_SET_DRAW_STATE__0_SYSMEM |
++                             CP_SET_DRAW_STATE__0_DIRTY |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_VS));
++      emit_shader_draw_state(layout, cs, vs_binning,
++                             CP_SET_DRAW_STATE__0_BINNING |
++                             CP_SET_DRAW_STATE__0_DIRTY |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_VS_BINNING));
++      emit_shader_draw_state(layout, cs, hs,
++                             CP_SET_DRAW_STATE__0_GMEM |
++                             CP_SET_DRAW_STATE__0_SYSMEM |
++                             CP_SET_DRAW_STATE__0_BINNING |
++                             CP_SET_DRAW_STATE__0_DIRTY |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_HS));
++      emit_shader_draw_state(layout, cs, ds,
++                             CP_SET_DRAW_STATE__0_GMEM |
++                             CP_SET_DRAW_STATE__0_SYSMEM |
++                             CP_SET_DRAW_STATE__0_BINNING |
++                             CP_SET_DRAW_STATE__0_DIRTY |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_DS));
++      emit_shader_draw_state(layout, cs, gs,
++                             CP_SET_DRAW_STATE__0_GMEM |
++                             CP_SET_DRAW_STATE__0_SYSMEM |
++                             CP_SET_DRAW_STATE__0_DIRTY |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_GS));
++      emit_shader_draw_state(layout, cs, gs_binning,
++                             CP_SET_DRAW_STATE__0_BINNING |
++                             CP_SET_DRAW_STATE__0_DIRTY |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_GS_BINNING));
++      emit_shader_draw_state(layout, cs, vpc,
++                             CP_SET_DRAW_STATE__0_GMEM |
++                             CP_SET_DRAW_STATE__0_SYSMEM |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_VPC));
++      emit_shader_draw_state(layout, cs, fs,
++                             CP_SET_DRAW_STATE__0_GMEM |
++                             CP_SET_DRAW_STATE__0_SYSMEM |
++                             CP_SET_DRAW_STATE__0_DIRTY |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_FS));
++      emit_shader_draw_state(layout, cs, depth_state,
++                             CP_SET_DRAW_STATE__0_GMEM |
++                             CP_SET_DRAW_STATE__0_SYSMEM |
++                             CP_SET_DRAW_STATE__0_BINNING |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE));
++      emit_shader_draw_state(layout, cs, patch_control_points,
++                             CP_SET_DRAW_STATE__0_GMEM |
++                             CP_SET_DRAW_STATE__0_SYSMEM |
++                             CP_SET_DRAW_STATE__0_BINNING |
++                             CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_DYNAMIC +
++                                                           TU_DYNAMIC_STATE_PATCH_CONTROL_POINTS));
++
++      if (layout->tess) {
++         tu_cs_emit_pkt4(&cs->cs, PC_DS_PARAM(A8XX).reg, 1);
++         emit_direct_pipeline_patchpoint_graphics(layout, cs, pc_tess_cntl, 1);
++      }
++   }
++
++   tu_cs_emit_pkt7(&cs->cs, CP_DRAW_INDIRECT_MULTI,
++                   3 + (layout->draw_indexed ? 3 : 0) +
++                   (layout->draw_indirect_count ? 5 : 3));
++   if (layout->bind_index_buffer) {
++      emit_draw_initiator_patchpoint(layout, cs, builder->index_buffer_offset / 4,
++                                     CP_DRAW_INDX_OFFSET_0_INDEX_SIZE__SHIFT,
++                                     builder->dxgi_index_types);
++   } else {
++      emit_direct_pipeline_patchpoint_graphics(layout, cs, draw_initiator, 1);
++   }
++   enum a6xx_draw_indirect_opcode opcode;
++   if (layout->draw_indirect_count) {
++      opcode = layout->draw_indexed ? INDIRECT_OP_INDIRECT_COUNT_INDEXED :
++         INDIRECT_OP_INDIRECT_COUNT;
++   } else {
++      opcode = layout->draw_indexed ? INDIRECT_OP_INDEXED :
++         INDIRECT_OP_NORMAL;
++   }
++   emit_pipeline_field_patchpoint_graphics(layout, cs,
++      A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(opcode),
++      vs_params_offset, A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF__SHIFT);
++   if (layout->draw_indirect_count) {
++      emit_max_draw_count_patchpoint(layout, cs);
++   } else {
++      tu_cs_emit(&cs->cs, 1);
++   }
++   if (layout->draw_indexed) {
++      if (layout->bind_index_buffer) {
++         emit_index_patchpoint(layout, cs, builder->index_buffer_offset / 4,
++                               builder->dxgi_index_types);
++      } else {
++         emit_direct_pipeline_patchpoint_graphics(layout, cs, index_base, 3);
++      }
++   }
++   if (layout->draw_indirect_count) {
++      emit_direct_src_patchpoint(layout, cs,
++                                 (builder->draw_params_offset +
++                                  offsetof(VkDrawIndirectCountIndirectCommandEXT,
++                                           bufferAddress)) / 4, 2);
++      emit_indirect_src_patchpoint(layout, cs,
++                                   (builder->draw_params_offset +
++                                    offsetof(VkDrawIndirectCountIndirectCommandEXT,
++                                             commandCount)) / 4, 0, 0);
++      emit_direct_src_patchpoint(layout, cs,
++                                 (builder->draw_params_offset +
++                                  offsetof(VkDrawIndirectCountIndirectCommandEXT,
++                                           stride)) / 4, 1);
++   } else {
++      emit_indirect_src_patchpoint(layout, cs,
++                                   builder->draw_params_offset / 4, 0, 0);
++      tu_cs_emit(&cs->cs, 0); /* stride is unused */
++   }
++}
++
++static VkResult
++emit(struct tu_indirect_command_layout *layout,
++     struct tu_dgc_builder *builder)
++{
++   VkResult result;
++
++   struct tu_dgc_cs user_consts_cs;
++   result =
++      tu_dgc_cs_begin(&user_consts_cs, layout,
++                      MAX2(user_consts_size(layout, layout->push_constant_size / 4), 1));
++
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (layout->emit_push_constants)
++      emit_user_consts(layout, builder, layout->push_constant_size / 4, &user_consts_cs);
++
++   tu_dgc_cs_end(&user_consts_cs, layout);
++   layout->user_consts_cs_idx = user_consts_cs.idx;
++
++   layout->vertex_buffer_idx = -1;
++   layout->vertex_buffer_stride_idx = -1;
++
++   if (layout->dispatch) {
++      struct tu_dgc_cs dp_cs;
++      if (builder->dispatch_copy_driver_params) {
++         result = tu_dgc_cs_begin(&dp_cs, layout, 4 + COMPUTE_DP_SIZE);
++         if (result != VK_SUCCESS)
++            return result;
++         emit_compute_driver_params(layout, builder, &dp_cs);
++         tu_dgc_cs_end(&dp_cs, layout);
++      }
++
++      struct tu_dgc_cs cs;
++      result = tu_dgc_cs_begin(&cs, layout, 6 + 4 + 4 + 2 + 5);
++
++      if (result != VK_SUCCESS)
++         return result;
++
++      emit_dispatch(layout, builder, &cs, &user_consts_cs, &dp_cs);
++
++      tu_dgc_cs_end(&cs, layout);
++      layout->main_cs_idx = cs.idx;
++   } else {
++      struct tu_dgc_cs vbo_cs, vbo_stride_cs;
++      if (layout->bind_vbo_mask) {
++         result = tu_dgc_cs_begin(&vbo_cs, layout, 4 *
++                                  util_last_bit(layout->bind_vbo_mask));
++         if (result != VK_SUCCESS)
++            return result;
++
++         emit_vertex_buffers(layout, builder, &vbo_cs);
++         tu_dgc_cs_end(&vbo_cs, layout);
++         layout->vertex_buffer_idx = vbo_cs.idx;
++
++         result = tu_dgc_cs_begin(&vbo_stride_cs, layout, 2 *
++                                  util_last_bit(layout->bind_vbo_mask));
++         if (result != VK_SUCCESS)
++            return result;
++
++         emit_vertex_buffers_stride(layout, builder, &vbo_stride_cs);
++         tu_dgc_cs_end(&vbo_stride_cs, layout);
++         layout->vertex_buffer_stride_idx = vbo_stride_cs.idx;
++      }
++
++      unsigned draw_states = 3 + (layout->bind_pipeline ? 11 : 0);
++      struct tu_dgc_cs cs;
++      result = tu_dgc_cs_begin(&cs, layout, TU_DGC_PREFIX_DWORDS + 1 + 3 * draw_states + 12);
++
++      if (result != VK_SUCCESS)
++         return result;
++
++      emit_draw(layout, builder, &cs, &user_consts_cs, &vbo_cs, &vbo_stride_cs);
++
++      tu_dgc_cs_end(&cs, layout);
++      layout->main_cs_idx = cs.idx;
++   }
++
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_CreateIndirectCommandsLayoutEXT(VkDevice _device, const VkIndirectCommandsLayoutCreateInfoEXT *pCreateInfo,
++                                   const VkAllocationCallbacks *pAllocator,
++                                   VkIndirectCommandsLayoutEXT *pIndirectCommandsLayout)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++   VK_FROM_HANDLE(tu_pipeline_layout, pipeline_layout,
++                  pCreateInfo->pipelineLayout);
++   struct tu_indirect_command_layout *layout;
++   struct tu_dgc_builder builder = {};
++
++   layout = (struct tu_indirect_command_layout *)
++      vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*layout),
++                 alignof(struct tu_indirect_command_layout),
++                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!layout)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   vk_object_base_init(&device->vk, &layout->base,
++                       VK_OBJECT_TYPE_INDIRECT_COMMANDS_LAYOUT_EXT);
++
++   layout->flags = pCreateInfo->flags;
++   layout->input_stride = pCreateInfo->indirectStride;
++   layout->tess = pCreateInfo->shaderStages &
++      VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
++
++   for (unsigned i = 0; i < pCreateInfo->tokenCount; ++i) {
++      switch (pCreateInfo->pTokens[i].type) {
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT:
++         builder.draw_params_offset = pCreateInfo->pTokens[i].offset;
++         break;
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT:
++         layout->draw_indexed = true;
++         builder.draw_params_offset = pCreateInfo->pTokens[i].offset;
++         break;
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_COUNT_EXT:
++         layout->draw_indirect_count = true;
++         builder.draw_params_offset = pCreateInfo->pTokens[i].offset;
++         break;
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_COUNT_EXT:
++         layout->draw_indirect_count = true;
++         layout->draw_indexed = true;
++         builder.draw_params_offset = pCreateInfo->pTokens[i].offset;
++         break;
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT:
++         layout->dispatch = true;
++         builder.dispatch_params_offset = pCreateInfo->pTokens[i].offset;
++         builder.dispatch_copy_driver_params =
++            (builder.dispatch_params_offset & 0xf) ||
++            true; /* TODO remove this once we rewrite compute driver params */
++         break;
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT:
++         layout->bind_index_buffer = true;
++         builder.index_buffer_offset = pCreateInfo->pTokens[i].offset;
++         builder.dxgi_index_types =
++            pCreateInfo->pTokens[i].data.pIndexBuffer->mode ==
++            VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT;
++         break;
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_VERTEX_BUFFER_EXT: {
++         unsigned unit =
++            pCreateInfo->pTokens[i].data.pVertexBuffer->vertexBindingUnit;
++         layout->bind_vbo_mask |= 1u << unit;
++         builder.vbo_offsets[unit] = pCreateInfo->pTokens[i].offset;
++         break;
++      }
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT:
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT: {
++         const VkPushConstantRange *range =
++            &pCreateInfo->pTokens[i].data.pPushConstant->updateRange;
++         for (unsigned j = range->offset / 4, k = 0;
++              k < range->size / 4; ++j, ++k) {
++            BITSET_SET(builder.push_constant_mask, j);
++            if (pCreateInfo->pTokens[i].type ==
++                VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT)
++               BITSET_SET(builder.push_constant_seq_index_mask, j);
++            else
++               builder.push_constant_offsets[j] = pCreateInfo->pTokens[i].offset + k * 4;
++         }
++         layout->emit_push_constants = true;
++         layout->push_constant_size = pipeline_layout->push_constant_size;
++         break;
++      }
++      case VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT: {
++         layout->bind_pipeline = true;
++         layout->pipeline_offset = pCreateInfo->pTokens[i].offset;
++         break;
++      }
++      default:
++         UNREACHABLE("Unhandled token type");
++      }
++   }
++
++   /* For graphics, inline uniforms are in the same draw state as push
++    * constants, and they are pipeline-specific.
++    */
++   layout->emit_push_constants |= layout->bind_pipeline;
++   /* A set can select a pipeline with inline uniforms but no token that
++    * supplies a pipeline layout. Size its shared-register template once. */
++   if (layout->bind_pipeline && !layout->push_constant_size)
++      layout->push_constant_size = MAX_PUSH_CONSTANTS_SIZE;
++
++   tu_cs_init(&layout->cs, device, TU_CS_MODE_SUB_STREAM,
++              4096, "dgc commands");
++   tu_cs_init(&layout->patchpoint_cs, device, TU_CS_MODE_SUB_STREAM,
++              4096, "dgc patchpoints");
++
++   VkResult result = emit(layout, &builder);
++   if (result != VK_SUCCESS) {
++      tu_cs_finish(&layout->cs);
++      tu_cs_finish(&layout->patchpoint_cs);
++      vk_object_base_finish(&layout->base);
++      vk_free2(&device->vk.alloc, pAllocator, layout);
++      return result;
++   }
++
++   *pIndirectCommandsLayout = tu_indirect_command_layout_to_handle(layout);
++
++   return result;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++tu_DestroyIndirectCommandsLayoutEXT(
++    VkDevice                                    _device,
++    VkIndirectCommandsLayoutEXT                 indirectCommandsLayout,
++    const VkAllocationCallbacks*                pAllocator)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++   VK_FROM_HANDLE(tu_indirect_command_layout, layout, indirectCommandsLayout);
++
++   if (!layout)
++      return;
++
++   tu_cs_finish(&layout->cs);
++   tu_cs_finish(&layout->patchpoint_cs);
++   vk_object_base_finish(&layout->base);
++   vk_free2(&device->vk.alloc, pAllocator, layout);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_CreateIndirectExecutionSetEXT(
++    VkDevice                                   _device,
++    const VkIndirectExecutionSetCreateInfoEXT* pCreateInfo,
++    const VkAllocationCallbacks*               pAllocator,
++    VkIndirectExecutionSetEXT*                 pIndirectExecutionSet)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++
++   if (pCreateInfo->type != VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT)
++      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
++
++   size_t size = sizeof(struct tu_indirect_execution_set);
++   size += pCreateInfo->info.pPipelineInfo->maxPipelineCount *
++      sizeof(struct tu_pipeline *);
++   struct tu_indirect_execution_set *iset =
++      (struct tu_indirect_execution_set *)
++      vk_zalloc2(&device->vk.alloc, pAllocator, size, alignof(struct tu_indirect_execution_set),
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!iset)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   vk_object_base_init(&device->vk, &iset->base, VK_OBJECT_TYPE_INDIRECT_EXECUTION_SET_EXT);
++
++   VK_FROM_HANDLE(tu_pipeline, pipeline,
++                  pCreateInfo->info.pPipelineInfo->initialPipeline);
++   iset->pipelines[0] = pipeline;
++   iset->pipeline_count = 1;
++
++   *pIndirectExecutionSet = tu_indirect_execution_set_to_handle(iset);
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++tu_DestroyIndirectExecutionSetEXT(
++    VkDevice                      _device,
++    VkIndirectExecutionSetEXT     indirectExecutionSet,
++    const VkAllocationCallbacks*  pAllocator)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++   VK_FROM_HANDLE(tu_indirect_execution_set, iset, indirectExecutionSet);
++
++   if (!iset)
++      return;
++
++   vk_object_base_finish(&iset->base);
++   vk_free2(&device->vk.alloc, pAllocator, iset);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++tu_UpdateIndirectExecutionSetPipelineEXT(
++    VkDevice                              device,
++    VkIndirectExecutionSetEXT             indirectExecutionSet,
++    uint32_t                              executionSetWriteCount,
++    const VkWriteIndirectExecutionSetPipelineEXT* pExecutionSetWrites)
++{
++   VK_FROM_HANDLE(tu_indirect_execution_set, iset, indirectExecutionSet);
++
++   for (unsigned i = 0; i < executionSetWriteCount; i++) {
++      VK_FROM_HANDLE(tu_pipeline, pipeline, pExecutionSetWrites[i].pipeline);
++      iset->pipelines[pExecutionSetWrites[i].index] = pipeline;
++      iset->pipeline_count = MAX2(iset->pipeline_count,
++                                  pExecutionSetWrites[i].index + 1);
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++tu_UpdateIndirectExecutionSetShaderEXT(VkDevice device, VkIndirectExecutionSetEXT executionSet,
++                                      uint32_t writeCount,
++                                      const VkWriteIndirectExecutionSetShaderEXT *pWrites)
++{
++   /* No shader-object stages are advertised for indirect binding. */
++   assert(writeCount == 0);
++}
++
++static void
++emit_direct_compute_pipeline(struct tu_cmd_buffer *cmd)
++{
++   struct tu_cs *cs = &cmd->cs;
++   struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   const uint16_t *local_size = shader->variant->local_size;
++
++   tu_cs_emit_regs(cs,
++                   SP_CS_NDRANGE_0(A8XX, .kerneldim = 3,
++                                           .localsizex = local_size[0] - 1,
++                                           .localsizey = local_size[1] - 1,
++                                           .localsizez = local_size[2] - 1));
++
++   bool emit_instrlen_workaround =
++      shader->variant->instrlen >
++      cmd->device->physical_device->info->props.instr_cache_size;
++
++   if (emit_instrlen_workaround) {
++      tu_cs_emit_regs(cs, A6XX_SP_PS_INSTR_SIZE(shader->variant->instrlen));
++      TU_CALLX(cmd->device, tu_emit_event_write)(cmd, cs, FD_LABEL);
++   }
++}
++
++void
++tu_dgc_begin(struct tu_cmd_buffer *cmd,
++             const VkGeneratedCommandsInfoEXT *info)
++{
++   VK_FROM_HANDLE(tu_indirect_command_layout, layout,
++                  info->indirectCommandsLayout);
++
++   if (layout->dispatch) {
++      /* If we didn't emit the push constants as part of the indirect command
++       * buffer, emit them here.
++       */
++      if (!layout->emit_push_constants) {
++         assert(!layout->bind_pipeline);
++         tu_cs_emit_state_ib(&cmd->cs, TU_CALLX(cmd->device, tu_emit_consts)(cmd, true));
++      } else if (!layout->bind_pipeline) {
++         struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
++         tu_emit_bindless_base_addresses(&cmd->cs, &shader->const_state,
++            shader->variant->const_state, MESA_SHADER_COMPUTE,
++            tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
++         tu_emit_inline_ubo(
++            &cmd->cs, &shader->const_state,
++            shader->variant->const_state,
++            shader->variant->constlen,
++            MESA_SHADER_COMPUTE,
++            tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
++      }
++
++      if (!layout->bind_pipeline)
++         emit_direct_compute_pipeline(cmd);
++   }
++}
++
++static void
++emit_direct_compute_pipeline_end(struct tu_cmd_buffer *cmd)
++{
++   struct tu_cs *cs = &cmd->cs;
++   struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
++
++   bool emit_instrlen_workaround =
++      shader->variant->instrlen >
++      cmd->device->physical_device->info->props.instr_cache_size;
++
++   if (emit_instrlen_workaround) {
++      TU_CALLX(cmd->device, tu_emit_event_write)(cmd, cs, FD_LABEL);
++   }
++}
++
++void
++tu_dgc_end(struct tu_cmd_buffer *cmd,
++           const VkGeneratedCommandsInfoEXT *info)
++{
++   VK_FROM_HANDLE(tu_indirect_command_layout, layout,
++                  info->indirectCommandsLayout);
++
++   if (layout->dispatch && !layout->bind_pipeline)
++      emit_direct_compute_pipeline_end(cmd);
++}
++
++struct tu_preprocess_layout {
++   uint64_t trampoline_offset;
++   uint64_t buffers_offset[TU_DGC_MAX_BUFFERS];
++   uint64_t pipeline_offset;
++   uint64_t size;
++   uint32_t sequences_per_ib;
++   uint32_t max_ibs;
++};
++
++/* TODO make this a common define and use in tu_cs */
++#define MAX_IB_DWORDS 0x0fffff
++
++static void
++alloc_preprocess_buffer(struct tu_device *device,
++                        struct tu_indirect_command_layout *layout,
++                        struct tu_pipeline **pipelines,
++                        unsigned pipeline_count,
++                        uint32_t max_sequence_count,
++                        struct tu_preprocess_layout *preprocess)
++{
++   uint64_t size = 0;
++   preprocess->trampoline_offset = size;
++   /* CP_INDIRECT_BUFFER_CHAIN + address + size */
++   size += 4 * sizeof(uint32_t);
++
++   for (unsigned i = 0; i < layout->buffer_count; i++) {
++      /* Some buffers are used as UBOs, so make sure they are aligned for
++       * that.
++       */
++      size = align64(size, 64);
++      preprocess->buffers_offset[i] = size;
++
++      /* TODO: switch over to using the pipelines to determine the VBO draw
++       * state size, so that we can use that here to avoid always
++       * allocating the max size.
++       */
++      unsigned buffer_size = layout->buffers[i].size;
++      if (i == layout->vertex_buffer_idx)
++         buffer_size = VERTEX_BUFFERS_MAX_SIZE;
++      if (i == layout->vertex_buffer_stride_idx)
++         buffer_size = VERTEX_BUFFERS_STRIDE_MAX_SIZE;
++
++      size += buffer_size * sizeof(uint32_t) * max_sequence_count;
++      if (i == layout->main_cs_idx) {
++         preprocess->sequences_per_ib =
++            (MAX_IB_DWORDS - 4) / layout->buffers[i].size;
++         preprocess->max_ibs =
++            MAX2(DIV_ROUND_UP(max_sequence_count, preprocess->sequences_per_ib), 1u);
++         /* Each extra IB after the first one will need an extra trampoline to
++          * jump to the next one.
++          */
++         size += 4 * sizeof(uint32_t) * (preprocess->max_ibs - 1);
++      }
++   }
++
++   size = align64(size, 64);
++   preprocess->pipeline_offset = size;
++
++   if (!layout->dispatch || layout->bind_pipeline) {
++      for (unsigned i = 0; i < pipeline_count; i++) {
++         if (!pipelines[i])
++            continue;
++
++         struct tu_pipeline *pipeline = pipelines[i];
++         for (unsigned j = 0; j < ARRAY_SIZE(pipeline->shaders); j++) {
++            if (!pipeline->shaders[j] || !pipeline->shaders[j]->variant)
++               continue;
++
++            size = align64(size, 64);
++            const tu_const_state &st = pipeline->shaders[j]->const_state;
++            size += align64(sizeof(uint64_t) * st.num_inline_ubos, 64);
++            size += align64(sizeof(uint64_t) * st.num_bindless_base_addresses, 64);
++         }
++
++         if (pipeline->shaders[MESA_SHADER_TESS_CTRL] &&
++             pipeline->shaders[MESA_SHADER_TESS_CTRL]->variant) {
++            size += sizeof(uint32_t) * TU_CALLX(device, tu6_patch_control_points_size)(
++               device, pipeline->shaders[MESA_SHADER_VERTEX],
++               pipeline->shaders[MESA_SHADER_TESS_CTRL],
++               pipeline->shaders[MESA_SHADER_TESS_EVAL],
++               &pipeline->program, 0);
++         }
++      }
++   }
++
++   preprocess->size = size;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++tu_GetGeneratedCommandsMemoryRequirementsEXT(
++    VkDevice                                    _device,
++    const VkGeneratedCommandsMemoryRequirementsInfoEXT* pInfo,
++    VkMemoryRequirements2*                      pMemoryRequirements)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++   VK_FROM_HANDLE(tu_indirect_command_layout, layout,
++                  pInfo->indirectCommandsLayout);
++   VK_FROM_HANDLE(tu_indirect_execution_set, iset,
++                  pInfo->indirectExecutionSet);
++
++   struct tu_pipeline *pipeline;
++   struct tu_pipeline **pipelines;
++   unsigned pipeline_count = 1;
++
++   if (iset) {
++      pipelines = iset->pipelines;
++      pipeline_count = iset->pipeline_count;
++   } else {
++      const VkGeneratedCommandsPipelineInfoEXT *pipeline_info =
++         vk_find_struct_const(pInfo->pNext,
++                              GENERATED_COMMANDS_PIPELINE_INFO_EXT);
++
++      VK_FROM_HANDLE(tu_pipeline, single_pipeline, pipeline_info->pipeline);
++      pipeline = single_pipeline;
++      pipelines = &pipeline;
++      pipeline_count = 1;
++   }
++
++   struct tu_preprocess_layout preprocess;
++   alloc_preprocess_buffer(device, layout, pipelines, pipeline_count,
++                           pInfo->maxSequenceCount, &preprocess);
++   pMemoryRequirements->memoryRequirements.size = preprocess.size;
++   pMemoryRequirements->memoryRequirements.alignment = 64; /* Descriptor and constant data alignment. */
++   pMemoryRequirements->memoryRequirements.memoryTypeBits =
++      (1 << device->physical_device->memory.type_count) - 1;
++}
++
++static uint32_t
++emit_pipeline_inline_uniforms(struct tu_indirect_command_layout *layout,
++                              struct tu_pipeline *pipeline,
++                              uint32_t push_const_dwords,
++                              struct tu_descriptor_state *descriptors,
++                              uint64_t *preprocess_iova,
++                              struct tu_cs *cs,
++                              struct tu_cs *preprocess_cs)
++{
++   uint64_t iova = align64(*preprocess_iova, 64);
++   for (unsigned stage = 0; stage < ARRAY_SIZE(pipeline->shaders); stage++) {
++      const tu_shader *shader = pipeline->shaders[stage];
++      if (!shader || !shader->variant)
++         continue;
++      const tu_const_state &st = shader->const_state;
++      for (unsigned table = 0; table < 2; table++) {
++         unsigned count = table ? st.num_bindless_base_addresses : st.num_inline_ubos;
++         int idx = table ? st.bindless_base_addrs_ubo.idx : st.inline_uniforms_ubo.idx;
++         if (!count || idx < 0)
++            continue;
++         tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + 2 * count);
++         tu_cs_emit_qw(cs, iova);
++         for (unsigned n = 0; n < count; n++) {
++            unsigned set = table ? n : st.ubos[n].base;
++            uint64_t address = descriptors->set_iova[set] & ~UINT64_C(63);
++            tu_cs_emit_qw(cs, address + (table ? 0 : st.ubos[n].offset));
++         }
++         const auto type = (mesa_shader_stage) stage;
++         tu_cs_emit_pkt7(preprocess_cs, tu6_stage2opcode(type), 5);
++         tu_cs_emit(preprocess_cs, CP_LOAD_STATE6_0_DST_OFF(idx) |
++                    CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) |
++                    CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
++                    CP_LOAD_STATE6_0_STATE_BLOCK(tu6_stage2shadersb(type)) |
++                    CP_LOAD_STATE6_0_NUM_UNIT(1));
++         tu_cs_emit_qw(preprocess_cs, 0);
++         tu_cs_emit_qw(preprocess_cs, iova |
++            ((uint64_t) A6XX_UBO_1_SIZE(DIV_ROUND_UP(2 * count, 4)) << 32));
++         iova += align64(8 * count, 64);
++      }
++   }
++   *preprocess_iova = iova;
++
++   /* Return the total size of the user_consts CS after inline uniforms are
++    * factored in.
++    */
++
++   return preprocess_cs->cur - preprocess_cs->start +
++      (push_const_dwords ? push_const_dwords + 1 : 0);
++}
++
++static void
++setup_compute_pipeline(struct tu_indirect_command_layout *layout,
++                       struct tu_cmd_buffer *cmd,
++                       struct tu_cs *cs,
++                       struct tu_pipeline *pipeline,
++                       uint32_t push_const_dwords,
++                       void *mem,
++                       uint64_t *preprocess_iova)
++{
++   struct tu_shader *shader = pipeline->shaders[MESA_SHADER_COMPUTE];
++
++   struct tu_dgc_compute_pipeline_data *data =
++      (struct tu_dgc_compute_pipeline_data *) mem;
++
++   if (shader->variant->const_state->driver_params_ubo.size == 0) {
++      data->driver_param_opcode = pm4_pkt7_hdr(CP_NOP, 5);
++   } else {
++      data->driver_param_opcode =
++         pm4_pkt7_hdr(tu6_stage2opcode(MESA_SHADER_COMPUTE), 5);
++      data->driver_param_ubo_idx =
++         shader->variant->const_state->driver_params_ubo.idx;
++   }
++
++   unsigned subgroup_size = shader->variant->info.subgroup_size;
++   unsigned subgroup_shift = util_logbase2(subgroup_size);
++   const uint16_t *local_size = shader->variant->local_size;
++   struct ir3_driver_params_cs driver_params = {};
++   driver_params.subgroup_size = subgroup_size;
++   driver_params.subgroup_id_shift = subgroup_shift;
++
++   /* The first 4 params are the group count, skip them */
++   memcpy(data->compute_driver_params, &driver_params.base_group_x,
++          sizeof(data->compute_driver_params));
++
++   data->cs_ndrange_0 =
++      SP_CS_NDRANGE_0(A8XX, .kerneldim = 3,
++                              .localsizex = local_size[0] - 1,
++                              .localsizey = local_size[1] - 1,
++                              .localsizez = local_size[2] - 1).value;
++
++   data->exec_cs_indirect_3 =
++      A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX(local_size[0] - 1) |
++      A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(local_size[1] - 1) |
++      A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(local_size[2] - 1);
++
++   if (layout->bind_pipeline) {
++      struct tu_descriptor_state *descriptors =
++         &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
++      struct tu_cs iub_cs;
++      tu_cs_init_external(&iub_cs, cmd->device, &data->inline_ubo_commands[0],
++                          &data->inline_ubo_commands[SHADER_INLINE_UBO_CMDS_SIZE],
++                          0, false);
++      tu_cs_reserve_space(&iub_cs, SHADER_INLINE_UBO_CMDS_SIZE);
++      data->user_consts_size =
++         emit_pipeline_inline_uniforms(layout, pipeline, push_const_dwords,
++                                       descriptors, preprocess_iova, cs,
++                                       &iub_cs);
++   }
++
++   data->shader_iova = shader->state.iova;
++   data->shader_size = shader->state.size;
++}
++
++static uint32_t
++get_draw_initiator(struct tu_indirect_command_layout *layout,
++                   struct tu_cmd_buffer *state_cmd,
++                   struct tu_graphics_pipeline *pipeline)
++{
++   VkPrimitiveTopology topology =
++      (VkPrimitiveTopology)state_cmd->vk.dynamic_graphics_state.ia.primitive_topology;
++
++   unsigned patch_control_points =
++      state_cmd->vk.dynamic_graphics_state.ts.patch_control_points;
++
++   /* If the index buffer is dynamic, then the index size must be patched in
++    * during preprocessing.
++    */
++   enum a4xx_index_size index_size =
++      (enum a4xx_index_size)(layout->bind_index_buffer ? 0 :
++                             state_cmd->state.index_size);
++
++   return tu_draw_initiator_from_state(topology, patch_control_points,
++                                       pipeline->base.shaders,
++                                       index_size,
++                                       layout->draw_indexed ?
++                                       DI_SRC_SEL_DMA :
++                                       DI_SRC_SEL_AUTO_INDEX);
++}
++
++static uint32_t
++vs_params_offset(struct tu_graphics_pipeline *pipeline)
++{
++   const struct tu_program_descriptor_linkage *link =
++      &pipeline->base.program.link[MESA_SHADER_VERTEX];
++   const struct ir3_const_state *const_state = &link->const_state;
++
++   if (!ir3_const_can_upload(&const_state->allocs,
++                             IR3_CONST_ALLOC_DRIVER_PARAMS, link->constlen))
++      return 0;
++   return const_state->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
++}
++
++static void
++setup_graphics_pipeline(struct tu_indirect_command_layout *layout,
++                        struct tu_cmd_buffer *cmd,
++                        struct tu_cmd_buffer *state_cmd,
++                        struct tu_cs *cs,
++                        struct tu_graphics_pipeline *pipeline,
++                        uint32_t push_const_dwords,
++                        void *mem,
++                        uint64_t *preprocess_iova)
++{
++   struct tu_descriptor_state *descriptors =
++      &state_cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
++
++   struct tu_dgc_graphics_pipeline_data *data =
++      (struct tu_dgc_graphics_pipeline_data *) mem;
++
++   tu_dgc_draw_prefix(state_cmd, layout, pipeline->base.shaders[MESA_SHADER_FRAGMENT], data->prefix);
++   data->draw_initiator = get_draw_initiator(layout, state_cmd, pipeline);
++   if (layout->tess) {
++      bool tess_upper_left_domain_origin =
++         (VkTessellationDomainOrigin)state_cmd->vk.dynamic_graphics_state.ts.domain_origin ==
++         VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
++      struct tu_shader *tes = pipeline->base.shaders[MESA_SHADER_TESS_EVAL];
++      data->pc_tess_cntl = PC_DS_PARAM(A8XX,
++         .spacing = tes->tes.tess_spacing,
++         .output = tess_upper_left_domain_origin ?
++            tes->tes.tess_output_upper_left :
++            tes->tes.tess_output_lower_left).value;
++   }
++
++   data->vs_params_offset = vs_params_offset(pipeline);
++
++   data->index_base = state_cmd->state.index_va;
++   data->max_index = state_cmd->state.max_index_count;
++
++   data->vbo_size = vertex_buffers_size(layout, state_cmd);
++   data->vbo_stride_size = vertex_buffers_stride_size(layout, state_cmd);
++
++   struct tu_cs iub_cs;
++   tu_cs_init_external(&iub_cs, cmd->device, &data->inline_ubo_commands[0],
++                       &data->inline_ubo_commands[GRAPHICS_INLINE_UBO_CMDS_SIZE],
++                       0, false);
++   tu_cs_reserve_space(&iub_cs, GRAPHICS_INLINE_UBO_CMDS_SIZE);
++   data->user_consts_size =
++      emit_pipeline_inline_uniforms(layout, &pipeline->base,
++                                    push_const_dwords, descriptors,
++                                    preprocess_iova, cs, &iub_cs);
++
++   if (layout->bind_pipeline) {
++      struct tu_program_state *program = &pipeline->base.program;
++      struct tu_cs depth_cs;
++      VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, 16, &depth_cs);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->vk, result);
++         return;
++      }
++      const tu_shader *fs = pipeline->base.shaders[MESA_SHADER_FRAGMENT];
++      bool early = state_cmd->state.disable_fs || !fs || !fs->variant ||
++                   fs->variant->fs.early_fragment_tests;
++      tu_dgc_emit_depth_state(cmd, &depth_cs, early);
++      data->depth_state = emit_draw_state(tu_cs_end_draw_state(&cmd->sub_cs, &depth_cs));
++      data->program_config = emit_draw_state(program->config_state);
++      data->vs = emit_draw_state(program->vs_state);
++      data->vs_binning = emit_draw_state(program->vs_binning_state);
++      data->hs = emit_draw_state(program->hs_state);
++      data->ds = emit_draw_state(program->ds_state);
++      data->gs = emit_draw_state(program->gs_state);
++      data->gs_binning = emit_draw_state(program->gs_binning_state);
++      data->vpc = emit_draw_state(program->vpc_state);
++      data->fs = emit_draw_state(program->fs_state);
++
++      unsigned patch_control_points =
++         state_cmd->vk.dynamic_graphics_state.ts.patch_control_points;
++      data->patch_control_points = emit_draw_state({});
++      if (!pipeline->base.shaders[MESA_SHADER_TESS_CTRL] ||
++          !pipeline->base.shaders[MESA_SHADER_TESS_EVAL])
++         return;
++      unsigned max_size =
++         TU_CALLX(cmd->device, tu6_patch_control_points_size)(cmd->device,
++                                             pipeline->base.shaders[MESA_SHADER_VERTEX],
++                                             pipeline->base.shaders[MESA_SHADER_TESS_CTRL],
++                                             pipeline->base.shaders[MESA_SHADER_TESS_EVAL],
++                                             program, patch_control_points);
++      uint32_t *pcp_data = (uint32_t *)malloc(sizeof(uint32_t) * max_size);
++
++      if (!pcp_data) {
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++         return;
++      }
++      struct tu_cs pcp_cs;
++      tu_cs_init_external(&pcp_cs, cmd->device, pcp_data, pcp_data + max_size,
++                          *preprocess_iova, false);
++      tu_cs_reserve_space(&pcp_cs, max_size);
++      TU_CALLX(cmd->device, tu6_emit_patch_control_points)(&pcp_cs,
++                                          pipeline->base.shaders[MESA_SHADER_VERTEX],
++                                          pipeline->base.shaders[MESA_SHADER_TESS_CTRL],
++                                          pipeline->base.shaders[MESA_SHADER_TESS_EVAL],
++                                          program, patch_control_points);
++      unsigned size = pcp_cs.cur - pcp_cs.start;
++
++      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, size + 2);
++      tu_cs_emit_qw(cs, *preprocess_iova);
++      tu_cs_emit_array(cs, pcp_data, size);
++
++      struct tu_draw_state pcp_state = {
++         .iova = *preprocess_iova,
++         .size = size,
++      };
++      data->patch_control_points = emit_draw_state(pcp_state);
++
++      *preprocess_iova += size * 4;
++      free(pcp_data);
++   }
++}
++
++static struct tu_draw_state
++setup_pipelines(struct tu_indirect_command_layout *layout,
++                struct tu_cmd_buffer *cmd,
++                struct tu_cmd_buffer *state_cmd,
++                struct tu_cs *cs,
++                uint64_t preprocess_iova,
++                struct tu_pipeline **pipelines,
++                uint32_t push_const_dwords,
++                unsigned pipeline_count)
++{
++   struct tu_cs_memory mem;
++   VkResult result = tu_cs_alloc(&cmd->sub_cs, pipeline_count * TU_DGC_PIPELINE_SIZE / 16, 16, &mem);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return {};
++   }
++   memset(mem.map, 0, pipeline_count * TU_DGC_PIPELINE_SIZE * sizeof(uint32_t));
++
++   for (unsigned i = 0; i < pipeline_count; i++) {
++      if (!pipelines[i])
++         continue;
++      if (layout->dispatch) {
++         setup_compute_pipeline(layout, state_cmd, cs, pipelines[i],
++                                push_const_dwords,
++                                (void *)&mem.map[TU_DGC_PIPELINE_SIZE * i],
++                                &preprocess_iova);
++      } else {
++         setup_graphics_pipeline(layout, cmd, state_cmd, cs,
++                                 tu_pipeline_to_graphics(pipelines[i]),
++                                 push_const_dwords,
++                                 (void *)&mem.map[TU_DGC_PIPELINE_SIZE * i],
++                                 &preprocess_iova);
++      }
++   }
++
++   return (struct tu_draw_state) {
++      .iova = mem.iova,
++      .size = TU_DGC_PIPELINE_SIZE * pipeline_count,
++   };
++}
++
++static VkResult
++get_preprocess_pipeline(struct tu_device *device,
++                        VkPipeline *pipeline,
++                        VkPipelineLayout *layout)
++{
++   const char *key = "preprocess";
++   const unsigned key_length = strlen(key);
++
++   VkDescriptorSetLayoutBinding bindings[] = {
++      /* src_buffers */
++      {
++         .binding = 0,
++         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++         .descriptorCount = TU_DGC_MAX_BUFFERS,
++         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      },
++      /* src_patchpoints */
++      {
++         .binding = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++         .descriptorCount = TU_DGC_MAX_BUFFERS,
++         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      },
++      /* pipeline */
++      {
++         .binding = 2,
++         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++         .descriptorCount = 1,
++         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      },
++   };
++
++   VkDescriptorSetLayoutCreateInfo dl_info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++      .bindingCount = ARRAY_SIZE(bindings),
++      .pBindings = bindings,
++   };
++
++   VkDescriptorSetLayout ds_layout;
++   VkResult result =
++      vk_meta_create_descriptor_set_layout(
++         &device->vk, &device->meta, &dl_info, key, key_length, &ds_layout);
++
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkPushConstantRange pc_range = {
++      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      .offset = 0,
++      .size = sizeof(struct tu_dgc_args),
++   };
++
++   VkPipelineLayoutCreateInfo pl_info = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++      .setLayoutCount = 1,
++      .pSetLayouts = &ds_layout,
++      .pushConstantRangeCount = 1,
++      .pPushConstantRanges = &pc_range,
++   };
++
++   result =
++      vk_meta_create_pipeline_layout(
++         &device->vk, &device->meta, &pl_info, key, key_length, layout);
++
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkPipeline pipeline_from_cache =
++      vk_meta_lookup_pipeline(&device->meta, key, key_length);
++   if (pipeline_from_cache != VK_NULL_HANDLE) {
++      *pipeline = pipeline_from_cache;
++      return VK_SUCCESS;
++   }
++
++   VkShaderModuleCreateInfo module_info = {
++      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++      .pNext = NULL,
++      .flags = 0,
++      .codeSize = sizeof(preprocess_spv),
++      .pCode = preprocess_spv,
++   };
++
++   VkPipelineShaderStageCreateInfo shader_stage = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++      .pNext = &module_info,
++      .flags = 0,
++      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++      .pName = "main",
++      .pSpecializationInfo = NULL,
++   };
++
++   VkComputePipelineCreateInfo pipeline_info = {
++      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++      .flags = 0,
++      .stage = shader_stage,
++      .layout = *layout,
++   };
++
++   return vk_meta_create_compute_pipeline(&device->vk, &device->meta,
++                                          &pipeline_info, key, key_length,
++                                          pipeline);
++}
++
++static void
++write_buffer(struct tu_device *device,
++             uint32_t *set_mem,
++             struct tu_descriptor_set_layout *ds_layout,
++             unsigned binding, unsigned descriptor,
++             const struct tu_draw_state *mem,
++             VkDescriptorType type)
++{
++   unsigned offset = ds_layout->binding[binding].offset / 4 +
++      ds_layout->binding[binding].size * descriptor / 4;
++
++   VkDescriptorAddressInfoEXT info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
++      .address = mem->iova,
++      .range = mem->size * 4,
++   };
++
++   VkDescriptorGetInfoEXT get_info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
++      .type = type,
++      .data = {
++         .pStorageBuffer = &info,
++      }
++   };
++
++   TU_CALLX(device, tu_GetDescriptorEXT)(tu_device_to_handle(device),
++                       &get_info, ds_layout->binding[binding].size,
++                       &set_mem[offset]);
++}
++
++static void
++write_ubo(struct tu_device *device,
++          uint32_t *set_mem,
++          struct tu_descriptor_set_layout *ds_layout,
++          unsigned binding, unsigned descriptor,
++          const struct tu_draw_state *mem)
++{
++   write_buffer(device, set_mem, ds_layout, binding, descriptor, mem,
++                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
++}
++
++static void
++write_ssbo(struct tu_device *device,
++           uint32_t *set_mem,
++           struct tu_descriptor_set_layout *ds_layout,
++           unsigned binding, unsigned descriptor,
++           const struct tu_draw_state *mem)
++{
++   write_buffer(device, set_mem, ds_layout, binding, descriptor, mem,
++                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
++}
++
++static void
++tu_dgc_allow_dump(tu_device *device, uint64_t address, uint64_t size)
++{
++   if (!FD_RD_DUMP(ENABLE))
++      return;
++   mtx_lock(&device->bo_mutex);
++   util_dynarray_foreach (&device->dump_bo_list, struct tu_bo *, p) {
++      tu_bo *bo = *p;
++      if (address >= bo->iova && address - bo->iova < bo->size &&
++          size <= bo->size - (address - bo->iova)) {
++         p_atomic_set(&bo->dump, true);
++         break;
++      }
++   }
++   mtx_unlock(&device->bo_mutex);
++}
++
++template <chip CHIP>
++void
++tu_preprocess(struct tu_cmd_buffer *cmd,
++              struct tu_cmd_buffer *state_cmd,
++              const VkGeneratedCommandsInfoEXT *info)
++{
++   VK_FROM_HANDLE(tu_indirect_command_layout, layout,
++                  info->indirectCommandsLayout);
++   VK_FROM_HANDLE(tu_indirect_execution_set, iset, info->indirectExecutionSet);
++
++   tu_dgc_allow_dump(cmd->device, info->preprocessAddress,
++                      info->preprocessSize);
++
++   tu_dgc_allow_dump(cmd->device, info->indirectAddress,
++                      info->indirectAddressSize);
++
++   struct tu_pipeline *pipeline;
++   struct tu_pipeline **pipelines;
++   unsigned pipeline_count = 1;
++   uint32_t push_const_dwords = layout->push_constant_size / 4;
++
++
++   if (iset) {
++      pipelines = iset->pipelines;
++      pipeline_count = iset->pipeline_count;
++
++   } else {
++      const VkGeneratedCommandsPipelineInfoEXT *pipeline_info =
++         vk_find_struct_const(info->pNext,
++                              GENERATED_COMMANDS_PIPELINE_INFO_EXT);
++
++      VK_FROM_HANDLE(tu_pipeline, single_pipeline, pipeline_info->pipeline);
++      pipeline = single_pipeline;
++      pipelines = &pipeline;
++      pipeline_count = 1;
++   }
++
++   struct tu_cs *cs = cmd->state.subpass ? &cmd->draw_cs : &cmd->cs;
++
++   struct tu_preprocess_layout preprocess_layout;
++   alloc_preprocess_buffer(cmd->device, layout, pipelines, pipeline_count,
++                           info->maxSequenceCount, &preprocess_layout);
++
++   /* The draw IB can be executed again for a new tile. Retire consumers of
++    * its storage before this invocation overwrites the generated stream. */
++   if (cmd->state.subpass) {
++      tu_cs_emit_wfi(cs);
++      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
++   }
++
++   struct tu_draw_state pipeline_data =
++      setup_pipelines(layout, cmd, state_cmd, cs,
++                      info->preprocessAddress +
++                      preprocess_layout.pipeline_offset,
++                      pipelines, push_const_dwords, pipeline_count);
++
++   if (cmd->vk.record_result != VK_SUCCESS)
++      return;
++
++   /* Pipeline-specific constant tables may have been written by CP. */
++   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++
++   VkPipeline preprocess_pipeline;
++   VkPipelineLayout preprocess_pipeline_layout;
++
++   VkResult result = get_preprocess_pipeline(cmd->device,
++                                             &preprocess_pipeline,
++                                             &preprocess_pipeline_layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   struct tu_cs user_consts_cs;
++   result = tu_cs_begin_sub_stream_aligned(&cmd->sub_cs,
++      MAX2(DIV_ROUND_UP(user_consts_size(layout, push_const_dwords), 16), 1u), 16,
++      &user_consts_cs);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   if (layout->emit_push_constants)
++      emit_user_consts_template(state_cmd, layout,
++                                push_const_dwords, &user_consts_cs);
++
++   struct tu_draw_state user_consts =
++      tu_cs_end_draw_state(&cmd->sub_cs, &user_consts_cs);
++
++   assert(user_consts.size == layout->buffers[layout->user_consts_cs_idx].size);
++
++   struct tu_cs vbo_cs, vbo_stride_cs;
++   struct tu_draw_state vbo, vbo_stride;
++   if (!layout->dispatch) {
++      result =
++         tu_cs_begin_sub_stream_aligned(&cmd->sub_cs,
++                                        DIV_ROUND_UP(vertex_buffers_size(layout, state_cmd), 16), 16,
++                                        &vbo_cs);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->vk, result);
++         return;
++      }
++
++      if (layout->bind_vbo_mask)
++         emit_vertex_buffers_template(state_cmd, layout, &vbo_cs);
++
++      vbo = tu_cs_end_draw_state(&cmd->sub_cs, &vbo_cs);
++
++      result =
++         tu_cs_begin_sub_stream_aligned(&cmd->sub_cs,
++                                        DIV_ROUND_UP(vertex_buffers_stride_size(layout, state_cmd), 16), 16,
++                                        &vbo_stride_cs);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->vk, result);
++         return;
++      }
++
++      if (layout->bind_vbo_mask)
++         emit_vertex_buffers_stride_template(state_cmd, layout, &vbo_stride_cs);
++
++      vbo_stride = tu_cs_end_draw_state(&cmd->sub_cs, &vbo_stride_cs);
++   }
++
++   uint32_t old_push_constants[MAX_PUSH_CONSTANTS_SIZE / 4];
++   struct tu_shader *old_compute = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   memcpy(old_push_constants, cmd->push_constants, sizeof(cmd->push_constants));
++   struct tu_descriptor_state old_descriptors =
++      cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
++
++   VK_FROM_HANDLE(tu_pipeline_layout, tu_pipeline_layout,
++                  preprocess_pipeline_layout);
++   struct tu_descriptor_set_layout *ds_layout =
++      tu_pipeline_layout->set[0].layout;
++   struct tu_cs_memory set_mem;
++   result = tu_cs_alloc(&cmd->sub_cs,
++                        ds_layout->size / (4 * FDL6_TEX_CONST_DWORDS),
++                        FDL6_TEX_CONST_DWORDS, &set_mem);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   memset(set_mem.map, 0, ds_layout->size);
++   for (unsigned i = 0; i < layout->buffer_count; i++) {
++      const struct tu_draw_state *template_cs = &layout->buffers[i];
++      const struct tu_draw_state *patchpoints_cs = &layout->patchpoints[i];
++      if (i == layout->user_consts_cs_idx) {
++         template_cs = &user_consts;
++      } else if (i == layout->vertex_buffer_idx) {
++         template_cs = &vbo;
++      } else if (i == layout->vertex_buffer_stride_idx) {
++         template_cs = &vbo_stride;
++      }
++      /* src_buffers */
++      write_ubo(cmd->device, set_mem.map, ds_layout, 0, i, template_cs);
++      /* src_patchpoints */
++      write_ubo(cmd->device, set_mem.map, ds_layout, 1, i, patchpoints_cs);
++   }
++
++   write_ssbo(cmd->device, set_mem.map, ds_layout, 2, 0, &pipeline_data);
++
++   struct tu_descriptor_set push_set = {};
++   push_set.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
++   push_set.layout = ds_layout;
++   push_set.size = ds_layout->size;
++   push_set.va = set_mem.iova;
++
++   const VkDescriptorSet desc_set[] = { tu_descriptor_set_to_handle(&push_set) };
++   vk_common_CmdBindDescriptorSets(tu_cmd_buffer_to_handle(cmd),
++                                   VK_PIPELINE_BIND_POINT_COMPUTE,
++                                   preprocess_pipeline_layout, 0, 1, desc_set,
++                                   0, NULL);
++
++   if (cmd->state.predication_active) {
++      tu_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_LOCAL, 1);
++      tu_cs_emit(cs, 0);
++   }
++
++   const tu_draw_state old_load = cmd->state.compute_load_state;
++   tu_pipeline *meta = tu_pipeline_from_handle(preprocess_pipeline);
++   cmd->state.shaders[MESA_SHADER_COMPUTE] = meta->shaders[MESA_SHADER_COMPUTE];
++   cmd->state.compute_load_state = meta->load_state;
++   tu_cs_emit_state_ib(cs, meta->shaders[MESA_SHADER_COMPUTE]->state);
++
++   VkDeviceAddress trampoline = info->preprocessAddress +
++      preprocess_layout.trampoline_offset;
++   VkDeviceAddress main_cs = info->preprocessAddress +
++      preprocess_layout.buffers_offset[layout->main_cs_idx];
++
++   for (unsigned i = 0; i < preprocess_layout.max_ibs; i++) {
++      uint32_t ib_sequence_offset = i * preprocess_layout.sequences_per_ib;
++
++      struct tu_dgc_args args = {
++         .sequence_count_addr = info->sequenceCountAddress,
++         .trampoline_addr = trampoline,
++         .src_indirect_addr = info->indirectAddress,
++         .src_indirect_stride = layout->input_stride,
++         .max_sequence_count = info->maxSequenceCount,
++         .max_draw_count = info->maxDrawCount,
++         .ib_sequence_offset = ib_sequence_offset,
++         .sequences_per_ib = preprocess_layout.sequences_per_ib,
++         .src_pipeline_offset =
++            layout->bind_pipeline ? layout->pipeline_offset / 4 : ~0,
++         .buffer_count = layout->buffer_count,
++         .main_buffer = layout->main_cs_idx,
++      };
++
++      for (unsigned j = 0; j < layout->buffer_count; j++) {
++         const struct tu_draw_state *template_cs = &layout->buffers[j];
++         if (j == layout->user_consts_cs_idx)
++            template_cs = &user_consts;
++         else if (j == layout->vertex_buffer_idx)
++            template_cs = &vbo;
++         else if (j == layout->vertex_buffer_stride_idx)
++            template_cs = &vbo_stride;
++         args.buffer_stride[j] = template_cs->size;
++         if (j == layout->main_cs_idx) {
++            args.dst_buffer_addr[j] = main_cs;
++         } else {
++            args.dst_buffer_addr[j] =
++               info->preprocessAddress + preprocess_layout.buffers_offset[j] +
++               (uint64_t) template_cs->size * ib_sequence_offset * sizeof(uint32_t);
++         }
++         args.patchpoint_count[j] =
++            layout->patchpoints[j].size / (sizeof(struct tu_dgc_patchpoint) / 4);
++      }
++
++      vk_common_CmdPushConstants(tu_cmd_buffer_to_handle(cmd),
++                                 preprocess_pipeline_layout,
++                                 VK_SHADER_STAGE_COMPUTE_BIT,
++                                 0, sizeof(args), &args);
++
++      uint32_t invocations = MIN2(preprocess_layout.sequences_per_ib,
++                                  info->maxSequenceCount - ib_sequence_offset);
++      tu_CmdDispatchBase<CHIP>(
++         tu_cmd_buffer_to_handle(cmd), 0, 0, 0,
++         MAX2(DIV_ROUND_UP(invocations, 128), 1), 1, 1);
++
++      /* Each IB is followed by a trampoline jumping to the next IB. */
++      trampoline = main_cs + sizeof(uint32_t) *
++         (uint64_t) layout->buffers[layout->main_cs_idx].size *
++         preprocess_layout.sequences_per_ib;
++      main_cs = trampoline + 4 * sizeof(uint32_t);
++   }
++
++   if (cmd->state.predication_active) {
++      tu_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_LOCAL, 1);
++      tu_cs_emit(cs, 1);
++   }
++
++   memcpy(cmd->push_constants, old_push_constants, sizeof(cmd->push_constants));
++   cmd->state.shaders[MESA_SHADER_COMPUTE] = old_compute;
++   cmd->state.compute_load_state = old_load;
++   if (old_compute) {
++      tu_cs_emit_state_ib(cs, old_compute->state);
++   }
++   cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE] = old_descriptors;
++   cmd->state.dirty |=
++      TU_CMD_DIRTY_SHADER_CONSTS |
++      TU_CMD_DIRTY_COMPUTE_DESC_SETS;
++}
++TU_GENX(tu_preprocess);
++
++template <chip CHIP>
++VKAPI_ATTR void VKAPI_CALL
++tu_CmdPreprocessGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
++                                     const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo,
++                                     VkCommandBuffer stateCommandBuffer)
++{
++   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(tu_cmd_buffer, state_cmd, stateCommandBuffer);
++
++   tu_preprocess<CHIP>(cmd, state_cmd, pGeneratedCommandsInfo);
++}
++TU_GENX(tu_CmdPreprocessGeneratedCommandsEXT);
+diff --git a/src/freedreno/vulkan/tu_device_generated_commands.h b/src/freedreno/vulkan/tu_device_generated_commands.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cdea6c3b94a2d5d3e74c41ee820c2a9e89911ee
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_device_generated_commands.h
+@@ -0,0 +1,103 @@
++/*
++ * Copyright © 2016 Red Hat.
++ * Copyright © 2016 Bas Nieuwenhuizen
++ * Copyright © 2024 Valve Corporation
++ *
++ * based in part on anv driver which is:
++ * Copyright © 2015 Intel Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef TU_DEVICE_GENERATED_COMMANDS_H
++#define TU_DEVICE_GENERATED_COMMANDS_H
++
++#include "vk_object.h"
++
++#include "tu_common.h"
++#include "tu_cs.h"
++
++#include "dgc/tu_dgc.h"
++
++#define TU_DGC_MAX_PIPELINES 4096u
++
++struct tu_dgc_cs {
++   struct tu_cs cs;
++   struct tu_cs patchpoint_cs;
++   unsigned patchpoint_count;
++   unsigned idx;
++};
++
++struct tu_indirect_command_layout {
++   struct vk_object_base base;
++
++   VkIndirectCommandsLayoutUsageFlagsEXT flags;
++   VkPipelineBindPoint pipeline_bind_point;
++
++   uint32_t input_stride;
++
++   uint32_t pipeline_offset;
++
++   bool dispatch;
++   bool draw_indexed;
++   bool draw_indirect_count;
++
++   bool tess;
++
++   bool bind_pipeline;
++
++   bool bind_index_buffer;
++
++   bool emit_push_constants;
++
++   uint32_t bind_vbo_mask;
++
++   uint32_t push_constant_size;
++
++   int main_cs_idx;
++   int user_consts_cs_idx;
++   int vertex_buffer_idx;
++   int vertex_buffer_stride_idx;
++
++   struct tu_cs cs;
++   struct tu_cs patchpoint_cs;
++
++   struct tu_draw_state buffers[TU_DGC_MAX_BUFFERS];
++   struct tu_draw_state patchpoints[TU_DGC_MAX_BUFFERS];
++   unsigned buffer_count;
++};
++
++VK_DEFINE_NONDISP_HANDLE_CASTS(tu_indirect_command_layout, base, VkIndirectCommandsLayoutEXT,
++                               VK_OBJECT_TYPE_INDIRECT_COMMANDS_LAYOUT_EXT)
++
++struct tu_indirect_execution_set {
++   struct vk_object_base base;
++
++   uint32_t pipeline_count;
++
++   struct tu_pipeline *pipelines[];
++};
++
++VK_DEFINE_NONDISP_HANDLE_CASTS(tu_indirect_execution_set, base, VkIndirectExecutionSetEXT,
++                               VK_OBJECT_TYPE_INDIRECT_EXECUTION_SET_EXT)
++
++#define TU_DGC_PREFIX_DWORDS 32
++void
++tu_dgc_draw_prefix(struct tu_cmd_buffer *cmd, struct tu_indirect_command_layout *layout,
++                   const struct tu_shader *fs, uint32_t *words);
++
++void
++tu_dgc_begin(struct tu_cmd_buffer *cmd,
++             const VkGeneratedCommandsInfoEXT *info);
++
++void
++tu_dgc_end(struct tu_cmd_buffer *cmd,
++           const VkGeneratedCommandsInfoEXT *info);
++
++template<chip CHIP>
++void
++tu_preprocess(struct tu_cmd_buffer *cmd,
++              struct tu_cmd_buffer *state_cmd,
++              const VkGeneratedCommandsInfoEXT *info);
++
++#endif
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 5b2b656a200299563254415e85b6052381d3aee6..bf35187557189edcf95b76a68e9f347a383662ff 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -2702,6 +2702,8 @@ tu_knl_darwin_load(struct tu_instance *instance)
+    device->kgsl_dma_fd = -1;
+    snprintf(device->fd_path, sizeof(device->fd_path), "NativeAdrenoGpu");
+ 
++   device->darwin_dgc = !dw.virtgpu && info->chip_id == 0x44050001 &&
++                        debug_get_bool_option("TU_DARWIN_DGC", false);
+    device->dev_id.chip_id = info->chip_id;
+    device->dev_id.gpu_id = ((info->chip_id >> 24) & 0xff) * 100 +
+                            ((info->chip_id >> 16) & 0xff) * 10 +
+diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
+index f16dbb81ca9b5faafc82c52a8d9093ae3ebd0233..fe566b8c928527453743bfe9dafe65c1ae76cf00 100644
+--- a/src/freedreno/vulkan/tu_lrz.cc
++++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -196,6 +196,20 @@ tu6_write_lrz_cntl(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    }
+ }
+ 
++/* The implementation cannot choose LRZ direction from a GPU-selected FS.
++ * The execution path invalidates inherited LRZ once for this pass. Replace
++ * its whole draw-state group, including Z mode for the selected fragment
++ * shader. This also works for preprocessing outside the eventual pass. */
++void
++tu_dgc_emit_depth_state(struct tu_cmd_buffer *cmd, struct tu_cs *cs, bool early)
++{
++   tu6_write_lrz_cntl<A8XX>(cmd, cs, {});
++   tu_cs_emit_regs(cs, A6XX_RB_LRZ_CNTL(.enable = false));
++   enum a6xx_ztest_mode zmode = early ? A6XX_EARLY_Z : A6XX_LATE_Z;
++   tu_cs_emit_regs(cs, GRAS_SU_DEPTH_PLANE_CNTL(A8XX, .z_mode = zmode));
++   tu_cs_emit_regs(cs, A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode));
++}
++
+ template <chip CHIP>
+ static void
+ tu_lrz_emit_force_disable_for_rp(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+diff --git a/src/freedreno/vulkan/tu_lrz.h b/src/freedreno/vulkan/tu_lrz.h
+index 311fee3cdbd263cf013ca5773b016616700fb18a..5fbda0c9e9ba3924a1f77b4d6c07d1bea0625f88 100644
+--- a/src/freedreno/vulkan/tu_lrz.h
++++ b/src/freedreno/vulkan/tu_lrz.h
+@@ -56,6 +56,9 @@ struct tu_lrz_state
+    enum tu_lrz_direction prev_direction;
+ };
+ 
++void
++tu_dgc_emit_depth_state(struct tu_cmd_buffer *cmd, struct tu_cs *cs, bool early);
++
+ template <chip CHIP>
+ void
+ tu6_emit_lrz(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 1c89e183b33de61d3866883a0d97ee9a30e963c1..5e83d16fa92156e277294ddb5798966250bc3caa 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1195,7 +1195,7 @@ static const enum mesa_vk_dynamic_graphics_state tu_patch_control_points_state[]
+ #define HS_PARAMS_SIZE 8
+ 
+ template <chip CHIP>
+-static unsigned
++unsigned
+ tu6_patch_control_points_size(struct tu_device *dev,
+                               const struct tu_shader *vs,
+                               const struct tu_shader *tcs,
+@@ -1215,6 +1215,7 @@ tu6_patch_control_points_size(struct tu_device *dev,
+ #undef EMIT_CONST_DWORDS
+    }
+ }
++TU_GENX(tu6_patch_control_points_size);
+ 
+ template <chip CHIP>
+ void
+@@ -1291,6 +1292,8 @@ tu6_emit_patch_control_points(struct tu_cs *cs,
+    tu_cs_emit(cs, wave_input_size);
+ }
+ 
++TU_GENX(tu6_emit_patch_control_points);
++
+ template <chip CHIP>
+ static void
+ tu6_emit_geom_tess_consts(struct tu_cs *cs,
+diff --git a/src/freedreno/vulkan/tu_pipeline.h b/src/freedreno/vulkan/tu_pipeline.h
+index 791a4fcb49088e93f2f3c5da79abf7115c371dce..f8ff1a526af1684016e6148b82c7d1ad27c04a3c 100644
+--- a/src/freedreno/vulkan/tu_pipeline.h
++++ b/src/freedreno/vulkan/tu_pipeline.h
+@@ -329,4 +329,22 @@ tu_fill_render_pass_state(struct vk_render_pass_state *rp,
+                           const struct tu_render_pass *pass,
+                           const struct tu_subpass *subpass);
+ 
++template <chip CHIP>
++unsigned
++tu6_patch_control_points_size(struct tu_device *dev,
++                              const struct tu_shader *vs,
++                              const struct tu_shader *tcs,
++                              const struct tu_shader *tes,
++                              const struct tu_program_state *program,
++                              uint32_t patch_control_points);
++
++template <chip CHIP>
++void
++tu6_emit_patch_control_points(struct tu_cs *cs,
++                              const struct tu_shader *vs,
++                              const struct tu_shader *tcs,
++                              const struct tu_shader *tes,
++                              const struct tu_program_state *program,
++                              uint32_t patch_control_points);
++
+ #endif /* TU_PIPELINE_H */
