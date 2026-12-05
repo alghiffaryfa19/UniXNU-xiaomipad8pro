@@ -249,6 +249,7 @@ static_assert(offsetof(Adreno830Status,hfi_late)==20 && offsetof(Adreno830Status
 extern "C" {
 #endif
 extern Adreno830Status adreno830_status;
+extern uint32_t adreno830_legacy_board_mode;  // atomic, machdep.piano_gpu_legacy_board
 /* gpu-gap (20261130-ui-perf/ANALYSIS.md "ONE change"): the two live A/B switches of the ring's inter-job dead time, read per
  * wait and per submit. adreno830_fence_event (machdep.piano_gpu_fence_event, root): 0 today's fence waits (the 16 ms safety
  * slice with the fence interrupt on, the 1 ms poll slice while it polls), 1 the waits block on the completion event with the

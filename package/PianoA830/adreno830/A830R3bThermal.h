@@ -124,20 +124,22 @@ struct A830R3bThermal {
         }
         if(skinCap!=before) {++skinChanges;events|=16;}
     }
-    bool legacyBoardFreshness=false; // boot-time A/B
+    bool legacyBoardFreshness=false; // sampled by the guard once per tick
     bool observeBoard(uint64_t now,const piano_gpu_temps &b,bool ok,bool &fresh,bool legacyGuard=false) {
-        // PianoThermalAdc publishes 5..3600 s; fillGpuTemps clears valid after two periods.
-        // Give the independent non-advancing-round watchdog one guard tick of sampling skew.
+        const bool extended=b.version==PIANO_GPU_TEMPS_VERSION;
+        const bool transition=extended && !legacyBoardFreshness && b.transition_period_ms && b.transition_period_ms>=b.period_ms;
         const bool periodOk=legacyBoardFreshness?b.period_ms==5000:b.period_ms!=0;
-        const uint64_t ageLimit=uint64_t(b.period_ms)*2;
-        const bool board=ok && b.version==PIANO_GPU_TEMPS_VERSION && b.state==PIANO_BOARD_TEMPS_RUNNING &&
+        const uint64_t twoPeriods=uint64_t(transition?b.transition_period_ms:b.period_ms)*2;
+        const uint64_t ageLimit=twoPeriods+(transition?PIANO_GPU_TEMPS_TRANSITION_MARGIN_MS:0);
+        const bool board=ok && (extended || b.version==PIANO_GPU_TEMPS_VERSION_1) && b.state==PIANO_BOARD_TEMPS_RUNNING &&
             b.valid==3 && !b.disabled && periodOk && b.age_ms[0]<=ageLimit && b.age_ms[1]<=ageLimit &&
             b.sample_us[0] && b.sample_us[1] && b.milli_c[0]>=-40000 && b.milli_c[0]<=125000 &&
             b.milli_c[1]>=-40000 && b.milli_c[1]<=125000;
         fresh=board && b.rounds!=lastRound && b.sample_us[0]>samples[0] && b.sample_us[1]>samples[1];
         if(fresh) {lastRound=b.rounds;samples[0]=b.sample_us[0];samples[1]=b.sample_us[1];freshAt=now;}
         if(legacyBoardFreshness && legacyGuard)return board;
-        const uint64_t window=ageLimit*1000000ull+(legacyBoardFreshness?0:Period);
+        // A change in the wait can extend the window, and only a new sample can renew it.
+        const uint64_t window=twoPeriods*1000000ull+(legacyBoardFreshness?0:Period);
         return board && freshAt && now>=freshAt && now-freshAt<=window;
     }
     void tick(uint64_t now,const Sm8750TsensSample &g,const piano_gpu_temps &b,bool ok,bool running,

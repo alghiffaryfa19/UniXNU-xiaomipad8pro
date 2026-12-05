@@ -13,7 +13,7 @@ inline bool a830ExitTestAllowed(uint32_t command, const Sm8750TsensSample &gpu,
                                 const A830Qualification &qualification,
                                 const A830PowerState &power, const A830Recovery &recovery)
 {
-    const bool cool = boardOk && board.version == PIANO_GPU_TEMPS_VERSION &&
+    const bool cool = boardOk && (board.version == PIANO_GPU_TEMPS_VERSION || board.version == PIANO_GPU_TEMPS_VERSION_1) &&
         board.state == PIANO_BOARD_TEMPS_RUNNING && board.valid == 3 && !board.disabled &&
         board.sample_us[0] && board.sample_us[1] && board.age_ms[0] <= 10000 && board.age_ms[1] <= 10000 &&
         board.milli_c[0] >= -40000 && board.milli_c[0] < 62000 &&

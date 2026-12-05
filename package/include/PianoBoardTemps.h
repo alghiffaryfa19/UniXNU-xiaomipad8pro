@@ -58,14 +58,18 @@ int piano_thermal_board_temps(struct piano_board_temps *t);
 }
 #endif
 // Separate versioned API: preserve the charging ABI. Board thermistors, not calibrated skin limits.
-#define PIANO_GPU_TEMPS_VERSION 1u
+#define PIANO_GPU_TEMPS_VERSION_1 1u
+#define PIANO_GPU_TEMPS_VERSION 2u
+#define PIANO_GPU_TEMPS_TRANSITION_MARGIN_MS 100u
 struct piano_gpu_temps {
   uint32_t version, state, valid, disabled, period_ms, rounds;
   int32_t milli_c[2]; // msm, quiet
   uint32_t age_ms[2];
   uint64_t sample_us[2];
+  // Version 2 only. Nonzero during a cadence change: use this period and the transition margin for freshness.
+  uint32_t transition_period_ms;
 };
-// gpu/fullopp1 (private/host-checks/20261122-gpu-fullopp/ANALYSIS.md 3.3): the inputs of Android's virtual skin sensor (mi_thermald's
+// gpu/fullopp1 (private evidence notes 3.3): the inputs of Android's virtual skin sensor (mi_thermald's
 // normal scene: battery, quiet, charger, wifi, cpu_therm) and the XO thermistor, for PianoA830's guard. Separate versioned API: the two
 // structures above stay as they are. callPlatformFunction("piano-thermal-skin-temps", false, &t, ...) on PianoThermal; lock-free, the
 // last round's readings, never touches the SPMI bus. Board thermistors, not a calibrated skin bound.

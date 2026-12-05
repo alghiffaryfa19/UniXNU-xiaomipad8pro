@@ -3,11 +3,25 @@
 #include "../adreno830/A830Recovery.h"
 #ifdef KERNEL
 #include <libkern/libkern.h>
+#include <sys/errno.h>
 #else
+#include <errno.h>
 #include <stdio.h>
 #endif
 
 namespace pianogpu {
+
+template <typename HandleInt>
+inline int legacyBoardSysctl(uint32_t &mode, bool write, bool root, HandleInt handleInt)
+{
+  if (write && !root) return EPERM;
+  int value = int(__atomic_load_n(&mode, __ATOMIC_ACQUIRE));
+  const int error = handleInt(value);
+  if (error || !write) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&mode, uint32_t(value), __ATOMIC_RELEASE);
+  return 0;
+}
 
 // snprintf returns the required size. A structured snapshot must fit in its entirety.
 inline size_t snapshotLength(int written, size_t capacity, bool withNul = false)

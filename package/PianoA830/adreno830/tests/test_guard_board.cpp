@@ -3,6 +3,7 @@
 #define main originalQualificationTests
 #include "test_a830qualification.cpp"
 #undef main
+#include "../../board/PianoGpuSysctl.h"
 #include <cstring>
 
 static void allPublisherPeriods()
@@ -72,6 +73,175 @@ static void cadenceTransition(bool r3b)
     CHECK(qual.reason()==A830QualSensor && power.qualificationLatched());
 }
 
+struct DarkReplay {
+    static constexpr uint64_t ms=1'000'000;
+    pianothermal::adc::Snapshot adc;
+    bool dark=false;
+    uint32_t legacy=0;
+
+    DarkReplay() {
+        boot();raw=Sm8750TsensValidBit|420;
+        qual=A830Qualification{};qual.init(&power,&recovery,true);qual.daily();qual.fullopp();
+        CHECK(qual.setTop(14));
+        adc.state=PIANO_BOARD_TEMPS_RUNNING;
+        adc.darkPeriodMs=10000; // a cool ADC round is eligible for dark backoff
+        for(const char *name:{"batt","quiet","charger","wifi","msm","xo"}) {
+            const unsigned i=unsigned(pianothermal::adc::channelIndex(name));
+            adc.validMask|=1u<<i;
+            adc.milliC[i]=35000;
+        }
+    }
+
+    void publish() {
+        adc.carriedPeriodMs=adc.periodMs;
+        adc.periodMs=dark?10000:5000;
+        ++adc.rounds;
+        for(unsigned i=0;i<pianothermal::adc::kChannelCount;++i)
+            if(adc.validMask&(1u<<i))adc.atUs[i]=gEnv.now/1000-i*1400;
+    }
+
+    piano_gpu_temps boardTemps() const {
+        piano_gpu_temps b{};b.version=PIANO_GPU_TEMPS_VERSION;
+        CHECK(pianothermal::adc::fillGpuTemps(adc,gEnv.now/1000,&b,dark));
+        return b;
+    }
+
+    void tick(const piano_gpu_temps &b) const {
+        piano_skin_temps skin{};skin.version=PIANO_SKIN_TEMPS_VERSION;
+        const uint32_t transition=pianothermal::adc::gpuTransitionPeriodMs(adc,dark);
+        CHECK(pianothermal::adc::fillSkinTemps(adc,gEnv.now/1000,&skin,2,1,transition));
+        qual.thermal().selectTable(&skin,1);
+        qual.thermal().legacyBoardFreshness=__atomic_load_n(&legacy,__ATOMIC_ACQUIRE)!=0;
+        qual.tick(gEnv.now,gpu(),b,true,false,&skin);
+    }
+
+    void elapse(unsigned durationMs,bool healthy=true) const {
+        const uint64_t end=gEnv.now+durationMs*ms;
+        const unsigned jitter[]={87,112,97,104};
+        unsigned i=0;
+        while(gEnv.now<end) {
+            const uint64_t next=gEnv.now+jitter[i++%4]*ms;
+            gEnv.now=next<end?next:end;
+            tick(boardTemps());
+            if(healthy)CHECK(qual.high() && !qual.latchTrips() && power.qualificationCap()==14);
+        }
+    }
+
+    void warmup() {
+        gEnv.now+=100*ms;
+        publish();
+        tick(boardTemps());
+        for(unsigned round=0;round<6;++round) {
+            elapse(5000,false);
+            publish();
+            tick(boardTemps());
+        }
+        CHECK(qual.high() && !qual.latchTrips() && power.qualificationCap()==14);
+    }
+};
+
+static void darkEdgeAndIdle(bool replayIdle)
+{
+    DarkReplay r;r.warmup();
+    // Dark arrives during the current 5 s wait. No next publication can advertise the 10 s cadence yet.
+    r.elapse(4700);
+    r.dark=true;
+    r.elapse(5475); // 175 ms of scheduler/conversion jitter beyond the first dark deadline
+    piano_gpu_temps v1{};
+    v1.version=PIANO_GPU_TEMPS_VERSION_1;
+    v1.transition_period_ms=UINT32_MAX;
+    CHECK(pianothermal::adc::fillGpuTemps(r.adc,gEnv.now/1000,&v1,true));
+    CHECK(v1.period_ms==5000 && !v1.valid && v1.transition_period_ms==UINT32_MAX);
+    r.publish();r.tick(r.boardTemps());
+    CHECK(qual.high() && !qual.latchTrips() && power.qualificationCap()==14);
+    if(!replayIdle)return;
+
+    constexpr unsigned total=15*60*1000;
+    const unsigned intervals[]={9931,10072,10153,9844};
+    unsigned elapsed=5475;
+    for(unsigned i=0;elapsed<total;++i) {
+        unsigned interval=intervals[i%4];
+        if(interval>total-elapsed)interval=total-elapsed;
+        r.elapse(interval);
+        elapsed+=interval;
+        r.publish();r.tick(r.boardTemps());
+    }
+    CHECK(power.qualificationCap()==14 && !qual.latchTrips());
+}
+
+static void litEdge()
+{
+    DarkReplay r;r.warmup();
+    // After a long dark wait, the first 5 s publication keeps the prior 10 s budget for one interval.
+    r.dark=true;r.publish();r.tick(r.boardTemps());
+    r.elapse(9920);
+    r.dark=false;
+    r.elapse(147);
+    r.publish();r.tick(r.boardTemps());
+    // One missed primary round plus normal jitter must still fit the transition budget.
+    r.elapse(10174);
+    r.publish();r.tick(r.boardTemps());
+    CHECK(qual.high() && !qual.latchTrips() && power.qualificationCap()==14);
+    CHECK(r.boardTemps().transition_period_ms==0);
+}
+
+static void deadAtTransition(bool frozenAge)
+{
+    DarkReplay r;r.warmup();
+    // The extended wait has already started when the display turns back on, before a new publication.
+    r.dark=true;
+    r.elapse(5200);
+    r.adc.carriedPeriodMs=10000;
+    r.dark=false;
+    const auto frozen=r.boardTemps();
+    const uint64_t last=gEnv.now-5200*DarkReplay::ms;
+    const uint64_t source=r.adc.atUs[pianothermal::adc::channelIndex("quiet")]*1000;
+    const uint64_t msm=r.adc.atUs[pianothermal::adc::channelIndex("msm")]*1000;
+    const uint64_t older=source<msm?source:msm;
+    // Effective age is rounded down to milliseconds. In the frozen API case, only the watchdog can detect the stall.
+    const uint64_t expires=frozenAge?last+20100*DarkReplay::ms+1:older+20101*DarkReplay::ms;
+    while(gEnv.now+100*DarkReplay::ms<expires) {
+        gEnv.now+=100*DarkReplay::ms;
+        r.tick(frozenAge?frozen:r.boardTemps());
+        CHECK(qual.high() && !qual.latchTrips());
+    }
+    gEnv.now=expires-1;r.tick(frozenAge?frozen:r.boardTemps());
+    CHECK(qual.high() && !qual.latchTrips());
+    gEnv.now=expires;r.tick(frozenAge?frozen:r.boardTemps());
+    CHECK(qual.reason()==A830QualSensor && qual.latchTrips()==1 && power.qualificationCap()==1);
+}
+
+static void liveLegacyBoardSysctl()
+{
+    DarkReplay r;r.warmup();
+    r.dark=true;r.publish();r.tick(r.boardTemps());
+    CHECK(qual.high() && !qual.latchTrips() && power.qualificationCap()==14);
+    auto access=[&](bool write,bool root,int value,int &old,int error=0) {
+        return pianogpu::legacyBoardSysctl(r.legacy,write,root,[&](int &transfer) {
+            old=transfer;
+            if(write)transfer=value;
+            return error;
+        });
+    };
+    int old=-1;
+    CHECK(access(false,false,0,old)==0 && old==0);
+    CHECK(access(true,false,1,old)==EPERM && r.legacy==0);
+    CHECK(access(true,true,-1,old)==EINVAL && r.legacy==0);
+    CHECK(access(true,true,2,old)==EINVAL && r.legacy==0);
+    CHECK(access(true,true,1,old,EFAULT)==EFAULT && r.legacy==0);
+    CHECK(access(true,true,1,old)==0 && old==0);
+    CHECK(access(false,false,0,old)==0 && old==1);
+    r.elapse(100,false);
+    CHECK(qual.reason()==A830QualSensor && qual.latchTrips()==1 && power.qualificationCap()==1);
+    CHECK(access(true,true,0,old)==0 && old==1);
+    CHECK(access(false,false,0,old)==0 && old==0);
+    for(unsigned i=0;i<6;++i) {
+        r.elapse(10000,false);
+        r.publish();r.tick(r.boardTemps());
+    }
+    CHECK(qual.high() && !qual.reason() && qual.latchTrips()==1 && power.qualificationCap()==14);
+}
+
 static void releaseInSlumber(bool darkBackoff)
 {
     boot();qual=A830Qualification{};qual.init(&power,&recovery,true);qual.daily();qual.fullopp();
@@ -130,7 +300,12 @@ int main(int argc,char **argv)
 {
     if(argc==1 || !std::strcmp(argv[1],"periods"))allPublisherPeriods();
     if(argc==1 || !std::strcmp(argv[1],"transition")) {cadenceTransition(true);cadenceTransition(false);}
+    if(argc==1 || !std::strcmp(argv[1],"dark-edge"))darkEdgeAndIdle(false);
+    if(argc==1 || !std::strcmp(argv[1],"dark-idle"))darkEdgeAndIdle(true);
+    if(argc==1 || !std::strcmp(argv[1],"lit-edge"))litEdge();
+    if(argc==1 || !std::strcmp(argv[1],"dead-transition")) {deadAtTransition(false);deadAtTransition(true);}
+    if(argc==1 || !std::strcmp(argv[1],"sysctl-ab"))liveLegacyBoardSysctl();
     if(argc==1 || !std::strcmp(argv[1],"release")) {releaseInSlumber(false);releaseInSlumber(true);}
     if(argc==1 || !std::strcmp(argv[1],"legacy-lease"))legacyLeaseBeforeHeartbeat();
-    std::printf("PASS: published periods, lit/dark/lit, stopped publisher, idle dwell and recovery ladder (%u checks)\n",gChecks);
+    std::printf("PASS: cadence edges, 15-minute dark replay, dead publisher, live legacy A/B and guard recovery (%u checks)\n",gChecks);
 }

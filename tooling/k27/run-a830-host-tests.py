@@ -222,6 +222,7 @@ def stage(out, adreno_firmware):
         elif shared.exists():
             shutil.rmtree(shared)
         shared.symlink_to(PACKAGE.parent / name, target_is_directory=True)
+    (src / 'board').symlink_to(PACKAGE / 'board', target_is_directory=True)
     kits = src / 'UniXNU/kits'
     kits.mkdir(parents=True)
     for name in ('ArmSmmu4K', 'AdrenoPM4'):
