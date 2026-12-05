@@ -135,6 +135,15 @@ struct Event {
   void enable() {}
   void retain() {}
   int addEventSource(Event *) { return kIOReturnSuccess; }
+  bool inGate = false;
+  template <class Action> IOReturn runAction(Action action, OSObject *owner)
+  {
+    assert(!inGate);
+    inGate = true;
+    const auto result = action(owner, nullptr, nullptr, nullptr, nullptr);
+    inGate = false;
+    return result;
+  }
   void setTimeoutMS(unsigned) {}
   void PMRegisterDevice(void *, void *) {}
 };
@@ -154,9 +163,11 @@ using io_user_reference_t = uint64_t;
 constexpr unsigned kIOUserNotifyOptionCanDrop = 1;
 constexpr uint64_t kReleaseTime = 1000;
 uint64_t mach_absolute_time() { return kReleaseTime; }
-struct IOMobileFramebufferLegacy {
+struct IOMobileFramebufferLegacy : OSObject {
   alignas(8) uint8_t familyState[9120] = {};
   bool finfo_support_io_shared_queue() { return true; }
+  unsigned clientCloses = 0;
+  IOReturn last_client_close() { ++clientCloses; return kIOReturnAborted; }
 };
 struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fExternal = false, fPhysical = false, fPairRequested = false, fBuiltin = true, fDynamicRefresh = false,
@@ -183,6 +194,18 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   void registerPowerDriver(void *, int, int) {}
   void hotPlug_notify(unsigned plugged) { connected = plugged; }
   void stop_hardware_gated() {}
+  IOReturn last_client_close();
+  gopcompose::Pipeline fPipe;
+  uint64_t fDirectClosedThrough = 0;
+  unsigned pauses = 0, resumes = 0;
+  bool canRetire = true;
+  bool pausePresentation()
+  {
+    assert(getWorkLoop()->inGate && fDirectClosedThrough == fPipe.serial && !clientCloses);
+    ++pauses;
+    return canRetire;
+  }
+  void resumePresentation() { assert(getWorkLoop()->inGate && pauses); ++resumes; }
   void releaseStartupOwners() { ++cleanups; }
   void releaseDisplayResources() { ++cleanups; }
   bool prepareRefreshPair() { return true; }
@@ -419,5 +442,17 @@ int main()
     assert(d.relbufProperty == (i == 1) && d.fRelbufInfo == d.relbufProperty);
   }
   testFrameInfoNotifications();
-  std::puts("NativeGopDisplay: 21 startup paths and release-buffer/selector 74 retirement checks passed");
+  for (bool enabled : {false, true}) {
+    for (bool settled : {false, true}) {
+      NativeGopDisplay d;
+      d.fDirectEnabled = enabled;
+      d.fHardwareAttached = true;
+      d.fPipe.serial = 7;
+      d.canRetire = settled;
+      assert(d.last_client_close() == kIOReturnAborted && d.clientCloses == 1);
+      assert(d.fDirectClosedThrough == (enabled ? 7u : 0u));
+      assert(d.pauses == unsigned(enabled) && d.resumes == unsigned(enabled && settled));
+    }
+  }
+  std::puts("NativeGopDisplay: 21 startup paths, release-buffer/selector 74 retirement and four display closes passed");
 }
