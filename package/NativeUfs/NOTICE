@@ -1,0 +1,4 @@
+UniXNU/ShengUfs, commit d759bb1ccdd0b65ba06a6be95a446b285d57fbc4
+RootCommands.h and NativeUfs.cpp are BSD-2-Clause-Patent. The read-only
+runtime descriptor command and C entry point are adapted for Piano's
+SM8750 slot allocator and descriptor validation.
