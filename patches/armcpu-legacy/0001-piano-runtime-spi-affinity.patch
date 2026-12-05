@@ -1,0 +1,136 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -6,6 +6,7 @@
+ #include <libkern/c++/OSSymbol.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include "PianoIrqAffinity.h"
+
+ // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
+ // not exported to IOKit; the IRQ path calls the real kernel implementation.
+@@ -167,6 +168,8 @@
+ static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
+ static volatile uint32_t gSpiUsed = 0;
+ static uint64_t gBootAffinity = 0;
++static bool gPianoIrqAffinity = false;
++static uint32_t gPianoIrqReady = 0;
+ extern "C" {
+ volatile uint64_t armcpu_spi_unhandled = 0;
+ volatile uint32_t armcpu_spi_unhandled_id = 0;
+@@ -233,8 +236,9 @@
+       return false;
+     }
+   }
++  const uint64_t distPhysical = bus[1] + regions[0] - bus[0];
+   OSSharedPtr<IOMemoryDescriptor> distMemory (IOMemoryDescriptor::withPhysicalAddress (
+-      bus[1] + regions[0] - bus[0], regions[1], kIODirectionInOut), OSNoRetain);
++      distPhysical, regions[1], kIODirectionInOut), OSNoRetain);
+   OSSharedPtr<IOMemoryDescriptor> rdMemory (IOMemoryDescriptor::withPhysicalAddress (
+       bus[1] + regions[2] - bus[0], regions[3], kIODirectionInOut), OSNoRetain);
+   if (!distMemory || !rdMemory) {
+@@ -256,6 +260,12 @@
+   gDist = dist;
+   gFrames = redistBase;
+   gFramesSize = redistSize;
++  unsigned route = 0, sleep = 0;
++  if (PE_parse_boot_argn ("piano-irq-affinity", &route, sizeof (route)) && route == 1) {
++    PE_parse_boot_argn ("piano-sleep", &sleep, sizeof (sleep));
++    gPianoIrqAffinity = pianoirqaffinity::enabled (route, sleep, distPhysical);
++    IOLog ("ArmCpu: piano-irq-affinity: enabled %u sleep %u\n", gPianoIrqAffinity, sleep);
++  }
+   return true;
+ }
+
+@@ -546,6 +556,10 @@
+     enableCPUTimeBase (true);
+     setCPUState (kIOCPUStateRunning);
+     armcpu_smp_step[logicalId] = 7;
++    if (gPianoIrqAffinity &&
++        (mpidr & pianoirqaffinity::kAffinityMask) == (affinity & pianoirqaffinity::kAffinityMask)) {
++      __atomic_fetch_or (&gPianoIrqReady, 1U << logicalId, __ATOMIC_RELEASE);
++    }
+     armcpu_smp_running = armcpu_smp_running + 1;
+     // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
+     // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
+@@ -815,7 +829,22 @@
+   *reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid) = 0xa0;
+   const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
+   write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
+-  *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid) = gBootAffinity;
++  auto *route = reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid);
++  uint64_t target = gBootAffinity;
++  if (gPianoIrqAffinity) {
++    const uint32_t desired = pianoirqaffinity::preferred (intid);
++    const int cpu = desired ? ml_get_cpu_number (desired) : -1;
++    target = pianoirqaffinity::route (gBootAffinity, desired, cpu,
++                                     __atomic_load_n (&gPianoIrqReady, __ATOMIC_ACQUIRE));
++  }
++  *route = target;
++  if (target != gBootAffinity) {
++    __asm__ volatile ("dsb sy" ::: "memory");
++    if (*route != target) {
++      *route = gBootAffinity;
++      target = gBootAffinity;
++    }
++  }
+   gSpi[used] = {intid, handler, context, 0};
+   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+   __asm__ volatile ("dsb sy" ::: "memory");
+@@ -825,7 +854,11 @@
+                 (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
+                 (static_cast<uint32_t> (*reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid)) << 8);
+   }
+-  if (router != nullptr) { *router = *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid); }
++  if (router != nullptr) { *router = *route; }
++  if (gPianoIrqAffinity && pianoirqaffinity::preferred (intid)) {
++    IOLog ("ArmCpu: piano-irq-affinity: INTID %u target 0x%llx readback 0x%llx\n",
++           intid, static_cast<unsigned long long> (target), static_cast<unsigned long long> (*route));
++  }
+   return kIOReturnSuccess;
+ }
+
+diff --git a/PianoIrqAffinity.h b/PianoIrqAffinity.h
+new file mode 100644
+index 0000000..9268f1e
+--- /dev/null
++++ b/PianoIrqAffinity.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef PIANO_IRQ_AFFINITY_H
++#define PIANO_IRQ_AFFINITY_H
++
++#include <stdint.h>
++
++namespace pianoirqaffinity {
++
++constexpr uint64_t kAffinityMask = 0xff00ffffffULL;
++constexpr uint64_t kPianoGicDistributor = 0x16000000; // Linux sm8750.dtsi /interrupt-controller@16000000
++constexpr uint32_t kSpiBase = 32; // GIC IDs 0..31 are SGIs and PPIs.
++
++inline bool enabled(unsigned request, unsigned sleep, uint64_t distributor)
++{
++  // Piano's suspend loop accepts peripheral SPIs on the boot CPU. Keep that
++  // path intact while measuring fixed runtime affinities on an awake system.
++  return request == 1 && sleep != 1 && distributor == kPianoGicDistributor;
++}
++
++inline uint32_t preferred(uint32_t intid)
++{
++  // Linux sm8750.dtsi: MDSS SPI 83, PCIe0 msi0 SPI 141, UFS SPI 265.
++  // Its CPU reg entries for CPUs 1, 2 and 3 give the three destination MPIDRs.
++  switch (intid) {
++    case kSpiBase + 83: return 0x300;
++    case kSpiBase + 141: return 0x200;
++    case kSpiBase + 265: return 0x100;
++    default: return 0;
++  }
++}
++
++inline uint64_t route(uint64_t boot, uint32_t desired, int cpu, uint32_t ready)
++{
++  return desired && cpu >= 0 && cpu < 32 && (ready & (1U << cpu)) ? desired : boot;
++}
++
++} // namespace pianoirqaffinity
++#endif // PIANO_IRQ_AFFINITY_H
