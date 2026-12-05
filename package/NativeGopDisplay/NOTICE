@@ -1,0 +1,5 @@
+GopTimedPresent.h adapts NativeTimedPresent.h from GopFramebuffer
+(https://github.com/UniXNU/GopFramebuffer), commit d0848aa9d5eea9fd0796fe976d5f100d8432a98a.
+Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
+BSD-2-Clause-Patent. See LICENSE for the license terms.
+Upstream credits ios-on-switch-lmao (e4b1b529) for the latch-up escape.
