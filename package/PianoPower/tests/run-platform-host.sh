@@ -51,3 +51,5 @@ run power_host.cpp PianoMca ChargePolicy QcomQrtr
 run trace_host.cpp
 run usbc_host.cpp UsbcRelay PianoMca
 run arbiter_host.cpp
+run rsc_irq_host.cpp
+run rsc_irq_handoff_host.cpp

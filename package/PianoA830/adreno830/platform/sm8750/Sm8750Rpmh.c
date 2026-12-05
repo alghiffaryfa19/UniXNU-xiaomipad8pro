@@ -681,6 +681,16 @@ static int reap_icc(Ctx *c)
     return clean_tcs(c, l, base, bit, transfer.irq_enable);
 }
 
+int Sm8750RpmhReapPendingLocked(const Sm8750RpmhIo *drv2, int *reaped)
+{
+    Sm8750RpmhResult result = {0};
+    Ctx ctx = {.io = drv2, .result = &result};
+    const int pending = IccPending.count != 0;
+    const int rc = reap_icc(&ctx);
+    *reaped = pending && !IccPending.count;
+    return rc;
+}
+
 static int overlaps_icc(const Sm8750RpmhCmd *cmds, unsigned n)
 {
     for (unsigned i = 0; i < n; i++) {

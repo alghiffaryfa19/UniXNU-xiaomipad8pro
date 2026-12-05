@@ -1,0 +1,86 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -481,7 +481,7 @@
+     armcpu_gic_boot[6] = static_cast<uint32_t> (ig);
+     armcpu_gic_boot[7] = static_cast<uint32_t> (sre);
+   }
+-  armcpu_gic_ready = 1;
++  __atomic_store_n (&armcpu_gic_ready, 1U, __ATOMIC_RELEASE);
+ }
+
+
+@@ -1003,9 +1003,9 @@
+
+ // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
+ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+-                                   uint32_t *readback, uint64_t *router)
+-{
+-  if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
++                                   uint32_t *readback, uint64_t *router, bool masked)
++{
++  if (__atomic_load_n (&armcpu_gic_ready, __ATOMIC_ACQUIRE) == 0 || gDist == 0 || handler == nullptr) { return kIOReturnNotReady; }
+   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+   if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+@@ -1016,6 +1016,7 @@
+   const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
+   write32 (gDist, 0x180 + word, bit); // ICENABLER while it is reconfigured
+   if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
++  if (masked && (read32 (gDist, 0x100 + word) & bit)) { return kIOReturnIOError; }
+   write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit); // IGROUPR: group 1 (RAZ/WI if secure owns it)
+   *reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid) = 0xa0;
+   const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
+@@ -1040,7 +1041,7 @@
+   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+   __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
+   __asm__ volatile ("dsb sy" ::: "memory");
+-  write32 (gDist, 0x100 + word, bit); // ISENABLER
++  if (!masked) { write32 (gDist, 0x100 + word, bit); } // ISENABLER
+   if (readback != nullptr) {
+     *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
+                 (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
+@@ -1054,14 +1055,29 @@
+   return kIOReturnSuccess;
+ }
+
+-extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+-                                       uint32_t *readback, uint64_t *router)
+-{
++static IOReturn spiAttach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
++                           uint32_t *readback, uint64_t *router, bool masked)
++{
++  if (__atomic_load_n (&armcpu_gic_ready, __ATOMIC_ACQUIRE) == 0) { return kIOReturnNotReady; }
+   IOLock *lock = spiRegistrationLock ();
+   if (lock == nullptr) { return kIOReturnNoResources; }
+   IOLockLock (lock);
+-  IOReturn result = spiAttachUnlocked (intid, edge, handler, context, readback, router);
+-  IOLockUnlock (lock); return result;
++  IOReturn result = spiAttachUnlocked (intid, edge, handler, context, readback, router, masked);
++  IOLockUnlock (lock);
++  return result;
++}
++
++extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
++                                       uint32_t *readback, uint64_t *router)
++{
++  return spiAttach (intid, edge, handler, context, readback, router, false);
++}
++
++// The caller drains its device and checks the pending level before unmasking.
++extern "C" IOReturn armcpu_spi_attach_masked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
++                                              uint32_t *readback, uint64_t *router)
++{
++  return spiAttach (intid, edge, handler, context, readback, router, true);
+ }
+
+ // Level summary sources acknowledge their own pin/peripheral status. Keep all
+@@ -1079,7 +1095,7 @@
+     found = true;
+     if (gSpi[slot].handler == handler && gSpi[slot].context == context) { IOLockUnlock (lock); return kIOReturnSuccess; }
+   }
+-  if (!found) { result = spiAttachUnlocked (intid, false, handler, context, nullptr, nullptr); }
++  if (!found) { result = spiAttachUnlocked (intid, false, handler, context, nullptr, nullptr, false); }
+   else if (read32 (gDist, 0xc00 + (intid / 16) * 4) & (2U << ((intid % 16) * 2))) { result = kIOReturnBadArgument; }
+   else if (used >= ARMCPU_SPI_SLOTS) { result = kIOReturnNoResources; }
+   else {

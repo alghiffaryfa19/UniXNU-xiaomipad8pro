@@ -50,7 +50,7 @@ reads stay on announced frames, `piano-touch-noedge=50` adds back the reads with
 | QUP1 SE2 (touch's SPI engine) / SE6 (keyboard's I2C, bit-banged here) | SPI 355 / 363 | level | – (polled) | DT |
 | TSENS "uplow" tsens0..3 (the PDC's outputs for its pins 26-29) / "critical" | 803-806 (SPI 771-774) / SPI 484-487 | level high | PianoThermal `piano-thermal-irq=1` (uplow only) | DT verified (`check-tsens-irq.py`); delivery **needs-boot** (the start's proof says) |
 | IPCC receive doorbell (mailbox@406000: LPASS GLINK/QMP + SMP2P, AOP QMP); asserted while RECV_ID holds a pending id, cleared by RECV_CLEAR (Linux `qcom_ipcc` ISR, `qcom_glink_smem_intr` the consumer) | 261 (SPI 229) | level high | PianoAdsp `piano-adsp-irq` (default 1; `AdspIpcc.h`: the handler clears every pending id, marks the event bits and wakes the DSP thread; SpiLine storm guard + MissGuard fall back to the ladder) | DT (sm8750.dtsi mailbox) verified; delivery **needs-boot** |
-| apps RSC (rsc@16500000, `qcom,drv-id` 2) DRV-2 TCS done: a transaction's completion sets its ACTIVE TCS's IRQ_STATUS bit (+0xd04 of 0x16520000), cleared in IRQ_CLEAR (+0xd08); the DT interrupts are SPI 3/4/5 per DRV, so the HLOS's line is SPI 5 (Linux `tcs_tx_done`, rpmh-rsc.c:440) | 37 (SPI 5) | level high | `piano-rsc-irq=1` (default, K11 #7): the first DRV-2 user to start attaches it (`PianoRscIrq.h`, one owner word + one wake word shared through PianoA830's shared-word block); its handler masks the fired TCSes (their IRQ_STATUS bits stay set for the readers that poll them) and kicks the wake word. PianoAdsp, PianoKeyboard and CameraRpmh wait on it in 10 ms slices (`pianoRscWaitStep`, a 3-miss guard each); VideoRpmh keeps the 1 ms sleeps (its transaction masks the TCS's IRQ_ENABLE bit, so the line never carries it), PianoWifi and BtRpmh the P17 no-sleep-under-the-DRV-2-lock polls, and Sm8750Rpmh.c its delay-callback poll | DT decoded (dtc on piano-boot.dtb); delivery **needs-boot** |
+| apps RSC DRV-2 ACTIVE TCS done (IRQ_STATUS at DRV-2 + 0xd04) | 37 (SPI 5) | level high | `piano-rsc-irq=1` (default). A deferred worker registers it masked, drains it under the DRV-2 vote lock and verifies the source is quiet. PianoAdsp, PianoKeyboard and CameraRpmh arm one delivery per vote. | DT decoded (dtc on piano-boot.dtb); delivery **needs-boot** |
 | SPMI arbiter `periph_irq` (all PMIC interrupts: PON keys, PMIC GPIO6) | PDC pin 1 → SPI 746 | level high | PianoInput `piano-input-irq=1` (default 2026-12-01, §2.4) | DT + PDC map |
 | Gunyah: every SPI the HLOS DT names reaches the HLOS (Linux takes them all); XNU is the HLOS | – | – | – | **inferred**; nothing in `hyp-evidence` lists the HLOS's virtual interrupts |
 
@@ -122,18 +122,21 @@ With `KERNEL`:
 
 ## 4. Per driver
 
-**The RSC TCS-done line** (2026-12-01, K11 #7, `piano-rsc-irq` default 1, host-tested, not run on the tablet). The DRV-2
-users that arm their ACTIVE TCS's IRQ_STATUS bit before the trigger — PianoAdsp, PianoKeyboard, CameraRpmh (one of them,
-the `piano-rpmh-irq-only=1` rule, makes that bit the completion) — now wait on a shared wake word in 10 ms slices
-(`PianoRscIrq.h`'s `pianoRscWaitStep`; the transaction's own ~100 ms bound stays): the handler masks the fired TCSes —
-their IRQ_STATUS bits stay set for the readers that still poll — kicks the word, and the reader's `pianoRscMissed`
-(three completions nobody woke it for) sends that reader back to its 1 ms sleeps for the boot; `piano-rsc-irq=0` never
-arms nor waits. Kept polled on purpose: PianoWifi's `tcsLocked` and BtRpmh may not sleep under the DRV-2 lock (P17,
-docs/drivers/wifi.md §10.22), Sm8750Rpmh.c waits through a delay callback on the GPU's bring-up path, and VideoRpmh's
-transaction masks its TCS's IRQ_ENABLE bit (its completion rule is the old STATUS + every CMD_STATUS completed, judged
-without the line) — its completions never fire SPI 5. The handler's mask policy is the safety question: if this DRV-2's
-line does not gate on IRQ_ENABLE, the same status re-enters it 16 times, the line goes off at the distributor
-(state 2, everyone polls) — bounded either way.
+**The RSC TCS-done line** uses `armcpu_spi_attach_masked` to register SPI 5 after the GIC is ready. The deferred
+worker takes the shared DRV-2 vote lock, lets the GPU complete any retained BCM vote through its normal reap path,
+and acknowledges each stale ACTIVE TCS separately. The kernel sleep and wake sets use TCS 3–6. Their enables
+and the fast-path slot must be masked before handoff. The worker verifies that the RSC and GIC are quiet before
+unmasking. It masks the SPI again before releasing the vote lock so polling clients can continue to use the
+completion bits. A persistent level sends the line to polling for the boot.
+
+PianoAdsp, PianoKeyboard and CameraRpmh snapshot the wake generation and arm one interrupt before triggering
+their TCS. The handler masks the SPI before EOI and wakes the owner. The owner consumes the hardware
+completion and verifies the clear before another vote can arm. Foreign status, stuck readback or an unexplained
+level leave the SPI masked and increment the fallback counter. VideoRpmh, PianoWifi, BtRpmh and Sm8750Rpmh keep
+their polling paths. `piano-rsc-irq=0` keeps every client polling.
+
+Read `sysctl -n machdep.piano_rsc_irq` after boot and after a workload that issues camera, keyboard or ADSP
+votes. Expect `state=1 masked_readback=0xa001`, `fallbacks=0` and an increase in both `delivered` and `generation`.
 
 **NativeGopDisplay + PianoDpu: the DPU's vsync as the tick** (2026-12-01, K11 #6, `native-gop-display-vblank-irq`
 default 1, host-tested, not run on the tablet). The GOP path's 120 Hz software vblank timer (#37) and the DP head's

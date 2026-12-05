@@ -38,6 +38,9 @@ struct RscIo {
   uint32_t (*wakeNow)(void *ctx) = nullptr;
   int (*wakeWait)(void *ctx, uint32_t seen, unsigned ms) = nullptr;
   int (*wakeLive)(void *ctx) = nullptr;
+  bool (*arm)(void *ctx, uint32_t bit) = nullptr;
+  void (*disarm)(void *ctx) = nullptr;
+  void (*finish)(void *ctx, uint32_t completed) = nullptr;
 };
 
 struct Rsc {
@@ -100,8 +103,9 @@ inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned cou
   io.wr(io.ctx, at + l.control, control & ~kAmcTrigger);
   io.wr(io.ctx, at + l.control, control & ~(kAmcTrigger | kAmcEnable));
   io.wr(io.ctx, at + l.control, kAmcEnable);
-  io.wr(io.ctx, at + l.control, kAmcEnable | kAmcTrigger);
   const uint32_t wakeSeen = io.wakeNow ? io.wakeNow(io.ctx) : 0;
+  const bool armed = rsc.rscIrq && !rsc.guard.dead && (!io.arm || io.arm(io.ctx, bit));
+  io.wr(io.ctx, at + l.control, kAmcEnable | kAmcTrigger);
   int woke = 0;
   for (;; ++res.waited) {
     uint32_t all = kCmdCompleted;
@@ -114,19 +118,20 @@ inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned cou
     if (res.done || res.waited >= kTcsPollMs) break;
     const bool live = io.wakeLive && io.wakeLive(io.ctx);
     uint32_t slice = 0;
-    if (pianoRscWaitStep(rsc.rscIrq && live, rsc.guard.dead, 10, kTcsPollMs - res.waited, &slice)) {
+    if (pianoRscWaitStep(armed && live, rsc.guard.dead, 10, kTcsPollMs - res.waited, &slice)) {
       if (io.wakeWait(io.ctx, wakeSeen, slice)) woke = 1;
       res.waited += slice - 1;   // the loop's ++res.waited makes the slice whole
     } else {
       io.sleepMs(io.ctx, 1);
     }
   }
-  if (res.done && rsc.rscIrq && io.wakeLive && io.wakeLive(io.ctx)) {
+  if (armed && io.disarm) io.disarm(io.ctx);
+  if (res.done && armed && io.wakeLive && io.wakeLive(io.ctx)) {
     // A completion the wake delivered — or whose kick landed before the first wait could (the word moved since the
     // transaction began) — keeps the guard; one completed with no movement counts a miss — 3 in a row and the 1 ms
     // sleeps return for the boot (PianoRscIrq.h). The caller logs the guard's totals with its own RSC line.
     if (woke || (io.wakeNow && io.wakeNow(io.ctx) != wakeSeen)) pianoRscDelivered(&rsc.guard);
-    else pianoRscMissed(&rsc.guard, 3);
+    else if (res.waited) pianoRscMissed(&rsc.guard, 3);
   }
   if (res.done) {
     io.wr(io.ctx, at + l.cmdEnable, 0);
@@ -137,6 +142,7 @@ inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned cou
     rsc.stuck[res.tcs] = true;
   }
   io.wr(io.ctx, 0, irqEnable);
+  if (armed && io.finish) io.finish(io.ctx, res.done ? bit : 0);
   return res.done ? 0 : -60;
 }
 

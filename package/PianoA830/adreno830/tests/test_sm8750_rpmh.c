@@ -1768,7 +1768,15 @@ static void test_cpu_icc(void)
     m->pending = retained;
     m->triggered_at = started;
     m->complete_ms = 10;
+    int reaped = -1;
+    CHECK(Sm8750RpmhDrv2Acquire(&io, Sm8750RpmhLockOwnerGpu, NULL) == Sm8750RpmhOk);
+    CHECK(Sm8750RpmhReapPendingLocked(&io, &reaped) == Sm8750RpmhBusy && !reaped);
     rsc_delay(m, 1000);
+    CHECK(m->regs[(Sm8750RpmhTcsBase + 4) / 4] & (1u << retained));
+    CHECK(Sm8750RpmhReapPendingLocked(&io, &reaped) == Sm8750RpmhOk && reaped);
+    CHECK(!(m->regs[(Sm8750RpmhTcsBase + 4) / 4] & (1u << retained)));
+    CHECK(Sm8750RpmhReapPendingLocked(&io, &reaped) == Sm8750RpmhOk && !reaped);
+    Sm8750RpmhDrv2Release();
     m->complete_ms = 1;
     CHECK(Sm8750RpmhCpuIcc(&io, &high, 2, &r) == Sm8750RpmhOk && m->nsent == 7);
     CHECK(!m->regs[(stale + m->enable) / 4] && !m->regs[(stale + m->control) / 4]);

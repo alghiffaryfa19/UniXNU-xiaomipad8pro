@@ -315,6 +315,10 @@ int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, S
 int Sm8750RpmhCpuIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
     uint32_t mask_votes, Sm8750RpmhResult *result);
 
+/* The caller holds the DRV-2 lock. Reclaim a completed, retained BCM request
+ * through its normal completion path. Busy means it still owns the slot. */
+int Sm8750RpmhReapPendingLocked(const Sm8750RpmhIo *drv2, int *reaped);
+
 /* DRV-2 lock (ARCHITECTURE 4.3.4). One 32-bit word, `sm8750_rpmh_drv2_owner`, defined weak in
  * every user (this file and SOC kits/Sm8750Platform/Rpmh.h for the touch votes), so the kernel
  * link keeps a single copy: 0 = free, any other value = owner. Acquire swaps 0 for `owner`
