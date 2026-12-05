@@ -95,7 +95,7 @@ template<class Core> struct SelfTest {
 };
 }
 }
-''' + section('struct DirectTarget {', 'IOLock *gNativeLock;') + '''
+''' + section('struct DirectTarget {', '} gDirectStats;') + '''} gDirectStats;
 NativeOwner *gNativeOwner;
 stream::Owner gNativeState;
 ''' + section('namespace {\nuint64_t directKey', 'extern "C" void piano_video_direct_report')
