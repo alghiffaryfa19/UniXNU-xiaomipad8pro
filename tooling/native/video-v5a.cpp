@@ -32,6 +32,7 @@ constexpr char kSampleSha[] = "07f70d032e843a48ce2560d7b8e886b41e83ba6b2c325393f
 constexpr char kNormalizedSha[] = "b3c7aab54e349a6e93254403bece100a3a219d32c7718adbe68302307b9c285b";
 constexpr int64_t kPtsValue = 6001;
 constexpr int32_t kPtsScale = 60000;
+constexpr uint8_t kUnsupportedAvcLevel = 60; // Above both native AVC admission envelopes.
 std::atomic<int> failures{0};
 
 bool result(const char *stage, bool pass, OSStatus status = 0) {
@@ -125,7 +126,7 @@ int selfTest() {
         formatContractTest(format, "kernel-format-original", true);
         if (formatQueries(format, same, unsupported)) {
             formatContractTest(same, "kernel-format-metadata", true);
-            formatContractTest(unsupported, "kernel-format-main-rejected", false);
+            formatContractTest(unsupported, "kernel-format-level60-rejected", false);
         }
     }
     if (unsupported) CFRelease(unsupported);
@@ -216,7 +217,7 @@ CMVideoFormatDescriptionRef avcFormat(const std::vector<Nal> &nals) {
 // force two real dcan requests with unequal descriptions of the same codec/size.
 // FormatName is metadata in the QuickTime ImageDescription's compressor-name
 // field; the first candidate keeps exactly the supported avcC. The second uses
-// a self-consistent Main-profile avcC/SPS and is queried only, never decoded.
+// a matching avcC and SPS that declare an unsupported AVC level.
 bool imageDescription(CMVideoFormatDescriptionRef format, std::vector<uint8_t> &bytes) {
     CMBlockBufferRef block = nullptr;
     OSStatus status = CMVideoFormatDescriptionCopyAsBigEndianImageDescriptionBlockBuffer(kCFAllocatorDefault, format,
@@ -279,7 +280,8 @@ bool queryCandidate(CMVideoFormatDescriptionRef original, CFDictionaryRef extens
     bool config = false;
     if (serialized) {
         config = sameConfig ? std::memcmp(sourceAvc.body, targetAvc.body, sourceAvc.size) == 0 :
-            targetAvc.body[1] == 77 && targetAvc.body[9] == 77 && std::memcmp(sourceAvc.body, targetAvc.body, sourceAvc.size) != 0;
+            targetAvc.body[3] == kUnsupportedAvcLevel && targetAvc.body[11] == kUnsupportedAvcLevel &&
+            std::memcmp(sourceAvc.body, targetAvc.body, sourceAvc.size) != 0;
         // A metadata-only name change must survive the public bridge, rather
         // than relying on an extension the serializer silently drops.
         if (sameConfig) config = config && std::memcmp(source.data() + 50, target.data() + 50, 32) != 0;
@@ -311,8 +313,8 @@ bool formatQueries(CMVideoFormatDescriptionRef original, CMVideoFormatDescriptio
         return false;
     }
     uint8_t *p = CFDataGetMutableBytePtr(changedAvc);
-    p[1] = 77; // AVCProfileIndication: Main rather than the qualified Baseline.
-    p[9] = 77; // Matching profile_idc in the SPS NAL held by avcC.
+    p[3] = kUnsupportedAvcLevel; // AVCLevelIndication.
+    p[11] = kUnsupportedAvcLevel; // Matching level_idc in the SPS NAL held by avcC.
     CFDictionarySetValue(changedAtoms, CFSTR("avcC"), changedAvc);
     CFDictionarySetValue(changedExtensions, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, changedAtoms);
     const bool unsupportedOK = queryCandidate(original, changedExtensions, false, unsupported);

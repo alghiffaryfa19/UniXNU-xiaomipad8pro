@@ -97,6 +97,7 @@ extern "C" {
 #include "UsbcObservation.h"
 #include "UsbcRelay.h"   // the USB-C owners for one client kext (package/include/PianoUsbcContract.h, PianoUsbcRelay.cpp)
 #include <PianoUsbcArbiter.h>   // the connector plan (the wake-on-plug edge; PianoUsbcRelay.cpp is the same kext's side)
+#include "ChargeImageDefaults.h"
 #include "ChargeLink.h"
 #include "ChargeLog.h"
 #include "ChargeState.h"  // the effective charge state text (machdep.piano_power_charge; c17.3 governance)
@@ -191,7 +192,7 @@ void readArgs()
   if (gArgs.period > 3600) gArgs.period = 3600;
   gArgs.gauge = bootArg("piano-power-gauge", 1);
   gArgs.write = bootArg("piano-power-write", 1);
-  gArgs.hv = bootArg("piano-power-hv", 1);
+  gArgs.hv = bootArg("piano-power-hv", chargeimage::defaults.hv);
   if (gArgs.hv > 2) gArgs.hv = 0;
   gArgs.b4pd = bootArg("piano-power-b4pd", 0) == 1;
   gArgs.policy = bootArg("piano-power-policy", 1);
@@ -214,7 +215,7 @@ void readArgs()
   // the other 9 V object when the mode's own is missing, the stock 9 V rows, QC2/QC3 9 V, and the 48 degC warm float with its hold
   gArgs.hvOrder = bootArg("piano-power-hv-order", 1) == 1;
   gArgs.hvCaps = bootArg("piano-power-hv-caps", 1) == 1;
-  gArgs.qc = bootArg("piano-power-qc", 1) == 1;
+  gArgs.qc = bootArg("piano-power-qc", chargeimage::defaults.qc) == 1;
   gArgs.fvHot = bootArg("piano-power-fv-hot", 1) == 1;
   gArgs.warmFcc = bootArg("piano-power-warm-fcc", 1) ? 1 : 0;
   // Stock current tables (xiaomi_mca.c): the FLOAT/unknown 5 V
@@ -235,16 +236,16 @@ void readArgs()
   // owner UX 2026-12-01: plugging external power while the display is dark lights the display. Default on; live switch
   // machdep.piano_power_wake_on_plug; the rules are WakeOnPlug.h (host-tested).
   gArgs.wakeOnPlug = bootArg("piano-power-wake-on-plug", 1) == 1;
-  gArgs.cp = bootArg("piano-power-cp", 0) == 1;     // SC8541 session opt-in; switching also needs the arm
+  gArgs.cp = bootArg("piano-power-cp", chargeimage::defaults.cp) == 1;     // SC8541 session opt-in; switching also needs the arm
   gArgs.reverseVbus = bootArg("piano-power-reverse-vbus", 0) == 1;
   gArgs.cpMca = gArgs.cp && bootArg("piano-power-cp-mca", 1) == 1;
-  gArgs.cpAuto = gArgs.cpMca && bootArg("piano-power-cp-auto", 0) == 1;
+  gArgs.cpAuto = gArgs.cpMca && bootArg("piano-power-cp-auto", chargeimage::defaults.cpAuto) == 1;
   // The governed compiled default (c17.3): the token may be absent and then reads 1; machdep.piano_power_charge
   // carries the effective state with its source so the verify does not grep the raw line (ChargeState.h).
   uint32_t cpFullRaw = 1;
   gArgs.cpFullGiven = PE_parse_boot_argn("piano-power-cp-full", &cpFullRaw, sizeof cpFullRaw);
   gArgs.cpFull = gArgs.cpMca && cpFullRaw == 1;
-  gArgs.mipps = bootArg("piano-power-mipps", 1) == 1;   // MiPPS: load the private key file (the engine runs only with it)
+  gArgs.mipps = bootArg("piano-power-mipps", chargeimage::defaults.mipps) == 1;   // MiPPS: load the private key file (the engine runs only with it)
   gArgs.ps = bootArg("piano-power-ps", 1);            // the battery for macOS (PianoBattery.cpp)
   gArgs.psFields = gArgs.ps && bootArg("piano-power-ps-fields", 1) == 1;  // read-only cycle, health and time reporting
   gArgs.psHealth = gArgs.psFields && bootArg("piano-power-ps-health", 1) == 1; // 27.3 logical-pack health input
@@ -469,13 +470,16 @@ void cpHookFn(void *ctx, I2cBus &bus) { static_cast<pianopower::Sc8541 *>(ctx)->
 uint64_t cpNowMs(void *) { return nowMs(); }
 // machdep.piano_power_cp_arm: the per-boot root arm of the pump (0/1), read by the worker every pass.
 int gCpArm = 0;
-int cpArmSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+int gCpArmChanged = 0;
+int cpArmSysctl(struct sysctl_oid *oidp, void *worker, int, struct sysctl_req *req)
 {
   int v = __atomic_load_n(&gCpArm, __ATOMIC_ACQUIRE);
   const int err = sysctl_handle_int(oidp, &v, 0, req);
   if (err || !req->newptr) return err;
   if (v != 0 && v != 1) return EINVAL;
   __atomic_store_n(&gCpArm, v, __ATOMIC_RELEASE);
+  __atomic_store_n(&gCpArmChanged, 1, __ATOMIC_RELEASE);
+  thread_wakeup((event_t)worker);
   return 0;
 }
 struct sysctl_oid gCpArmOid;
@@ -697,7 +701,7 @@ struct CpSession {
   CpMcaObservation mca;
   CpMcaPpsAck ppsAck;
   int32_t qcTaken = 0;
-  uint64_t reqMs = 0, nextMs = 0, packsMs = 0, boardMs = 0;
+  uint64_t reqMs = 0, nextMs = 0, packsMs = 0, boardMs = 0, powerLogMs = 0;
   GaugeReading packs[2];
   piano_board_temps board{};    // PianoThermal's last round, read by the session's own clock (not the policy's snapshot)
   bool boardOk = false;
@@ -776,7 +780,9 @@ class PianoPower : public IOService {
   void runCpSession(uint64_t now, I2cBus &bus);
   void serviceMipps(uint64_t now);
   bool mippsEligibleNow(uint64_t now) const;
+  bool mippsResultCurrent() const;
   bool mippsExchangeCurrent() const;
+  bool mippsFailedCurrent() const;
   bool cpAnswered(uint64_t now);
   void filterCpWrites(uint64_t now);
   bool cpMcaAuthCurrent() const;
@@ -2054,7 +2060,7 @@ void PianoPower::probeCp()
     gCpArmOid.oid_parent = &sysctl__machdep_children;
     gCpArmOid.oid_number = OID_AUTO;
     gCpArmOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_OID2 | CTLFLAG_LOCKED);
-    gCpArmOid.oid_arg1 = nullptr;
+    gCpArmOid.oid_arg1 = this;
     gCpArmOid.oid_name = "piano_power_cp_arm";
     gCpArmOid.oid_handler = cpArmSysctl;
     gCpArmOid.oid_fmt = "I";
@@ -2063,7 +2069,7 @@ void PianoPower::probeCp()
     sysctl_register_oid(&gCpArmOid);
     gCpArmRegistered = true;
   }
-  note("cp: SC8541 at 0x6a (id %#x); unarmed until machdep.piano_power_cp_arm=1; no register written", PIANO_CP_DEVICE_ID);
+  note("cp: SC8541 at 0x6a (id %#x), arm=%u", PIANO_CP_DEVICE_ID, unsigned(gArgs.cpAuto));
 }
 
 // Every worker pass: the arm, the kick and the guard; a stop on disarm, sleep or shutdown. The bus is pack A's, taken here.
@@ -2119,14 +2125,24 @@ bool PianoPower::mippsEligibleNow(uint64_t now) const
   return piano_mipps_eligible(1, &gMippsKeys, fLink.in.type, maxmv, n, hvOff, cpOff, gMippsTriedSeq == gMippsAttachSeq, 1) != 0;
 }
 
-bool PianoPower::mippsExchangeCurrent() const
+bool PianoPower::mippsResultCurrent() const
 {
   uint32_t ups = 0;
   return fWasUp && fLink.st.attached && fLink.st.generation == fMca.links && gMippsLink == fMca.links &&
          gMippsAttachMs == fLink.st.attach_ms && gMippsTriedSeq == gMippsAttachSeq &&
          piano_qrtr_charger_pd(&ups) == SERVREG_STATE_UP && ups == gMippsUps &&
-         gMipps.state == PIANO_MIPPS_DONE && gMipps.verified && gMipps.cleared && !gMippsActive &&
-         gMipps.error == PIANO_MIPPS_OK;
+         gMipps.state == PIANO_MIPPS_DONE && gMipps.cleared && !gMippsActive;
+}
+
+bool PianoPower::mippsExchangeCurrent() const
+{
+  return gMipps.verified && gMipps.error == PIANO_MIPPS_OK && mippsResultCurrent();
+}
+
+bool PianoPower::mippsFailedCurrent() const
+{
+  return !gMipps.verified && gMipps.error != PIANO_MIPPS_OK && gMipps.error != PIANO_MIPPS_E_GONE &&
+         mippsResultCurrent();
 }
 
 void PianoPower::serviceMipps(uint64_t now)
@@ -2149,16 +2165,16 @@ void PianoPower::serviceMipps(uint64_t now)
   // the adapter is still unverified and the source is an unauthenticated PD at <= 5 V with hv/cp off (mippsEligibleNow's own
   // gates), the attempt re-arms for the next worker pass — at most PIANO_MIPPS_MAX_TRIES_PER_ATTACH attempts per attach
   // (2026-12-02 RCA A6: the unbounded loop ran 36+ times on a non-Xiaomi adapter), with a backoff between attempts and
-  // 5 V charging once the budget is spent (until the next attachment).
+  // ordinary PD/PPS buck fallback after a cleaned-up failure on the stock pump profile.
   if (!gMippsActive && attached && gMippsTriedSeq == gMippsAttachSeq && !gMipps.verified &&
       !piano_mipps_cleanup_pending(&gMipps) && !fMca.source_blocks_writes && !fHandover.active() && !fShutdownSeen) {
     if (gMippsAttempts >= PIANO_MIPPS_MAX_TRIES_PER_ATTACH) {
       if (!gMippsExhausted) {
         gMippsExhausted = 1;
-        note("MiPPS: %u attempts without verification; PD charging stays at 5 V until the next attachment",
+        note("MiPPS: %u attempts without verification; MiPPS retry budget exhausted",
              gMippsAttempts);
       }
-    } else if (piano_mipps_rearm(gMippsAttempts, now, gMippsDoneMs)) {
+    } else if (!(fLink.cfg.mipps_required && mippsFailedCurrent()) && piano_mipps_rearm(gMippsAttempts, now, gMippsDoneMs)) {
       gMippsTriedSeq = 0;
       gMippsReenters++;
       if (gMippsReenters == 1 || gMippsReenters % 12 == 0)
@@ -2216,6 +2232,10 @@ void PianoPower::serviceMipps(uint64_t now)
     gMippsResultSeen++; gMippsLastError = uint32_t(gMipps.error); gMippsLastVerified = gMipps.verified;
     gMippsLastAdapter = gMipps.adapter_id; gMippsDoneMs = now;
     if (fCycleDue > now + 500) fCycleDue = now + 500;
+    if (mippsFailedCurrent()) {
+      note("MiPPS: authentication failed (%s), using standard PD/PPS buck", piano_mipps_error_name(gMipps.error));
+      fLink.requestDecision();
+    }
     note("MiPPS: %s (adapter %#x): the pump budget %u mA", gMipps.verified ? "verified" : piano_mipps_error_name(gMipps.error),
          gMipps.adapter_id, piano_mipps_budget_ma(&gMipps));
   }
@@ -2400,6 +2420,8 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   piano_cp_decide(&S.cfg, &y, &S.drv, &S.st, &S.plan);
   const PianoCpPlan &p = S.plan;
   if (S.cfg.mca && (p.events & PIANO_CPS_EV_START)) {
+    S.powerLogMs = 0;
+    if (y.pd_authenticated) note("cp: admit verified=1 real_type=12 vbus=%d mV", y.vbus_mv);
     fLink.cancelQueued(fMca);
     S.sessionStartMs = now;   // chgalign B2: the post-start verified re-read must be newer than this
     S.budgetMa = PIANO_CP_BUDGET_STANDARD_MA;   // every session opens at the standard budget
@@ -2414,6 +2436,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   switch (p.out.action) {
   case PIANO_CP_ACT_START:
     if (fMca.source_blocks_writes) break;
+    if (S.cfg.require_auth && !ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent())) break;
     if (S.cfg.mca) cp.arm.sysctl = __atomic_load_n(&gCpArm, __ATOMIC_ACQUIRE) == 1;
     if (!cp.start(bus, p.out.busocp_ma)) note("cp session: the driver refused the start (faults %#x)", gCpFaults);
     break;
@@ -2434,6 +2457,8 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
       gLadderRefusedPps++;
       note("ladder: PPS %u mV %u mA refused: no advertised APDO covers it (refusal %u)", p.out.pps_mv, p.out.pps_ma, gLadderRefusedPps);
     } else if (piano_cp_write_allowed(&S.cfg, PIANO_CHG_PPS, p.pps_word, 4) && piano_mca_queue(&fMca, PIANO_MCA_PPS, p.pps_word, 4) == 0) {
+      if (S.st.state == PIANO_CPS_SET_START && !S.ppsPending)
+        note("cp: start APDO %u mV %u mA", p.out.pps_mv, p.out.pps_ma);
       S.ppsPending = true; S.ppsWord = p.pps_word; S.reqMs = now;
       if (S.cfg.mca) {
         S.ppsAck.queued(fMca.links, S.attachSeq, p.pps_word);
@@ -2447,6 +2472,14 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
     if (piano_cp_write_allowed(&S.cfg, PIANO_CHG_QC_PULSE, p.qc_pulse, 4) && piano_mca_queue(&fMca, PIANO_MCA_QC_PULSE, p.qc_pulse, 4) == 0) {
       S.qcPending = true; S.reqMs = now;
     }
+  }
+  if (p.events & PIANO_CPS_EV_ENABLED) note("cp: SC8541 2:1 switching confirmed");
+  if (S.st.parallel_managed && (prevIcl != p.out.buck_icl_ma || prevFcc != p.out.buck_fcc_ma))
+    note("cp: parallel FCC=%u ICL=%u mA", p.out.buck_fcc_ma, p.out.buck_icl_ma);
+  if (packsOk && S.packsMs == now && now - S.powerLogMs >= 5000 && (S.st.state == PIANO_CPS_CC || S.st.state == PIANO_CPS_CV)) {
+    const int64_t uw = int64_t(S.packs[0].voltageMv) * y.ibat_a_ma + int64_t(S.packs[1].voltageMv) * y.ibat_b_ma;
+    S.powerLogMs = now;
+    note("cp: battery=%d mW current=%d mA", int(uw / 1000), y.ibat_a_ma + y.ibat_b_ma);
   }
   if (p.handback) {
     piano_charge_cp_handback(&fLink.st, p.handback_prop, p.handback_value, now);
@@ -2537,9 +2570,8 @@ void PianoPower::filterCpWrites(uint64_t now)
   const bool verified = cpMcaAuthCurrent() && S.mca.current(S.sys, fMca.links, fLink.st.attach_ms) &&
                         now >= S.mca.sampledMs && now - S.mca.sampledMs <= CpMcaObservation::kFreshMs;
   fMca.cp_high_current = verified;
-  const bool startAuth = !S.cfg.require_auth || S.st.state != PIANO_CPS_SET_START ||
-                         (S.st.active_src != PIANO_CPS_SRC_PPS || ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent()));
-  const bool mcaSafe = startAuth && (!S.st.mca_authority || (S.mca.ready && S.mca.covers(S.st.req_mv, S.st.req_ma) &&
+  const bool auth = !S.cfg.require_auth || (verified && ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent()));
+  const bool mcaSafe = auth && (!S.st.mca_authority || (S.mca.ready && S.mca.covers(S.st.req_mv, S.st.req_ma) &&
                       (S.cfg.fast || verified) && !fContract.notify_pending && !fContract.connector_event &&
                       piano_contract_status_fresh(&fContract, now) && fContract.connected && fContract.sink && fContract.pd &&
                       piano_mca_has(&fMca, McaPdState) && fMca.value[McaPdState] == 2 &&
@@ -3369,7 +3401,7 @@ void PianoPower::pumpMca(uint64_t now)
       if (fLink.checkOwnBus(fMca, &fContract, &port, sendNow)) stepPolicy(sendNow);
     }
     if (fMca.source_blocks_writes) fLink.cancelQueued(fMca);
-    if (!(gCpSess && gCpSess->plan.owns_volt) && fLink.checkPdAuth(fMca, mippsExchangeCurrent())) stepPolicy(sendNow);
+    if (!(gCpSess && gCpSess->plan.owns_volt) && fLink.checkPdAuth(fMca, mippsExchangeCurrent(), mippsFailedCurrent())) stepPolicy(sendNow);
     filterCpWrites(sendNow);
     const uint32_t n = piano_mca_next(&fMca, out);
     if (n) {
@@ -4229,6 +4261,7 @@ void PianoPower::stepPolicy(uint64_t now)
   v.contract = &fContract;
   v.mippsBusy = gMippsActive || piano_mipps_cleanup_pending(&gMipps);
   v.mippsCurrent = mippsExchangeCurrent();
+  v.mippsFailed = mippsFailedCurrent();
   // An armed pump can take the 5 V session first.
   v.cpFirst = gCpFirst && gCpSess && gCpHook;
   if (piano_charge_fast_buck(&fLink.cfg) && gCpSess && gCpHook && gCpHook->arm.armed() &&
@@ -4237,7 +4270,7 @@ void PianoPower::stepPolicy(uint64_t now)
     const bool settling = gCpSess->st.was_awake && now < gCpSess->st.awake_since_ms + PIANO_CPS_MCA_WAKE_SETTLE_MS;
     const bool firstProof = !(fLink.in.valid & PIANO_CHG_IN_PD_AUTH) && ChargeLink::pdAuthenticated(fMca, v.mippsCurrent);
     if (firstProof) gCpSess->nextMs = now;
-    v.cpFirst |= gCpSess->attachMs != fLink.st.attach_ms || settling || firstProof;
+    v.cpFirst |= gCpSess->attachMs != fLink.st.attach_ms || settling || firstProof || cpMcaAuthPending(now);
   }
   if (gArgs.cpMca && gCpSess && (gCpSess->plan.out.req_valid & PIANO_CP_REQ_BUCK)) {
     v.cpBuckOwned = gCpSess->st.parallel_managed;
@@ -4264,7 +4297,7 @@ void PianoPower::stepPolicy(uint64_t now)
       gCpSess->revokedAuthMs = gMippsDoneMs;
     }
     relinkMca(now, "physical cable change");
-    v.mippsCurrent = false;
+    v.mippsCurrent = v.mippsFailed = false;
   }
   if (reachable && fLink.due(fMca, v)) {
     if (!v.port && fSpmi && fCharger.found) {
@@ -4418,6 +4451,12 @@ void PianoPower::run()
       if (fWatch.tick(gIo, fCx, now, &x)) watchLine(x);
       if (fWatch.ticks != ticks || (fFix.nextDue() && now >= fFix.nextDue())) fixPoll(now);
     }
+    // Disarm before dequeuing another source write. Only this thread owns the pump bus.
+    if (__atomic_exchange_n(&gCpArmChanged, 0, __ATOMIC_ACQ_REL)) {
+      if (gCpSess) gCpSess->nextMs = now;
+      serviceCp(now);
+      fLink.requestDecision();
+    }
     serviceMca(now);
     serviceMipps(now);
     serviceCp(now);
@@ -4493,7 +4532,7 @@ void PianoPower::run()
     if (fShutdownSeen && !fPolicyEnded && fShutdownUntil < next) next = fShutdownUntil;
     const uint32_t wait = next > now ? uint32_t(next - now < 60000 ? next - now : 60000) : 1;
     assert_wait_timeout((event_t)this, THREAD_UNINT, wait, kMillisecondScale);
-    bool pending = __atomic_load_n(&fConfigPending, __ATOMIC_ACQUIRE) || __atomic_load_n(&fLinkChanged, __ATOMIC_ACQUIRE) != 0 || policyAsked() || (!fPolicyOn && piano_usbc_relay_pending());
+    bool pending = __atomic_load_n(&gCpArmChanged, __ATOMIC_ACQUIRE) || __atomic_load_n(&fConfigPending, __ATOMIC_ACQUIRE) || __atomic_load_n(&fLinkChanged, __ATOMIC_ACQUIRE) != 0 || policyAsked() || (!fPolicyOn && piano_usbc_relay_pending());
     IOSimpleLockLock(fRingLock);
     pending |= fRingCount != 0;
     IOSimpleLockUnlock(fRingLock);
