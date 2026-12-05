@@ -17,3 +17,10 @@ The TX outcome histograms adapt the diagnostic in Ath12kWifi commit
 dee6ec5c4371dd85d0867e563c7be19b4cf30783 (include/nw_abi.h and src/nw_wifi.c).
 The WCN7860 firmware-status field is from linux-sm8750-piano commit
 51d28211803b96101b444a762da201166cac8187 (ath12k/dp_htt.h and wifi7/dp_tx.c).
+
+PianoWifi's sleep-aware scan policy adapts the targeted-scan and 120-second
+BSS retention behavior from Ath12kWifi commit
+9642ad387b2b261ce0e7b465b12e92156a89dda6 (src/nw_mainline.c), and the
+continuous-clock timestamp policy from UniXNU-sheng commit
+a8809a761b5286da0d5fc698b43e1ea4090cfeaf (package/WifiScanResult.h,
+BSD-2-Clause-Patent). Piano's own WCN7860 WMI path stamps frames at RX.
