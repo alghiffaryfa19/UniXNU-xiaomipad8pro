@@ -135,7 +135,7 @@ void readArgs()
   l.micRoute = 0;   // governed default (mic-array1, 2026-12-02): absent = 0, the Ubuntu/stock endfire pair DMIC0 + DMIC2 (AudioVa.h); an explicit valid spelling wins, an invalid one falls back to legacy (4 was the old default)
   l.micDual = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-dual", true);   // mic-array1 (governed default on: the DEC0/DEC1 pair; =0/bare token off)
   l.micNs = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-ns", false);   // mic-ns1 (default 0 = off: the capture plan as without it; machdep.piano_audio_mic_ns at run time)
-  l.micQuad = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-quad", false);   // mic-quad1 (default 0 = off: today's VA path byte for byte; machdep.piano_audio_mic_quad at run time)
+  l.micQuad = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-quad", true);   // mic-quad1 (0 selects the VA path; machdep.piano_audio_mic_quad at run time)
   l.micRouteDiag = 0;
   char routeArg[32], diagArg[32];
   if (PE_parse_boot_arg_str("piano-audio-mic-route", routeArg, sizeof routeArg) && !audio_mic_route_parse(routeArg, &l.micRoute)) {
