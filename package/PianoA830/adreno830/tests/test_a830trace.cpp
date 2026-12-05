@@ -16,6 +16,7 @@
 #include "test_start.cpp"
 #undef main
 #include "A830Trace.h"
+#include "../../../include/PianoLogVerbose.h"
 #include <algorithm>
 
 namespace tr {
@@ -23,6 +24,7 @@ namespace tr {
 struct Captured {std::string text;bool peeked;uint64_t memory;};
 std::vector<Captured> lines;
 int logOn=1;
+bool implicitTrace=false;
 unsigned checks;
 #define TCHECK(x) do {++tr::checks;if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 
@@ -48,6 +50,8 @@ bool peek(const std::string &block,uint64_t phys,unsigned bytes,uint64_t *value)
     return true;
 }
 }
+
+extern "C" bool piano_gpu_trace_available(unsigned level) {return tr::implicitTrace || (level && tr::logOn);}
 
 extern "C" int boot_progress_trace_enabled(void) {return tr::logOn;}
 extern "C" void boot_progress_trace(const char *text)
@@ -714,6 +718,27 @@ int main()
             tr::logOn=1;
             silent+=2;
         }
+    // Quiet boot without an explicit trace level. The running power scopes follow the live switch.
+    {
+        Adreno830Board b=board13t();
+        tr::implicitTrace=true;
+        b.knobs.trace=0;
+        tr::logOn=pianolog::traceEnabled(false,0,false);
+        tr::lines.clear();
+        TCHECK(run(&b)==kIOReturnSuccess && tr::lines.empty());
+        tr::logOn=pianolog::traceEnabled(false,0,true);
+        TCHECK(powerOps.cxPowerOn(powerOps.context)==kIOReturnSuccess && !tr::lines.empty());
+        TCHECK(tr::lines.front().text=="g op cxPowerOn begin");
+        tr::logOn=pianolog::traceEnabled(false,0,false);
+        tr::lines.clear();
+        TCHECK(powerOps.cxPowerOn(powerOps.context)==kIOReturnSuccess && tr::lines.empty());
+        tr::implicitTrace=false;
+        b.knobs.trace=1;
+        tr::logOn=pianolog::traceEnabled(true,1,false);
+        TCHECK(run(&b)==kIOReturnSuccess && !tr::lines.empty());
+        TCHECK(!pianolog::traceEnabled(true,0,true));
+        std::puts("PASS: live implicit trace on/off after quiet startup; explicit piano-gpu-trace=1 wins in quiet mode");
+    }
     /* pagani-gpu-trace=3 does not exist: S0 refuses it (no line either: the level is not one the trace runs at). */
     {
         Adreno830Board b=board13t();
