@@ -64,6 +64,7 @@ struct Peer {
   unsigned settingsResume=0,drainInputResume=0,drainRawResume=0;
   uint32_t pscPoc=0,pscProfile=2,pscLevel=4;
   uint32_t pscResolution=0x014000f0,pscDepth=0x00080008,pscCoded=1,pscCrop0=0,pscCrop1=0;
+  uint32_t pscTier=0;
   unsigned stageWrites=0, appliedStage=0, rejectStageAt=0;
   bool rejectFallback=false, staleStageAck=false, dropStageAck=false, bundleFatal=false, capturedStage=false;
   uint32_t rejectFlags=kHfiFwSessionError;
@@ -88,6 +89,7 @@ struct Peer {
       packet(0x0300010f,0,1,1,{pscDepth}),packet(0x03000120,0,1,1,{pscCoded}),packet(0x03000124,0,1,1,{n})};
     if(!omitOptional){parts.push_back(packet(0x03000128,0,1,1,{pscPoc}));parts.push_back(packet(0x03000107,0,1,1,{pscProfile}));
       parts.push_back(packet(0x03000108,0,1,1,{pscLevel}));}
+    if(pscTier)parts.push_back(packet(kHevcTier,0,1,9,{pscTier}));
     parts.push_back(packet(0x03000155,0,1,1,{0x14000003}));reply(parts);
   }
   void ebd(unsigned index,bool duplicate=false) {
@@ -892,6 +894,61 @@ static void corruptInfoTests() {
     f.tx.shutdown();CHECK(f.peer.stops==2&&f.peer.closes==1);
   }
 }
+static void aerialCorruptReturn() {
+  stream::Owner lease;
+  lease.serial=0x2b;
+  uint32_t aerialSid=0;
+  {
+    Fixture f;
+    CHECK(lease.acquire(&aerialSid)==0 && lease.start(aerialSid));
+    f.sid=aerialSid;
+    CHECK(f.layout.initHevc(3840,2176,10));
+    f.tx.activeWidth=3840; f.tx.activeHeight=2160;
+    f.tx.expectedDepth=10; f.tx.expectedLevel=11; f.tx.expectedTier=1;
+    f.tx.directOutput=true;
+    f.peer.pscResolution=0x0f000870; f.peer.pscDepth=0x000a000a;
+    f.peer.pscLevel=11; f.peer.pscTier=1; f.peer.n=8;
+    f.start(14386);
+    CHECK(f.tx.armOutput(1)==0);
+    f.peer.output(14386,2,0,1);f.pump();f.releaseAll();
+
+    // pv-err.txt: DATA_CORRUPT and a zero-byte RAW FBD share an HFI
+    // header. The RAW timestamp identifies frame 14387 without the NOSHOW bit.
+    CHECK(f.tx.armOutput(1)==0 && f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,14387)==0);
+    auto raw=f.peer.raws[1];
+    CHECK(raw[5]==25067520 && raw[7]==0 && f.peer.rawPending[1]);
+    raw[8]=14387; raw[10]=0;
+    f.peer.rawPending[1]=false;
+    auto corrupt=Peer::packet(0x06000002,2,2,0);
+    corrupt[5]=0;
+    f.peer.reply({corrupt,Peer::packet(0x03000162,0,2,1,{0x84}),Peer::packet(Buffers,0,2,5,raw)});
+
+    const int rc=f.tx.pump();
+    CHECK(rc==0 && f.tx.r.error==0 && f.tx.r.ebd==2 && f.tx.r.decoded==1 && f.tx.r.corrupt==1);
+    if (!rc) {
+      SelfTest<Peer>::OutputFrame drop;
+      CHECK(f.tx.popOutput(drop) && drop.index==1 && drop.token==14387 && drop.bytes==0);
+      CHECK(f.tx.releaseOutput(drop.index,drop.token)==0 && !f.tx.nextOutput());
+      CHECK(f.tx.ledger.pending==0 && f.tx.ledger.loansEmpty() && f.tx.rawQueued()==0);
+      CHECK(f.tx.armOutput(1)==0 && f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,14388)==0);
+      f.peer.output(14388,2,0,1);f.pump();f.releaseAll();
+      CHECK(f.tx.r.decoded==2 && f.tx.r.corrupt==1 && f.tx.ledger.pending==0);
+    }
+    CHECK(lease.closing(aerialSid,!f.tx.ledger.loansEmpty())==0);
+    f.tx.ledger.cancel();
+    const int close=f.tx.shutdown(true);
+    CHECK(close==0 && f.tx.r.stopRaw && f.tx.r.stopInput && f.tx.r.closed);
+    lease.closed(close!=0,close);
+  }
+  Fixture next;
+  const int reserve=lease.acquire(&next.sid);
+  CHECK(reserve==0 && next.sid!=aerialSid);
+  if (reserve) return;
+  CHECK(lease.start(next.sid));
+  next.start(1);next.peer.output(1,2);next.pump();next.releaseAll();
+  CHECK(next.tx.r.decoded==1 && next.tx.ledger.pending==0);
+  next.close();
+}
 static void capacityTests() {
   Fixture f;f.start(1);f.pump();const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
   for(unsigned token=2;token<=stream::Credits;++token){CHECK(f.tx.streamSubmit(au,sizeof au,token)==0);f.pump();}
@@ -1095,7 +1152,7 @@ int main() {
   finishDispositionTests();
   admissionPublication();
   profileAbiTests();
-  ledgerTests();guestTests();ownerTests();leaseCloseTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();corruptInfoTests();capacityTests();
+  ledgerTests();guestTests();ownerTests();leaseCloseTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();corruptInfoTests();aerialCorruptReturn();capacityTests();
   for(unsigned i=0;i<16;++i)negativeTests(i);
   staleRetiredTests();outputCleanupTests();completionExtentTest();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;
