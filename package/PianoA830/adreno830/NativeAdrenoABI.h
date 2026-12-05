@@ -35,6 +35,9 @@ enum {
     NativeAdrenoMethodBoImport = 16,
     NativeAdrenoMethodSetPriority = 17,
     NativeAdrenoMethodNote = 18,
+    NativeAdrenoMethodSubmitManifest = 19,
+    NativeAdrenoAbiMaxManifestAccesses = 40,
+    NativeAdrenoAbiMaxManifestLegacyAccesses = 60,
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8
 };
@@ -47,7 +50,8 @@ struct NativeAdrenoAbiParams {
 };
 enum {
     NativeAdrenoParamsHostImport = 1, /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
-    NativeAdrenoParamsGpuPrivate = 4  /* a qualified R1 tier accepts GPU-private BoAlloc requests */
+    NativeAdrenoParamsGpuPrivate = 4, /* a qualified R1 tier accepts GPU-private BoAlloc requests */
+    NativeAdrenoParamsSubmitManifest = 8
 };
 enum { NativeAdrenoBoAllocGpuPrivate = 4 };
 struct NativeAdrenoAbiBoAlloc {
@@ -91,6 +95,36 @@ struct NativeAdrenoAbiSubmit {
     uint64_t wait_fence;          /* zero or an earlier fence of this client */
     uint64_t wait_timeout_ns;     /* used only when wait_fence is nonzero */
     NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
+};
+enum {
+    NativeAdrenoManifestFlagHasManifest   = 1u << 0,
+    NativeAdrenoManifestFlagComplete      = 1u << 1,
+    NativeAdrenoManifestFlagHasCpuTags    = 1u << 2,
+    NativeAdrenoManifestFlagKnownMask     = 0x0000ff07u,
+    NativeAdrenoManifestReasonShift       = 8,
+    NativeAdrenoManifestReasonMask        = 0xffu,
+    NativeAdrenoAccessFlagRead            = 1u << 30,
+    NativeAdrenoAccessFlagWrite           = 1u << 31,
+    NativeAdrenoAccessPageCountMask       = 0x3fffffffu
+};
+struct NativeAdrenoAbiSubmitAccessLegacy {
+    uint64_t handle;
+    uint32_t offset_pages;
+    uint32_t pages_and_flags;
+};
+struct NativeAdrenoAbiSubmitAccess {
+    uint64_t handle;
+    uint32_t offset_pages;
+    uint32_t pages_and_flags;
+    uint64_t cpu_tag;
+};
+struct NativeAdrenoAbiSubmitManifest {
+    struct NativeAdrenoAbiSubmit base;
+    uint32_t manifest_flags;
+    uint32_t access_count;
+    uint64_t manifest_seq;
+    /* With HasCpuTags clear, these same 960 bytes contain up to 60 legacy entries. */
+    struct NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxManifestAccesses];
 };
 struct NativeAdrenoAbiMetadata {
     uint64_t handle;              /* object identity */
@@ -167,6 +201,13 @@ static_assert(sizeof(NativeAdrenoAbiPriority) == 8 && __builtin_offsetof(NativeA
               "ABI priority layout");
 static_assert(sizeof(NativeAdrenoAbiNote) == 128 && __builtin_offsetof(NativeAdrenoAbiNote, words) == 8,
               "ABI note layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitAccessLegacy) == 16 && sizeof(NativeAdrenoAbiSubmitAccess) == 24 &&
+              __builtin_offsetof(NativeAdrenoAbiSubmitAccess, cpu_tag) == 16, "ABI manifest access layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitAccessLegacy) * NativeAdrenoAbiMaxManifestLegacyAccesses ==
+              sizeof(NativeAdrenoAbiSubmitAccess) * NativeAdrenoAbiMaxManifestAccesses, "manifest payload parity");
+static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080 &&
+              __builtin_offsetof(NativeAdrenoAbiSubmitManifest, manifest_flags) == 3104 &&
+              __builtin_offsetof(NativeAdrenoAbiSubmitManifest, accesses) == 3120, "ABI submit manifest layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
 static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
 static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");

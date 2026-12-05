@@ -171,6 +171,7 @@ class NativeAdrenoUserClient final {
     NativeAdrenoAbiPriority priority_{1,3};
     NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
     NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
+    IOReturn submitManifest(const void *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
     uint32_t retry_fence_=0;   /* after a submit answered NativeAdrenoSubmitRetry: the fence to sleep on */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     uint64_t object_limit_=0;   /* UniXNU-piano (gpu/slots2): setObjectLimit's per-object cap below the window (0: none) */
@@ -267,7 +268,8 @@ public:
 #endif
     /* Set at connection mount, before the connection starts serving requests. */
     void enableAbiExtensions(bool enabled) {abi_extensions_=enabled;}
-    static bool isAbiExtension(uint32_t method) {return method>=NativeAdrenoMethodSetPriority && method<=NativeAdrenoMethodNote;}
+    static bool isAbiExtension(uint32_t method) {return method>=NativeAdrenoMethodSetPriority && method<=NativeAdrenoMethodSubmitManifest;}
+    static bool isSubmit(uint32_t method) {return method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest;}
     NativeAdrenoAbiPriority priority() const {return priority_;}
     IOReturn query(NativeAdrenoAbiParams *);
     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */
