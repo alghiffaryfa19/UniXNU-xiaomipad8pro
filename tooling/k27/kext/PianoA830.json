@@ -8,6 +8,7 @@
   "libraries": {
     "com.unixnu.driver.NativeGopDisplay": "1.0.0",
     "com.apple.iokit.IOGraphicsFamily": "1.0.0b1",
+    "com.apple.iokit.IOSurface": "1.0",
     "com.apple.kpi.bsd": "18.0.0",
     "com.apple.kpi.iokit": "18.0.0",
     "com.apple.kpi.libkern": "18.0.0",

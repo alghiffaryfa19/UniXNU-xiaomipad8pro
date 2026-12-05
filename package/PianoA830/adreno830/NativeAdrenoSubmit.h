@@ -78,6 +78,9 @@ struct NativeAdrenoSubmitBuffer {
     uint64_t iova;
     size_t bytes;      /* Complete indirect-buffer range in bytes. */
 };
+struct NativeAdrenoSubmitScope {
+    uint64_t start=0,bytes=0;
+};
 struct NativeAdrenoSubmitStats {
     uint32_t submissions,completed,timeouts,poisoned_jobs;
     uint32_t busy,retries,abandoned,sweeps;   /* Busy answers, NativeAdrenoSubmitRetry answers, jobs dropped by recover(), on-demand retires */
@@ -214,7 +217,7 @@ public:
 #ifdef ADRENO830_MACOS
         ,NativeAdrenoSubmitRefusal *refusal=nullptr
 #endif
-        ,const NativeAdrenoStatus *owner=nullptr);
+        ,const NativeAdrenoStatus *owner=nullptr,NativeAdrenoSubmitScope scope={});
     bool queueOutstanding(uint32_t queue) const;
     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. The waits poll with the clock's idle hook

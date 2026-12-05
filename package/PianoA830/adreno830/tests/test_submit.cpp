@@ -3,8 +3,12 @@
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp Adreno830Status.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoSubmit.h"
+#include "NativeAdrenoKopt.h"
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 #define SMMU_BYTES 0x40000
@@ -120,8 +124,101 @@ static void complete(uint32_t fence,uint32_t rptr)
     fencemem[1]=fence;fencemem[0]=rptr;
 }
 static NativeAdrenoSubmitBuffer many[NativeAdrenoSubmitMaxBuffers];
+
+static void displayLeaseBlocksIssue()
+{
+    const auto savedKopt=native_adreno_kopt;
+    NativeAdrenoMemory::setKopt(savedKopt|NativeAdrenoKoptImportPreflight);
+    Path p;CHECK(exposed(p)==kIOReturnSuccess);
+    NativeAdrenoMemory backing,alias;
+    constexpr uint64_t iova=0x802000, aliasIova=0x804000;
+    constexpr size_t bytes=8192;
+    void *task=reinterpret_cast<void *>(2);
+    CHECK(backing.importTask(task,0x4000,bytes,40,bytes)==kIOReturnSuccess);
+    auto *surface=IOMemoryDescriptor::withAddressRange(0x8000,bytes,kIODirectionInOut|kIOMemoryMapperNone,task);
+    CHECK(surface && surface->prepare()==kIOReturnSuccess);
+    CHECK(!p.vm.beginDisplayLease(surface));  // foreign backing
+    surface->physical_base=backing.spans()[0].physical;
+    uint64_t handle=0,aliasHandle=0;
+    CHECK(p.vm.map(&backing,0,iova,3,0,2,&handle)==kIOReturnSuccess);
+    const auto nextPhysical=fixture.next_physical;
+    fixture.next_physical=surface->physical_base;
+    CHECK(alias.importTask(task,0xa000,bytes,40,bytes)==kIOReturnSuccess);
+    fixture.next_physical=nextPhysical;
+    CHECK(p.vm.map(&alias,0,aliasIova,3,0,2,&aliasHandle)==kIOReturnSuccess);
+    CHECK(!p.vm.beginDisplayLease(surface));  // somebody else can reach these pages
+    CHECK(p.vm.unmap(aliasHandle)==kIOReturnSuccess);
+
+    const pianodisplay::Fence target{2,1ull<<63,0,1,1};
+    uint32_t fence=0,retry=7;
+    const NativeAdrenoSubmitBuffer ib{p.handle,0x800000,4096};
+    CHECK(p.submit.submit(&ib,1,0,&fence)==kIOReturnSuccess && fence==1);
+    CHECK(!adrenodisplay::canAcquire({2,1ull<<63,0,p.ring.lastSubmitted(),fencemem[1]},target));
+    complete(1,cp.regs[0x0807]);
+    CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+    struct IssueLock {
+        std::mutex mutex;
+        std::atomic<unsigned> attempts{0};
+    } issue;
+    const NativeAdrenoSubmitLocks locks{&issue,[](void *cookie,NativeAdrenoSubmitLock which) {
+        CHECK(which==NativeAdrenoSubmitLockRing);
+        auto &lock=*static_cast<IssueLock *>(cookie);
+        ++lock.attempts;
+        lock.mutex.lock();
+    },[](void *cookie,NativeAdrenoSubmitLock which) {
+        CHECK(which==NativeAdrenoSubmitLockRing);
+        static_cast<IssueLock *>(cookie)->mutex.unlock();
+    }};
+    CHECK(p.submit.attachLocks(&locks)==kIOReturnSuccess);
+    IOReturn blocked=kIOReturnSuccess;
+    std::thread writer;
+    {
+        NativeAdrenoSubmitGuard ring(&p.submit,NativeAdrenoSubmitLockRing);
+        CHECK(adrenodisplay::canAcquire({2,1ull<<63,0,p.ring.lastSubmitted(),fencemem[1]},target));
+        const unsigned attempts=issue.attempts;
+        writer=std::thread([&] {
+            blocked=p.submit.submit(&ib,1,0,&fence,&retry,0,NativeAdrenoRingSourceExternal,
+#ifdef ADRENO830_MACOS
+                                    nullptr,
+#endif
+                                    nullptr,{0x800000,0x4000});
+        });
+        while(issue.attempts==attempts)std::this_thread::yield();
+        CHECK(p.ring.lastSubmitted()==1);
+        CHECK(p.vm.beginDisplayLease(surface)==&backing && backing.displayLease().effective());
+        CHECK(!p.vm.beginDisplayLease(surface));  // exactly one lease per backing
+    }
+    writer.join();
+    CHECK(blocked==NativeAdrenoSubmitRetry);
+    CHECK(backing.makeWriteCombined()==kIOReturnBusy && backing.release()==kIOReturnBusy);
+    CHECK(!fence && !retry && p.ring.lastSubmitted()==1 && !backing.displayLease().effective());
+    CHECK(p.vm.unmap(handle)==kIOReturnBusy && p.vm.holdJob(handle)==kIOReturnBusy);
+    CHECK(p.vm.map(&alias,0,aliasIova,3,0,2,&aliasHandle)==kIOReturnBusy && !aliasHandle);
+    CHECK(p.submit.submit(&ib,1,0,&fence,&retry,0,NativeAdrenoRingSourceExternal,
+#ifdef ADRENO830_MACOS
+                          nullptr,
+#endif
+                          nullptr,{0x800000,0x2000})==kIOReturnSuccess && fence==2);  // independent window
+    p.vm.endDisplayLease(&backing);
+    p.vm.endDisplayLease(&backing);
+    CHECK(!backing.displayLease().held());
+    CHECK(p.submit.submit(&ib,1,0,&fence)==kIOReturnSuccess && fence==3);
+    complete(3,cp.regs[0x0807]);
+    CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.detach()==kIOReturnSuccess);
+    CHECK(p.ring.wait(3,&ringclock,0,nullptr)==NativeAdrenoRingFenceComplete);
+    CHECK(p.vm.unmap(handle)==kIOReturnSuccess && p.vm.unmap(p.handle)==kIOReturnSuccess);
+    CHECK(p.ring.detach()==kIOReturnSuccess && p.vm.detach()==kIOReturnSuccess);
+    CHECK(ArmSmmu4KFaultStreams(&smmuio,&streams,&route_result)==ArmSmmu4KSuccess);
+    CHECK(backing.release()==kIOReturnSuccess && alias.release()==kIOReturnSuccess && p.object.release()==kIOReturnSuccess);
+    CHECK(p.tables.retireAfterQuiescence()==kIOReturnSuccess && p.tables.release()==kIOReturnSuccess);
+    CHECK(surface->complete()==kIOReturnSuccess);
+    surface->release();
+    NativeAdrenoMemory::setKopt(savedKopt);
+}
+
 int main()
 {
+    displayLeaseBlocksIssue();
     unsigned cases=0;
     /* One validated indirect-buffer submission: exact ring words, one WPTR write, a job reference, no SMMU access, no cache
      * maintenance, no TLB invalidation (ARCHITECTURE 5.4). */

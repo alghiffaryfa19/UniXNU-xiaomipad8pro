@@ -214,8 +214,8 @@ def stage(out, adreno_firmware):
     src = out / 'src'
     shutil.rmtree(src, ignore_errors=True)
     shutil.copytree(PACKAGE / 'adreno830', src / 'adreno830')
-    # Preserve the package-relative read-only thermal API/model paths used by C5, in the actual staged test layout.
-    for name in ('include', 'PianoThermal'):
+    # Preserve package-relative API and model headers in the staged test layout.
+    for name in ('include', 'PianoThermal', 'PianoDpu'):
         shared = out / name
         if shared.is_symlink():
             shared.unlink()
@@ -243,8 +243,10 @@ def run(root, out, firmware, names, macos):
     result = subprocess.run(command + list(names), capture_output=True, text=True, env=env)
     text = result.stdout + result.stderr
     (out.parent / f'{out.name}.log').write_text(text)
-    passed = [l for l in result.stdout.splitlines() if re.match(r'^(test_\S+|kernel objects)( \([^)]*\))?: PASS', l)]
-    failed = sorted({m.group(1) for m in re.finditer(r'^FAIL (test_[a-z0-9_]+(?: gen80000_\S+)?)', result.stdout, re.M)})
+    passed = [l for l in result.stdout.splitlines()
+              if re.match(r'^(test_\S+|adreno_display_lease_host|kernel objects)( \([^)]*\))?: PASS', l)]
+    failed = sorted({m.group(1) for m in re.finditer(r'^FAIL (test_[a-z0-9_]+(?: gen80000_\S+)?|adreno_display_lease_host)',
+                                                   result.stdout, re.M)})
     summary = re.search(r'^\d+ passed, (\d+) failed, \d+ expected failures, \d+ skipped$', result.stdout, re.M)
     if not summary or int(summary[1]) != len(failed) or result.returncode != int(bool(failed)):
         failed.append(f'unclassified suite failure (see {out.name}.log)')

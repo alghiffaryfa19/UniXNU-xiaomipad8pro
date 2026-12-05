@@ -1018,8 +1018,30 @@ IOReturn NativeAdrenoMemory::importDevice(IOMemoryDescriptor *scanout,uint64_t o
     __atomic_fetch_add(&liveImports,1u,__ATOMIC_RELAXED);__atomic_fetch_add(&importBytes,bytes,__ATOMIC_RELAXED);live_import_=true;
     return kIOReturnSuccess;
 }
+bool NativeAdrenoMemory::matchesDisplayBacking(IOMemoryDescriptor *memory) const
+{
+    if(!memory || !live_import_ || !imported_ || !prepared_ || quarantined_ ||
+        memory->getLength()!=bytes_)return false;
+    if(memory==imported_)return true;
+
+    // NAM's task-range import normally has a different descriptor. Compare
+    // every wired page so that matching endpoints cannot certify an alias.
+    for(size_t i=0;i<span_count_;++i) {
+        const auto &span=spans_[i];
+        for(size_t off=0;off<span.bytes;) {
+            IOByteCount length=0;
+            const auto pa=memory->getPhysicalSegment(span.offset+off,&length,kIOMemoryMapperNone);
+            if(pa!=span.physical+off || length<4096 || (length&4095))return false;
+            const size_t left=span.bytes-off;
+            off+=length<left?length:left;
+        }
+    }
+    return span_count_!=0;
+}
+
 IOReturn NativeAdrenoMemory::makeWriteCombined()
 {
+    if(display_lease_.held())return kIOReturnBusy;
     if (tier_) return prepared_ && !unzeroed_ && !quarantined_ && !device_references_?
         kIOReturnSuccess:kIOReturnNotReady;
     /* A VM object owns its cache attribute, including its user mappings. It was chosen before prepare(). */
@@ -1038,7 +1060,7 @@ IOReturn NativeAdrenoMemory::makeWriteCombined()
 IOReturn NativeAdrenoMemory::release()
 {
     native_adreno_trace_stage=30;
-    if(device_references_ || quarantined_)return kIOReturnBusy;
+    if(device_references_ || quarantined_ || display_lease_.held())return kIOReturnBusy;
     if(write_combined_ && pooled_ && pool.write_combined)write_combined_=false;   /* the pool's pages keep the attribute */
     if(write_combined_ && !unmapped_ && !tier_) {
         /* The pages go back to the VM cacheable, as they came. */

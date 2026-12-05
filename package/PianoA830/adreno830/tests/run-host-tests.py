@@ -272,7 +272,7 @@ def main():
     parser.add_argument('--skip', action='append', default=[], metavar='NAME', help='skip an individual test (repeatable)')
     parser.add_argument('names', nargs='*', help='run only these tests (e.g. test_status)')
     args = parser.parse_args()
-    tests = sorted(TESTS.glob('test_*.c*'))
+    tests = sorted([*TESTS.glob('test_*.c*'), TESTS / 'adreno_display_lease_host.cpp'])
     unknown_skips = sorted(set(args.skip) - {test.stem for test in tests})
     if unknown_skips:
         parser.error('unknown tests to skip: ' + ', '.join(unknown_skips))
@@ -289,7 +289,9 @@ def main():
             print(f'SKIP {name}: {RETIRED[name]}')
             runner.skipped.append(name)
             continue
-        if name in KNOWN:
+        if name == 'adreno_display_lease_host':
+            sources, kinds, expected, note = [], [], None, ''
+        elif name in KNOWN:
             sources, kinds, expected, note = KNOWN[name]
             sources = [ROOT / s for s in sources]
         else:
