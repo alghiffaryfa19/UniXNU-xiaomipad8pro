@@ -108,5 +108,37 @@ static_assert(otherWordsUnchanged());
                        check=True)
 
 
+    def test_concurrent_ipi_totals(self):
+        increments = re.findall(r'__atomic_fetch_add \(&armcpu_ipi_\w+, 1, __ATOMIC_RELAXED\);',
+                                self.text)
+        self.assertEqual(sum('armcpu_ipi_sent' in line for line in increments), 1)
+        self.assertEqual(sum('armcpu_ipi_interrupts' in line for line in increments), 2)
+        fixture = self.root / 'ipi.cpp'
+        fixture.write_text("""
+#include <cassert>
+#include <cstdint>
+#include <thread>
+volatile uint64_t armcpu_ipi_sent = 0, armcpu_ipi_interrupts = 0;
+int main() {
+  constexpr unsigned iterations = 50000;
+  std::thread cores[8];
+  for (auto &core : cores) {
+    core = std::thread([] {
+      for (unsigned i = 0; i < iterations; ++i) {
+""" + '\n'.join(increments) + """
+      }
+    });
+  }
+  for (auto &core : cores) core.join();
+  assert(armcpu_ipi_sent == 8 * iterations);
+  assert(armcpu_ipi_interrupts == 16 * iterations);
+}
+""")
+        binary = self.root / 'ipi'
+        subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread',
+                        fixture, '-o', binary], check=True)
+        subprocess.run([binary], check=True)
+
+
 if __name__ == '__main__':
     unittest.main()
