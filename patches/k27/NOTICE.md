@@ -69,3 +69,4 @@ POSSIBILITY OF SUCH DAMAGE.
 - 0126 Decode architectural CCIDX cache geometry. UniXNU [`1a28bc3`](https://github.com/UniXNU/UniXNU/commit/1a28bc300f918c8cc6888cd72e825bb2d6be659b).
 - 0127 Warn on clean transitions before the inactive memory limit. UniXNU [`400dbbb`](https://github.com/UniXNU/UniXNU/commit/400dbbb5c94d4e2c3df11916c88f4f1029a8bbcd).
 - 0128 Keep sealed submaps nested on plain protection no-ops. UniXNU [`400dbbb`](https://github.com/UniXNU/UniXNU/commit/400dbbb5c94d4e2c3df11916c88f4f1029a8bbcd).
+- 0129 Warn system processes entering the stuck aging band. UniXNU [`06e5e42`](https://github.com/UniXNU/UniXNU/commit/06e5e42eb704cb53c72668173b0d83ea636bb691).

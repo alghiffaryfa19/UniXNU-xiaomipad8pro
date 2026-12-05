@@ -386,6 +386,35 @@ int main(void) {
 ''')
 
 
+class IdlePressureWarningTests(KernelSourceTest):
+    def test_stuck_aging_uses_the_inactive_limit_and_exact_proc(self):
+        src = self.source('bsd/kern/kern_memorystatus.c')
+        self.tunable(src, 'piano_vm_idle_pressure_warn', 'piano-vm-idle-pressure-warn')
+        self.assertIn('notes->count == PIANO_IDLE_PRESSURE_MAX', src)
+        self.assertEqual(src.count('piano_idle_pressure_queue_locked(p, notes);'), 1)
+        self.assertRegex(src, r'idle_delay_time = _memstat_sysprocs_aging_stuck_delay_time\(p\);'
+                         r'[^{}]*piano_idle_pressure_queue_locked\(p, notes\);')
+        self.assertRegex(src, r'proc_list_unlock\(\);\s+#if VM_PRESSURE_EVENTS\s+'
+                         r'for \([^\n]+\) \{\s+if \(memorystatus_warn_stuck_aging_proc')
+        notify = self.source('bsd/kern/kern_memorystatus_notify.c')
+        self.assertIn('knote_get_kq(kn)->kq_p == p &&', notify)
+        start = src.index('static bool\npiano_idle_pressure_eligible')
+        stop = src.index('static void\npiano_idle_pressure_queue_locked', start)
+        self.compile_and_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+''' + src[start:stop] + r'''
+int main(void) {
+    assert(!piano_idle_pressure_eligible(UINT64_MAX, -1));
+    assert(!piano_idle_pressure_eligible(0, 0));
+    assert(!piano_idle_pressure_eligible((128ULL << 20) - 1, 128));
+    assert(piano_idle_pressure_eligible(128ULL << 20, 128));
+    assert(piano_idle_pressure_eligible(256ULL << 20, 128));
+}
+''')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)
