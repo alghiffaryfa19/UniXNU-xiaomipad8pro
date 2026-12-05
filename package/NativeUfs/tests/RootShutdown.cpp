@@ -33,6 +33,7 @@ int main ()
   callback = finishWrite;
   hostShutdown (true);
   hostShutdown (true);       // repeated notifications share the terminal fence
+  assert (haltSyncIssued == 1 && haltSyncDone == 1);
   assert (gShutdownFinished && gaveBack && !gSlotTaken && m.syncs == 1 && m.resets == 0);
   assert (hostWrite4k (0, 100, 1, data) != kIOReturnSuccess && hostSyncCache () != kIOReturnSuccess);
   m.events.push_back ("reset");
@@ -41,10 +42,12 @@ int main ()
 
   for (Fault f : {Fault::SyncTimeout, Fault::SyncCheck, Fault::Busy, Fault::PowerDownTimeout, Fault::EnterTimeout}) {
     reset (f);
+    haltSyncIssued = haltSyncDone = 0;
     gRecover.mode = kRecoverAlways;
     m.busyLeft = 1;
     hostShutdown (true);
     assert (gShutdownFinished && m.syncs == 1 && !m.resets && m.now < 3200000);
+    assert (haltSyncIssued == 1 && haltSyncDone == (f == Fault::PowerDownTimeout || f == Fault::EnterTimeout));
     if (f == Fault::PowerDownTimeout) assert ((m.events == Events {"sync", "power-down"}));
     else if (f == Fault::EnterTimeout) assert ((m.events == Events {"sync", "power-down", "uic17"}));
     else assert ((m.events == Events {"sync"}));

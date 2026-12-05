@@ -130,7 +130,7 @@ public:
                   const A830RecoveryOps &recoveryOps,A830PowerState *power);
     /* Any context: remember the first cause and wake the service thread. Reports during a recovery are coalesced. */
     void report(uint8_t cause,uint64_t detail);
-    bool pending() const {return faultPending() || __atomic_load_n(&lowRequest_,__ATOMIC_ACQUIRE);}
+    bool pending() const {return !shutdownRequested() && (faultPending() || __atomic_load_n(&lowRequest_,__ATOMIC_ACQUIRE));}
     void requestQualificationLow(uint32_t reason,uint64_t now,bool dropAck=false);
     uint64_t protectionAt() const {return __atomic_load_n(&protectionAt_,__ATOMIC_ACQUIRE);}
     bool qualificationLowConfirmed() const {return qualificationSafeLow();}
@@ -146,6 +146,8 @@ public:
     /* Final loss without a recovery attempt (also the M7-M9 path). Takes the power mutex. */
     void declareLost(uint8_t cause,uint64_t detail,IOReturn result);
     /* Service thread, every watchdogPeriodMs while work is in flight (A830Dcvs calls it); returns true on a new hang. */
+    void shutdownWatchdog() { __atomic_store_n(&shutdown_,true,__ATOMIC_RELEASE); }
+    bool shutdownRequested() const { return __atomic_load_n(&shutdown_,__ATOMIC_ACQUIRE); }
     bool watchdogTick(uint64_t now);
     bool lost() const {return __atomic_load_n(&lost_,__ATOMIC_ACQUIRE);}
     bool busy() const {return __atomic_load_n(&running_,__ATOMIC_ACQUIRE);}   /* a recovery is running */
@@ -228,6 +230,7 @@ private:
     uint64_t wdLastProgress_=0;
     uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0;
     uint64_t wdIb1_=0;
+    bool shutdown_=false;
     bool wdArmed_=false;
 };
 

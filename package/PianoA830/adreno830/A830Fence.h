@@ -2,9 +2,12 @@
 #ifndef A830_FENCE_H
 #define A830_FENCE_H
 #include "A830Sched.h"
+#include "A830BvProgress.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
+
+namespace pianodisplay { enum class FenceWake : uint32_t; }
 
 /* Ring fences, waits and hang detection (ARCHITECTURE 4.13, PLAN M6/M10/M13).
  *
@@ -56,6 +59,7 @@ struct A830FenceConfig {
     uint32_t watchdog_period_ms;  /* 0: 500 */
     uint32_t hang_ms;             /* 0: 2000 */
     uint32_t slice_ms;            /* 0: 16 (A830_FENCE_WAIT_SLICE_US) */
+    bool watchdog_bv=false;       /* count visibility-pipe progress while BR waits */
 };
 /* How one wait went (optional output). */
 struct A830WaitStats {
@@ -78,13 +82,17 @@ class A830Fence final {
     A830FenceConfig config_{};
     A830Call *watchdog_call_=nullptr;
     char event_=0;               /* the wait channel: thread_wakeup(&event_) */
+    uint64_t display_watch_=0;   /* a display waiter owns this event until it returns */
     uint32_t irq_seq_=0;         /* fence interrupts seen (the top half's fence_irq_seq) */
     uint32_t submitted_=0;       /* newest seqno handed to the CP */
     uint32_t retired_=0;         /* newest seqno the retire hook was given */
-    bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false,any_submitted_=false;
+    bool shutdown_=false;
+    bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false;
     /* watchdog progress signature */
     uint32_t wd_fence_=0,wd_rptr_shadow_=0,wd_rptr_=0,wd_ib1_rem_=0;
     uint64_t wd_ib1_base_=0;
+    A830BvProgress wd_bv_{};
+    bool wd_bv_valid_=false;
     uint32_t wd_stalled_ms_=0;
     A830WatchdogStats wd_stats_{};
     uint32_t wd_lock_=0;
@@ -115,6 +123,7 @@ class A830Fence final {
     uint64_t q_slow_abs_=0,q_fw_abs_=0;   /* A830FenceQueueSlowUs and A830FenceQueueFwUs as absolute time (start()) */
     static void watchdogCall(void *param0,void *param1);
     bool polling() const;      /* no fence interrupt can wake a waiter: no A830Irq, 332 not attached, off, or polled */
+    void signalDisplayWatch(bool force);
     uint64_t sliceAbs() const; /* the safety slice with 332 on; A830_FENCE_POLL_SLICE_US while polling() */
     void armWatchdog();
     /* One accounting pass (q_busy_ held): queueSkip's seqno first, then every seqno up to the completed fence, in order. */
@@ -130,15 +139,18 @@ public:
     IOReturn start(const A830FenceConfig &config);
     /* ARCHITECTURE 4.13.3. deadline_abs is mach absolute time (0 or a past deadline: check once). closing (optional) is the
      * caller's connection state: non-zero makes the wait return kIOReturnAborted (wakeAll() wakes the sleepers to see it). */
-    IOReturn wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr);
+    IOReturn wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr,
+                  const volatile uint32_t *recovering=nullptr);
     /* The same with a relative timeout (WaitFence's timeout_ns; 0 = check once, UINT64_MAX = no deadline). */
-    IOReturn waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr);
+    IOReturn waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr,
+                  const volatile uint32_t *recovering=nullptr);
+    IOReturn watchDisplay(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
     /* NativeAdrenoRingWaiter::wait (NativeAdrenoRing.h): cookie = the fence; observed = the completed fence. */
     static IOReturn ringWaiter(void *cookie,uint32_t seq,uint32_t timeout_us,uint32_t *observed);
     /* Primary interrupt context (A830Irq on bit20): fence_irq_seq += 1, the queue meter's completions, thread_wakeup. */
     void signal();
     /* Wake every sleeper (connection closing, recovery). Any context. */
-    void wakeAll() {a830Wakeup(&event_);}
+    void wakeAll();
     /* Global device loss: every wait returns kIOReturnNotResponding from now on; the watchdog stops. */
     void markLost();
     /* After a successful recovery: waits work again and the watchdog may run. */
@@ -153,9 +165,12 @@ public:
     void forceComplete(uint32_t seq);
     uint32_t completed() const {return config_.memptrs?__atomic_load_n(&config_.memptrs[1],__ATOMIC_ACQUIRE):0;}
     bool passed(uint32_t seq) const {return static_cast<int32_t>(completed()-seq)>=0;}
+#ifdef ADRENO830_HOST_TEST
+    void *displayWatchEvent() {return &display_watch_;}
+#endif
     uint32_t lastSubmitted() const {return __atomic_load_n(&submitted_,__ATOMIC_ACQUIRE);}
     bool inFlight() const {return any() && !passed(lastSubmitted());}
-    bool any() const {return __atomic_load_n(&any_submitted_,__ATOMIC_ACQUIRE);}
+    bool any() const {return lastSubmitted()!=0;}
     /* Retirement bookkeeping of retireWork: a completion not yet handed to the retire hook (no submitted() needed). */
     bool retirePending() const {return config_.memptrs && __atomic_load_n(&retired_,__ATOMIC_ACQUIRE)!=completed();}
     void noteRetired(uint32_t seq) {__atomic_store_n(&retired_,seq,__ATOMIC_RELEASE);}
@@ -164,6 +179,7 @@ public:
     void watchdogTick();
     /* Stop the watchdog for good (shutdown, slumber entry); startWatchdog() resumes it (slumber exit). */
     void stopWatchdog();
+    void shutdownWatchdog();
     void startWatchdog();
     A830WatchdogStats watchdogStats() const;
     /* Queue meter (4.13.5). ringStamp: NativeAdrenoRingWaiter::stamp (cookie = the fence), under the ring lock right before

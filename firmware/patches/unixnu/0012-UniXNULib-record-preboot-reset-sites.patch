@@ -1,0 +1,126 @@
+--- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -5,6 +5,8 @@
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
++#include <Uefi.h>
++#include "piano_fw_halt.h"
+ #include "Internal.h"
+ 
+ #include <Guid/Fdt.h>
+@@ -23,14 +25,19 @@
+   IN UNIXNU_ENTRY  *Entry
+   )
+ {
++  BOOLEAN Piano = UniXNUMatchCompatible ("xiaomi,piano");
+   switch (Entry->Action) {
+     case UniXNUActionReset:
+       UniXNULog ("action: reset");
++      if (Piano) PianoFwHaltSite (PF_UNIXNU_RESTART);
+       gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++      if (Piano) PianoFwHaltSite (0); // firmware refused the request
+       break;
+     case UniXNUActionShutdown:
+       UniXNULog ("action: shutdown");
++      if (Piano) PianoFwHaltSite (PF_UNIXNU_OFF);
+       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++      if (Piano) PianoFwHaltSite (0); // firmware refused the request
+       break;
+     case UniXNUActionExit:
+       UniXNULog ("action: exit");
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
+@@ -17,6 +17,8 @@
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
++#include <Uefi.h>
++#include "piano_fw_halt.h"
+ #include "Internal.h"
+ #include "PianoBootGuardSdam.h"
+ #include "PianoPicker/piano_tools_logic.h"
+@@ -446,7 +448,9 @@
+         L"USB or Vol-Down detected: entering ABL fastboot in 5 s...",
+         5
+         );
++      PianoFwHaltSite (PF_GUARD_FASTBOOT);
+       gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++      PianoFwHaltSite (0); // firmware refused the request
+       return EFI_ABORTED;
+ 
+     case PIANO_BG_HALT_SHUTDOWN:
+@@ -459,7 +463,9 @@
+         L"Unplugged: powering off cleanly in 5 s to protect battery...",
+         5
+         );
++      PianoFwHaltSite (PF_GUARD_OFF);
+       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++      PianoFwHaltSite (0); // firmware refused the request
+       return EFI_ABORTED;
+   }
+ }
+@@ -542,6 +548,8 @@
+   if (Status != EFI_SUCCESS) {
+     return Status;
+   }
++  PianoFwHaltSite (PF_TOOLS_FASTBOOT);
+   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++  PianoFwHaltSite (0); // firmware refused the request
+   return EFI_DEVICE_ERROR;
+ }
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+@@ -8,6 +8,8 @@
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
++#include <Uefi.h>
++#include "piano_fw_halt.h"
+ #include "Internal.h"
+ #include "PianoBootFlag.h"
+ 
+@@ -213,7 +215,9 @@
+     return Status;
+   }
+   UniXNULog ("android: cell 0x7149 0x%02x -> 0x%02x, read back 0x%02x; restarting", Old, New, New);
++  PianoFwHaltSite (PF_FLAG);
+   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++  PianoFwHaltSite (0); // firmware refused the request
+   return EFI_SUCCESS;
+ }
+ 
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -750,9 +750,8 @@
+   return FALSE;
+ }
+ 
+-STATIC
+ BOOLEAN
+-MatchCompatible (
++UniXNUMatchCompatible (
+   IN CONST CHAR8  *Candidate
+   )
+ {
+@@ -851,7 +850,7 @@
+   }
+ 
+   Value = TomlGet (Match, "fdt_compatible");
+-  if ((Value != NULL) && !AnyStringMatches (Value, MatchCompatible)) {
++  if ((Value != NULL) && !AnyStringMatches (Value, UniXNUMatchCompatible)) {
+     AsciiStrCpyS (Reason, ReasonSize, "fdt_compatible");
+     return FALSE;
+   }
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -504,6 +504,9 @@
+ UniXNUSetEntryVariables (
+   IN UNIXNU_ENTRY  *Entry
+   );
++
++BOOLEAN
++UniXNUMatchCompatible (IN CONST CHAR8 *Candidate);
+ 
+ /**
+   Return the root "compatible" list of the firmware's DTB table, or NULL.

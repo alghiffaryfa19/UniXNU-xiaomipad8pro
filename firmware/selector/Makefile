@@ -20,7 +20,7 @@ all: $(OUT)/selector.bin
 
 $(OUT):
 	mkdir -p $@
-$(OUT)/selector.o: selector.c bootflag.h selector_fdt.h | $(OUT)
+$(OUT)/selector.o: selector.c bootflag.h halt_site.h selector_fdt.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 	@if $(OBJDUMP) -r $@ | grep -q R_AARCH64; then $(OBJDUMP) -r $@; echo "selector.o has relocations" >&2; rm -f $@; exit 1; fi
 	@n=$$($(OBJDUMP) -h $@ | awk '$$NF=="TEXT"||$$NF=="DATA"||$$NF=="BSS"' | wc -l | tr -d ' '); \

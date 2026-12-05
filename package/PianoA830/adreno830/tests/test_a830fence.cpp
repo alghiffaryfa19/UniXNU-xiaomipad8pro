@@ -6,6 +6,7 @@
  * software watchdog (500 ms / 2 s) escalates a stalled ring through A830Irq and stays quiet while anything moves; recovery
  * completes every waiter; retirement is kicked while 332 is off. The queue meter (4.13.5): stamps, depth, the period's values,
  * missed stamps, skips, who measures, and racing accountants. */
+#include "../A830Emergency.h"
 #include "A830FakeGpu.h"
 #include "A830Fence.h"
 #include "A830HostSched.h"
@@ -267,6 +268,35 @@ void watchdogHang()
     EXPECT(sink.report.rptr==0x30 && sink.report.ib1_base==0x21000000 && sink.report.ib1_rem==12 && sink.report.submitted==10);
     EXPECT(rig->fence.watchdogStats().hangs==1 && adreno830_status.hangs==1);
     EXPECT(rig->gpu.apertureNow()==0 && a830HostRunCalls(true)==0);   /* not re-armed after a hang */
+    a830HostManualCalls(false);
+}
+
+void watchdogShutdown()
+{
+    a830HostManualCalls(true);
+    Rig *rig=fresh(true,500,2000);
+    rig->fence.submitted(10);
+    EXPECT(rig->fence.inFlight() && rig->fence.watchdogStats().armed==1);
+    unsigned owner=PH_IDLE;
+    EXPECT(piano_halt_try_claim(&owner,PH_ORDERLY));
+    rig->fence.shutdownWatchdog();
+    rig->fence.startWatchdog();  // a late wake or completed recovery
+    rig->fence.submitted(11);
+    rig->fence.watchdogTick();   // callback already dequeued at entry
+    unsigned veto=0,writes=0,calls=0;
+    EXPECT(!a830Emergency(A830ExitOrigin::StrictOffFailed,[&](unsigned who){return piano_halt_try_claim(&owner,who);},
+                          [&](unsigned e){veto=e;},[&](unsigned){++writes;},[&](unsigned){++calls;}));
+    EXPECT(veto==PH_GPU_VETO+unsigned(A830ExitOrigin::StrictOffFailed) && writes==0 && calls==0);
+    // Outside shutdown the same gate stamps each instruction before issuing it.
+    owner=PH_IDLE;
+    unsigned seq[5]={}, n=0;
+    EXPECT(a830Emergency(A830ExitOrigin::Raw105,[&](unsigned who){return piano_halt_try_claim(&owner,who);},
+                         [&](unsigned){++veto;},[&](unsigned site){seq[n++]=site;},
+                         [&](unsigned fn){seq[n++]=fn;}));
+    EXPECT(n==5 && seq[0]==PR_GPU_OFF+1 && seq[1]==0x84000008u && seq[2]==PR_GPU_RESET+1 &&
+           seq[3]==0x84000009u && seq[4]==PR_NONE && !piano_halt_try_claim(&owner,PH_ORDERLY));
+
+    EXPECT(rig->fence.inFlight() && a830HostRunCalls(true)==0 && rig->fence.watchdogStats().hangs==0);
     a830HostManualCalls(false);
 }
 
@@ -764,6 +794,7 @@ int main()
     closingAndLost();
     recoveryCompletesWaiters();
     watchdogHang();
+    watchdogShutdown();
     watchdogProgress();
     watchdogWithoutIrq();
     watchdogThreaded();

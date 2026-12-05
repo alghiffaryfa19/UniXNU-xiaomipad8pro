@@ -206,14 +206,18 @@ void A830Fence::forceComplete(uint32_t seq)
 void A830Fence::armWatchdog()
 {
     if(!started_ || lost() || __atomic_load_n(&watchdog_stopped_,__ATOMIC_ACQUIRE))return;
-    if(__atomic_exchange_n(&watchdog_armed_,true,__ATOMIC_ACQ_REL))return;
+    if(__atomic_load_n(&watchdog_armed_,__ATOMIC_ACQUIRE))return;
     while(__atomic_exchange_n(&wd_lock_,1u,__ATOMIC_ACQUIRE)) {}
+    if(shutdown_ || __atomic_exchange_n(&watchdog_armed_,true,__ATOMIC_ACQ_REL)) {
+        __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
+        return;
+    }
     /* A fresh run: the signature restarts from the first look. */
     wd_stalled_ms_=0;wd_fence_=completed();wd_rptr_shadow_=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
     wd_rptr_=~0u;wd_ib1_base_=~0ull;wd_ib1_rem_=~0u;
     ++wd_stats_.armed;
-    __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
     a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
+    __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
 }
 
 void A830Fence::watchdogCall(void *param0,void *) {static_cast<A830Fence *>(param0)->watchdogTick();}
@@ -225,7 +229,7 @@ void A830Fence::watchdogTick()
     ++wd_stats_.ticks;
     bool rearm=false,hang=false;
     uint32_t stalled=0;
-    if(!lost() && !__atomic_load_n(&watchdog_stopped_,__ATOMIC_ACQUIRE) && inFlight()) {
+    if(!shutdown_ && !lost() && !__atomic_load_n(&watchdog_stopped_,__ATOMIC_ACQUIRE) && inFlight()) {
         const uint32_t fence=completed(),shadow=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
         uint32_t rptr=wd_rptr_,rem=wd_ib1_rem_;
         uint64_t base=wd_ib1_base_;
@@ -243,11 +247,9 @@ void A830Fence::watchdogTick()
         else rearm=true;
     }
     if(!rearm)__atomic_store_n(&watchdog_armed_,false,__ATOMIC_RELEASE);
+    if(rearm)a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
-    if(rearm) {
-        a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
-        return;
-    }
+    if(rearm)return;
     if(hang) {
         if(config_.irq)config_.irq->escalate(A830IrqFaultWatchdog,A830ReasonHang,stalled);
         else {markLost();adreno830_status_add32(&adreno830_status.hangs,1);
@@ -256,6 +258,17 @@ void A830Fence::watchdogTick()
     }
     /* Disarmed with work submitted after the decision: look again. */
     if(inFlight())armWatchdog();
+}
+
+// Serialize cancellation with both producers of the delayed call. A callback
+// already dequeued observes shutdown_ under the same lock and cannot rearm.
+void A830Fence::shutdownWatchdog()
+{
+    while(__atomic_exchange_n(&wd_lock_,1u,__ATOMIC_ACQUIRE)) {}
+    shutdown_=true;
+    a830CallCancel(watchdog_call_);
+    __atomic_store_n(&watchdog_armed_,false,__ATOMIC_RELEASE);
+    __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
 }
 
 void A830Fence::stopWatchdog()

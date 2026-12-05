@@ -14,6 +14,7 @@
  * every reference PC-relative (the Makefile refuses an object with a relocation). No linker is needed.
  */
 #include "bootflag.h"
+#include "halt_site.h"
 #include "selector_fdt.h"
 
 typedef unsigned char u8;
@@ -248,8 +249,14 @@ static void restart_bootloader(struct apid sdam)
 	u8 old = 0;
 	if (!spmi_read8(sdam.apid, 0x48, &old))
 		(void)spmi_write8(sdam, 0x48, (u8)((old & 1u) | (REASON_BOOTLOADER << 1)));
+	u8 previous;
+	if (!spmi_read8(sdam.apid, PIANO_FW_SITE_OFFSET, &previous) &&
+	    (!previous || piano_fw_ours(previous)))
+		(void)spmi_write8(sdam, PIANO_FW_SITE_OFFSET, PF_SELECTOR);
 	register u64 x0 __asm__("x0") = PSCI_SYSTEM_RESET;
 	__asm__ volatile("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+	if (!spmi_read8(sdam.apid, PIANO_FW_SITE_OFFSET, &previous) && previous == PF_SELECTOR)
+		(void)spmi_write8(sdam, PIANO_FW_SITE_OFFSET, 0);
 	for (;;)
 		__asm__ volatile("wfe");
 }

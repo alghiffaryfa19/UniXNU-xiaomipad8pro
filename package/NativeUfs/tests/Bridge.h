@@ -149,6 +149,12 @@ static bool hostRecoverCanBlock () { return true; }
 static void hostRecoverIrq (bool restore) { if (restore) ++gTestIrqRestores; }
 static void hostRecoverAhitChanged (uint64_t idleUs) { gTestAhitIdleUs = idleUs; }
 #include "../RootRecover.h"
+static unsigned haltSyncIssued, haltSyncDone;
+#include "../../include/PianoHaltTrace.h"
+extern "C" void piano_halt_stage(unsigned event) {
+  if (event == PH_UFS_ISSUED) ++haltSyncIssued;
+  if (event == PH_UFS_DONE) ++haltSyncDone;
+}
 #include "../RootShutdown.h"
 
 static bool linesContain (const char *needle)

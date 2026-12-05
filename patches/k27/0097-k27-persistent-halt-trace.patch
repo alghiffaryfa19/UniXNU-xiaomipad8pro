@@ -1,0 +1,745 @@
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -254,6 +254,10 @@
+     "piano-sleep-sched: root writes S (10..86400) for a Maintenance wake S s from now, -S for a SleepService wake (a test)");
+ 
+ /* piano (k27 0063): the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
++extern char piano_last_halt[768];
++SYSCTL_STRING(_machdep, OID_AUTO, piano_last_halt, CTLFLAG_RD | CTLFLAG_LOCKED,
++    piano_last_halt, sizeof(piano_last_halt), "Previous boot's retained halt trail");
++
+ extern size_t piano_boot_guard_format(char *buf, size_t len);
+ 
+ static int
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -184,11 +184,13 @@
+ 
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+ /* k27 0080 (osfmk/arm64/machine_routines.c): an armed boot guard (piano-boot-guard) sets the restart reason normal */
++#include <arm64/piano_halt_trace.h>
++extern void piano_halt_orderly_enter(void);
+ extern void piano_boot_guard_orderly(int howto, int panic);
+ #endif
+ 
+-int
+-reboot_kernel(int howto, char *message)
++static int
++piano_reboot_kernel(int howto, char *message, bool thermal)
+ {
+ 	int hostboot_option = 0;
+ 	uint64_t startTime;
+@@ -197,7 +199,20 @@
+ 		panic_kernel(howto, message);
+ 	}
+ 
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++	bool orderly = !(howto & RB_PANIC);
++	if (orderly && !piano_halt_claim(PH_ORDERLY)) {
++		if (!thermal && (howto & RB_QUICK) && os_atomic_load(&system_inshutdown, acquire)) {
++			piano_halt_stage(PH_QUICK);
++			goto force_reboot;
++		}
++		return EBUSY;
++	}
++#endif
+ 	if (!OSCompareAndSwap(0, 1, &system_inshutdown)) {
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		if (orderly) piano_halt_release(PH_ORDERLY);
++#endif
+ 		if ((howto & RB_QUICK) == RB_QUICK) {
+ 			goto force_reboot;
+ 		}
+@@ -206,6 +221,10 @@
+ 
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+ 	/* k27 0080: an orderly restart or power-off from macOS, before the boot guard's health decision, boots macOS next */
++	if (orderly) {
++		piano_halt_orderly_enter();
++		if (thermal) piano_halt_stage(PH_THERMAL);
++	}
+ 	piano_boot_guard_orderly(howto, (howto & RB_PANIC) != 0);
+ #endif
+ 
+@@ -293,7 +312,13 @@
+ 			do_coredump = 0;
+ #endif /* COREDUMP || CONFIG_UCOREDUMP */
+ 			startTime = mach_absolute_time();
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++			piano_halt_stage(PH_PASS1);
++#endif
+ 			vfs_unmountall(TRUE);
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++			piano_halt_stage(PH_PASS1_END);
++#endif
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+ 		}
+ 
+@@ -308,7 +333,13 @@
+ #endif /* DEVELOPMENT || DEBUG */
+ 		{
+ 			startTime = mach_absolute_time();
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++			piano_halt_stage(PH_PASS2);
++#endif
+ 			vfs_unmountall(FALSE);
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++			piano_halt_stage(PH_PASS2_END);
++#endif
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+ 		}
+ 
+@@ -368,6 +399,20 @@
+ 	 */
+ 	return 0;
+ }
++int
++reboot_kernel(int howto, char *message)
++{
++	return piano_reboot_kernel(howto, message, false);
++}
++
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++int piano_thermal_halt(char *message);
++int piano_thermal_halt(char *message)
++{
++	return piano_reboot_kernel(RB_HALT, message, true);
++}
++#endif
++
+ 
+ static int
+ sd_openlog(vfs_context_t ctx)
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -29,6 +29,9 @@
+ #define IOKIT_ENABLE_SHARED_PTR
+ 
+ #include <libkern/c++/OSAllocation.h>
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++#include <arm64/piano_halt_trace.h>
++#endif
+ #include <libkern/c++/OSKext.h>
+ #include <libkern/c++/OSMetaClass.h>
+ #include <libkern/OSAtomic.h>
+@@ -10998,6 +11001,15 @@
+ 			me->timeout   = false;
+ 			IOLockUnlock(me->lock);
+ 
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++			const char *driver = service->getMetaClass()->getClassName();
++			const struct { const char *name; unsigned code; } clients[] = {
++				{"NativeRamBlock",PH_RAMBLOCK},{"NativeUfs",PH_UFS},{"PianoWifi",PH_WIFI},
++				{"PianoBluetooth",PH_BT},{"PianoPower",PH_POWER},{"PianoIR",PH_IR},{"PianoTorch",PH_TORCH}
++			};
++			for (unsigned i = 0; i < sizeof(clients)/sizeof(clients[0]); ++i)
++				if (!strcmp(driver, clients[i].name)) { piano_halt_stage(clients[i].code); break; }
++#endif
+ 			service->systemWillShutdown( gPMHaltMessageType);
+ 
+ 			// Wait for driver acknowledgement
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -881,6 +881,7 @@
+ 
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+ /* k27 0069 (osfmk/arm64/machine_routines.c): once a restart or power-off has begun the boot guard never writes the restart reason */
++#include <arm64/piano_halt_trace.h>
+ extern "C" void piano_restart_begin(const char *who, int wait);
+ #endif
+ 
+@@ -896,6 +897,9 @@
+ 	thread_call_param_t p1)
+ {
+ #if !defined(__x86_64__)
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++	piano_halt_stage(PH_TIMEOUT);
++#endif
+ 	/* k27 0068: with piano-halt-trace=1 the phase that did not end (IOPMrootDomain's own log, as x86 panics) */
+ 	if (piano_halt_trace) {
+ 		IOPMrootDomain *pmRootDomain = IOService::getPMRootDomain();
+@@ -1141,6 +1145,10 @@
+ 	}
+ 
+ skip_to_haltRestart:
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++	if (type == kPERestartCPU || type == kPEHaltCPU || type == kPEUPSDelayHaltCPU)
++		piano_halt_stage(PH_FINAL);
++#endif
+ 	if (gIOPlatform) {
+ 		// note that this will not necessarily halt or restart the system...
+ 		// Implementors of this function will check the type and take action accordingly
+--- /dev/null
++++ b/osfmk/arm64/halt_site.h
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Separate from the previous XNU session. Multiple firmware boots may occur
++// before another instrumented XNU boot consumes this byte.
++#ifndef PIANO_FW_HALT_SITE_H
++#define PIANO_FW_HALT_SITE_H
++#define PIANO_FW_SITE_OFFSET 0x70u
++enum piano_fw_site {
++    PF_SELECTOR = 0xb1, PF_FLAG, PF_GUARD_FASTBOOT, PF_GUARD_OFF, PF_TOOLS_FASTBOOT,
++    PF_UNIXNU_RESTART, PF_UNIXNU_OFF, PF_MENU_RESTART, PF_MENU_OFF, PF_FASTBOOT
++};
++static inline int piano_fw_ours(unsigned v) { return v >= PF_SELECTOR && v <= PF_FASTBOOT; }
++#endif
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -976,6 +976,34 @@
+ #include "piano_guard_policy.h"
+ #include "piano_halt_policy.h"
+ #include "piano_orderly_policy.h"
++#include "piano_halt_record.h"
++static unsigned halt_owner;
++static void piano_record_watchdog(unsigned holders);
++static void (*halt_gpu)(void);
++static bool halt_gpu_called;
++
++int piano_halt_claim(unsigned owner)
++{
++	return piano_halt_try_claim(&halt_owner, owner);
++}
++void piano_halt_release(unsigned owner)
++{
++	(void)os_atomic_cmpxchg(&halt_owner, owner, PH_IDLE, release);
++}
++static void piano_stop_gpu(void)
++{
++	void (*cb)(void) = __atomic_load_n(&halt_gpu, __ATOMIC_SEQ_CST);
++	if (cb && os_atomic_cmpxchg(&halt_gpu_called, false, true, acq_rel)) {
++		piano_halt_stage(PH_GPU_SHUTDOWN);
++		cb();
++	}
++}
++void piano_halt_set_gpu_shutdown(void (*cb)(void))
++{
++	__atomic_store_n(&halt_gpu, cb, __ATOMIC_SEQ_CST);
++	if (__atomic_load_n(&halt_owner, __ATOMIC_SEQ_CST) == PH_ORDERLY) piano_stop_gpu();
++}
++
+ #define GH_WDT_CONTROL  0x86000005ULL
+ #define GH_WDT_STATUS   0x86000006ULL
+ #define GH_WDT_PING     0x86000007ULL
+@@ -1014,6 +1042,11 @@
+ 		return false;
+ 	}
+ 	simple_lock(&piano_wdt_lock, LCK_GRP_NULL);
++	if (os_atomic_load(&halt_owner, acquire) == PH_ORDERLY) {
++		simple_unlock(&piano_wdt_lock);
++		return false;
++	}
++	uint32_t previous = piano_wdt_holders;
+ 	piano_wdt_holders |= who;
+ 	bool on = os_atomic_load(&piano_wdt_on, relaxed) != 0;
+ 	if (piano_wdt_change(piano_wdt_holders, on) == 1) {
+@@ -1021,19 +1054,38 @@
+ 		    (int64_t)piano_smc(GH_WDT_CONTROL, 3, 0) == 0;
+ 		os_atomic_store(&piano_wdt_on, on ? 1u : 0u, relaxed);
+ 	}
++	if (on && previous != piano_wdt_holders) piano_record_watchdog(piano_wdt_holders);
+ 	simple_unlock(&piano_wdt_lock);
+ 	return on;
+ }
+ 
++void piano_halt_orderly_enter(void);
++void piano_halt_orderly_enter(void)
++{
++	piano_halt_stage(PH_REBOOT);
++	// Even if processes die with a fence outstanding no new reset can win.
++	piano_stop_gpu();
++	simple_lock(&piano_wdt_lock, LCK_GRP_NULL);
++	if (piano_wdt_on && (int64_t)piano_smc(GH_WDT_CONTROL, 2, 0) == 0) {
++		os_atomic_store(&piano_wdt_on, 0u, relaxed);
++		piano_record_watchdog(0);
++	}
++	simple_unlock(&piano_wdt_lock);
++}
++
+ void
+ piano_watchdog_release(uint32_t who)
+ {
+ 	simple_lock(&piano_wdt_lock, LCK_GRP_NULL);
++	uint32_t previous = piano_wdt_holders;
+ 	piano_wdt_holders &= ~who;
+ 	if (piano_wdt_change(piano_wdt_holders, os_atomic_load(&piano_wdt_on, relaxed) != 0) == -1) {
+-		(void)piano_smc(GH_WDT_CONTROL, 2, 0);
+-		os_atomic_store(&piano_wdt_on, 0u, relaxed);
+-	}
++		if ((int64_t)piano_smc(GH_WDT_CONTROL, 2, 0) == 0) {
++			os_atomic_store(&piano_wdt_on, 0u, relaxed);
++			piano_record_watchdog(0);
++		}
++	}
++	if (piano_wdt_on && piano_wdt_holders && previous != piano_wdt_holders) piano_record_watchdog(piano_wdt_holders);
+ 	simple_unlock(&piano_wdt_lock);
+ }
+ 
+@@ -1059,8 +1111,9 @@
+ 
+ /* PSCI SYSTEM_RESET on the ADT's conduit (a warm reset); returns only if the firmware refused. */
+ static void
+-piano_psci_reset(void)
+-{
++piano_psci_reset(unsigned site)
++{
++	piano_halt_reset_site(site);
+ 	register uint64_t x0 __asm__("x0") = 0x84000009ULL;
+ 	if (ml_psci_conduit == ML_PSCI_CONDUIT_SMC) {
+ 		__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+@@ -1074,10 +1127,12 @@
+ {
+ 	uint64_t now;
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+-	if (now >= piano_reset_after_ns) {
++	if (now >= piano_reset_after_ns && piano_halt_claim(PH_EMERGENCY)) {
+ 		printf("piano-reset-after: %llu s reached, PSCI SYSTEM_RESET\n", piano_reset_after_ns / NSEC_PER_SEC);
+ 		delay(200000);
+-		piano_psci_reset();
++		piano_psci_reset(PR_TIMER);
++		piano_halt_reset_site(PR_NONE);
++		piano_halt_release(PH_EMERGENCY);
+ 		return;   /* still here: the watchdog (no more pets) takes the tablet down within 32 s */
+ 	}
+ 	piano_watchdog_ping();
+@@ -1117,8 +1172,20 @@
+ 	return false;
+ }
+ 
++/* All clients of this APID share the board SPMI word. Mask interrupts for
++ * the short transaction, use a bounded try on panic, and never steal a lock. */
++#include "piano_spmi_words.h"
++#include "halt_site.h"
++PianoSpmiWords piano_spmi_words;
++static volatile uint32_t *halt_obsv, *halt_chnl;
++static unsigned halt_apid, halt_next = PH_FIRST_EVENT;
++static bool halt_ready, halt_firing;
++static unsigned halt_vetoes;
++char piano_last_halt[768] = "unavailable";
++extern uint32_t piano_halt_trace;
++
+ static int
+-piano_set_restart_reason(uint8_t reason, const char *who)
++piano_map_sdam(void)
+ {
+ 	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+ 	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
+@@ -1146,22 +1213,172 @@
+ 	if (obsv_page == 0 || chnl == NULL) {
+ 		return -4;
+ 	}
+-	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
+-	if (!piano_spmi_wait(&obsv[2])) {
+-		return -5;
+-	}
+-	uint8_t old = (uint8_t)obsv[6];
+-	chnl[4] = (uint32_t)((old & 1) | (uint8_t)(reason << 1));
+-	chnl[0] = (0u << 27) | (SDAM_REASON << 4);              /* write 1 byte */
+-	if (!piano_spmi_wait(&chnl[2])) {
+-		return -6;
+-	}
+-	obsv[0] = (1u << 27) | (SDAM_REASON << 4);
+-	(void)piano_spmi_wait(&obsv[2]);
+-	uint8_t now = (uint8_t)obsv[6];
+-	printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, now, apid);
+-	return (now >> 1) == reason ? 0 : -7;                    /* k27 0063: the read-back must say it */
+-}
++	halt_obsv = obsv;
++	halt_chnl = chnl;
++	halt_apid = apid;
++	return 0;
++}
++
++static bool
++halt_bus_take(boolean_t *irq)
++{
++	/* Existing clients can hold the arbiter for a full 6 ms timeout. */
++	unsigned limit = panic_active() ? 2000 : 20000;
++	for (unsigned i = 0; i < limit; ++i) {
++		*irq = ml_set_interrupts_enabled(FALSE);
++		uint32_t empty = 0;
++		if (__atomic_compare_exchange_n(&piano_spmi_words.owner, &empty,
++		    0x48414c54, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
++		ml_set_interrupts_enabled(*irq);
++		delay(1);
++	}
++	return false;
++}
++
++static void
++halt_bus_give(boolean_t irq)
++{
++	uint32_t tag = 0x48414c54;
++	(void)__atomic_compare_exchange_n(&piano_spmi_words.owner, &tag, 0, false,
++	    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++	ml_set_interrupts_enabled(irq);
++}
++
++static bool
++halt_read(unsigned offset, uint8_t *v)
++{
++	halt_obsv[0] = (1u << 27) | (offset << 4);
++	__builtin_arm_dsb(0xf);
++	if (!piano_spmi_wait(&halt_obsv[2])) return false;
++	*v = (uint8_t)halt_obsv[6];
++	return true;
++}
++
++static bool
++halt_write(unsigned offset, unsigned value)
++{
++	halt_chnl[4] = value;
++	__builtin_arm_dsb(0xf);
++	halt_chnl[0] = offset << 4;
++	__builtin_arm_dsb(0xf);
++	if (!piano_spmi_wait(&halt_chnl[2])) return false;
++	__builtin_arm_dsb(0xf);
++	uint8_t back;
++	return halt_read(offset, &back) && back == value;
++}
++
++static void
++piano_record_watchdog(unsigned holders)
++{
++	if (!halt_ready) return;
++	boolean_t irq;
++	if (!halt_bus_take(&irq)) return;
++	(void)halt_write(PH_FIRST + PH_WDT, holders);
++	halt_bus_give(irq);
++}
++
++static void
++piano_record(unsigned value, bool reset)
++{
++	if (!halt_ready) return;
++	boolean_t irq;
++	if (!halt_bus_take(&irq)) return;
++	unsigned veto = !reset && value > PH_GPU_VETO && value <= PH_GPU_VETO + 5 ?
++	    1u << (value - PH_GPU_VETO) : 0;
++	if (!reset && (halt_firing || (halt_vetoes & veto))) {
++		halt_bus_give(irq);
++		return;
++	}
++	unsigned next = halt_next;
++	unsigned slot = reset ? PH_SITE : piano_event_slot(&next);
++	if (halt_write(PH_FIRST + slot, value)) {
++		halt_next = next;
++		halt_vetoes |= veto;
++		if (reset) halt_firing = value != PR_NONE;
++	}
++	halt_bus_give(irq);
++}
++
++void piano_halt_panic(void);
++void piano_halt_panic(void)
++{
++	static bool seen;
++	if (os_atomic_cmpxchg(&seen, false, true, relaxed)) piano_record(PH_PANIC, false);
++}
++
++void
++piano_halt_stage(unsigned event)
++{
++	piano_record(event, false);
++	if (piano_halt_trace) printf("piano-halt: %s\n", piano_event_name(event));
++}
++
++void
++piano_halt_reset_site(unsigned site)
++{
++	piano_record(site, true);
++}
++
++static void
++piano_last_halt_init(void)
++{
++	DTEntry chosen, board;
++	const void *prop;
++	unsigned size;
++	if (ml_psci_conduit != ML_PSCI_CONDUIT_SMC) return;
++	if (SecureDTLookupEntry(NULL, "/arm-io/piano-bt", &board) != kSuccess &&
++	    (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	     SecureDTGetProperty(chosen, "piano-extra-ram", &prop, &size) != kSuccess)) return;
++	uint8_t record[PH_BYTES], firmware = 0;
++	if (piano_map_sdam()) goto done;
++	(void)halt_read(PIANO_FW_SITE_OFFSET, &firmware);
++	for (unsigned i = 0; i < PH_BYTES; ++i)
++		if (!halt_read(PH_FIRST + i, &record[i])) goto done;
++	int kind = piano_record_kind(record);
++	if (kind < 0) {
++		strlcpy(piano_last_halt, "foreign SDAM contents", sizeof(piano_last_halt));
++		goto done;
++	}
++	if (kind == 1) piano_record_decode(record, piano_last_halt, sizeof(piano_last_halt));
++	else strlcpy(piano_last_halt, kind ? "interrupted boot initialization" : "no previous record", sizeof(piano_last_halt));
++	// Invalidate before clearing so a reset during early boot cannot publish
++	// two boots as one trail. An interrupted initialization is retryable.
++	if (!halt_write(PH_FIRST, PH_CLEARING)) goto done;
++	for (unsigned i = PH_FIRST_EVENT; i < PH_BYTES; ++i)
++		if (record[i] && !halt_write(PH_FIRST + i, 0)) goto done;
++	if (!halt_write(PH_FIRST + 1, PH_VERSION) || !halt_write(PH_FIRST, PH_MAGIC)) goto done;
++	halt_ready = true;
++done:
++	if (piano_fw_ours(firmware)) {
++		static const char *const names[] = {"selector-fastboot","picker-flag","bootguard-fastboot",
++		    "bootguard-off","tools-fastboot","UniXNU-restart","UniXNU-off","menu-restart","menu-off","fastboot-reboot"};
++		strlcat(piano_last_halt, " pre-xnu=", sizeof(piano_last_halt));
++		strlcat(piano_last_halt, names[firmware - PF_SELECTOR], sizeof(piano_last_halt));
++		if (!halt_write(PIANO_FW_SITE_OFFSET, 0))
++			strlcat(piano_last_halt, " (firmware byte uncleared)", sizeof(piano_last_halt));
++	}
++	printf("piano-last-halt: %s%s\n", piano_last_halt, halt_ready ? "" : " (recorder unavailable)");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, piano_last_halt_init);
++
++static int
++piano_set_restart_reason(uint8_t reason, const char *who)
++{
++	if (!halt_chnl) {
++		int err = piano_map_sdam();
++		if (err) return err;
++	}
++	boolean_t irq;
++	if (!halt_bus_take(&irq)) return -5;
++	uint8_t old = 0;
++	bool read_ok = halt_read(SDAM_REASON, &old);
++	uint8_t next = (uint8_t)((old & 1) | (reason << 1));
++	bool ok = read_ok && halt_write(SDAM_REASON, next);
++	halt_bus_give(irq);
++	if (ok) printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, next, halt_apid);
++	return ok ? 0 : -7;
++}
++
+ 
+ static void
+ piano_reset_init(void)
+@@ -1371,7 +1588,16 @@
+ 	printf("piano-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
+ 	    piano_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
+ 	__builtin_arm_dsb(0xf);
++	unsigned site = fn == PIANO_PSCI_SYSTEM_RESET ? PR_PE_RESET : PR_PE_OFF;
++	if (panic_active()) site += PR_PANIC_PE_RESET - PR_PE_RESET;
++	else {
++		unsigned owner = os_atomic_load(&halt_owner, acquire);
++		if (owner == PH_CONSOLE) site = PR_USB_PE;
++		if (owner == PH_CONSOLE_FASTBOOT) site = PR_USB_FASTBOOT_PE;
++	}
++	piano_halt_reset_site(site);
+ 	const int32_t ret = piano_psci_call(fn);
++	piano_halt_reset_site(PR_NONE);
+ 	printf("piano-psci-halt: PSCI %s returned %d\n", name, ret);
+ 	return ret != 0 ? ret : -1;
+ }
+@@ -1521,15 +1747,17 @@
+ 		piano_guard_max_gap_ns = now - piano_guard_last_ns;
+ 	}
+ 	piano_guard_last_ns = now;
+-	if (piano_guard_cpus && !piano_guard_silent) {
++	if (os_atomic_load(&halt_owner, acquire) != PH_ORDERLY && piano_guard_cpus && !piano_guard_silent) {
+ 		int stuck = piano_guard_check_cpus();
+-		if (stuck >= 0) {
++		if (stuck >= 0 && piano_halt_claim(PH_EMERGENCY)) {
+ 			piano_guard_stuck = stuck;
+ 			piano_guard_silent = true;
+ 			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
+ 			    "into %s\n", stuck, PIANO_GUARD_QUIET_TICKS, into);
+ 			delay(200000);
+-			piano_psci_reset();
++			piano_psci_reset(PR_GUARD_CPU);
++			piano_halt_reset_site(PR_NONE);
++			piano_halt_release(PH_EMERGENCY);
+ 			return;   /* still here: no more pings, the watchdog bites within 32 s */
+ 		}
+ 	}
+@@ -1539,6 +1767,7 @@
+ 		piano_guard_healthy(now);
+ 		break;
+ 	case PIANO_GUARD_GO_FAILED:
++		if (!piano_halt_claim(PH_EMERGENCY)) break;
+ 		piano_guard_decided_ns = now;
+ 		piano_guard_state = PIANO_GUARD_FAILED;
+ 		piano_guard_silent = true;
+@@ -1546,7 +1775,9 @@
+ 		    piano_guard_exec_name, into);
+ 		piano_guard_log();
+ 		delay(200000);
+-		piano_psci_reset();
++		piano_psci_reset(PR_GUARD_EXEC);
++		piano_halt_reset_site(PR_NONE);
++		piano_halt_release(PH_EMERGENCY);
+ 		return;   /* still here: no more pings, the watchdog bites within 32 s */
+ 	default:
+ 		break;
+@@ -1578,10 +1809,12 @@
+ 		printf("piano-boot-guard: test: the watchdog is off, so no CPU is stopped (nothing would reset the tablet)\n");
+ 		return;
+ 	}
++	if (!piano_halt_claim(PH_EMERGENCY)) return;
+ 	piano_guard_silent = true;
+ 	printf("piano-boot-guard: test: every CPU stops now with interrupts masked (piano-boot-guard-test=hang-at=%u): the watchdog "
+ 	    "resets into %s within 32 s\n", piano_guard_hang_at, piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
+ 	delay(300000);
++	piano_halt_reset_site(PR_GUARD_TEST);
+ 	(void)cpu_broadcast_xcall(&piano_guard_spin_sync, TRUE, piano_guard_spin, &piano_guard_spin_sync);
+ 	piano_guard_spin(NULL);
+ }
+@@ -1641,6 +1874,7 @@
+ 	    piano_guard_cpus ? "on" : "off", secs, piano_guard_need_exec ? "the exec of " : "the uptime alone",
+ 	    piano_guard_need_exec ? piano_guard_exec_name : "");
+ 	if (wdt && !piano_guard_ping) {
++		piano_halt_stage(PH_GUARD_NOPING);
+ 		printf("piano-boot-guard: test: no pings (piano-boot-guard-ping=0): the watchdog bites about 32 s from now, into %s\n",
+ 		    piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
+ 	}
+@@ -1837,12 +2071,16 @@
+ 			    ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
+ 			__builtin_arm_dsb(0xf);
+ 		}
++		unsigned site = reboot ? PR_FALLBACK_RESET : PR_FALLBACK_OFF;
++		if (panic_active()) site += PR_PANIC_FALLBACK_RESET - PR_FALLBACK_RESET;
++		piano_halt_reset_site(site);
+ 		register uint64_t x0 __asm__("x0") = reboot ? 0x84000009ULL : 0x84000008ULL;
+ 		if (ml_psci_conduit == ML_PSCI_CONDUIT_SMC) {
+ 			__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+ 		} else {
+ 			__asm__ volatile ("hvc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+ 		}
++		piano_halt_reset_site(PR_NONE);
+ 		if (piano_halt_trace) {
+ 			printf("piano-halt: PSCI %s returned %d\n", reboot ? "SYSTEM_RESET" : "SYSTEM_OFF", (int32_t)x0);
+ 			__builtin_arm_dsb(0xf);
+--- /dev/null
++++ b/osfmk/arm64/piano_halt_record.h
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// PMK8550 SID 0, PPID 0x071. Single-byte atomic records. Neither selector
++// byte (49/4a), ABL's reason (48), nor the RTC offset (72..75) overlaps.
++#ifndef PIANO_HALT_RECORD_H
++#define PIANO_HALT_RECORD_H
++#include <stdint.h>
++#include "piano_halt_trace.h"
++enum { PH_FIRST = 0x50, PH_BYTES = 32, PH_FIRST_EVENT = 2, PH_LAST_EVENT = 29, PH_WDT = 30,
++       PH_SITE = 31, PH_MAGIC = 0xd7, PH_VERSION = 0x31, PH_CLEARING = 0xd6 };
++static inline const char *piano_event_name(unsigned e)
++{
++    static const char *const names[] = {"idle","reboot","pass1-start","pass1-end","pass2-start","pass2-end",
++        "A830-shutdown","ufs-sync-issued","ufs-sync-done","final-PEHaltRestart","usb-host-priority",
++        "NativeRamBlock","NativeUfs","PianoWifi","PianoBluetooth","PianoPower","PianoIR","PianoTorch",
++        "console-restart","thermal-halt","halt-timeout","panic","console-panic","quick-reboot","guard-no-ping","console-fastboot"};
++    static const char *const veto[] = {"A830-veto-raw105","A830-veto-deadline","A830-veto-strict-off",
++        "A830-veto-restart-reoff","A830-veto-lost-off"};
++    if (e < sizeof(names)/sizeof(names[0])) return names[e];
++    if (e > PH_GPU_VETO && e <= PH_GPU_VETO + 5) return veto[e-PH_GPU_VETO-1];
++    return "invalid";
++}
++static inline const char *piano_site_name(unsigned s)
++{
++    static const char *const names[] = {"none-recorded","timed-PSCI","guard-stuck-CPU","guard-no-exec",
++        "guard-test-watchdog-armed","PE-reset","PE-off","halt-fallback-reset","halt-fallback-off",
++        "panic-PE-reset","panic-PE-off","panic-fallback-reset","panic-fallback-off","USB-PE-reset","USB-fastboot-PE-reset"};
++    static const char *const off[] = {"A830-off-raw105","A830-off-deadline","A830-off-strict-off",
++        "A830-off-restart-reoff","A830-off-lost-off"};
++    static const char *const reset[] = {"A830-reset-raw105","A830-reset-deadline","A830-reset-strict-off",
++        "A830-reset-restart-reoff","A830-reset-lost-off"};
++    if (s < sizeof(names)/sizeof(names[0])) return names[s];
++    if (s > PR_GPU_OFF && s <= PR_GPU_OFF+5) return off[s-PR_GPU_OFF-1];
++    if (s > PR_GPU_RESET && s <= PR_GPU_RESET+5) return reset[s-PR_GPU_RESET-1];
++    return "invalid";
++}
++// 0 virgin, 1 previous boot, 2 interrupted clearing, -1 foreign.
++static inline int piano_record_kind(const uint8_t *r)
++{
++    if (r[0] == PH_MAGIC && r[1] == PH_VERSION) return 1;
++    if (r[0] == PH_CLEARING && (!r[1] || r[1] == PH_VERSION)) return 2;
++    for (unsigned i=0; i<PH_BYTES; ++i) if (r[i]) return -1;
++    return 0;
++}
++static inline unsigned piano_event_slot(unsigned *next)
++{
++    // Preserve the prefix and the latest event in an exceptionally long walk.
++    return *next < PH_LAST_EVENT ? (*next)++ : PH_LAST_EVENT;
++}
++static inline void piano_record_decode(const uint8_t *r, char *buf, unsigned size)
++{
++    unsigned last=0, used=0;
++    for (unsigned i=PH_FIRST_EVENT; i<=PH_LAST_EVENT && r[i]; ++i)
++        if (r[i] < PH_GPU_VETO) last=r[i];
++    static const char *const watchdog[] = {"off","timer","guard","timer+guard","sleep","timer+sleep","guard+sleep","timer+guard+sleep"};
++    int n=snprintf(buf,size,"last=%s resetter=%s watchdog=%s trail=",piano_event_name(last),
++                   piano_site_name(r[PH_SITE]),r[PH_WDT]<8?watchdog[r[PH_WDT]]:"invalid");
++    if (n<0 || (unsigned)n>=size) return;
++    used=(unsigned)n;
++    for (unsigned i=PH_FIRST_EVENT; i<=PH_LAST_EVENT && r[i]; ++i) {
++        n=snprintf(buf+used,size-used,"%s%s",i==PH_FIRST_EVENT?"":">",piano_event_name(r[i]));
++        if (n<0 || (unsigned)n>=size-used) return;
++        used+=(unsigned)n;
++    }
++}
++#endif
+--- /dev/null
++++ b/osfmk/arm64/piano_halt_trace.h
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Board ABI shared with XNU's arm64/piano_halt_trace.h.
++#ifndef PIANO_HALT_TRACE_H
++#define PIANO_HALT_TRACE_H
++#include <stdbool.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++enum piano_halt_event {
++    PH_REBOOT = 1, PH_PASS1, PH_PASS1_END, PH_PASS2, PH_PASS2_END, PH_GPU_SHUTDOWN,
++    PH_UFS_ISSUED, PH_UFS_DONE, PH_FINAL, PH_USBHOST, PH_RAMBLOCK, PH_UFS,
++    PH_WIFI, PH_BT, PH_POWER, PH_IR, PH_TORCH, PH_USB, PH_THERMAL, PH_TIMEOUT,
++    PH_PANIC, PH_USB_PANIC, PH_QUICK, PH_GUARD_NOPING, PH_USB_FASTBOOT, PH_GPU_VETO = 32 /* + A830ExitOrigin, 1..5 */
++};
++enum piano_reset_site {
++    PR_NONE, PR_TIMER, PR_GUARD_CPU, PR_GUARD_EXEC, PR_GUARD_TEST,
++    PR_PE_RESET, PR_PE_OFF, PR_FALLBACK_RESET, PR_FALLBACK_OFF,
++    PR_PANIC_PE_RESET, PR_PANIC_PE_OFF, PR_PANIC_FALLBACK_RESET, PR_PANIC_FALLBACK_OFF,
++    PR_USB_PE, PR_USB_FASTBOOT_PE, PR_GPU_OFF = 32, PR_GPU_RESET = 48 /* + A830ExitOrigin */
++};
++enum piano_halt_owner { PH_IDLE, PH_ORDERLY, PH_EMERGENCY, PH_CONSOLE, PH_CONSOLE_FASTBOOT };
++// A single commit point orders concurrent orderly, timer, console and GPU requests.
++static inline int piano_halt_try_claim(unsigned *word, unsigned owner)
++{
++    unsigned idle = PH_IDLE;
++    return __atomic_compare_exchange_n(word, &idle, owner, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
++}
++void piano_halt_stage(unsigned event);
++int piano_halt_claim(unsigned owner);
++void piano_halt_release(unsigned owner);
++void piano_halt_reset_site(unsigned site);
++void piano_halt_set_gpu_shutdown(void (*callback)(void));
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/osfmk/arm64/piano_spmi_words.h
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++typedef struct PianoSpmiWords {
++    volatile uint32_t owner;           // 0 free, else the holder's tag
++    volatile uint32_t depth;           // the holder's nesting
++    volatile uint64_t holder;          // the holding thread
++    // every kext's counts (the holder's to change)
++    volatile uint32_t takes, contended, nested, taken_over;
++    volatile uint32_t wait_max_us, hold_max_us, last_waiter, last_holder;   // last_*: the latest wait, who waited for whom
++    volatile uint64_t wait_total_us;
++} PianoSpmiWords;
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1257,6 +1257,10 @@
+ 	read_lbr();
+ #endif
+ 
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++	extern void piano_halt_panic(void);
++	piano_halt_panic();
++#endif
+ 	/* For very early panics before XNU serial initialization. */
+ 	if (PE_kputc == NULL) {
+ 		char buf[EARLY_PANIC_BUFLEN];

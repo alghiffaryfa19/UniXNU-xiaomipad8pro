@@ -89,7 +89,7 @@ void A830Recovery::closeQualification(uint8_t cause)
 
 void A830Recovery::report(uint8_t cause,uint64_t detail)
 {
-    if(!initialized_ || cause==A830FaultNone || cause>=A830FaultCount)return;
+    if(shutdownRequested() || !initialized_ || cause==A830FaultNone || cause>=A830FaultCount)return;
     __atomic_fetch_add(&stats_.reports,1u,__ATOMIC_RELAXED);
     if(__atomic_load_n(&lost_,__ATOMIC_ACQUIRE))return;
     uint8_t expected=A830FaultNone;
@@ -109,7 +109,7 @@ void A830Recovery::report(uint8_t cause,uint64_t detail)
 
 IOReturn A830Recovery::runPending()
 {
-    if(!pending())return kIOReturnSuccess;
+    if(shutdownRequested() || !pending())return kIOReturnSuccess;
     a830ExitTrace.stage(A830ExitStage::PowerWait);
     power_->lock();
     a830ExitTrace.stage(A830ExitStage::PowerLocked);
@@ -191,7 +191,7 @@ IOReturn A830Recovery::recoverClientExit()
 
 IOReturn A830Recovery::recover(uint8_t cause,uint64_t detail)
 {
-    if(!initialized_ || cause==A830FaultNone || cause>=A830FaultCount)return kIOReturnBadArgument;
+    if(shutdownRequested() || !initialized_ || cause==A830FaultNone || cause>=A830FaultCount)return kIOReturnBadArgument;
     power_->lock();
     const IOReturn result=recoverNowLocked(cause,detail);
     power_->unlock();
@@ -536,7 +536,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
 
 bool A830Recovery::watchdogTick(uint64_t now)
 {
-    if(!initialized_ || lost() || __atomic_load_n(&running_,__ATOMIC_ACQUIRE) || pending())return false;
+    if(shutdownRequested() || !initialized_ || lost() || __atomic_load_n(&running_,__ATOMIC_ACQUIRE) || pending())return false;
     const uint32_t fence=ops_.retired(ops_.context);
     if(power_->phase()!=A830PowerActive || fence==ops_.lastSubmitted(ops_.context)) {wdArmed_=false;return false;}
     if(!power_->accessBegin(true))return false;

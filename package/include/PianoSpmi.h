@@ -17,7 +17,7 @@
 // their APIDs (and a masked write's read and write together). Nothing shows that v7's per-APID channels may run concurrently (v1
 // had one channel per EE, the "dropped" status says a command was not performed); this lock gives piano Linux's regime.
 //
-// The words: `piano_spmi_words` (PianoSpmiWords), defined by PianoA830 in board/PianoA830.cpp next to sm8750_scm_owner and the
+// The words: `piano_spmi_words` (PianoSpmiWords), defined by the board kernel next to sm8750_scm_owner and the
 // other shared words: PianoA830 links before every user and each user's descriptor names com.unixnu.driver.PianoA830 as a library,
 // so the KC linker resolves every import to that one copy.
 //   owner     0 free, else the holder's tag: four letters of its kext's name after "Piano" (PIANO_KEXT_NAME, which build-native-
@@ -61,15 +61,7 @@ enum {
     PianoSpmiTokenNested = 2,
 };
 
-typedef struct PianoSpmiWords {
-    volatile uint32_t owner;           // 0 free, else the holder's tag
-    volatile uint32_t depth;           // the holder's nesting
-    volatile uint64_t holder;          // the holding thread
-    // every kext's counts (the holder's to change)
-    volatile uint32_t takes, contended, nested, taken_over;
-    volatile uint32_t wait_max_us, hold_max_us, last_waiter, last_holder;   // last_*: the latest wait, who waited for whom
-    volatile uint64_t wait_total_us;
-} PianoSpmiWords;
+#include "PianoSpmiWords.h"
 
 typedef struct PianoSpmiLockOps {
     void *context;
@@ -303,7 +295,7 @@ constexpr uint32_t piano_spmi_tag_of(const char *name)
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 
-extern "C" PianoSpmiWords piano_spmi_words;   // PianoA830's (board/PianoA830.cpp)
+extern "C" PianoSpmiWords piano_spmi_words;   // board kernel
 
 #ifndef PIANO_KEXT_NAME
 #define PIANO_KEXT_NAME "SPMI"

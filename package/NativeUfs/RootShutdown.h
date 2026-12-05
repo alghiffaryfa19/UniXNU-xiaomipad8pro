@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Terminal fence for the PM halt worker. A timed-out descriptor stays owned by
 // the controller until reset. Never clear its doorbell, retry or reopen admission.
+#include "../include/PianoHaltTrace.h"
+
 static bool gShutdownFinished, gSleepChanging;
 
 static IOReturn hostShutdownCommands (const char **step)
@@ -44,15 +46,20 @@ static IOReturn hostShutdownCommands (const char **step)
   *step = "cache sync";
   hostPowerLog ("shutdown: cache sync issued (LU 0)");
   const uint64_t start = mach_absolute_time ();
-  IOReturn rc = hostSyncOn (slot, 1000000, false);
+  const uint8_t sync[10] = { 0x35 }; // whole-LU SYNCHRONIZE CACHE(10)
+  uint32_t scsi;
+  IOReturn rc = hostScsiIssue (slot, 0, sync, sizeof (sync), 0, 0, 1000000, &deadline, &scsi);
   if (rc != kIOReturnSuccess) return rc;
+  piano_halt_stage (PH_UFS_ISSUED); // doorbell has been rung
+  rc = hostScsiAwait (slot, 0, 0, 0, deadline, &scsi);
+  if (rc != kIOReturnSuccess) return rc;
+  piano_halt_stage (PH_UFS_DONE);
   hostPowerLog ("shutdown: cache sync completed in %llu ms",
                 (unsigned long long) (hostPowerMicros (mach_absolute_time () - start) / 1000));
 
   *step = "power-down";
   if (gHostPanic) return kIOReturnNotReady;
   const uint8_t stop[6] = { 0x1b, 0, 0, 0, 0x30, 0 };
-  uint32_t scsi;
   rc = hostScsiDir (slot, 0xd0, stop, sizeof (stop), 0, 0, 500000, &scsi);
   if (rc != kIOReturnSuccess) return rc;
   hostPowerLog ("shutdown: power-down completed (device W-LU)");
