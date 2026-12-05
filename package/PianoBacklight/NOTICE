@@ -1,0 +1,6 @@
+PianoWakeFrameSync.h, PianoBacklight.cpp and NativeGopDisplay.cpp adapt the
+bounded backlight wake gate in UniXNU-sheng commit
+206171054cd9d5f18767dccc43524cd7ba568001
+(package/AppleARMBacklight.cpp and package/LidClamshell.h,
+BSD-2-Clause-Patent). Presentation is
+observed on Piano's own display worker. The source license header is retained.
