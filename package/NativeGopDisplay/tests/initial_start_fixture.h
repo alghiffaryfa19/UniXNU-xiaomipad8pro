@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,8 @@ void PE_parse_boot_argn(const char *key, void *result, size_t size)
   }
 }
 #define NATIVE_GOP_IOMFB_ABI 2
+bool cursorPlaneAvailable = true;
+bool cursorPlaneEnabled() { return cursorPlaneAvailable; }
 struct {
   unsigned verified, fallback, firmware, retries, failed;
 } gInitialMode;
@@ -75,9 +78,12 @@ struct IOService {
 };
 struct OSObject {};
 struct OSDictionary : OSObject {
+  uint64_t maxLayers = 0;
+  unsigned maxLayersBits = 0;
   static OSDictionary *withCapacity(unsigned)
   {
     static OSDictionary object;
+    object = {};
     return &object;
   }
   template <class T> bool setObject(const char *, T) { return true; }
@@ -100,7 +106,14 @@ struct OSArray : OSObject {
   unsigned getCount() const { return count; }
 };
 OSDictionary *point(unsigned, unsigned) { return OSDictionary::withCapacity(2); }
-template <class... Args> bool appendNumber(Args...) { return true; }
+bool appendNumber(OSDictionary *dictionary, const char *key, uint64_t value, unsigned bits = 32)
+{
+  if (!strcmp(key, "MaxNumLayers")) {
+    dictionary->maxLayers = value;
+    dictionary->maxLayersBits = bits;
+  }
+  return true;
+}
 template <class... Args> bool appendString(Args...) { return true; }
 template <class... Args> bool appendDictionary(Args...) { return true; }
 template <class... Args> OSObject *ioavColorWithCapabilities(Args...)
@@ -177,7 +190,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fRelbufInfo = false;
   bool hardwarePair() const { return fDynamicRefresh && !fBuiltin; }
   unsigned fWidthMM = 239, fHeightMM = 163, fRefreshHz = 120, fDpuModeHz = 120, fFrameInfoMode = 0, fVblankArg = 1,
-           fDefer = gopcompose::kDeferAlways, fFrameInfoSend = 1;
+           fDefer = gopcompose::kDeferAlways, fFrameInfoSend = 1, fCursorMode = 1;
   int fFrameInfoPhaseUs = gopframeinfo::kPhaseDefaultUs;
   struct {
     unsigned long v_width = 3200, v_height = 2136;
@@ -216,6 +229,25 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   {
     if (!strcmp(key, "TimingElements"))
       timingCount = array->getCount();
+    return true;
+  }
+  bool setProperty(const char *key, OSDictionary *dictionary)
+  {
+    if (!strcmp(key, "IOMFBNumLayers")) {
+      assert(!connected && !registered);
+      if (!acceptLayerProperty) return false;
+      maxLayers = dictionary->maxLayers;
+      maxLayersBits = dictionary->maxLayersBits;
+    }
+    return true;
+  }
+  bool setProperty(const char *key, bool value)
+  {
+    if (!strcmp(key, "IOMFBRGBSupportsCursorOnSCLregionKey")) {
+      assert(!connected && !registered && maxLayers == 1 && value);
+      if (!acceptCursorProperty) return false;
+      sclCursor = value;
+    }
     return true;
   }
   template <class T> bool setProperty(const char *, T) { return true; }
@@ -286,6 +318,9 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   unsigned registeredFrameInfoMode = 0;
   bool registered = false, connected = false;
   bool relbufProperty = false, acceptRelbufProperty = true;
+  bool acceptLayerProperty = true, acceptCursorProperty = true, sclCursor = false;
+  uint64_t maxLayers = 0;
+  unsigned maxLayersBits = 0;
 };
 
 struct {
@@ -367,6 +402,86 @@ void testFrameInfoNotifications()
   assert(d.completed == kIOReturnSuccess && relbufCalls == 3);
   assert(d.set_frame_info_notification_state_gated(&subscriber, false) == kIOReturnSuccess);
   assert(at<uint32_t>(&subscriber, kNotifyMask) == 0 && at<uint64_t>(&subscriber, kNotifyLastTime) == 0);
+}
+
+void testCursorLayerPolicy()
+{
+  using namespace gopcompose;
+  rejectJobDone = false;
+  IOService nub;
+  NativeGopDisplay panel;
+  panel.status = kIOReturnSuccess;
+  panel.reportedHz = 120;
+  assert(panel.start(&nub) && panel.registered);
+  assert(panel.maxLayers == 1 && panel.maxLayersBits == 32);
+  assert(panel.sclCursor && "the built-in flip path advertises the SCL cursor before registration");
+
+  // The two independent branches in the 27.3 client trace. Here the client's
+  // other cursor predicates are true and the video request is an ordinary detach.
+  const std::optional<uint64_t> counts[] = {panel.maxLayers, std::nullopt, 2};
+  uint32_t desktop = 0xff224466, newDesktop = 0xff336699;
+  int video = 0, glyph = 0, newGlyph = 0;
+  const SwapLayers blackout{.mask = 0x7, .surface = {nullptr, &desktop, &video}, .dirty = {}};
+  const SwapLayers composedVideo{.mask = 0x1, .surface = {&newDesktop}, .dirty = {}};
+  LayerChange change;
+  for (auto count : counts) {
+    Pipeline pipe;
+    pipe.layers.surface[0] = &desktop;
+    const bool ordinaryDetach = !count || *count > 1;
+    const auto job = pipe.swapJob(ordinaryDetach ? blackout : composedVideo, true, 1, true, &change);
+    assert(job.kind == Job::kFull);
+    if (!ordinaryDetach) {
+      assert(change.base && !change.baseOff && job.base == &newDesktop && !job.overlay && !change.other);
+    } else {
+      assert(change.baseOff && !job.base && job.overlay == &desktop && pipe.layers.surface[2] == &video);
+    }
+    // Sample one pixel from the composed frame or from the detached &BGA
+    // desktop, which cannot be drawn as the BGRA cursor. Layer 2 has no renderer.
+    const RowSource base{static_cast<const uint8_t *>(job.base), 4, 1, 1, kFormatBGRA};
+    const RowSource overlay{static_cast<const uint8_t *>(job.overlay), 4, 1, 1, kFormatBGRALossless};
+    const Overlay rectangle{.visible = job.overlay != nullptr, .glyph = {0, 0, 1, 1}};
+    uint32_t pixel = 0, scratch[2] = {};
+    composeRow(&pixel, scratch, 0, 0, 1, &base, &overlay, rectangle, overlayOnPanel(rectangle, 1, 1), {});
+    assert(pixel == (ordinaryDetach ? kBlack : newDesktop));
+  }
+
+  Pipeline pipe;
+  pipe.layers.surface[0] = &desktop;
+  PanelState flipped{.flipped = true, .cursor = {}, .sinceFull = {}};
+  for (auto swap : {SwapLayers{.mask = 0x2, .surface = {nullptr, &glyph}, .dirty = {}},
+                    SwapLayers{.mask = 0x2, .surface = {nullptr, &glyph}, .x1 = -3, .y1 = 4, .dirty = {}},
+                    SwapLayers{.mask = 0x2, .dirty = {}}}) {
+    const auto job = pipe.swapJob(swap, true, 1, true, &change);
+    assert(job.kind == Job::kCursor && !change.base && !change.baseOff && !change.released[0]);
+    assert(job.base == &desktop && job.overlay == swap.surface[1]);
+    if (job.overlay) assert(job.x1 == swap.x1 && job.y1 == swap.y1);
+    assert(cursorWork(panel.sclCursor, flipped, job, change.overlay) == CursorWork::update);
+  }
+  const SwapLayers combined{.mask = 0x3, .surface = {&newDesktop, &newGlyph}, .dirty = {}};
+  const auto job = pipe.swapJob(combined, true, 1, true, &change);
+  assert(change.base && change.overlay && job.base == &newDesktop && job.overlay == &newGlyph);
+  assert(cursorWork(panel.sclCursor, flipped, job, change.overlay) == CursorWork::frame);
+  const auto next = pipe.swapJob(composedVideo, true, 1, true, &change);
+  assert(change.base && !change.overlay && next.base == &newDesktop && next.overlay == &newGlyph);
+
+  for (unsigned i = 0; i < 6; ++i) {
+    NativeGopDisplay d;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    d.fExternal = i == 0 || i == 1;
+    d.fPhysical = i == 1;
+    d.fCursorMode = i == 2 ? 0 : 1;
+    cursorPlaneAvailable = i != 3;
+    rejectJobDone = i == 4;
+    d.acceptCursorProperty = i != 5;
+    assert(d.start(&nub) && d.registered && !d.sclCursor);
+    assert(d.maxLayers == 1 && d.maxLayersBits == 32);
+  }
+  rejectJobDone = false;
+  cursorPlaneAvailable = true;
+  NativeGopDisplay refusedCount;
+  refusedCount.acceptLayerProperty = false;
+  assert(!refusedCount.start(&nub) && !refusedCount.registered && !refusedCount.sclCursor);
 }
 
 int main()
@@ -474,5 +589,6 @@ int main()
       assert(d.pauses == unsigned(enabled) && d.resumes == unsigned(enabled && settled));
     }
   }
-  std::puts("NativeGopDisplay: 21 startup paths, release-buffer/selector 74 retirement and four display closes passed");
+  testCursorLayerPolicy();
+  std::puts("NativeGopDisplay: 21 startup paths, release-buffer/selector 74 retirement, four display closes and cursor layer policy passed");
 }
