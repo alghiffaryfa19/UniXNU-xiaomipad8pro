@@ -194,7 +194,7 @@ void readArgs()
   gArgs.write = bootArg("piano-power-write", 1);
   gArgs.hv = bootArg("piano-power-hv", chargeimage::defaults.hv);
   if (gArgs.hv > 2) gArgs.hv = 0;
-  gArgs.b4pd = bootArg("piano-power-b4pd", 0) == 1;
+  gArgs.b4pd = bootArg("piano-power-b4pd", 1) == 1;
   gArgs.policy = bootArg("piano-power-policy", 1);
   if (gArgs.b4pd) { gArgs.policy = 1; gArgs.hv = 2; }
   gArgs.unsuspend = bootArg("piano-power-unsuspend", 0);
