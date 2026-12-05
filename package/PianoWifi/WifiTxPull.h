@@ -29,6 +29,7 @@ struct TxPullModel {
   // (outputPacket answers the errno, the family never flow-controls), 1 the pull model.
   uint32_t mode = 1;
   bool configured = false;          // the family accepted configureOutputPullModel (only then does outputStart run)
+  bool reserve = false;             // piano-wifi-tx-reserve=1 reserves a slot before each dequeue
   uint64_t outputStartCalls = 0;    // the family's calls into outputStart
   uint64_t dequeued = 0;            // frames taken from the family's classq
   uint64_t fullStops = 0;           // outputStart stopped because the ring was full (one per stop: the room said 0 before a
@@ -36,12 +37,14 @@ struct TxPullModel {
   uint64_t signals = 0;             // signalOutputThread calls made (at most one per transmit turn that freed a slot)
   uint64_t turns = 0;               // the completions' notifications that reached the model (with or without a signal)
 
-  void configure(uint32_t bootArg)
+  void configure(uint32_t bootArg, uint32_t reserveArg = 0)
   {
     mode = bootArg ? 1u : 0u;
     configured = mode != 0;
+    reserve = reserveArg == 1;
   }
   bool active() const { return mode != 0 && configured; }
+  bool reserveBeforeDequeue() const { return active() && reserve; }
 
   // The pull loop's condition: keep taking frames while the driver has not hit the ring's fullness — `ringFull` set by the
   // boundary's room probe (piano_wifi_net_tx_room said 0: stop before a dequeue) or by a send that raced to a full ring
@@ -96,6 +99,8 @@ struct TxPullModel {
     num(signals);
     put(" turns=");
     num(turns);
+    put(" reserve=");
+    num(reserveBeforeDequeue() ? 1u : 0u);
     return at;
   }
 };

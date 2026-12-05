@@ -8,3 +8,7 @@ The exception return mechanism and WCN7860 wire constants are based on
 linux-sm8750-piano commit 51d28211803b96101b444a762da201166cac8187,
 drivers/net/wireless/ath/ath12k/{dp.c,dp.h,hal.h,wifi7/}. The implementation
 uses PianoWifi's own ring and DMA helpers.
+
+The output pull reservation adapts the queue-credit mechanism in
+UniXNU-sheng commit 875bfbd3879d6118604339f5394d71c5fa52e22d
+(package/WifiNet.cpp and package/ShengEthernet.cpp).

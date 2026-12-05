@@ -203,6 +203,43 @@ static void testRoomRace()
   CHECK(netQueueCount(ring) == kNetQueueSlots - 1 && family.classq.empty() && family.signals == 0);
 }
 
+static void testReservedRoom()
+{
+  TxPullModel pull;
+  pull.configure(1);
+  CHECK(!pull.reserveBeforeDequeue());
+  pull.configure(0, 1);
+  CHECK(!pull.reserveBeforeDequeue());
+  pull.configure(1, 1);
+  CHECK(pull.reserveBeforeDequeue());
+  char state[192];
+  pull.format(state, sizeof state);
+  CHECK(strstr(state, " reserve=1"));
+
+  const uint8_t frame[60] = {};
+  NetQueue ring;
+  for (unsigned i = 0; i < kNetQueueSlots - 3; ++i) CHECK(netQueuePut(ring, frame, sizeof frame, false));
+  CHECK(netQueueRoom(ring) == 2);
+  CHECK(netQueueReserve(ring, 1));
+  CHECK(!netQueueReserve(ring, 2));
+  CHECK(netQueuePut(ring, frame, sizeof frame, true));   // EAPOL claims the unreserved slot during dequeue
+  CHECK(netQueueRoom(ring) == 0 && !netQueuePut(ring, frame, sizeof frame, true));
+  CHECK(netQueueRelease(ring, 1) && netQueuePut(ring, frame, sizeof frame, false));
+  CHECK(netQueueCount(ring) == kNetQueueSlots - 1 && !netQueueReserve(ring, 3));
+  netQueuePop(ring, true);
+  CHECK(!netQueueReserve(ring, 4) && netQueueRoom(ring) == 1);   // the final slot remains open for 802.1X
+  netQueuePop(ring, true);
+  CHECK(netQueueReserve(ring, 4));
+  CHECK(netQueueRelease(ring, 4) && netQueueRoom(ring) == 2);   // empty or invalid dequeue gives its slot back
+
+  CHECK(netQueueReserve(ring, 5));
+  netQueueClear(ring);   // link loss invalidates a dequeue in flight
+  CHECK(netQueueRoom(ring) == kNetQueueSlots - 1);
+  CHECK(netQueueReserve(ring, 6));
+  CHECK(!netQueueRelease(ring, 5));   // stale output cannot send over a rejoin or cancel its credit
+  CHECK(netQueueRoom(ring) == kNetQueueSlots - 2 && netQueueRelease(ring, 6));
+}
+
 static void testNonFullRefusalsKeepPulling()
 {
   TxPullModel pull;
@@ -275,6 +312,7 @@ int main()
   testSustainedLoad();
   testSignalAndDrain();
   testRoomRace();
+  testReservedRoom();
   testNonFullRefusalsKeepPulling();
   testNotConfigured();
   testFormat();
