@@ -222,6 +222,7 @@ static void testHardwareTimedPresent(IOInterruptEventSource &irq)
 static void testTimedPresentAcrossQueueIdle(IOInterruptEventSource &irq)
 {
     NativeGopDisplay display;
+    display.fDynamicRefresh = true;
     display.fVblankIrq = &irq;
     display.runScheduler = true;
     const uint64_t nominal = goprefresh::periodNs(display.fRefreshHz);

@@ -44,7 +44,7 @@ def main():
                           optional=['bool NativeGopDisplay::timedVblankEligible'])
     # Model queue processing, then run the production VBL scheduling tail.
     _, schedule = swap_begin.split('    // D6: no tick', 1)
-    scheduler = 'IOReturn NativeGopDisplay::scheduleVblank()\n{\n    // D6: no tick' + schedule
+    scheduler = 'IOReturn NativeGopDisplay::scheduleVblank()\n{\n    const uint64_t pacedWake = 0;\n    // D6: no tick' + schedule
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / 'vblank_dispatch.cpp'
         source.write_text('\n'.join(['#include "vblank_dispatch_fixture.h"', *dispatch, *client, *display,
