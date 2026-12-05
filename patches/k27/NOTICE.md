@@ -61,3 +61,4 @@ POSSIBILITY OF SUCH DAMAGE.
 ## Source revisions
 
 - 0120 Cap duplicate host VM statistics diagnostics. UniXNU [`c5e4924`](https://github.com/UniXNU/UniXNU/commit/c5e492463fcd11ed65cd4cc6800e219af85ab94b).
+- 0121 Bound pmap removal batches. UniXNU [`1a28bc3`](https://github.com/UniXNU/UniXNU/commit/1a28bc300f918c8cc6888cd72e825bb2d6be659b).

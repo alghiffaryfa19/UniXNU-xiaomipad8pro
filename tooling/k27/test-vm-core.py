@@ -60,6 +60,45 @@ int main(void) {
 ''')
 
 
+class PmapBatchTests(KernelSourceTest):
+    def test_batch_stops_at_twig_and_request_boundaries(self):
+        src = self.source('osfmk/arm/pmap/pmap.c')
+        self.tunable(src, 'piano_pmap_remove_batch', 'piano-pmap-remove-batch')
+        cap = src.index('unsigned int\npmap_piano_remove_batch_leaves')
+        cap_end = src.index('\nvoid\npmap_remove(', cap)
+        start = src.index('const vm_map_address_t twig_end =')
+        stop = src.index('#if XNU_MONITOR', start)
+        self.compile_and_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint64_t vm_map_address_t;
+struct attr { unsigned int leaf, twig; };
+#define pt_attr_leaf_size(a) ((a)->leaf)
+#define pt_attr_twig_size(a) ((a)->twig)
+#define pt_attr_twig_offmask(a) ((vm_map_address_t)(a)->twig - 1)
+#define XNU_TARGET_OS_XR 0
+static bool piano_pmap_remove_batch;
+''' + src[cap:cap_end] + r'''
+static uint64_t boundary(const struct attr *pt_attr, uint64_t va, uint64_t end,
+                        bool enabled) {
+    piano_pmap_remove_batch = enabled;
+    vm_map_address_t l;
+    ''' + src[start:stop] + r'''
+    return l;
+}
+int main(void) {
+    const struct attr pages4k = {4096, 2097152};
+    const struct attr pages16k = {16384, 33554432};
+    assert(boundary(&pages4k, 0, 2097152, false) == 2097152);
+    assert(boundary(&pages4k, 0, 2097152, true) == 524288);
+    assert(boundary(&pages4k, 2093056, 4194304, true) == 2097152);
+    assert(boundary(&pages4k, 0, 4096, true) == 4096);
+    assert(boundary(&pages16k, 0, 33554432, true) == 2097152);
+}
+''')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)

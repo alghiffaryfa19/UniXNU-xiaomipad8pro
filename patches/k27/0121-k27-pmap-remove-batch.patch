@@ -1,0 +1,80 @@
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index c2c2be3..78a2321 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -3002,6 +3002,20 @@ SYSCTL_UINT(_kern, OID_AUTO, speculative_prefetch_max_iosize,
+     CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     &speculative_prefetch_max_iosize, 0, "");
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++extern unsigned int pmap_piano_remove_batch_leaves(void);
++
++static int
++sysctl_piano_pmap_remove_batch_leaves SYSCTL_HANDLER_ARGS
++{
++	return sysctl_handle_int(oidp, NULL, pmap_piano_remove_batch_leaves(), req);
++}
++
++SYSCTL_PROC(_vm, OID_AUTO, piano_pmap_remove_batch_leaves,
++    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
++    sysctl_piano_pmap_remove_batch_leaves, "IU", "Maximum leaf entries per pmap removal batch");
++#endif
++
+ SYSCTL_UINT(_kern, OID_AUTO, vm_page_free_target,
+     CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     &vm_page_free_target, 0, "");
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index ad6e887..b36233e 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -4495,6 +4495,20 @@ pmap_remove_range_options(
+  *	It is assumed that the start and end are properly
+  *	rounded to the hardware page size.
+  */
++#if !XNU_TARGET_OS_XR
++TUNABLE(bool, piano_pmap_remove_batch, "piano-pmap-remove-batch", false);
++#endif
++
++unsigned int
++pmap_piano_remove_batch_leaves(void)
++{
++#if XNU_TARGET_OS_XR
++	return 128u;
++#else
++	return piano_pmap_remove_batch ? 128u : 0u;
++#endif
++}
++
+ void
+ pmap_remove(
+ 	pmap_t pmap,
+@@ -4607,21 +4621,15 @@ pmap_remove_options(
+ 	while (va < end) {
+ 		vm_map_address_t l;
+ 
+-#if XNU_TARGET_OS_XR
+-		/* rdar://84856940 */
+-		unsigned int const BATCH_SIZE = 128 * pt_attr_leaf_size(pt_attr);
+-
+-		l = va + BATCH_SIZE;
+-
+-		vm_map_address_t const l_twig = l & ~pt_attr_twig_offmask(pt_attr);
+-
+-		if (l_twig > (va & ~pt_attr_twig_offmask(pt_attr))) {
+-			// We're not allowed to cross an L2 boundary.
+-			l = l_twig;
++		const vm_map_address_t twig_end =
++		    (va + pt_attr_twig_size(pt_attr)) & ~pt_attr_twig_offmask(pt_attr);
++		l = twig_end;
++		const unsigned int batch_size =
++		    pmap_piano_remove_batch_leaves() * pt_attr_leaf_size(pt_attr);
++		/* Bound the lock hold without crossing the current L2 twig. */
++		if (batch_size != 0 && twig_end - va > batch_size) {
++			l = va + batch_size;
+ 		}
+-#else /* XNU_TARGET_OS_XR */
+-		l = ((va + pt_attr_twig_size(pt_attr)) & ~pt_attr_twig_offmask(pt_attr));
+-#endif /* XNU_TARGET_OS_XR */
+ 		if (l > end) {
+ 			l = end;
+ 		}
