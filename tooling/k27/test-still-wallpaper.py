@@ -154,7 +154,7 @@ done
         # desktop choice Aerial, and a user picture whose only Aerial is the SystemDefault slot.
         aerial_choice = {'Configuration': plistlib.dumps({'assetID': '4C108785-A7BA-422E-9C79-B0129F1D5550'}, fmt=plistlib.FMT_BINARY),
                          'Files': [], 'Provider': 'com.apple.wallpaper.choice.aerials'}
-        image_choice = {'Configuration': b'user image', 'Files': [{'relative': 'file://<local path>'}],
+        image_choice = {'Configuration': b'user image', 'Files': [{'relative': 'file:///Library/Desktop%20Pictures/mine.jpg'}],
                         'Provider': 'com.apple.wallpaper.choice.image'}
 
         def linked(choice):
