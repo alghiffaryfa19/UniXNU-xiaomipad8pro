@@ -95,8 +95,8 @@ grep -q "loginwindow_features=(virtualKeyboard)" "$out/c1"
 
 # 2. --dry-run --enable prints both writes, the activateSettings and the loginwindow lines, and changes nothing.
 "$setup" --enable --dry-run >"$out/dry"
-grep -q "would: .*virtualKeyboardOnOff -bool 1" "$out/dry"
-grep -q "would: .*dwellEnabled -bool 0" "$out/dry"
+grep -q "would: .*virtualKeyboardOnOff -bool true" "$out/dry"
+grep -q "would: .*dwellEnabled -bool false" "$out/dry"
 grep -q "would: .*activateSettings -u" "$out/dry"
 grep -q "would: .*--loginwindow on" "$out/dry"
 [ ! -e "$PIANO_OSK_SHIM_STATE" ]
