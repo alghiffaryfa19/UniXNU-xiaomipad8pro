@@ -37,6 +37,7 @@ static FILE *stubManager(const char *command, const char *mode)
 {
   assert(!strcmp(command, "/bin/launchctl managername") && !strcmp(mode, "r"));
   const char *session = getenv("PIANO_OSK_SHIM_SESSION") ?: "Aqua";
+  if (!strcmp(session, "FAIL")) return NULL;   // launchctl did not answer
   int fds[2];
   assert(pipe(fds) == 0);
   assert(dprintf(fds[1], "%s\n", session) > 0);
@@ -188,7 +189,7 @@ static void stubSetValue(CFStringRef key, CFTypeRef value, CFStringRef domain, C
   assert(CFEqual(value, kCFBooleanTrue) || CFEqual(value, kCFBooleanFalse));
   if (useShims) {
     assert(runShim("PIANO_OSK_DEFAULTS_BIN", @[@"write", (__bridge NSString *)domain, (__bridge NSString *)key,
-                                               @"-bool", CFEqual(value, kCFBooleanTrue) ? @"1" : @"0"]));
+                                               @"-bool", CFEqual(value, kCFBooleanTrue) ? @"true" : @"false"]));
     return;
   }
   assert(CFEqual(domain, (__bridge CFStringRef)kUADomain) && CFEqual(key, (__bridge CFStringRef)kUAKey));
@@ -368,7 +369,10 @@ int main(int argc, const char **argv)
       }
       alarm(10);
       int rc = oskWatchMain(argc, argv);
-      assert(enteredLoop == (gLegacyRestart || inAquaSession()));
+      const int session = launchdSession();
+      assert(enteredLoop == (gLegacyRestart || session == kSessionAqua || session == kSessionLoginWindow));
+      if (enteredLoop && !gLegacyRestart) assert(gLoginwindow == (session == kSessionLoginWindow));
+      if (!enteredLoop) assert(rc == (session == kSessionUnknown ? 69 : 0));
       return rc;
     }
     if (argc == 4 && !strcmp(argv[1], "--check")) {
@@ -744,6 +748,11 @@ int main(int argc, const char **argv)
     failPort = true;
     const char *runArgs[] = { "piano-osk-watch", "--run" };
     assert(oskWatchMain(2, runArgs) == 0);
+    // FIXLIST 63: the LoginWindow instance must not exit 0 on a setup failure (launchd would never restart it).
+    setenv("PIANO_OSK_SHIM_SESSION", "LoginWindow", 1);
+    assert(oskWatchMain(2, runArgs) == 69 && gLoginwindow == 1);
+    unsetenv("PIANO_OSK_SHIM_SESSION");
+    gLoginwindow = 0;
     legacyPref = true;
     assert(oskWatchMain(2, runArgs) == 69);
     legacyPref = false;

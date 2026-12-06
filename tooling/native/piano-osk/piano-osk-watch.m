@@ -821,25 +821,47 @@ static void setupApp(void)
   createButton();
 }
 
-// A non-root process can belong to a Background bootstrap session. Check its
-// own launchd manager before touching AppKit, including for a direct --run.
-static BOOL inAquaSession(void)
+// The launchd session this process runs in, checked before AppKit is touched (a non-root process can belong to a
+// Background bootstrap session, including for a direct --run): Aqua (the user's GUI session), LoginWindow (the
+// LoginWindow LaunchAgent, root, the cold-boot login window), Other (Background and the rest: nothing to show), or
+// Unknown (launchctl did not answer: a transient error, never read as "nothing to do").
+enum { kSessionUnknown = -1, kSessionOther = 0, kSessionAqua = 1, kSessionLoginWindow = 2 };
+static int launchdSession(void)
 {
   FILE *manager = popen("/bin/launchctl managername", "r");
-  if (!manager) return NO;
+  if (!manager) return kSessionUnknown;
   char name[32];
-  BOOL aqua = fgets(name, sizeof name, manager) && !strcmp(name, "Aqua\n");
-  return pclose(manager) == 0 && aqua;
+  const BOOL answered = fgets(name, sizeof name, manager) != NULL;
+  if (pclose(manager) != 0 || !answered) return kSessionUnknown;
+  if (!strcmp(name, "Aqua\n")) return kSessionAqua;
+  if (!strcmp(name, "LoginWindow\n")) return kSessionLoginWindow;
+  return kSessionOther;
 }
 
 static int runAgent(void)
 {
   gLegacyRestart = boolPref(kOwnDomain, @"oskLegacyRestart") == 1;
-  if (!gLegacyRestart && !inAquaSession()) return 0;
-  if (!gLegacyRestart) gLoginwindow = 0;
-  gProvisionSession = !gLegacyRestart && boolPref(kOwnDomain, @"oskSessionProvisioned") != 1;
+  // Normal mode: Aqua converges on the stored keyboard state. The LoginWindow instance is the only working path to an
+  // OSK at the cold-boot login window (the login-window feature store rejects the write on 27.3: FIXLIST 63), so it
+  // runs too, with the loginwindow apply/guard and without the Aqua provisioning stamp. Background exits 0 (nothing
+  // to show). An unknown session exits nonzero so launchd (KeepAlive SuccessfulExit=false) retries.
+  int session = kSessionAqua;
+  if (!gLegacyRestart) {
+    session = launchdSession();
+    if (session == kSessionUnknown) {
+      os_log_error(gLog, "launchctl managername failed: exiting for a launchd retry");
+      return 69;
+    }
+    if (session == kSessionOther) return 0;
+    gLoginwindow = session == kSessionLoginWindow;
+    if (gLoginwindow) os_log(gLog, "session loginwindow (LoginWindow launchd session, uid %u)", (unsigned)getuid());
+  }
+  const BOOL loginwindowAgent = !gLegacyRestart && session == kSessionLoginWindow;
+  gProvisionSession = !gLegacyRestart && !loginwindowAgent && boolPref(kOwnDomain, @"oskSessionProvisioned") != 1;
   gStartMs = nowMs();
-  gExitStatus = gLegacyRestart ? 69 : 0;
+  // The LoginWindow instance leaves its loop with 0 only on launchd's SIGTERM; a setup failure exits nonzero so
+  // KeepAlive restarts it (exit 0 there would leave the login window without a keyboard until the next boot).
+  gExitStatus = gLegacyRestart || loginwindowAgent ? 69 : 0;
   gPort = IONotificationPortCreate(kIOMainPortDefault);
   CFRunLoopSourceRef notifications = gPort ? IONotificationPortGetRunLoopSource(gPort) : NULL;
   CFMutableDictionaryRef pianoMatching = notifications ? IOServiceMatching("PianoKeyboard") : NULL;

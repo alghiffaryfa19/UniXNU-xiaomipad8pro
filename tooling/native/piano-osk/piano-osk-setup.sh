@@ -119,11 +119,16 @@ case "$MODE" in
       /bin/bash "$0" --enable --session-prefs && set_key com.unixnu.piano oskSessionProvisioned 1
     fi
     if [ "$EUID" != 0 ] && [ "$(read_key com.unixnu.piano oskPinyinProvisioned)" != 1 ]; then
+      manager=Aqua
       if [ "$legacy" != 1 ]; then
-        manager=$("${PIANO_OSK_LAUNCHCTL_BIN:-/bin/launchctl}" managername) || exit 0
-        [ "$manager" = Aqua ] || exit 0
+        # A failed query is transient: exit nonzero so launchd (KeepAlive SuccessfulExit=false) retries. Background
+        # has nothing to show; LoginWindow skips the per-user input method but still starts the watcher (FIXLIST 63).
+        manager=$("${PIANO_OSK_LAUNCHCTL_BIN:-/bin/launchctl}" managername) || exit 75
+        case "$manager" in Aqua | LoginWindow) ;; *) exit 0 ;; esac
       fi
-      "${PIANO_OSK_PINYIN_BIN:-/usr/local/libexec/piano-osk-pinyin}" && set_key com.unixnu.piano oskPinyinProvisioned 1
+      if [ "$manager" = Aqua ]; then
+        "${PIANO_OSK_PINYIN_BIN:-/usr/local/libexec/piano-osk-pinyin}" && set_key com.unixnu.piano oskPinyinProvisioned 1
+      fi
     fi
     # A missing input method must not keep the touch keyboard from starting.
     exec "$WATCH_BIN" --run

@@ -57,6 +57,7 @@ SHIM
 cat > "$out/launchctl" <<'SHIM'
 #!/bin/sh
 [ "$1" = managername ] || exit 64
+[ "${PIANO_OSK_SHIM_SESSION:-}" != FAIL ] || exit 1
 echo "${PIANO_OSK_SHIM_SESSION:-Aqua}"
 SHIM
 chmod +x "$out/piano-osk-watch" "$out/activateSettings" "$out/launchctl"
@@ -248,14 +249,46 @@ session_state 1 1
 
 session_state 0 1
 before=$(writes)
-for session in LoginWindow Background; do
-  export PIANO_OSK_SHIM_SESSION=$session
-  "$setup" --watch-session
-  "$out/osk_daemon_host" --run
-done
-unset PIANO_OSK_SHIM_SESSION
+export PIANO_OSK_SHIM_SESSION=Background
+"$setup" --watch-session
+"$out/osk_daemon_host" --run
 [ "$(writes)" = "$before" ] && [ "$(activations)" = 0 ] && [ ! -s "$PIANO_OSK_PINYIN_LOG" ] || exit 1
-echo "LoginWindow and Background: wrapper and direct --run exited 0 before provisioning or event loop"
+echo "Background: wrapper and direct --run exited 0 before provisioning or event loop"
+
+# FIXLIST 63: the LoginWindow instance (normal mode, no feature store) reaches the event loop as the login window:
+# no keyboard -> the OSK shows; the cover attached -> it stays hidden. Never the Aqua provisioning stamp, dwell or
+# the per-user input method.
+export PIANO_OSK_SHIM_SESSION=LoginWindow
+for cover in -1 1; do
+  for entry in wrapper direct; do
+    session_state 0 1
+    if [ "$entry" = wrapper ]; then
+      PIANO_OSK_SHIM_COVER=$cover "$setup" --watch-session > "$out/lw"
+    else
+      PIANO_OSK_SHIM_COVER=$cover "$out/osk_daemon_host" --run > "$out/lw"
+    fi
+    if [ "$cover" = 1 ]; then
+      [ "$(activations)" = 0 ] && [ ! -s "$PIANO_OSK_LIVE_LOG" ] && [ "$(pref "$ua" virtualKeyboardOnOff)" = 0 ] || exit 1
+    else
+      [ "$(activations)" = 1 ] && [ "$(cat "$PIANO_OSK_LIVE_LOG")" = 1 ] && [ "$(pref "$ua" virtualKeyboardOnOff)" = 1 ] || exit 1
+    fi
+    [ "$(pref "$ua" dwellEnabled)" = 1 ] && ! pref "$own" oskSessionProvisioned && [ ! -s "$PIANO_OSK_PINYIN_LOG" ] || exit 1
+  done
+done
+echo "LoginWindow: wrapper and direct --run reached the event loop; no keyboard -> shown, cover -> hidden; no provisioning"
+
+# An unanswered session query is transient: nonzero (launchd retries), never 0, and nothing is written.
+export PIANO_OSK_SHIM_SESSION=FAIL
+session_state 0 1
+before=$(writes)
+rc=0; "$out/osk_daemon_host" --run || rc=$?
+[ "$rc" = 69 ] || exit 1
+want=69; [ "$EUID" = 0 ] || want=75   # non-root: the wrapper's own query; root: the watcher's
+rc=0; "$setup" --watch-session || rc=$?
+[ "$rc" = "$want" ] || exit 1
+[ "$(writes)" = "$before" ] && [ "$(activations)" = 0 ] || exit 1
+unset PIANO_OSK_SHIM_SESSION
+echo "Session query failure: direct --run exit 69, wrapper exit 75, nothing written"
 
 # Respect opt-out and a later user change to dwell once the stamp exists.
 session_state 0 1
