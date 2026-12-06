@@ -1923,6 +1923,13 @@ struct FeedModel {
   bool edgeOut = false, watchdog = false, idle = false;
   uint32_t collisions = 0, starvations = 0, downloads = 0, unannounced = 0, idleCollisions = 0, idleEntries = 0, announces = 0;
   uint64_t rng = 0x9e3779b97f4a7c15ull;
+  // Free-running (w49-r5u6, 2026-12-06): from freeRunFromUs to freeRunUntilUs the controller scans a frame every freeRunUs and
+  // announces it, whether it was read or not; the next scan rewrites the buffer, so a read still running then gets a torn frame (a
+  // bad checksum). Afterwards it idles (one frame announced every announceUs).
+  uint64_t freeRunUs = 0, freeRunFromUs = 0, freeRunUntilUs = 0, lastAnnounceUs = 0;
+  bool freeRunDone = false, lastTorn = false;
+  uint32_t torn = 0, freeRunReads = 0;
+  bool freeRunning(uint64_t t) const { return freeRunUs && !watchdog && t >= freeRunFromUs && t < freeRunUntilUs; }
   bool chance(uint32_t odds)
   {
     rng = rng * 6364136223846793005ull + 1442695040888963407ull;
@@ -1932,6 +1939,22 @@ struct FeedModel {
   // Each step: the finger (active from its landing on), the idle entry, the edge. Returns true when the line rose.
   bool step(uint64_t t, bool finger)
   {
+    if (freeRunning(t)) {
+      idle = false;
+      if (t < readyAt) return false;
+      if (t - readyAt >= freeRunUs) readyAt = t;   // entering the free run
+      lastAnnounceUs = readyAt;
+      readyAt += freeRunUs;   // the next scan, read or not, on the controller's own clock
+      edgeOut = true;
+      return true;
+    }
+    if (freeRunUs && !freeRunDone && !watchdog && t >= freeRunUntilUs) {
+      freeRunDone = idle = true;
+      ++idleEntries;
+      idleSinceUs = t;
+      readyAt = t + announceUs;
+      edgeOut = false;
+    }
     if (finger && !watchdog) {
       if (idle) {
         idle = false;
@@ -1957,6 +1980,15 @@ struct FeedModel {
   // A read from t for readUs: the frame (false: a watchdog frame, or a collision that starts the watchdog).
   bool read(uint64_t t, uint64_t readUs)
   {
+    lastTorn = false;
+    if (freeRunning(t)) {
+      ++freeRunReads;
+      if (!edgeOut) ++unannounced;
+      lastTorn = t + readUs > readyAt;   // the next scan began rewriting the buffer during the read
+      if (lastTorn) ++torn;
+      edgeOut = false;
+      return true;
+    }
     if (watchdog) {
       readyAt = t + readUs + scanUs;   // its next 0xfd block
       edgeOut = false;
@@ -1994,6 +2026,7 @@ struct FeedModel {
   }
   void check(uint64_t t)
   {
+    if (freeRunning(t)) return;
     if (!watchdog && edgeOut && t >= readyAt && t - readyAt > unreadLimitUs) {
       ++starvations;
       watchdog = true;
@@ -2017,11 +2050,15 @@ struct LoopRules {
   bool previous = false;
   bool noGrace = false;
   uint32_t blindMs = 0;
+  bool restWhileActive = false;   // w49-r5u6's busy rule: an active controller (edges within kQuietMs) did not keep the busy pace
 };
 const LoopRules kDefaultRules{}, kAttendRules{true}, kDeskDiagRules{false, false, kNoEdgeBusyMs}, kDesk1Rules{false, true, kNoEdgeBusyMs};
+const LoopRules kW49Rules{false, false, 0, true};
 struct FeedRun {
   unsigned reads = 0, frames = 0, wakeups = 0, edgeReads = 0, levelReads = 0, blindReads = 0, downloads = 0, watchdogFrames = 0;
   unsigned stalls = 0, settled = 0, quiets = 0;
+  unsigned tornReads = 0, lostContacts = 0, restPassesActive = 0, lateFreeRunReads = 0, restFreeRunReads = 0, restTorn = 0;
+  uint64_t secondSeenUs = 0, firstRestAfterFreeRunUs = 0, maxFreeRunWaitUs = 0;
   uint64_t firstSeenUs = 0, maxGapUs = 0, maxWaitUs = 0, learnedUs = 0, lastLiftUs = 0;
   FeedModel m;
 };
@@ -2032,6 +2069,8 @@ struct FeedSetup {
   uint64_t watchdogAt = 0;         // the controller goes to 0xfd by itself then (0: never)
   uint64_t startUs = 0;
   uint64_t idleAfterUs = 0;        // the controller idles (0: never)
+  uint64_t freeRunUs = 0, freeRunFromUs = 0, freeRunUntilUs = 0;   // the controller free-running (FeedModel)
+  uint64_t finger2On = ~0ull, finger2Off = ~0ull;                  // a second touch
 };
 static FeedRun simulateFeed(LoopRules rules, const FeedSetup &s)
 {
@@ -2041,6 +2080,9 @@ static FeedRun simulateFeed(LoopRules rules, const FeedSetup &s)
   r.m.readyAt = s.scanUs;
   r.m.startUs = s.startUs;
   r.m.idleAfterUs = s.idleAfterUs;
+  r.m.freeRunUs = s.freeRunUs;
+  r.m.freeRunFromUs = s.freeRunFromUs;
+  r.m.freeRunUntilUs = s.freeRunUntilUs;
   TouchPace pace = touchPace(kIdleReadMs, 0, rules.blindMs);
   WatchdogRecovery wd;
   StartGrace grace;
@@ -2054,7 +2096,8 @@ static FeedRun simulateFeed(LoopRules rules, const FeedSetup &s)
   bool locked = false, learned = false;
   auto relearn = [&] { probe = samples = 0; locked = learned = false; };
   while (t < s.durationUs) {
-    const bool finger = t >= s.fingerOn && t < s.fingerOff;
+    const bool finger2 = t >= s.finger2On && t < s.finger2Off;
+    const bool finger = (t >= s.fingerOn && t < s.fingerOff) || finger2;
     if (s.watchdogAt && t >= s.watchdogAt && !r.m.watchdog && r.m.downloads == 0) r.m.watchdog = true;
     if (r.m.step(t, finger)) {   // the rising edge, into TLMM's latch (unless lost)
       ++edgeCount;
@@ -2101,9 +2144,23 @@ static FeedRun simulateFeed(LoopRules rules, const FeedSetup &s)
       if (lastRead && t - lastRead > r.maxGapUs) r.maxGapUs = t - lastRead;
       lastRead = t;
       ++r.reads;
-      const bool frame = r.m.read(t, kReadUs);
+      const bool freeRun = r.m.freeRunning(t);
+      if (freeRun) {
+        const uint64_t wait = t - r.m.lastAnnounceUs;
+        if (wait > r.maxFreeRunWaitUs) r.maxFreeRunWaitUs = wait;
+        if (wait + kReadUs > r.m.freeRunUs) ++r.lateFreeRunReads;
+        if (rest) ++r.restFreeRunReads;
+      }
+      const bool read = r.m.read(t, kReadUs);
+      const bool tornFrame = r.m.lastTorn;
+      const bool frame = read && !tornFrame;
       t += kReadUs;
-      if (frame) {
+      if (tornFrame) {   // a bad checksum: not a frame; a contact forming or on is lost (PianoTouch::serve lost())
+        ++r.tornReads;
+        if (rest) ++r.restTorn;
+        if (touching) ++r.lostContacts;
+        touching = false;
+      } else if (frame) {
         ++r.frames;
         wdtRun = 0;
         if (!learned) {
@@ -2114,6 +2171,7 @@ static FeedRun simulateFeed(LoopRules rules, const FeedSetup &s)
         const bool was = touching;
         touching = learned && finger;
         if (touching && !r.firstSeenUs) r.firstSeenUs = t;
+        if (touching && finger2 && !r.secondSeenUs) r.secondSeenUs = t;
         if (was && !touching) r.lastLiftUs = t;
       } else {
         ++r.watchdogFrames;
@@ -2154,8 +2212,11 @@ static FeedRun simulateFeed(LoopRules rules, const FeedSetup &s)
       continue;
     }
     const bool learning = !learned && (rules.previous || rules.blindMs || !quiet.quiet);
-    const bool busy = touching || learning || wdtRun;
+    const bool busy = rules.previous || rules.blindMs || rules.restWhileActive ? touching || learning || wdtRun
+                                                                               : paceBusy(touching, learning, wdtRun, true, quiet);
     rest = pace.idle(t / 1000, busy);
+    if (rest && r.m.freeRunning(t)) ++r.restPassesActive;
+    if (rest && s.freeRunUs && t >= s.freeRunUntilUs && !r.firstRestAfterFreeRunUs) r.firstRestAfterFreeRunUs = t;
     nextPass = t + 1000;   // busy: the latch every 1 ms
     if (rest && !edgePending) {
       const uint64_t due = lastRead + pace.idleMs * 1000ull;
@@ -2325,6 +2386,44 @@ static void testPace()
   }
 }
 
+// w49-r5u6 (2026-12-06, both pads): the controller stays active after a lift, scanning a frame every ~10 ms whether it was read or
+// not. The rest pace that began kHoldMs after the lift read the latch once per idle period, mid-rewrite (~47 % bad checksums); each
+// bad frame dropped a forming contact and the controller never went quiet: touch dead. The busy pace holds while the controller is
+// active (TouchPace.h paceBusy): every announced frame read on time, never torn; the idle pace only kQuietMs after its last edge
+// (and kHoldMs after that). A second touch during the active stretch is seen at once.
+static void testActiveAfterLift()
+{
+  Quiet q;
+  q.started(0);
+  CHECK(paceBusy(false, false, false, true, q) && !paceBusy(false, false, false, false, q));   // active; no latch: as before
+  CHECK(q.step(400) && !paceBusy(false, false, false, true, q) && paceBusy(true, false, false, true, q) && paceBusy(false, false, true, true, q));
+  constexpr uint64_t kOn = 2000000, kOff = 2500000, kRunUntil = 8000000, kTap = 5000000, kScan = 9700;   // ~103 Hz
+  FeedSetup s{12000000, 0, kOn, kOff};
+  s.freeRunUs = kScan;
+  s.freeRunFromUs = kOff;
+  s.freeRunUntilUs = kRunUntil;
+  s.finger2On = kTap;
+  s.finger2Off = kTap + 500000;
+  const FeedRun before = simulateFeed(kW49Rules, s), now = simulateFeed(kDefaultRules, s);
+  std::printf("feed: active %llu s after a lift (a scan every %.1f ms): w49's rules %u of %u reads torn, %u contacts lost, %u rest passes "
+              "while active (%u of %u rest-paced reads torn), the tap %s; busy until quiet: %u torn, max wait %llu us, the tap seen after %llu ms, idle pace %llu ms after "
+              "the last scan\n", (unsigned long long)((kRunUntil - kOff) / 1000000), kScan / 1000.0, before.tornReads,
+              before.m.freeRunReads, before.lostContacts, before.restPassesActive, before.restTorn, before.restFreeRunReads, before.secondSeenUs ? "seen" : "never seen", now.tornReads,
+              (unsigned long long)now.maxFreeRunWaitUs, (unsigned long long)((now.secondSeenUs - kTap) / 1000),
+              (unsigned long long)((now.firstRestAfterFreeRunUs - now.m.lastAnnounceUs) / 1000));
+  // The failure reproduced: rest-paced reads of the active controller, torn at about the tablet's rate (~47 %).
+  CHECK(before.restPassesActive > 0 && before.restFreeRunReads >= 20 && before.restTorn * 3 >= before.restFreeRunReads);
+  // The fix: every announced frame read before the next scan, none torn, nothing read unannounced, no rest pass while active.
+  CHECK(now.m.freeRunReads > (kRunUntil - kOff) / kScan * 9 / 10 && now.tornReads == 0 && now.lateFreeRunReads == 0);
+  CHECK(now.maxFreeRunWaitUs <= 2000 && now.m.unannounced == 0 && now.restPassesActive == 0 && now.lostContacts == 0);
+  CHECK(now.m.collisions == 0 && now.m.starvations == 0 && now.downloads == 0 && now.blindReads == 0);
+  CHECK(now.secondSeenUs && now.secondSeenUs - kTap <= 30000);
+  // The idle pace again only after kQuietMs without an edge and the hold.
+  CHECK(now.m.lastAnnounceUs + kScan >= kRunUntil && now.firstRestAfterFreeRunUs + 1000 >= now.m.lastAnnounceUs + (kQuietMs + kHoldMs) * 1000ull &&   // ms clocks
+        now.firstRestAfterFreeRunUs <= now.m.lastAnnounceUs + (kQuietMs + kHoldMs + 20) * 1000ull);
+  CHECK(now.quiets >= 1);
+}
+
 // The reference of a controller that went quiet (TouchMatrix.h matrixSettle): the type from at least kQuietFrames probe frames, then
 // the median of at least kQuietFrames samples; a touch afterwards decodes as with a full reference.
 static void testSettle()
@@ -2458,6 +2557,7 @@ int main(int argc, char **argv)
   testCorruptFramesDuringContact();
   testClock();
   testPace();
+  testActiveAfterLift();
   testIrqIdleEdge();
   testSettle();
   if (failures) {
@@ -2466,6 +2566,6 @@ int main(int argc, char **argv)
   }
   std::printf("PASS: PianoTouch host tests (NT36532E model over whole transfers and by hand, %d real image(s), matrix, calibration, "
               "orientation, tip, HID, rotation, points, tracker, palms, gestures, gestures under rotation, burst hold, clocks, "
-              "pace, the quiet reference, power states, the probe)\n", argc - 1);
+              "pace, the active controller after a lift, the quiet reference, power states, the probe)\n", argc - 1);
   return 0;
 }
