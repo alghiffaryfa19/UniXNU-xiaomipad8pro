@@ -77,6 +77,21 @@ int main(void)
   assert(!osk_session_loginwindow("leo"));
   assert(!osk_session_loginwindow("owner"));
 
-  puts("osk policy: edges, first observation, unreadable property, opt-out, multi-source presence, pin, exclusion and session passed");
+  // r5u9c dot geometry: home on the right edge inside the visible frame (Dock/menu bar excluded), clamp, tap slop.
+  {
+    const struct osk_rect vis = {0, 80, 1600, 900};   // a bottom Dock of 80 pt and the menu bar removed
+    const struct osk_rect h = osk_dot_home(vis, OSK_DOT_SIZE, OSK_DOT_SIZE);
+    assert(h.x == 1600 - 64 - OSK_DOT_INSET && h.y > vis.y + 300 && h.y + h.h < vis.y + vis.h);
+    const struct osk_rect off = osk_dot_clamp((struct osk_rect){-500, -500, 64, 64}, vis);
+    assert(off.x == 8 && off.y == 88);   // never under the Dock
+    const struct osk_rect hi = osk_dot_clamp((struct osk_rect){5000, 5000, 64, 64}, vis);
+    assert(hi.x == 1600 - 64 - 8 && hi.y == 80 + 900 - 64 - 8);
+    const struct osk_rect in = osk_dot_clamp((struct osk_rect){300, 400, 64, 64}, vis);
+    assert(in.x == 300 && in.y == 400);
+    assert(OSK_DOT_SIZE >= 64 && OSK_DOT_VISUAL >= 56);
+    assert(osk_is_tap(0, 0) && osk_is_tap(6, 6) && !osk_is_tap(10, 0) && !osk_is_tap(-8, 8));
+  }
+
+  puts("osk policy: edges, first observation, unreadable property, opt-out, multi-source presence, pin, exclusion, session and dot geometry passed");
   return 0;
 }

@@ -27,6 +27,11 @@
 // no polling; the one-shot timer is just the inert log when the cover driver never appears. The owner's explicit
 // opt-out wins over everything: com.unixnu.piano oskAutoToggle=false silences the auto show/hide so it never fights a
 // manual choice (the button keeps working).
+// r5u9c (2026-12-06 21:xx, pad1 r5u9b full OSK with the cover typing): the decided state is pushed to the live panel at
+// agent start and on every session switch (unlock, switch back) even when the pref already matches; fail open: only a
+// confirmed keyboard (cover link ok, or a real USB/BT HID keyboard) hides. The dot is a 64x64 pt target (56 pt visual)
+// at the right edge inside NSScreen.visibleFrame (never over the Dock), draggable (the place is kept, clamped on screen
+// changes); one tap reopens the full panel also when it is minimized to Apple's pill (Assistive Control off/on).
 //
 //   piano-osk-watch --run                     the Aqua LaunchAgent (oskLegacyRestart also enables the LoginWindow instance)
 //   piano-osk-watch --check                   read only: every input and the next decision
@@ -53,7 +58,8 @@
 enum { kKextWaitMs = 300000, kLoginGuardIntervalS = 2, kLoginGuardMaxTicks = 15 };
 static const CFTimeInterval kReverifyDelayS = 1.0;
 static const CFTimeInterval kLongPressS = 0.6, kConfirmS = 4.0;   // the dot's long press and its close target's lifetime
-static const CGFloat kPillW = 64, kPillH = 44, kConfirmW = 132;   // >= 44 pt touch targets   // the Aqua guard's one-shot re-check after a change notification / show
+static const CGFloat kPillW = OSK_DOT_SIZE, kPillH = OSK_DOT_SIZE, kConfirmW = 132;   // a 64x64 pt hit area (owner 12-06 21:3x)
+static const CFTimeInterval kReopenGapS = 0.35;   // a dot tap on a minimized/open panel: off, then on again after this gap
 static const char *const kActivatePath = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings";
 static const char *const kUACPath =
     "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Frameworks/UniversalAccessCore.framework/UniversalAccessCore";
@@ -92,6 +98,13 @@ static NSWindow *gButton;
 static uint64_t gStartMs;
 static int gExitStatus;
 static BOOL gLegacyRestart, gProvisionSession;
+static int gForceApply;              // the next evaluate re-applies the live panel state (agent start, session switch)
+static BOOL gDotPlaced;              // the user dragged the dot: keep its place
+static NSPoint gDotOrigin;
+static NSPoint gPressStart, gPressWindowOrigin;
+static BOOL gDragging;
+static CFRunLoopTimerRef gReopenTimer;
+static id gWsActiveObserver, gUnlockObserver;
 
 static uint64_t nowMs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
 
@@ -288,8 +301,12 @@ static int textFieldFocused(void)
 // ---- the floating touch button (REA 2c) -----------------------------------------------------------------------------------------------------
 
 static void buttonTapped(void);
+static void raiseButton(void);
+static int countKeyboardHIDs(void);
 static void pillPress(void);
 static void pillRelease(void);
+static void pillDragBegan(void);
+static void pillDragEnded(void);
 
 @interface OskButtonPanel : NSPanel
 @end
@@ -307,7 +324,11 @@ static void pillRelease(void);
 - (void)drawRect:(NSRect)dirty
 {
   (void)dirty;
-  NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:15 yRadius:15];
+  // The dot: a 56 pt circle centred in the 64x64 hit area; the close target: the whole widened rect.
+  const CGFloat inset = gConfirmClose ? 2 : (OSK_DOT_SIZE - OSK_DOT_VISUAL) / 2.0;
+  const NSRect body = NSInsetRect(self.bounds, inset, inset);
+  NSBezierPath *pill = gConfirmClose ? [NSBezierPath bezierPathWithRoundedRect:body xRadius:18 yRadius:18]
+                                     : [NSBezierPath bezierPathWithOvalInRect:body];
   if (gConfirmClose) [[NSColor colorWithCalibratedRed:0.75 green:0.12 blue:0.12 alpha:0.92] setFill];
   else [[NSColor colorWithCalibratedWhite:0.07 alpha:0.60] setFill];
   [pill fill];
@@ -316,7 +337,7 @@ static void pillRelease(void);
   [pill stroke];
   NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
   style.alignment = NSTextAlignmentCenter;
-  NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:19 weight:NSFontWeightMedium],
+  NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:gConfirmClose ? 19 : 26 weight:NSFontWeightMedium],
                           NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.96 alpha:0.92],
                           NSParagraphStyleAttributeName: style};
   NSString *glyph = gConfirmClose ? @"✕ Close" : @"⌨";
@@ -332,11 +353,29 @@ static void pillRelease(void);
 - (void)mouseDown:(NSEvent *)event
 {
   (void)event;
+  gPressStart = NSEvent.mouseLocation;
+  gPressWindowOrigin = self.window.frame.origin;
+  gDragging = NO;
   pillPress();
+}
+- (void)mouseDragged:(NSEvent *)event
+{
+  (void)event;
+  const NSPoint p = NSEvent.mouseLocation;
+  const CGFloat dx = p.x - gPressStart.x, dy = p.y - gPressStart.y;
+  if (!gDragging && osk_is_tap(dx, dy)) return;
+  if (!gDragging) pillDragBegan();
+  gDragging = YES;
+  [self.window setFrameOrigin:NSMakePoint(gPressWindowOrigin.x + dx, gPressWindowOrigin.y + dy)];
 }
 - (void)mouseUp:(NSEvent *)event
 {
   (void)event;
+  if (gDragging) {
+    gDragging = NO;
+    pillDragEnded();
+    return;
+  }
   pillRelease();
 }
 @end
@@ -345,13 +384,34 @@ static BOOL applyOsk(int on, BOOL provision);
 
 // Open-only (owner spec 2026-12-06): a tap on a closed panel opens it and pins it open for the session (an attach edge
 // then leaves the panel alone); a tap while the panel is open changes nothing — the pill is never a close control.
+static void stopTimer(CFRunLoopTimerRef *t);
+static CFRunLoopTimerRef oneShot(CFTimeInterval s, void (^fire)(void));
+static int uaSetVirtualKeyboardEnabled(int on);
+
 static void buttonTapped(void)
 {
+  if (gLoginwindow < 0) resolveSession();
   if (uaPref() == 1) {
-    os_log(gLog, "button tap: panel already open (close disabled: no hardware keyboard)");
+    // Open but minimized to Apple's small pill (minimize keeps virtualKeyboardOnOff=1), or open behind other windows:
+    // one tap on our dot brings the full panel back by restarting Assistive Control (off, then on after a short gap).
+    // Never a close: the panel is on again within kReopenGapS, and the guard re-asserts it if the off sticks.
+    if (gReopenTimer) return;   // a reopen is already in flight
+    gPinned = 1;
+    gDotOnly = 0;
+    os_log(gLog, "button tap: panel open/minimized -> reopen (Assistive Control off/on)");
+    uaSetVirtualKeyboardEnabled(0);
+    gReopenTimer = oneShot(kReopenGapS, ^{
+      stopTimer(&gReopenTimer);
+      if (uaSetVirtualKeyboardEnabled(1) != 0 && !gLoginwindow) {
+        char cmd[160];
+        snprintf(cmd, sizeof cmd, "/bin/launchctl kickstart gui/%u/com.apple.AssistiveControl >/dev/null 2>&1", (unsigned)getuid());
+        (void)system(cmd);
+      }
+      if (uaPref() != 1) applyOsk(1, NO);
+      if (gButton && gButton.isVisible) [gButton orderFrontRegardless];
+    });
     return;
   }
-  if (gLoginwindow < 0) resolveSession();
   gPinned = 1;
   gUserHid = 0;
   gDotOnly = 0;
@@ -362,23 +422,38 @@ static void buttonTapped(void)
 // The dot is always there once the first observation is in; only a user close with a keyboard attached removes it.
 static int dotWanted(void) { return floatButtonEnabled() && gPrevPhysical >= 0 && !(gDotDismissed && gPrevPhysical == 1); }
 
+static void placeButton(void);
 static void updateButton(void)
 {
   if (!gButton) return;
   const int want = dotWanted();
   if ((BOOL)want == [gButton isVisible]) return;
   if (want) {
-    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
-    if (screen) {
-      const NSRect sf = screen.frame;
-      const NSRect f = gButton.frame;
-      [gButton setFrameOrigin:NSMakePoint(sf.origin.x + sf.size.width - f.size.width - 28, sf.origin.y + 28)];
-    }
+    placeButton();
     [gButton orderFrontRegardless];   // above the login shield regardless of what is frontmost
     os_log(gLog, "floating button shown (physical %{public}s, pinned %{public}s)", gPrevPhysical ? "yes" : "no", gPinned ? "yes" : "no");
   } else {
     [gButton orderOut:nil];
     os_log(gLog, "floating button hidden (physical %{public}s, pinned %{public}s)", gPrevPhysical ? "yes" : "no", gPinned ? "yes" : "no");
+  }
+}
+
+// The dot's place: the home spot inside NSScreen.visibleFrame (never over the Dock or the menu bar), or where the user
+// dragged it, clamped into the visible frame again (a Dock / resolution / rotation change can shrink it).
+static void placeButton(void)
+{
+  if (!gButton) return;
+  {
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    if (screen) {
+      const NSRect vf = screen.visibleFrame;
+      const struct osk_rect visible = {vf.origin.x, vf.origin.y, vf.size.width, vf.size.height};
+      const NSRect f = gButton.frame;
+      struct osk_rect r = gDotPlaced ? (struct osk_rect){gDotOrigin.x, gDotOrigin.y, f.size.width, f.size.height}
+                                     : osk_dot_home(visible, f.size.width, f.size.height);
+      r = osk_dot_clamp(r, visible);
+      [gButton setFrameOrigin:NSMakePoint(r.x, r.y)];
+    }
   }
 }
 
@@ -463,9 +538,38 @@ static void pillRelease(void)
   }
 }
 
+static void pillDragBegan(void)
+{
+  stopTimer(&gPressTimer);   // a drag is never a tap or a long press
+  gPressInConfirm = 0;
+  if (gConfirmClose) setConfirm(0);
+}
+
+static void pillDragEnded(void)
+{
+  if (!gButton) return;
+  NSScreen *screen = gButton.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+  NSRect f = gButton.frame;
+  if (screen) {
+    const NSRect vf = screen.visibleFrame;
+    const struct osk_rect r = osk_dot_clamp((struct osk_rect){f.origin.x, f.origin.y, f.size.width, f.size.height},
+                                            (struct osk_rect){vf.origin.x, vf.origin.y, vf.size.width, vf.size.height});
+    f.origin = NSMakePoint(r.x, r.y);
+    [gButton setFrameOrigin:f.origin];
+  }
+  gDotPlaced = YES;
+  gDotOrigin = f.origin;
+  os_log(gLog, "floating button dragged to %.0f,%.0f", f.origin.x, f.origin.y);
+}
+
+static void raiseButton(void)
+{
+  if (gButton && gButton.isVisible) [gButton orderFrontRegardless];   // stay above the keyboard panel / its minimized pill
+}
+
 static void createButton(void)
 {
-  const NSRect frame = NSMakeRect(0, 0, kPillW, kPillH);   // 44 pt: the touch-target minimum
+  const NSRect frame = NSMakeRect(0, 0, kPillW, kPillH);   // 64x64 pt hit area, 56 pt visual dot
   // NSPanel + NSWindowStyleMaskNonactivatingPanel: the tap must not activate piano-osk-watch or take the typing focus
   // from SecurityAgent / a password field, and the pill must survive the login shield taking key status.
   OskButtonPanel *window = [[OskButtonPanel alloc] initWithContentRect:frame
@@ -573,6 +677,7 @@ static void uaSettingsChanged(void)
 {
   guardCheck("ua-settings-changed");
   armReverify();
+  raiseButton();
 }
 
 static void startGuard(void)
@@ -608,6 +713,25 @@ static void startGuard(void)
   }
 }
 
+// The live panel state without a preference edge (r5u9c, pad1 r5u9b: the full OSK stayed up with the cover attached):
+// the stored pref can already match while the panel itself does not (a panel left up by the login window, by
+// universalaccessd at login, or across a lock/unlock). At agent start and on every session switch the decided state is
+// pushed to Assistive Control directly. Fail open (owner 21:4x): only a confirmed physical keyboard ever hides.
+static void liveApply(int on, const char *why)
+{
+  if (uaPref() != on) {
+    applyOsk(on, NO);
+    os_log(gLog, "%{public}s: virtualKeyboardOnOff -> %d (pref edge)", why, on);
+    return;
+  }
+  if (uaSetVirtualKeyboardEnabled(on) != 0 && on && !gLoginwindow) {
+    char cmd[160];
+    snprintf(cmd, sizeof cmd, "/bin/launchctl kickstart gui/%u/com.apple.AssistiveControl >/dev/null 2>&1", (unsigned)getuid());
+    (void)system(cmd);
+  }
+  os_log(gLog, "%{public}s: live panel state re-applied (%{public}s)", why, on ? "shown" : "hidden");
+}
+
 static void evaluate(void)
 {
   if (gLoginwindow < 0) resolveSession();
@@ -615,9 +739,12 @@ static void evaluate(void)
   const int physical = osk_physical_present(pogo, gExternal);
   if (physical < 0) return;   // the HID enumeration has not completed: never guess
   const int enabled = autoToggleEnabled();
+  const int force = gForceApply;
+  gForceApply = 0;
   // No pin exemption any more (owner final spec): a keyboard edge always collapses the panel to the dot.
   const enum osk_action action = osk_decide_ex(physical, gPrevPhysical, enabled, 0);
   if (physical != gPrevPhysical) {
+    const int first = gPrevPhysical < 0;
     gDotDismissed = 0;   // attach: the dot is shown afresh; detach: it comes back even after a dot close
     gDotOnly = 0;
     gPinned = 0;
@@ -633,6 +760,7 @@ static void evaluate(void)
       if (action == OSK_SHOW) gUserHid = 0;
       const BOOL applied = applyOsk(action == OSK_SHOW, gProvisionSession);
       if (applied) ++gToggles;
+      else if (first || force) liveApply(action == OSK_SHOW, first ? "agent start" : "session switch");
       if (action == OSK_SHOW) armReverify();   // Aqua: re-check once that the show stuck
       os_log(gLog, "%{public}s: keyboard %{public}s -> virtualKeyboardOnOff=%d (physical %d->%d, pogo %{public}s, external %d, "
                    "opt-out %{public}s, pinned %{public}s, session %{public}s, toggle %u)",
@@ -641,10 +769,49 @@ static void evaluate(void)
              gLoginwindow ? "loginwindow" : "aqua", gToggles);
     }
     gPrevPhysical = physical;
+  } else if (force && enabled) {
+    // A session switch (login, unlock, switch back) with the presence unchanged: the panel follows the state again.
+    if (physical == 1 && !gPinned) liveApply(0, "session switch");
+    else if (physical == 0 && !gDotOnly && !gUserHid) liveApply(1, "session switch");
+    if (physical == 0) armReverify();
   } else if (physical == 0 && !gUserHid && enabled) {
     guardCheck("evaluate");
   }
   updateButton();
+  raiseButton();
+}
+
+// Session switches (login is the agent start itself): the console session becoming active again after a fast user
+// switch, and the screen unlock. Each re-counts the HID keyboards (a keyboard may have come or gone meanwhile) and
+// re-applies the decided state to the live panel.
+static void sessionSwitched(const char *why)
+{
+  os_log(gLog, "session switch: %{public}s -> re-evaluating the keyboard state", why);
+  gForceApply = 1;
+  const int count = countKeyboardHIDs();
+  if (count >= 0) gExternal = count;
+  evaluate();
+}
+
+static void watchSessionSwitches(void)
+{
+  if (gLoginwindow != 0) return;   // the LoginWindow instance ends at login; its start is its only switch
+  if (!gWsActiveObserver)
+    gWsActiveObserver = [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification
+                                                                                     object:nil
+                                                                                      queue:NSOperationQueue.mainQueue
+                                                                                 usingBlock:^(NSNotification *n) {
+                                                                                   (void)n;
+                                                                                   sessionSwitched("session active");
+                                                                                 }];
+  if (!gUnlockObserver)
+    gUnlockObserver = [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"com.apple.screenIsUnlocked"
+                                                                                 object:nil
+                                                                                  queue:NSOperationQueue.mainQueue
+                                                                             usingBlock:^(NSNotification *n) {
+                                                                               (void)n;
+                                                                               sessionSwitched("screen unlocked");
+                                                                             }];
 }
 
 // ---- external USB/BT HID keyboards (REA 2a) -------------------------------------------------------------------------------------------------
@@ -819,6 +986,14 @@ static void setupApp(void)
   [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled
                                                 reason:@"the floating OSK button must respond to a tap at once"];
   createButton();
+  // Dock moves/resizes, display mode and rotation changes: re-place the dot inside the new visible frame.
+  [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                  object:nil
+                                                   queue:NSOperationQueue.mainQueue
+                                              usingBlock:^(NSNotification *n) {
+                                                (void)n;
+                                                placeButton();
+                                              }];
 }
 
 // The launchd session this process runs in, checked before AppKit is touched (a non-root process can belong to a
@@ -886,6 +1061,7 @@ static int runAgent(void)
       hidNotification(NULL, hidFirstIt);   // arms and counts the keyboards already attached
       hidNotification(NULL, hidTermIt);    // arms the terminated notification
       startGuard();                        // re-show a cleared panel (universalaccessd at loginwindow; a user close in Aqua)
+      watchSessionSwitches();              // unlock / switch back: re-apply the live state
       if (NSApp) [NSApp run];   // GUI mode: the AppKit event loop is what delivers the pill's mouseDown
       else CFRunLoopRun();      // the button is off: the Foundation-only loop carries the IOKit notifications
     } else {
@@ -900,6 +1076,15 @@ static int runAgent(void)
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:gUADistObserver];
     gUADistObserver = nil;
   }
+  if (gUnlockObserver) {
+    [NSDistributedNotificationCenter.defaultCenter removeObserver:gUnlockObserver];
+    gUnlockObserver = nil;
+  }
+  if (gWsActiveObserver) {
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:gWsActiveObserver];
+    gWsActiveObserver = nil;
+  }
+  stopTimer(&gReopenTimer);
   if (gLoginGuardTimer) {
     CFRunLoopTimerInvalidate(gLoginGuardTimer);
     CFRelease(gLoginGuardTimer);

@@ -224,11 +224,12 @@ for cover in 1 -1; do
   session_state "$want" 0
   for ((i=0; i<100; i++)); do "$setup" --watch-session > "$out/session"; done
   [ "$(activations)" -eq 0 ]
-  [ ! -s "$PIANO_OSK_LIVE_LOG" ]
+  # r5u9c: every start pushes the decided state to the live panel once (the pref already matched: no write, no activate)
+  [ "$(grep -cx "$want" "$PIANO_OSK_LIVE_LOG")" -eq 100 ] && [ "$(wc -l < "$PIANO_OSK_LIVE_LOG")" -eq 100 ] || exit 1
   [ "$(pref "$own" oskSessionProvisioned)" = 1 ]
   [ "$(grep -cx "$own oskSessionProvisioned=1" "$PIANO_OSK_SHIM_STATE")" = 1 ]
   if [ "$EUID" != 0 ]; then [ "$(wc -l < "$PIANO_OSK_PINYIN_LOG")" -eq 1 ]; fi
-  echo "Aqua cover=$cover: 100/100 starts reached event loop, exited 0 on request, 0 activations, 1 session stamp"
+  echo "Aqua cover=$cover: 100/100 starts reached event loop, exited 0 on request, 0 activations, 100 live re-applies, 1 session stamp"
 
   session_state "$((1-want))" 1
   "$setup" --watch-session > "$out/session"
@@ -239,13 +240,13 @@ done
 session_state 1 0
 PIANO_OSK_SHIM_COVER=0 PIANO_OSK_SHIM_EDGES=1 "$setup" --watch-session > "$out/edges"
 [ "$(activations)" -eq 2 ]
-[ "$(cat "$PIANO_OSK_LIVE_LOG")" = $'0\n1' ]
+[ "$(cat "$PIANO_OSK_LIVE_LOG")" = $'1\n0\n1' ]   # r5u9c: the start re-applies the shown panel live, then the edges
 echo "Changed first start: 1 activation in each cover state; attach and detach: 1 each; cover driver re-matched in the same loop"
 
 session_state 1 1
 "$setup" --watch-session > "$out/dwell"
 [ "$(pref "$ua" dwellEnabled)" = 0 ] && [ "$(pref "$own" oskSessionProvisioned)" = 1 ] || exit 1
-[ "$(activations)" = 0 ] && [ ! -s "$PIANO_OSK_LIVE_LOG" ] || exit 1
+[ "$(activations)" = 0 ] && [ "$(cat "$PIANO_OSK_LIVE_LOG")" = 1 ] || exit 1
 
 session_state 0 1
 before=$(writes)
@@ -268,14 +269,14 @@ for cover in -1 1; do
       PIANO_OSK_SHIM_COVER=$cover "$out/osk_daemon_host" --run > "$out/lw"
     fi
     if [ "$cover" = 1 ]; then
-      [ "$(activations)" = 0 ] && [ ! -s "$PIANO_OSK_LIVE_LOG" ] && [ "$(pref "$ua" virtualKeyboardOnOff)" = 0 ] || exit 1
+      [ "$(activations)" = 0 ] && [ "$(cat "$PIANO_OSK_LIVE_LOG")" = 0 ] && [ "$(pref "$ua" virtualKeyboardOnOff)" = 0 ] || exit 1
     else
       [ "$(activations)" = 1 ] && [ "$(cat "$PIANO_OSK_LIVE_LOG")" = 1 ] && [ "$(pref "$ua" virtualKeyboardOnOff)" = 1 ] || exit 1
     fi
     [ "$(pref "$ua" dwellEnabled)" = 1 ] && ! pref "$own" oskSessionProvisioned && [ ! -s "$PIANO_OSK_PINYIN_LOG" ] || exit 1
   done
 done
-echo "LoginWindow: wrapper and direct --run reached the event loop; no keyboard -> shown, cover -> hidden; no provisioning"
+echo "LoginWindow: wrapper and direct --run reached the event loop; no keyboard -> shown, cover -> hidden (live panel hidden at start); no provisioning"
 
 # An unanswered session query is transient: nonzero (launchd retries), never 0, and nothing is written.
 export PIANO_OSK_SHIM_SESSION=FAIL

@@ -60,8 +60,12 @@ static NSString *runShim(const char *variable, NSArray<NSString *> *arguments)
   return task.terminationStatus ? nil : [[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding];
 }
 // Never resolve or call the host's real UAVirtualKeyboardSetEnabled.
+static unsigned gLiveCalls;
+static int gLiveLast = -1;
 static void stubLiveKeyboard(BOOL on)
 {
+  ++gLiveCalls;
+  gLiveLast = !!on;
   if (useShims) {
     FILE *log = fopen(getenv("PIANO_OSK_LIVE_LOG"), "a");
     assert(log && fprintf(log, "%d\n", !!on) > 0);
@@ -318,6 +322,11 @@ static void reset(void)
   stopTimer(&gPressTimer);
   stopTimer(&gConfirmTimer);
   gDotDismissed = gDotOnly = gConfirmClose = gPressInConfirm = 0;
+  stopTimer(&gReopenTimer);
+  gForceApply = 0;
+  gDotPlaced = NO;
+  gLiveCalls = 0;
+  gLiveLast = -1;
   gAXFocus = -1;
   gButton = nil;
   gQueueLen = 0;
@@ -437,20 +446,34 @@ int main(int argc, const char **argv)
     evaluate();
     assert(prefWrites == 3 && activateCalls == 3 && prefValue() == 1);
 
-    // (iii) The open-only pill: a tap while the panel is open changes nothing (no write, no apply, no unpin, no gUserHid).
+    // (iii) r5u9c: a tap while the panel is open (minimized to Apple's pill or buried) reopens it: Assistive Control off,
+    // then on again after kReopenGapS; no pref write, no activateSettings, never a close; a second tap in flight is inert.
     reset();
     gPrefObject = @YES;
     gExternal = 0;
     gKeyboard = gFakeKeyboard;
     setAttached(-1);
     buttonTapped();
-    assert(prefWrites == 0 && activateCalls == 0 && prefValue() == 1 && gPinned == 0 && gUserHid == 0);
+    assert(prefWrites == 0 && activateCalls == 0 && prefValue() == 1 && gPinned == 1 && gUserHid == 0);
+    assert(gLiveCalls == 1 && gLiveLast == 0 && gReopenTimer);
+    buttonTapped();
+    assert(gLiveCalls == 1);
+    {
+      const CFAbsoluteTime r0 = CFAbsoluteTimeGetCurrent();
+      while (gReopenTimer && CFAbsoluteTimeGetCurrent() - r0 < 2.0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+      assert(!gReopenTimer && gLiveCalls == 2 && gLiveLast == 1 && prefWrites == 0 && activateCalls == 0 && prefValue() == 1);
+    }
+    reset();
+    gExternal = 0;
+    gKeyboard = gFakeKeyboard;
+    setAttached(-1);
     // (iv) A tap while closed opens the panel and pins it for the session.
     gPrefObject = @NO;
     buttonTapped();
     assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1 && gUserHid == 0);
-    buttonTapped();   // open again: still a no-op
-    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1);
+    buttonTapped();   // open again: a reopen (live off/on), no pref write
+    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1 && gReopenTimer);
+    stopTimer(&gReopenTimer);
     // (v) Final spec: an attach edge collapses the full panel to the dot even after a tap opened it (no pin exemption).
     setAttached(1);
     evaluate();
@@ -461,8 +484,8 @@ int main(int argc, const char **argv)
     gExternal = 0;
     gKeyboard = gFakeKeyboard;
     setAttached(1);
-    evaluate();   // first observation attached -> hide (already 0: no write)
-    assert(gPrevPhysical == 1 && prefValue() == 0);
+    evaluate();   // first observation attached -> hide (already 0: no write, but the live panel is hidden: r5u9c)
+    assert(gPrevPhysical == 1 && prefValue() == 0 && prefWrites == 0 && gLiveCalls == 1 && gLiveLast == 0);
     buttonTapped();
     assert(prefValue() == 1 && gPinned == 1);
 
@@ -600,7 +623,7 @@ int main(int argc, const char **argv)
       assert([gButton canBecomeMainWindow] == NO);
       assert(((NSPanel *)gButton).becomesKeyOnlyIfNeeded == YES);
       assert(((NSPanel *)gButton).hidesOnDeactivate == NO);
-      assert(gButton.frame.size.width == 64 && gButton.frame.size.height == 44);   // the 44 pt touch minimum
+      assert(gButton.frame.size.width == 64 && gButton.frame.size.height == 64);   // r5u9c: the 64x64 pt hit area
 
       // The P1 tap fix + open-only: a mouseDown on an open panel's pill is a no-op; on a closed one it opens + pins.
       reset();
@@ -617,26 +640,88 @@ int main(int argc, const char **argv)
                                    windowNumber:gButton.windowNumber context:nil eventNumber:2 clickCount:1 pressure:0];
       [pill mouseDown:tap];
       [pill mouseUp:up];
-      assert(prefValue() == 1 && gPinned == 0 && prefWrites == 0 && activateCalls == 0);
+      // r5u9c: a tap on an open (minimized) panel reopens it: live off, then on; no pref write, never a close.
+      assert(prefValue() == 1 && gPinned == 1 && prefWrites == 0 && activateCalls == 0 && gLiveCalls == 1 && gLiveLast == 0);
+      stopTimer(&gReopenTimer);
+      gPinned = 0;
       gPrefObject = @NO;
       [pill mouseDown:tap];
       assert(prefValue() == 0);   // a tap acts on release (a press may become a long press)
       [pill mouseUp:up];
       assert(prefValue() == 1 && gPinned == 1 && prefWrites == 1 && activateCalls == 1);
       assert(gButton.contentView == pill);   // the window survived the taps (releasedWhenClosed = NO)
-      // With a keyboard attached a long press widens the pill to the 132x44 close target (right edge kept), then back.
+      // With a keyboard attached a long press widens the pill to the 132x64 close target (right edge kept), then back.
       [gButton setFrameOrigin:NSMakePoint(500, 28)];
       gPrevPhysical = 1;
       [pill mouseDown:tap];
       pillLongPress();
-      assert(gConfirmClose && gButton.frame.size.width == 132 && gButton.frame.size.height == 44 && NSMaxX(gButton.frame) == 564);
+      assert(gConfirmClose && gButton.frame.size.width == 132 && gButton.frame.size.height == 64 && NSMaxX(gButton.frame) == 564);
       [pill mouseUp:up];
       [pill mouseDown:tap];
       [pill mouseUp:up];
       assert(!gConfirmClose && gDotDismissed && gButton.frame.size.width == 64 && NSMaxX(gButton.frame) == 564);
+      // r5u9c: the dot is placed inside the visible frame (never over the Dock), a drag moves it without a tap, and the
+      // dragged place is kept (clamped) on the next placement.
+      gDotDismissed = 0;
+      placeButton();
+      NSScreen *scr = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+      if (scr) assert(NSContainsRect(scr.visibleFrame, gButton.frame));
+      const unsigned wDrag = prefWrites, lDrag = gLiveCalls;
+      gPrefObject = @NO;
+      gPrevPhysical = 0;
+      [pill mouseDown:tap];
+      pillDragBegan();
+      assert(!gPressTimer);
+      [gButton setFrameOrigin:NSMakePoint(-500, -500)];   // dragged off screen
+      pillDragEnded();
+      assert(gDotPlaced && prefWrites == wDrag && gLiveCalls == lDrag && prefValue() == 0);   // a drag never opens
+      if (scr) assert(NSContainsRect(scr.visibleFrame, gButton.frame));                      // clamped back inside
+      placeButton();
+      if (scr) assert(NSContainsRect(scr.visibleFrame, gButton.frame) && NSEqualPoints(gButton.frame.origin, gDotOrigin));
       gButton = nil;
 
     }
+
+    // ---- r5u9c: the live panel follows the decided state at agent start and on every session switch ----
+    // pad1 r5u9b: cover attached and typing, the pref already 0, yet the full panel stayed up (left by the login window).
+    reset();
+    gLoginwindow = 0;
+    gPrefObject = @NO;
+    setAttached(1);
+    gKeyboard = gFakeKeyboard;
+    gExternal = 0;
+    evaluate();                                   // start: pref matches -> no write, but the live panel is hidden
+    assert(prefWrites == 0 && activateCalls == 0 && gLiveCalls == 1 && gLiveLast == 0 && gPrevPhysical == 1);
+    evaluate();                                   // a republish without a switch: nothing
+    assert(gLiveCalls == 1);
+    sessionSwitched("test unlock");               // unlock / switch back: hidden again live (fail-open: only a confirmed keyboard hides)
+    assert(prefWrites == 0 && gLiveCalls == 2 && gLiveLast == 0 && !gForceApply);
+    gPinned = 1;                                  // the owner opened the panel with the dot: a switch keeps it
+    sessionSwitched("test unlock pinned");
+    assert(gLiveCalls == 2);
+    gPinned = 0;
+    // No keyboard: the switch shows the panel live (pref already 1).
+    reset();
+    gLoginwindow = 0;
+    gPrefObject = @YES;
+    setAttached(0);
+    gKeyboard = gFakeKeyboard;
+    gExternal = 0;
+    evaluate();
+    assert(prefWrites == 0 && gLiveCalls == 1 && gLiveLast == 1);
+    sessionSwitched("test session active");
+    assert(prefWrites == 0 && gLiveCalls == 2 && gLiveLast == 1);
+    cancelReverify();
+    // Unknown cover state (-1, driver missing) with no external keyboard: fail open (shown).
+    reset();
+    gLoginwindow = 0;
+    gPrefObject = @NO;
+    setAttached(-1);
+    gKeyboard = gFakeKeyboard;
+    gExternal = 0;
+    evaluate();
+    assert(prefValue() == 1 && gPrevPhysical == 0);
+    cancelReverify();
 
     // ---- owner final spec 2026-12-06: keyboard callbacks, the dot, its long-press close, the virtual-HID exclusion ----
     // (1) No hardware keyboard: full panel + dot; the dot cannot be closed (a long press opens instead).
@@ -684,7 +769,7 @@ int main(int argc, const char **argv)
     uaSettingsChanged();
     cancelReverify();
     assert(prefValue() == 0 && dotWanted());
-    // A long press shows the 132x44 close target (real 0.6 s timer); its own release does not close; a tap on it does.
+    // A long press shows the 132x64 close target (real 0.6 s timer); its own release does not close; a tap on it does.
     pillPress();
     const CFAbsoluteTime lp = CFAbsoluteTimeGetCurrent();
     while (!gConfirmClose && CFAbsoluteTimeGetCurrent() - lp < 2.0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);

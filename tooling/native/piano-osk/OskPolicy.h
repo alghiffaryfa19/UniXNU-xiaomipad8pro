@@ -77,6 +77,33 @@ static inline int osk_hid_excluded_id(long vendor, long product)
   return product == 0x5042 || product == 0x5054 || product == 0x504b || product == 0x5055;
 }
 
+// The floating dot's geometry (owner 2026-12-06 21:3x: a finger-sized reopen target away from the edges and the Dock).
+// Rects are AppKit screen points, origin bottom-left; visible = NSScreen.visibleFrame (menu bar and Dock excluded).
+struct osk_rect { double x, y, w, h; };
+enum { OSK_DOT_SIZE = 64, OSK_DOT_VISUAL = 56, OSK_DOT_INSET = 24, OSK_TAP_SLOP = 10 };
+
+// Home: the right edge, OSK_DOT_INSET in, its centre at 55 % of the visible height (above a bottom-docked keyboard panel,
+// below the menu bar, clear of a bottom Dock).
+static inline struct osk_rect osk_dot_home(struct osk_rect visible, double w, double h)
+{
+  struct osk_rect r = {visible.x + visible.w - w - OSK_DOT_INSET, visible.y + visible.h * 0.55 - h / 2, w, h};
+  return r;
+}
+
+// A dragged dot stays wholly inside the visible frame with a small margin (never under the Dock or off screen).
+static inline struct osk_rect osk_dot_clamp(struct osk_rect f, struct osk_rect visible)
+{
+  const double m = 8;
+  const double minX = visible.x + m, maxX = visible.x + visible.w - f.w - m;
+  const double minY = visible.y + m, maxY = visible.y + visible.h - f.h - m;
+  if (maxX >= minX) f.x = f.x < minX ? minX : f.x > maxX ? maxX : f.x;
+  if (maxY >= minY) f.y = f.y < minY ? minY : f.y > maxY ? maxY : f.y;
+  return f;
+}
+
+// A press that moved less than OSK_TAP_SLOP points is a tap; more is a drag (never opens or closes anything).
+static inline int osk_is_tap(double dx, double dy) { return dx * dx + dy * dy < (double)OSK_TAP_SLOP * OSK_TAP_SLOP; }
+
 // Which session the agent is in (REA 2: the login-window store and the Aqua user store are different gates). The console
 // owner at the login window is loginwindow itself (root), the same strings piano-lw-quiet.sh treats as "no user logged
 // in"; NULL or empty means not resolved yet — treated as the login window, the more conservative branch (it only adds the
