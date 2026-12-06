@@ -90,10 +90,9 @@ always built on your side from your own IPSW. Release assets come only from the 
 ([ci.md](ci.md)).
 
 **What do the developers run daily?**
-Both reference units run one source tree. The v0.2.0-dp2 reference build is `w49-r5u6` (2026-12-06): the round-5 kernel
-plus the GPU temperature-sensor fix, the microphone fix and a new userland, installed on both units. What was checked on it, and what is still
-pending tablet verification, is listed at the top of [STATUS.md](STATUS.md) and in the
-[release notes](release-notes/v0.2.0-dp2.en.md).
+Both tablets run `w49-r5u6` (2026-12-06), the v0.2.0-dp2 reference build. It is the round-5 kernel with the GPU
+temperature-sensor fix, the microphone fix and a new userland. What was checked on it is at the top of [STATUS.md](STATUS.md)
+and in the [release notes](release-notes/v0.2.0-dp2.en.md).
 
 **How do I report or check a problem?**
 Start with [known-issues.md](known-issues.md) and the [release notes](release-notes/v0.2.0-dp2.en.md) — if it is listed,

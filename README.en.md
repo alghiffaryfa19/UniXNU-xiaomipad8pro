@@ -18,8 +18,8 @@ device repository.
   <img src="docs/media/y12m-finder.jpg" width="45%" alt="Finder on the tablet">
 </p>
 
-<!-- IMAGE SLOTS (reviewed files from the lead, docs/images/, URLs pinned to the tag): desktop, on-screen keyboard, a GIF of
-     everyday use. Replace the two y12m images above when they arrive. -->
+<!-- IMAGE SLOTS (reviewed files from the lead, docs/media/, URLs pinned to the tag): desktop, on-screen keyboard, a GIF of
+     everyday use. Replace the two y12m images above when they arrive (new files in docs/media/ with a row each in docs/media/SOURCES.md; drop y12m files no longer referenced). -->
 
 ## Highlights
 
@@ -164,3 +164,7 @@ If this project helps you, you can support the author with a small tip via WeCha
     <td align="center"><img src="docs/media/support-alipay.png" width="200" alt="Alipay"><br>支付宝 Alipay</td>
   </tr>
 </table>
+
+感谢赞助：Accelerator、内陆卡卡
+
+Thanks to our sponsors: Accelerator, 内陆卡卡

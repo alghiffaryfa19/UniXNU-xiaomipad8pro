@@ -17,7 +17,7 @@ Reference build `w49-r5u6`. Details: [docs/release-notes/v0.2.0-dp2.en.md](docs/
   yet), issue forms, `CONTRIBUTING.md`, `SECURITY.md`, `VERSION`.
 - **Settings-file contract:** SKILL §1.4 lists every key of `~/.config/piano/env`.
 - **Main changes since the 2026-11-29 source:**
-  - both units on one source tree, both running `w49-r5u6` (verified on the tablet);
+  - one source tree for both tablets, running `w49-r5u6` (verified on the tablet);
   - 120/60 Hz dynamic refresh, p50 frame time 8.3 ms (verified on the tablet, rounds 4-5, unit 1 12-06);
   - GPU completion and display fence interrupts, zero-copy DPU flips (verified on the tablet, rounds 4-5);
   - 4K60 AVC and HEVC Main10 hardware decode at 59.99 fps (verified on the tablet, unit 2 12-05);
