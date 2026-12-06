@@ -39,7 +39,8 @@ esac
                              ('paired 120 Hz',dict(values,modes='50'),True),
                              ('paired 60 Hz',dict(values,modes='50',hz='60'),True),
                              ('unpaired 60 Hz with 120 Hz initial mode',dict(values,hz='60'),False),
-                             ('wrong width',dict(values,width='3199'),False),('invalid count',dict(values,modes=''),False)]:
+                             ('portrait (auto-rotated)',dict(values,width=values['height'],height=values['width']),True),
+                             ('wrong width',dict(values,width='3199'),False),('square',dict(values,width='2136',height='2136'),False),('invalid count',dict(values,modes=''),False)]:
         result=subprocess.run(['/bin/sh','-s'],input=gate,capture_output=True,text=True,cwd=tmp,
                               env=dict(os.environ,MODE=mode,IDLE=idle,PANEL_FIXTURE=json.dumps(data)))
         assert (result.returncode==0)==expect and panel_passed(result.stdout)==expect,case

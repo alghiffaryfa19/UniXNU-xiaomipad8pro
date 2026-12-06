@@ -23,7 +23,7 @@ def panel_passed(output):
         return False
     display, width, height, count = map(int, mode.groups()[:4])
     hz = float(mode[5])
-    return (0 < display < 2**32 and (width, height) == (3200, 2136) and count in (25, 50)
+    return (0 < display < 2**32 and (width, height) in ((3200, 2136), (2136, 3200)) and count in (25, 50)
             and (59.5 <= hz <= 60.5 or 119.5 <= hz <= 120.5))
 
 

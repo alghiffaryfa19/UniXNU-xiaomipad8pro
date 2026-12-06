@@ -48,7 +48,8 @@ function run() {
         var n = numeric('mode count', $.CFArrayGetCount(modes), true);
         var hz = numeric('refresh', $.CGDisplayModeGetRefreshRate(mode), false);
         var result = 'displayID=' + id + ' pixels=' + w + 'x' + h + ' modes=' + n + ' hz=' + hz;
-        if (w !== 3200 || h !== 2136 || (n !== 25 && n !== 50) ||
+        // either orientation of the native 3200x2136 panel (portrait = 2136x3200 after auto-rotate)
+        if (!((w === 3200 && h === 2136) || (w === 2136 && h === 3200)) || (n !== 25 && n !== 50) ||
                 !(Math.abs(hz - 120) <= 0.5 || Math.abs(hz - 60) <= 0.5))
             return 'panel check: mode mismatch: ' + result;
         return result;
@@ -63,7 +64,7 @@ echo "$session $panel"
 printf '%s\n' "$mode" | PANEL="$panel" LC_ALL=C /usr/bin/awk '
     BEGIN {
         panel = ENVIRON["PANEL"]
-        if (panel !~ /^displayID=[1-9][0-9]* pixels=3200x2136 modes=(25|50) hz=[0-9]+([.][0-9]+)?$/) exit 1
+        if (panel !~ /^displayID=[1-9][0-9]* pixels=(3200x2136|2136x3200) modes=(25|50) hz=[0-9]+([.][0-9]+)?$/) exit 1
         split(panel, fields, " ")
         id = substr(fields[1],11) + 0
         modes = substr(fields[3],7) + 0
