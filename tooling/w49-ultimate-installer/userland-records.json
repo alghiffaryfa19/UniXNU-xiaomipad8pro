@@ -5,7 +5,7 @@
   },
   "releases": [
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-gm/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-gm/deployment.tsv",
       "deployment_sha256": "5cbab7ec9ce32ae118300f3bf4510f122328164d3e8cab035d16c6a5c0da9155",
       "esp_sha256": [
         "02b511f867bc3e3c977327fc1e19b11f04260cec2e6a7a8f07f9afbff10631bf",
@@ -20,7 +20,7 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-gm2/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-gm2/deployment.tsv",
       "deployment_sha256": "5cbab7ec9ce32ae118300f3bf4510f122328164d3e8cab035d16c6a5c0da9155",
       "esp_sha256": [
         "24c1c7b64a1df3181363dcc7a4c71aef2fc69ca849fad74752b64f7c082e7f48",
@@ -28,7 +28,7 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-r5/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-r5/deployment.tsv",
       "deployment_sha256": "a2c3fe447edda71d10587a54421143fdc87614175869b6a44b5ffec6fac5fb76",
       "esp_sha256": [
         "992a8736fdabf759890e710394011b69ef69fd1e556663fa4e2e758fb47ce9ec",
@@ -36,7 +36,7 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-gm/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-gm/deployment.tsv",
       "deployment_sha256": "5beaaf8228c0f6fb5ebc0b5cd8deb1dbc70df9cfc66ed48024cb25dc9981112e",
       "esp_sha256": [
         "e4fb70f41e96e81e00df84ab74ce64e52243b6a5fe019fb62bbc20883ceab139",
@@ -44,7 +44,7 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-r5/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-r5/deployment.tsv",
       "deployment_sha256": "a2c3fe447edda71d10587a54421143fdc87614175869b6a44b5ffec6fac5fb76",
       "esp_sha256": [
         "5c9941017e7048dbab58ab546614dc81d97297885e15f5f4040449cf7ec88096",
@@ -53,7 +53,7 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-r6/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-r6/deployment.tsv",
       "deployment_sha256": "41b7f778521da33df4581c3fdc046da188ed068c2d4a1b32fe4a50f9bbef8fae",
       "esp_sha256": [
         "626e69c09c1377d7dcf4d523cc03f1840b8b13ecad0f95a2ce89f720bb1e0fce",
@@ -65,14 +65,14 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-appfix/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-appfix/deployment.tsv",
       "deployment_sha256": "d6d11d173d76bc9a4c8dca3c07416852d7a7531bd208b1018ff964887ae7225e",
       "esp_sha256": [
         "4b41452022d097c5746539f8a0c37513dfb94a2c67bda7a391cedea883605160"
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-charge/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-charge/deployment.tsv",
       "deployment_sha256": "d6d11d173d76bc9a4c8dca3c07416852d7a7531bd208b1018ff964887ae7225e",
       "esp_sha256": [
         "9722f09e62093393a910cb1cf7978644d808bff71b994b09ac14d9e3f73e69da",
@@ -81,14 +81,14 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-coherent/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-coherent/deployment.tsv",
       "deployment_sha256": "e5ff65aeae2d26336826197a52d08005e7656f5b79f6fb9bbe5f37d5b1473bba",
       "esp_sha256": [
         "1a643f05e59d3a19695198af25082e0325afcd50528d16d6b20bac572a761ef1"
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-combo/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-combo/deployment.tsv",
       "deployment_sha256": "e5ff65aeae2d26336826197a52d08005e7656f5b79f6fb9bbe5f37d5b1473bba",
       "esp_sha256": [
         "a8a69c115058ec5b24e6c4ec92eab49ad6db3ea0d92f9df9aafd0e1ffb1f5f77",
@@ -96,7 +96,7 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-glfix/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-glfix/deployment.tsv",
       "deployment_sha256": "cc5ada3625eed5e628ae32182984e06ccfc8df2572d81b2d88be0a2bacdad78c",
       "esp_sha256": [
         "c37ae3d7941ca6d1f7af8b57d9cdc589206b7ebfa82b8ec132c682ee715a98e6",
@@ -104,28 +104,28 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-zinit/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-zinit/deployment.tsv",
       "deployment_sha256": "f511ab770c6d9d074a1c949f08e556be6882bc4c3c69d9076974d70bfa36cbf2",
       "esp_sha256": [
         "2d985c2ee75d3b2c20da160b16912c3260590fac3aef835ee11946897f81d023"
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-combo-zinit/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-combo-zinit/deployment.tsv",
       "deployment_sha256": "f511ab770c6d9d074a1c949f08e556be6882bc4c3c69d9076974d70bfa36cbf2",
       "esp_sha256": [
         "2df02e7f7bfc61fa837e50911ab34c2e7b1b6563d8a02b7c9d6e71cbf3592a2a"
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-zinit-bc/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-zinit-bc/deployment.tsv",
       "deployment_sha256": "f7cfbf66a69ec8cd934071f0ab505b6e9eb43a89ef455649dc6f8a719580b774",
       "esp_sha256": [
         "7ec5554fbf794642c47ce02898a91d9b6e5c5664b99846357949e2a8274c38e5"
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-combo-zinit-bc/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-combo-zinit-bc/deployment.tsv",
       "deployment_sha256": "f7cfbf66a69ec8cd934071f0ab505b6e9eb43a89ef455649dc6f8a719580b774",
       "esp_sha256": [
         "7763b1e63863c8b5297800d208c5682fc9507fb24b283b6d6425596635214a34",
@@ -133,35 +133,35 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-zinit-glk/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-zinit-glk/deployment.tsv",
       "deployment_sha256": "f511ab770c6d9d074a1c949f08e556be6882bc4c3c69d9076974d70bfa36cbf2",
       "esp_sha256": [
         "4ccb468558f450c1d5fef1105cfce91ca9a61d910362fd573eaec56ae997012d"
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-kbd-gl-zinit-bc/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-kbd-gl-zinit-bc/deployment.tsv",
       "deployment_sha256": "f7cfbf66a69ec8cd934071f0ab505b6e9eb43a89ef455649dc6f8a719580b774",
       "esp_sha256": [
         "31cb2bcc97de45812fa701eef50edb929449839d9bdbc1687571e0f0a05c09b8"
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-kbd-gl-final1/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-kbd-gl-final1/deployment.tsv",
       "deployment_sha256": "883963db318bac5b18a6e8f2bc4ba8c7afe02fd87f4d4d82f54d6724d24841ba",
       "esp_sha256": [
         "9b0af8aef8bdde8f7cc13eeed6cf4bb6e878778fa357a0d5be33fcb14fba0be6"
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-combo-final1/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-combo-final1/deployment.tsv",
       "deployment_sha256": "883963db318bac5b18a6e8f2bc4ba8c7afe02fd87f4d4d82f54d6724d24841ba",
       "esp_sha256": [
         "210bc51d5690493e1ca009a5a7ff24d2109ee72369c4fa4d21f7fbbf1af09197"
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-kbd-gl-final2/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-kbd-gl-final2/deployment.tsv",
       "deployment_sha256": "3a59a54b1f2ccc301dbd096341892d8ab9f362f1074a69380d279c39205fe9e7",
       "esp_sha256": [
         "ba3931f7b0f08993b23a10210439952245d0f163158659c9c2265c29a3c6d9dd",
@@ -170,7 +170,7 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-combo-final2/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-combo-final2/deployment.tsv",
       "deployment_sha256": "3a59a54b1f2ccc301dbd096341892d8ab9f362f1074a69380d279c39205fe9e7",
       "esp_sha256": [
         "683e8a4a8f37983c7960b52b8cb94707267e82902121a07e081a7d5ea7784462",
@@ -194,7 +194,7 @@
       ]
     },
     {
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-kbd-gl-final4/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-kbd-gl-final4/deployment.tsv",
       "deployment_sha256": "432e203a8503be6736c4257eae84e70bd876178e42ec377e4a793ff32af8bd11",
       "esp_sha256": [
         "5cad4b151067b7fce6436422d380db890912ccf5926cc53fc7b5e3bf72ea84a9",
@@ -210,7 +210,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-pad1-fix7/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-pad1-fix7/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "757661bcbf3def4c0d94534a88d528bfa39fc803ae6d63560ce3348e44dcd716",
       "esp_sha256": [
@@ -228,7 +228,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-pad2-fix7/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-pad2-fix7/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "757661bcbf3def4c0d94534a88d528bfa39fc803ae6d63560ce3348e44dcd716",
       "esp_sha256": [
@@ -244,7 +244,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-pad1-final10/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-pad1-final10/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "9dcd5295b75dc2fc95cbc4c4c474b76fe4be9db2d056707a2a014aedf738654b",
       "esp_sha256": [
@@ -261,7 +261,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-pad2-final10/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-pad2-final10/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "9dcd5295b75dc2fc95cbc4c4c474b76fe4be9db2d056707a2a014aedf738654b",
       "esp_sha256": [
@@ -279,7 +279,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-pad1-final11/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-pad1-final11/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "e5cb4391fcf75d9250dd3e4337093fd58929eb8172b270ba0f4aec243b14a81f",
       "esp_sha256": [
@@ -295,7 +295,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-pad2-final11/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-pad2-final11/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "e5cb4391fcf75d9250dd3e4337093fd58929eb8172b270ba0f4aec243b14a81f",
       "esp_sha256": [
@@ -311,7 +311,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-pad1-final11/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-pad1-final11/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "e5cb4391fcf75d9250dd3e4337093fd58929eb8172b270ba0f4aec243b14a81f",
       "esp_sha256": [
@@ -327,7 +327,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-pad2-final11/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-pad2-final11/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "e5cb4391fcf75d9250dd3e4337093fd58929eb8172b270ba0f4aec243b14a81f",
       "esp_sha256": [
@@ -343,7 +343,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-pad2-final11/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-pad2-final11/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "e5cb4391fcf75d9250dd3e4337093fd58929eb8172b270ba0f4aec243b14a81f",
       "esp_sha256": [
@@ -359,7 +359,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-pad1-final13/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-pad1-final13/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "08a4226b7850fb226d23b2acf8ee479d121d4098806df183c77382a174fe3226",
       "esp_sha256": [
@@ -375,7 +375,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-pad2-final13/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-pad2-final13/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "08a4226b7850fb226d23b2acf8ee479d121d4098806df183c77382a174fe3226",
       "esp_sha256": [
@@ -391,7 +391,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-pad2-final13/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-pad2-final13/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "08a4226b7850fb226d23b2acf8ee479d121d4098806df183c77382a174fe3226",
       "esp_sha256": [
@@ -407,7 +407,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad1/userland-pad1-final13/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad1/userland-pad1-final13/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "08a4226b7850fb226d23b2acf8ee479d121d4098806df183c77382a174fe3226",
       "esp_sha256": [
@@ -423,7 +423,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-pad2-final13/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-pad2-final13/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "08a4226b7850fb226d23b2acf8ee479d121d4098806df183c77382a174fe3226",
       "esp_sha256": [
@@ -439,7 +439,7 @@
         "root/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
       ],
       "checksum_rows": 33,
-      "deployment": "/Volumes/extssd2tb/scratch/c179-release/pad2/userland-pad2-final13/deployment.tsv",
+      "deployment": "${PIANO_SCRATCH_ROOT}/c179-release/pad2/userland-pad2-final13/deployment.tsv",
       "deployment_rows": 31,
       "deployment_sha256": "08a4226b7850fb226d23b2acf8ee479d121d4098806df183c77382a174fe3226",
       "esp_sha256": [

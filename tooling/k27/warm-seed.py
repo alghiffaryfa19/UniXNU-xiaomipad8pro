@@ -42,8 +42,9 @@ D = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(D / 'tooling/k27'))
 import importlib.util  # noqa: E402
 
-DEFAULT_SEED = Path('/Volumes/ExtSSD/k273/v2/seed-200.img')
-DEFAULT_TRUST = Path('/Volumes/ExtSSD/k273/v4/layer/kernel.macho.trustcache')
+SCRATCH = Path(os.environ.get('PIANO_SCRATCH_ROOT') or D / 'out/scratch')   # the maintainer's scratch root (volume name stays private)
+DEFAULT_SEED = SCRATCH / 'k273/v2/seed-200.img'
+DEFAULT_TRUST = SCRATCH / 'k273/v4/layer/kernel.macho.trustcache'
 PACK_DEST = 'private/var/piano/warm/warm.tar.xz'
 RC_SERVER = 'private/etc/rc.server'
 # What collect takes (relative to the Data volume's root, as the tablet's shell globs them). The 27.3 RAM seed (seed-200, checked

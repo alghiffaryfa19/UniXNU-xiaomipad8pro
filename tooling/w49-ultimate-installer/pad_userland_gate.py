@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -20,6 +21,19 @@ MACHO_MAGIC = {
     )
 }
 LEGACY_RECORDS = Path(__file__).with_name("userland-records.json")
+# Receipts name their deployment.tsv under the maintainer's scratch root as "${PIANO_SCRATCH_ROOT}/..." (the volume name
+# stays private); the root comes from the environment, else the repository's out/scratch.
+SCRATCH_ROOT_TOKEN = "${PIANO_SCRATCH_ROOT}"
+
+
+def scratch_root():
+    return Path(os.environ.get("PIANO_SCRATCH_ROOT") or Path(__file__).resolve().parents[2] / "out/scratch")
+
+
+def scratch_path(value):
+    if isinstance(value, str) and value.startswith(SCRATCH_ROOT_TOKEN + "/"):
+        return str(scratch_root()) + value[len(SCRATCH_ROOT_TOKEN):]
+    return value
 # Both pads expose these two add-on targets through both bindfs views.
 ADRENO_ADDON = "/private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/"
 ADRENO_FRAMEWORKS = (
@@ -72,7 +86,12 @@ def published_release(sha):
           "Published userland deployment receipts must list their ESP SHA-256 values")
     matching = [release for release in releases if sha in release["esp_sha256"]]
     check(len(matching) <= 1, f"Ambiguous published userland deployment receipt for ESP {sha}")
-    return (matching[0], records["links"]) if matching else (None, {})
+    if not matching:
+        return None, {}
+    release = dict(matching[0])
+    if "deployment" in release:
+        release["deployment"] = scratch_path(release["deployment"])
+    return release, records["links"]
 
 
 def release_deployment(path, receipt):

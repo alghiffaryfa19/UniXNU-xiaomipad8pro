@@ -548,7 +548,7 @@ def test_packer_bitmap_match():
     (it joined gaps <= 32 pages into the runs: stream_pages > present_pages), so only --store-head (its bitmap verbatim)
     reproduces store-head.img f9a328ec... byte-for-byte; the runs-derived form would serve the joined gaps present. Also
     cross-validates the run parsing: every packer bit sits inside the runs' coverage. Skips without the pack set."""
-    packed = Path('/Volumes/extssd2tb/scratch/pad2-pool/packed-256g')
+    packed = Path(os.environ.get('PIANO_SCRATCH_ROOT') or HERE.parents[1] / 'out/scratch') / 'pad2-pool/packed-256g'
     if not (packed / 'store-head.img').is_file():
         print('== packer bitmap match skips: no packed-256g set on this host')
         return

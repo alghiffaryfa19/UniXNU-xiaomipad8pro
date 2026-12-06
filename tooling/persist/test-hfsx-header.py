@@ -4,7 +4,7 @@
 checks use (maint-session.py shared-format, write-plan-pad2.py --shared-image): the header is big-endian, and the real
 newfs_hfs -s -v Shared image must pass.
 
-The fixture is the first 4 KiB of the real host-made image /Volumes/extssd2tb/scratch/pad2-pool/shared-data.img
+The fixture is the first 4 KiB of the real host-made image <scratch root>/pad2-pool/shared-data.img
 (signature "HX" at 1024, blockSize 4096, totalBlocks 67110912, journalInfoBlock 0), bytes copied into
 hfsx-shared-head-4k.dat; the 256 GiB image itself is not committed."""
 import struct
