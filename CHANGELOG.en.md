@@ -17,8 +17,8 @@ Everything since the 2026-11-29 public source (the last push to GitHub), grouped
 - **GPU work completion now arrives by interrupt.** The driver used to check on the GPU on a timer; now the GPU completion
   interrupt is attached and waits are woken by it, with a 1 ms safety poll kept. On unit 1 (round 5), 79 waits in 10 s ended on
   the interrupt and the rest on the safety poll (verified on the tablet, partly in effect).
-- **Storage (UFS) completes by interrupt and reads directly.** Commands no longer spin while they wait; a 1 GiB cold read went from
-  ~459 MB/s to ~739 MB/s (verified on the tablet).
+- **Storage (UFS) completes by interrupt and reads directly.** Commands no longer spin while they wait (speed figures to be
+  re-measured).
 - **The desktop goes straight to the display controller.** Each frame used to be copied by the CPU (~27 ms per frame); flips are
   now zero-copy (0 copies), and the panel paces at 120 or 60 Hz; after a reboot it measured 101.5 Hz with an 8.3 ms median frame
   time (verified on the tablet).
@@ -110,7 +110,7 @@ Everything since the 2026-11-29 public source (the last push to GitHub), grouped
 
 ### Storage
 
-- UFS completion by interrupt, direct reads, auto-hibernate and 31 command slots (direct reads verified on the tablet).
+- UFS completion by interrupt, direct reads, auto-hibernate and 31 command slots (speed figures to be re-measured).
 - Root and Data volumes share one file-id space, so apps such as WeChat open directly (verified on the tablet, 11-29).
 - Spotlight finds system apps; boot-time scans are bounded (verified on the tablet, 12-05).
 - The Data store location is read from the partition table by name, not from a boot argument (verified on the tablet).
