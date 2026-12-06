@@ -68,25 +68,13 @@ enum LoginItems {
     }
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     guard command != "--revert-login-items" || desired.isEmpty else { throw Failure("unexpected revert arguments") }
-    try reconcile(desired: desired, available: available,
-                  migrate: { try migrateSnap(folder: folder, retire: $0) },
-                  configure: {
-                    try configure(desired, receiptURL: url, removing: command == "--revert-login-items",
-                                  status: { service($0).status }, register: { try service($0).register() },
-                                  unregister: { try service($0).unregister() })
-                  })
+    try configure(desired, receiptURL: url, removing: command == "--revert-login-items",
+                  status: { service($0).status }, register: { try service($0).register() },
+                  unregister: { try service($0).unregister() })
+    if available.contains(snap) {
+      try migrateSnap(folder: folder, retire: desired.contains(snap))
+    }
     if desired.contains(main) && SMAppService.mainApp.status == .enabled { print("main-enabled") }
-  }
-
-  // Retire the legacy PianoSnap agent before registering the bundled KeepAlive one, so
-  // the two never run together; a failed retirement leaves the bundled agent unregistered.
-  // A revert unregisters the bundled agent first, then restores the legacy one.
-  static func reconcile(desired: Set<String>, available: Set<String>, migrate: (Bool) throws -> Void,
-                        configure: () throws -> Void) throws {
-    let managed = available.contains(snap)
-    if managed && desired.contains(snap) { try migrate(true) }
-    try configure()
-    if managed && !desired.contains(snap) { try migrate(false) }
   }
 
   static var legacySnap: URL {

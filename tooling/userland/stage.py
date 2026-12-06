@@ -1743,7 +1743,7 @@ tar -xpf "$work/update.tar" -C "$work/new" --strip-components 1
 chmod 0755 "$work/new"
 (cd "$work/new" && shasum -a 256 -c -s SHA256SUMS)
 exec 9>> "$STATE/install.lock"
-/usr/bin/lockf -s -t 30 9 ||
+/usr/bin/lockf -s -t 0 9 ||
     {{ echo "apply-update.sh: another install is active" >&2; exit 1; }}
 for candidate in "$S" "$S.prev"; do
     if [ -L "$candidate" ] || {{ [ -e "$candidate" ] && [ ! -d "$candidate" ]; }}; then

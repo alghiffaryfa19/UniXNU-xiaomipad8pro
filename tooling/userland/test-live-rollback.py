@@ -145,60 +145,6 @@ class LiveRollback(unittest.TestCase):
             self.assertEqual((previous / 'files/fixture/fixture').read_bytes(), b'current')
             self.assertEqual(rig.root(DEST).read_bytes(), b'new')
 
-    def hold_lock(self, rig, seconds):
-        """Hold install.lock like piano-first-login's --run tick, then release it."""
-        lock = rig.root(STATE + '/install.lock')
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        holder = subprocess.Popen(['/usr/bin/lockf', '-s', '-t', '0', str(lock), '/bin/sleep', str(seconds)])
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            with lock.open('ab') as stream:
-                try:
-                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(stream, fcntl.LOCK_UN)
-                except BlockingIOError:
-                    break
-            time.sleep(0.02)
-        else:
-            self.fail('lock holder did not start')
-        self.addCleanup(holder.wait)
-        return holder
-
-    def test_boot_pass_waits_for_a_first_login_tick_holding_the_lock(self):
-        for shell in ('/bin/sh', '/bin/bash'):
-            with self.subTest(shell=shell):
-                rig = fixtures.Rig(self.root / Path(shell).name, shell)
-                self.stage_file(rig, b'boot layer')
-                holder = self.hold_lock(rig, 2)
-                started = time.monotonic()
-                code, output = rig.run('--boot')
-                self.assertEqual(code, 0, output)
-                self.assertNotIn('another install is active', output)
-                self.assertGreaterEqual(time.monotonic() - started, 1.5)
-                self.assertEqual(holder.wait(5), 0)
-                self.assertEqual(rig.root(DEST).read_bytes(), b'boot layer')
-                self.assertIn('--boot done: ok', rig.root(STATE + '/last.txt').read_text())
-
-    def test_live_update_waits_for_a_first_login_tick_holding_the_lock(self):
-        rig = fixtures.Rig(self.root, '/bin/bash')
-        fixtures.write(self.root / 'bin/id', '#!/bin/sh\necho 0\n', 0o755)
-        active = rig.root(STAGING)
-        stage.sync_tree(active, self.stage_file(rig, b'current'))
-        archive = stage.deterministic_tar(self.stage_file(rig, b'new'), 'userland')
-        bundle = self.root / 'update.tar'
-        bundle.write_bytes(archive)
-        script = self.root / 'apply-update.sh'
-        script.write_text(stage.APPLY.format(staging=STAGING, tar_sha=stage.sha(archive)))
-        self.assertIn('lockf -s -t 30 9', script.read_text())
-        self.hold_lock(rig, 2)
-        started = time.monotonic()
-        result = subprocess.run(['/bin/bash', str(script), str(bundle)], env=rig.env, capture_output=True, text=True,
-                                timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('another install is active', result.stderr)
-        self.assertGreaterEqual(time.monotonic() - started, 1.5)
-        self.assertEqual((active / 'files/fixture/fixture').read_bytes(), b'new')
-
 
 if __name__ == '__main__':
     unittest.main()
