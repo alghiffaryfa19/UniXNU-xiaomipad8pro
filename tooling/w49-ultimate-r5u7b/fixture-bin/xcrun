@@ -1,0 +1,4 @@
+#!/bin/bash
+# The enclosing host sandbox covers compiler plugins; macOS refuses a nested sandbox.
+if [[ ${1:-} == swiftc ]]; then shift; exec /usr/bin/xcrun swiftc -Xfrontend -disable-sandbox "$@"; fi
+exec /usr/bin/xcrun "$@"

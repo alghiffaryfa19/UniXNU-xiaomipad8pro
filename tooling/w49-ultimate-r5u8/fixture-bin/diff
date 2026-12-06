@@ -1,0 +1,11 @@
+#!/bin/bash
+# macOS diff spools pipe operands to a system directory. Supply regular files
+# in the job TMPDIR and retain the production byte comparison and exit status.
+if [[ $# == 2 && $1 == /dev/fd/* && $2 == /dev/fd/* ]]; then
+  scratch=$(mktemp -d)
+  trap 'rm -r -- "$scratch"' EXIT
+  cat "$1" > "$scratch/one" && cat "$2" > "$scratch/two" || exit 2
+  /usr/bin/diff "$scratch/one" "$scratch/two"
+  exit $?
+fi
+exec /usr/bin/diff "$@"

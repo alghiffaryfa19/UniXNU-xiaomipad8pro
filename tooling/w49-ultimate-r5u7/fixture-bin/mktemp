@@ -1,0 +1,5 @@
+#!/bin/bash
+case "$*" in
+  ""|-d) exec /usr/bin/mktemp "$@" "${TMPDIR%/}/tmp.XXXXXXXX" ;;
+esac
+exec /usr/bin/mktemp "$@"

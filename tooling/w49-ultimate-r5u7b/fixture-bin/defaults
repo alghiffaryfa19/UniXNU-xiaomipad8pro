@@ -1,0 +1,21 @@
+#!/opt/homebrew/bin/python3
+"""Keyboard fixture only. Never forward a preferences command to cfprefsd."""
+from pathlib import Path
+import sys,os,plistlib
+if len(sys.argv)<4:sys.exit(1)
+action,domain,key,*args=sys.argv[1:]
+p=Path(domain+'.plist').resolve()
+if not p.is_relative_to(Path(os.environ['TMPDIR']).resolve()) or p.name!='com.apple.keyboardtype.plist':sys.exit(1)
+x=plistlib.loads(p.read_bytes()) if p.exists() else {}
+if action=='read' and key in x:
+    v=x[key]
+    if isinstance(v,dict):
+        print('{')
+        for k,val in v.items():print(f'    "{k}" = {val};')
+        print('}')
+    else:print(v)
+elif action=='write' and key=='keyboardtype' and len(args)==4 and args[::2]==['-dict-add','-int']:
+    v=x.setdefault(key,{})
+    if not isinstance(v,dict):sys.exit(1)
+    v[args[1]]=int(args[3]);p.write_bytes(plistlib.dumps(x))
+else:sys.exit(1)
