@@ -96,6 +96,23 @@ translated shell).
   on the unit.
 - **The owner's escape:** hold power + volume-down for 15-20 s. This always reaches ABL fastboot, because ABL is never written.
 
+### 1.4 The local settings file (`~/.config/piano/env`)
+
+The tablet tools read `KEY=value` lines (an `export ` prefix and quotes are accepted) from `~/.config/piano/env`, then from
+`~/.config/piano/<serial>/env` for the unit given with `--serial` (that file wins), and finally from `PIANO_*` variables of the
+environment (they win over both) — `tooling/persist/common.py` `piano_env`. Nothing in it is ever committed or posted.
+
+| Key | Needed by | Value |
+|---|---|---|
+| `PIANO_SERIAL` | `maint-session.py` (every fastboot call carries `-s SERIAL`) | the tablet's `fastboot devices` serial; `--serial` overrides. A real run without it stops |
+| `PIANO_V110` | maintenance image, boot DTB, `mkbootimg.py`, `avbtool.py` | the unpacked Ubuntu v1.1.0 release directory (2.3) |
+| `PIANO_MAINT_HOST` | `maint-session.py`, `tooling/native/maint-shell.py` | the maintenance image's fixed USB-link address, as documented by the Ubuntu project (`docs/FLASHING.en.md`) |
+| `PIANO_BACKUP_DIR` | every step that writes (backup first) | a writable directory on an external disk for the verified backups |
+| `PIANO_PERSIST_OUT` | `maint-session.py`, ESP tools | the state directory (default `out/persistent`, per unit `out/persistent/<serial>`) |
+| `PIANO_SIGN_HOST`, `PIANO_SIGN_KEY` | `tooling/bootimg/sign-on-remote.sh` (via `tooling/persist/sign.sh`) | the signing host and the key path on it; to sign on this Mac set `SIGN_HOST=local` and `SIGN_KEY` (absolute path of the unit's own `boot-signing.pem`) in the environment. Verification still expects the reference key (G7) |
+| `PIANO_PARTITION_BACKUP`, `PIANO_INSTALLED_SEED` | reference-unit restore and Data steps | the unit's full partition backup directory; the installed Data seed |
+| `PIANO_SCRATCH_ROOT` | maintainer tooling (`tooling/w49-ultimate-installer/`, `tooling/k27/warm-seed.py`) | a scratch directory for large build sets (default `out/scratch`) |
+
 ## 2. Inputs
 
 ### 2.1 This repository and its pinned sources
@@ -245,10 +262,12 @@ the tablet to ABL fastboot after 900 s. [FD stamps](../../tooling/firmware/build
 
 A RAM boot loads the image into memory and writes no partition. Run the RAM steps below, in order, before any write.
 
-1. ABL, read only: `python3 tooling/persist/maint-session.py abl-check`. Pass: product `piano`, unlocked `yes`, current-slot `a`,
+1. ABL, read only: `python3 tooling/persist/maint-session.py --serial SERIAL abl-check` (SERIAL from `fastboot devices`, or
+   `PIANO_SERIAL` in the settings file of §1.4; a real run without it stops). Pass: product `piano`, unlocked `yes`, current-slot `a`,
    slot A bootable, battery OK.
 2. Start the console capture: `python3 tooling/native/usb-console.py --capture 960`. Only one capture may own the port.
-3. `fastboot boot out/ram/boot-piano-uefi-ram-A-bundled.img`, then wait. With no root on the disk yet, the boot must reach:
+3. `fastboot boot out/ram/boot-piano-macos-ram-A-bundled.img` (the macOS RAM image; `boot-piano-uefi-ram-*` has no
+   operating-system entry), then wait. With no root on the disk yet, the boot must reach:
    - UEFI: `UNIXNU: config: volume VenHw(A9C6827C-...)`: the image's own payload, not an ESP;
    - DarwinBoot -> XNU: `NativeRamBlock: RAM window ... (13310 MiB)`;
    - `NativeUfs: start ... root-part=linux_data` and the partition scan, then the wait for the root (no SHNGROOT on

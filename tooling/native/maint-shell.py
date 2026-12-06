@@ -7,7 +7,8 @@ import os, socket, sys, time, re
 # The image's fixed USB-link address (see its docs), kept in ~/.config/piano/env as PIANO_MAINT_HOST=...
 def env_host():
     if os.environ.get('PIANO_MAINT_HOST'): return os.environ['PIANO_MAINT_HOST']
-    for line in open(os.path.expanduser('~/.config/piano/env')):
+    path = os.path.expanduser('~/.config/piano/env')
+    for line in (open(path) if os.path.isfile(path) else ()):
         if line.startswith('PIANO_MAINT_HOST='): return line.split('=', 1)[1].strip().strip('"')
     sys.exit('PIANO_MAINT_HOST is not set (environment or ~/.config/piano/env)')
 HOST, PORT = env_host(), 2323

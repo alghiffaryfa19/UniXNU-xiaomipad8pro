@@ -82,6 +82,23 @@ Rosetta 下运行（`check-host.sh` 会对被翻译的 shell 报 FAIL）。
 - 电量高于 50 %（`fastboot getvar battery-voltage`）。在本机验证 macOS 充电之前，Android 仍是充电的后备方案。
 - **机主的退路：** 按住电源键 + 音量减 15-20 秒。由于 ABL 从不被写入，这总能进入 ABL fastboot。
 
+### 1.4 本地设置文件（`~/.config/piano/env`）
+
+平板工具依次读取 `~/.config/piano/env`、`--serial` 指定设备的 `~/.config/piano/<serial>/env`（后者优先）中的 `KEY=value` 行
+（可带 `export ` 前缀和引号），最后是环境变量中的 `PIANO_*`（优先级最高）——见 `tooling/persist/common.py` 的 `piano_env`。
+其中任何内容都不要提交或公开。
+
+| 键 | 使用者 | 取值 |
+|---|---|---|
+| `PIANO_SERIAL` | `maint-session.py`（每次 fastboot 调用都带 `-s SERIAL`） | 平板在 `fastboot devices` 中的序列号；`--serial` 优先。真实运行缺少它会停止 |
+| `PIANO_V110` | 维护镜像、启动 DTB、`mkbootimg.py`、`avbtool.py` | 解包后的 Ubuntu v1.1.0 发布目录（2.3） |
+| `PIANO_MAINT_HOST` | `maint-session.py`、`tooling/native/maint-shell.py` | 维护镜像固定的 USB 链路地址，以 Ubuntu 项目文档（`docs/FLASHING.en.md`）为准 |
+| `PIANO_BACKUP_DIR` | 所有写入步骤（先备份） | 外置磁盘上可写的目录，存放经过校验的备份 |
+| `PIANO_PERSIST_OUT` | `maint-session.py`、ESP 工具 | 状态目录（默认 `out/persistent`，按设备为 `out/persistent/<serial>`） |
+| `PIANO_SIGN_HOST`、`PIANO_SIGN_KEY` | `tooling/bootimg/sign-on-remote.sh`（经 `tooling/persist/sign.sh`） | 签名主机及其上的密钥路径；在本机签名时，在环境中设 `SIGN_HOST=local` 与 `SIGN_KEY`（本机 `boot-signing.pem` 的绝对路径）。校验目前仍要求参考设备的密钥（G7） |
+| `PIANO_PARTITION_BACKUP`、`PIANO_INSTALLED_SEED` | 参考设备的恢复与 Data 步骤 | 本机全分区备份目录；已安装的 Data 种子 |
+| `PIANO_SCRATCH_ROOT` | 维护者工具（`tooling/w49-ultimate-installer/`、`tooling/k27/warm-seed.py`） | 存放大型构建集的临时目录（默认 `out/scratch`） |
+
 ## 2. 输入
 
 ### 2.1 本仓库及其固定版本的源码
@@ -223,10 +240,11 @@ RAM 窗口检查须报告 13310 MiB，且镜像不得超过 250000000 字节。�
 
 RAM 启动把镜像载入内存，不写任何分区。在任何写入之前，按顺序完成下面的 RAM 步骤。
 
-1. ABL，只读：`python3 tooling/persist/maint-session.py abl-check`。通过条件：产品 `piano`，已解锁 `yes`，current-slot `a`，
+1. ABL，只读：`python3 tooling/persist/maint-session.py --serial SERIAL abl-check`（SERIAL 取自 `fastboot devices`，或在 §1.4 的
+   设置文件中写 `PIANO_SERIAL`；真实运行缺少它会停止）。通过条件：产品 `piano`，已解锁 `yes`，current-slot `a`，
    slot A 可启动，电量正常。
 2. 开始控制台抓取：`python3 tooling/native/usb-console.py --capture 960`。同一时间只能有一个抓取占用该端口。
-3. `fastboot boot out/ram/boot-piano-uefi-ram-A-bundled.img`，然后等待。在磁盘上还没有根卷时，启动必须走到：
+3. `fastboot boot out/ram/boot-piano-macos-ram-A-bundled.img`（macOS RAM 镜像；`boot-piano-uefi-ram-*` 没有操作系统入口），然后等待。在磁盘上还没有根卷时，启动必须走到：
    - UEFI：`UNIXNU: config: volume VenHw(A9C6827C-...)`：镜像自带的载荷，而不是 ESP；
    - DarwinBoot -> XNU：`NativeRamBlock: RAM window ... (13310 MiB)`；
    - `NativeUfs: start ... root-part=linux_data` 和分区扫描，然后等待根卷（`linux_data` 上还没有 SHNGROOT：属于预期）；
