@@ -258,20 +258,20 @@ behavior. The RAM image's final GPU path and trust cache must be verified togeth
 
 ## 3a. Background items and first login
 
-Piano Monitor owns its menu-bar login item and the Aqua agents, including PianoSnap,
-in its signed `Contents/Library/LaunchAgents` directory. The installer queues the
-factory owner and known local accounts. The first-login worker also discovers a newly
-created account when it reaches the console. In the account's GUI domain the worker
-registers the default profile and opens Piano Monitor once. The receipt survives reboot.
-Service Management applies macOS approval and login preferences.
-[SMAppService.register()](https://developer.apple.com/documentation/servicemanagement/smappservice/register%28%29)
+Piano Monitor owns its menu-bar login item and the Aqua agents in its signed
+`Contents/Library/LaunchAgents` directory. The system first-login job consumes
+one request per account. The installer queues the factory owner and other local login
+accounts at install or boot. When that account's GUI domain is ready,
+the helper runs the bundle executable as the user. It registers the requested services
+with Service Management and opens the menu-bar app once. Completion survives reboot.
+The app's **Launch at login** toggle controls the menu-bar item independently of the agents. Apple documents the per-user registration and subsequent launches in [SMAppService.register()](https://developer.apple.com/documentation/servicemanagement/smappservice/register%28%29).
 
-The two LoginWindow agents provide rotation and the cover-aware keyboard before a user's
-GUI domain exists. System daemons run in the system domain. Their plists identify
-Piano Monitor and launch the original programs through its signed helper. Apple requires
-matching certificate Team IDs to group legacy jobs in System Settings. The ad-hoc build
-can still show first-login disclosures. The retired Core Image experiment is bundled
-and off by default. [Background-item analysis](drivers/btm-background-items-analysis.md)
+The two loose jobs end in `-loginwindow`. Rotation and the cover-aware keyboard
+need their own LoginWindow instances before a user's Service Management domain exists.
+The other jobs require the user's preferences, Finder, wallpaper store, or login event.
+The root keyboard feature setup and other boot policies use their existing system daemons.
+A script job names its executable script directly when its shebang selects the required
+interpreter. The retired Core Image experiment is bundled and off by default.
 
 The boot and live installers also retire the checksummed loose Aqua wrappers
 from the final14 overlay before queuing Service Management registration. A
@@ -295,10 +295,10 @@ In the transferred OUTPUT directory run `sudo sh live-apply-item.sh` or
 `sudo sh live-revert-item.sh`. Both use the install lock, verify the staging identity,
 and finish with the installer check. Keep the saved `userland.btm-before` directory.
 Revert needs the GUI domain of each account already enrolled. It restores the prior
-manifest, payloads and prior login profile. The staged trust cache carries the new
-Monitor, launcher, Snap agent and client CDHashes. Boot with that cache before applying
-the packaged stage. When the ESP already has 40 modules the stager adds the hashes
-to the existing release trust module.
+manifest and payloads. For the kext12 overlay it also teaches the prior installer's
+path validator to accept the four released job aliases. For a packaged update the
+stager adds the rebuilt Monitor CDHash to the existing release trust module when
+the ESP already has 40 modules.
 
 ## 4. The seed identity and the Data store (`data-store.md`)
 

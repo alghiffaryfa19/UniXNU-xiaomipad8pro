@@ -1,4 +1,4 @@
-/* PianoMonitorApp.swift - the menu-bar monitor and popover with sparklines.
+/* PianoMonitorApp.swift - the menu-bar monitor: label, popover with sparklines, launch at login.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026, Leo Zhang. All rights reserved.
@@ -8,6 +8,7 @@
  */
 import AppKit
 import SwiftUI
+import ServiceManagement
 
 @main
 struct PianoMonitorMain {
@@ -149,6 +150,16 @@ struct PopoverView: View {
         }
       }
       Divider()
+      HStack {
+        Toggle("Launch at login", isOn: Binding(
+          get: { SMAppService.mainApp.status == .enabled },
+          set: { on in
+            do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+            catch {}
+          }))
+        Spacer()
+        Text("1 Hz").font(.caption).foregroundStyle(.secondary)
+      }
       if !model.sample.policy.isEmpty {
         Divider()
         Text(model.sample.policy)

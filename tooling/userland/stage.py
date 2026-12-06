@@ -138,10 +138,6 @@ CAMERA_BUNDLE_FILE = re.compile(
     r'(?:Library/SystemExtensions/com\.unixnu\.PianoCamera\.Extension\.systemextension/Contents/)?'
     r'(?:Info\.plist|PkgInfo|MacOS/[A-Za-z0-9._-]+|_CodeSignature/CodeResources)')
 MONITOR = '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor'
-MONITOR_ID = 'com.unixnu.piano-monitor'
-MONITOR_JOB = '/Applications/PianoMonitor.app/Contents/MacOS/PianoJob'
-MONITOR_SNAP = '/Applications/PianoMonitor.app/Contents/MacOS/PianoSnap'
-SNAP_TRIGGER = '/usr/local/piano-snap/pianosnap-trigger'
 AGENT_DIR = '/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/'
 BUNDLED_AGENT = re.compile(re.escape(AGENT_DIR) + r'com\.unixnu\.piano-[a-z0-9-]+\.plist')
 
@@ -322,7 +318,7 @@ def dest_kind(dest):
     return DIRS.get(parent) or ('file' if GPU_BUNDLE_FILE.fullmatch(dest) or HAL_BUNDLE_FILE.fullmatch(dest) or
                                 CAMERA_BUNDLE_FILE.fullmatch(dest) or PREFPANE_FILE.fullmatch(dest) or SETTINGS_APP_FILE.fullmatch(dest) or
                                 REMOTE_APP_FILE.fullmatch(dest) or BUNDLED_AGENT.fullmatch(dest) or
-                                dest in BT_DATA or dest == SNAP_TRIGGER else None)
+                                dest in BT_DATA else None)
 
 
 # cc arch for a bundle code that must load in an arm64e host (System Settings' legacy loader) and in an arm64 one: both slices, one
@@ -527,8 +523,7 @@ def add_bluetooth_runtime(plan):
                          'scripts/piano-bluetooth-start': '/usr/local/libexec/piano-bluetooth-start',
                          'launchd/com.unixnu.piano-bluetooth-path1.plist':
                          '/Library/LaunchDaemons/com.unixnu.piano-bluetooth-path1.plist'})
-    # Validate the supplied bytes against the runtime report before applying
-    # the userland launch plist's Piano Monitor ownership.
+    # pinned: its job file is staged byte for byte as the runtime's report records it (preserve its signed runtime report)
     unit = {'name': 'piano-bluetooth-path1', 'about': 'opt-in piano-bt=5 POSIX controller runtime',
             'on': True, 'default_on': True, 'planned': False, 'pinned': True, 'files': []}
     problems = []
@@ -793,17 +788,11 @@ def check_jobs(plan, built):
             problems.append(f'{f["dest"]}: Label {label!r} is not the file name')
         argv = job.get('ProgramArguments') or ([job['Program']] if job.get('Program') else [])
         if embedded:
-            if f['name'] == 'com.unixnu.piano-snap.plist':
-                program, command, argv = MONITOR_SNAP, ['PianoSnap'], [MONITOR_SNAP, *argv[1:]]
-            else:
-                program, command, argv = MONITOR, ['PianoMonitor', '--run-agent'], argv
-            original = job.get('ProgramArguments', [])
-            if (program not in dests or job.get('BundleProgram') != program.split('.app/', 1)[1]
+            if (job.get('BundleProgram') != 'Contents/MacOS/PianoMonitor' or MONITOR not in dests
                     or job.get('LimitLoadToSessionType') != 'Aqua' or 'Program' in job
-                    or original[:len(command)] != command or (program == MONITOR and len(argv) < 3)):
+                    or argv[:2] != ['PianoMonitor', '--run-agent'] or len(argv) < 3):
                 problems.append(f'{f["dest"]}: invalid Piano Monitor bundle job')
-            if program == MONITOR:
-                argv = argv[2:]
+            argv = argv[2:]
         if not argv:
             problems.append(f'{f["dest"]}: no Program or ProgramArguments')
         elif not f.get('inactive_resource') and argv[0] not in dests and not argv[0].startswith(SYSTEM_PROGRAMS):
@@ -820,7 +809,7 @@ def check_jobs(plan, built):
 
 
 def plan_unit_pinned(plan, f):
-    """Keep a pinned runtime's interpreter and arguments when attributing its job."""
+    """True for a file of a pinned unit (the Bluetooth runtime: staged exactly as its build report records)."""
     return any(u.get('pinned') for u in plan['units'] if u['name'] == f['unit'])
 
 
@@ -832,39 +821,6 @@ def name_script(job, scripts):
         job['ProgramArguments'] = argv[1:]
         return True
     return False
-
-
-def attribute_job(job):
-    """Keep a legacy job's domain and argv, with Piano Monitor as its attributed executable."""
-    argv = job.get('ProgramArguments', [])
-    program = job.get('Program') or (argv[0] if argv else '')
-    if program == MONITOR_JOB:
-        return
-    if not program.startswith('/') or 'BundleProgram' in job:
-        raise SystemExit(f'{job.get("Label")}: expected an absolute legacy launch program')
-    job['Program'] = MONITOR_JOB
-    job['ProgramArguments'] = ['PianoJob', program, *(argv or [program])]
-    job['AssociatedBundleIdentifiers'] = [MONITOR_ID]
-
-
-def attribute_carried_jobs(built):
-    """Overlay historical Piano plists after their source bytes have been verified."""
-    if not any(f['dest'] == MONITOR_JOB for f, _ in built):
-        return built
-    out = []
-    for f, data in built:
-        kind = dest_kind(f['dest'])
-        if kind in ('agent', 'daemon') and f['name'].startswith('com.unixnu.'):
-            job = plistlib.loads(data)
-            if job.get('Label') != Path(f['dest']).stem or (f['mode'], f['owner']) != ('0644', 'root:wheel'):
-                raise SystemExit(f'{f["dest"]}: invalid carried launch job')
-            if job.get('Program') != MONITOR_JOB or f['kind'] == 'file':
-                attribute_job(job)
-                data = plistlib.dumps(job)
-                f = dict(f, kind=kind, label=job['Label'], on=f['on'] and not job.get('Disabled', False),
-                         sha256=sha(data))
-        out.append((f, data))
-    return out
 
 
 # ---- building ----------------------------------------------------------------------------------------------------------------
@@ -974,7 +930,6 @@ def build_all(plan, build_dir):
             f['cdhash'] = cdhash if f['trust'] else None
             built.append((f, data))
     check_jobs(plan, built)
-    monitor_installed = any(f['dest'] == MONITOR_JOB for f, _ in built)
     scripts = {f['dest']: data.partition(b'\n')[0] for f, data in built
                if data.startswith(b'#!') and int(f['mode'], 8) & 0o111}
     out = []
@@ -982,9 +937,6 @@ def build_all(plan, build_dir):
         if f['kind'] != 'file':
             job = plistlib.loads(data)
             changed = not plan_unit_pinned(plan, f) and name_script(job, scripts)
-            if monitor_installed and job['Label'].startswith('com.unixnu.'):
-                attribute_job(job)
-                changed = True
             if environment := f.get('environment'):
                 old = job.get('EnvironmentVariables', {})
                 if not isinstance(old, dict):
@@ -1786,7 +1738,7 @@ def stage_live(a, plan):
     out.mkdir(parents=True, exist_ok=True)
     built = build_all(plan, out.parent / 'build')
     carried, carry_report = carry_units(a, plan, built)
-    built = attribute_carried_jobs(built + carried)
+    built += carried
     tree = staging_tree(plan, built)
     archive = deterministic_tar(tree, 'userland')
     archive_sha = sha(archive)

@@ -8,10 +8,10 @@
 	<array>
 		<string>/usr/local/libexec/piano-first-login</string>
 	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>StartInterval</key>
-	<integer>15</integer>
+	<key>QueueDirectories</key>
+	<array>
+		<string>/private/var/db/piano-userland/login-items/pending</string>
+	</array>
 	<key>ThrottleInterval</key>
 	<integer>15</integer>
 	<key>AssociatedBundleIdentifiers</key>

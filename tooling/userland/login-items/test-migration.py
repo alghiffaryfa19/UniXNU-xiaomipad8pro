@@ -116,8 +116,7 @@ def exercise(source, update, temp):
             prelogin = plistlib.loads(forward[row[8].replace('.plist', '-loginwindow.plist')])
             assert prelogin['LimitLoadToSessionType'] == 'LoginWindow'
             assert prelogin['AssociatedBundleIdentifiers'] == ['com.unixnu.piano-monitor']
-            assert prelogin['Program'] == stage.MONITOR_JOB
-            assert prelogin['ProgramArguments'][1:] == new['ProgramArguments'][2:3] + new['ProgramArguments'][2:]
+            assert prelogin['ProgramArguments'] == new['ProgramArguments'][2:]
             for key in ('RunAtLoad', 'KeepAlive', 'ProcessType', 'ThrottleInterval'):
                 assert prelogin.get(key) == new.get(key)
     apply()

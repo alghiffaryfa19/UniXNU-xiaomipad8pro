@@ -565,12 +565,7 @@ def legacy_aqua_overlay_tests(tmp):
     case "$2" in
       {old_service}) printf '\\tpath = %s\\n' '{dest}' ;;
       {bundled_service}) printf '\\tpath = %s\\n' '{stage.AGENT_DIR + name}' ;;
-    esac ;;''').replace('  bootout) ', '  bootout) [ ! -f "$L/block" ] || exit 1; ').replace('  print)\n', '''  asuser)
-    printf '%s %s\n' "$2" "$8" >> "$L/registration"
-    case "$8" in --configure-login-items) echo main-enabled ;; esac
-    exit 0 ;;
-  print)
-''')
+    esac ;;''').replace('  bootout) ', '  bootout) [ ! -f "$L/block" ] || exit 1; ')
         write(tmp / tag / 'bin/launchctl', shim, 0o755)
         rig.files([
             ('piano-monitor-app', True, [('/Applications/PianoMonitor.app/' + p, '0755' if '/MacOS/' in p else '0644', data)
@@ -590,39 +585,11 @@ def legacy_aqua_overlay_tests(tmp):
         check(code == 0 and not path.exists() and old_service not in rig.loaded() and bundled_service in rig.loaded()
               and queue.is_file(), f'{tag}: installer retires the unreceipted Aqua shell wrapper and queues the bundled services'
               + (f'\n{output}' if code else ''))
-        with (launchd / 'loaded').open('a') as handle:
-            handle.write('gui/501\n')
         for mode in ('--boot', '--check'):
             code, output = rig.run(mode)
             check(code == 0 and not any(c.startswith('bootout ') for c in rig.calls)
                   and bundled_service in rig.loaded(), f'{tag}: {mode} leaves the app-owned service in place'
                   + (f'\n{output}' if code else ''))
-        registration = launchd / 'registration'
-        worker_path = rig.root(worker)
-        sh([worker_path], env=rig.env, check=True)
-        done = queue.parent.parent / 'done'
-        check((done / '501').is_file() and '501 --configure-login-items' in registration.read_text(),
-              f'{tag}: the queued profile converges at first GUI login')
-        write(tmp / tag / 'bin/stat', '''#!/bin/sh
-if [ "$1" = -f ] && [ "$2" = %u ]; then echo 502; else exec /usr/bin/stat "$@"; fi
-''', 0o755)
-        with (launchd / 'loaded').open('a') as handle:
-            handle.write('gui/502\n')
-        sh([worker_path], env=rig.env, check=True)
-        check((done / '502').read_bytes() == (done / '501').read_bytes() and
-              '502 --configure-login-items' in registration.read_text(),
-              f'{tag}: the worker discovers a new console account without reinstalling')
-        before = registration.read_bytes()
-        sh([worker_path], env=rig.env, check=True)
-        check(registration.read_bytes() == before, f'{tag}: the worker leaves a completed account alone')
-        prior_manifest = tmp / tag / 'prior-manifest.tsv'
-        write(prior_manifest, ''.join(
-            line for line in (tmp / tag / 'stage/manifest.tsv').read_text().splitlines(keepends=True)
-            if f'\t{stage.MONITOR}\t' in line))
-        sh([worker_path, '--revert', prior_manifest], env=rig.env, check=True)
-        check((done / '501').read_text() == (done / '502').read_text() == 'main\n' and
-              '--revert-login-items' not in registration.read_text(),
-              f'{tag}: rollback removes only registrations outside the prior profile')
         custom = legacy + b'\n'
         write(path, custom)
         code, output = rig.run('--live')
@@ -1562,7 +1529,7 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-keepawake',
                               '/usr/local/libexec/piano-power-settings',
                               '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk-watch', '/usr/local/libexec/piano-osk-pinyin',
-                              stage.MONITOR, stage.MONITOR_JOB, stage.MONITOR_SNAP, stage.SNAP_TRIGGER,
+                              '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor',
                               '/Applications/PianoRemote.app/Contents/MacOS/PianoRemote',
                               '/Applications/PianoTabletSettings.app/Contents/MacOS/PianoTabletSettings'},   # the fat pane: per-slice CDHashes (slice_cdhashes)
               'staged Mach-Os with CDHashes: ' + ', '.join(f'{Path(d).name} {h[:12]}' for d, h in sorted(machos.items())))

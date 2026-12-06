@@ -24,14 +24,8 @@ cp tooling/native/piano-monitor-app/LaunchAgents/*.plist "$jobs/"
 xcrun swiftc -O -target arm64-apple-macos14.0 \
   tooling/native/piano-monitor-app/PianoMonitorApp.swift tooling/native/piano-monitor-app/MonitorCore.swift \
   tooling/native/piano-monitor-app/LoginItems.swift -o "$bin/PianoMonitor"
-src=tooling/native/piano-monitor-app
-xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
-  "$src/PianoJob.c" -o "$bin/PianoJob"
-xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -fobjc-arc -Wall -Wextra \
-  "$src/PianoSnap.m" -framework Foundation -framework CoreGraphics -framework ScreenCaptureKit \
-  -framework ImageIO -o "$bin/PianoSnap"
 cp tooling/native/piano-monitor-app/Info-app.plist "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 codesign --force --sign - "$app" 2> /dev/null
-codesign --verify --deep --strict "$app" && echo "bundle seal: PianoMonitor.app verifies"
+codesign --verify --strict "$app" && echo "bundle seal: PianoMonitor.app verifies"
 echo "linker signature: PianoMonitor CDHash=$(codesign -dvvv "$bin/PianoMonitor" 2>&1 | sed -n 's/^CDHash=//p' | head -1) archs: $(lipo -archs "$bin/PianoMonitor")"

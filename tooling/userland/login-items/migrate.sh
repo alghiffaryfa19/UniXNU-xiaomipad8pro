@@ -27,11 +27,7 @@ mkdir -p "$state"
 exec 9>>"$state/install.lock"
 lockf -s -t 30 9 || die 'another install is active'
 export PIANO_USERLAND_LOCK_HELD="$state/install.lock"
-run_installer() {
-    sh "$stage/install.sh" --live
-    if [ -x "$R/usr/local/libexec/piano-first-login" ]; then "$R/usr/local/libexec/piano-first-login"; fi
-    sh "$stage/install.sh" --check
-}
+run_installer() { sh "$stage/install.sh" --live && sh "$stage/install.sh" --check; }
 # Older deployment overlays could place a job before the installer had a receipt
 # for it. Only remove a regular file whose installed bytes match the saved layer.
 retire_unreceipted() {
@@ -86,11 +82,7 @@ revert)
             verify "$stage" "$new" || die 'active staging changed since apply'
             [ ! -e "$after" ] || die 'unexpected rollback directory'
             if [ -d "$state/login-items" ]; then
-                set -- --revert
-                if awk -F '\t' '$9 == "/usr/local/libexec/piano-first-login" && $3 == 1 {seen=1} END {exit !seen}' "$before/manifest.tsv"; then
-                    set -- "$@" "$before/manifest.tsv"
-                fi
-                sh "$stage/files/piano-first-login/piano-first-login" "$@"
+                sh "$stage/files/piano-first-login/piano-first-login" --revert
             fi
             for service in "system/$job" gui/0/com.unixnu.piano-osk-watch-loginwindow gui/0/com.unixnu.piano-rotated-loginwindow; do
                 if launchctl print "$service" >/dev/null 2>&1; then launchctl bootout "$service"; fi

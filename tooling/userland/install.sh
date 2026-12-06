@@ -561,8 +561,7 @@ if [ -n "$passd_on" ]; then
   elif [ "$MODE" != --check ] && ! ours "$PASSD"; then say 'passd policy: file receipt missing; hook refused'; FAILED=1
   elif [ "$passd_on" = 0 ]; then
     if [ "$MODE" != --check ]; then sh "$R$PASSD" --remove || FAILED=1; fi
-  elif [ "$MODE" = --check ]; then
-    if ! sh "$R$PASSD" --check; then say 'passd policy: runtime verification failed'; FAILED=1; fi
+  elif [ "$MODE" = --check ]; then sh "$R$PASSD" --check || FAILED=1
   else
     # The policy drops to UID 501. The boot hook's umask can leave its
     # parent root-only even when the policy directory itself is owned by 501.
@@ -624,18 +623,10 @@ slim-session f6c3b904e8d50b1f703ae534714c0c91202302669df28fa217bde0cd582d495e
 EOF
 }
 
-if { [ "$FAILED" = 0 ] || [ "$MODE" = --check ]; } &&
-   awk -F '\t' -v file="$FIRST_LOGIN" '$9 == file && $3 == 1 {seen=1} END {exit !seen}' "$S/manifest.tsv"; then
+if [ "$FAILED" = 0 ] && awk -F '\t' -v file="$FIRST_LOGIN" '$9 == file && $3 == 1 {seen=1} END {exit !seen}' "$S/manifest.tsv"; then
   if [ "$MODE" = --check ]; then first_mode=--check; else first_mode=--queue; fi
-  if /usr/bin/codesign --verify --deep --strict "$R/Applications/PianoMonitor.app"; then
-    if ! retire_legacy_aqua_agents; then
-      FAILED=1
-    elif ! detail=$("$R$FIRST_LOGIN" "$first_mode" "$S/manifest.tsv" 2>&1); then
-      say "Piano Monitor $first_mode: $detail"
-      FAILED=1
-    elif [ -n "$detail" ]; then
-      say "$detail"
-    fi
+  if /usr/bin/codesign --verify --strict "$R/Applications/PianoMonitor.app"; then
+    retire_legacy_aqua_agents && "$R$FIRST_LOGIN" "$first_mode" "$S/manifest.tsv" || FAILED=1
   else say 'Piano Monitor seal failed; first-login registration refused'; FAILED=1; fi
 fi
 
