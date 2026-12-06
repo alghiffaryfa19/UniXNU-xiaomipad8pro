@@ -64,6 +64,8 @@ typedef struct Sm8750TsensSample {
     uint32_t reads;                         /* register reads done, retries included */
     int16_t deci[Sm8750TsensGpuSensors];    /* per sensor, 0 when not VALID */
     uint32_t raw[Sm8750TsensGpuSensors];    /* last TM_Sn_STATUS read per sensor */
+    uint32_t excluded;                      /* Sm8750TsensZonesFilter only: bit (n - 1) set: sensor n is a faulted zone past
+                                               the staleness bound, "no data" (never set by Sm8750TsensReadGpu) */
 } Sm8750TsensSample;
 
 /* Decode one TM_Sn_STATUS word: returns 1 and the sign-extended deci-Celsius value when VALID is set, else 0 (deci 0). */
@@ -99,6 +101,62 @@ void Sm8750ThermalInit(Sm8750Thermal *thermal);
 uint32_t Sm8750ThermalUpdate(Sm8750Thermal *thermal, int read_result, const Sm8750TsensSample *sample);
 /* Cap of the current zone in kHz; 0 = no cap. */
 uint32_t Sm8750ThermalCapKhz(const Sm8750Thermal *thermal);
+
+/* gpu-thermal-latch (2026-12-06, pad1 round 5: 26-28 Hz composition with the GPU at 160 MHz after ~5 h): per-zone validity
+ * of the eight gpuss zones, the way Linux handles them. On Linux each gpuss-N is its own thermal zone (sm8750.dtsi gpuss0..7,
+ * each mapped to the GPU cooling device); a failed read only skips THAT zone's update and re-checks it with a growing delay
+ * (thermal_core.c __thermal_zone_device_update -> thermal_zone_recheck, 250 ms up to 120 s), then disables the broken zone
+ * ("Unable to get temperature, disabling!"), while the other zones keep driving the GPU's mitigation. Before this filter every
+ * consumer here required all eight sensors VALID in every sample: one zone that stopped reporting held the GPU at 160 MHz (the
+ * R3b guard's hard cap / Sensor latch, the annibale hold) for the rest of the boot.
+ *
+ * Rules, per zone, applied by one owner per thread (the guard and the DCVS service each keep their own state):
+ *  - a good reading (VALID, not below -40.0 C) refreshes the zone; a VALID reading above 125.0 C is kept as is (the consumers'
+ *    plausibility check and the 105 C unsafe exit still see it);
+ *  - a zone without a good reading keeps its last good value for Sm8750ZoneStaleMs (held: still VALID in the output);
+ *  - past that bound the zone is "no data" (bit in `excluded`, not VALID) - unless its last good value AND the hottest zone
+ *    reading now are both at or above Sm8750ZoneKeepDeci: a zone that vanished hot keeps its last value while the GPU it sits
+ *    on still reads hot, so a hot GPU is never released by a dead sensor, and is dropped once the live zones cooled;
+ *  - no zone reads at all in an update: nothing is held or excluded (the consumers' "no usable reading" rule at once);
+ *  - a zone that never read is pending (neither VALID nor excluded: the consumers still see an incomplete sample and hold) for
+ *    the same bound from the first update, then excluded;
+ *  - Sm8750TsensZonesUsable: at least Sm8750ZoneQuorum zones VALID and every other zone excluded; fewer, or a pending zone,
+ *    is the old "no usable reading" hold.
+ * max_deci / hottest are recomputed over the VALID (fresh or held) zones. No allocation, no logging. */
+enum {
+    Sm8750ZoneStaleMs = 2000,               /* a held value is trusted this long (20 guard rounds, Linux's first recheck steps) */
+    Sm8750ZoneQuorum = 4,                   /* at least half of the gpuss zones must read */
+    Sm8750ZoneKeepDeci = 600,               /* a zone last seen at >= 60.0 C (the hold's release point) is never excluded */
+};
+typedef struct Sm8750TsensZones {
+    uint64_t first_ns;                      /* the first update (0 before it) */
+    uint64_t good_ns[Sm8750TsensGpuSensors];/* the last good reading per zone (0 never) */
+    int16_t last_deci[Sm8750TsensGpuSensors];
+    uint32_t missing;                       /* zones without a good reading in the last update */
+    uint32_t excluded;                      /* zones "no data" after the last update */
+    uint32_t updates;
+    uint32_t episodes;                      /* fault episodes: a zone going from good (or start) to missing */
+    uint32_t exclusions;                    /* zones that crossed the staleness bound */
+    uint32_t recoveries;                    /* excluded zones that read again */
+    uint32_t held_rounds;                   /* updates that used at least one held value */
+} Sm8750TsensZones;
+void Sm8750TsensZonesInit(Sm8750TsensZones *zones);
+/* Fold one Sm8750TsensReadGpu sample in at `now_ns` and write the effective sample to `out` (may alias `in`). */
+void Sm8750TsensZonesFilter(Sm8750TsensZones *zones, uint64_t now_ns, const Sm8750TsensSample *in, Sm8750TsensSample *out);
+/* The consumers' completeness rule: every zone VALID or excluded, at least Sm8750ZoneQuorum VALID. A raw sample (excluded 0)
+ * is usable exactly when all eight sensors are VALID, the rule before this filter. Inline: header-only consumers link it. */
+static inline int Sm8750TsensZonesUsable(const Sm8750TsensSample *sample)
+{
+    if (!sample)
+        return 0;
+    const uint32_t all = (1u << Sm8750TsensGpuSensors) - 1u;
+    if ((sample->valid & sample->excluded) || ((sample->valid | sample->excluded) & all) != all)
+        return 0;
+    unsigned count = 0;
+    for (unsigned i = 0; i < Sm8750TsensGpuSensors; ++i)
+        count += (sample->valid >> i) & 1u;
+    return count >= Sm8750ZoneQuorum;
+}
 
 #ifdef __cplusplus
 }

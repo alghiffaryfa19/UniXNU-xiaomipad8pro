@@ -14,6 +14,7 @@ struct A830R3bThermal {
     uint8_t top=7;
     uint8_t step=3,entryRounds=0,releaseRounds=0,minValid=255;
     bool boardCap=false,ready=false,healthy=false,halt=false;
+    bool gpuUsable=false,boardUsable=false,leaseOk=false;   /* gpu-thermal-latch: healthy's three inputs of the last round */
     int32_t raw=0,filter16=0,trendRef=0,peaks[8]={};
     int8_t trend=0;
     uint32_t lastRound=0,reads=0,downs=0,ups=0,events=0;
@@ -147,7 +148,7 @@ struct A830R3bThermal {
         events=0;halt=false;
         const uint64_t gap=last && now>=last?now-last:0;
         if(gap>maxGap)maxGap=gap;
-        bool gpu=g.valid==255;raw=-400;
+        bool gpu=Sm8750TsensZonesUsable(&g)!=0;raw=-400;   // gpu-thermal-latch: excluded zones are "no data"
         for(unsigned i=0;i<8;++i) {
             if(g.deci[i]<-400 || g.deci[i]>1250)gpu=false;
             if(g.valid&(1u<<i)) {
@@ -160,6 +161,7 @@ struct A830R3bThermal {
         bool fresh;
         const bool boardLive=observeBoard(now,b,ok,fresh);
         healthy=gpu && boardLive && (!last || (now>=last && gap<=Lease));
+        gpuUsable=gpu;boardUsable=boardLive;leaseOk=!last || (now>=last && gap<=Lease);   // gpu-thermal-latch: why !healthy
         if(android)skinTick(skin);
         const bool entry=android?healthy && raw<softDeci && !xoHard:
                                  healthy && raw<800 && b.milli_c[0]<62000 && b.milli_c[1]<37000;

@@ -113,3 +113,99 @@ uint32_t Sm8750ThermalCapKhz(const Sm8750Thermal *thermal)
         return Sm8750ThermalUnreadableCapKhz;
     }
 }
+
+void Sm8750TsensZonesInit(Sm8750TsensZones *zones)
+{
+    if (!zones)
+        return;
+    const Sm8750TsensZones initial = {0};
+    *zones = initial;
+}
+
+void Sm8750TsensZonesFilter(Sm8750TsensZones *zones, uint64_t now_ns, const Sm8750TsensSample *in, Sm8750TsensSample *out)
+{
+    if (!in || !out)
+        return;
+    Sm8750TsensSample s = *in;
+    s.excluded = 0;
+    if (!zones) {
+        *out = s;
+        return;
+    }
+    if (!zones->updates)
+        zones->first_ns = now_ns ? now_ns : 1;
+    ++zones->updates;
+    const uint64_t stamp = now_ns ? now_ns : 1;
+    const uint64_t stale = (uint64_t)Sm8750ZoneStaleMs * 1000000ull;
+    /* Pass 1: the zones with a good reading now and their hottest value. */
+    uint32_t fresh = 0;
+    int32_t fresh_max = 0;
+    for (unsigned i = 0; i < Sm8750TsensGpuSensors; ++i) {
+        if ((in->valid & (1u << i)) && in->deci[i] >= -400) {
+            if (!fresh || in->deci[i] > fresh_max)
+                fresh_max = in->deci[i];
+            fresh |= 1u << i;
+        }
+    }
+    const uint32_t missing = ((1u << Sm8750TsensGpuSensors) - 1u) & ~fresh;
+    for (unsigned i = 0; i < Sm8750TsensGpuSensors; ++i) {
+        const uint32_t bit = 1u << i;
+        if ((missing & bit) && (!(zones->missing & bit) || zones->updates == 1))
+            ++zones->episodes;
+    }
+    zones->missing = missing;
+    if (!fresh) {
+        /* No zone reads at all: no data to fall back on - the consumers' "no usable reading" rule applies at once, as before
+         * (nothing held, nothing excluded). The held values keep their age; the next good reading starts from them. */
+        zones->excluded = 0;
+        *out = s;
+        return;
+    }
+    uint32_t excluded = 0, valid = 0;
+    int held = 0;
+    for (unsigned i = 0; i < Sm8750TsensGpuSensors; ++i) {
+        const uint32_t bit = 1u << i;
+        if (fresh & bit) {
+            /* A good reading; a VALID reading above 125 C is passed on untouched for the consumers' own checks. */
+            zones->good_ns[i] = stamp;
+            zones->last_deci[i] = in->deci[i];
+            if (zones->excluded & bit)
+                ++zones->recoveries;
+            valid |= bit;
+            continue;
+        }
+        s.deci[i] = 0;
+        if (zones->good_ns[i]) {
+            const uint64_t age = now_ns > zones->good_ns[i] ? now_ns - zones->good_ns[i] : 0;
+            /* Held within the bound; past it only while both its own last value and the live zones are still warm (a zone
+             * that vanished hot is not dropped while the GPU it sits on still reads hot). */
+            if (age < stale || (zones->last_deci[i] >= Sm8750ZoneKeepDeci && fresh_max >= Sm8750ZoneKeepDeci)) {
+                s.deci[i] = zones->last_deci[i];
+                valid |= bit;
+                held = 1;
+                continue;
+            }
+        } else if ((now_ns > zones->first_ns ? now_ns - zones->first_ns : 0) < stale) {
+            continue;                              /* never read, within the bound: pending (the sample stays incomplete) */
+        }
+        excluded |= bit;
+        if (!(zones->excluded & bit))
+            ++zones->exclusions;
+    }
+    zones->excluded = excluded;
+    if (held)
+        ++zones->held_rounds;
+    s.valid = valid;
+    s.excluded = excluded;
+    s.max_deci = 0;
+    s.hottest = 0;
+    for (unsigned i = 0; i < Sm8750TsensGpuSensors; ++i) {
+        if (!(valid & (1u << i)))
+            continue;
+        if (!s.hottest || s.deci[i] > s.max_deci) {
+            s.max_deci = s.deci[i];
+            s.hottest = i + Sm8750TsensGpuFirst;
+        }
+    }
+    *out = s;
+}
