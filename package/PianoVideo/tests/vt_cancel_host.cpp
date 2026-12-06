@@ -1989,6 +1989,95 @@ static int replyStatus(const Harness &h) {
   return error;
 }
 
+// Row 66 (REA-row66-vt-invalidate-in-emit): WallpaperAerialsExtension releases its VTDecompressionSession without an
+// Invalidate while asynchronous frames are tracked; Apple's paravirtualized decoder then re-enters its storage lock when
+// the tracked frame completes (_os_unfair_lock_recursive_abort). The kernel name is p_comm, 16 characters:
+// "WallpaperAerials". +dec for that client answers kUnsupported before any park, retire or Session, and VideoToolbox takes
+// its software decoder. Every other client name, and the decs/dcap inventory the aerials client still sees, is what it was.
+static void aerialsRefusalCase(){
+  native.reset();
+  const auto nameClient=[](Harness &h,const char *name){
+    std::memset(h.client->name,0,sizeof h.client->name);std::strcpy(h.client->name,name);
+  };
+  const auto logged=[](const std::vector<std::string> &log,const char *needle){
+    return std::count_if(log.begin(),log.end(),[&](const std::string &line){return line.find(needle)!=std::string::npos;});
+  };
+  const uint32_t sessions=droidvm_vthost_sessions;const auto created=gVt.created;
+  assert(!strcmp(kAerialsName,"WallpaperAerials") && sizeof kAerialsName==17);   // p_comm: the 25-character name never reaches us
+  // The aerials client: avc1 and hvc1 both refused; no Session, park or native lease; one refusal line for the process.
+  {
+    Harness h(false);nameClient(h,"WallpaperAerials");
+    const auto before=h.client->stats();
+    std::vector<std::string> log;ioLogCapture=&log;
+    assert(!h.createDecoder(cc("avc1")) && !h.session() && replyStatus(h)==kUnsupported);
+    ++h.epoch;
+    assert(!h.createDecoder(cc("hvc1")) && !h.session() && replyStatus(h)==kUnsupported);
+    ioLogCapture=nullptr;
+    for(const auto *p:h.client->parked)assert(!p);
+    assert(droidvm_vthost_sessions==sessions && gVt.created==created && h.messages.size()==2);
+    assert(h.client->stats().admitted==before.admitted && h.client->stats().declined==before.declined+2 && h.client->stats().frames==before.frames);
+    assert(!native.opens && !native.prepares && !native.submits && !native.closes && !native.cancelled);
+    assert(logged(log,"PianoVideoVT row66: +dec pid 1 name WallpaperAerials refused status -12910")==1);
+    assert(logged(log,"reply +dec request")==2);   // status()'s own line, one per request as for every refusal
+  }
+  // A relaunched aerials process opens its own client and logs its one line too.
+  {
+    Harness h(false);nameClient(h,"WallpaperAerials");
+    std::vector<std::string> log;ioLogCapture=&log;
+    assert(!h.createDecoder() && !h.session() && replyStatus(h)==kUnsupported);
+    ioLogCapture=nullptr;
+    assert(logged(log,"row66: +dec pid 1 name WallpaperAerials refused")==1 && droidvm_vthost_sessions==sessions);
+  }
+  // With no decoder to own, its frame and teardown requests fail alone: the existing no-session path, no native work.
+  {
+    Harness h(false);nameClient(h,"WallpaperAerials");
+    assert(!h.createDecoder() && replyStatus(h)==kUnsupported);
+    uint8_t b[128],uuid[16]={};std::memcpy(uuid,&h.epoch,sizeof h.epoch);
+    Writer w(b,sizeof b);w.header(cc("dfrm"),FlagRequest,uuid,77);assert(h.ingress(w,b)==kBadState && !native.submits);
+    Writer v(b,sizeof b);v.header(cc("dinv"),FlagRequest,uuid,78);assert(!h.ingress(v,b) && replyStatus(h)==kBadState);
+  }
+  // WebKit, QuickTime, IINA, the decoder XPC service and the near-miss wallpaper names get a decoder exactly as before
+  // (avc1 under every identity, hvc1 wherever it is not the WebKit GPU identity's own gate), with no refusal line.
+  unsigned unchanged=0;
+  const auto decoderAsBefore=[&](const char *name,vtclient::Identity identity,uint32_t codec){
+    Harness h(false,identity);nameClient(h,name);
+    const auto before=h.client->stats();   // per Kind, counted across the whole run: compare with before
+    std::vector<std::string> log;ioLogCapture=&log;
+    const bool got=!h.createDecoder(codec) && h.session() && replyStatus(h)==0;
+    ioLogCapture=nullptr;
+    assert(got && !h.session()->started);
+    assert(h.client->stats().declined==before.declined && h.client->stats().admitted==before.admitted);
+    assert(logged(log,"row66")==0 && !native.opens);
+    ++unchanged;
+  };
+  const vtclient::Identity identities[]={{},{vtclient::Kind::WebKitGpu,true},{vtclient::Kind::Other,true},
+                                         {vtclient::Kind::ChromeGpu,false},{vtclient::Kind::VtXpc,false}};
+  for(const auto *name:{"com.apple.WebKit","QuickTime","IINA","VTDecoderXPCServ","WallpaperAgent","Wallpaper","WallpaperAerial","WallpaperAerialsExte",""}){
+    for(const auto &identity:identities){
+      decoderAsBefore(name,identity,cc("avc1"));
+      if(!identity.webKitFamily)decoderAsBefore(name,identity,cc("hvc1"));
+    }
+  }
+  // decs/dcap: the aerials client sees the inventory every other client sees (VideoToolbox selects us, then falls back).
+  const auto inventory=[&](const char *name){
+    Harness h(false);nameClient(h,name);
+    std::vector<std::vector<uint8_t>> replies;
+    uint8_t b[128],uuid[16]={};Writer w(b,sizeof b);w.header(cc("decs"),FlagRequest,uuid,901);assert(!h.ingress(w,b));
+    replies.push_back(h.messages.back());
+    for(const auto codec:{cc("avc1"),cc("hvc1")}){
+      h.messages.clear();h.codecQuery(codec);assert(replyStatus(h)==0);replies.push_back(h.messages.back());
+    }
+    return replies;
+  };
+  const auto aerials=inventory("WallpaperAerials"),player=inventory("QuickTime");
+  assert(aerials.size()==3 && aerials==player);
+  Param list;assert(param(aerials[0].data(),uint32_t(aerials[0].size()),cc(",dec"),list));
+  InventoryView view(list.value,list.size);uint64_t entries=0;view.body(view.top,10,entries);
+  assert(entries>=2);   // at least the qualified AVC and HEVC entries
+  native.reset();
+  std::printf("Row 66 aerials: +dec refused kUnsupported x4, no session, one line per process; %u other decoders unchanged; decs/dcap byte-identical\n",unchanged);
+}
+
 static void chromeVp9Default() {
   // The GPU process registers supplemental VP9 before caching its hardware probe.
   // Feed the PV side of that probe using the initial codec settings.
@@ -2616,6 +2705,7 @@ int main(int argc,char **argv){
     std::snprintf(expected,sizeof expected,"%s admitted %llu declined %llu frames-out %llu\n",name,stats.admitted,stats.declined,stats.frames);
     assert(stats.admitted && stats.declined && stats.frames>=4 && std::strstr(state,expected));
   }
+  aerialsRefusalCase();
   quietWorkerCase();
   for(const auto *scenario:pipelineScenarios)pipelineCase(scenario);
   serialSwitchCase();
