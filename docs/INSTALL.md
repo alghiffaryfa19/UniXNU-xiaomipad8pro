@@ -138,7 +138,7 @@ K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/f
 - **新用户：** 每个版本都从对应标签重新构建；不存在可下载的二进制升级包。
 - **参考设备：** 日常更新只替换 ESP 与 Data 侧的用户态层，上一版 ESP 保留为回退；若用户态层引入了旧 ESP 不信任的新签名，先在
   仍信任新旧两套的 ESP 下恢复旧用户态，再写回旧 ESP（[install-esp-v3.md](install-esp-v3.md)）。所用的维护者工具
-  （`tooling/w49-ultimate-installer/`）只为参考设备编写，不是用户安装器。本版的参考构建 `w49-r5u9b` 就是这样装到两台设备上的
+  （`tooling/w49-ultimate-installer/`）只为参考设备编写，不是用户安装器。本版的参考构建 `w49-r5u9d` 就是这样装到两台设备上的
   （12-06），平板竖着放时安装器的面板检查也能通过。设备二的扬声器校准文件从它自己的 persist 备份中提取后放进 ESP，不在仓库里。
 - 变更记录：[CHANGELOG.md](../CHANGELOG.md)；本版说明：[release-notes/v0.2.0-dp2.md](release-notes/v0.2.0-dp2.md)。
 

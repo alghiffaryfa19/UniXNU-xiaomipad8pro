@@ -73,7 +73,7 @@ Taken on unit 2 with `w49-r5u6`, 2026-12-06, unless noted. The GIFs are captured
 ## Support status
 
 ✅ only for what passed on the tablet (the note names unit and build); 🟡 partial; ❌ failed or never run on the tablet. Reference
-build `w49-r5u9b` (installed on both units). Per-check results and dates: [docs/STATUS.md](docs/STATUS.md) (up to `w49-r5u6`); later
+build `w49-r5u9d` (installed on both units). Per-check results and dates: [docs/STATUS.md](docs/STATUS.md) (up to `w49-r5u6`); later
 changes are in the [release notes](docs/release-notes/v0.2.0-dp2.en.md).
 
 | Status | Feature | Notes |
@@ -85,7 +85,7 @@ changes are in the [release notes](docs/release-notes/v0.2.0-dp2.en.md).
 | ❌ | Automatic brightness | no ambient-light reading (unit 1, 12-06); no high-brightness mode |
 | ✅ | Touch screen | dead touch fixed (the driver slowed its reads while the controller was still scanning): the owner's 19 taps on unit 1 all registered (12-06); gestures not re-run on this build |
 | ✅ | Keyboard cover and trackpad | typing and the brightness keys work (unit 1, 12-06); trackpad verified 2026-11-26; unit 2's cover contacts are a hardware fault of that unit |
-| ✅ | On-screen keyboard | appears without a keyboard, minimizes, cannot be closed without a keyboard (back within 1 s); hides 0.44 s after a Bluetooth keyboard connects, reappears 0.36 s after it disconnects (unit 1, `w49-r5u6`, 12-06); also at the login window after boot (unit 1, two cold boots, 12-06). The full keyboard can show with the cover attached, and the minimized button is small and overlaps the Dock (fix in progress) |
+| ✅ | On-screen keyboard | appears without a keyboard, minimizes, cannot be closed without a keyboard (back within 1 s); hides 0.44 s after a Bluetooth keyboard connects, reappears 0.36 s after it disconnects (unit 1, `w49-r5u6`, 12-06); also at the login window after boot (unit 1, two cold boots, 12-06); a 64 pt draggable dot inside the visible frame, off the Dock (unit 2, `w49-r5u9d`, 12-06) |
 | ✅ | Wi-Fi | rejoin 11.5 s after off/on (unit 1), works after wake (unit 2, 12-06); per-unit MAC; 20 MHz on VHT routers, power save off, WPA3 not enabled |
 | ✅ | Bluetooth | SSP pairing, Bluetooth keyboard and mouse work (unit 2, `r5u5`, 12-06); Bluetooth headphones not re-tested on this release; after sleep, pairing a **new** device can fail — reboot first |
 | ✅ | Speakers and volume keys | test tone ~50 dB above the floor; the volume keys change the loudness (both units, microphone-measured, 12-06); speaker protection on for unit 2 (`w49-r5u9b`, 12-06) |
@@ -100,7 +100,7 @@ changes are in the [release notes](docs/release-notes/v0.2.0-dp2.en.md).
 | ❌ | Windowed OpenGL apps | crash at their first buffer swap (unit 2, `r5u5`, 12-06) |
 | 🟡 | OpenCL | simple kernels are correct; kernels with non-constant intrinsic immediates fail to build (unit 2, `r5u5`, 12-06) |
 | ✅ | Charging (5 V) and battery level | verified on the installed system; charges to full (the 80 % hold is retired) |
-| 🟡 | Fast charging (USB-PD 9 V) | a direct PD charger negotiates 9 V (unit 2, Apple 140 W, 12-06); after the charger renegotiates, charging can stay at ~0.2 A until you unplug and replug (fix in the next kernel); the charge pump is off by default; a computer USB port gives limited power |
+| 🟡 | Fast charging (USB-PD 9 V) | a direct PD charger negotiates 9 V (unit 2, Apple 140 W, 12-06); charging stuck at ~0.2 A after a renegotiation is fixed (host replay; tablet re-check pending); the charge pump is off by default; a computer USB port gives limited power |
 | ❌ | Sleep / wake | `pmset sleepnow` wakes after ~2 s (unit 2, 12-06); lid and power-button sleep not yet checked |
 | ✅ | Auto-rotate | owner hands-on on the installed system (2026-11-30) |
 | ❌ | IR remote transmit | refused safely (unit 2, 12-06); reception unconfirmed |

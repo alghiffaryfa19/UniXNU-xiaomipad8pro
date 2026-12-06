@@ -149,7 +149,7 @@ Mac17,11, login window, touch, keyboard cover, Wi-Fi, sound, battery, one cold p
 - **Reference units:** a daily update replaces only the ESP and the Data-side userland layer and keeps the previous ESP as the
   rollback; when the new layer carries signatures the old ESP does not trust, restore the old layer under an ESP that trusts
   both, then the old ESP ([install-esp-v3.md](install-esp-v3.md)). The maintainer tooling it uses (`tooling/w49-ultimate-installer/`)
-  is written for the reference units and is not a user installer. The reference build `w49-r5u9b` was installed on both units this
+  is written for the reference units and is not a user installer. The reference build `w49-r5u9d` was installed on both units this
   way (12-06); its panel check also passes with the tablet in portrait. Unit 2's speaker calibration files are taken from its own
   persist backup and placed on the ESP; they are not in the repository.
 - Changes: [CHANGELOG.en.md](../CHANGELOG.en.md); this release: [release-notes/v0.2.0-dp2.en.md](release-notes/v0.2.0-dp2.en.md).
