@@ -90,7 +90,7 @@ changes are in the [release notes](docs/release-notes/v0.2.0-dp2.en.md).
 | ✅ | Bluetooth | SSP pairing, Bluetooth keyboard and mouse work (unit 2, `r5u5`, 12-06); Bluetooth headphones not re-tested on this release; after sleep, pairing a **new** device can fail — reboot first |
 | ✅ | Speakers and volume keys | test tone ~50 dB above the floor; the volume keys change the loudness (both units, microphone-measured, 12-06); speaker protection on for unit 2 (`w49-r5u9b`, 12-06) |
 | ✅ | Built-in microphone | two test tones 21.6 / 15.4 dB over the silent take (unit 2) and 26.2 / 12.4 dB (unit 1) (`w49-r5u6`, 12-06); playing and recording at once crackles |
-| 🟡 | Cameras | Photo Booth works, hardware pixel path 1080p30 (installed system); FaceTime and rear-camera daylight focus not verified |
+| 🟡 | Cameras | Photo Booth works, hardware pixel path 1080p30 (installed system, 11-29; not re-checked on this release); FaceTime and rear-camera daylight focus not verified |
 | ✅ | Hardware video decode | 4K60 AVC/HEVC Main10 at 59.99 fps (unit 2, 12-05); AVC with 0 errors and VTDecoder at 0 % CPU (unit 1, 12-06); some 4K60 AVC film sources still fall back to software; Chrome decodes 4K VP9/AV1 in software |
 | ✅ | Metal (Adreno 830) | verified on the installed system; heavy 3D is slow (GravityMark-class ~16 fps vs ~70 fps on Android) |
 | ✅ | Chrome / Safari GPU acceleration | Chrome back on the GPU with the system driver (unit 2, 12-05); Safari WebGPU 37-48 fps (round 2) |

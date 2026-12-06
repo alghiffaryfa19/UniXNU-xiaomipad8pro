@@ -83,8 +83,6 @@ Everything since the 2026-11-29 public source (the last push to GitHub), grouped
 - Each unit uses its own factory MAC and the kernel names `en0`; two tablets can share a network (verified on the tablet).
 - Rejoins the remembered network after sleep or a dropped link; rejoined 11.5 s after Wi-Fi off/on (verified on the tablet).
 - Link-loss detection waits for AP silence and failed probes (not verified on its own).
-- Code for 160 MHz (where the country allows it), Wi-Fi 6 (802.11ax) and WPA3-SAE (off by default; not verified on the tablet).
-- An option to take the country code from nearby access points (11d) (off by default).
 - Receive reordering and interrupt tuning (not verified on its own).
 
 ### Bluetooth
@@ -137,7 +135,7 @@ Everything since the 2026-11-29 public source (the last push to GitHub), grouped
 
 ### Camera
 
-- Cameras use the Spectra hardware pixel path, 1080p30 (verified on the tablet, 11-29).
+- Cameras use the Spectra hardware pixel path, 1080p30 (verified on an older build, 11-29; not re-checked on this release).
 - Continuous autofocus on the rear camera, portrait metering on the front (not verified on the tablet).
 - A new app takes over a camera that is in use (not verified on its own).
 
@@ -199,10 +197,11 @@ Everything since the 2026-11-29 public source (the last push to GitHub), grouped
 
 ### Known issues
 - USB host does not work yet: USB keyboards, mice and hubs fail to enumerate (the port is powered; in progress, ships later as a
-  patch); external displays are not supported.
+  patch); a PD pass-through dock offers only 5 V (~2.4 W); external displays are not supported.
 - Firefox's window stays blank; windowed OpenGL apps crash; OpenCL works only in part.
-- The first login after boot can drop back to the login window once (log in again); the aerial wallpaper extension crashes and the
-  lock and login screens can turn grey (the desktop defaults to a still); login-item / background-item notices show once at the
+- The first login after boot can drop back to the login window once (log in again); the aerial wallpaper extension sometimes crashes
+  and the desktop or lock-screen wallpaper turns grey until you log out or restart (fix in progress); with the cover attached the
+  on-screen keyboard sometimes still shows (when unsure we keep it); login-item / background-item notices show once at the
   first login after an install or update.
 - After sleep, pairing a new Bluetooth device may need a reboot; `pmset sleepnow` wakes by itself, lid and power-button sleep not verified.
 - IR transmit is disabled; automatic brightness does nothing.
