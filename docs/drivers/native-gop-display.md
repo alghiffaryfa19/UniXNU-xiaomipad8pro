@@ -601,16 +601,32 @@ code, and no Linux code, was read into this package. The IOMFB declarations are 
 at build time, not copied. The composition (2026-11-12) is new code; the two layer-1 offsets and the extents getter were read
 from AppleParavirtDisplay's code in the collection the same way as the earlier offsets (§5a).
 
-### Single composed plane contract (pending tablet qualification)
+### Layer contract and the cursor layer (pending tablet qualification)
 
-Each framebuffer publishes the top-level `IOMFBNumLayers` dictionary with a 32-bit `MaxNumLayers=1` before the family registers
-the service. Allocation or publication failure fails hardware start. This matches the existing CPU compositor: one composed
-desktop plane. Ordinary desktop/video detachment stays disabled. Startup IOLog identifies `gpuoom-plane1`.
+QuartzCore 27.3 reads `IOMFBNumLayers.MaxNumLayers` once, in `CA::WindowServer::AppleDisplay::update_display_limits`, and only
+as "greater than 1". That comparison sets the display's supports-detaching bit (`reset_supports_detaching`). Its users include
+`IOMFBDisplay::set_cursor_surface` and `finish_update`, which give the pointer its own swap layer. With `MaxNumLayers=1` (since
+17415d1a) WindowServer never sent a layer-1 swap (r4/r5 `plane_swaps=0`) and redrew the desktop for every pointer move. The
+count is otherwise unused, so 2 behaves like an absent dictionary.
 
-On 27.3, the built-in panel also publishes `IOMFBRGBSupportsCursorOnSCLregionKey=true` when the flip path and DMA4 cursor are
-enabled at startup. WindowServer reads this boolean separately for cursor swaps on layer 1. An unsuccessful publication leaves
-the display registered with its one-layer desktop contract. The tablet check pairs the registry values with increasing DMA4
-move counts and a valid slot-0 desktop during cursor movement and fullscreen video.
+The built-in panel on 27.3 with flip mode, a cursor mode and the DMA4 cursor plane enabled at startup therefore publishes a
+32-bit `MaxNumLayers=2`, and then `IOMFBRGBSupportsCursorOnSCLregionKey=true`. Both are published before the family registers
+the service. Every other display publishes 1, as does a start that loses flip mode after the attributes. A publication failure
+fails hardware start. Startup IOLog prints the count, and `gpuoom-plane1` stays in the same line.
+
+With detaching on, CA picks the slots. Swap 1952 of 20261117-flash2242 cleared slot 0, put the fullscreen `&BGA` desktop on
+slot 1 and `420v` video on slot 2. `GopLayerRoles.h` maps every swap back to roles before the pipeline sees it:
+
+- Slot 0, when it holds a surface, is the desktop (layer 0). Otherwise the first slot holding a panel-sized RGB surface
+  (`BGRA`, `&BGA`, `RGhA`, `b3a8`) is the desktop, composed whole.
+- Slot 1 is the cursor only while it holds something else.
+- Slots 2 and 3 pass through and are not composited. Detached video in them is not shown.
+- If the desktop moves to a slot that the swap did not touch, the last frame stays on the panel. Layer 0 turns off only when
+  its slot is cleared and no slot holds a desktop.
+
+Direct scanout keeps the raw slot masks, so a promoted desktop falls back to composition. The tablet check pairs the registry
+values with increasing `plane_moves` during pointer movement. It also needs a visible desktop and the video during fullscreen
+playback.
 
 ## 9. Native still capture for the Showcase
 
