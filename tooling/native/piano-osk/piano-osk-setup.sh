@@ -80,7 +80,9 @@ set_key() {
     echo "$domain $key=$value (already set)"
   else
     echo "$domain $key=$value (was: ${current:-unset})"
-    run "$DEFAULTS_BIN" write "$domain" "$key" -bool "$value"
+    # defaults(1) rejects "-bool 1"/"-bool 0" (usage, exit 255): pass true/false (FIXLIST 60)
+    case "$value" in 1) bval=true ;; 0) bval=false ;; *) bval=$value ;; esac
+    run "$DEFAULTS_BIN" write "$domain" "$key" -bool "$bval"
     if [ "$domain" = "$UA_DOMAIN" ] && [ "$key" = "$UA_KEY" ]; then KEYBOARD_CHANGED=1; fi
   fi
 }
