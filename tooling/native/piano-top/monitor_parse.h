@@ -30,7 +30,10 @@
 #ifndef MONITOR_PARSE_H
 #define MONITOR_PARSE_H
 
+#include <math.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <errno.h>
 
 #define MONITOR_MAX_CLUSTERS 8
 
@@ -213,13 +216,17 @@ static const char *mon_find_key(const char *s, const char *key)
   return 0;
 }
 
-static long long mon_ireg_num(const char *v)
+/* ioreg may print a signed OSNumber as a decimal or as its unsigned 64-bit bit pattern. */
+static int mon_ireg_number(const char *s, const char *key, long long *out)
 {
-  /* ioreg prints unsigned 64-bit: "Amperage" = 18446744073709550673 is -10943 mA.
-   * Cast through the unsigned value: the wrap recovers the driver's signed number. */
-  unsigned long long u = 0;
-  while (*v >= '0' && *v <= '9') { u = u * 10ull + (unsigned)(*v - '0'); v++; }
-  return (long long)u;
+  const char *v = mon_find_key(s, key);
+  if (!v) return 0;
+  char *end;
+  errno = 0;
+  unsigned long long u = strtoull(v, &end, 10);
+  if (end == v || errno == ERANGE || (*end && !__builtin_strchr(" ,}\r\n", *end))) return 0;
+  *out = (long long)u;
+  return 1;
 }
 
 static void mon_ireg_str(char *dst, size_t cap, const char *v)
@@ -237,15 +244,17 @@ static void mon_ireg_str(char *dst, size_t cap, const char *v)
 static int parse_ioreg_battery(const char *s, struct monitor_battery *o)
 {
   const char *v;
-  if ((v = mon_find_key(s, "Voltage")) && *v >= '0' && *v <= '9') { o->voltage_mv = (long)mon_ireg_num(v); o->have_voltage = 1; }
-  if ((v = mon_find_key(s, "Amperage")) && (*v == '-' || (*v >= '0' && *v <= '9'))) { o->amperage_ma = mon_ireg_num(v); o->have_amperage = 1; }
-  if ((v = mon_find_key(s, "InstantAmperage")) && (*v == '-' || (*v >= '0' && *v <= '9'))) { o->instant_ma = mon_ireg_num(v); o->have_instant = 1; }
-  if ((v = mon_find_key(s, "Temperature")) && (*v == '-' || (*v >= '0' && *v <= '9'))) { o->temperature_cC = (long)mon_ireg_num(v); o->have_temperature = 1; }
-  if ((v = mon_find_key(s, "PianoNetPowerMW")) && (*v == '-' || (*v >= '0' && *v <= '9'))) { o->net_mw = (long)mon_ireg_num(v); o->have_net = 1; }
-  if ((v = mon_find_key(s, "InputMW")) && (*v == '-' || (*v >= '0' && *v <= '9'))) { o->input_mw = (long)mon_ireg_num(v); o->have_input = 1; }
-  if ((v = mon_find_key(s, "IBUS")) && (*v == '-' || (*v >= '0' && *v <= '9'))) { o->ibus_ma = (long)mon_ireg_num(v); o->have_ibus = 1; }
-  if ((v = mon_find_key(s, "VBUS")) && (*v == '-' || (*v >= '0' && *v <= '9'))) { o->vbus_mv = (long)mon_ireg_num(v); o->have_vbus = 1; }
-  if ((v = mon_find_key(s, "CurrentCapacity")) && (*v == '-' || (*v >= '0' && *v <= '9'))) { o->capacity_pct = (long)mon_ireg_num(v); o->have_capacity = 1; }
+  long long n;
+  if (mon_ireg_number(s, "Voltage", &n)) { o->voltage_mv = (long)n; o->have_voltage = 1; }
+  o->have_amperage = mon_ireg_number(s, "Amperage", &o->amperage_ma);
+  o->have_instant = mon_ireg_number(s, "InstantAmperage", &o->instant_ma);
+  if (!o->have_instant && o->have_amperage) { o->instant_ma = o->amperage_ma; o->have_instant = 1; }
+  if (mon_ireg_number(s, "Temperature", &n)) { o->temperature_cC = (long)n; o->have_temperature = 1; }
+  if (mon_ireg_number(s, "PianoNetPowerMW", &n)) { o->net_mw = (long)n; o->have_net = 1; }
+  if (mon_ireg_number(s, "InputMW", &n)) { o->input_mw = (long)n; o->have_input = 1; }
+  if (mon_ireg_number(s, "IBUS", &n)) { o->ibus_ma = (long)n; o->have_ibus = 1; }
+  if (mon_ireg_number(s, "VBUS", &n)) { o->vbus_mv = (long)n; o->have_vbus = 1; }
+  if (mon_ireg_number(s, "CurrentCapacity", &n)) { o->capacity_pct = (long)n; o->have_capacity = 1; }
   if ((v = mon_find_key(s, "ExternalConnected"))) {
     if (*v == 'Y') { o->external = 1; o->have_external = 1; }
     else if (*v == 'N') { o->external = 0; o->have_external = 1; }
@@ -256,7 +265,7 @@ static int parse_ioreg_battery(const char *s, struct monitor_battery *o)
   }
   if ((v = mon_find_key(s, "ChargePathName")) && *v == '"') { mon_ireg_str(o->path_name, sizeof o->path_name, v); o->have_path = 1; }
   else if ((v = mon_find_key(s, "PianoChargePathName")) && *v == '"') { mon_ireg_str(o->path_name, sizeof o->path_name, v); o->have_path = 1; }
-  return o->have_voltage || o->have_input || o->have_path;
+  return o->have_voltage || o->have_net || o->have_input || o->have_path;
 }
 
 /* Watts the two sign conventions produce:
@@ -268,14 +277,18 @@ static int parse_ioreg_battery(const char *s, struct monitor_battery *o)
  *              plus whatever input feeds the system; without input, the discharge alone. */
 static double monitor_battery_watts(const struct monitor_battery *b)
 {
-  if (!b->have_voltage || !b->have_instant) return 0;
+  if (!b->have_voltage || !b->have_instant) return NAN;
   return (double)b->voltage_mv * (double)b->instant_ma / 1e6;
 }
-static double monitor_system_watts(const struct monitor_battery *b, double battery_w)
+static double monitor_pack_watts(const struct monitor_battery *b)
 {
-  const double pack_w = b->have_net ? (double)b->net_mw / 1000.0 : battery_w;
+  return b->have_net ? (double)b->net_mw / 1000.0 : monitor_battery_watts(b);
+}
+static double monitor_system_watts(const struct monitor_battery *b)
+{
+  const double pack_w = monitor_pack_watts(b);
   if (b->have_input) return (double)b->input_mw / 1000.0 - pack_w;
-  return -pack_w;                          /* on battery: the draw is the pack's discharge */
+  return b->have_external && !b->external ? -pack_w : NAN;
 }
 static double monitor_temp_c_mC(long mc)      { return (double)mc / 1000.0; }
 static double monitor_temp_c_dC(long dc)      { return (double)dc / 10.0; }

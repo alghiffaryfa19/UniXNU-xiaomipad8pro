@@ -53,14 +53,35 @@ struct BatteryState {
     guard let v = voltageMv, let a = instantMa else { return nil }
     return v * a / 1e6
   }
-  var sysWatts: Double? {       // charger input minus the packs' flow: PianoNetPowerMW (+ charging)
-                                // when published, else V x A. Charging: input - charge power
-                                // (pad1: 8.4 - 5.2 = 3.2 W); discharging: the discharge power (+ input)
-    guard let w = watts else { return nil }
-    let pack = netMw.map { $0 / 1000.0 } ?? w
+  var packWatts: Double? { netMw.map { $0 / 1000 } ?? watts }
+  var sysWatts: Double? {
+    guard let pack = packWatts else { return nil }
     if let input = inputMw { return input / 1000.0 - pack }
-    return -pack
+    return external == false ? -pack : nil
   }
+
+  private func format(_ value: Double?, _ pattern: String) -> String {
+    value.map { String(format: pattern, $0) } ?? "-"
+  }
+  var signedPack: String {
+    guard let w = packWatts else { return "-" }
+    let sign = w < 0 ? "−" : w > 0 ? "+" : ""
+    return sign + String(format: "%.1f W", abs(w))
+  }
+  var menuPower: String {
+    guard let external else { return "-" }
+    return (external ? "⚡" : "") + signedPack
+  }
+  var inputDetail: String {
+    let w = format(inputMw.map { $0 / 1000 }, "%.1f W")
+    return "\(w) · VBUS \(format(vbusMv, "%.0f mV")) · IBUS \(format(ibusMa, "%.0f mA")) · \(path ?? "-")"
+  }
+  var batteryDetail: String {
+    let state = packWatts.map { $0 < 0 ? "discharging" : $0 > 0 ? "charging" : "idle" } ?? "-"
+    let v = format(voltageMv.map { $0 / 1000 }, "%.3f V")
+    return "\(signedPack) · \(v) · \(format(instantMa, "%+.0f mA")) · \(state) · \(format(pct, "%.0f%%"))"
+  }
+  var systemDetail: String { format(sysWatts, "%.1f W") }
 }
 
 struct Sample {
@@ -171,8 +192,9 @@ enum MonitorParse {
       return v.hasPrefix("\"") ? String(v.dropFirst().dropLast()) : v
     }
     func num(_ key: String) -> Double? {
-      guard let v = value(key), let u = UInt64(v) else { return nil }
-      return Double(Int64(bitPattern: u))    // the u64 wrap is the driver's signed number
+      guard let v = value(key) else { return nil }
+      if let n = Int64(v) { return Double(n) }
+      return UInt64(v).map { Double(Int64(bitPattern: $0)) }
     }
     func flag(_ key: String) -> Bool? {
       guard let v = value(key) else { return nil }
@@ -230,11 +252,10 @@ enum MonitorRead {
     defer { IOObjectRelease(batt) }
     if let d = dict(batt) {
       b.voltageMv = d["Voltage"] as? Double ?? (d["Voltage"] as? Int).map(Double.init)
-      let inst = d["InstantAmperage"] ?? d["Amperage"]
-      if let n = inst as? Int { b.instantMa = Double(n) }
-      if let n = inst as? Double { b.instantMa = n }
+      let inst = (d["InstantAmperage"] ?? d["Amperage"]) as? NSNumber
+      b.instantMa = inst.map { Double($0.int64Value) }
       b.tempCC = d["Temperature"] as? Double ?? (d["Temperature"] as? Int).map(Double.init)
-      b.netMw = d["PianoNetPowerMW"] as? Double ?? (d["PianoNetPowerMW"] as? Int).map(Double.init)
+      b.netMw = (d["PianoNetPowerMW"] as? NSNumber).map { Double($0.int64Value) }
       b.pct = d["CurrentCapacity"] as? Double ?? (d["CurrentCapacity"] as? Int).map(Double.init)
       b.external = d["ExternalConnected"] as? Bool
       b.charging = d["IsCharging"] as? Bool
@@ -301,9 +322,7 @@ enum MenuLabel {
     if show("showTemp"), let skin = sample.skinMC {
       parts.append(String(format: "%.0f°C", skin / 1000.0))
     }
-    if show("showPower"), let w = sample.battery.sysWatts {
-      parts.append(String(format: "%.1f W", abs(w)))
-    }
+    if show("showPower") { parts.append(sample.battery.menuPower) }
     return parts.isEmpty ? fallback : parts.joined(separator: " · ")
   }
 }
@@ -328,7 +347,7 @@ struct HistoryPoint {
   let cpuMhz: Double
   let gpuMhz: Double
   let skinC: Double
-  let watts: Double
+  let watts: Double?
 }
 
 @MainActor
@@ -451,7 +470,7 @@ final class MonitorModel {
     history.append(HistoryPoint(time: now, cpuMhz: cpuMhz ?? last?.cpuMhz ?? 0,
                                 gpuMhz: s.gpu.have ? s.gpu.mhz : last?.gpuMhz ?? 0,
                                 skinC: s.skinMC.map { $0 / 1000 } ?? last?.skinC ?? 0,
-                                watts: s.battery.sysWatts.map(abs) ?? last?.watts ?? 0))
+                                watts: s.battery.sysWatts))
   }
 }
 
@@ -649,6 +668,32 @@ enum MonitorSelfTest {
       expect(abs((b.sysWatts ?? 0) - 3.2) < 0.001, "ireg s5: sys 8.4 in - 5.2 chg = 3.2 W")
     } else { fail += 1; print("FAIL ireg-s5 fixture missing") }
 
+    let powerCases = [
+      ("power-charging.txt", "⚡+31.2 W", "40.5 W · VBUS 9000 mV · IBUS 4500 mA · PD buck",
+       "+31.2 W · 4.100 V · +7500 mA · charging · 65%", "9.3 W"),
+      ("power-weak-charger.txt", "⚡−8.0 W", "0.4 W · VBUS 5000 mV · IBUS 80 mA · USB 5 V",
+       "−8.0 W · 4.000 V · -2010 mA · discharging · 60%", "8.4 W"),
+      ("power-on-battery.txt", "−8.4 W", "- · VBUS - · IBUS - · -",
+       "−8.4 W · 4.000 V · -2100 mA · discharging · -", "8.4 W"),
+      ("power-missing-input.txt", "⚡−7.9 W", "- · VBUS 5000 mV · IBUS 80 mA · -",
+       "−7.9 W · - · - · discharging · -", "-"),
+    ]
+    let labelDefaults = UserDefaults(suiteName: "com.unixnu.piano-monitor.selftest.\(UUID())")!
+    for (file, menu, input, battery, system) in powerCases {
+      guard let txt = read(file) else { expect(false, "\(file) missing"); continue }
+      let b = MonitorParse.ioregBattery(txt)
+      expect(MenuLabel.text(sample: Sample(battery: b), cpuMhz: nil, defaults: labelDefaults) == menu, "\(file) menu \(menu)")
+      expect(b.inputDetail == input, "\(file) input \(input)")
+      expect(b.batteryDetail == battery, "\(file) battery \(battery)")
+      expect(b.systemDetail == system, "\(file) system \(system)")
+    }
+    let partial = BatteryState(voltageMv: 4000, inputMw: 400, external: true)
+    expect(partial.menuPower == "⚡-" && partial.sysWatts == nil, "missing current and net leave pack and system unknown")
+    expect(BatteryState(netMw: -8000).sysWatts == nil, "unknown attachment cannot supply zero input")
+    let idle = BatteryState(netMw: 0, inputMw: 0, external: true)
+    expect(idle.menuPower == "⚡0.0 W" && idle.batteryDetail.contains("idle") && idle.systemDetail == "0.0 W",
+           "measured zero power remains visible")
+
     if let txt = read("truncated-dtab.txt") {
       let c = MonitorParse.cpufreqState(txt)
       expect(c.clusters.first?.nowMhz == 2745 && c.clusters.first?.ceilMhz == 2745,
@@ -710,7 +755,7 @@ enum MonitorSelfTest {
       reads += 1
       return reading
     }, session: MonitorSession(), workspace: workspace, lockNotifications: lock)
-    let fullLabel = "CPU 3.1 GHz · GPU 222 MHz · 43°C · 11.4 W"
+    let fullLabel = "CPU 3.1 GHz · GPU 222 MHz · 43°C · ⚡−4.3 W"
     expect(reads == 1 && model.labelText == fullLabel, "sampling: app starts with a label before opening any popover")
     expect(model.samplingInterval == 5, "sampling: default closed cadence is 5 s")
 
@@ -736,7 +781,7 @@ enum MonitorSelfTest {
     expect(reads == beforeOpen + 1 && model.samplingInterval == 1, "sampling: opening samples immediately and sets 1 s")
     reading.gpu = GpuState()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.6))
-    let partialLabel = "CPU 3.1 GHz · 43°C · 11.4 W"
+    let partialLabel = "CPU 3.1 GHz · 43°C · ⚡−4.3 W"
     expect(reads > beforeOpen + 1 && !model.sample.gpu.have, "sampling: open timer updates popover data")
     expect(labelChanged.withLock { $0 } && model.labelText == partialLabel,
            "sampling: missing GPU drops only the GPU segment and notifies observers")
@@ -766,8 +811,9 @@ enum MonitorSelfTest {
            "sampling: unlock while session is inactive keeps polling paused")
     reading = Sample()
     workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
-    expect(reads == beforeSleep + 2 && model.labelText == MenuLabel.fallback && model.samplingInterval == 5,
-           "sampling: active session resumes immediately and empty sample uses fallback")
+    expect(reads == beforeSleep + 2 && model.labelText == "-" && model.samplingInterval == 5,
+           "sampling: active session resumes immediately and marks missing power")
+    expect(model.history.last?.watts == nil, "sampling: a missing system reading leaves a gap in its graph")
 
     defaults.set(2.5, forKey: "closedPollIntervalSeconds")
     let beforeLockedLaunch = reads

@@ -1,0 +1,4 @@
+"PianoCharge" = {"VBUS"=5000,"IBUS"=80}
+"PianoNetPowerMW" = -7900
+"ExternalConnected" = Yes
+"IsCharging" = No

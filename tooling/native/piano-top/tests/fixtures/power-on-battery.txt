@@ -1,0 +1,4 @@
+"Voltage" = 4000
+"Amperage" = -2100
+"ExternalConnected" = No
+"IsCharging" = No

@@ -1,0 +1,7 @@
+"PianoCharge" = {"InputMW"=400,"VBUS"=5000,"IBUS"=80,"ChargePathName"="USB 5 V"}
+"Voltage" = 4000
+"InstantAmperage" = 18446744073709549606
+"PianoNetPowerMW" = 18446744073709543616
+"ExternalConnected" = Yes
+"IsCharging" = No
+"CurrentCapacity" = 60

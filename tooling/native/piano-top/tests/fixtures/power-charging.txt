@@ -1,0 +1,7 @@
+"PianoCharge" = {"InputMW"=40500,"VBUS"=9000,"IBUS"=4500,"ChargePathName"="PD buck"}
+"Voltage" = 4100
+"InstantAmperage" = 7500
+"PianoNetPowerMW" = 31200
+"ExternalConnected" = Yes
+"IsCharging" = Yes
+"CurrentCapacity" = 65

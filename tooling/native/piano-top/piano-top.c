@@ -165,9 +165,9 @@ static int sample(int json, int show_policy, struct monitor_battery *force_ireg)
   if (force_ireg) batt = *force_ireg;
   else read_battery_live(&batt);
 
-  const double battery_w = monitor_battery_watts(&batt) == 0.0 ? 0.0 : monitor_battery_watts(&batt);
-  const double sys_w = monitor_system_watts(&batt, battery_w) == 0.0 ? 0.0
-                                                                     : monitor_system_watts(&batt, battery_w);
+  const double battery_w = monitor_battery_watts(&batt);
+  const double pack_w = monitor_pack_watts(&batt);
+  const double sys_w = monitor_system_watts(&batt);
   const long long now = (long long)time(NULL);
 
   if (!json) {
@@ -189,15 +189,14 @@ static int sample(int json, int show_policy, struct monitor_battery *force_ireg)
     else if (batt.have_temperature) printf(" batt %.1f", (double)batt.temperature_cC / 100.0);
     printf(" C |");
     if (batt.have_capacity) printf(" batt %ld%%", batt.capacity_pct);
-    if (batt.have_instant || batt.have_amperage || battery_w != 0.0) {
-      printf(" %+.1f W %s", battery_w, batt.charging ? "chg" : "disch");
+    if (isfinite(pack_w)) {
+      printf(" %+.1f W %s", pack_w, pack_w < 0 ? "disch" : pack_w > 0 ? "chg" : "idle");
     } else printf(" batt W -");
-    if (batt.have_input || batt.have_path) {
-      printf(" | in");
-      if (batt.have_input) printf(" %.1f W", (double)batt.input_mw / 1000.0);
-      if (batt.have_path) printf(" %s", batt.path_name);
-    } else printf(" | in -");
-    printf(" | sys ~%.1f W", sys_w);
+    if (batt.have_input) printf(" | in %.1f W", (double)batt.input_mw / 1000.0);
+    else printf(" | in -");
+    if (batt.have_path) printf(" %s", batt.path_name);
+    if (isfinite(sys_w)) printf(" | sys ~%.1f W", sys_w == 0 ? 0.0 : sys_w);
+    else printf(" | sys -");
     if (qual607 >= 0) printf(" | q607 %d", qual607);
     printf("\n");
     if (show_policy && have_policy) printf("policy: %s\n", policytxt);
@@ -235,7 +234,7 @@ static int sample(int json, int show_policy, struct monitor_battery *force_ireg)
   printf(",\"batt\":{");
   if (batt.have_voltage) printf("\"voltage_mv\":%ld", batt.voltage_mv); else printf("\"voltage_mv\":null");
   if (batt.have_instant) printf(",\"instant_ma\":%lld", batt.instant_ma); else printf(",\"instant_ma\":null");
-  if (batt.have_instant || batt.have_voltage) printf(",\"watts\":%.2f", battery_w);
+  if (isfinite(battery_w)) printf(",\"watts\":%.2f", battery_w);
   else printf(",\"watts\":null");
   if (batt.have_capacity) printf(",\"pct\":%ld", batt.capacity_pct); else printf(",\"pct\":null");
   if (batt.have_temperature) printf(",\"temp_cC\":%ld", batt.temperature_cC); else printf(",\"temp_cC\":null");
@@ -248,7 +247,7 @@ static int sample(int json, int show_policy, struct monitor_battery *force_ireg)
   else printf(",\"external\":null");
   if (batt.have_charging) printf(",\"charging\":%s", batt.charging ? "true" : "false");
   else printf(",\"charging\":null");
-  if (batt.have_voltage || batt.have_input) printf(",\"sys_w\":%.2f", sys_w); else printf(",\"sys_w\":null");
+  if (isfinite(sys_w)) printf(",\"sys_w\":%.2f", sys_w); else printf(",\"sys_w\":null");
   printf("}");
   if (have_policy) { printf(",\"policy\":"); json_str(policytxt); }
   printf("}\n");
@@ -345,13 +344,13 @@ static void selftest(const char *dir)
     expect(!n.have, "gpu: the none line is have=0");
   }
 
-  /* the battery subtree of s-1: u32-wrapped negatives, centi-C, dict keys */
+  /* the battery subtree of s-1: u64-wrapped negatives, centi-C, dict keys */
   if ((txt = read_file(FIXTURE("ireg-s1.txt")))) {
     struct monitor_battery b;
     memset(&b, 0, sizeof b);
     parse_ioreg_battery(txt, &b);
     expect(b.have_voltage && EQ(b.voltage_mv, 3973), "ireg s1: voltage 3973 mV");
-    expect(b.have_instant && EQ(b.instant_ma, -1090), "ireg s1: instant -1090 mA (u32 wrap)");
+    expect(b.have_instant && EQ(b.instant_ma, -1090), "ireg s1: instant -1090 mA (u64 wrap)");
     expect(b.have_amperage && EQ(b.amperage_ma, -943), "ireg s1: amperage -943 mA");
     expect(b.have_input && EQ(b.input_mw, 7069) && EQ(b.ibus_ma, 1494) && EQ(b.vbus_mv, 4732),
            "ireg s1: PianoCharge input/IBUS/VBUS");
@@ -360,7 +359,7 @@ static void selftest(const char *dir)
     expect(b.have_capacity && EQ(b.capacity_pct, 60) && !b.charging && b.external, "ireg s1: 60 %, AC, not charging");
     const double w = monitor_battery_watts(&b);
     expect(w < -4.32 && w > -4.34, "ireg s1: battery watts about -4.33 (3973 mV x -1090 mA)");
-    const double sys1 = monitor_system_watts(&b, w);
+    const double sys1 = monitor_system_watts(&b);
     expect(sys1 > 11.38 && sys1 < 11.41, "ireg s1: system estimate 7.069 input + 4.33 discharge");
     free(txt);
   } else { g_fail++; printf("FAIL ireg-s1 fixture missing\n"); }
@@ -389,10 +388,43 @@ static void selftest(const char *dir)
            "ireg s5: instant +1182 mA, charging, 70 %");
     const double w5 = monitor_battery_watts(&s5);
     expect(w5 > 5.19 && w5 < 5.21, "ireg s5: battery watts about +5.2 (4400 mV x 1182 mA)");
-    const double sys5 = monitor_system_watts(&s5, w5);
+    const double sys5 = monitor_system_watts(&s5);
     expect(sys5 > 3.19 && sys5 < 3.21, "ireg s5: system estimate 8.4 in - 5.2 chg = 3.2 W");
     free(txt);
   } else { g_fail++; printf("FAIL ireg-s5 fixture missing\n"); }
+
+  const struct {
+    const char *file;
+    int external, charging;
+    long input_mw;                  /* -1 means absent in the fixture */
+    double pack_w, sys_w;
+  } power[] = {
+    {"power-charging.txt",      1, 1, 40500, 31.2, 9.3},
+    {"power-weak-charger.txt",  1, 0,   400, -8.0, 8.4},
+    {"power-on-battery.txt",    0, 0,    -1, -8.4, 8.4},
+    {"power-missing-input.txt", 1, 0,    -1, -7.9, NAN},
+  };
+  for (size_t i = 0; i < sizeof power / sizeof power[0]; i++) {
+    struct monitor_battery b = {0};
+    txt = read_file(FIXTURE(power[i].file));
+    expect(txt && parse_ioreg_battery(txt, &b), power[i].file);
+    free(txt);
+    expect(b.have_external && b.external == power[i].external &&
+           b.have_charging && b.charging == power[i].charging, "power fixture: attachment and charge flags");
+    expect(b.have_input ? b.input_mw == power[i].input_mw : power[i].input_mw == -1,
+           "power fixture: measured input, or missing");
+    expect(fabs(monitor_pack_watts(&b) - power[i].pack_w) < 0.001, "power fixture: signed net pack watts");
+    double sys_w = monitor_system_watts(&b);
+    expect(isnan(power[i].sys_w) ? isnan(sys_w) : fabs(sys_w - power[i].sys_w) < 0.001,
+           "power fixture: system watts, or missing");
+  }
+  struct monitor_battery partial = {.have_voltage = 1, .voltage_mv = 4000, .have_input = 1, .input_mw = 400};
+  expect(isnan(monitor_pack_watts(&partial)) && isnan(monitor_system_watts(&partial)),
+         "power: unknown pack flow does not invent battery or system watts");
+  struct monitor_battery zero = {.have_net = 1};
+  expect(isnan(monitor_system_watts(&zero)), "power: unknown attachment cannot supply zero input");
+  zero.have_input = 1;
+  expect(monitor_pack_watts(&zero) == 0 && monitor_system_watts(&zero) == 0, "power: measured zero is valid");
 
   /* a battery subtree with none of our keys must not fabricate values */
   {

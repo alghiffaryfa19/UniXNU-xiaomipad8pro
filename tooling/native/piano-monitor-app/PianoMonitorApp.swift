@@ -133,13 +133,16 @@ struct PopoverView: View {
         }
         if showPower {
           let b = model.sample.battery
-          Row(title: "Power",
-              value: String(format: "%@  in %@  sys ~%@",
-                            battStr(b), inputStr(b), sysStr(b)),
+          VStack(alignment: .leading, spacing: 2) {
+            Text("充电器输入 / Input").font(.caption).bold()
+            Text(b.inputDetail)
+            Text("电池 / Battery").font(.caption).bold()
+            Text(b.batteryDetail)
+          }
+          .font(.system(size: 11, design: .monospaced))
+          .fixedSize(horizontal: false, vertical: true)
+          Row(title: "系统功耗 / System", value: b.systemDetail,
               history: model.history, metric: \.watts, unit: "W")
-          let detail = powerDetailStr(b)
-          if !detail.isEmpty { Text(detail).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary) }
-          if let path = b.path { Text("充电通路 / path: \(path)").font(.caption2).foregroundStyle(.secondary) }
           if model.chargeLimitAvailable {
             Toggle("80% 充电上限与旁路 / 80% Charge Limit", isOn: Binding(
               get: { model.chargeLimit },
@@ -176,36 +179,14 @@ struct PopoverView: View {
   }
 
   private func tempStr(_ v: Double?) -> String { v.map { String(format: "%.1f°C", $0) } ?? "-" }
-  private func battStr(_ b: BatteryState) -> String {
-    guard let w = b.watts else { return "batt -" }
-    let tag = b.charging == true ? "chg" : (b.external == true ? "" : "disch")
-    return String(format: "batt %.1f W %@  %@", w, tag, b.pct.map { String(format: "%.0f%%", $0) } ?? "-")
-  }
-  private func inputStr(_ b: BatteryState) -> String {
-    guard b.inputMw != nil || b.vbusMv != nil else { return "-" }
-    var parts: [String] = []
-    if let mw = b.inputMw { parts.append(String(format: "%.1f W", mw / 1000.0)) }
-    if let vbus = b.vbusMv { parts.append(String(format: "%.2fV", vbus / 1000.0)) }
-    if let ibus = b.ibusMa { parts.append(String(format: "%.0fmA", ibus)) }
-    return parts.joined(separator: " ")
-  }
-  private func powerDetailStr(_ b: BatteryState) -> String {
-    var parts: [String] = []
-    if let mv = b.voltageMv { parts.append(String(format: "电芯 %.3fV", mv / 1000.0)) }
-    if let ma = b.instantMa { parts.append(String(format: "电池 %+.0fmA", ma)) }
-    if let net = b.netMw { parts.append(String(format: "净功率 %+.1fW", net / 1000.0)) }
-    return parts.joined(separator: " · ")
-  }
-  private func sysStr(_ b: BatteryState) -> String {
-    b.sysWatts.map { String(format: "%.1f W", abs($0)) } ?? "-"
-  }
+
 }
 
 struct Row: View {
   let title: String
   let value: String
   let history: [HistoryPoint]
-  let metric: KeyPath<HistoryPoint, Double>
+  let metric: (HistoryPoint) -> Double?
   let unit: String
 
   var body: some View {
@@ -226,23 +207,25 @@ struct Row: View {
 /* the 5-minute sparkline: a polyline over the history ring, autoscaled */
 struct Sparkline: View {
   let history: [HistoryPoint]
-  let metric: KeyPath<HistoryPoint, Double>
+  let metric: (HistoryPoint) -> Double?
 
   var body: some View {
     Canvas { ctx, size in
       guard history.count >= 2, let last = history.last else { return }
-      let values = history.map { $0[keyPath: metric] }
+      let values = history.compactMap(metric)
       var lo = values.min() ?? 0, hi = values.max() ?? 1
       if hi - lo < 0.001 { lo -= 0.5; hi += 0.5 }
       let range = hi - lo
       let duration = MonitorModel.historyDuration
       let start = last.time - duration
       var path = Path()
-      for (i, point) in history.enumerated() {
+      var newSegment = true
+      for point in history {
+        guard let value = metric(point) else { newSegment = true; continue }
         let x = size.width * CGFloat(start.duration(to: point.time) / duration)
-        let y = size.height * (1 - CGFloat((values[i] - lo) / range)) * 0.9 + size.height * 0.05
+        let y = size.height * (1 - CGFloat((value - lo) / range)) * 0.9 + size.height * 0.05
         let p = CGPoint(x: x, y: y)
-        if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+        if newSegment { path.move(to: p); newSegment = false } else { path.addLine(to: p) }
       }
       ctx.stroke(path, with: .color(.accentColor), style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
     }
