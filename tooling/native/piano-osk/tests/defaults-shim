@@ -22,12 +22,11 @@ case "$command" in
     ;;
   write)
     [ "${4:-}" = "-bool" ] || { echo "shim: only -bool writes are supported" >&2; exit 64; }
-    # defaults(1) takes true/false/yes/no and stores 1/0. It rejects "-bool 1"/"-bool 0" (exit 255); the shim still accepts
-    # them (piano-osk-first-boot.sh writes its stamps that way, an open item), but stores every boolean as 1/0 like defaults.
-    case "$(printf '%s' "${5:-}" | tr '[:upper:]' '[:lower:]')" in
-      true|yes|1) value=1 ;;
-      false|no|0) value=0 ;;
-      *) echo "Command line interface to a user's defaults." >&2; exit 255 ;;
+    # like defaults(1): -bool takes true/false/yes/no (stored and read back as 1/0); "-bool 1" is a usage error, 255
+    case "${5:-}" in
+      true | TRUE | yes | YES) value=1 ;;
+      false | FALSE | no | NO) value=0 ;;
+      *) echo "shim: defaults rejects -bool ${5:-}" >&2; exit 255 ;;
     esac
     printf '%s %s=%s\n' "$domain" "$key" "$value" >> "$state"
     printf 'write %s %s=%s\n' "$domain" "$key" "$value" >> "${PIANO_OSK_SHIM_LOG:-/dev/null}"

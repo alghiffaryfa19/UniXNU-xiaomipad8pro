@@ -12,7 +12,7 @@ marked oskLoginWindowProvisioned && exit 0
 if marked oskLegacyRestart; then
   "$watch" --loginwindow on
   "$watch" --loginwindow status | /usr/bin/grep -qw virtualKeyboard
-  exec "$defaults" write "$domain" oskLoginWindowProvisioned -bool 1
+  exec "$defaults" write "$domain" oskLoginWindowProvisioned -bool true
 fi
 marked oskLoginWindowUnavailable && exit 0
 
@@ -37,7 +37,7 @@ case "$rc" in
   69) stamp=oskLoginWindowUnavailable; result='unreachable (login-window feature store unavailable)' ;;
   *) stamp=''; result="deferred until next boot (helper exit $rc)" ;;
 esac
-if [ -n "$stamp" ] && ! "$defaults" write "$domain" "$stamp" -bool 1; then
+if [ -n "$stamp" ] && ! "$defaults" write "$domain" "$stamp" -bool true; then
   result="$result; stamp write failed, retry next boot"
 fi
 "$logger" -s -t piano-osk-first-boot "loginwindow_feature=$result" || true
