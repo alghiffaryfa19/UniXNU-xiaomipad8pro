@@ -138,7 +138,8 @@ K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/f
 - **新用户：** 每个版本都从对应标签重新构建；不存在可下载的二进制升级包。
 - **参考设备：** 日常更新只替换 ESP 与 Data 侧的用户态层，上一版 ESP 保留为回退；若用户态层引入了旧 ESP 不信任的新签名，先在
   仍信任新旧两套的 ESP 下恢复旧用户态，再写回旧 ESP（[install-esp-v3.md](install-esp-v3.md)）。所用的维护者工具
-  （`tooling/w49-ultimate-installer/`）只为参考设备编写，不是用户安装器。
+  （`tooling/w49-ultimate-installer/`）只为参考设备编写，不是用户安装器。本版的参考构建 `w49-r5u9b` 就是这样装到两台设备上的
+  （12-06），平板竖着放时安装器的面板检查也能通过。设备二的扬声器校准文件从它自己的 persist 备份中提取后放进 ESP，不在仓库里。
 - 变更记录：[CHANGELOG.md](../CHANGELOG.md)；本版说明：[release-notes/v0.2.0-dp2.md](release-notes/v0.2.0-dp2.md)。
 
 ## 恢复
@@ -165,7 +166,9 @@ K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/f
 - 只覆盖 512 GB 与 1 TB 型号、HyperOS OS3.0.303.0（A 槽）；其他地区/固件的 Wi-Fi `board.bin` 不同（G11）。
 - 固件（FD）构建不能逐位复现（EDK II 时间戳），请只以哈希标识它（G9）。
 - 回到 Android 与维护镜像依赖 Ubuntu 移植项目的 v1.1.0 发布。
-- 系统层面的已知问题（蓝牙配对、音量键、睡眠、红外等）见[发布说明](release-notes/v0.2.0-dp2.md)与 [known-issues.md](known-issues.md)。
+- USB 主机还不能用（USB 键盘、鼠标、Hub 枚举失败，正在修）；不支持外接显示器。安装与恢复请用键盘保护套或屏幕软键盘，
+  不要依赖 USB 键盘。
+- 系统层面的已知问题（蓝牙配对、睡眠、充电、软键盘、红外等）见[发布说明](release-notes/v0.2.0-dp2.md)与 [known-issues.md](known-issues.md)。
 
 **反馈问题：** 用 GitHub 的 issue 表单（构建问题 / 启动报告 / 设备与功能报告），附上发布标签、本页的步骤、完整命令与控制台日志；
 发帖前删除序列号、MAC 地址、校准文件、密钥与 Wi-Fi 网络名。

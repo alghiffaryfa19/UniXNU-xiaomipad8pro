@@ -149,7 +149,9 @@ Mac17,11, login window, touch, keyboard cover, Wi-Fi, sound, battery, one cold p
 - **Reference units:** a daily update replaces only the ESP and the Data-side userland layer and keeps the previous ESP as the
   rollback; when the new layer carries signatures the old ESP does not trust, restore the old layer under an ESP that trusts
   both, then the old ESP ([install-esp-v3.md](install-esp-v3.md)). The maintainer tooling it uses (`tooling/w49-ultimate-installer/`)
-  is written for the reference units and is not a user installer.
+  is written for the reference units and is not a user installer. The reference build `w49-r5u9b` was installed on both units this
+  way (12-06); its panel check also passes with the tablet in portrait. Unit 2's speaker calibration files are taken from its own
+  persist backup and placed on the ESP; they are not in the repository.
 - Changes: [CHANGELOG.en.md](../CHANGELOG.en.md); this release: [release-notes/v0.2.0-dp2.en.md](release-notes/v0.2.0-dp2.en.md).
 
 ## Recover
@@ -180,7 +182,9 @@ Least invasive first (SKILL §5.3, [persistent-boot.md](persistent-boot.md) §7)
   `board.bin` (G11).
 - The firmware (FD) build is not bit-reproducible (EDK II timestamps); identify it by its hash (G9).
 - Going back to Android and the maintenance image depend on the Ubuntu port's v1.1.0 release.
-- System-level issues (Bluetooth pairing, volume keys, sleep, IR, …): [release notes](release-notes/v0.2.0-dp2.en.md) and
+- USB host does not work yet (USB keyboards, mice and hubs fail to enumerate; in progress) and external displays are not
+  supported. Use the keyboard cover or the on-screen keyboard during install and recovery, not a USB keyboard.
+- System-level issues (Bluetooth pairing, sleep, charging, on-screen keyboard, IR, …): [release notes](release-notes/v0.2.0-dp2.en.md) and
   [known-issues.md](known-issues.md).
 
 **Reporting a problem:** use the GitHub issue forms (build problem / boot report / device or feature report) with the release
