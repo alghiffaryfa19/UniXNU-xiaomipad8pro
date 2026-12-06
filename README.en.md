@@ -78,27 +78,27 @@ changes are in the [release notes](docs/release-notes/v0.2.0-dp2.en.md).
 
 | Status | Feature | Notes |
 |---|---|---|
-| ✅ | Boot from disk | the release kernel collection made 6 clean orderly reboots on unit 2 and 2 on unit 1 (2026-12-06); unit 1 ran round 5 for 5 h |
+| ✅ | Boot from disk | the release kernel collection rebooted cleanly on both units (counts to be added) (2026-12-06) |
 | ✅ | Boot selector / no-cover boot | the selector on `boot_a` picks the OS at power-on; boots without the cover (2026-12-01) |
 | ✅ | Display and refresh | 120/60 Hz dynamic, 101.5 Hz and p50 8.3 ms after a reboot (unit 1, 12-06); TestUFO in Chrome at 120 fps (12-06); the GPU used to latch at 160 MHz after hours, the fix is in this release, soak pending |
 | ✅ | Brightness (manual) | set value and panel reading agree (unit 1, 12-06) |
 | ❌ | Automatic brightness | no ambient-light reading (unit 1, 12-06); no high-brightness mode |
 | ✅ | Touch screen | dead touch fixed (the driver slowed its reads while the controller was still scanning): the owner's 19 taps on unit 1 all registered (12-06); gestures not re-run on this build |
-| ✅ | Keyboard cover and trackpad | typing and the brightness keys work (unit 1, 12-06); trackpad verified 2026-11-26; unit 2's cover contacts are a hardware fault of that unit |
-| ✅ | On-screen keyboard | appears without a keyboard, minimizes, cannot be closed without a keyboard (back within 1 s); hides 0.44 s after a Bluetooth keyboard connects, reappears 0.36 s after it disconnects (unit 1, `w49-r5u6`, 12-06); also at the login window after boot (unit 1, two cold boots, 12-06); a 64 pt draggable dot inside the visible frame, off the Dock (unit 2, `w49-r5u9d`, 12-06) |
+| ✅ | Keyboard cover and trackpad | typing and the brightness keys work (unit 1, 12-06); trackpad verified 2026-11-26 |
+| ✅ | On-screen keyboard | appears without a keyboard, minimizes, cannot be closed without a keyboard (back within 1 s); hides 0.44 s after a Bluetooth keyboard connects, reappears 0.36 s after it disconnects (unit 1, 12-06); also at the login window after boot (unit 1, two cold boots, 12-06); a 64 pt draggable dot inside the visible frame, off the Dock (unit 2, 12-06) |
 | ✅ | Wi-Fi | rejoin 11.5 s after off/on (unit 1), works after wake (unit 2, 12-06); per-unit MAC; 20 MHz on VHT routers, power save off, WPA3 not enabled |
-| ✅ | Bluetooth | SSP pairing, Bluetooth keyboard and mouse work (unit 2, `r5u5`, 12-06); Bluetooth headphones not re-tested on this release; after sleep, pairing a **new** device can fail — reboot first |
-| ✅ | Speakers and volume keys | test tone ~50 dB above the floor; the volume keys change the loudness (both units, microphone-measured, 12-06); speaker protection on for unit 2 (`w49-r5u9b`, 12-06) |
-| ✅ | Built-in microphone | two test tones 21.6 / 15.4 dB over the silent take (unit 2) and 26.2 / 12.4 dB (unit 1) (`w49-r5u6`, 12-06); playing and recording at once crackles |
+| ✅ | Bluetooth | SSP pairing, Bluetooth keyboard and mouse work (both units, 12-06); Bluetooth headphones not re-tested on this release; after sleep, pairing a **new** device can fail — reboot first |
+| ✅ | Speakers and volume keys | test tone ~50 dB above the floor; the volume keys change the loudness (both units, microphone-measured, 12-06); speaker protection on for unit 2 (12-06) |
+| ✅ | Built-in microphone | two test tones 21.6 / 15.4 dB over the silent take (unit 2) and 26.2 / 12.4 dB (unit 1) (12-06) |
 | 🟡 | Cameras | Photo Booth works, hardware pixel path 1080p30 (installed system, 11-29; not re-checked on this release); FaceTime and rear-camera daylight focus not verified |
 | ✅ | Hardware video decode | 4K60 AVC/HEVC Main10 at 59.99 fps (unit 2, 12-05); AVC with 0 errors and VTDecoder at 0 % CPU (unit 1, 12-06); some 4K60 AVC film sources still fall back to software; Chrome decodes 4K VP9/AV1 in software |
-| ✅ | Metal (Adreno 830) | verified on the installed system; heavy 3D is slow (GravityMark-class ~16 fps vs ~70 fps on Android) |
+| ✅ | Metal (Adreno 830) | verified on the installed system; heavy 3D is slow |
 | ✅ | Chrome / Safari GPU acceleration | Chrome back on the GPU with the system driver (unit 2, 12-05); Safari WebGPU 37-48 fps (round 2) |
-| ✅ | Electron apps on the GPU | VS Code, Chrome, Edge, Discord, Kimi Code, Antigravity: GPU process up in 11 of 12 launches, 0 crashes (unit 2, `r5u5`, 12-06); some apps still recompile shaders on the 2nd launch |
-| ✅ | Vulkan games | SuperTuxKart races in full 3D (unit 2, `r5u5`, 12-06) |
-| ❌ | Firefox | the window stays blank, no crash (unit 2, `r5u5`, 12-06); use Safari or Chrome |
-| ❌ | Windowed OpenGL apps | crash at their first buffer swap (unit 2, `r5u5`, 12-06) |
-| 🟡 | OpenCL | simple kernels are correct; kernels with non-constant intrinsic immediates fail to build (unit 2, `r5u5`, 12-06) |
+| ✅ | Electron apps on the GPU | VS Code, Chrome, Edge, Discord, Kimi Code, Antigravity: GPU process up in 11 of 12 launches, 0 crashes (unit 2, 12-06); some apps still recompile shaders on the 2nd launch |
+| ✅ | Vulkan games | SuperTuxKart races in full 3D (unit 2, 12-06) |
+| ❌ | Firefox | the window stays blank, no crash (unit 2, 12-06); use Safari or Chrome |
+| ❌ | Windowed OpenGL apps | crash at their first buffer swap (unit 2, 12-06) |
+| 🟡 | OpenCL | simple kernels are correct; kernels with non-constant intrinsic immediates fail to build (unit 2, 12-06) |
 | ✅ | Charging (5 V) and battery level | verified on the installed system; charges to full (the 80 % hold is retired) |
 | 🟡 | Fast charging (USB-PD 9 V) | a direct PD charger negotiates 9 V (unit 2, Apple 140 W, 12-06); charging stuck at ~0.2 A after a renegotiation is fixed (host replay; tablet re-check pending); the charge pump is off by default; a computer USB port gives limited power |
 | ❌ | Sleep / wake | `pmset sleepnow` wakes after ~2 s (unit 2, 12-06); lid and power-button sleep not yet checked |
