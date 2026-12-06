@@ -29,10 +29,10 @@ Reference build `w49-r5u6`. Details: [docs/release-notes/v0.2.0-dp2.en.md](docs/
 ### Fixed
 - **GPU stuck at 160 MHz after hours:** a failed temperature zone is dropped; at least 4 fresh zones required (clean boot
   verified; soak pending tablet verification).
-- **Built-in microphone silence:** `piano-audio-mic-quad=0` (verified on unit 2, 12-06).
-- **On-screen keyboard missing:** the 9 user agents are plain LaunchAgents again and the keyboard setup script is fixed; the
-  keyboard appears automatically without the keyboard cover (verified on the tablet, unit 1, `w49-r5u6`); the dot and
-  attach/detach behaviour are pending tablet verification.
+- **Built-in microphone silence:** `piano-audio-mic-quad=0` (verified on both units, 12-06).
+- **On-screen keyboard missing:** the 9 user agents are plain LaunchAgents again and the keyboard setup script is fixed. It
+  appears without a keyboard, minimizes, cannot be closed (back within 1 s), hides 0.44 s after a Bluetooth keyboard connects and
+  comes back 0.36 s after it disconnects (verified on the tablet, unit 1, `w49-r5u6`).
 - **Metal driver NAM `bac0381f`:** Electron GPU acceleration (GPU process up in 11 of 12 launches of 6 apps), shader cache across
   launches (0 recompiles for VS Code/Chrome), SuperTuxKart in full 3D (verified on the tablet, unit 2, 12-06).
 - **Reference-unit installer:** HID login when there is no auto-login; a dark login window is woken first; a still-pending
