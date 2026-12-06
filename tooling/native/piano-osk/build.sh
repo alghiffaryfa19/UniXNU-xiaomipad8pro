@@ -13,7 +13,7 @@ O=${1:?usage: build.sh OUTDIR [--plain]}
 mkdir -p "$O"
 B=$O/piano-osk-watch
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -O2 -Wall -Wextra -Werror \
-  "$H/piano-osk-watch.m" -framework Foundation -framework IOKit -framework AppKit -o "$B.tmp"
+  "$H/piano-osk-watch.m" -framework Foundation -framework IOKit -framework AppKit -framework ApplicationServices -o "$B.tmp"
 SIGN=(codesign --force --sign - --identifier com.unixnu.piano.osk.watch --pagesize 4096)
 if [ "${2:-}" = --plain ]; then
   "${SIGN[@]}" "$B.tmp" 2>/dev/null

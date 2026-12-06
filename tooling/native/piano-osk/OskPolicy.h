@@ -64,6 +64,19 @@ static inline int osk_hid_excluded(const char *name)
   return 0;
 }
 
+// Our own in-tree virtual HID devices by identity (VendorID/ProductID of the IOHIDDevice): vendor 0x1AF4 is the one
+// PianoInput, PianoKeyboard and PianoDwc3 publish under, each with its own product id: 'PB' 0x5042 PianoInput's buttons
+// (transport SPMI), 'PT' 0x5054 PianoInput's touch, 'PK' 0x504b the cover's keyboard HID (transport I2C; the cover counts
+// through its piano-keyboard-attached bit instead, which is 0 while the cover is open/detached even though the HID device
+// stays published), 'PU' 0x5055 PianoDwc3's USB-gadget keyboard/pointer that the Mac harness (piano-input.py) types
+// through. The gadget reports transport "USB" like a real keyboard, so the transport alone cannot separate it: the
+// vendor+product pair does. Assistive Control's own injector carries no stable ids and stays on the name rule above.
+static inline int osk_hid_excluded_id(long vendor, long product)
+{
+  if (vendor != 0x1af4) return 0;
+  return product == 0x5042 || product == 0x5054 || product == 0x504b || product == 0x5055;
+}
+
 // Which session the agent is in (REA 2: the login-window store and the Aqua user store are different gates). The console
 // owner at the login window is loginwindow itself (root), the same strings piano-lw-quiet.sh treats as "no user logged
 // in"; NULL or empty means not resolved yet — treated as the login window, the more conservative branch (it only adds the

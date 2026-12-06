@@ -14,11 +14,15 @@
 //   boot without one  -> first observation 0 -> show
 // The floating button (com.unixnu.piano oskFloatingButton, default on) is a translucent dark ⌨ pill at the
 // screen's bottom-right, assistive-tech-high, all-spaces/stationary, never key (a tap cannot steal focus from a
-// password field). The pill is open-only: a tap opens the OSK and pins it open for the session (a later attach edge
-// does not yank the panel away); a tap on an already open panel does nothing (owner spec 2026-12-06: without a hardware
+// password field). The pill is open-only: a tap opens the OSK (also with a keyboard attached); a tap on an already
+// open panel does nothing (owner spec 2026-12-06: without a hardware
 // keyboard the OSK cannot be closed by the user; collapse-to-dot is the stock panel's minimize). The re-assert guard
 // runs in both sessions: with no physical keyboard and the opt-out unset, a close of the panel (virtualKeyboardOnOff
-// cleared) is re-asserted on the universalaccess change notification plus a one-shot ~1 s re-verify. Strictly event driven (K11 rule): PianoKeyboard's
+// cleared) is re-asserted on the universalaccess change notification plus a one-shot ~1 s re-verify.
+// Owner final spec 2026-12-06: a hardware keyboard edge collapses the full OSK to the dot (the pill stays on screen;
+// a long press then offers a 132x44 pt "Close" target that hides the dot until the last keyboard goes); the last
+// keyboard leaving brings the OSK back at once — expanded when a text field has the focus (Accessibility API; unknown,
+// e.g. no Accessibility grant, counts as focused: never less than before), otherwise the dot — even after a dot close. Strictly event driven (K11 rule): PianoKeyboard's
 // kIOMessageServicePropertyChange on the attach bit and IOHIDDevice first-match/terminated notifications only —
 // no polling; the one-shot timer is just the inert log when the cover driver never appears. The owner's explicit
 // opt-out wins over everything: com.unixnu.piano oskAutoToggle=false silences the auto show/hide so it never fights a
@@ -30,6 +34,7 @@
 //   piano-osk-watch --loginwindow on|off|status   the login-window feature store via UANVRAM (UniversalAccessCore)
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/hid/IOHIDKeys.h>
@@ -46,7 +51,9 @@
 #include "OskPolicy.h"
 
 enum { kKextWaitMs = 300000, kLoginGuardIntervalS = 2, kLoginGuardMaxTicks = 15 };
-static const CFTimeInterval kReverifyDelayS = 1.0;   // the Aqua guard's one-shot re-check after a change notification / show
+static const CFTimeInterval kReverifyDelayS = 1.0;
+static const CFTimeInterval kLongPressS = 0.6, kConfirmS = 4.0;   // the dot's long press and its close target's lifetime
+static const CGFloat kPillW = 64, kPillH = 44, kConfirmW = 132;   // >= 44 pt touch targets   // the Aqua guard's one-shot re-check after a change notification / show
 static const char *const kActivatePath = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings";
 static const char *const kUACPath =
     "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Frameworks/UniversalAccessCore.framework/UniversalAccessCore";
@@ -73,8 +80,13 @@ static id gUADistObserver;
 static int gPrevPhysical = -1;      // the combined presence last acted on, -1 before the first observation
 static int gExternal = -1;          // external HID keyboards counted, -1 until the first enumeration
 static int gLoginwindow = -1;       // 1 at the login window / lock screen, 0 in the Aqua session, -1 unresolved
-static int gPinned;                 // an explicit button tap turned the OSK on: keep it open this session
+static int gPinned;                 // a dot tap opened the OSK (logged; cleared by the next keyboard edge, no longer exempts it)
 static int gUserHid;                // set only by an older binary's toggle-off tap; the open-only pill never sets it (kept for the guard)
+static int gDotDismissed;           // the user closed the dot (allowed only while a hardware keyboard is attached)
+static int gDotOnly;                // the last keyboard left with no text field focused: the dot, not the full panel
+static int gConfirmClose;           // the dot shows its "Close" target after a long press
+static int gPressInConfirm;         // the current press began on the close target
+static CFRunLoopTimerRef gPressTimer, gConfirmTimer;
 static unsigned gToggles;
 static NSWindow *gButton;
 static uint64_t gStartMs;
@@ -248,9 +260,36 @@ static void stopDaemon(int status)
   CFRunLoopStop(CFRunLoopGetMain());
 }
 
+// Whether a text input has the system-wide focus (Accessibility API): 1 yes, 0 nothing or a non-text element focused,
+// -1 unknown (not trusted for Accessibility, AX error or timeout). Callers treat -1 like 1 (show the full panel).
+static int textFieldFocused(void)
+{
+  if (!AXIsProcessTrusted()) return -1;
+  AXUIElementRef sys = AXUIElementCreateSystemWide();
+  if (!sys) return -1;
+  AXUIElementSetMessagingTimeout(sys, 0.25f);
+  CFTypeRef focused = NULL;
+  const AXError e = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focused);
+  CFRelease(sys);
+  if (e == kAXErrorNoValue || (e == kAXErrorSuccess && !focused)) return 0;
+  if (e != kAXErrorSuccess) return -1;
+  CFTypeRef role = NULL;
+  int text = 0;
+  if (CFGetTypeID(focused) == AXUIElementGetTypeID() &&
+      AXUIElementCopyAttributeValue((AXUIElementRef)focused, kAXRoleAttribute, &role) == kAXErrorSuccess && role &&
+      CFGetTypeID(role) == CFStringGetTypeID())
+    text = CFEqual(role, kAXTextFieldRole) || CFEqual(role, kAXTextAreaRole) || CFEqual(role, kAXComboBoxRole) ||
+           CFEqual(role, CFSTR("AXSearchField"));
+  if (role) CFRelease(role);
+  CFRelease(focused);
+  return text;
+}
+
 // ---- the floating touch button (REA 2c) -----------------------------------------------------------------------------------------------------
 
 static void buttonTapped(void);
+static void pillPress(void);
+static void pillRelease(void);
 
 @interface OskButtonPanel : NSPanel
 @end
@@ -269,7 +308,8 @@ static void buttonTapped(void);
 {
   (void)dirty;
   NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:15 yRadius:15];
-  [[NSColor colorWithCalibratedWhite:0.07 alpha:0.60] setFill];
+  if (gConfirmClose) [[NSColor colorWithCalibratedRed:0.75 green:0.12 blue:0.12 alpha:0.92] setFill];
+  else [[NSColor colorWithCalibratedWhite:0.07 alpha:0.60] setFill];
   [pill fill];
   [[NSColor colorWithCalibratedWhite:1.0 alpha:0.25] setStroke];
   [pill setLineWidth:1];
@@ -279,7 +319,7 @@ static void buttonTapped(void);
   NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:19 weight:NSFontWeightMedium],
                           NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.96 alpha:0.92],
                           NSParagraphStyleAttributeName: style};
-  NSString *glyph = @"⌨";
+  NSString *glyph = gConfirmClose ? @"✕ Close" : @"⌨";
   const NSSize sz = [glyph sizeWithAttributes:attrs];
   [glyph drawAtPoint:NSMakePoint((self.bounds.size.width - sz.width) / 2, (self.bounds.size.height - sz.height) / 2) withAttributes:attrs];
 }
@@ -292,7 +332,12 @@ static void buttonTapped(void);
 - (void)mouseDown:(NSEvent *)event
 {
   (void)event;
-  buttonTapped();
+  pillPress();
+}
+- (void)mouseUp:(NSEvent *)event
+{
+  (void)event;
+  pillRelease();
 }
 @end
 
@@ -309,14 +354,18 @@ static void buttonTapped(void)
   if (gLoginwindow < 0) resolveSession();
   gPinned = 1;
   gUserHid = 0;
+  gDotOnly = 0;
   applyOsk(1, NO);
   os_log(gLog, "button tap: virtualKeyboardOnOff=1 (pinned this session)");
 }
 
+// The dot is always there once the first observation is in; only a user close with a keyboard attached removes it.
+static int dotWanted(void) { return floatButtonEnabled() && gPrevPhysical >= 0 && !(gDotDismissed && gPrevPhysical == 1); }
+
 static void updateButton(void)
 {
   if (!gButton) return;
-  const int want = floatButtonEnabled() && (gPrevPhysical == 0 || gPinned);
+  const int want = dotWanted();
   if ((BOOL)want == [gButton isVisible]) return;
   if (want) {
     NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
@@ -333,9 +382,90 @@ static void updateButton(void)
   }
 }
 
+static void stopTimer(CFRunLoopTimerRef *t)
+{
+  if (!*t) return;
+  CFRunLoopTimerInvalidate(*t);
+  CFRelease(*t);
+  *t = NULL;
+}
+
+static CFRunLoopTimerRef oneShot(CFTimeInterval s, void (^fire)(void))
+{
+  CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + s, 0, 0, 0,
+                                                        ^(CFRunLoopTimerRef timer) {
+                                                          (void)timer;
+                                                          @autoreleasepool { fire(); }
+                                                        });
+  if (t) CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
+  return t;
+}
+
+// The close target: the pill widens leftwards (right edge kept) to a red 132x44 pt "✕ Close" for kConfirmS.
+static void setConfirm(int on)
+{
+  stopTimer(&gConfirmTimer);
+  if (gConfirmClose != on && gButton) {
+    const NSRect f = gButton.frame;
+    const CGFloat w = on ? kConfirmW : kPillW;
+    [gButton setFrame:NSMakeRect(NSMaxX(f) - w, f.origin.y, w, kPillH) display:YES];
+    gButton.contentView.needsDisplay = YES;
+  }
+  gConfirmClose = on;
+  if (on) gConfirmTimer = oneShot(kConfirmS, ^{ setConfirm(0); });
+}
+
+static void dismissDot(void)
+{
+  setConfirm(0);
+  if (gPrevPhysical != 1) {
+    os_log(gLog, "dot close refused (no hardware keyboard)");
+    return;
+  }
+  gDotDismissed = 1;
+  os_log(gLog, "dot closed by the user (hardware keyboard attached; it returns when the last keyboard goes)");
+  updateButton();
+}
+
+// A long press: with a hardware keyboard the close target appears; without one the dot cannot be closed, so the
+// press counts as a tap (open the panel).
+static void pillLongPress(void)
+{
+  stopTimer(&gPressTimer);
+  if (gPrevPhysical == 1) {
+    os_log(gLog, "long press: close target shown");
+    setConfirm(1);
+  } else {
+    os_log(gLog, "long press: dot close disabled (no hardware keyboard) -> open");
+    buttonTapped();
+  }
+}
+
+static void pillPress(void)
+{
+  gPressInConfirm = gConfirmClose;
+  stopTimer(&gPressTimer);
+  if (!gPressInConfirm) gPressTimer = oneShot(kLongPressS, ^{ pillLongPress(); });
+}
+
+// A release before the long-press time is a tap; a release that ends a long press does nothing; a press that began on
+// the close target closes the dot.
+static void pillRelease(void)
+{
+  if (gPressInConfirm) {
+    gPressInConfirm = 0;
+    if (gConfirmClose) dismissDot();
+    return;
+  }
+  if (gPressTimer) {
+    stopTimer(&gPressTimer);
+    buttonTapped();
+  }
+}
+
 static void createButton(void)
 {
-  const NSRect frame = NSMakeRect(0, 0, 64, 44);   // 44 pt: the touch-target minimum
+  const NSRect frame = NSMakeRect(0, 0, kPillW, kPillH);   // 44 pt: the touch-target minimum
   // NSPanel + NSWindowStyleMaskNonactivatingPanel: the tap must not activate piano-osk-watch or take the typing focus
   // from SecurityAgent / a password field, and the pill must survive the login shield taking key status.
   OskButtonPanel *window = [[OskButtonPanel alloc] initWithContentRect:frame
@@ -401,7 +531,9 @@ static void guardCheck(const char *why)
 {
   if (gPrevPhysical != 0 || gUserHid || !autoToggleEnabled()) return;
   CFPreferencesAppSynchronize((__bridge CFStringRef)kUADomain);
-  if (uaPref() != 1) {
+  const int pref = uaPref();
+  if (gDotOnly && pref == 1) gDotOnly = 0;   // the full panel came up (dot tap, text field): from now on it stays
+  if (pref != 1 && !gDotOnly) {
     os_log(gLog, "%{public}s guard (%{public}s): virtualKeyboardOnOff cleared -> re-asserting OSK", gLoginwindow == 1 ? "loginwindow" : "aqua", why);
     applyOsk(1, NO);
   }
@@ -483,9 +615,21 @@ static void evaluate(void)
   const int physical = osk_physical_present(pogo, gExternal);
   if (physical < 0) return;   // the HID enumeration has not completed: never guess
   const int enabled = autoToggleEnabled();
-  const enum osk_action action = osk_decide_ex(physical, gPrevPhysical, enabled, gPinned);
+  // No pin exemption any more (owner final spec): a keyboard edge always collapses the panel to the dot.
+  const enum osk_action action = osk_decide_ex(physical, gPrevPhysical, enabled, 0);
   if (physical != gPrevPhysical) {
-    if (action != OSK_NONE) {
+    gDotDismissed = 0;   // attach: the dot is shown afresh; detach: it comes back even after a dot close
+    gDotOnly = 0;
+    gPinned = 0;
+    setConfirm(0);
+    int focus = 1;
+    if (action == OSK_SHOW && gPrevPhysical == 1 && gLoginwindow == 0) focus = textFieldFocused();
+    if (action == OSK_SHOW && focus == 0) {
+      gUserHid = 0;
+      gDotOnly = 1;
+      if (gProvisionSession) applyOsk(uaPref() == 1, YES);   // provisioning only: never changes the panel state
+      os_log(gLog, "keyboard detached: no text field focused -> the dot (full panel on tap)");
+    } else if (action != OSK_NONE) {
       if (action == OSK_SHOW) gUserHid = 0;
       const BOOL applied = applyOsk(action == OSK_SHOW, gProvisionSession);
       if (applied) ++gToggles;
@@ -542,6 +686,18 @@ static int countKeyboardHIDs(void)
     const int named = v && CFGetTypeID(v) == CFStringGetTypeID() &&
                       CFStringGetCString((CFStringRef)v, name, sizeof name, kCFStringEncodingUTF8);
     if (v) CFRelease(v);
+    long ids[2] = {-1, -1};
+    const CFStringRef idKeys[2] = {CFSTR(kIOHIDVendorIDKey), CFSTR(kIOHIDProductIDKey)};
+    for (int k = 0; k < 2; ++k) {
+      CFTypeRef n = IORegistryEntrySearchCFProperty(s, kIOServicePlane, idKeys[k], kCFAllocatorDefault,
+                                                    kIORegistryIterateRecursively | kIORegistryIterateParents);
+      if (n && CFGetTypeID(n) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)n, kCFNumberLongType, &ids[k]);
+      if (n) CFRelease(n);
+    }
+    if (osk_hid_excluded_id(ids[0], ids[1])) {
+      os_log(gLog, "HID keyboard %#lx/%#lx %{public}s excluded (our own virtual device)", ids[0], ids[1], named ? name : "");
+      continue;
+    }
     if (named && osk_hid_excluded(name)) {
       os_log(gLog, "HID keyboard %{public}s excluded (our own stand-in)", name);
       continue;
@@ -728,6 +884,8 @@ static int runAgent(void)
     gLoginGuardTimer = NULL;
   }
   cancelReverify();
+  stopTimer(&gPressTimer);
+  stopTimer(&gConfirmTimer);
   if (gInertTimer) {
     CFRunLoopTimerInvalidate(gInertTimer);
     CFRelease(gInertTimer);

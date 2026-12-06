@@ -78,6 +78,29 @@ static io_service_t stubKeyboard(mach_port_t port, CFMutableDictionaryRef matchi
   CFRelease(matching);
   return (io_service_t)1;
 }
+// The Accessibility focus probe: gAXFocus -1 = not trusted, 0 = nothing focused, 1 = a text field, 2 = a button.
+static int gAXFocus = -1;
+static Boolean stubAXTrusted(void) { return gAXFocus >= 0; }
+static AXUIElementRef stubAXSystemWide(void) { return (AXUIElementRef)CFRetain(CFSTR("system-wide")); }
+static AXError stubAXTimeout(AXUIElementRef e, float s) { (void)e; assert(s > 0 && s <= 1); return kAXErrorSuccess; }
+static CFTypeID stubAXTypeID(void) { return CFStringGetTypeID(); }
+static AXError stubAXCopy(AXUIElementRef e, CFStringRef attr, CFTypeRef *out)
+{
+  if (CFEqual(attr, kAXFocusedUIElementAttribute)) {
+    assert(CFEqual(e, CFSTR("system-wide")));
+    if (gAXFocus == 0) return kAXErrorNoValue;
+    *out = CFRetain(CFSTR("focused"));
+    return kAXErrorSuccess;
+  }
+  assert(CFEqual(attr, kAXRoleAttribute) && CFEqual(e, CFSTR("focused")));
+  *out = CFRetain(gAXFocus == 1 ? kAXTextFieldRole : kAXButtonRole);
+  return kAXErrorSuccess;
+}
+#define AXIsProcessTrusted stubAXTrusted
+#define AXUIElementCreateSystemWide stubAXSystemWide
+#define AXUIElementSetMessagingTimeout stubAXTimeout
+#define AXUIElementCopyAttributeValue stubAXCopy
+#define AXUIElementGetTypeID stubAXTypeID
 #define dlopen(path, flags) ((void *)1)
 #define dlsym stubSymbol
 #define IOServiceGetMatchingService stubKeyboard
@@ -115,7 +138,7 @@ static int prefValue(void) { return [gPrefObject boolValue]; }
 
 static io_object_t gQueue[8];
 static int gQueueLen;
-static struct { io_object_t handle; const char *name; } gHidNames[8];
+static struct { io_object_t handle; const char *name; long vendor, product; } gHidNames[8];
 static int gHidNameCount;
 
 static void queueServices(const io_object_t *handles, int count)
@@ -131,7 +154,14 @@ static void queueNames(const char *const *names, int count)
   for (int i = 0; i < count; ++i) {
     gHidNames[i].handle = (io_object_t)(10 + i);
     gHidNames[i].name = names[i];
+    gHidNames[i].vendor = gHidNames[i].product = -1;
   }
+}
+
+static void queueIds(int index, long vendor, long product)
+{
+  gHidNames[index].vendor = vendor;
+  gHidNames[index].product = product;
 }
 
 static CFTypeRef stubCopyValue(CFStringRef key, CFStringRef domain)
@@ -190,11 +220,16 @@ static CFTypeRef stubProperty(io_registry_entry_t service, CFStringRef key, CFAl
 static CFTypeRef stubSearch(io_registry_entry_t entry, const char *plane, CFStringRef key, CFAllocatorRef alloc, IOOptionBits options)
 {
   (void)alloc;
-  assert(!strcmp(plane, "IOService") && CFEqual(key, CFSTR("Product")));
+  assert(!strcmp(plane, "IOService"));
   assert(options == (kIORegistryIterateRecursively | kIORegistryIterateParents));
+  const int id = CFEqual(key, CFSTR("VendorID")) ? 0 : CFEqual(key, CFSTR("ProductID")) ? 1 : -1;
+  assert(id >= 0 || CFEqual(key, CFSTR("Product")));
   for (int i = 0; i < gHidNameCount; ++i)
-    if (gHidNames[i].handle == (io_object_t)entry)
-      return CFStringCreateWithCString(NULL, gHidNames[i].name, kCFStringEncodingUTF8);
+    if (gHidNames[i].handle == (io_object_t)entry) {
+      if (id < 0) return CFStringCreateWithCString(NULL, gHidNames[i].name, kCFStringEncodingUTF8);
+      const long v = id ? gHidNames[i].product : gHidNames[i].vendor;
+      return v < 0 ? NULL : CFNumberCreate(NULL, kCFNumberLongType, &v);
+    }
   return NULL;   // a device without a product name counts (fail closed)
 }
 
@@ -279,6 +314,10 @@ static void reset(void)
   gUserHid = 0;
   gToggles = 0;
   cancelReverify();
+  stopTimer(&gPressTimer);
+  stopTimer(&gConfirmTimer);
+  gDotDismissed = gDotOnly = gConfirmClose = gPressInConfirm = 0;
+  gAXFocus = -1;
   gButton = nil;
   gQueueLen = 0;
   gHidNameCount = 0;
@@ -408,12 +447,10 @@ int main(int argc, const char **argv)
     assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1 && gUserHid == 0);
     buttonTapped();   // open again: still a no-op
     assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1);
-    // (v) While pinned, an attach edge leaves the panel alone, and a further tap cannot close it either.
+    // (v) Final spec: an attach edge collapses the full panel to the dot even after a tap opened it (no pin exemption).
     setAttached(1);
     evaluate();
-    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPrevPhysical == 1);
-    buttonTapped();
-    assert(gPinned == 1 && prefValue() == 1 && prefWrites == 1);
+    assert(prefWrites == 2 && activateCalls == 2 && prefValue() == 0 && gPrevPhysical == 1 && gPinned == 0);
     // A tap from an unpinned closed state with the cover attached also opens + pins (the pill is visible only then).
     reset();
     gPrefObject = @NO;
@@ -572,14 +609,135 @@ int main(int argc, const char **argv)
       assert([pill isKindOfClass:[OskPillView class]]);
       NSEvent *tap = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:pill.bounds.origin modifierFlags:0 timestamp:0
                                     windowNumber:gButton.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+      NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:pill.bounds.origin modifierFlags:0 timestamp:0
+                                   windowNumber:gButton.windowNumber context:nil eventNumber:2 clickCount:1 pressure:0];
       [pill mouseDown:tap];
+      [pill mouseUp:up];
       assert(prefValue() == 1 && gPinned == 0 && prefWrites == 0 && activateCalls == 0);
       gPrefObject = @NO;
       [pill mouseDown:tap];
+      assert(prefValue() == 0);   // a tap acts on release (a press may become a long press)
+      [pill mouseUp:up];
       assert(prefValue() == 1 && gPinned == 1 && prefWrites == 1 && activateCalls == 1);
       assert(gButton.contentView == pill);   // the window survived the taps (releasedWhenClosed = NO)
+      // With a keyboard attached a long press widens the pill to the 132x44 close target (right edge kept), then back.
+      [gButton setFrameOrigin:NSMakePoint(500, 28)];
+      gPrevPhysical = 1;
+      [pill mouseDown:tap];
+      pillLongPress();
+      assert(gConfirmClose && gButton.frame.size.width == 132 && gButton.frame.size.height == 44 && NSMaxX(gButton.frame) == 564);
+      [pill mouseUp:up];
+      [pill mouseDown:tap];
+      [pill mouseUp:up];
+      assert(!gConfirmClose && gDotDismissed && gButton.frame.size.width == 64 && NSMaxX(gButton.frame) == 564);
+      gButton = nil;
 
     }
+
+    // ---- owner final spec 2026-12-06: keyboard callbacks, the dot, its long-press close, the virtual-HID exclusion ----
+    // (1) No hardware keyboard: full panel + dot; the dot cannot be closed (a long press opens instead).
+    reset();
+    gLoginwindow = 0;
+    setAttached(0);
+    gKeyboard = gFakeKeyboard;
+    gExternal = 0;
+    evaluate();
+    cancelReverify();
+    assert(prefValue() == 1 && gPrevPhysical == 0 && dotWanted());
+    gPrefObject = @NO;           // closed by the panel's close button
+    pillPress();
+    pillLongPress();             // what the 0.6 s timer fires
+    assert(!gConfirmClose && prefValue() == 1 && dotWanted());
+    pillRelease();               // the release that ends the long press does nothing more
+    dismissDot();
+    assert(!gDotDismissed && dotWanted());
+    cancelReverify();
+    // The virtual-HID exclusion by identity: the piano-input USB gadget (0x1AF4/0x5055, transport USB) under any name
+    // and the cover's own HID (0x1AF4/0x504b) never count; a real keyboard counts by default.
+    const io_object_t virt[] = { 10, 11 };
+    const char *const virtNames[] = { "Generic HID", "Some Keyboard" };
+    queueServices(virt, 2);
+    queueNames(virtNames, 2);
+    queueIds(0, 0x1af4, 0x5055);
+    queueIds(1, 0x1af4, 0x504b);
+    hidChanged();
+    assert(gExternal == 0 && gPrevPhysical == 0 && prefValue() == 1);
+    // (2) A BT keyboard appears (the IOHIDDevice first-match callback): the full panel collapses, the dot stays.
+    const io_object_t bt[] = { 10, 11 };
+    const char *const btNames[] = { "Generic HID", "Cardputer Keyboard" };
+    queueServices(bt, 2);
+    queueNames(btNames, 2);
+    queueIds(0, 0x1af4, 0x5055);
+    queueIds(1, 0x303a, 0x1001);
+    const unsigned w2 = prefWrites;
+    hidChanged();
+    assert(gExternal == 1 && gPrevPhysical == 1 && prefValue() == 0 && prefWrites == w2 + 1 && dotWanted());
+    // A tap on the dot opens the full panel even with the keyboard attached; a close of it then stays closed.
+    pillPress();
+    pillRelease();
+    assert(prefValue() == 1 && !gPressTimer);
+    gPrefObject = @NO;
+    uaSettingsChanged();
+    cancelReverify();
+    assert(prefValue() == 0 && dotWanted());
+    // A long press shows the 132x44 close target (real 0.6 s timer); its own release does not close; a tap on it does.
+    pillPress();
+    const CFAbsoluteTime lp = CFAbsoluteTimeGetCurrent();
+    while (!gConfirmClose && CFAbsoluteTimeGetCurrent() - lp < 2.0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    assert(gConfirmClose && gConfirmTimer && CFAbsoluteTimeGetCurrent() - lp >= 0.5 && prefValue() == 0);
+    pillRelease();
+    assert(gConfirmClose && dotWanted());
+    pillPress();
+    pillRelease();
+    assert(!gConfirmClose && gDotDismissed && !dotWanted() && prefValue() == 0);
+    // An unused close target times out back to the dot (setConfirm(0) is what its timer runs).
+    gDotDismissed = 0;
+    pillLongPress();
+    assert(gConfirmClose && gConfirmTimer);
+    setConfirm(0);
+    assert(!gConfirmClose && !gConfirmTimer && dotWanted());
+    gDotDismissed = 1;
+    // (3) The last keyboard leaves (the terminated callback) with nothing focused: the dot is back (even after its
+    // close), the full panel is not forced, and the guard leaves the dot alone ...
+    gAXFocus = 0;
+    const io_object_t gadgetOnly[] = { 10 };
+    const char *const gadgetName[] = { "Generic HID" };
+    queueServices(gadgetOnly, 1);
+    queueNames(gadgetName, 1);
+    queueIds(0, 0x1af4, 0x5055);
+    hidChanged();
+    assert(gExternal == 0 && gPrevPhysical == 0 && !gDotDismissed && dotWanted() && gDotOnly && prefValue() == 0);
+    uaSettingsChanged();
+    cancelReverify();
+    assert(prefValue() == 0 && gDotOnly);
+    // ... until a dot tap opens the full panel; from then on a close is re-asserted again (not closable).
+    pillPress();
+    pillRelease();
+    assert(prefValue() == 1 && !gDotOnly);
+    gPrefObject = @NO;
+    uaSettingsChanged();
+    cancelReverify();
+    assert(prefValue() == 1);
+    // (3) With a text field focused the panel comes back expanded; so it does when focus is unknown (no AX grant);
+    // a focused non-text element (a button) gives the dot. The cover's attach bit (interest callback) does the same.
+    const int focusCases[][2] = { {1, 1}, {-1, 1}, {2, 0}, {0, 0} };
+    for (unsigned i = 0; i < 4; ++i) {
+      setAttached(1);
+      interest(NULL, gKeyboard, kIOMessageServicePropertyChange, NULL);
+      assert(gPrevPhysical == 1 && prefValue() == 0 && dotWanted());
+      gAXFocus = focusCases[i][0];
+      setAttached(0);
+      interest(NULL, gKeyboard, kIOMessageServicePropertyChange, NULL);
+      cancelReverify();
+      assert(gPrevPhysical == 0 && prefValue() == focusCases[i][1] && gDotOnly == !focusCases[i][1] && dotWanted());
+    }
+    // The opt-out still silences the auto show/hide; the dot keeps working.
+    gOptOutObject = @NO;
+    gPrefObject = @YES;
+    setAttached(1);
+    interest(NULL, gKeyboard, kIOMessageServicePropertyChange, NULL);
+    assert(prefValue() == 1 && dotWanted());
+    gOptOutObject = nil;
 
     // A setup failure logs and exits cleanly, and a bad invocation is still 64.
     reset();
@@ -596,7 +754,7 @@ int main(int argc, const char **argv)
     assert(oskWatchMain(1, noArgs) == 64);
     const char *badLw[] = { "piano-osk-watch", "--loginwindow", "maybe" };
     assert(oskWatchMain(3, badLw) == 64);
-    puts("osk daemon harness: show/hide edges, boot observation, opt-out, open-only button tap + pin, Aqua re-assert guard (notification + 1 s one-shot), HID enumeration with our "
+    puts("osk daemon harness: show/hide edges, boot observation, opt-out, open-only button tap + pin, Aqua re-assert guard (notification + 1 s one-shot), keyboard edges -> dot, long-press dot close, last keyboard gone -> expanded/dot by focus, virtual-HID exclusion by id, HID enumeration with our "
          "stand-ins excluded, IOHIDDevice/usage matching, matched() wiring "
          "and argument handling passed");
   }

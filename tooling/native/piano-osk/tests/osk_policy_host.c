@@ -60,6 +60,11 @@ int main(void)
   assert(osk_hid_excluded("pianoTouch keyboard"));   // case-insensitive prefix
   assert(!osk_hid_excluded("Apple Internal Keyboard"));
   assert(!osk_hid_excluded("Keychron K2"));
+  // By identity: our vendor 0x1AF4 with our product ids only; a real keyboard (or 0x1AF4 with another id) counts.
+  assert(osk_hid_excluded_id(0x1af4, 0x5055) && osk_hid_excluded_id(0x1af4, 0x504b));
+  assert(osk_hid_excluded_id(0x1af4, 0x5042) && osk_hid_excluded_id(0x1af4, 0x5054));
+  assert(!osk_hid_excluded_id(0x1af4, 0x1100) && !osk_hid_excluded_id(0x05ac, 0x5055) && !osk_hid_excluded_id(-1, -1));
+  assert(!osk_hid_excluded_id(0x046d, 0xb35b));   // a Logitech BT keyboard
   assert(!osk_hid_excluded(""));
   assert(!osk_hid_excluded(NULL));
 
