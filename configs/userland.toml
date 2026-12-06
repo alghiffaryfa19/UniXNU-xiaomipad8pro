@@ -551,7 +551,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-monitor-app"
-about = "PianoMonitor.app (/Applications, LSUIElement, arm64, ad hoc, shown as 'Piano Monitor'; tooling/native/piano-monitor-app): a menu-bar item 'CPU 2.7 GHz · GPU 607 · 41°C · 8.2 W' (the segments are toggles), a popover with the live values and 5-minute sparklines (CPU/GPU MHz, skin temp, system watts) and machdep.piano_policy, a launch-at-login toggle (SMAppService), and a '重启到 / Restart into' section (macOS / HyperOS / Ubuntu, once and default) that writes the OS switch's boot-flag request through the piano-power-settings Mach service (firmware/selector/bootflag.h; the byte is root-only both ways so the app never touches a sysctl), confirms, and restarts with its own /sbin/shutdown -r now - the section is disabled with a hint when the daemon is absent and a refused write (piano-bootflag-write=0, a reserved request) surfaces a clean alert; the same parsers and sources as piano-top (its binary must be trusted: the unit puts the CDHash in the boot trust cache; stage.py computes it)"
+about = "PianoMonitor.app (/Applications, LSUIElement, arm64, ad hoc, shown as 'Piano Monitor'; tooling/native/piano-monitor-app): a menu-bar item 'CPU 2.7 GHz · GPU 607 · 41°C · 8.2 W' (the segments are toggles), a popover with the live values and 5-minute sparklines (CPU/GPU MHz, skin temp, system watts) and machdep.piano_policy, automatic startup for each GUI account (SMAppService), and a '重启到 / Restart into' section (macOS / HyperOS / Ubuntu, once and default) that writes the OS switch's boot-flag request through the piano-power-settings Mach service (firmware/selector/bootflag.h; the byte is root-only both ways so the app never touches a sysctl), confirms, and restarts with its own /sbin/shutdown -r now - the section is disabled with a hint when the daemon is absent and a refused write (piano-bootflag-write=0, a reserved request) surfaces a clean alert; the same parsers and sources as piano-top (its binary must be trusted: the unit puts the CDHash in the boot trust cache; stage.py computes it)"
 default_on = true
 
 [[unit.file]]
@@ -560,7 +560,9 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-monitor-app/LaunchAgents/*.plist", "tooling/native/piano-monitor-app/Info-app.plist"]
+          "tooling/native/piano-monitor-app/LaunchAgents/*.plist", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/PianoJob.c", "tooling/native/piano-monitor-app/PianoSnap.m",
+          "tooling/native/piano-monitor-app/SnapSocket.h"]
 dest = "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 mode = "0755"
 
@@ -576,7 +578,9 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/PkgInfo"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-monitor-app/LaunchAgents/*.plist", "tooling/native/piano-monitor-app/Info-app.plist"]
+          "tooling/native/piano-monitor-app/LaunchAgents/*.plist", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/PianoJob.c", "tooling/native/piano-monitor-app/PianoSnap.m",
+          "tooling/native/piano-monitor-app/SnapSocket.h"]
 dest = "/Applications/PianoMonitor.app/Contents/PkgInfo"
 mode = "0644"
 trust = false
@@ -587,10 +591,48 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-monitor-app/LaunchAgents/*.plist", "tooling/native/piano-monitor-app/Info-app.plist"]
+          "tooling/native/piano-monitor-app/LaunchAgents/*.plist", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/PianoJob.c", "tooling/native/piano-monitor-app/PianoSnap.m",
+          "tooling/native/piano-monitor-app/SnapSocket.h"]
 dest = "/Applications/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 mode = "0644"
 trust = false
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-monitor-app"]
+output = "out/piano-monitor-app/PianoMonitor.app/Contents/MacOS/PianoJob"
+inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
+          "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
+          "tooling/native/piano-monitor-app/LaunchAgents/*.plist", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/PianoJob.c", "tooling/native/piano-monitor-app/PianoSnap.m",
+          "tooling/native/piano-monitor-app/SnapSocket.h"]
+dest = "/Applications/PianoMonitor.app/Contents/MacOS/PianoJob"
+mode = "0755"
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-monitor-app"]
+output = "out/piano-monitor-app/PianoMonitor.app/Contents/MacOS/PianoSnap"
+inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
+          "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
+          "tooling/native/piano-monitor-app/LaunchAgents/*.plist", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/PianoJob.c", "tooling/native/piano-monitor-app/PianoSnap.m",
+          "tooling/native/piano-monitor-app/SnapSocket.h"]
+dest = "/Applications/PianoMonitor.app/Contents/MacOS/PianoSnap"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-snap.plist"
+dest = "/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-snap.plist"
+mode = "0644"
+
+[[unit.file]]
+source = "tooling/native/piano-monitor-app/pianosnap-trigger.c"
+build = "cc"
+inputs = ["tooling/native/piano-monitor-app/SnapSocket.h"]
+dest = "/usr/local/piano-snap/pianosnap-trigger"
+mode = "0755"
 
 [[unit]]
 name = "piano-keyboard-type"

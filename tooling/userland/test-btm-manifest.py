@@ -31,6 +31,8 @@ def checked_job(path, job):
     argv = job.get('ProgramArguments', [])
     if not isinstance(argv, list) or any(not isinstance(arg, str) for arg in argv):
         raise ValueError(f'{path}: ProgramArguments must be an array of strings')
+    if job.get('BundleProgram') == 'Contents/MacOS/PianoSnap' and argv == ['PianoSnap']:
+        return stage.MONITOR_SNAP, [stage.MONITOR_SNAP]
     if 'BundleProgram' in job:
         if job['BundleProgram'] != 'Contents/MacOS/PianoMonitor' or argv[:2] != ['PianoMonitor', '--run-agent']:
             raise ValueError(f'{path}: invalid bundled launcher')
@@ -43,6 +45,10 @@ def checked_job(path, job):
 
 def helper(path, job):
     program, argv = checked_job(path, job)
+    if program == stage.MONITOR_JOB:
+        if len(argv) < 3 or argv[0] != 'PianoJob' or job.get('AssociatedBundleIdentifiers') != [stage.MONITOR_ID]:
+            raise ValueError(f'{path}: invalid PianoJob delegation')
+        program, argv = argv[1], argv[2:]
     args = argv[1:]
     if program == '/bin/sh':
         args = argv[3:] if argv[:3] == BTM_WRAPPER else args
@@ -129,6 +135,11 @@ class ManifestAudit(unittest.TestCase):
                     self.assertEqual(unit['default_on'], job['Label'] == RESTORE, str(dest))
                 if not unit['on'] and f['kind'] != 'file':
                     job['Disabled'] = True
+                if f['kind'] != 'file' and stage.MONITOR_JOB in dests:
+                    self.assertNotIn('Program', job)
+                    argv = job['ProgramArguments']
+                    job.update(Program=stage.MONITOR_JOB, ProgramArguments=['PianoJob', argv[0], *argv],
+                               AssociatedBundleIdentifiers=[stage.MONITOR_ID])
                 expected[dest] = job
 
         def read_fixture(f, _build_dir):

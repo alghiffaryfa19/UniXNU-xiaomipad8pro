@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # The boot installer queues the factory owner (even before Setup Assistant) and
-# existing local login accounts. launchd runs this system job only for a nonempty
-# queue. All ServiceManagement calls run in the corresponding user's GUI domain.
+# existing local login accounts. The worker also discovers a new console user
+# after installation. All ServiceManagement calls run in the user's GUI domain.
 set -eu
 umask 077
 R=${PIANO_USERLAND_ROOT:-}
@@ -38,7 +38,24 @@ accounts() {
 user_app() {
     launchctl asuser "$uid" sudo -H -u "#$uid" "$bin" "$@"
 }
+profile_from_manifest() {
+    awk -F '\t' '$3 == 1 && $9 == "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" {print "main"}
+      $3 == 1 && $9 ~ /^\/Applications\/PianoMonitor\.app\/Contents\/Library\/LaunchAgents\// {n=split($9,p,"/"); print p[n]}' "$1" | sort
+}
 ready() { launchctl print "gui/$uid" >/dev/null 2>&1; }
+console_user() {
+    uid=$(stat -f %u "$R/dev/console" 2>/dev/null) || return 1
+    case "$uid" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$uid" -ge 501 ] && [ "$uid" -lt 60000 ] && ready
+}
+queue_user() {
+    if [ -f "$state/done/$uid" ] && [ "$(cat "$state/done/$uid")" = "$desired" ] && [ ! -f "$state/started/$uid" ]; then
+        rm -f "$state/pending/$uid"
+    elif [ ! -f "$state/pending/$uid" ] || [ "$(cat "$state/pending/$uid")" != "$desired" ]; then
+        printf '%s\n' "$desired" > "$state/request.new"
+        mv -f "$state/request.new" "$state/pending/$uid"
+    fi
+}
 case "$mode" in
 --queue|--check)
     manifest=${2:?manifest required}
@@ -48,16 +65,16 @@ case "$mode" in
     for f in "$jobs"/*.plist; do
         [ ! -e "$R/Library/LaunchAgents/${f##*/}" ] || fail "legacy job still present: ${f##*/}"
     done
-    desired=$(awk -F '\t' '$3 == 1 && $9 == "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" {print "main"}
-      $3 == 1 && $9 ~ /^\/Applications\/PianoMonitor\.app\/Contents\/Library\/LaunchAgents\// {n=split($9,p,"/"); print p[n]}' "$manifest" | sort)
+    desired=$(profile_from_manifest "$manifest")
     if [ "$mode" = --check ]; then
+        [ -f "$state/profile" ] && [ "$(cat "$state/profile")" = "$desired" ] || fail 'first-login profile missing or stale'
         for f in "$state/pending"/* "$state/done"/*; do
             [ -f "$f" ] || continue
             case "$f" in "$state/done/"*) [ ! -f "$state/pending/${f##*/}" ] || continue ;; esac
             [ "$(cat "$f")" = "$desired" ] || fail "stale profile: $f"
             case "$f" in "$state/pending/"*)
                 uid=${f##*/}
-                if ready; then fail "registration pending for uid $uid"; fi
+                [ ! -f "$state/started/$uid" ] || fail "registration failed or interrupted for uid $uid"
                 echo "Piano Monitor: queued for first login of uid $uid" ;;
             "$state/done/"*)
                 uid=${f##*/}
@@ -68,19 +85,25 @@ case "$mode" in
                 fi ;;
             esac
         done
+        if console_user && [ ! -f "$state/done/$uid" ] && [ ! -f "$state/pending/$uid" ]; then
+            echo "Piano Monitor: uid $uid is awaiting first-login discovery"
+        fi
         [ -f "$state/done/501" ] || [ -f "$state/pending/501" ] || fail 'owner has no registration or queued request'
         exit 0
     fi
     uids=$(accounts) || fail 'cannot enumerate login accounts'
+    printf '%s\n' "$desired" > "$state/profile.new"
+    mv -f "$state/profile.new" "$state/profile"
     for uid in $uids; do
-        if [ -f "$state/done/$uid" ] && [ "$(cat "$state/done/$uid")" = "$desired" ] && [ ! -f "$state/started/$uid" ]; then
-            rm -f "$state/pending/$uid"
-            continue
-        fi
-        printf '%s\n' "$desired" > "$state/request.new"
-        mv -f "$state/request.new" "$state/pending/$uid"
+        queue_user
     done ;;
 --run)
+    [ -f "$state/profile" ] || exit 0
+    if console_user; then
+        desired=$(cat "$state/profile")
+        queue_user
+    fi
+    failed=0
     for f in "$state/pending"/*; do
         [ -f "$f" ] || continue
         uid=${f##*/}
@@ -88,7 +111,11 @@ case "$mode" in
         set -- --configure-login-items
         while IFS= read -r name; do [ -z "$name" ] || set -- "$@" "$name"; done < "$f"
         : > "$state/started/$uid"
-        result=$(user_app "$@") || fail "registration failed for uid $uid"
+        if ! result=$(user_app "$@"); then
+            echo "piano-first-login: registration failed for uid $uid" >&2
+            failed=1
+            continue
+        fi
         # The bundle CLI has exited before Launch Services looks for a running
         # instance. The durable queue also retries a failed first open.
         if [ "$result" = main-enabled ] && ! grep -qx main "$state/done/$uid" 2>/dev/null; then
@@ -96,14 +123,30 @@ case "$mode" in
         fi
         mv -f "$f" "$state/done/$uid"
         rm -f "$state/started/$uid"
-    done ;;
+    done
+    exit "$failed" ;;
 --revert)
+    prior=
+    if [ -n "${2:-}" ]; then prior=$(profile_from_manifest "$2"); fi
     for f in "$state/started"/* "$state/done"/*; do
         [ -f "$f" ] || continue
         uid=${f##*/}
+        if [ -n "$prior" ] && [ -f "$state/done/$uid" ] && [ "$(cat "$state/done/$uid")" = "$prior" ] &&
+           [ ! -f "$state/started/$uid" ]; then continue; fi
         ready || fail "log in as uid $uid before reverting its registrations"
-        user_app --revert-login-items || fail "unregister failed for uid $uid"
-        rm -f "$state/done/$uid" "$state/started/$uid"
+        if [ -n "$prior" ]; then
+            set -- --configure-login-items
+            while IFS= read -r name; do [ -z "$name" ] || set -- "$@" "$name"; done <<EOF
+$prior
+EOF
+            user_app "$@" >/dev/null || fail "restoring the prior profile failed for uid $uid"
+            printf '%s\n' "$prior" > "$state/request.new"
+            mv -f "$state/request.new" "$state/done/$uid"
+        else
+            user_app --revert-login-items || fail "unregister failed for uid $uid"
+            rm -f "$state/done/$uid"
+        fi
+        rm -f "$state/started/$uid"
     done
-    rm -f "$state/pending/"* ;;
+    rm -f "$state/pending/"* "$state/profile" ;;
 esac

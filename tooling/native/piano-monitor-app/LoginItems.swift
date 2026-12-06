@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
+import CryptoKit
 import ServiceManagement
 
 enum LoginItems {
   static let commands = ["--run-agent", "--configure-login-items", "--revert-login-items", "--verify-login-items", "--login-status"]
   static let directory = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents")
   static let main = "main"
+  static let snap = "com.unixnu.piano-snap.plist"
 
   struct Failure: Error, CustomStringConvertible {
     let description: String
@@ -46,27 +48,80 @@ enum LoginItems {
       return
     }
     let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                              appropriateFor: nil, create: true).appendingPathComponent("PianoMonitor")
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                                              appropriateFor: nil, create: false).appendingPathComponent("PianoMonitor")
     let url = folder.appendingPathComponent("login-items-v1.plist")
     if command == "--verify-login-items" {
       let receipt = try PropertyListDecoder().decode(Receipt.self, from: Data(contentsOf: url))
       guard receipt.configured == desired else { throw Failure("installed login-item profile differs") }
       for name in desired {
         let status = service(name).status
-        // The in-app toggle unregisters mainApp. A system-settings opt-out of a
-        // bundled agent is represented by requiresApproval.
+        // Old releases could unregister mainApp from the menu-bar toggle.
+        // Honor that choice, along with approval still pending in System Settings.
         guard status == .enabled || status == .requiresApproval || (name == main && status == .notRegistered) else {
           throw Failure("\(name) registration status \(status.rawValue)")
         }
       }
+      if desired.contains(snap) && FileManager.default.fileExists(atPath: legacySnap.path) {
+        throw Failure("legacy PianoSnap LaunchAgent still present")
+      }
       return
     }
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     guard command != "--revert-login-items" || desired.isEmpty else { throw Failure("unexpected revert arguments") }
     try configure(desired, receiptURL: url, removing: command == "--revert-login-items",
                   status: { service($0).status }, register: { try service($0).register() },
                   unregister: { try service($0).unregister() })
+    if available.contains(snap) {
+      try migrateSnap(folder: folder, retire: desired.contains(snap))
+    }
     if desired.contains(main) && SMAppService.mainApp.status == .enabled { print("main-enabled") }
+  }
+
+  static var legacySnap: URL {
+    FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library/LaunchAgents/com.unixnu.pianosnap.plist")
+  }
+
+  // The old harness ran a user LaunchAgent outside the installer receipt.
+  // Archive the exact released plist as this user, the same context that owned it.
+  static func migrateSnap(folder: URL, retire: Bool) throws {
+    let files = FileManager.default
+    let legacy = legacySnap
+    let backup = folder.appendingPathComponent(legacy.lastPathComponent)
+    let uid = getuid()
+    let domain = "gui/\(uid)"
+    let target = domain + "/com.unixnu.pianosnap"
+    func launchctl(_ args: String...) throws -> Int32 {
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+      process.arguments = args
+      process.standardOutput = FileHandle.nullDevice
+      process.standardError = FileHandle.nullDevice
+      try process.run()
+      process.waitUntilExit()
+      return process.terminationStatus
+    }
+    if retire, files.fileExists(atPath: legacy.path) {
+      let digest = SHA256.hash(data: try Data(contentsOf: legacy)).map { String(format: "%02x", $0) }.joined()
+      guard digest == "c1f154624530108a583e0ad4b8390194ee7c91d330debfd40b2db7680477be04",
+            try legacy.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+            !files.fileExists(atPath: backup.path) else {
+        throw Failure("legacy PianoSnap LaunchAgent differs from the shipped copy")
+      }
+      if try launchctl("print", target) == 0 && launchctl("bootout", target) != 0 {
+        throw Failure("could not stop the legacy PianoSnap LaunchAgent")
+      }
+      try files.moveItem(at: legacy, to: backup)
+    } else if !retire, files.fileExists(atPath: backup.path) {
+      if !files.fileExists(atPath: legacy.path) { try files.copyItem(at: backup, to: legacy) }
+      guard try Data(contentsOf: legacy) == Data(contentsOf: backup) else {
+        throw Failure("legacy PianoSnap LaunchAgent path is occupied")
+      }
+      if try launchctl("print", target) != 0 && launchctl("bootstrap", domain, legacy.path) != 0 {
+        throw Failure("could not restore the legacy PianoSnap LaunchAgent")
+      }
+      try files.removeItem(at: backup)
+    }
   }
 
   static func configure(_ desired: Set<String>, receiptURL url: URL, removing: Bool,

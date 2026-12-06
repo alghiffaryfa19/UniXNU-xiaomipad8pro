@@ -40,7 +40,11 @@ def prepare(source, output, trust):
     loose = {f['dest']: '/Library/LaunchAgents/' + f['name'] for f in monitor_files if stage.BUNDLED_AGENT.fullmatch(f['dest'])}
     loose[stage.MONITOR] = '/Library/LaunchAgents/com.unixnu.piano-monitor.plist'
     legacy = set(loose.values())
-    if not (legacy <= by_dest.keys() or all(f['dest'] in by_dest for f in monitor_files)):
+    new_paths = {stage.MONITOR_JOB, stage.MONITOR_SNAP, stage.SNAP_TRIGGER,
+                 stage.AGENT_DIR + 'com.unixnu.piano-snap.plist'}
+    previous_bundle = {f['dest'] for f in monitor_files} - new_paths
+    previous_loose = legacy - {'/Library/LaunchAgents/com.unixnu.piano-snap.plist'}
+    if not (previous_loose <= by_dest.keys() or previous_bundle <= by_dest.keys()):
         raise SystemExit('expected the legacy Piano login layer or a complete Piano Monitor app')
     sealed = released_monitor(monitor_files, by_dest)
 
@@ -95,7 +99,7 @@ def prepare(source, output, trust):
                     on = '0' if job.get('Disabled', False) else on
         built.append((dict(unit=unit, kind=kind, on=on == '1', mode=mode, owner=f'{user}:{group}', staged=staged,
                            dest=dest, name=Path(dest).name, label=label, sha256=stage.sha(data)), data))
-    built.extend(selected.values())
+    built = stage.attribute_carried_jobs(built + list(selected.values()))
     tree = stage.staging_tree(plan, built)
     output.mkdir(parents=True, exist_ok=True)
     stage.sync_tree(output / 'staging', tree)
@@ -120,11 +124,15 @@ def prepare(source, output, trust):
         stage.sha((source / 'SHA256SUMS').read_bytes()), stage.sha(tree['SHA256SUMS'][0]), stage.sha(archive), stage.sha(rollback_sums)]) + '\n')
     for name in ('live-apply-item.sh', 'live-revert-item.sh', 'migrate.sh'):
         shutil.copy2(HERE / name, output / name)
-    binary = selected[stage.MONITOR][1]
-    cdhash = stage.macho_cdhash(binary)
-    print(f'{stage.MONITOR} CDHash={cdhash}')
+    hashes = []
+    for dest, (info, data) in selected.items():
+        if not info['trust'] or not data.startswith(stage.MACHO):
+            continue
+        cdhash = stage.macho_cdhash(data)
+        hashes.append(cdhash)
+        print(f'{dest} CDHash={cdhash}')
     if trust:
-        packed, added = stage.add_trust(trust.read_bytes(), [cdhash])
+        packed, added = stage.add_trust(trust.read_bytes(), hashes)
         (output / 'kernel.macho.trustcache').write_bytes(packed)
         print(f'release trust cache: {len(added)} added, {int.from_bytes(packed[:4], "little")} modules')
 
