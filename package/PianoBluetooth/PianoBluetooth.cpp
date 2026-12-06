@@ -71,6 +71,7 @@
 #include <PianoPollBackoff.h>   // the idle back-off of the worker's poll (piano-bt-poll-backoff)
 #include "../common/PianoIrq.h"
 #include "BtBringup.h"
+#include "BtHostConfig.h"
 #include "BtIdleWait.h"
 #include "Address.h"
 #include "qbt_transport.h"
@@ -1092,6 +1093,7 @@ class PianoBluetooth : public IOService {
   void levels();
   bool publishRadio();
   void transportResult();
+  void replayHost(unsigned commandMs);
   void resetTransportStream();
   void flushRx();
   void transportFault(int error);
@@ -1139,6 +1141,9 @@ class PianoBluetooth : public IOService {
   }
   uint64_t fPollPublishedAt = 0;
   H4Decoder fTxDecoder, fRxDecoder;
+  // FIXLIST 56: the host's configuration commands as last sent (BtHostConfig.h), replayed on a wake climb before the held
+  // writes are released; emptied by a host HCI_Reset and when the client closes.
+  HostConfigCache fHostConfig;
   H4LeMaskPatcher fLeMask;
   H4ScoTypesPatcher fScoTypes;   // bt-scotypes1: the synchronous packet-type override
   H4SyncEnhancer fEscoHci;       // bt-escohci1: legacy synchronous set-up -> enhanced with HCI data paths
@@ -1400,6 +1405,27 @@ void PianoBluetooth::transportResult()
   if (!qbt_transport_boot_result(fBootError, gB.setup.build, kOperBaud)) return;
   setProperty("piano-bt-host-ready", fBootError == 0);
   note("bt-path1: H4 controller %s error=%d (fixed 3200000, IBS disabled)", fBootError ? "unavailable" : "ready", fBootError);
+}
+
+// FIXLIST 56: on a wake climb (fRuns > 1) the controller is back at its reset defaults while the host's file stayed open and the
+// host believes its configuration held (SSP, Secure Connections, scan enable...). Before transportResult() releases the held
+// writes, the cached configuration goes out again through the set-up's command path: the port is still in decoder mode (raw is
+// null until transportResult), so the Command Complete / Status events are consumed here and never reach the host. A failure
+// is logged and never blocks the release.
+void PianoBluetooth::replayHost(unsigned commandMs)
+{
+  if (fRuns <= 1 || gB.port.raw || hwCancelled(nullptr)) return;
+  PortSetup ps{&gB.port, nullptr};
+  const SetupIo io = portSetupIo(ps);
+  const uint64_t t0 = nowUs();
+  const HostReplay h = replayHostConfig(fRuns, fHostConfig, io, commandMs, [&](uint16_t opcode, int error, uint8_t status) {
+    note("bt-wake56: replay of host command %04x failed (%s, status %02x)", opcode, setupErrorName(error), status);
+  });
+  note("bt-wake56: host configuration replayed after the wake: %u of %u cached commands sent, %u ok, %u failed%s (%llu ms); "
+       "held writes released next", h.sent, h.cached, h.ok, h.failed, h.stopped ? ", stopped: the controller does not answer" : "",
+       (unsigned long long)((nowUs() - t0) / 1000));
+  setProperty("piano-bt-wake-replay-ok", (unsigned long long)h.ok, 32);
+  setProperty("piano-bt-wake-replay-failed", (unsigned long long)h.failed, 32);
 }
 
 // LE Meta 0x3e: [0x3e][len][subevent][status][handle lo][handle hi]...; Disconnection Complete 0x05: [05][04][status][handle][reason].
@@ -1681,6 +1707,7 @@ void PianoBluetooth::pump()
       ++fTxPackets;
       fAudio.onHost(type, packet, bytes);
       if (type == kH4Acl) fLeReady.onHostAcl(packet, bytes);
+      if (type == kH4Command) fHostConfig.observe(packet, bytes);
       if (qbt_bt_trace_enabled && fTxPackets <= 24 && type == kH4Command && bytes >= 3)
         note("bt-reset-phase: HCI TX queued opcode=%04x bytes=%zu", le16(packet), bytes);
     });
@@ -1903,6 +1930,7 @@ void PianoBluetooth::levels()
   if (!rc) stage(int32_t(level * 100 + 99), "the ladder reached its level");
   fBootError = !rc && level == 4 && gB.setup.step == kStepLocalVersion ? 0 : EIO;
   if (fTransport) {
+    if (!fBootError) replayHost(o.setup.commandMs);   // a wake climb: the host's configuration before its held writes
     if (fBootError) safeOff(gB, gHw, bringupOptions(4, false));
     transportResult();
   }
@@ -2043,6 +2071,7 @@ void PianoBluetooth::run()
       note("bt-path1: client closed; resetting the H4 controller before reopen");
       safeOff(gB, gHw, bringupOptions(4, false));
       resetTransportStream();
+      fHostConfig.clear();   // the next client configures its controller itself
       fWant = true;
     }
     if (fWant) {

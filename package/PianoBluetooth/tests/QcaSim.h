@@ -63,6 +63,13 @@ struct Sim {
   uint16_t boardId = 0x2e;        // what EDL 0x23 answers (the piano unit answers 0x0000)
   bool forgetsAddress = false;    // an HCI_Reset after an address write brings back the NVM's default (once)
   bool addressWritten = false;
+  // Host configuration commands (FIXLIST 56, tests/bt_host_config_host.cpp): the opcodes answered with a Command Complete of the
+  // given status (absent: no answer at all), those refused with a Command Status instead, the events sent before each answer
+  // (unrelated controller traffic), and the configuration the controller holds now (an HCI_Reset brings back the defaults: empty).
+  std::map<uint16_t, uint8_t> answer;
+  std::map<uint16_t, uint8_t> refuse;
+  std::vector<std::vector<uint8_t>> beforeAnswer;
+  std::map<uint16_t, std::vector<uint8_t>> config;
   // The byte stream (BtBoardSim.h): a framer for what arrives, the junk it could not frame.
   std::vector<uint8_t> frame;
   size_t need = 0;
@@ -139,6 +146,7 @@ struct Sim {
     case kOpLogging: reply(op, {0x00}); break;
     case kOpReset:
       ++resets;
+      config.clear();
       if (romIgnoresReset && !segments[kPatch]) break;
       if (forgetsAddress && addressWritten) {
         std::memcpy(address, nvmDefault, 6);
@@ -157,6 +165,15 @@ struct Sim {
       for (unsigned i = 0; i < 6; ++i) address[i] = p[5 - i];
       addressWritten = true;
       reply(op, {0x00});
+      break;
+    default:
+      for (const auto &e : beforeAnswer) events.push_back({chipBaud, e});
+      if (refuse.count(op)) {
+        events.push_back({chipBaud, {kEvCommandStatus, 4, refuse[op], 0x01, uint8_t(op), uint8_t(op >> 8)}});
+      } else if (answer.count(op)) {
+        if (!answer[op]) config[op] = std::vector<uint8_t>(p, p + b[3]);
+        reply(op, {answer[op]});
+      }
       break;
     }
     return 0;

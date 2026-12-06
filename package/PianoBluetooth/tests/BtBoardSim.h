@@ -192,6 +192,9 @@ struct Board {
       std::memcpy(fresh.address, chip.nvmDefault, 6);
       std::memcpy(fresh.nvmDefault, chip.nvmDefault, 6);
       fresh.deafAfterBaud = chip.deafAfterBaud;
+      fresh.answer = chip.answer;               // how it answers the host's configuration commands; not what it holds (config)
+      fresh.refuse = chip.refuse;
+      fresh.beforeAnswer = chip.beforeAnswer;
       chip = fresh;
       chipTx.clear();
     }
