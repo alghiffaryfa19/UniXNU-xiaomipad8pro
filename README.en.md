@@ -78,7 +78,7 @@ changes are in the [release notes](docs/release-notes/v0.2.0-dp2.en.md).
 
 | Status | Feature | Notes |
 |---|---|---|
-| ✅ | Boot from disk | the release kernel collection rebooted cleanly on both units (counts to be added) (2026-12-06) |
+| ✅ | Boot from disk | the release kernel collection rebooted cleanly on both units (counts to be added) (2026-12-06); now and then a boot freezes early and returns to fastboot by itself — reboot from fastboot or hold the power button (N times today, count to be added) |
 | ✅ | Boot selector / no-cover boot | the selector on `boot_a` picks the OS at power-on; boots without the cover (2026-12-01) |
 | ✅ | Display and refresh | 120/60 Hz dynamic, 101.5 Hz and p50 8.3 ms after a reboot (unit 1, 12-06); TestUFO in Chrome at 120 fps (12-06); the GPU used to latch at 160 MHz after hours, the fix is in this release, soak pending |
 | ✅ | Brightness (manual) | set value and panel reading agree (unit 1, 12-06) |
