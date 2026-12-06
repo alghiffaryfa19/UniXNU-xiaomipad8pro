@@ -4,6 +4,7 @@
 #include "../GopDpHead.h"
 #include "../GopFrameInfo.h"
 #include "../GopCompose.h"
+#include "../GopLayerRoles.h"
 #include "../GopSwapInfo.h"
 #include "../../PianoDpu/DpuModes.h"
 #include "../../PianoDp/DpFake.h"
@@ -238,13 +239,14 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       if (!acceptLayerProperty) return false;
       maxLayers = dictionary->maxLayers;
       maxLayersBits = dictionary->maxLayersBits;
+      ++layerPublications;
     }
     return true;
   }
   bool setProperty(const char *key, bool value)
   {
     if (!strcmp(key, "IOMFBRGBSupportsCursorOnSCLregionKey")) {
-      assert(!connected && !registered && maxLayers == 1 && value);
+      assert(!connected && !registered && fMaxLayers == 2 && maxLayers == 2 && value);
       if (!acceptCursorProperty) return false;
       sclCursor = value;
     }
@@ -287,6 +289,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool start(IOService *);
   bool start_hardware();
   bool createDisplayAttributes();
+  bool publishLayerLimit(unsigned);
   IOReturn publishInitialMode();
   IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned);
   IOReturn supported_frame_info(unsigned, unsigned *, char (*)[64], unsigned *);
@@ -320,7 +323,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool relbufProperty = false, acceptRelbufProperty = true;
   bool acceptLayerProperty = true, acceptCursorProperty = true, sclCursor = false;
   uint64_t maxLayers = 0;
-  unsigned maxLayersBits = 0;
+  unsigned maxLayersBits = 0, layerPublications = 0, fMaxLayers = 1;
 };
 
 struct {
@@ -413,36 +416,92 @@ void testCursorLayerPolicy()
   panel.status = kIOReturnSuccess;
   panel.reportedHz = 120;
   assert(panel.start(&nub) && panel.registered);
-  assert(panel.maxLayers == 1 && panel.maxLayersBits == 32);
+  // The built-in flip path with the DMA4 cursor publishes two layers (QuartzCore 27.3 reads MaxNumLayers only as > 1: the
+  // supports-detaching bit the cursor swap layer needs), a 32-bit number, once, before registration, then the SCL boolean.
+  assert(panel.maxLayers == 2 && panel.maxLayersBits == 32 && panel.fMaxLayers == 2 && panel.layerPublications == 1);
   assert(panel.sclCursor && "the built-in flip path advertises the SCL cursor before registration");
 
-  // The two independent branches in the 27.3 client trace. Here the client's
-  // other cursor predicates are true and the video request is an ordinary detach.
-  const std::optional<uint64_t> counts[] = {panel.maxLayers, std::nullopt, 2};
+  // Swap 1952 of 20261117-flash2242 under the two-layer contract: slot 0 cleared, the fullscreen '&BGA' desktop on slot 1,
+  // '420v' video on slot 2. Without role mapping (the old fixed slots) layer 0 is off and the panel black; with it the
+  // desktop stays layer 0 and the cursor slot stays empty.
   uint32_t desktop = 0xff224466, newDesktop = 0xff336699;
   int video = 0, glyph = 0, newGlyph = 0;
   const SwapLayers blackout{.mask = 0x7, .surface = {nullptr, &desktop, &video}, .dirty = {}};
   const SwapLayers composedVideo{.mask = 0x1, .surface = {&newDesktop}, .dirty = {}};
+  const SlotKind blackoutKinds[kLayers] = {SlotKind::none,
+                                           slotKind(1, kFormatBGRALossless, 3200, 2136, 3200, 2136),
+                                           slotKind(2, '420v', 3200, 2136, 3200, 2136), SlotKind::none};
+  assert(blackoutKinds[1] == SlotKind::base && blackoutKinds[2] == SlotKind::other);
   LayerChange change;
-  for (auto count : counts) {
+  for (bool mapped : {false, true}) {
+    uint32_t previous = 0xff010203;
     Pipeline pipe;
-    pipe.layers.surface[0] = &desktop;
-    const bool ordinaryDetach = !count || *count > 1;
-    const auto job = pipe.swapJob(ordinaryDetach ? blackout : composedVideo, true, 1, true, &change);
+    pipe.layers.surface[0] = &previous;
+    LayerRoles roles;
+    roles.raw[0] = &previous;
+    roles.kind[0] = SlotKind::base;
+    const SwapLayers in = mapped ? roles.resolve(blackout, blackoutKinds) : blackout;
+    const auto job = pipe.swapJob(in, true, 1, true, &change);
     assert(job.kind == Job::kFull);
-    if (!ordinaryDetach) {
-      assert(change.base && !change.baseOff && job.base == &newDesktop && !job.overlay && !change.other);
-    } else {
-      assert(change.baseOff && !job.base && job.overlay == &desktop && pipe.layers.surface[2] == &video);
-    }
-    // Sample one pixel from the composed frame or from the detached &BGA
-    // desktop, which cannot be drawn as the BGRA cursor. Layer 2 has no renderer.
+    if (mapped)
+      assert(change.base && !change.baseOff && job.base == &desktop && !job.overlay && pipe.layers.surface[2] == &video &&
+             roles.baseSlot == 1 && roles.promoted == 1 && !in.dirty.known);
+    else
+      assert(change.baseOff && !job.base && job.overlay == &desktop);
     const RowSource base{static_cast<const uint8_t *>(job.base), 4, 1, 1, kFormatBGRA};
     const RowSource overlay{static_cast<const uint8_t *>(job.overlay), 4, 1, 1, kFormatBGRALossless};
     const Overlay rectangle{.visible = job.overlay != nullptr, .glyph = {0, 0, 1, 1}};
     uint32_t pixel = 0, scratch[2] = {};
     composeRow(&pixel, scratch, 0, 0, 1, &base, &overlay, rectangle, overlayOnPanel(rectangle, 1, 1), {});
-    assert(pixel == (ordinaryDetach ? kBlack : newDesktop));
+    assert(pixel == (mapped ? desktop : kBlack));
+    if (!mapped) continue;
+    // The desktop's next frame on slot 1, then the cursor back once slot 0 holds the desktop again.
+    const SlotKind deskKinds[kLayers] = {SlotKind::none, SlotKind::base};
+    auto next = pipe.swapJob(roles.resolve({.mask = 0x2, .surface = {nullptr, &newDesktop}, .dirty = {}}, deskKinds), true, 1, true, &change);
+    assert(change.base && next.base == &newDesktop && !next.overlay && roles.promoted == 2);
+    // A swap touching only the video slot changes nothing of layers 0 and 1.
+    const SlotKind none[kLayers] = {};
+    next = pipe.swapJob(roles.resolve({.mask = 0x4, .surface = {}, .dirty = {}}, none), true, 1, true, &change);
+    assert(!change.base && !change.baseOff && !change.overlay && pipe.layers.surface[0] == &newDesktop);
+    const SlotKind back[kLayers] = {SlotKind::base, SlotKind::cursor};
+    next = pipe.swapJob(roles.resolve({.mask = 0x3, .surface = {&desktop, &glyph}, .x1 = 5, .y1 = 6, .dirty = {}}, back), true, 1,
+                        true, &change);
+    assert(change.base && change.overlay && next.base == &desktop && next.overlay == &glyph && next.x1 == 5 && roles.baseSlot == 0);
+    // Slot 1 drops the stale desktop identity: the cursor role follows the new glyph, the desktop stays.
+    assert(roles.raw[1] == &glyph && roles.kind[1] == SlotKind::cursor);
+    // Clearing slot 0 while the only other surface is the cursor: layer 0 off, as with one layer.
+    next = pipe.swapJob(roles.resolve({.mask = 0x1, .surface = {}, .dirty = {}}, none), true, 1, true, &change);
+    assert(change.baseOff && !next.base && next.overlay == &glyph);
+  }
+  // The one-layer contract's own composed frame still replaces the desktop in place.
+  {
+    Pipeline pipe;
+    pipe.layers.surface[0] = &desktop;
+    const auto job = pipe.swapJob(composedVideo, true, 1, true, &change);
+    assert(change.base && !change.baseOff && job.base == &newDesktop && !job.overlay && !change.other);
+  }
+  // Ordinary traffic is unchanged by the mapping: frames on slot 0, the cursor on slot 1, dirty regions kept.
+  {
+    LayerRoles roles;
+    const SlotKind k[kLayers] = {SlotKind::base, SlotKind::cursor};
+    SwapLayers frame{.mask = 0x3, .surface = {&desktop, &glyph}, .x1 = -3, .y1 = 4, .dirty = {}};
+    frame.dirty.known = true;
+    frame.dirty.rect = {1, 2, 3, 4};
+    const auto out = roles.resolve(frame, k);
+    assert(out.mask == 0x3 && out.surface[0] == &desktop && out.surface[1] == &glyph && out.x1 == -3 && out.y1 == 4 &&
+           out.dirty.known && out.dirty.rect.x == 1 && out.dirty.rect.h == 4 && roles.promoted == 0);
+    const SlotKind cursorOnly[kLayers] = {SlotKind::none, SlotKind::cursor};
+    for (int i = 0; i < 100; ++i) {
+      const auto move = roles.resolve({.mask = 0x2, .surface = {nullptr, &glyph}, .x1 = i, .y1 = -i, .dirty = {}}, cursorOnly);
+      assert(move.mask == 0x2 && move.surface[1] == &glyph && move.x1 == i && move.y1 == -i);
+    }
+    const auto hide = roles.resolve({.mask = 0x2, .surface = {}, .dirty = {}}, cursorOnly);
+    assert(hide.mask == 0x2 && !hide.surface[1]);
+    // A small surface on slot 1 is the cursor; a panel-sized RGB one is a desktop; slots 2 and 3 never become the cursor.
+    assert(slotKind(1, kFormatBGRA, 128, 128, 3200, 2136) == SlotKind::cursor);
+    assert(slotKind(1, kFormatBGRA, 3200, 2136, 3200, 2136) == SlotKind::base);
+    assert(slotKind(3, kFormatBGRA, 64, 64, 3200, 2136) == SlotKind::other);
+    assert(slotKind(0, '420v', 64, 64, 3200, 2136) == SlotKind::base);
   }
 
   Pipeline pipe;
@@ -474,8 +533,15 @@ void testCursorLayerPolicy()
     cursorPlaneAvailable = i != 3;
     rejectJobDone = i == 4;
     d.acceptCursorProperty = i != 5;
-    assert(d.start(&nub) && d.registered && !d.sclCursor);
-    assert(d.maxLayers == 1 && d.maxLayersBits == 32);
+    assert(d.start(&nub) && d.registered);
+    // Off the built-in DMA4 flip path one composed layer, a 32-bit 1 (republished when flip mode is lost in start_hardware).
+    // A refused SCL boolean keeps the two-layer contract: cursor swaps came without it on 2026-11-14.
+    if (i == 5) {
+      assert(!d.sclCursor && d.maxLayers == 2 && d.fMaxLayers == 2 && d.layerPublications == 1);
+    } else {
+      assert(!d.sclCursor && d.maxLayers == 1 && d.fMaxLayers == 1 && d.maxLayersBits == 32);
+      assert(d.layerPublications == (i == 4 ? 2u : 1u));
+    }
   }
   rejectJobDone = false;
   cursorPlaneAvailable = true;
