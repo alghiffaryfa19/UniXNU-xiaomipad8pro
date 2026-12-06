@@ -415,25 +415,55 @@ class AquaSession:
     auto_user: str
     domain: str | None
     output: str
+    # Accepted, logged and recorded findings (never a silent pass).
+    warnings: tuple = ()
+    # Console uid whose Piano Monitor main-app registration was still pending.
+    # check_agents accepts it only when every required per-user agent is loaded.
+    registration_pending_uid: str | None = None
 
 
 REGISTRATION_PENDING = re.compile(r"(?:^|: )piano-first-login: registration pending for uid [1-9][0-9]*$", re.MULTILINE)
 REGISTRATION_WAIT = 120
 REGISTRATION_POLL = 10
+REGISTRATION_UID = re.compile(r"(?:^|: )piano-first-login: registration pending for uid ([1-9][0-9]*)$", re.MULTILINE)
+# Output a --check may print when its only failure is the pending main-app registration.
+# Job rows are matched to the manifest later; file, seal and policy failures never match.
+REGISTRATION_ONLY_LINE = re.compile(
+    r"PIANO_AQUA\t.*"
+    r"|piano-userland: [A-Za-z0-9][\w.-]*: .*"
+    r"|piano-userland: --check done: failed \(changed:\)"
+    r"|piano-passd-policy: PASS .*"
+    r"|Piano Monitor: queued for first login of uid [1-9][0-9]*"
+    r"|(?:piano-userland: Piano Monitor --check: )?piano-first-login: registration pending for uid [1-9][0-9]*"
+    r"|")
+CHECK_DEFERRED_AGENT = "an agent; nobody is logged in: the next login window or login loads it"
+DEFERRED_AGENT = re.compile(r"^piano-userland: (\S+): an agent; nobody is logged in:", re.MULTILINE)
+FRAMES_STALLED = "Login window DPU frames did not advance"
+# Rechecks of a stalled login window, each with pointer nudges during the probe.
+FRAME_RETRIES = 2
+NUDGE_INTERVAL = 1.5
 
 AQUA_ROW = re.compile(r"^PIANO_AQUA\t(READY|PENDING|LOGINWINDOW)\t(\?|[\w.-]+)\t(-|[\w.-]+:[1-9]\d*)\t(\d+)$",
                       re.MULTILINE | re.ASCII)
 
 
-def deployment_session(run, log, boot_session=""):
+DEPLOY_WAIT = 180
+DEPLOY_PROBE_TIMEOUT = 10
+# After a typed login, keep sampling long enough for the new console session to appear.
+DEPLOY_AFTER_LOGIN = 60
+
+
+def deployment_session(run, log, boot_session="", login=None):
     started = time.monotonic()
-    deadline = started + 180
+    deadline = started + DEPLOY_WAIT
+    login_tried = False
     while True:
-        remaining = deadline - time.monotonic()
-        waited = round(180 - remaining)
+        waited = round(time.monotonic() - started)
         command = shlex.join(["/bin/sh", "-c", AQUA_PROBE, "pad-aqua", "deploy", str(waited), boot_session])
         try:
-            result = run.remote(command, log, timeout=max(0.001, min(10, remaining)), sudo=True, gui_probe=True)
+            # Every sample gets the full probe timeout. A sample squeezed into the
+            # last second of the window always timed out and failed the deploy (exit 124/69).
+            result = run.remote(command, log, timeout=DEPLOY_PROBE_TIMEOUT, sudo=True, gui_probe=True)
         except (OSError, subprocess.SubprocessError) as error:
             with log.open("a") as stream:
                 print(f"[deployment probe unavailable: {type(error).__name__}]", file=stream)
@@ -449,6 +479,19 @@ def deployment_session(run, log, boot_session=""):
                     # Where apply uses an owner constraint, pin the qualified console user.
                     return AquaSession("" if auto == "-" else user, f"gui/{uid}", result.stdout)
             pending = state == "PENDING" and account == "-"
+            # The probe reports PENDING with auto "-" or "?" only while a login-window
+            # user owns the console. Without auto-login nobody else will log in:
+            # type the HID login (the boot-2 sequence) instead of waiting it out.
+            if pending and auto in ("-", "?") and login is not None and not login_tried:
+                login_tried = True
+                run.log("Console at the login window without a confirmed auto-login user. "
+                        "Typing the HID login before live deployment.")
+                try:
+                    login()
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    run.log(f"HID login before deployment did not complete ({type(error).__name__}).")
+                deadline = max(deadline, time.monotonic() + DEPLOY_AFTER_LOGIN)
+                continue
             if pending and auto == "-":
                 break
         # Give configured auto-login its full grace period. A failed last sample
@@ -456,8 +499,9 @@ def deployment_session(run, log, boot_session=""):
         remaining = deadline - time.monotonic()
         if remaining <= 5:
             time.sleep(max(0, remaining))
-            check(pending, f"Cannot verify the console Aqua session after 180 s (exit {result.returncode}). See {log}")
-            waited = 180
+            waited = round(time.monotonic() - started)
+            check(pending, f"Cannot verify the console Aqua session after {waited} s "
+                           f"(exit {result.returncode}). See {log}")
             break
         time.sleep(5)
     target = {"-": "manual login", "?": "login window, auto-login preference unavailable"}.get(auto, f"auto-login user {auto}")
@@ -473,18 +517,96 @@ def registration_pending(result):
     return bool(REGISTRATION_PENDING.search(text))
 
 
-def aqua_session(run, log, mode, *pins):
+def result_text(result):
+    return (result.stdout or "") + "\n" + (getattr(result, "stderr", "") or "")
+
+
+def pending_registration_uid(result, uid):
+    """The console uid when the main-app registration is the --check's only reported failure.
+
+    The --check exits 1, says "done: failed", and prints nothing but job rows, the
+    passd PASS line and registration-pending lines for this console uid. Job rows are
+    matched to the manifest (every required agent loaded) by check_agents.
+    """
+    text = result_text(result)
+    uids = set(REGISTRATION_UID.findall(text))
+    if (result.returncode != 1 or uids != {uid}
+            or not re.search(r"^piano-userland: --check done: failed \(changed:\)$", result.stdout, re.M)):
+        return None
+    if not all(REGISTRATION_ONLY_LINE.fullmatch(line.strip()) for line in text.splitlines()):
+        return None
+    return uid
+
+
+def frames_stalled(result):
+    """True when --check passed at the login window and only the DPU frame count stood still."""
+    return (result.returncode == 1 and FRAMES_STALLED in result_text(result)
+            and bool(re.search(r"^PIANO_AQUA\tLOGINWINDOW\t", result.stdout, re.M))
+            and bool(re.search(r"^piano-userland: --check done: ok ", result.stdout, re.M)))
+
+
+class PanelNudges:
+    """Net-zero pointer nudges while a login-window probe counts DPU frames.
+
+    A dark login window composes no frames until input arrives (the same reason the
+    GUI gate wakes the panel). One nudge goes out before the probe, then one every
+    NUDGE_INTERVAL s while it runs, so input lands inside its frame window.
+    """
+
+    def __init__(self, run, log):
+        import threading
+        self.run, self.log = run, log
+        self.sent = 0
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+
+    def nudge(self):
+        import pad_gui_alive
+        if pad_gui_alive.wake_panel(self.run, self.log):
+            self.sent += 1
+
+    def loop(self):
+        while not self.stop.wait(NUDGE_INTERVAL):
+            self.nudge()
+
+    def __enter__(self):
+        self.nudge()
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join(timeout=30)
+        return False
+
+
+def aqua_session(run, log, mode, *pins, login=None):
     if mode == "deploy":
-        return deployment_session(run, log, *pins)
+        return deployment_session(run, log, *pins, login=login)
     command = shlex.join(["/bin/sh", "-c", AQUA_PROBE, "pad-aqua", mode, *pins])
     changed = False
     pending_deadline = None
+    frame_retries = 0
+    wakes = 0
+    nudges = None
     while True:
-        result = run.remote(command, log, timeout=480, sudo=True, gui_probe=True)
+        if nudges is not None:
+            with nudges:
+                result = run.remote(command, log, timeout=480, sudo=True, gui_probe=True)
+            wakes += nudges.sent
+            nudges = None
+        else:
+            result = run.remote(command, log, timeout=480, sudo=True, gui_probe=True)
         if (result.returncode == 75 and "PIANO_AQUA_CHANGED" in result.stdout.splitlines()
                 and not changed):
             changed = True
             run.log("Console session changed during qualification. Rechecking the stage in the current session.")
+            continue
+        if frames_stalled(result) and frame_retries < FRAME_RETRIES:
+            frame_retries += 1
+            run.log(f"Login window DPU frames did not advance (dark panel?). Waking the panel and rechecking "
+                    f"({frame_retries}/{FRAME_RETRIES}).")
+            nudges = PanelNudges(run, log.parent / "panel-wake.log")
             continue
         if not registration_pending(result):
             break
@@ -504,28 +626,46 @@ def aqua_session(run, log, mode, *pins):
           f"Cannot verify the console Aqua session (exit {result.returncode}). See {log}")
     state, auto, account, waited = rows[0]
     domain = None
+    warnings = []
+    pending_uid = None
+    gate_frames = False
     if state == "READY":
         user, uid = account.rsplit(":", 1)
         check(user not in LOGIN_WINDOW_USERS and (auto == "-" or user == auto), f"Unexpected console user. See {log}")
         domain = f"gui/{uid}"
         run.log(f"Aqua READY for console user {user} in gui/{uid} after {waited} s.")
+        pending_uid = pending_registration_uid(result, uid)
+        if pending_uid:
+            warnings.append(f"Piano Monitor main-app login item registration still pending for uid {uid} "
+                            f"after {REGISTRATION_WAIT} s (ad-hoc signed SMAppService registration, FIXLIST 48); "
+                            f"accepted because every required per-user agent is loaded in gui/{uid}")
     elif state == "PENDING":
         target = "manual login" if auto == "-" else f"auto-login user {auto}"
         run.log(f"Aqua PENDING after {waited} s ({target}). Cannot qualify per-user agents.")
-    check(result.returncode == 0, f"Userland {mode} Aqua verification failed. See {log}")
-    check(re.search(r"^piano-userland: --check done: ok ", result.stdout, re.M),
+    elif frames_stalled(result) and pins and getattr(run, "gui_verified_session", None) == pins[0]:
+        # The main GUI gate measured advancing panel frames on this boot moments ago.
+        gate_frames = True
+        warnings.append(f"Login window DPU frames did not advance during the Aqua check after {wakes} panel "
+                        f"wake(s); accepted on the panel scanout the GUI gate verified on this boot")
+    check(result.returncode == 0 or pending_uid or gate_frames,
+          f"Userland {mode} Aqua verification failed. See {log}")
+    check(pending_uid or re.search(r"^piano-userland: --check done: ok ", result.stdout, re.M),
           f"Incomplete userland --check. See {log}")
     if state == "LOGINWINDOW":
         frames = re.findall(r"^PIANO_LOGIN_FRAMES\t(\d+)\t(\d+)$", result.stdout, re.M)
-        check(auto == "-" and len(frames) == 1 and int(frames[0][1]) > int(frames[0][0]),
+        check(auto == "-" and (gate_frames or (len(frames) == 1 and int(frames[0][1]) > int(frames[0][0]))),
               f"Incomplete manual login window evidence. See {log}")
+        if frames and wakes:
+            run.log(f"Login window DPU frames advanced after {wakes} panel wake(s).")
     else:
         loaded = re.findall(r"^piano-userland: (\S+): loaded in gui/(\d+)$", result.stdout, re.M)
-        check(state == "READY" and ": an agent; nobody is logged in:" not in result.stdout
+        # LoginWindow agents stay deferred while a user owns the console (no gui/0 domain).
+        deferred = [label for label in DEFERRED_AGENT.findall(result.stdout) if label not in LOGIN_WINDOW_JOBS]
+        check(state == "READY" and not deferred
               and ": PENDING " not in result.stdout
               and all(job_uid == ("0" if label in LOGIN_WINDOW_JOBS else uid) for label, job_uid in loaded),
               f"Incomplete userland Aqua verification. See {log}")
-    return AquaSession("" if auto == "-" else auto, domain, result.stdout)
+    return AquaSession("" if auto == "-" else auto, domain, result.stdout, tuple(warnings), pending_uid)
 
 
 def qualify_jobs(manifest, session):
@@ -567,9 +707,12 @@ def qualify_jobs(manifest, session):
         if not jobs[label]:
             del jobs[label]
         domain = "system" if kind == "daemon" else (session.domain or "gui/0")
+        confirmed = set()
         if label in LOGIN_WINDOW_JOBS and kind == "agent":
             domain = "gui/0"
-        confirmed = {f"loaded in {domain}"}
+            # --check's own deferral when launchd has no gui/0 (LoginWindow) domain to load it in.
+            confirmed.add(CHECK_DEFERRED_AGENT)
+        confirmed.add(f"loaded in {domain}")
         if on == "1":
             confirmed.update(("on in the manifest, turned off by the owner (launchctl disable)",
                               "a run-once job (LaunchOnlyOnce): launchd drops it after its run"))
@@ -678,6 +821,43 @@ def login_with_retry(run, session, log):
     return False
 
 
+def required_agents_loaded(manifest, session):
+    """Every enabled per-user agent of the manifest reports "loaded in" the console domain,
+    and every job row of the --check output belongs to the manifest."""
+    rows, errors = parse_manifest(manifest.splitlines())
+    check(not errors, "Invalid qualification manifest")
+    labels = {row[9] for _, row in rows.values() if row[1] in ("daemon", "agent")}
+    required = {row[9] for _, row in rows.values()
+                if row[1] == "agent" and row[2] == "1" and row[9] not in LOGIN_WINDOW_JOBS}
+    lines = re.findall(r"^piano-userland: ([A-Za-z0-9][\w.-]*): (.*)$", session.output, re.M)
+    reported = {label for label, _ in lines}
+    loaded = {label for label, detail in lines if detail == f"loaded in {session.domain}"}
+    return session.domain is not None and reported <= labels and required <= loaded
+
+
+def record_warning(run, log, message):
+    run.log(f"WARNING: {message}")
+    with log.open("a") as handle:
+        print(f"[warning] {message}", file=handle)
+    folder = getattr(run, "run", None)
+    if isinstance(folder, Path) and folder.is_dir():
+        with (folder / "warnings.log").open("a") as handle:
+            print(f"{time.strftime('%H:%M:%S')} {log.parent.name}: {message}", file=handle)
+
+
+def qualify_session(run, manifest, session, log):
+    if session.registration_pending_uid is not None:
+        check(required_agents_loaded(manifest, session),
+              "Userland Aqua verification failed: Piano Monitor registration pending and a required per-user "
+              f"agent is not loaded in {session.domain}. See {log}")
+    pending = qualify_jobs(manifest, session)
+    for label in sorted(set(DEFERRED_AGENT.findall(session.output)) & LOGIN_WINDOW_JOBS):
+        run.log(f"{label}: deferred by --check (no LoginWindow gui/0 domain); the next login window loads it.")
+    for message in session.warnings:
+        record_warning(run, log, message)
+    return pending
+
+
 def check_agents(run, manifest, checksums, identity, log, *, mode="check", try_login=False):
     sums, _, errors = parse_checksums(checksums)
     check(not errors and sums.get("manifest.tsv") == manifest_checksum(manifest) and "install.sh" in sums,
@@ -686,13 +866,14 @@ def check_agents(run, manifest, checksums, identity, log, *, mode="check", try_l
     if run.args.login_secret and mode == "check":
         mode = "manual"
     session = aqua_session(run, log, mode, *pins)
-    pending = qualify_jobs(manifest, session)
+    pending = qualify_session(run, manifest, session, log)
     if pending is not None and try_login and login_with_retry(run, identity.session, log):
         run.ensure_keep_awake(log)
         session = aqua_session(run, log, "after-login", *pins)
-        pending = qualify_jobs(manifest, session)
+        pending = qualify_session(run, manifest, session, log)
     if pending is None:
-        run.log("Userland --check passed in the console user's Aqua session.")
+        run.log("Userland --check passed in the console user's Aqua session"
+                + (" with warnings." if session.warnings else "."))
     elif not run.args.login_secret:
         run.log("Keyboard login not requested.")
     return pending
@@ -1096,12 +1277,13 @@ def bindfs_refresh_required(evidence):
     return re.findall(r"^PIANO_BINDFS_REFRESH_REQUIRED\t([01])$", evidence, re.MULTILINE) != ["0"]
 
 
-def deploy(run, changes, *, root=None, preserve_on_error=False, boot_session="", stage_plan=None):
+def deploy(run, changes, *, root=None, preserve_on_error=False, boot_session="", stage_plan=None, login=None):
     if root is None:
         root = run.run / "userland"
     root.mkdir()
     run.log("Checking the console Aqua session before live deployment (45 s minimum uptime, retry up to 180 s).")
-    session = aqua_session(run, root / "aqua.log", "deploy", boot_session)
+    # login: optional callable that types the HID login when the console sits at the login window.
+    session = aqua_session(run, root / "aqua.log", "deploy", boot_session, login=login)
     metadata = read_stage(run, root)
     if stage_plan:
         manifest, sums, updates, snapshots, discards, retired = stage_plan(metadata, changes)

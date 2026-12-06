@@ -337,6 +337,7 @@ class Install:
         self.userland_mismatch = False
         self.expected_userland = None
         self.pending_login_items = None
+        self.gui_verified_session = None
         self.remote_deadline = None
         self.poll = float(os.environ.get("PAD_INSTALL_POLL_SECONDS", "1"))
         self.boot_timeout = float(os.environ.get("PAD_INSTALL_BOOT_TIMEOUT", "240"))
@@ -1076,10 +1077,18 @@ class Install:
         if installing and self.resume_identity == identity and self.args.login_secret:
             # A resumed boot is already pinned. Try its login before waiting for the deployment probe.
             login_attempted = self.qualify_deployment_console(identity, folder)
+        login = None
+        if self.args.login_secret and not login_attempted:
+            # No auto-login (pad1's owner setting): the deployment probe types the HID
+            # login as soon as it sees the login window instead of waiting 180 s for nobody.
+            def login():
+                nonlocal login_attempted
+                login_attempted = self.qualify_deployment_console(identity, folder)
+                return login_attempted
         try:
             verified_at, self.bindfs_refresh_required = deploy(
                 self, changes, root=stage, boot_session=identity.session,
-                preserve_on_error=any(item.cdhashes for item in self.expected_userland.values()))
+                preserve_on_error=any(item.cdhashes for item in self.expected_userland.values()), login=login)
         except (OSError, ValueError, Stop) as error:
             self.log(f"userland-mismatch: {error}")
             return "FAIL userland-mismatch"
@@ -1153,9 +1162,12 @@ class Install:
         if not esp.record:
             receipt["backup"] = str(esp.image)
         (folder / "gui-esp.json").write_text(json.dumps(receipt) + "\n")
+        self.gui_verified_session = None
         try:
             pad_gui_alive.verify_gui_alive(self, identity, esp.cdhashes, folder / "gui.log", deadline,
                                            check_boot=self.check_boot_fastboot)
+            # The Aqua check may lean on this panel evidence for a dark login window.
+            self.gui_verified_session = identity.session
         except pad_gui_alive.GuiDead as error:
             return f"FAIL gui-dead ({error})"
         except (pad_gui_alive.GuiUnverified, OSError, subprocess.SubprocessError) as error:

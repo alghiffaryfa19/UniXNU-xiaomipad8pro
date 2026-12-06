@@ -1,0 +1,34 @@
+PIANO_AQUA	LOGINWINDOW	-	-	0
+piano-passd-policy: PENDING gui/501 absent; check again after login
+Piano Monitor: queued for first login of uid 501
+piano-userland: com.unixnu.piano-boot-quiet: loaded in system
+piano-userland: com.unixnu.pianousb-shell: loaded in system
+piano-userland: com.unixnu.piano-lw-quiet: loaded in system
+piano-userland: com.unixnu.piano-usbnet-address: loaded in system
+piano-userland: com.unixnu.piano-data-concurrent: loaded in system
+piano-userland: com.unixnu.piano-policy-agent: loaded in system
+piano-userland: com.unixnu.piano-battery-saver: loaded in system
+piano-userland: com.unixnu.piano-camera-grab: loaded in system
+piano-userland: com.unixnu.piano-pmset-defaults: a run-once job (LaunchOnlyOnce): launchd drops it after its run
+piano-userland: com.unixnu.piano-keepawake: loaded in system
+piano-userland: com.unixnu.piano-power-settings: loaded in system
+piano-userland: com.unixnu.piano-keyboard-type: a run-once job (LaunchOnlyOnce): launchd drops it after its run
+piano-userland: com.unixnu.piano-still-wallpaper: a run-once job (LaunchOnlyOnce): launchd drops it after its run
+piano-userland: com.unixnu.piano-wifi-controls: loaded in system
+piano-userland: com.unixnu.piano-brightness-sync: loaded in system
+piano-userland: com.unixnu.piano-wifi-supplicant: loaded in system
+piano-userland: com.unixnu.piano-wifi-join: loaded in system
+piano-userland: com.unixnu.piano-airportd-kick: loaded in system
+piano-userland: com.unixnu.piano-bluetooth-path1: loaded in system
+piano-userland: com.unixnu.piano-rotated-loginwindow: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-osk-watch-loginwindow: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-first-login: loaded in system
+piano-userland: com.unixnu.piano-coreimage-restore: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-camera-default: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-passd-policy: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-slim-session: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-rotated: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-login-front: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-aerial-idle-still: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-osk-watch: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: --check done: ok (changed:)

@@ -1,0 +1,36 @@
+PIANO_AQUA	READY	-	leo:501	0
+piano-passd-policy: PASS disabled=true loaded=false uid=501 policy=passd1
+piano-userland: com.unixnu.piano-boot-quiet: loaded in system
+piano-userland: com.unixnu.pianousb-shell: loaded in system
+piano-userland: com.unixnu.piano-lw-quiet: loaded in system
+piano-userland: com.unixnu.piano-usbnet-address: loaded in system
+piano-userland: com.unixnu.piano-data-concurrent: loaded in system
+piano-userland: com.unixnu.piano-policy-agent: loaded in system
+piano-userland: com.unixnu.piano-battery-saver: loaded in system
+piano-userland: com.unixnu.piano-camera-grab: loaded in system
+piano-userland: com.unixnu.piano-pmset-defaults: a run-once job (LaunchOnlyOnce): launchd drops it after its run
+piano-userland: com.unixnu.piano-keepawake: loaded in system
+piano-userland: com.unixnu.piano-power-settings: loaded in system
+piano-userland: com.unixnu.piano-keyboard-type: a run-once job (LaunchOnlyOnce): launchd drops it after its run
+piano-userland: com.unixnu.piano-still-wallpaper: a run-once job (LaunchOnlyOnce): launchd drops it after its run
+piano-userland: com.unixnu.piano-wifi-controls: loaded in system
+piano-userland: com.unixnu.piano-brightness-sync: loaded in system
+piano-userland: com.unixnu.piano-wifi-supplicant: loaded in system
+piano-userland: com.unixnu.piano-wifi-join: loaded in system
+piano-userland: com.unixnu.piano-airportd-kick: loaded in system
+piano-userland: com.unixnu.piano-bluetooth-path1: loaded in system
+piano-userland: com.unixnu.piano-spotlight-scope: loaded in system
+piano-userland: com.unixnu.piano-osk-first-boot: loaded in system
+piano-userland: com.unixnu.piano-rotated-loginwindow: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-osk-watch-loginwindow: an agent; nobody is logged in: the next login window or login loads it
+piano-userland: com.unixnu.piano-first-login: loaded in system
+piano-userland: com.unixnu.piano-coreimage-compat: off (launchctl enable gui/501/com.unixnu.piano-coreimage-compat turns it on)
+piano-userland: com.unixnu.piano-coreimage-restore: loaded in gui/501
+piano-userland: com.unixnu.piano-camera-default: loaded in gui/501
+piano-userland: com.unixnu.piano-passd-policy: loaded in gui/501
+piano-userland: com.unixnu.piano-slim-session: loaded in gui/501
+piano-userland: com.unixnu.piano-rotated: loaded in gui/501
+piano-userland: com.unixnu.piano-login-front: loaded in gui/501
+piano-userland: com.unixnu.piano-aerial-idle-still: loaded in gui/501
+piano-userland: com.unixnu.piano-osk-watch: loaded in gui/501
+piano-userland: --check done: failed (changed:)
