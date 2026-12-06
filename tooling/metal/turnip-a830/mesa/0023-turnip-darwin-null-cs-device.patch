@@ -1,0 +1,30 @@
+turnip: refuse to grow a cs whose device is NULL
+
+tu_cs_add_bo passed a NULL tu_device to tu_bo_init_new when a pipeline cs
+reached the grow path with device unset (cache-hit lazy pipeline compile on
+the m2v pool thread), faulting NotificationCenter at
+tu_bo_init_new_explicit_iova (dev->physical_device, FAR 0x1b68). Return
+VK_ERROR_OUT_OF_HOST_MEMORY instead: tu_cs_reserve_space funnels it through
+tu_cs_fail and tu_CreateGraphicsPipelines reports a per-pipeline error.
+
+Recorded from source patch bffac679d25de6b13a29ac7e49b2c61da67deb29.
+Against the reproducible t22 tree after 0001-0019, 0021 and 0022. MIT, as the files.
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -150,6 +150,16 @@ tu_cs_get_cur_iova(const struct tu_cs *cs)
+ static VkResult
+ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
+ {
++   /* FIXLIST row 47 (REA pad1-ips-1211, NotificationCenter SIGSEGV at
++    * tu_bo_init_new_explicit_iova, FAR 0x1b68): a pipeline cs can reach the
++    * grow path with device NULL (lazy cache-hit compile on the m2v pool
++    * thread). tu_bo_init_new would dereference it; refuse the grow instead --
++    * the m2v runtime treats pipeline creation failure as a per-pipeline
++    * error, so the driver survives and the fault is charged to the client.
++    */
++   if (unlikely(!cs->device))
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
+    /* no BO for TU_CS_MODE_EXTERNAL */
+    assert(cs->mode != TU_CS_MODE_EXTERNAL);
+    /* No adding more BOs if suballocating from a suballoc_bo. */
