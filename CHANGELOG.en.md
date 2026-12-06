@@ -198,7 +198,7 @@ Everything since the 2026-11-29 public source (the last push to GitHub), grouped
 ### Known issues
 - USB host does not work yet: USB keyboards, mice and hubs fail to enumerate (the port is powered; in progress, ships later as a
   patch); a PD pass-through dock offers only 5 V (~2.4 W); external displays are not supported.
-- Now and then a boot freezes early and the tablet returns to the fastboot screen by itself; reboot from fastboot (or hold the power button) and it starts normally. Seen N times across both units' boots today (count to be added).
+- Now and then a boot freezes early and the tablet returns to the fastboot screen by itself; reboot from fastboot (or hold the power button) and it starts normally. On 12-06 it happened 3 times in 47 boots across both units (2 confirmed early freezes, 1 cause unknown); each next start was fine.
 - Firefox's window stays blank; windowed OpenGL apps crash; OpenCL works only in part.
 - The first login after boot can drop back to the login window once (log in again); the aerial wallpaper extension sometimes crashes
   and the desktop or lock-screen wallpaper turns grey until you log out or restart (fix in progress); with the cover attached the
