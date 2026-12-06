@@ -15,14 +15,21 @@
 #    panel's 3200x2136 PNG (scaled to its height, the middle cropped: no stretching). Nothing from Apple is staged or copied into the repository. The staged one-colour still.png is the fallback
 #    when the stock picture is absent or sips cannot convert it.
 # An absent choice is written, and our earlier ochre choice (the string "UniXNU Still" in its binary plist) or the current generated
-# choice is replaced. Anything else is the user's and stays byte for byte. One line per account on the console (stderr-log=1):
-# "still-wallpaper: uid 501: login picture replaced ours, store replaced ours" (or written / kept the user's).
+# choice is replaced. Anything else is the user's and stays byte for byte, with one exception, the one-time aerial migration (release
+# 2026-12, FIXLIST row 49: WallpaperAerialsExtension crashes and leaves a grey desktop until WallpaperAgent restarts): an Aerial choice
+# (provider com.apple.wallpaper.choice.aerials in the login picture's Metadata.plist Content, or in the store's AllSpacesAndDisplays,
+# Displays, Spaces or Idle choices; SystemDefault is not a choice the desktop shows) is replaced by the still ONCE per id. The stamp
+# is $STAMPS/<GeneratedUID> (root's, written after the id's first full pass, also when nothing was aerial), so an Aerial picked again
+# later is the user's and kept. The script runs at boot before any login, so WallpaperAgent reads the new store when the user logs in.
+# One line per account on the console (stderr-log=1):
+# "still-wallpaper: uid 501: login picture replaced ours, store replaced ours" (or written / kept the user's / replaced aerial).
 # The installed system (the owner's Data, whose seed is the store's base and never restaged: docs/data-store.md section 9) gets the
 # same script and files from the system layer instead (configs/userland.toml unit piano-still-wallpaper): the script as
 # /usr/local/libexec/piano-still-wallpaper, its files in /usr/local/share/piano/wallpaper, run once a boot by its launchd job. The
 # files are taken from the directory given as $1, else the first of those two places that has all three.
-# Host tests may override the wallpaper database, stock picture and local-directory users path with PIANO_WALLPAPER_DB,
-# PIANO_WALLPAPER_STOCK and PIANO_WALLPAPER_DSLOCAL; PIANO_WALLPAPER_NOCHOWN=1 leaves ownership alone on the fake root.
+# Host tests may override the wallpaper database, stock picture, local-directory users path and migration stamps with
+# PIANO_WALLPAPER_DB, PIANO_WALLPAPER_STOCK, PIANO_WALLPAPER_DSLOCAL and PIANO_WALLPAPER_STAMPS; PIANO_WALLPAPER_NOCHOWN=1 leaves
+# ownership alone on the fake root.
 S=
 for d in ${1:+"$1"} /private/var/piano/wallpaper /usr/local/share/piano/wallpaper; do
   [ -f "$d/still.png" ] && [ -f "$d/Metadata.plist" ] && [ -f "$d/Index.plist" ] && { S=$d; break; }
@@ -30,6 +37,7 @@ done
 W=${PIANO_WALLPAPER_DB:-/private/var/db/Wallpapers}
 STOCK=${PIANO_WALLPAPER_STOCK:-/System/Library/CoreServices/DefaultDesktop.heic}
 DSLOCAL=${PIANO_WALLPAPER_DSLOCAL:-/private/var/db/dslocal/nodes/Default/users}
+STAMPS=${PIANO_WALLPAPER_STAMPS:-/private/var/piano/still-wallpaper-aerial-migrated}
 RO='-o root -g wheel'
 [ -n "${PIANO_WALLPAPER_NOCHOWN:-}" ] && RO=
 [ -n "$S" ] || { echo "still-wallpaper: no files in ${1:+$1, }/private/var/piano/wallpaper or /usr/local/share/piano/wallpaper"; exit 0; }
@@ -50,7 +58,20 @@ if [ -f "$STOCK" ]; then
 else
   echo "still-wallpaper: stock picture $STOCK missing; using the one-colour fallback"
 fi
-# The login window's picture of one GeneratedUID: absent and ours are written; a different existing choice is the user's.
+# aerial FILE KEY...: one of the plist's KEY subtrees holds an Aerial choice (plutil parses binary and XML alike).
+aerial() {
+  a=$1; shift
+  [ -f "$a" ] || return 1
+  for k in "$@"; do
+    plutil -extract "$k" xml1 -o - "$a" 2>/dev/null | grep -Fq '<string>com.apple.wallpaper.choice.aerials</string>' && return 0
+  done
+  return 1
+}
+# migrate ID: the one-time aerial migration of this id is still due (no stamp yet); stamp ID: it is done.
+migrate() { [ ! -e "$STAMPS/$1" ]; }
+stamp() { { install -d $RO -m 755 "$STAMPS" && : > "$STAMPS/$1"; } || echo "still-wallpaper: aerial migration stamp $1 failed"; }
+# The login window's picture of one GeneratedUID: absent and ours are written; an Aerial choice is replaced while the id's migration
+# is due; a different existing choice is the user's.
 put() {
   d="$W/$1"
   m="$d/Metadata.plist"
@@ -59,6 +80,8 @@ put() {
   if [ -e "$m" ] || [ -e "$p" ]; then
     if [ -f "$m" ] && { grep -a -Fq 'UniXNU Still' "$m" || cmp -s "$m" "$S/Metadata.plist"; }; then
       state='replaced ours'
+    elif migrate "$1" && aerial "$m" Content; then
+      state='replaced aerial'
     else
       echo "kept the user's"
       return
@@ -68,6 +91,9 @@ put() {
     install $RO -m 644 "$S/Metadata.plist" "$m" && echo "$state" || echo failed
 }
 r=$(put FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000); a=$(put FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C)
+for id in FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000 FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C; do
+  migrate $id && stamp $id
+done
 echo "still-wallpaper: root and _securityagent: login picture $r, $a"
 for f in "$DSLOCAL"/*.plist; do
   [ -f "$f" ] || continue
@@ -76,7 +102,8 @@ for f in "$DSLOCAL"/*.plist; do
   g=$(plutil -extract generateduid.0 raw -o - "$f" 2>/dev/null) || continue
   [ "${#g}" -eq 36 ] && printf '%s\n' "$g" | grep -Exq '[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}' || continue
   h=$(plutil -extract home.0 raw -o - "$f" 2>/dev/null) || h=
-  login=$(put "$(printf '%s' "$g" | tr a-f A-F)")
+  G=$(printf '%s' "$g" | tr a-f A-F)
+  login=$(put "$G")
   store=unavailable
   L="$h/Library/Application Support"
   if [ -n "$h" ] && [ -d "$h/Library" ]; then
@@ -84,12 +111,14 @@ for f in "$DSLOCAL"/*.plist; do
     if [ -e "$i" ]; then
       if [ -f "$i" ] && { grep -a -Fq 'UniXNU Still' "$i" || cmp -s "$i" "$S/Index.plist"; }; then
         store='replaced ours'
+      elif migrate "$G" && aerial "$i" AllSpacesAndDisplays Displays Spaces Idle; then
+        store='replaced aerial'
       else
         store="kept the user's"
       fi
     fi
     if [ "$store" != "kept the user's" ]; then
-      [ "$store" = 'replaced ours' ] || store=written
+      [ "$store" != unavailable ] || store=written
       gid=$(plutil -extract gid.0 raw -o - "$f" 2>/dev/null) || gid=20   # the account's primary group (staff)
       UO="-o $u -g $gid"
       [ -n "${PIANO_WALLPAPER_NOCHOWN:-}" ] && UO=
@@ -98,6 +127,8 @@ for f in "$DSLOCAL"/*.plist; do
         install $UO -m 644 "$S/Index.plist" "$i" || store=failed
     fi
   fi
+  # The migration is done once the store was seen and nothing failed (an account without a home is retried at the next boot).
+  case "$store $login" in unavailable*|failed*|*failed) ;; *) migrate "$G" && stamp "$G" ;; esac
   echo "still-wallpaper: uid $u: login picture $login, store $store"
 done
 exit 0
