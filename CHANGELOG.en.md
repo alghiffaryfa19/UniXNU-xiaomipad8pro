@@ -10,44 +10,177 @@ preview). Each entry says where it was checked: **verified on the tablet** (unit
 
 Reference build `w49-r5u6`. Details: [docs/release-notes/v0.2.0-dp2.en.md](docs/release-notes/v0.2.0-dp2.en.md).
 
-### Added
-- **Both reference units on one source tree** (16 GB/512 GB and 24 GB/1 TB); each unit reads its own Wi-Fi MAC (verified on the
-  tablet, 12-05/12-06).
-- **Install guide** [docs/INSTALL.en.md](docs/INSTALL.en.md) (prepare / install / upgrade / recover, with what new users cannot do
-  yet), issue forms, `CONTRIBUTING.md`, `SECURITY.md`, `VERSION`.
-- **Settings-file contract:** SKILL §1.4 lists every key of `~/.config/piano/env`.
-- **Main changes since the 2026-11-29 source:**
-  - one source tree for both tablets, running `w49-r5u6` (verified on the tablet);
-  - 120/60 Hz dynamic refresh, p50 frame time 8.3 ms (verified on the tablet, rounds 4-5, unit 1 12-06);
-  - GPU completion and display fence interrupts, zero-copy DPU flips (verified on the tablet, rounds 4-5);
-  - 4K60 AVC and HEVC Main10 hardware decode at 59.99 fps (verified on the tablet, unit 2 12-05);
-  - hardware decode and corrupt-frame recovery for the aerial lock-screen wallpaper (not confirmed on this release; this release
-    shows a still wallpaper when idle);
-  - UFS direct reads, 1 GiB cold read ~459 → ~739 MB/s (verified on the tablet);
-  - a per-unit Wi-Fi MAC, so two tablets can share a network (verified on the tablet, 12-05/12-06).
+Everything since the 2026-11-29 public source (the last push to GitHub), grouped by area (about 800 commits).
 
-### Fixed
-- **GPU stuck at 160 MHz after hours:** a failed temperature zone is dropped; at least 4 fresh zones required (clean boot
-  verified; soak pending tablet verification).
-- **Built-in microphone silence:** `piano-audio-mic-quad=0` (verified on both units, 12-06).
-- **On-screen keyboard missing:** the 9 user agents are plain LaunchAgents again and the keyboard setup script is fixed. It
-  appears without a keyboard, minimizes, cannot be closed (back within 1 s), hides 0.44 s after a Bluetooth keyboard connects and
-  comes back 0.36 s after it disconnects (verified on the tablet, unit 1, `w49-r5u6`).
-- **Metal driver NAM `bac0381f`:** Electron GPU acceleration (GPU process up in 11 of 12 launches of 6 apps), shader cache across
-  launches (0 recompiles for VS Code/Chrome), SuperTuxKart in full 3D (verified on the tablet, unit 2, 12-06).
-- **Reference-unit installer:** HID login when there is no auto-login; a dark login window is woken first; a still-pending
-  main-app registration is a warning (host replay tests pass).
-- **Turnip null-device crash:** `0023-turnip-darwin-null-cs-device.patch` (out-of-process verified).
-- **Install tooling:** a real session without a serial stops instead of calling fastboot with a placeholder; SKILL §4 boots the
-  macOS RAM image.
-- `tooling/linux-build/apple_aea.py`, lost in the replay, restored from its origin commit (licence exception and NOTICE entry).
-- The doc-link check passes with 0 errors; `check-host.sh` checks the firmware build's `nasm`/`mtoc`/`iasl`.
+### Architecture changes
 
-### Changed
-- Our own code is GPL-2.0-or-later (patch series and firmware parts stay BSD-2-Clause-Patent, see `NOTICE.md`).
-- The maintainer's storage-volume paths became `PIANO_SCRATCH_ROOT` (default `out/scratch`).
-- README is Chinese first (`README.md`) with an English version (`README.en.md`); the status table marks ✅ only what passed on the
-  tablet.
+- **GPU work completion now arrives by interrupt.** The driver used to check on the GPU on a timer; now the GPU completion
+  interrupt is attached and waits are woken by it, with a 1 ms safety poll kept. On unit 1 (round 5), 79 waits in 10 s ended on
+  the interrupt and the rest on the safety poll (verified on the tablet, partly in effect).
+- **Storage (UFS) completes by interrupt and reads directly.** Commands no longer spin while they wait; a 1 GiB cold read went from
+  ~459 MB/s to ~739 MB/s (verified on the tablet).
+- **The desktop goes straight to the display controller.** Each frame used to be copied by the CPU (~27 ms per frame); flips are
+  now zero-copy (0 copies), and the panel paces at 120 or 60 Hz; after a reboot it measured 101.5 Hz with an 8.3 ms median frame
+  time (verified on the tablet).
+- **Video decodes straight into the app's picture buffer.** 4K video skips the intermediate copy (7068 frames written directly, 0
+  copied, in a test), and the decoder's worker is woken by its own interrupt (direct output verified on the tablet; the interrupt
+  wake not verified on its own).
+- **The Metal driver runs on Vulkan (Turnip), and shaders compile in a separate process.** When one GPU app is killed, the fault
+  stays with that app: the desktop does not go down and WindowServer keeps running (verified on the tablet, rounds 4-5, both units).
+- **One source tree for both units, per-unit data read at boot.** The Wi-Fi MAC, speaker calibration and Data store location are no
+  longer fixed in boot arguments or in the source; they are read from the unit's device tree and partition table at boot, and most
+  boot arguments became code defaults (verified on the tablet: both units boot from one source with their own MACs).
+- **Thermal protection no longer sticks on one bad sensor.** A failed zone among the eight GPU temperature sensors is dropped; at
+  least 4 valid readings are required (clean boots verified on the tablet; a multi-hour soak not verified).
+- **Other parts moved to interrupts:** touch, the keyboard cover, Wi-Fi (MSI-X) and temperature thresholds (on by default in the
+  code; not verified on their own on the tablet; the temperature-threshold interrupt still falls back to polling when idle).
+
+### GPU, Metal driver and Turnip
+
+- Metal driver NAM `bac0381f`: Electron apps (VS Code, Discord, …) render on the GPU; the GPU process was up in 11 of 12 launches of
+  6 apps (verified on the tablet).
+- Shader cache kept across launches: VS Code and Chrome compile 0 shaders on the second launch; Edge, Discord and others still
+  recompile some (verified on the tablet).
+- SuperTuxKart and other Vulkan games keep their 3D objects (verified on the tablet).
+- Shaders compile in the system's MTLCompilerService process instead of inside the app (verified on the tablet, 12-02).
+- GPU fault containment: one app's page fault or hang affects only that app; a stuck GPU can be power-cycled to recover (the kill
+  test verified on the tablet; page-fault recovery not verified on its own).
+- Turnip fix for a NotificationCenter crash on a null device (out-of-process verified on the tablet).
+- GPU frequency curve aligned with Android, with a 607 MHz floor on external power and in High Power mode (verified on the tablet,
+  November).
+- A larger GPU memory window (a 10.5 GiB paged window for WindowServer) (not verified on its own).
+
+### Display
+
+- 120/60 Hz dynamic refresh: 120 Hz while the picture changes, 60 Hz when it is still (verified on the tablet).
+- Zero-copy flips; the CPU no longer copies the desktop (verified on the tablet).
+- Night Shift and ColorSync colour tables (Night Shift verified on the tablet).
+- Code for an external display (DisplayPort) next to the built-in 120 Hz panel (not verified on the tablet).
+
+### Video
+
+- 4K60 AVC and HEVC Main10 hardware decode at 59.99 fps with 0 late frames (verified on the tablet, unit 2, 12-05).
+- A corrupt picture drops one frame instead of ending the session; the lock-screen aerial no longer disables the decoder for the
+  whole boot (verified on the tablet).
+- The 4K HEVC aerial wallpaper (level 6.1) decodes in hardware (verified on the tablet, round 5).
+- Native VP9 and AV1 decode paths on by default (not verified on the tablet; Chrome still decodes them in software).
+- Hardware encode (H.264/HEVC, including 10-bit and HDR transfer characteristics) (not verified on the tablet).
+
+### Audio
+
+- Built-in microphone silence fixed (verified on both units, 12-06).
+- The lowest volume step goes down to -60 dB (verified on the tablet, 12-01).
+- Two-microphone endfire capture and optional hardware noise reduction; apps can choose microphone modes such as Voice Isolation
+  (not verified on the tablet).
+- Audio threads run at kernel real-time priority to avoid dropouts (not verified on its own).
+- Speaker-protection values read from the unit's device tree (not verified on its own).
+
+### Wi-Fi
+
+- Each unit uses its own factory MAC and the kernel names `en0`; two tablets can share a network (verified on the tablet).
+- Rejoins the remembered network after sleep or a dropped link; rejoined 11.5 s after Wi-Fi off/on (verified on the tablet).
+- Link-loss detection waits for AP silence and failed probes (not verified on its own).
+- Code for 160 MHz (where the country allows it), Wi-Fi 6 (802.11ax) and WPA3-SAE (off by default; not verified on the tablet).
+- An option to take the country code from nearby access points (11d) (off by default).
+- Receive reordering and interrupt tuning (not verified on its own).
+
+### Bluetooth
+
+- SSP pairing; Bluetooth keyboard and mouse work (verified on the tablet, unit 2, 12-06).
+- Board NVM fix; LE and classic links are stable (verified on the tablet, 11-29).
+- Calls (eSCO/HFP) and an optional wideband mSBC path (not verified on the tablet).
+- Bluetooth idles in low power while the display is dark (not verified on its own).
+
+### Power, charging and thermal
+
+- No 80 % hold any more: charges to full; an 80 % limit can be switched on in Piano Monitor (verified on the tablet: charges to full).
+- Charging follows the Android sequence: PD 9 V buck charging, AICL, recovery from stale PD state, plug and unplug edges (9 V
+  verified on 11-24; not re-tested on this release).
+- The charge pump (fast charging) is not armed by default (its first use needs the owner present).
+- A GPU floor on external power and in High Power mode, a ceiling in Low Power mode; hardware limits such as the 45 °C skin limit
+  are unchanged (not verified on their own).
+- A safe shutdown on critically low battery (not verified on the tablet).
+- GPU temperature-sensor fault handling (see above).
+
+### CPU and performance
+
+- User memory placed on 16 KiB boundaries, fixing Chromium/Electron/CEF helper crashes (verified on the tablet, 12-02).
+- Memory reclaim and compression tuned for 4 KiB pages the way macOS does it (not verified on its own).
+- Stricter timers for UI thread groups to reduce stutter (not verified on the tablet).
+
+### Storage
+
+- UFS completion by interrupt, direct reads, auto-hibernate and 31 command slots (direct reads verified on the tablet).
+- Root and Data volumes share one file-id space, so apps such as WeChat open directly (verified on the tablet, 11-29).
+- Spotlight finds system apps; boot-time scans are bounded (verified on the tablet, 12-05).
+- The Data store location is read from the partition table by name, not from a boot argument (verified on the tablet).
+
+### Input
+
+- On-screen keyboard: appears without a keyboard, minimizes, cannot be closed; hides 0.44 s after a Bluetooth keyboard connects and
+  comes back 0.36 s after it disconnects (verified on the tablet, unit 1).
+- Native touch and pinch on by default (verified on the tablet, 11-26).
+- Multi-touch gestures on the keyboard cover's trackpad (not verified on the tablet).
+- The password can be typed by touch at the login window (verified on the tablet: lock-screen keyboard).
+- Stylus (Focus Pen) model aligned (the stylus still does not work).
+
+### Camera
+
+- Cameras use the Spectra hardware pixel path, 1080p30 (verified on the tablet, 11-29).
+- Continuous autofocus on the rear camera, portrait metering on the front (not verified on the tablet).
+- A new app takes over a camera that is in use (not verified on its own).
+
+### Sensors, rotation and brightness
+
+- Auto-rotate (verified on the tablet, 11-30).
+- Code for raise-to-wake and a high-brightness mode (not enabled / not verified on the tablet).
+- An automatic-brightness switch in the settings (automatic brightness itself still does nothing).
+
+### Sleep and wake
+
+- Closing the cover and the power key can each be set to "display off" or "sleep" (Piano Tablet settings) (not verified on the
+  tablet).
+- Code for a dark-idle power mode, DDR sleep sets and scheduled wakes (not verified on the tablet; `pmset sleepnow` still wakes by
+  itself).
+- Plugging in power while the display is dark lights it (not verified on the tablet).
+
+### USB and DisplayPort
+
+- USB debug network: each unit has its own serial, MACs and addresses (verified on the tablet).
+- USB-C dock arbitration and USB host mode (verified on a RAM boot only; SuperSpeed off by default).
+- Code for DisplayPort output (not verified on the tablet).
+
+### Boot, installer and recovery
+
+- The boot selector works without the cover; it can show Windows (host tests only).
+- Kernel panic information is kept in reserved memory and can be read on the next boot (not verified on its own).
+- Reference-unit installer: HID login after boot, wakes a dark panel first, updates the ESP and userland from recorded sets, with
+  rollback (verified on the tablet: both units were installed with `w49-r5u6` by it).
+- The triple-OS partition install flow of unit 2 (used on unit 2).
+- A quieter boot: the fairplayd and mediaanalysisd restart loops are turned off (not verified on its own).
+
+### System apps and compatibility
+
+- Chrome GPU acceleration, WebGL2 47-49 fps, WebGPU ~79 fps; Safari WebGPU ~37 fps (verified on the tablet, unit 2, 12-06).
+- The Ghostty terminal works (verified on the tablet).
+- Piano Monitor in the menu bar: CPU/GPU frequency, temperatures, power, charging (verified on the tablet).
+- The Piano Remote IR app (IR transmit still does not work).
+- The PianoBoot app and quick-settings tiles on the Android side (not verified on the tablet).
+- Firefox still blank, windowed OpenGL still crashes, OpenCL handles simple kernels only (verified on the tablet as not fixed).
+
+### Tooling and build
+
+- An experimental Linux build pipeline (Docker, a Darling link service, an APFS helper VM) (not verified end to end).
+- A unit probe that checks a write plan against the unit's real partitions.
+- Boot-argument governance: arguments became code defaults, with a checker.
+- The maintenance image's mailbox reader is built from source.
+- Relicensed to GPL-2.0-or-later, with licence-coverage and privacy checks.
+
+### Docs
+
+- A new install guide (prepare / install / upgrade / recover), a Chinese-first README, release notes, a changelog and issue forms.
+- The `~/.config/piano/env` settings file documented.
+- The support status table names the build and date of each check, with the 2026-12-06 check table.
 
 ### Known issues
 - Firefox's window stays blank; windowed OpenGL apps crash; OpenCL handles simple kernels only; after sleep, pairing a new
