@@ -14,12 +14,10 @@ device repository.
 > the end of this page first.
 
 <p align="center">
-  <img src="docs/media/y12m-about.jpg" width="45%" alt="About This Mac on the tablet">
-  <img src="docs/media/y12m-finder.jpg" width="45%" alt="Finder on the tablet">
+  <img src="docs/media/r5u6-02-about.jpg" width="49%" alt="About This Mac">
+  <img src="docs/media/r5u6-07-stk-race.jpg" width="49%" alt="SuperTuxKart race">
 </p>
-
-<!-- IMAGE SLOTS (reviewed files from the lead, docs/media/, URLs pinned to the tag): desktop, on-screen keyboard, a GIF of
-     everyday use. Replace the two y12m images above when they arrive (new files in docs/media/ with a row each in docs/media/SOURCES.md; drop y12m files no longer referenced). -->
+<p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 ## Highlights
 
@@ -31,6 +29,46 @@ device repository.
 - **4K60 AVC and HEVC Main10 hardware decode:** 59.99 fps, 0 late frames (unit 2, 2026-12-05, decode benchmark).
 - **Drivers for touch, keyboard cover and trackpad, Wi-Fi, speakers, built-in microphone, cameras and USB-PD charging** (state of
   each in the table below).
+
+## Screenshots / 截图
+
+Taken on unit 2 with `w49-r5u6`, 2026-12-06, unless noted. The GIFs are captured at about 10-12 fps, slower than the panel. Sources and privacy edits: [docs/media/SOURCES.md](docs/media/SOURCES.md).
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/media/r5u6-01-desktop.jpg" alt="Desktop"><br>Desktop, Dock and widgets</td>
+    <td align="center" width="50%"><img src="docs/media/r5u6-03-vscode.jpg" alt="VS Code"><br>VS Code (Electron, GPU process on)</td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/media/r5u6-04-ghostty.jpg" alt="Ghostty"><br>Ghostty terminal</td>
+    <td align="center" width="50%"><img src="docs/media/r5u6-05-chrome-webgl.jpg" alt="Chrome WebGL2"><br>Chrome WebGL2 test page, ~60 fps</td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/media/r5u6-06-safari.jpg" alt="Safari"><br>Safari on Wikipedia</td>
+    <td align="center" width="50%"><img src="docs/media/r5u6-08-video-4k.jpg" alt="4K video"><br>QuickTime decoding 4K60 video in hardware<br><sub>Big Buck Bunny © 2008 Blender Foundation, CC BY 3.0, blender.org</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/media/r5u6-09a-osk-lockscreen.jpg" alt="On-screen keyboard at the lock screen"><br>On-screen keyboard at the lock screen, no keyboard cover (unit 1)</td>
+    <td align="center" width="50%"><img src="docs/media/r5u6-09b-osk-textedit.jpg" alt="On-screen keyboard in TextEdit"><br>On-screen keyboard in TextEdit (unit 1)</td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/media/r5u6-10-settings.jpg" alt="System Settings"><br>System Settings › General</td>
+    <td align="center" width="50%"><img src="docs/media/r5u6-t1-testufo-chrome.jpg" alt="TestUFO"><br>TestUFO in Chrome: 120 fps at 120 Hz (Safari caps pages at 60 fps by default)</td>
+  </tr>
+</table>
+
+**GIFs / 动图**
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/media/r5u6-g2-mission-control.gif" alt="Mission Control"><br>Mission Control</td>
+    <td align="center" width="50%"><img src="docs/media/r5u6-g3-safari-scroll.gif" alt="Safari scroll"><br>Scrolling in Safari</td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/media/r5u6-g4-stk-race.gif" alt="SuperTuxKart"><br>SuperTuxKart 比赛<br><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></td>
+    <td align="center" width="50%"><img src="docs/media/r5u6-g5-video-4k.gif" alt="4K video"><br>4K60 video playback<br><sub>Big Buck Bunny © 2008 Blender Foundation, CC BY 3.0, blender.org</sub></td>
+  </tr>
+</table>
 
 ## Support status
 
