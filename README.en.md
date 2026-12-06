@@ -1,0 +1,160 @@
+[简体中文](README.md) | English
+
+# UniXNU-piano
+
+**Native macOS 27.3 on the Xiaomi Pad 8 Pro (Snapdragon 8 Elite, SM8750).** XNU runs directly on the tablet at EL1 (Gunyah
+stays at EL2), with drivers written for this hardware: no virtual machine, no emulation. Repository:
+https://github.com/lenzhang/UniXNU-xiaomipad8pro (local checkout name UniXNU-piano), a [UniXNU](https://github.com/UniXNU/UniXNU)
+device repository.
+
+> [!WARNING]
+> **v0.2.0-dp2 developer preview (source only).** Experimental, not for daily use, not for non-developers. Installing needs an
+> unlocked bootloader (which wipes the tablet) and a disk install can lose data; installing to the disk of a unit other than the
+> developers' two reference units is **not supported yet**. Read the [install guide](docs/INSTALL.en.md) and the disclaimer at
+> the end of this page first.
+
+<p align="center">
+  <img src="docs/media/y12m-about.jpg" width="45%" alt="About This Mac on the tablet">
+  <img src="docs/media/y12m-finder.jpg" width="45%" alt="Finder on the tablet">
+</p>
+
+## Highlights
+
+- **Native macOS 27.3 (26C5035r) boots from the tablet's own storage** as Mac17,11; a boot selector next to Android, and it
+  boots without the keyboard cover.
+- **120/60 Hz dynamic refresh on the desktop:** 101.5 Hz with an 8.3 ms median frame time after a reboot (unit 1, 2026-12-06,
+  frame-time sampler).
+- **Adreno 830 GPU acceleration:** a Metal driver on Vulkan (Turnip); GPU acceleration and WebGPU in Chrome and Safari.
+- **4K60 AVC and HEVC Main10 hardware decode:** 59.99 fps, 0 late frames (unit 2, 2026-12-05, decode benchmark).
+- **Drivers for touch, keyboard cover and trackpad, Wi-Fi, speakers, built-in microphone, cameras and USB-PD charging** (state of
+  each in the table below).
+
+## Support status
+
+✅ only for what passed on the tablet (the note names unit and build); 🟡 partial; ❌ failed or never run on the tablet. Per-check
+results and dates for the reference build `w49-r5u5`: [docs/STATUS.md](docs/STATUS.md).
+
+| Status | Feature | Notes |
+|---|---|---|
+| ✅ | Boot from disk | unit 1 booted round 5 from disk and ran 5 h; unit 2 made two clean orderly reboots on the `w49-r5u5` kernel (2026-12-06) |
+| ✅ | Boot selector / no-cover boot | the selector on `boot_a` picks the OS at power-on; boots without the cover (2026-12-01) |
+| ✅ | Display and refresh | 120/60 Hz dynamic, 101.5 Hz and p50 8.3 ms after a reboot (unit 1, 12-06); the GPU used to latch at 160 MHz after hours, the fix is in this release, soak pending |
+| ✅ | Brightness (manual) | set value and panel reading agree (unit 1, 12-06) |
+| ❌ | Automatic brightness | no ambient-light reading (unit 1, 12-06); no high-brightness mode |
+| ✅ | Touch screen | verified on the installed system (2026-11-26); gestures not re-run on this build |
+| ✅ | Keyboard cover and trackpad | verified on the installed system (2026-11-26); unit 2's cover contacts are a hardware fault of that unit |
+| 🟡 | On-screen keyboard | the 9 user agents load again (unit 2, 12-06); the "cannot close without a keyboard, collapse to a dot" rules are pending tablet verification |
+| ✅ | Wi-Fi | rejoin 11.5 s after off/on (unit 1), works after wake (unit 2, 12-06); per-unit MAC; 20 MHz on VHT routers, power save off, WPA3 not enabled |
+| 🟡 | Bluetooth | controller and LE ready; A2DP audio reached a test peer (11-29); **new pairing with peripherals fails** (unit 2, 12-06), so Bluetooth keyboards, mice and headphones do not work yet |
+| ✅ | Speakers | test tone ~50 dB above the floor (unit 2, 12-06) |
+| ❌ | Volume keys | the reading changes, the speaker level does not (unit 2, 12-06) |
+| ✅ | Built-in microphone | +17.6 dB at 1 kHz (unit 2, 12-06); a ~303 Hz floor near -51 dB; playing and recording at once crackles |
+| 🟡 | Cameras | Photo Booth works, hardware pixel path 1080p30 (installed system); FaceTime and rear-camera daylight focus not verified |
+| ✅ | Hardware video decode | 4K60 AVC/HEVC Main10 at 59.99 fps (unit 2, 12-05); AVC with 0 errors and VTDecoder at 0 % CPU (unit 1, 12-06); some 4K60 AVC film sources still fall back to software; Chrome decodes 4K VP9/AV1 in software |
+| ✅ | Metal (Adreno 830) | verified on the installed system; heavy 3D is slow (GravityMark-class ~16 fps vs ~70 fps on Android) |
+| ✅ | Chrome / Safari GPU acceleration | Chrome back on the GPU with the system driver (unit 2, 12-05); Safari WebGPU 37-48 fps (round 2) |
+| 🟡 | Electron apps on the GPU | VS Code and the Chrome shader cache measured working (unit 2, previous driver); the app matrix on this release's driver is pending |
+| ✅ | Charging (5 V) and battery level | verified on the installed system; charges to full (the 80 % hold is retired) |
+| 🟡 | Fast charging (USB-PD 9 V / PPS) | 9 V PD verified on an older line (11-24); the unified line defaults to 5 V, fast charging not re-measured |
+| ❌ | Sleep / wake | `pmset sleepnow` wakes after ~2 s (unit 2, 12-06); lid and power-button sleep not yet checked |
+| ✅ | Auto-rotate | owner hands-on on the installed system (2026-11-30) |
+| ❌ | IR remote transmit | refused safely (unit 2, 12-06); reception unconfirmed |
+| 🟡 | USB host / OTG | passed on a RAM boot only (11-27) |
+| ❌ | External display, stylus, fingerprint, NPU | not supported or not tested |
+
+## Install
+
+**[docs/INSTALL.en.md](docs/INSTALL.en.md)** ([中文](docs/INSTALL.md)): prepare (tablet, computers and inputs, what gets written and
+what never does), install (a read-only RAM-boot preview first), upgrade, recover (back to Android). In short:
+
+1. Install the companion Ubuntu port first ([xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline)): it
+   unlocks, backs up, partitions and collects your unit's own data.
+2. Build on an Apple-silicon Mac (macOS 27.2 + Xcode 27.2): `bash tooling/repro/check-host.sh`, then
+   `bash tooling/repro/fetch-and-build.sh --dry-run`.
+3. RAM-boot with `fastboot boot` (nothing written).
+4. Disk install: reference units only in this release.
+
+**Not possible yet:** a complete build still needs four inputs that are not public; units other than the reference units cannot
+be written; no Linux build host. Details: INSTALL.en.md, "Not yet in place". Nothing from Apple and no vendor firmware is in this
+repository or its releases: the root image and kernel collection are built on your own Mac from the IPSW you download from Apple.
+
+## FAQ
+
+| Device | Variant | Firmware | State |
+|---|---|---|---|
+| Xiaomi Pad 8 Pro (`piano`), 25091RP04C | 16 GB / 512 GB | HyperOS OS3.0.303.0, China, slot A | reference unit 1 |
+| Xiaomi Pad 8 Pro (`piano`) | 24 GB / 1 TB | HyperOS OS3.0.303.0, slot A | reference unit 2 |
+| Xiaomi Pad 8 Pro | 256 GB, other regions or firmware | | not supported (layout and firmware locks) |
+| Xiaomi Pad 8 Pro, SM8950 model | | | not supported (different SoC) |
+
+- **Why is there no image to download?** Apple's software may not be redistributed, and an image carries per-unit calibration.
+  Everyone downloads the IPSW from Apple and builds on their own Mac.
+- **iCloud, App Store, system updates?** The project pins macOS 27.3 (26C5035r); system updates are not supported; Apple account
+  services: [docs/FAQ.md](docs/FAQ.md).
+- **Can it damage the tablet? Can I go back to Android?** The project never writes firmware, calibration or any `_b` partition;
+  you can go back to Android at any time with your own Android boot set (INSTALL.en.md, "Recover").
+- More: [docs/FAQ.md](docs/FAQ.md), [docs/known-issues.md](docs/known-issues.md), [release notes](docs/release-notes/v0.2.0-dp2.en.md).
+
+## How it works
+
+ABL → BootShim → UEFI firmware (Mu-Silicium / piano-uefi's `pianoPkg` with this repository's deltas) → the UniXNU payload and menu
+→ DarwinBoot → XNU 27.3 (the k27 source tree + `patches/k27`, `patches/k273`) with this repository's native kexts. The kernel
+collection links only this repository's kexts (`configs/k27-native-kexts.txt`, checked before and after the link by
+`tooling/k27/check-native-kexts.py`). UniXNU, Mu-Silicium, piano-uefi, DarwinBoot and the SoC module are pinned dependencies
+(`unixnu.lock`, `feeds.toml`), not forks. Architecture: [docs/architecture.md](docs/architecture.md); boot chain and debugging
+without a screen: [docs/bringup-debugging.md](docs/bringup-debugging.md); repository map: [docs/PROJECT-MAP.md](docs/PROJECT-MAP.md);
+drivers: [docs/drivers/README.md](docs/drivers/README.md); building: [docs/building.md](docs/building.md); CI and releases:
+[docs/ci.md](docs/ci.md).
+
+| Path | What |
+|---|---|
+| `package/` | the native kexts (each inert without its boot argument) |
+| `patches/`, `firmware/` | the k27/k273 kernel series; the deltas to the UEFI, Mu-Silicium and UniXNU |
+| `configs/`, `dts/` | the kext list, the ADT identity and display node, the kernel config; the hardware description for the ADT |
+| `tooling/` | builds, RAM images, the install (`persist/`), the test loop (`native/`), reproduction (`repro/`), the experimental Linux build (`linux-build/`) |
+| `skills/install-piano-macos/` | the command-level install guide for a coding agent |
+| `private/`, `out/` | ignored by git: keys, per-unit data; build outputs |
+
+A RAM boot image is at most 250,000,000 bytes (ABL loads the whole image into a 256 MiB region; `IMAGE_MAX_BYTES` in
+`tooling/bootimg/build-ram-images.py`).
+
+## Contributing and reporting
+
+[CONTRIBUTING.md](CONTRIBUTING.md); security issues: [SECURITY.md](SECURITY.md). Use the issue forms and remove serial numbers, MAC
+addresses, calibration files, keys and Wi-Fi network names before posting. Changes: [CHANGELOG.en.md](CHANGELOG.en.md).
+
+## Credits
+
+UniXNU, Mu-Silicium and piano-uefi, DarwinBoot, macOS-DroidVM, Mesa/Turnip, metal2vulkan and AdrenoMetal, the companion Ubuntu port,
+and every project listed with its licence in [NOTICE.md](NOTICE.md). `scripts/fetch-pins.py` was first written by
+SorasakiHinaHusband (pull request #2).
+
+## Licence and disclaimer
+
+GPL-2.0-or-later, Copyright (c) 2026 Leo Zhang, unless a file's SPDX header, a package's `LICENSE` or an `UPSTREAM` file says
+otherwise; our patch series for the BSD-licensed UniXNU/EDK2 trees stay BSD-2-Clause-Patent; every exception is in
+[NOTICE.md](NOTICE.md). Vendor firmware, Apple software, partition images, keys, per-unit calibration and local network or
+storage details are never in this repository; what you build from Apple's files is for your own device and may not be
+redistributed.
+
+This project is not affiliated with, endorsed by or sponsored by Apple, Qualcomm or Xiaomi. macOS and Mac are trademarks of
+Apple Inc.; Snapdragon is a trademark of Qualcomm; Xiaomi is a trademark of Xiaomi. Use at your own risk; no warranty. Using
+macOS is subject to Apple's software licence agreement.
+
+## 关注与支持 / Follow & Support
+
+欢迎在小红书关注作者：**爸爸的魔法工坊**（小红书号：947800577），分享项目进展和折腾日常。
+
+Follow the author on Xiaohongshu (RED): 爸爸的魔法工坊 (ID 947800577) for project updates.
+
+如果这个项目对你有帮助，欢迎扫码请作者喝杯咖啡，完全自愿，感谢支持！
+
+If this project helps you, you can support the author with a small tip via WeChat Pay or Alipay. Entirely optional — thank you!
+
+<table align="center">
+  <tr>
+    <td align="center"><img src="docs/media/follow-xiaohongshu.png" width="200" alt="Xiaohongshu"><br>小红书 Xiaohongshu</td>
+    <td align="center"><img src="docs/media/support-wechat.png" width="200" alt="WeChat Pay"><br>微信支付 WeChat Pay</td>
+    <td align="center"><img src="docs/media/support-alipay.png" width="200" alt="Alipay"><br>支付宝 Alipay</td>
+  </tr>
+</table>

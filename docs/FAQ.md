@@ -90,13 +90,16 @@ always built on your side from your own IPSW. Release assets come only from the 
 ([ci.md](ci.md)).
 
 **What do the developers run daily?**
-The reference unit runs the installed c17.2 line (installed 2026-12-01, disk-boot proven). The c17.3
-release-candidate line is built and passed its rehearsal on a simulated tablet, but has **never booted on real
-hardware** — everything it adds is marked "built, tablet verification pending" in the docs.
+Both reference units run one source tree. The v0.2.0-dp2 reference build is `w49-r5u5` (2026-12-06): the round-5 kernel
+plus the GPU temperature-sensor fix, the microphone fix and a new userland. What was checked on it, and what is still
+pending tablet verification, is listed at the top of [STATUS.md](STATUS.md) and in the
+[release notes](release-notes/v0.2.0-dp2.en.md).
 
 **How do I report or check a problem?**
-Start with [known-issues.md](known-issues.md) — if it is listed, it is known. Otherwise open an issue in the
-repository with your console capture.
+Start with [known-issues.md](known-issues.md) and the [release notes](release-notes/v0.2.0-dp2.en.md) — if it is listed,
+it is known. Otherwise open an issue with the issue form (release tag, build host, the step of
+[INSTALL.en.md](INSTALL.en.md), the exact command and the console capture). Remove your serial number, MAC
+addresses, calibration files and keys before posting.
 
 **What licence?**
 Our code is GPL-2.0-or-later (a root `LICENSE` and `NOTICE.md` ship with the release) — a strong copyleft: distributing

@@ -1,0 +1,47 @@
+name: Boot report
+description: A RAM boot (fastboot boot) or a disk boot does not reach the expected point.
+labels: [boot]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before you post, remove your unit's data**: serial number, MAC addresses, calibration files, GPT dumps, keys,
+        Wi-Fi network names. Escape hatch: power + volume-down for 15-20 s reaches fastboot from any state.
+  - type: input
+    id: tag
+    attributes: {label: Release tag or commit, placeholder: v0.2.0-dp2}
+    validations: {required: true}
+  - type: dropdown
+    id: unit
+    attributes:
+      label: Tablet
+      options: ["Xiaomi Pad 8 Pro 16 GB / 512 GB", "Xiaomi Pad 8 Pro 24 GB / 1 TB", "Xiaomi Pad 8 Pro, other variant"]
+    validations: {required: true}
+  - type: input
+    id: firmware
+    attributes: {label: Stock firmware and slot, placeholder: "HyperOS OS3.0.303.0, slot A"}
+    validations: {required: true}
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Boot kind
+      options: ["RAM boot (fastboot boot, nothing written)", "Disk boot (installed)"]
+    validations: {required: true}
+  - type: input
+    id: image
+    attributes: {label: Image file name and its SHA-256, placeholder: "boot-piano-macos-ram-A-bundled.img, sha256 …"}
+  - type: textarea
+    id: reached
+    attributes: {label: Last point reached, description: "The last console line you saw (docs/INSTALL.en.md, Install step 4, lists the expected ones)"}
+    validations: {required: true}
+  - type: textarea
+    id: console
+    attributes: {label: Console capture (usb-console.py --capture), render: text}
+    validations: {required: true}
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed serial numbers, MAC addresses, calibration data, keys, network names and personal paths.
+          required: true

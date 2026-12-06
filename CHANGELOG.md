@@ -1,0 +1,43 @@
+简体中文 | [English](CHANGELOG.en.md)
+
+# 变更记录
+
+格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号为 `主.次.修订-dpN`（dp = 开发者预览）。
+每条注明验证状态：**已在平板验证**（设备与日期）、**仅主机/进程外**、**待平板验证**。完整说明见 `docs/release-notes/`。
+
+## [v0.2.0-dp2] — 2026-12-06（候选，预发布，只发布源码）
+
+参考构建 `w49-r5u5`。详见 [docs/release-notes/v0.2.0-dp2.md](docs/release-notes/v0.2.0-dp2.md)。
+
+### 新增
+- **两台参考设备统一到同一份源码**（16 GB/512 GB 与 24 GB/1 TB），每台设备读取自己的 Wi-Fi MAC（已在平板验证，12-05/12-06）。
+- **安装说明** [docs/INSTALL.md](docs/INSTALL.md)（准备 / 安装 / 升级 / 恢复，写明新用户尚不能做的事）、issue 表单、
+  `CONTRIBUTING.md`、`SECURITY.md`、`VERSION`。
+- **设置文件说明**：SKILL §1.4 列出 `~/.config/piano/env` 的全部键。
+- 4K60 AVC 与 HEVC Main10 硬件解码（设备二 59.99 fps，12-05）；零拷贝 DPU 翻页与 120/60 Hz 动态刷新（Round 4-5）。
+
+### 修复
+- **GPU 长时运行锁在 160 MHz**：单路温感失效后剔除，至少 4 路新鲜读数（冷启已验证；长稳待平板验证）。
+- **内置麦克风静音**：`piano-audio-mic-quad=0`（设备二已验证，12-06）。
+- **屏幕软键盘不出现**：9 项用户代理恢复为普通 LaunchAgents（设备二已验证）；新的无键盘规则待平板验证。
+- **Metal 驱动 NAM `bac0381f`**：Electron GPU 加速、着色器跨启动缓存、SuperTuxKart 3D（进程外已验证；应用矩阵待平板验证）。
+- **Turnip 空设备崩溃**：`0023-turnip-darwin-null-cs-device.patch`（进程外已验证）。
+- **安装工具**：没有序列号时真实会话停止，不再用占位符调用 fastboot；SKILL §4 改为启动 macOS RAM 镜像。
+- `tooling/linux-build/apple_aea.py` 在回放中丢失，已按原提交恢复（许可证例外与 NOTICE 条目随附）。
+- 文档链接检查 0 错误；`check-host.sh` 检查固件构建所需的 `nasm`/`mtoc`/`iasl`。
+
+### 变更
+- 自研代码许可证为 GPL-2.0-or-later（补丁系列与固件部分保持 BSD-2-Clause-Patent，见 `NOTICE.md`）。
+- 维护者的存储卷路径改为 `PIANO_SCRATCH_ROOT`（默认 `out/scratch`）。
+- README 改为中文在前（`README.md`）并附英文版（`README.en.md`）；支持状态表只把平板实测通过的项标为 ✅。
+
+### 已知问题
+- 蓝牙与外设配对失败；音量键不改变扬声器音量；`pmset sleepnow` 约 2 秒后醒来；红外无法发射；自动亮度不生效（12-06 实测）。
+- 新用户：四项构建输入尚未公开；写盘只支持参考设备；不能在 Linux 上构建。
+
+## [v0.1.0-dp1] — 未发布
+
+2026-12-01 至 12-05 准备的第一版开发者预览，从未公开；其内容已包含在 v0.2.0-dp2 的历史中。见
+[docs/release-notes/v0.1.0-dp1.md](docs/release-notes/v0.1.0-dp1.md)。
+
+[v0.2.0-dp2]: https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v0.2.0-dp2

@@ -932,8 +932,8 @@ First boot (`python3 tooling/native/usb-console.py --capture 600`, started befor
 - Step 1 expected `NativeRamBlock: Data store state 2 (...), ... first LBA 117998394, 6291456 pages, ... seed 89860516, store seed
   89860516, ...`; **current boots resume LBA 71859642, 52430401 blocks, seed/store seed `9bd6f902`**;
 - `piano-boot-guard: healthy after 180 s, restart reason normal`;
-- the USB console and network up: `tooling/native/pianousb-shell` or `desk-ssh.sh` answers, `sw_vers` 27.3 26C5035r; the desktop on
-  the webcam (`imagesnap`), login with `desk-login.sh`.
+- the USB console and network up: `tooling/native/pianousb-shell` or `desk-ssh.sh` answers, `sw_vers` 27.3 26C5035r; the desktop seen
+  on the screen and the login done by hand (the maintainers' webcam and scripted-login helpers are their own lab tooling).
 
 **Stop** on `state 3`, `state 7`, `kept` or `started over` (then `rollback esp-final`, §13.6).
 

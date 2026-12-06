@@ -19,9 +19,9 @@ for that boot. See the [boot-time measurements](boot-time.md).
 
 ## 2. The installed profile
 
-The installed daily build is the **c17.2 line (pass-7, installed 2026-12-01)**. Updates go through
-`install-combined17.sh` (ESP delta with backup and read-back, userland layer, reboot, verify, checks, rollback
-ladder); the ESP is the 27.3-only entry built by `tooling/k273/build-k273-esp.py`. The system boots pool-only:
+The reference units run the **`w49-r5u5`** reference build of v0.2.0-dp2 (2026-12-06; the c17.2 line before it). Their
+updates go through the maintainer's daily-update tooling (`tooling/w49-ultimate-installer/`: ESP delta with backup and
+read-back, userland layer, reboot, verify, checks, rollback ladder; written for the reference units, not a user installer); the ESP is the 27.3-only entry built by `tooling/k273/build-k273-esp.py`. The system boots pool-only:
 root and the owner's Data volume share one APFS pool, and the daily update touches only the ESP and the Data-side
 userland layer. `boot_a` carries the quiet boot-selector firmware. The build inputs, RAM validation, install
 session and rollback are documented in the [install design](persistent-boot.md) (the `linux_rootfs`/`linux_data`

@@ -1,3 +1,6 @@
+> Maintainer tooling (the round-6c packaging record for the developers' reference units); not a user installer. Public path:
+> [docs/INSTALL.en.md](../../docs/INSTALL.en.md).
+
 # Round 6c host tools
 
 Round 6c keeps the r6b fallback ESP's kernel collection, ADT and boot configuration byte for byte and rebuilds only the

@@ -1,0 +1,37 @@
+name: Build problem
+description: A host step (check-host, fetch-pins, fetch-ipsw, fetch-and-build, image checks) fails on your machine.
+labels: [build]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing a developer preview. **Before you post, remove your unit's data**: serial number, Bluetooth and
+        Wi-Fi MAC addresses, calibration files, GPT dumps, keys, Wi-Fi network names and home-folder paths.
+        Four build inputs are not public yet (docs/INSTALL.en.md, "Not yet in place"); a stop at those GAP lines is expected.
+  - type: input
+    id: tag
+    attributes: {label: Release tag or commit, placeholder: v0.2.0-dp2}
+    validations: {required: true}
+  - type: input
+    id: host
+    attributes: {label: Build host, description: "Mac model, macOS version, Xcode version (Apple silicon only)", placeholder: "Mac mini M4, macOS 27.2.1, Xcode 27.2"}
+    validations: {required: true}
+  - type: input
+    id: step
+    attributes: {label: Step of docs/INSTALL.en.md, placeholder: "Install 3. Build"}
+    validations: {required: true}
+  - type: textarea
+    id: command
+    attributes: {label: Exact command, render: shell}
+    validations: {required: true}
+  - type: textarea
+    id: output
+    attributes: {label: Output (the last 50 lines, and check-host.sh's summary), render: text}
+    validations: {required: true}
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed serial numbers, MAC addresses, calibration data, keys, network names and personal paths.
+          required: true

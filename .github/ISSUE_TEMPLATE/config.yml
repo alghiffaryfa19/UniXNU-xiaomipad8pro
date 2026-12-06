@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Install guide (read first) / 安装说明
+    url: https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/main/docs/INSTALL.en.md
+    about: The start-to-finish path, with what is and is not possible in this developer preview.
+  - name: Known issues
+    url: https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/main/docs/known-issues.md
+    about: Check here and in the release notes before opening an issue.

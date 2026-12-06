@@ -1,0 +1,39 @@
+name: Device / feature report
+description: A feature misbehaves on a running system (display, touch, keyboard cover, Wi-Fi, Bluetooth, audio, charging, sleep, GPU, an app).
+labels: [device]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check docs/known-issues.md and the release notes first. **Before you post, remove your unit's data**: serial
+        number, MAC addresses, calibration files, keys, Wi-Fi network names, account and computer names in screenshots.
+  - type: input
+    id: tag
+    attributes: {label: Release tag or reference build, placeholder: "v0.2.0-dp2 / w49-r5u5"}
+    validations: {required: true}
+  - type: dropdown
+    id: unit
+    attributes:
+      label: Tablet
+      options: ["Xiaomi Pad 8 Pro 16 GB / 512 GB", "Xiaomi Pad 8 Pro 24 GB / 1 TB", "Xiaomi Pad 8 Pro, other variant"]
+    validations: {required: true}
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Display / refresh, Touch, Keyboard cover / trackpad, On-screen keyboard, Wi-Fi, Bluetooth, Speakers / volume, Microphone, Charging / battery, Sleep / wake, GPU / Metal, Video, Camera, An app, Other]
+    validations: {required: true}
+  - type: textarea
+    id: what
+    attributes: {label: What happens and what you expected, description: "Steps to reproduce; how often it happens"}
+    validations: {required: true}
+  - type: textarea
+    id: evidence
+    attributes: {label: Evidence, description: "sw_vers, sysctl or log lines, crash report (.ips) excerpt, a screenshot", render: text}
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed serial numbers, MAC addresses, calibration data, keys, network names and personal paths.
+          required: true
