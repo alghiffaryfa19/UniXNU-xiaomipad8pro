@@ -14,8 +14,11 @@
 //   boot without one  -> first observation 0 -> show
 // The floating button (com.unixnu.piano oskFloatingButton, default on) is a translucent dark ⌨ pill at the
 // screen's bottom-right, assistive-tech-high, all-spaces/stationary, never key (a tap cannot steal focus from a
-// password field). A tap toggles the OSK and — when it turned the OSK on — pins it open for the session, so a later
-// attach edge does not yank the panel away. Strictly event driven (K11 rule): PianoKeyboard's
+// password field). The pill is open-only: a tap opens the OSK and pins it open for the session (a later attach edge
+// does not yank the panel away); a tap on an already open panel does nothing (owner spec 2026-12-06: without a hardware
+// keyboard the OSK cannot be closed by the user; collapse-to-dot is the stock panel's minimize). The re-assert guard
+// runs in both sessions: with no physical keyboard and the opt-out unset, a close of the panel (virtualKeyboardOnOff
+// cleared) is re-asserted on the universalaccess change notification plus a one-shot ~1 s re-verify. Strictly event driven (K11 rule): PianoKeyboard's
 // kIOMessageServicePropertyChange on the attach bit and IOHIDDevice first-match/terminated notifications only —
 // no polling; the one-shot timer is just the inert log when the cover driver never appears. The owner's explicit
 // opt-out wins over everything: com.unixnu.piano oskAutoToggle=false silences the auto show/hide so it never fights a
@@ -43,6 +46,7 @@
 #include "OskPolicy.h"
 
 enum { kKextWaitMs = 300000, kLoginGuardIntervalS = 2, kLoginGuardMaxTicks = 15 };
+static const CFTimeInterval kReverifyDelayS = 1.0;   // the Aqua guard's one-shot re-check after a change notification / show
 static const char *const kActivatePath = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings";
 static const char *const kUACPath =
     "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Frameworks/UniversalAccessCore.framework/UniversalAccessCore";
@@ -63,13 +67,14 @@ static io_object_t gInterest;
 static IONotificationPortRef gPort;
 static CFRunLoopTimerRef gInertTimer;
 static CFRunLoopTimerRef gLoginGuardTimer;
+static CFRunLoopTimerRef gReverifyTimer;   // Aqua: one-shot, re-armed per notification/show; never a polling loop
 static unsigned gLoginGuardTicks;
 static id gUADistObserver;
 static int gPrevPhysical = -1;      // the combined presence last acted on, -1 before the first observation
 static int gExternal = -1;          // external HID keyboards counted, -1 until the first enumeration
 static int gLoginwindow = -1;       // 1 at the login window / lock screen, 0 in the Aqua session, -1 unresolved
 static int gPinned;                 // an explicit button tap turned the OSK on: keep it open this session
-static int gUserHid;                // an explicit button tap turned the OSK off: do not fight the user in loginwindow guard
+static int gUserHid;                // set only by an older binary's toggle-off tap; the open-only pill never sets it (kept for the guard)
 static unsigned gToggles;
 static NSWindow *gButton;
 static uint64_t gStartMs;
@@ -293,16 +298,19 @@ static void buttonTapped(void);
 
 static BOOL applyOsk(int on, BOOL provision);
 
-// A tap toggles the OSK; turning it ON pins it open for the session (an attach edge then leaves the panel alone),
-// turning it OFF unpins and marks gUserHid so the login-window guard respects the owner's manual hide.
+// Open-only (owner spec 2026-12-06): a tap on a closed panel opens it and pins it open for the session (an attach edge
+// then leaves the panel alone); a tap while the panel is open changes nothing — the pill is never a close control.
 static void buttonTapped(void)
 {
-  const int next = uaPref() == 1 ? 0 : 1;
+  if (uaPref() == 1) {
+    os_log(gLog, "button tap: panel already open (close disabled: no hardware keyboard)");
+    return;
+  }
   if (gLoginwindow < 0) resolveSession();
-  gPinned = next;
-  gUserHid = !next;
-  applyOsk(next, NO);
-  os_log(gLog, "button tap: virtualKeyboardOnOff=%{public}s %{public}s", next ? "1" : "0", gPinned ? "(pinned this session)" : "(unpinned)");
+  gPinned = 1;
+  gUserHid = 0;
+  applyOsk(1, NO);
+  os_log(gLog, "button tap: virtualKeyboardOnOff=1 (pinned this session)");
 }
 
 static void updateButton(void)
@@ -327,7 +335,7 @@ static void updateButton(void)
 
 static void createButton(void)
 {
-  const NSRect frame = NSMakeRect(0, 0, 64, 34);
+  const NSRect frame = NSMakeRect(0, 0, 64, 44);   // 44 pt: the touch-target minimum
   // NSPanel + NSWindowStyleMaskNonactivatingPanel: the tap must not activate piano-osk-watch or take the typing focus
   // from SecurityAgent / a password field, and the pill must survive the login shield taking key status.
   OskButtonPanel *window = [[OskButtonPanel alloc] initWithContentRect:frame
@@ -383,24 +391,61 @@ static BOOL applyOsk(int on, BOOL provision)
   return YES;
 }
 
-// LoginWindow guard: macOS 27.3's universalaccessd resets com.apple.universalaccess (virtualKeyboardOnOff=0) ~8 s after
-// LoginWindow launches (including after a WindowServer restart), killing Assistive Control right after our initial
-// applyOsk(1). Re-assert when no physical keyboard is attached and the user has not manually hidden the OSK.
-static void loginwindowGuardCheck(const char *why)
+// The re-assert guard, both sessions. LoginWindow: macOS 27.3's universalaccessd resets com.apple.universalaccess
+// (virtualKeyboardOnOff=0) ~8 s after LoginWindow launches (including after a WindowServer restart), killing Assistive
+// Control right after our initial applyOsk(1). Aqua (owner spec 2026-12-06): the panel's close button (confirm dialog),
+// the input menu and System Settings all clear the same pref; without a hardware keyboard the OSK must come back.
+// Re-assert when no physical keyboard is attached, the opt-out (oskAutoToggle=false) is unset and no older binary's
+// pill tap hid it. Minimize-to-dot keeps virtualKeyboardOnOff=1, so the guard never fights a collapse.
+static void guardCheck(const char *why)
 {
-  if (gLoginwindow != 1 || gPrevPhysical != 0 || gUserHid || !autoToggleEnabled()) return;
+  if (gPrevPhysical != 0 || gUserHid || !autoToggleEnabled()) return;
   CFPreferencesAppSynchronize((__bridge CFStringRef)kUADomain);
   if (uaPref() != 1) {
-    os_log(gLog, "loginwindow guard (%{public}s): virtualKeyboardOnOff cleared -> re-asserting OSK", why);
+    os_log(gLog, "%{public}s guard (%{public}s): virtualKeyboardOnOff cleared -> re-asserting OSK", gLoginwindow == 1 ? "loginwindow" : "aqua", why);
     applyOsk(1, NO);
   }
   updateButton();
 }
 
-static void startLoginwindowGuard(void)
+static void cancelReverify(void)
+{
+  if (!gReverifyTimer) return;
+  CFRunLoopTimerInvalidate(gReverifyTimer);
+  CFRelease(gReverifyTimer);
+  gReverifyTimer = NULL;
+}
+
+// Aqua only: universalaccessd writes the pref asynchronously, so a notification (or our own show) is re-checked once
+// ~1 s later. One pending timer at most; a new trigger pushes its fire date. Not a polling loop: it fires once and ends.
+static void armReverify(void)
+{
+  if (gLoginwindow != 0) return;   // the login window keeps its settle ticks unchanged
+  const CFAbsoluteTime when = CFAbsoluteTimeGetCurrent() + kReverifyDelayS;
+  if (gReverifyTimer && CFRunLoopTimerIsValid(gReverifyTimer)) {
+    CFRunLoopTimerSetNextFireDate(gReverifyTimer, when);
+    return;
+  }
+  cancelReverify();
+  gReverifyTimer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, when, 0, 0, 0, ^(CFRunLoopTimerRef timer) {
+    (void)timer;
+    @autoreleasepool {
+      cancelReverify();
+      guardCheck("reverify-1s");
+    }
+  });
+  if (gReverifyTimer) CFRunLoopAddTimer(CFRunLoopGetMain(), gReverifyTimer, kCFRunLoopDefaultMode);
+}
+
+static void uaSettingsChanged(void)
+{
+  guardCheck("ua-settings-changed");
+  armReverify();
+}
+
+static void startGuard(void)
 {
   if (gLoginwindow < 0) resolveSession();
-  if (gLoginwindow != 1) return;
   if (!gUADistObserver) {
     gUADistObserver = [[NSDistributedNotificationCenter defaultCenter]
         addObserverForName:@"UniversalAccessDomainAssistiveControlSettingsDidChangeNotification"
@@ -408,9 +453,10 @@ static void startLoginwindowGuard(void)
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *n) {
                   (void)n;
-                  loginwindowGuardCheck("ua-settings-changed");
+                  uaSettingsChanged();
                 }];
   }
+  if (gLoginwindow != 1) return;   // the 2 s x 15 settle ticks stay loginwindow-only (Aqua is event-driven)
   if (!gLoginGuardTimer) {
     gLoginGuardTicks = 0;
     gLoginGuardTimer = CFRunLoopTimerCreateWithHandler(
@@ -418,7 +464,7 @@ static void startLoginwindowGuard(void)
         ^(CFRunLoopTimerRef timer) {
           (void)timer;
           @autoreleasepool {
-            loginwindowGuardCheck("settle-tick");
+            guardCheck("settle-tick");
             if (++gLoginGuardTicks >= kLoginGuardMaxTicks && gLoginGuardTimer) {
               CFRunLoopTimerInvalidate(gLoginGuardTimer);
               CFRelease(gLoginGuardTimer);
@@ -443,6 +489,7 @@ static void evaluate(void)
       if (action == OSK_SHOW) gUserHid = 0;
       const BOOL applied = applyOsk(action == OSK_SHOW, gProvisionSession);
       if (applied) ++gToggles;
+      if (action == OSK_SHOW) armReverify();   // Aqua: re-check once that the show stuck
       os_log(gLog, "%{public}s: keyboard %{public}s -> virtualKeyboardOnOff=%d (physical %d->%d, pogo %{public}s, external %d, "
                    "opt-out %{public}s, pinned %{public}s, session %{public}s, toggle %u)",
              applied ? osk_action_name(action) : "already set", action == OSK_SHOW ? "detached" : "attached", action == OSK_SHOW, gPrevPhysical, physical,
@@ -450,8 +497,8 @@ static void evaluate(void)
              gLoginwindow ? "loginwindow" : "aqua", gToggles);
     }
     gPrevPhysical = physical;
-  } else if (gLoginwindow == 1 && physical == 0 && !gUserHid && enabled) {
-    loginwindowGuardCheck("evaluate");
+  } else if (physical == 0 && !gUserHid && enabled) {
+    guardCheck("evaluate");
   }
   updateButton();
 }
@@ -660,7 +707,7 @@ static int runAgent(void)
       matched(NULL, pianoIt);        // arms the matching notification and takes an already published PianoKeyboard
       hidNotification(NULL, hidFirstIt);   // arms and counts the keyboards already attached
       hidNotification(NULL, hidTermIt);    // arms the terminated notification
-      startLoginwindowGuard();             // catch universalaccessd clearing virtualKeyboardOnOff ~8 s after loginwindow start
+      startGuard();                        // re-show a cleared panel (universalaccessd at loginwindow; a user close in Aqua)
       if (NSApp) [NSApp run];   // GUI mode: the AppKit event loop is what delivers the pill's mouseDown
       else CFRunLoopRun();      // the button is off: the Foundation-only loop carries the IOKit notifications
     } else {
@@ -680,6 +727,7 @@ static int runAgent(void)
     CFRelease(gLoginGuardTimer);
     gLoginGuardTimer = NULL;
   }
+  cancelReverify();
   if (gInertTimer) {
     CFRunLoopTimerInvalidate(gInertTimer);
     CFRelease(gInertTimer);

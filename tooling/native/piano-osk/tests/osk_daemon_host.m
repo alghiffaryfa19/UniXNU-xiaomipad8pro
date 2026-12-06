@@ -276,7 +276,9 @@ static void reset(void)
   gExternal = -1;
   gLoginwindow = 0;
   gPinned = 0;
+  gUserHid = 0;
   gToggles = 0;
+  cancelReverify();
   gButton = nil;
   gQueueLen = 0;
   gHidNameCount = 0;
@@ -392,22 +394,90 @@ int main(int argc, const char **argv)
     evaluate();
     assert(prefWrites == 3 && activateCalls == 3 && prefValue() == 1);
 
-    // The button tap: on -> off (unpinned), off -> on (pinned this session).
+    // (iii) The open-only pill: a tap while the panel is open changes nothing (no write, no apply, no unpin, no gUserHid).
     reset();
     gPrefObject = @YES;
     gExternal = 0;
     gKeyboard = gFakeKeyboard;
     setAttached(-1);
     buttonTapped();
-    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 0 && gPinned == 0);
+    assert(prefWrites == 0 && activateCalls == 0 && prefValue() == 1 && gPinned == 0 && gUserHid == 0);
+    // (iv) A tap while closed opens the panel and pins it for the session.
+    gPrefObject = @NO;
     buttonTapped();
-    assert(prefWrites == 2 && activateCalls == 2 && prefValue() == 1 && gPinned == 1);
-    // While pinned, an attach edge leaves the panel alone; a tap off unpins and the next edge hides again.
+    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1 && gUserHid == 0);
+    buttonTapped();   // open again: still a no-op
+    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1);
+    // (v) While pinned, an attach edge leaves the panel alone, and a further tap cannot close it either.
     setAttached(1);
     evaluate();
-    assert(prefWrites == 2 && activateCalls == 2 && prefValue() == 1 && gPrevPhysical == 1);
+    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPrevPhysical == 1);
     buttonTapped();
-    assert(gPinned == 0 && prefValue() == 0);
+    assert(gPinned == 1 && prefValue() == 1 && prefWrites == 1);
+    // A tap from an unpinned closed state with the cover attached also opens + pins (the pill is visible only then).
+    reset();
+    gPrefObject = @NO;
+    gExternal = 0;
+    gKeyboard = gFakeKeyboard;
+    setAttached(1);
+    evaluate();   // first observation attached -> hide (already 0: no write)
+    assert(gPrevPhysical == 1 && prefValue() == 0);
+    buttonTapped();
+    assert(prefValue() == 1 && gPinned == 1);
+
+    // (i) The Aqua re-assert guard: the panel was closed by the user (close button / settings) with no hardware keyboard.
+    reset();
+    gLoginwindow = 0;
+    setAttached(0);
+    gKeyboard = gFakeKeyboard;
+    gExternal = 0;
+    evaluate();                                   // boot detached -> shown
+    assert(prefValue() == 1 && gPrevPhysical == 0 && prefWrites == 1 && activateCalls == 1);
+    assert(gReverifyTimer && CFRunLoopTimerIsValid(gReverifyTimer));   // the show armed the one-shot re-verify
+    gPrefObject = @NO;                            // the user closed the panel
+    uaSettingsChanged();                          // the distributed notification
+    assert(prefValue() == 1 && prefWrites == 2 && activateCalls == 2);
+    // universalaccessd clears the pref again after the notification: the one-shot ~1 s re-verify answers it.
+    gPrefObject = @NO;
+    const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    while (gReverifyTimer && CFAbsoluteTimeGetCurrent() - t0 < 3.0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
+    const double fired = CFAbsoluteTimeGetCurrent() - t0;
+    assert(!gReverifyTimer && fired >= 0.8 && fired < 2.5);   // fired once, ~1 s, then gone (no polling loop)
+    assert(prefValue() == 1 && prefWrites == 3 && activateCalls == 3);
+    // An unchanged evaluate (property republish) with the pref cleared also re-asserts in Aqua.
+    gPrefObject = @NO;
+    evaluate();
+    assert(prefValue() == 1 && prefWrites == 4);
+    cancelReverify();
+    // A notification while already open writes nothing (no fight, no loop with our own apply's notification).
+    uaSettingsChanged();
+    assert(prefWrites == 4 && activateCalls == 4);
+    cancelReverify();
+    // (ii) The owner's opt-out: oskAutoToggle=false -> a user close stays closed.
+    gOptOutObject = @NO;
+    gPrefObject = @NO;
+    uaSettingsChanged();
+    evaluate();
+    assert(prefValue() == 0 && prefWrites == 4);
+    cancelReverify();
+    gOptOutObject = nil;
+    // A hardware keyboard present: a close stays closed (the cover may hide the OSK).
+    setAttached(1);
+    evaluate();
+    gPrefObject = @NO;
+    const unsigned writesAttached = prefWrites;
+    uaSettingsChanged();
+    assert(prefValue() == 0 && prefWrites == writesAttached);
+    cancelReverify();
+    // The login window keeps its own settle ticks: the one-shot re-verify is never armed there.
+    reset();
+    gLoginwindow = 1;
+    armReverify();
+    assert(!gReverifyTimer);
+    gPrevPhysical = 0;
+    gPrefObject = @NO;
+    uaSettingsChanged();
+    assert(prefValue() == 1 && !gReverifyTimer);
 
     // matched() wires the interest notification and evaluates the first observation.
     reset();
@@ -489,10 +559,11 @@ int main(int argc, const char **argv)
       assert([gButton canBecomeMainWindow] == NO);
       assert(((NSPanel *)gButton).becomesKeyOnlyIfNeeded == YES);
       assert(((NSPanel *)gButton).hidesOnDeactivate == NO);
+      assert(gButton.frame.size.width == 64 && gButton.frame.size.height == 44);   // the 44 pt touch minimum
 
-      // The P1 tap fix: a mouseDown on the pill view toggles the OSK cleanly (on -> off unpinned, off -> on pinned).
+      // The P1 tap fix + open-only: a mouseDown on an open panel's pill is a no-op; on a closed one it opens + pins.
       reset();
-      gPrefObject = @YES;     // the OSK is shown; the tap turns it off
+      gPrefObject = @YES;     // the OSK is shown; the tap must not close it
       gExternal = 0;
       gKeyboard = gFakeKeyboard;
       setAttached(-1);
@@ -502,9 +573,10 @@ int main(int argc, const char **argv)
       NSEvent *tap = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:pill.bounds.origin modifierFlags:0 timestamp:0
                                     windowNumber:gButton.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
       [pill mouseDown:tap];
-      assert(prefValue() == 0 && gPinned == 0 && prefWrites == 1 && activateCalls == 1);
+      assert(prefValue() == 1 && gPinned == 0 && prefWrites == 0 && activateCalls == 0);
+      gPrefObject = @NO;
       [pill mouseDown:tap];
-      assert(prefValue() == 1 && gPinned == 1 && prefWrites == 2 && activateCalls == 2);
+      assert(prefValue() == 1 && gPinned == 1 && prefWrites == 1 && activateCalls == 1);
       assert(gButton.contentView == pill);   // the window survived the taps (releasedWhenClosed = NO)
 
     }
@@ -524,7 +596,7 @@ int main(int argc, const char **argv)
     assert(oskWatchMain(1, noArgs) == 64);
     const char *badLw[] = { "piano-osk-watch", "--loginwindow", "maybe" };
     assert(oskWatchMain(3, badLw) == 64);
-    puts("osk daemon harness: show/hide edges, boot observation, opt-out, button tap pin, HID enumeration with our "
+    puts("osk daemon harness: show/hide edges, boot observation, opt-out, open-only button tap + pin, Aqua re-assert guard (notification + 1 s one-shot), HID enumeration with our "
          "stand-ins excluded, IOHIDDevice/usage matching, matched() wiring "
          "and argument handling passed");
   }
