@@ -53,11 +53,12 @@ with Night Shift routing and native panel sleep off. Display, EFI memory, batter
   [Iris hardware encode static analysis](video-encode.md) (historical B10 fix-image gate),
   [Iris E1 encode self-test integration](video-encode-e1.md) and
   [E1 720p/1080p scaling and Apple 27.3 E2 contract analysis](video-encode-e2-analysis.md)
-  (E1 30 fps RAM observe ready; E2 implementation image HOLD).
+  (E1 30 fps RAM observe ready; E2 implementation image HOLD), and [4K VideoToolbox qualification](video-4k-qualification.md).
 - **Networking and USB.** [Wi-Fi menu](wifi-menu.md), [Wi-Fi toggle and rejoin](wifi-toggle-rejoin.md),
   [WCN7860 Wi-Fi / Bluetooth coexistence](wifi-bt-coex.md), [USB debug network TX flow control](usb-net-reset.md)
   and [USB host2 integration and Phase U qualification](usb-host2-qualification.md).
 - **Sensors and power.** [Auto-rotate](auto-rotate.md), [charging over the buck path](charging-buck-session.md),
+  [charging compared with stock Android](charging-android-parity.md),
   [Android-reference brightness and CPU ceiling](android-reference-controls.md), [PMK8550 power-on history](pon-history.md) and
   [27.3 BH-2 powerd storage analysis](power-bh2-powerd-analysis.md) (storage fix-image gate HOLD).
 
