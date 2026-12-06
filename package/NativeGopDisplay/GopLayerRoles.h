@@ -26,25 +26,22 @@ inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_
 
 struct LayerRoles {
   static constexpr unsigned kNoSlot = kLayers;
-  const void *raw[kLayers] = {};   // what CA has on each slot (identity only; references are taken on the resolved swap)
-  SlotKind kind[kLayers] = {};
-  unsigned baseSlot = 0;           // the slot the composed desktop came from last
-  uint64_t promoted = 0;           // swaps whose desktop came from a slot other than 0
+  SlotKind kind[kLayers] = {};     // what CA has on each slot (none: empty). No surface pointers: the class is size-capped and
+                                   // only surfaces of the swap at hand are handed on (their references are taken on the result)
+  uint8_t baseSlot = 0;            // the slot the composed desktop came from last (out.mask & 1 with baseSlot != 0: promoted)
 
   // `in`: the swap as the family hands it (changed slots in mask). `kinds`: slotKind of each changed slot's surface.
   // Returns the swap in role form for Pipeline::swapJob.
   SwapLayers resolve(const SwapLayers &in, const SlotKind kinds[kLayers])
   {
     for (unsigned i = 0; i < kLayers; ++i)
-      if (in.mask >> i & 1) {
-        raw[i] = in.surface[i];
-        kind[i] = raw[i] ? kinds[i] : SlotKind::none;
-      }
+      if (in.mask >> i & 1)
+        kind[i] = in.surface[i] ? kinds[i] : SlotKind::none;
     SwapLayers out;
     out.x1 = in.x1;
     out.y1 = in.y1;
     unsigned pick = kNoSlot;
-    if (raw[0])
+    if (kind[0] != SlotKind::none)
       pick = 0;
     else
       for (unsigned i = 1; i < kLayers && pick == kNoSlot; ++i)
@@ -52,24 +49,23 @@ struct LayerRoles {
     if (pick != kNoSlot) {
       if (in.mask >> pick & 1) {   // a new desktop frame on its slot
         out.mask |= 1;
-        out.surface[0] = raw[pick];
+        out.surface[0] = in.surface[pick];
         if (pick == 0) {
           out.dirty = in.dirty;
           out.scaledWidth = in.scaledWidth;
           out.scaledHeight = in.scaledHeight;
         }   // else: the region and the scaler geometry are about slot 0: the frame is composed whole
-        if (pick) ++promoted;
       }
       // The desktop moved to a slot this swap did not touch: keep the frame on the panel until that slot sends a new one
       // (never black, never a surface this driver holds no reference to).
-      baseSlot = pick;
+      baseSlot = uint8_t(pick);
     } else if (in.mask >> baseSlot & 1) {   // the desktop's slot was cleared and no other slot holds one: layer 0 off
       out.mask |= 1;
       baseSlot = 0;
     }
     if (in.mask & 2) {
       out.mask |= 2;
-      out.surface[1] = kind[1] == SlotKind::cursor ? raw[1] : nullptr;
+      out.surface[1] = kind[1] == SlotKind::cursor ? in.surface[1] : nullptr;
     }
     for (unsigned i = 2; i < kLayers; ++i)
       if (in.mask >> i & 1) {
@@ -79,5 +75,7 @@ struct LayerRoles {
     return out;
   }
 };
+// NativeGopDisplay keeps one in the padding before its pointer-aligned members (the class is at the 16 KiB kalloc_type limit).
+static_assert(sizeof(LayerRoles) == 5 && alignof(LayerRoles) == 1, "LayerRoles must stay byte-packed");
 
 }  // namespace gopcompose

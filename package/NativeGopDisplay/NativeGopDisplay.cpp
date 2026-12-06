@@ -775,7 +775,8 @@ private:
     uint8_t *fScaledStage = nullptr;   // only for the lease path's producer revalidation
     size_t fScaledStageBytes = 0;
     uint8_t fDirectSlots = 0;                         // work loop, including layers the compositor omits
-    unsigned fMaxLayers = 1;                          // IOMFBNumLayers.MaxNumLayers as published (fixed before registration)
+    // These 6 bytes sit in the padding before fDirectSources: the class is at the 16 KiB kalloc_type limit.
+    uint8_t fMaxLayers = 1;                           // IOMFBNumLayers.MaxNumLayers as published (fixed before registration)
     gopcompose::LayerRoles fRoles;                    // work loop: CA's slots -> desktop/cursor (fMaxLayers == 2)
     uint8_t fDirectReadySlots = 0;
     gopcompose::ScanoutSource fDirectSources[2] = {};       // work-loop state for unchanged layers
@@ -3521,11 +3522,11 @@ void NativeGopDisplay::program_hardware_gated()
     }
     gopcompose::SwapLayers composed = layers;
     if (roleMapped) {
-        const uint64_t promotedBefore = fRoles.promoted;
+        const unsigned baseSlot = fRoles.baseSlot;
         composed = fRoles.resolve(layers, kinds);
-        if (fRoles.promoted != promotedBefore && (promotedBefore < 4 || fRoles.promoted % 1000 == 0))
-            GOPLOG("swap %u: slot 0 empty, the desktop on slot %u composed as layer 0 (%llu such frames)\n", swapID, fRoles.baseSlot,
-                   fRoles.promoted);
+        if (fRoles.baseSlot != baseSlot)   // rare (a detach layout change): every change is logged
+            GOPLOG("swap %u: the desktop moved from slot %u to slot %u; composed as layer 0\n", swapID, baseSlot,
+                   unsigned(fRoles.baseSlot));
     }
     if (!fCursorMode) {   // native-gop-display-cursor=0: layer 1 is neither drawn nor held
         composed.mask &= ~2u;
@@ -6322,7 +6323,7 @@ bool NativeGopDisplay::publishLayerLimit(unsigned count)
         GOPLOG("layer policy: could not publish MaxNumLayers=%u\n", count);
         return false;
     }
-    fMaxLayers = count;
+    fMaxLayers = uint8_t(count);
     GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); single composed plane (no flip path)\n", count);
     return true;
 }

@@ -438,14 +438,13 @@ void testCursorLayerPolicy()
     Pipeline pipe;
     pipe.layers.surface[0] = &previous;
     LayerRoles roles;
-    roles.raw[0] = &previous;
     roles.kind[0] = SlotKind::base;
     const SwapLayers in = mapped ? roles.resolve(blackout, blackoutKinds) : blackout;
     const auto job = pipe.swapJob(in, true, 1, true, &change);
     assert(job.kind == Job::kFull);
     if (mapped)
       assert(change.base && !change.baseOff && job.base == &desktop && !job.overlay && pipe.layers.surface[2] == &video &&
-             roles.baseSlot == 1 && roles.promoted == 1 && !in.dirty.known);
+             roles.baseSlot == 1 && !in.dirty.known);
     else
       assert(change.baseOff && !job.base && job.overlay == &desktop);
     const RowSource base{static_cast<const uint8_t *>(job.base), 4, 1, 1, kFormatBGRA};
@@ -458,7 +457,7 @@ void testCursorLayerPolicy()
     // The desktop's next frame on slot 1, then the cursor back once slot 0 holds the desktop again.
     const SlotKind deskKinds[kLayers] = {SlotKind::none, SlotKind::base};
     auto next = pipe.swapJob(roles.resolve({.mask = 0x2, .surface = {nullptr, &newDesktop}, .dirty = {}}, deskKinds), true, 1, true, &change);
-    assert(change.base && next.base == &newDesktop && !next.overlay && roles.promoted == 2);
+    assert(change.base && next.base == &newDesktop && !next.overlay && roles.baseSlot == 1);
     // A swap touching only the video slot changes nothing of layers 0 and 1.
     const SlotKind none[kLayers] = {};
     next = pipe.swapJob(roles.resolve({.mask = 0x4, .surface = {}, .dirty = {}}, none), true, 1, true, &change);
@@ -468,7 +467,7 @@ void testCursorLayerPolicy()
                         true, &change);
     assert(change.base && change.overlay && next.base == &desktop && next.overlay == &glyph && next.x1 == 5 && roles.baseSlot == 0);
     // Slot 1 drops the stale desktop identity: the cursor role follows the new glyph, the desktop stays.
-    assert(roles.raw[1] == &glyph && roles.kind[1] == SlotKind::cursor);
+    assert(roles.kind[1] == SlotKind::cursor);
     // Clearing slot 0 while the only other surface is the cursor: layer 0 off, as with one layer.
     next = pipe.swapJob(roles.resolve({.mask = 0x1, .surface = {}, .dirty = {}}, none), true, 1, true, &change);
     assert(change.baseOff && !next.base && next.overlay == &glyph);
@@ -489,7 +488,7 @@ void testCursorLayerPolicy()
     frame.dirty.rect = {1, 2, 3, 4};
     const auto out = roles.resolve(frame, k);
     assert(out.mask == 0x3 && out.surface[0] == &desktop && out.surface[1] == &glyph && out.x1 == -3 && out.y1 == 4 &&
-           out.dirty.known && out.dirty.rect.x == 1 && out.dirty.rect.h == 4 && roles.promoted == 0);
+           out.dirty.known && out.dirty.rect.x == 1 && out.dirty.rect.h == 4 && roles.baseSlot == 0);
     const SlotKind cursorOnly[kLayers] = {SlotKind::none, SlotKind::cursor};
     for (int i = 0; i < 100; ++i) {
       const auto move = roles.resolve({.mask = 0x2, .surface = {nullptr, &glyph}, .x1 = i, .y1 = -i, .dirty = {}}, cursorOnly);
