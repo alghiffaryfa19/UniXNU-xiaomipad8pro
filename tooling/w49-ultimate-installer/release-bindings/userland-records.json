@@ -1,0 +1,309 @@
+{
+  "links": {
+    "/private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal": "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal",
+    "/private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib": "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib"
+  },
+  "releases": [
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "95db83af55088ce7090c11959f74ea58b8e8d0742ce07f604a4249e0b61fbede",
+      "esp_sha256": [
+        "12508fb234aba4ce5cfa2bd1a44a7f65be74a1ae30e85194429612657244fae3",
+        "e537de7c83375da11aa58aecb88474a0240b1d50a558d0424a5069f58dca905e"
+      ]
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "af6be5025eb45ddcd4af32485f4b67760f0bcd21388d827ba0669a1452e5bc32",
+      "esp_sha256": [
+        "4fdaaea1b161688b6824c75066afa50a902cc27d0e52b5fa1e40d6e21e731d45"
+      ]
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "4aec4ab054d8a315a460cde8a9111bc4b6a0208997599224ef8f544a3eba59ad",
+      "esp_sha256": [
+        "3fb0477f09e5e5253df776457aa38976f1907c7d5b4697f2ae230615ff619ccf"
+      ]
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "7f50061abe65d92b812d8dfb8f92a004543574dbb5a9e317ab81f35940e24159",
+      "esp_sha256": [
+        "cd6125a44f3d934b8fed936a3b0b341169752db232c5feb15cf9968b6b1ffaa1"
+      ]
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "af6be5025eb45ddcd4af32485f4b67760f0bcd21388d827ba0669a1452e5bc32",
+      "esp_sha256": [
+        "fe6011fccb47273c3f875efed6ff82d9e3ea84a3422f5e7d544dcccf9da8d8f4"
+      ]
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "7f50061abe65d92b812d8dfb8f92a004543574dbb5a9e317ab81f35940e24159",
+      "esp_sha256": [
+        "a90303e324dd13496155419e0a85412f2c8662d5728a69f12aecfadf2c488560"
+      ]
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "7f50061abe65d92b812d8dfb8f92a004543574dbb5a9e317ab81f35940e24159",
+      "esp_sha256": [
+        "2dd81efc24fb5449364588837fde21aa00461dbf1c74ec53b01fef44a802fbde"
+      ]
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "105e1b4648bc381083185fc6c825d532ad0cce49d56479801cd7005cb2eb0aad",
+      "esp_sha256": [
+        "60e6b1d7c49d76c3f98e245c66a4ca7e3c396d13182ce6a7585ea69fbadf4ac3"
+      ]
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "8dbf00557738acbddf4886cfc85dae259dcae4b010f0be6b07307b645196d0d4",
+      "esp_sha256": [
+        "99418d26d6f38efe2117f0a9eb70cd87c2654aea307487c5fc25dca99ce6c46d"
+      ],
+      "rollback_userland": {
+        "cd6125a44f3d934b8fed936a3b0b341169752db232c5feb15cf9968b6b1ffaa1": {
+          "remove": [
+            "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/nam-gl-compiler"
+          ],
+          "restore": [
+            {
+              "dest": "/usr/local/libexec/piano-wifi-supplicant",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "137d4bd815a1a5c495d994fb2fd683977c67d5a44dc7db219584fb491f36a001",
+              "source": "<local path>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "8dbf00557738acbddf4886cfc85dae259dcae4b010f0be6b07307b645196d0d4",
+      "esp_sha256": [
+        "1ff34523593165fa937d126879cff23ce2c9f0eba15a4696e75a2c3736cd376d"
+      ],
+      "rollback_userland": {
+        "60e6b1d7c49d76c3f98e245c66a4ca7e3c396d13182ce6a7585ea69fbadf4ac3": {
+          "remove": [],
+          "restore": [
+            {
+              "dest": "/usr/local/libexec/piano-brightness-control",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "476b24e15b8b9607da4210b3ebaeca60bd86f564ad6df5d67776a66b62f092c0",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/usr/local/libexec/piano-brightness-sync",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "260ea36c64b02fa676516df296605cd10c65f28f80c9e2df81e095d9306b9784",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/usr/local/libexec/piano-wifi-supplicant",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "137d4bd815a1a5c495d994fb2fd683977c67d5a44dc7db219584fb491f36a001",
+              "source": "<local path>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "8dbf00557738acbddf4886cfc85dae259dcae4b010f0be6b07307b645196d0d4",
+      "esp_sha256": [
+        "ebbe2c2212e79b3f956b67757219c00ad38fd2890bad20e533c6178f492d4e63"
+      ],
+      "rollback_userland": {
+        "cd6125a44f3d934b8fed936a3b0b341169752db232c5feb15cf9968b6b1ffaa1": {
+          "remove": [
+            "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/nam-gl-compiler"
+          ],
+          "restore": [
+            {
+              "dest": "/usr/local/libexec/piano-wifi-supplicant",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "137d4bd815a1a5c495d994fb2fd683977c67d5a44dc7db219584fb491f36a001",
+              "source": "<local path>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "8dbf00557738acbddf4886cfc85dae259dcae4b010f0be6b07307b645196d0d4",
+      "esp_sha256": [
+        "d4e07c1bb8de10423e0fe7af45a57710eaad5abe5af7751057245333e6a3ecdc"
+      ],
+      "rollback_userland": {
+        "60e6b1d7c49d76c3f98e245c66a4ca7e3c396d13182ce6a7585ea69fbadf4ac3": {
+          "remove": [],
+          "restore": [
+            {
+              "dest": "/usr/local/libexec/piano-brightness-control",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "476b24e15b8b9607da4210b3ebaeca60bd86f564ad6df5d67776a66b62f092c0",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/usr/local/libexec/piano-brightness-sync",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "260ea36c64b02fa676516df296605cd10c65f28f80c9e2df81e095d9306b9784",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/usr/local/libexec/piano-wifi-supplicant",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "137d4bd815a1a5c495d994fb2fd683977c67d5a44dc7db219584fb491f36a001",
+              "source": "<local path>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "f19b689f6b17cd6467c896a1949d58c07ca279976bcb88397501eaff1ee49873",
+      "esp_sha256": [
+        "cd07bd59906a27379a84b3ebd0b4e001d04554a56f6ba50b22a0277df1628267"
+      ],
+      "rollback_userland": {
+        "99418d26d6f38efe2117f0a9eb70cd87c2654aea307487c5fc25dca99ce6c46d": {
+          "remove": [],
+          "restore": []
+        }
+      }
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "f19b689f6b17cd6467c896a1949d58c07ca279976bcb88397501eaff1ee49873",
+      "esp_sha256": [
+        "a490baeea2ba5848c6ebd6adf53d5331bf6d8e841809226f17bd3081640aa5b2"
+      ],
+      "rollback_userland": {
+        "60e6b1d7c49d76c3f98e245c66a4ca7e3c396d13182ce6a7585ea69fbadf4ac3": {
+          "remove": [],
+          "restore": [
+            {
+              "dest": "/usr/local/libexec/piano-brightness-control",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "476b24e15b8b9607da4210b3ebaeca60bd86f564ad6df5d67776a66b62f092c0",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/usr/local/libexec/piano-brightness-sync",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "260ea36c64b02fa676516df296605cd10c65f28f80c9e2df81e095d9306b9784",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/usr/local/libexec/piano-wifi-supplicant",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "137d4bd815a1a5c495d994fb2fd683977c67d5a44dc7db219584fb491f36a001",
+              "source": "<local path>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "9c6c53851591ebdcb6490e3f4f1dab7f187b26d57cdc139bbfc0f948c71848e7",
+      "esp_sha256": [
+        "b7dcf6bcb082d33a2ef0a8214c861db9731e8b30d45254805173785b92e5f00c"
+      ],
+      "rollback_userland": {
+        "cd07bd59906a27379a84b3ebd0b4e001d04554a56f6ba50b22a0277df1628267": {
+          "remove": [
+            "/usr/local/libexec/piano-frametime"
+          ],
+          "restore": [
+            {
+              "dest": "/private/var/piano/userland/install.sh",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "c7a2f576851d5ba57b969b3d354c10309fe18828a72329a6471d78ce0b5887b6",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/usr/local/libexec/piano-lw-quiet",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "be4fc8f796b548f41a8a94c8d4179113ba3f97d3e5ec9761a2b1e4570251a195",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist",
+              "mode": "0644",
+              "owner": "root:wheel",
+              "sha": "8c8c2d496e7489d3b962365f31063c851af0171987b24481be88e6dfe01f4622",
+              "source": "<local path>"
+            }
+          ]
+        }
+      },
+      "typed_rows": [
+        "piano-lw-quiet\tdaemon\t1\t0644\troot\twheel\t4ac633fdea64d084fe32e0e624f046046e7915d3e0730e5ad9916b3cd4248b57\tfiles/piano-lw-quiet/com.unixnu.piano-lw-quiet.plist\t/Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist\tcom.unixnu.piano-lw-quiet"
+      ]
+    },
+    {
+      "deployment": "<local path>",
+      "deployment_sha256": "9c6c53851591ebdcb6490e3f4f1dab7f187b26d57cdc139bbfc0f948c71848e7",
+      "esp_sha256": [
+        "cfac3b6248c5f536b6a8d347ea7839acc07b76c6bec80d0afc87b17d77d92933"
+      ],
+      "rollback_userland": {
+        "a490baeea2ba5848c6ebd6adf53d5331bf6d8e841809226f17bd3081640aa5b2": {
+          "remove": [
+            "/usr/local/libexec/piano-frametime"
+          ],
+          "restore": [
+            {
+              "dest": "/private/var/piano/userland/install.sh",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "c7a2f576851d5ba57b969b3d354c10309fe18828a72329a6471d78ce0b5887b6",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/usr/local/libexec/piano-lw-quiet",
+              "mode": "0755",
+              "owner": "root:wheel",
+              "sha": "be4fc8f796b548f41a8a94c8d4179113ba3f97d3e5ec9761a2b1e4570251a195",
+              "source": "<local path>"
+            },
+            {
+              "dest": "/Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist",
+              "mode": "0644",
+              "owner": "root:wheel",
+              "sha": "8c8c2d496e7489d3b962365f31063c851af0171987b24481be88e6dfe01f4622",
+              "source": "<local path>"
+            }
+          ]
+        }
+      },
+      "typed_rows": [
+        "piano-lw-quiet\tdaemon\t1\t0644\troot\twheel\t4ac633fdea64d084fe32e0e624f046046e7915d3e0730e5ad9916b3cd4248b57\tfiles/piano-lw-quiet/com.unixnu.piano-lw-quiet.plist\t/Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist\tcom.unixnu.piano-lw-quiet"
+      ]
+    }
+  ]
+}

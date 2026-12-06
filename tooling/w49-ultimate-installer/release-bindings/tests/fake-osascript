@@ -1,0 +1,37 @@
+#!/usr/bin/env node
+// Evaluate the gate's actual stdin, with only the Core Graphics bridge replaced.
+'use strict';
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+assert.deepEqual(process.argv.slice(2), ['-l', 'JavaScript']);
+const f = JSON.parse(process.env.PANEL_FIXTURE);
+if ('stdout' in f) { process.stdout.write(f.stdout + '\n'); process.exit(0); }
+if (f.engineError) { process.stderr.write(f.engineError); process.exit(1); }
+function get(name) {
+    if (f[name] === '@NaN') return NaN;
+    if (f[name] === '@Infinity') return Infinity;
+    return f[name];
+}
+const api = {
+    CGGetOnlineDisplayList(limit, ids, count) {
+        count[0] = get('count' + limit);
+        if (ids) ids[0] = get('id');
+        return get('status' + limit);
+    },
+    CGDisplayCopyDisplayMode(id) {
+        if (f.exception) throw new Error(f.exception);
+        assert.equal(typeof id, 'number');
+        return {};
+    },
+    NSMutableDictionary: { dictionary: {setObjectForKey() {}} },
+    NSNumber: { numberWithBool: v => v },
+    CGDisplayCopyAllDisplayModes: () => [],
+    CGDisplayModeGetPixelWidth: () => get('width'),
+    CGDisplayModeGetPixelHeight: () => get('height'),
+    CGDisplayModeGetRefreshRate: () => get('hz'),
+    CFArrayGetCount: () => get('modes'),
+};
+console.log(vm.runInNewContext(fs.readFileSync(0, 'utf8') + '\nrun()', {
+    $: api, Ref: () => [], ObjC: {import() {}, castRefToObject: v => v},
+}));

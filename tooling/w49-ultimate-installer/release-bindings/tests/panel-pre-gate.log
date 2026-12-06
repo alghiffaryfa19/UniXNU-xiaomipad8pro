@@ -1,0 +1,6 @@
+[exit 0]
+machdep.piano_dpu_initial_mode verified=1 fallback=0 firmware=0 start_retries=0 start_failed=0
+machdep.piano_dpu_idle_state: state=off bits=0 hz=120 target=120 idle_hz=60 dark_hz=30 idle_ms=1100 deep_ms=0 display=on armed=1 initial_window_retries=0 content_frames=0 dark_idle=0 transitions=2 downs=1 ups=1 failures=0 retries=0 last=off last_us=116418 last_up_us=116418 max_up_us=116418 last_down_us=208731 display_on_waits=1 display_on_timeouts=0 last_display_on_wait_us=154164 frames=605 inputs=0 activity=frame ms_at_120=64766 ms_at_10=2517 why="" rollbacks_in_row=0/3 rearms=0/3 fail_reason="" fail_restore="" fail_outcome=none fail_decision=none fail_step=0->0 fail_rate_mhz=0 fail_frames=0/0 fail_period_us=0 fail_us=0 fail_underruns=0 fail_flush=0 fail_age_ms=0 fail_counts=""
+execution error: Error: Error: displayID=1 pixels=3200x2136 modes=25 hz=120 (-2700)
+panel pre-gate FAIL: Core Graphics panel check failed
+[exit 1]

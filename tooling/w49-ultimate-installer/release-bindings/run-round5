@@ -1,0 +1,24 @@
+#!/opt/homebrew/bin/python3
+"""Run the patched installer with the release profile recorded by round 5."""
+
+import os
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+here = Path(__file__).resolve().parent
+launcher = Path(os.environ.get("PAD_INSTALL_PYTHON", "")).resolve()
+if launcher.name != "with-bindings" or not launcher.is_file():
+    raise SystemExit("Set PAD_INSTALL_PYTHON to the round-5 run's original with-bindings path")
+
+# Load the original release registry and stage transitions with the patched
+# installer and panel checks. Keep the recorded launcher path for resume.
+os.umask(0o077)
+sys.path[:0] = [str(here.parent), str(here), str(launcher.parent)]
+import pad_install
+import pad_userland_gate
+import panel_gate  # Preload the patched panel checks for the release binding.
+
+bindings = pad_install.load_module(launcher.with_name("bindings.py"), "round5_bindings")
+bindings.bind(pad_install, pad_userland_gate)
+raise SystemExit(pad_install.main(release_launcher=launcher))

@@ -1,0 +1,4 @@
+{ sec = 1796328963, usec = 0 } Fri Dec  4 04:16:03 2026
+04:16:48 Userland deployment verified for 31 files. Rollback path in <local path>
+04:16:51 userland-mismatch /private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal -> /private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal: expected SHA-256 83da4554df64cdd56ef3b661b7bc08fcdbbb08d3829294c7c1ee9b90196cd790, live b0e2976379d9edb7b4ab9937d22d5d10b4b99da6c46f94768425c96545b0e147. Expected link SHA-256 0492f620c333e3b19c8d228347259f7dd1039faede1d950f20967e179b69916c, live d1083181e74aad8abd1ef8a74053d230b856ccda3f654b9e38665bc5f402acea. Expected CDHash arm64e=6d244208e3e67133de52dceefa49e64f8778fc4d, live arm64e=unavailable. Absent from ESP trust cache: unavailable
+04:16:52 Boot 1: FAIL gui-dead (new WindowServer crash report WindowServer-2026-12-04-041640.ips)

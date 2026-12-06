@@ -1,0 +1,17 @@
+#!/opt/homebrew/bin/python3
+"""Use the production installer with the system optimisation release bindings."""
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+here = Path(__file__).resolve().parent
+production = here.parent if here.name == "release-bindings" else here.parent.parent / "pad1-gm/installer"
+if sys.argv[1:3] != ["-B", str(production / "pad_install.py")]:
+    raise SystemExit("Invoke with the production pad-install.sh")
+sys.path.insert(0, str(production))
+import pad_install
+import pad_userland_gate
+sys.path.insert(0, str(here))
+from bindings import bind
+bind(pad_install, pad_userland_gate)
+sys.argv = sys.argv[2:]
+raise SystemExit(pad_install.main())

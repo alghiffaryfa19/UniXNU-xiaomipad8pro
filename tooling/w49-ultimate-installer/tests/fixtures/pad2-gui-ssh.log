@@ -1,0 +1,90 @@
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+ifconfig: interface en11 does not exist
+[exit 1]
+No SSH destination ready for pad2
+en11: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	options=404<VLAN_MTU,CHANNEL_IO>
+	ether 02:00:00:00:00:00
+	inet6 fe80::43:c6b4:e768:da29%en11 prefixlen 64 secured scopeid 0x20 
+	nd6 options=201<PERFORMNUD,DAD>
+	media: autoselect (100baseTX <full-duplex>)
+	status: active
+[exit 0]
+PING6(56=40+8+8 bytes) fe80::43:c6b4:e768:da29%en11 --> ff02::1
+16 bytes from fe80::43:c6b4:e768:da29%en11, icmp_seq=0 hlim=64 time=0.175 ms
+16 bytes from fe80::43:c6b4:e768:da29%en11, icmp_seq=1 hlim=64 time=0.210 ms
+
+--- ff02::1 ping6 statistics ---
+2 packets transmitted, 2 packets received, 0.0% packet loss
+round-trip min/avg/max/std-dev = 0.175/0.193/0.210/0.017 ms
+[exit 0]
+No SSH destination ready for pad2
+en11: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	options=404<VLAN_MTU,CHANNEL_IO>
+	ether 02:00:00:00:00:00
+	inet6 fe80::43:c6b4:e768:da29%en11 prefixlen 64 secured scopeid 0x20 
+	nd6 options=201<PERFORMNUD,DAD>
+	media: autoselect (100baseTX <full-duplex>)
+	status: active
+[exit 0]
+PING6(56=40+8+8 bytes) fe80::43:c6b4:e768:da29%en11 --> ff02::1
+16 bytes from fe80::43:c6b4:e768:da29%en11, icmp_seq=0 hlim=64 time=0.096 ms
+16 bytes from fe80::43:c6b4:e768:da29%en11, icmp_seq=1 hlim=64 time=0.196 ms
+
+--- ff02::1 ping6 statistics ---
+2 packets transmitted, 2 packets received, 0.0% packet loss
+round-trip min/avg/max/std-dev = 0.096/0.146/0.196/0.050 ms
+[exit 0]
+No SSH destination ready for pad2
+en11: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	options=404<VLAN_MTU,CHANNEL_IO>
+	ether 02:00:00:00:00:00
+	inet6 fe80::43:c6b4:e768:da29%en11 prefixlen 64 secured scopeid 0x20 
+	nd6 options=201<PERFORMNUD,DAD>
+	media: autoselect (100baseTX <full-duplex>)
+	status: active
+[exit 0]
+PING6(56=40+8+8 bytes) fe80::43:c6b4:e768:da29%en11 --> ff02::1
+16 bytes from fe80::43:c6b4:e768:da29%en11, icmp_seq=0 hlim=64 time=0.129 ms
+16 bytes from fe80::1c36:8e49:88a1:fa70%en11, icmp_seq=0 hlim=64 time=0.978 ms
+16 bytes from fe80::43:c6b4:e768:da29%en11, icmp_seq=1 hlim=64 time=0.216 ms
+
+--- ff02::1 ping6 statistics ---
+2 packets transmitted, 2 packets received, +1 duplicates, 0.0% packet loss
+round-trip min/avg/max/std-dev = 0.129/0.441/0.978/0.381 ms
+[exit 0]
+[exit 0]
+{ sec = 1796323605, usec = 0 } Fri Dec  4 02:46:45 2026
+[exit 0]
