@@ -80,12 +80,61 @@ int main()
   assert(!swap({.mask = 0x2, .surface = {nullptr, &arrow}, .x1 = 3, .y1 = 1, .dirty = {}}));
   assert(d.fPlaneSwaps == swaps);
   for (unsigned r = 0; r < unsigned(PianoDpuCursorResult::count); ++r) assert(!d.refusals[r]);
-  std::puts("NativeGopDisplay cursor path: 120 cursor-only moves -> 120 plane_moves, glyph/seed changes, swap-1952 desktop on slot 1 passed");
+  gEnabled = true;
+
+  // Review agy Diff B P1: a detached non-BGRA surface on slot 1 (video) is not the cursor.
+  assert(slotKind(1, '420v', 1920, 1080, 3200, 2136) == SlotKind::other);
+  assert(slotKind(1, 'RGhA', 64, 64, 3200, 2136) == SlotKind::other);
+  assert(slotKind(1, kFormatBGRA, 128, 128, 3200, 2136) == SlotKind::cursor);
+  {
+    LayerRoles r;
+    IOSurface clip{.format = '420v', .width = 1920, .height = 1080};
+    SwapLayers s{.mask = 0x3, .surface = {&desktop, &clip}, .dirty = {}};
+    SlotKind k[kLayers];
+    kindsOf(s, k);
+    const auto out = r.resolve(s, k);
+    assert(out.surface[0] == &desktop && (out.mask & 2) && !out.surface[1]);
+  }
+
+  // Review agy Diff B P0: direct scanout must judge the role view, not CA's raw slots. Swap 1952 (slot 0 cleared, desktop on
+  // slot 1, video on slot 2, family ready bits 0x6): the raw view is an unsupported layout (runDirectJob dropped the swap) and
+  // names no source for the job's base (directSourcesCurrent false: native recovery retried forever).
+  {
+    LayerRoles r;
+    const SwapLayers s{.mask = 0x7, .surface = {nullptr, &lossless, &video}, .dirty = {}};
+    SlotKind k[kLayers];
+    kindsOf(s, k);
+    SwapLayers view = r.resolve(s, k);
+    view.mask &= 3u;   // as program_hardware_gated: slots 2 and 3 are not part of the scanout view
+    uint8_t rawActive = 0, active = 0;
+    for (unsigned i = 0; i < kLayers; ++i) {
+      if (s.surface[i]) rawActive |= 1u << i;
+      if ((view.mask >> i & 1) && view.surface[i]) active |= 1u << i;
+    }
+    assert(!gopdirect::supportedShadow(rawActive, false) && "the raw slots are what dropped the swap");
+    assert(rawActive == 0x6 && !s.surface[0]);
+    assert(gopdirect::supportedShadow(active, view.surface[1] != nullptr) && active == 1);
+    assert(view.surface[0] == &lossless && "the scanout source of layer 0 is the composed desktop");
+    assert(roleReadySlots(0x6, r.baseSlot) == 0x3 && roleReadySlots(0x1, 0) == 0x1 && roleReadySlots(0x5, 2) == 0x1);
+    // The video-only follow-up changes nothing in the role view: no job, no refusal.
+    const SwapLayers videoOnly{.mask = 0x4, .surface = {nullptr, nullptr, &video}, .dirty = {}};
+    kindsOf(videoOnly, k);
+    auto next = r.resolve(videoOnly, k);
+    next.mask &= 3u;
+    assert(!next.mask);
+    // The driver's wiring of that view (masks, ready bits, sources, no handoff of a promoted or covered desktop).
+    const std::string driver = DRIVER_SOURCE;
+    for (const char *needle : {"rawChanges = uint8_t(scanoutView.mask);", "(readySlots & rawChanges)",
+                               "static_cast<const IOSurface *>(scanoutView.surface[i])",
+                               "job.base && !fRoles.baseSlot && !detachedOther"})
+      assert(driver.find(needle) != std::string::npos);
+  }
+  std::puts("NativeGopDisplay cursor path: 120 cursor-only moves -> 120 plane_moves, glyph/seed changes, swap-1952 desktop on slot 1, slot-1 video not a cursor, role scanout view passed");
 }
 '''
 with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / 'cursor_path.cpp'
-    source.write_text('#include "cursor_path_fixture.h"\n' + body + main)
+    source.write_text('#include "cursor_path_fixture.h"\n#include <string>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + body + main)
     binary = source.with_suffix('')
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', tests,

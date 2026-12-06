@@ -21,7 +21,14 @@ inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_
   if (slot == 0) return SlotKind::base;
   const bool rgb = baseFormat(format) || format == kFormatBGRALossless;
   if (rgb && width == panelWidth && height == panelHeight) return SlotKind::base;
-  return slot == 1 ? SlotKind::cursor : SlotKind::other;
+  // The cursor is WindowServer's 'BGRA' glyph; any other surface on slot 1 (detached video) is not drawn as one.
+  return slot == 1 && format == kFormatBGRA ? SlotKind::cursor : SlotKind::other;
+}
+
+// The family's per-slot ready bits in role form: layer 0's bit is the desktop's slot's, layer 1's the cursor slot's.
+inline uint32_t roleReadySlots(uint32_t ready, unsigned baseSlot)
+{
+  return (ready >> baseSlot & 1u) | (ready & 2u);
 }
 
 struct LayerRoles {

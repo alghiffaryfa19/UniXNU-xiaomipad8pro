@@ -619,12 +619,14 @@ slot 1 and `420v` video on slot 2. `GopLayerRoles.h` maps every swap back to rol
 
 - Slot 0, when it holds a surface, is the desktop (layer 0). Otherwise the first slot holding a panel-sized RGB surface
   (`BGRA`, `&BGA`, `RGhA`, `b3a8`) is the desktop, composed whole.
-- Slot 1 is the cursor only while it holds something else.
+- Slot 1 is the cursor only while it holds a `BGRA` glyph. Any other surface there (detached video) is not drawn.
 - Slots 2 and 3 pass through and are not composited. Detached video in them is not shown.
 - If the desktop moves to a slot that the swap did not touch, the last frame stays on the panel. Layer 0 turns off only when
   its slot is cleared and no slot holds a desktop.
 
-Direct scanout keeps the raw slot masks, so a promoted desktop falls back to composition. The tablet check pairs the registry
+Direct scanout judges the same role view: its slot masks, ready bits and sources name layer 0 and layer 1, so a detached
+layout is composed instead of being refused and dropped. A desktop from another slot, or one with a detached video in slot 2
+or 3, is never handed off directly. The tablet check pairs the registry
 values with increasing `plane_moves` during pointer movement. It also needs a visible desktop and the video during fullscreen
 playback.
 

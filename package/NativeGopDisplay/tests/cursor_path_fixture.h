@@ -4,6 +4,7 @@
 #pragma once
 #include "../GopCompose.h"
 #include "../GopLayerRoles.h"
+#include "../GopDirectScanout.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
 #include <cassert>
 #include <cstdio>

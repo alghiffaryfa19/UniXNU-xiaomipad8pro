@@ -3511,26 +3511,41 @@ void NativeGopDisplay::program_hardware_gated()
         if (dpu)
             dpu->callPlatformFunction(fDpuSwapSymbol, false, nullptr, nullptr, nullptr, nullptr);
     }
-    uint8_t rawChanges = 0;
-    if (fDirectEnabled || fPhysical) {
-        rawChanges = uint8_t(layers.mask);
-        fDirectSlots &= ~rawChanges;
-        fDirectReadySlots = uint8_t((fDirectReadySlots & ~rawChanges) | (at<uint32_t>(swap, kSwapFenceReady) & rawChanges));
-        for (unsigned i = 0; i < kSwapLayerCount; ++i)
-            if (layers.surface[i])
-                fDirectSlots |= 1u << i;
-    }
     gopcompose::SwapLayers composed = layers;
+    uint32_t readySlots = at<uint32_t>(swap, kSwapFenceReady);
+    bool detachedOther = false;   // role-mapped: a slot the compositor cannot show (2, 3) holds a surface
     if (roleMapped) {
         const unsigned baseSlot = fRoles.baseSlot;
         composed = fRoles.resolve(layers, kinds);
         if (fRoles.baseSlot != baseSlot)   // rare (a detach layout change): every change is logged
             GOPLOG("swap %u: the desktop moved from slot %u to slot %u; composed as layer 0\n", swapID, baseSlot,
                    unsigned(fRoles.baseSlot));
+        // Direct scanout sees the roles too (layer 0 the desktop, layer 1 the cursor): its slot masks, ready bits and sources
+        // must name the surfaces the job composes, or every detached layout is refused and dropped (review agy, Diff B P0).
+        readySlots = gopcompose::roleReadySlots(readySlots, fRoles.baseSlot);
+        composed.mask &= 3u;
+        detachedOther = fRoles.kind[2] != gopcompose::SlotKind::none || fRoles.kind[3] != gopcompose::SlotKind::none;
     }
+    const gopcompose::SwapLayers &scanoutView = composed;   // == layers on the one-layer contract
+    uint8_t rawChanges = 0;
+    if (fDirectEnabled || fPhysical) {
+        rawChanges = uint8_t(scanoutView.mask);
+        fDirectSlots &= ~rawChanges;
+        fDirectReadySlots = uint8_t((fDirectReadySlots & ~rawChanges) | (readySlots & rawChanges));
+        for (unsigned i = 0; i < kSwapLayerCount; ++i)
+            if (scanoutView.surface[i])
+                fDirectSlots |= 1u << i;
+    }
+    gopcompose::SwapLayers composedJob = composed;
+    if (roleMapped)
+        for (unsigned i = 2; i < kSwapLayerCount; ++i)   // slots 2 and 3 still pass through for their references
+            if (layers.mask >> i & 1) {
+                composedJob.mask |= 1u << i;
+                composedJob.surface[i] = layers.surface[i];
+            }
     if (!fCursorMode) {   // native-gop-display-cursor=0: layer 1 is neither drawn nor held
-        composed.mask &= ~2u;
-        composed.surface[1] = nullptr;
+        composedJob.mask &= ~2u;
+        composedJob.surface[1] = nullptr;
     }
     uint32_t fence = 0;
     pianodisplay::Fence producer;
@@ -3542,7 +3557,7 @@ void NativeGopDisplay::program_hardware_gated()
         fence = selection.fence;
     }
     gopcompose::LayerChange change;
-    Job job = fPipe.swapJob(composed, fenced, fence, fFlipMode, &change);
+    Job job = fPipe.swapJob(composedJob, fenced, fence, fFlipMode, &change);
     if (fPhysical) {
         job.displayGeneration = dpGeneration();
         job.scanoutFamilyReady = (fDirectSlots & ~fDirectReadySlots & 3u) == 0;
@@ -3561,14 +3576,15 @@ void NativeGopDisplay::program_hardware_gated()
         job.scanoutChanged = rawChanges;
         for (unsigned i = 0; i < 2; ++i) {
             if (rawChanges & (1u << i)) {
-                const auto *surface = static_cast<const IOSurface *>(layers.surface[i]);
+                const auto *surface = static_cast<const IOSurface *>(scanoutView.surface[i]);
                 fDirectSources[i] = surface ? gopcompose::ScanoutSource{producer, ioSurfaceMemory(surface), ioSurfaceUnlockSeed(surface)}
                                             : gopcompose::ScanoutSource{};
             }
             job.scanout[i] = fDirectSources[i];
         }
         job.scanoutFamilyReady = (fDirectSlots & ~fDirectReadySlots) == 0;
-        if ((rawChanges & 1u) && job.base) {
+        // The swap's rectangles are slot 0's: a desktop from another slot, or one under a detached video, is never handed off.
+        if ((rawChanges & 1u) && job.base && !fRoles.baseSlot && !detachedOther) {
             gopdirect::Rect src, dst;
             const auto *bytes = reinterpret_cast<const uint8_t *>(swap);
             memcpy(&src, bytes + kSwapLayerSourceRect, sizeof src);
