@@ -27,3 +27,6 @@ __pycache__/
 /logs/native-runs/
 /.claude/
 /logs/usb-console/
+
+# built from tooling/w49-ultimate-installer/read-xnu-mailbox.S (build-read-xnu-mailbox.sh); never committed
+/tooling/w49-ultimate-installer/read-xnu-mailbox

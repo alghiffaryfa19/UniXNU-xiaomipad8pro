@@ -49,10 +49,30 @@ PAD1_EXPECT = SSD / "c177final-release/pad1/esp-pad1-0a0b00c3-c178-exact.json"
 NVMEM = "/sys/bus/nvmem/devices/spmi_sdam1/nvmem"
 REBOOT_SSH_LOSS_TIMEOUT = 60
 MAILBOX_SIZE = 0x700000
+# The maintenance-image mailbox reader is built from read-xnu-mailbox.S (build-read-xnu-mailbox.sh), never committed.
+MAILBOX_READER_SHA256 = "51db9596c031a48854bed9100bb6d555a5d380e2c102a64df76c90cceb072fe0"
 INTERRUPT_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
 PENDING_LOGIN = "PASS-PENDING-LOGIN"
 PASSED = ("PASS", PENDING_LOGIN)
 LOGIN_WINDOW_PANEL_FAILURE = "FAIL gui-unverified (panel pre-gate login-window, see "
+
+
+def mailbox_reader():
+    """The static AArch64 mailbox reader the maintenance image runs: PIANO_XNU_MAILBOX_READER if set (used as given), else
+    out/w49-ultimate-installer/read-xnu-mailbox, built from read-xnu-mailbox.S by build-read-xnu-mailbox.sh when missing and
+    checked against MAILBOX_READER_SHA256."""
+    given = os.environ.get("PIANO_XNU_MAILBOX_READER")
+    if given:
+        return Path(given).read_bytes()
+    here = Path(__file__).resolve().parent
+    built = here.parents[1] / "out/w49-ultimate-installer/read-xnu-mailbox"
+    if not built.is_file():
+        subprocess.run(["bash", str(here / "build-read-xnu-mailbox.sh"), str(built)], check=True, stdout=subprocess.DEVNULL,
+                       timeout=120)
+    data = built.read_bytes()
+    if hashlib.sha256(data).hexdigest() != MAILBOX_READER_SHA256:
+        raise OSError(f"{built}: SHA-256 differs from the pinned mailbox reader; rebuild it")
+    return data
 
 
 @dataclass(frozen=True)
@@ -943,7 +963,7 @@ class Install:
         log = folder / "retained-mailbox.log"
         dump = folder / "retained-mailbox.bin"
         try:
-            reader = base64.b64encode(Path(__file__).with_name("read-xnu-mailbox").read_bytes()).decode("ascii")
+            reader = base64.b64encode(mailbox_reader()).decode("ascii")
             command = (
                 '( set -eo pipefail; reader=$(mktemp /tmp/piano-xnu-log.XXXXXX); '
                 """trap 'rm -f "$reader"' EXIT; """

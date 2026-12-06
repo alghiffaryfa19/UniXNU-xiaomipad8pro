@@ -7,4 +7,5 @@ rollback ladder. It expects an existing install record, the unit's sealed releas
 ([SKILL.md](../../skills/install-piano-macos/SKILL.md) §1.4) and a login secret file.
 
 **It is not a user installer.** It cannot install a fresh unit and is not part of the public install path: see
-[docs/INSTALL.en.md](../../docs/INSTALL.en.md). Host tests: `python3 -m unittest discover -s tests -p 'test_*.py'`.
+[docs/INSTALL.en.md](../../docs/INSTALL.en.md). The maintenance-image mailbox reader is built from `read-xnu-mailbox.S` on first use (`build-read-xnu-mailbox.sh`,
+pinned SHA-256; or set `PIANO_XNU_MAILBOX_READER`), never committed. Host tests: `python3 -m unittest discover -s tests -p 'test_*.py'`.
