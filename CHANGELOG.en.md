@@ -16,16 +16,23 @@ Reference build `w49-r5u6`. Details: [docs/release-notes/v0.2.0-dp2.en.md](docs/
 - **Install guide** [docs/INSTALL.en.md](docs/INSTALL.en.md) (prepare / install / upgrade / recover, with what new users cannot do
   yet), issue forms, `CONTRIBUTING.md`, `SECURITY.md`, `VERSION`.
 - **Settings-file contract:** SKILL §1.4 lists every key of `~/.config/piano/env`.
-- 4K60 AVC and HEVC Main10 hardware decode (unit 2, 59.99 fps, 12-05); zero-copy DPU flips and 120/60 Hz dynamic refresh
-  (rounds 4-5).
+- **Main changes since the 2026-11-29 source:**
+  - both units on one source tree, both running `w49-r5u6` (verified on the tablet);
+  - 120/60 Hz dynamic refresh, p50 frame time 8.3 ms (verified on the tablet, rounds 4-5, unit 1 12-06);
+  - GPU completion and display fence interrupts, zero-copy DPU flips (verified on the tablet, rounds 4-5);
+  - 4K60 AVC and HEVC Main10 hardware decode at 59.99 fps (verified on the tablet, unit 2 12-05);
+  - hardware decode and corrupt-frame recovery for the aerial lock-screen wallpaper (not confirmed on this release; this release
+    shows a still wallpaper when idle);
+  - UFS direct reads, 1 GiB cold read ~459 → ~739 MB/s (verified on the tablet);
+  - a per-unit Wi-Fi MAC, so two tablets can share a network (verified on the tablet, 12-05/12-06).
 
 ### Fixed
 - **GPU stuck at 160 MHz after hours:** a failed temperature zone is dropped; at least 4 fresh zones required (clean boot
   verified; soak pending tablet verification).
 - **Built-in microphone silence:** `piano-audio-mic-quad=0` (verified on unit 2, 12-06).
-- **On-screen keyboard missing:** the 9 user agents are plain LaunchAgents again; `piano-osk-setup` writes `-bool true/false`
-  (`defaults` rejects `-bool 1`, which made the session agent exit). On unit 1 without the cover the full keyboard comes up by
-  itself (verified on the tablet, `w49-r5u6`); the dot and attach/detach details are pending tablet verification.
+- **On-screen keyboard missing:** the 9 user agents are plain LaunchAgents again and the keyboard setup script is fixed; the
+  keyboard appears automatically without the keyboard cover (verified on the tablet, unit 1, `w49-r5u6`); the dot and
+  attach/detach behaviour are pending tablet verification.
 - **Metal driver NAM `bac0381f`:** Electron GPU acceleration (GPU process up in 11 of 12 launches of 6 apps), shader cache across
   launches (0 recompiles for VS Code/Chrome), SuperTuxKart in full 3D (verified on the tablet, unit 2, 12-06).
 - **Reference-unit installer:** HID login when there is no auto-login; a dark login window is woken first; a still-pending

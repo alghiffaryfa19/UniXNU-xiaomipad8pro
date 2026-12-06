@@ -61,7 +61,7 @@ results and dates for the reference build `w49-r5u6` (installed on both units): 
 | ❌ | Windowed OpenGL apps | crash at their first buffer swap (unit 2, `r5u5`, 12-06) |
 | 🟡 | OpenCL | simple kernels are correct; kernels with non-constant intrinsic immediates fail to build (unit 2, `r5u5`, 12-06) |
 | ✅ | Charging (5 V) and battery level | verified on the installed system; charges to full (the 80 % hold is retired) |
-| 🟡 | Fast charging (USB-PD 9 V / PPS) | 9 V PD verified on an older line (11-24); the unified line defaults to 5 V, fast charging not re-measured |
+| 🟡 | Fast charging (USB-PD 9 V / PPS) | 9 V PD verified on an older line (11-24); PD fast charging not re-tested on this release; a computer USB port gives limited power |
 | ❌ | Sleep / wake | `pmset sleepnow` wakes after ~2 s (unit 2, 12-06); lid and power-button sleep not yet checked |
 | ✅ | Auto-rotate | owner hands-on on the installed system (2026-11-30) |
 | ❌ | IR remote transmit | refused safely (unit 2, 12-06); reception unconfirmed |
