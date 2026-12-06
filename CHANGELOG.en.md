@@ -8,7 +8,7 @@ preview). Each entry says where it was checked: **verified on the tablet** (unit
 
 ## [v0.2.0-dp2] — 2026-12-06 (candidate, pre-release, source only)
 
-Reference build `w49-r5u5`. Details: [docs/release-notes/v0.2.0-dp2.en.md](docs/release-notes/v0.2.0-dp2.en.md).
+Reference build `w49-r5u6`. Details: [docs/release-notes/v0.2.0-dp2.en.md](docs/release-notes/v0.2.0-dp2.en.md).
 
 ### Added
 - **Both reference units on one source tree** (16 GB/512 GB and 24 GB/1 TB); each unit reads its own Wi-Fi MAC (verified on the
@@ -23,10 +23,13 @@ Reference build `w49-r5u5`. Details: [docs/release-notes/v0.2.0-dp2.en.md](docs/
 - **GPU stuck at 160 MHz after hours:** a failed temperature zone is dropped; at least 4 fresh zones required (clean boot
   verified; soak pending tablet verification).
 - **Built-in microphone silence:** `piano-audio-mic-quad=0` (verified on unit 2, 12-06).
-- **On-screen keyboard missing:** the 9 user agents are plain LaunchAgents again (verified on unit 2); the new no-keyboard rules
-  are pending tablet verification.
-- **Metal driver NAM `bac0381f`:** Electron GPU acceleration, shader cache across launches, SuperTuxKart 3D (out-of-process
-  verified; app matrix pending tablet verification).
+- **On-screen keyboard missing:** the 9 user agents are plain LaunchAgents again; `piano-osk-setup` writes `-bool true/false`
+  (`defaults` rejects `-bool 1`, which made the session agent exit). On unit 1 without the cover the full keyboard comes up by
+  itself (verified on the tablet, `w49-r5u6`); the dot and attach/detach details are pending tablet verification.
+- **Metal driver NAM `bac0381f`:** Electron GPU acceleration (GPU process up in 11 of 12 launches of 6 apps), shader cache across
+  launches (0 recompiles for VS Code/Chrome), SuperTuxKart in full 3D (verified on the tablet, unit 2, 12-06).
+- **Reference-unit installer:** HID login when there is no auto-login; a dark login window is woken first; a still-pending
+  main-app registration is a warning (host replay tests pass).
 - **Turnip null-device crash:** `0023-turnip-darwin-null-cs-device.patch` (out-of-process verified).
 - **Install tooling:** a real session without a serial stops instead of calling fastboot with a placeholder; SKILL §4 boots the
   macOS RAM image.
@@ -40,8 +43,9 @@ Reference build `w49-r5u5`. Details: [docs/release-notes/v0.2.0-dp2.en.md](docs/
   tablet.
 
 ### Known issues
-- Bluetooth pairing with peripherals fails; volume keys do not change the speaker level; `pmset sleepnow` wakes after ~2 s; IR
-  cannot transmit; automatic brightness does nothing (checked 12-06).
+- Firefox's window stays blank; windowed OpenGL apps crash; OpenCL handles simple kernels only; after sleep, pairing a new
+  Bluetooth device can fail (reboot first); `pmset sleepnow` wakes after ~2 s; IR cannot transmit; automatic brightness does
+  nothing (checked 12-06). The earlier "volume keys" and "Bluetooth cannot pair" results came from the test setup and are corrected.
 - New users: four build inputs are not public yet; disk install on the reference units only; no Linux build host.
 
 ## [v0.1.0-dp1] — not published

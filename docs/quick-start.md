@@ -1,6 +1,6 @@
 # Quick start (for humans)
 
-Status: 2026-12-06, v0.2.0-dp2 (reference build `w49-r5u5`). The step-by-step guide with what is and is not possible yet
+Status: 2026-12-06, v0.2.0-dp2 (reference build `w49-r5u6`). The step-by-step guide with what is and is not possible yet
 is [INSTALL.en.md](INSTALL.en.md) ([中文](INSTALL.md)); this page is the short version. The command-level reference remains the agent guide
 [skills/install-piano-macos/SKILL.md](../skills/install-piano-macos/SKILL.md); this page summarizes and links.
 

@@ -7,7 +7,7 @@
 
 ## [v0.2.0-dp2] — 2026-12-06（候选，预发布，只发布源码）
 
-参考构建 `w49-r5u5`。详见 [docs/release-notes/v0.2.0-dp2.md](docs/release-notes/v0.2.0-dp2.md)。
+参考构建 `w49-r5u6`。详见 [docs/release-notes/v0.2.0-dp2.md](docs/release-notes/v0.2.0-dp2.md)。
 
 ### 新增
 - **两台参考设备统一到同一份源码**（16 GB/512 GB 与 24 GB/1 TB），每台设备读取自己的 Wi-Fi MAC（已在平板验证，12-05/12-06）。
@@ -19,8 +19,11 @@
 ### 修复
 - **GPU 长时运行锁在 160 MHz**：单路温感失效后剔除，至少 4 路新鲜读数（冷启已验证；长稳待平板验证）。
 - **内置麦克风静音**：`piano-audio-mic-quad=0`（设备二已验证，12-06）。
-- **屏幕软键盘不出现**：9 项用户代理恢复为普通 LaunchAgents（设备二已验证）；新的无键盘规则待平板验证。
-- **Metal 驱动 NAM `bac0381f`**：Electron GPU 加速、着色器跨启动缓存、SuperTuxKart 3D（进程外已验证；应用矩阵待平板验证）。
+- **屏幕软键盘不出现**：9 项用户代理恢复为普通 LaunchAgents；`piano-osk-setup` 改用 `-bool true/false`（`defaults` 拒绝 `-bool 1`，
+  会话代理因此退出）。设备一不接保护套时完整软键盘自动出现（已在平板验证，`w49-r5u6`）；小圆点与插拔细节待平板验证。
+- **Metal 驱动 NAM `bac0381f`**：Electron GPU 加速（6 款应用 12 次启动中 11 次 GPU 进程正常）、着色器跨启动缓存（VS Code/Chrome 0 次重编译）、
+  SuperTuxKart 完整 3D（已在平板验证，设备二，12-06）。
+- **参考设备安装器**：无自动登录时先 HID 登录；登录窗口黑屏时先唤醒；尚在注册中的主应用记为警告（主机回放测试通过）。
 - **Turnip 空设备崩溃**：`0023-turnip-darwin-null-cs-device.patch`（进程外已验证）。
 - **安装工具**：没有序列号时真实会话停止，不再用占位符调用 fastboot；SKILL §4 改为启动 macOS RAM 镜像。
 - `tooling/linux-build/apple_aea.py` 在回放中丢失，已按原提交恢复（许可证例外与 NOTICE 条目随附）。
@@ -32,7 +35,8 @@
 - README 改为中文在前（`README.md`）并附英文版（`README.en.md`）；支持状态表只把平板实测通过的项标为 ✅。
 
 ### 已知问题
-- 蓝牙与外设配对失败；音量键不改变扬声器音量；`pmset sleepnow` 约 2 秒后醒来；红外无法发射；自动亮度不生效（12-06 实测）。
+- Firefox 窗口空白；窗口化 OpenGL 应用崩溃；OpenCL 只支持简单内核；睡眠后配对新蓝牙设备可能失败（先重启）；`pmset sleepnow`
+  约 2 秒后醒来；红外无法发射；自动亮度不生效（12-06 实测）。早先的「音量键无效」「蓝牙无法配对」为测试环境造成，已更正。
 - 新用户：四项构建输入尚未公开；写盘只支持参考设备；不能在 Linux 上构建。
 
 ## [v0.1.0-dp1] — 未发布

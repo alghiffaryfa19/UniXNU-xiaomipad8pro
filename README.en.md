@@ -18,6 +18,9 @@ device repository.
   <img src="docs/media/y12m-finder.jpg" width="45%" alt="Finder on the tablet">
 </p>
 
+<!-- IMAGE SLOTS (reviewed files from the lead, docs/images/, URLs pinned to the tag): desktop, on-screen keyboard, a GIF of
+     everyday use. Replace the two y12m images above when they arrive. -->
+
 ## Highlights
 
 - **Native macOS 27.3 (26C5035r) boots from the tablet's own storage** as Mac17,11; a boot selector next to Android, and it
@@ -32,28 +35,31 @@ device repository.
 ## Support status
 
 ✅ only for what passed on the tablet (the note names unit and build); 🟡 partial; ❌ failed or never run on the tablet. Per-check
-results and dates for the reference build `w49-r5u5`: [docs/STATUS.md](docs/STATUS.md).
+results and dates for the reference build `w49-r5u6` (installed on both units): [docs/STATUS.md](docs/STATUS.md).
 
 | Status | Feature | Notes |
 |---|---|---|
-| ✅ | Boot from disk | unit 1 booted round 5 from disk and ran 5 h; unit 2 made two clean orderly reboots on the `w49-r5u5` kernel (2026-12-06) |
+| ✅ | Boot from disk | the release kernel collection made 4 clean orderly reboots on unit 2 and 2 on unit 1 (2026-12-06); unit 1 ran round 5 for 5 h |
 | ✅ | Boot selector / no-cover boot | the selector on `boot_a` picks the OS at power-on; boots without the cover (2026-12-01) |
 | ✅ | Display and refresh | 120/60 Hz dynamic, 101.5 Hz and p50 8.3 ms after a reboot (unit 1, 12-06); the GPU used to latch at 160 MHz after hours, the fix is in this release, soak pending |
 | ✅ | Brightness (manual) | set value and panel reading agree (unit 1, 12-06) |
 | ❌ | Automatic brightness | no ambient-light reading (unit 1, 12-06); no high-brightness mode |
 | ✅ | Touch screen | verified on the installed system (2026-11-26); gestures not re-run on this build |
 | ✅ | Keyboard cover and trackpad | verified on the installed system (2026-11-26); unit 2's cover contacts are a hardware fault of that unit |
-| 🟡 | On-screen keyboard | the 9 user agents load again (unit 2, 12-06); the "cannot close without a keyboard, collapse to a dot" rules are pending tablet verification |
+| ✅ | On-screen keyboard | on unit 1 without the cover the full keyboard comes up by itself (`w49-r5u6`, 12-06); the dot and attach/detach details are pending |
 | ✅ | Wi-Fi | rejoin 11.5 s after off/on (unit 1), works after wake (unit 2, 12-06); per-unit MAC; 20 MHz on VHT routers, power save off, WPA3 not enabled |
-| 🟡 | Bluetooth | controller and LE ready; A2DP audio reached a test peer (11-29); **new pairing with peripherals fails** (unit 2, 12-06), so Bluetooth keyboards, mice and headphones do not work yet |
-| ✅ | Speakers | test tone ~50 dB above the floor (unit 2, 12-06) |
-| ❌ | Volume keys | the reading changes, the speaker level does not (unit 2, 12-06) |
+| ✅ | Bluetooth | SSP pairing, Bluetooth keyboard and mouse work (unit 2, `r5u5`, 12-06); A2DP audio to a test peer (11-29); after sleep, pairing a **new** device can fail — reboot first |
+| ✅ | Speakers and volume keys | test tone ~50 dB above the floor; the volume keys change the loudness (both units, microphone-measured, 12-06) |
 | ✅ | Built-in microphone | +17.6 dB at 1 kHz (unit 2, 12-06); a ~303 Hz floor near -51 dB; playing and recording at once crackles |
 | 🟡 | Cameras | Photo Booth works, hardware pixel path 1080p30 (installed system); FaceTime and rear-camera daylight focus not verified |
 | ✅ | Hardware video decode | 4K60 AVC/HEVC Main10 at 59.99 fps (unit 2, 12-05); AVC with 0 errors and VTDecoder at 0 % CPU (unit 1, 12-06); some 4K60 AVC film sources still fall back to software; Chrome decodes 4K VP9/AV1 in software |
 | ✅ | Metal (Adreno 830) | verified on the installed system; heavy 3D is slow (GravityMark-class ~16 fps vs ~70 fps on Android) |
 | ✅ | Chrome / Safari GPU acceleration | Chrome back on the GPU with the system driver (unit 2, 12-05); Safari WebGPU 37-48 fps (round 2) |
-| 🟡 | Electron apps on the GPU | VS Code and the Chrome shader cache measured working (unit 2, previous driver); the app matrix on this release's driver is pending |
+| ✅ | Electron apps on the GPU | VS Code, Chrome, Edge, Discord, Kimi Code, Antigravity: GPU process up in 11 of 12 launches, 0 crashes (unit 2, `r5u5`, 12-06); some apps still recompile shaders on the 2nd launch |
+| ✅ | Vulkan games | SuperTuxKart races in full 3D (unit 2, `r5u5`, 12-06) |
+| ❌ | Firefox | the window stays blank, no crash (unit 2, `r5u5`, 12-06); use Safari or Chrome |
+| ❌ | Windowed OpenGL apps | crash at their first buffer swap (unit 2, `r5u5`, 12-06) |
+| 🟡 | OpenCL | simple kernels are correct; kernels with non-constant intrinsic immediates fail to build (unit 2, `r5u5`, 12-06) |
 | ✅ | Charging (5 V) and battery level | verified on the installed system; charges to full (the 80 % hold is retired) |
 | 🟡 | Fast charging (USB-PD 9 V / PPS) | 9 V PD verified on an older line (11-24); the unified line defaults to 5 V, fast charging not re-measured |
 | ❌ | Sleep / wake | `pmset sleepnow` wakes after ~2 s (unit 2, 12-06); lid and power-button sleep not yet checked |

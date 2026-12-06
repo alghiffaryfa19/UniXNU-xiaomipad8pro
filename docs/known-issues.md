@@ -1,8 +1,9 @@
 # Known issues (2026-12-01 line)
 
-> **For v0.2.0-dp2 (reference build `w49-r5u5`, 2026-12-06), read the known-issue tables of the
+> **For v0.2.0-dp2 (reference build `w49-r5u6`, 2026-12-06), read the known-issue tables of the
 > [release notes](release-notes/v0.2.0-dp2.en.md) first** ([中文](release-notes/v0.2.0-dp2.md)): they are newer than this page
-> (Bluetooth pairing, volume keys, `pmset` sleep, IR transmit and auto-brightness were re-checked on 2026-12-06). The entries below
+> (Bluetooth, volume keys, `pmset` sleep, IR transmit, auto-brightness, Firefox, windowed OpenGL and OpenCL were re-checked on
+> 2026-12-06). The entries below
 > describe the c17.2 line of 2026-12-01 and keep their own dates.
 
 One entry per open problem a user can hit on the installed c17.2 line (installed 2026-12-01). Each entry names the
