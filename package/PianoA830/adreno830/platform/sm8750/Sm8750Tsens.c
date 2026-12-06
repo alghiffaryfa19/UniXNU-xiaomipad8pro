@@ -128,6 +128,7 @@ void Sm8750TsensZonesFilter(Sm8750TsensZones *zones, uint64_t now_ns, const Sm87
         return;
     Sm8750TsensSample s = *in;
     s.excluded = 0;
+    s.held = 0;
     if (!zones) {
         *out = s;
         return;
@@ -161,8 +162,7 @@ void Sm8750TsensZonesFilter(Sm8750TsensZones *zones, uint64_t now_ns, const Sm87
         *out = s;
         return;
     }
-    uint32_t excluded = 0, valid = 0;
-    int held = 0;
+    uint32_t excluded = 0, valid = 0, heldMask = 0;
     for (unsigned i = 0; i < Sm8750TsensGpuSensors; ++i) {
         const uint32_t bit = 1u << i;
         if (fresh & bit) {
@@ -175,28 +175,32 @@ void Sm8750TsensZonesFilter(Sm8750TsensZones *zones, uint64_t now_ns, const Sm87
             continue;
         }
         s.deci[i] = 0;
-        if (zones->good_ns[i]) {
+        if (zones->good_ns[i] && !(zones->excluded & bit)) {
             const uint64_t age = now_ns > zones->good_ns[i] ? now_ns - zones->good_ns[i] : 0;
             /* Held within the bound; past it only while both its own last value and the live zones are still warm (a zone
              * that vanished hot is not dropped while the GPU it sits on still reads hot). */
             if (age < stale || (zones->last_deci[i] >= Sm8750ZoneKeepDeci && fresh_max >= Sm8750ZoneKeepDeci)) {
                 s.deci[i] = zones->last_deci[i];
                 valid |= bit;
-                held = 1;
+                heldMask |= bit;
                 continue;
             }
         } else if ((now_ns > zones->first_ns ? now_ns - zones->first_ns : 0) < stale) {
             continue;                              /* never read, within the bound: pending (the sample stays incomplete) */
         }
         excluded |= bit;
+        /* review P1: an excluded zone forgets its value; only a fresh reading brings it back */
+        zones->good_ns[i] = 0;
+        zones->last_deci[i] = 0;
         if (!(zones->excluded & bit))
             ++zones->exclusions;
     }
     zones->excluded = excluded;
-    if (held)
+    if (heldMask)
         ++zones->held_rounds;
     s.valid = valid;
     s.excluded = excluded;
+    s.held = heldMask;
     s.max_deci = 0;
     s.hottest = 0;
     for (unsigned i = 0; i < Sm8750TsensGpuSensors; ++i) {

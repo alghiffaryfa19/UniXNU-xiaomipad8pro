@@ -66,6 +66,8 @@ typedef struct Sm8750TsensSample {
     uint32_t raw[Sm8750TsensGpuSensors];    /* last TM_Sn_STATUS read per sensor */
     uint32_t excluded;                      /* Sm8750TsensZonesFilter only: bit (n - 1) set: sensor n is a faulted zone past
                                                the staleness bound, "no data" (never set by Sm8750TsensReadGpu) */
+    uint32_t held;                          /* Sm8750TsensZonesFilter only: VALID zones that carry a held (not fresh) value;
+                                               they feed the temperature checks but never the quorum */
 } Sm8750TsensSample;
 
 /* Decode one TM_Sn_STATUS word: returns 1 and the sign-extended deci-Celsius value when VALID is set, else 0 (deci 0). */
@@ -120,8 +122,9 @@ uint32_t Sm8750ThermalCapKhz(const Sm8750Thermal *thermal);
  *  - no zone reads at all in an update: nothing is held or excluded (the consumers' "no usable reading" rule at once);
  *  - a zone that never read is pending (neither VALID nor excluded: the consumers still see an incomplete sample and hold) for
  *    the same bound from the first update, then excluded;
- *  - Sm8750TsensZonesUsable: at least Sm8750ZoneQuorum zones VALID and every other zone excluded; fewer, or a pending zone,
- *    is the old "no usable reading" hold.
+ *  - Sm8750TsensZonesUsable: at least Sm8750ZoneQuorum zones reading FRESH now (held values never count), every other zone
+ *    VALID (held) or excluded; fewer, or a pending zone, is the old "no usable reading" hold;
+ *  - an excluded zone forgets its last value and is never held again until it reads fresh (no stale hot value comes back).
  * max_deci / hottest are recomputed over the VALID (fresh or held) zones. No allocation, no logging. */
 enum {
     Sm8750ZoneStaleMs = 2000,               /* a held value is trusted this long (20 guard rounds, Linux's first recheck steps) */
@@ -153,8 +156,9 @@ static inline int Sm8750TsensZonesUsable(const Sm8750TsensSample *sample)
     if ((sample->valid & sample->excluded) || ((sample->valid | sample->excluded) & all) != all)
         return 0;
     unsigned count = 0;
+    const uint32_t live = sample->valid & ~sample->held;   /* review P0: held values never count toward the quorum */
     for (unsigned i = 0; i < Sm8750TsensGpuSensors; ++i)
-        count += (sample->valid >> i) & 1u;
+        count += (live >> i) & 1u;
     return count >= Sm8750ZoneQuorum;
 }
 

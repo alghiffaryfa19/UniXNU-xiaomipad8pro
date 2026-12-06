@@ -128,6 +128,28 @@ int main() {
     for(unsigned n=1;n<=8;++n)zoneDead(n);
     round();
     EXPECT(qual.reason()==A830QualSensor && power.qualificationCap()==1);
+    /* review P0: 5 zones die while the GPU is warm (84 C): their held values must not satisfy the quorum - with 3 live zones the
+     * guard is unhealthy (Sensor latch, 160 MHz) even past the bound, where the hot values stay held for the temperature checks */
+    bootZ();openDaily();
+    zonesAt(840);round();
+    for(unsigned n=1;n<=5;++n)zoneDead(n);
+    for(unsigned i=0;i<100;++i)round();
+    EXPECT(gGuard.excluded==0 && (gGuard.missing&0x1f)==0x1f);   // held (hot), not excluded
+    EXPECT(qual.reason()==A830QualSensor && power.qualificationLatched() && dcvs.level()==1);
+    {Sm8750TsensSample raw={},z={};Sm8750TsensReadGpu(&zoneIo,&raw);Sm8750TsensZones probe=gGuard;
+     Sm8750TsensZonesFilter(&probe,gEnv.now+1,&raw,&z);EXPECT(z.valid==0xff && z.held==0x1f && !Sm8750TsensZonesUsable(&z));}
+    /* review P1: a zone lost hot (84 C) is excluded once the live zones cool; when they warm to 65 C later it must NOT come back
+     * with its stale 84 C (the soft ladder at 80 C would step down on a dead value) */
+    bootZ();openDaily();
+    zonesAt(840);round();zoneDead(2);round();
+    zonesAt(500);zoneDead(2);
+    for(unsigned i=0;i<30;++i)round();
+    EXPECT(gGuard.excluded==0x2);
+    zonesAt(700);zoneDead(2);
+    for(unsigned i=0;i<100;++i)round();
+    {Sm8750TsensSample raw={},z={};Sm8750TsensReadGpu(&zoneIo,&raw);Sm8750TsensZones probe=gGuard;
+     Sm8750TsensZonesFilter(&probe,gEnv.now+1,&raw,&z);EXPECT(gGuard.excluded==0x2 && !(z.valid&0x2) && z.max_deci<840);}
+    EXPECT(qual.thermal().raw<800 && !qual.reason());
     /* a zone that never read since boot: pending (held at 160 MHz) for the bound only, then excluded */
     bootZ();zoneDead(7);
     for(unsigned i=0;i<15;++i)round(false);
@@ -136,7 +158,7 @@ int main() {
     EXPECT(gGuard.excluded==0x40);
     std::printf("PASS: gpu-thermal-latch: one dead gpuss zone latched the R3b daily guard at 160 MHz for 10 min on raw samples; "
                 "per-zone filter: no 160 MHz over 60 min (held 2 s, then excluded), 85 C still latches and releases below 60 C, "
-                "a zone lost hot held while the GPU reads hot, quorum 4 and all-lost hold 160 MHz, recovery counted (%u checks)\n",
+                "a zone lost hot held while the GPU reads hot, quorum 4 LIVE zones (held values never count), an excluded zone never returns with a stale value, all-lost holds 160 MHz, recovery counted (%u checks)\n",
                 checks);
     return 0;
 }
