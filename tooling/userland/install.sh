@@ -323,7 +323,9 @@ if [ "$MODE" != --check ]; then
   if [ "${PIANO_USERLAND_LOCK_HELD:-}" != "$STATE/install.lock" ]; then
     exec 9>> "$STATE/install.lock"
   fi
-  /usr/bin/lockf -s -t 0 9 || { say 'installer state is unavailable or another install is active'; exit 1; }
+  # piano-first-login (RunAtLoad, every 15 s) and live updates briefly share this
+  # lock. Wait for them as migrate.sh does instead of abandoning a boot pass.
+  /usr/bin/lockf -s -t 30 9 || { say 'installer state is unavailable or another install is active'; exit 1; }
   for rows in receipt.tsv pending.tsv; do
     if [ -e "$STATE/$rows" ]; then
       valid_rows "$STATE/$rows" || { say "$rows has malformed or duplicate rows"; exit 1; }
