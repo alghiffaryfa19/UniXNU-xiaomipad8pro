@@ -43,6 +43,12 @@ ALLOWED_IDS = {
     'BSD-2-Clause-Patent', 'BSD-2-Clause', 'BSD-3-Clause',
     'MIT', 'CC0-1.0',
 }
+# Per-file exceptions to ALLOWED_IDS (exact paths, each with its NOTICE.md entry):
+#   tooling/linux-build/apple_aea.py: GPL-2.0-only, kept as ported (owner decision 2026-12-05 23:35); origin
+#   yzddmr6/onepluspad-2pro-macos tools/apple_aea.py at d3fd1db2a4f42b64acdaab2bb072695a539c533d.
+PATH_IDS = {
+    'tooling/linux-build/apple_aea.py': 'GPL-2.0-only',
+}
 HEAD_BYTES = 4096
 NOTICE_NAME = 'NOTICE.md'
 
@@ -159,7 +165,7 @@ def check(root, files, notice_text=None):
             continue
         ident = spdx_of(root, f)
         if ident is not None:
-            if ident not in ALLOWED_IDS:
+            if ident not in ALLOWED_IDS and PATH_IDS.get(f) != ident:
                 errors.append((f, f'SPDX id {ident} is not on the allow-list'))
                 continue
             counts['spdx'] += 1
