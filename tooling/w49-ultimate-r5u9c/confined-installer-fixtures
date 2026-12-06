@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+scripts=$(cd "$(dirname "$0")" && pwd -P)
+w=$(cd "$scripts/../../.." && pwd -P)
+cd "$w"
+mkdir -p tmp/home
+export TMPDIR="$w/tmp" CFFIXED_USER_HOME="$w/tmp/home" PYTHONDONTWRITEBYTECODE=1
+export PATH="$scripts/fixture-bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+host_tmp="$TMPDIR"
+exec sandbox-exec -D JOB="$w" -D HOST_TMP="$host_tmp" -p '(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "JOB")) (subpath (param "HOST_TMP")) (literal "/dev/null") (subpath "/dev/fd"))(deny file-read* (regex #"^/dev/(cu[.]|tty[.])"))(deny mach-lookup (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.cfprefsd.daemon"))(deny process-exec (literal "/usr/bin/open") (require-all (regex #".*[.]app/Contents/MacOS/[^/]+$") (require-not (regex #"/Python3?[.]framework/Versions/[^/]+/Resources/Python[.]app/Contents/MacOS/Python$"))) (literal "/usr/bin/ssh") (require-all (regex #".*/(fastboot|adb|usb-console|ssh)$") (require-not (regex #".*/w49-r5u9c/installer/tests/fixture-[^/]+/(fastboot|adb|usb-console|ssh)$"))) (regex #".*/(Safari|Google Chrome|PianoMonitor|WindowServer|Finder)$"))' "$@"

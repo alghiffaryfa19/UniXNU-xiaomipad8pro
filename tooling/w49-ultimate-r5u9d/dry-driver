@@ -1,0 +1,400 @@
+#!/opt/homebrew/bin/python3
+"""Execute the selected installer on local ESP and Data fixtures only."""
+from contextlib import ExitStack
+import filecmp
+import os
+from pathlib import Path
+import runpy
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+os.umask(0o077)
+scripts = Path(__file__).resolve().parent
+sys.path.insert(0, str(scripts))
+from release import (
+    BINDINGS, BK, D, DAILY, INS, LOG, NEW_NAM, OLD_NAM, ONE, PAD, PROOF, SOURCE, STAGE_INSTALLER,
+    VARIANT, digest, inventory, load as read, save,
+)
+
+sys.path.insert(0, str(INS))
+predecessor = read(PROOF / "predecessor-receipt.json")
+BASE, PRIOR_PACKAGE = (Path(predecessor[key]) for key in ("directory", "package"))
+
+assert sys.argv[1:3] == ["-B", str(INS / "pad_install.py")]
+argv = sys.argv[3:]
+settings = read(D / "install-commands.json")
+direction = os.environ.get("R5U7_REPLAY", "from_installed")
+assert direction in ("from_installed", "from_daily", "return_daily")
+command_line = settings["commands"][0] if direction == "from_installed" else settings[direction]
+assert argv == command_line[1:]
+target_esp = Path(argv[argv.index("--esp") + 1])
+target_package = Path(argv[argv.index("--userland") + 1])
+if direction != "from_installed":
+    assert VARIANT == "fallback"
+    BASE = DAILY if direction == "from_daily" else D
+    prior_metadata = read(BASE / "esp.json")["c179_userland"]
+    PRIOR_PACKAGE = Path(prior_metadata["deployment"]).parent
+    predecessor = {**predecessor, "sha256": read(BASE / "esp.json")["sha256"]}
+    output = PROOF / (direction + ".json")
+else:
+    output = D / "host-preflight.json"
+runs_root = BK / "installer" / D.name
+runs_root.mkdir(parents=True, exist_ok=True)
+local = Path(tempfile.mkdtemp(prefix="replay-", dir=runs_root))
+fixture = local / "fixture-secret"
+fixture.write_text("offline fixture\n")
+argv[argv.index("--login-secret") + 1] = str(fixture)
+os.environ.update(PAD_INSTALL_RUNS=str(local / "runs"), PAD_INSTALL_LOCK_DIR=str(local),
+                  PAD_INSTALL_SUDO_SECRET=str(fixture), PAD_INSTALL_SSH_KEY=str(fixture),
+                  PAD_INSTALL_FASTBOOT="/usr/bin/false", PAD_INSTALL_SSH="/usr/bin/false",
+                  PAD_INSTALL_USB_CONSOLE="/usr/bin/false", PAD_INSTALL_CAMERA="/usr/bin/false")
+
+
+def audit(event, args):
+    if event == "subprocess.Popen":
+        executable, argv = args[:2]
+        if executable == "/bin/cp":
+            assert len(argv) == 4 and argv[1] == "-c", argv
+            source, target = (Path(path).resolve() for path in argv[2:])
+            assert source == (BASE / "esp.img").resolve() or source.is_relative_to(local)
+            assert target.is_relative_to(local) or (
+                target.parent.parent == target_esp and target.parent.name.startswith("backup-before-") and target.name == "backup.img"
+            )
+        elif executable not in ("/usr/bin/lipo", "/usr/bin/codesign"):
+            raise AssertionError(f"Unexpected external execution: {executable}")
+    if event.startswith(("os.exec", "os.posix_spawn", "os.system", "socket.connect", "socket.bind")):
+        raise AssertionError("Unexpected replay transport")
+    if event == "open" and isinstance(args[0], str):
+        if args[0].startswith("/dev/") and args[0] not in ("/dev/null", "/dev/urandom"):
+            raise AssertionError("Unexpected replay device access")
+        if args[0].endswith("/private/login.secret"):
+            raise AssertionError("Unexpected production credential access")
+
+
+sys.addaudithook(audit)
+import pad_install as install
+import pad_userland as user
+import pad_userland_gate as gate
+
+wrapper = BINDINGS / "with-bindings"
+sys.argv = [str(wrapper), "-B", str(INS / "pad_install.py"), *argv]
+with patch.object(install, "main", return_value=0):
+    try:
+        runpy.run_path(str(wrapper), run_name="__main__")
+    except SystemExit as stop:
+        assert stop.code == 0
+sys.argv = ["pad_install.py", *argv]
+args = install.parse_args()
+assert args.pad == PAD and args.esp == target_esp and args.expect_record == BASE / "esp.json"
+assert args.boots == 1 and args.rollback_on_fail and args.login_secret == fixture
+
+sys.path.insert(0, str(SOURCE / "tooling/persist"))
+common = install.load_module(SOURCE / "tooling/persist/common.py", "offline_common")
+os.environ["PIANO_PAD2_ESP_TOOLING"] = str(SOURCE / "tooling/persist")
+writer = install.load_module(INS / ("esp-write.py" if ONE else "esp-write-pad2.py"), "offline_writer")
+if ONE:
+    writer.common = common
+verify = runpy.run_path(str(scripts / "replay-live.py"))["verify"]
+unit = install.UNITS[PAD]
+before = install.read_esp(BASE, unit, common)
+after = install.read_esp(target_esp, unit, common)
+assert before.window == after.window and before.seed == after.seed and before.modules == after.modules == 40
+assert before.sha == predecessor["sha256"]
+assert OLD_NAM in after.cdhashes
+installed_diff = read(D / "diff-proof.json")["installed"]
+release_added = set(installed_diff.get("release_trust_added", installed_diff["trust_added"]))  # pad2 daily predates the split key; same set there
+assert NEW_NAM in release_added and len(release_added) in (6, 7, 8, 9, 10, 11, 12, 13)   # r5u9d: + OSK 95c4c11a and release_added <= after.cdhashes
+assert after.cdhashes - before.cdhashes == (set(installed_diff["trust_added"]) if direction == "from_installed" else set())
+assert not before.cdhashes - after.cdhashes
+prior_receipt, prior_links = gate.published_release(before.sha)
+receipt, links = gate.published_release(after.sha)
+assert links == prior_links and receipt != prior_receipt
+before_rows = gate.release_deployment(PRIOR_PACKAGE / "deployment.tsv", prior_receipt)
+rollback_rows = gate.rollback_changes(after.sha, before, before_rows)
+after_rows = gate.release_deployment(args.userland / "deployment.tsv", receipt)
+before_expected = gate.expected_userland(before, pad=PAD)
+after_expected = gate.expected_userland(after, pad=PAD)
+before_manifest = gate.installed_manifest((PRIOR_PACKAGE / "stage/manifest.tsv").read_text())
+expected_mismatch = bool(gate.manifest_differences(after_expected, before_manifest))
+same_userland = digest(PRIOR_PACKAGE / "deployment.tsv") == digest(target_package / "deployment.tsv")
+assert expected_mismatch == (not same_userland)
+changed_rows = {k for k in before_rows.keys() | after_rows.keys()
+                if getattr(before_rows.get(k), "sha", None) != getattr(after_rows.get(k), "sha", None)}
+assert bool(changed_rows) == expected_mismatch
+installer_changes = (getattr(before_rows.get(STAGE_INSTALLER.casefold()), "sha", None)
+                     != getattr(after_rows.get(STAGE_INSTALLER.casefold()), "sha", None))
+assert installer_changes == (STAGE_INSTALLER.casefold() in changed_rows)
+sys.path.insert(0, str(BINDINGS))
+from stage_transition import transition
+stages = read(BINDINGS / "userland-records.json")["stage_transitions"]
+installers = {entry["installer_sha256"] for entry in stages}
+assert len(stages) in (2, 3)
+for esp in (before, after):
+    assert writer.expect_files(esp.image, esp.record) == esp.record["files"]
+params = [] if ONE else [after.image.stat().st_size >> 20]
+runs = writer.runs_between(before.image, after.image, *params)
+assert runs and runs == writer.runs_between(after.image, before.image, *params)
+
+
+def clone_image(source, target):
+    subprocess.run(["/bin/cp", "-c", source, target], check=True)
+    os.chflags(target, target.stat().st_flags & ~stat.UF_IMMUTABLE)
+    target.chmod(0o600)
+
+
+def stage_text(stage):
+    return tuple((stage / name).read_text() for name in ("manifest.tsv", "SHA256SUMS"))
+
+
+def apply(stage, changes):
+    # The release bindings route every stage-installer change through the
+    # checksum-bound transition, exactly as bindings.deploy does on the tablet.
+    script = changes.get(STAGE_INSTALLER.casefold())
+    if getattr(script, "sha", "") in installers:
+        manifest, sums, uploads, _, discards, _ = transition(stages, stage_text(stage), changes)
+        transitions.append(script.sha)
+    else:
+        manifest, sums, uploads = user.merge_stage(*stage_text(stage), changes)
+        discards = ()
+    for rel, sha in discards:
+        retired = stage / rel
+        assert digest(retired) == sha
+        retired.unlink()
+        parent = retired.parent
+        while parent != stage / "files" and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+    for rel, file in uploads.items():
+        target = stage / rel
+        missing = [p for p in target.parents if p.is_relative_to(stage) and not p.exists()]
+        for parent in reversed(missing):
+            parent.mkdir()
+            parent.chmod(0o755)
+        shutil.copy2(file.source, target)
+    (stage / "manifest.tsv").write_text(manifest)
+    (stage / "SHA256SUMS").write_text(sums)
+
+
+
+def check_stage(stage, run, esp, title, live_wanted=None):
+    manifest, sums = stage_text(stage)
+    wanted = before_expected if esp.sha == before.sha else after_expected
+    typed = gate.installed_manifest(manifest)
+    checksums, _, errors = user.parse_checksums(sums)
+    assert not errors and all(digest(stage / name) == sha for name, sha in checksums.items())
+    assert all(digest(stage / row[7]) == row[6] for row in typed.values())
+    differences = gate.manifest_differences(wanted, typed)
+    assert not differences, differences
+    verify(gate, run, lambda row: stage / row[7], typed, live_wanted or wanted, esp.cdhashes,
+           run.run / (title + "-live.log"), stage / "install.sh")
+    return len(typed)
+
+
+transitions = []
+initial = local / "installed-data"
+shutil.copytree(PRIOR_PACKAGE / "stage", initial, symlinks=True)
+assert stage_text(initial) == tuple((BASE / ("target-installed-" + name)).read_text()
+                                    for name in ("manifest.tsv", "SHA256SUMS"))
+prior_tree = inventory(initial)
+
+
+def replay(fail_first_boot, *, fail_after_deploy=False, repair_userland=False):
+    needs_deploy = expected_mismatch or fail_after_deploy or repair_userland
+    run = install.Install(args)
+    assert run.qualify_boot.__func__.__module__ == "bindings"
+    stage = run.run / "data-fixture"
+    image = run.run / "esp-fixture.img"
+    shutil.copytree(initial, stage, symlinks=True)
+    clone_image(before.image, image)
+    check_stage(stage, run, before, "predecessor")
+    writes, boots, panel_probes, gate_events = [], [], [], []
+    slot = {"current-slot": "a", "slot-successful:a": "yes", "slot-unbootable:a": "no",
+            "slot-retry-count:a": "7", "battery-voltage": "4000"}
+    identity = None
+    panel_stalls = False
+    logged_in = False
+
+    def write_delta(target, title):
+        with target.open("rb") as source, image.open("r+b") as sink:
+            for first, count in runs:
+                source.seek(first << 20)
+                sink.seek(first << 20)
+                body = source.read(count << 20)
+                assert len(body) == count << 20 and sink.write(body) == len(body)
+        assert filecmp.cmp(target, image, shallow=False)
+        writes.append([title, digest(image)])
+
+    def command(argv, log):
+        argv = list(map(str, argv))
+        assert argv[2] == str(INS / ("esp-write-pad1.py" if ONE else "esp-write-pad2.py"))
+        if "install" in argv:
+            assert Path(argv[argv.index("--expect-record") + 1]) == BASE / "esp.json"
+            assert Path(argv[argv.index("--new") + 1]) == after.image
+            assert argv[argv.index("--new-sha") + 1] == after.sha
+            backup = Path(argv[argv.index("--backup-dir") + 1]) / "backup.img"
+            assert digest(image) == before.sha
+            clone_image(image, backup)
+            write_delta(after.image, "install")
+            result = f"ESP_WRITE_OK new={after.sha} backup={backup} backup_sha={before.sha}"
+        else:
+            assert "rollback" in argv
+            target = Path(argv[argv.index("--to") + 1])
+            assert digest(target) == before.sha and digest(image) == after.sha
+            assert argv[argv.index("--from-sha") + 1] == after.sha
+            write_delta(target, "rollback")
+            result = f"ESP_ROLLBACK_OK {before.sha}"
+        log.write_text(result + "\n")
+        return SimpleNamespace(returncode=0, stdout=result)
+
+    def panel_transport(cmd, log, timeout=None, source=None, **kwargs):
+        assert source and timeout == 45 and kwargs == {"gui_probe": True}
+        login = shlex.split(cmd) == ["/bin/sh", "-s", "--", identity.session]
+        assert login or cmd == "/bin/sh -s"
+        panel_script = "panel-pre-gate-login-window.sh" if login else "panel-pre-gate.sh"
+        assert source.read() == (BINDINGS / panel_script).read_bytes()
+        panel_probes.append(["login-window" if login else "desktop", not panel_stalls])
+        return SimpleNamespace(returncode=int(panel_stalls),
+                               stdout="panel pre-gate PASS\n" if not panel_stalls else "")
+
+    def deploy(unit, changes, *, root, boot_session, preserve_on_error):
+        assert unit is run and boot_session == identity.session and preserve_on_error
+        assert root.is_relative_to(run.run)
+        root.mkdir(parents=True, exist_ok=True)
+        apply(stage, changes)
+        return 0, not (changes == rollback_rows and not fail_after_deploy)
+
+    def boot(root, number, esp, previous, changes, *, manifest_matches, after_deploy):
+        nonlocal identity, panel_stalls, logged_in
+        reverse = esp.sha == before.sha
+        mode = "rollback" if reverse else "forward"
+        boots.append([mode, number])
+        assert digest(image) == esp.sha
+        folder = root / f"boot-{number:02d}"
+        folder.mkdir()
+        identity = SimpleNamespace(epoch=str(number), session=f"fixture-{mode}-{number}")
+        if fail_first_boot and not fail_after_deploy and not reverse and number == 1:
+            return "FROZE", identity
+        panel_stalls = fail_after_deploy and not reverse and number == 2
+        logged_in = (number == 1 and not reverse and not needs_deploy) or (number == 2 and reverse)
+        if number == 1:
+            assert changes == (rollback_rows if reverse else after_rows)
+            assert not after_deploy and manifest_matches == (not reverse and not needs_deploy)
+        else:
+            assert number == 2 and after_deploy and changes is None and previous is not None
+        outcome = run.qualify_boot(identity, esp, folder, changes, manifest_matches, after_deploy=after_deploy)
+        check_stage(stage, run, esp, f"{mode}-boot-{number}")
+        if outcome == "PASS" and run.pending_login_items is not None:
+            outcome = install.PENDING_LOGIN
+        return outcome, identity
+
+    run.command = command
+    def remote(cmd, log, *args, **kwargs):
+        if cmd == f"/bin/cat {user.STAGE}/SHA256SUMS":
+            return SimpleNamespace(returncode=0, stdout=stage_text(stage)[1])
+        return panel_transport(cmd, log, *args, **kwargs)
+
+    run.remote = remote
+    preflight = run.userland_preflight
+
+    def verify_preflight(*args, **kwargs):
+        assert preflight(*args, **kwargs) == (not expected_mismatch)
+        return not needs_deploy
+
+    run.userland_preflight = verify_preflight
+    run.boot_identity = lambda _: identity
+    run.read_ssh_manifest = lambda _: stage_text(stage)[0]
+    run.read_ssh_esp_sha = lambda _: digest(image)
+    run.reset_to_abl = lambda *_: True
+    run.abl = lambda: True
+    run.fb = lambda operation, key: SimpleNamespace(returncode=0, stdout=f"{key}: {slot[key]}\n") if operation == "getvar" else None
+    run.open_maintenance = run.reset_sdam = run.dump_retained_mailbox = run.ensure_keep_awake = lambda *_: None
+    run.monitor_boot = boot
+
+    def login(*_):
+        nonlocal logged_in
+        gate_events.append([identity.session, "HID login"])
+        if needs_deploy and not fail_after_deploy and identity.session == "fixture-forward-2":
+            logged_in = True
+        return logged_in
+
+    def gui_gate(*_args, **_kwargs):
+        gate_events.append([identity.session, "GUI verification"])
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(install, "deploy", side_effect=deploy))
+        stack.enter_context(patch.object(install.pad_gui_alive, "pre_deploy_reports", return_value=[]))
+        stack.enter_context(patch.object(install, "at_login_window", side_effect=lambda *_: not logged_in))
+        stack.enter_context(patch.object(install, "login_with_retry", side_effect=login))
+        stack.enter_context(patch.object(install, "check_deployed_agents", side_effect=lambda *a, **k: None if logged_in else []))
+        stack.enter_context(patch.object(install, "check_agents", return_value=None))
+        stack.enter_context(patch("panel_gate.verify_panel_scanout", autospec=True))
+        stack.enter_context(patch.object(install.pad_gui_alive, "verify_gui_alive", side_effect=gui_gate))
+        def check_live(_, wanted, hashes, log, differences):
+            esp = before if digest(image) == before.sha else after
+            assert hashes == esp.cdhashes
+            return check_stage(stage, run, esp, log.stem, live_wanted=wanted) > 0
+        stack.enter_context(patch.object(install, "verify_live", side_effect=check_live))
+        try:
+            run.execute()
+        except install.Stop as stop:
+            reason = "Boot 2: " + install.LOGIN_WINDOW_PANEL_FAILURE if fail_after_deploy else "Boot 1: FROZE"
+            assert fail_first_boot and str(stop).startswith(reason), stop
+        else:
+            assert not fail_first_boot
+            assert read(run.run / "install-complete.json") == {"sha": after.sha}
+    expected = before if fail_first_boot else after
+    assert filecmp.cmp(image, expected.image, shallow=False)
+    assert stage_text(stage) == tuple((expected.directory / ("target-installed-" + name)).read_text()
+                                      for name in ("manifest.tsv", "SHA256SUMS"))
+    if fail_first_boot:
+        assert inventory(stage) == prior_tree
+        assert read(run.run / "rollback-started.json")["sha"] == before.sha
+        if fail_after_deploy:
+            assert panel_probes[0] == ["login-window", False]
+            assert boots == [["forward", 1], ["forward", 2], ["rollback", 1], ["rollback", 2]]
+        else:
+            assert boots == [["forward", 1], ["rollback", 1], ["rollback", 2]]
+    else:
+        if needs_deploy:
+            assert boots == [["forward", 1], ["forward", 2]]
+            assert gate_events[:2] == [["fixture-forward-2", "HID login"],
+                                       ["fixture-forward-2", "GUI verification"]]
+        else:
+            assert boots == [["forward", 1]]
+        assert panel_probes == [["desktop", True]]
+        assert inventory(stage) == inventory(target_package / "stage")
+    for path in run.run.rglob("*"):
+        if path.is_file() and path != image and not path.is_relative_to(stage):
+            title = ("rollback-after-deploy" if fail_after_deploy else "rollback" if fail_first_boot
+                     else "repaired" if repair_userland else "forward")
+            target = LOG / direction / title / path.relative_to(run.run)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+    stage_manifest = stage_text(stage)[0]
+    Path(run.rollback_plan["backup"]).unlink()
+    Path(run.rollback_plan["backup"]).parent.rmdir()
+    image.unlink()
+    shutil.rmtree(stage)
+    return dict(boots=boots, panel_probes=panel_probes, gate_events=gate_events, writer_events=writes, esp_readback=expected.sha,
+                data_stage_rows=len(gate.installed_manifest(stage_manifest)), live_paths=len(before_expected if fail_first_boot else after_expected),
+                files_byte_identical=True, residual_rollback_paths=0 if fail_first_boot else None)
+
+
+forward, rollback, deployed_rollback = replay(False), replay(True), replay(True, fail_after_deploy=True)
+repaired = replay(False, repair_userland=True)
+save(output, dict(predecessor=before.sha, candidate=after.sha, devices_accessed=0,
+     installer=str(INS), installer_hash=digest(INS / "pad_install.py"), trust_modules=40, writer_runs_mib=runs,
+     writer_total_mib=sum(count for _, count in runs), deployment_rows=len(after_rows),
+     installed_receipt=predecessor["data_receipt"], verified_esp_readback=predecessor["verified_esp_readback"],
+     stage_payload_files=len([p for p in initial.rglob("*") if p.is_file()]),
+     stage_transitions=transitions, changed_rows=len(changed_rows),
+     forward=forward, repaired_userland=repaired, first_boot_failure_rollback=rollback, post_deploy_failure_rollback=deployed_rollback))
+shutil.rmtree(local)
+print(PAD, D.name, "production preflight, forward, first-boot freeze and post-deploy panel failure rollback verified")
