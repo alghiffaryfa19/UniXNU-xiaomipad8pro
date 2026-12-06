@@ -4,7 +4,11 @@
 <dict>
   <key>Label</key><string>com.unixnu.piano-en0-wifi-service</string>
   <key>ProgramArguments</key>
-  <array><string>/usr/local/libexec/piano-en0-wifi-service</string></array>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>d=/private/var/piano; if [ -d "$d" ] &amp;&amp; [ ! -L "$d" ]; then o=$(/usr/bin/stat -f %u:%g:%Lp "$d"); case "$o" in 0:*:*[0145][0145]) ;; *) /usr/sbin/chown -h root:wheel "$d" &amp;&amp; /bin/chmod go-w "$d" &amp;&amp; echo "$(/bin/date +%s) normalised $d owner:group:mode $o -> $(/usr/bin/stat -f %u:%g:%Lp "$d")" ;; esac; fi; exec /usr/local/libexec/piano-en0-wifi-service</string>
+  </array>
   <key>UserName</key><string>root</string>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>/private/var/log/piano-en0-wifi-service.log</string>
