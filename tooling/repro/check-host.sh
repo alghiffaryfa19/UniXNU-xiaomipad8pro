@@ -67,6 +67,11 @@ for spec in "python@3.15:/opt/homebrew/opt/python@3.15/bin/python3.15:the Turnip
   IFS=: read -r pkg path why <<< "$spec"
   if [ -x "$path" ]; then ok "$pkg ($why)"; else bad "brew install $pkg: $path missing ($why)"; fi
 done
+# the UEFI FD's EDK II tools (the hosted build.yml installs them: brew install nasm mtoc acpica)
+for spec in "nasm:nasm:the FD's assembler" "mtoc:mtoc:Mach-O to PE/COFF" "iasl:acpica:the ACPI compiler"; do
+  IFS=: read -r tool pkg why <<< "$spec"
+  if have "$tool"; then ok "$tool ($why)"; else warn "no $tool: brew install $pkg ($why, for tooling/firmware/build-fd.sh)"; fi
+done
 if have ipsw; then ok "ipsw $(ipsw version 2> /dev/null | awk 'NR == 1 {sub(",", "", $2); print $2}') (the AEA key fetch)"
 else bad "no ipsw: brew install blacktop/tap/ipsw (the AEA key fetch of tooling/k273/decrypt-aea.py)"; fi
 if have fastboot; then ok "fastboot ($(command -v fastboot))"

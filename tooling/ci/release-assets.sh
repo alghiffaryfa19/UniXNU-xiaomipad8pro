@@ -88,7 +88,7 @@ fi
   echo "| \`piano-kexts.tar.gz\` | our native kexts' objects and descriptors (the kernel collection is linked on your side) |"
   echo "| \`piano-recipes.tar.gz\` | the pins, patches and build scripts these were built from |"
   [ -f "$stage/install-piano-macos-skill.tar.gz" ] && echo "| \`install-piano-macos-skill.tar.gz\` | the install skill: builds the root image and the kernel collection from your own IPSW and installs |"
-  [ -f "$stage/FD-SHA256.txt" ] && echo "| \`FD-SHA256.txt\` | the SHA-256 the FD built from this tag must have (the FD itself is built on your side) |"
+  [ -f "$stage/FD-SHA256.txt" ] && echo "| \`FD-SHA256.txt\` | the SHA-256 of the FD the CI built from this tag, for reference only: FD builds are not bit-reproducible (EDK II timestamps), so a local build differs (the FD itself is built on your side) |"
   echo "| \`SHA256SUMS\` | every asset's SHA-256 |"
   echo
   echo "No Apple software is in these assets: the kernelcache and the Kernel Debug Kit headers the build read were deleted on the runner."
