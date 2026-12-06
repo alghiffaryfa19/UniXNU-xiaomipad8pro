@@ -198,6 +198,10 @@ struct Client {
   void recordDecline() const { __atomic_fetch_add(&stats().declined, 1, __ATOMIC_RELAXED); }
   uint64_t yieldHevcUntilMs = 0, yieldVp9UntilMs = 0; // next creation attempt during WebKit's flush
   int pid = 0;
+  // Row 66: the owning process's kernel name (proc_name: p_comm, 16 characters), read once at open as the
+  // transport reads its owner name. Empty when the process cannot be named.
+  char name[32] = {};
+  bool aerialsRefusalLogged = false;
   IOLock *lock = nullptr;
   Session *session = nullptr;
   static constexpr unsigned Parked = 4;
@@ -217,6 +221,15 @@ bool webKitFallback(const Session *s) {
   return (s->selectedCodec == cc("hvc1") || s->selectedCodec == cc("vp09")) &&
          s->client->identity.kind == vtclient::Kind::WebKitGpu;
 }
+// Row 66 (REA-row66-vt-invalidate-in-emit): WallpaperAerialsExtension drops its last VTDecompressionSession reference
+// without VTDecompressionSessionInvalidate while asynchronous frames are still tracked. When a tracked frame then completes,
+// Apple's paravirtualized decoder runs the client callback under its derived-storage os_unfair_lock, the duct's
+// frame-tracking cleanup finalizes the session, and ParavirtualizedVideoDecoder_Invalidate re-locks that same lock
+// (_os_unfair_lock_recursive_abort). The re-entry is in Apple's guest binary: no host ordering avoids it, so the one fix is
+// to refuse that client its decoder at +dec (kUnsupported); VideoToolbox takes its next decoder, software and in-process.
+// The kernel name is p_comm (MAXCOMLEN 16): the tablet consoles show "owner pid N name WallpaperAerials".
+constexpr char kAerialsName[] = "WallpaperAerials";
+bool aerialsClient(const Client *c) { return !strcmp(c->name, kAerialsName); }
 void failure(Session *s, uint32_t stage, int error) {
   droidvm_vthost_errors = droidvm_vthost_errors + 1;
   droidvm_vthost_error_stage = stage;
@@ -1694,7 +1707,9 @@ extern "C" {
 bool droidvm_vthost_available(void){return piano_video_native_ready();}
 void *droidvm_vthost_client_open(void *transport,bool (*sendFn)(void *,const uint8_t *,uint32_t),task_t task,int pid,vtclient::Identity identity) {
   Client *c=new Client();if(!c)return nullptr;c->lock=IOLockAlloc();if(!c->lock){delete c;return nullptr;}
-  c->transport=transport;c->send=sendFn;c->task=task;c->pid=pid;c->identity=identity;return c;
+  c->transport=transport;c->send=sendFn;c->task=task;c->pid=pid;c->identity=identity;
+  proc_name(pid,c->name,sizeof c->name);   // row 66: the +dec gate reads it; empty when the process cannot be named
+  return c;
 }
 void droidvm_vthost_client_close(void *host){Client *c=static_cast<Client *>(host);if(!c)return;encoder::destroy(c->encoderSession);destroy(c->session);
   for(auto *&p:c->parked){destroy(p);p=nullptr;}
@@ -1893,6 +1908,18 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
   }
   else if(h.type==cc("+dec")){
     encoder::reapAbandoned(c);
+    if(aerialsClient(c)){
+      // Row 66: before any park, retire or Session: nothing of this client is touched and no native lease is taken.
+      // One refusal line per process (the client churns decoders); the reply line is status()'s own.
+      c->recordDecline();
+      if(!c->aerialsRefusalLogged){
+        c->aerialsRefusalLogged=true;
+        IOLog("PianoVideoVT row66: +dec pid %d name %s refused status %d: aerials release-without-invalidate re-enters Apple's paravirtualized decoder lock; software-decoder-fallback 1 native-session 0\n",
+          c->pid,c->name,kUnsupported);
+      }
+      const bool sent=status(c,h,kUnsupported);
+      IOLockUnlock(c->lock);return sent ? 0 : kDecodeError;
+    }
     int32_t codec=0;
     const bool haveCodec=paramS32(m,n,cc(",cod"),codec);
     if (haveCodec && (uint32_t(codec)==cc("hvc1") || uint32_t(codec)==cc("vp09"))) {
