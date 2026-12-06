@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Drive the cursor swap path (slot roles -> pipeline -> runCursorJob) and its plane counters on host doubles."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+tests = Path(__file__).resolve().parent
+driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
+method = 'bool NativeGopDisplay::runCursorJob('
+start = driver.index(method)
+body = driver[start:driver.index('\n}', start) + 2]
+main = r'''
+using namespace gopcompose;
+// One swap through the role mapping and the pipeline, then the copy thread's cursor step for it.
+static bool present(NativeGopDisplay &d, LayerRoles &roles, Pipeline &pipe, const SwapLayers &in, const SlotKind kinds[kLayers])
+{
+  LayerChange change;
+  const auto job = pipe.swapJob(roles.resolve(in, kinds), true, 1, true, &change);
+  if (job.kind == Job::kNone) return false;
+  Overlay o{};
+  auto *glyph = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
+  if (glyph) {
+    o.visible = true;
+    o.x = job.x1;
+    o.y = job.y1;
+    o.glyph = {0, 0, int32_t(glyph->width), int32_t(glyph->height)};
+  }
+  const Rect onPanel = glyph ? Rect{job.x1, job.y1, int32_t(glyph->width), int32_t(glyph->height)} : Rect{};
+  bool flipped = false;
+  return d.runCursorJob(job, static_cast<IOSurface *>(const_cast<void *>(job.base)), glyph, o, onPanel, true, flipped);
+}
+
+int main()
+{
+  NativeGopDisplay d;
+  LayerRoles roles;
+  Pipeline pipe;
+  IOSurface desktop{.format = 'BGRA', .width = 3200, .height = 2136, .rowBytes = 12800}, desktop2 = desktop;
+  IOSurface arrow, beam;
+  IOSurface lossless{.format = '&BGA', .width = 3200, .height = 2136, .rowBytes = 12800}, video{.format = '420v', .width = 3200, .height = 2136};
+  auto kindsOf = [](const SwapLayers &s, SlotKind *k) {
+    for (unsigned i = 0; i < kLayers; ++i) {
+      const auto *surface = static_cast<const IOSurface *>(s.surface[i]);
+      k[i] = surface ? slotKind(i, surface->format, surface->width, surface->height, 3200, 2136) : SlotKind::none;
+    }
+  };
+  auto swap = [&](const SwapLayers &s) {
+    SlotKind k[kLayers];
+    kindsOf(s, k);
+    return present(d, roles, pipe, s, k);
+  };
+  // The base frame with the cursor (0x3), then 120 pointer moves as cursor-only swaps (0x2): one DMA4 flush each, 119 moves
+  // after the first show, the desktop flipped once and never recomposed for the pointer.
+  assert(swap({.mask = 0x3, .surface = {&desktop, &arrow}, .x1 = 10, .y1 = 10, .dirty = {}}));
+  assert(d.fPlaneSwaps == 1 && d.fPlaneMoves == 0 && d.fPlaneSurfaceChanges == 1 && d.fPanel.flipped && d.dpu.calls[0].flipFrame);
+  for (int i = 1; i <= 120; ++i)
+    assert(swap({.mask = 0x2, .surface = {nullptr, &arrow}, .x1 = 10 + i, .y1 = 10 + 2 * i, .dirty = {}}));
+  assert(d.fPlaneSwaps == 121 && d.fPlaneMoves == 120 && d.fPlaneSurfaceChanges == 1);
+  for (size_t i = 1; i < d.dpu.calls.size(); ++i) assert(!d.dpu.calls[i].flipFrame);
+  // A glyph change (I-beam) is a new surface, not a move; a redraw of the same glyph a new seed.
+  assert(swap({.mask = 0x2, .surface = {nullptr, &beam}, .x1 = 130, .y1 = 250, .dirty = {}}));
+  beam.seed = 2;
+  assert(swap({.mask = 0x2, .surface = {nullptr, &beam}, .x1 = 130, .y1 = 250, .dirty = {}}));
+  assert(d.fPlaneSurfaceChanges == 2 && d.fPlaneSeedChanges == 1 && d.fPlaneMoves == 120);
+  // Swap 1952's shape: slot 0 cleared, the '&BGA' desktop on slot 1, video on slot 2. The desktop is flipped as the base, the
+  // DMA4 plane hides (never handed the desktop), nothing goes black.
+  const size_t before = d.dpu.calls.size();
+  assert(swap({.mask = 0x7, .surface = {nullptr, &lossless, &video}, .dirty = {}}));
+  assert(d.dpu.calls.size() == before + 1 && d.dpu.calls.back().flipFrame && d.dpu.calls.back().frame.surface == &lossless &&
+         !d.dpu.calls.back().glyph.surface && !d.fCursorPlaneShown);
+  // The desktop returns to slot 0 with the pointer on slot 1: moves resume.
+  assert(swap({.mask = 0x3, .surface = {&desktop2, &arrow}, .x1 = 1, .y1 = 1, .dirty = {}}));
+  assert(swap({.mask = 0x2, .surface = {nullptr, &arrow}, .x1 = 2, .y1 = 1, .dirty = {}}));
+  assert(d.fPlaneMoves == 121 && d.fCursorPlaneShown);
+  // The runtime switch off: the copy thread draws the pointer itself, the counters stay.
+  gEnabled = false;
+  const auto swaps = d.fPlaneSwaps;
+  assert(!swap({.mask = 0x2, .surface = {nullptr, &arrow}, .x1 = 3, .y1 = 1, .dirty = {}}));
+  assert(d.fPlaneSwaps == swaps);
+  for (unsigned r = 0; r < unsigned(PianoDpuCursorResult::count); ++r) assert(!d.refusals[r]);
+  std::puts("NativeGopDisplay cursor path: 120 cursor-only moves -> 120 plane_moves, glyph/seed changes, swap-1952 desktop on slot 1 passed");
+}
+'''
+with tempfile.TemporaryDirectory() as temp:
+    source = Path(temp) / 'cursor_path.cpp'
+    source.write_text('#include "cursor_path_fixture.h"\n' + body + main)
+    binary = source.with_suffix('')
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', tests,
+                    source, '-o', binary], check=True)
+    subprocess.run([binary], check=True)
