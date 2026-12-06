@@ -2,10 +2,13 @@
 
 from dataclasses import dataclass, field
 import json
+from pathlib import Path
 import re
 import shlex
 import struct
+import subprocess
 from subprocess import SubprocessError
+import sys
 from time import monotonic, sleep
 
 from pad_userland_gate import ADRENO_FRAMEWORKS, CDHASH
@@ -14,6 +17,10 @@ GUI_TIMEOUT = 180
 GUI_GRACE = 120
 STABLE_SECONDS = 60
 FRAME_INTERVAL = 10
+# A dark lock screen composes no frames until input arrives. A one-pixel pointer
+# nudge (out and back) wakes the panel without typing into any focused field.
+WAKE_MOTIONS = (("1", "0"), ("-1", "0"))
+WAKE_TIMEOUT = 20
 CRYPTEX_METAL = ADRENO_FRAMEWORKS[1] + "NativeAdrenoMetal"
 METAL_ERRORS = ("No suitable Metal devices", "Metal device initially absent")
 
@@ -204,6 +211,46 @@ def pre_deploy_reports(run, boot, cutoff, log):
     return fields.get("REPORT", [])
 
 
+def wake_panel(run, log):
+    """Send a net-zero pointer nudge through the tablet's USB HID input port."""
+    device = getattr(getattr(run, "args", None), "input_device", None)
+    repo = getattr(run, "repo", None)
+    if not device or repo is None:
+        return False
+    helper = Path(repo) / "tooling/native/piano-input.py"
+    try:
+        if not helper.is_file():
+            raise OSError(f"missing {helper}")
+        for dx, dy in WAKE_MOTIONS:
+            # The helper's replies can echo input data. Discard both streams.
+            subprocess.run([sys.executable, "-B", str(helper), "--device", device, "move", dx, dy],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           cwd=repo, timeout=WAKE_TIMEOUT, check=True)
+    except (OSError, SubprocessError) as error:
+        with log.open("a") as handle:
+            print(f"[panel wake unavailable: {type(error).__name__}]", file=handle)
+        return False
+    with log.open("a") as handle:
+        print("[panel wake] pointer nudge sent before the next frame sample", file=handle)
+    return True
+
+
+class PanelWaker:
+    """Wake a dark panel when the frame counters stop, at most once per frame interval."""
+
+    def __init__(self, run, log):
+        self.run, self.log, self.last = run, log, None
+        self.sent = 0
+
+    def stalled(self):
+        now = monotonic()
+        if self.last is not None and now - self.last < FRAME_INTERVAL:
+            return
+        self.last = now
+        if wake_panel(self.run, self.log):
+            self.sent += 1
+
+
 def scanout_counters(result):
     ring = result.get("FLIP_RING", [])
     flips, swaps = result.get("FLIPS", []), result.get("SWAPS", [])
@@ -282,14 +329,18 @@ def verify_panel_scanout(run, boot, log):
     # still needs one continuous WindowServer and fresh scanout evidence.
     deadline = monotonic() + 80  # Allow the periodic DPU report to roll over.
     expected_ws, previous = None, {}
+    waker = PanelWaker(run, log)
     while monotonic() < deadline:
         ws, counters = sample_windowserver(run, log, deadline, boot, mode="panel")
         if ws is None or (expected_ws is not None and ws != expected_ws):
             raise GuiUnverified("WindowServer missing or changed during panel verification")
         expected_ws = ws
+        sampled = bool(previous)
         if evidence := frame_progress(previous, counters):
-            run.log(f"Panel scanout verified: {evidence}")
+            run.log(f"Panel scanout verified: {evidence}" + (" after a panel wake" if waker.sent else ""))
             return
+        if sampled:
+            waker.stalled()
         sleep(max(0, min(FRAME_INTERVAL, deadline - monotonic())))
     raise GuiUnverified("panel frame counters did not advance")
 
@@ -306,6 +357,7 @@ def verify_gui_alive(run, boot, cache, log, deadline, *, check_boot=None):
     observed_absence = False
     reason = "no GUI probe could complete"
     backoff = 2
+    waker = PanelWaker(run, log)
     while monotonic() < deadline:
         if check_boot is not None:
             check_boot()
@@ -327,14 +379,18 @@ def verify_gui_alive(run, boot, cache, log, deadline, *, check_boot=None):
                     if now + STABLE_SECONDS >= deadline:
                         deadline = grace_deadline
                     reason = f"insufficient samples to verify WindowServer PID {ws[0]} for {STABLE_SECONDS} s"
+                sampled = bool(previous_counters)
                 frame_evidence = frame_progress(previous_counters, counters) or frame_evidence
+                if not frame_evidence and sampled and counters:
+                    waker.stalled()
                 if now - stable_since >= STABLE_SECONDS:
                     if frame_evidence or not metal_checked:
                         cdhash = verify_metal(run, log, deadline, boot, ws, cache)
                         metal_checked = True
                     if frame_evidence:
+                        woke = f" after {waker.sent} panel wake(s)" if waker.sent else ""
                         run.log(f"GUI verified: WindowServer PID {ws[0]} stable for {now - stable_since:.0f} s, "
-                                f"{frame_evidence}, no new crash reports or Metal errors, "
+                                f"{frame_evidence}{woke}, no new crash reports or Metal errors, "
                                 f"NativeAdrenoMetal CDHash {cdhash} in ESP")
                         return
                     reason = ("panel frame counters did not advance" if previous_counters

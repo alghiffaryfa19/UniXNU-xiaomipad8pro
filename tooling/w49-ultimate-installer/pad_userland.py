@@ -417,6 +417,10 @@ class AquaSession:
     output: str
 
 
+REGISTRATION_PENDING = re.compile(r"(?:^|: )piano-first-login: registration pending for uid [1-9][0-9]*$", re.MULTILINE)
+REGISTRATION_WAIT = 120
+REGISTRATION_POLL = 10
+
 AQUA_ROW = re.compile(r"^PIANO_AQUA\t(READY|PENDING|LOGINWINDOW)\t(\?|[\w.-]+)\t(-|[\w.-]+:[1-9]\d*)\t(\d+)$",
                       re.MULTILINE | re.ASCII)
 
@@ -461,15 +465,40 @@ def deployment_session(run, log, boot_session=""):
     return AquaSession("" if auto == "-" else auto, None, result.stdout)
 
 
+def registration_pending(result):
+    """True when --check failed only because the first-login worker has not yet registered a user."""
+    if result.returncode == 0:
+        return False
+    text = (result.stdout or "") + "\n" + (getattr(result, "stderr", "") or "")
+    return bool(REGISTRATION_PENDING.search(text))
+
+
 def aqua_session(run, log, mode, *pins):
     if mode == "deploy":
         return deployment_session(run, log, *pins)
     command = shlex.join(["/bin/sh", "-c", AQUA_PROBE, "pad-aqua", mode, *pins])
-    for attempt in range(2):
+    changed = False
+    pending_deadline = None
+    while True:
         result = run.remote(command, log, timeout=480, sudo=True, gui_probe=True)
-        if result.returncode != 75 or "PIANO_AQUA_CHANGED" not in result.stdout.splitlines() or attempt:
+        if (result.returncode == 75 and "PIANO_AQUA_CHANGED" in result.stdout.splitlines()
+                and not changed):
+            changed = True
+            run.log("Console session changed during qualification. Rechecking the stage in the current session.")
+            continue
+        if not registration_pending(result):
             break
-        run.log("Console session changed during qualification. Rechecking the stage in the current session.")
+        # The first-login worker registers Piano Monitor's login items after the
+        # console user's GUI domain appears. Older stages' --check reports that
+        # queue as a failure while it is still in progress.
+        now = time.monotonic()
+        if pending_deadline is None:
+            pending_deadline = now + REGISTRATION_WAIT
+            run.log(f"First-login registration in progress. Rechecking for up to {REGISTRATION_WAIT} s.")
+        if now >= pending_deadline:
+            run.log(f"First-login registration still pending after {REGISTRATION_WAIT} s.")
+            break
+        time.sleep(max(0, min(REGISTRATION_POLL, pending_deadline - now)))
     rows = AQUA_ROW.findall(result.stdout)
     check(len(rows) == 1 and rows[0][1] != "?" and ((rows[0][0] == "READY") == (rows[0][2] != "-")),
           f"Cannot verify the console Aqua session (exit {result.returncode}). See {log}")
