@@ -1317,6 +1317,19 @@ extern "C" bool piano_video_native_ready(void)
   return gArgs.level == 6 && gNativeLock && gBringup.dmaHeld;
 }
 
+// Row 66 v3: the native layer hosts ONE decoder session at a time, by construction at six points. (1) stream::Owner is one
+// lease: acquire succeeds only from Idle (-16 otherwise). (2) gNativeOwner is one owner and every piano_video_native_* call
+// checks it. (3) SelfTest is one HFI session: its queue drain fails any response of another session id (VideoSession.h receive).
+// (4) One SMMU table under one L1 entry (1 GiB of IOVA) with at most (kMaxSessionTablePages - kTablePages) x 2 MiB = 768 MiB
+// of arena (vsmmu::sessionTablePages). (5) One wired arena. (6) One A2H waiter shared by the workers. The arithmetic alone
+// settles two 4K sessions: a 3840x2160 Main10 layout is 716914688 bytes (684 MiB with the 2 MiB rounding: ten DPB+RAW pairs
+// 418 MB, two scratch generations 282 MB, two inputs 14 MB), so two are 1368 MiB, beyond the 768 MiB table and the 1 GiB L1
+// entry. The VT host refuses a client's second decoder with this limit named instead of letting it fall to software unseen.
+extern "C" unsigned piano_video_native_session_limit(void)
+{
+  return 1;
+}
+
 // The 684 MiB 4K layout reservation is held, from any source (VideoMixedArena.h wideReservationHeld): piano-video-4k=1 or the
 // RAM16G mixed arena (piano-extra-ram=1 piano-video-extra-ram=1 piano-video-extra-ram-hevc=1), region0 and/or XNU pages. A
 // mixed request that fell back to the 256 MiB arena is not (arenaBytes is then kAvcArenaBytes).

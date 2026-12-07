@@ -31,6 +31,10 @@ bool piano_video_native_ready(void);
 bool piano_video_native_wide_hevc(void);
 // The wide reservation and machdep.piano_video_avc_wide: AVC to 4096x2160 level 5.2 (AVC-4K.md).
 bool piano_video_native_wide_avc(void);
+// Row 66 v3: how many decoder sessions the native layer hosts at once (1: one lease, one owner, one HFI session, one
+// arena of at most 768 MiB where a 4K Main10 session is 684 MiB). The VT host's +dec gate asks before it admits a client's
+// second decoder; the limit and its reasons are in the refusal it logs.
+unsigned piano_video_native_session_limit(void);
 // Reserve the exclusive core without powering it. Native session IDs are fresh.
 int piano_video_native_open(uint32_t *session);
 // Metadata-only control path, before a successful VT StartSession reply. Opens

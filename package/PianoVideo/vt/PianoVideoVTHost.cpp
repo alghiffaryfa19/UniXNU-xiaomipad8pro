@@ -68,6 +68,10 @@ namespace {
 struct VtStats {
   uint64_t created=0, refusedBusy=0, refusedOther=0, started=0, declined=0, rejected=0, nativeBusy=0, prepareFailed=0, closed=0;
   uint64_t parked=0, parkedFrames=0, retired=0, retired2nd=0, quietTimeouts=0;
+  // Row 66 v3: the most decoders one client held live at once, and how many +dec were admitted beside a live decoder
+  // (machdep.piano_video_vt_state concurrent-high-water / second-session-admits; both stay 1 / 0 with the limit of 1).
+  unsigned liveMax=0;
+  uint64_t secondAdmits=0;
   uint32_t inFlightMax=0;
   uint64_t repliesAtAccept=0, orderPrevented=0;
   uint64_t largestAu=0, refusedAuCap=0, refusedMessage=0;
@@ -206,7 +210,12 @@ struct Client {
   char name[32] = {};
   bool aerialsSyncLogged = false;
   IOLock *lock = nullptr;
-  Session *session = nullptr;
+  // Row 66 v3: the client's live decoders. `session` is the first: the park/retire gate and every one-decoder path read it.
+  // `second` holds a decoder only while the client runs two at once, which the native layer's piano_video_native_session_limit()
+  // must allow (the kext answers 1, so it stays null there and every client is the one-pointer client it was). Requests and
+  // guest replies are addressed by UUID (findSession); each -dec/dinv/close touches only the session it names.
+  static constexpr unsigned Live = 2;
+  Session *session = nullptr, *second = nullptr;
   static constexpr unsigned Parked = 4;
   Session *parked[Parked] = {};
   encoder::EncoderSession *encoderSession = nullptr;
@@ -215,6 +224,17 @@ struct Client {
   uint64_t nextRequest = 100;
   uint64_t takeRequest() { return nextRequest ? nextRequest++ : 0; }
 };
+// Row 66 v3: the live decoder owning a UUID. Every decoder message and every guest reply (Dbuf, Demt) carries it.
+Session *findSession(const Client *c,const uint8_t *uuid){
+  if(c->session&&!memcmp(c->session->uuid,uuid,16))return c->session;
+  if(c->second&&!memcmp(c->second->uuid,uuid,16))return c->second;
+  return nullptr;
+}
+unsigned liveSessions(const Client *c){return unsigned(c->session!=nullptr)+unsigned(c->second!=nullptr);}
+// Frees the slot holding s. The other slot is untouched.
+void detachLive(Client *c,Session *s){if(c->session==s)c->session=nullptr;else if(c->second==s)c->second=nullptr;}
+// The first free live slot; nullptr when the client holds its Live limit.
+Session **freeLiveSlot(Client *c){if(!c->session)return &c->session;if(!c->second)return &c->second;return nullptr;}
 void delivered(Session *s) {
   droidvm_vthost_frames_out=droidvm_vthost_frames_out+1;
   __atomic_fetch_add(&s->client->stats().frames, 1, __ATOMIC_RELAXED);
@@ -1222,13 +1242,18 @@ void destroy(Session *s){
 }
 // The transport serializes selectors and client close. Keep a retired decoder
 // attached until its worker releases the IOSurface and exclusive native lease.
+// Row 66 v3: over both live slots. A slot whose worker joined after its fence is destroyed; the other slot is untouched.
 void reapAbandonedDecoder(Client *c){
-  Session *s=c->session;if(!s)return;
-  IOLockLock(s->lock);const bool done=s->abandoning&&!s->workerRunning;IOLockUnlock(s->lock);
-  if(done){c->session=nullptr;destroy(s);}
+  Session *const live[Client::Live]={c->session,c->second};
+  for(Session *s:live){
+    if(!s)continue;
+    IOLockLock(s->lock);const bool done=s->abandoning&&!s->workerRunning;IOLockUnlock(s->lock);
+    if(done){detachLive(c,s);destroy(s);}
+  }
 }
-void abandonDecoder(Client *c){
-  Session *s=c->session;
+// Fences the named live decoder (its -dec, its UUID removal, a failed start); never the client's other one.
+void abandonDecoder(Client *c,Session *s){
+  if(!s)return;
   IOLockLock(s->lock);fenceAbandoned(s);IOLockUnlock(s->lock);
   reapAbandonedDecoder(c);
 }
@@ -1246,9 +1271,10 @@ constexpr unsigned kQuietPollMs=10;
 //   - a started decoder with nothing accepted, rejected or owed by the guest for piano_video_vt_park_ms stops its worker
 //     (STOP, CLOSE: the ordinary healthy close) and moves to the parked list, so the new decoder can take the native lease.
 // Nothing is owed to the guest in either case, so waiting for the worker here cannot need the selector this call holds.
-// True when c->session is free afterwards.
-bool retireForNewDecoder(Client *c){
-  Session *s=c->session;if(!s)return true;
+// Row 66 v3: s is the live decoder to retire (the one at the client's limit, or the one whose UUID the new decoder reuses).
+// True when s's slot is free afterwards.
+bool retireForNewDecoder(Client *c,Session *s){
+  if(!s)return true;
   IOLockLock(s->lock);
   const uint64_t idle=nowMs()-s->lastFrameMs;
   gVt.lastRefusedIdleMs=idle;gVt.lastRefusedPending=s->frames.pending;
@@ -1265,7 +1291,7 @@ bool retireForNewDecoder(Client *c){
     // existing wait-then-destroy branch below, with its park-ms gate unchanged.
     const uint32_t native=s->leased;
     IOLockUnlock(s->lock);
-    c->session=nullptr;destroy(s);++gVt.retired;
+    detachLive(c,s);destroy(s);++gVt.retired;
     IOLog("iris-lease: retired errored session %u for a new decoder (client pid %d)\n",native,c->pid);
     return true;
   }
@@ -1274,7 +1300,7 @@ bool retireForNewDecoder(Client *c){
   if(s->abandoning){
     while(s->workerRunning)IOLockSleep(s->lock,&s->workerRunning,THREAD_UNINT);
     IOLockUnlock(s->lock);
-    c->session=nullptr;destroy(s);++gVt.retired;return true;
+    detachLive(c,s);destroy(s);++gVt.retired;return true;
   }
   unsigned slot=0;while(slot<Client::Parked&&c->parked[slot])++slot;
   const bool healthy=!s->admissionDecline&&s->started&&s->workerRunning&&!s->stopping&&!s->invalidating&&!s->firstError;
@@ -1303,7 +1329,7 @@ bool retireForNewDecoder(Client *c){
   s->parked=true;s->stopping=true;
   while(s->workerRunning)IOLockSleep(s->lock,&s->workerRunning,THREAD_UNINT);
   IOLockUnlock(s->lock);
-  c->parked[slot]=s;c->session=nullptr;++gVt.parked;
+  c->parked[slot]=s;detachLive(c,s);++gVt.parked;
   if(waited){
     ++gVt.retired2nd;
     IOLog("vt: client %d second +dec: retired quiet session %u after %llu ms\n",c->pid,s->leased,(unsigned long long)waited);
@@ -1420,7 +1446,7 @@ bool attributes(Session *s) {
 int startError(Session *s,const Header &h,int error){
   s->client->recordDecline();
   if(status(s->client,h,error))return 0;
-  if(!s->started)abandonDecoder(s->client);
+  if(!s->started)abandonDecoder(s->client,s);
   return kDecodeError;
 }
 int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
@@ -1703,10 +1729,10 @@ void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
   else if(wide)IOLog("PianoVideoVT RAM16G: dcap codec %08x HEVC-admission-level%u geometry3840x2160 runtime-unqualified 1\n",uint32_t(codec),pianovideo::codec::hevcMaxLevel(wide,hevcL61));
   else IOLog("PianoVideoVT V9d: dcap codec %08x version6 metadata-only native-owner-unchanged 1 HEVC-admission-level120 geometry1920x1080 runtime-unqualified 1\n",uint32_t(codec));
 }
-void properties(Client *c,const Header &h,bool value) {
+void properties(Client *c,const Header &h,bool value,Session *owned=nullptr) {
   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[512];int root;
   if(value){
-    Session *s=c->session;bool hardware=false;
+    Session *s=owned;bool hardware=false;
     if(s){IOLockLock(s->lock);hardware=s->started&&!s->stopping;IOLockUnlock(s->lock);}
     root=p->boolean(hardware);
   }
@@ -1725,7 +1751,7 @@ void *droidvm_vthost_client_open(void *transport,bool (*sendFn)(void *,const uin
   proc_name(pid,c->name,sizeof c->name);   // row 66: the +dec gate reads it; empty when the process cannot be named
   return c;
 }
-void droidvm_vthost_client_close(void *host){Client *c=static_cast<Client *>(host);if(!c)return;encoder::destroy(c->encoderSession);destroy(c->session);
+void droidvm_vthost_client_close(void *host){Client *c=static_cast<Client *>(host);if(!c)return;encoder::destroy(c->encoderSession);destroy(c->session);destroy(c->second);
   for(auto *&p:c->parked){destroy(p);p=nullptr;}
   IOLockFree(c->lock);delete c;}
 bool piano_video_vt_timing_init(){timingLock=IOLockAlloc();return timingLock!=nullptr;}
@@ -1780,7 +1806,8 @@ void piano_video_vt_report(char *text,unsigned long size){
     "native-busy %llu prepare-failed %llu closed %llu parked %llu parked-frames %llu retired %llu frames-in %u frames-out %u errors %u "
     "last-error stage %u value %d last-refused pid %d idle-ms %llu pending %u last-declined %ux%u last-native-busy pid %d rc %d"
     " au-cap %u largest-au %llu au-refused-over-cap %llu message-refused %llu lease-recovered %llu"
-    " retired-on-second-dec %llu quiet-wait-timeouts %llu in-flight-max %u replies-at-accept %llu out-of-order-prevented %llu\n",
+    " retired-on-second-dec %llu quiet-wait-timeouts %llu in-flight-max %u replies-at-accept %llu out-of-order-prevented %llu"
+    " concurrent-high-water %u second-session-admits %llu\n",
     __atomic_load_n(&piano_video_vt_park_ms,__ATOMIC_ACQUIRE),(unsigned long long)v.created,(unsigned long long)v.refusedBusy,
     (unsigned long long)v.refusedOther,(unsigned long long)v.started,(unsigned long long)v.declined,(unsigned long long)v.rejected,
     (unsigned long long)v.nativeBusy,(unsigned long long)v.prepareFailed,(unsigned long long)v.closed,(unsigned long long)v.parked,
@@ -1790,7 +1817,7 @@ void piano_video_vt_report(char *text,unsigned long size){
     contract::auCapBytes(),(unsigned long long)v.largestAu,(unsigned long long)v.refusedAuCap,(unsigned long long)v.refusedMessage,
     (unsigned long long)piano_video_lease_recovered,(unsigned long long)v.retired2nd,(unsigned long long)v.quietTimeouts,
     __atomic_load_n(&v.inFlightMax,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&v.repliesAtAccept,__ATOMIC_RELAXED),
-    (unsigned long long)__atomic_load_n(&v.orderPrevented,__ATOMIC_RELAXED));
+    (unsigned long long)__atomic_load_n(&v.orderPrevented,__ATOMIC_RELAXED),v.liveMax,(unsigned long long)v.secondAdmits);
   // piano-video-codecs (non-zero only): who asked for a stub VP9/AV1 session.
   if(__atomic_load_n(&piano_video_codecs_mask,__ATOMIC_ACQUIRE)){
     const unsigned long used=strlen(text);
@@ -1823,7 +1850,7 @@ void droidvm_vthost_uuid_removed(void *host,const uint8_t *uuid){
   auto *c=static_cast<Client *>(host);
   if(!c)return;
   IOLockLock(c->lock);
-  if(c->session&&!memcmp(c->session->uuid,uuid,16))abandonDecoder(c);
+  if(Session *live=findSession(c,uuid))abandonDecoder(c,live);
   unsigned slot=0;
   if(Session *p=parkedSession(c,uuid,&slot)){c->parked[slot]=nullptr;destroy(p);}
   auto *s=c->encoderSession;
@@ -1861,9 +1888,11 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     }
     IOLockUnlock(c->lock);
   }
-  Session *s=c->session;
+  Session *s;
   if(h.flags==FlagGuestReply){
-    if(!s||memcmp(s->uuid,h.uuid,16))return -1;
+    // Row 66 v3: a reply reaches the live decoder that owns the reply's UUID, whichever slot it is in.
+    s=findSession(c,h.uuid);
+    if(!s)return -1;
     int32_t error=kDecodeError;paramS32(m,n,cc(",err"),error);Param uuid;bool hasSurface=false;
     if(h.type==cc("Dbuf")&&!error){
       hasSurface=surfaces==1&&ids&&ids[0]&&param(m,n,cc(",uui"),uuid)&&uuid.type==cc("=uui")&&uuid.size==16;
@@ -1910,7 +1939,7 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
   }
   IOLockLock(c->lock);
   reapAbandonedDecoder(c);
-  s=c->session;const bool owned=s&&!s->abandoning&&!memcmp(s->uuid,h.uuid,16);
+  s=findSession(c,h.uuid);const bool owned=s&&!s->abandoning;
   if(h.type==cc("decs")||h.type==cc("encs"))inventory(c,h);
   else if(h.type==cc("dcap"))capabilities(c,h,m,n);
   else if(contract::jpegMessage(h.type)){
@@ -1938,15 +1967,33 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     }
     // A new decoder may reuse a parked predecessor's UUID: that one is gone for the client.
     {unsigned slot=0;if(Session *old=parkedSession(c,h.uuid,&slot)){c->parked[slot]=nullptr;destroy(old);}}
-    const bool free=retireForNewDecoder(c);
-    if(!free||c->session||(c->encoderSession&&!memcmp(c->encoderSession->uuid,h.uuid,16))||
+    // Row 66 v3: up to Client::Live decoders per client, but only as many at once as the native layer hosts
+    // (piano_video_native_session_limit; the kext answers 1). With a slot and a native session to spare the new decoder is
+    // created beside the running one, which keeps its lease and its pictures. Otherwise a predecessor goes first: the live
+    // decoder whose UUID this request reuses, else (at the limit) each live decoder in turn through the park/retire gate.
+    const unsigned capacity=piano_video_native_session_limit();
+    const unsigned limit=capacity<Client::Live?capacity:Client::Live;
+    Session *const live[Client::Live]={c->session,c->second};
+    bool free=true;
+    if(s)free=retireForNewDecoder(c,s);   // the live decoder whose UUID this request reuses goes first, as before
+    else for(Session *old:live){          // so does one the client already gave up whose worker is still closing
+      if(free&&old&&old->abandoning)free=retireForNewDecoder(c,old);
+    }
+    if(free&&liveSessions(c)>=limit)      // at the limit: retire only until one slot is free
+      for(Session *old:live){if(!free||liveSessions(c)<limit)break;free=retireForNewDecoder(c,old);}
+    if(!free||liveSessions(c)>=limit||(c->encoderSession&&!memcmp(c->encoderSession->uuid,h.uuid,16))||
       !haveCodec||!codecAdmitted(uint32_t(codec))){
       c->recordDecline();
-      if(c->session){
-        // One decoder per client: VideoToolbox takes its next decoder (software) for the session it is creating.
+      if(liveSessions(c)){
+        // A decoder of this client is still open and the native layer hosts no further session: VideoToolbox takes its next
+        // decoder (software VCPHEVC in VTDecoderXPCService) for the VT session it is creating, for that session's whole life.
+        // Loud on purpose (row 66 v3): the status and the limit travel with the line, so a software aerial is never silent.
         ++gVt.refusedBusy;gVt.lastRefusedPid=c->pid;
-        IOLog("PianoVideoVT state: +dec pid %d refused: the client's decoder is still open (idle %llu ms, pending %u, park-ms %u)\n",
-          c->pid,gVt.lastRefusedIdleMs,gVt.lastRefusedPending,__atomic_load_n(&piano_video_vt_park_ms,__ATOMIC_ACQUIRE));
+        IOLog("PianoVideoVT state: +dec pid %d refused: the client's decoder is still open (idle %llu ms, pending %u, park-ms %u); "
+          "+dec status %d, VideoToolbox selects software for this VT session: the native layer hosts %u decoder session(s) at a time "
+          "(one lease, one HFI session, one arena of at most 768 MiB; a 4K Main10 session is 684 MiB, two are 1368 MiB)\n",
+          c->pid,gVt.lastRefusedIdleMs,gVt.lastRefusedPending,__atomic_load_n(&piano_video_vt_park_ms,__ATOMIC_ACQUIRE),
+          kUnsupported,capacity);
       }else ++gVt.refusedOther;
       status(c,h,kUnsupported);
     }else{
@@ -1962,7 +2009,16 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
         Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",hin"),*p,info);
         const bool sent=send(c,w,b);delete p;
         if(!sent){destroy(s);c->recordDecline();IOLockUnlock(c->lock);return kDecodeError;}
-        c->session=s;droidvm_vthost_sessions=droidvm_vthost_sessions+1;++gVt.created;s->lastFrameMs=nowMs();
+        Session **slot=freeLiveSlot(c);   // null only if the client holds its limit (counted above as a refusal)
+        if(!slot){destroy(s);c->recordDecline();status(c,h,kUnsupported);IOLockUnlock(c->lock);return 0;}
+        *slot=s;droidvm_vthost_sessions=droidvm_vthost_sessions+1;++gVt.created;s->lastFrameMs=nowMs();
+        const unsigned live=liveSessions(c);
+        if(live>gVt.liveMax)gVt.liveMax=live;
+        if(live>1){
+          ++gVt.secondAdmits;
+          IOLog("PianoVideoVT row66 v3: +dec pid %d admitted beside a live decoder (live %u, client limit %u, native limit %u): "
+            "both decode in hardware, each closes alone\n",c->pid,live,limit,capacity);
+        }
         IOLog("PianoVideoVT V9: +dec selected com.unixnu.pianovideo.decoder.%s codec %08x pid %d\n",
           uint32_t(codec)==cc("hvc1")?"hevc":uint32_t(codec)==cc("vp09")?"vp9":uint32_t(codec)==cc("av01")?"av1":"avc",
           uint32_t(codec),c->pid);
@@ -2061,9 +2117,10 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
       else if(!running){closeIdle(s);status(c,h,(s->closeError||s->completionError)?kDecodeError:0);}
       break;
     }
-    case cc("-dec"):abandonDecoder(c);break;
+    // Row 66 v3: both address the session the message names (s is owned here), never the client's other decoder.
+    case cc("-dec"):abandonDecoder(c,s);break;
     case cc("dsup"):properties(c,h,false);break;
-    case cc("dcop"):{Param p;char key[96]="";if(param(m,n,cc(",key"),p)&&plistString(p.value,p.size,key,sizeof key)&&!strcmp(key,"UsingHardwareAcceleratedVideoDecoder"))properties(c,h,true);else status(c,h,-12900);break;}
+    case cc("dcop"):{Param p;char key[96]="";if(param(m,n,cc(",key"),p)&&plistString(p.value,p.size,key,sizeof key)&&!strcmp(key,"UsingHardwareAcceleratedVideoDecoder"))properties(c,h,true,s);else status(c,h,-12900);break;}
     case cc("dset"):case cc("dmul"):status(c,h,-12900);break;
     default:droidvm_vthost_unknown=droidvm_vthost_unknown+1;droidvm_vthost_last_unknown=h.type;if(h.flags&FlagRequest)status(c,h,-12900);break;
   }
