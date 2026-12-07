@@ -52,8 +52,18 @@ def cache(count):
 
 
 COMMON = """
-import hashlib, json, struct, tomllib
+import hashlib, importlib.util, json, struct, tomllib
+from pathlib import Path
 OLD_DARWINBOOT_WINDOW_MAX = 8192 << 20
+# The real RAM SKU table (tooling/adt/ram_profiles.py): the installer's window gate is tested against it.
+_spec = importlib.util.spec_from_file_location('ram_profiles', __RAM_PROFILES__)
+_table = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_table)
+def ram_profiles():
+    return _table
+def ram_profile_of_window(window):
+    row = _table.of_window(window)
+    return row.name if row else None
 toml_loads = tomllib.loads
 def trust_hashes(data):
     first = struct.unpack_from('<I', data, 4)[0]
@@ -73,7 +83,9 @@ def fat32_read(image, expected_sha):
       'EFI/UniXNU/unixnu.toml': b'[boot]\\ndefault="macos-27.3"\\n[[entry]]\\nid="macos-27.3"\\ntype="xnu"\\npath="Payloads/k273/kernel.macho"\\n'}}
 def adt_ram_window(adt):
     return adt
-"""
+""".replace("__RAM_PROFILES__", repr(str(HERE.parents[1] / "adt" / "ram_profiles.py")))
+sys.path.insert(0, str(HERE.parents[1] / "adt"))
+import ram_profiles  # noqa: E402  the RAM SKU table the installer reads through the repository's common.py
 
 
 class InstallTests(unittest.TestCase):
@@ -448,6 +460,7 @@ finally:
     def test_preflight_rejects_image_cap_wrong_unit_and_checksum(self):
         for options, message in (({"count": 41}, "41 modules"), ({"lba": 123}, "not built for LBA"),
                                  ({"window": 9000 * MIB}, "Unsupported DarwinBoot"),
+                                 ({"window": 12288 * MIB}, "Unsupported DarwinBoot"),
                                  ({"window": 0}, "Unsupported DarwinBoot")):
             with self.subTest(options=options):
                 self.setup_image(**options)
@@ -461,6 +474,43 @@ finally:
         self.assertEqual(rc, 1, output)
         self.assertIn("ESP image SHA-256 differs", output)
         self.assertFalse(self.calls())
+
+    def test_ram_profile_windows_need_the_unverified_flag_and_set_the_fd_flag(self):
+        """8g and 12g (tooling/adt/ram_profiles.py) pass the window gate only with --unverified-ram; the log names the SKU, and the
+        writer gets the FD flag exactly when the request is above the old DarwinBoot's 8 GiB (12g yes, 8g no)."""
+        for name, flag in (("12g", "1"), ("8g", None)):
+            row = ram_profiles.get(name)
+            with self.subTest(sku=name):
+                self.setUp()
+                self.setup_image(window=row.owned)
+                rc, output = self.run_tool()
+                self.assertEqual(rc, 1, output)
+                self.assertIn(f"ESP RAM profile {name} was never verified on a real unit", output)
+                self.assertFalse(self.calls())
+                rc, output = self.run_tool("--unverified-ram")
+                self.assertEqual(rc, 0, output)
+                self.assertIn(f"{row.window_mib} MiB RAM window ({name})", output)
+                self.assertIn(f"RAM profile {name}: NOT verified on a real unit (--unverified-ram)", output)
+                self.assertEqual(self.calls("writer2")[0][3], flag)
+        self.assertEqual(RAM_WINDOW, ram_profiles.get("16g").owned, "the default window is the 16g row's")
+
+    def test_ram_profile_must_fit_the_units_ddr_run(self):
+        """A 16g ESP on a unit whose DDR run ends at the 12 GB top is refused with both tops named before anything is written;
+        the 12g ESP fits it (still unverified on a unit), and the 8g one fits every unit."""
+        self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
+        self.setup_image()
+        rc, output = self.run_tool()
+        self.assertEqual(rc, 1, output)
+        self.assertIn("ESP RAM profile 16g (DDR run to 0xc00000000) does not fit this unit's DDR run (top 0xb00000000)", output)
+        self.assertFalse(self.calls())
+        for name in ("12g", "8g"):
+            with self.subTest(sku=name):
+                self.setUp()
+                self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
+                self.setup_image(window=ram_profiles.get(name).owned)
+                rc, output = self.run_tool("--unverified-ram")
+                self.assertEqual(rc, 0, output)
+                self.assertIn(f"RAM window ({name})", output)
 
     def test_nested_builder_manifest_without_window_selects_darwinboot(self):
         self.setup_image()

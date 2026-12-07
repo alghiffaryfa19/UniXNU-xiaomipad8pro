@@ -5,7 +5,7 @@ import argparse
 import base64
 import contextlib
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 import hashlib
 import importlib.util
@@ -31,7 +31,7 @@ import pad_resume
 from pad_maintenance_userland import maintenance_manifest
 from pad_userland import (
     LOGIN_WINDOW_USERS, STAGE, at_login_window, bindfs_refresh_required, check_agents, check_deployed_agents,
-    deployment, deploy, login_with_retry, read_login_secret, repair_metadata,
+    deployment, deploy, desk_login, login_with_retry, read_login_secret, repair_metadata,
 )
 from pad_userland_gate import (
     LEGACY_RECORDS, deployment_input, expected_paths, expected_userland, installed_manifest, live_scan_needs_root,
@@ -39,7 +39,7 @@ from pad_userland_gate import (
 )
 
 MIB = 1 << 20
-RAM_WINDOW = 13308 * MIB
+RAM_WINDOW = 13308 * MIB   # the 16g RAM profile's window (tooling/adt/ram_profiles.py, the table every profile is read from)
 SHA = r"[0-9a-f]{64}"
 BOOT_UUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 SSD = Path(os.environ.get("PIANO_SCRATCH_ROOT") or Path(__file__).resolve().parents[2] / "out/scratch")  # maintainer scratch root
@@ -84,36 +84,52 @@ class Unit:
     esp_mib: int
     gpt: tuple
     data_partition: tuple
-    ram_window: int = RAM_WINDOW   # the ADT RAM window an ESP of this unit may carry (both reference units: the 13 GiB class)
+    # The DDR top of the unit's hole-free run (0x8c0000000..top: tooling/adt/ram_profiles.py): an ESP's RAM profile must fit
+    # below it (read_esp_image). pad1's is measured (its running DT); pad2's is a lower bound: the 24 GB unit boots the 13 GiB
+    # window of the 16g profile, and its own top was never read. Keyword-only: a registry record builds a Unit positionally.
+    ram_top: int | None = field(default=None, kw_only=True)
+    # A registry unit may additionally pin its exact ESP window. The two reference units leave this unset: the RAM-profile
+    # table and DDR-fit check supersede their old single-window gate, and permit safe smaller profiles.
+    ram_window: int | None = None
+    # The LAYOUT KIND picks the writer family, never the --pad label (unit_profile.UnitLayout.kind): 'pad2' is a unit layout
+    # profile's table (the pad2 ESP writer with --profile, the pad2 GPT kit, the serial-checked maintenance boot); 'pad1' is
+    # the fixed legacy layout (the pad1 GPT kit and the legacy cutover writer). A registry record naming a `profile` is pad2;
+    # one with its geometry written out is pad1.
+    layout: str = field(default="pad1", kw_only=True)
+    # The unit layout profile the pad2 writer takes: a registry record's own. None for pad1, and for the pad2 reference unit
+    # (hers is PAD_INSTALL_PAD2_PROFILE).
+    profile: Path | None = field(default=None, kw_only=True)
 
 
 UNITS = {
     "pad1": Unit("0a0b00c3", "192.168.88.2", "en8", 90139648, 1024, (
         "032323ef2bd23a7e091f8ef17a429cec03fc362e369ff6c2e0c611cc48887fce",
         "3eab2656361b18839164288529f815cacdccb21c5bfd666b66876dd2dbbdcdba",
-    ), (90401792, 34150395)),
+    ), (90401792, 34150395), ram_top=0xc00000000),
     "pad2": Unit("0c0d0093", "10.80.1.46", "en11", 37187584, 2048, (
         "9f655075456c837d12dc80146620624bc93a48c6f4c8e1c6788e3c62300c3750",
         "9660c8d8d8853d9344b5fd323707828e9c9683a2554541f1aa8c49d01227e268",
-    ), (37711872, 67375104)),
+    ), (37711872, 67375104), ram_top=0xc00000000, layout="pad2"),
 }
 # UNITS holds the two reference units and nothing else is pinned here: any further unit — every storage class, 128 GB to
 # 2 TB — comes from the registry file PAD_INSTALL_UNITS through units() (2026-12-07 storage-SKU design D5), its numbers read
 # from its own unit layout profile.
 
 
-def profile_geometry(path, where):
+def profile_geometry(path, where, serial=None):
     """(esp_lba, esp_mib, (macos_data first LBA, blocks)) of a unit layout profile, through unit_profile.profile_of: the
-    table is recomputed from the profile's spec and compared there, so a stale profile is refused, never guessed."""
+    table is recomputed from the profile's spec and compared there, so a stale profile is refused, never guessed. SERIAL is
+    the unit the profile is loaded for (a registry record's): the profile's own serial must be it, so a record for unit A
+    never takes unit B's profile, whose ESP LBA and Data span are B's."""
     path = Path(path)
     require(path.is_file(), f"{where}: no unit profile at {path}")
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tooling/persist"))
     try:
         import unit_profile
         try:
-            layout = unit_profile.profile_of(path)
-        except ValueError as exc:
-            raise Stop(f"{where}: {path.name}: {exc}") from None
+            layout = unit_profile.profile_of(path, serial)
+        except ValueError as exc:   # the message already names the profile file
+            raise Stop(f"{where}: {exc}") from None
     finally:
         sys.path.pop(0)
     installable, refused = layout.installable
@@ -127,8 +143,11 @@ def extra_units():
     """The units beyond the two reference ones: the registry file PAD_INSTALL_UNITS, a JSON object label -> record, so a
     unit of any storage class updates without a source change. A record carries serial, maint_host, ssh_iface, gpt (the
     installed tables' two sha256: head, tail) and either `profile` (the unit layout profile: esp_lba, esp_mib and the Data
-    partition span come from its verified table) or esp_lba, esp_mib and data_partition ([first LBA, blocks]) written out;
-    ram_window (bytes) is optional. A missing or bad record is a Stop: never a guess."""
+    partition span come from its verified table, and the profile's own serial must be the record's) or esp_lba, esp_mib and
+    data_partition ([first LBA, blocks]) written out; ram_run_top (the unit's measured DDR run top, bytes) is required and
+    ram_window (bytes) optionally pins the ESP window. The writer family follows the record's shape, never the label: a
+    `profile` is the pad2 kind (the profile writer with that profile), a written-out geometry the pad1 kind.
+    A missing or bad record is a Stop: never a guess."""
     path = os.environ.get("PAD_INSTALL_UNITS")
     if not path:
         return {}
@@ -148,16 +167,24 @@ def extra_units():
                 for value in gpt), f"{where}: gpt must be the installed tables' two sha256 (head, tail)")
         window = record.get("ram_window", RAM_WINDOW)
         require(type(window) is int and window > 0, f"{where}: ram_window must be a positive byte count")
-        if record.get("profile"):
-            esp_lba, esp_mib, data_partition = profile_geometry(record["profile"], where)
+        ram_top = record.get("ram_run_top")
+        require(type(ram_top) is int and ram_top > 0, f"{where}: ram_run_top must be the measured DDR run top in bytes")
+        profile = record.get("profile")
+        if profile:
+            # a unit layout profile is the pad2 kind: its writer takes this very profile (--profile), so a third unit of any
+            # storage class never falls into pad1's writer arm for want of the label "pad2"
+            layout_kind, profile_path = "pad2", Path(profile).expanduser().resolve()
+            esp_lba, esp_mib, data_partition = profile_geometry(profile_path, where, record["serial"])
         else:
+            # the geometry written out: the fixed legacy layout of another unit, pad1's writer family and GPT kit
+            layout_kind, profile_path = "pad1", None
             esp_lba, esp_mib, data = record.get("esp_lba"), record.get("esp_mib"), record.get("data_partition")
             require(type(esp_lba) is int and esp_lba > 0 and type(esp_mib) is int and esp_mib > 0
                     and isinstance(data, (list, tuple)) and len(data) == 2 and all(type(value) is int and value > 0 for value in data),
                     f"{where}: esp_lba, esp_mib and data_partition ([first LBA, blocks]) are required without a profile")
             data_partition = tuple(data)
         out[label] = Unit(record["serial"], record["maint_host"], record["ssh_iface"], esp_lba, esp_mib, tuple(gpt),
-                          tuple(data_partition), window)
+                          tuple(data_partition), window, ram_top=ram_top, layout=layout_kind, profile=profile_path)
     return out
 
 
@@ -331,8 +358,28 @@ def read_esp_image(image, sha, unit, common, record=None):
     recorded_window = record.get("ram_window", window)
     require(type(recorded_window) is int and recorded_window == window,
             f"ESP ADT RAM window differs from its build record (ADT {window}, record {recorded_window!r})")
-    require(0 < window <= common.OLD_DARWINBOOT_WINDOW_MAX or window == unit.ram_window,
-            f"Unsupported DarwinBoot RAM window ({window // MIB} MiB; this unit's is {unit.ram_window // MIB} MiB)")
+    # The RAM profile is read from each ADT's WHOLE geometry, never from the window alone (tooling/adt/ram_profiles.py
+    # window_profile): an ADT whose window says 12g while its DRAM run and /pram are 16g's would pass the unit fit check
+    # below with its /pram above the unit's DDR top.
+    for adt, adt_window in zip(adts, windows):
+        try:
+            common.ram_profiles().window_profile(adt_window, adt)
+        except ValueError as error:
+            raise Stop(f"ESP ADT: {error}") from None
+    # A window above the old DarwinBoot's 8 GiB is taken only as a RAM profile's (tooling/adt/ram_profiles.py: 16g 13308 MiB as
+    # before, 12g 9212, 8g 5116), and a profile's DDR run must fit the unit's own (both tops named when it does not).
+    # A registry unit may also pin its exact window; the reference units use the profile gate alone.
+    ram_profile = common.ram_profile_of_window(window)
+    if window > common.OLD_DARWINBOOT_WINDOW_MAX and unit.ram_window is not None:
+        require(window == unit.ram_window,
+                f"Unsupported DarwinBoot RAM window ({window // MIB} MiB; this unit's is {unit.ram_window // MIB} MiB)")
+    require(0 < window <= common.OLD_DARWINBOOT_WINDOW_MAX or ram_profile is not None,
+            f"Unsupported DarwinBoot RAM window ({window // MIB} MiB)")
+    if ram_profile is not None and unit.ram_top is not None:
+        row = common.ram_profiles().get(ram_profile)
+        require(row.fits(unit.ram_top),
+                f"ESP RAM profile {ram_profile} (DDR run to {row.run_top:#x}) does not fit this unit's DDR run (top "
+                f"{unit.ram_top:#x}): build the ESP for the unit's own SKU")
     menu_path = "EFI/UniXNU/unixnu.toml"
     require(menu_path in files, "Missing boot menu in the ESP")
     menu = common.toml_loads(files[menu_path].decode())
@@ -543,11 +590,12 @@ class Install:
 
     def configure(self):
         args, unit = self.args, self.unit
-        pad2 = args.pad == "pad2"
+        # The writer family follows the unit's layout kind, never the --pad label: a registry unit with a unit layout
+        # profile is pad2's (the profile writer, the pad2 GPT kit), whichever label it was registered under.
+        pad2 = unit.layout == "pad2"
         self.fastboot = executable("PAD_INSTALL_FASTBOOT", "fastboot")
         self.maint = path_env("PIANO_MAINT_SHELL", self.repo / "tooling/native/maint-shell.py")
         self.out = self.repo / "out/persistent" / unit.serial
-        self.profile = path_env("PAD_INSTALL_PAD2_PROFILE", Path.home() / ".config/piano/0c0d0093/pad2-triple-os-1tb.json")
         prepared = self.out / "maint/prepared.img"
         stock = self.repo / "private/v1.1.0/release/boot/boot-ram-maintenance.img"
         self.maint_image = prepared if pad2 or prepared.is_file() else stock
@@ -570,6 +618,9 @@ class Install:
             if not (tooling / "esp-write-pad2.py").is_file():
                 tooling = Path.home() / "scratch/wt-sol-c179/tooling/persist"
             self.env["PIANO_PAD2_ESP_TOOLING"] = str(tooling)
+            # the profile writer takes the unit's own profile: a registry record's, or the pad2 reference unit's
+            self.profile = unit.profile or path_env("PAD_INSTALL_PAD2_PROFILE",
+                                                    Path.home() / ".config/piano/0c0d0093/pad2-triple-os-1tb.json")
             require(json.loads(self.profile.read_text()).get("serial") == unit.serial,
                     "Pad2 writer profile does not identify the selected serial")
         else:
@@ -770,7 +821,7 @@ class Install:
 
     def maintenance_ready(self, *, verify_serial=False):
         check = "printf '%s%s\\n' MAINT_ READY"
-        if verify_serial or self.args.pad == "pad2":
+        if verify_serial or self.unit.layout == "pad2":
             check = f"grep -qw androidboot.serialno={self.unit.serial} /proc/cmdline && {check}"
         result = self.ms(check, 5)
         return result.returncode == 0 and "MAINT_READY" in result.stdout.split()
@@ -831,7 +882,8 @@ class Install:
         argv = [sys.executable, "-B", self.writer, "--out", self.out,
                 "--gpt-head", self.pins[0], "--gpt-tail", self.pins[1],
                 "--log", self.run / f"esp-{action}.log"]
-        if self.args.pad == "pad2":
+        if self.unit.layout == "pad2":
+            # the profile writer: the same profile the Unit carries (checked against the serial in configure)
             argv += ["--profile", self.profile]
         else:
             argv += ["--legacy-writer", self.legacy]
@@ -1152,11 +1204,15 @@ class Install:
             login_attempted = self.qualify_deployment_console(identity, folder)
         login = None
         if self.args.login_secret and not login_attempted:
-            # No auto-login (pad1's owner setting): the deployment probe types the HID
-            # login as soon as it sees the login window instead of waiting 180 s for nobody.
+            # No auto-login (pad1's owner setting): the deployment probe logs in through the HID keyboard as soon as it
+            # sees the login window instead of waiting 180 s for nobody. The 12-07 pad1 run had --login-secret and
+            # --input-device and still stopped at the window: desk-login.sh now takes this installer's SSH transport
+            # and the run's input device, and nothing depends on the stage's own login helpers.
             def login():
                 nonlocal login_attempted
-                login_attempted = self.qualify_deployment_console(identity, folder)
+                login_attempted = desk_login(self, folder / "desk-login.log")
+                if login_attempted:
+                    self.ensure_keep_awake(folder / "agents.log")
                 return login_attempted
         try:
             verified_at, self.bindfs_refresh_required = deploy(
@@ -1700,7 +1756,8 @@ class Install:
         esp = read_esp(self.args.esp, self.unit, common)
         require(esp.sha == plan["sha"], "Candidate ESP differs from the verified write")
         self.expected_userland = expected_userland(esp, pad=self.args.pad)
-        if esp.window == RAM_WINDOW:
+        self.require_verified_ram(esp, common)
+        if esp.window > common.OLD_DARWINBOOT_WINDOW_MAX:   # the installed FD needs darwinboot/0001 for any request above 8 GiB
             self.env["PIANO_BOOT_FD_RAM_WINDOW"] = "1"
         if identity and current == identity:
             self.resume_identity = identity
@@ -1730,6 +1787,16 @@ class Install:
         self.boot_series(esp, rows, matches)
         pad_resume.save(original / "install-complete.json", {"sha": esp.sha})
 
+    def require_verified_ram(self, esp, common):
+        """An ESP of a RAM profile no unit ever verified (8g, 12g: tooling/adt/ram_profiles.py) is written only on purpose:
+        --unverified-ram, and the run log says so. 16g and a window of no profile are as before."""
+        row = common.ram_profiles().get(common.ram_profile_of_window(esp.window))
+        if row is not None and not row.measured:
+            require(self.args.unverified_ram,
+                    f"ESP RAM profile {row.name} was never verified on a real unit: --unverified-ram installs it anyway")
+            self.log(f"RAM profile {row.name}: NOT verified on a real unit (--unverified-ram): DDR run to {row.run_top:#x}, "
+                     f"window {row.window_mib} MiB")
+
     def execute(self):
         self.log(f"Run folder: {self.run}")
         if self.args.login_secret:
@@ -1756,7 +1823,8 @@ class Install:
         common = load_module(self.repo / "tooling/persist/common.py", "piano_esp_common")
         esp = read_esp(self.args.esp.resolve(), self.unit, common)
         self.expected_userland = expected_userland(esp, pad=self.args.pad)
-        if esp.window == RAM_WINDOW:
+        self.require_verified_ram(esp, common)
+        if esp.window > common.OLD_DARWINBOOT_WINDOW_MAX:   # the installed FD needs darwinboot/0001 for any request above 8 GiB
             self.env["PIANO_BOOT_FD_RAM_WINDOW"] = "1"
         expected = self.args.expect_record
         expected_sha = None
@@ -1767,7 +1835,7 @@ class Install:
             record = json.loads(expected.read_text())
             require(isinstance(record.get("files"), dict) and record["files"],
                     "--expect-record must name the installed build record or an expected-files record")
-            if self.args.pad == "pad2":
+            if self.unit.layout == "pad2":   # the profile writer matches build records by image name
                 require(record.get("image"), "Pad2 requires a build record with an image name")
             image_header = record.get("image")
             expected_sha = record.get("sha256")
@@ -1780,7 +1848,9 @@ class Install:
         rows = deployment(self.args.userland) if self.args.userland else None
         if rows:
             validate_deployment(self.expected_userland, rows)
-        self.log(f"ESP {esp.sha}, {esp.modules} trust-cache modules, {esp.window // MIB} MiB RAM window")
+        ram_profile = common.ram_profile_of_window(esp.window)
+        self.log(f"ESP {esp.sha}, {esp.modules} trust-cache modules, {esp.window // MIB} MiB RAM window"
+                 + (f" ({ram_profile})" if ram_profile not in (None, "16g") else ""))
         trusted = sum(bool(item.cdhashes) for item in self.expected_userland.values())
         self.log(f"ESP userland manifest: {len(self.expected_userland)} live paths, {trusted} with CDHashes")
         with self.locks(), self.return_from_prewrite_stop():
@@ -1908,6 +1978,9 @@ def parse_args():
     parser.add_argument("--expect-record", type=Path, metavar="JSON")
     parser.add_argument("--once-android", action="store_true")
     parser.add_argument("--rollback-on-fail", action="store_true")
+    parser.add_argument("--unverified-ram", action="store_true",
+                        help="install an ESP of the 8g or 12g RAM profile: neither was ever verified on a real unit "
+                             "(tooling/adt/ram_profiles.py); the run log records it")
     args = parser.parse_args()
     if (args.login_secret is None) != (args.input_device is None) or args.input_device == "":
         parser.error("--login-secret FILE and --input-device DEV must be supplied together")
@@ -1924,7 +1997,8 @@ def parse_args():
         or any(not char.isprintable() for char in args.ack_userland_mismatch)
     ):
         parser.error("--ack-userland-mismatch requires --esp and a nonempty single-line reason")
-    if args.rollback and (args.userland or args.expect_record or args.once_android or args.rollback_on_fail or args.boots != 1):
+    if args.rollback and (args.userland or args.expect_record or args.once_android or args.rollback_on_fail or args.unverified_ram
+                          or args.boots != 1):
         parser.error("--rollback takes only --pad and the original run folder")
     if args.resume and (args.userland or args.expect_record or args.once_android or args.rollback_on_fail or args.boots != 1):
         parser.error("--resume takes the original run folder and boot login options")
