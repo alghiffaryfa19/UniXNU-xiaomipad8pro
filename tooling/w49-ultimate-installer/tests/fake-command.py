@@ -534,6 +534,15 @@ elif name == "ssh":
         if not state.get("caffeinate"):
             save(caffeinate=True)
         print("123")
+    elif "caffeinate -d -u" in command:
+        # The panel gate's display hold: start it bounded, report its PID, stop it when the gate ends.
+        assert state.get("panel_fixture")
+        assert command.startswith("/usr/bin/nohup /usr/bin/caffeinate -d -u -t ") and command.endswith("& echo $!")
+        save(gate_caffeinate=456)
+        print("456")
+    elif command.startswith("/bin/kill 456"):
+        assert state.get("gate_caffeinate") == 456
+        save(gate_caffeinate=None)
     elif command.startswith("/bin/cat /private/var/piano/userland/"):
         print((root / command.rsplit("/", 1)[1]).read_text(), end="")
     elif command.startswith("/bin/sh -c ") and "pad-install-hash" in command:
