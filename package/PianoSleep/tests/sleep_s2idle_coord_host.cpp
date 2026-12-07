@@ -11,12 +11,13 @@
 #include "../../PianoKeyboard/CoverPower.h"
 #include "../../PianoKeyboard/Wn8030Piano.h"
 #include "../../PianoPolicy/Policy.h"
+// piano_pm_policy.h's wake-line formatter expects the host includer to declare snprintf first.
+#include <cstdio>
 #include "../../../tooling/k27/piano-pm/piano_s2idle_policy.h"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <cstdio>
 #include <optional>
 #include <random>
 #include <string_view>

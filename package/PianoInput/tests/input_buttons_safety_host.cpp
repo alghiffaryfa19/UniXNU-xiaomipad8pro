@@ -5,8 +5,9 @@
 #include "../KeySim.h"
 #include "../PowerKey.h"
 #include "../../PianoPolicy/Policy.h"
-#include "../../../tooling/k27/piano-pm/piano_pm_policy.h"
+// piano_pm_policy.h's wake-line formatter expects the host includer to declare snprintf first.
 #include <cstdio>
+#include "../../../tooling/k27/piano-pm/piano_pm_policy.h"
 #include <cstring>
 #include <limits>
 #include <vector>
