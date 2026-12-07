@@ -4,9 +4,11 @@
 # libvulkan_freedreno.dylib), check each one against the SHA-256 and CDHash rows of the release tooling, and stage the
 # ssbo-range NAM kit that tooling/w49-ultimate-r5u*/release.py reads under R5U_NAM_KIT (default out/nam-ssbo-range/kit):
 # the three binaries, their SHA256SUMS, a copy of each under root/<tablet path>, and trust-cache.tsv.
-# The rows (GPU_ASSETS, NAM_DEST, TURNIP_DEST, OLD_NAM, TURNIP_OLD_SHA, TURNIP_OLD_CDHASH) are read from release.py as
-# text, because importing it needs the reference job tree. Their source is in this repository: the NAM and the GL
-# compiler under tooling/metal/nam-ssbo-range, the ICD from tooling/metal/build-turnip-a830.sh.
+# The rows (GPU_ASSETS, NAM_DEST, TURNIP_DEST, OLD_NAM, TURNIP_OLD_SHA, TURNIP_OLD_CDHASH, GL_OLD_SHA, GL_OLD_CDHASH)
+# are read from release.py as text, because importing it needs the reference job tree. Their source is in this
+# repository: the NAM and the GL compiler under tooling/metal/nam-ssbo-range, the ICD from tooling/metal/build-turnip-a830.sh.
+# nam-gl-compiler is not the dp2 asset any more but the fix-glcompiler-inputs rebuild of it (built from the kit source by
+# host/glcoreir/test-glcoreir-host.sh): the dp2 download fails the row, so R5U_ASSET_DIR holds it with its SHA256SUMS.
 #   tooling/metal/fetch-dp2-gpu-assets.sh            download, check and stage
 #   tooling/metal/fetch-dp2-gpu-assets.sh --check    check the files of R5U_ASSET_DIR only: no download, nothing written
 # R5U_ASSET_DIR   a directory that already holds the three assets and SHA256SUMS (no download)
@@ -48,7 +50,7 @@ for key_node, row_node in zip(rows.keys, rows.values):
     key = value(key_node).replace('.', '_').replace('-', '_')
     sha, cdhash = value(row_node)
     print(f'{key}_SHA={sha} {key}_CDHASH={cdhash}')
-for key in ('NAM_DEST', 'TURNIP_DEST', 'OLD_NAM', 'TURNIP_OLD_SHA', 'TURNIP_OLD_CDHASH'):
+for key in ('NAM_DEST', 'TURNIP_DEST', 'OLD_NAM', 'TURNIP_OLD_SHA', 'TURNIP_OLD_CDHASH', 'GL_OLD_SHA', 'GL_OLD_CDHASH'):
     print(f'{key}={names[key]!r}')
 EOF
 )"
@@ -94,12 +96,13 @@ mkdir -p "$KIT/root$(dirname "$NAM_DEST")" "$KIT/root$(dirname "$TURNIP_DEST")"
 for name in "${NAMES[@]}"; do cp -p "$A/$name" "$KIT/$name"; done
 cp -p "$A/SHA256SUMS" "$KIT/SHA256SUMS"
 for i in 0 1 2; do cp -p "$A/${NAMES[$i]}" "$KIT/root${DESTS[$i]}"; done
-# The rows repack.py reads: the NAM it adds, and the two binaries of the base package it checks by SHA-256. The base
-# package's ICD is the t22 build (TURNIP_OLD_*), which the fetched ICD replaces; the GL compiler is the same binary.
+# The rows repack.py reads: the NAM it adds; the GL compiler it adds, the fetched one replacing the base package's dp2
+# worker (GL_OLD_* is the previous CDHash); and the base package's ICD by SHA-256, the t22 build (TURNIP_OLD_*) that the
+# fetched ICD replaces.
 {
   printf 'tablet_path\tarch\tsha256\tcdhash\tprevious_cdhash\thash_type\tflags\tcategory\tlead_action\n'
   printf '%s\tarm64e\t%s\t%s\t%s\t2\t0\t0\tadd\n' "$NAM_DEST" "${SHAS[0]}" "${CDHASHES[0]}" "$OLD_NAM"
-  printf '%s\tarm64\t%s\t%s\t%s\t2\t0\t0\tpresent\n' "$GL_DEST" "${SHAS[1]}" "${CDHASHES[1]}" "${CDHASHES[1]}"
+  printf '%s\tarm64\t%s\t%s\t%s\t2\t0\t0\tadd\n' "$GL_DEST" "${SHAS[1]}" "${CDHASHES[1]}" "$GL_OLD_CDHASH"
   printf '%s\tarm64e\t%s\t%s\t%s\t2\t0\t0\tpresent\n' "$TURNIP_DEST" "$TURNIP_OLD_SHA" "$TURNIP_OLD_CDHASH" "$TURNIP_OLD_CDHASH"
 } > "$KIT/trust-cache.tsv"
 echo "staged $KIT (R5U_NAM_KIT): trust-cache.tsv, SHA256SUMS, root/$NAM_DEST"

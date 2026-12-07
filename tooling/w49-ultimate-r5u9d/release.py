@@ -169,16 +169,26 @@ TURNIP_SHA = "8a49a71d514ef88d8c118b482e5ac092a39489e592858fee63cb31e614ceccd8"
 TURNIP_CDHASH = "de15736cefb76879f858627b2bcaefe77336ba85"
 TURNIP_OLD_CDHASH = "b54a32150b3653d5e2eeed590c955873effd9811"
 TURNIP_OLD_SHA = "48f8939fe1ac9fb8d76e814af991c8f7081c0786ab9b10ad1465f33a99977083"   # that t22 ICD, the Round 5 package's row
-# The three v0.2.0-dp2 release assets, all ad hoc signed so the CDHashes the trust cache carries stay valid:
+# The GPU assets the kit stages, all ad hoc signed so the CDHashes the trust cache carries stay valid:
 # name -> (SHA-256, CDHash). tooling/metal/fetch-dp2-gpu-assets.sh downloads them, checks them against these rows and
 # stages the ssbo-range kit (the NAM, the GL compiler, the new ICD under root/, and trust-cache.tsv whose ICD row is
 # the t22 one the base package satisfies). Their source: tooling/metal/nam-ssbo-range (NAM, GL compiler) and
-# tooling/metal/build-turnip-a830.sh (the ICD).
+# tooling/metal/build-turnip-a830.sh (the ICD). NativeAdrenoMetal and the ICD are the v0.2.0-dp2 release assets.
+# nam-gl-compiler is the fix-glcompiler-inputs rebuild of the dp2 worker (GL_OLD_* below): the dp2 binary refused a
+# program whose input description differed from the AIR ("input slot or MTLDataType differs from AIR"), which moved that
+# program to Apple's software GL path (Firefox blank, release-notes row 41; the installed glwin2 refusal, row 6); the
+# rebuild builds from the AIR metadata and names the difference. It is built byte for byte from the kit source by
+# tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-host.sh (Xcode 27.2); the dp2 download does not match this
+# row, so stage the kit from R5U_ASSET_DIR until a release carries it.
 GPU_ASSETS = {
     "NativeAdrenoMetal": ("09a67a76559999b6d66a1cf4c49d0dfbdf7ff62b300599bbec5dad630524a28a", "bac0381fcd47d3657cc78990afb715f531e99aac"),
-    "nam-gl-compiler": ("4d83ebe23bb74713e206ac13ef87a118e9e0207fe4fb1dde14bc1a2de27aa05d", "b6d37a0d0547a0a339dbef56c0b162c686fa8627"),
+    "nam-gl-compiler": ("edb5602a6c2e94a44a7e7602b6795b319088b2d379a361a02086bcbf790e1d8c", "bd2195c634646437353323eaf605f6c261535e5f"),
     "libvulkan_freedreno.dylib": (TURNIP_SHA, TURNIP_CDHASH),
 }
+# The GL compiler the base package carries (the v0.2.0-dp2 asset), which the kit's GL compiler replaces as the ICD
+# replaces the t22 build: the kit's trust-cache.tsv row names it as the previous CDHash of an added row.
+GL_OLD_SHA = "4d83ebe23bb74713e206ac13ef87a118e9e0207fe4fb1dde14bc1a2de27aa05d"
+GL_OLD_CDHASH = "b6d37a0d0547a0a339dbef56c0b162c686fa8627"
 # r5u7: piano-osk-setup's set_key passed 1/0 to `defaults write -bool`, which defaults rejects (usage, exit 255); under set -e
 # the --watch-session agent died before exec'ing the watcher. The fix maps 1/0 to true/false for the write only.
 OSK_SETUP_DEST = "/usr/local/libexec/piano-osk-setup"
