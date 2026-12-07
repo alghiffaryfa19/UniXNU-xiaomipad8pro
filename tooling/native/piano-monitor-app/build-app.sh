@@ -26,6 +26,12 @@ xcrun swiftc -O -target arm64-apple-macos14.0 \
   tooling/native/piano-monitor-app/LoginItems.swift -o "$bin/PianoMonitor"
 cp tooling/native/piano-monitor-app/Info-app.plist "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
-codesign --force --sign - "$app" 2> /dev/null
+# Ad hoc, but with a designated requirement pinned to the bundle identifier (not the default
+# cdhash): backgroundtaskmanagementd stores that DR as each login item's lightweight requirement,
+# so every release must carry the identical DR string to take the silent "updated item with same
+# LWCR" branch instead of remove+add+notify at first login (Ledger 13). The CDHash still changes
+# per build, which is what the boot trust cache wants. The codesign requirement flag here reads
+# from stdin (-r-); the literal string form is not accepted by this codesign version.
+printf 'designated => identifier "com.unixnu.piano-monitor"\n' | codesign --force --sign - -r- "$app" 2> /dev/null
 codesign --verify --strict "$app" && echo "bundle seal: PianoMonitor.app verifies"
 echo "linker signature: PianoMonitor CDHash=$(codesign -dvvv "$bin/PianoMonitor" 2>&1 | sed -n 's/^CDHash=//p' | head -1) archs: $(lipo -archs "$bin/PianoMonitor")"
