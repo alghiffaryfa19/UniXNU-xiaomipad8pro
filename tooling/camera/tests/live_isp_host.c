@@ -528,6 +528,43 @@ static void parallelParity(void)
   printf("PASS %u serial/parallel byte comparisons, including 6 full sensor frames\n", cases);
 }
 
+// The frame budgets in benchmark() were measured on the reference core (an M5 Pro performance core, 2026-12-07) and are scaled
+// to the core at hand: the same frames cost a slower core proportionally more CPU. The macOS 26 CI runner spends 42.8 ms of wall
+// on the rear serial 1080p frame the reference does in 15.5 ms, and the preemption share benchmark() measures does not cover
+// that, so the run there failed the median against a 38.1 ms budget. The scale is vDSP_dotpr over two L2-resident arrays
+// (16384 calls of 65536 elements), the best of five rounds by CPU time, over the reference's 62.5 ms: a NEON-bound Accelerate
+// kernel, the kind of work the ISP is made of. It never goes below 1 (the reference keeps its budgets) and is capped at 4: a
+// core slower than that cannot measure. The round varies by under 3 % here between runs under load, CPU time being timed.
+enum { probeElements = 1 << 16, probeCalls = 1 << 14, probeRounds = 5, probeReferenceNsec = 62500000 };
+
+static double coreFactor(void)
+{
+  static double factor;
+  if (!factor) {
+    static float a[probeElements], b[probeElements];
+    for (unsigned i = 0; i < probeElements; ++i) {
+      a[i] = (float)i * 1e-9f + 1.f;
+      b[i] = (float)(probeElements - i) * 1e-9f + 1.f;
+    }
+    uint64_t best = 0;
+    float sum = 0;
+    for (unsigned round = 0; round < probeRounds; ++round) {
+      const uint64_t start = cpuNsec();
+      for (unsigned call = 0; call < probeCalls; ++call) {
+        float dot;
+        vDSP_dotpr(a, 1, b, 1, &dot, probeElements);
+        sum += dot;
+      }
+      const uint64_t elapsed = cpuNsec() - start;
+      if (!round || elapsed < best) best = elapsed;
+    }
+    factor = best < probeReferenceNsec ? 1 : best > 4 * probeReferenceNsec ? 4 : (double)best / probeReferenceNsec;
+    printf("  core factor %.2f (vDSP_dotpr best round of %d: %.1f ms, the reference's 62.5 ms; sum %.3g)\n",
+           factor, probeRounds, best / 1e6, sum);
+  }
+  return factor;
+}
+
 static void benchmark(int rear)
 {
   Fixture f = sensorFixture(rear);
@@ -582,10 +619,11 @@ static void benchmark(int rear)
   // times that. The share counts down to 1/5 only (then 167 ms and 500 ms): a host busier than that
   // cannot measure. The min stays at the budget on every host: preemption does not reach each of the 101
   // frames (the cheapest rear serial frame is 13.9 ms with two busy loops per core, 15.5 ms with three),
-  // while an off-CPU stall of the ISP itself would be in every frame.
+  // while an off-CPU stall of the ISP itself would be in every frame. Every budget, the min's included, is
+  // multiplied by the core factor above, so what each asserts is the frame cost on the reference core.
   const int preempted = serialWall && serialCpu * 20 < serialWall * 19;   // more than 5 % of the serial wall time off-CPU
   const int shared = getenv("GITHUB_ACTIONS") || getenv("CI") || preempted;
-  const uint64_t budget = 1000000000 / 30;
+  const uint64_t budget = (uint64_t)(1000000000 / 30 * coreFactor());
   uint64_t shareWall = serialWall, shareCpu = serialCpu > serialWall ? serialWall : serialCpu;   // the accounting rounds: never above 100 %
   if (shareCpu * 5 < shareWall) shareCpu = shareWall / 5;
   const uint64_t frame = shared ? budget * shareWall / shareCpu : budget, tail = shared ? 3 * frame : budget;
