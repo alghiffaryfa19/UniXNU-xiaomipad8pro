@@ -520,6 +520,17 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
     scratch_plan = os.environ.get('PIANO_SCRATCH_PLAN', '').strip()
     if scratch_plan and not exact:
         raise SystemExit('PIANO_SCRATCH_PLAN needs PIANO_EXACT_ARGS (the merged profile with the plan\'s binding; docs/tools/durability.md)')
+    # An image of a RAM SKU other than 16g (its ADT's profile: tooling/adt/ram_profiles.py) carries that SKU's piano-gpu-mem-cap-mib:
+    # the kext's own default (7168 MiB) is no cap below a 5116 MiB window. A 16g image, or a line that names the argument
+    # (PIANO_EXTRA_ARGS, or PIANO_EXACT_ARGS verbatim: that entry is what is tested), is as before.
+    pc = persist_common()
+    ram_profile = pc.ram_profile_of_window(pc.adt_ram_window(adt))
+    if ram_profile not in (None, pc.ram_profiles().DEFAULT):
+        if exact or pc.GPU_CAP_ARG in {x.split('=', 1)[0] for x in extra}:
+            print(f'RAM profile {ram_profile}: the arguments name no {pc.GPU_CAP_ARG} (the kext default stays; its row would give '
+                  f'{pc.ram_profiles().get(ram_profile).gpu_cap_mib} MiB)', file=sys.stderr)
+        else:
+            extra += pc.ram_gpu_cap_args(ram_profile)
     if exact:
         mode = exact_store_mode(exact)
         names = {'data-persist'} | {x.split('=', 1)[0] for x in extra}
@@ -652,7 +663,9 @@ def main():
             raise SystemExit(f'{a.adt} asks for a {window >> 20} MiB RAM window but {a.fd}\'s DarwinBoot takes at most {bound >> 20} MiB '
                              f'(no {a.fd.name}.ram-window stamp for it: tooling/firmware/build-fd.sh makes the FD with '
                              'firmware/patches/darwinboot/0001); or make the ADT with tooling/adt/make-piano-adt.py --ram-window 0x200000000')
-        report['ram_window'] = {'adt_bytes': window, 'fd_bound': bound}
+        # The RAM SKU of the ADT (tooling/adt/ram_profiles.py) beside the window: recorded for a SKU other than 16g only, so the
+        # 16g build report is what it always was.
+        report['ram_window'] = {'adt_bytes': window, 'fd_bound': bound, **common.ram_record(window)}
     with tempfile.TemporaryDirectory(prefix='piano-ram-') as scratch:
         work = Path(scratch)
         ramdisk = uefi_payload(work)

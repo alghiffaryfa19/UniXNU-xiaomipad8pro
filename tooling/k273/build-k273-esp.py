@@ -439,6 +439,11 @@ def build(a, base_json, base, base_img, image):
                 a.drop_arg.append(name)
         a.drop_arg = sorted(set(a.drop_arg))
         edits = list(a.arg)
+        # A RAM SKU other than 16g (the entry ADT's window: tooling/adt/ram_profiles.py) gets its piano-gpu-mem-cap-mib unless the
+        # base's line or an edit names one; a 16g ESP is what it always was.
+        if common.ram_profile_of_window(window) not in (None, common.ram_profiles().DEFAULT) and not any(
+                name_of(x) == common.GPU_CAP_ARG for x in line.split() + edits):
+            edits += common.ram_gpu_cap_args(common.ram_profile_of_window(window))
         requested_pool = common.pool_only_args(edits) or (common.pool_only_args(base_args) and
                          'native-ufs-pool-only' not in a.drop_arg and 'native-ufs-pool-only=0' not in edits)
         if a.seed and not requested_pool:
@@ -885,7 +890,7 @@ def build(a, base_json, base, base_img, image):
         'cmdlines': {e['id']: e['args'] for e in entries},
         'line_bytes': len(line.encode()), 'diag': diag_info,
         # XNU's RAM window the ADT asks for: maint-session.py writes the ESP only onto a boot_a whose DarwinBoot takes it
-        'ram_window': window,
+        'ram_window': window, **common.ram_record(window),
         'clock_floor': clock_floor,   # the ADT's /chosen piano-clock-floor (the RTC-invalid fallback, k27 0060)
         # the payload as it is on the base ESP (IMAGE:PATH; tooling/persist/base-seed.py and common.installed_trust read real files only)
         'inputs': {role: {'path': f'{a.name}.img:{path}', 'sha256': h(staged[role])} for role, path in payload.items()},

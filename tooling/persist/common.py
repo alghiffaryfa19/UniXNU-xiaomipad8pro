@@ -111,6 +111,38 @@ def adt_ram_window(path):
     return None
 
 
+# The RAM SKU table (tooling/adt/ram_profiles.py; REA-12g-ram-profile.md): one row per SKU, the only place its numbers live.
+GPU_CAP_ARG = 'piano-gpu-mem-cap-mib'
+
+
+def ram_profiles():
+    """tooling/adt/ram_profiles.py as a module (the RAM SKU table)."""
+    return by_path('ram_profiles', DEVICE / 'tooling/adt/ram_profiles.py')
+
+
+def ram_profile_of_window(window):
+    """The RAM profile ('8g', '12g', '16g') whose XNU window is WINDOW bytes, else None (a --ram-window test ADT, or no request).
+    An ESP record carries it as 'ram_profile' only when it is not '16g': the 16g records and images do not change."""
+    profile = ram_profiles().of_window(window)
+    return profile.name if profile else None
+
+
+def ram_record(window):
+    """{'ram_profile': NAME} for a window of a SKU other than 16g, {} otherwise (merged beside a record's 'ram_window')."""
+    name = ram_profile_of_window(window)
+    return {'ram_profile': name} if name and name != ram_profiles().DEFAULT else {}
+
+
+def ram_gpu_cap_args(name, given=()):
+    """[piano-gpu-mem-cap-mib=N] for the RAM profile NAME when it is not 16g: its window less the margin the 16 GB release kept
+    outside the cap. [] for 16g or no profile (the kext's own default stays, as in every 16g image), and [] when GIVEN (the
+    argument names of the command line) already names it."""
+    profile = ram_profiles().get(name)
+    if profile is None or name == ram_profiles().DEFAULT or GPU_CAP_ARG in given:
+        return []
+    return [f'{GPU_CAP_ARG}={profile.gpu_cap_mib}']
+
+
 def fd_ram_window(fd):
     """The window bound of the FD's DarwinBoot: its <fd>.ram-window stamp (tooling/firmware/build-fd.sh) when the stamp names this
     FD's SHA-256, else the bound of DarwinBoot without firmware/patches/darwinboot/0001."""

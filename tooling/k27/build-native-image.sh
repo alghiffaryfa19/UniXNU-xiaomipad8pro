@@ -122,11 +122,26 @@ if [ "$KC_ONLY" != 1 ]; then
 # takes (out/adt/piano-k27.adt) never has it (build-esp.py refuses one that does).
 ADT_OUT=out/adt/piano-k27.adt
 if [ -n "${PIANO_SENSOR_PACK:-}" ]; then ADT_OUT=out/adt/piano-k27-addon.adt; export PIANO_SENSOR_PACK; fi
-# PIANO_RAM_WINDOW=BYTES: XNU's RAM window for this build (else configs/k27-adt.toml's owned_memory_size, 13 GiB less 2 MiB, which
-# needs an FD with firmware/patches/darwinboot/0001: tooling/firmware/build-fd.sh; 0x200000000 for an older FD).
+# PIANO_RAM_PROFILE=8g|12g|16g: the RAM SKU of the unit these images are for (tooling/adt/ram_profiles.py, the table every value
+# comes from). Unset or 16g is dts/piano.dts's own geometry and out/adt/piano-k27.adt is what it always was. 12g and 8g (neither
+# verified on a real unit) rewrite the dtb's DRAM run, the window request and /pram for that SKU, into
+# out/adt/piano-k27-<sku>.adt instead: no ESP profile picks another SKU's ADT up by default (build-esp.py --ram 12g takes it).
+# The unit's SKU is its own device tree's, never a guess: on Android without root,
+#   adb shell cat /sys/firmware/devicetree/base/memory/reg > memory-reg.bin
+#   python3 tooling/adt/ram_profiles.py --dt-reg memory-reg.bin
+# which prints the profile and refuses a DDR size no row describes.
+case ${PIANO_RAM_PROFILE:-} in
+  ''|16g) ;;
+  8g|12g) ADT_OUT=${ADT_OUT%.adt}-$PIANO_RAM_PROFILE.adt ;;
+  *) echo "PIANO_RAM_PROFILE=$PIANO_RAM_PROFILE: unknown (8g, 12g, 16g: tooling/adt/ram_profiles.py; the unit's DDR top decides)" >&2; exit 1 ;;
+esac
+# PIANO_RAM_WINDOW=BYTES: XNU's RAM window for this build (else the RAM profile's request: configs/k27-adt.toml's owned_memory_size,
+# 13 GiB less 4 MiB on 16g, which needs an FD with firmware/patches/darwinboot/0001: tooling/firmware/build-fd.sh; 0x200000000 for an
+# older FD). It moves the request only: the DRAM range and /pram stay the profile's.
 python3 tooling/adt/make-piano-adt.py "$ADT_OUT" --unique-chip-id "${UNIQUE_CHIP_ID:-47554e5941480001}" --data --trust \
   --clock-floor "$(date +%s)" \
-  ${PIANO_SENSOR_PACK:+--addon} ${PIANO_VMM_PRESENT:+--vmm-present "$PIANO_VMM_PRESENT"} ${PIANO_RAM_WINDOW:+--ram-window "$PIANO_RAM_WINDOW"} > /dev/null
+  ${PIANO_SENSOR_PACK:+--addon} ${PIANO_VMM_PRESENT:+--vmm-present "$PIANO_VMM_PRESENT"} ${PIANO_RAM_PROFILE:+--ram "$PIANO_RAM_PROFILE"} \
+  ${PIANO_RAM_WINDOW:+--ram-window "$PIANO_RAM_WINDOW"} > /dev/null
 # PIANO_IDENTITY=vma2|piano|k114c (docs/identity.md): the machine identity of this build's images. vma2 (the default) is
 # configs/k27-adt.toml's VirtualMac2,1; another is configs/k27-identity/NAME.toml applied by tooling/adt/set-identity.py to a copy,
 # out/adt/piano-k27-id-NAME.adt (the images in out/ram take it), so out/adt/piano-k27.adt, the one an ESP takes, keeps vma2

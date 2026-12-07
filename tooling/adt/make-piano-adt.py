@@ -7,8 +7,15 @@ configs/k27-adt.toml's /chosen embedded-panic-log-size (0xbffe00000 + 1 MiB, the
 RAM window).
 
   make-piano-adt.py OUTPUT.adt --unique-chip-id HEX [--data] [--trust] [--addon] [--dtb-out FILE] [--psci-method smc|hvc] [--no-gop-display]
-                    [--bt-address-file FILE | --no-bt-address] [--hw-serial HEX]
+                    [--ram 8g|12g|16g] [--bt-address-file FILE | --no-bt-address] [--hw-serial HEX]
                     [--wifi-address-file FILE | --no-wifi-address]
+
+--ram: the RAM SKU of the unit (tooling/adt/ram_profiles.py, the table every number comes from; default 16g, else env PIANO_RAM_PROFILE).
+  16g is dts/piano.dts's own geometry (13 GiB run, window 13308 MiB, /pram 0xbffe00000) and the bytes are exactly the ones built
+  without the flag. 12g and 8g (never verified on a real unit) rewrite the compiled dtb's /memory reg to the SKU's run
+  0x8c0000000..DDR top by fdtput (the DTS file stays the 16 GB unit's: audit-ram16g-owners.py's digest of it stays valid), set
+  payload.dram_size to the same run, the window request to the table's (run less 4 MiB) and /pram to the run top less 2 MiB;
+  --ram-window still wins for the request. The DDR top is the unit's own: `ram_profiles.py --dt-reg` on Android without root.
 
 --data / --trust: the payload carries a Data seed / trust cache (their /chosen/memory-map slots).
 --addon: the payload carries Payloads/kernel.macho.gpuaddon (the /chosen/memory-map GpuAddon slot DarwinBoot fills): a RAM test image
@@ -58,6 +65,8 @@ from unixnu import devicetree  # noqa: E402
 from unixnu.devicetree import generate  # noqa: E402
 from unixnu.profiles import merge  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ram_profiles  # noqa: E402  the RAM SKU table (the same directory)
 
 # The panic region (XNU's check_for_panic_log, pexpert/arm/pe_init.c, reads it as /pram reg beside /chosen
 # embedded-panic-log-size): the top 1 MiB of the DTS's 13 GiB DRAM run, 0xbffe00000..0xbff100000. reg is exactly
@@ -67,12 +76,31 @@ from unixnu.profiles import merge  # noqa: E402
 # fit WindowSize - BLOCK_SIZE), and every DSP, carve-out and region0 pool run lives below 4 GiB (PianoDspMemory.h's
 # 32-bit DSP addresses; firmware/patches/darwinboot/region0-allow.json). configs/k27-adt.toml's
 # embedded-panic-log-size must stay <= PRAM_SIZE and >= sizeof embedded_panic_header (225 bytes, packed,
-# osfmk/kern/debug.h). tooling/adt/test-adt-panic-pram.py audits all of this.
+# osfmk/kern/debug.h). tooling/adt/test-adt-panic-pram.py audits all of this. With --ram the base is the SKU's
+# (its DDR run top less 2 MiB: ram_profiles.Profile.pram_base) and the arithmetic above holds per row.
 PRAM_BASE, PRAM_SIZE = 0xbffe00000, 0x100000
+# dts/piano.dts memory@8c0000000: the 16 GB unit's hole-free run, reg = <address 2 cells, size 2 cells>.
+MEMORY_NODE = '/memory@8c0000000'
+DTS_REG = (0x8, 0xc0000000, 0x3, 0x40000000)
+DTS_RUN = 0x340000000
+
+
+def set_dram_run(dtb, profile):
+    """Rewrite the compiled dtb's /memory reg to PROFILE's run with fdtput, after checking it is the DTS's 16 GB row (the
+    table was derived from it). Same cell count, so the dtb keeps its size; the node's unit address (the run base) is
+    the same on every SKU. The DTS file itself is never edited."""
+    have = subprocess.run(['fdtget', '-t', 'x', str(dtb), MEMORY_NODE, 'reg'], check=True, capture_output=True, text=True).stdout.split()
+    if [int(x, 16) for x in have] != list(DTS_REG):
+        raise SystemExit(f'{dtb}: {MEMORY_NODE} reg {have} is not dts/piano.dts\'s 16 GB row {["%#x" % x for x in DTS_REG]}')
+    want = [DTS_REG[0], DTS_REG[1], profile.run >> 32, profile.run & 0xffffffff]
+    subprocess.run(['fdtput', '-t', 'x', str(dtb), MEMORY_NODE, 'reg', *[f'{x:#x}' for x in want]], check=True)
+    got = subprocess.run(['fdtget', '-t', 'x', str(dtb), MEMORY_NODE, 'reg'], check=True, capture_output=True, text=True).stdout.split()
+    if [int(x, 16) for x in got] != want:
+        raise SystemExit(f'{dtb}: {MEMORY_NODE} reg read back {got}, not {want}')
 
 
 @contextlib.contextmanager
-def adt_deltas(extra, oryon_topology=False):
+def adt_deltas(extra, oryon_topology=False, pram_base=PRAM_BASE):
     """generate() with the repository's generator deltas: more /arm-io children (UniXNU's generator makes /arm-io from the
     DTS's unixnu,adt-name entries only) and the root /pram (its root-level toml whitelist is defaults/options/product/buttons),
     through its module-level node(), which this wraps for the duration."""
@@ -86,7 +114,7 @@ def adt_deltas(extra, oryon_topology=False):
             kind = ('piano-oryon-cluster-type', struct.pack('<I', ord('P')))
             return original(name, [*properties, kind], children)
         if name == 'device-tree':
-            pram = original('pram', [('reg', struct.pack('<QQ', PRAM_BASE, PRAM_SIZE))])
+            pram = original('pram', [('reg', struct.pack('<QQ', pram_base, PRAM_SIZE))])
             return original(name, properties, [*children, pram])
         return original(name, properties, children)
     devicetree.node = node
@@ -151,6 +179,10 @@ def main():
     # XNU's RAM window (/chosen darwinboot-memory-size) instead of configs/k27-adt.toml's owned_memory_size: 0x200000000 for an image
     # or ESP booted by an FD whose DarwinBoot lacks firmware/patches/darwinboot/0001 (it refuses more than 8 GiB).
     p.add_argument('--ram-window', type=lambda v: int(v, 0), help='bytes, 2 MiB steps, 256 MiB to 13 GiB')
+    # The RAM SKU of the unit (tooling/adt/ram_profiles.py): its run in the dtb's /memory reg, payload.dram_size, the window
+    # request and /pram. Default 16g (dts/piano.dts's own geometry: the bytes do not change), else env PIANO_RAM_PROFILE.
+    p.add_argument('--ram', choices=ram_profiles.names(), default=os.environ.get('PIANO_RAM_PROFILE') or None,
+                   help='the unit\'s RAM SKU (default 16g; env PIANO_RAM_PROFILE); 12g and 8g are not verified on a real unit')
     p.add_argument('--extra-ram', action='store_true',
                    help='add the 384-byte /chosen/piano-extra-ram placeholder for DarwinBoot GPU and region0 pools')
     p.add_argument('--bt-address-file', type=Path, help='the unit Bluetooth address (default: private/bluetooth-address if present)')
@@ -176,12 +208,19 @@ def main():
     p.add_argument('--hw-serial', default=os.environ.get('PIANO_HW_SERIAL'),
                    help="the unit's 8-hex ABL fastboot serial (env PIANO_HW_SERIAL; empty: no property)")
     a = p.parse_args()
+    profile = ram_profiles.get(a.ram) if a.ram is not None else ram_profiles.get(ram_profiles.DEFAULT)
+    if profile is None:
+        # argparse checks choices on the command line only: an env default is checked here.
+        p.error(f'--ram {a.ram}: unknown RAM profile (known: {", ".join(ram_profiles.names())}; the unit\'s DDR top decides, '
+                'tooling/adt/ram_profiles.py --dt-reg)')
     dtb = a.dtb_out or a.output.with_suffix('.hw.dtb')
     dtb.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-i', str(RESEARCH / 'UniXNU-sm8750-common/dts'),
                     '-o', str(dtb), str(DEVICE / 'dts/piano.dts')], check=True)
     if a.psci_method:
         subprocess.run(['fdtput', '-t', 's', str(dtb), '/psci', 'method', a.psci_method], check=True)
+    if profile.run != DTS_RUN:
+        set_dram_run(dtb, profile)
     board = load_toml(DEVICE / 'board.toml')
     board.pop('adt', None)
     board.get('payload', {}).pop('adt', None)
@@ -208,6 +247,11 @@ def main():
         config['adt']['chosen']['bytes']['mac-address-wifi0'] = wifi.hex()
     if a.vmm_present is not None:
         config['adt']['defaults']['u32']['vmm-present'] = a.vmm_present
+    if profile.run != DTS_RUN:
+        # The generator's cross-check (devicetree.py: payload.dram_size must equal the dtb's memory node) and the
+        # identity table's request, which is the 16g row's: both become this SKU's (tooling/adt/ram_profiles.py).
+        config['payload']['dram_size'] = hex(profile.run)
+        config['payload']['adt']['owned_memory_size'] = hex(profile.owned)
     if a.ram_window is not None:
         config['payload']['adt']['owned_memory_size'] = hex(a.ram_window)
     if a.clock_floor is not None:
@@ -226,7 +270,7 @@ def main():
     extra.append(devicetree.node('bluetooth', [('device_type', b'bluetooth\0'),
                                               ('transport-encoding', struct.pack('<I', 1)),
                                               ('transport-speed', struct.pack('<I', 3200000))]))
-    with adt_deltas(extra, oryon_topology=a.psci_method != 'hvc'):
+    with adt_deltas(extra, oryon_topology=a.psci_method != 'hvc', pram_base=profile.pram_base):
         tree = generate(dtb, config, unique_chip_id=a.unique_chip_id, data=a.data, trust=a.trust, addon=a.addon)
     if a.extra_ram:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -241,6 +285,12 @@ def main():
           f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
           f'{f", with /chosen piano-hw-serial {a.hw_serial}" if a.hw_serial else ""}'
           f'{f", with the RTC-invalid clock floor {a.clock_floor}" if a.clock_floor is not None else ""}')
+    if profile.run != DTS_RUN:
+        # 16g is the DTS's own geometry: its line stays as it always was; another SKU names what was rewritten.
+        window_mib = a.ram_window >> 20 if a.ram_window is not None else profile.window_mib
+        print(f'ram {profile.name}: DDR run 0x8c0000000..{profile.run_top:#x} in {dtb.name}, window request {window_mib} MiB'
+              f'{"" if a.ram_window is None else " (--ram-window, not the table\'s)"} of {profile.window_mib}, /pram '
+              f'{profile.pram_base:#x}; {ram_profiles.status(profile)}', file=sys.stderr)   # builders send stdout away
 
 
 if __name__ == '__main__':
