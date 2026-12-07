@@ -3433,15 +3433,27 @@ void NativeGopDisplay::program_hardware_gated()
     const bool roleMapped = fMaxLayers > 1;
     gopcompose::SlotKind kinds[kSwapLayerCount] = {};
     if (roleMapped)
-        for (unsigned i = 0; i < kSwapLayerCount; i++)
+        for (unsigned i = 0; i < kSwapLayerCount; i++) {
+            if (!(layers.mask >> i & 1))
+                continue;
+            memcpy(&layers.destination[i], reinterpret_cast<const uint8_t *>(swap) + kSwapLayerDestRect + 16 * i,
+                   sizeof(layers.destination[i]));
+            layers.geometryMask |= 1u << i;
             if (const auto *surface = static_cast<const IOSurface *>(layers.surface[i]))
                 kinds[i] = gopcompose::slotKind(i, ioSurfacePixelFormat(surface), ioSurfaceWidth(surface), ioSurfaceHeight(surface),
                                                 fVideo.v_width, fVideo.v_height);
+        }
+    bool cursorSwap = layers.surface[1] != nullptr;
+    if (roleMapped) {
+        cursorSwap = false;
+        for (unsigned i = 0; i < kSwapLayerCount; ++i)
+            cursorSwap |= kinds[i] == gopcompose::SlotKind::cursor && layers.surface[i];
+    }
     if (!fScaleWatching && fFlipMode && !__atomic_load_n(&fDirectMayFetch, __ATOMIC_ACQUIRE) &&
-        fCursorMode && layers.surface[1] && (!roleMapped || kinds[1] == gopcompose::SlotKind::cursor) && cursorPlaneEnabled())
+        fCursorMode && cursorSwap && cursorPlaneEnabled())
         watchPresentation(); // also receive an asynchronous DMA4 retirement failure
     fSequence.next(swapID);
-    if ((layers.mask & 1) && layers.surface[0]) {   // a new frame: what of it changed, if the swap says (unaligned words)
+    if ((layers.mask & 1) && layers.surface[0] && (!roleMapped || kinds[0] == gopcompose::SlotKind::base)) {   // a new desktop frame
         uint32_t dirty[4];
         memcpy(dirty, reinterpret_cast<const uint8_t *>(swap) + kSwapDirtyRegion, sizeof(dirty));
         const bool valid = at<uint8_t>(swap, kSwapDirtyValid) & 1;
@@ -3522,9 +3534,10 @@ void NativeGopDisplay::program_hardware_gated()
                    unsigned(fRoles.baseSlot));
         // Direct scanout sees the roles too (layer 0 the desktop, layer 1 the cursor): its slot masks, ready bits and sources
         // must name the surfaces the job composes, or every detached layout is refused and dropped (review agy, Diff B P0).
-        readySlots = gopcompose::roleReadySlots(readySlots, fRoles.baseSlot);
+        readySlots = gopcompose::roleReadySlots(readySlots, fRoles.baseSlot, fRoles.cursorSlot());
         composed.mask &= 3u;
-        detachedOther = fRoles.kind[2] != gopcompose::SlotKind::none || fRoles.kind[3] != gopcompose::SlotKind::none;
+        for (unsigned i = 0; i < kSwapLayerCount; ++i)
+            detachedOther |= fRoles.kind[i] == gopcompose::SlotKind::other;
     }
     const gopcompose::SwapLayers &scanoutView = composed;   // == layers on the one-layer contract
     uint8_t rawChanges = 0;

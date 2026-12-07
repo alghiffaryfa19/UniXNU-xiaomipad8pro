@@ -5,8 +5,9 @@
 // finish_update hand the cursor to the swap as its own layer only with that bit. So a cursor plane needs MaxNumLayers=2, and
 // with it CA may also detach other layers: 20261117-flash2242 swap 1952 cleared slot 0, put the fullscreen '&BGA' desktop on
 // slot 1 and '420v' video on slot 2, and the fixed slot mapping showed black. This resolver keeps the roles fixed whatever slot
-// CA picks: slot 0 when it holds a surface, else the first slot holding a panel-sized RGB surface, is the desktop; slot 1 is the
-// cursor only while it holds something that is not such a desktop; slots 2 and 3 pass through (logged, not composited).
+// CA picks: a panel-sized RGB surface is the desktop and a DMA4-sized BGRA glyph is the cursor, independent of slot order;
+// slots 2 and 3 pass through as well so their surfaces stay referenced. Detached YUV is refused by the published capability
+// contract (NativeGopDisplay.cpp), not silently treated as one of these roles.
 #pragma once
 #include <stdint.h>
 #include "GopCompose.h"
@@ -15,20 +16,30 @@ namespace gopcompose {
 
 enum class SlotKind : uint8_t { none = 0, base = 1, cursor = 2, other = 3 };
 
-// The role a surface arriving on `slot` can take. Slot 0 is always the desktop (the one-layer behaviour, unchanged).
+// The role a surface can take. Slot numbers carry ordering, not role evidence: the panel-sized RGB surface is the desktop and a
+// DMA4-sized BGRA glyph is the cursor, in either slot order. Other formats/sizes are not silently drawn as either role.
 inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_t height, uint64_t panelWidth, uint64_t panelHeight)
 {
-  if (slot == 0) return SlotKind::base;
+  (void)slot;
   const bool rgb = baseFormat(format) || format == kFormatBGRALossless;
   if (rgb && width == panelWidth && height == panelHeight) return SlotKind::base;
-  // The cursor is WindowServer's 'BGRA' glyph; any other surface on slot 1 (detached video) is not drawn as one.
-  return slot == 1 && format == kFormatBGRA ? SlotKind::cursor : SlotKind::other;
+  if (format == kFormatBGRA && width <= 128 && height <= 128) return SlotKind::cursor;
+  return SlotKind::other;
+}
+
+inline unsigned cursorKindSlot(const SlotKind kinds[kLayers])
+{
+  unsigned pick = kLayers;
+  for (unsigned i = 0; i < kLayers; ++i)
+    if (kinds[i] == SlotKind::cursor) pick = i;   // CA's later slot is the upper glyph when more than one is present
+  return pick;
 }
 
 // The family's per-slot ready bits in role form: layer 0's bit is the desktop's slot's, layer 1's the cursor slot's.
-inline uint32_t roleReadySlots(uint32_t ready, unsigned baseSlot)
+inline uint32_t roleReadySlots(uint32_t ready, unsigned baseSlot, unsigned cursorSlot = 1)
 {
-  return (ready >> baseSlot & 1u) | (ready & 2u);
+  return (baseSlot < kLayers ? (ready >> baseSlot & 1u) : 0u) |
+         (cursorSlot < kLayers ? ((ready >> cursorSlot & 1u) << 1) : 0u);
 }
 
 // The direct-scanout slot state transition used by program_hardware_gated. Keeping it here lets the host test drive the same
@@ -54,10 +65,13 @@ struct LayerRoles {
                                    // only surfaces of the swap at hand are handed on (their references are taken on the result)
   uint8_t baseSlot = 0;            // the slot the composed desktop came from last (out.mask & 1 with baseSlot != 0: promoted)
 
+  unsigned cursorSlot() const { return cursorKindSlot(kind); }
+
   // `in`: the swap as the family hands it (changed slots in mask). `kinds`: slotKind of each changed slot's surface.
   // Returns the swap in role form for Pipeline::swapJob.
   SwapLayers resolve(const SwapLayers &in, const SlotKind kinds[kLayers])
   {
+    const unsigned previousCursor = cursorSlot();
     for (unsigned i = 0; i < kLayers; ++i)
       if (in.mask >> i & 1)
         kind[i] = in.surface[i] ? kinds[i] : SlotKind::none;
@@ -65,10 +79,10 @@ struct LayerRoles {
     out.x1 = in.x1;
     out.y1 = in.y1;
     unsigned pick = kNoSlot;
-    if (kind[0] != SlotKind::none)
-      pick = 0;
+    if (baseSlot < kLayers && kind[baseSlot] == SlotKind::base)
+      pick = baseSlot;   // a second desktop stays pending until the current base's slot clears
     else
-      for (unsigned i = 1; i < kLayers && pick == kNoSlot; ++i)
+      for (unsigned i = 0; i < kLayers && pick == kNoSlot; ++i)
         if (kind[i] == SlotKind::base) pick = i;
     if (pick != kNoSlot) {
       if (in.mask >> pick & 1) {   // a new desktop frame on its slot
@@ -80,16 +94,21 @@ struct LayerRoles {
           out.scaledHeight = in.scaledHeight;
         }   // else: the region and the scaler geometry are about slot 0: the frame is composed whole
       }
-      // The desktop moved to a slot this swap did not touch: keep the frame on the panel until that slot sends a new one
-      // (never black, never a surface this driver holds no reference to).
       baseSlot = uint8_t(pick);
     } else if (in.mask >> baseSlot & 1) {   // the desktop's slot was cleared and no other slot holds one: layer 0 off
       out.mask |= 1;
       baseSlot = 0;
     }
-    if (in.mask & 2) {
+    const unsigned cursor = cursorSlot();
+    if (cursor != previousCursor || (cursor != kNoSlot && (in.mask >> cursor & 1))) {
       out.mask |= 2;
-      out.surface[1] = kind[1] == SlotKind::cursor ? in.surface[1] : nullptr;
+      if (cursor != kNoSlot) {
+        out.surface[1] = in.surface[cursor];
+        if (cursor != 1 && (in.geometryMask >> cursor & 1)) {
+          out.x1 = in.destination[cursor].x;
+          out.y1 = in.destination[cursor].y;
+        }
+      }
     }
     for (unsigned i = 2; i < kLayers; ++i)
       if (in.mask >> i & 1) {

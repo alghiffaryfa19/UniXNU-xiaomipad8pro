@@ -397,6 +397,9 @@ struct SwapLayers {
   int32_t x1 = 0, y1 = 0;
   DirtyRegion dirty;
   uint32_t scaledWidth = 0, scaledHeight = 0;
+  // Per-slot destination rectangles from the swap (+81 + 16*i), used when CA puts the cursor somewhere other than slot 1.
+  Rect destination[kLayers] = {};
+  uint32_t geometryMask = 0;
 };
 struct LayerState {   // what each layer shows
   const void *surface[kLayers] = {};

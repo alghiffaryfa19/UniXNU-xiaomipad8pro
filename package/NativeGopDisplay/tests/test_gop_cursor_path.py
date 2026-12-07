@@ -110,7 +110,29 @@ int main()
     SlotKind k[kLayers];
     kindsOf(s, k);
     const auto out = r.resolve(s, k);
-    assert(out.surface[0] == &desktop && (out.mask & 2) && !out.surface[1]);
+    assert(out.surface[0] == &desktop && !out.surface[1]);
+  }
+
+  // Role resolution is by format and geometry, not CA's slot number: base and glyph may arrive reversed, and a glyph on a
+  // high slot is still the pointer. A small non-BGRA surface is never promoted over the real desktop.
+  {
+    LayerRoles r;
+    const SwapLayers reversed{.mask = 0x3, .surface = {&arrow, &desktop}, .x1 = 19, .y1 = 21, .dirty = {},
+                              .destination = {{5, 6, 128, 128}}, .geometryMask = 1};
+    SlotKind k[kLayers];
+    kindsOf(reversed, k);
+    const auto out = r.resolve(reversed, k);
+    assert(k[0] == SlotKind::cursor && k[1] == SlotKind::base && r.baseSlot == 1);
+    assert(out.mask == 3 && out.surface[0] == &desktop && out.surface[1] == &arrow && out.x1 == 5 && out.y1 == 6);
+    const SwapLayers highGlyph{.mask = 0x4, .surface = {nullptr, nullptr, &beam}, .dirty = {},
+                               .destination = {{}, {}, {22, 23, 128, 128}}, .geometryMask = 4};
+    kindsOf(highGlyph, k);
+    const auto high = r.resolve(highGlyph, k);
+    assert(k[2] == SlotKind::cursor && (high.mask & 2) && high.surface[1] == &beam && high.x1 == 22 && high.y1 == 23);
+    const SwapLayers wrongVideo{.mask = 0x3, .surface = {&video, &desktop2}, .dirty = {}};
+    kindsOf(wrongVideo, k);
+    const auto safe = r.resolve(wrongVideo, k);
+    assert(k[0] == SlotKind::other && k[1] == SlotKind::base && safe.surface[0] == &desktop2);
   }
 
   // Review agy Diff B P0: direct scanout must judge the role view, not CA's raw slots. Swap 1952 (slot 0 cleared, desktop on
@@ -128,23 +150,24 @@ int main()
       if (s.surface[i]) rawActive |= 1u << i;
     assert(!gopdirect::supportedShadow(rawActive, false) && "the raw slots are what dropped the swap");
     assert(rawActive == 0x6 && !s.surface[0]);
-    const uint8_t changes = trackDirectSlots(view, roleReadySlots(0x6, r.baseSlot), true, active, ready);
-    assert(changes == 3 && active == 1 && ready == 3 && "an unmasked slot-2 pointer must not poison direct state");
+    const uint8_t changes = trackDirectSlots(view, roleReadySlots(0x6, r.baseSlot, r.cursorSlot()), true, active, ready);
+    assert(changes == 1 && active == 1 && ready == 1 && "an unmasked slot-2 pointer must not poison direct state");
     assert(gopdirect::supportedShadow(active, view.surface[1] != nullptr));
     assert(view.surface[0] == &lossless && "the scanout source of layer 0 is the composed desktop");
-    assert(roleReadySlots(0x6, r.baseSlot) == 0x3 && roleReadySlots(0x1, 0) == 0x1 && roleReadySlots(0x5, 2) == 0x1);
+    assert(roleReadySlots(0x6, r.baseSlot, r.cursorSlot()) == 0x1 && roleReadySlots(0x3, 1, 0) == 0x3 &&
+           roleReadySlots(0x1, 0) == 0x1 && roleReadySlots(0x5, 2) == 0x1);
     // Clearing only the video cannot leave its high active/ready bits behind; an ordinary desktop swap then remains supported.
     const SwapLayers clearVideo{.mask = 0x4, .surface = {}, .dirty = {}};
     kindsOf(clearVideo, k);
     view = r.resolve(clearVideo, k);
     view.mask &= 3u;
-    trackDirectSlots(view, roleReadySlots(0, r.baseSlot), true, active, ready);
-    assert(active == 1 && ready == 3);
+    trackDirectSlots(view, roleReadySlots(0, r.baseSlot, r.cursorSlot()), true, active, ready);
+    assert(active == 1 && ready == 1);
     const SwapLayers ordinary{.mask = 0x3, .surface = {&desktop2, &arrow}, .x1 = 7, .y1 = 8, .dirty = {}};
     kindsOf(ordinary, k);
     view = r.resolve(ordinary, k);
     view.mask &= 3u;
-    trackDirectSlots(view, roleReadySlots(0x3, r.baseSlot), true, active, ready);
+    trackDirectSlots(view, roleReadySlots(0x3, r.baseSlot, r.cursorSlot()), true, active, ready);
     assert(active == 3 && ready == 3 && gopdirect::supportedShadow(active, true));
     // A video-only follow-up changes nothing in the role view: no job, no refusal.
     const SwapLayers videoOnly{.mask = 0x4, .surface = {nullptr, nullptr, &video}, .dirty = {}};

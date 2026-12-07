@@ -514,11 +514,11 @@ void testCursorLayerPolicy()
     }
     const auto hide = roles.resolve({.mask = 0x2, .surface = {}, .dirty = {}}, cursorOnly);
     assert(hide.mask == 0x2 && !hide.surface[1]);
-    // A small surface on slot 1 is the cursor; a panel-sized RGB one is a desktop; slots 2 and 3 never become the cursor.
+    // A small BGRA surface is the cursor in any slot; a panel-sized RGB one is a desktop; other formats are neither.
     assert(slotKind(1, kFormatBGRA, 128, 128, 3200, 2136) == SlotKind::cursor);
     assert(slotKind(1, kFormatBGRA, 3200, 2136, 3200, 2136) == SlotKind::base);
-    assert(slotKind(3, kFormatBGRA, 64, 64, 3200, 2136) == SlotKind::other);
-    assert(slotKind(0, '420v', 64, 64, 3200, 2136) == SlotKind::base);
+    assert(slotKind(3, kFormatBGRA, 64, 64, 3200, 2136) == SlotKind::cursor);
+    assert(slotKind(0, '420v', 64, 64, 3200, 2136) == SlotKind::other);
   }
 
   Pipeline pipe;
