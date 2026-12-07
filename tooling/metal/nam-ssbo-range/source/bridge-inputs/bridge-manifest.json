@@ -11,7 +11,7 @@
  },
  "native_metal": {
   "path": "../work/adapter",
-  "sha256": "dbdda7679c732b2a912b58e0bedfe3f4fea62edff300388159c282194a4b56e7",
+  "sha256": "afdd992b7c1137c0711a0c721dc5a34ae01842a794f7141a65cf654941ba365a",
   "base": "UniXNU/NativeMetal adapter snapshot (MIT) as kept beside this manifest in work/adapter; it is NOT the public tooling/metal/c179/adapter snapshot: NativeBridgeMetalFrontend.mm, bridge/NativeMetalObjects.h and bridge/NativeMetalObjects.rs carry later changes (indirect command buffers, mesh pipelines, depth clip), and AGENTS.md and bridge/NativeMetalObjects.rs.orig are part of the digested tree"
  },
  "target_spec": {

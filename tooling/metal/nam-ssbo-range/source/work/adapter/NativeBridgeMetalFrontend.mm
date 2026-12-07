@@ -42,6 +42,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include "bridge/NativeMetalObjects.h"
 #include "NativeBridgeMetalFrontend.h"
@@ -748,23 +749,51 @@ static void onLargeStack(void (^body)(void)) {
  if(made)pthread_join(thread,nullptr);else body();
 }
 // A request's reply depends only on its bytes and the compiler, so a compiled one is kept in the process's Caches directory
-// (Library/Caches/native-metal-shaders/SHA256.reply, SHA-256 of MTLCompiler's LC_UUID, the request type and its bytes): an
-// app that compiles its shaders from source at every launch (GFXBench spends minutes of Clang and LLVM loading a test)
-// compiles each one once. A file is the magic, the warning and metallib lengths and the SHA-256 of both, then both; it is
-// written to a temporary name and renamed, and one that does not check out is compiled again. Failures are not kept.
+// (native-metal-shaders/SHA256.reply, SHA-256 of MTLCompiler's LC_UUID, the request type and its bytes): an app that compiles
+// its shaders from source at every launch (GFXBench spends minutes of Clang and LLVM loading a test) compiles each one once.
+// A file is the magic, the warning and metallib lengths and the SHA-256 of both, then both; it is written to a temporary name
+// and renamed, and one that does not check out is compiled again. Failures are not kept.
 // NATIVE_METAL_NO_SHADER_CACHE=1 turns it off.
+// Chromium's restricted GPU profile permits Metal-shaped names in its per-app cache. Older cache directories still serve
+// replies when Metal-cache writes are denied.
 struct NBShaderCacheHeader {uint32_t magic,warningBytes;uint64_t metallibBytes;unsigned char digest[CC_SHA256_DIGEST_LENGTH];};
 static const uint32_t kNBShaderCacheMagic=0x3143534e;   // "NSC1"
-static NSString *shaderCachePath(const unsigned char uuid[16],uint32_t type,const std::vector<uint8_t> &request) {
- static NSString *directory;
+static NSArray<NSString *> *shaderCacheDirectories(NSString **metalDirectory=nullptr) {
+ static NSArray<NSString *> *directories;
+ static NSString *metal;
  static dispatch_once_t once;
  dispatch_once(&once,^{
-  if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return;
-  NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject;
-  NSString *path=caches?[caches stringByAppendingPathComponent:@"native-metal-shaders"]:nil;
-  if(path && [[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil])directory=path;
+  NSMutableArray<NSString *> *found=[NSMutableArray array];
+  if(!getenv("NATIVE_METAL_NO_SHADER_CACHE")) {
+   char user[PATH_MAX]={};
+   const size_t length=confstr(_CS_DARWIN_USER_CACHE_DIR,user,sizeof user);
+   if(length && length<=sizeof user && user[0]=='/') {
+    NSString *cache=@(user);
+    NSString *owner=NSBundle.mainBundle.bundleIdentifier;
+    if(!owner.length && getprogname())owner=@(getprogname());
+    // The bundle identifier or program name is a single path component.
+    if(owner.length && ![owner containsString:@"/"] &&
+       ![owner isEqualToString:@"."] && ![owner isEqualToString:@".."]) {
+     metal=[cache stringByAppendingPathComponent:
+         [NSString stringWithFormat:@"%@/com.apple.metal/%@",owner,owner]];
+     [found addObject:metal];
+    }
+    [found addObject:[cache stringByAppendingPathComponent:@"native-metal-shaders"]];
+   }
+   NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject;
+   if(caches.isAbsolutePath) {
+    NSString *legacy=[caches stringByAppendingPathComponent:@"native-metal-shaders"];
+    if(![found containsObject:legacy])[found addObject:legacy];
+   }
+  }
+  directories=[found copy];
  });
- if(!directory)return nil;
+ if(metalDirectory)*metalDirectory=metal;
+ return directories;
+}
+// The original SHA-256 key in the legacy filename format, or nil when the cache is off.
+static NSString *shaderCachePath(const unsigned char uuid[16],uint32_t type,const std::vector<uint8_t> &request) {
+ if(!shaderCacheDirectories().count)return nil;
  CC_SHA256_CTX context;CC_SHA256_Init(&context);
  CC_SHA256_Update(&context,uuid,16);CC_SHA256_Update(&context,&type,sizeof type);
  CC_SHA256_Update(&context,request.data(),(CC_LONG)request.size());
@@ -772,9 +801,9 @@ static NSString *shaderCachePath(const unsigned char uuid[16],uint32_t type,cons
  char name[2*CC_SHA256_DIGEST_LENGTH+8];
  for(int i=0;i<CC_SHA256_DIGEST_LENGTH;i++)snprintf(name+2*i,3,"%02x",key[i]);
  strlcat(name,".reply",sizeof name);
- return [directory stringByAppendingPathComponent:@(name)];
+ return @(name);
 }
-static bool shaderCacheRead(NSString *path,NSData **metallib,NSString **warnings) {
+static bool shaderCacheReadFile(NSString *path,NSData **metallib,NSString **warnings) {
  NSData *file=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil]:nil;
  NBShaderCacheHeader header;
  if(file.length<sizeof header)return false;
@@ -788,8 +817,51 @@ static bool shaderCacheRead(NSString *path,NSData **metallib,NSString **warnings
  *metallib=[NSData dataWithBytes:payload+header.warningBytes length:(NSUInteger)header.metallibBytes];
  return true;
 }
-static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings) {
- if(!path || !metallib.length)return;
+static NSString *shaderCacheFilename(NSString *name,bool metal) {
+ if(!metal)return name;
+ // Re-encode all 256 bits of the existing hex key. The sandbox accepts decimal digits.
+ uint8_t digits[78]={}; // Least significant first. 2^256 has 78 decimal digits.
+ size_t length=1;
+ const char *hex=name.UTF8String;
+ for(size_t i=0;i<2*CC_SHA256_DIGEST_LENGTH;i++) {
+  unsigned carry=hex[i]<='9'?hex[i]-'0':hex[i]-'a'+10;
+  for(size_t j=0;j<length;j++) {
+   unsigned value=16*digits[j]+carry;
+   digits[j]=value%10;
+   carry=value/10;
+  }
+  while(carry) {
+   digits[length++]=carry%10;
+   carry/=10;
+  }
+ }
+ char decimal[sizeof digits+1]={};
+ for(size_t i=0;i<length;i++)decimal[i]='0'+digits[length-i-1];
+ return [NSString stringWithFormat:@"libraries%s.data",decimal];
+}
+static bool shaderCacheRead(NSString *name,NSData **metallib,NSString **warnings) {
+ if(!name)return false;
+ NSString *metal;
+ for(NSString *directory in shaderCacheDirectories(&metal)) {
+  NSString *file=shaderCacheFilename(name,[directory isEqualToString:metal]);
+  if(shaderCacheReadFile([directory stringByAppendingPathComponent:file],metallib,warnings))return true;
+ }
+ return false;
+}
+static int shaderCacheOpenMetalTemporary(const char *path) {
+ // All writers of this key share one permitted temporary name. Hold the lock through rename.
+ int fd=open(path,O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
+ if(fd<0)return -1;
+ struct stat opened,named;
+ // A competing writer may have renamed this inode after we opened it.
+ if(flock(fd,LOCK_EX|LOCK_NB)==0 && fstat(fd,&opened)==0 && S_ISREG(opened.st_mode) &&
+    opened.st_nlink==1 && lstat(path,&named)==0 && opened.st_dev==named.st_dev &&
+    opened.st_ino==named.st_ino && ftruncate(fd,0)==0)return fd;
+ close(fd);
+ return -1;
+}
+static void shaderCacheWrite(NSString *name,NSData *metallib,NSString *warnings) {
+ if(!name || !metallib.length)return;
  NSData *warned=[warnings dataUsingEncoding:NSUTF8StringEncoding];
  NBShaderCacheHeader header={kNBShaderCacheMagic,(uint32_t)warned.length,metallib.length,{}};
  NSMutableData *file=[NSMutableData dataWithCapacity:sizeof header+warned.length+metallib.length];
@@ -798,9 +870,26 @@ static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings)
  [file appendData:metallib];
  uint8_t *bytes=(uint8_t *)file.mutableBytes;
  CC_SHA256(bytes+sizeof header,(CC_LONG)(warned.length+metallib.length),((NBShaderCacheHeader *)bytes)->digest);
- NSString *temporary=[path stringByAppendingFormat:@".%d.%u.tmp",getpid(),pthread_mach_thread_np(pthread_self())];
- if(![file writeToFile:temporary atomically:NO] || rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))
-  unlink(temporary.fileSystemRepresentation);
+ NSString *metal;
+ for(NSString *directory in shaderCacheDirectories(&metal)) {
+  if(![[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES
+      attributes:@{NSFilePosixPermissions:@0700} error:nil])continue;
+  const bool useMetalName=[directory isEqualToString:metal];
+  NSString *path=[directory stringByAppendingPathComponent:shaderCacheFilename(name,useMetalName)];
+  const char *destination=path.fileSystemRepresentation;
+  char temporary[PATH_MAX];
+  const int length=snprintf(temporary,sizeof temporary,"%s%s",destination,useMetalName?".tmp":".XXXXXX");
+  if(length<0 || (size_t)length>=sizeof temporary)continue;
+  const int fd=useMetalName?shaderCacheOpenMetalTemporary(temporary):mkstemp(temporary);
+  if(fd<0)continue;
+  FILE *stream=fdopen(fd,"wb");
+  const bool ready=stream && fwrite(file.bytes,1,file.length,stream)==file.length && fflush(stream)==0;
+  const bool saved=ready && rename(temporary,destination)==0;
+  if(!saved)unlink(temporary);
+  if(stream)fclose(stream);
+  else close(fd);
+  if(saved)return;
+ }
 }
 // For refusal texts: the compiler version loaded ("top", "Current", the version directory's number, "none") and stitched libraries made
 // and refused.
