@@ -62,26 +62,24 @@ inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b,
                         const uint64_t *foreign, unsigned count, unsigned *firstLeaf = nullptr, unsigned *leaves = nullptr)
 {
   if (!vsmmu::validTableStorage(t) || !arenaPages || b.type != Raw || (b.off & 4095) || !b.capacity ||
-      b.capacity > layout.arenaBytes() || b.off > layout.arenaBytes() - b.capacity || b.base < kArenaBase ||
-      ((b.base - kArenaBase) & 4095))
+      b.capacity > layout.arenaBytes() || b.off > layout.arenaBytes() - b.capacity)
     return false;
-  const unsigned localFirst = b.off / 4096, first = (b.base - kArenaBase + b.off) / 4096,
-               pages = unsigned((uint64_t(b.capacity) + 4095) / 4096);
+  const unsigned first = b.off / 4096, pages = unsigned((uint64_t(b.capacity) + 4095) / 4096);
   if (count > pages || (count && !foreign) || uint64_t(vsmmu::kTablePages) * 512 + first + pages > uint64_t(t.pageCount) * 512)
     return false;
   for (unsigned i = 0; i < count; ++i)
     if ((foreign[i] & 4095) || foreign[i] < kXnuDramBase || foreign[i] >= kXnuDramEnd) return false;
   for (unsigned i = count; i < pages; ++i)
-    if (!arenaPagePa(arenaPages[localFirst + i])) return false;
+    if (!arenaPagePa(arenaPages[first + i])) return false;
   for (unsigned i = 0; i < pages; ++i) {
     auto &leaf = t.cpu[vsmmu::kTablePages * 512 + first + i];
-    const uint64_t want = vsmmu::pageDesc(i < count ? foreign[i] : arenaPages[localFirst + i]);
+    const uint64_t want = vsmmu::pageDesc(i < count ? foreign[i] : arenaPages[first + i]);
     if (leaf != want) leaf = want;
   }
   if (firstLeaf) *firstLeaf = vsmmu::kTablePages * 512 + first;
   if (leaves) *leaves = pages;
   for (unsigned i = 0; i < pages; ++i)
-    if (vsmmu::walk(t, b.iova() + 4096 * i) != (i < count ? foreign[i] : arenaPages[localFirst + i])) return false;
+    if (vsmmu::walk(t, b.iova() + 4096 * i) != (i < count ? foreign[i] : arenaPages[first + i])) return false;
   return true;
 }
 

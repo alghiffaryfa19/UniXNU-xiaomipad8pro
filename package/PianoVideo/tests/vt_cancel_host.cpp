@@ -38,10 +38,7 @@ struct NativeScript {
   std::function<void()> beforeClose;
   bool dmaStopped=true;
   int closeStatus=0;
-  // Row 66 v3: each modelled picture belongs to the session that submitted it. A poll of another session never takes it,
-  // as the firmware returns a RAW slot to its own session; the copy lanes carry (session, token).
-  std::atomic<uint32_t> submitSession{0},armedSession{0};
-  std::deque<std::pair<uint32_t,uint64_t>> copyTokens;
+  std::deque<uint64_t> copyTokens;
   unsigned submitLimit=0;
   // Direct output (directCases): the model arms one picture and returns it on the next poll.
   std::atomic<bool> direct{false},noShow{false},armed{false},armedDirect{false},dbufAnswered{false},hold{false};
@@ -49,7 +46,7 @@ struct NativeScript {
   std::atomic<int> plan{1};
   std::atomic<unsigned> arms{0},armsDirect{0},plans{0};
   std::atomic<uint64_t> armedToken{0},lastSubmit{0};
-  void reset(){copyFbdBudget=UINT32_MAX;fillRaw={};beforeClose={};dmaStopped=true;closeStatus=0;loans=0;releases=0;closes=0;submits=0;opens=0;prepares=0;polls=0;failPoll=0;cancelled=false;submitLimit=0;copyNoShow=copyImages=false;copyTokens.clear();submitSession=0;armedSession=0;
+  void reset(){copyFbdBudget=UINT32_MAX;fillRaw={};beforeClose={};dmaStopped=true;closeStatus=0;loans=0;releases=0;closes=0;submits=0;opens=0;prepares=0;polls=0;failPoll=0;cancelled=false;submitLimit=0;copyNoShow=copyImages=false;copyTokens.clear();
     direct=false;noShow=false;armed=false;armedDirect=false;dbufAnswered=false;hold=false;drop=false;plan=1;arms=0;armsDirect=0;plans=0;armedToken=0;lastSubmit=0;}
 } native;
 static bool wideHeld = false;
@@ -58,33 +55,33 @@ extern "C" {
 bool piano_video_native_ready(){return true;}
 bool piano_video_native_wide_hevc(){return wideHeld;}
 bool piano_video_native_wide_avc(){return wideHeld;}
-int piano_video_native_open(uint32_t *s){++native.opens;*s=0x56360020+unsigned(native.opens);return 0;}   // fresh ids: the second of two sessions is 0x56360022
+int piano_video_native_open(uint32_t *s){++native.opens;*s=0x56360021;return 0;}
 int piano_video_native_prepare(uint32_t,const pianovideo::codec::Config *,bool){++native.prepares;return 0;}
-int piano_video_native_submit(uint32_t sid,const uint8_t *au,uint32_t bytes,uint64_t token,const pianovideo::codec::Config *cfg,pianovideo::timing::Submission){
+int piano_video_native_submit(uint32_t,const uint8_t *au,uint32_t bytes,uint64_t token,const pianovideo::codec::Config *cfg,pianovideo::timing::Submission){
   if(++native.submits>native.submitLimit)return 1;
   assert(token&&pianovideo::codec::normalized(au,bytes,*cfg,nullptr,contract::auCapBytes()));   // G16: the cap in force
   if(native.direct)assert(!native.armed);
-  if(native.copyNoShow||native.copyImages)native.copyTokens.emplace_back(sid,token);
-  native.lastSubmit=token;native.submitSession=sid;
+  if(native.copyNoShow||native.copyImages)native.copyTokens.push_back(token);
+  native.lastSubmit=token;
   return 0;
 }
-int piano_video_native_poll(uint32_t sid,pianovideo::native::Frame *f){
+int piano_video_native_poll(uint32_t,pianovideo::native::Frame *f){
   ++native.polls;
   if(native.failPoll.exchange(0)>0)return -19;   // kErrHfi: the session's error register, exactly the tablet's stage-70 site
   if(beforeNativePoll)beforeNativePoll();
   if(!f||f->noOutput)return 1;
-  if(native.drop&&!f->memory&&sid==(native.direct?uint32_t(native.armedSession):uint32_t(native.submitSession))&&(native.direct?bool(native.armed):native.submits>0)){
+  if(native.drop&&!f->memory&&(native.direct?bool(native.armed):native.submits>0)){
     // The attributed corrupt drop: the picture never comes back, so the completion is the memory-less
     // no-output record (no RAW loan behind it). Direct mode consumes the armed slot with it.
     native.drop=false;
     if(native.direct)native.armed=false;
     *f={};f->token=native.direct?native.armedToken:native.lastSubmit;f->noOutput=true;return 0;
   }
-  if(native.copyImages&&native.copyFbdBudget&&!native.copyTokens.empty()&&!f->memory&&sid==native.copyTokens.front().first){
+  if(native.copyImages&&native.copyFbdBudget&&!native.copyTokens.empty()&&!f->memory){
     --native.copyFbdBudget;
     // Fill the modeled HFI RAW slot; the production row copy, write lock,
     // cache publication, disposal and Demt all run against this descriptor.
-    *f={};f->fbdUs=nowUs();f->token=native.copyTokens.front().second;native.copyTokens.pop_front();
+    *f={};f->fbdUs=nowUs();f->token=native.copyTokens.front();native.copyTokens.pop_front();
     if(native.fillRaw)native.fillRaw(*f);
     else native.raw.assign(f->layout.bytes,uint8_t(f->token));
     f->length=f->layout.bytes;
@@ -92,11 +89,11 @@ int piano_video_native_poll(uint32_t sid,pianovideo::native::Frame *f){
     f->memory=IOMemoryDescriptor::withAddressRange(uintptr_t(f->cpu),f->length,kIODirectionInOut,kernel_task);
     ++native.loans;return 0;
   }
-  if(native.copyNoShow && !native.copyTokens.empty() && !f->memory && sid==native.copyTokens.front().first) {
-    *f={};f->memory=new IOMemoryDescriptor;f->token=native.copyTokens.front().second;
+  if(native.copyNoShow && !native.copyTokens.empty() && !f->memory) {
+    *f={};f->memory=new IOMemoryDescriptor;f->token=native.copyTokens.front();
     native.copyTokens.pop_front();f->noOutput=true;++native.loans;return 0;
   }
-  if(native.direct&&native.armed&&!native.hold&&!f->memory&&sid==uint32_t(native.armedSession)){
+  if(native.direct&&native.armed&&!native.hold&&!f->memory){
     native.armed=false;*f={};f->fbdUs=nowUs();f->token=native.armedToken;f->index=1;
     if(!native.armedDirect&&native.fillRaw){
       native.fillRaw(*f);f->length=f->layout.bytes;f->cpu=native.raw.data();
@@ -117,11 +114,11 @@ int piano_video_native_direct_plan(uint32_t,uint64_t size,const uint64_t *offset
   if(native.plan)return 1;
   *planeOffset=0;*bytes=4096;return 0;
 }
-int piano_video_native_output_arm(uint32_t sid,uint64_t token,IOMemoryDescriptor *memory,uint32_t id){
+int piano_video_native_output_arm(uint32_t,uint64_t token,IOMemoryDescriptor *memory,uint32_t id){
   // After the picture's submit, never twice, and its destination was fetched before it entered the hardware.
-  assert(native.direct&&token==native.lastSubmit&&sid==uint32_t(native.submitSession)&&!native.armed);
+  assert(native.direct&&token==native.lastSubmit&&!native.armed);
   ++native.arms;if(memory){assert(id>=69&&native.dbufAnswered);++native.armsDirect;}
-  native.armedToken=token;native.armedSession=sid;native.armedDirect=memory!=nullptr;native.armed=true;return memory?0:1;
+  native.armedToken=token;native.armedDirect=memory!=nullptr;native.armed=true;return memory?0:1;
 }
 void piano_video_native_cancel(uint32_t){native.cancelled=true;}
 int piano_video_native_close(uint32_t,bool *dmaStopped){
@@ -2196,197 +2193,6 @@ static void aerialsSynchronousCase(){
               "%u other decoders keep the ,inf 1 admission reply byte-for-byte; decs/dcap byte-identical\n",unchanged);
 }
 
-// Row 66 v3 (REA-row66-apple-aerials-logic, its ONE change): the aerials client keeps two VideoPlayers and asks for a second
-// decoder while its first still takes pictures (pad1 13:54:11: refused, then 1800 more frames of the first). The VT host admits
-// that +dec beside the running decoder when the native layer hosts two sessions: status 0, the first untouched (no park, no
-// stop: its lease, worker and pictures go on), both decode, every Dbuf/Demt and guest reply is routed by its decoder's UUID,
-// each dinv/-dec closes only its own session and surface client, and machdep.piano_video_vt_state names it
-// (concurrent-high-water 2, second-session-admits 1). A third +dec is today's refusal byte for byte with the limit named in
-// the line; with the kext's native limit (1) the second +dec is that same refusal, and no second decoder ever exists.
-static void twoSessionCase(){
-  struct Wire {Header h;std::vector<uint8_t> b;};
-  const auto pop=[](Harness &h){   // the next wire message. (Harness::pump's asserts belong to the one-session cases.)
-    Wire w;std::unique_lock<std::mutex> l(h.queueMutex);
-    assert(h.cv.wait_for(l,std::chrono::seconds(3),[&]{return !h.messages.empty();}));
-    assert(vtwire::header(h.messages.front().data(),uint32_t(h.messages.front().size()),w.h));
-    w.b=h.messages.front();h.messages.pop_front();return w;
-  };
-  const auto clear=[](Harness &h){std::lock_guard<std::mutex> l(h.queueMutex);h.messages.clear();};
-  const auto statusOf=[](const Wire &w){int32_t e=INT32_MIN;assert(paramS32(w.b.data(),uint32_t(w.b.size()),cc(",err"),e));return e;};
-  const auto settled=[](Session *s){
-    IOLockLock(s->lock);const bool idle=!s->frames.pending&&!s->frames.published()&&!s->current&&!s->guest.type&&!s->emitted.ack.type;
-    IOLockUnlock(s->lock);return idle;
-  };
-  const auto until=[](auto ready){
-    const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
-    while(!ready()){assert(std::chrono::steady_clock::now()<end);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
-  };
-  const auto logged=[](const std::vector<std::string> &log,const char *needle){
-    return std::count_if(log.begin(),log.end(),[&](const std::string &line){return line.find(needle)!=std::string::npos;});
-  };
-  const auto requestTo=[](Harness &h,const uint8_t *uuid,uint32_t type,uint64_t id){
-    uint8_t b[128];Writer w(b,sizeof b);w.header(type,FlagRequest,uuid,id);return h.ingress(w,b);
-  };
-  const auto refusalBytes=[](const uint8_t *uuid){
-    uint8_t b[128];Writer w(b,sizeof b);w.header(cc("+dec"),FlagReply,uuid,1);w.s32(cc(",err"),kUnsupported);
-    return std::vector<uint8_t>(b,b+w.size());
-  };
-  // dsta for the named decoder; its worker thread lands in `thread`.
-  const auto dsta=[](Harness &h,const uint8_t *uuid,std::thread &thread){
-    uint8_t b[512]={};Writer w(b,sizeof b);w.header(cc("dsta"),FlagRequest,uuid,2);
-    uint8_t *p=b+w.size(),*d=p+16;uint8_t avcc[38];Harness::avcConfig(avcc);
-    const uint32_t configBytes=sizeof avcc,bytes=86+8+configBytes;
-    put32(p,16+bytes);put32(p+4,cc("para"));put32(p+8,cc(",fds"));put32(p+12,cc("=fds"));
-    put32(d,bytes);put32(d+4,cc("avc1"));put32(d+32,320<<16|240);
-    put32(d+86,8+configBytes);put32(d+90,cc("avcC"));std::memcpy(d+94,avcc,configBytes);
-    assert(!kernelThreadJoinTarget);kernelThreadJoinTarget=&thread;
-    const int rc=h.ingress(b,uint32_t(w.size()+16+bytes));kernelThreadJoinTarget=nullptr;return rc;
-  };
-  // One picture of a synchronous-original (aerials) decoder end to end: the dfrm (no reply at admission), the worker's Dbuf
-  // answered with destination 69, the image Demt, its ACK, and only then that request's dfrm reply ",err 0 ,,inf 0".
-  const auto picture=[&](Harness &h,Session *s,uint64_t token,unsigned request){
-    assert(!h.submitFrame(s->uuid,token,request-100,9));
-    const Wire dbuf=pop(h);
-    assert(dbuf.h.type==cc("Dbuf")&&dbuf.h.flags==FlagHostRequest&&!std::memcmp(dbuf.h.uuid,s->uuid,16));
-    int64_t frm=0;assert(paramS64(dbuf.b.data(),uint32_t(dbuf.b.size()),cc(",frm"),frm)&&uint64_t(frm)==token);
-    {uint8_t r[128];Writer w(r,sizeof r);w.header(cc("Dbuf"),FlagGuestReply,dbuf.h.uuid,dbuf.h.request);
-     const uint8_t uuid[16]={uint8_t(request),0x44};const uint32_t ids[1]={69};w.s32(cc(",err"),0);w.uuid(cc(",uui"),uuid);
-     native.dbufAnswered=true;
-     std::lock_guard<std::mutex> l(h.selector);assert(!droidvm_vthost_message(h.client,r,w.size(),ids,1));}
-    const Wire demt=pop(h);
-    assert(demt.h.type==cc("Demt")&&demt.h.flags==FlagHostRequest&&!std::memcmp(demt.h.uuid,s->uuid,16)&&statusOf(demt)==0);
-    Param image;assert(param(demt.b.data(),uint32_t(demt.b.size()),cc(",uui"),image));
-    int32_t flags=0;assert(paramS32(demt.b.data(),uint32_t(demt.b.size()),cc(",inf"),flags)&&flags==0);
-    assert(!h.acknowledge(demt.h));   // routed by the Demt's UUID: the decoder that emitted it
-    uint8_t b[128];Writer w(b,sizeof b);w.header(cc("dfrm"),FlagReply,s->uuid,request);w.s32(cc(",err"),0);w.u32(cc(",inf"),0);
-    assert(pop(h).b==std::vector<uint8_t>(b,b+w.size()));   // after its ACK: the one original release
-    until([&]{return settled(s);});
-  };
-  const auto dinvReply=[&](Harness &h,const uint8_t *uuid,uint64_t id){
-    Wire w=pop(h);
-    while(!(w.h.type==cc("dinv")&&w.h.flags==FlagReply))w=pop(h);
-    assert(w.h.request==id&&!std::memcmp(w.h.uuid,uuid,16));return statusOf(w);
-  };
-  const auto openFirst=[&](Harness &h,std::thread &thread){
-    std::memset(h.client->name,0,sizeof h.client->name);std::strcpy(h.client->name,"WallpaperAerials");
-    h.allowEmpty=true;h.syncOriginals=true;
-    assert(!h.createDecoder(cc("avc1"))&&h.session()&&replyStatus(h)==0);
-    auto *s=h.session();
-    assert(!dsta(h,s->uuid,thread)&&replyStatus(h)==0);
-    s->surfaces=new TestSurface;s->surfaceOpens=1;   // the worker's first lookup runs on the first Dbuf reply
-    assert(s->started&&s->workerRunning&&s->syncCompletion&&!s->pipeline&&s->direct);
-    clear(h);return s;
-  };
-  native.direct=true;native.plan=0;native.submitLimit=1000;
-  IOMemoryDescriptor::allowInOut=true;IOMemoryDescriptor::inOut=0;
-  {std::lock_guard<std::mutex> l(lookup.mutex);lookup.entered=false;lookup.proceed=true;lookup.locked=false;
-   lookup.held=lookup.invalidated=lookup.released=lookup.closed=lookup.locks=lookup.unlocks=0;}
-  std::vector<std::string> log;ioLogCapture=&log;
-  assert(piano_video_vt_park_ms==0&&piano_video_vt_retire_wait_ms==0);   // the suite's defaults here: an immediate refusal
-  const char limitLine[]="+dec status -12910, VideoToolbox selects software for this VT session: the native layer hosts ";
-  const char refusedLine[]="+dec pid 1 refused: the client's decoder is still open (idle ";
-  const auto admitted=gVt.secondAdmits;const unsigned liveMaxBefore=gVt.liveMax;
-  const auto admitLine=[&](unsigned live){
-    const std::string line="row66 v4: +dec pid 1 admitted beside a live decoder (live "+std::to_string(live)+
-      ", client limit "+std::to_string(live)+", native limit "+std::to_string(live)+")";
-    return logged(log,line.c_str());
-  };
-  // 1. Two sessions: the second +dec of the pid is admitted while the first decodes.
-  nativeSessionLimit=2;assert(piano_video_native_session_limit()==2);
-  const auto created=gVt.created,refused=gVt.refusedBusy;
-  {
-    Harness h(false);std::thread threadA,threadB;
-    const auto tokA=[](unsigned i){return (20ull<<32)|i;};   // per decoder, not h.epoch
-    const auto tokB=[](unsigned i){return (21ull<<32)|i;};
-    auto *A=openFirst(h,threadA);const uint8_t *ua=A->uuid;
-    assert(native.opens==1&&A->native==0x56360021);
-    picture(h,A,tokA(1),101);
-    assert(A->directPictures==1&&native.submits==1&&native.releases==1);
-    ++h.epoch;   // a new UUID on this transport, as the client's second decoder has
-    assert(!h.createDecoder(cc("avc1")));
-    auto *B=h.client->second;
-    assert(B&&B!=A&&h.client->session==A&&replyStatus(h)==0);
-    clear(h);
-    // The predecessor is untouched: started, running, not parked, not stopping, its lease and its worker where they were.
-    assert(A->started&&A->workerRunning&&!A->stopping&&!A->parked&&!A->abandoning&&A->native&&A->directPictures==1);
-    assert(B->syncCompletion&&!B->started&&!B->native&&B->leased==0);
-    assert(native.closes==0&&!native.cancelled&&gVt.created==created+2&&gVt.refusedBusy==refused);
-    assert(gVt.secondAdmits==admitted+1&&gVt.liveMax==2&&liveMaxBefore<2&&admitLine(2)==1);
-    assert(logged(log,refusedLine)==0);
-    // The second decoder starts on its own native session (the model answers two) with its own worker and surface client.
-    const uint8_t *ub=B->uuid;
-    assert(!dsta(h,ub,threadB)&&replyStatus(h)==0);
-    B->surfaces=new TestSurface;B->surfaceOpens=1;
-    assert(B->started&&B->workerRunning&&B->syncCompletion&&!B->pipeline&&B->direct&&B->native==0x56360022&&B->native!=A->native);
-    assert(native.opens==2&&native.prepares==2);
-    clear(h);
-    // 2. Both decode, interleaved: each Dbuf, Demt and dfrm reply carries its own decoder's UUID.
-    picture(h,B,tokB(1),201);picture(h,A,tokA(2),102);picture(h,B,tokB(2),202);picture(h,A,tokA(3),103);
-    assert(A->directPictures==3&&B->directPictures==2&&native.submits==5&&native.releases==5&&native.armsDirect==5);
-    assert(A->started&&B->started&&A->workerRunning&&B->workerRunning&&native.closes==0);
-    // 3. A third +dec while two are live: today's refusal byte for byte (-12910), counted, both untouched, the limit named.
-    ++h.epoch;uint8_t third[16]={};std::memcpy(third,&h.epoch,sizeof h.epoch);
-    const auto begin=std::chrono::steady_clock::now();
-    assert(!h.createDecoder(cc("avc1")));
-    assert(pop(h).b==refusalBytes(third));
-    assert(std::chrono::steady_clock::now()-begin<std::chrono::milliseconds(500));
-    assert(h.client->session==A&&h.client->second==B&&gVt.refusedBusy==refused+1&&gVt.created==created+2&&gVt.secondAdmits==admitted+1);
-    assert(A->workerRunning&&B->workerRunning&&!A->parked&&!B->parked&&!A->stopping&&!B->stopping&&native.closes==0);
-    assert(logged(log,refusedLine)==1&&logged(log,limitLine)==1);
-    assert(logged(log,"the native layer hosts 2 decoder session(s) at a time")==1);
-    assert(logged(log,"each 4K Main10 session is 454 MiB, two are 908 MiB")==1);
-    // 4. The second decoder closes alone: one native close, its own surface client; the first keeps decoding.
-    assert(!requestTo(h,ub,cc("dinv"),300));assert(dinvReply(h,ub,300)==0);
-    threadB.join();
-    assert(native.closes==1&&native.cancelled&&!B->workerRunning&&!B->native&&B->frames.pending==0&&B->directPictures==2);
-    assert(A->started&&A->workerRunning&&A->native&&A->directPictures==3);
-    {std::lock_guard<std::mutex> l(lookup.mutex);assert(lookup.closed==1&&!lookup.held&&!lookup.locked);}
-    clear(h);picture(h,A,tokA(4),104);
-    assert(A->directPictures==4&&native.closes==1&&native.submits==6&&native.releases==6);
-    assert(!requestTo(h,ub,cc("-dec"),301)&&!h.client->second&&h.client->session==A);   // only its own slot
-    // 5. The first closes the same way; its UUID removal reaps it. Nothing stays open.
-    assert(!requestTo(h,ua,cc("dinv"),302));assert(dinvReply(h,ua,302)==0);
-    threadA.join();
-    assert(native.closes==2&&native.opens==native.closes&&!native.loans&&native.releases==6);
-    {std::lock_guard<std::mutex> l(lookup.mutex);assert(lookup.closed==2&&!lookup.held&&!lookup.locked&&lookup.released==6&&lookup.invalidated==6);}
-    h.removeUuid(ua);assert(!h.client->session&&!h.client->second);
-    for(const auto *p:h.client->parked)assert(!p);
-    char report[3072];piano_video_vt_report(report,sizeof report);char expect[96];
-    std::snprintf(expect,sizeof expect,"concurrent-high-water %u second-session-admits %llu",gVt.liveMax,(unsigned long long)gVt.secondAdmits);
-    assert(gVt.liveMax==2&&std::strstr(report,expect)&&admitLine(2)==1&&logged(log,refusedLine)==1);
-  }
-  // 6. The kext's native limit (1): the same second +dec is today's refusal byte for byte with the limit named; the first
-  //    decoder is untouched and no second decoder exists (second stays null, the counters do not move).
-  nativeSessionLimit=1;assert(piano_video_native_session_limit()==1);
-  {
-    Harness h(false);std::thread threadC;
-    auto *C=openFirst(h,threadC);const uint8_t *uc=C->uuid;
-    assert(native.opens==3&&C->native==0x56360023);
-    picture(h,C,(20ull<<32)|1u,101);
-    const auto refused2=gVt.refusedBusy,admits2=gVt.secondAdmits,created2=gVt.created;
-    ++h.epoch;uint8_t second[16]={};std::memcpy(second,&h.epoch,sizeof h.epoch);
-    const auto begin=std::chrono::steady_clock::now();
-    assert(!h.createDecoder(cc("avc1")));
-    assert(pop(h).b==refusalBytes(second));
-    assert(std::chrono::steady_clock::now()-begin<std::chrono::milliseconds(100));   // immediate: park-ms is 0 here
-    assert(h.client->session==C&&!h.client->second&&gVt.refusedBusy==refused2+1&&gVt.created==created2&&gVt.secondAdmits==admits2&&gVt.liveMax==2);
-    assert(C->started&&C->workerRunning&&!C->parked&&!C->stopping&&C->native&&C->directPictures==1&&native.closes==2);
-    assert(logged(log,refusedLine)==2&&logged(log,limitLine)==2&&logged(log,"the native layer hosts 1 decoder session(s) at a time")==1);
-    assert(logged(log,"row66 v4: +dec pid 1 admitted beside")==1);   // part 1's, and nothing else
-    clear(h);picture(h,C,(21ull<<32)|2u,102);
-    assert(C->directPictures==2&&native.closes==2);
-    assert(!requestTo(h,uc,cc("dinv"),303));assert(dinvReply(h,uc,303)==0);
-    threadC.join();
-    assert(native.closes==3&&native.opens==native.closes&&!native.loans);
-    h.removeUuid(uc);assert(!h.client->session&&!h.client->second);
-  }
-  nativeSessionLimit=1;IOMemoryDescriptor::allowInOut=false;ioLogCapture=nullptr;native.reset();
-  assert(pianovideo::decodeQuiet==1&&!IOMemoryDescriptor::allowInOut&&piano_video_vt_park_ms==0&&piano_video_vt_retire_wait_ms==0);
-  std::printf("VT two-session host PASS: second +dec admitted beside a decoding first (status 0, native limit 2), both decode with "
-    "UUID-routed replies, independent dinv/-dec, third +dec refused %d byte-exact with the limit named; native limit 1 refuses the "
-    "second the same way; concurrent-high-water %u second-session-admits %llu\n",kUnsupported,gVt.liveMax,(unsigned long long)gVt.secondAdmits);
-}
-
 static void chromeVp9Default() {
   // The GPU process registers supplemental VP9 before caching its hardware probe.
   // Feed the PV side of that probe using the initial codec settings.
@@ -2948,9 +2754,6 @@ int main(int argc,char **argv){
   if(argc==2&&!std::strcmp(argv[1],"pool-pressure")){retainedPoolCase(false);retainedPoolCase(true);return 0;}
   if(argc==2&&!std::strcmp(argv[1],"borrow3")){borrow3CopyCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"quiet")){quietWorkerCase();return 0;}
-  if(argc==2&&!std::strcmp(argv[1],"two-session")){
-    piano_video_vt_park_ms=0;piano_video_vt_retire_wait_ms=0;pianovideo::decodeQuiet=1;native.reset();twoSessionCase();return 0;
-  }
   if(argc==4 && (!std::strcmp(argv[1],"golden") || !std::strcmp(argv[1],"golden-verbose"))){
     assert(!frameLogging());
     if(!std::strcmp(argv[1],"golden-verbose")) pianovideo::decodeQuiet=0;
@@ -3018,7 +2821,6 @@ int main(int argc,char **argv){
     assert(stats.admitted && stats.declined && stats.frames>=4 && std::strstr(state,expected));
   }
   aerialsSynchronousCase();
-  twoSessionCase();
   quietWorkerCase();
   for(const auto *scenario:pipelineScenarios)pipelineCase(scenario);
   serialSwitchCase();

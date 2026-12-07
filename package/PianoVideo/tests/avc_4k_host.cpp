@@ -261,18 +261,18 @@ void layoutAndCopy(uint32_t width, uint32_t codedHeight) {
               width, g.width, g.height, g.stride, g.scanlines, g.raw, g.dpb, arena.bytes, arena.arenaBytes(), arena.maxN(),
               g.raw / 4096);
 }
-// The AVC envelope follows the dual 908 MiB reservation from any source (VideoMixedArena.h wideReservationHeld): piano-video-4k=1
-// (XNU only), the RAM16G mixed arena (region0 slabs + XNU), or region0 alone; never the 256 MiB arena, also not a mixed request
-// that fell back to it. The widest AVC layout maps across the mixed arena's region0/XNU seam.
+// The AVC envelope follows the 684 MiB reservation from any source (VideoMixedArena.h wideReservationHeld): piano-video-4k=1 (XNU
+// only), the RAM16G mixed arena (combined12/13: region0 274 MiB + XNU 410 MiB), or region0 alone; never the 256 MiB arena, also not
+// a mixed request that fell back to it. The widest AVC layout maps across the mixed arena's region0/XNU seam.
 void reservationSources() {
   constexpr uint32_t MiB = 1024 * 1024, region0 = uint32_t(kExtraArenaEnd - kExtraArenaBase);
   session::Layout probe;
   const uint32_t reserved = session::mixedArenaLayout(probe);
-  CHECK(reserved == session::kWideReservationBytes && reserved == 908 * MiB && region0 == 274 * MiB);
+  CHECK(reserved == session::kWideReservationBytes && reserved == 684 * MiB && region0 == 274 * MiB);
   struct Source { const char *name; uint32_t arena, extra; bool wide; };
   const Source sources[] = {
-    {"piano-video-4k (XNU 908)", reserved, 0, true},
-    {"mixed arena (region0 274 + XNU 634)", reserved, region0, true},
+    {"piano-video-4k (XNU 684)", reserved, 0, true},
+    {"mixed arena (region0 274 + XNU 410)", reserved, region0, true},
     {"region0 only (S3)", reserved, reserved, true},
     {"legacy 256 MiB, XNU", session::kAvcArenaBytes, 0, false},
     {"legacy 256 MiB, region0 (piano-video-extra-ram=1 alone)", session::kAvcArenaBytes, session::kAvcArenaBytes, false},
@@ -286,7 +286,7 @@ void reservationSources() {
   }
   // The widest AVC layout on the mixed arena's pages: region0 first, XNU after the seam (the order PianoVideo.cpp allocates).
   session::Layout layout;
-  CHECK(layout.init(4096, 2176) && layout.arenaBytes() <= session::kDualSessionBytes);
+  CHECK(layout.init(4096, 2176) && layout.arenaBytes() <= reserved);
   const unsigned count = reserved / 4096, tables = vsmmu::sessionTablePages(reserved);
   std::vector<uint64_t> words(uint64_t(tables) * 512), pages(count), uc(vsmmu::kUcPages);
   for (unsigned i = 0; i < count; ++i) {

@@ -56,7 +56,6 @@ struct Dma {
   bool session = false;
   bool mixedArena = false;
   uint32_t arenaBytes = session::kAvcArenaBytes;
-  uint32_t arenaOffset = 0;       // byte offset of this session's view in the core's loan descriptor
   uint32_t extraArenaBytes = 0;
   volatile uint8_t *arena = nullptr;
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
@@ -112,7 +111,7 @@ class Bringup {
   bool hevc = false;
   bool vp9 = false;
   bool av1 = false;
-  uint32_t bitdepth = 8, hevcPictures = 8;
+  uint32_t bitdepth = 8;
   // E1 (piano-video-enc=1): an encoder session's buffers replace the decoder layout while encoder is set; cleared after it.
   bool encoder = false;
   enc::Geometry encGeometry;
@@ -535,53 +534,49 @@ class Bringup {
     failureRaw(stepNo, rc);
     return rc;
   }
-  bool prepareLayout(session::Layout &target)
+  bool prepareLayout()
   {
-    if (encoder) return enc::buildLayout(target, encGeometry);
-    return av1 ? target.initAv1(avcWidth, avcHeight, bitdepth) :
-           vp9 ? target.initVp9(avcWidth, avcHeight, bitdepth) :
-           hevc ? target.initHevc(avcWidth, avcHeight, bitdepth, hevcPictures) :
-           avcWidth ? target.init(avcWidth, avcHeight) : target.init();
+    if (encoder) return enc::buildLayout(layout, encGeometry);
+    return av1 ? layout.initAv1(avcWidth, avcHeight, bitdepth) :
+           vp9 ? layout.initVp9(avcWidth, avcHeight, bitdepth) :
+           hevc ? layout.initHevc(avcWidth, avcHeight, bitdepth) :
+           avcWidth ? layout.init(avcWidth, avcHeight) : layout.init();
   }
-  bool prepareLayout() { return prepareLayout(layout); }
-  bool mapArena(session::Layout &sessionLayout, Dma &sessionDma)
+  bool mapArena()
   {
-    if (!sessionDma.arena || !session::buildArena(tables, sessionLayout, sessionDma.arenaPages, dma.arenaBytes)) return false;
-    const uint32_t span = sessionLayout.arenaBytes();
+    if (!dma.arena || !session::buildArena(tables, layout, dma.arenaPages, dma.arenaBytes)) return false;
+    const uint32_t span = layout.arenaBytes();
     unsigned mapped = 0;
-    for (unsigned i = 0; i < span / 4096; ++i) mapped += sessionLayout.mapped(i);
+    for (unsigned i = 0; i < span / 4096; ++i) mapped += layout.mapped(i);
     hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
-            sessionLayout.base, sessionLayout.base + span, sessionLayout.bytes, mapped, span / 4096 - mapped, tables.pageCount);
-    for (unsigned i = 0; i < sessionLayout.used; ++i) {
-      const session::Buffer &b = sessionLayout.buf[i];
+            session::kArenaBase, session::kArenaBase + span, layout.bytes, mapped, span / 4096 - mapped, tables.pageCount);
+    for (unsigned i = 0; i < layout.used; ++i) {
+      const session::Buffer &b = layout.buf[i];
       hw.note("V4 mapping type %u index %u port %u capacity %u IOVA [%08x,%08x) PA-first %llx PA-last %llx",
               b.type,b.index,b.port,b.capacity,b.iova(),b.iova()+b.capacity,
-              (unsigned long long)sessionDma.arenaPages[b.off/4096],
-              (unsigned long long)sessionDma.arenaPages[(b.off+b.capacity-1)/4096]);
-      if (sessionDma.mixedArena && session::crossesArenaBoundary(b, sessionDma.extraArenaBytes))
+              (unsigned long long)dma.arenaPages[b.off/4096],
+              (unsigned long long)dma.arenaPages[(b.off+b.capacity-1)/4096]);
+      if (dma.mixedArena && session::crossesArenaBoundary(b, dma.extraArenaBytes))
         hw.note("RAM16G HEVC mixed boundary: type %u index %u IOVA %08x bytes %u seam %08x",
-                b.type, b.index, b.iova(), b.size, sessionLayout.base + sessionDma.extraArenaBytes);
+                b.type, b.index, b.iova(), b.size, session::kArenaBase + dma.extraArenaBytes);
     }
     return true;
   }
-  bool mapArena() { return mapArena(layout, dma); }
-  int prepareResidentSession(session::Layout &sessionLayout, Dma &sessionDma)
+  int prepareResidentSession()
   {
     if (opt.level != 6 || !firstHfi || !fst.loaded || !dmaHeld || !domainPowerReady()) return kErrHfi;
     watchdogSeen |= ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
     ++watchdogSamples;
     if (watchdogSeen) return kErrWatchdog;
     if (const int rc = checkFault()) return rc;
-    if (!prepareLayout(sessionLayout) || !sessionLayout.arenaBytes() || sessionLayout.arenaBytes() > sessionDma.arenaBytes)
-      return kErrNoMemory;
-    // The previous CLOSE ack fences this session's arena DMA. Keep the live
-    // UC/queues and the other session's leaves intact.
-    if (!mapArena(sessionLayout, sessionDma)) return kErrSmmu;
+    if (!prepareLayout() || !layout.arenaBytes() || layout.arenaBytes() > dma.arenaBytes) return kErrNoMemory;
+    // The previous CLOSE ack fences arena DMA. Keep the live UC/queues
+    // intact and synchronize changed arena leaves before the next OPEN.
+    if (!mapArena()) return kErrSmmu;
     hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
     if (!vsmmu::tlbSync(ops, plan.cb()) || !vsmmu::globalSync(ops)) return kErrSmmu;
     return checkFault();
   }
-  int prepareResidentSession() { return prepareResidentSession(layout, dma); }
   int smmuSetup()
   {
     hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");

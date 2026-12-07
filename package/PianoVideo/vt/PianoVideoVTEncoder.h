@@ -724,7 +724,7 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
       const PropertyList info(m.get(cc(",gin"), cc("=pls")));
       if (info.dictionary(info.top) < 0) return answer(Parameter);
     }
-    if (c->encoderSession || findSession(c, h.uuid)) return answer(InvalidSession);   // row 66 v3: any live decoder slot
+    if (c->encoderSession || (c->session && !memcmp(c->session->uuid, h.uuid, 16))) return answer(InvalidSession);
     auto *s = new EncoderSession();
     auto *p = new Plist();
     if (s) s->lock = IOLockAlloc();

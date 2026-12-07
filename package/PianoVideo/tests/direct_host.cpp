@@ -145,28 +145,6 @@ static void retargetTests()
   CHECK(words == pristine);
 }
 
-static void secondRetargetTest()
-{
-  Layout layout;
-  CHECK(layout.initHevc(3840,2176,10,8) && layout.setBase(kSecondArenaBase));
-  layout.apertureBytes = kDualSessionBytes;
-  std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), pages(kDualSessionBytes / 4096), uc(vsmmu::kUcPages);
-  for (unsigned i = 0; i < pages.size(); ++i) pages[i] = 0x900000000ull + 4096ull * i;
-  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = 0x8d0000000ull + 4096ull * i;
-  vsmmu::Tables tables{words.data(),0x8e0000000ull,vsmmu::kMaxSessionTablePages};
-  CHECK(vsmmu::build(tables,uc.data(),uc.size(),0x8e1000000ull));
-  CHECK(buildArena(tables,layout,pages.data(),kWideReservationBytes));
-  const std::vector<uint64_t> pristine = words;
-  const Buffer &slot = *layout.find(Raw,0);
-  const unsigned count = slot.capacity / 4096;
-  std::vector<uint64_t> foreign(count,0xa00000000ull);
-  unsigned first = 0, leaves = 0;
-  CHECK(retargetRaw(tables,layout,slot,pages.data(),foreign.data(),count,&first,&leaves));
-  CHECK(first == vsmmu::kTablePages * 512 + (kDualSessionBytes + slot.off) / 4096 && leaves == count);
-  CHECK(vsmmu::walk(tables,slot.iova()) == foreign[0]);
-  CHECK(retargetRaw(tables,layout,slot,pages.data(),nullptr,0) && words == pristine);
-}
-
 static void slotTests()
 {
   DirectSlots s;
@@ -233,7 +211,6 @@ int main()
   attributeTests();
   planTests();
   retargetTests();
-  secondRetargetTest();
   slotTests();
   if (failures) {
     std::printf("direct_host: %u check(s) failed\n", failures);

@@ -89,7 +89,7 @@ int main() {
   for (auto [w, h] : {std::pair<uint32_t, uint32_t>{1921u, 1080u}, {1920u, 1081u}, {95u, 720u}, {1280u, 95u}, {3840u, 2160u}})
     CHECK(!codec::nativeAdmitted(admitted(0, w, h)));
   // The wide reservation extends the envelope to 3840x2160 (coded 2176) only while the whole
-  // reserved layout (one scratch generation, MaxN DPB/RAW pairs and their guards) fits the arena.
+  // reserved layout (two scratch generations, MaxN DPB/RAW pairs and their guards) fits the arena.
   CHECK(!codec::nativeAdmitted(admitted(0, 3840, 2160)));
   CHECK(codec::nativeAdmitted(admitted(0, 3840, 2160), true));
   CHECK(codec::nativeAdmitted(admitted(0, 2560, 1440), true));

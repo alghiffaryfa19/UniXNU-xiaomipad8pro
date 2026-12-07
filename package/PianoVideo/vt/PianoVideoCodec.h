@@ -22,14 +22,6 @@ inline bool hevcNarrow(const avc::Sps &s) {
   return s.width <= kHevcMaxWidth && s.height <= kHevcMaxHeight && s.codedWidth <= kHevcMaxWidth &&
          s.codedHeight <= kHevcMaxCodedHeight && s.level <= kHevcMaxLevel;
 }
-// iris starts with four outputs, then uses the firmware minimum. Reserve the
-// SPS DPB plus its reorder depth, with four as the floor and eight as the
-// dual-4K aperture ceiling.
-inline unsigned hevcPictureCount(const avc::Sps &s) {
-  const unsigned required = s.maxDpb + s.maxReorder;
-  return required < 4 ? 4 : required;
-}
-inline bool hevcLayoutAdmitted(const avc::Sps &s) { return hevcPictureCount(s) <= 8; }
 struct Config {
   avc::Config avc; hevc::Config hevc; vp9::Config vp9; av1::Config av1; avc::Sps s;
   bool hevcMode = false, vp9Mode = false, av1Mode = false;
@@ -142,7 +134,7 @@ inline Admission avcHevcAdmission(const Config &c, bool wide, Rate &rate, bool h
   const auto &s = c.s;
   const bool hevc = c.isHevc();
   const bool narrow = hevc ? hevcNarrow(s) : avcNarrow(s);
-  if (narrow) return hevc && !hevcLayoutAdmitted(s) ? Admission::Envelope : Admission::Narrow;
+  if (narrow) return Admission::Narrow;
   if (!wide) return Admission::Envelope;
   if (hevc) {
     if (s.profile != 1 && s.profile != 2) return Admission::Envelope;
@@ -174,7 +166,6 @@ inline Admission avcHevcAdmission(const Config &c, bool wide, Rate &rate, bool h
     if (s.width > session::kWideHevcWidth || s.height > session::kWideHevcHeight ||
         s.codedWidth > session::kWideHevcWidth || s.codedHeight > session::kWideHevcCodedHeight) return Admission::Envelope;
     if (!hevcWorkload(c, rate, highLevel)) return Admission::Workload;
-    if (!hevcLayoutAdmitted(s)) return Admission::Envelope;
   } else {
     if (!avcWide(s)) return Admission::Envelope;
     const uint32_t maxMbs = 3888000;  // Vendor c2.qti.avc.decoder throughput in 16x16 macroblocks/s (2x 4K60).
@@ -211,15 +202,15 @@ inline Admission vp9Admission(const vp9::Config &v, bool wide, Rate &rate) {
   const auto budget = vp9RateBudget(rate,w*h,limit.perSecond);
   if (!allowed(budget)) return budget;
   const uint64_t bytes = session::Vp9Geometry::arenaBytes(w,h,session::Vp9Geometry::MaxN);
-  static_assert(session::kDualSessionBytes <= session::kArenaBytes);
-  return bytes && bytes <= session::kDualSessionBytes ? Admission::Wide : Admission::Envelope;
+  static_assert(session::kWideReservationBytes <= session::kArenaBytes);
+  return bytes && bytes <= session::kWideReservationBytes ? Admission::Wide : Admission::Envelope;
 }
 inline bool nativeAdmitted(const Config &c, bool wide = false) {
   if (!c.valid()) return false;
   if (c.isAv1()) {
     // The conservative experimental gate: active 96..1920x96..1080 (coded 1088); the wide
     // reservation extends it to 3840x2160 (coded 2176) only while the whole reserved AV1
-    // layout — one scratch generation and MaxN DPB/RAW pairs — fits the arena, computed.
+    // layout — two scratch generations and MaxN DPB/RAW pairs — fits the arena, computed.
     if (c.av1.width < kAv1MinSize || c.av1.height < kAv1MinSize || ((c.av1.width | c.av1.height) & 1)) return false;
     if (c.av1.width <= kAv1MaxWidth && c.av1.height <= kAv1MaxHeight) return true;
     if (!wide || c.av1.width > kAv1WideWidth || c.av1.height > kAv1WideHeight) return false;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Geometry vectors include padding-heavy small pictures and the cropped 1080
-// allocation. Check capacities, the single scratch generation and DMA guard gaps.
+// allocation. Check capacities, the two scratch generations and DMA guard gaps.
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -I .. geometry_host.cpp -o /tmp/video_geometry_host && /tmp/video_geometry_host
 #include <cstdio>
 #include <cstdlib>
@@ -203,7 +203,7 @@ static void residentArenaTest() {
   const uint64_t queuePage = vsmmu::walk(t,kIovaBase);
   const std::vector<uint64_t> links(words.begin(),words.begin()+vsmmu::kTablePages*512);
   CHECK(layout.initHevc(1920,1088,10));
-  CHECK(layout.arenaBytes() == 128 * 1024 * 1024);
+  CHECK(layout.arenaBytes() == 188 * 1024 * 1024);
   CHECK(!layout.buf[0].queued && !layout.buf[0].readonly && !layout.buf[0].pendingRelease);
   CHECK(buildArena(t,layout,pages.data(),kAvcArenaBytes));
   CHECK(std::equal(links.begin(),links.end(),words.begin()));
@@ -246,8 +246,8 @@ static void mixedAllocationTest() {
       CHECK(pool.freeSlabs() == free);
     }
   }
-  for (unsigned free : {0u, 64u, 137u, 249u, 342u, 400u}) {
-    const unsigned expected = std::min(free, 249u);
+  for (unsigned free : {0u, 64u, 137u, 342u, 400u}) {
+    const unsigned expected = std::min(free, 137u);
     for (bool haveXnu : {false, true}) {
       unsigned staged = 0, taken = 0;
       uint32_t managed = 0;
@@ -255,8 +255,8 @@ static void mixedAllocationTest() {
         [&](unsigned n) { taken = n; return true; },
         [&](uint32_t n) { managed = n; return haveXnu; });
       CHECK(ok == haveXnu && staged == expected && taken == expected);
-      CHECK(managed == (908u - 2 * expected) << 20);
-      if (free >= 137) CHECK(908u - (managed >> 20) == 2 * expected);
+      CHECK(managed == (684u - 2 * expected) << 20);
+      if (free >= 137) CHECK(13308 - 10240 - (managed >> 20) == 2658);
     }
   }
   unsigned slabs = 0;
@@ -268,7 +268,7 @@ static void mixedAllocationTest() {
 static void mixedPageTableTest() {
   Layout layout;
   const uint32_t bytes = mixedArenaLayout(layout);
-  CHECK(bytes == 908 * 1024 * 1024 && bytes == layout.arenaBytes() * 2 && bytes == kWideReservationBytes);
+  CHECK(bytes == 684 * 1024 * 1024 && bytes == layout.arenaBytes() && bytes == kWideReservationBytes);
   CHECK(wideReservationHeld(bytes, 274u << 20) && wideReservationHeld(bytes, 0) && !wideReservationHeld(kAvcArenaBytes, 0));
   const unsigned count = bytes / 4096;
   const unsigned tables = vsmmu::sessionTablePages(bytes);
@@ -289,10 +289,6 @@ static void mixedPageTableTest() {
   const uint64_t runs[][2] = {{kExtraArenaBase, kExtraArenaEnd}, {kExtraCmaBase, kExtraCmaEnd}, {kExtraDxeBase, kExtraDxeEnd}};
   for (const auto &run : runs)
     for (uint64_t pa = run[0]; pa < run[1]; pa += 4096) stage3.push_back(pa);
-  CHECK(stage3.size() == (684u * 1024 * 1024) / 4096);
-  // The remaining 224 MiB of the dual reservation comes from XNU.
-  for (unsigned i = unsigned(stage3.size()); i < count; ++i)
-    stage3.push_back(kXnuDramBase + 0x20000000ull + 8192ull * (i - (684u * 1024 * 1024) / 4096));
   CHECK(stage3.size() == count && buildArena(t, layout, stage3.data(), bytes));
   CHECK(buildArena(t, layout, pages.data(), bytes));
   unsigned crossings = 0;
@@ -361,54 +357,13 @@ static void mixedPageTableTest() {
   CHECK(pattern && !strcmp(pattern, "alias-pattern") && failedPage == 1);
   CHECK(syncs == 2 && alias[0] == 0 && alias[512] == 0);
 }
-static void dualArenaTest() {
-  Layout first, second;
-  CHECK(first.initHevc(3840,2176,10,8) && second.initHevc(3840,2176,10,8));
-  CHECK(first.bytes == 474841088 && first.arenaBytes() == kDualSessionBytes);
-  CHECK(first.setBase(kArenaBase) && second.setBase(kSecondArenaBase));
-  first.apertureBytes = kDualSessionBytes;
-  second.apertureBytes = kDualSessionBytes;
-  CHECK(first.find(Raw,0)->iova() == 0x89908000 && second.find(Raw,0)->iova() == 0xa5f08000);
-  constexpr unsigned tableCount = vsmmu::kMaxSessionTablePages;
-  std::vector<uint64_t> words(tableCount * 512), a(kDualSessionBytes / 4096), b(kDualSessionBytes / 4096), uc(vsmmu::kUcPages);
-  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + i * 4096ull;
-  for (unsigned i = 0; i < a.size(); ++i) {
-    a[i] = kXnuDramBase + 0x100000000ull + i * 4096ull;
-    b[i] = kXnuDramBase + 0x200000000ull + i * 4096ull;
-  }
-  vsmmu::Tables t{words.data(), kXnuDramBase + 0x2000000, tableCount};
-  CHECK(vsmmu::build(t, uc.data(), uc.size(), kXnuDramBase + 0x3000000));
-  CHECK(buildArena(t, first, a.data(), kWideReservationBytes));
-  CHECK(buildArena(t, second, b.data(), kWideReservationBytes));
-  for (unsigned i = 0; i < first.used; ++i) {
-    const Buffer &x = first.buf[i], &y = second.buf[i];
-    CHECK(vsmmu::walk(t, x.iova()) == a[x.off / 4096]);
-    CHECK(vsmmu::walk(t, y.iova()) == b[y.off / 4096]);
-    CHECK(x.iova() + x.capacity < second.base && y.iova() >= second.base);
-  }
-  const unsigned secondLeaf = vsmmu::kTablePages * 512 + (kDualSessionBytes / (2 * 1024 * 1024)) * 512;
-  const std::vector<uint64_t> preserved(words.begin() + secondLeaf, words.end());
-  CHECK(first.initHevc(1920,1088,10,8));
-  CHECK(buildArena(t, first, a.data(), kWideReservationBytes));
-  CHECK(std::equal(preserved.begin(), preserved.end(), words.begin() + secondLeaf));
-  for (unsigned i = 0; i < second.used; ++i) {
-    const Buffer &y = second.buf[i];
-    CHECK(vsmmu::walk(t, y.iova() + y.capacity - 1) == b[(y.off + y.capacity - 1) / 4096] + ((y.capacity - 1) & 4095));
-  }
-  const uint64_t saved = b[0];
-  b[0] = 1;
-  CHECK(!buildArena(t, second, b.data(), kWideReservationBytes));
-  b[0] = saved;
-  CHECK(buildArena(t, second, b.data(), kWideReservationBytes));
-}
 static void hevcTests() {
   CHECK(kAvcArenaBytes == 256 * 1024 * 1024 && kArenaBytes == 768 * 1024 * 1024);
-  CHECK(kArenaPages == 232448 && vsmmu::kSessionTablePages == 132 && vsmmu::kMaxSessionTablePages == 458);
+  CHECK(kArenaPages == 196608 && vsmmu::kSessionTablePages == 132 && vsmmu::kMaxSessionTablePages == 388);
   CHECK(vsmmu::sessionTablePages(kAvcArenaBytes) == 132 && vsmmu::sessionTablePages(kArenaBytes) == 388);
-  CHECK(vsmmu::sessionTablePages(kWideReservationBytes) == 458);
   CHECK(!vsmmu::sessionTablePages(0) && !vsmmu::sessionTablePages(1));
-  CHECK(!vsmmu::sessionTablePages(kWideReservationBytes + 2 * 1024 * 1024) && !vsmmu::sessionTablePages(UINT32_MAX));
-  CHECK(kArenaBase + kWideReservationBytes == 0xb9000000 && kSecondArenaBase == 0x9ca00000);
+  CHECK(!vsmmu::sessionTablePages(kArenaBytes + 2 * 1024 * 1024) && !vsmmu::sessionTablePages(UINT32_MAX));
+  CHECK(kArenaBase + kArenaBytes == 0xb0400000);
   for (const auto &v : hevcVectors) {
     Layout l;
     CHECK(l.initHevc(v.w, v.h, v.depth));
@@ -416,30 +371,30 @@ static void hevcTests() {
     CHECK(l.general && l.hevc && !l.geometry.width && l.arenaLimit() == kArenaBytes);
     CHECK(l.arenaBytes() >= l.bytes && l.arenaBytes() - l.bytes < 2097152);
     CHECK(!(l.arenaBytes() & 2097151));
-    CHECK(l.maxN() == 8 && l.scratchCount() == 4 && l.scratchSets() == 1 && l.used == 23);
+    CHECK(l.maxN() == 10 && l.scratchCount() == 4 && l.used == 31);
     CHECK(g.width == v.w && g.height == v.h && g.bitDepth == v.depth);
     CHECK(g.stride == v.stride && g.scanlines == v.rows && g.comvPerPicture == v.motion);
     CHECK(l.uvOffset() == v.uv && l.rawBytes() == v.raw && l.dpbBytes() == v.dpb);
     CHECK(l.scratchSize(0,4) == v.bin && l.scratchSize(1,4) == v.motion * 4 + 512);
-    CHECK(l.scratchSize(1,8) == v.motion * 8 + 512 && l.scratchSize(2,4) == v.non && l.scratchSize(3,4) == v.line);
+    CHECK(l.scratchSize(1,10) == v.motion * 10 + 512 && l.scratchSize(2,4) == v.non && l.scratchSize(3,4) == v.line);
     CHECK(!l.scratchSize(1,0) && !l.scratchSize(1,11) && !l.scratchSize(4,4));
     CHECK(l.find(Persist,0) && l.find(Persist,0)->capacity == 422144);
-    CHECK(l.find(Raw,7) && l.find(Dpb,7) && !l.find(Raw,8) && !l.find(Partial,0));
+    CHECK(l.find(Raw,9) && l.find(Dpb,9) && !l.find(Raw,10) && !l.find(Partial,0));
     for (unsigned i = 0; i < 4; ++i) {
-      const Buffer *a = l.find(scratchType[i],0);
-      CHECK(a && a->capacity == l.scratchSize(i,8) && !l.find(scratchType[i],1));
+      const Buffer *a = l.find(scratchType[i],0), *b = l.find(scratchType[i],1);
+      CHECK(a && b && a->capacity == l.scratchSize(i,10) && b->capacity == a->capacity && a->off != b->off);
     }
     verifyLayout(l);
     verifyArena(l);
   }
-  // The admitted 1080p budgets include all stream-required buffers and invalid
-  // guards (eight here), not a fixed ten-picture reservation.
+  // The admitted 1080p budgets include all Ncap10 buffers and invalid guards,
+  // not the stream's SPS minimum or the first PSC's possibly smaller N.
   for (unsigned depth : {8u,10u}) {
     Layout l;
     CHECK(l.initHevc(1920,1088,depth));
-    CHECK(l.bytes == (depth == 8 ? 99287040u : 132710400u));
-    CHECK(l.arenaBytes() == (depth == 8 ? 100663296u : 134217728u));
-    CHECK(vsmmu::sessionTablePages(l.arenaBytes()) == (depth == 8 ? 52u : 68u));
+    CHECK(l.bytes == (depth == 8 ? 154255360u : 196034560u));
+    CHECK(l.arenaBytes() == (depth == 8 ? 155189248u : 197132288u));
+    CHECK(vsmmu::sessionTablePages(l.arenaBytes()) == (depth == 8 ? 78u : 98u));
     const unsigned span = l.arenaBytes();
     // PSC adoption changes geometry/payload sizes, never reserved capacities.
     CHECK(l.hevcGeometry.configure(1920,1080,depth));
@@ -448,24 +403,24 @@ static void hevcTests() {
     CHECK(l.init(1920,1088) && l.arenaBytes() == kAvcArenaBytes);
     CHECK(l.initHevc(1920,1088,depth) && l.arenaBytes() == span);
   }
-  // Literal budgets independently calculated for one scratch generation, both
-  // inputs and N split DPB/RAW pairs. Each capacity has its own 16 KiB guard.
+  // Literal budgets independently calculated for the two scratch generations,
+  // both inputs and N split DPB/RAW pairs. Each capacity has its own 16 KiB guard.
   static constexpr uint32_t bytes[2][7] = {
-    {206667776,240189440,273711104,307232768,340754432,374276096,407797760},
-    {273711104,323993600,374276096,424558592,474841088,525123584,575406080},
+    {298041344,339918848,381796352,423673856,465551360,507428864,549306368},
+    {365084672,423723008,482361344,540999680,599638016,658276352,716914688},
   };
   for (unsigned depth = 8; depth <= 10; depth += 2) {
     Layout full;
-    CHECK(full.initHevc(3840,2176,depth,10));
+    CHECK(full.initHevc(3840,2176,depth));
     CHECK(full.bytes == bytes[(depth - 8) / 2][6]);
     for (unsigned n = 4; n <= 10; ++n) {
-      Layout l;
-      CHECK(l.initHevc(3840,2176,depth,n));
+      Layout l = full;
       l.used = l.bytes = 0;
       CHECK(l.add(Bitstream,0,kInputBytes,1) && l.add(Bitstream,1,kInputBytes,1) && l.add(Persist,0,422144,0));
-      for (unsigned i = 0; i < 4; ++i) CHECK(l.add(scratchType[i],0,l.scratchSize(i,n),1));
+      for (unsigned set = 0; set < 2; ++set)
+        for (unsigned i = 0; i < 4; ++i) CHECK(l.add(scratchType[i],set,l.scratchSize(i,n),1));
       for (unsigned i = 0; i < n; ++i) CHECK(l.add(Dpb,i,l.dpbBytes(),2) && l.add(Raw,i,l.rawBytes(),2));
-      CHECK(l.used == 7 + 2 * n && l.bytes == bytes[(depth - 8) / 2][n - 4]);
+      CHECK(l.used == 11 + 2 * n && l.bytes == bytes[(depth - 8) / 2][n - 4]);
       verifyLayout(l);
       verifyArena(l);
     }
@@ -500,7 +455,7 @@ static void hevcTests() {
   }
 }
 // VP9 (VP9-NATIVE-DESIGN.md section 3): the sizes re-expressed from the pinned iris_vpu_buffer.c formulas, verified
-// against an independent transcription of the same source. The scratch generation holds BIN and LINE only, the inputs
+// against an independent transcription of the same source. The scratch generations hold BIN and LINE only, the inputs
 // are the doubled 14,155,776, PERSIST is the fixed 9,268,992, and there is no COMV/NON_COMV/PARTIAL. References and the
 // linear output reuse the verified HevcGeometry QC08C/QC10C/RAW formulas verbatim (the design's 3,215,360 DPB figure
 // is superseded by the pinned-source formula the HEVC vectors already verify: 3,153,920 at 1080p8).
@@ -524,7 +479,7 @@ static void vp9Tests() {
     CHECK(l.general && l.vp9 && !l.hevc && !l.avcWide && !l.geometry.width && !l.hevcGeometry.width);
     CHECK(l.arenaLimit() == kArenaBytes && l.arenaBytes() >= l.bytes && l.arenaBytes() - l.bytes < 2097152 &&
           !(l.arenaBytes() & 2097151));
-    CHECK(l.maxN() == 9 && l.scratchCount() == 2 && l.scratchSets() == 1 && l.used == 23);
+    CHECK(l.maxN() == 9 && l.scratchCount() == 2 && l.used == 25);
     CHECK(g.width == v.w && g.height == v.h && g.bitDepth == v.depth);
     CHECK(g.bin == v.bin && g.line == v.line);
     CHECK(l.persistBytes() == 9268992);
@@ -534,10 +489,10 @@ static void vp9Tests() {
     CHECK(l.scratchSize(0, 9) == v.bin && l.scratchSize(1, 9) == v.line);
     CHECK(!l.scratchSize(2, 9) && !l.scratchSize(4, 9));
     CHECK(l.scratchBufType(0) == Bin && l.scratchBufType(1) == Line);
-    // One complete scratch generation; no COMV/NON_COMV/PARTIAL exists.
+    // The two scratch generations are disjoint and complete; no COMV/NON_COMV/PARTIAL exists.
     for (unsigned i = 0; i < 2; ++i) {
-      const Buffer *a = l.find(l.scratchBufType(i), 0);
-      CHECK(a && a->capacity == l.scratchSize(i, 9) && !l.find(l.scratchBufType(i), 1));
+      const Buffer *a = l.find(l.scratchBufType(i), 0), *b = l.find(l.scratchBufType(i), 1);
+      CHECK(a && b && a->capacity == l.scratchSize(i, 9) && b->capacity == a->capacity && a->off != b->off);
     }
     CHECK(!l.find(Comv, 0) && !l.find(NonComv, 0) && !l.find(Partial, 0));
     CHECK(l.find(Raw, 8) && l.find(Dpb, 8) && !l.find(Raw, 9) && !l.find(Dpb, 9));
@@ -549,10 +504,10 @@ static void vp9Tests() {
     if (v.w == 1920 && v.h == 1088 && v.depth == 8)
       CHECK(g.raw == 3133440 && g.dpb == 3153920);   // the design's pinned 1080p8 output pair
     verifyLayout(l);
-    // The whole VP9 layout, guards included, fits either 454 MiB session aperture.
+    // The whole VP9 layout, guards included, sits inside the 684 MiB region0 reservation.
     Layout r;
     const uint32_t reserved = mixedArenaLayout(r);
-    CHECK(reserved == 908u * 1024 * 1024 && l.arenaBytes() <= kDualSessionBytes);
+    CHECK(reserved == 684u * 1024 * 1024 && l.arenaBytes() <= reserved);
     // A PSC that adopts a smaller coded size keeps the aperture and the capacities of the mapped layout.
     const uint32_t span = l.arenaBytes();
     CHECK(l.vp9Geometry.configure(v.w, v.h - 16, v.depth) && l.arenaBytes() == span && l.maxN() == 9);
@@ -574,9 +529,9 @@ static void vp9Tests() {
 }
 
 // AV1 (AV1-RESEARCH.md section 3): two 7077888-byte inputs (no VP9 doubling), the fixed
-// 1865728 persist, the four-scratch generation BIN/COMV/LINE/PARTIAL (no NON_COMV), eleven
+// 1865728 persist, the four-scratch generations BIN/COMV/LINE/PARTIAL (no NON_COMV), eleven
 // DPB/RAW pairs from the firmware minimum, HEVC's verified DPB/RAW formulas verbatim, and
-// and the whole reserved layout inside either 454 MiB session aperture - the wide 4K span
+// the whole reserved layout inside the 684 MiB region0 reservation - the wide 4K span
 // computed from Av1Geometry::arenaBytes is the same budget the admission gate checks.
 static void av1Tests() {
   struct Vector { uint32_t w, h, bin, comv, line, partial, partialCapacity; };
@@ -594,7 +549,7 @@ static void av1Tests() {
     CHECK(l.general && l.av1 && !l.vp9 && !l.hevc && !l.avcWide && !l.geometry.width && !l.hevcGeometry.width && !l.vp9Geometry.width);
     CHECK(l.arenaLimit() == kArenaBytes && l.arenaBytes() >= l.bytes && l.arenaBytes() - l.bytes < 2097152 &&
           !(l.arenaBytes() & 2097151));
-    CHECK(l.maxN() == 11 && l.scratchCount() == 4 && l.scratchSets() == 1 && l.used == 29);
+    CHECK(l.maxN() == 11 && l.scratchCount() == 4 && l.used == 33);
     CHECK(g.width == v.w && g.height == v.h && g.bitDepth == 8);
     CHECK(g.bin == v.bin && g.line == v.line && g.partial == v.partial);
     CHECK(g.comvPerUnit == v.comv && l.scratchSize(1, 11) == v.comv * 11);
@@ -605,12 +560,12 @@ static void av1Tests() {
     CHECK(l.scratchSize(0, 11) == v.bin && l.scratchSize(2, 11) == v.line && l.scratchSize(3, 11) == v.partial);
     CHECK(!l.scratchSize(4, 11));
     CHECK(l.scratchBufType(0) == Bin && l.scratchBufType(1) == Comv && l.scratchBufType(2) == Line && l.scratchBufType(3) == Partial);
-    // One complete scratch generation; no NON_COMV exists.
+    // The two scratch generations are disjoint and complete; no NON_COMV exists.
     for (unsigned i = 0; i < 4; ++i) {
-      const Buffer *a = l.find(l.scratchBufType(i), 0);
+      const Buffer *a = l.find(l.scratchBufType(i), 0), *b = l.find(l.scratchBufType(i), 1);
       const uint32_t size = l.scratchSize(i, 11);
       const uint32_t capacity = i == 3 ? v.partialCapacity : size;
-      CHECK(a && a->capacity == capacity && !l.find(l.scratchBufType(i), 1));
+      CHECK(a && b && a->capacity == capacity && b->capacity == capacity && a->off != b->off);
     }
     CHECK(!l.find(NonComv, 0));
     CHECK(l.find(Raw, 10) && l.find(Dpb, 10) && !l.find(Raw, 11) && !l.find(Dpb, 11));
@@ -624,10 +579,10 @@ static void av1Tests() {
     // The computed span the admission gate checks is exactly this layout's reservation.
     CHECK(Av1Geometry::arenaBytes(v.w, v.h, 11) == l.arenaBytes());
     verifyLayout(l);
-    // The whole AV1 layout, guards included, fits either 454 MiB session aperture.
+    // The whole AV1 layout, guards included, sits inside the 684 MiB region0 reservation.
     Layout r;
     const uint32_t reserved = mixedArenaLayout(r);
-    CHECK(reserved == 908u * 1024 * 1024 && l.arenaBytes() <= kDualSessionBytes);
+    CHECK(reserved == 684u * 1024 * 1024 && l.arenaBytes() <= reserved);
     // A PSC that adopts a smaller coded size keeps the aperture and the capacities of the mapped layout.
     const uint32_t span = l.arenaBytes();
     CHECK(l.av1Geometry.configure(v.w, v.h - 16, 8) && l.arenaBytes() == span && l.maxN() == 11);
@@ -664,7 +619,7 @@ int main() {
   for (const auto &v : vectors) {
     Layout l;
     CHECK(l.init(v.w, v.h));
-    CHECK(l.general && l.maxN() == 16 && l.scratchCount() == 4 && l.scratchSets() == 1 && l.used == 39);
+    CHECK(l.general && l.maxN() == 16 && l.scratchCount() == 4 && l.used == 43);
     CHECK(l.geometry.width == v.w && l.geometry.height == v.h);
     CHECK(l.geometry.stride == v.stride && l.geometry.scanlines == v.rows);
     CHECK(l.uvOffset() == v.uv && l.rawBytes() == v.raw && l.dpbBytes() == v.dpb);
@@ -673,17 +628,18 @@ int main() {
     CHECK(!l.scratchSize(1,0) && !l.scratchSize(1,17) && !l.scratchSize(4,4));
     CHECK(l.find(Raw,15) && l.find(Dpb,15) && !l.find(Raw,16) && !l.find(Partial,0));
     for (unsigned i = 0; i < 4; ++i) {
-      const Buffer *a = l.find(scratchType[i],0);
-      CHECK(a && a->capacity == l.scratchSize(i,16) && !l.find(scratchType[i],1));
+      const Buffer *a = l.find(scratchType[i],0), *b = l.find(scratchType[i],1);
+      CHECK(a && b && a->capacity == l.scratchSize(i,16) && b->capacity == a->capacity);
+      CHECK(a && b && a->off != b->off);
     }
     verifyLayout(l);
     CHECK(!l.hevc && l.arenaBytes() == kAvcArenaBytes);
-    if (v.w == 1920) CHECK(l.bytes == 151306240); // 144.3125 MiB, including every guard
+    if (v.w == 1920) CHECK(l.bytes == 186449920); // 177.8125 MiB, including every guard
   }
   for (const auto &v : wideVectors) {
     Layout l;
     CHECK(l.init(v.w, v.h));
-    CHECK(l.general && !l.hevc && l.avcWide && l.maxN() == kWideAvcMaxN && l.scratchCount() == 4 && l.used == 27);
+    CHECK(l.general && !l.hevc && l.avcWide && l.maxN() == kWideAvcMaxN && l.scratchCount() == 4 && l.used == 31);
     CHECK(l.arenaLimit() == kArenaBytes && l.arenaBytes() >= l.bytes && l.arenaBytes() - l.bytes < 2097152 && !(l.arenaBytes() & 2097151));
     CHECK(l.geometry.stride == v.stride && l.geometry.scanlines == v.rows);
     CHECK(l.uvOffset() == v.uv && l.rawBytes() == v.raw && l.dpbBytes() == v.dpb);
@@ -696,24 +652,24 @@ int main() {
     }
     verifyLayout(l);
     verifyArena(l);
-    // The widest AVC layout fits either session aperture.
+    // One session at a time: the widest AVC layout fits the reservation that the Main10 one sizes.
     Layout r; const uint32_t reserved = mixedArenaLayout(r);
-    CHECK(reserved == 908u * 1024 * 1024 && l.arenaBytes() <= kDualSessionBytes);
+    CHECK(reserved == 684u * 1024 * 1024 && l.arenaBytes() <= reserved);
     // A PSC that adopts a smaller coded size keeps the wide aperture and cap of the mapped layout.
     const uint32_t span = l.arenaBytes();
     CHECK(l.geometry.configure(v.w, 2160) && l.arenaBytes() == span && l.maxN() == kWideAvcMaxN);
   }
   {
     Layout l;
-    CHECK(l.init(4096, 2176) && l.bytes == 392593408u && l.arenaBytes() == 394264576u);
-    CHECK(l.init(3840, 2160) && l.bytes == 368787456u && l.arenaBytes() == 369098752u);
+    CHECK(l.init(4096, 2176) && l.bytes == 502104064u && l.arenaBytes() == 503316480u);   // N 16 would be 718274560: over 684 MiB
+    CHECK(l.init(3840, 2160) && l.bytes == 471203840u && l.arenaBytes() == 471859200u);
     CHECK(l.init(1920, 1088) && !l.avcWide && l.maxN() == 16 && l.arenaBytes() == kAvcArenaBytes);
     CHECK(l.init(1920, 1104) && l.avcWide && l.maxN() == kWideAvcMaxN);
     CHECK(l.initHevc(3840, 2176, 10) && !l.avcWide && l.init() && !l.avcWide);
   }
   Layout legacy;
-  CHECK(legacy.init() && !legacy.general && legacy.used == 136 && legacy.bytes == 46678016);
-  CHECK(legacy.maxN() == 64 && legacy.scratchCount() == 5 && legacy.find(Partial,0) && !legacy.find(Partial,1));
+  CHECK(legacy.init() && !legacy.general && legacy.used == 141 && legacy.bytes == 56623104);
+  CHECK(legacy.maxN() == 64 && legacy.scratchCount() == 5 && legacy.find(Partial,1));
   CHECK(legacy.rawBytes() == 147456 && legacy.dpbBytes() == 155648 && legacy.uvOffset() == 98304);
   verifyLayout(legacy);
   verifyArena(legacy);
@@ -722,11 +678,10 @@ int main() {
     CHECK(!legacy.init(v[0],v[1]));
     CHECK(!legacy.general && !legacy.used && !legacy.bytes && !legacy.geometry.width);
   }
-  CHECK(legacy.init(1920,1088) && legacy.init() && !legacy.general && legacy.bytes == 46678016);
+  CHECK(legacy.init(1920,1088) && legacy.init() && !legacy.general && legacy.bytes == 56623104);
   hevcTests();
   vp9Tests();
   av1Tests();
-  dualArenaTest();
   residentArenaTest();
   invalidTableRangeTest();
   mixedAllocationTest();

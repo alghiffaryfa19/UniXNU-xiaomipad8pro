@@ -245,7 +245,7 @@ constexpr uint64_t kXnuDramBase = 0x8c0000000ull, kXnuDramEnd = 0xc00000000ull; 
 // session arena: the UC region, scratch and tables stay XNU pages. The stream's bank translates (VideoSmmu.h), so any PA below the
 // bank's output size works; the CPU view is the same write-combined one the XNU-backed arena has.
 constexpr uint64_t kExtraArenaBase = 0x89e00000ull, kExtraArenaEnd = 0x9b000000ull;
-// S3 (firmware/patches/darwinboot/0005, piano-extra-ram-stage=3): video's other region0 runs, so the dual 908 MiB arena can lie
+// S3 (firmware/patches/darwinboot/0005, piano-extra-ram-stage=3): video's other region0 runs, so the whole 684 MiB arena can lie
 // outside the XNU window: the CMA block (use 0, served to video by piano-extra-ram-any=3) and the lowest 154 MiB of the DXE heap
 // ("dxe-video", stage 3). PianoVideo.cpp asserts they are PianoExtraRam.h's rows.
 constexpr uint64_t kExtraDxeBase = 0xbda00000ull, kExtraDxeEnd = 0xc7400000ull;

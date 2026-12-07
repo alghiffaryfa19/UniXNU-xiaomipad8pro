@@ -187,13 +187,13 @@ struct Vp9Geometry {
   uint32_t scratchBytes(unsigned i, unsigned) const {
     return width && i == 0 ? bin : width && i == 1 ? line : 0;
   }
-  // Layout::populate: eight-bit wide VP9 uses two input slots, one scratch
-  // generation and n DPB/RAW pairs. Each slot ends on a 16 KiB invalid guard.
+  // Layout::populate: eight-bit wide VP9 uses two input slots, two scratch
+  // generations and n DPB/RAW pairs. Each slot ends on a 16 KiB invalid guard.
   static uint64_t arenaBytes(uint32_t w, uint32_t h, unsigned n) {
     Vp9Geometry g;
     if (!n || n > MaxN || !g.configure(w,h,8)) return 0;
     const auto slot = [](uint32_t bytes) { return align(bytes,16384) + 16384; };
-    return align(2 * slot(InputBytes) + slot(PersistBytes) + slot(g.bin) + slot(g.line) +
+    return align(2 * slot(InputBytes) + slot(PersistBytes) + 2 * (slot(g.bin) + slot(g.line)) +
                  n * (slot(g.dpb) + slot(g.raw)), 2u << 20);
   }
 private:
@@ -290,7 +290,7 @@ struct Av1Geometry {
     return i == 0 ? bin : i == 1 ? comvPerUnit * n : i == 2 ? line : i == 3 ? partial : 0;
   }
   // The span Layout::populate would reserve for a session at these reserved coded dims: two input
-  // slots, PERSIST, one scratch generation of MaxN and MaxN DPB/RAW pairs, each buffer 16 KiB
+  // slots, PERSIST, two scratch generations of MaxN and MaxN DPB/RAW pairs, each buffer 16 KiB
   // aligned with its 16 KiB invalid guard, the whole 2 MiB aligned (Layout::arenaBytes). The wide
   // AV1 admission refuses before any allocation when this does not fit kArenaBytes.
   static uint64_t arenaBytes(uint32_t w, uint32_t h, unsigned n) {
@@ -301,7 +301,7 @@ struct Av1Geometry {
       total = ((total + 16383) & ~16383ull) + ((capacity + 16383) & ~16383ull) + 16384;
     };
     add(InputBytes); add(InputBytes); add(PersistBytes);
-    for (unsigned set = 0; set < 1; ++set) {
+    for (unsigned set = 0; set < 2; ++set) {
       add(g.bin); add(g.comvPerUnit * n); add(g.line); add(g.partialCapacity);
     }
     for (unsigned i = 0; i < n; ++i) { add(g.dpb); add(g.raw); }

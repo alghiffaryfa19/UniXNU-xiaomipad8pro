@@ -296,7 +296,7 @@ struct StreamPeer {
     if(type==Resume){CHECK(flags==3&&payload==1);return 0;}
     if(type==Buffers){
       CHECK(payload==5&&p[0]==96);StreamWords b(p+8,p+24);CHECK((b[10]&0x200)&&!b[3]&&!b[4]&&!b[6]);
-      if(b[10]&1){CHECK(flags==3);b[10]=1;reply({packet(Buffers,0,1,5,b)});return 0;}
+      if(b[10]&1){CHECK(flags==3);releasePending.push_back(b);return 0;}
       CHECK(flags==1);
       if(b[0]==Bitstream){
         CHECK(b[1]<2&&!inputPending[b[1]]&&b[7]&&b[7]<=vtcontract::auCapBytes());

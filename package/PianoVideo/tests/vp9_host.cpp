@@ -102,7 +102,7 @@ int main() {
     const bool dci=w==4096;
     CHECK(g.bin==(dci?53477376u:50135040u) && g.line==(dci?969472u:938240u));
     CHECK(g.dpb==(dci?13426688u:12591104u) && g.raw==(dci?13369344u:12533760u));
-    CHECK(slots.arenaBytes()==(dci?335544320u:316669952u));
+    CHECK(slots.arenaBytes()==(dci?390070272u:367001600u));
     CHECK(session::Vp9Geometry::arenaBytes(w,2176,9)==slots.arenaBytes());
     native::Layout out;
     out.codec=cc("vp09"); out.width=out.codedWidth=w; out.height=2160; out.codedHeight=2176;

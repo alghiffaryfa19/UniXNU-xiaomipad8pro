@@ -287,7 +287,7 @@ static void residentArenaTests()
       core.encoder = false;
       core.hevc = true;
       core.bitdepth = 10;
-      CHECK(core.prepareLayout() && core.layout.hevc && core.layout.arenaBytes() == 128 * 1024 * 1024);
+      CHECK(core.prepareLayout() && core.layout.hevc && core.layout.arenaBytes() == 188 * 1024 * 1024);
       CHECK(session::buildArena(tables, core.layout, pages.data(), session::kAvcArenaBytes));
       core.hevc = false;
       core.bitdepth = 8;

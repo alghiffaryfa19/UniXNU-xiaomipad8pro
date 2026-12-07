@@ -29,41 +29,33 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
   if (!backingBytes) backingBytes = arenaBytes;
   const unsigned tablePages = vsmmu::sessionTablePages(backingBytes);
   if (!vsmmu::validTableStorage(t) || !pages || !tablePages || t.pageCount != tablePages ||
-      !arenaBytes || layout.bytes > arenaBytes || layout.base < kArenaBase ||
-      ((layout.base - kArenaBase) & ((2 * 1024 * 1024) - 1)) ||
-      layout.base - kArenaBase > backingBytes || arenaBytes > backingBytes - (layout.base - kArenaBase))
+      !arenaBytes || layout.bytes > arenaBytes || arenaBytes > backingBytes)
     return false;
-  const unsigned firstTable = (layout.base - kArenaBase) / (2 * 1024 * 1024);
-  const uint32_t apertureBytes = layout.apertureBytes ? layout.apertureBytes : backingBytes - (layout.base - kArenaBase);
-  if (!apertureBytes || (apertureBytes & ((2 * 1024 * 1024) - 1)) || apertureBytes > backingBytes - (layout.base - kArenaBase) ||
-      arenaBytes > apertureBytes)
-    return false;
-  const unsigned arenaTables = apertureBytes / (2 * 1024 * 1024);
+  const unsigned arenaTables = t.pageCount - vsmmu::kTablePages;
   const unsigned arenaPages = arenaTables * 512;
   uint64_t *l2 = t.cpu + 512;
-  static_assert(((kArenaBase >> 21) & 511u) + kWideReservationBytes / (2 * 1024 * 1024) <= 512, "dual arena fits one L2");
+  static_assert(((kArenaBase >> 21) & 511u) + kArenaBytes / (2 * 1024 * 1024) <= 512, "arena fits one L2");
   static_assert(vsmmu::kSessionTablePages == 4 + kAvcArenaBytes / (2 * 1024 * 1024), "AVC arena L3 table coverage");
-  static_assert(vsmmu::kMaxSessionTablePages == 4 + kWideReservationBytes / (2 * 1024 * 1024), "dual HEVC arena L3 coverage");
+  static_assert(vsmmu::kMaxSessionTablePages == 4 + kArenaBytes / (2 * 1024 * 1024), "HEVC arena L3 table coverage");
   for (unsigned i = 0; i < arenaPages; ++i)
     if (layout.mapped(i) && !arenaPagePa(pages[i]))   // XNU pages or the RAM16G extra-RAM run (VideoHw.h)
       return false;
-  // A resident core keeps the UC mappings, the other session's leaves and all
-  // L2 links. Only this layout's aperture is rebuilt.
+  // A resident core keeps the UC mappings and L2 links. Each changed leaf
+  // either becomes invalid or maps the same reserved PA for that slot.
   for (unsigned i = 0; i < arenaTables; ++i) {
-    auto &link = l2[((kArenaBase >> 21) & 511u) + firstTable + i];
-    const uint64_t want = vsmmu::tableDesc(t.pa + (vsmmu::kTablePages + firstTable + i) * 4096);
+    auto &link = l2[((kArenaBase >> 21) & 511u) + i];
+    const uint64_t want = vsmmu::tableDesc(t.pa + (vsmmu::kTablePages + i) * 4096);
     if (link != want) link = want;
   }
   for (unsigned i = 0; i < arenaPages; ++i) {
-    auto &leaf = t.cpu[vsmmu::kTablePages * 512 + (firstTable * 512) + i];
+    auto &leaf = t.cpu[vsmmu::kTablePages * 512 + i];
     const uint64_t want = layout.mapped(i) ? vsmmu::pageDesc(pages[i]) : 0;
     if (leaf != want) leaf = want;
   }
   for (unsigned i = 0; i < arenaPages; ++i)
-    if (vsmmu::walk(t, layout.base + 4096 * i) != (layout.mapped(i) ? pages[i] : 0))
+    if (vsmmu::walk(t, kArenaBase + 4096 * i) != (layout.mapped(i) ? pages[i] : 0))
       return false;
-  const uint64_t end = uint64_t(layout.base) + 4096ull * arenaPages;
-  return layout.base - kArenaBase + apertureBytes < backingBytes || vsmmu::walk(t, uint32_t(end)) == 0;
+  return vsmmu::walk(t, kArenaBase + 4096 * arenaPages) == 0;
 }
 } // namespace session
 } // namespace pianovideo
