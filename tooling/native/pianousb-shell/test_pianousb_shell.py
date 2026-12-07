@@ -326,7 +326,8 @@ class PianoUsbShellTest(unittest.TestCase):
         self.assertIn(b'a new shell', self.read_until(b'(exit starts another)', 5))
         command = (
             "stty -echo; printf 'pressure%sready\\n' -; "
-            "(head -c 131072 /dev/zero | tr '\\000' Q) & "
+            "(printf 'pressure-flood%sstart\\n' -; head -c 131072 /dev/zero | tr '\\000' Q; "
+            "printf '\\npressure-flood%send\\n' -) & "
             f"IFS= read -r answer; printf '%s' \"$answer\" > {shlex.quote(str(marker))}; "
             "wait; printf '\\npressure%sdrained\\n' -\n"
         )
@@ -341,16 +342,19 @@ class PianoUsbShellTest(unittest.TestCase):
         while not marker.exists() and time.monotonic() < until:
             time.sleep(0.025)
         self.assertTrue(marker.exists(), 'the shell must receive input while its output is backed up')
-        # What must hold: the whole flood came through as one unbroken run and the shell then reported the drain. The
-        # interactive shell prints its prompt right after that line, and when the relay wakes late (a slow, loaded host: the
-        # macOS 26 runner) it forwards the two in one chunk; so the flood is measured up to the marker, not to the end of what
-        # was read. The window is wide because a slow host drains slower; the read ends as soon as the marker arrives.
+        # The background subshell brackets the flood itself. Its parent's asynchronous `[1]+ Done ...` line and the
+        # interactive prompt are shell chatter, not relay corruption, and may share a read with either side of the flood on a
+        # slow host. Locate the markers in order and compare the bracketed bytes, rather than searching the whole transcript
+        # for a longest Q run (which also sees the Q in the echoed command and in that job-status line).
         got += self.read_until(b'pressure-drained\r\n', 30)
         self.assertEqual(marker.read_bytes(), b'fragmented')
-        drained = got.find(b'pressure-drained\r\n')
-        self.assertGreaterEqual(drained, 0, 'the flood never drained')
-        longest = max((len(run) for run in re.findall(rb'Q+', got[:drained])), default=0)
-        self.assertEqual(longest, 131072)
+        started = got.find(b'pressure-flood-start\r\n')
+        self.assertGreaterEqual(started, 0, 'the flood never started')
+        ended = got.find(b'\r\npressure-flood-end\r\n', started + len(b'pressure-flood-start\r\n'))
+        self.assertGreaterEqual(ended, 0, 'the flood never reached its end marker')
+        drained = got.find(b'pressure-drained\r\n', ended + len(b'\r\npressure-flood-end\r\n'))
+        self.assertGreaterEqual(drained, 0, 'the shell did not report the completed drain')
+        self.assertEqual(got[started + len(b'pressure-flood-start\r\n'):ended], b'Q' * 131072)
 
     def test_disconnect_reopens_with_a_fresh_shell(self):
         with tempfile.TemporaryDirectory(dir=self.directory) as directory:
