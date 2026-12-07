@@ -18,7 +18,7 @@ static bool present(NativeGopDisplay &d, LayerRoles &roles, Pipeline &pipe, cons
                     Job *presented = nullptr)
 {
   LayerChange change;
-  const auto job = pipe.swapJob(roles.resolve(in, kinds), true, 1, true, &change);
+  const auto job = pipe.swapJob(roles.resolve(in, kinds, &pipe.layers), true, 1, true, &change);
   if (presented) *presented = job;
   if (job.kind == Job::kNone) return false;
   Overlay o{};
@@ -123,7 +123,7 @@ int main()
     kindsOf(reversed, k);
     const auto out = r.resolve(reversed, k);
     assert(k[0] == SlotKind::cursor && k[1] == SlotKind::base && r.baseSlot == 1);
-    assert(out.mask == 3 && out.surface[0] == &desktop && out.surface[1] == &arrow && out.x1 == 5 && out.y1 == 6);
+    assert((out.mask & 3) == 3 && out.surface[0] == &desktop && out.surface[1] == &arrow && out.x1 == 5 && out.y1 == 6);
     const SwapLayers highGlyph{.mask = 0x4, .surface = {nullptr, nullptr, &beam}, .dirty = {},
                                .destination = {{}, {}, {22, 23, 128, 128}}, .geometryMask = 4};
     kindsOf(highGlyph, k);
@@ -133,6 +133,31 @@ int main()
     kindsOf(wrongVideo, k);
     const auto safe = r.resolve(wrongVideo, k);
     assert(k[0] == SlotKind::other && k[1] == SlotKind::base && safe.surface[0] == &desktop2);
+  }
+
+  // A desktop delivered before its slot becomes active is retained, then promoted when the old base clears. No third swap or
+  // later B frame is required; the second swap must produce a full job for B with balanced taken/released references.
+  {
+    LayerRoles r;
+    Pipeline p;
+    IOSurface a{.format = 'BGRA', .width = 3200, .height = 2136, .rowBytes = 12800}, b = a;
+    SlotKind k[kLayers];
+    LayerChange change;
+    const SwapLayers first{.mask = 0x1, .surface = {&a}, .dirty = {}};
+    kindsOf(first, k);
+    auto job = p.swapJob(r.resolve(first, k, &p.layers, 1), true, 1, true, &change);
+    assert(job.kind == Job::kFull && job.base == &a && r.baseSlot == 0);
+    const SwapLayers deliverB{.mask = 0x2, .surface = {nullptr, &b}, .dirty = {}};
+    kindsOf(deliverB, k);
+    job = p.swapJob(r.resolve(deliverB, k, &p.layers, 0), true, 1, true, &change);
+    assert(job.kind == Job::kNone && r.baseSlot == 0 && p.layers.surface[0] == &a && p.layers.surface[2] == &b &&
+           change.taken[2] == &b && !(uint8_t(r.kind[1]) & LayerRoles::kReady) && r.readyRoles() == 1 &&
+           "the inactive desktop must be retained even though it is not shown yet");
+    const SwapLayers clearA{.mask = 0x1, .surface = {}, .dirty = {}};
+    kindsOf(clearA, k);
+    job = p.swapJob(r.resolve(clearA, k, &p.layers, 2), true, 1, true, &change);
+    assert(job.kind == Job::kFull && job.base == &b && p.layers.surface[0] == &b && r.baseSlot == 1 && r.readyRoles() == 1);
+    assert(change.base && change.taken[0] == &b && change.released[0] == &a && change.released[2] == &b);
   }
 
   // Review agy Diff B P0: direct scanout must judge the role view, not CA's raw slots. Swap 1952 (slot 0 cleared, desktop on
@@ -169,18 +194,24 @@ int main()
     view.mask &= 3u;
     trackDirectSlots(view, roleReadySlots(0x3, r.baseSlot, r.cursorSlot()), true, active, ready);
     assert(active == 3 && ready == 3 && gopdirect::supportedShadow(active, true));
-    // A video-only follow-up changes nothing in the role view: no job, no refusal.
-    const SwapLayers videoOnly{.mask = 0x4, .surface = {nullptr, nullptr, &video}, .dirty = {}};
+    // With detached YUV refused by the published capabilities, a video-only follow-up reaches the driver as a new composed RGB
+    // base on slot 0. It is a full presentation job, not an ignored reference-only update on slot 2.
+    const SwapLayers videoOnly{.mask = 0x1, .surface = {&lossless}, .dirty = {}};
     kindsOf(videoOnly, k);
-    auto next = r.resolve(videoOnly, k);
+    auto next = r.resolve(videoOnly, k, nullptr, 1);
     next.mask &= 3u;
-    assert(!next.mask);
+    LayerChange videoChange;
+    Pipeline videoPipe;
+    const auto videoJob = videoPipe.swapJob(next, true, 1, true, &videoChange);
+    assert((next.mask & 1) && next.surface[0] == &lossless && videoJob.kind == Job::kFull && videoChange.base);
     // The driver's wiring of that view (masks, ready bits, sources, no handoff of a promoted or covered desktop).
     const std::string driver = DRIVER_SOURCE;
     for (const char *needle : {"trackDirectSlots(scanoutView, readySlots, roleMapped, fDirectSlots, fDirectReadySlots)",
                                "static_cast<const IOSurface *>(scanoutView.surface[i])",
                                "job.base && !fRoles.baseSlot && !detachedOther"})
       assert(driver.find(needle) != std::string::npos);
+    assert(driver.find("composedJob = composed;   // retain pending/high-slot references") < driver.find("composed.mask &= 3u;") &&
+           "production must retain pending surfaces before stripping the direct view's high mask bits");
   }
   std::puts("NativeGopDisplay cursor path: 120 cursor-only moves -> 120 plane_moves, glyph/seed changes, DMA4-refusal composition fallback, swap-1952 desktop on slot 1, slot-1 video not a cursor, role scanout view passed");
 }

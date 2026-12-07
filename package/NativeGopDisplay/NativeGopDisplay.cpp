@@ -3524,33 +3524,28 @@ void NativeGopDisplay::program_hardware_gated()
             dpu->callPlatformFunction(fDpuSwapSymbol, false, nullptr, nullptr, nullptr, nullptr);
     }
     gopcompose::SwapLayers composed = layers;
+    gopcompose::SwapLayers composedJob = composed;
     uint32_t readySlots = at<uint32_t>(swap, kSwapFenceReady);
-    bool detachedOther = false;   // role-mapped: a slot the compositor cannot show (2, 3) holds a surface
+    bool detachedOther = false;   // role-mapped: a slot the compositor cannot show holds a surface
     if (roleMapped) {
         const unsigned baseSlot = fRoles.baseSlot;
-        composed = fRoles.resolve(layers, kinds);
+        composed = fRoles.resolve(layers, kinds, &fPipe.layers, readySlots);
+        composedJob = composed;   // retain pending/high-slot references before the scanout view drops their mask bits
         if (fRoles.baseSlot != baseSlot)   // rare (a detach layout change): every change is logged
             GOPLOG("swap %u: the desktop moved from slot %u to slot %u; composed as layer 0\n", swapID, baseSlot,
                    unsigned(fRoles.baseSlot));
         // Direct scanout sees the roles too (layer 0 the desktop, layer 1 the cursor): its slot masks, ready bits and sources
         // must name the surfaces the job composes, or every detached layout is refused and dropped (review agy, Diff B P0).
-        readySlots = gopcompose::roleReadySlots(readySlots, fRoles.baseSlot, fRoles.cursorSlot());
+        readySlots = fRoles.readyRoles();
         composed.mask &= 3u;
         for (unsigned i = 0; i < kSwapLayerCount; ++i)
-            detachedOther |= fRoles.kind[i] == gopcompose::SlotKind::other;
+            detachedOther |= fRoles.role(i) == gopcompose::SlotKind::other;
     }
     const gopcompose::SwapLayers &scanoutView = composed;   // == layers on the one-layer contract
     uint8_t rawChanges = 0;
     if (fDirectEnabled || fPhysical) {
         rawChanges = gopcompose::trackDirectSlots(scanoutView, readySlots, roleMapped, fDirectSlots, fDirectReadySlots);
     }
-    gopcompose::SwapLayers composedJob = composed;
-    if (roleMapped)
-        for (unsigned i = 2; i < kSwapLayerCount; ++i)   // slots 2 and 3 still pass through for their references
-            if (layers.mask >> i & 1) {
-                composedJob.mask |= 1u << i;
-                composedJob.surface[i] = layers.surface[i];
-            }
     if (!fCursorMode) {   // native-gop-display-cursor=0: layer 1 is neither drawn nor held
         composedJob.mask &= ~2u;
         composedJob.surface[1] = nullptr;

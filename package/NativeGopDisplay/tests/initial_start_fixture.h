@@ -505,15 +505,15 @@ void testCursorLayerPolicy()
     frame.dirty.known = true;
     frame.dirty.rect = {1, 2, 3, 4};
     const auto out = roles.resolve(frame, k);
-    assert(out.mask == 0x3 && out.surface[0] == &desktop && out.surface[1] == &glyph && out.x1 == -3 && out.y1 == 4 &&
+    assert((out.mask & 3) == 0x3 && out.surface[0] == &desktop && out.surface[1] == &glyph && out.x1 == -3 && out.y1 == 4 &&
            out.dirty.known && out.dirty.rect.x == 1 && out.dirty.rect.h == 4 && roles.baseSlot == 0);
     const SlotKind cursorOnly[kLayers] = {SlotKind::none, SlotKind::cursor};
     for (int i = 0; i < 100; ++i) {
       const auto move = roles.resolve({.mask = 0x2, .surface = {nullptr, &glyph}, .x1 = i, .y1 = -i, .dirty = {}}, cursorOnly);
-      assert(move.mask == 0x2 && move.surface[1] == &glyph && move.x1 == i && move.y1 == -i);
+      assert((move.mask & 3) == 0x2 && move.surface[1] == &glyph && move.x1 == i && move.y1 == -i);
     }
     const auto hide = roles.resolve({.mask = 0x2, .surface = {}, .dirty = {}}, cursorOnly);
-    assert(hide.mask == 0x2 && !hide.surface[1]);
+    assert((hide.mask & 3) == 0x2 && !hide.surface[1]);
     // A small BGRA surface is the cursor in any slot; a panel-sized RGB one is a desktop; other formats are neither.
     assert(slotKind(1, kFormatBGRA, 128, 128, 3200, 2136) == SlotKind::cursor);
     assert(slotKind(1, kFormatBGRA, 3200, 2136, 3200, 2136) == SlotKind::base);
