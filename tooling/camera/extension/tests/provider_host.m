@@ -436,7 +436,8 @@ static void metadata(void)
     PianoStreamSource *source = [[PianoStreamSource alloc] initWithWidth:widths[i] height:heights[i] sensor:sensors[i]];
     assert(source && source.formats.count == kPianoOutputFormatCount);
     // The private stream position key: the real sensors answer it (AVCaptureDevicePosition Front=1, Back=2);
-    // the pattern sensor stays unspecified. Skipped when the weak import did not bind (a future OS without it).
+    // the pattern sensor stays unspecified. Skipped when the weak import did not bind: an OS whose CoreMediaIO does not
+    // export the symbol (macOS 26, the CI runners) cannot answer it, which is what the product's guard is for.
     if (&CMIOExtensionPropertyStreamPosition != NULL && CMIOExtensionPropertyStreamPosition != nil) {
       const BOOL real = sensors[i] == kPianoCameraFront || sensors[i] == kPianoCameraRear;
       assert([source.availableProperties containsObject:CMIOExtensionPropertyStreamPosition] == real);
@@ -444,6 +445,8 @@ static void metadata(void)
       CMIOExtensionPropertyState *position = p.propertiesDictionary[CMIOExtensionPropertyStreamPosition];
       assert((position != nil) == real);
       if (real) assert([position.value isEqualToNumber:@(sensors[i] == kPianoCameraFront ? 1 : 2)]);
+    } else if (sensors[i] != 0) {
+      puts("SKIP stream position checks: CMIOExtensionPropertyStreamPosition is not exported by this macOS (a 27 export)");
     }
     const unsigned expectedWidths[] = {1280, 1920, widths[i], 640}, expectedHeights[] = {720, 1080, heights[i], 480};
     for (unsigned j = 0; j < kPianoOutputFormatCount; ++j) {
