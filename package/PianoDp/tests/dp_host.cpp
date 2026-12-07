@@ -74,10 +74,10 @@ struct Soc {
   }
 };
 
-static Survey run(Soc &soc)
+static Survey run(Soc &soc, bool hwGatedAhb = false)
 {
   Survey s;
-  survey(s, [&](uint64_t pa) { return soc.load(pa); });
+  survey(s, [&](uint64_t pa) { return soc.load(pa); }, hwGatedAhb);
   return s;
 }
 
@@ -119,6 +119,34 @@ static void testGates()
     CHECK(soc.in(kQmpWindow, kQmpBytes) == 0);
     CHECK(loadsAllowed(soc));
     CHECK(s.loads == soc.loads.size());
+  }
+  {  // The daily line's branch (2026-11-12: 0x88000003, ENABLE and HW_CTL set, CLK_OFF idle between accesses): behind it only under
+     // PianoDpu's piano-dpu-ahb-vote=1 rule; the strict rule reads nothing, as before. Never for a branch that is only enabled.
+    Soc clear;   // the same boot with CLK_OFF clear: the load list the rule must reproduce behind the gated branch
+    clear.mdssOn();
+    clear.dpClocks(false, false, false, false);
+    clear.qmp(false, false, false);
+    const pianodp::Survey reference = run(clear);
+    CHECK(reference.mdss.readable && reference.clocks.read && reference.path.read && clear.in(kMdp, kMdpBytes) > 0);
+    for (const uint32_t branch : {0x88000003u, 0x80000001u}) {
+      for (const bool rule : {false, true}) {
+        Soc soc;
+        soc.set(kGcc + kGccDispAhb, branch);
+        soc.set(kDispCc + kCcMdssGdsc, 0x80000000);
+        soc.set(kDispCc + kCcAhb, 1);
+        soc.set(kDispCc + kCcMdp, 1);
+        soc.dpClocks(false, false, false, false);
+        soc.qmp(false, false, false);
+        const pianodp::Survey s = run(soc, rule);
+        const bool behind = rule && branch == 0x88000003u;
+        CHECK(s.mdss.readable == behind && s.clocks.read == behind && s.path.read == behind && !s.ctrl.core && !s.phy.read);
+        CHECK(soc.in(kDispCc, 0x20000) == (behind ? clear.in(kDispCc, 0x20000) : 0u));
+        CHECK(soc.in(kMdp, kMdpBytes) == (behind ? clear.in(kMdp, kMdpBytes) : 0u));
+        CHECK(soc.in(kDpWindow, kDpBytes) == 0 && soc.in(kQmpWindow, kQmpBytes) == 0);
+        CHECK(s.loads == soc.loads.size() && (behind ? s.loads == reference.loads : true));
+        CHECK(loadsAllowed(soc) && neverSideEffects(soc));
+      }
+    }
   }
   {  // MDSS on, every DP clock off (what native boots will show): DISPCC's DP words, the DPU's DP side; no DP controller load
     Soc soc;

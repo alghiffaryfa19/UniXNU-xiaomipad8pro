@@ -73,10 +73,13 @@ inline bool linkClocksOn(const Survey &s)
 inline bool streamClockOn(const Survey &s) { return linkClocksOn(s) && pianodpu::branchOn(s.clocks.pixel0); }
 
 // ------------------------------------------------------------------------------------------------------------ the reads
-template <class Load> void surveyDpClocks(Survey &s, Load &&load)
+// hwGatedAhb: GCC's display AHB branch that is enabled and hardware-gated counts as on (the tablet's 0x88000003, CLK_OFF idle
+// between accesses): PianoDpu's rule with piano-dpu-ahb-vote=1, the level-2 default, which votes the enable on before its survey and
+// reads DISPCC behind it the whole boot. Without the term CLK_OFF must read clear.
+template <class Load> void surveyDpClocks(Survey &s, Load &&load, bool hwGatedAhb = false)
 {
   using namespace pianodpu;
-  if (!branchOn(s.mdss.gccDispAhb)) return;   // DISPCC's registers sit behind GCC's display AHB clock
+  if (!branchOn(s.mdss.gccDispAhb) && !(hwGatedAhb && branchHwGated(s.mdss.gccDispAhb))) return;   // behind GCC's display AHB clock
   DpClocks &c = s.clocks;
   c.read = true;
   const uint32_t at[] = {kCcDpLink, kCcDpRouterLinkIntf, kCcDpLinkIntf, kCcDpCrypto, kCcDpPixel0, kCcDpPixel1, kCcDpAux,
@@ -232,7 +235,7 @@ template <class Load> void surveySecondPath(Survey &s, Load &&load)
 }
 
 // The whole survey, in the order of the file comment. Load: uint32_t(uint64_t physical address).
-template <class Load> void survey(Survey &s, Load &&rawLoad)
+template <class Load> void survey(Survey &s, Load &&rawLoad, bool hwGatedAhb = false)
 {
   unsigned n = 0;
   auto load = [&](uint64_t pa) {
@@ -240,8 +243,8 @@ template <class Load> void survey(Survey &s, Load &&rawLoad)
     return rawLoad(pa);
   };
   unsigned gateLoads = 0;
-  s.mdss = pianodpu::surveyClocks(load, &gateLoads);
-  surveyDpClocks(s, load);
+  s.mdss = pianodpu::surveyClocks(load, &gateLoads, hwGatedAhb);
+  surveyDpClocks(s, load, hwGatedAhb);
   surveyDpCtrl(s, load);
   surveyDpPhy(s, load);
   surveySecondPath(s, load);

@@ -54,6 +54,9 @@ namespace {
 
 struct Args {
   uint32_t level, survey, raw, delay, train;
+  // The D1 survey reads DISPCC behind GCC's enabled and hardware-gated display AHB branch under PianoDpu's rule
+  // (piano-dpu-ahb-vote=1, the level-2 default); the strict rule (else) reads nothing there.
+  bool hwGatedAhb;
 };
 Args gArgs;
 
@@ -73,6 +76,8 @@ void readArgs()
   if (gArgs.raw > 1000) gArgs.raw = 1000;
   gArgs.delay = bootArg("piano-dp-delay", 0);
   if (gArgs.delay > 600) gArgs.delay = 600;
+  const uint32_t dpu = bootArg("piano-dpu", pianoboot::kDefaultDpuLevel);
+  gArgs.hwGatedAhb = bootArg("piano-dpu-ahb-vote", dpu >= 2 ? 1 : 0) == 1;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -178,6 +183,26 @@ void unmapAll()
 }
 
 const char *onOff(uint32_t cbcr) { return pianodpu::branchOn(cbcr) ? "on" : "off"; }
+
+// What a refused connect named (the DPU's answer, pianodpd::Result): the attended log's line per mode tried.
+const char *scanoutResultName(pianodpd::Result result)
+{
+  using pianodpd::Result;
+  switch (result) {
+    case Result::offline: return "PianoDpu has no DP scanout (its arena is off this boot)";
+    case Result::ok: return "accepted";
+    case Result::stale: return "the generation retired during the connect";
+    case Result::busy: return "the scanout is busy (the panel is not ready, or its lock is taken)";
+    case Result::mode: return "the timing does not fit (wide bus, link cap, refresh)";
+    case Result::resources:
+      return "the DPU path is taken (a CTL, the mixer pair, MERGE_3D, or a free pipe: the cursor plane reserves DMA4 while it is enabled)";
+    case Result::budget: return "the MDP clock or the bandwidth vote cannot carry it beside the panel";
+    case Result::backend: return "the provider or the DPU failed while bringing it up";
+    case Result::held: return "the previous lease is still held";
+  }
+  return "?";
+}
+constexpr unsigned kConnectTries = 4;   // connect attempts per trained link across the admitted modes
 
 // ------------------------------------------------------------------------------------------------------------ the report
 void reportGate(const Survey &s)
@@ -381,7 +406,7 @@ class PianoDp : public IOService {
   pianodpd::Sink fSink;
   DpExternalModes fModes;
   uint64_t fNextConnect = 0;
-  unsigned fConnectRetries = 0;
+  unsigned fConnectRetries = 0, fConnectTries = 0;
   bool fStreamOnline = false;
   uint32_t fFrame = 0;
   uint64_t fLastFrameMs = 0, fFrameReportDue = 0;
@@ -534,7 +559,7 @@ void PianoDp::portEvent(void *context, const PianoPortEvent *event)
 void PianoDp::runSurvey(bool full)
 {
   Survey s;
-  survey(s, load);
+  survey(s, load, gArgs.hwGatedAhb);
   if (full) {
     reportGate(s);
     reportCtrl(s);
@@ -637,9 +662,13 @@ void PianoDp::connectStream()
       fSession.begin(fTicket);
       Request request{.action = pianodpd::Action::connect, .generation = fSession.generation()};
       const Connection connection{fSink, timing, fLink};
+      ++fConnectTries;
       const IOReturn status = scanout(request, &connection, &source);
       reason = status == kIOReturnBusy ? Result::busy :
                status == kIOReturnSuccess ? request.result : Result::backend;
+      if (reason != Result::ok && reason != Result::busy)
+        note("D5: %ux%u@%u refused (try %u of %u): %s", timing.horizontal.active, timing.vertical.active,
+             (timing.refresh16_16 + 32768) >> 16, fConnectTries, kConnectTries, scanoutResultName(reason));
       if (reason == Result::ok) {
         fStreamOnline = true;
         fLastFrameMs = nowMs();
@@ -653,14 +682,17 @@ void PianoDp::connectStream()
       fSession.revoke();
       if (reason == Result::held) break;
       fSession.drained();
-      if (reason == Result::busy || reason == Result::stale || reason == Result::backend) break;
+      // A failure after the acquire (the provider or the stream) may still leave a narrower mode: the next one is tried, a bounded
+      // number of times per trained link. A busy or a stale answer ends the pass.
+      if (reason == Result::busy || reason == Result::stale || (reason == Result::backend && fConnectTries >= kConnectTries)) break;
     }
   }
   if (reason == Result::busy && fConnectRetries) {
     --fConnectRetries;
     fNextConnect = nowMs() + 100;
   } else {
-    note("DP stream refused (scanout result %u)", unsigned(reason));
+    note("DP stream refused: %s (%u mode(s) admitted, %u connect attempt(s))", scanoutResultName(reason), unsigned(fModes.count),
+         fConnectTries);
   }
 }
 
@@ -725,6 +757,7 @@ bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
       fLink = result.training.link;
       fSink = displaySink(result.edid);
       fConnectRetries = 50;
+      fConnectTries = 0;
       connectStream();
     }
   } else if (status == DpDiscoveryStatus::Probed) {
@@ -849,7 +882,9 @@ void PianoDp::run()
     IOSleep(gArgs.delay * 1000);
   }
   if (gArgs.survey) {
-    stage(1, "D1 survey (read only; every block behind its clock gate)");
+    stage(1, gArgs.hwGatedAhb ? "D1 survey (read only; every block behind its clock gate; an enabled and hardware-gated GCC display AHB "
+                                "counts as on, PianoDpu's piano-dpu-ahb-vote=1 rule)"
+                             : "D1 survey (read only; every block behind its clock gate; strict: CLK_OFF must read clear)");
     runSurvey(true);
   } else {
     stage(1, "no survey (piano-dp-survey=0)");
