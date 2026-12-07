@@ -18,9 +18,14 @@ GUI_GRACE = 120
 STABLE_SECONDS = 60
 FRAME_INTERVAL = 10
 # A dark lock screen composes no frames until input arrives. A one-pixel pointer
-# nudge (out and back) wakes the panel without typing into any focused field.
+# nudge (out and back) plus one shift keystroke wakes the panel: pad2 (2026-12-07)
+# stayed dark on a pointer nudge alone, while a keystroke woke it.
 WAKE_MOTIONS = (("1", "0"), ("-1", "0"))
+WAKE_KEYS = ("shift",)
 WAKE_TIMEOUT = 20
+# Panel gates hold the display with caffeinate (-d blocks display sleep, -u asserts user activity)
+# for the gate budget plus a margin; the explicit kill when the gate ends is what stops it early.
+PANEL_HOLD_SECONDS = 120
 CRYPTEX_METAL = ADRENO_FRAMEWORKS[1] + "NativeAdrenoMetal"
 METAL_ERRORS = ("No suitable Metal devices", "Metal device initially absent")
 
@@ -212,7 +217,7 @@ def pre_deploy_reports(run, boot, cutoff, log):
 
 
 def wake_panel(run, log):
-    """Send a net-zero pointer nudge through the tablet's USB HID input port."""
+    """Send a net-zero pointer nudge and one shift keystroke through the tablet's USB HID input port."""
     device = getattr(getattr(run, "args", None), "input_device", None)
     repo = getattr(run, "repo", None)
     if not device or repo is None:
@@ -226,13 +231,47 @@ def wake_panel(run, log):
             subprocess.run([sys.executable, "-B", str(helper), "--device", device, "move", dx, dy],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            cwd=repo, timeout=WAKE_TIMEOUT, check=True)
+        for key in WAKE_KEYS:
+            subprocess.run([sys.executable, "-B", str(helper), "--device", device, "key", key],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           cwd=repo, timeout=WAKE_TIMEOUT, check=True)
     except (OSError, SubprocessError) as error:
         with log.open("a") as handle:
             print(f"[panel wake unavailable: {type(error).__name__}]", file=handle)
         return False
     with log.open("a") as handle:
-        print("[panel wake] pointer nudge sent before the next frame sample", file=handle)
+        print("[panel wake] pointer nudge and shift keystroke sent before the next frame sample", file=handle)
     return True
+
+
+def hold_display_on(run, log, seconds):
+    """Start a time-bounded display hold on the tablet over SSH; returns its PID, or None."""
+    command = (f"/usr/bin/nohup /usr/bin/caffeinate -d -u -t {int(seconds)} "
+               "</dev/null >/dev/null 2>&1 & echo $!")
+    try:
+        result = run.remote(command, log, timeout=15)
+        pid = re.fullmatch(r"[1-9][0-9]*", (result.stdout or "").strip())
+        code = result.returncode
+    except (OSError, SubprocessError) as error:
+        pid, code = None, type(error).__name__
+    with log.open("a") as handle:
+        if pid:
+            print(f"[panel hold] caffeinate -d -u -t {int(seconds)} running as PID {pid.group()}", file=handle)
+        else:
+            print(f"[panel hold] display hold unavailable over SSH (exit {code})", file=handle)
+    return int(pid.group()) if pid else None
+
+
+def release_display_on(run, log, pid):
+    """End the gate's display hold: stop the caffeinate this gate started, leaving the keep-awake one alone."""
+    if pid is None:
+        return
+    try:
+        stopped = not run.remote(f"/bin/kill {pid} 2>/dev/null; /bin/true", log, timeout=15).returncode
+    except (OSError, SubprocessError):
+        stopped = False
+    with log.open("a") as handle:
+        print(f"[panel hold] caffeinate {pid} {'released' if stopped else 'could not be stopped'}", file=handle)
 
 
 class PanelWaker:
@@ -328,21 +367,26 @@ def verify_panel_scanout(run, boot, log):
     # The deployment boot can have pre-deploy crashes, but its panel probe
     # still needs one continuous WindowServer and fresh scanout evidence.
     deadline = monotonic() + 80  # Allow the periodic DPU report to roll over.
-    expected_ws, previous = None, {}
-    waker = PanelWaker(run, log)
-    while monotonic() < deadline:
-        ws, counters = sample_windowserver(run, log, deadline, boot, mode="panel")
-        if ws is None or (expected_ws is not None and ws != expected_ws):
-            raise GuiUnverified("WindowServer missing or changed during panel verification")
-        expected_ws = ws
-        sampled = bool(previous)
-        if evidence := frame_progress(previous, counters):
-            run.log(f"Panel scanout verified: {evidence}" + (" after a panel wake" if waker.sent else ""))
-            return
-        if sampled:
-            waker.stalled()
-        sleep(max(0, min(FRAME_INTERVAL, deadline - monotonic())))
-    raise GuiUnverified("panel frame counters did not advance")
+    hold = hold_display_on(run, log, PANEL_HOLD_SECONDS)
+    try:
+        expected_ws, previous = None, {}
+        waker = PanelWaker(run, log)
+        waker.stalled()  # A dark panel composes no frames until a keystroke arrives; wake before the first sample.
+        while monotonic() < deadline:
+            ws, counters = sample_windowserver(run, log, deadline, boot, mode="panel")
+            if ws is None or (expected_ws is not None and ws != expected_ws):
+                raise GuiUnverified("WindowServer missing or changed during panel verification")
+            expected_ws = ws
+            sampled = bool(previous)
+            if evidence := frame_progress(previous, counters):
+                run.log(f"Panel scanout verified: {evidence}" + (" after a panel wake" if waker.sent else ""))
+                return
+            if sampled:
+                waker.stalled()
+            sleep(max(0, min(FRAME_INTERVAL, deadline - monotonic())))
+        raise GuiUnverified("panel frame counters did not advance")
+    finally:
+        release_display_on(run, log, hold)
 
 
 def verify_gui_alive(run, boot, cache, log, deadline, *, check_boot=None):
