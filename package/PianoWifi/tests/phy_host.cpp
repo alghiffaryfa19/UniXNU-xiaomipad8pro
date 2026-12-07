@@ -20,6 +20,8 @@ static int failures;
     }                                                                    \
   } while (0)
 
+static void wr16(uint8_t *at, uint32_t v) { at[0] = uint8_t(v); at[1] = uint8_t(v >> 8); }
+
 // An access point of channel 36, 80 MHz (centre channel 42), HT 40 above, VHT MCS 0-9 on two streams, WMM.
 static ScanEntry vhtAp()
 {
@@ -295,6 +297,62 @@ int main()
     CHECK(cmd160 && wmiGet(cmd160, 14) == kWmiModeVht160);
     // 20261201-wifi-160 (rank 3): the peer command carries WMI_PEER_160MHZ (0x40000000) and not the 80 MHz flag
     CHECK(cmd160 && (wmiGet(cmd160, 5) & kWmiPeerFlag160) && !(wmiGet(cmd160, 5) & kWmiPeerFlag80));
+  }
+  // ---- ledger 18 (2026-12-07): the HE lane keeps this VHT lane's 80 MHz on an HE network whose access point names the
+  // VHT operation's width 1, even when the chip's HE PHY capability 0 does not name 40/80 MHz in 5 GHz (the firmware's
+  // own service-ready-ext word, the fixture's 0x2c32263b). The wire: the started channel carries mode 18 at the segment's
+  // centre, the peer association carries mode 18 and the 80 MHz flag.
+  {
+    ScanEntry ap = vhtAp();
+    uint8_t cap[25] = {};   // MAC 6 + PHY 11 + the 8-byte set (the network names 160), no PPE
+    cap[0] = 0x06;
+    cap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G);
+    wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);   // rx_mcs_80: MCS 0-11 on two streams
+    wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+    wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 4, 0xffaa);
+    wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 6, 0xfff4);
+    ap.heCapSeen = true;
+    ap.heCapLength = uint8_t(sizeof cap);
+    for (uint32_t i = 0; i < sizeof cap; ++i) ap.heCap[i] = cap[i];
+    uint8_t op[6] = {0x2d, 0x00, 0xff, 0xfb, 0x00, 0x00};   // its own width unnamed: the VHT operation carries it
+    ap.heOpSeen = true;
+    ap.heOpLength = uint8_t(sizeof op);
+    for (uint32_t i = 0; i < sizeof op; ++i) ap.heOp[i] = op[i];
+    WmiHeCaps own;
+    own.seen = true;
+    own.cap5g = 0x00030062u;      // the firmware's own words, as the service-ready-ext fixture sends them
+    own.phy5g[0] = 0x2c32263bu;   // byte 0 0x3b, width bits 0x1a: the 40/80-in-5-GHz bit (0x04) absent
+    own.phy5g[1] = 0x0c1e1c0eu;
+    own.phy5g[2] = 0x000000c1u;
+    own.ppet5g.numssM1 = 1;
+    own.ppet5g.ruMask = 0xf;
+    CHECK((own.phy5g[0] & kDot11HeWidthMask) == 0x1au);
+    const PhyChoice he = phyChoose(ap, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, false, &own, nullptr});
+    CHECK(he.kind == kPhyHe && he.he && he.bw80 && !he.bw160);
+    CHECK(he.phyMode == kWmiModeHe80 && kWmiModeHe80 == 18u);
+    CHECK(he.centerFreq == 5210);   // the VHT operation's segment centre, kept exactly as the reference composes it
+    CHECK((he.peerFlags & kWmiPeerFlagHe) && (he.peerFlags & kWmiPeerFlag80) && (he.peerFlags & kWmiPeerFlagVht));
+    VdevStart vhe;
+    vhe.freq = 5180;
+    vhe.mode = he.phyMode;
+    vhe.centerFreq = he.centerFreq;
+    vhe.allowHt = vhe.allowVht = vhe.allowHe = true;
+    PeerAssoc ahe;
+    ahe.phyMode = he.phyMode;
+    ahe.vht = ahe.qos = true;
+    ahe.he = true;
+    ahe.htFlags = he.peerFlags;
+    for (uint32_t i = 0; i < 8; ++i) ahe.htRates[i] = uint8_t(i);   // an HT peer without rates is refused
+    ahe.htRateCount = 8;
+    uint8_t buf2[1024] = {};
+    WmiWriter w2;
+    const uint32_t mhe = assocBuildVdevStart(w2, buf2, sizeof buf2, vhe);
+    uint32_t sizehe = 0;
+    const uint8_t *chhe = wmiFind(buf2 + kWmiCmdHeaderBytes, mhe - kWmiCmdHeaderBytes, kWmiTagChannel, &sizehe);
+    CHECK(chhe && wmiGet(chhe, 1) == 5210 && (wmiGet(chhe, 3) & kWmiChanInfoModeMask) == kWmiModeHe80);
+    const uint32_t nhe = assocBuildPeerAssoc(w2, buf2, sizeof buf2, ahe);
+    const uint8_t *cmdhe = wmiFind(buf2 + kWmiCmdHeaderBytes, nhe - kWmiCmdHeaderBytes, kWmiTagPeerAssocCmd, &sizehe);
+    CHECK(cmdhe && wmiGet(cmdhe, 14) == kWmiModeHe80 && (wmiGet(cmdhe, 5) & kWmiPeerFlag80) && (wmiGet(cmdhe, 5) & kWmiPeerFlagHe));
   }
   std::printf(failures ? "phy_host: %d check(s) failed\n" : "phy_host: all passed\n", failures);
   return failures ? 1 : 0;

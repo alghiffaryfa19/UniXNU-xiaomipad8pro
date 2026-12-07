@@ -25,6 +25,8 @@ static int failures;
 // The command id of a WMI message (assoc_host.cpp's helper, same reading).
 static uint32_t commandOf(const uint8_t *message) { return wmiGet(message, 0) & kWmiCmdIdMask; }
 
+static void wr16(uint8_t *at, uint32_t v) { at[0] = uint8_t(v); at[1] = uint8_t(v >> 8); }
+
 // An access point of channel 36, 160 MHz (VHT operation width 2, centre segment 50: 5250 MHz), HT 40 above, WMM, two streams.
 static ScanEntry wideAp()
 {
@@ -145,6 +147,57 @@ int main()
     const uint8_t *cmd = wmiFind(buf + kWmiCmdHeaderBytes, n - kWmiCmdHeaderBytes, kWmiTagPeerAssocCmd, &size);
     CHECK(cmd && (wmiGet(cmd, 5) & kWmiPeerFlag160) && !(wmiGet(cmd, 5) & kWmiPeerFlag80));
     CHECK(cmd && wmiGet(cmd, 14) == kWmiModeVht160);
+  }
+  // ---- ledger 18 (2026-12-07): the HE join keeps this VHT lane's 80 MHz even when the chip's HE PHY capability 0 does
+  // not name it — the firmware's own service-ready-ext word (the fixture's 0x2c32263b, byte 0 0x3b: 40 MHz in 2 GHz,
+  // 160 and 80+80 in 5 GHz, the 40/80-in-5-GHz bit absent). The reference composes the 80 MHz chandef from the network's
+  // VHT operation; the HE width words decide only 160 MHz and 80+80.
+  {
+    ScanEntry ap = wideAp();
+    ap.vhtOp[0] = 1;              // an 80 MHz network: width 1 at its centre segment, channel 42 (5210 MHz)
+    ap.vhtOp[1] = 42;
+    uint8_t cap[25] = {};         // MAC 6 + PHY 11 + the 8-byte set (the network names 160)
+    cap[0] = 0x06;
+    cap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G);
+    wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+    wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+    wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 4, 0xffaa);
+    wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 6, 0xfff4);
+    ap.heCapSeen = true;
+    ap.heCapLength = uint8_t(sizeof cap);
+    for (uint32_t i = 0; i < sizeof cap; ++i) ap.heCap[i] = cap[i];
+    uint8_t op[6] = {0x2d, 0x00, 0xff, 0xfb, 0x00, 0x00};   // its own width unnamed: the VHT operation carries it
+    ap.heOpSeen = true;
+    ap.heOpLength = uint8_t(sizeof op);
+    for (uint32_t i = 0; i < sizeof op; ++i) ap.heOp[i] = op[i];
+    WmiHeCaps own;
+    own.seen = true;
+    own.cap5g = 0x00030062u;      // the firmware's own words, as the service-ready-ext fixture sends them
+    own.phy5g[0] = 0x2c32263bu;   // byte 0 0x3b: the intersection can never name 40/80 MHz in 5 GHz
+    own.phy5g[1] = 0x0c1e1c0eu;
+    own.phy5g[2] = 0x000000c1u;
+    own.ppet5g.numssM1 = 1;
+    own.ppet5g.ruMask = 0xf;
+    const PhyChoice he = phyChoose(ap, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, false, &own, nullptr});
+    CHECK(he.kind == kPhyHe && he.he && he.bw80 && !he.bw160);
+    CHECK(he.phyMode == kWmiModeHe80 && kWmiModeHe80 == 18u);
+    CHECK(he.centerFreq == 5210);   // the VHT operation's segment centre, kept
+    CHECK((he.peerFlags & kWmiPeerFlagHe) && (he.peerFlags & kWmiPeerFlag80) && (he.peerFlags & kWmiPeerFlagVht));
+    // the intersection still decides 160 MHz: the chip's word names it (0x1a has 0x08), so a width 2 network the
+    // intersection allows joins HE160; one whose HE capability names no 160 is refused, and the P1-review downgrade
+    // to the width below it is unchanged (nothing of the VHT lane's attempt survives).
+    ScanEntry wide = ap;
+    wide.vhtOp[0] = 2;
+    wide.vhtOp[1] = 50;
+    const RegDomain reg = cnRules();
+    const PhyChoice he160 = phyChoose(wide, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, true, &own, &reg});
+    CHECK(he160.kind == kPhyHe && he160.bw160 && he160.phyMode == kWmiModeHe160);
+    ScanEntry noName = wide;
+    noName.heCap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G);   // the network names no 160
+    const PhyChoice refused = phyChoose(noName, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, true, &own, &reg});
+    CHECK(refused.kind == kPhyHe && !refused.bw160 && !refused.bw80);
+    CHECK(!(refused.peerFlags & kWmiPeerFlag160) && !(refused.peerFlags & kWmiPeerFlag80));
+    CHECK(refused.bw40 && refused.phyMode == kWmiModeHe40);   // the 40 MHz below it (the fixture's HT operation names it)
   }
   // ---- the scan channel list: the allowances and the centres (rank 4)
   {

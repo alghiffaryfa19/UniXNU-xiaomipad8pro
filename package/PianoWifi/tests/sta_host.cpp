@@ -1760,6 +1760,32 @@ static void testWifi6HeKeepsVht()
   }
 }
 
+// ledger 18 (2026-12-07): the join of an HE network whose access point names the VHT operation's width 1 keeps 80 MHz even
+// when the chip's HE PHY capability 0 does not name 40/80 MHz in 5 GHz — the firmware's own service-ready-ext word (the
+// he_host fixture's 0x2c32263b) is exactly such a word. The started device and the peer take the HE 80 MHz mode (18), the
+// VHT operation's segment centre and the 80 MHz peer flag, as ath12k/mac80211 compose them.
+static void testWifi6HeWidthKeepsVht80()
+{
+  WmiHeCaps real = heOwnCaps();
+  real.phy5g[0] = 0x2c32263bu;   // byte 0 0x3b, width bits 0x1a: the 40/80-in-5-GHz bit (0x04) absent
+  Model m;
+  m.networks();
+  addToList(m.list, beacon(kAp5, kName, sizeof kName, true, true, kDot11CapEss | kDot11CapPrivacy, {}, heApElements()),
+            5200, -50);
+  m.heCaps = &real;
+  StaOptions o = fastOptions();
+  o.phy = kPhyVht;
+  o.flags |= kStaFlagHe;
+  m.begin(o);
+  CHECK(m.run() == kStaDone && m.sta.error == kStaErrNone);
+  CHECK(m.startMode == kWmiModeHe80 && kWmiModeHe80 == 18u);   // the HE 80 MHz join, not 20 MHz
+  CHECK(m.startCenterFreq == 5000 + 5 * 42);                   // the VHT operation's segment centre, kept
+  CHECK((m.peerAssocFlags & kWmiPeerFlag80) && (m.peerAssocFlags & kWmiPeerFlagHe));
+  CHECK(m.peerAssocMode == kWmiModeHe80);
+  CHECK((m.startInfo & kWmiChanInfoAllowHe) == kWmiChanInfoAllowHe);
+  CHECK((m.startInfo & kWmiChanInfoAllowVht) == kWmiChanInfoAllowVht);
+}
+
 int main()
 {
   testUserStopCycles();
@@ -1778,6 +1804,7 @@ int main()
   testFailures();
   testWifiGap();
   testWifi6HeKeepsVht();
+  testWifi6HeWidthKeepsVht80();
   std::printf(failures ? "sta_host: %d check(s) failed\n" : "sta_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

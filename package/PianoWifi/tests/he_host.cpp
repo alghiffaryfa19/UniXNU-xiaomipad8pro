@@ -976,6 +976,70 @@ static void testHeWidthIntersection()
   CHECK(!(he20.peerFlags & kWmiPeerFlag40));
 }
 
+// ledger 18 (2026-12-07): the chip's own service-ready-ext word (the parse fixture's `0x2c32263b`: byte 0 `0x3b`, width bits
+// `0x1a`) names 40 MHz in 2 GHz, 160 and 80+80 in 5 GHz but **not** 40/80 MHz in 5 GHz. A HE network whose access point
+// names the VHT operation's width 1 with its segment therefore joins HE 80 MHz (mode 18) at that segment's centre with the
+// 80 MHz peer flag: the reference composes the 80 MHz chandef from the network's VHT operation and never gates it on HE PHY
+// capability 0; the intersection keeps deciding only 160 MHz and 80+80.
+static void testHeWidthKeepsVht80()
+{
+  WmiHeCaps real = ownCaps();
+  real.phy5g[0] = 0x2c32263bu;   // the firmware's word as the fixture sends it: the 0x04 bit absent
+  CHECK((real.phy5g[0] & kDot11HeWidthMask) ==
+        uint32_t(kDot11HeWidth40In2G | kDot11HeWidth160In5G | kDot11HeWidth80p80In5G));
+  uint8_t cap[25] = {};   // the network names 160 (the set is 8 bytes), no PPE
+  cap[0] = 0x06;
+  cap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 4, 0xffaa);
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 6, 0xfff4);
+  uint8_t op[6] = {};
+  wr32(op, 0x2du);
+  wr16(op + 4, 0xfffb);
+  const ScanEntry n = vhtNetwork(cap, sizeof cap, op, sizeof op);   // VHT operation: width 1, segment 42 (5210 MHz)
+  {   // the 160 wish off: the intersection's 80 MHz bit is absent, yet the HE join keeps the VHT lane's 80 MHz
+    const PhyChoice off = phyChoose(n, kPhyVht, 2, true, n.freq, PhyWish160{}, HeWish{true, false, false, &real, nullptr});
+    CHECK(off.kind == kPhyHe && off.he && off.bw80 && !off.bw160);
+    CHECK(off.phyMode == kWmiModeHe80 && kWmiModeHe80 == 18u);   // the HE 80 MHz mode the firmware takes
+    CHECK(off.centerFreq == 5000 + 5 * 42);                      // the VHT operation's segment, kept
+    CHECK((off.peerFlags & kWmiPeerFlagHe) && (off.peerFlags & kWmiPeerFlag80) && (off.peerFlags & kWmiPeerFlagVht));
+    CHECK(!off.why[0]);   // not a downgrade note: the width is the network's own
+    CHECK(off.heMcsCount == 1 && off.heMcsRx[0] == 0xfffa);      // the 80 MHz pair of rate sets
+  }
+  {   // the 160 wish on: a width 1 network never reaches the 160 branch; the join still keeps the 80 MHz
+    RegDomain reg;
+    reg.seen = true;
+    reg.maxBw5 = 160;
+    reg.rules5 = 2;
+    reg.rule[0].startKhz = 5150; reg.rule[0].endKhz = 5250; reg.rule[0].maxBwMhz = 160; reg.rule[0].powerDbm = 20;
+    reg.rule[1].startKhz = 5250; reg.rule[1].endKhz = 5350; reg.rule[1].maxBwMhz = 160; reg.rule[1].powerDbm = 20;
+    reg.ruleCount = 2;
+    const PhyChoice on = phyChoose(n, kPhyVht, 2, true, n.freq, PhyWish160{}, HeWish{true, false, true, &real, &reg});
+    CHECK(on.kind == kPhyHe && on.bw80 && on.phyMode == kWmiModeHe80 && on.centerFreq == 5000 + 5 * 42);
+    CHECK((on.peerFlags & kWmiPeerFlag80) && !(on.peerFlags & kWmiPeerFlag160));
+    // the intersection keeps deciding 160 MHz: this word names it (bit 0x08), so a width 2 network the
+    // intersection allows joins HE160, and one whose HE capability names no 160 is refused — the P1-review
+    // downgrade unchanged (nothing of the VHT lane's 160 attempt survives).
+    ScanEntry wide = n;
+    wide.vhtOp[0] = 2;
+    wide.vhtOp[1] = 50;
+    const PhyChoice he160 = phyChoose(wide, kPhyVht, 2, true, wide.freq, PhyWish160{}, HeWish{true, false, true, &real, &reg});
+    CHECK(he160.kind == kPhyHe && he160.bw160 && he160.phyMode == kWmiModeHe160 && he160.centerFreq == 5000 + 5 * 50);
+    uint8_t capNo160[21] = {};   // the network names no 160: the intersection refuses it
+    capNo160[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G);
+    wr16(capNo160 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
+    wr16(capNo160 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
+    ScanEntry noName = vhtNetwork(capNo160, sizeof capNo160, op, sizeof op);
+    noName.vhtOp[0] = 2;
+    noName.vhtOp[1] = 50;
+    const PhyChoice refused = phyChoose(noName, kPhyVht, 2, true, noName.freq, PhyWish160{}, HeWish{true, false, true, &real, &reg});
+    CHECK(refused.kind == kPhyHe && !refused.bw160 && !refused.bw80);
+    CHECK(!(refused.peerFlags & kWmiPeerFlag160) && !(refused.peerFlags & kWmiPeerFlag80));
+    CHECK(refused.phyMode == kWmiModeHe20 && refused.centerFreq == 0);   // the intersection's refusal says nothing (P1-4)
+  }
+}
+
 // P1-8: the peer association's `peer_he_cap_info_ext` is the MAC capability's own extension — the 16 bits at +4 of the
 // 6-byte MAC capability, never the first two PHY bytes behind it.
 static void testHeMacCapExt16()
@@ -1011,6 +1075,7 @@ int main()
   testPhyChooseHe160();
   testHeOpVhtInfoWidths();
   testHeWidthIntersection();
+  testHeWidthKeepsVht80();
   testHeMacCapExt16();
   testAssocRequestHeIe();
   testPeerAssocHe();
