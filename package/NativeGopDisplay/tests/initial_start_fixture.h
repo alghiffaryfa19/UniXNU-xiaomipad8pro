@@ -249,6 +249,18 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       assert(!connected && !registered && fMaxLayers == 2 && maxLayers == 2 && value);
       if (!acceptCursorProperty) return false;
       sclCursor = value;
+    } else if (!strcmp(key, "IOMFBYUVSupportKey")) {
+      assert(!connected && !registered);
+      yuvSupport = value;
+      ++yuvSupportPublications;
+    } else if (!strcmp(key, "IOMFBYUV420UnSupported")) {
+      assert(!connected && !registered);
+      yuv420Unsupported = value;
+      ++yuv420Publications;
+    } else if (!strcmp(key, "IOMFBYUVPackedUnSupported")) {
+      assert(!connected && !registered);
+      yuvPackedUnsupported = value;
+      ++yuvPackedPublications;
     }
     return true;
   }
@@ -322,6 +334,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool registered = false, connected = false;
   bool relbufProperty = false, acceptRelbufProperty = true;
   bool acceptLayerProperty = true, acceptCursorProperty = true, sclCursor = false;
+  bool yuvSupport = true, yuv420Unsupported = false, yuvPackedUnsupported = false;
+  unsigned yuvSupportPublications = 0, yuv420Publications = 0, yuvPackedPublications = 0;
   uint64_t maxLayers = 0;
   unsigned maxLayersBits = 0, layerPublications = 0, fMaxLayers = 1;
 };
@@ -420,6 +434,10 @@ void testCursorLayerPolicy()
   // supports-detaching bit the cursor swap layer needs), a 32-bit number, once, before registration, then the SCL boolean.
   assert(panel.maxLayers == 2 && panel.maxLayersBits == 32 && panel.fMaxLayers == 2 && panel.layerPublications == 1);
   assert(panel.sclCursor && "the built-in flip path advertises the SCL cursor before registration");
+  // Detaching is limited to the formats the role compositor can present. QuartzCore 27.3 reads these booleans in
+  // update_display_limits: YUV support off and both unsupported flags on keep 420v/packed video in CA's composed base.
+  assert(!panel.yuvSupport && panel.yuv420Unsupported && panel.yuvPackedUnsupported);
+  assert(panel.yuvSupportPublications == 1 && panel.yuv420Publications == 1 && panel.yuvPackedPublications == 1);
 
   // Swap 1952 of 20261117-flash2242 under the two-layer contract: slot 0 cleared, the fullscreen '&BGA' desktop on slot 1,
   // '420v' video on slot 2. Without role mapping (the old fixed slots) layer 0 is off and the panel black; with it the

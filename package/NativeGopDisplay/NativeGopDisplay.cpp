@@ -6282,6 +6282,13 @@ bool NativeGopDisplay::createDisplayAttributes()
         fMaxLayers = NATIVE_GOP_IOMFB_ABI == 2 && !fExternal && fFlipMode && fCursorMode && cursorPlaneEnabled() ? 2 : 1;
         if (!appendNumber(numLayers, "MaxNumLayers", fMaxLayers, 32) || !setProperty("IOMFBNumLayers", numLayers))
             break;
+        // QuartzCore 27.3 update_display_limits reads these exact booleans: YUVSupport controls capability bit 3 and the two
+        // UnSupported keys control bits 4/5 inverted; detachable_layer_impl rejects a format whose capability is absent. Our
+        // compositor and DPU cursor path present RGB only, so keep 420v/packed video in CA's single composed base instead of
+        // accepting a detached swap we would silently drop. This is required with MaxNumLayers=2, not a claim of YUV support.
+        if (!setProperty("IOMFBYUVSupportKey", false) || !setProperty("IOMFBYUV420UnSupported", true) ||
+            !setProperty("IOMFBYUVPackedUnSupported", true))
+            break;
         if (fPhysical) {
             const auto &sink = fDpMode.sink;
             char uuid[37];
