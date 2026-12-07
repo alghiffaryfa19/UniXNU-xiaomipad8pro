@@ -72,6 +72,10 @@ TRIPLE_OS_1TB = {
     'linux_rootfs': (105086976, 138641407), 'shared_data': (138641408, 205752319),
 }
 TRIPLE_OS_TAIL = (205752320, 257933306, 52180987)
+# The 1 TB reference unit's committed template: its stock_gpt pins are that unit's own (no pin lives in build-gpt-pad2.py
+# since 2026-12-07, storage-SKU design D3) — the head bin's sha256 and the tail bin's LAST 5 LBAs.
+TEMPLATE = json.loads(Path(__file__).with_name('pad2-triple-os.template.json').read_text())
+TEMPLATE_PINS = (TEMPLATE['stock_gpt']['head_sha256'], TEMPLATE['stock_gpt']['tail_sha256'])
 
 
 @unittest.skipUnless(HAVE_STOCK, 'no stock GPT bins (env PIANO_PAD2_STOCK_GPT or the pad2 NAS backup)')
@@ -84,8 +88,17 @@ class StockBins(unittest.TestCase):
         cls.dir.mkdir()
         for name in (builder.STOCK_HEAD, builder.STOCK_TAIL):
             (cls.dir / name).write_bytes((cls.src / name).read_bytes())      # copied: the NAS is never written
-        cls.head0, cls.tail0, cls.h1, cls.entries, cls.blocks, cls.first, cls.last = builder.read_stock(cls.dir)
-        cls.built = builder.build_tables(cls.head0, cls.tail0, cls.h1, cls.entries, cls.blocks, cls.first, cls.last, {})
+        cls.head0, cls.tail0, cls.h1, cls.entries, cls.blocks, cls.first, cls.last = builder.read_stock(cls.dir, TEMPLATE_PINS)
+        # the A/B size-rule table is passed explicitly: the builder's default is the installable policy since 2026-12-07
+        cls.built = builder.build_tables(cls.head0, cls.tail0, cls.h1, cls.entries, cls.blocks, cls.first, cls.last, {},
+                                         layout.table(cls.blocks))
+
+    def test_the_reference_units_pins_are_the_consumers_convention(self):
+        # the template's stock_gpt: the head bin's sha256 and the tail bin's LAST 5 LBAs — NOT the whole 6-LBA bin (unit_profile
+        # ._gpt_pins / install-pad2.sh / maint-session read the live disk's last 5 LBAs)
+        self.assertEqual(hashlib.sha256(self.head0).hexdigest(), TEMPLATE_PINS[0])
+        self.assertEqual(hashlib.sha256(self.tail0[B:]).hexdigest(), TEMPLATE_PINS[1])
+        self.assertNotEqual(hashlib.sha256(self.tail0).hexdigest(), TEMPLATE_PINS[1])
 
     def test_stock_bins_parse_to_the_design(self):
         # LAYOUT.md §2.1/§2.2 [fact]: geometry, the 34 stock entries, userdata at 3632128 ending at LastUsable.
@@ -153,36 +166,55 @@ class StockBins(unittest.TestCase):
         self.assertEqual(head[2 * B + 39 * builder.ENTRY:2 * B + 64 * builder.ENTRY], bytes(25 * builder.ENTRY))  # 40..64 stay zero
 
     def test_guid_overrides_and_determinism(self):
-        again = builder.build_tables(self.head0, self.tail0, self.h1, self.entries, self.blocks, self.first, self.last, {})
+        ruled = layout.table(self.blocks)
+        again = builder.build_tables(self.head0, self.tail0, self.h1, self.entries, self.blocks, self.first, self.last, {},
+                                     ruled)
         self.assertEqual(again[1][2 * B:], self.built[1][2 * B:])            # same inputs -> the same tables
         custom = uuid.uuid4()
         over = builder.build_tables(self.head0, self.tail0, self.h1, self.entries, self.blocks, self.first, self.last,
-                                    {'esp': custom})
+                                    {'esp': custom}, ruled)
         self.assertEqual(str(uuid.UUID(bytes_le=over[0][2 * B + 34 * builder.ENTRY + 16:
                                                      2 * B + 34 * builder.ENTRY + 32])).upper(), str(custom).upper())
         self.assertEqual(over[0][2 * B:2 * B + 34 * builder.ENTRY], self.built[0][2 * B:2 * B + 34 * builder.ENTRY])
 
     def test_cli_outputs_and_refusals(self):
+        # --profile is required (no layout is a module default) and carries this unit's stock_gpt pins
+        script = str(Path(__file__).with_name('build-gpt-pad2.py'))
+        no_profile = Path(self.tmp.name) / 'out-noprofile'
+        r = subprocess.run([sys.executable, script, '--backup-dir', str(self.dir), '--out', str(no_profile)],
+                           capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('--profile is required', r.stderr)
+        self.assertFalse(no_profile.exists())
+        profile = Path(self.tmp.name) / 'reference.json'
+        profile.write_text(json.dumps({**TEMPLATE, 'layout': json.loads(json.dumps(layout.triple_os(TEMPLATE['layout_spec'])))}))
         out = Path(self.tmp.name) / 'out'
-        r = subprocess.run([sys.executable, str(Path(__file__).with_name('build-gpt-pad2.py')), '--backup-dir', str(self.dir),
-                            '--out', str(out)], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([sys.executable, script, '--backup-dir', str(self.dir), '--profile', str(profile), '--out', str(out)],
+                           capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
         primary, backup = (out / 'new-primary.bin').read_bytes(), (out / 'new-backup.bin').read_bytes()
         self.assertEqual((len(primary), len(backup)), (6 * B, 5 * B))
         record = json.loads((out / 'pad2-gpt.json').read_text())
-        self.assertEqual(record['data_store_lba'], 54491135)
+        self.assertEqual(record['layout_kind'], 'pad2-triple-os')
+        self.assertEqual((record['data_store_lba'], record['seed_gib']), (37713919, 256))
         self.assertEqual(record['new-backup.bin']['lba'], 257933307)
         self.assertIn('seek=257933307', record['new-backup.bin']['dd'])
+        self.assertEqual(record['stock_gpt_pins'], {builder.STOCK_HEAD: TEMPLATE_PINS[0],
+                                                    f'{builder.STOCK_TAIL} (last 5 LBAs)': TEMPLATE_PINS[1]})
         self.assertEqual(hashlib.sha256(primary).hexdigest(), record['new-primary.bin']['sha256'])
         self.assertEqual(hashlib.sha256(backup).hexdigest(), record['new-backup.bin']['sha256'])
-        # A mutated stock bin refuses; an --out inside the backup dir refuses.
+        # A mutated stock bin, another unit's pins and no pins at all refuse; an --out inside the backup dir refuses.
         bad = Path(self.tmp.name) / 'bad'
         bad.mkdir()
         (bad / builder.STOCK_HEAD).write_bytes(self.head0[:B] + bytes([1]) + self.head0[B + 1:])
         (bad / builder.STOCK_TAIL).write_bytes(self.tail0)
-        with self.assertRaises(SystemExit):
-            builder.read_stock(bad)
-        r = subprocess.run([sys.executable, str(Path(__file__).with_name('build-gpt-pad2.py')), '--backup-dir', str(self.dir),
+        for pins in (TEMPLATE_PINS, None, ('ab' * 32, TEMPLATE_PINS[1])):
+            with self.assertRaises(SystemExit, msg=pins):
+                builder.read_stock(bad, pins)
+        for pins in (None, ('ab' * 32, TEMPLATE_PINS[1]), (TEMPLATE_PINS[0], 'cd' * 32)):
+            with self.assertRaises(SystemExit, msg=pins):
+                builder.read_stock(self.dir, pins)          # unpinned, or not this unit's pins: never accepted
+        r = subprocess.run([sys.executable, script, '--backup-dir', str(self.dir), '--profile', str(profile),
                             '--out', str(self.dir / 'nested')], capture_output=True, text=True, timeout=120)
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse((self.dir / 'nested').exists())
@@ -319,11 +351,15 @@ class SizeRule(unittest.TestCase):
         self.assertEqual((by['esp']['first'] * 8, by['esp']['blocks'] * 8), (297500672, 4194304))
         self.assertEqual(by['macos_store']['blocks'] * B, 550854721536)     # 513.02 GiB
 
-    def test_refuses_unknown_capacity(self):
-        with self.assertRaises(ValueError):
-            layout.table(100000000)
-        with self.assertRaises(ValueError):
-            layout.table(64167935)
+    def test_refuses_outside_every_class(self):
+        # A class is a band over the live block count (2026-12-07 storage-SKU design D1): only below the 128 GB band and at
+        # or above the driver's 2^32-block ceiling is a LUN 0 refused. What the old exact allowlist refused — one block beside
+        # a measured count, 100,000,000, the 128 GB estimate — is a class member now.
+        for blocks in (0, 22097085, 1 << 32):
+            with self.assertRaises(ValueError, msg=blocks):
+                layout.table(blocks)
+        for blocks in (64167935, 124552193, 257933311, 100000000, 32083968):
+            self.assertEqual(layout.table(blocks)['blocks'], blocks)
 
 
 class TripleOs(unittest.TestCase):
@@ -395,10 +431,11 @@ class TripleOs(unittest.TestCase):
         template = json.loads(Path(__file__).with_name('pad2-triple-os.template.json').read_text())
         self.assertEqual((template['layout_kind'], template['serial']), (layout.TRIPLE_OS_MARKER, ''))
         # The pins are the consumers' convention (unit_profile._gpt_pins / install-pad2.sh / maint-session): the head bin's
-        # sha256, and the tail bin's LAST 5 LBAs — NOT the whole 6-LBA bin (that is build-gpt-pad2.py STOCK_TAIL_SHA256's
-        # pin of its own INPUT bin, a different fact; the first capture recorded it and every consumer refused, 2026-12-01).
-        self.assertEqual(template['stock_gpt']['head_sha256'], builder.STOCK_HEAD_SHA256)
-        self.assertNotEqual(template['stock_gpt']['tail_sha256'], builder.STOCK_TAIL_SHA256)
+        # sha256, and the tail bin's LAST 5 LBAs — NOT the whole 6-LBA bin (2026-12-01 pad2-a4: the first capture recorded it
+        # and every consumer refused). Since 2026-12-07 no pin lives in build-gpt-pad2.py: these are the reference unit's own,
+        # and StockBins.test_the_reference_units_pins_are_the_consumers_convention checks them against the real bins.
+        for key in ('head_sha256', 'tail_sha256'):
+            self.assertRegex(template['stock_gpt'][key], r'^[0-9a-f]{64}$')
         t = layout.triple_os(template['layout_spec'])
         self.assertEqual({e['name']: (e['first'], e['last']) for e in t['entries']}, TRIPLE_OS_1TB)
         self.assertEqual((t['data_store_lba'], t['esp_first'], t['tail_blocks']), (37713919, 37187584, TRIPLE_OS_TAIL[2]))
@@ -420,8 +457,8 @@ class TripleOs(unittest.TestCase):
                              {'lun0': 'sda', 'userdata': 'sda34', 'esp': 'sda35', 'macos_data': 'sda36',
                               'linux_rootfs': 'sda37', 'shared_data': 'sda38'})
             self.assertEqual(ul.part_keys, {name: name for name in TRIPLE_OS_1TB})
-            self.assertEqual(ul.gpt_old_pins[0], builder.STOCK_HEAD_SHA256)
-            self.assertNotEqual(ul.gpt_old_pins[1], builder.STOCK_TAIL_SHA256)
+            # the profile's stock_gpt pins are the layout's gpt_old_pins (the builder proves its bins against them)
+            self.assertEqual(ul.gpt_old_pins, TEMPLATE_PINS)
             # Any drift between the stored layout and the spec is refused, never guessed.
             stale = {**profile, 'layout': {**profile['layout'], 'data_store_lba': 12345}}
             (Path(td) / 'stale.json').write_text(json.dumps(stale))
