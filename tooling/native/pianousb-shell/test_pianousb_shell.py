@@ -325,7 +325,7 @@ class PianoUsbShellTest(unittest.TestCase):
         self.start(self.device)
         self.assertIn(b'a new shell', self.read_until(b'(exit starts another)', 5))
         command = (
-            "stty -echo; printf 'pressure%sready\\n' -; "
+            "set +m; stty -echo; printf 'pressure%sready\\n' -; "
             "(printf 'pressure-flood%sstart\\n' -; head -c 131072 /dev/zero | tr '\\000' Q; "
             "printf '\\npressure-flood%send\\n' -) & "
             f"IFS= read -r answer; printf '%s' \"$answer\" > {shlex.quote(str(marker))}; "
@@ -342,10 +342,10 @@ class PianoUsbShellTest(unittest.TestCase):
         while not marker.exists() and time.monotonic() < until:
             time.sleep(0.025)
         self.assertTrue(marker.exists(), 'the shell must receive input while its output is backed up')
-        # The background subshell brackets the flood itself. Its parent's asynchronous `[1]+ Done ...` line and the
-        # interactive prompt are shell chatter, not relay corruption, and may share a read with either side of the flood on a
-        # slow host. Locate the markers in order and compare the bracketed bytes, rather than searching the whole transcript
-        # for a longest Q run (which also sees the Q in the echoed command and in that job-status line).
+        # Job-control mode is off: an interactive shell can otherwise put `[1] PID` between the flood's own markers, and
+        # `[1]+ Done ...` after them. Those are shell chatter, not relay bytes. The background subshell still brackets the
+        # flood itself; locate start, end and drained in order and compare only the bracketed bytes, rather than searching
+        # the whole transcript for a longest Q run and mistaking shell chatter for relay bytes.
         got += self.read_until(b'pressure-drained\r\n', 30)
         self.assertEqual(marker.read_bytes(), b'fragmented')
         started = got.find(b'pressure-flood-start\r\n')
