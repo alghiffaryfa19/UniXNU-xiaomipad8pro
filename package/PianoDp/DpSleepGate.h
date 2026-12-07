@@ -5,9 +5,19 @@
 // ladder, the same path the C0 sleep gate already drives), wakes the worker and waits bounded for the closed confirmation; an
 // unconfirmed quiesce must not freeze a live DP route, so the suspend is cancelled instead (pianopower::cancelSystemSleep,
 // piano-sleep-cancel=1). No MMIO runs in the power callback: the DP AUX/PHY blocks may already be clock-gated by another
-// driver's kOff. C0 (dpSleepBlocked in PianoDp.cpp) still refuses a live admission on any boot where a suspend can actually
-// happen, so the quiesce below normally has nothing to close.
+// driver's kOff. The C0 run-time rule (dpSleepBlocked in PianoDp.cpp, sleepGateRefuses below) refuses a live admission on a boot where
+// a suspend can happen unless the service is in the power tree with this lane and a suspend can be cancelled (2026-12-07: the rule
+// used to refuse on every piano-sleep=1 boot, which kept DP inert on the daily line although the feature ships on).
 namespace pianodp {
+
+// Whether a boot with system sleep (piano-sleep=1) refuses live DP admissions: never with sleep disabled at run time (pmset
+// disablesleep 1); otherwise not for a service joined to the power tree (setPowerState(kOff) closes a live route before the freeze)
+// on a kernel that lets a driver cancel a suspend (piano-sleep-cancel=1) when the route did not close. Without the join or without
+// the cancel, a live route could be frozen mid-stream, so the 2026-11-28 refusal stands.
+constexpr bool sleepGateRefuses(bool sleepBoot, bool joined, bool cancelBoot, bool disabledAtRunTime)
+{
+  return sleepBoot && !disabledAtRunTime && !(joined && cancelBoot);
+}
 
 struct SleepGate {
   // Power thread: asleep (setPowerState saw the suspend); worker: quiesced (nothing DP is up). Both read with the

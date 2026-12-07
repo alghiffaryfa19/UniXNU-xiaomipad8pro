@@ -99,16 +99,21 @@ uint64_t nowMs()
   return ns / 1000000;
 }
 
-// The live sleep gate (C0; the DP sleep notifier is C3): DP has no PM path, so on a boot with system sleep (piano-sleep=1) a route is
-// admitted only while sleep is disabled at run time (pmset disablesleep 1 sets the root domain's SleepDisabled).
-bool dpSleepBlocked()
+// The live sleep gate (DpSleepGate.h sleepGateRefuses): on a boot with system sleep (piano-sleep=1) a route is admitted only while
+// sleep is disabled at run time (pmset disablesleep 1 sets the root domain's SleepDisabled) — unless this service is in the power tree
+// with the X6 lane and the kernel lets a driver cancel a suspend (piano-sleep-cancel=1): then setPowerState(kOff) closes a live route
+// on the worker's own ladder before the freeze, and a route that did not close cancels the suspend. Without both, a live route could be
+// frozen mid-stream (the 2026-11-28 C0 rule, kept for a service that is not joined or cannot cancel).
+bool dpSleepBlocked(bool joined)
 {
-  if (bootArg("piano-sleep", 0) != 1) return false;
-  IOService *root = IOService::getPMRootDomain();
-  OSObject *value = root ? root->copyProperty("SleepDisabled") : nullptr;
-  const bool disabled = value == kOSBooleanTrue;
-  if (value) value->release();
-  return !disabled;
+  bool disabled = false;
+  if (bootArg("piano-sleep", 0) == 1) {
+    IOService *root = IOService::getPMRootDomain();
+    OSObject *value = root ? root->copyProperty("SleepDisabled") : nullptr;
+    disabled = value == kOSBooleanTrue;
+    if (value) value->release();
+  }
+  return pianodp::sleepGateRefuses(bootArg("piano-sleep", 0) == 1, joined, bootArg("piano-sleep-cancel", 0) == 1, disabled);
 }
 
 bool liveWitness(uint64_t epoch, uint8_t orientation)
@@ -812,8 +817,9 @@ unsigned PianoDp::liveLevel()
     fLevelWhy = policy.expired ? "dead-man timer" : "machdep.piano_usbc.dp=0";
     return 0;
   }
-  if (dpSleepBlocked()) {
-    fLevelWhy = "system sleep enabled (piano-sleep=1 without pmset disablesleep 1)";
+  if (dpSleepBlocked(fPowerJoined)) {
+    fLevelWhy = fPowerJoined ? "system sleep enabled without suspend cancel (piano-sleep=1, piano-sleep-cancel=0, no pmset disablesleep 1)"
+                             : "system sleep enabled without the power-tree join (piano-sleep=1, no pmset disablesleep 1)";
     return 0;
   }
   return unsigned(level);
@@ -858,8 +864,12 @@ void PianoDp::run()
       // X6: the power-tree join (docs/power.md §4): IOPM takes PianoDp down (setPowerState kOff) before a suspend and up after
       // it, instead of the audit's "unknown" (sleep-wake-audit.md X6). Survey-only boots own no powered state and stay out.
       fPowerJoined = pianopower::join(this) == kIOReturnSuccess;
-      note("D3: power tree %s", fPowerJoined ? "joined: setPowerState refuses the live path and quiesces it across a suspend"
-                                             : "join failed: no PM path (the C0 sleep gate still rules the live admission)");
+      const bool sleepBoot = bootArg("piano-sleep", 0) == 1, cancelBoot = bootArg("piano-sleep-cancel", 0) == 1;
+      note("D3: power tree %s", fPowerJoined ?
+             (!sleepBoot ? "joined (system sleep off this boot: piano-sleep=0)" :
+              cancelBoot ? "joined with suspend cancel: a suspend closes a live route on this worker first, an unclosed route cancels it" :
+                           "joined without suspend cancel (piano-sleep-cancel=0): a piano-sleep=1 boot still refuses the live path") :
+             "join failed: no PM path (the C0 sleep gate still rules the live admission)");
     }
   }
   DpAuxEngine aux(gArgs.level, combo);

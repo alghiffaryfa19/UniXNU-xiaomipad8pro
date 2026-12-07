@@ -505,6 +505,24 @@ void testSleepGate()
   CHECK(g.mayFreeze());
 }
 
+void testSleepRule()
+{
+  using pianodp::sleepGateRefuses;
+  // No system sleep on the boot: nothing to refuse, whatever the join and the switches say.
+  for (unsigned bits = 0; bits != 16; ++bits) {
+    const bool joined = bits & 1, cancel = bits & 2, disabled = bits & 4;
+    CHECK(!sleepGateRefuses(false, joined, cancel, disabled));
+  }
+  // Sleep disabled at run time (pmset disablesleep 1): the 2026-11-28 rule admitted, and still does.
+  for (unsigned bits = 0; bits != 4; ++bits) CHECK(!sleepGateRefuses(true, bits & 1, bits & 2, true));
+  // A joined service with suspend cancel relies on X6 (the daily line: piano-sleep=1 piano-sleep-cancel=1).
+  CHECK(!sleepGateRefuses(true, true, true, false));
+  // Not joined, or a kernel/driver pair that cannot cancel: the route could be frozen mid-stream, so it is refused.
+  CHECK(sleepGateRefuses(true, false, true, false));
+  CHECK(sleepGateRefuses(true, true, false, false));
+  CHECK(sleepGateRefuses(true, false, false, false));
+}
+
 int main()
 {
   testGates();
@@ -515,6 +533,7 @@ int main()
   testStateMachine();
   testFake();
   testSleepGate();
+  testSleepRule();
   std::printf("PianoDp host tests: %s\n", failures ? "FAILED" : "passed");
   return failures ? 1 : 0;
 }
