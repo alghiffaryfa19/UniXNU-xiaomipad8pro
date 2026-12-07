@@ -6,7 +6,7 @@ boot argument into ONE boot). Checked here, on the generated profile only - no t
 
 - the budgets: the merged boot-args (loader line + one space + the k27 0066 ADT tail) < 4095 bytes
   (PIANO_BOOT_ARGS_SIZE - 1) and <= 3050 (this profile's target); the loader line <= 999 bytes and
-  within boot_args.line_max; the stack base is the M2 profile's own build() (its 3760-byte pinned
+  within boot_args.line_max; the stack base is the M2 profile's own build() (its 3732-byte pinned
   base refuses there first);
 - the M2 stack preserved: all nine stage-2 tokens exactly once with the exact value (state 3), the
   KEEP pins intact, and every governed name m2-sleep-args.py prunes stays off this line;
