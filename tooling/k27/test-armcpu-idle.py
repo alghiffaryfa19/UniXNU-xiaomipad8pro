@@ -200,6 +200,61 @@ int main() {
         self.assertIn('SYSCTL_PROC(_machdep, OID_AUTO, armcpu_timer_stats,', kernel_patch)
         self.assertIn('return getCpuDatap()->rtcPop;', kernel_patch)
 
+    def test_spi_ipi_configure_serialized(self):
+        self.assertIn('while (__atomic_exchange_n (&gSpiIpiConfigLock, 1U, __ATOMIC_ACQUIRE) != 0)',
+                      self.text)
+        self.assertIn('__atomic_store_n (&gSpiIpiConfigLock, 0U, __ATOMIC_RELEASE);', self.text)
+        self.assertIn('__atomic_load_n (&gSpiIpiLevelMask, __ATOMIC_ACQUIRE)', self.text)
+        self.assertIn('write32 (gDist, 0x280 + (intid / 32) * 4, 1U << (intid % 32));', self.text)
+        block = re.search(
+            r'static const uint32_t kIpiSpiBase = 1008;.*?^static void spiIpiSend',
+            self.text, re.DOTALL | re.MULTILINE).group()
+        block = block[:block.rfind('static void spiIpiSend')]
+        portable = re.sub(r'__asm__ volatile \([^;]+\);',
+                          'std::atomic_thread_fence(std::memory_order_seq_cst);', block)
+        fixture = self.root / 'spi_ipi.cpp'
+        fixture.write_text("""
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <thread>
+static bool waitClear(uintptr_t, unsigned, uint32_t) { return true; }
+""" + portable + """
+int main() {
+  alignas(64) uint8_t dist[0x8000];
+  for (unsigned round = 0; round < 200; ++round) {
+    memset(dist, 0, sizeof dist);
+    gSpiIpiLevelMask = 0;
+    std::atomic<unsigned> ready{0};
+    std::thread cores[8];
+    for (uint32_t c = 0; c < 8; ++c) {
+      cores[c] = std::thread([&, c] {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (ready.load(std::memory_order_acquire) < 8) {}
+        spiIpiConfigure(reinterpret_cast<uintptr_t>(dist), c, (static_cast<uint64_t>(c) << 8));
+      });
+    }
+    for (auto &t : cores) t.join();
+    const uint32_t igroupr31 = read32(reinterpret_cast<uintptr_t>(dist), 0x80 + 31 * 4);
+    const uint32_t icfgr63 = read32(reinterpret_cast<uintptr_t>(dist), 0xc00 + 63 * 4);
+    assert(igroupr31 == 0x00ff0000U);
+    assert(icfgr63 == 0x0000aaaaU);
+    assert(gSpiIpiLevelMask == 0U);
+    for (uint32_t c = 0; c < 8; ++c) {
+      assert(dist[0x400 + 1008 + c] == 0x80);
+      uint64_t route = 0;
+      memcpy(&route, dist + 0x6000 + 8ULL * (1008 + c), sizeof route);
+      assert(route == (static_cast<uint64_t>(c) << 8));
+    }
+  }
+}
+""")
+        binary = self.root / 'spi_ipi'
+        subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread',
+                        fixture, '-o', binary], check=True)
+        subprocess.run([binary], check=True)
+
 
 if __name__ == '__main__':
     unittest.main()

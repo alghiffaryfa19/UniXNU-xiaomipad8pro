@@ -1,0 +1,65 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 28b1f54..f1f49b2 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -156,6 +156,10 @@ static void recordTimerInterrupt (ArmCpuTimerStats &stats, bool fromIdle)
+ 
+ 
+ static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
++static volatile uint32_t gSpiIpiConfigLock = 0;
++static volatile uint32_t gSpiIpiLevelMask = 0;
++
++static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask);
+ 
+ static uint32_t read32 (uintptr_t base, unsigned offset)
+ {
+@@ -168,16 +172,33 @@ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
+ }
+ 
+ // Distributor side of the software IPI of logical core `core`: group 1, edge-triggered, priority 0x80, routed to affinity `aff`, enabled.
++// Secondary cores call this concurrently during SMP bringup and SPIs 1008..1015 share GICD_IGROUPR[31] and GICD_ICFGR[63].
++// Serialize the RMW sequence so concurrent cores cannot clobber each other's edge-trigger bit back to level-triggered.
+ static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
+ {
+   const uint32_t id = kIpiSpiBase + core;
+-  write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
+-  write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
+-  write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
++  const uint32_t word = (id / 32) * 4;
++  const uint32_t bit = 1U << (id % 32);
++  const uint32_t cfgOffset = 0xc00 + (id / 16) * 4;
++  const uint32_t edgeBit = 2U << ((id % 16) * 2);
++  while (__atomic_exchange_n (&gSpiIpiConfigLock, 1U, __ATOMIC_ACQUIRE) != 0) {
++    __asm__ volatile ("yield" ::: "memory");
++  }
++  write32 (dist, 0x180 + word, bit);
++  __asm__ volatile ("dsb sy" ::: "memory");
++  (void) waitClear (dist, 0, 1U << 31);
++  write32 (dist, 0x280 + word, bit);
++  write32 (dist, 0x80 + word, read32 (dist, 0x80 + word) | bit);
++  write32 (dist, cfgOffset, read32 (dist, cfgOffset) | edgeBit);
++  *reinterpret_cast<volatile uint8_t *>(dist + 0x400 + id) = 0x80;
+   *reinterpret_cast<volatile uint64_t *>(dist + 0x6000 + 8ULL * id) = aff & 0xff00ffffffULL;
+   __asm__ volatile ("dsb sy" ::: "memory");
+-  write32 (dist, 0x100 + (id / 32) * 4, 1U << (id % 32));
++  if ((read32 (dist, cfgOffset) & edgeBit) == 0) {
++    __atomic_fetch_or (&gSpiIpiLevelMask, 1U << (core & 7), __ATOMIC_RELEASE);
++  }
++  write32 (dist, 0x100 + word, bit);
+   __asm__ volatile ("dsb sy" ::: "memory");
++  __atomic_store_n (&gSpiIpiConfigLock, 0U, __ATOMIC_RELEASE);
+ }
+ 
+ static void spiIpiSend (uintptr_t dist, uint32_t core)
+@@ -780,6 +801,11 @@ void ArmCpu::interrupt (void)
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase=5;
+     } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
++      const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
++      if ((__atomic_load_n (&gSpiIpiLevelMask, __ATOMIC_ACQUIRE) & (1U << (intid - kIpiSpiBase))) != 0) {
++        write32 (gDist, 0x280 + (intid / 32) * 4, 1U << (intid % 32));
++        __asm__ volatile ("dsb sy" ::: "memory");
++      }
+       __atomic_fetch_add (&armcpu_ipi_interrupts, 1, __ATOMIC_RELAXED);
+       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
+       armcpu_irq_phase = 4;
