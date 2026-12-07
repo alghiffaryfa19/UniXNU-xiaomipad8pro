@@ -24,7 +24,7 @@ static void layoutTests()
 {
   Layout l;
   CHECK(l.init());
-  CHECK(l.used == 141 && l.bytes == 56623104 && l.bytes < kArenaBytes);
+  CHECK(l.used == 136 && l.bytes == 46678016 && l.bytes < kArenaBytes);
   CHECK(scratchBytes(1, 4) == 172544 && scratchBytes(1, 64) == 2753024);
   std::vector<uint64_t> words(vsmmu::kSessionTablePages * 512), pages(kArenaPages), uc(vsmmu::kUcPages);
   for (unsigned i = 0; i < pages.size(); ++i)
@@ -72,8 +72,7 @@ static void happy(unsigned n)
   CHECK(p.comvCounts == std::vector<uint32_t>({4, n}));
   CHECK(p.comvSizes == std::vector<uint32_t>({172544, 43008 * n + 512}));
   CHECK(l.find(Raw, n < 2 ? 1 : n - 1)->readonly);
-  CHECK(l.find(Bin, 0)->released && l.find(Bin, 1)->queued);
-  CHECK(l.find(Bin, 0)->iova() != l.find(Bin, 1)->iova());
+  CHECK(!l.find(Bin, 1) && s.r.releases == 5);
   for (unsigned i = 0; i < p.headers.size(); ++i) {
     CHECK(p.headers[i] == i);
     CHECK(p.packets[i] == i);
@@ -253,7 +252,7 @@ static void wideAvcGeometryTests() {
     // The firmware may report the uncropped 2160 rows for a coded-2176 stream: same scanlines, the same buffers.
     tx.psc.resolution=(width<<16)|2160;tx.psc.crop[1]=0;
     CHECK(tx.pscSupported() && tx.adoptPscGeometry() && layout.rawBytes()==width*2176*3/2 && layout.arenaBytes()==span);
-    for(unsigned i=0;i<4;++i)CHECK(layout.scratchSize(i,10)<=layout.find(scratchType[i],1)->capacity);
+    for(unsigned i=0;i<4;++i)CHECK(layout.scratchSize(i,10)<=layout.find(scratchType[i],0)->capacity);
   }
 }
 static void generalGeometryTests() {
@@ -340,7 +339,7 @@ static void hevcProtocolTests() {
   }
   // A 4K10 returned PSC may shrink coded2176 to2160 only if all capacities
   // still fit. Missing profile/tier/level/crop/minimum is never a seeded pass.
-  Peer p;Layout layout;CHECK(layout.initHevc(3840,2176,10));SelfTest<Peer> tx(p,layout);
+  Peer p;Layout layout;CHECK(layout.initHevc(3840,2176,10,10));SelfTest<Peer> tx(p,layout);
   tx.streaming=true;tx.activeWidth=3840;tx.activeHeight=2160;tx.expectedDepth=10;tx.expectedProfile=2;tx.expectedLevel=11;tx.expectedTier=1;
   tx.psc.resolution=(3840u<<16)|2160;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=11;tx.psc.tier=1;tx.psc.n=10;tx.psc.returned=0x7ae;
   CHECK(tx.pscSupported());
@@ -502,8 +501,9 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
   CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == (hidden ? 0 : p.vg.raw));
   CHECK(tx.releaseOutput(output.index, output.token) == 0 && tx.ledger.loansEmpty());
   CHECK(tx.shutdown() == 0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed && !tx.r.close);
-  // The scratch generations hold BIN and LINE: the released set is index 0 of each, disjoint from set 1.
-  CHECK(layout.find(Bin, 0)->released && layout.find(Line, 0)->released && !layout.find(Bin, 1)->released);
+  // BIN and LINE were released and then re-queued as the one live generation.
+  CHECK(!layout.find(Bin, 0)->released && !layout.find(Line, 0)->released &&
+        layout.find(Bin, 0)->queued && layout.find(Line, 0)->queued && !layout.find(Bin, 1));
 }
 // The VP9 PSC gate: every mandatory field returned and agreeing with the vpcC-configured session; anything
 // missing or disagreeing refuses before adoption, and adoption may only shrink payloads inside the capacities.
@@ -641,9 +641,8 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
   CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == p.ag.raw);
   CHECK(tx.releaseOutput(output.index, output.token) == 0 && tx.ledger.loansEmpty());
   CHECK(tx.shutdown() == 0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed && !tx.r.close);
-  // The scratch generations hold BIN/COMV/LINE/PARTIAL: the released set is index 0 of each, disjoint from set 1.
-  CHECK(layout.find(Bin, 0)->released && layout.find(Comv, 0)->released && layout.find(Line, 0)->released &&
-        layout.find(Partial, 0)->released && !layout.find(Bin, 1)->released && !layout.find(Partial, 1)->released);
+  // BIN/COMV/LINE/PARTIAL share one generation, released and re-queued at PSC.
+  CHECK(!layout.find(Bin, 1) && !layout.find(Partial, 1) && tx.r.releases == 4);
 }
 // The SETTINGS_CHANGE replay: a mid-stream SETTINGS_CHANGE on a running AV1 session re-sends the
 // input configuration with the harvested film-grain/super-block values and resumes input; a
@@ -741,17 +740,17 @@ static void av1GeometryTests() {
   tx.psc.resolution = (1280u << 16) | 704; tx.psc.crop[1] = 0;
   CHECK(tx.pscSupported() && tx.adoptPscGeometry() && layout.av1Geometry.height == 704);
   CHECK(layout.find(Raw, 10)->size == layout.av1Geometry.raw && layout.arenaBytes() >= layout.bytes);
-  // Iris can require more IBC scratch at a smaller coded width. The second
-  // generation must fit that payload without moving either DMA allocation.
+  // Iris can require more IBC scratch at a smaller coded width. The same
+  // generation must fit that payload without moving its DMA allocation.
   CHECK(layout.initAv1(736, 736, 8));
   tx.activeWidth = 704; tx.activeHeight = 720;
   tx.psc.resolution = (704u << 16) | 736; tx.psc.crop[1] = 16;
   const uint32_t span = layout.arenaBytes();
-  const uint32_t iova = layout.find(Partial, 1)->iova();
+  const uint32_t iova = layout.find(Partial, 0)->iova();
   CHECK(layout.scratchSize(3, 11) == 1150976);
-  CHECK(layout.find(Partial, 0)->capacity == 1433600 && layout.find(Partial, 1)->capacity == 1433600);
+  CHECK(layout.find(Partial, 0)->capacity == 1433600 && !layout.find(Partial, 1));
   CHECK(tx.pscSupported() && tx.adoptPscGeometry());
-  CHECK(layout.scratchSize(3, 11) == 1433600 && layout.arenaBytes() == span && layout.find(Partial, 1)->iova() == iova);
+  CHECK(layout.scratchSize(3, 11) == 1433600 && layout.arenaBytes() == span && layout.find(Partial, 0)->iova() == iova);
 }
 int main()
 {

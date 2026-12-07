@@ -140,7 +140,7 @@ struct Peer {
     }
     if(type==Buffers){
       CHECK(payload==5&&p[0]==96);Words b(p+8,p+24);CHECK((b[10]&0x200)&&!b[3]&&!b[4]&&!b[6]);
-      if(b[10]&1){CHECK(flags==3);releasePending.push_back(b);return 0;}
+      if(b[10]&1){CHECK(flags==3);b[10]=1;reply({packet(Buffers,0,1,5,b)});return 0;}
       CHECK(flags==1);
       if(b[0]==Bitstream){
         CHECK(b[1]<2&&!inputPending[b[1]]&&b[7]&&b[7]<=vtcontract::auCapBytes());
@@ -733,7 +733,7 @@ static void ancillaryPictureTests() {
   // The pinned gen2 and sheng references test known bits, not a closed enum.
   for(uint32_t picture:{0x81u,0x82u,0x84u,0x88u}){
     Fixture f;f.peer.n=9;f.start(4);f.pump();
-    CHECK(f.layout.find(Raw,0)->iova()==0x8252c000);
+    CHECK(f.layout.find(Raw,0)->iova()==0x81bb0000);
     f.peer.output(4,picture);const int rc=f.tx.pump();
     CHECK(rc==0&&f.tx.r.error==0&&f.tx.r.decoded==1&&f.tx.outputCount==1);
     if(rc){f.tx.shutdown();continue;}
@@ -1067,8 +1067,8 @@ struct TimeoutWitness {
     auto &s=*static_cast<TimeoutWitness *>(context);++s.calls;s.saved=t.observation();
     CHECK(!t.cleanup&&!t.closeSent&&t.o.stops==0&&t.o.closes==0);
     CHECK(t.o.hw.clock==1000000&&t.r.error==kErrHfiTimeout);
-    CHECK(t.o.mem.ld(hfi::qhdr(0)+hfi::kQRead)==739&&t.o.mem.ld(hfi::qhdr(0)+hfi::kQWrite)==1395);
-    CHECK(t.history&&t.history->commands.total==59&&t.history->messages.total>=10);
+    CHECK(t.o.mem.ld(hfi::qhdr(0)+hfi::kQRead)==739&&t.o.mem.ld(hfi::qhdr(0)+hfi::kQWrite)==951);
+    CHECK(t.history&&t.history->commands.total==38&&t.history->messages.total>=10);
     t.history->commands.print(t.o.hw,"TX");t.history->messages.print(t.o.hw,"RX");
     s.saved.print(t.o.hw,"current");
   }
@@ -1083,14 +1083,14 @@ static void firstTimeoutObservationTests() {
     t.streaming=true;t.checkGolden=false;t.expectedPoc=t.psc.poc=0;t.expectedProfile=t.psc.profile=2;t.expectedLevel=t.psc.level=4;
     if(hooked){t.timeoutObserver=TimeoutWitness::capture;t.observerContext=&witness;t.history=&history;}
     CHECK(t.nativeInput(0x56360002,kAccessUnit,sizeof kAccessUnit,1));
-    CHECK(t.transaction()==kErrHfiTimeout&&t.r.failedStage==Output&&p.hw.clock==1000000);
+    CHECK(t.transaction()==kErrHfiTimeout&&t.r.failedStage==Reconfigure&&p.hw.clock==1000000);
     CHECK(t.r.etb==1&&!t.r.ebd&&t.r.psc==1&&!p.dpbs&&!p.ftbs);
     if(!hooked)referenceUc=p.uc;else CHECK(p.uc==referenceUc); // identical HFI bytes/indices, including the failed wait
     CHECK(witness.calls==unsigned(hooked));
     t.fail(kErrHfiTimeout);CHECK(witness.calls==unsigned(hooked));
     if(hooked) {
       CHECK(witness.saved.sid==0x56360002&&witness.saved.ledger.inputOwned[0]&&witness.saved.ledger.pending==1);
-      CHECK(p.hw.log.find("V6f TX seq 59 ")!=std::string::npos);
+      CHECK(p.hw.log.find("V6f TX seq 38 ")!=std::string::npos);
       CHECK(p.hw.log.find("V6f session current sid 56360002")!=std::string::npos);
       CHECK(p.hw.log.find("V6f input current index 0 owned 1 token 1")!=std::string::npos);
     }

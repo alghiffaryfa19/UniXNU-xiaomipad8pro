@@ -152,7 +152,9 @@ Plan plan(Read rd)
 // Four 4 KiB pages, physically contiguous: L1, L2, then two L3 tables covering [kIovaBase, kIovaBase + 4 MiB).
 constexpr unsigned kTablePages = 4, kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4096;
 constexpr unsigned kSessionTablePages = 132;
-constexpr unsigned kMaxSessionTablePages = 388;
+// UC and both 454 MiB session apertures remain under the original 1 GiB L1
+// entry. 4 + 454 L3 pages cover the 908 MiB combined session span.
+constexpr unsigned kMaxSessionTablePages = 458;
 // The session aperture starts after the two UC L3 tables and must stay in
 // their L2. Zero rejects unsupported sizes before any table is allocated.
 constexpr unsigned sessionTablePages(uint32_t arenaBytes)

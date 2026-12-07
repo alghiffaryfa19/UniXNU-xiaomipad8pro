@@ -210,7 +210,7 @@ struct Peer {
         CHECK(flags == 3);
         ++releaseCount;
         b[10] = badRelease ? 0 : 1;
-        pendingReleases.push_back(b);
+        reply({packet(0x01000009, 0, 1, 5, b)});
         return 0;
       }
       CHECK(flags == 1);

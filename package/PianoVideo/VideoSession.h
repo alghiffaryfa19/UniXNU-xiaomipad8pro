@@ -195,7 +195,7 @@ public:
       if (!g.configure(w, h, expectedDepth) || w > layout.av1Geometry.width || h > layout.av1Geometry.height ||
           g.raw > layout.rawBytes() || g.dpb > layout.dpbBytes()) return false;
       for (unsigned i = 0; i < layout.scratchCount(); ++i) {
-        const Buffer *scratch = layout.find(layout.scratchBufType(i), 1);
+        const Buffer *scratch = layout.find(layout.scratchBufType(i), 0);
         if (!scratch || g.scratchBytes(i, psc.n) > scratch->capacity) return false;
       }
       return true;
@@ -1184,7 +1184,11 @@ public:
     for (unsigned i = 0; i < layout.scratchCount(); ++i)
       if (buffer(*layout.find(layout.scratchBufType(i), 0), true))
         return r.error;
-    if (scratch(1, psc.n) || setDecoderStage() || property(0x0300010b, 4, 0))
+    // Iris has one internal scratch generation. RELEASE_DONE fences the old
+    // firmware ownership before the same slots are queued at the PSC's count.
+    if (layout.scratchSets() == 1 && wait([this] { return r.releases == layout.scratchCount(); }))
+      return r.error;
+    if (scratch(0, psc.n) || setDecoderStage() || property(0x0300010b, 4, 0))
       return r.error;
     const uint32_t cause = Settings;
     if (tx(Resume, 3, 1, 1, &cause, 1) || subscribe(2, false))

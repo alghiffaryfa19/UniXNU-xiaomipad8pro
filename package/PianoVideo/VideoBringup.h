@@ -111,7 +111,7 @@ class Bringup {
   bool hevc = false;
   bool vp9 = false;
   bool av1 = false;
-  uint32_t bitdepth = 8;
+  uint32_t bitdepth = 8, hevcPictures = 8;
   // E1 (piano-video-enc=1): an encoder session's buffers replace the decoder layout while encoder is set; cleared after it.
   bool encoder = false;
   enc::Geometry encGeometry;
@@ -539,7 +539,7 @@ class Bringup {
     if (encoder) return enc::buildLayout(layout, encGeometry);
     return av1 ? layout.initAv1(avcWidth, avcHeight, bitdepth) :
            vp9 ? layout.initVp9(avcWidth, avcHeight, bitdepth) :
-           hevc ? layout.initHevc(avcWidth, avcHeight, bitdepth) :
+           hevc ? layout.initHevc(avcWidth, avcHeight, bitdepth, hevcPictures) :
            avcWidth ? layout.init(avcWidth, avcHeight) : layout.init();
   }
   bool mapArena()

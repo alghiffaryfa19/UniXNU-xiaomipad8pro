@@ -776,7 +776,7 @@ struct KernelHw {
   IOMemoryDescriptor *arenaDesc = nullptr, *extraMem = nullptr;
   IOMultiMemoryDescriptor *mixedDesc = nullptr;
   bool extraPrepared = false;
-  static constexpr unsigned kExtraSlabsMax = session::kArenaBytes / pianoxram::kSlab;
+  static constexpr unsigned kExtraSlabsMax = session::kWideReservationBytes / pianoxram::kSlab;
   uint64_t extraSlabs[kExtraSlabsMax] = {};
   unsigned extraCount = 0;
   bool ucPrepared = false, tablePrepared = false, arenaPrepared = false, ledgerPrepared = false;
@@ -1497,6 +1497,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   const uint32_t codedHeight=format->isVp9()||format->isAv1()?(format->s.codedHeight+31)&~31u:format->isHevc()?(format->s.codedHeight+31)&~31u:format->s.codedHeight;
   owner->core.avcWidth=codedWidth;owner->core.avcHeight=codedHeight;
   owner->core.hevc=format->isHevc();owner->core.vp9=format->isVp9();owner->core.av1=format->isAv1();owner->core.bitdepth=format->depth;
+  owner->core.hevcPictures=format->isHevc()?codec::hevcPictureCount(format->s):8;
   auto &core=owner->core;
   const bool resident=core.firstHfi;
   if (resident) {

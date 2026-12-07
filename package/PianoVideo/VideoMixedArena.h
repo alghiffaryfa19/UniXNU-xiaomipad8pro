@@ -21,13 +21,16 @@ inline uint32_t mixedArenaLayout(Layout &layout)
   if (!layout.initHevc(kWideHevcWidth, kWideHevcCodedHeight, 10)) return 0;
   const uint32_t main10 = layout.arenaBytes();
   if (!main || !main10 || !avc || main10 < main || main10 < avc) return 0;
-  return main10 < kAvcArenaBytes ? kAvcArenaBytes : main10;
+  // Two independent equal apertures. A legacy AVC-only session still needs at
+  // least 256 MiB; the widest single AVC layout must also fit either slot.
+  const uint32_t dual = 2 * main10;
+  return dual < kAvcArenaBytes || dual < 2 * avc ? 0 : dual;
 }
 
-// The 4K layout reservation (AVC-4K.md): the Main10 3840x2176 layout rounded to 2 MiB, which also holds the widest AVC layout.
-// geometry_host checks it equals mixedArenaLayout(). Held means a level-6 boot reservation of at least this size, whatever backs
-// it: XNU's window (piano-video-4k=1), the RAM16G mixed arena (region0 slabs + XNU), or region0 alone. extraBytes is the region0
-// part and never exceeds the whole. The 256 MiB legacy arena (and a mixed reservation that fell back to it) is not.
+// The dual 4K reservation: two Main10 3840x2176, eight-picture, one-scratch layouts rounded to 2 MiB. Either half also holds
+// the widest AVC layout. Held means a level-6 boot reservation of at least this size, whatever backs it: XNU's window
+// (piano-video-4k=1), the RAM16G mixed arena (region0 slabs + XNU), or region0 alone. extraBytes is the region0 part and never
+// exceeds the whole. The 256 MiB legacy arena (and a mixed reservation that fell back to it) is not.
 constexpr bool wideReservationHeld(uint32_t arenaBytes, uint32_t extraBytes)
 {
   return arenaBytes >= kWideReservationBytes && extraBytes <= arenaBytes;
