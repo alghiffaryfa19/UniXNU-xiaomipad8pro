@@ -13,8 +13,10 @@ boot argument into ONE boot). Checked here, on the generated profile only - no t
 - the Category A set: the six daily-cat-a-args.py flags exactly once with the promoted value;
 - the Wave 2 Category B set: all seventeen tokens exactly once with the exact value, INCLUDING the one
   replace (piano-policy-lid-sleep-ac 0 -> 1, the reader PianoPolicy.cpp:133 takes 0/1) and the
-  0061 pairing (piano-cpuidle-pd=1 never without piano-cpuidle=1: piano_cpuidle_init returns before
-  the pd read when piano-cpuidle is absent, so pd alone tests nothing);
+  0061 pairing (piano-cpuidle-pd never without piano-cpuidle=1: piano_cpuidle_init returns before
+  the pd read when piano-cpuidle is absent, so pd alone tests nothing), the pd pin as =0 (the
+  2026-12-07 early-boot CPU-4 freeze fix: pd=1's warm-reset path is off on the daily line) and
+  pd=0 as the ONE change (the pd=1 line put back differs in that one token, same byte lengths);
 - the readers: every token's exact reader needle (spelling and value range) is present in this
   checkout's package/* or patches/k27 - a typo or a drifted reader refuses here;
 - the conflicts: no duplicated name anywhere; piano-dpu-smmu only as =3 (no =2 pair with the
@@ -174,19 +176,37 @@ class CatBWave2Args(unittest.TestCase):
                          'piano-bt-wbs is the byte-identical opt-in (machdep.piano_bt_wbs at run time), never a wave-2 token')
 
     def test_cpuidle_pd_pairing(self):
-        # Codex P1 2026-12-02: piano-cpuidle-pd=1 was on the line without piano-cpuidle. 0061's
+        # Codex P1 2026-12-02: piano-cpuidle-pd was on the line without piano-cpuidle. 0061's
         # piano_cpuidle_init returns at `level == 0 && probe == 0` BEFORE the pd read, and the pd
         # request applies at level 1: pd alone never initializes the idle loop, so nothing ran.
         self.assertEqual(self.names.get('piano-cpuidle'), ['1'],
-                         'piano-cpuidle-pd=1 requires piano-cpuidle=1 on the line (the 0061 gate)')
-        self.assertEqual(self.names.get('piano-cpuidle-pd'), ['1'], 'the pd pin exactly once as =1')
+                         'the pd token requires piano-cpuidle=1 on the line (the 0061 gate)')
+        # 2026-12-07 (REA-early-boot-freeze): the daily line pins pd=0, the compiled default. pd=1 asked
+        # for ret as a power-down (StateType bit 30) and Gunyah's warm-reset return intermittently left
+        # CPU 4 without interrupts at <=2 s uptime on both pads; the reference retention path stays on.
+        self.assertEqual(self.names.get('piano-cpuidle-pd'), ['0'], 'the pd pin exactly once as =0 (off)')
         patch = next((REPO / 'patches/k27').glob('0061-*.patch')).read_text()
         gate = patch.find('if (level == 0 && probe == 0)')
         pd_read = patch.find('PE_parse_boot_argn("piano-cpuidle-pd"')
         level_read = patch.find('PE_parse_boot_argn("piano-cpuidle"')
         self.assertGreater(pd_read, gate, 'the pd read must sit after the level-0 early return')
         self.assertGreater(pd_read, level_read, 'the pd read must sit after the piano-cpuidle read')
+        # the kext's range: only ==1 powers down, so =0 (like the absent default) keeps plain retention
         self.assertIn('piano_cpuidle_pd = pd == 1', patch, 'the pd value range is ==1')
+        self.assertIn('uint32_t level = 0, probe = 0, pd = 0;', patch, 'the compiled pd default is 0')
+
+    def test_pd0_is_the_one_change(self):
+        # 2026-12-07: the fix is ONE token. With pd=1 put back, the line must have the predecessor's
+        # shape: same word count, same byte lengths, and piano-cpuidle-pd the only differing name
+        # (piano-cpuidle=1 and every other token unchanged, so no budget moves).
+        self.assertIn('piano-cpuidle-pd=0', self.words)
+        self.assertIn('piano-cpuidle=1', self.words, 'piano-cpuidle=1 stays: the idle switch is not the fix')
+        before = ['piano-cpuidle-pd=1' if w == 'piano-cpuidle-pd=0' else w for w in self.words]
+        self.assertEqual(len(before), len(self.words), 'the token count is unchanged')
+        self.assertEqual(len(' '.join(before).encode()), len(' '.join(self.words).encode()),
+                         'the merged byte length is unchanged (=1 -> =0)')
+        changed = sorted(boot_args.name_of(a) for a, b in zip(before, self.words) if a != b)
+        self.assertEqual(changed, ['piano-cpuidle-pd'], 'only the pd token differs from the pd=1 line')
 
     def test_forbidden_absent(self):
         for name in w2.FORBIDDEN:

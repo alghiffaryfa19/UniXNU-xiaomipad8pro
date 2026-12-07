@@ -292,7 +292,7 @@ piano-llcc-island-live|C|1|-|-|k27 0064 dynamically tests ISLAND1
 piano-sleep-sched|C|1|-|-|k27 0088 scheduled wake API
 piano-gpu-suspend|C|1|-|-|the M2 stage-2 deep-sleep set keeps the GPU suspend token explicit (tooling/k273/m2-sleep-args.py; its compiled default is the same 1)
 piano-dark-idle|C|15|-|-|the M2 stage-2 deep-sleep set keeps the dark scan-out token explicit (tooling/k273/m2-sleep-args.py; its compiled default is the same 15)
-piano-cpuidle-pd|C|1|-|-|k27 0061 PSCI power-domain idle
+piano-cpuidle-pd|C|0|-|-|k27 0061 PSCI power-domain idle: =0 on the daily line since 2026-12-07 (REA-early-boot-freeze; pd=1's warm-reset return path left CPU 4 without interrupts early in boot). 0 is also the compiled default; the token stays explicit so the A/B reads off the ESP
 native-ufs-root|C|1|-|-|NativeUfs occurrence-counted root attachment
 native-ufs-pool-only|C|1|-|-|NativeUfs occurrence-counted root personality
 data-persist|C|2|-|-|NativeUfs/NativeRamBlock occurrence-counted store mode
