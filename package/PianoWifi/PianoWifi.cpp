@@ -6740,9 +6740,16 @@ __attribute__((noinline)) void level8Rates(uint64_t now, const char *why)
          "%d dB, out %u (retries %u, failures %u, not acked %u), in %u (errors %u, discarded %u)",
          why, v.answers, v.asked, v.recordBytes, int32_t(v.beaconSnr), int32_t(v.dataSnr), v.txFrames, v.retries, v.failures,
          v.notAcked, v.rxFrames, v.rxErrors, v.rxDiscards);
+    // ledger 18 (2026-12-07): the join's programmed width and mode ride every counters report — the level 7 line is printed
+    // once per association and scrolls out of dmesg, so the next image proves the width from these lines alone.
     note("level 8 %s: the firmware's device counters: RTS %u failed of %u, the last transmit rate %u, the last beacon %d; "
-         "block-ack requests from the access point %u (other block-ack frames %u); the PHY %s",
-         why, v.rtsFail, v.rtsFail + v.rtsOk, v.txRate, int(v.beaconRssi), gAddbaRequests, gBaOther, phyKindName(gSta.phy.kind));
+         "block-ack requests from the access point %u (other block-ack frames %u); the PHY %s, mode %u, %s (centre %u MHz)",
+         why, v.rtsFail, v.rtsFail + v.rtsOk, v.txRate, int(v.beaconRssi), gAddbaRequests, gBaOther, phyKindName(gSta.phy.kind),
+         gSta.phy.phyMode,
+         gSta.phy.bw160 ? (gSta.phy.spanRadar ? "160 MHz, the span's radar channels passive" : "160 MHz")
+                        : gSta.phy.bw80 ? "80 MHz"
+                        : gSta.phy.bw40 ? (gSta.phy.ht40Above ? "40 MHz above" : "40 MHz below") : "20 MHz",
+         gSta.phy.centerFreq ? gSta.phy.centerFreq : gSta.choice.freq);
     note("level 8 %s: block-ack agreements (piano-wifi-rxba=%u): this association %u request(s), %u accepted, %u declined, %u "
          "ended by the access point, %u response(s) acknowledged, %u not, %u failed; since the boot %u accepted of %u; the "
          "queue pool %u take(s), %u wrap(s); REO update statuses %u, %u failed",
