@@ -1126,7 +1126,8 @@ struct NativeOwner {
     dma.arenaOffset = slot * session::kDualSessionBytes;
     dma.arena = core.dma.arena ? core.dma.arena + dma.arenaOffset : nullptr;
     dma.arenaPages = core.dma.arenaPages ? core.dma.arenaPages + dma.arenaOffset / 4096 : nullptr;
-    dma.arenaBytes = session::kDualSessionBytes;
+    const uint32_t remaining = dma.arenaOffset < core.dma.arenaBytes ? core.dma.arenaBytes - dma.arenaOffset : 0;
+    dma.arenaBytes = remaining < session::kDualSessionBytes ? remaining : session::kDualSessionBytes;
     dma.extraArenaBytes = dma.arenaOffset < core.dma.extraArenaBytes ?
       (core.dma.extraArenaBytes - dma.arenaOffset < session::kDualSessionBytes ?
        core.dma.extraArenaBytes - dma.arenaOffset : session::kDualSessionBytes) : 0;
@@ -1551,7 +1552,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   if (owner->error) { const int error = owner->error; delete owner; return error; }
   const uint64_t prepareUs=nowUs();
   gNativeOwner[slot]=owner;owner->config=*format;
-  owner->layout.apertureBytes=session::kDualSessionBytes;
+  owner->layout.apertureBytes=owner->dma.arenaBytes;
   if (!owner->layout.setBase(session::kArenaBase + owner->dma.arenaOffset)) { delete owner; gNativeOwner[slot]=nullptr; return kErrArgument; }
   note("V9c cycle begin reason session-format session %08x previous %08x previous-close %d previous-teardown %d",
        sid,gPreviousNative.sid,gPreviousNative.closeRc,gPreviousNative.teardownRc);
@@ -1588,7 +1589,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
     rc=core.run(options);
     if (!rc) {
       owner->layout=core.layout;
-      owner->layout.apertureBytes=session::kDualSessionBytes;
+      owner->layout.apertureBytes=owner->dma.arenaBytes;
       if (!owner->layout.setBase(session::kArenaBase + owner->dma.arenaOffset)) rc=kErrArgument;
       owner->bindArena();
     }
