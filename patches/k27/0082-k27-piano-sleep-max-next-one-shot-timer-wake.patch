@@ -24,18 +24,17 @@ UniXNU-piano tooling/k27/piano-pm, byte for byte).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- bsd/dev/arm64/sysctl.c                |  21 ++++
- osfmk/arm64/piano_pm.c                | 141 +++++++++++++++++++++++++-
- osfmk/arm64/piano_pm.h                |   7 ++
- osfmk/arm64/piano_sleep_next_policy.h | 105 +++++++++++++++++++
+ bsd/dev/arm64/sysctl.c              | 21 +++++++++++++++++++++
+ osfmk/arm64/piano_pm.c              | 141 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ osfmk/arm64/piano_pm.h              | 7 +++++++
+ osfmk/arm64/piano_sleep_next_policy.h| 105 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
  4 files changed, 271 insertions(+), 3 deletions(-)
- create mode 100644 osfmk/arm64/piano_sleep_next_policy.h
 
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index bb3566f..d6dce59 100644
+index a5bba10..c7c9b00 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -170,6 +170,27 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep,
+@@ -200,6 +200,27 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep,
      0, 0, sysctl_piano_sleep, "A",
      "piano-sleep: suspend-to-idle state and counters");
  
@@ -64,7 +63,7 @@ index bb3566f..d6dce59 100644
  extern size_t piano_boot_guard_format(char *buf, size_t len);
  
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index daed751..5274729 100644
+index 9446f43..ddc6505 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -59,6 +59,7 @@
@@ -92,7 +91,7 @@ index daed751..5274729 100644
  	uint64_t poll_abs = 0;
  	nanoseconds_to_absolutetime((uint64_t)piano_sleep_poll_ms * NSEC_PER_MSEC, &poll_abs);
  	uint64_t pinged = start;
-@@ -1435,6 +1437,115 @@ piano_cancel_end(void)
+@@ -1455,6 +1457,115 @@ piano_cancel_end(void)
  }
  /* ==== k27 0064 end ==== */
  
@@ -208,7 +207,7 @@ index daed751..5274729 100644
  static void
  piano_rpmh_log(const char *when, uint32_t n)
  {
-@@ -1455,6 +1566,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1475,6 +1586,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	thread_block(THREAD_CONTINUE_NULL);
  	const int boot = cpu_number();
  	const uint32_t n = ++piano_sleep_count;
@@ -216,10 +215,10 @@ index daed751..5274729 100644
 +	 * piano-sleep-max */
 +	const uint32_t next_s = piano_sleep_next_take_now();
 +	piano_sleep_cur_max_s = piano_sleep_limit_s(piano_sleep_max_s, next_s);
- 	/* k27 0064: cancelled already (a driver's kOff or PreSleep): nothing is suspended, nothing armed */
+ 	/* k27 0064: consume any kOff or PreSleep veto. Otherwise leave the window open for the park. */
  	char cancel_who[PIANO_CANCEL_WHO], cancel_why[PIANO_CANCEL_WHY];
- 	if (piano_cancel_take(true, cancel_who, cancel_why)) {
-@@ -1463,6 +1578,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	if (piano_cancel_take(false, cancel_who, cancel_why)) {
+@@ -1483,6 +1598,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  		piano_sleep_reasons[PIANO_WAKE_CANCELLED]++;
  		printf("piano-sleep: suspend %u cancelled before the park by %s (%s): nothing suspended, a normal wake follows\n", n,
  		    cancel_who, cancel_why);
@@ -230,7 +229,7 @@ index daed751..5274729 100644
  		piano_cancel_end();
  		thread_bind(prev);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -1489,9 +1608,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1514,9 +1633,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	printf("piano-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
  	    piano_idle_e[level].name, base.src & PIANO_SRC_POWER ? " power-key" : "", base.src & PIANO_SRC_LID ? " cover-open" : "",
  	    base.src & PIANO_SRC_KEYBOARD ? " keyboard" : "", base.src & PIANO_SRC_USB ? " usb" : "",
@@ -245,7 +244,7 @@ index daed751..5274729 100644
  		printf("piano-sleep: automatic wake after %u s (piano-sleep-max)\n", piano_sleep_max_s);
  	}
  	piano_rpmh_log("entry", n);
-@@ -1861,6 +1983,19 @@ piano_sleep_system_up(void (*request_sleep)(void) __unused)
+@@ -1887,6 +2009,19 @@ piano_sleep_system_up(void (*request_sleep)(void) __unused)
  }
  /* ==== k27 0062 stubs end ==== */
  
@@ -266,11 +265,11 @@ index daed751..5274729 100644
  int
  piano_s2idle_cancel(const char *who __unused, const char *why __unused)
 diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
-index 5e505f2..499c7c5 100644
+index d1ff120..63e592f 100644
 --- a/osfmk/arm64/piano_pm.h
 +++ b/osfmk/arm64/piano_pm.h
-@@ -59,6 +59,13 @@ int piano_s2idle_cancel(const char *who, const char *why);
- void piano_s2idle_cancel_window(bool fresh);
+@@ -61,6 +61,13 @@ void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ void piano_s2idle_lid_opened(void);
  /* IOCPUSleepKernel: piano-sleep-cancel-test names the suspend about to happen. */
  bool piano_s2idle_cancel_test_due(void);
 +/*
@@ -285,7 +284,7 @@ index 5e505f2..499c7c5 100644
   * k27 0063: the Gunyah watchdog's one owner (machine_routines.c). WHO is a PIANO_WDT_* of piano_guard_policy.h; the first holder
 diff --git a/osfmk/arm64/piano_sleep_next_policy.h b/osfmk/arm64/piano_sleep_next_policy.h
 new file mode 100644
-index 0000000..ca662a2
+index 0000000..fdcacfd
 --- /dev/null
 +++ b/osfmk/arm64/piano_sleep_next_policy.h
 @@ -0,0 +1,105 @@
@@ -395,5 +394,4 @@ index 0000000..ca662a2
 +
 +#endif /* PIANO_SLEEP_NEXT_POLICY_H */
 -- 
-2.56.1
-
+2.55.0

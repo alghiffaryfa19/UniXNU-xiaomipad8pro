@@ -50,18 +50,18 @@ line's k27 tree through 0085 (0062 / 0064 as built on 2026-11-12).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- bsd/dev/arm64/sysctl.c                |  29 +-
- iokit/Kernel/IOPMrootDomain.cpp       |  21 ++
- osfmk/arm64/piano_pm.c                | 425 ++++++++++++++++++++++-
- osfmk/arm64/piano_pm.h                |  13 +
- osfmk/arm64/piano_rpmh_sleep_policy.h | 637 ++++++++++++++++++++++++++++++++++
+ bsd/dev/arm64/sysctl.c              | 29 ++++++++++++++++++++++++++++-
+ iokit/Kernel/IOPMrootDomain.cpp     | 21 +++++++++++++++++++++
+ osfmk/arm64/piano_pm.c              | 425 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ osfmk/arm64/piano_pm.h              | 13 +++++++++++++
+ osfmk/arm64/piano_rpmh_sleep_policy.h| 637 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
  5 files changed, 1119 insertions(+), 6 deletions(-)
 
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index 8cc43b3..652c282 100644
+index c7c9b00..3e3bd39 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -160,7 +160,7 @@ static int
+@@ -190,7 +190,7 @@ static int
  sysctl_piano_sleep SYSCTL_HANDLER_ARGS
  {
  #pragma unused(arg1, arg2, oidp)
@@ -70,7 +70,7 @@ index 8cc43b3..652c282 100644
  	size_t n = piano_sleep_format(buf, sizeof(buf));
  	return SYSCTL_OUT(req, buf, n + 1);
  }
-@@ -191,6 +191,33 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_max_next,
+@@ -221,6 +221,33 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_max_next,
      0, 0, sysctl_piano_sleep_max_next, "I",
      "piano-sleep: a one-shot timer wake (s) for the next suspend only: 0 none; root writes 10..600, or 0 to clear");
  
@@ -105,19 +105,19 @@ index 8cc43b3..652c282 100644
  extern size_t piano_boot_guard_format(char *buf, size_t len);
  
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index 885b969..d4a2710 100644
+index f5a9f73..c0e9e14 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -539,6 +539,8 @@ extern "C" void piano_sleep_system_up(void (*request_sleep)(void));
- /* k27 0064: a driver's cancel of the suspend in progress (piano-sleep-cancel=1) */
+@@ -540,6 +540,8 @@ extern "C" void piano_sleep_system_up(void (*request_sleep)(void));
  extern "C" int piano_s2idle_cancel(const char *who, const char *why);
- extern "C" void piano_s2idle_cancel_window(bool fresh);
+ extern "C" void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ extern "C" void piano_s2idle_lid_opened(void);
 +/* k27 0086: a driver's sleep / wake values of a DRV2 resource for the suspend in progress (piano-sleep-rpmh=1) */
 +extern "C" int piano_rpmh_sleep_vote(const char *owner, uint32_t addr, uint32_t sleep_value, uint32_t wake_value);
  
  /* piano-sleep-test: the timed sleep request, as a "Sleep Now" from a power controller would be */
  static void
-@@ -10044,6 +10046,25 @@ IOPMrootDomain::callPlatformFunction(
+@@ -10064,6 +10066,25 @@ IOPMrootDomain::callPlatformFunction(
  		default: return kIOReturnBusy;
  		}
  	}
@@ -144,7 +144,7 @@ index 885b969..d4a2710 100644
  #if HIBERNATION
  	else if (functionName &&
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 76bf51d..32249c5 100644
+index ddc6505..a40a68e 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -60,6 +60,7 @@
@@ -228,17 +228,17 @@ index 76bf51d..32249c5 100644
  		(void)piano_idle_do(cdp, pc, l, param, piano_counter(), false);
  		uint32_t id = piano_take_pending(ipi);
  		if (id == PIANO_INTID_VTIMER) {
-@@ -1373,6 +1400,9 @@ piano_s2idle_cancel_window(bool fresh)
+@@ -1373,6 +1400,9 @@ piano_s2idle_cancel_window(bool fresh, bool lid_sleep)
  	}
  	boolean_t istate = piano_cancel_lock_take();
- 	piano_cancel_open(&piano_cancel, piano_sleep_count + 1, fresh);
+ 	piano_cancel_open(&piano_cancel, piano_sleep_count + 1, fresh, lid_sleep && (piano_sleep_wake & PIANO_SRC_LID));
 +	if (fresh) {
 +		piano_rpmh_table_reset(&piano_rpmh_votes, piano_sleep_count + 1);   /* k27 0086: a new suspend's entries */
 +	}
  	piano_cancel_lock_drop(istate);
  }
  
-@@ -1546,6 +1576,310 @@ piano_sleep_next_take_now(void)
+@@ -1566,6 +1596,310 @@ piano_sleep_next_take_now(void)
  }
  /* ==== k27 0082 end ==== */
  
@@ -549,7 +549,7 @@ index 76bf51d..32249c5 100644
  static void
  piano_rpmh_log(const char *when, uint32_t n)
  {
-@@ -1616,6 +1950,14 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1641,6 +1975,14 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	} else if (piano_sleep_max_s) {
  		printf("piano-sleep: automatic wake after %u s (piano-sleep-max)\n", piano_sleep_max_s);
  	}
@@ -564,7 +564,7 @@ index 76bf51d..32249c5 100644
  	piano_rpmh_log("entry", n);
  
  	/* 1. park the others */
-@@ -1626,9 +1968,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1651,9 +1993,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  			want |= 1u << cpu;
  		}
  	}
@@ -577,7 +577,7 @@ index 76bf51d..32249c5 100644
  	piano_park_want = want;
  	os_atomic_store(&piano_parked, 0, relaxed);
  	os_atomic_store(&piano_frozen_ack, 0, relaxed);
-@@ -1710,10 +2054,26 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1736,10 +2080,26 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	const uint64_t abs0 = mach_absolute_time();
  	const uint64_t cnt0 = piano_counter();
  
@@ -605,7 +605,7 @@ index 76bf51d..32249c5 100644
  	if (reason == PIANO_WAKE_POWER_KEY) {
  		piano_wait_power_release(&ipi);
  	}
-@@ -1769,6 +2129,28 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1795,6 +2155,28 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  		    ms % 1000, piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
  	}
  	piano_rpmh_log("wake", n);
@@ -634,7 +634,7 @@ index 76bf51d..32249c5 100644
  	if (stuck != 0) {
  		panic("piano-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
  	}
-@@ -1849,6 +2231,9 @@ piano_sleep_format(char *buf, size_t len)
+@@ -1875,6 +2257,9 @@ piano_sleep_format(char *buf, size_t len)
  	if (n < len) {
  		n += piano_rpmh_line(buf + n, len - n);
  	}
@@ -644,7 +644,7 @@ index 76bf51d..32249c5 100644
  	if (n < len) {
  		n += (size_t)snprintf(buf + n, len - n, "\n");
  	}
-@@ -1875,6 +2260,11 @@ piano_sleep_init(void)
+@@ -1901,6 +2286,11 @@ piano_sleep_init(void)
  	PE_parse_boot_argn("piano-sleep-test-count", &piano_sleep_test_count, sizeof(piano_sleep_test_count));
  	PE_parse_boot_argn("piano-sleep-cancel", &piano_sleep_cancel_on, sizeof(piano_sleep_cancel_on));            /* k27 0064 */
  	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));
@@ -656,7 +656,7 @@ index 76bf51d..32249c5 100644
  	if (piano_sleep_poll_ms < 20) {
  		piano_sleep_poll_ms = 20;
  	} else if (piano_sleep_poll_ms > 1000) {
-@@ -1905,6 +2295,18 @@ piano_sleep_init(void)
+@@ -1931,6 +2321,18 @@ piano_sleep_init(void)
  		printf("piano-sleep: piano-sleep-cancel-test=%u: suspend %u is cancelled at its PreSleep by the kernel's test caller%s\n",
  		    piano_sleep_cancel_test, piano_sleep_cancel_test, piano_sleep_cancel_on == 1 ? "" : " (refused: piano-sleep-cancel=0)");
  	}
@@ -675,7 +675,7 @@ index 76bf51d..32249c5 100644
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_sleep_init);
  /* ==== k27 0062 end ==== */
-@@ -1996,6 +2398,19 @@ piano_sleep_max_next_set(int seconds __unused)
+@@ -2022,6 +2424,19 @@ piano_sleep_max_next_set(int seconds __unused)
  	return ENOTSUP;
  }
  
@@ -696,10 +696,10 @@ index 76bf51d..32249c5 100644
  int
  piano_s2idle_cancel(const char *who __unused, const char *why __unused)
 diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
-index 507d9af..95580bf 100644
+index 63e592f..3e53fb1 100644
 --- a/osfmk/arm64/piano_pm.h
 +++ b/osfmk/arm64/piano_pm.h
-@@ -66,6 +66,19 @@ bool piano_s2idle_cancel_test_due(void);
+@@ -68,6 +68,19 @@ bool piano_s2idle_cancel_test_due(void);
   */
  int piano_sleep_max_next_get(void);
  int piano_sleep_max_next_set(int seconds);
@@ -1362,3 +1362,5 @@ index 0000000..2114419
 +}
 +
 +#endif /* PIANO_RPMH_SLEEP_POLICY_H */
+-- 
+2.55.0

@@ -19,11 +19,11 @@ reset fastboot keep their reasons. piano-boot-guard-orderly=0 restores
 the previous behaviour. The decision and the claim are in the new
 osfmk/arm64/piano_orderly_policy.h (host-tested).
 ---
- bsd/kern/kern_shutdown.c            | 10 ++++++
- osfmk/arm64/machine_routines.c      | 70 +++++++++++++++++++++++++++++++
- osfmk/arm64/piano_orderly_policy.h  | 61 ++++++++++++++++++++++++++++
- osfmk/arm64/piano_pm.h              |  2 +
- 4 files changed, 143 insertions(+)
+ bsd/kern/kern_shutdown.c            | 10 ++++++++++
+ osfmk/arm64/machine_routines.c      | 70 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ osfmk/arm64/piano_orderly_policy.h  | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ osfmk/arm64/piano_pm.h              | 2 ++
+ 4 files changed, 143 insertions(+), 0 deletions(-)
 
 diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
 index 433e88a..7cfe885 100644
@@ -54,18 +54,18 @@ index 433e88a..7cfe885 100644
  
  	/* Turn OFF future swapfile reclaimation / compaction etc.*/
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 9062af8..cbf4063 100644
+index 4fc31af..a87114a 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -975,6 +975,7 @@ ml_read_psci_conduit(void)
+@@ -978,6 +978,7 @@ ml_read_psci_conduit(void)
  #include <arm64/piano_pm.h>
  #include "piano_guard_policy.h"
  #include "piano_halt_policy.h"
 +#include "piano_orderly_policy.h"
+ #include <console/piano_reset_reason.h>
  #define GH_WDT_CONTROL  0x86000005ULL
  #define GH_WDT_STATUS   0x86000006ULL
- #define GH_WDT_PING     0x86000007ULL
-@@ -1210,6 +1211,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_init);
+@@ -1216,6 +1217,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_init);
  static int piano_guard_state = PIANO_GUARD_OFF;
  static uint32_t piano_guard_secs, piano_guard_reset_after, piano_guard_hang_at;
  static bool piano_guard_ping = true, piano_guard_cpus = true, piano_guard_keep_reason;
@@ -73,7 +73,7 @@ index 9062af8..cbf4063 100644
  static bool piano_guard_need_exec;          /* the exec hook looks for the milestone */
  static volatile bool piano_guard_silent;    /* no more pings from here: a stuck CPU, a failed decision, a test hang */
  static char piano_guard_exec_name[PIANO_GUARD_COMLEN + 1] = "launchd";
-@@ -1266,6 +1268,71 @@ piano_restart_started(void)
+@@ -1273,6 +1275,71 @@ piano_restart_started(void)
  	return piano_restart_is_started(&piano_restart_word) ? 1 : 0;
  }
  
@@ -145,7 +145,7 @@ index 9062af8..cbf4063 100644
  /*
   * k27 0069: piano-psci-halt (default 1; 0: off, the course before). ArmDTPlatform, the platform expert here, has no haltRestart of
   * its own and nothing sets PE_halt_restart (AppleARMPlatform's expert, which does, is not in the KC), so IOPlatformExpert::haltRestart
-@@ -1542,6 +1609,9 @@ piano_boot_guard_init(void)
+@@ -1574,6 +1641,9 @@ piano_boot_guard_init(void)
  	PE_parse_boot_argn("piano-boot-guard-cpus", &cpus, sizeof(cpus));
  	piano_guard_ping = ping != 0;
  	piano_guard_cpus = cpus != 0;
@@ -223,10 +223,10 @@ index 0000000..a54f00e
 +
 +#endif /* PIANO_ORDERLY_POLICY_H */
 diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
-index 66c6c8a..5e505f2 100644
+index 96a59f3..d1ff120 100644
 --- a/osfmk/arm64/piano_pm.h
 +++ b/osfmk/arm64/piano_pm.h
-@@ -80,6 +80,8 @@ size_t piano_boot_guard_format(char *buf, size_t len);
+@@ -82,6 +82,8 @@ size_t piano_boot_guard_format(char *buf, size_t len);
   */
  void piano_restart_begin(const char *who, int wait);
  int piano_restart_started(void);
@@ -236,5 +236,4 @@ index 66c6c8a..5e505f2 100644
  int piano_psci_halt_get(void);
  int piano_psci_halt_set(int on);
 -- 
-2.50.1
-
+2.55.0

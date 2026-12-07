@@ -32,18 +32,18 @@ only automatic wake. This is the platform side only; macOS's own mechanisms are 
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
-  bsd/dev/arm64/sysctl.c                 |  35 ++++++++++++
-  iokit/Kernel/IOPMrootDomain.cpp        | 160 +++++++++++++++++++++++++++++++++++++++++++++++++++++-
-  osfmk/arm64/piano_pm.c                 | 215 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
-  osfmk/arm64/piano_pm.h                 |  14 +++++
-  osfmk/arm64/piano_sleep_sched_policy.h | 197 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-  5 files changed, 617 insertions(+), 4 deletions(-)
+ bsd/dev/arm64/sysctl.c              | 35 +++++++++++++++++++++++++++++++++++
+ iokit/Kernel/IOPMrootDomain.cpp     | 160 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ osfmk/arm64/piano_pm.c              | 215 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ osfmk/arm64/piano_pm.h              | 14 ++++++++++++++
+ osfmk/arm64/piano_sleep_sched_policy.h| 197 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 617 insertions(+), 4 deletions(-)
 
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index 652c282..bbb0b50 100644
+index 3e3bd39..6b588d7 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -218,6 +218,41 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_rpmh_tcs,
+@@ -248,6 +248,41 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_rpmh_tcs,
      0, 0, sysctl_piano_rpmh_tcs, "A",
      "piano-sleep-rpmh: the APPS RSC DRV2 TCSes, the sleep / wake table, the last flush, the AOP's DDR statistics (root)");
  
@@ -86,11 +86,11 @@ index 652c282..bbb0b50 100644
  extern size_t piano_boot_guard_format(char *buf, size_t len);
  
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index d4a2710..c061741 100644
+index c0e9e14..95d63a8 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -541,6 +541,12 @@ extern "C" int piano_s2idle_cancel(const char *who, const char *why);
- extern "C" void piano_s2idle_cancel_window(bool fresh);
+@@ -542,6 +542,12 @@ extern "C" void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ extern "C" void piano_s2idle_lid_opened(void);
  /* k27 0086: a driver's sleep / wake values of a DRV2 resource for the suspend in progress (piano-sleep-rpmh=1) */
  extern "C" int piano_rpmh_sleep_vote(const char *owner, uint32_t addr, uint32_t sleep_value, uint32_t wake_value);
 +/* k27 0088: macOS's scheduled wakes for the suspend's timer (piano-sleep-sched=1; osfmk/arm64/piano_sleep_sched_policy.h) */
@@ -102,7 +102,7 @@ index d4a2710..c061741 100644
  
  /* piano-sleep-test: the timed sleep request, as a "Sleep Now" from a power controller would be */
  static void
-@@ -3423,7 +3429,34 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+@@ -3424,7 +3430,34 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
  		 * the reason in the wake reason key and claimed as the wake event. An aborted suspend (a CPU did not park) wakes so too.
  		 */
  		bool piano_wake = piano_sleep_enabled();
@@ -138,7 +138,7 @@ index d4a2710..c061741 100644
  			const char *piano_reason = piano_s2idle_reason_name(piano_s2idle_last_reason());
  			char piano_name[48];
  			snprintf(piano_name, sizeof(piano_name), "piano.%s", piano_reason);
-@@ -9991,6 +10024,80 @@ IOPMrootDomain::pmStatsRecordApplicationResponse(
+@@ -10011,6 +10044,80 @@ IOPMrootDomain::pmStatsRecordApplicationResponse(
  #define kIOPMRegisterNVRAMTracePointHandlerKey  \
  	"IOPMRegisterNVRAMTracePointHandler"
  
@@ -219,7 +219,7 @@ index d4a2710..c061741 100644
  IOReturn
  IOPMrootDomain::callPlatformFunction(
  	const OSSymbol * functionName,
-@@ -10065,6 +10172,57 @@ IOPMrootDomain::callPlatformFunction(
+@@ -10085,6 +10192,57 @@ IOPMrootDomain::callPlatformFunction(
  		default: return kIOReturnExclusiveAccess;
  		}
  	}
@@ -278,7 +278,7 @@ index d4a2710..c061741 100644
  #if HIBERNATION
  	else if (functionName &&
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 32249c5..ad89709 100644
+index a40a68e..d94700c 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -61,6 +61,7 @@
@@ -311,7 +311,7 @@ index 32249c5..ad89709 100644
  
  const char *
  piano_s2idle_reason_name(int reason)
-@@ -1576,6 +1578,159 @@ piano_sleep_next_take_now(void)
+@@ -1596,6 +1598,159 @@ piano_sleep_next_take_now(void)
  }
  /* ==== k27 0082 end ==== */
  
@@ -471,7 +471,7 @@ index 32249c5..ad89709 100644
  /* ==== k27 0086 begin: the DRV2 sleep / wake sets, written at the freeze (arm64/piano_rpmh_sleep_policy.h) ==== */
  /*
   * piano-sleep-rpmh=1 (default 0: nothing here runs and 0062's suspend is as before). 0062 parks the CPUs and never writes the
-@@ -1904,12 +2059,20 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1924,12 +2079,20 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	 * piano-sleep-max */
  	const uint32_t next_s = piano_sleep_next_take_now();
  	piano_sleep_cur_max_s = piano_sleep_limit_s(piano_sleep_max_s, next_s);
@@ -482,9 +482,9 @@ index 32249c5..ad89709 100644
 +	bool sched_first = false;
 +	piano_sleep_cur_max_s = piano_sched_limit(timer_s, sched_s, sched_kind, &sched_first);
 +	piano_sleep_cur_sched_kind = sched_first ? sched_kind : PIANO_SCHED_NONE;
- 	/* k27 0064: cancelled already (a driver's kOff or PreSleep): nothing is suspended, nothing armed */
+ 	/* k27 0064: consume any kOff or PreSleep veto. Otherwise leave the window open for the park. */
  	char cancel_who[PIANO_CANCEL_WHO], cancel_why[PIANO_CANCEL_WHY];
- 	if (piano_cancel_take(true, cancel_who, cancel_why)) {
+ 	if (piano_cancel_take(false, cancel_who, cancel_why)) {
  		piano_sleep_last_ms = 0;
  		piano_sleep_last_reason = PIANO_WAKE_CANCELLED;
  		piano_sleep_reasons[PIANO_WAKE_CANCELLED]++;
@@ -492,7 +492,7 @@ index 32249c5..ad89709 100644
  		printf("piano-sleep: suspend %u cancelled before the park by %s (%s): nothing suspended, a normal wake follows\n", n,
  		    cancel_who, cancel_why);
  		if (next_s != 0) {
-@@ -1950,6 +2113,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1975,6 +2138,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	} else if (piano_sleep_max_s) {
  		printf("piano-sleep: automatic wake after %u s (piano-sleep-max)\n", piano_sleep_max_s);
  	}
@@ -504,15 +504,15 @@ index 32249c5..ad89709 100644
  	if (piano_sleep_rpmh != 0) {   /* k27 0086: what the freeze will most likely decide, while the console can still say it */
  		piano_rpmh_precheck(n);
  	}
-@@ -2036,6 +2204,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
- 		}
+@@ -2062,6 +2230,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		piano_sleep_last_ms = 0;
  		piano_sleep_last_reason = why;
  		piano_sleep_reasons[why]++;
 +		(void)piano_sched_after(why);   /* k27 0088 */
  		piano_cancel_end();
  		thread_bind(prev);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -2069,6 +2238,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -2095,6 +2264,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	bool ipi = false;
  	int reason = piano_s2idle_loop(&base, cdp, pc, loop_level, cnt0, &ipi);
  	const uint64_t cnt1 = piano_counter();
@@ -524,7 +524,7 @@ index 32249c5..ad89709 100644
  	if (piano_sleep_rpmh != 0) {
  		piano_rpmh_after_wake();   /* k27 0086: both sets disarmed before anything else runs */
  	}
-@@ -2124,6 +2298,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -2150,6 +2324,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	if (reason == PIANO_WAKE_IRQ) {
  		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious\n", n,
  		    ms / 1000, ms % 1000, piano_sleep_last_irq, piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
@@ -535,7 +535,7 @@ index 32249c5..ad89709 100644
  	} else {
  		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious\n", n, ms / 1000,
  		    ms % 1000, piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
-@@ -2262,6 +2440,7 @@ piano_sleep_init(void)
+@@ -2288,6 +2466,7 @@ piano_sleep_init(void)
  	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));
  	PE_parse_boot_argn("piano-sleep-rpmh", &piano_sleep_rpmh, sizeof(piano_sleep_rpmh));                        /* k27 0086 */
  	PE_parse_boot_argn("piano-sleep-wdt-test", &piano_sleep_wdt_test, sizeof(piano_sleep_wdt_test));
@@ -543,7 +543,7 @@ index 32249c5..ad89709 100644
  	if (piano_sleep_rpmh > 2) {
  		piano_sleep_rpmh = 0;
  	}
-@@ -2299,6 +2478,11 @@ piano_sleep_init(void)
+@@ -2325,6 +2504,11 @@ piano_sleep_init(void)
  		printf("piano-sleep: piano-sleep-wdt-test=%u: suspend %u's loop does not ping the Gunyah watchdog (a test of its bite while "
  		    "suspended; needs piano-sleep-max above 32 s to tell)\n", piano_sleep_wdt_test, piano_sleep_wdt_test);
  	}
@@ -555,7 +555,7 @@ index 32249c5..ad89709 100644
  	if (piano_sleep_rpmh != 0) {   /* k27 0086 */
  		printf("piano-sleep: the DRV2 sleep / wake sets are written at each suspend's freeze (piano-sleep-rpmh=%u%s): drivers "
  		    "register {address, asleep, after the wake} through IOPMrootDomain's \"piano-rpmh-sleep-vote\"; the boot CPU asks ss3 "
-@@ -2385,6 +2569,31 @@ piano_sleep_system_up(void (*request_sleep)(void) __unused)
+@@ -2411,6 +2595,31 @@ piano_sleep_system_up(void (*request_sleep)(void) __unused)
  }
  /* ==== k27 0062 stubs end ==== */
  
@@ -588,10 +588,10 @@ index 32249c5..ad89709 100644
  int
  piano_sleep_max_next_get(void)
 diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
-index 95580bf..a22d1b8 100644
+index 3e53fb1..70f935f 100644
 --- a/osfmk/arm64/piano_pm.h
 +++ b/osfmk/arm64/piano_pm.h
-@@ -79,6 +79,19 @@ int piano_sleep_max_next_set(int seconds);
+@@ -81,6 +81,19 @@ int piano_sleep_max_next_set(int seconds);
  int piano_rpmh_sleep_vote(const char *owner, uint32_t addr, uint32_t sleep_value, uint32_t wake_value);
  /* machdep.piano_rpmh_tcs (string, root): DRV2 as it is, the table, the last suspend's flush, the AOP's DDR statistics. */
  size_t piano_rpmh_tcs_format(char *buf, size_t len);
@@ -611,10 +611,10 @@ index 95580bf..a22d1b8 100644
  
  /*
   * k27 0063: the Gunyah watchdog's one owner (machine_routines.c). WHO is a PIANO_WDT_* of piano_guard_policy.h; the first holder
-@@ -117,5 +130,6 @@ __END_DECLS
+@@ -119,5 +132,6 @@ __END_DECLS
  #define PIANO_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
  #define PIANO_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by PianoKeyboard) */
- #define PIANO_WAKE_CANCELLED    9   /* k27 0064: a driver cancelled it (piano-sleep-cancel=1): nothing was suspended */
+ #define PIANO_WAKE_CANCELLED    9   /* k27 0064: driver veto or stale lid sleep; nothing was suspended */
 +#define PIANO_WAKE_SCHED        10  /* k27 0088: a scheduled wake (piano-sleep-sched=1): the loop's timer, armed by macOS's schedule */
  
  #endif /* _ARM64_PIANO_PM_H_ */
@@ -822,5 +822,4 @@ index 0000000..cc5b5a2
 +
 +#endif /* PIANO_SLEEP_SCHED_POLICY_H */
 -- 
-2.56.1
-
+2.55.0

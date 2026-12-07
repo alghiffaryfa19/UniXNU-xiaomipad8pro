@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index 6430e4a..ff0ec94 100644
+index 985848e..9b1dff2 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -254,6 +254,21 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_sched_test,
+@@ -284,6 +284,21 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_sched_test,
      "piano-sleep-sched: root writes S (10..86400) for a Maintenance wake S s from now, -S for a SleepService wake (a test)");
  
  /* piano (k27 0063): the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
@@ -83,19 +83,19 @@ index 0000000..d08cca9
 +}
 +#endif
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index 07fd9f0..55e59d0 100644
+index 77ec752..bcfc396 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -543,6 +543,8 @@ console_resume()
- #define PSTORE_COPIES           11u
- #define PSTORE_HDR_BYTES        256u            /* sig, then PSTORE_COPIES {start, size} pairs at word 4 + 2k; data after */
+@@ -547,6 +547,8 @@ console_resume()
  #define PSTORE_EARLY_BYTES      (32u * 1024u)
+ #define PSTORE_CVP_BASE         0x9cb00000ull   /* the cvp carve-out (patch 0071: PRR_CVP_BASE) */
+ #define PSTORE_CVP_BYTES        0x700000ull     /* the whole region: the piano default since the first run */
 +#include "piano_pstore_tail.h"
 +char piano_last_console_tail[PIANO_PSTORE_TAIL_BYTES + 1];
  static volatile uint32_t *console_pstore_hdr;   /* [0] sig, [1] start, [2] size, then data */
  static volatile uint8_t *console_pstore_data;
  static uint32_t console_pstore_cap;
-@@ -604,6 +606,8 @@ console_pstore_init(void)
+@@ -744,6 +746,8 @@ console_pstore_init(void)
  	}
  	console_pstore_cap = ((uint32_t)bytes - PSTORE_HDR_BYTES) / PSTORE_COPIES;  /* data = PSTORE_COPIES copies of the ring after the header */
  	console_pstore_data = (volatile uint8_t *)(va + PSTORE_HDR_BYTES);
@@ -104,7 +104,7 @@ index 07fd9f0..55e59d0 100644
  	console_pstore_total = 0;
  	for (uint32_t w = 1; w < PSTORE_HDR_BYTES / 4; w++) {
  		((volatile uint32_t *)va)[w] = 0;
-@@ -612,6 +616,7 @@ console_pstore_init(void)
+@@ -752,6 +756,7 @@ console_pstore_init(void)
  	__builtin_arm_dsb(0xf);
  	console_pstore_hdr = (volatile uint32_t *)va;
  	console_pstore_put((const char *)console_pstore_early, (int)console_pstore_early_len);

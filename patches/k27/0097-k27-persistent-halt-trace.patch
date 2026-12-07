@@ -1,7 +1,8 @@
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 6b588d7..985848e 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -254,6 +254,10 @@
+@@ -284,6 +284,10 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_sched_test,
      "piano-sleep-sched: root writes S (10..86400) for a Maintenance wake S s from now, -S for a SleepService wake (a test)");
  
  /* piano (k27 0063): the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
@@ -13,9 +14,10 @@ diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
  
  static int
 diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 7cfe885..168c72b 100644
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
-@@ -184,11 +184,13 @@
+@@ -184,11 +184,13 @@ extern uint32_t cl_sparse_push_error;
  
  #if defined(__arm64__) && defined(XNU_VM_GUEST)
  /* k27 0080 (osfmk/arm64/machine_routines.c): an armed boot guard (piano-boot-guard) sets the restart reason normal */
@@ -31,7 +33,7 @@ diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
  {
  	int hostboot_option = 0;
  	uint64_t startTime;
-@@ -197,7 +199,20 @@
+@@ -197,7 +199,20 @@ reboot_kernel(int howto, char *message)
  		panic_kernel(howto, message);
  	}
  
@@ -52,7 +54,7 @@ diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
  		if ((howto & RB_QUICK) == RB_QUICK) {
  			goto force_reboot;
  		}
-@@ -206,6 +221,10 @@
+@@ -206,6 +221,10 @@ reboot_kernel(int howto, char *message)
  
  #if defined(__arm64__) && defined(XNU_VM_GUEST)
  	/* k27 0080: an orderly restart or power-off from macOS, before the boot guard's health decision, boots macOS next */
@@ -63,7 +65,7 @@ diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
  	piano_boot_guard_orderly(howto, (howto & RB_PANIC) != 0);
  #endif
  
-@@ -293,7 +312,13 @@
+@@ -293,7 +312,13 @@ reboot_kernel(int howto, char *message)
  			do_coredump = 0;
  #endif /* COREDUMP || CONFIG_UCOREDUMP */
  			startTime = mach_absolute_time();
@@ -77,7 +79,7 @@ diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
  			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
  		}
  
-@@ -308,7 +333,13 @@
+@@ -308,7 +333,13 @@ reboot_kernel(int howto, char *message)
  #endif /* DEVELOPMENT || DEBUG */
  		{
  			startTime = mach_absolute_time();
@@ -91,7 +93,7 @@ diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
  			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
  		}
  
-@@ -368,6 +399,20 @@
+@@ -368,6 +399,20 @@ force_reboot:
  	 */
  	return 0;
  }
@@ -113,6 +115,7 @@ diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
  static int
  sd_openlog(vfs_context_t ctx)
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 95d63a8..62498ef 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
 @@ -29,6 +29,9 @@
@@ -125,7 +128,7 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
  #include <libkern/c++/OSKext.h>
  #include <libkern/c++/OSMetaClass.h>
  #include <libkern/OSAtomic.h>
-@@ -10998,6 +11001,15 @@
+@@ -11018,6 +11021,15 @@ PMHaltWorker::work( PMHaltWorker * me )
  			me->timeout   = false;
  			IOLockUnlock(me->lock);
  
@@ -142,9 +145,10 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
  
  			// Wait for driver acknowledgement
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index c166113..8a9a1de 100644
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
-@@ -881,6 +881,7 @@
+@@ -881,6 +881,7 @@ piano_halt_ms(void)
  
  #if defined(__arm64__) && defined(XNU_VM_GUEST)
  /* k27 0069 (osfmk/arm64/machine_routines.c): once a restart or power-off has begun the boot guard never writes the restart reason */
@@ -152,7 +156,7 @@ diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.c
  extern "C" void piano_restart_begin(const char *who, int wait);
  #endif
  
-@@ -896,6 +897,9 @@
+@@ -896,6 +897,9 @@ IOShutdownNotificationsTimedOut(
  	thread_call_param_t p1)
  {
  #if !defined(__x86_64__)
@@ -162,7 +166,7 @@ diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.c
  	/* k27 0068: with piano-halt-trace=1 the phase that did not end (IOPMrootDomain's own log, as x86 panics) */
  	if (piano_halt_trace) {
  		IOPMrootDomain *pmRootDomain = IOService::getPMRootDomain();
-@@ -1141,6 +1145,10 @@
+@@ -1141,6 +1145,10 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
  	}
  
  skip_to_haltRestart:
@@ -173,8 +177,23 @@ diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.c
  	if (gIOPlatform) {
  		// note that this will not necessarily halt or restart the system...
  		// Implementors of this function will check the type and take action accordingly
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index 60f4224..b512cff 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -61,7 +61,8 @@ EXPORT_MD_LIST = \
+ 	mte.h \
+ 	mte_xnu.h \
+ 	x86_64_compat.h \
+-	sop.h
++	sop.h \
++	piano_halt_trace.h \
+ 
+ # These headers will be available with #include <arm64/header_file.h>
+ EXPORT_MD_DIR = arm64
 diff --git a/osfmk/arm64/halt_site.h b/osfmk/arm64/halt_site.h
 new file mode 100644
+index 0000000..c2e7ff6
 --- /dev/null
 +++ b/osfmk/arm64/halt_site.h
 @@ -0,0 +1,12 @@
@@ -191,9 +210,10 @@ new file mode 100644
 +static inline int piano_fw_ours(unsigned v) { return v >= PF_SELECTOR && v <= PF_FASTBOOT; }
 +#endif
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index a87114a..4068fd1 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -976,6 +976,34 @@
+@@ -979,6 +979,34 @@ ml_read_psci_conduit(void)
  #include "piano_guard_policy.h"
  #include "piano_halt_policy.h"
  #include "piano_orderly_policy.h"
@@ -225,10 +245,10 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	if (__atomic_load_n(&halt_owner, __ATOMIC_SEQ_CST) == PH_ORDERLY) piano_stop_gpu();
 +}
 +
+ #include <console/piano_reset_reason.h>
  #define GH_WDT_CONTROL  0x86000005ULL
  #define GH_WDT_STATUS   0x86000006ULL
- #define GH_WDT_PING     0x86000007ULL
-@@ -1014,6 +1042,11 @@
+@@ -1018,6 +1046,11 @@ piano_watchdog_hold(uint32_t who)
  		return false;
  	}
  	simple_lock(&piano_wdt_lock, LCK_GRP_NULL);
@@ -240,7 +260,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	piano_wdt_holders |= who;
  	bool on = os_atomic_load(&piano_wdt_on, relaxed) != 0;
  	if (piano_wdt_change(piano_wdt_holders, on) == 1) {
-@@ -1021,19 +1054,38 @@
+@@ -1025,19 +1058,38 @@ piano_watchdog_hold(uint32_t who)
  		    (int64_t)piano_smc(GH_WDT_CONTROL, 3, 0) == 0;
  		os_atomic_store(&piano_wdt_on, on ? 1u : 0u, relaxed);
  	}
@@ -272,44 +292,43 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (piano_wdt_change(piano_wdt_holders, os_atomic_load(&piano_wdt_on, relaxed) != 0) == -1) {
 -		(void)piano_smc(GH_WDT_CONTROL, 2, 0);
 -		os_atomic_store(&piano_wdt_on, 0u, relaxed);
--	}
 +		if ((int64_t)piano_smc(GH_WDT_CONTROL, 2, 0) == 0) {
 +			os_atomic_store(&piano_wdt_on, 0u, relaxed);
 +			piano_record_watchdog(0);
 +		}
-+	}
+ 	}
 +	if (piano_wdt_on && piano_wdt_holders && previous != piano_wdt_holders) piano_record_watchdog(piano_wdt_holders);
  	simple_unlock(&piano_wdt_lock);
  }
  
-@@ -1059,8 +1111,9 @@
+@@ -1063,8 +1115,9 @@ piano_watchdog_holders(void)
  
  /* PSCI SYSTEM_RESET on the ADT's conduit (a warm reset); returns only if the firmware refused. */
  static void
 -piano_psci_reset(void)
--{
 +piano_psci_reset(unsigned site)
-+{
+ {
 +	piano_halt_reset_site(site);
  	register uint64_t x0 __asm__("x0") = 0x84000009ULL;
  	if (ml_psci_conduit == ML_PSCI_CONDUIT_SMC) {
  		__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
-@@ -1074,10 +1127,12 @@
+@@ -1078,11 +1131,13 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  {
  	uint64_t now;
  	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
 -	if (now >= piano_reset_after_ns) {
 +	if (now >= piano_reset_after_ns && piano_halt_claim(PH_EMERGENCY)) {
+ 		piano_reset_reason_record(PRR_REQUESTED, "piano-reset-after deadline");
  		printf("piano-reset-after: %llu s reached, PSCI SYSTEM_RESET\n", piano_reset_after_ns / NSEC_PER_SEC);
  		delay(200000);
 -		piano_psci_reset();
 +		piano_psci_reset(PR_TIMER);
 +		piano_halt_reset_site(PR_NONE);
 +		piano_halt_release(PH_EMERGENCY);
+ 		piano_reset_reason_record(PRR_WATCHDOG, "timed PSCI reset returned; pings stopped");
  		return;   /* still here: the watchdog (no more pets) takes the tablet down within 32 s */
  	}
- 	piano_watchdog_ping();
-@@ -1117,8 +1172,20 @@
+@@ -1123,8 +1178,20 @@ piano_spmi_wait(volatile uint32_t *status)
  	return false;
  }
  
@@ -331,26 +350,13 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  {
  	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
  	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
-@@ -1146,22 +1213,172 @@
+@@ -1152,23 +1219,173 @@ piano_set_restart_reason(uint8_t reason, const char *who)
  	if (obsv_page == 0 || chnl == NULL) {
  		return -4;
  	}
 -	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
 -	if (!piano_spmi_wait(&obsv[2])) {
 -		return -5;
--	}
--	uint8_t old = (uint8_t)obsv[6];
--	chnl[4] = (uint32_t)((old & 1) | (uint8_t)(reason << 1));
--	chnl[0] = (0u << 27) | (SDAM_REASON << 4);              /* write 1 byte */
--	if (!piano_spmi_wait(&chnl[2])) {
--		return -6;
--	}
--	obsv[0] = (1u << 27) | (SDAM_REASON << 4);
--	(void)piano_spmi_wait(&obsv[2]);
--	uint8_t now = (uint8_t)obsv[6];
--	printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, now, apid);
--	return (now >> 1) == reason ? 0 : -7;                    /* k27 0063: the read-back must say it */
--}
 +	halt_obsv = obsv;
 +	halt_chnl = chnl;
 +	halt_apid = apid;
@@ -433,7 +439,12 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +		halt_next = next;
 +		halt_vetoes |= veto;
 +		if (reset) halt_firing = value != PR_NONE;
-+	}
+ 	}
+-	uint8_t old = (uint8_t)obsv[6];
+-	chnl[4] = (uint32_t)((old & 1) | (uint8_t)(reason << 1));
+-	chnl[0] = (0u << 27) | (SDAM_REASON << 4);              /* write 1 byte */
+-	if (!piano_spmi_wait(&chnl[2])) {
+-		return -6;
 +	halt_bus_give(irq);
 +}
 +
@@ -505,7 +516,12 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	if (!halt_chnl) {
 +		int err = piano_map_sdam();
 +		if (err) return err;
-+	}
+ 	}
+-	obsv[0] = (1u << 27) | (SDAM_REASON << 4);
+-	(void)piano_spmi_wait(&obsv[2]);
+-	uint8_t now = (uint8_t)obsv[6];
+-	printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, now, apid);
+-	return (now >> 1) == reason ? 0 : -7;                    /* k27 0063: the read-back must say it */
 +	boolean_t irq;
 +	if (!halt_bus_take(&irq)) return -5;
 +	uint8_t old = 0;
@@ -515,12 +531,13 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	halt_bus_give(irq);
 +	if (ok) printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, next, halt_apid);
 +	return ok ? 0 : -7;
-+}
-+
+ }
  
++
  static void
  piano_reset_init(void)
-@@ -1371,7 +1588,16 @@
+ {
+@@ -1393,7 +1610,16 @@ piano_pe_halt_restart(unsigned int type)
  	printf("piano-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
  	    piano_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
  	__builtin_arm_dsb(0xf);
@@ -537,7 +554,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	printf("piano-psci-halt: PSCI %s returned %d\n", name, ret);
  	return ret != 0 ? ret : -1;
  }
-@@ -1521,15 +1747,17 @@
+@@ -1548,16 +1774,18 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		piano_guard_max_gap_ns = now - piano_guard_last_ns;
  	}
  	piano_guard_last_ns = now;
@@ -546,6 +563,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		int stuck = piano_guard_check_cpus();
 -		if (stuck >= 0) {
 +		if (stuck >= 0 && piano_halt_claim(PH_EMERGENCY)) {
+ 			piano_reset_reason_record(PRR_GUARD, "CPU failed boot-guard interrupt liveness check");
  			piano_guard_stuck = stuck;
  			piano_guard_silent = true;
  			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
@@ -555,18 +573,18 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +			piano_psci_reset(PR_GUARD_CPU);
 +			piano_halt_reset_site(PR_NONE);
 +			piano_halt_release(PH_EMERGENCY);
+ 			piano_reset_reason_record(PRR_WATCHDOG, "guard PSCI reset returned; pings stopped");
  			return;   /* still here: no more pings, the watchdog bites within 32 s */
  		}
- 	}
-@@ -1539,6 +1767,7 @@
+@@ -1568,6 +1796,7 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		piano_guard_healthy(now);
  		break;
  	case PIANO_GUARD_GO_FAILED:
 +		if (!piano_halt_claim(PH_EMERGENCY)) break;
+ 		piano_reset_reason_record(PRR_GUARD, "boot milestone deadline failed");
  		piano_guard_decided_ns = now;
  		piano_guard_state = PIANO_GUARD_FAILED;
- 		piano_guard_silent = true;
-@@ -1546,7 +1775,9 @@
+@@ -1576,7 +1805,9 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		    piano_guard_exec_name, into);
  		piano_guard_log();
  		delay(200000);
@@ -574,14 +592,15 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +		piano_psci_reset(PR_GUARD_EXEC);
 +		piano_halt_reset_site(PR_NONE);
 +		piano_halt_release(PH_EMERGENCY);
+ 		piano_reset_reason_record(PRR_WATCHDOG, "guard PSCI reset returned; pings stopped");
  		return;   /* still here: no more pings, the watchdog bites within 32 s */
  	default:
- 		break;
-@@ -1578,10 +1809,12 @@
+@@ -1609,11 +1840,13 @@ piano_guard_hang(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		printf("piano-boot-guard: test: the watchdog is off, so no CPU is stopped (nothing would reset the tablet)\n");
  		return;
  	}
 +	if (!piano_halt_claim(PH_EMERGENCY)) return;
+ 	piano_reset_reason_record(PRR_WATCHDOG, "boot-guard test: all CPUs stop; pings stopped");
  	piano_guard_silent = true;
  	printf("piano-boot-guard: test: every CPU stops now with interrupts masked (piano-boot-guard-test=hang-at=%u): the watchdog "
  	    "resets into %s within 32 s\n", piano_guard_hang_at, piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
@@ -590,15 +609,15 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	(void)cpu_broadcast_xcall(&piano_guard_spin_sync, TRUE, piano_guard_spin, &piano_guard_spin_sync);
  	piano_guard_spin(NULL);
  }
-@@ -1641,6 +1874,7 @@
+@@ -1673,6 +1906,7 @@ piano_boot_guard_init(void)
  	    piano_guard_cpus ? "on" : "off", secs, piano_guard_need_exec ? "the exec of " : "the uptime alone",
  	    piano_guard_need_exec ? piano_guard_exec_name : "");
  	if (wdt && !piano_guard_ping) {
 +		piano_halt_stage(PH_GUARD_NOPING);
+ 		piano_reset_reason_record(PRR_WATCHDOG, "boot-guard test: watchdog enabled without pings");
  		printf("piano-boot-guard: test: no pings (piano-boot-guard-ping=0): the watchdog bites about 32 s from now, into %s\n",
  		    piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
- 	}
-@@ -1837,12 +2071,16 @@
+@@ -1901,12 +2135,16 @@ halt_all_cpus(boolean_t reboot)
  			    ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
  			__builtin_arm_dsb(0xf);
  		}
@@ -617,6 +636,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  			__builtin_arm_dsb(0xf);
 diff --git a/osfmk/arm64/piano_halt_record.h b/osfmk/arm64/piano_halt_record.h
 new file mode 100644
+index 0000000..665844f
 --- /dev/null
 +++ b/osfmk/arm64/piano_halt_record.h
 @@ -0,0 +1,65 @@
@@ -687,6 +707,7 @@ new file mode 100644
 +#endif
 diff --git a/osfmk/arm64/piano_halt_trace.h b/osfmk/arm64/piano_halt_trace.h
 new file mode 100644
+index 0000000..498bb25
 --- /dev/null
 +++ b/osfmk/arm64/piano_halt_trace.h
 @@ -0,0 +1,36 @@
@@ -728,6 +749,7 @@ new file mode 100644
 +#endif
 diff --git a/osfmk/arm64/piano_spmi_words.h b/osfmk/arm64/piano_spmi_words.h
 new file mode 100644
+index 0000000..8dffd08
 --- /dev/null
 +++ b/osfmk/arm64/piano_spmi_words.h
 @@ -0,0 +1,12 @@
@@ -744,9 +766,10 @@ new file mode 100644
 +    volatile uint64_t wait_total_us;
 +} PianoSpmiWords;
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 84fd581..fc936c8 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1257,6 +1257,10 @@
+@@ -1276,6 +1276,10 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
  	read_lbr();
  #endif
  
