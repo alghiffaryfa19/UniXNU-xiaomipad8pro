@@ -163,6 +163,43 @@ class PoolEsp(unittest.TestCase):
             builder.main()
         self.read('persist-pool')
 
+    def test_persistence_builder_refuses_a_mismatched_adt(self):
+        """An ADT whose window says 12g while its DRAM run and /pram are 16g's (make-piano-adt.py --ram 16g --ram-window
+        0x23fc00000) is refused by build-esp.py before any output: until now --ram 12g and a 12 GB unit's fit check took
+        the window alone, and that ADT's /pram sat above the unit's DDR top."""
+        builder = fixtures.bp.build_esp
+        ram = common.ram_profiles()
+        twelve, sixteen = ram.get('12g'), ram.get('16g')
+        work = self.out / 'persist-mixed'
+        work.mkdir()
+        kc, adt, trust = work / 'kernel.macho', work / 'kernel.adt', work / 'trustcache'
+        kc.write_bytes(tk.make_kc(MARKERS, []))
+        chosen = tk.adt_node([('name', b'chosen\0'), ('darwinboot-memory-size', struct.pack('<Q', twelve.owned)),
+                              ('dram-base', struct.pack('<Q', ram.RUN_BASE)), ('dram-size', struct.pack('<Q', sixteen.run)),
+                              ('root-matching', fixtures.bp.ROOT_MATCHING.format(fixtures.OS_OLD).encode() + b'\0'),
+                              ('owner-systemos-uuid', fixtures.SYS_OLD.encode() + b'\0')],
+                             [tk.adt_node([('name', b'memory-map\0')])])
+        adt.write_bytes(fixtures.bp.with_pool_uuids(tk.adt_node([('name', b'device-tree\0')], [
+            chosen, tk.adt_node([('name', b'pram\0'), ('reg', struct.pack('<QQ', sixteen.pram_base, ram.PRAM_SIZE))])]),
+            fixtures.NEW)[0])
+        trust.write_bytes(b'fixture trust cache')
+        unit = self.out / 'unit-12gb.json'                 # a 12 GB unit: the window alone would pass its fit check
+        unit.write_text(json.dumps({'ram_profile': '12g', 'ram_run_top': twelve.run_top}))
+        fake = SimpleNamespace(K27_ARGS=['native-ufs-root=1'], fast_boot=lambda base, *_: base, deny_exec=lambda base, *_: base,
+                               boot_args_module=lambda: SimpleNamespace(check_userland=Mock(), merged=fixtures.ba.merged))
+        cmd = ['build-esp.py', '--profile', 'base', '--kc', str(kc), '--adt', str(adt), '--trust', str(trust),
+               '--seed', str(self.out / 'seed.img'), '--out', str(self.out), '--name', 'persist-mixed', '--ram', '12g',
+               '--unit-profile', str(unit), '--esp-hiddsec', str(ESP), '--store-bounds', *map(str, BOUNDS)]
+        with (patch.object(sys, 'argv', cmd), patch.object(common, 'ram_images', return_value=fake),
+              patch.dict('os.environ', PIANO_BOOT_FD_RAM_WINDOW='1'),
+              patch.object(common, 'installed_seed', return_value=(None, 'fixture')),
+              patch.object(builder, 'check_trust', return_value=None), contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaises(SystemExit) as stopped:
+                builder.main()
+        self.assertIn(f'{adt.resolve()}: a 12g window over another SKU\'s geometry: window {twelve.owned} is not 16g\'s '
+                      f'13308 MiB ({sixteen.owned:#x}); the window is 12g\'s but the DRAM run is 16g\'s', str(stopped.exception))
+        self.assertFalse((self.out / 'persist-mixed.img').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
