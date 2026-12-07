@@ -15,7 +15,9 @@ Only the one reference unit (a 16 GB/512 GB Xiaomi Pad 8 Pro) has an installed, 
 any other unit is not supported yet.** You can already build everything and do a zero-write RAM boot on your own
 unit (see [quick-start.md](quick-start.md)), but the write-to-disk step is pinned to the reference unit's
 geometry and is owner-assisted for now. A second unit (24 GB/1 TB) is prepared but its disk has never been
-written. Buying check: the tablet must be the SM8750 ("Snapdragon 8 Elite") model, not SM8950.
+written. Buying check: the tablet must be the SM8750 ("Snapdragon 8 Elite") model, not SM8950. A unit with 8 GB or
+12 GB of RAM has a RAM profile of its own (the "RAM SKUs" table in [INSTALL.md](INSTALL.md)): defined and covered
+by host tests, **not verified on a real unit**; the tooling refuses any size that is not 8, 12 or 16 GB.
 
 **Can I just download and install it?**
 This is a source-only developer preview. The release carries our sources, build recipes and (from CI) our own

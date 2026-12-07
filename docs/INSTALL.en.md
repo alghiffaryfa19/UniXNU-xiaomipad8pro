@@ -28,8 +28,42 @@ reference units.
 | Model | Xiaomi Pad 8 Pro, 25091RP04C, Snapdragon 8 Elite (SM8750); not the SM8950 model | [SKILL §1.3](../skills/install-piano-macos/SKILL.md) |
 | Storage | 512 GB (the tooling's default layout); a 1 TB layout exists in the tooling; 256 GB is not covered | SKILL "Known gaps" G10 |
 | System | stock HyperOS **OS3.0.303.0** on **slot A**; newer builds must be downgraded first | [quick-start.md](quick-start.md) §0 |
+| RAM | 16 GB: verified on both reference units. 8 GB / 12 GB: defined in the RAM profile table, **not verified on a real unit**; any other size is refused by the tooling | "RAM SKUs (8 GB / 12 GB / 16 GB)" below |
 | Bootloader | unlocked through Xiaomi's official process (Xiaomi account and waiting period); `fastboot getvar unlocked` says `yes` | SKILL §1.3 |
 | Battery and cable | above 50 %; a USB-C data cable straight to the computer, no hub | SKILL §1.3 |
+
+### RAM SKUs (8 GB / 12 GB / 16 GB)
+
+XNU manages one contiguous DRAM range: on every unit the hole-free run starts at `0x8c0000000` and ends at the SKU's DDR top. The
+table below is the three SKUs; every number comes from `tooling/adt/ram_profiles.py` (the design of the 2026-12-07 RAM
+profile analysis, extended to 8 GB by the same rules):
+
+| SKU | DDR top | DRAM run | XNU window | `/pram` (panic log region) | GPU memory cap | Status |
+|---|---|---|---|---|---|---|
+| 16g | `0xc00000000` | 13 GiB | 13308 MiB | `0xbffe00000` | 10240 MiB | measured on the reference unit's running device tree; both reference units run it |
+| 12g | `0xb00000000` | 9 GiB | 9212 MiB | `0xaffe00000` | 6144 MiB | **not verified on a real unit**: inferred from the SM8750 12 GB memory maps on disk (2+4+6 GiB) |
+| 8g | `0xa00000000` | 5 GiB | 5116 MiB | `0x9ffe00000` | 2048 MiB | **not verified on a real unit**: inferred by address arithmetic only (DDR top = `0x800000000` + the nominal size); no 8 GB map was ever read |
+
+- **Window** = run less 4 MiB (`/pram`'s 1 MiB and the kernel collection's offset in its 2 MiB block); **GPU memory cap** = window less
+  3068 MiB (the margin the 16 GB release kept outside the cap), rounded to the GiB. The 8 GB row's other kernel budgets need no
+  value of their own; the reason per item is in the header of `ram_profiles.py`.
+- **The SKU is decided by the tablet's own device tree** (XBL trains the DDR, ABL writes `/memory` from it), never by `hw.memsize`
+  (that is our own window) and never by a guess. On Android, no root needed:
+
+  ```sh
+  adb shell cat /sys/firmware/devicetree/base/memory/reg > memory-reg.bin
+  python3 tooling/adt/ram_profiles.py --dt-reg memory-reg.bin
+  ```
+
+  It prints the SKU; a size no row describes is refused (exit 2) with the measured top.
+- **Build:** `PIANO_RAM_PROFILE=12g` (or `8g`) with `tooling/k27/build-native-image.sh` makes `out/adt/piano-k27-12g.adt`; then
+  `tooling/persist/build-esp.py --profile daily --ram 12g`. An explicit `--ram 8g|12g|16g` is the override: the ADT given must be
+  that SKU's, and the entries get the SKU's `piano-gpu-mem-cap-mib`. `check-ram-window.py --unit-run-top` checks an ADT against a
+  measured top.
+- **Everything built for a 16 GB unit is byte for byte what it was** (the default and the `--ram 16g` ADT are the same bytes; the
+  16 GB ESP record gains no field).
+- **The installer** writes an ESP only when its SKU fits the unit's DDR run (both tops are printed when it does not); the 8 GB and
+  12 GB ESPs were never verified on a real unit, so they also need an explicit `--unverified-ram`.
 
 ### Computers and inputs
 

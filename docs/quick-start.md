@@ -71,6 +71,18 @@ the USB cable connects, Wi-Fi joins, and battery readings look sane (skill §4 h
 boots and misbehaves, reboot — a RAM boot never touched your disk. Getting here means your unit's build chain
 works; it is the release's verified stranger deliverable.
 
+**A unit with 8 GB or 12 GB of RAM needs an image of its own SKU.** The default image describes 16 GB of DRAM: do not
+RAM-boot it on a smaller unit (on 8 GB DarwinBoot draws no window at all; on 12 GB the window shrinks but the panic
+region points past the DDR). Read the SKU from the unit's own device tree on Android, no root needed, then build for it:
+
+```sh
+adb shell cat /sys/firmware/devicetree/base/memory/reg > memory-reg.bin
+python3 tooling/adt/ram_profiles.py --dt-reg memory-reg.bin     # prints 8g, 12g or 16g; refuses any other size
+PIANO_RAM_PROFILE=12g tooling/k27/build-native-image.sh          # the example for a 12 GB unit
+```
+
+8 GB and 12 GB are **not verified on a real unit**; see the "RAM SKUs" table in [INSTALL.md](INSTALL.md).
+
 ## 4. Install — owner-assisted for now
 
 **This is the honest part: installing on a unit other than the reference one is not supported yet.** The write
