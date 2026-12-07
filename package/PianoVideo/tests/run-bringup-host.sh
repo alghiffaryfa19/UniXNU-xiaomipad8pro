@@ -28,7 +28,7 @@ run_video_test() {
     hevc_mixed_verdict_host)
       python3 package/PianoVideo/tests/hevc_mixed_verdict_host.py
       ;;
-    irq_mmio_host|decode_controls_host|direct_fallback_host|direct_mode_host)
+    irq_mmio_host|decode_controls_host|direct_fallback_host|direct_mode_host|native_owner_host)
       python3 "package/PianoVideo/tests/$test.py" "$build_dir"
       ;;
     avc_4k_files_host)
@@ -63,7 +63,7 @@ run_video_test() {
   esac
 }
 
-tests=(bringup_host stream_host session_host native_two_session_host video_host geometry_host irq_host direct_host direct_fallback_host direct_mode_host hevc_host vp9_host av1_host enc_host enc_contract_host enc_hevc_host fixture_host
+tests=(bringup_host stream_host session_host native_two_session_host native_owner_host video_host geometry_host irq_host direct_host direct_fallback_host direct_mode_host hevc_host vp9_host av1_host enc_host enc_contract_host enc_hevc_host fixture_host
        vt_host vt_surface_host vt_sync_host vt_contract_host vt_encode_e2_contract_host vt_encode_g2_lease_host vt_encode_host
        vt_cancel_host video_vt_cancel_e1_handoff_host hevc_random_access_host main8_4k_contract_host avc_4k_host au_4m_host
        hevc_mixed_verdict_host irq_mmio_host decode_controls_host)

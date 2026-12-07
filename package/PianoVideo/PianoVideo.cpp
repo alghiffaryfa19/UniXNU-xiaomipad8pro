@@ -1359,7 +1359,7 @@ void encodeThread(void *service, wait_result_t)
 
 extern "C" bool piano_video_native_ready(void)
 {
-  return gArgs.level == 6 && gNativeLock && gNativeOpLock && gBringup.dmaHeld;
+  return gArgs.level == 6 && gNativeLock && gNativeOpLock && gBringup.dmaHeld && !gBringup.quarantineReason;
 }
 
 // Row 66 v4: two decoder leases, two independent 454 MiB arena views and one
@@ -1369,7 +1369,8 @@ extern "C" bool piano_video_native_ready(void)
 // loud VT refusal; the encoder remains mutually exclusive with both decoders.
 extern "C" unsigned piano_video_native_session_limit(void)
 {
-  return piano_video_native_ready() && session::wideReservationHeld(gBringup.dma.arenaBytes, gBringup.dma.extraArenaBytes) ? 2 : 1;
+  if (!piano_video_native_ready()) return 0;
+  return session::wideReservationHeld(gBringup.dma.arenaBytes, gBringup.dma.extraArenaBytes) ? 2 : 1;
 }
 
 // The 908 MiB dual-4K reservation is held, from any source (VideoMixedArena.h wideReservationHeld): piano-video-4k=1 or the
