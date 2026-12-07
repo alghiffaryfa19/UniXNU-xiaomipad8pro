@@ -5,6 +5,7 @@ fastboot/adb is ever invoked. The synthetic fixtures use a made-up serial and th
 facts of the second unit (the uncommitted 2026-11-30 host-checks notes) are used when present on this machine."""
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 D = Path(__file__).resolve().parents[2]
 SCRIPT = D / 'tooling/repro/detect-unit.py'
 SAVED_GETVAR = D / 'the private evidence notes'
+PERSIST = D / 'tooling/persist'
 
 spec = importlib.util.spec_from_file_location('detect_unit', SCRIPT)
 du = importlib.util.module_from_spec(spec)
@@ -312,6 +314,88 @@ class CapacityClasses(unittest.TestCase):
             meminfo.write_text(f'MemTotal:       {kib} kB\nMemAvailable:   {kib // 2} kB\n')
             r, p = self.detect(64167936, meminfo=meminfo)
             self.assertEqual((r.returncode, p['ram_class']), (0, gib), f'{gib} GiB class')
+
+
+class RefusedDetection(unittest.TestCase):
+    """A REFUSED profile (detect-unit.py keeps the computed layout so a partial read is never lost) is consumed by nothing:
+    unit_profile.profile_of refuses the verdict before it looks at the layout, so every consumer does. Saved files only."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.dir = Path(cls.tmp.name)
+        (cls.dir / 'getprop.txt').write_text(GETPROP)
+        (cls.dir / 'meminfo.txt').write_text(MEMINFO)
+        (cls.dir / 'locked.txt').write_text(GETVAR.replace('unlocked:yes', 'unlocked:no'))
+
+    def detect(self, blocks, getvar, out):
+        """detect-unit.py for a stock unit of BLOCKS whose saved getvar is GETVAR (the userdata size agrees with the disk)."""
+        map_file = self.dir / f'map-{blocks}.txt'
+        map_file.write_text(stock_map(blocks))
+        return subprocess.run([sys.executable, str(SCRIPT), '--no-device', '--map', str(map_file), '--getvar', str(getvar),
+                               '--getprop', str(self.dir / 'getprop.txt'), '--meminfo', str(self.dir / 'meminfo.txt'),
+                               '--out', str(out)], capture_output=True, text=True, timeout=120)
+
+    def refused_profile(self, blocks=32083968):
+        out = self.dir / f'refused-{blocks}.json'
+        r = self.detect(blocks, self.dir / 'locked.txt', out)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        profile = json.loads(out.read_text())
+        self.assertEqual(profile['verdict'], 'REFUSED')
+        self.assertIsNotNone(profile['layout'])                         # the detector keeps what it computed
+        return out, profile
+
+    def test_profile_of_refuses_the_verdict_before_the_layout(self):
+        sys.path.insert(0, str(PERSIST))
+        import unit_profile
+        out, profile = self.refused_profile()
+        with self.assertRaises(ValueError) as cm:
+            unit_profile.profile_of(out)
+        self.assertIn('REFUSED detection', str(cm.exception))
+        self.assertIn('bootloader unlocked: no', str(cm.exception))      # the check that refused, by name
+        # by serial (maint-session's out/profiles/<serial>.json): refused the same, never silently pad1; --legacy-pad1
+        # takes the fixed layout as for any unusable profile and says why
+        (self.dir / f'{profile["serial"]}.json').write_text(out.read_text())
+        saved = unit_profile.PROFILES_DIR
+        try:
+            unit_profile.PROFILES_DIR = self.dir
+            with self.assertRaises(ValueError) as cm:
+                unit_profile.resolve(None, profile['serial'])
+            self.assertIn('REFUSED detection', str(cm.exception))
+            layout, source = unit_profile.resolve(None, profile['serial'], legacy_pad1=True)
+            self.assertEqual(layout.kind, 'pad1')
+            self.assertIn('REFUSED detection', source)
+        finally:
+            unit_profile.PROFILES_DIR = saved
+        # the same profile with its verdict OK loads: it is the verdict that is refused, not the table
+        ok = self.dir / 'ok-128.json'
+        ok.write_text(json.dumps({**profile, 'verdict': 'OK'}))
+        layout = unit_profile.profile_of(ok)
+        self.assertEqual((layout.kind, layout.serial, layout.table['policy']), ('pad2', profile['serial'], 'full-disk-macos'))
+
+    def test_the_install_tools_refuse_it_too(self):
+        """The consumers: write-plan-pad2.py, build-gpt-pad2.py and maint-session.py all refuse the verdict, and write
+        nothing; the same profile with the verdict OK reaches the layout (maint-session's dry run maps the unit)."""
+        out, _ = self.refused_profile()
+        ok = self.dir / 'ok-128.json'
+        ok.write_text(json.dumps({**json.loads(out.read_text()), 'verdict': 'OK'}))
+        plan = self.dir / 'plan'
+        r = subprocess.run([sys.executable, str(PERSIST / 'write-plan-pad2.py'), '--profile', str(out), '--out', str(plan)],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual((r.returncode, 'REFUSED detection' in r.stderr, plan.exists()), (1, True, False), r.stderr)
+        gpt = self.dir / 'gpt'
+        r = subprocess.run([sys.executable, str(PERSIST / 'build-gpt-pad2.py'), '--backup-dir', str(self.dir / 'no-bins'),
+                            '--profile', str(out), '--out', str(gpt)], capture_output=True, text=True, timeout=120)
+        self.assertEqual((r.returncode, 'REFUSED detection' in r.stderr, gpt.exists()), (1, True, False), r.stderr)
+        session = [sys.executable, str(PERSIST / 'maint-session.py'), '--dry-run', '--session', str(self.dir / 'session'), 'map']
+        r = subprocess.run([*session, '--profile', str(out)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('REFUSED: ' + out.name + ': a REFUSED detection', r.stderr + r.stdout)
+        env = dict(os.environ, PIANO_PERSIST_OUT=str(self.dir / 'persist'))
+        r = subprocess.run([*session, '--profile', str(ok)], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('done (dry run: nothing was sent)', r.stdout)
 
 
 if __name__ == '__main__':

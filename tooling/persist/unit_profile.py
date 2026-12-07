@@ -23,6 +23,7 @@ from pathlib import Path
 import common
 
 MARKER = 'pad2-size-rule'
+REFUSED = 'REFUSED'   # detect-unit.py's verdict of a detection that failed a check
 D = common.DEVICE
 PROFILES_DIR = None   # the out/profiles root (default D/'out/profiles'); a patch point for the tests
 
@@ -153,7 +154,11 @@ def _unit_layout(want, path, profile, root_parts, lp):
 def profile_of(path):
     """The pad2 UnitLayout of a unit layout profile JSON (size rule or triple os). Refuses anything the current rule or
     the profile's own spec does not reproduce today: a stale profile (older numbers), an unknown capacity, or a profile
-    without a known marker."""
+    without a known marker.
+
+    A detect-unit.py profile of verdict REFUSED is refused before its layout is looked at: the detector keeps the computed
+    table in a refused detection so a partial read is never lost, and no install tool may consume it (a getvar/LUN 0
+    disagreement, a locked bootloader, an unknown fingerprint: the unit is not what the table was computed for)."""
     path = Path(path)
     try:
         profile = json.loads(path.read_text())
@@ -161,6 +166,11 @@ def profile_of(path):
         raise ValueError(f'{path.name}: cannot read the profile ({exc})') from None
     if not isinstance(profile, dict):
         raise ValueError(f'{path.name}: not a JSON object')
+    if profile.get('verdict') == REFUSED:
+        failed = [str(check.get('what')) + (f': {check["detail"]}' if check.get('detail') else '')
+                  for check in profile.get('checks') or [] if isinstance(check, dict) and check.get('ok') is False]
+        raise ValueError(f'{path.name}: a REFUSED detection (verdict {REFUSED}' + (f': {"; ".join(failed)}' if failed else '') +
+                         '): its layout is never taken; re-detect the unit (detect-unit.py) and clear what it refused')
     lp = _load_layout_module()
     marker = profile.get('layout_kind')
     if marker == MARKER:

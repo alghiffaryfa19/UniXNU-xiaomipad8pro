@@ -183,7 +183,11 @@ def main():
                         'identity of --esp-record) instead of a plan; store-fresh --store-header takes it')
     a = p.parse_args()
 
-    layout, source = unit_profile.resolve(a.profile, None)
+    try:
+        layout, source = unit_profile.resolve(a.profile, None)
+    except ValueError as exc:
+        # a stale profile, an unmarked one, or a REFUSED detection (detect-unit.py): no plan is derived from it
+        raise SystemExit(f'REFUSED: {exc}') from None
     if layout.legacy:
         raise SystemExit(f'{a.profile}: the fixed pad1 layout never comes from a profile')
     if a.emit_header:
