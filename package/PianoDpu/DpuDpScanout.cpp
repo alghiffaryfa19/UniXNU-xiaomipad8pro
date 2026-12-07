@@ -233,6 +233,19 @@ Result Scanout::inspect(Occupancy &busy) const
   return Result::ok;
 }
 
+void Scanout::saveMixers()
+{
+  for (unsigned i = 0; i < active.path.count; ++i) {
+    const uint32_t m = lm(active.path.firstLm + i);
+    for (unsigned w = 0; w < kMixerWords; ++w) {
+      const uint32_t found = read(m + kMixerSavedRegs[w]);
+      // An unavailable word stays marked: the connect fails before anything is staged, the unwind neither writes nor checks it.
+      mixer[i][w] = found;
+      writeFailed |= found == UINT32_MAX;
+    }
+  }
+}
+
 void Scanout::stage()
 {
   const auto &p = active.path;
@@ -241,20 +254,32 @@ void Scanout::stage()
   for (unsigned i = 0; i < p.count; ++i) {
     const auto &pipe = kPipes[p.pipe[i]];
     const uint32_t s = pipe.base, m = lm(p.firstLm + i);
-    // Linear B,G,R,X memory, opaque RGB, rect 0 with no scaling or UBWC.
+    // Linear B,G,R,X memory, opaque RGB, rect 0 with no scaling or UBWC. The op mode's override and the
+    // software pixel extension (no repeat, no fetch, the source size as its window) as every reference
+    // format setup and the panel's live DMA4 cursor program them.
     write(s + kMultirect, 0);
-    write(s + kOpMode, 0);
-    write(s + kSrcFormat, 0x236ff);
-    write(s + kUnpack, 0x03020001);
+    write(s + kOpMode, kPipeOpMode);
+    write(s + kSrcFormat, kPipeFormat);
+    write(s + kUnpack, kPipeUnpack);
+    for (uint32_t ext : kPipePixelExt) {
+      write(s + ext, 0);
+      write(s + ext + 4, 0);
+      write(s + ext + 8, size);
+    }
     write(s + kSrcSize, size);
     write(s + kSrcXy, i * w);
     write(s + kOutSize, size);
     write(s + kOutXy, 0);
-    write(m + kLmOpMode, i ? bit(31) : 0);
+    // The right mixer of a pair keeps every other op-mode bit as found.
+    const uint32_t opMode = mixer[i][kMixerWords - 1];
+    write(m + kLmOpMode, (opMode == UINT32_MAX ? 0 : opMode & ~bit(31)) | (i ? bit(31) : 0));
     write(m + kLmOutSize, size);
-    write(m + kLmBgSrcSel, 0xc000 | pipe.id);
-    for (unsigned stage = 0; stage < kLmStages; ++stage)
-      write(m + lmStage(stage) + kLmFgSrcSel, kNoSource);
+    // The base stage blends nothing. The pipe sits on the first numbered stage, opaque; the stages above it carry nothing.
+    write(m + kLmBgSrcSel, kNoSource);
+    for (unsigned stage = 0; stage < kLmStages; ++stage) write(m + lmStage(stage) + kLmFgSrcSel, kNoSource);
+    write(m + lmStage(0) + kLmFgSrcSel, (kNoSource & 0xff00u) | pipe.id);
+    write(m + lmStage(0) + kLmBlendOp, kPipeStageBlend);
+    write(m + lmStage(0) + kLmConstAlpha, kPipeStageAlpha);
   }
 
   const auto &t = active.timing;
@@ -278,6 +303,20 @@ void Scanout::stage()
   write(kIntfDp + 0x068, 0);           // ACTIVE_DATA_HCTL
   write(kIntfDp + kIntfPanelFormat, 0x213f);
   route(true);
+}
+
+void Scanout::restoreMixers()
+{
+  // The two source selects end at "none" (never a stale staging: the pipe's address is cleared with them); the blend op, the
+  // constant alpha and the op mode return word for word as they were found.
+  static_assert(kMixerWords == 5, "the saved mixer words: base select, stage select, blend op, constant alpha, op mode");
+  for (unsigned i = 0; i < active.path.count; ++i) {
+    const uint32_t m = lm(active.path.firstLm + i);
+    write(m + kLmBgSrcSel, kNoSource);
+    write(m + lmStage(0) + kLmFgSrcSel, kNoSource);
+    for (unsigned w = 2; w < kMixerWords; ++w)
+      if (mixer[i][w] != UINT32_MAX) write(m + kMixerSavedRegs[w], mixer[i][w]);
+  }
 }
 
 void Scanout::route(bool enable)
@@ -403,24 +442,29 @@ Result Scanout::unwind(Result error)
     while (read(ctl(active.path.ctl) + kCtlSwReset) && --retries) io.delayUs(io.context, kPollUs);
     if (!retries) return Result::held;
     route(false);
-    for (unsigned i = 0; i < active.path.count; ++i) {
-      write(lm(active.path.firstLm + i) + kLmBgSrcSel, kNoSource);
-      write(kPipes[active.path.pipe[i]].base + kSrc0Addr, 0);
-    }
+    restoreMixers();
+    for (unsigned i = 0; i < active.path.count; ++i) write(kPipes[active.path.pipe[i]].base + kSrc0Addr, 0);
     io.barrier(io.context);
     const uint32_t c = ctl(active.path.ctl);
     if (writeFailed || read(kIntfDp + kIntfMux) != (muxFlags | 0xfu) || read(c + kCtlIntfActive) || read(c + kCtlIntfMaster) ||
         read(c + kCtlLayerActive) || read(c + kCtlPipeActive) || read(c + kCtlFetchActive) ||
         read(c + kCtlMerge3dActive) || read(c + kCtlFlush))
       return Result::held;
-    for (unsigned i = 0; i < active.path.count; ++i)
-      if (read(lm(active.path.firstLm + i) + kLmBgSrcSel) != kNoSource || read(kPipes[active.path.pipe[i]].base + kSrc0Addr))
+    for (unsigned i = 0; i < active.path.count; ++i) {
+      const uint32_t m = lm(active.path.firstLm + i);
+      if (read(m + kLmBgSrcSel) != kNoSource || read(m + lmStage(0) + kLmFgSrcSel) != kNoSource ||
+          read(kPipes[active.path.pipe[i]].base + kSrc0Addr))
         return Result::held;
+      for (unsigned w = 2; w < kMixerWords; ++w)
+        if (mixer[i][w] != UINT32_MAX && read(m + kMixerSavedRegs[w]) != mixer[i][w]) return Result::held;
+    }
     state = State::unbound;
   }
   if (!io.release(io.context, epoch, state == State::unbound)) return Result::held;
   state = State::free;
   info = {};
+  for (auto &row : mixer)
+    for (auto &word : row) word = 0;
   io = {};
   return error;
 }
@@ -478,6 +522,9 @@ Result Scanout::connect(uint64_t generation, const Connection &c, const Backend 
   muxFlags = mux & ~0xfu;
   state = State::staged;
   writeFailed = false;
+  saveMixers();
+  // A mixer word the lease cannot read is one it could not put back: refuse before anything is staged.
+  if (writeFailed) return unwind(Result::backend);
   stage();
   stageFrame(0, first);
   if (!flush(true) || !current()) return unwind(current() ? Result::backend : Result::stale);

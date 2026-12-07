@@ -157,7 +157,7 @@ struct Board {
        refuseRetire = false, refuseRelease = false, stuckStart = false, stuckFlush = false, stuckStop = false,
        stuckReset = false, malformedFrame = false, collideDuringAcquire = false, inspectDenied = false,
        loseDuringPrepare = false, loseDuringInspect = false, unreadableFrame = false, ignoreUnbind = false, ignoreStop = false,
-       retired = false;
+       unreadableMixer = false, retired = false;
 
   Board()
   {
@@ -233,6 +233,8 @@ struct Board {
       [](void *p, uint32_t off, uint32_t &value) {
         auto &b = at(p);
         if (b.unreadableFrame && off == kIntfBase + kIntfFrameCount) return false;
+        // A mixer word the lease cannot read is never written back at the unwind: the connect must refuse first.
+        if (b.unreadableMixer && off == kLmBase + 4 * kLmStride + lmStage(0) + kLmConstAlpha) return false;
         value = b.read(off);
         return true;
       },
@@ -298,15 +300,61 @@ struct Board {
   void connect(const Connection &c = hd) { CHECK(engine.connect(epoch, c, backend()) == Result::ok && vote); }
 };
 
+// The mixers as an unused pair is found (hotplug): nothing staged, arbitrary blend op, constant alpha and op mode.
+constexpr uint32_t kFoundBlend = 0x250, kFoundAlpha = 0x01ff0000, kFoundOpMode[2] = {0x3, 0x80000005};
+void seedUnusedMixers(Board &b)
+{
+  for (unsigned i = 0; i < 2; ++i) {
+    const uint32_t m = kLmBase + (4 + i) * kLmStride;
+    b.regs[m + kLmBgSrcSel] = 0xc0c0;
+    b.regs[m + lmStage(0) + kLmFgSrcSel] = 0xc0c0;
+    b.regs[m + lmStage(0) + kLmBlendOp] = kFoundBlend;
+    b.regs[m + lmStage(0) + kLmConstAlpha] = kFoundAlpha;
+    b.regs[m + kLmOpMode] = kFoundOpMode[i];
+  }
+}
+
+// While the lease is up each pipe carries the live DMA4 cursor's words (the op-mode override, format, unpack, a zero pixel
+// extension whose window is the source size) and sits on its mixer's first numbered stage under the opaque blend; the base stage
+// and the stages above blend nothing, and each mixer keeps the op-mode bits it was found with.
+void stagedWords(const Board &b, unsigned count, uint32_t width, uint32_t height)
+{
+  const uint32_t w = width / count, size = height << 16 | w;
+  for (unsigned i = 0; i < count; ++i) {
+    const uint32_t s = kPipes[8 + i].base, m = kLmBase + (4 + i) * kLmStride;
+    CHECK(b.read(s + kOpMode) == kPipeOpMode && b.read(s + kSrcFormat) == kPipeFormat && b.read(s + kUnpack) == kPipeUnpack);
+    CHECK(b.read(s + kSrcSize) == size && b.read(s + kOutSize) == size && b.read(s + kSrcXy) == i * w);
+    for (uint32_t ext : kPipePixelExt) CHECK(b.read(s + ext) == 0 && b.read(s + ext + 4) == 0 && b.read(s + ext + 8) == size);
+    CHECK(b.read(m + kLmBgSrcSel) == 0xc0c0 && b.read(m + kLmOutSize) == size);
+    CHECK(b.read(m + lmStage(0) + kLmFgSrcSel) == (0xc000u | kPipes[8 + i].id) &&
+          b.read(m + lmStage(0) + kLmBlendOp) == kPipeStageBlend && b.read(m + lmStage(0) + kLmConstAlpha) == kPipeStageAlpha);
+    for (unsigned stage = 1; stage < kLmStages; ++stage) CHECK(b.read(m + lmStage(stage) + kLmFgSrcSel) == 0xc0c0);
+    CHECK(b.read(m + kLmOpMode) == ((i ? 0x80000000u : 0u) | (kFoundOpMode[i] & 0x7fffffffu)));
+  }
+}
+
+// After the unwind the two source selects are "none" and the other three words are the found ones.
+void restoredWords(const Board &b, unsigned count)
+{
+  for (unsigned i = 0; i < count; ++i) {
+    const uint32_t m = kLmBase + (4 + i) * kLmStride;
+    CHECK(b.read(m + kLmBgSrcSel) == 0xc0c0 && b.read(m + lmStage(0) + kLmFgSrcSel) == 0xc0c0);
+    CHECK(b.read(m + lmStage(0) + kLmBlendOp) == kFoundBlend && b.read(m + lmStage(0) + kLmConstAlpha) == kFoundAlpha &&
+          b.read(m + kLmOpMode) == kFoundOpMode[i]);
+  }
+}
+
 void hotplug()
 {
   Board b;
+  seedUnusedMixers(b);
   const auto panelRegs = b.regs;
   b.regs[kIntfBase + kIntfFrameCount] = UINT32_MAX - 1;
   b.connect(uhd);
   using E = Board::Event;
   CHECK(b.events == std::vector<E>({E::acquire, E::prepare, E::flush, E::start, E::send}));
   CHECK(b.engine.head().generation == 1 && b.engine.head().frontSlot == 0 && b.engine.head().frame == 0);
+  stagedWords(b, 2, uhd.mode.horizontal.active, uhd.mode.vertical.active);
   CHECK(b.read(ctl1 + kCtlIntfActive) == 1 && b.read(ctl1 + kCtlLayerActive) == 0x30);
   CHECK(b.read(ctl1 + kCtlFetchActive) == 0x30 && b.read(ctl1 + kCtlMerge3dActive) == 4);
   CHECK(b.read(kIntfBase + kIntfMux) == 0x404 && b.read(kMerge3dBase[2] + 4) == 3);
@@ -328,11 +376,14 @@ void hotplug()
   CHECK(b.engine.disconnect(1) == Result::ok);
   CHECK(b.read(kIntfBase + kIntfMux) == 0x40f && !b.read(ctl1 + kCtlIntfActive));
   CHECK(!b.read(kMerge3dBase[2] + 4) && !b.read(kPipes[9].base + kSrc0Addr));
+  restoredWords(b, 2);
   for (auto [reg, value] : panelRegs)
     if (reg != kIntfBase + kIntfMux) CHECK(b.read(reg) == value);
   b.connect();
+  stagedWords(b, 1, hd.mode.horizontal.active, hd.mode.vertical.active);
   CHECK(b.engine.present(1, 0) == Result::stale && b.engine.disconnect(1) == Result::stale);
   CHECK(b.engine.head().generation == 2 && b.engine.disconnect(2) == Result::ok);
+  restoredWords(b, 1);
   CHECK(b.engine.connect(2, hd, b.backend()) == Result::stale);
 }
 
@@ -440,6 +491,21 @@ void failures()
   CHECK(failedStop.engine.connect(1, hd, failedStop.backend()) == Result::held && failedStop.vote && failedStop.retired);
   failedStop.ignoreStop = false;
   CHECK(failedStop.engine.disconnect(1) == Result::ok && !failedStop.vote && failedStop.retired);
+
+  // The mixers' found words: one the lease cannot read refuses the connect before anything is staged (nothing is ever written
+  // back from an unknown word); a restore store that fails keeps the lease until the retry reads back.
+  Board blind;
+  blind.unreadableMixer = true;
+  CHECK(blind.engine.connect(1, hd, blind.backend()) == Result::backend && !blind.engine.ownsLease() && !blind.vote);
+  for (uint32_t word : {kLmBgSrcSel, lmStage(0) + kLmFgSrcSel, lmStage(0) + kLmBlendOp, lmStage(0) + kLmConstAlpha, kLmOpMode}) {
+    Board r;
+    seedUnusedMixers(r);
+    r.connect(uhd);
+    r.skipStore = kLmBase + 5 * kLmStride + word;
+    CHECK(r.engine.disconnect(1) == Result::held && r.vote && !r.engine.head().generation);
+    CHECK(r.engine.disconnect(1) == Result::ok && !r.vote && !r.engine.ownsLease());
+    restoredWords(r, 2);
+  }
 }
 }  // namespace
 

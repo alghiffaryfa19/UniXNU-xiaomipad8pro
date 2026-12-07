@@ -1416,6 +1416,10 @@ struct StreamFixture {
       {kIntfBase + kIntfStride + kIntfStatus, 1}, {kIntfBase + 2 * kIntfStride + kIntfStatus, 1},
       {kIntfBase + 2 * kIntfStride + kIntfMux, 1},
       {kPipes[0].base + kSrc0Addr, 0xfc800000}, {kDsppBase + kPcc, 1}, {kTopIntrEn, 0x08000000},
+      // LM4 as an unused mixer is found: nothing staged anywhere, arbitrary words in the blend op, the constant alpha and the op mode.
+      {kLmBase + 4 * kLmStride + kLmBgSrcSel, 0xc0c0}, {kLmBase + 4 * kLmStride + lmStage(0) + kLmFgSrcSel, 0xc0c0},
+      {kLmBase + 4 * kLmStride + lmStage(0) + kLmBlendOp, 0x250}, {kLmBase + 4 * kLmStride + lmStage(0) + kLmConstAlpha, 0x01ff0000},
+      {kLmBase + 4 * kLmStride + kLmOpMode, 0x3},
     };
     aux.beforeClose([](void *p) {
       auto &f = *static_cast<StreamFixture *>(p);
@@ -1549,6 +1553,29 @@ struct StreamFixture {
       },
     };
   }
+
+  // While the lease is up, each DP pipe carries the words the live DMA4 cursor and the reference use (op-mode override, format,
+  // unpack, a zero pixel extension whose window is the source size), and sits on its mixer's first numbered stage under the opaque
+  // blend: the base stage and the stages above it blend nothing. The mixers' other op-mode bits are the ones they were found with.
+  void checkStagedPipe(unsigned count, uint32_t width, uint32_t height) const
+  {
+    using namespace pianodpu;
+    constexpr uint32_t foundOpMode = 0x3;   // what the unused mixers were found with (above)
+    const uint32_t w = width / count, size = height << 16 | w;
+    for (unsigned i = 0; i < count; ++i) {
+      const uint32_t s = kPipes[8 + i].base, m = kLmBase + (4 + i) * kLmStride;
+      CHECK(regs.at(s + kOpMode) == dp::kPipeOpMode && regs.at(s + kSrcFormat) == dp::kPipeFormat &&
+            regs.at(s + kUnpack) == dp::kPipeUnpack && regs.at(s + kMultirect) == 0);
+      CHECK(regs.at(s + kSrcSize) == size && regs.at(s + kOutSize) == size && regs.at(s + kSrcXy) == i * w && regs.at(s + kOutXy) == 0);
+      for (uint32_t ext : dp::kPipePixelExt)
+        CHECK(regs.at(s + ext) == 0 && regs.at(s + ext + 4) == 0 && regs.at(s + ext + 8) == size);
+      CHECK(regs.at(m + kLmBgSrcSel) == 0xc0c0 && regs.at(m + kLmOutSize) == size);
+      CHECK(regs.at(m + lmStage(0) + kLmFgSrcSel) == (0xc000u | kPipes[8 + i].id) &&
+            regs.at(m + lmStage(0) + kLmBlendOp) == dp::kPipeStageBlend && regs.at(m + lmStage(0) + kLmConstAlpha) == dp::kPipeStageAlpha);
+      for (unsigned stage = 1; stage < kLmStages; ++stage) CHECK(regs.at(m + lmStage(stage) + kLmFgSrcSel) == 0xc0c0);
+      CHECK(regs.at(m + kLmOpMode) == ((i ? 0x80000000u : 0u) | (foundOpMode & 0x7fffffffu)));
+    }
+  }
 };
 
 void testStreamLifecycle()
@@ -1643,6 +1670,7 @@ void testStreamLifecycle()
         const auto generation = f.session.generation();
         CHECK(generation > previous);
         CHECK(f.scanout.connect(generation, {sink, modes.modes[0], result.training.link}, f.backend()) == Result::ok);
+        f.checkStagedPipe(1, kTest1080p60.horizontal.active, kTest1080p60.vertical.active);
         if (profile == Stream::desktop) {
           CHECK(f.display.observe(f.scanout.head()).plug);
           CHECK(f.scanout.head().sink == sink && f.scanout.head().mode == kTest1080p60);

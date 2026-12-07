@@ -2,12 +2,28 @@
 #pragma once
 #include "DpuHw.h"
 #include "DpuDpDma.h"
+#include "DpuOverlayPlan.h"
 #include "../PianoDp/DpLinkTrain.h"
 
 namespace pianodpu::dp {
 
 constexpr unsigned kDpIntf = 0;
 constexpr unsigned kMaxMixerWidth = 2560;
+
+// A DP pipe is staged on a mixer's first numbered stage under an opaque blend; the base stage blends nothing. The reference never
+// blends at a base stage (its stage offset refuses DPU_STAGE_BASE; maxblendstages excludes the base layer) and the panel's live
+// paths stage their pipes the same way. The lease saves these mixer words before staging and restores them on the unwind.
+constexpr uint32_t kMixerSavedRegs[] = {kLmBgSrcSel, lmStage(0) + kLmFgSrcSel, lmStage(0) + kLmBlendOp, lmStage(0) + kLmConstAlpha,
+                                        kLmOpMode};
+constexpr unsigned kMixerWords = sizeof kMixerSavedRegs / sizeof kMixerSavedRegs[0];
+// A DMA pipe's linear opaque RGB words: SRC_FORMAT (8 bits per component, four unpacked elements, 32 bpp, linear), the B,G,R,X
+// unpack pattern, SRC_OP_MODE's pixel-extension override, and the three SW pixel-extension groups (left/right, top/bottom, requested
+// pixels). The same words run the panel's cursor on DMA4 (DpuCursorPlan.h); the reference sets the override in every format setup
+// and programs the pixel extension for all pipes.
+constexpr uint32_t kPipeFormat = 0x236ff, kPipeUnpack = 0x03020001, kPipeOpMode = 1u << 31;
+constexpr uint32_t kPipePixelExt[] = {0x100, 0x110, 0x120};
+// The stage's blend: the pipe's pixels, none of what is behind them (the panel's overlay base layer's words, DpuOverlayPlan.h).
+constexpr uint32_t kPipeStageBlend = pianodpu::overlay::kOpaqueBlend, kPipeStageAlpha = pianodpu::overlay::kFullForegroundAlpha;
 
 struct Occupancy {
   uint32_t ctl = 0, lm = 0, fetch = 0, pp = 0, merge = 0, intf = 0;
@@ -111,6 +127,10 @@ class Scanout {
   Backend io;
   Plan active;
   pianodpd::Head info;
+  // Each mixer's base source select, first numbered stage (source, blend op, constant alpha) and op mode as found before the
+  // lease staged the pipe (UINT32_MAX: the word could not be read, which refuses the connect before anything is staged). The
+  // unwind ends the two selects at "none" and writes the other three back word for word.
+  uint32_t mixer[2][kMixerWords]{};
 
   bool current() const { return io.current(io.context, epoch); }
   pianodpd::Result unwind(pianodpd::Result error);
@@ -121,7 +141,9 @@ class Scanout {
   }
   void write(uint32_t reg, uint32_t value) { writeFailed |= !io.write(io.context, reg, value); }
   pianodpd::Result inspect(Occupancy &) const;
+  void saveMixers();
   void stage();
+  void restoreMixers();
   void route(bool enable);
   void stageFrame(unsigned slot, const Frame &);
   bool flush(bool full);
