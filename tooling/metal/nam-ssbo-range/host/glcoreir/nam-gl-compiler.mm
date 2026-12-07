@@ -143,8 +143,8 @@ static int compareInputs(void *llvmHandle, void *module, const char *stage, NSDa
     uint16_t count;
     const uint8_t *data = (const uint8_t *)description.bytes;
     if (description.length < 2) {
-        difference = "the input description is " + std::to_string(description.length) +
-                     " byte(s), shorter than its count";
+        difference = "the input description holds " + std::to_string(description.length) +
+                     " byte(s); its count alone needs 2";
         return -1;
     }
     memcpy(&count, data, 2);
