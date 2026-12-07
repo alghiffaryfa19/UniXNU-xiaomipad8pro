@@ -19,7 +19,8 @@ r5u7 = r5u6 + ONE kernel-collection change: PianoTouch busy pace (fix-touch-busy
 configuration, trust cache (r5u6's module identity kept, so the trust cache is r5u6's byte for byte) and userland.
 daily:    Round 5 daily ESP + the r5u7 KC (round 5 + PianoA830 GPU tsens sensor-fault fix + PianoTouch busy pace)
           + r5u's ADT (piano-audio-mic-quad=0 in the macOS tail) + rebuilt userland trust-cache module
-          + Data stage = the Round 5 stage (old per-tool agents) with NativeAdrenoMetal swapped.
+          + Data stage = the Round 5 stage (old per-tool agents) with NativeAdrenoMetal and, for the ssbo-range kit,
+            nam-gl-compiler swapped.
 fallback: plain Round 5 (KC, ADT, boot configuration, userland byte for byte) with the same
           trust set under a distinct additive module UUID.
 """
@@ -35,6 +36,7 @@ import tarfile
 import uuid
 
 from esp_payloads import replace_esp_payloads
+from release import GPU_ASSETS, GL_OLD_CDHASH, GL_OLD_SHA
 from release import (
     INSTALLED, BASE_BINDINGS, BASE_ESP, BASE_PACKAGE, BASE_SHA, BINDINGS, BK, D, DAILY, DAILY_BINDINGS,
     DAILY_PACKAGE, EXTRA_TRUST, INS, OSK_SETUP_DEST, OSK_SETUP_OLD_SHA, SET_KEY_NEW, SET_KEY_OLD, TURNIP_CDHASH, TURNIP_DEST, TURNIP_FILE, TURNIP_OLD_CDHASH, TURNIP_SHA, OSK_CDHASH, OSK_DEST, OSK_FILE, OSK_OLD_CDHASH, OSK_SHA, KC_COMMIT, KC_FILE, KC_PROOF, KC_SHA, NAM_COMMIT, NAM_DEST, NAM_KIT, NEW_NAM, OLD_NAM,
@@ -197,15 +199,27 @@ def compose_daily_package():
         assert inventory(R5_PACKAGE / name) == inventory(BASE_PACKAGE / name) if name != "deployment.tsv" else \
             digest(R5_PACKAGE / name) == digest(BASE_PACKAGE / name), name
     stage = base_stage
-    # The selected NAM replaces the stage's final18-sd2 NativeAdrenoMetal; Turnip t22 and the GL compiler stay.
+    # The selected NAM replaces the stage's final18-sd2 NativeAdrenoMetal. The ssbo-range kit also replaces the dp2 GL
+    # compiler; an older kit's present row keeps the base package's one. Turnip is replaced below from TURNIP_FILE.
     kit = {row["tablet_path"]: row for row in table(NAM_KIT / "trust-cache.tsv")}
     nam_row = kit[NAM_DEST]
     new_nam = NAM_KIT / "root" / NAM_DEST[1:]
     assert digest(new_nam) == nam_row["sha256"] and nam_row["cdhash"] == NEW_NAM
     assert gate.signatures(new_nam) == {"arm64e": NEW_NAM}
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--ignore-resources", new_nam], check=True)
+    gl_dest = str(PurePosixPath(NAM_DEST).with_name("nam-gl-compiler"))
+    gl_row = kit[gl_dest]
+    assert gl_row["lead_action"] in ("add", "present")
+    replace_gl = gl_row["lead_action"] == "add"
+    if replace_gl:
+        gl_sha, gl_cdhash = GPU_ASSETS["nam-gl-compiler"]
+        new_gl = NAM_KIT / "root" / gl_dest[1:]
+        assert gl_row["previous_cdhash"] == GL_OLD_CDHASH
+        assert digest(new_gl) == gl_row["sha256"] == gl_sha and gl_row["cdhash"] == gl_cdhash
+        assert gate.signatures(new_gl) == {"arm64": gl_cdhash}
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--ignore-resources", new_gl], check=True)
     for dest, row in kit.items():
-        if dest != NAM_DEST:
+        if dest != NAM_DEST and not (dest == gl_dest and replace_gl):
             assert digest(BASE_PACKAGE / "root" / dest[1:]) == row["sha256"]
     compose = BK / "compose-stage"
     shutil.rmtree(compose, ignore_errors=True)
@@ -248,6 +262,12 @@ def compose_daily_package():
     changes = {NAM_DEST.casefold(): change, OSK_DEST.casefold(): osk_change, TURNIP_DEST.casefold(): icd_change,
                OSK_SETUP_DEST.casefold(): setup_change, OSK_FIRST_BOOT_DEST.casefold(): first_change}
     expected_uploads = {current[7], osk[7], icd[7], setup[7], first[7]}
+    if replace_gl:
+        gl = manifest(compose)[gl_dest.casefold()]
+        assert gl[6] == GL_OLD_SHA == digest(compose / gl[7])
+        assert gate.signatures(compose / gl[7]) == {"arm64": GL_OLD_CDHASH}
+        changes[gl_dest.casefold()] = user.File(gl_dest, gl_sha, gl[3], f"{gl[4]}:{gl[5]}", new_gl)
+        expected_uploads.add(gl[7])
     # r5u9c B4: the PianoMonitor executable only (bundle seal, Info.plist, PkgInfo, embedded agents byte-identical).
     monitor = manifest(compose)[MONITOR_DEST.casefold()]
     assert monitor[6] == MONITOR_OLD_SHA == digest(compose / monitor[7]) and monitor[2] == "1"
@@ -367,6 +387,8 @@ def compose_daily_package():
                              for p in sorted(PACKAGE.rglob("*")) if p.is_file() and p != index))
     rows = user.deployment(PACKAGE)
     assert rows[NAM_DEST.casefold()].sha == nam_row["sha256"]
+    if replace_gl:
+        assert rows[gl_dest.casefold()].sha == gl_row["sha256"]
     assert rows[STAGE_INSTALLER.casefold()].sha == new_installer
     typed = ["\t".join(new[key]) for key in sorted(overlay) if key in new and new[key][1] in ("agent", "daemon")]
     record = {"stage_rows": len(new), "deployment_rows": len(rows), "changed_stage_rows": sorted(new[k][8] for k in changed),
