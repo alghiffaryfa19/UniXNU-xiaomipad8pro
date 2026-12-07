@@ -341,10 +341,15 @@ class PianoUsbShellTest(unittest.TestCase):
         while not marker.exists() and time.monotonic() < until:
             time.sleep(0.025)
         self.assertTrue(marker.exists(), 'the shell must receive input while its output is backed up')
-        got += self.read_until(b'pressure-drained\r\n', 10)
+        # What must hold: the whole flood came through as one unbroken run and the shell then reported the drain. The
+        # interactive shell prints its prompt right after that line, and when the relay wakes late (a slow, loaded host: the
+        # macOS 26 runner) it forwards the two in one chunk; so the flood is measured up to the marker, not to the end of what
+        # was read. The window is wide because a slow host drains slower; the read ends as soon as the marker arrives.
+        got += self.read_until(b'pressure-drained\r\n', 30)
         self.assertEqual(marker.read_bytes(), b'fragmented')
-        self.assertTrue(got.endswith(b'pressure-drained\r\n'))
-        longest = max((len(run) for run in re.findall(rb'Q+', got)), default=0)
+        drained = got.find(b'pressure-drained\r\n')
+        self.assertGreaterEqual(drained, 0, 'the flood never drained')
+        longest = max((len(run) for run in re.findall(rb'Q+', got[:drained])), default=0)
         self.assertEqual(longest, 131072)
 
     def test_disconnect_reopens_with_a_fresh_shell(self):
