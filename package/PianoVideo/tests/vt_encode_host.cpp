@@ -182,6 +182,7 @@ extern "C" {
 bool piano_video_native_ready(){return true;}
 bool piano_video_native_wide_hevc(){return false;}
 bool piano_video_native_wide_avc(){return false;}
+unsigned piano_video_native_session_limit(){return 1;}
 int piano_video_native_open(uint32_t *sid){
   std::lock_guard guard(iris.lock);
   return iris.owner.acquire(sid);
