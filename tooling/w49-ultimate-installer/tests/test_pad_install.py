@@ -303,11 +303,17 @@ sys.stdout.buffer.write(raw[12:12+size])
 
     def test_registry_profile_must_be_the_units_own(self):
         """A registry record for unit A naming unit B's profile (B's ESP LBA and Data span) is a Stop before any device
-        call, and so is a profile that names no serial; the unit's own profile gives the Unit its geometry."""
+        call, and so are a profile that names no serial and a REFUSED detection (detect-unit.py keeps its layout); the
+        unit's own profile gives the Unit its geometry."""
         self.pad, self.state["serial"] = "third", "aaaa0001"
         foreign = self.layout_profile("bbbb0002", 257933312)
-        for bad, message in ((foreign, "the profile is unit bbbb0002's, not unit aaaa0001's"),
-                             (self.layout_profile("", 32083968), "the profile names no serial, so it cannot be taken for unit aaaa0001")):
+        refused = self.layout_profile("aaaa0001", 32083968)
+        refused.write_text(json.dumps({**json.loads(refused.read_text()), "verdict": "REFUSED",
+                                       "checks": [{"what": "bootloader unlocked", "ok": False, "detail": "no"}]}))
+        for bad, message in (
+                (foreign, "the profile is unit bbbb0002's, not unit aaaa0001's"),
+                (self.layout_profile("", 32083968), "the profile names no serial, so it cannot be taken for unit aaaa0001"),
+                (refused, "a REFUSED detection (verdict REFUSED: bootloader unlocked: no)")):
             with self.subTest(profile=bad.name):
                 self.env["PAD_INSTALL_UNITS"] = str(self.write("units.json", json.dumps(
                     {"third": self.registry_record("aaaa0001", bad)})))
