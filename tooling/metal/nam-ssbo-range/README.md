@@ -8,7 +8,7 @@ This directory is the source of the `NativeAdrenoMetal` executable and the `nam-
 | --- | --- |
 | `source/bridge-inputs/bridge-manifest.json` | the ordered 116-patch series with SHA-256 per patch, the two base trees (repository + commit, tree digest), the target spec and the Cargo lock |
 | `source/bridge-inputs/patches/` | the 116 manifest patches and four companions (two sidecar `.sha256` files, `frontend-abi-0001-indirect-command-buffers.patch`, `macos-0002-lowering-access.patch`) |
-| `source/work/adapter/` | the adapter base tree the manifest digests (`dbdda767…`), 107 files |
+| `source/work/adapter/` | the adapter base tree the manifest digests (`afdd992b…`), 107 files |
 | `source/build/c179-frontend-inputs/AdrenoMetal/` | the frontend base tree `relink-plugin.sh` digests (`e3f80382…`), 106 files |
 | `source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/` | the plugin and frontend series of this build: `plugin/*.patch` 0012–0017, `frontend/*.patch` 0001–0147 (85 files; the public `../turnip-a830/` carries 22 of them), the five frontend headers (`BrowserGpuImage.h`, `FamilyCallerPolicy.h`, `GLCoreIRProtocol.h`, `GLDrawableBroker.h`, `NAMRuntimeOptions.h`) and the host sources they are compiled with |
 | `source/build/c179-frontend-inputs/piano/package/NativeSoftMetal/frameworks/` | the `IOGPU.tbd` stub the link reads with `-F` |
