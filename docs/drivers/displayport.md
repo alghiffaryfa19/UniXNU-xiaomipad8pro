@@ -9,7 +9,7 @@ engine and the stream; `PianoDpu` owns the D5 scanout (the DP arena: INTF_0, CTL
 stream 0x800); `NativeGopDisplay` publishes the D6 physical head (the `piano-dp-physical` IOMFB, hot-plug, generation-checked swaps).
 The structural terms (`piano-dp-train`, `piano-dp-live`, `piano-dp-stream=2`, `piano-dpu-dp`, `piano-dpu-smmu=3`) are the defaults since
 `188512301` (2026-12-06). Without a DP partner nothing is admitted and no DP register is touched; `piano-dp=0` (or the level switch below)
-keeps the port USB. The analysis of what was left: `private/host-checks/20261207-dp/REA-dp-altmode.md`.
+keeps the port USB.
 [Fix-image gate](#fix-image-gate) · [PHY tables](../../data/dp/README.md) · [Hardware backlog, B8](../BACKLOG-hardware.md#2-backlog-b1b15)
 
 The daily baseline uses PianoDpu flips, fixed 120 Hz dual-link panel scanout and Night Shift routing. Use those same panel

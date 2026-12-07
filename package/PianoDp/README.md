@@ -4,7 +4,7 @@ piano's USB-C DisplayPort Alt Mode for native macOS 27 (backlog B8): the DP cont
 combo PHY, HPD and the alt-mode state from the DSP's USB-C port notifications, the DPU's second CTL/LM path. The IOService is inert without `piano-dp`
 (0: its probe declines); the installed default is `piano-dp=2` with training, the live provider and the desktop stream on, and nothing is admitted
 until a DP partner's notification arrives. Nothing DP has run on the tablet yet (2026-12-07): the wire side is the attended session of
-`docs/drivers/displayport.md` (Fix-image gate); the analysis of what was left: `private/host-checks/20261207-dp/REA-dp-altmode.md`.
+`docs/drivers/displayport.md` (Fix-image gate).
 
 - `piano-dp=1`, **D1**: a read-only survey. PianoDpu's display gate first (nothing of DISPCC without GCC's display AHB, nothing of
   MDSS/DPU without its GDSC, AHB and MDP clocks); DISPCC's DP branches and RCGs; the DP controller block by block, each only with
