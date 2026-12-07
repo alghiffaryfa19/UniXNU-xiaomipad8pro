@@ -158,3 +158,4 @@ tooling/w49-ultimate-r5u9d/test_legacy_agents.py        # ARGS: takes the old an
 tooling/w49-ultimate-r5u9d/test_osk_setup.py            # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
 tooling/w49-ultimate-r5u9d/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
 tooling/w49-ultimate-r5u9d/test_stage_transition_r5u9d.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-host.py # ARGS: takes the built nam-gl-compiler worker path (run by the NAM kit build; README of nam-ssbo-range)
