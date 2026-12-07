@@ -2123,18 +2123,30 @@ finally:
         self.state["orderly_reboot_stalls"] = True
         self.env["PAD_INSTALL_POLL_SECONDS"] = "5"
         pauses = []
+        base = time.monotonic()
         clock = Mock(wraps=time)
-        clock.monotonic.side_effect = lambda: time.monotonic() + sum(pauses)
+        # Frozen virtual clock: real scheduling never enters it, so the SSH-loss
+        # deadline is decided by virtual time alone (CI run 47818414934 leaked the
+        # real clock in and the poll loop ended 2.4 s short of the 60 s deadline).
+        clock.monotonic.side_effect = lambda: base + sum(pauses)
         def pause(seconds):
             pauses.append(seconds)
             if seconds == 0.02:
                 time.sleep(seconds)  # Let the real capture subprocess record its start before the orderly reboot.
         clock.sleep.side_effect = pause
-        with patch("pad_install.time", clock):
+        decisions = []
+        real_log = Install.log
+        def log(self, message):
+            if "console reboot fallback" in message:
+                decisions.append(clock.monotonic())
+            return real_log(self, message)
+        with patch("pad_install.time", clock), patch.object(Install, "log", log):
             rc, output = self.run_tool("--userland", self.root / "userland")
         self.assertEqual(rc, 0, output)
         self.assertIn("SSH did not disconnect within 60 s. Using the console reboot fallback.", output)
-        self.assertGreater(sum(pauses), 58)
+        self.assertEqual(len(decisions), 1)
+        # The fallback is decided by the virtual clock crossing the 60 s deadline, not by summed wall time.
+        self.assertGreaterEqual(decisions[0], base + 60)
         self.assertIn("Boot 2: PASS", output)
         calls = self.calls()
         orderly = next(i for i, (name, args, *_) in enumerate(calls) if name == "ssh" and args[-1].endswith("/sbin/reboot"))
