@@ -157,6 +157,7 @@ static void activateSettings(void)
 // The live-state flip through UniversalAccessCore's UAVirtualKeyboardSetEnabled (REA 2b): at the login window the user
 // default alone does not reach the panel (Gate A), this does — once the login-window feature is provisioned. The symbol
 // may be absent on some builds: every lookup is NULL-checked and the failure only logs, never crashes.
+// The call itself passes all four arguments the 27.3 function reads (see the typedef below).
 static void *gUAC;
 static void *openUAC(void)
 {
@@ -171,13 +172,17 @@ static int uaSetVirtualKeyboardEnabled(int on)
     os_log_error(gLog, "UniversalAccessCore dlopen failed: %{public}s", dlerror() ?: "unknown");
     return -1;
   }
-  typedef void (*UAVkSetEnabled)(BOOL);
+  // 27.3 declares it with four integer arguments: the second picks the enable branch and is stored into a second
+  // Universal Access preference, the third and fourth gate two optional routines. A one-argument call handed it whatever
+  // dlsym had left in x1-x3 at every show, hide and reopen, so every argument is explicit: 1 reproduces the usual branch,
+  // 0 and 0 skip the optional routines.
+  typedef void (*UAVkSetEnabled)(int, int, int, int);
   UAVkSetEnabled fn = (UAVkSetEnabled)dlsym(gUAC, "UAVirtualKeyboardSetEnabled");
   if (!fn) {
     os_log_error(gLog, "UAVirtualKeyboardSetEnabled absent in UniversalAccessCore");
     return -1;
   }
-  fn(on ? YES : NO);
+  fn(on ? 1 : 0, 1, 0, 0);
   os_log(gLog, "UAVirtualKeyboardSetEnabled(%{public}s) applied", on ? "YES" : "NO");
   return 0;
 }

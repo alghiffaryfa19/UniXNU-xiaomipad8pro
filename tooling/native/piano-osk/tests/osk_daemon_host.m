@@ -59,13 +59,20 @@ static NSString *runShim(const char *variable, NSArray<NSString *> *arguments)
   [task waitUntilExit];
   return task.terminationStatus ? nil : [[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding];
 }
-// Never resolve or call the host's real UAVirtualKeyboardSetEnabled.
+// Never resolve or call the host's real UAVirtualKeyboardSetEnabled. 27.3 reads four integer arguments from it: record
+// every one, so a call that passes fewer (dlsym leftovers in x1-x3) fails here at its first show, hide or reopen.
 static unsigned gLiveCalls;
 static int gLiveLast = -1;
-static void stubLiveKeyboard(BOOL on)
+static int gLiveArgs[4];
+static void stubLiveKeyboard(int on, int second, int third, int fourth)
 {
   ++gLiveCalls;
   gLiveLast = !!on;
+  gLiveArgs[0] = on;
+  gLiveArgs[1] = second;
+  gLiveArgs[2] = third;
+  gLiveArgs[3] = fourth;
+  assert((on == 0 || on == 1) && second == 1 && third == 0 && fourth == 0);
   if (useShims) {
     FILE *log = fopen(getenv("PIANO_OSK_LIVE_LOG"), "a");
     assert(log && fprintf(log, "%d\n", !!on) > 0);
@@ -456,12 +463,14 @@ int main(int argc, const char **argv)
     buttonTapped();
     assert(prefWrites == 0 && activateCalls == 0 && prefValue() == 1 && gPinned == 1 && gUserHid == 0);
     assert(gLiveCalls == 1 && gLiveLast == 0 && gReopenTimer);
+    assert(gLiveArgs[0] == 0 && gLiveArgs[1] == 1 && gLiveArgs[2] == 0 && gLiveArgs[3] == 0);   // 27.3: four explicit arguments
     buttonTapped();
     assert(gLiveCalls == 1);
     {
       const CFAbsoluteTime r0 = CFAbsoluteTimeGetCurrent();
       while (gReopenTimer && CFAbsoluteTimeGetCurrent() - r0 < 2.0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
       assert(!gReopenTimer && gLiveCalls == 2 && gLiveLast == 1 && prefWrites == 0 && activateCalls == 0 && prefValue() == 1);
+      assert(gLiveArgs[0] == 1 && gLiveArgs[1] == 1 && gLiveArgs[2] == 0 && gLiveArgs[3] == 0);
     }
     reset();
     gExternal = 0;
@@ -849,7 +858,7 @@ int main(int argc, const char **argv)
     const char *badLw[] = { "piano-osk-watch", "--loginwindow", "maybe" };
     assert(oskWatchMain(3, badLw) == 64);
     puts("osk daemon harness: show/hide edges, boot observation, opt-out, open-only button tap + pin, Aqua re-assert guard (notification + 1 s one-shot), keyboard edges -> dot, long-press dot close, last keyboard gone -> expanded/dot by focus, virtual-HID exclusion by id, HID enumeration with our "
-         "stand-ins excluded, IOHIDDevice/usage matching, matched() wiring "
+         "stand-ins excluded, IOHIDDevice/usage matching, matched() wiring, the four-argument live call (on, 1, 0, 0) "
          "and argument handling passed");
   }
   return 0;
