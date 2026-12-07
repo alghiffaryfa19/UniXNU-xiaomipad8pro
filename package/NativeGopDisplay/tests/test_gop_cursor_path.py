@@ -14,10 +14,12 @@ body = driver[start:driver.index('\n}', start) + 2]
 main = r'''
 using namespace gopcompose;
 // One swap through the role mapping and the pipeline, then the copy thread's cursor step for it.
-static bool present(NativeGopDisplay &d, LayerRoles &roles, Pipeline &pipe, const SwapLayers &in, const SlotKind kinds[kLayers])
+static bool present(NativeGopDisplay &d, LayerRoles &roles, Pipeline &pipe, const SwapLayers &in, const SlotKind kinds[kLayers],
+                    Job *presented = nullptr)
 {
   LayerChange change;
   const auto job = pipe.swapJob(roles.resolve(in, kinds), true, 1, true, &change);
+  if (presented) *presented = job;
   if (job.kind == Job::kNone) return false;
   Overlay o{};
   auto *glyph = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
@@ -82,6 +84,21 @@ int main()
   for (unsigned r = 0; r < unsigned(PianoDpuCursorResult::count); ++r) assert(!d.refusals[r]);
   gEnabled = true;
 
+  // A real DMA4 route refusal takes the same automatic fallback: no plane counter advances, the current job becomes a full
+  // single-plane composition with the pointer baked in, and the boot framebuffer returns to the panel.
+  const SwapLayers refusedSwap{.mask = 0x2, .surface = {nullptr, &arrow}, .x1 = 4, .y1 = 1, .dirty = {}};
+  SlotKind refusedKinds[kLayers];
+  kindsOf(refusedSwap, refusedKinds);
+  Job refusedJob;
+  d.dpu.refuseNext = true;
+  assert(!present(d, roles, pipe, refusedSwap, refusedKinds, &refusedJob));
+  assert(d.refusals[unsigned(PianoDpuCursorResult::route)] == 1 && d.fPlaneSwaps == swaps);
+  const Rect refusedCursor{4, 1, 128, 128};
+  const auto fallback = planJob(d.fPanel, refusedJob, refusedCursor, Rect{0, 0, 3200, 2136});
+  assert(fallback.full && fallback.cursorForced && fallback.bootBack && !fallback.tryFlip);
+  commitJob(d.fPanel, fallback, false, refusedCursor);
+  assert(!d.fPanel.flipped && d.fPanel.current && !d.fPanel.cursor.empty());
+
   // Review agy Diff B P1: a detached non-BGRA surface on slot 1 (video) is not the cursor.
   assert(slotKind(1, '420v', 1920, 1080, 3200, 2136) == SlotKind::other);
   assert(slotKind(1, 'RGhA', 64, 64, 3200, 2136) == SlotKind::other);
@@ -129,7 +146,7 @@ int main()
                                "job.base && !fRoles.baseSlot && !detachedOther"})
       assert(driver.find(needle) != std::string::npos);
   }
-  std::puts("NativeGopDisplay cursor path: 120 cursor-only moves -> 120 plane_moves, glyph/seed changes, swap-1952 desktop on slot 1, slot-1 video not a cursor, role scanout view passed");
+  std::puts("NativeGopDisplay cursor path: 120 cursor-only moves -> 120 plane_moves, glyph/seed changes, DMA4-refusal composition fallback, swap-1952 desktop on slot 1, slot-1 video not a cursor, role scanout view passed");
 }
 '''
 with tempfile.TemporaryDirectory() as temp:

@@ -47,6 +47,7 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
   uint32_t seed = 0;
   int32_t x = 0, y = 0;
   bool visible = false;
+  bool refuseNext = false;   // one DPU route refusal: NativeGopDisplay must compose the cursor into the desktop
 };
 
 struct NativeGopDisplay {
@@ -73,6 +74,11 @@ struct NativeGopDisplay {
   {
     assert(!c.glyph.surface || (c.glyph.width <= 128 && c.glyph.height <= 128 && "a desktop is never sent as the DMA4 glyph"));
     dpu.calls.push_back(c);
+    if (dpu.refuseNext) {
+      dpu.refuseNext = false;
+      c.result = PianoDpuCursorResult::route;
+      return false;
+    }
     c.result = PianoDpuCursorResult::shown;
     c.flushed = true;
     const bool show = c.glyph.surface != nullptr;
