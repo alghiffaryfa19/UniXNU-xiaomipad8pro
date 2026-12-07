@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import pad_install
 from pad_install import (
     MAILBOX_SIZE, MIB, NVMEM, PAD1_GPT, RAM_WINDOW, UNITS, Install, Stop, main, module_count, sdam_command, verify_live,
 )
@@ -259,6 +260,51 @@ sys.stdout.buffer.write(raw[12:12+size])
         self.state.update(ssh_iface=iface or self.units[self.pad].ssh_iface,
                           ssh_addresses={"1": "fe80::c98:671c:abcd:1", "2": "fe80::1c36:8e49:abcd:2",
                                          "3": "fe80::c98:671c:abcd:3", "4": "fe80::1c36:8e49:abcd:4"})
+
+    def layout_profile(self, serial, blocks):
+        """A unit layout profile of BLOCKS (layout_pad2.py's default policy) for SERIAL: what layout_pad2.py --json
+        completes and the operator fills the serial into."""
+        out = self.root / f"layout-{blocks}-{serial or 'noserial'}.json"
+        r = subprocess.run([sys.executable, "-B", str(HERE.parents[1] / "persist" / "layout_pad2.py"), "--blocks", str(blocks),
+                            "--json", str(out)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        profile = json.loads(out.read_text())
+        profile["serial"] = serial
+        out.write_text(json.dumps(profile))
+        return out
+
+    def registry_record(self, serial, profile=None):
+        """A registry record (PAD_INSTALL_UNITS) for SERIAL: its own `profile`, or its geometry written out."""
+        record = {"serial": serial, "maint_host": "10.80.1.46", "ssh_iface": "en11",
+                  "gpt": [sha(self.head), sha(self.tail)], "ram_run_top": 0xc00000000}
+        if profile:
+            record["profile"] = str(profile)
+        else:
+            record.update(esp_lba=90139648, esp_mib=1024, data_partition=[90401792, 34150395])
+        return record
+
+    def test_registry_profile_must_be_the_units_own(self):
+        """A registry record for unit A naming unit B's profile (B's ESP LBA and Data span) is a Stop before any device
+        call, and so is a profile that names no serial; the unit's own profile gives the Unit its geometry."""
+        self.pad, self.state["serial"] = "third", "aaaa0001"
+        foreign = self.layout_profile("bbbb0002", 257933312)
+        for bad, message in ((foreign, "the profile is unit bbbb0002's, not unit aaaa0001's"),
+                             (self.layout_profile("", 32083968), "the profile names no serial, so it cannot be taken for unit aaaa0001")):
+            with self.subTest(profile=bad.name):
+                self.env["PAD_INSTALL_UNITS"] = str(self.write("units.json", json.dumps(
+                    {"third": self.registry_record("aaaa0001", bad)})))
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc, output = self.run_tool()
+                self.assertEqual(rc, 1, output)
+                self.assertIn(f"STOP: registry unit 'third': {bad.name}: {message}", err.getvalue())
+        self.assertFalse(self.calls())
+        self.env["PAD_INSTALL_UNITS"] = str(self.write("units.json", json.dumps(
+            {"third": self.registry_record("aaaa0001", self.layout_profile("aaaa0001", 32083968))})))
+        with patch.dict(os.environ, self.env, clear=True):
+            unit = pad_install.extra_units()["third"]
+        self.assertEqual((unit.serial, unit.esp_lba, unit.esp_mib, unit.data_partition),
+                         ("aaaa0001", 7827456, 2048, (8351744, 31557631 - 8351744 + 1)))   # the 128 GB table's esp and macos_data
 
     def test_stock_esp_writer_commands_use_bundled_copies(self):
         env = {key: value for key, value in self.env.items() if not key.endswith("WRITER")}

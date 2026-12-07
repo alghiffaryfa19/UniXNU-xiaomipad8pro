@@ -151,10 +151,13 @@ def _unit_layout(want, path, profile, root_parts, lp):
                       refused_names=lp.uninstallable_names(want))
 
 
-def profile_of(path):
+def profile_of(path, serial=None):
     """The pad2 UnitLayout of a unit layout profile JSON (size rule or triple os). Refuses anything the current rule or
     the profile's own spec does not reproduce today: a stale profile (older numbers), an unknown capacity, or a profile
     without a known marker.
+
+    SERIAL, when a unit is named (resolve's --serial, a registry record's), must be the profile's own nonempty serial: a
+    profile is one unit's ESP LBA, ESP size and Data span, and is never taken for another unit.
 
     A detect-unit.py profile of verdict REFUSED is refused before its layout is looked at: the detector keeps the computed
     table in a refused detection so a partial read is never lost, and no install tool may consume it (a getvar/LUN 0
@@ -166,6 +169,15 @@ def profile_of(path):
         raise ValueError(f'{path.name}: cannot read the profile ({exc})') from None
     if not isinstance(profile, dict):
         raise ValueError(f'{path.name}: not a JSON object')
+    if serial is not None:
+        own = profile.get('serial')
+        if not isinstance(own, str) or not own:
+            raise ValueError(f'{path.name}: the profile names no serial, so it cannot be taken for unit {serial}: complete '
+                             'the profile with its serial (a copy of the template with the serial filled in, completed again '
+                             'with layout_pad2.py --triple-os SPEC.json --json PROFILE.json)')
+        if own != serial:
+            raise ValueError(f'{path.name}: the profile is unit {own}\'s, not unit {serial}\'s: its ESP LBA and Data span are '
+                             'that other unit\'s and are never taken for this one')
     if profile.get('verdict') == REFUSED:
         failed = [str(check.get('what')) + (f': {check["detail"]}' if check.get('detail') else '')
                   for check in profile.get('checks') or [] if isinstance(check, dict) and check.get('ok') is False]
@@ -224,24 +236,26 @@ def _triple_os_profile(path, profile, lp):
 
 
 def resolve(profile=None, serial=None, legacy_pad1=False):
-    """(layout, where it came from): --profile PATH wins, else the serial's out/profiles/<serial>.json.
+    """(layout, where it came from): --profile PATH wins, else the serial's out/profiles/<serial>.json. A unit that is
+    named must be the profile's own: the profile's serial is checked against the requested one whenever one is given
+    (the --serial's file, or --profile with --serial: maint-session).
 
     A --serial whose profile is missing or unreadable is REFUSED (ValueError naming the path): an unknown unit never
     silently becomes pad1 (2026-12-07 storage-SKU design D4). The fixed pad1 layout is taken only for an explicit
     legacy_pad1=True (`--legacy-pad1`: the 512 GB reference unit's own flows) or when there is neither a profile nor a
     serial (the pad1 tools' default kind, as before)."""
     if profile is not None:
-        return profile_of(profile), f'--profile {profile}'
+        return profile_of(profile, serial), f'--profile {profile}'
     if serial:
         path = profiles_root() / f'{serial}.json'
         if path.is_file():
             try:
-                return profile_of(path), str(path)
+                return profile_of(path, serial), str(path)
             except ValueError as exc:
                 if legacy_pad1:
                     return pad1_layout(), f'the fixed pad1 layout (--legacy-pad1; {path}: {exc})'
                 raise ValueError(f'{path}: not a usable unit profile ({exc}) — the fixed pad1 layout is never taken for '
-                                 'an unreadable profile (the unit is unknown); --legacy-pad1 is only for the 512 GB '
+                                 'an unreadable or another unit\'s profile; --legacy-pad1 is only for the 512 GB '
                                  'reference unit\'s own flows') from None
         if legacy_pad1:
             return pad1_layout(), f'the fixed pad1 layout (--legacy-pad1; no {path})'

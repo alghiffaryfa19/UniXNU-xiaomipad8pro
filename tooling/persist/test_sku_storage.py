@@ -409,6 +409,45 @@ class UnitProfile(unittest.TestCase):
             finally:
                 unit_profile.PROFILES_DIR = saved
 
+    def test_a_profile_is_never_taken_for_another_unit(self):
+        """A profile's ESP LBA and Data span are one unit's: when a unit is named (its out/profiles/<serial>.json, or
+        --profile with --serial) the profile's own nonempty serial must be it. Unit A's slot holding unit B's profile of
+        another storage class, and a completed template that names no serial, are refused; a size-rule profile the same."""
+        def profile(serial, blocks):
+            spec = layout.default_spec(blocks)
+            return {'layout_kind': layout.TRIPLE_OS_MARKER, 'serial': serial, 'layout_spec': spec,
+                    'layout': json.loads(json.dumps(layout.triple_os(spec)))}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            saved = unit_profile.PROFILES_DIR
+            try:
+                unit_profile.PROFILES_DIR = root
+                b = profile('bbbb0002', 257933312)                        # the 1 TB unit's
+                files = {'aaaa0001.json': b,                              # the 128 GB unit's slot: another unit's profile
+                         'bbbb0002.json': b,
+                         'cccc0003.json': profile('', 64167936),          # a completed template names no serial
+                         'dddd0004.json': {'layout_kind': unit_profile.MARKER, 'serial': 'bbbb0002',
+                                           'layout': json.loads(json.dumps(layout.table(257933312)))}}
+                for name, value in files.items():
+                    (root / name).write_text(json.dumps(value))
+                for serial, text in (('aaaa0001', 'the profile is unit bbbb0002\'s, not unit aaaa0001\'s'),
+                                     ('cccc0003', 'the profile names no serial, so it cannot be taken for unit cccc0003'),
+                                     ('dddd0004', 'the profile is unit bbbb0002\'s, not unit dddd0004\'s')):
+                    with self.subTest(serial=serial), self.assertRaises(ValueError) as cm:
+                        unit_profile.resolve(None, serial)
+                    self.assertIn(text, str(cm.exception))
+                foreign = root / 'aaaa0001.json'
+                with self.assertRaises(ValueError) as cm:
+                    unit_profile.resolve(foreign, 'aaaa0001')            # --profile with --serial is bound the same way
+                self.assertIn('not unit aaaa0001\'s', str(cm.exception))
+                # the unit's own profile is that unit's layout, whichever file names it; --profile alone is the operator's choice
+                own, _ = unit_profile.resolve(None, 'bbbb0002')
+                self.assertEqual((own.serial, own.esp_first, own.lun0_blocks), ('bbbb0002', 37187584, 257933312))
+                self.assertEqual(unit_profile.resolve(foreign, 'bbbb0002')[0].esp_first, 37187584)
+                self.assertEqual(unit_profile.resolve(foreign, None)[0].serial, 'bbbb0002')
+            finally:
+                unit_profile.PROFILES_DIR = saved
+
 
 @unittest.skipUnless(os.environ.get('PIANO_PAD2_BUILT_GPT'), 'env PIANO_PAD2_BUILT_GPT: the 1 TB reference unit\'s built '
                      'new-primary.bin / new-backup.bin (never committed: a real unit\'s GUIDs)')
