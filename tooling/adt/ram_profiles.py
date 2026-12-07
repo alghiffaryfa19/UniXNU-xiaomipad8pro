@@ -6,8 +6,8 @@ Every SM8750 piano map seen has its hole-free DRAM run from RUN_BASE (0x8c000000
 
   name  DDR top       run     XNU window (owned)      /pram        GPU cap    status
   16g   0xc00000000   13 GiB  0x33fc00000 = 13308 MiB  0xbffe00000  10240 MiB  measured (pad1's running DT; boots on both units)
-  12g   0xb00000000    9 GiB  0x23fc00000 =  9212 MiB  0xafe00000   6144 MiB  inferred: the SM8750 12 GB maps on disk (2+4+6 GiB)
-  8g    0xa00000000    5 GiB  0x13fc00000 =  5116 MiB  0x9fe00000   2048 MiB  inferred by arithmetic only: no 8 GB map was ever read
+  12g   0xb00000000    9 GiB  0x23fc00000 =  9212 MiB  0xaffe00000   6144 MiB  inferred: the SM8750 12 GB maps on disk (2+4+6 GiB)
+  8g    0xa00000000    5 GiB  0x13fc00000 =  5116 MiB  0x9ffe00000   2048 MiB  inferred by arithmetic only: no 8 GB map was ever read
 
 The rules (the 16g row reproduces today's literals exactly: that is the table's own regression test):
   owned       run - 4 MiB: /pram (1 MiB, run top - 2 MiB) and the kernel collection's offset in its 2 MiB block (configs/k27-adt.toml)
@@ -169,8 +169,10 @@ def of_dram(base, size):
 
 def run_top_of(banks):
     """The DDR top the unit's own memory ranges give: the end of the merged range [start, end) that holds RUN_BASE, else None
-    (no range holds the run base: a map this table does not know, or the ranges are not DRAM)."""
-    ends = [end for start, end in banks if start <= RUN_BASE < end]
+    (no range holds the run base: a map this table does not know, or the ranges are not DRAM). ABL's /memory splits the run
+    where the DDR regions meet (the 16 GB unit's: 0x8c0000000..0xa00000000 and 0xa00000000..0xc00000000), so the ranges are
+    merged first: both describe one hole-free run."""
+    ends = [end for start, end in merge(banks) if start <= RUN_BASE < end]
     return max(ends) if ends else None
 
 
@@ -200,7 +202,7 @@ def detect(run_top, memtotal_kib=None, ddr_bytes=None, class_gib=None):
         profile, how = LARGEST, f'DDR top {run_top:#x} is above {LARGEST.name}\'s {LARGEST.run_top:#x}: that row fits'
     else:
         low = max((p for p in PROFILES if p.run_top < run_top), key=lambda p: p.run_top, default=None)
-        return None, f'DDR run top {run_top:#x}', [
+        return None, f'DDR run top {run_top:#x}', problems + [
             f'DDR run top {run_top:#x} is no RAM profile: it is {f"between {low.name}\'s {low.run_top:#x} and " if low else "below "}'
             f'{next(p for p in PROFILES if p.run_top > run_top).run_top:#x} (known tops: '
             + ', '.join(f'{p.name} {p.run_top:#x}' for p in PROFILES) + ')']
@@ -346,9 +348,9 @@ def main():
     memtotal = ddr_bytes = None
     try:
         if given[0] == '--dt-reg':
-            run_top, where = run_top_of(dt_reg_pairs(a.dt_reg.read_bytes(), *a.cells)), '/memory/reg'
+            run_top, where = run_top_of(dt_reg_pairs(a.dt_reg.read_bytes(), *a.cells)), 'from /memory/reg'
         elif given[0] == '--iomem':
-            run_top, where = run_top_of(iomem_banks(a.iomem.read_text())), '/proc/iomem'
+            run_top, where = run_top_of(iomem_banks(a.iomem.read_text())), 'from /proc/iomem'
         else:
             run_top, where = a.unit_top, 'a given top'
         if a.meminfo:
@@ -359,14 +361,19 @@ def main():
     except (OSError, ValueError) as error:
         sys.exit(str(error))
     profile, how, problems = detect(run_top, memtotal, ddr_bytes)
+    if profile is None or problems:
+        # No row for this top, or a cross-check that disagrees: the JSON leaves ram_profile None and says why.
+        for problem in problems:
+            print('PROBLEM: ' + problem)
+        why = problems[-1] if profile is None else f'{how}: ' + '; '.join(problems)
+        print(f'REFUSED: {why}', file=sys.stderr)
+        if a.out:
+            a.out.parent.mkdir(parents=True, exist_ok=True)
+            a.out.write_text(json.dumps(unit_fact(None, run_top, how, problems), indent=1, sort_keys=True) + '\n')
+        return 2
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
-        a.out.write_text(json.dumps(unit_fact(profile, run_top, how, problems), indent=1, sort_keys=True) + '\n')
-    for problem in problems:
-        print('PROBLEM: ' + problem)
-    if profile is None or problems:
-        print(f'REFUSED: {how}' + (f': {problems[0]}' if problems else ''), file=sys.stderr)
-        return 2
+        a.out.write_text(json.dumps(unit_fact(profile, run_top, how), indent=1, sort_keys=True) + '\n')
     print(f'DDR run top {run_top:#x} ({where}): RAM profile {profile.name}: window {profile.window_mib} MiB, '
           f'/pram {profile.pram_base:#x}, GPU cap {profile.gpu_cap_mib} MiB; {status(profile)}')
     return 0

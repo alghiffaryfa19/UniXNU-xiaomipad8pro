@@ -129,6 +129,24 @@ class PanicPramArithmetic(unittest.TestCase):
                 if base is not None:
                     self.assertLess(base + (size or 0), 1 << 32, f'{name}: /chosen {role} is below 4 GiB')
 
+    def test_every_ram_profile_keeps_the_region_above_every_window(self):
+        """The other SKUs (tooling/adt/ram_profiles.py: 8g, 12g; the 16g row is the two tests above): the same contract per
+        row, from the table's own values."""
+        profiles = load('ram_profiles', TOOLS / 'ram_profiles.py')
+        self.assertEqual((profiles.get('16g').pram_base, profiles.PRAM_SIZE), (PRAM_BASE, PRAM_SIZE), 'the 16g row is this file')
+        for row in profiles.PROFILES:
+            with self.subTest(sku=row.name):
+                base, size = row.pram_base, profiles.PRAM_SIZE
+                self.assertEqual(base, row.run_top - (2 << 20), 'the top 1 MiB below the run top less 2 MiB')
+                self.assertGreaterEqual(base, profiles.RUN_BASE)
+                self.assertLessEqual(base + size, row.run_top, 'the region is inside the SKU\'s DRAM run')
+                self.assertEqual(base % BLOCK, 0)
+                self.assertGreaterEqual(size, EMBEDDED_PANIC_HEADER_SIZE)
+                self.assertLessEqual(0x100000, size, 'embedded-panic-log-size (both identity tomls)')
+                self.assertLess(profiles.RUN_BASE + (BLOCK - 1) + row.owned, base,
+                                'the window covers the panic region at some collection offset')
+                self.assertGreater(base, SUBSYSTEM_BAND[1])
+
 
 class PanicPramGenerated(unittest.TestCase):
     """The generated ADT bytes, when this host can run the generator."""
@@ -191,6 +209,27 @@ class PanicPramGenerated(unittest.TestCase):
                                  '--kc', str(kc), '--fd', str(fd)], capture_output=True, text=True, cwd=DEVICE)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f'window {RUN[0]:#x}..', result.stdout, 'the printed window line names the run base')
+
+    def test_other_sku_adts_keep_the_panic_region_their_own(self):
+        """--ram 12g / --ram 8g (tooling/adt/ram_profiles.py; neither verified on a real unit), both identity tables: /pram at
+        the SKU's run top less 2 MiB, the window and the ADT's DRAM the SKU's; embedded-panic-log-size unchanged."""
+        profiles = load('ram_profiles', TOOLS / 'ram_profiles.py')
+        common = load('persist_common', DEVICE / 'tooling/persist/common.py')
+        for identity in ('k27-adt.toml', 'k273-adt.toml'):
+            for name in ('12g', '8g'):
+                row = profiles.get(name)
+                with self.subTest(identity=identity, sku=name):
+                    adt = Path(self.tmp.name) / f'{identity}-{name}.adt'
+                    build_adt(adt, ('--identity', f'configs/{identity}', '--ram', name))
+                    tree = adt_dump().parse_tree(adt.read_bytes())
+                    self.assertEqual(self.pram_of(tree), (row.pram_base, PRAM_SIZE))
+                    chosen = self.chosen_of(tree)
+                    _, panic_size, _ = identity_values(identity)
+                    self.assertEqual(chosen['darwinboot-memory-size'], struct.pack('<Q', row.owned))
+                    self.assertEqual(chosen['embedded-panic-log-size'], struct.pack('<I', panic_size))
+                    self.assertEqual(struct.unpack('<QQ', chosen['dram-base'] + chosen['dram-size']),
+                                     (profiles.RUN_BASE, row.run))
+                    self.assertEqual(common.adt_ram_window(adt.read_bytes()), row.owned)
 
 
 if __name__ == '__main__':

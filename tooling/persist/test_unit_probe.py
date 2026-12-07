@@ -181,6 +181,30 @@ class TestPad1CutoverMap(unittest.TestCase):
                          [[0x85900000, 0x85ff0000], [0xa5600000, 0xa5f10000], [0x9000000000, 0x9000400000]])
         self.assertEqual(p['panel'], {'vendor': 'BOE', 'panel_id': '0x12'})
         self.assertEqual(p['dram']['source'], 'iomem')
+        self.assertIsNone(p['ram_profile'], 'these synthetic banks show no hole-free run from 0x8c0000000: no SKU is read')
+
+    def test_ram_profile_from_the_units_own_memory_ranges(self):
+        """The RAM SKU (tooling/adt/ram_profiles.py) is the end of the /memory range that holds 0x8c0000000: the two fields
+        every consumer reads (ram_profile, ram_run_top). A top no row describes, or a class that disagrees with it, is no
+        profile and an issue; without a dram section both stay None."""
+        low = [0x80000000, 0x40000000, 0x880000000, 0x2f6fd000, 0x8b0000000, 0x5500000, 0x8b5700000, 0x1e00000]
+        for gib, run, name in ((16, 0x340000000, '16g'), (12, 0x240000000, '12g'), (8, 0x140000000, '8g')):
+            with self.subTest(sku=name):
+                p = probe_of(stock_map(), dram={'dt_reg': [hex(x) for x in low + [0x8c0000000, run]]})
+                self.assertEqual((p['ram_profile'], p['ram_run_top'], p['ram_class_gib']), (name, 0x8c0000000 + run, gib))
+                self.assertFalse([i for i in p['issues'] if 'RAM profile' in i or 'DDR run top' in i])
+        # ABL's /memory splits the run where the DDR regions meet (the 16 GB unit's: 5120 MiB then 8192 MiB): still one run.
+        p = probe_of(stock_map(), dram={'dt_reg': [hex(x) for x in low + [0x8c0000000, 0x140000000, 0xa00000000, 0x200000000]]})
+        self.assertEqual((p['ram_profile'], p['ram_run_top']), ('16g', 0xc00000000))
+        p = probe_of(stock_map(), dram={'dt_reg': [hex(x) for x in low + [0x8c0000000, 0x1c0000000]]})   # ends at 0xa80000000
+        self.assertIsNone(p['ram_profile'])
+        self.assertEqual(p['ram_run_top'], 0xa80000000)
+        self.assertTrue(any('DDR run top 0xa80000000: no RAM profile' in i for i in p['issues']))
+        p = probe_of(stock_map(), dram={'dt_reg': [hex(x) for x in low + [0x8c0000000, 0x240000000, 0x1000000000, 0x300000000]]})   # and 12 GiB elsewhere: the 24 GB class
+        self.assertIsNone(p['ram_profile'], 'a 12 GB top whose banks add up to the 24 GB class: the views disagree')
+        self.assertTrue(any('disagree' in i for i in p['issues']))
+        p = probe_of(stock_map())
+        self.assertEqual((p['ram_profile'], p['ram_run_top']), (None, None))
 
 
 class TestPad2TripleOsMap(unittest.TestCase):
