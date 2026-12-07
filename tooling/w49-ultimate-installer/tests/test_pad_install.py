@@ -1858,7 +1858,11 @@ finally:
                       (self.run_folder() / "boot-01/panel-pre-gate.log").read_text())
         self.assertEqual((self.root / "desktop-panel-script").read_bytes(),
                          (HERE.parent / "release-bindings/panel-pre-gate.sh").read_bytes())
-        self.assertEqual(self.calls("piano-input"), [])
+        # With an input device the gate wakes the panel once before the first frame sample; no login is attempted.
+        self.assertEqual([row[1] for row in self.calls("piano-input")], [
+            ["--device", "/fixture/input", "move", "1", "0"], ["--device", "/fixture/input", "move", "-1", "0"],
+            ["--device", "/fixture/input", "key", "shift"]])
+        self.assertNotIn("Attempting keyboard login", output)
 
     def test_panel_failure_still_fails_after_console_is_ready(self):
         self.setup_image()
@@ -1867,6 +1871,34 @@ finally:
         self.assertEqual(rc, 1, output)
         self.assertIn("Boot 1: FAIL gui-unverified (panel pre-gate", output)
         self.assertNotIn("PASS-PENDING-LOGIN", output)
+
+    def test_panel_pre_gate_holds_the_display_until_the_gate_ends(self):
+        self.setup_image()
+        rc, output = self.run_panel_fixture()
+        self.assertEqual(rc, 0, output)
+        commands = [row[1][-1] for row in self.calls("ssh")]
+        holds = [i for i, command in enumerate(commands) if "caffeinate -d -u" in command]
+        probes = [i for i, command in enumerate(commands) if shlex.split(command)[7:9] == ["pad-gui-alive", "panel"]]
+        kills = [i for i, command in enumerate(commands) if command.startswith("/bin/kill 456")]
+        self.assertEqual((len(holds), len(kills)), (1, 1))
+        self.assertLess(holds[0], probes[0])  # the hold starts before the first frame sample
+        self.assertLess(probes[-1], kills[0])  # and is stopped when the gate ends
+        log = (self.run_folder() / "boot-01/panel-pre-gate.log").read_text()
+        self.assertIn("[panel hold] caffeinate -d -u -t 120 running as PID 456", log)
+        self.assertIn("[panel hold] caffeinate 456 released", log)
+        self.assertIsNone(json.loads((self.root / "state.json").read_text())["gate_caffeinate"])
+
+    def test_failed_panel_gate_still_releases_the_display_hold(self):
+        self.setup_image()
+        self.state["panel_stalled"] = True
+        rc, output = self.run_panel_fixture()
+        self.assertEqual(rc, 1, output)
+        self.assertIn("Boot 1: FAIL gui-unverified (panel pre-gate", output)
+        commands = [row[1][-1] for row in self.calls("ssh")]
+        self.assertIn("/bin/kill 456 2>/dev/null; /bin/true", commands)  # cleanup also on the failure path
+        log = (self.run_folder() / "boot-01/panel-pre-gate.log").read_text()
+        self.assertIn("[panel hold] caffeinate 456 released", log)
+        self.assertIsNone(json.loads((self.root / "state.json").read_text())["gate_caffeinate"])
 
     def prepare_pad1_deploy_replay(self):
         self.pad = "pad1"
