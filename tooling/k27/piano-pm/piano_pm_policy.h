@@ -320,7 +320,7 @@ piano_pm_irq_record(struct piano_pm_irq_mask *m, uint32_t id)
  * loop returns PIANO_WAKE_IRQ as it did before the mask. */
 static inline int
 piano_pm_irq_take(struct piano_pm_irq_mask *m, const struct piano_pm_irq_allow *a, uint32_t id,
-    bool (*mask)(uint32_t id, void *ctx), void *ctx)
+    bool (*mask_fn)(uint32_t id, void *ctx), void *ctx)
 {
 	if (piano_pm_irq_wakes(a, id) || !piano_pm_irq_maskable(id)) {
 		return PIANO_PM_IRQ_WAKE;
@@ -328,7 +328,7 @@ piano_pm_irq_take(struct piano_pm_irq_mask *m, const struct piano_pm_irq_allow *
 	if (piano_pm_irq_masked(m, id)) {
 		return ++m->again > PIANO_IRQ_AGAIN_MAX ? PIANO_PM_IRQ_LOST : PIANO_PM_IRQ_KEPT;
 	}
-	if (!mask(id, ctx)) {
+	if (!mask_fn(id, ctx)) {
 		return PIANO_PM_IRQ_LOST;
 	}
 	piano_pm_irq_record(m, id);
