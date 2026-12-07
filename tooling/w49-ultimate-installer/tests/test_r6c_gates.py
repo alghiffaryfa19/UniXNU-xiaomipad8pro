@@ -12,7 +12,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pad_gui_alive
-from pad_gui_alive import BootIdentity, GuiUnverified, verify_gui_alive, verify_panel_scanout, wake_panel
+from pad_gui_alive import (BootIdentity, GuiUnverified, PANEL_HOLD_SECONDS, verify_gui_alive, verify_panel_scanout,
+                           wake_panel)
 import pad_userland
 from pad_userland import aqua_session
 
@@ -49,7 +50,8 @@ class FakeRun:
 
     def remote(self, command, log, **kwargs):
         self.calls.append(command)
-        return self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        next_result = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        return next_result if next_result is not None else result(0, "456")
 
     def log(self, line):
         self.lines.append(line)
@@ -132,6 +134,8 @@ class PanelWakeTests(unittest.TestCase):
         frames = [500]
 
         def probe(_run, _log, _deadline, mode, _boot, *args):
+            if mode != "final":
+                run.calls.append("panel-sample")
             if mode == "final":
                 return {"LOG": [json.dumps({"count": 0, "finished": 1})], "CDHASH": ["90" * 20]}
             if self.inputs():
@@ -145,15 +149,16 @@ class PanelWakeTests(unittest.TestCase):
             verify_gui_alive(run, BOOT, {"90" * 20}, self.log, self.clock.now + pad_gui_alive.GUI_TIMEOUT)
         motions = self.inputs()
         self.assertEqual(motions, [["--device", "/fixture/input", "move", "1", "0"],
-                                   ["--device", "/fixture/input", "move", "-1", "0"]])
+                                   ["--device", "/fixture/input", "move", "-1", "0"],
+                                   ["--device", "/fixture/input", "key", "shift"]])
         self.assertTrue(any("after 1 panel wake(s)" in line for line in run.lines), run.lines)
-        self.assertIn("[panel wake] pointer nudge sent", self.log.read_text())
+        self.assertIn("[panel wake] pointer nudge and shift keystroke sent", self.log.read_text())
 
     def test_panel_scanout_wakes_a_dark_panel(self):
         run = FakeRun([None], self.root, "/fixture/input")
         with self.dark_until_woken(run):
             verify_panel_scanout(run, BOOT, self.log)
-        self.assertEqual(len(self.inputs()), 2)
+        self.assertEqual(len(self.inputs()), 3)
         self.assertTrue(any(line.endswith("after a panel wake") for line in run.lines), run.lines)
 
     def test_advancing_frames_need_no_input(self):
@@ -180,6 +185,25 @@ class PanelWakeTests(unittest.TestCase):
         run = FakeRun([None], self.root, "/fixture/input")
         self.assertFalse(wake_panel(run, self.log))
         self.assertIn("[panel wake unavailable: CalledProcessError]", self.log.read_text())
+
+    def test_panel_scanout_holds_the_display_until_the_gate_ends(self):
+        run = FakeRun([None], self.root, "/fixture/input")
+        with self.dark_until_woken(run):
+            verify_panel_scanout(run, BOOT, self.log)
+        hold = f"/usr/bin/nohup /usr/bin/caffeinate -d -u -t {PANEL_HOLD_SECONDS} </dev/null >/dev/null 2>&1 & echo $!"
+        self.assertEqual(run.calls[0], hold)
+        self.assertLess(run.calls.index(hold), run.calls.index("panel-sample"))
+        self.assertEqual(run.calls[-1], "/bin/kill 456 2>/dev/null; /bin/true")
+        log = self.log.read_text()
+        self.assertIn(f"[panel hold] caffeinate -d -u -t {PANEL_HOLD_SECONDS} running as PID 456", log)
+        self.assertIn("[panel hold] caffeinate 456 released", log)
+
+    def test_failed_panel_scanout_still_releases_the_display_hold(self):
+        run = FakeRun([None], self.root, None)
+        with self.dark_until_woken(run), self.assertRaisesRegex(GuiUnverified, "did not advance"):
+            verify_panel_scanout(run, BOOT, self.log)
+        self.assertEqual(run.calls[-1], "/bin/kill 456 2>/dev/null; /bin/true")
+        self.assertIn("[panel hold] caffeinate 456 released", self.log.read_text())
 
 
 if __name__ == "__main__":
