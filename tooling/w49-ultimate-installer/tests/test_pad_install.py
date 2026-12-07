@@ -162,9 +162,9 @@ sys.stdout.buffer.write(raw[12:12+size])
         return path
 
     def setup_image(self, count=40, window=RAM_WINDOW, lba=None):
-        self.write("ESP with spaces/esp.fixture", json.dumps(
-            {"count": count, "window": window, "lba": self.units[self.pad].esp_lba if lba is None else lba}))
-        self.write("original.fixture", json.dumps({"count": 1, "window": 256 * MIB, "lba": self.units[self.pad].esp_lba}))
+        lba = self.units[self.pad].esp_lba if lba is None else lba   # a registry unit's: its ESP LBA, given by the test
+        self.write("ESP with spaces/esp.fixture", json.dumps({"count": count, "window": window, "lba": lba}))
+        self.write("original.fixture", json.dumps({"count": 1, "window": 256 * MIB, "lba": lba}))
         self.write("ESP with spaces/esp.img.sha256", f"{self.digest}  {self.image}\n")
         self.stage_expected("test contents")
         self.register_rollback_userland("test contents")
@@ -299,12 +299,61 @@ sys.stdout.buffer.write(raw[12:12+size])
                 self.assertEqual(rc, 1, output)
                 self.assertIn(f"STOP: registry unit 'third': {bad.name}: {message}", err.getvalue())
         self.assertFalse(self.calls())
+        own = self.layout_profile("aaaa0001", 32083968)
         self.env["PAD_INSTALL_UNITS"] = str(self.write("units.json", json.dumps(
-            {"third": self.registry_record("aaaa0001", self.layout_profile("aaaa0001", 32083968))})))
+            {"third": self.registry_record("aaaa0001", own)})))
         with patch.dict(os.environ, self.env, clear=True):
             unit = pad_install.extra_units()["third"]
         self.assertEqual((unit.serial, unit.esp_lba, unit.esp_mib, unit.data_partition),
                          ("aaaa0001", 7827456, 2048, (8351744, 31557631 - 8351744 + 1)))   # the 128 GB table's esp and macos_data
+        self.assertEqual((unit.layout, unit.profile), ("pad2", own))       # the kind and the profile travel with the Unit
+
+    def registry_unit(self, label, serial, record, esp_mib):
+        """A third unit from PAD_INSTALL_UNITS (its maintenance image written as setUp does for the reference units); the
+        ESP image is ESP_MIB MiB, the size the registry record makes of the Unit."""
+        self.pad, self.state["serial"] = label, serial
+        self.env["PAD_INSTALL_UNITS"] = str(self.write("units.json", json.dumps({label: record})))
+        self.env[f"PAD_INSTALL_{label.upper()}_SSH_TARGET"] = "leo@fake-tablet"
+        self.write(f"repo/out/persistent/{serial}/maint/prepared.img", "fake maintenance")
+        self.write(f"repo/out/persistent/{serial}/maint/prepared.json", json.dumps({"serial": serial,
+                   "identity": {"device_ip": record["maint_host"]}, "prepared_sha256": sha(b"fake maintenance")}))
+        with self.image.open("wb") as image:
+            image.truncate(esp_mib * MIB)                               # sparse
+        with self.image.open("rb") as image:
+            self.digest = hashlib.file_digest(image, "sha256").hexdigest()
+
+    def test_a_registry_unit_with_a_profile_installs_through_the_profile_writer(self):
+        """P1-1: a third unit registered with its own unit layout profile is the pad2 kind whatever its label: the profile
+        writer runs with THAT profile on its command line (never pad1's legacy writer, never the pad2 reference unit's
+        profile), its maintenance boot is serial-checked, and its own serial is on every fastboot call."""
+        own = self.layout_profile("aaaa0001", 32083968)
+        self.registry_unit("third", "aaaa0001", self.registry_record("aaaa0001", own), esp_mib=2048)
+        self.setup_image(lba=7827456)                                    # the 128 GB table's ESP: LBA 7827456, 2 GiB
+        rc, output = self.run_tool()
+        self.assertEqual(rc, 0, output)
+        self.assertIn("Boot 1: PASS", output)
+        self.assertEqual(self.calls("writer1"), [])
+        call = self.calls("writer2")[0]
+        self.assertEqual(call[2:], ["10.80.1.46", "1"])
+        self.assertEqual(call[1][call[1].index("--profile") + 1], str(own))
+        self.assertNotIn("--legacy-writer", call[1])
+        self.assertNotIn(self.env["PAD_INSTALL_PAD2_PROFILE"], call[1])
+        self.assertIn("androidboot.serialno=aaaa0001", self.calls("maint-shell")[0][1][0])
+        self.assertTrue(all(call[1][:2] == ["-s", "aaaa0001"] for call in self.calls("fastboot")))
+        self.assertFalse(list(self.locks.iterdir()))
+
+    def test_a_registry_unit_with_its_geometry_written_out_keeps_the_pad1_writer(self):
+        """A record without a profile (the fixed legacy layout's numbers written out) is the pad1 kind: the legacy cutover
+        writer, as pad1 itself (the record's default window is the 16g one, so the writer gets the FD flag as pad2's does)."""
+        self.registry_unit("third", "aaaa0001", {**self.registry_record("aaaa0001"), "esp_mib": 1}, esp_mib=1)
+        self.setup_image(lba=90139648)
+        rc, output = self.run_tool()
+        self.assertEqual(rc, 0, output)
+        self.assertIn("Boot 1: PASS", output)
+        self.assertEqual(self.calls("writer2"), [])
+        call = self.calls("writer1")[0]
+        self.assertEqual(call[2:], ["10.80.1.46", "1"])
+        self.assertEqual(call[1][call[1].index("--legacy-writer") + 1], str(HERE.parent / "esp-write.py"))
 
     def test_stock_esp_writer_commands_use_bundled_copies(self):
         env = {key: value for key, value in self.env.items() if not key.endswith("WRITER")}
