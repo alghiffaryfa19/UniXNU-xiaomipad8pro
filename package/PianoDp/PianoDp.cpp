@@ -711,12 +711,15 @@ bool PianoDp::serviceStream()
 bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTicket &ticket)
 {
   const auto status = aux.trainingEvent(gArgs.train, e, ticket, fDiscovery);
+  const auto &result = fDiscovery;
+  char caps[48] = "";
+  if (result.capsRetries)
+    snprintf(caps, sizeof caps, "; receiver caps after %u retr%s", unsigned(result.capsRetries), result.capsRetries == 1 ? "y" : "ies");
   if (status == DpDiscoveryStatus::Trained) {
-    const auto &result = fDiscovery;
     fModes = buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8);
-    note("D3: CR/EQ and alignment, %u lanes at %u kHz after %u attempts; DPCD %#x, EDID %u blocks, %u RGB8 timings, audio %s",
+    note("D3: CR/EQ and alignment, %u lanes at %u kHz after %u attempts; DPCD %#x, EDID %u blocks, %u RGB8 timings, audio %s%s",
          result.training.link.lanes, result.training.link.rateKhz, result.training.attempts, result.caps.revision,
-         1u + result.edid.extensionCount, unsigned(fModes.count), result.edid.hasAudio() ? "yes" : "no");
+         1u + result.edid.extensionCount, unsigned(fModes.count), result.edid.hasAudio() ? "yes" : "no", caps);
     if (fStream != pianodpd::Stream::off && fModes.count && fAppliedLevel >= 3) {
       fTicket = ticket;
       fLink = result.training.link;
@@ -725,15 +728,14 @@ bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
       connectStream();
     }
   } else if (status == DpDiscoveryStatus::Probed) {
-    const auto &result = fDiscovery;
-    note("D3: probed at machdep.piano_usbc.dp=1: DPCD %#x, EDID %u blocks (no link training); route restored%s", result.caps.revision,
-         1u + result.edid.extensionCount, result.restorePending ? " pending" : "");
+    note("D3: probed at machdep.piano_usbc.dp=1: DPCD %#x, EDID %u blocks (no link training); route restored%s%s", result.caps.revision,
+         1u + result.edid.extensionCount, result.restorePending ? " pending" : "", caps);
   } else if (status == DpDiscoveryStatus::Disconnected) {
     note("D3: mainlink and AUX stopped, shared route restored");
   } else if (status != DpDiscoveryStatus::Ignored) {
-    note("D3: discovery %u (EDID read %u, parse %u, training %u, AUX %u)%s", unsigned(status),
-         unsigned(fDiscovery.edidRead), unsigned(fDiscovery.edidParse), unsigned(fDiscovery.training.status),
-         unsigned(fDiscovery.training.auxStatus), fDiscovery.restorePending ? ", shared route restore pending" : "");
+    note("D3: discovery %u (EDID read %u, parse %u, training %u, AUX %u, caps retries %u)%s", unsigned(status),
+         unsigned(result.edidRead), unsigned(result.edidParse), unsigned(result.training.status),
+         unsigned(result.training.auxStatus), unsigned(result.capsRetries), result.restorePending ? ", shared route restore pending" : "");
   }
   return aux.restorePending();
 }

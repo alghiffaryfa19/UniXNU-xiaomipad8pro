@@ -8,6 +8,12 @@ enum class DpEdidRead : uint8_t { Ok, InvalidBuffer, AuxError, InvalidEdid };
 
 constexpr bool dpTrainingEnabled(unsigned level, unsigned flag) { return level > 1 && flag == 1; }
 
+// The receiver-caps retry window after an alt-mode entry: a hub may re-attach its upstream link and leave AUX silent for a few
+// hundred milliseconds while HPD stays high (the reverse orientation on piano). The caps read is retried this often, this far
+// apart, while the route's witness holds; the AUX attempt bound of each read is unchanged.
+constexpr uint8_t kSinkCapsRetries = 15;
+constexpr unsigned kSinkCapsRetryUs = 150000;
+
 enum class DpDiscoveryStatus : uint8_t {
   Ignored, Trained, HpdLost, RouteError, CapsError, EdidError, TrainError, Disconnected, TopologyError,
   Probed,   // machdep.piano_usbc.dp=1: DPCD + EDID read, no link training; the route is closed again
@@ -19,6 +25,7 @@ struct DpDiscovery {
   DpEdidRead edidRead = DpEdidRead::AuxError;
   EdidStatus edidParse = EdidStatus::Ok;
   DpTrainResult training{.status = DpTrainStatus::InvalidCaps, .link = {}};
+  uint8_t capsRetries = 0;    // receiver-caps retries spent in the post-entry window (0..15)
   bool restorePending = false;
 };
 

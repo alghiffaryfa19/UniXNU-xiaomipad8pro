@@ -329,10 +329,19 @@ DpTrainResult DpAuxEngine::train(const DpReceiverCaps &caps)
 DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &result)
 {
   if (!hpd(event)) return DpDiscoveryStatus::RouteError;
-  if (!dp_train_detail::readReceiverCaps(*this, result.caps, result.training.auxStatus)) {
-    if (result.training.auxStatus != DpAuxStatus::Ack) result.training.status = DpTrainStatus::AuxError;
-    return DpDiscoveryStatus::CapsError;
+  // After an alt-mode entry a hub may re-attach its upstream link: AUX then answers nothing for a few hundred milliseconds while
+  // HPD stays high, so no new notification follows. Keep the route and re-read the receiver caps inside the retry window, as long as
+  // the route's witness holds (the reference driver's window: 15 retries, 150 ms apart, for the reverse orientation).
+  while (!dp_train_detail::readReceiverCaps(*this, result.caps, result.training.auxStatus)) {
+    const bool wire = result.training.auxStatus != DpAuxStatus::Ack && result.training.auxStatus != DpAuxStatus::HpdLost;
+    if (result.capsRetries == kSinkCapsRetries || !wire || !connected()) {
+      if (result.training.auxStatus != DpAuxStatus::Ack) result.training.status = DpTrainStatus::AuxError;
+      return connected() ? DpDiscoveryStatus::CapsError : DpDiscoveryStatus::HpdLost;
+    }
+    ++result.capsRetries;
+    io().delay(kSinkCapsRetryUs);
   }
+  if (!connected()) return DpDiscoveryStatus::HpdLost;
   if (result.caps.hasSinkCount()) {
     uint8_t count = 0;
     result.training.auxStatus = auxRead(kDpSinkCount, &count, 1);

@@ -75,7 +75,7 @@ struct Fake {
   uint32_t failRegisterValue = 0;
   unsigned claimAttempts = 0, claimCount = 0, unclaimCount = 0;
   unsigned reads = 0, resets = 0, dioAttempts = 0, failDioAt = 0;
-  unsigned statusReads = 0, dropHpdAt = 0;
+  unsigned statusReads = 0, dropHpdAt = 0, capsDelays = 0, dropCapsAt = 0;
   size_t storesAtDrop = 0, requestsAtDrop = 0;
   DpTrainingHpd *trainingHpd = nullptr;
   void (*replug)(Fake &) = nullptr;
@@ -140,6 +140,11 @@ struct Fake {
   void delay(unsigned interval)
   {
     us += interval;
+    // The receiver-caps window: HPD (the route) is lost during the Nth wait between two caps reads.
+    if (interval == kSinkCapsRetryUs && ++capsDelays == dropCapsAt) {
+      trainingHpd->observe(unplug);
+      dropCapsAt = 0;
+    }
     if (dropDuringPllWait && pllAt) {
       CHECK(regs[kPhy + 0x10] == 0x09);
       if (replug) replug(*this);
@@ -915,6 +920,95 @@ void testTrainingFailures()
   }
 }
 
+void testSinkCapsRetry()
+{
+  // The window's bound: the first read plus kSinkCapsRetries more, each kSinkCapsRetryUs after the last.
+  const auto capsReads = [](const Fake &f) {
+    return std::count_if(f.requests.begin(), f.requests.end(),
+                         [](const Transfer &r) { return !r.i2c() && r.read && r.address == 0; });
+  };
+  {
+    // One silent read (a hub re-attaching its upstream link), then the sink answers: trained, one wait.
+    Fake f;
+    prepareEdid(f, 1);
+    f.faults = {Fault::Nack};
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(4, true);
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
+    CHECK(result.capsRetries == 1 && capsReads(f) == 2 && f.capsDelays == 1 && f.faults.empty());
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+  {
+    // The AUX attempt bound of each read is unchanged: a timed-out read still spends its four attempts inside the window.
+    Fake f;
+    prepareEdid(f, 1);
+    f.faults = {Fault::Nack, Fault::Timeout, Fault::Nack};
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(4, true);
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
+    CHECK(result.capsRetries == 2 && capsReads(f) == 4 && f.capsDelays == 2 && f.faults.empty() && f.resets == 1);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+  {
+    // A sink that never answers: the window closes the route after exactly the bound, with the last wire status reported.
+    Fake f;
+    prepareEdid(f, 1);
+    f.faults.assign(kSinkCapsRetries + 1, Fault::Nack);
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(4, true);
+    DpDiscovery result;
+    const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
+    CHECK(status == DpDiscoveryStatus::CapsError && result.training.status == DpTrainStatus::AuxError);
+    CHECK(result.training.auxStatus == DpAuxStatus::Nack && result.capsRetries == kSinkCapsRetries);
+    CHECK(capsReads(f) == kSinkCapsRetries + 1 && f.capsDelays == kSinkCapsRetries && f.faults.empty());
+    CHECK(f.us >= kSinkCapsRetryUs * kSinkCapsRetries && !engine.active() && !result.restorePending);
+    checkUsbRestored(f, combo);
+  }
+  {
+    // HPD lost inside the window: the route is closed at once, no further read.
+    Fake f;
+    prepareEdid(f, 1);
+    f.faults.assign(3, Fault::Nack);
+    f.unplug = event(4, true, false);
+    f.dropCapsAt = 2;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    f.trainingHpd = &hpd;
+    const auto plug = event(4, true);
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::HpdLost);
+    CHECK(result.capsRetries == 2 && result.training.auxStatus == DpAuxStatus::HpdLost);
+    // The revocation is checked before the third read: nothing more reaches the wire (one scripted fault stays).
+    CHECK(capsReads(f) == 2 && f.capsDelays == 2 && f.faults.size() == 1 && !engine.active());
+    checkUsbRestored(f, combo);
+  }
+  {
+    // Caps the sink answered but that do not parse are not a wire failure: no retry, no wait.
+    Fake f;
+    prepareEdid(f, 1);
+    f.dpcd[1] = 0;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(4, true);
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::CapsError);
+    CHECK(result.capsRetries == 0 && result.training.auxStatus == DpAuxStatus::Ack && capsReads(f) == 1 && f.capsDelays == 0);
+    checkUsbRestored(f, combo);
+  }
+}
+
 void testTrainingFallback()
 {
   Fake f;
@@ -1610,6 +1704,7 @@ int main()
   testDefaultOff();
   testTrainingDiscovery();
   testTrainingFailures();
+  testSinkCapsRetry();
   testTrainingFallback();
   testTrainingHpdDrop();
   testTrainingMailbox();
