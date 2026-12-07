@@ -43,7 +43,7 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 PERSIST="$REPO/tooling/persist"
-SERIAL=${PIANO_SERIAL:-0c0d0093}
+SERIAL=${PIANO_SERIAL:-}                 # never a default unit: -s SERIAL or PIANO_SERIAL
 PROFILE_ARG=
 ATTACH=0
 while [ $# -gt 0 ]; do
@@ -57,8 +57,8 @@ while [ $# -gt 0 ]; do
 done
 STAGE=${1:-}
 [ -n "$STAGE" ] || { sed -n 2,40p "$0"; exit 2; }
-PROFILE=${PROFILE_ARG:-${PIANO_INSTALL_PROFILE:-$HOME/.config/piano/$SERIAL/profile.json}}
-[ -f "$PROFILE" ] || PROFILE=$HOME/.config/piano/$SERIAL/pad2-triple-os-1tb.json
+[ -n "$SERIAL" ] || { echo 'install-pad2.sh: no serial: pass -s SERIAL or set PIANO_SERIAL (there is no default unit)' >&2; exit 2; }
+PROFILE=${PROFILE_ARG:-${PIANO_INSTALL_PROFILE:-$HOME/.config/piano/$SERIAL/profile.json}}   # no fallback file name: the unit's own profile
 OUT=${PIANO_PERSIST_OUT:-$REPO/out/persistent/$SERIAL}
 RUN="$OUT/runs/$(date +%Y%m%d-%H%M%S)-$STAGE"
 mkdir -p "$RUN"

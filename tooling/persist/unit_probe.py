@@ -263,7 +263,7 @@ def classify(parts, blocks, lp):
         raise Refused(f'macos_data beside {", ".join(roots)}: the A/B roots belong to the phase-a layout '
                       'whose pool is macos_store — mix the pool layouts nowhere')
     if 'macos_store' in pools:
-        if blocks in lp.CAPACITIES:
+        if lp.capacity_of(blocks) is not None:      # any block count of a capacity class, not an exact allowlist
             table = lp.table(blocks)
             got = {name: (row[1] // 8, (row[1] + row[2]) // 8 - 1) for name, row in parts.items()
                    if name in POOL_NAMES and name != 'userdata'}
@@ -348,7 +348,7 @@ def overrides_of(kind, parts, blocks, seed_gib, lp, lun0):
         node, first, last = spans(pool)
         ov.update(pool_partition=pool, pool_first=first, pool_last=last)
         seed = seed_gib
-        if 'macos_store' in parts and blocks in lp.CAPACITIES:
+        if 'macos_store' in parts and lp.capacity_of(blocks) is not None:
             table = lp.table(blocks)
             seed, ov['data_store_lba'] = table['seed_gib'], table['data_store_lba']
             ov['window_blocks'], ov['seed_gib'] = table['window_blocks'], table['seed_gib']
@@ -410,8 +410,11 @@ def build_profile(source, probe, lp, serial=None, panel=None, seed_gib=None):
         raise Refused(f'getvar logical-block-size {gbs} != the map\'s {m["block_size"]}')
     overrides = overrides_of(kind, m['parts'], blocks, seed_gib or probe.get('seed_gib'), lp, m['lun0'])
     if kind == 'phase-a' and overrides['capacity_class'] is None:
-        issues.append('phase-a at an unmeasured capacity: the size rule cannot re-verify this table '
+        issues.append('phase-a outside every capacity class: the size rule cannot re-verify this table '
                       '(generic invariants only)')
+    if overrides['capacity_class'] is not None and not lp.capacity_measured(blocks):
+        issues.append(f'LUN 0 with {blocks} blocks is not a measured count: the {overrides["capacity_class"]} class is a band '
+                      'estimate (recorded, never a refusal)')
     partitions = {}
     for name, row in sorted(m['parts'].items()):
         if name not in POOL_NAMES and name != 'userdata':

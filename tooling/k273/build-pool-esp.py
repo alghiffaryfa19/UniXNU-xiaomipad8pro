@@ -121,6 +121,9 @@ def main():
     p.add_argument('--arg', action='append', default=[], type=common.boot_arg_edit, metavar='NAME=VALUE')
     p.add_argument('--drop-arg', action='append', default=[], metavar='NAME')
     p.add_argument('--esp-hiddsec', type=common.esp_hiddsec, metavar='LBA', help='start LBA of the ESP in both FAT32 BPBs')
+    p.add_argument('--esp-blocks', type=int, metavar='BLOCKS',
+                   help='the ESP size in 4096-byte blocks (default: the base record\'s partition, else the pad1 1 GiB); the '
+                        'triple-os ESP of every capacity class is 2 GiB = 524288 (layout_pad2.ESP_BLOCKS)')
     p.add_argument('--store-bounds', type=int, nargs=2, metavar=('FIRST', 'LAST'), help='inclusive LBAs of the pool Data partition')
     p.add_argument('--ubuntu-dir', type=Path, metavar='DIR', help='add the Ubuntu EFI-stub payload when the base has no Ubuntu entry')
     p.add_argument('--state', type=Path, help='pool-device.sh\'s state.env of the verified copies')
@@ -154,6 +157,9 @@ def build(a, base, base_img, image, state, uuids, state_sha):
         raise SystemExit(f'{base_img}: the FAT reader finds {fat["problems"]}')
     files = fat['files']
     esp_first = a.esp_hiddsec or (base.get('partition') or {}).get('first_lba', common.ESP_FIRST)
+    # The ESP's size follows the flags, else the base record's own partition: never pad1's common.ESP_BLOCKS as a default for
+    # another unit (the triple-os ESP of every capacity class is 2 GiB).
+    esp_blocks = a.esp_blocks or (base.get('partition') or {}).get('blocks', common.ESP_BLOCKS)
     if set(files) != set(base['files']) or any(h(files[n]) != v for n, v in base['files'].items() if v != 'private'):
         raise SystemExit(f'{base_img}: its files differ from its record {a.base.name}')
     text = files[TOML].decode()
@@ -242,7 +248,7 @@ def build(a, base, base_img, image, state, uuids, state_sha):
     want_files[pool_kc] = files[kc]
     want_files[pool_kc + '.adt'] = new_adt
     want_files[pool_kc + '.trustcache'] = files[trust]
-    geometry = {'partition': common.esp_partition(esp_first)}
+    geometry = {'partition': common.esp_partition(esp_first, esp_blocks)}
     if pool_only:
         geometry.update({'store': store, 'root_partition': None, 'seed': seed_info,
                          'data_store': {**(base.get('data_store') or {}), 'seed': seed_info['identity_sha256'],
@@ -266,7 +272,7 @@ def build(a, base, base_img, image, state, uuids, state_sha):
             (stage / path).write_bytes(data)
         for path in [stage, *stage.rglob('*')]:
             build_esp.os.utime(path, (build_esp.EPOCH, build_esp.EPOCH))
-        build_esp.mtools('mformat', '-C', '-F', '-S', '5', '-M', '4096', '-T', str(common.ESP_BLOCKS), '-h', '1', '-s', '1', '-c', '1',
+        build_esp.mtools('mformat', '-C', '-F', '-S', '5', '-M', '4096', '-T', str(esp_blocks), '-h', '1', '-s', '1', '-c', '1',
                          '-H', str(esp_first), '-v', build_esp.LABEL, '-N', build_esp.SERIAL, '-i', str(image), '::')
         if esp_first != common.ESP_FIRST:
             common.set_esp_hiddsec(image, esp_first)
@@ -283,9 +289,9 @@ def build(a, base, base_img, image, state, uuids, state_sha):
     if new['problems']:
         raise SystemExit(f'{image}: the FAT reader finds {new["problems"]}')
     problems = []
-    if image.stat().st_size != common.ESP_BLOCKS * common.LBA:
+    if image.stat().st_size != esp_blocks * common.LBA:
         problems.append('image size')
-    if new['sector_bytes'] != 4096 or new['sectors_per_cluster'] != 1 or new['total_sectors'] != common.ESP_BLOCKS:
+    if new['sector_bytes'] != 4096 or new['sectors_per_cluster'] != 1 or new['total_sectors'] != esp_blocks:
         problems.append('geometry')
     if new['hidden_sectors'] != esp_first or new['label'] != build_esp.LABEL or new['serial'] != build_esp.SERIAL:
         problems.append('hidden sectors, label or serial')

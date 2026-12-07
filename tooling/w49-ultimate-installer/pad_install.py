@@ -84,6 +84,7 @@ class Unit:
     esp_mib: int
     gpt: tuple
     data_partition: tuple
+    ram_window: int = RAM_WINDOW   # the ADT RAM window an ESP of this unit may carry (both reference units: the 13 GiB class)
 
 
 UNITS = {
@@ -96,6 +97,78 @@ UNITS = {
         "9660c8d8d8853d9344b5fd323707828e9c9683a2554541f1aa8c49d01227e268",
     ), (37711872, 67375104)),
 }
+# UNITS holds the two reference units and nothing else is pinned here: any further unit — every storage class, 128 GB to
+# 2 TB — comes from the registry file PAD_INSTALL_UNITS through units() (2026-12-07 storage-SKU design D5), its numbers read
+# from its own unit layout profile.
+
+
+def profile_geometry(path, where):
+    """(esp_lba, esp_mib, (macos_data first LBA, blocks)) of a unit layout profile, through unit_profile.profile_of: the
+    table is recomputed from the profile's spec and compared there, so a stale profile is refused, never guessed."""
+    path = Path(path)
+    require(path.is_file(), f"{where}: no unit profile at {path}")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tooling/persist"))
+    try:
+        import unit_profile
+        try:
+            layout = unit_profile.profile_of(path)
+        except ValueError as exc:
+            raise Stop(f"{where}: {path.name}: {exc}") from None
+    finally:
+        sys.path.pop(0)
+    installable, refused = layout.installable
+    require(installable, f"{where}: the profile's table names {', '.join(refused)}, which the installed driver refuses")
+    parts = {entry["name"]: entry for entry in layout.table["entries"]}
+    require("macos_data" in parts, f"{where}: the profile has no macos_data (no Data pool to update)")
+    return layout.esp_first, layout.esp_blocks * 4096 // MIB, (parts["macos_data"]["first"], parts["macos_data"]["blocks"])
+
+
+def extra_units():
+    """The units beyond the two reference ones: the registry file PAD_INSTALL_UNITS, a JSON object label -> record, so a
+    unit of any storage class updates without a source change. A record carries serial, maint_host, ssh_iface, gpt (the
+    installed tables' two sha256: head, tail) and either `profile` (the unit layout profile: esp_lba, esp_mib and the Data
+    partition span come from its verified table) or esp_lba, esp_mib and data_partition ([first LBA, blocks]) written out;
+    ram_window (bytes) is optional. A missing or bad record is a Stop: never a guess."""
+    path = os.environ.get("PAD_INSTALL_UNITS")
+    if not path:
+        return {}
+    try:
+        records = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as exc:
+        raise Stop(f"{path}: the unit registry cannot be read ({exc})") from None
+    require(isinstance(records, dict) and records, f"{path}: the unit registry is a JSON object of label -> record")
+    out = {}
+    for label, record in records.items():
+        where = f"registry unit {label!r}"
+        require(isinstance(record, dict) and all(isinstance(record.get(key), str) and record[key]
+                for key in ("serial", "maint_host", "ssh_iface")),
+                f"{where}: serial, maint_host and ssh_iface are required")
+        gpt = record.get("gpt")
+        require(isinstance(gpt, (list, tuple)) and len(gpt) == 2 and all(isinstance(value, str) and re.fullmatch(SHA, value)
+                for value in gpt), f"{where}: gpt must be the installed tables' two sha256 (head, tail)")
+        window = record.get("ram_window", RAM_WINDOW)
+        require(type(window) is int and window > 0, f"{where}: ram_window must be a positive byte count")
+        if record.get("profile"):
+            esp_lba, esp_mib, data_partition = profile_geometry(record["profile"], where)
+        else:
+            esp_lba, esp_mib, data = record.get("esp_lba"), record.get("esp_mib"), record.get("data_partition")
+            require(type(esp_lba) is int and esp_lba > 0 and type(esp_mib) is int and esp_mib > 0
+                    and isinstance(data, (list, tuple)) and len(data) == 2 and all(type(value) is int and value > 0 for value in data),
+                    f"{where}: esp_lba, esp_mib and data_partition ([first LBA, blocks]) are required without a profile")
+            data_partition = tuple(data)
+        out[label] = Unit(record["serial"], record["maint_host"], record["ssh_iface"], esp_lba, esp_mib, tuple(gpt),
+                          tuple(data_partition), window)
+    return out
+
+
+def units():
+    """UNITS plus the registry's units, both read at call time (the tests patch UNITS). A registry label never replaces a
+    reference unit's name."""
+    merged = dict(UNITS)
+    for label, unit in extra_units().items():
+        require(label not in merged, f"registry unit {label!r}: the reference units' names are taken")
+        merged[label] = unit
+    return merged
 
 
 @dataclass(frozen=True)
@@ -258,8 +331,8 @@ def read_esp_image(image, sha, unit, common, record=None):
     recorded_window = record.get("ram_window", window)
     require(type(recorded_window) is int and recorded_window == window,
             f"ESP ADT RAM window differs from its build record (ADT {window}, record {recorded_window!r})")
-    require(0 < window <= common.OLD_DARWINBOOT_WINDOW_MAX or window == RAM_WINDOW,
-            f"Unsupported DarwinBoot RAM window ({window // MIB} MiB)")
+    require(0 < window <= common.OLD_DARWINBOOT_WINDOW_MAX or window == unit.ram_window,
+            f"Unsupported DarwinBoot RAM window ({window // MIB} MiB; this unit's is {unit.ram_window // MIB} MiB)")
     menu_path = "EFI/UniXNU/unixnu.toml"
     require(menu_path in files, "Missing boot menu in the ESP")
     menu = common.toml_loads(files[menu_path].decode())
@@ -313,7 +386,7 @@ def sdam_command(once_android):
 class Install:
     def __init__(self, args):
         self.args = args
-        self.unit = UNITS[args.pad]
+        self.unit = units()[args.pad]
         self.repo = path_env("PAD_INSTALL_REPO", REPO_DEFAULT)
         self.lock_root = path_env("PAD_INSTALL_LOCK_DIR", "/tmp")
         self.runs = path_env("PAD_INSTALL_RUNS", Path.home() / "scratch/sol-runs/pad-install-runs")
@@ -1816,7 +1889,7 @@ class Install:
 
 def parse_args():
     parser = argparse.ArgumentParser(prog="pad-install.sh", description=__doc__)
-    parser.add_argument("--pad", required=True, choices=UNITS)
+    parser.add_argument("--pad", required=True, choices=units())
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--esp", type=Path, metavar="DIR")
     action.add_argument("--resume", type=Path, metavar="RUN",
@@ -1880,14 +1953,14 @@ def main(*, verify=False, verify_gui=False, release_launcher=None):
             signal.signal(sig, interrupted)
         if verify_gui:
             parser = argparse.ArgumentParser(prog="verify-gui-alive.sh", description="Verify the booted macOS GUI over SSH")
-            parser.add_argument("--pad", required=True, choices=UNITS)
+            parser.add_argument("--pad", required=True, choices=units())
             parser.add_argument("--esp", type=Path, metavar="DIR",
                                 help="verified host copy of the booted ESP, if this boot has no installer receipt")
             run = Install(parser.parse_args(sys.argv[2:]))
             return run.verify_current_gui()
         if verify:
             parser = argparse.ArgumentParser(prog="verify-live-userland.sh", description="Verify live ESP userland over SSH")
-            parser.add_argument("--pad", required=True, choices=UNITS)
+            parser.add_argument("--pad", required=True, choices=units())
             parser.add_argument("--esp", required=True, type=Path, metavar="DIR")
             run = Install(parser.parse_args(sys.argv[2:]))
             run.log(f"Run folder: {run.run}")

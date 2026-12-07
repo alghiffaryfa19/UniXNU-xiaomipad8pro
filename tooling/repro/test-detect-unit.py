@@ -48,6 +48,28 @@ GETPROP = f"""[ro.build.display.id]: [CP2A.260605.016]
 MEMINFO = 'MemTotal:       23852148 kB\nMemAvailable:   18000000 kB\n'
 
 
+STOCK_BLOCKS = 257933312                             # the 1 TB class: a stock unit's userdata runs to LastUsable
+CLASS_BLOCKS = ((32083968, '128GB'), (64167936, '256GB'), (124552192, '512GB'), (257933312, '1TB'),
+                (64000000, '256GB'), (125100000, '512GB'), (250000000, '1TB'), ((1 << 32) - 8, '2TB'))
+
+
+def stock_map(blocks, block_size=4096):
+    """A synthetic `tablet.sh map` for a LUN 0 of BLOCKS 4 KiB blocks."""
+    return f'lun0=sda\nlun0_block_size={block_size}\nlun0_bytes={blocks * 4096}\nmounted=0\n'
+
+
+def stock_gpt_head(blocks, crc_ok=True):
+    """A synthetic stock sda-gpt-head.bin (LBAs 0-5) for a LUN 0 of BLOCKS: a protective MBR of zeros, a primary GPT
+    header and an empty 64-entry array. Every number is derived from BLOCKS; no GUID (the disk GUID is zero)."""
+    import struct, zlib
+    head = bytearray(6 * 4096)
+    struct.pack_into('<8sIIIIQQQQ', head, 4096, b'EFI PART', 0x10000, 92, 0, 0, 1, blocks - 1, 6, blocks - 6)
+    struct.pack_into('<QQII', head, 4096 + 72, 2, 64, 128, zlib.crc32(bytes(64 * 128)) & 0xffffffff)
+    crc = zlib.crc32(head[4096:4096 + 92]) & 0xffffffff
+    struct.pack_into('<I', head, 4096 + 16, crc if crc_ok else crc ^ 0xffff)
+    return bytes(head)
+
+
 class DetectUnit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -59,10 +81,14 @@ class DetectUnit(unittest.TestCase):
         cls.meminfo = cls.dir / 'meminfo.txt'
         cls.meminfo.write_text(MEMINFO)
 
-    def run_detect(self, *flags, expect=0):
-        out = self.dir / f'profile-{abs(hash(flags))}.json'
-        r = subprocess.run([sys.executable, str(SCRIPT), *flags, '--out', str(out)], capture_output=True, text=True,
-                           timeout=120)
+    def run_detect(self, *flags, expect=0, blocks=STOCK_BLOCKS):
+        """Over saved files only (--no-device: no fastboot/adb is ever invoked). The LUN 0 block count comes from a
+        synthetic `tablet.sh map` for BLOCKS; the getvar file's userdata size is the cross-check."""
+        out = self.dir / f'profile-{abs(hash((flags, blocks)))}.json'
+        map_file = self.dir / f'map-{blocks}.txt'
+        map_file.write_text(stock_map(blocks))
+        r = subprocess.run([sys.executable, str(SCRIPT), '--no-device', '--map', str(map_file), *flags, '--out', str(out)],
+                           capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, expect, r.stdout + r.stderr)
         return json.loads(out.read_text()) if out.exists() else r.stdout
 
@@ -74,9 +100,16 @@ class DetectUnit(unittest.TestCase):
         self.assertEqual((p['capacity'], p['lun0_blocks'], p['ram_class'], p['known_set']), ('1TB', 257933312, 24, 'os4.0.5'))
         self.assertEqual(p['set_selector'], 'os4.0.5')
         self.assertEqual((p['unlocked'], p['current_slot'], p['crypto_state'], p['crypto_type']), ('yes', 'a', 'encrypted', 'file'))
-        self.assertEqual(p['layout']['data_store_lba'], 54491135)
+        # the default policy of layout_pad2 for the 1 TB class: the bootable triple-os table (2026-12-07 storage-SKU design D2)
+        self.assertEqual((p['layout_kind'], p['layout_policy'], p['installable'], p['capacity_measured']),
+                         ('pad2-triple-os', 'triple-os', True, True))
+        self.assertEqual((p['layout_spec']['userdata_gib'], p['layout_spec']['esp_gib'], p['layout_spec']['pool_gib'],
+                          p['layout_spec']['linux_rootfs_gib']), (128, 2, 512, 128))
+        self.assertEqual(p['layout']['data_store_lba'], 37713919)
         self.assertEqual(p['layout']['esp_first'], 37187584)
-        self.assertEqual(tuple(p['layout']['store_bounds']), (54491135, 188975103))
+        self.assertEqual(tuple(p['layout']['store_bounds']), (37713919, 172197887))
+        self.assertEqual([e['name'] for e in p['layout']['entries']],
+                         ['userdata', 'esp', 'macos_data', 'linux_rootfs', 'shared_data'])
         self.assertEqual(p['userdata_bytes'], 0xF2853FB000)
         self.assertEqual(p['super_bytes'], 0x340000000)
 
@@ -113,9 +146,10 @@ class DetectUnit(unittest.TestCase):
         self.assertEqual(p['verdict'], 'REFUSED')
         self.assertIsNone(p['known_set'])
 
-    def test_refusal_wrong_product_capacity_battery(self):
+    def test_refusal_wrong_product_getvar_battery(self):
+        # 'getvar': ABL's userdata size disagrees with the unit's own block count — the cross-check refuses (T6)
         for what, mutation in (('product', GETVAR.replace('product:piano', 'product:other')),
-                               ('capacity', GETVAR.replace('0xF2853FB000', '0x12340000')),
+                               ('getvar', GETVAR.replace('0xF2853FB000', '0x12340000')),
                                ('battery', GETVAR.replace('battery-soc-ok:yes', 'battery-soc-ok:no')),
                                ('slot', GETVAR.replace('slot-unbootable:a:no', 'slot-unbootable:a:yes'))):
             bad = self.dir / f'{what}.txt'
@@ -138,6 +172,146 @@ class DetectUnit(unittest.TestCase):
         self.assertEqual(p['capacity'], '1TB')
         getvar_serial = du.parse_getvar(SAVED_GETVAR.read_text())['serialno']
         self.assertEqual(p['serial'], getvar_serial)     # the serial is read, never committed
+
+
+class CapacityClasses(unittest.TestCase):
+    """One synthetic stock unit per storage class — 128 GB / 256 GB / 512 GB / 1 TB, the off-nominal counts of other UFS
+    parts, the driver's ceiling — detected from saved files only (no fastboot/adb is ever invoked): the block count comes
+    from the unit (a saved `tablet.sh map` or the stock GPT head), ABL's userdata size is a cross-check, and the profile
+    carries the default policy of layout_pad2 (2026-12-07 storage-SKU design D1/D2; T6)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        (cls.dir / 'getprop.txt').write_text(GETPROP)
+        (cls.dir / 'meminfo.txt').write_text(MEMINFO)
+
+    def detect(self, blocks, getvar_blocks=None, meminfo=None, *extra, source='map'):
+        """detect-unit.py for a stock unit of BLOCKS; GETVAR_BLOCKS is what ABL reports for userdata (default: the stock
+        size of the same disk). Returns (completed process, profile or None)."""
+        tag = f'{blocks}-{getvar_blocks}-{getattr(meminfo, "name", meminfo)}-{source}-{abs(hash(extra))}'
+        getvar = self.dir / f'getvar-{tag}.txt'
+        getvar.write_text(GETVAR.replace('0xF2853FB000', hex(((getvar_blocks or blocks) - 3632133) * 4096)))
+        argv = [sys.executable, str(SCRIPT), '--no-device', '--getvar', str(getvar), '--getprop', str(self.dir / 'getprop.txt'),
+                '--meminfo', str(meminfo or self.dir / 'meminfo.txt'), '--out', str(self.dir / f'profile-{tag}.json')]
+        if source == 'map':
+            map_file = self.dir / f'map-{blocks}.txt'
+            map_file.write_text(stock_map(blocks))
+            argv += ['--map', str(map_file)]
+        elif source == 'gpt-head':
+            head = self.dir / f'head-{blocks}.bin'
+            head.write_bytes(stock_gpt_head(blocks))
+            argv += ['--gpt-head', str(head)]
+        argv += list(extra)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+        out = self.dir / f'profile-{tag}.json'
+        return r, (json.loads(out.read_text()) if out.exists() else None)
+
+    def refused(self, profile, what):
+        return any(c['what'] == what and not c['ok'] for c in profile['checks'])
+
+    def test_every_class_builds_the_default_table(self):
+        for blocks, label in CLASS_BLOCKS:
+            with self.subTest(blocks=blocks):
+                r, p = self.detect(blocks)
+                self.assertEqual((r.returncode, p['verdict']), (0, 'OK'), r.stdout)
+                self.assertEqual((p['capacity'], p['lun0_blocks']), (label, blocks))
+                self.assertEqual(p['capacity_measured'], blocks in du.layout().MEASURED)
+                self.assertEqual(any('not a measured count' in n for n in p['notes']), blocks not in du.layout().MEASURED)
+                self.assertEqual((p['layout_kind'], p['installable']), ('pad2-triple-os', True))
+                # the stored table is exactly what the profile's own spec builds
+                self.assertEqual({k: v for k, v in p['layout'].items()},
+                                 json.loads(json.dumps(du.layout().triple_os(p['layout_spec']))))
+                names = [e['name'] for e in p['layout']['entries']]
+                self.assertTrue(set(names) <= set(du.layout().DRIVER_NAMES), names)   # T3: the driver can boot it
+                self.assertEqual(names[:2], ['userdata', 'esp'])
+                self.assertEqual(p['layout']['esp_blocks'], 524288)                    # 2 GiB on every class
+
+    def test_128gb_is_android_and_macos_only(self):
+        r, p = self.detect(32083968)
+        self.assertEqual((r.returncode, p['layout_policy']), (0, 'full-disk-macos'))
+        self.assertEqual([e['name'] for e in p['layout']['entries']], ['userdata', 'esp', 'macos_data'])
+        spec = p['layout_spec']
+        self.assertGreaterEqual(spec['pool_gib'], du.layout().SEED_GIB_MIN)   # the macOS minimum: a 16 GiB Data pool
+        self.assertEqual((spec['userdata_gib'], spec['esp_gib']), (16, 2))
+        self.assertEqual(p['layout']['esp_first'], 7827456)
+        self.assertEqual(p['layout']['data_store_lba'], 10323327)
+        for blocks, label in ((257933312, '1TB'), (124552192, '512GB'), (64167936, '256GB')):   # the other classes: triple-os
+            self.assertEqual(self.detect(blocks)[1]['layout_policy'], 'triple-os', label)
+
+    def test_the_two_reference_class_tables(self):
+        # the 512 GB reference unit's class: ESP -H 20410368, data-store-lba 20937727 (REA-sku-storage-size §5, computed)
+        _, p = self.detect(124552192)
+        self.assertEqual([(e['name'], e['first'], e['last']) for e in p['layout']['entries']],
+                         [('userdata', 3632128, 20409343), ('esp', 20410368, 20934655), ('macos_data', 20934656, 54755327),
+                          ('linux_rootfs', 54755328, 88309759), ('shared_data', 88309760, 124026879)])
+        self.assertEqual((p['layout']['data_store_lba'], p['layout']['seed_gib']), (20937727, 128))
+        # the 1 TB reference unit's class: userdata and esp exactly where the installed unit has them
+        _, p = self.detect(257933312)
+        self.assertEqual([(e['name'], e['first'], e['last']) for e in p['layout']['entries'][:2]],
+                         [('userdata', 3632128, 37186559), ('esp', 37187584, 37711871)])
+
+    def test_getvar_disagreement_refuses(self):
+        r, p = self.detect(257933312, getvar_blocks=124552192)     # the unit says 1 TB, ABL says 512 GB
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(p['verdict'], 'REFUSED')
+        self.assertTrue(self.refused(p, 'getvar userdata size agrees with the LUN 0 block count'))
+
+    def test_outside_every_class_refuses(self):
+        for blocks in (22097085, 1 << 32):                        # below the 128 GB band; at the driver's ceiling
+            r, p = self.detect(blocks)
+            self.assertEqual((r.returncode, p['verdict'], p['capacity']), (2, 'REFUSED', None), blocks)
+            self.assertTrue(self.refused(p, 'LUN 0 blocks are in a capacity class'), blocks)
+
+    def test_no_block_count_source_refuses(self):
+        # getvar alone is never the source: without a map / GPT head / device read the run refuses
+        getvar = self.dir / 'getvar-1tb.txt'
+        getvar.write_text(GETVAR)
+        r = subprocess.run([sys.executable, str(SCRIPT), '--no-device', '--getvar', str(getvar), '--getprop',
+                            str(self.dir / 'getprop.txt'), '--meminfo', str(self.dir / 'meminfo.txt'),
+                            '--out', str(self.dir / 'profile-nosource.json')], capture_output=True, text=True, timeout=120)
+        p = json.loads((self.dir / 'profile-nosource.json').read_text())
+        self.assertEqual((r.returncode, p['verdict']), (2, 'REFUSED'))
+        self.assertTrue(self.refused(p, 'LUN 0 block count read from the unit'))
+        self.assertIsNone(p['layout'])
+
+    def test_stock_gpt_head_is_a_source(self):
+        r, p = self.detect(124552192, source='gpt-head')
+        self.assertEqual((r.returncode, p['capacity'], p['lun0_source'][:16]), (0, '512GB', 'stock GPT header'))
+        head = self.dir / 'head-bad.bin'
+        head.write_bytes(stock_gpt_head(124552192, crc_ok=False))
+        r = subprocess.run([sys.executable, str(SCRIPT), '--no-device', '--gpt-head', str(head), '--getprop',
+                            str(self.dir / 'getprop.txt'), '--meminfo', str(self.dir / 'meminfo.txt'),
+                            '--out', str(self.dir / 'profile-badhead.json')], capture_output=True, text=True, timeout=120)
+        p = json.loads((self.dir / 'profile-badhead.json').read_text())
+        self.assertEqual((r.returncode, p['verdict']), (2, 'REFUSED'))
+        self.assertTrue(any('CRC is wrong' in c['detail'] for c in p['checks'] if not c['ok']))
+
+    def test_map_block_size_must_be_4096(self):
+        getvar = self.dir / 'getvar-512.txt'
+        getvar.write_text(GETVAR.replace('0xF2853FB000', hex((124552192 - 3632133) * 4096)))
+        map_file = self.dir / 'map-512b.txt'
+        map_file.write_text(stock_map(124552192, block_size=512))   # the same disk seen through 512-byte blocks
+        r = subprocess.run([sys.executable, str(SCRIPT), '--no-device', '--map', str(map_file), '--getvar', str(getvar),
+                            '--getprop', str(self.dir / 'getprop.txt'), '--meminfo', str(self.dir / 'meminfo.txt'),
+                            '--out', str(self.dir / 'profile-512b.json')], capture_output=True, text=True, timeout=120)
+        p = json.loads((self.dir / 'profile-512b.json').read_text())
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(self.refused(p, 'LUN 0 logical block size 4096'))
+
+    def test_size_rule_policy_is_not_installable(self):
+        r, p = self.detect(257933312, None, None, '--policy', 'size-rule')
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual((p['layout_kind'], p['installable']), ('pad2-size-rule', False))
+        self.assertTrue(self.refused(p, 'the layout is installable'))
+
+    def test_ram_classes_are_recorded(self):
+        for gib, kib in ((8, 8000000), (12, 11500000), (16, 15500000), (24, 23852148)):
+            meminfo = self.dir / f'meminfo-{gib}.txt'
+            meminfo.write_text(f'MemTotal:       {kib} kB\nMemAvailable:   {kib // 2} kB\n')
+            r, p = self.detect(64167936, meminfo=meminfo)
+            self.assertEqual((r.returncode, p['ram_class']), (0, gib), f'{gib} GiB class')
 
 
 if __name__ == '__main__':

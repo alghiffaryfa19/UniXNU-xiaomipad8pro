@@ -59,7 +59,7 @@ PAD1_IOMEM = ('00040000-000cffff : privileged region\n'
               '  9000000000-90003fffff : kernel data\n'
               'b00000000-b00ffffff : qi,mmio\n')            # MMIO between the banks: ignored
 PAD1_BANKS = [[0x80000000, 0xc0000000], [0x9000000000, 0x93c0000000]]  # 1 GiB + 15 GiB = the 16 GiB class
-PAD2_BLOCKS = 257933312                                  # 1 TB (layout_pad2.CAPACITIES)
+PAD2_BLOCKS = 257933312                                  # 1 TB (a measured count, layout_pad2.MEASURED)
 PAD2_TRIPLE_OS_SPEC = {'lun0_blocks': PAD2_BLOCKS, 'userdata_gib': 128, 'esp_gib': 2, 'pool_gib': 256,
                        'linux_rootfs_gib': 128, 'reserved_tail_blocks': 52180987}
 
@@ -223,8 +223,10 @@ class TestPhaseASizeRule(unittest.TestCase):
     """A pad2 size-rule unit: the probe reproduces the rule's table for the capacity and names the kind
     phase-a with the rule's own seed and store numbers — no seed flag needed."""
 
-    def test_all_measured_capacities(self):
-        for blocks in sorted(lp.CAPACITIES):
+    def test_every_capacity_class(self):
+        # The measured counts, the 128 GB estimate, off-nominal counts of other UFS parts and the driver's ceiling: a class
+        # is a band over the live block count (2026-12-07 storage-SKU design D1), never an exact allowlist.
+        for blocks in (*sorted(lp.MEASURED), 32083968, 64000000, 125100000, 250000000, (1 << 32) - 8):
             text, t = phase_a_map(blocks)
             p = probe_of(text)
             self.assertEqual(p['layout_kind'], 'phase-a', blocks)
@@ -234,6 +236,10 @@ class TestPhaseASizeRule(unittest.TestCase):
             self.assertEqual(ov['store_bounds'], list(t['store_bounds']))
             self.assertEqual(ov['seed_gib'], t['seed_gib'])
             self.assertEqual(ov['capacity_class'], lp.capacity_of(blocks))
+            self.assertEqual(p['lun0']['capacity_class'], lp.capacity_of(blocks))
+            # an unmeasured count inside a band is a note, never a refusal
+            self.assertEqual(any('not a measured count' in issue for issue in p['issues']), not lp.capacity_measured(blocks),
+                             blocks)
 
     def test_shifted_table_refuses(self):
         text, t = phase_a_map(PAD2_BLOCKS)

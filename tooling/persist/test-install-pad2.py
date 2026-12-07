@@ -352,8 +352,10 @@ def test_hermetic(tmp):
     out = r.stdout + r.stderr
     check(r.returncode == 1 and 'PIANO_TEST_NO_REAL_DEVICE=1' in out and 'backup-partitions.sh failed' not in out,
           f'install-pad2.sh backup stops at the adb guard before backup-partitions.sh runs (rc {r.returncode})')
+    # --legacy-pad1: since 2026-12-07 (storage-SKU design D4) a serial without a unit profile is refused before any step
+    # runs; the guard itself is what this test is about, so the fixed pad1 layout is taken explicitly to reach it
     r = run([sys.executable, str(HERE / 'maint-session.py'), '--session', str(tmp / 'guard-out/session'),
-             '--serial', SERIAL, 'abl-check'])
+             '--serial', SERIAL, '--legacy-pad1', 'abl-check'])
     out = r.stdout + r.stderr
     check(r.returncode == 3 and 'PIANO_TEST_NO_REAL_DEVICE=1' in out and 'not a fake shim' in out,
           f'maint-session.py abl-check stops at the guard before fastboot runs (rc {r.returncode})')
