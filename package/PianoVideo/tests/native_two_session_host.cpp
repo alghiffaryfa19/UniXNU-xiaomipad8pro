@@ -111,6 +111,21 @@ struct MultiPeer {
     b[10] = 0;
     reply({packet(Buffers, 0, 2, 5, b), packet(0x03000162, 0, 2, 1, {2})}, sid);
   }
+  void invalidOutput(uint32_t sid, uint64_t token) {
+    auto &c = channel(sid);
+    unsigned index = 0;
+    while (index < 4 && !c.rawPending[index]) ++index;
+    CHECK(index < 4);
+    if (index == 4) return;
+    auto b = c.raws[index];
+    c.rawPending[index] = false;
+    ++b[2];   // not the queued RAW buffer's IOVA: a session-local HFI error
+    b[7] = b[5];
+    b[8] = uint32_t(token);
+    b[9] = uint32_t(token >> 32);
+    b[10] = 0;
+    reply({packet(Buffers, 0, 2, 5, b)}, sid);
+  }
   void emptyLast(Channel &c) {
     unsigned index = 0;
     while (index < 4 && !c.rawPending[index]) ++index;
@@ -275,7 +290,30 @@ int main() {
   release(b, 303);
   CHECK(b.shutdown() == 0 && b.r.closed && peer.channels[1].closes == 1);
   dispatcher.detach(b);
-  std::printf("native two-session host %s: both decode, UUID-equivalent sid routing, independent close, stale dropped\n",
+
+  // A reads B's malformed FBD from the shared queue. The dispatcher mutates B,
+  // but must not return B's session-local error from A's poll.
+  MultiPeer routedPeer;
+  Layout routedFirst, routedSecond;
+  CHECK(routedFirst.init(320, 240) && routedSecond.init(320, 240));
+  routedFirst.apertureBytes = routedSecond.apertureBytes = kDualSessionBytes;
+  CHECK(routedSecond.setBase(kSecondArenaBase));
+  SelfTest<MultiPeer> healthy(routedPeer, routedFirst), failed(routedPeer, routedSecond);
+  ResponseDispatcher<MultiPeer> routedDispatcher;
+  configure(healthy, routedPeer, 0x56380001, false);
+  configure(failed, routedPeer, 0x56390001, true);
+  CHECK(routedDispatcher.attach(0, healthy) && routedDispatcher.attach(1, failed));
+  start(healthy, healthy.sessionId, kAccessUnit, sizeof kAccessUnit, 401);
+  start(failed, failed.sessionId, kAccessUnit, sizeof kAccessUnit, 402);
+  CHECK(failed.streamSubmit(kAccessUnit, sizeof kAccessUnit, 403) == 0);
+  routedPeer.invalidOutput(failed.sessionId, 403);
+  CHECK(healthy.pump() == 0);
+  CHECK(healthy.r.error == 0 && healthy.r.decoded == 0 && healthy.outputCount == 0);
+  CHECK(failed.r.error == kErrHfi && failed.r.decoded == 0 && failed.outputCount == 0);
+  CHECK(healthy.shutdown() == 0 && healthy.r.closed && healthy.r.error == 0);
+  routedDispatcher.detach(healthy);
+  routedDispatcher.detach(failed);
+  std::printf("native two-session host %s: independent decode/close, stale dropped, routed error isolated\n",
               failures ? "FAIL" : "PASS");
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

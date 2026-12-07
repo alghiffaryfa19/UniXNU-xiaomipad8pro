@@ -1443,7 +1443,10 @@ template <class Owner> class ResponseDispatcher {
       if (tx && tx->sessionId == b[1] && !tx->r.closed) {
         if (tx->streaming && tx->history && tx->tracePacketHistory())
           tx->history->messages.add(b, bytes, tx->o.hw.nowUs());
-        return tx->receive(b, bytes);
+        const int rc = tx->receive(b, bytes);
+        // The target owns a session-local protocol error. Only a core-global
+        // system error is also actionable by the worker that read the packet.
+        return rc == kErrSysError ? rc : 0;
       }
     // Preserve the existing system-error handling even for an unknown id.
     if (!from.validate(b, bytes)) return from.receive(b, bytes);
