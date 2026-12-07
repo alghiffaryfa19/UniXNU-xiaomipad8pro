@@ -80,10 +80,24 @@ def fat32_read(image, expected_sha):
     data = struct.pack(f'<{count+1}I', count, *offsets) + first + struct.pack('<I16sI', 2, b'', 0) * (count - 1)
     return {'problems': [], 'sector_bytes': 4096, 'hidden_sectors': cfg['lba'], 'files': {
       'EFI/UniXNU/Payloads/k273/kernel.macho.trustcache': data,
-      'EFI/UniXNU/Payloads/k273/kernel.macho.adt': cfg['window'],
+      'EFI/UniXNU/Payloads/k273/kernel.macho.adt': adt_of(cfg),
       'EFI/UniXNU/unixnu.toml': b'[boot]\\ndefault="macos-27.3"\\n[[entry]]\\nid="macos-27.3"\\ntype="xnu"\\npath="Payloads/k273/kernel.macho"\\n'}}
+def adt_of(cfg):
+    # The ESP's ADT as make-piano-adt.py writes one for a RAM profile row: /chosen dram-base, dram-size and
+    # darwinboot-memory-size, and /pram. The real ram_profiles reads them: the installer takes the window's row only when the
+    # DRAM run and /pram are that row's too (window_profile).
+    def node(props, children=()):
+        out = struct.pack('<II', len(props), len(children))
+        for name, value in props:
+            out += name.encode().ljust(32, b'\\0') + struct.pack('<I', len(value)) + value + b'\\0' * (-len(value) % 4)
+        return out + b''.join(children)
+    q = lambda value: struct.pack('<Q', value)
+    return node([('name', b'\\0')], [
+        node([('name', b'chosen\\0'), ('dram-base', q(_table.RUN_BASE)), ('dram-size', q(cfg.get('dram') or 0x340000000)),
+              ('darwinboot-memory-size', q(cfg['window']))]),
+        node([('name', b'pram\\0'), ('reg', struct.pack('<QQ', cfg.get('pram') or 0xbffe00000, _table.PRAM_SIZE))])])
 def adt_ram_window(adt):
-    return adt
+    return _table.adt_facts(adt)['window']
 """.replace("__RAM_PROFILES__", repr(str(HERE.parents[1] / "adt" / "ram_profiles.py")))
 sys.path.insert(0, str(HERE.parents[1] / "adt"))
 import ram_profiles  # noqa: E402  the RAM SKU table the installer reads through the repository's common.py
@@ -161,9 +175,13 @@ sys.stdout.buffer.write(raw[12:12+size])
         path.write_text(text)
         return path
 
-    def setup_image(self, count=40, window=RAM_WINDOW, lba=None):
+    def setup_image(self, count=40, window=RAM_WINDOW, lba=None, dram=None, pram=None):
         lba = self.units[self.pad].esp_lba if lba is None else lba   # a registry unit's: its ESP LBA, given by the test
-        self.write("ESP with spaces/esp.fixture", json.dumps({"count": count, "window": window, "lba": lba}))
+        row = ram_profiles.of_window(window)
+        if row and dram is None:   # a profile's window asks for its own DRAM run and /pram, as make-piano-adt.py writes them
+            dram, pram = row.run, row.pram_base
+        self.write("ESP with spaces/esp.fixture", json.dumps(
+            {"count": count, "window": window, "lba": lba, "dram": dram, "pram": pram}))
         self.write("original.fixture", json.dumps({"count": 1, "window": 256 * MIB, "lba": lba}))
         self.write("ESP with spaces/esp.img.sha256", f"{self.digest}  {self.image}\n")
         self.stage_expected("test contents")
@@ -606,6 +624,33 @@ finally:
                 rc, output = self.run_tool("--unverified-ram")
                 self.assertEqual(rc, 0, output)
                 self.assertIn(f"RAM window ({name})", output)
+
+    def test_esp_adt_must_be_one_sku(self):
+        """P1-3: the RAM profile is read from the ADT's WHOLE geometry. On a 12 GB unit a 12g window over the 16 GB DRAM
+        run and /pram (make-piano-adt.py --ram 16g --ram-window 0x23fc00000) passes the fit check by its window alone; it
+        is refused before anything is written, and so is a 12g ADT whose /pram is another SKU's. The 12g ADT itself
+        installs as before."""
+        twelve, sixteen = ram_profiles.get("12g"), ram_profiles.get("16g")
+        for dram, pram, text in (
+                (sixteen.run, sixteen.pram_base,
+                 f"a 12g window over another SKU's geometry: window {twelve.owned} is not 16g's 13308 MiB ({sixteen.owned:#x}); "
+                 "the window is 12g's but the DRAM run is 16g's"),
+                (twelve.run, sixteen.pram_base,
+                 f"a 12g window over another SKU's geometry: /pram at {sixteen.pram_base} is not 12g's {twelve.pram_base:#x}")):
+            with self.subTest(text=text):
+                self.setUp()
+                self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
+                self.setup_image(window=twelve.owned, dram=dram, pram=pram)
+                rc, output = self.run_tool("--unverified-ram")
+                self.assertEqual(rc, 1, output)
+                self.assertIn(f"STOP: ESP ADT: {text}", output)
+                self.assertFalse(self.calls())
+        self.setUp()
+        self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
+        self.setup_image(window=twelve.owned)                     # the 12g ADT: its own DRAM run and /pram
+        rc, output = self.run_tool("--unverified-ram")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("RAM window (12g)", output)
 
     def test_unit_without_a_ddr_top_takes_16g_and_needs_the_flag_for_another_sku(self):
         """A unit registered without a DDR top (Unit.ram_top None): the 16g ESP installs as no image was ever checked against

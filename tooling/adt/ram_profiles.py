@@ -289,6 +289,27 @@ def profile_of_adt(adt):
     return profile, problems
 
 
+def window_profile(window, adt):
+    """The RAM profile a builder or the installer takes for an ADT asking for WINDOW bytes: None when the window is no row's
+    (a --ram-window test ADT, or no request: nothing is profile-driven), else that row — but only once profile_of_adt has
+    confirmed the ADT's WHOLE geometry is that row's. /chosen dram-size and /pram must be the window's row's too: an ADT made
+    with `--ram 16g --ram-window 0x23fc00000` asks for 12g's window over the 16 GB run and /pram, and taken by its window
+    alone it passes a 12 GB unit's fit check with its /pram above that unit's DDR top. ValueError names what is another
+    row's — or missing: an ADT that carries no /chosen dram-base/dram-size cannot be checked, so it is not taken."""
+    row = of_window(window)
+    if row is None:
+        return None
+    by_dram, problems = profile_of_adt(adt)
+    if by_dram is None:
+        raise ValueError(f'the window {window:#x} is {row.name}\'s, but the ADT\'s DRAM is no RAM profile\'s run: '
+                         + '; '.join(problems))
+    if by_dram is not row:
+        problems.append(f'the window is {row.name}\'s but the DRAM run is {by_dram.name}\'s')
+    if problems:
+        raise ValueError(f'a {row.name} window over another SKU\'s geometry: ' + '; '.join(problems))
+    return row
+
+
 def status(profile):
     return 'measured on a unit' if profile.measured else 'NOT verified on a real unit'
 

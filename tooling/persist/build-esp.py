@@ -459,6 +459,19 @@ def args_of(a, profile, utc, *, legacy=False):
     return lines
 
 
+def ram_profile_of(adt):
+    """The RAM SKU of an ADT (tooling/adt/ram_profiles.py): the row its WINDOW names, taken only after the ADT's WHOLE
+    geometry is checked against it (ram_profiles.window_profile: /chosen dram-base/dram-size and /pram must be that row's
+    too). An ADT made with `--ram 16g --ram-window 0x23fc00000` asks for 12g's window over the 16 GB run and /pram: by its
+    window alone it passed --ram 12g and a 12 GB unit's fit check with its /pram above that unit's DDR top. None for a
+    window of no row (a --ram-window test ADT, no request). ADT is a path."""
+    try:
+        row = common.ram_profiles().window_profile(common.adt_ram_window(adt), Path(adt).read_bytes())
+    except ValueError as exc:
+        raise SystemExit(f'{adt}: {exc}') from None
+    return row.name if row else None
+
+
 def check_unit_profile(path, ram):
     """--unit-profile: the unit's RAM fact (ram_profile and ram_run_top: tooling/adt/ram_profiles.py --out, or a unit_probe.py
     profile). The ESP's SKU must fit the unit's own DDR run top. A unit whose top was never read takes no SKU but 16g, what every
@@ -753,15 +766,16 @@ def main():
     if a.prev_kc:
         prev = {'kc': a.prev_kc.resolve(), 'adt': (a.prev_adt or inputs['adt']).resolve(), 'trust': (a.prev_trust or inputs['trust']).resolve()}
     # The RAM SKU of this ESP (tooling/adt/ram_profiles.py). --ram names it and the input ADT must be that SKU's; without --ram it is
-    # the SKU of the input ADT's own window (16g: the default, and nothing changes). A previous collection's ADT is the same SKU's.
+    # the SKU of the input ADT's own window (16g: the default, and nothing changes) — read from the ADT's whole geometry, never
+    # the window alone (ram_profile_of). A previous collection's ADT is the same SKU's.
     # With --unit-profile the SKU must fit the unit's own DDR run top (refused otherwise, never guessed).
-    ram = common.ram_profile_of_window(common.adt_ram_window(inputs['adt']))
+    ram = ram_profile_of(inputs['adt'])
     if a.ram is not None and ram != a.ram:
         whose = f'RAM profile {ram}' if ram else 'no RAM profile'
         raise SystemExit(f'--ram {a.ram}: {inputs["adt"]} asks for a {common.adt_ram_window(inputs["adt"]) >> 20} MiB RAM window, '
                          f'{whose}\'s: build the ADT with PIANO_RAM_PROFILE={a.ram} tooling/k27/build-native-image.sh, or give '
                          'that SKU\'s ADT with --adt')
-    if prev and common.ram_profile_of_window(common.adt_ram_window(prev['adt'])) != ram:
+    if prev and ram_profile_of(prev['adt']) != ram:
         raise SystemExit(f'--prev-adt {prev["adt"]}: another RAM SKU than {inputs["adt"]} ({ram or "no profile"}): one ESP, one SKU')
     if a.unit_profile:
         check_unit_profile(a.unit_profile, ram)

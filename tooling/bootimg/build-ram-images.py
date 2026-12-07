@@ -208,6 +208,18 @@ def persist_common():
     return module
 
 
+def ram_profile_of(common, adt):
+    """The RAM SKU of an ADT (tooling/adt/ram_profiles.py): the row its WINDOW names, taken only after the ADT's WHOLE
+    geometry is checked against it (ram_profiles.window_profile: /chosen dram-base/dram-size and /pram must be that row's
+    too). A 12g window over the 16 GB run and /pram is refused here, where the window alone named 12g and drew that row's
+    piano-gpu-mem-cap-mib. None for a window of no row (a --ram-window test ADT, no request). ADT is a path."""
+    try:
+        row = common.ram_profiles().window_profile(common.adt_ram_window(adt), Path(adt).read_bytes())
+    except ValueError as exc:
+        raise SystemExit(f'{adt}: {exc}') from None
+    return row.name if row else None
+
+
 def loud(text):
     print('\n'.join(['', '*' * 100, *[f'*  {line}' for line in text.splitlines()], '*' * 100, '']), file=sys.stderr, flush=True)
 
@@ -524,7 +536,7 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
     # the kext's own default (7168 MiB) is no cap below a 5116 MiB window. A 16g image, or a line that names the argument
     # (PIANO_EXTRA_ARGS, or PIANO_EXACT_ARGS verbatim: that entry is what is tested), is as before.
     pc = persist_common()
-    ram_profile = pc.ram_profile_of_window(pc.adt_ram_window(adt))
+    ram_profile = ram_profile_of(pc, adt)
     if ram_profile not in (None, pc.ram_profiles().DEFAULT):
         if exact or pc.GPU_CAP_ARG in {x.split('=', 1)[0] for x in extra}:
             print(f'RAM profile {ram_profile}: the arguments name no {pc.GPU_CAP_ARG} (the kext default stays; its row would give '
@@ -664,7 +676,8 @@ def main():
                              f'(no {a.fd.name}.ram-window stamp for it: tooling/firmware/build-fd.sh makes the FD with '
                              'firmware/patches/darwinboot/0001); or make the ADT with tooling/adt/make-piano-adt.py --ram-window 0x200000000')
         # The RAM SKU of the ADT (tooling/adt/ram_profiles.py) beside the window: recorded for a SKU other than 16g only, so the
-        # 16g build report is what it always was.
+        # 16g build report is what it always was. The SKU is the window's row only once the ADT's whole geometry is that row's.
+        ram_profile_of(common, a.adt)
         report['ram_window'] = {'adt_bytes': window, 'fd_bound': bound, **common.ram_record(window)}
     with tempfile.TemporaryDirectory(prefix='piano-ram-') as scratch:
         work = Path(scratch)

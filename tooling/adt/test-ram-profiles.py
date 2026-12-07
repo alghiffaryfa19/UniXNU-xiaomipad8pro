@@ -73,6 +73,24 @@ def reg_bytes(*pairs, cells=(2, 2)):
     return b''.join(address.to_bytes(4 * cells[0], 'big') + size.to_bytes(4 * cells[1], 'big') for address, size in pairs)
 
 
+def adt_node(props, children=()):
+    out = struct.pack('<II', len(props), len(children))
+    for name, value in props:
+        out += name.encode().ljust(32, b'\0') + struct.pack('<I', len(value)) + value + bytes(-len(value) % 4)
+    return out + b''.join(children)
+
+
+def sku_adt(run, window, pram_base, *, dram=True, pram=True):
+    """A minimal ADT carrying one geometry: /chosen dram-base + dram-size (unless dram is off), darwinboot-memory-size, and
+    /pram's reg (unless pram is off) — the nodes and properties make-piano-adt.py writes for a RAM profile."""
+    chosen = [('name', b'chosen\0')]
+    if dram:
+        chosen += [('dram-base', struct.pack('<Q', ram.RUN_BASE)), ('dram-size', struct.pack('<Q', run))]
+    chosen += [('darwinboot-memory-size', struct.pack('<Q', window))]
+    return adt_node([('name', b'\0')], [adt_node(chosen)] + (
+        [adt_node([('name', b'pram\0'), ('reg', struct.pack('<QQ', pram_base, ram.PRAM_SIZE))])] if pram else []))
+
+
 # The 16 GB unit's ABL /memory (docs/hyp-evidence/memory-map-running-dt.txt: RAM rows "0xSTART 0xEND ... RAM"): the run
 # that holds the hole-free base, and the lower ranges around the firmware holes.
 RUNNING_DT = DEVICE / 'docs/hyp-evidence/memory-map-running-dt.txt'
@@ -256,6 +274,60 @@ class Table(unittest.TestCase):
                 self.assertRegex(table.stdout, rf'(?m)^{name}\s+0x[0-9a-f]+\s+\d+ GiB')
             self.assertEqual(run('--show', '12g').stdout.count('\n'), 2, 'the header and one row')
             self.assertNotEqual(run('--show', '24g').returncode, 0)
+
+    def test_the_windows_row_needs_the_whole_geometry(self):
+        """window_profile: the builders and the installer take the window's row only when the ADT's DRAM run and /pram are
+        that row's too (review P1-3)."""
+        sixteen, twelve, eight = (ram.get(n) for n in ('16g', '12g', '8g'))
+        for row in ram.PROFILES:
+            self.assertIs(ram.window_profile(row.owned, sku_adt(row.run, row.owned, row.pram_base)), row, row.name)
+        # the review's ADT: `--ram 16g --ram-window 0x23fc00000` — 16g DRAM and /pram under 12g's window; by its window
+        # alone it passed a 12 GB unit-profile fit check, with its /pram above that unit's DDR top
+        cases = (
+            (twelve.owned, sku_adt(sixteen.run, twelve.owned, sixteen.pram_base),
+             f"a 12g window over another SKU's geometry: window {twelve.owned} is not 16g's 13308 MiB ({sixteen.owned:#x}); "
+             "the window is 12g's but the DRAM run is 16g's"),
+            (twelve.owned, sku_adt(twelve.run, twelve.owned, sixteen.pram_base),
+             f"a 12g window over another SKU's geometry: /pram at {sixteen.pram_base} is not 12g's {twelve.pram_base:#x}"),
+            (sixteen.owned, sku_adt(twelve.run, sixteen.owned, sixteen.pram_base),
+             f"a 16g window over another SKU's geometry: window {sixteen.owned} is not 12g's 9212 MiB ({twelve.owned:#x}); "
+             f"/pram at {sixteen.pram_base} is not 12g's {twelve.pram_base:#x}; the window is 16g's but the DRAM run is 12g's"),
+            (twelve.owned, sku_adt(twelve.run, twelve.owned, twelve.pram_base, pram=False),
+             "a 12g window over another SKU's geometry: /pram at None is not 12g's 0xaffe00000"),
+            (twelve.owned, sku_adt(twelve.run, twelve.owned, twelve.pram_base, dram=False),
+             "the ADT's /chosen dram-base is missing or not 8 bytes"),
+            (sixteen.owned, sku_adt(0x1c0000000, sixteen.owned, sixteen.pram_base),
+             "the window 0x33fc00000 is 16g's, but the ADT's DRAM is no RAM profile's run: DRAM 0x8c0000000 + "
+             '0x1c0000000 is no RAM profile\'s run'),
+        )
+        for window, adt, text in cases:
+            with self.subTest(text=text), self.assertRaises(ValueError) as cm:
+                ram.window_profile(window, adt)
+            self.assertIn(text, str(cm.exception))
+        # a window of no row is not profile-driven: nothing is held against it, not even a missing DRAM
+        for window in (0x33fe00000, 0x200000000, 256 * MIB, None, 0):
+            self.assertIsNone(ram.window_profile(window, sku_adt(sixteen.run, window or 0, sixteen.pram_base, dram=False)), window)
+
+    def test_the_builders_refuse_a_mismatched_adt(self):
+        """P1-3, the consumers: build-esp.py (build-k273-esp.py reads through it) and build-ram-images.py take an ADT's
+        RAM SKU from its whole geometry. The review's ADT (`--ram 16g --ram-window 0x23fc00000`) is refused where `--ram
+        12g` and a 12 GB unit's fit check took its window alone; the 12g ADT is 12g's, a shrunk window of no row no SKU's."""
+        build_esp = load('build_esp_geometry', DEVICE / 'tooling/persist/build-esp.py')
+        images = load('build_ram_images_geometry', DEVICE / 'tooling/bootimg/build-ram-images.py')
+        twelve, sixteen = ram.get('12g'), ram.get('16g')
+        with tempfile.TemporaryDirectory(prefix='ram-profiles-adt-') as temp:
+            tmp = Path(temp)
+            for name, data in (('mixed.adt', sku_adt(sixteen.run, twelve.owned, sixteen.pram_base)),
+                               ('12g.adt', sku_adt(twelve.run, twelve.owned, twelve.pram_base)),
+                               ('shrunk.adt', sku_adt(sixteen.run, 0x200000000, sixteen.pram_base))):
+                (tmp / name).write_bytes(data)
+            for reader in (build_esp.ram_profile_of, lambda adt: images.ram_profile_of(common, adt)):
+                self.assertEqual(reader(tmp / '12g.adt'), '12g')
+                self.assertIsNone(reader(tmp / 'shrunk.adt'))
+                with self.assertRaises(SystemExit) as cm:
+                    reader(tmp / 'mixed.adt')
+                self.assertIn(f'{tmp}/mixed.adt: a 12g window over another SKU\'s geometry: window {twelve.owned} is not 16g\'s '
+                              f'13308 MiB ({sixteen.owned:#x}); the window is 12g\'s but the DRAM run is 16g\'s', str(cm.exception))
 
 
 def research_ready():
