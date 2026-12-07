@@ -140,6 +140,11 @@ class InstallTests(unittest.TestCase):
                         PAD_INSTALL_PAD2_SSH_TARGET="leo@fake-tablet", PAD_INSTALL_BOOT_TIMEOUT="10",
                         PAD_INSTALL_MAINT_TIMEOUT="10", PAD_INSTALL_POLL_SECONDS="0.01", PAD_INSTALL_REBOOT_UPTIME="0")
         self.env.pop("PAD_INSTALL_CONSOLE_DEVICE", None)
+        # The mailbox protocol is under test, not the runner's cross-linker. A fresh CI checkout otherwise builds this
+        # host tool first; a toolchain failure there masks the fake maintenance command's intended success or failure.
+        reader = self.root / "mailbox-reader"
+        reader.write_bytes(b"\x7fELF\x02fixture\0/dev/mem\0")
+        self.env["PIANO_XNU_MAILBOX_READER"] = str(reader)
         for key, name in (("PAD_INSTALL_FASTBOOT", "fastboot"), ("PAD_INSTALL_ADB", "adb"),
                           ("PAD_INSTALL_SSH", "ssh"), ("PAD_INSTALL_CAMERA", "imagesnap"),
                           ("PAD_INSTALL_IFCONFIG", "ifconfig"), ("PAD_INSTALL_PING6", "ping6"),
@@ -241,12 +246,42 @@ sys.stdout.buffer.write(raw[12:12+size])
         out = io.StringIO()
         base = time.monotonic()
         self.gui_sleeps = []
-        with patch.dict(os.environ, self.env, clear=True), patch("pad_install.UNITS", self.units), \
-                patch("pad_userland_gate.LEGACY_RECORDS", self.registry), \
-                patch("pad_install.maintenance_manifest", side_effect=lambda *args: self.maintenance_fixture()), \
-                patch("pad_gui_alive.monotonic", side_effect=lambda: base + sum(self.gui_sleeps)), \
-                patch("pad_gui_alive.sleep", side_effect=self.gui_sleeps.append), \
-                patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
+        clocks = []
+        for module in ("pad_install", "pad_userland"):
+            # Some timing tests install their own instrumented clock around run_tool; leave that outer fixture in charge.
+            if isinstance(sys.modules[module].time, Mock):
+                clocks.append(contextlib.nullcontext())
+                continue
+            pauses = []
+            clock = Mock(wraps=time)
+            clock.monotonic.side_effect = lambda pauses=pauses: time.monotonic() + sum(pauses)
+            def pause(seconds, pauses=pauses, module=module):
+                if module == "pad_install" and seconds == 0.02:
+                    time.sleep(seconds)  # Console readiness is a real subprocess pipe, not a simulated device wait.
+                    return
+                # A 10 ms device poll is one fake subprocess, not 10 ms of host work. Advance a second per poll so a
+                # negative 10 s boot case needs ten subprocesses, while a positive case still gets ten real attempts.
+                pauses.append(seconds * (100 if module == "pad_install" and seconds < 0.02 else 1))
+                time.sleep(0)  # Yield to a loaded host without making a simulated device wait consume wall time.
+            clock.sleep.side_effect = pause
+            clocks.append(patch(f"{module}.time", clock))
+        real_run = subprocess.run
+        def run_with_scheduling_allowance(*args, **kwargs):
+            # Virtual polling must not shrink the REAL timeout of the fake subprocess it launches. Keep the round-two
+            # ten-second scheduling allowance even after the simulated device deadline has nearly elapsed.
+            if kwargs.get("timeout") is not None:
+                kwargs["timeout"] = max(10, kwargs["timeout"])
+            return real_run(*args, **kwargs)
+        with contextlib.ExitStack() as stack:
+            for context in (
+                    patch.dict(os.environ, self.env, clear=True), patch("pad_install.UNITS", self.units),
+                    patch("pad_userland_gate.LEGACY_RECORDS", self.registry),
+                    patch("pad_install.maintenance_manifest", side_effect=lambda *args: self.maintenance_fixture()),
+                    patch("pad_gui_alive.monotonic", side_effect=lambda: base + sum(self.gui_sleeps)),
+                    patch("pad_gui_alive.sleep", side_effect=self.gui_sleeps.append),
+                    patch("pad_install.subprocess.run", side_effect=run_with_scheduling_allowance),
+                    *clocks, patch.object(sys, "argv", argv), contextlib.redirect_stdout(out)):
+                stack.enter_context(context)
             rc = main(verify_gui=verify_gui)
         return rc, out.getvalue()
 
@@ -1022,7 +1057,7 @@ finally:
     def test_gui_passes_with_captured_pad2_ssh_discovery_and_late_userland(self):
         self.setup_image()
         self.use_usb_ssh()
-        self.env["PAD_INSTALL_BOOT_TIMEOUT"] = "12"
+        self.env["PAD_INSTALL_BOOT_TIMEOUT"] = "120"  # 120 virtual one-second polls for the captured discovery replay.
         capture = (HERE / "fixtures/pad2-gui-ssh.log").read_text()
         records = {"ifconfig": [], "ping6": []}
         for output, code in re.findall(r"(.*?)^\[exit (\d+)\]\n", capture, re.MULTILINE | re.DOTALL):

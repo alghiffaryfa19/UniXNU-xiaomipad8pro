@@ -210,7 +210,6 @@ elif name == "usb-console":
     time.sleep(30)
 elif name == "imagesnap":
     Path(args[-1]).write_bytes(b"fake C920 frame")
-    time.sleep(0.05)
 elif name == "ifconfig":
     iface = state["ssh_iface"]
     assert args == [iface]
