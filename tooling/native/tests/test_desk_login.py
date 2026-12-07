@@ -11,20 +11,6 @@ import unittest
 W = Path(__file__).resolve().parents[3]
 CLEAR_AND_SUBMIT = ['key cmd+a', 'key backspace', 'type --stdin --enter']
 
-# Route only the camera call through the fake transport without a host timeout helper.
-OFFLINE_LOGIN = '''
-/bin/bash() {
-  if [ "$1" = /tmp/tmo.sh ]; then
-    shift 2
-    [ "$1" = imagesnap ] || return 2
-    "$@"
-  else
-    command /bin/bash "$@"
-  fi
-}
-source "$0"
-'''
-
 
 class LoginTests(unittest.TestCase):
     def run_case(self, mode, expected, transactions, frame=None, console_line=True, extra=()):
@@ -97,7 +83,7 @@ echo "lavfi.signalstats.YAVG=$y"
                        DESK_LOGIN_INPUT='hid', DESK_LOGIN_PROBE='probe',
                        DESK_LOGIN_UID='501', DESK_LOGIN_BRIGHTEN='0', TRACE=str(trace), STATE=str(p), MODE=mode,
                        FRAME=str(frame) if frame else '')
-            r = subprocess.run(['/bin/bash', '-c', OFFLINE_LOGIN, str(W / 'tooling/native/desk-login.sh'),
+            r = subprocess.run(['/bin/bash', str(W / 'tooling/native/desk-login.sh'),
                                 '--console', str(console), '--timeout', '300', '--secret', str(secret),
                                 '--webcam-dir', str(p / 'camera'), *extra], env=env, capture_output=True,
                                text=True, timeout=20)
