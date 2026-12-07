@@ -2089,7 +2089,11 @@ finally:
         pauses = []
         clock = Mock(wraps=time)
         clock.monotonic.side_effect = lambda: time.monotonic() + sum(pauses)
-        clock.sleep.side_effect = pauses.append
+        def pause(seconds):
+            pauses.append(seconds)
+            if seconds == 0.02:
+                time.sleep(seconds)  # Let the real capture subprocess record its start before the orderly reboot.
+        clock.sleep.side_effect = pause
         with patch("pad_install.time", clock):
             rc, output = self.run_tool("--userland", self.root / "userland")
         self.assertEqual(rc, 0, output)
