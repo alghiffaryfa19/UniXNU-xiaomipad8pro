@@ -1372,9 +1372,9 @@ extern "C" unsigned piano_video_native_session_limit(void)
   return piano_video_native_ready() && session::wideReservationHeld(gBringup.dma.arenaBytes, gBringup.dma.extraArenaBytes) ? 2 : 1;
 }
 
-// The 684 MiB 4K layout reservation is held, from any source (VideoMixedArena.h wideReservationHeld): piano-video-4k=1 or the
-// RAM16G mixed arena (piano-extra-ram=1 piano-video-extra-ram=1 piano-video-extra-ram-hevc=1), region0 and/or XNU pages. A
-// mixed request that fell back to the 256 MiB arena is not (arenaBytes is then kAvcArenaBytes).
+// The 908 MiB dual-4K reservation is held, from any source (VideoMixedArena.h wideReservationHeld): piano-video-4k=1 or the
+// RAM16G mixed arena (piano-extra-ram=1 piano-video-extra-ram=1 piano-video-extra-ram-hevc=1), region0 and/or XNU pages. Each
+// decoder owns one 454 MiB aperture. A mixed request that fell back to the 256 MiB arena is not (arenaBytes is kAvcArenaBytes).
 extern "C" bool piano_video_native_wide_hevc(void)
 {
   return piano_video_native_ready() && session::wideReservationHeld(gBringup.dma.arenaBytes, gBringup.dma.extraArenaBytes);
@@ -2226,11 +2226,11 @@ bool PianoVideo::start(IOService *provider)
     } else {
       note("V9h boot reservation failed no-decoders 1");
     }
-    note("V6 bounded AVC streaming ready level 6 exclusive credits%u inputs2 RAW-reuse descriptor-WC 1", stream::Credits);
+    note("V6 bounded AVC streaming ready level 6 dual-decoder credits%u inputs2 RAW-reuse descriptor-WC 1", stream::Credits);
     note("V6c completion disposition AVC-known NOSHOW40 ancillary-ignored finish-sticky");
     note("V6f first-timeout snapshot armed passive console IORegistry before-cleanup");
     note("V8 bounded AVC High geometry1920x1080 aperture256 Ncap16 scratch4");
-    note("V9 HEVC Main/Main10 geometry3840x2160 aperture-layout max768 Ncap10 P010 sync8s candidate-unqualified");
+    note("V9 HEVC Main/Main10 geometry3840x2160 aperture454x2 Ncap<=8 P010 sync8s host-qualified");
     note("V9e HEVC layout-sized backing round2MiB AVC256 unchanged quarantine-preserved");
     note("V9c native-failure quarantine no-reopen no-cleanup-MMIO owning-task identity");
     pianoVideoDirectSysctl();
@@ -2241,7 +2241,7 @@ bool PianoVideo::start(IOService *provider)
     if (piano_video_native_wide_hevc()) note("RAM16G HEVC mixed admission 3840x2160 level %u",
         codec::hevcMaxLevel(true, __atomic_load_n(&decodeHevcL61, __ATOMIC_RELAXED) != 0));
     else note("V9d HEVC admission1080 level120 before-native no4K quarantine-preserved");
-    // AVC-4K.md: the same reservation holds AVC to 4096x2160 (one session at a time); the switch is live.
+    // AVC-4K.md: either session aperture holds AVC to 4096x2160; the switch is live.
     note("AVC-4K admission %s: piano-video-avc-wide=%u (machdep.piano_video_avc_wide) reservation %u (backing %u MiB region0 %u MiB "
          "mixed %u piano-video-4k %u), wide 4096x2160 coded 2176 level %u Ncap%u, else 1920x1080 level %u Ncap16",
          piano_video_native_wide_avc() ? "4096x2160" : "1920x1080", __atomic_load_n(&piano_video_avc_wide, __ATOMIC_ACQUIRE),

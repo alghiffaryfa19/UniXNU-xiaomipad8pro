@@ -2287,7 +2287,7 @@ static void twoSessionCase(){
   const char refusedLine[]="+dec pid 1 refused: the client's decoder is still open (idle ";
   const auto admitted=gVt.secondAdmits;const unsigned liveMaxBefore=gVt.liveMax;
   const auto admitLine=[&](unsigned live){
-    const std::string line="row66 v3: +dec pid 1 admitted beside a live decoder (live "+std::to_string(live)+
+    const std::string line="row66 v4: +dec pid 1 admitted beside a live decoder (live "+std::to_string(live)+
       ", client limit "+std::to_string(live)+", native limit "+std::to_string(live)+")";
     return logged(log,line.c_str());
   };
@@ -2334,7 +2334,7 @@ static void twoSessionCase(){
     assert(A->workerRunning&&B->workerRunning&&!A->parked&&!B->parked&&!A->stopping&&!B->stopping&&native.closes==0);
     assert(logged(log,refusedLine)==1&&logged(log,limitLine)==1);
     assert(logged(log,"the native layer hosts 2 decoder session(s) at a time")==1);
-    assert(logged(log,"a 4K Main10 session is 684 MiB, two are 1368 MiB")==1);
+    assert(logged(log,"each 4K Main10 session is 454 MiB, two are 908 MiB")==1);
     // 4. The second decoder closes alone: one native close, its own surface client; the first keeps decoding.
     assert(!requestTo(h,ub,cc("dinv"),300));assert(dinvReply(h,ub,300)==0);
     threadB.join();
@@ -2372,7 +2372,7 @@ static void twoSessionCase(){
     assert(h.client->session==C&&!h.client->second&&gVt.refusedBusy==refused2+1&&gVt.created==created2&&gVt.secondAdmits==admits2&&gVt.liveMax==2);
     assert(C->started&&C->workerRunning&&!C->parked&&!C->stopping&&C->native&&C->directPictures==1&&native.closes==2);
     assert(logged(log,refusedLine)==2&&logged(log,limitLine)==2&&logged(log,"the native layer hosts 1 decoder session(s) at a time")==1);
-    assert(logged(log,"row66 v3: +dec pid 1 admitted beside")==1);   // part 1's, and nothing else
+    assert(logged(log,"row66 v4: +dec pid 1 admitted beside")==1);   // part 1's, and nothing else
     clear(h);picture(h,C,(21ull<<32)|2u,102);
     assert(C->directPictures==2&&native.closes==2);
     assert(!requestTo(h,uc,cc("dinv"),303));assert(dinvReply(h,uc,303)==0);

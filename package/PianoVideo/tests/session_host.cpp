@@ -442,7 +442,7 @@ static void leaseRecovery()
   CHECK(!stream::leaseRecoverable(kErrHfi, kErrHfiTimeout, 0x06000002, false, false, 0, false, kOk));      // the register disagrees
 }
 // VP9 (VP9-NATIVE-DESIGN.md sections 2-3): the seven input-config properties on codec 5, the PSC field mask
-// (no CODED_FRAMES/POC/color/tier), the PICTURE_TYPE-only output subscription, two scratch generations of BIN+LINE,
+// (no CODED_FRAMES/POC/color/tier), the PICTURE_TYPE-only output subscription, one scratch generation of BIN+LINE,
 // nine DPB/RAW pairs from the firmware minimum, and the ordinary clean close.
 static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false) {
   Peer p;

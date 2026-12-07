@@ -68,8 +68,8 @@ namespace {
 struct VtStats {
   uint64_t created=0, refusedBusy=0, refusedOther=0, started=0, declined=0, rejected=0, nativeBusy=0, prepareFailed=0, closed=0;
   uint64_t parked=0, parkedFrames=0, retired=0, retired2nd=0, quietTimeouts=0;
-  // Row 66 v3: the most decoders one client held live at once, and how many +dec were admitted beside a live decoder
-  // (machdep.piano_video_vt_state concurrent-high-water / second-session-admits; both stay 1 / 0 with the limit of 1).
+  // Row 66 v4: the most decoders one client held live at once, and how many +dec were admitted beside a live decoder
+  // (machdep.piano_video_vt_state concurrent-high-water / second-session-admits).
   unsigned liveMax=0;
   uint64_t secondAdmits=0;
   uint32_t inFlightMax=0;
@@ -1967,8 +1967,8 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     }
     // A new decoder may reuse a parked predecessor's UUID: that one is gone for the client.
     {unsigned slot=0;if(Session *old=parkedSession(c,h.uuid,&slot)){c->parked[slot]=nullptr;destroy(old);}}
-    // Row 66 v3: up to Client::Live decoders per client, but only as many at once as the native layer hosts
-    // (piano_video_native_session_limit; the kext answers 1). With a slot and a native session to spare the new decoder is
+    // Row 66 v4: up to Client::Live decoders per client, but only as many at once as the native layer hosts
+    // (piano_video_native_session_limit; the wide kext answers 2, the narrow fallback 1). With a slot and a native session to spare the new decoder is
     // created beside the running one, which keeps its lease and its pictures. Otherwise a predecessor goes first: the live
     // decoder whose UUID this request reuses, else (at the limit) each live decoder in turn through the park/retire gate.
     const unsigned capacity=piano_video_native_session_limit();
@@ -1987,11 +1987,11 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
       if(liveSessions(c)){
         // A decoder of this client is still open and the native layer hosts no further session: VideoToolbox takes its next
         // decoder (software VCPHEVC in VTDecoderXPCService) for the VT session it is creating, for that session's whole life.
-        // Loud on purpose (row 66 v3): the status and the limit travel with the line, so a software aerial is never silent.
+        // Loud on purpose (row 66 v4): the status and the limit travel with the line, so a software aerial is never silent.
         ++gVt.refusedBusy;gVt.lastRefusedPid=c->pid;
         IOLog("PianoVideoVT state: +dec pid %d refused: the client's decoder is still open (idle %llu ms, pending %u, park-ms %u); "
           "+dec status %d, VideoToolbox selects software for this VT session: the native layer hosts %u decoder session(s) at a time "
-          "(one lease, one HFI session, one arena of at most 768 MiB; a 4K Main10 session is 684 MiB, two are 1368 MiB)\n",
+          "(two leases and two arenas when the wide reservation is held; each 4K Main10 session is 454 MiB, two are 908 MiB; no further arena)\n",
           c->pid,gVt.lastRefusedIdleMs,gVt.lastRefusedPending,__atomic_load_n(&piano_video_vt_park_ms,__ATOMIC_ACQUIRE),
           kUnsupported,capacity);
       }else ++gVt.refusedOther;
@@ -2016,7 +2016,7 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
         if(live>gVt.liveMax)gVt.liveMax=live;
         if(live>1){
           ++gVt.secondAdmits;
-          IOLog("PianoVideoVT row66 v3: +dec pid %d admitted beside a live decoder (live %u, client limit %u, native limit %u): "
+          IOLog("PianoVideoVT row66 v4: +dec pid %d admitted beside a live decoder (live %u, client limit %u, native limit %u): "
             "both decode in hardware, each closes alone\n",c->pid,live,limit,capacity);
         }
         IOLog("PianoVideoVT V9: +dec selected com.unixnu.pianovideo.decoder.%s codec %08x pid %d\n",

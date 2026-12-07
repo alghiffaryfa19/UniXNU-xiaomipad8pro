@@ -15,7 +15,7 @@ inline uint32_t mixedArenaLayout(Layout &layout)
 {
   if (!layout.initHevc(kWideHevcWidth, kWideHevcCodedHeight, 8)) return 0;
   const uint32_t main = layout.arenaBytes();
-  // The widest AVC layout (AVC-4K.md) shares the reservation, one session at a time: it must fit under the Main10 one.
+  // The widest AVC layout (AVC-4K.md) must also fit either Main10-sized aperture.
   if (!layout.init(kWideAvcWidth, kWideAvcCodedHeight)) return 0;
   const uint32_t avc = layout.arenaBytes();
   if (!layout.initHevc(kWideHevcWidth, kWideHevcCodedHeight, 10)) return 0;

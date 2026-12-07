@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Geometry vectors include padding-heavy small pictures and the cropped 1080
-// allocation. Check capacities, the two scratch generations and DMA guard gaps.
+// allocation. Check capacities, the single scratch generation and DMA guard gaps.
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -I .. geometry_host.cpp -o /tmp/video_geometry_host && /tmp/video_geometry_host
 #include <cstdio>
 #include <cstdlib>
@@ -500,7 +500,7 @@ static void hevcTests() {
   }
 }
 // VP9 (VP9-NATIVE-DESIGN.md section 3): the sizes re-expressed from the pinned iris_vpu_buffer.c formulas, verified
-// against an independent transcription of the same source. The scratch generations hold BIN and LINE only, the inputs
+// against an independent transcription of the same source. The scratch generation holds BIN and LINE only, the inputs
 // are the doubled 14,155,776, PERSIST is the fixed 9,268,992, and there is no COMV/NON_COMV/PARTIAL. References and the
 // linear output reuse the verified HevcGeometry QC08C/QC10C/RAW formulas verbatim (the design's 3,215,360 DPB figure
 // is superseded by the pinned-source formula the HEVC vectors already verify: 3,153,920 at 1080p8).
@@ -574,9 +574,9 @@ static void vp9Tests() {
 }
 
 // AV1 (AV1-RESEARCH.md section 3): two 7077888-byte inputs (no VP9 doubling), the fixed
-// 1865728 persist, the four-scratch generations BIN/COMV/LINE/PARTIAL (no NON_COMV), eleven
+// 1865728 persist, the four-scratch generation BIN/COMV/LINE/PARTIAL (no NON_COMV), eleven
 // DPB/RAW pairs from the firmware minimum, HEVC's verified DPB/RAW formulas verbatim, and
-// the whole reserved layout inside the 684 MiB region0 reservation - the wide 4K span
+// and the whole reserved layout inside either 454 MiB session aperture - the wide 4K span
 // computed from Av1Geometry::arenaBytes is the same budget the admission gate checks.
 static void av1Tests() {
   struct Vector { uint32_t w, h, bin, comv, line, partial, partialCapacity; };
