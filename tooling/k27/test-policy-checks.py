@@ -59,9 +59,9 @@ class PolicyChecks(unittest.TestCase):
             shutil.copytree(HERE / 'piano-pm', k27 / 'piano-pm')
             patches = root / 'patches/k27'
             patches.mkdir(parents=True)
-            # The suite's header checks cover 0061, 0064, 0082, 0086+0087 (applied in order) and 0088; the
+            # The suite's header checks cover 0061+0062, 0064, 0082, 0086+0087 (applied in order) and 0088; the
             # fake worktree needs every patch the loop names, else the check exits before the --kext step.
-            for prefix in ('0061', '0064', '0082', '0086', '0087', '0088'):
+            for prefix in ('0061', '0062', '0064', '0082', '0086', '0087', '0088'):
                 patch, = PATCHES.glob(f'{prefix}-*.patch')
                 shutil.copyfile(patch, patches / patch.name)
             compiler = root / 'stub-cc'
