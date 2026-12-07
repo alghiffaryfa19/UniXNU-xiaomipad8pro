@@ -2,13 +2,13 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
-import json
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 
+from installer_paths import load_records, release_description, required_record_path
 from pad_userland import (
     DESTINATIONS, HASH, MODE, NAME, STAGE, STAGE_INSTALLER, File, Removal, check, deployment, manifest_checksum,
     parse_manifest, safe_path, sum_file,
@@ -80,7 +80,7 @@ def installed_manifest(text):
 
 
 def published_release(sha):
-    records = json.loads(LEGACY_RECORDS.read_text())
+    records = load_records(LEGACY_RECORDS)
     releases = records["releases"]
     check(all(isinstance(release["esp_sha256"], list) for release in releases),
           "Published userland deployment receipts must list their ESP SHA-256 values")
@@ -90,7 +90,8 @@ def published_release(sha):
         return None, {}
     release = dict(matching[0])
     if "deployment" in release:
-        release["deployment"] = scratch_path(release["deployment"])
+        deployment_path = required_record_path(release["deployment"], release_description(release, "deployment"))
+        release["deployment"] = scratch_path(deployment_path)
     return release, records["links"]
 
 
@@ -118,7 +119,9 @@ def rollback_changes(candidate_sha, predecessor, changes):
               f"Rollback removal does not belong to this release: {dest}")
         result[key] = Removal(dest, current[key].sha)
     for row in plan.get("restore", []):
-        file = File(**{**row, "source": Path(row["source"])})
+        description = release_description(candidate, f"rollback restore {row.get('dest', 'unknown')} source")
+        source = required_record_path(row.get("source"), description)
+        file = File(**{**row, "source": Path(source)})
         key = file.dest.casefold()
         destination_ok = file.dest.startswith(DESTINATIONS) or (
             file.dest == STAGE_INSTALLER and (file.mode, file.owner) == ("0755", "root:wheel"))

@@ -14,6 +14,9 @@ GPT_ENV = "PIANO_GPT_DIR"
 
 
 def repo_root():
+    configured = os.environ.get("PAD_INSTALL_REPO")
+    if configured:
+        return Path(configured).expanduser()
     return Path(__file__).resolve().parents[2]
 
 

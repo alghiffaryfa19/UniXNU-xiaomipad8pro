@@ -1,13 +1,15 @@
 """Host regression tests for maintainer-only installer path resolution."""
 
-import hashlib
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -86,6 +88,121 @@ class EspWriterPathTests(unittest.TestCase):
             self.assertEqual(installer_paths.configured_gpt_dir(self.root), self.root / "from-overlay")
             os.environ["PIANO_GPT_DIR"] = str(self.root / "from-env")
             self.assertEqual(installer_paths.configured_gpt_dir(self.root), self.root / "from-env")
+
+
+class UserlandRecordOverlayTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="installer-records-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.sha = "a" * 64
+        self.predecessor_sha = "b" * 64
+        self.release = {
+            "deployment": "<local path>",
+            "deployment_sha256": "c" * 64,
+            "esp_sha256": [self.sha],
+            "rollback_userland": {
+                self.predecessor_sha: {
+                    "remove": [],
+                    "restore": [{
+                        "dest": "/usr/local/libexec/piano-test",
+                        "mode": "0755", "owner": "root:wheel", "sha": "d" * 64,
+                        "source": "<local path>",
+                    }],
+                },
+            },
+        }
+        self.records = self.root / "records.json"
+        self.records.write_text(json.dumps({"links": {}, "releases": [self.release]}))
+        self.overlay = self.root / "overlay.json"
+
+    def write_overlay(self, release):
+        self.overlay.write_text(json.dumps({"releases": [release]}))
+
+    def test_overlay_merges_only_private_path_values(self):
+        private_deployment = self.root / "private deployment.tsv"
+        private_source = self.root / "private source"
+        local_release = {
+            "esp_sha256": [self.sha],
+            "deployment": str(private_deployment),
+            # A local overlay cannot replace public hashes or other release metadata.
+            "deployment_sha256": "e" * 64,
+            "rollback_userland": {
+                self.predecessor_sha: {"restore": [{"source": str(private_source)}]},
+            },
+        }
+        self.write_overlay(local_release)
+        with patch.dict(os.environ, {"PIANO_USERLAND_RECORDS_LOCAL": str(self.overlay)}, clear=False):
+            merged = installer_paths.load_records(self.records)
+        release = merged["releases"][0]
+        self.assertEqual(release["deployment"], str(private_deployment))
+        self.assertEqual(release["deployment_sha256"], "c" * 64)
+        restore = release["rollback_userland"][self.predecessor_sha]["restore"][0]
+        self.assertEqual(restore["source"], str(private_source))
+        self.assertEqual(restore["sha"], "d" * 64)
+        self.assertEqual(self.release["deployment"], "<local path>", "the input object was mutated")
+
+    def test_packaged_release_uses_the_main_repo_overlay(self):
+        repo = self.root / "main repo"
+        local = repo / "private/installer/userland-records.local.json"
+        local.parent.mkdir(parents=True)
+        local.write_text(json.dumps({"releases": [{
+            "esp_sha256": [self.sha], "deployment": str(self.root / "from main repo.tsv"),
+        }]}))
+        with patch.dict(os.environ, {"PAD_INSTALL_REPO": str(repo)}, clear=False):
+            os.environ.pop("PIANO_USERLAND_RECORDS_LOCAL", None)
+            merged = installer_paths.load_records(self.records)
+        self.assertEqual(merged["releases"][0]["deployment"], str(self.root / "from main repo.tsv"))
+
+    def test_unresolved_deployment_names_the_record_and_stops(self):
+        import pad_install
+        import pad_userland_gate
+
+        self.write_overlay({"esp_sha256": [self.sha], "deployment": "<local path>"})
+        with patch.dict(os.environ, {"PIANO_USERLAND_RECORDS_LOCAL": str(self.overlay)}, clear=False), \
+                patch("pad_userland_gate.LEGACY_RECORDS", self.records):
+            with self.assertRaises(ValueError) as caught:
+                pad_userland_gate.published_release(self.sha)
+        message = str(caught.exception)
+        self.assertIn("Unresolved <local path>", message)
+        self.assertIn(self.sha, message)
+        self.assertIn("deployment", message)
+
+        # Exercise the installer's real top-level error presentation.
+        with patch("pad_install.parse_args"), patch("pad_install.Install", side_effect=ValueError(message)), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(pad_install.main(), 1)
+        self.assertIn("STOP: Unresolved <local path>", stderr.getvalue())
+
+    def test_unresolved_rollback_source_names_the_release(self):
+        import pad_userland_gate
+
+        self.write_overlay({"esp_sha256": [self.sha], "deployment": str(self.root / "deployment.tsv")})
+        predecessor = SimpleNamespace(sha=self.predecessor_sha, cdhashes=set())
+        with patch.dict(os.environ, {"PIANO_USERLAND_RECORDS_LOCAL": str(self.overlay)}, clear=False), \
+                patch("pad_userland_gate.LEGACY_RECORDS", self.records), \
+                patch("pad_userland_gate.release_deployment", return_value={}):
+            with self.assertRaises(ValueError) as caught:
+                pad_userland_gate.rollback_changes(self.sha, predecessor, {})
+        message = str(caught.exception)
+        self.assertIn("Unresolved <local path>", message)
+        self.assertIn(self.sha, message)
+        self.assertIn("/usr/local/libexec/piano-test", message)
+        self.assertIn("source", message)
+
+    def test_scratch_root_token_still_expands_after_merge(self):
+        import pad_userland_gate
+
+        release = {"esp_sha256": [self.sha], "deployment": "${PIANO_SCRATCH_ROOT}/release/deployment.tsv"}
+        records = dict(self.release, deployment=release["deployment"])
+        self.records.write_text(json.dumps({"links": {}, "releases": [records]}))
+        self.write_overlay(release)
+        with patch.dict(os.environ, {
+            "PIANO_USERLAND_RECORDS_LOCAL": str(self.overlay),
+            "PIANO_SCRATCH_ROOT": str(self.root / "scratch"),
+        }, clear=False), patch("pad_userland_gate.LEGACY_RECORDS", self.records):
+            merged, _ = pad_userland_gate.published_release(self.sha)
+        self.assertEqual(merged["deployment"], str(self.root / "scratch/release/deployment.tsv"))
 
 
 if __name__ == "__main__":
