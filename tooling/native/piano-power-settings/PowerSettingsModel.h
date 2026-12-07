@@ -45,7 +45,7 @@ static const char *const ps_charge_names[2] = {"on", "off"};   // PS_CHARGE_LIMI
 static const char *const ps_sysctl_names[PS_NPOLICY] = {"machdep.piano_policy_lid_sleep_batt", "machdep.piano_policy_lid_sleep_ac",
                                                         "machdep.piano_policy_powerkey_action"};
 // PianoBacklight (backlight.md): automatic mode as a property (administrator), and whether the user's choice asks for it.
-#define PS_BACKLIGHT_CLASS "PianoBacklight"
+#define PS_BACKLIGHT_CLASS "AppleARMBacklight"  // the service class since the A5 rename (12-01)
 #define PS_BACKLIGHT_AUTO "piano-backlight-auto"
 #define PS_BACKLIGHT_REQUESTED "piano-backlight-auto-requested"
 #define PS_SYSCTL_SERVED "machdep.piano_policy_display_sleep_served"

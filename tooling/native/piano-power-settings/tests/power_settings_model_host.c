@@ -68,7 +68,7 @@ int main(void)
   CHECK(ps_backlight_decide(PS_AUTO_OFF, 1) == PS_BL_WRITE && ps_backlight_decide(PS_AUTO_ON, 0) == PS_BL_WRITE);
   CHECK(ps_backlight_decide(PS_AUTO_ON, -1) == PS_BL_NONE && ps_backlight_decide(PS_AUTO_OFF, -1) == PS_BL_UNAVAILABLE);
   CHECK(!strcmp(PS_BACKLIGHT_AUTO, "piano-backlight-auto") && !strcmp(PS_BACKLIGHT_REQUESTED, "piano-backlight-auto-requested") &&
-        !strcmp(PS_BACKLIGHT_CLASS, "PianoBacklight"));
+        !strcmp(PS_BACKLIGHT_CLASS, "AppleARMBacklight"));
   // PianoPower's charge limit: off matches the limit off (whatever the thresholds: no transaction for a boot default), on matches the
   // exact 80/75 hold, an unknown state only "off" can accept; the transaction always carries the full usable configuration
   {

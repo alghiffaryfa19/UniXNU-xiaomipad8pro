@@ -923,7 +923,7 @@ struct Watched {
   IONotifier *interest;
 };
 Watched gDisplay = {"NativeGopDisplay", nullptr, 0, 0, nullptr}, gKeyboard = {"PianoKeyboard", nullptr, 0, 0, nullptr},
-        gBacklight = {"PianoBacklight", nullptr, 0, 0, nullptr};
+        gBacklight = {"AppleARMBacklight", nullptr, 0, 0, nullptr};  // the backlight service class since the A5 rename (12-01; PianoBacklightClient.h kServiceClass)
 
 void sendAmbient(const SsOutputs &out, const pianoauto::AmbientVersion &version)
 {

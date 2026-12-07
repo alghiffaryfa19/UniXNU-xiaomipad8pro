@@ -46,7 +46,7 @@ if strings "$out/piano-power-settings" | grep -E 'PIANO_PS_|pps-host'; then fail
 for s in machdep.piano_policy_lid_sleep_batt machdep.piano_policy_lid_sleep_ac machdep.piano_policy_powerkey_action \
          machdep.piano_policy_display_sleep_served piano-policy-display-sleep-requests /usr/bin/pmset com.unixnu.piano.power-settings \
          /Library/Preferences/com.unixnu.piano.plist com.apple.screensaver askForPassword askForPasswordDelay /usr/bin/defaults \
-         /bin/launchctl /usr/bin/sudo PianoBacklight piano-backlight-auto piano-backlight-auto-requested AutomaticBrightness \
+         /bin/launchctl /usr/bin/sudo AppleARMBacklight piano-backlight-auto piano-backlight-auto-requested AutomaticBrightness \
          ChargeLimit PianoPower PianoCharge ChargeLimitEnabled ChargeConfigRevision ChargeTestInhibitSeconds HealthEnabled ConfigRevision \
          machdep.piano_bootflag piano-bootflag-write=1 bootflag-set "reserved for the Windows tile (once-/default-Windows), not offered yet"; do
   strings "$out/piano-power-settings" | grep -qxF "$s" || fail "the installed build lacks $s"
