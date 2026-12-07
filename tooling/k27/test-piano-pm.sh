@@ -3,7 +3,7 @@
 # Host test of k27 0061/0062's decisions (tooling/k27/piano-pm/piano_pm_policy.h: the idle state choice with its domains and
 # latency holds, the PSCI and LLCC verdicts, the wake sources, the Type-C address, the wake calendar) and of 0064's
 # (piano_s2idle_policy.h: the LLCC island read only at an ss3 decision, a driver's cancel of the suspend in progress), with and
-# without the sanitizers, and the check that patches/k27/0061 and 0064 add those headers byte for byte under osfmk/arm64/.
+# without the sanitizers, and the check that patches/k27/0061+0062 and 0064 add those headers byte for byte under osfmk/arm64/.
 # k27 0082 (piano_sleep_next_policy.h: machdep.piano_sleep_max_next's one-shot arm, take, clear, drop and bounds, and the
 # suspend's limit, piano-sleep-max's as before when nothing is armed) the same way.
 # k27 0086 (piano_rpmh_sleep_policy.h: the owner-registered DRV2 sleep / wake table and its order in the two sets, every refusal
@@ -24,8 +24,8 @@ for t in test_piano_pm_policy test_piano_s2idle_policy test_piano_sleep_next_pol
     "$S/$t.c" -o "$T/${t}_san"
   "$T/${t}_san"
 done
-# (0086 adds piano_rpmh_sleep_policy.h, 0087 changes it: the two applied in order give the host-tested copy)
-for pair in 0061:piano_pm_policy.h 0064:piano_s2idle_policy.h 0082:piano_sleep_next_policy.h 0086,0087:piano_rpmh_sleep_policy.h \
+# (0062 adds the stray-SPI mask to 0061's header; 0086 adds piano_rpmh_sleep_policy.h, 0087 changes it: applied in order)
+for pair in 0061,0062:piano_pm_policy.h 0064:piano_s2idle_policy.h 0082:piano_sleep_next_policy.h 0086,0087:piano_rpmh_sleep_policy.h \
     0088:piano_sleep_sched_policy.h; do
   patches=()
   for n in $(echo "${pair%%:*}" | tr , ' '); do patches+=("$D"/patches/k27/"$n"-*.patch); done
