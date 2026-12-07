@@ -217,7 +217,7 @@ piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2899|bootArg\("piano-power
 piano-power|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2997|bootArg\("piano-power", pianoboot::(kDefaultPowerLevel)|driver level
 piano-sensors|A|4|package/PianoPower/PianoAdsp.cpp:1635|uint32_t sensors = pianoboot::(kDefaultSensorsLevel);|driver level
 piano-sensors|A|4|package/PianoSensors/PianoSensors.cpp:110|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
-piano-sensors|A|4|package/PianoVideo/PianoVideo.cpp:2069|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
+piano-sensors|A|4|package/PianoVideo/PianoVideo.cpp:2182|bootArg\("piano-sensors", pianoboot::(kDefaultSensorsLevel)|driver level
 piano-bt|A|5|package/PianoBluetooth/PianoBluetooth.cpp:134|bootArg\("piano-bt", pianoboot::(kDefaultBluetoothLevel)|driver level
 piano-camera|A|5|package/PianoCamera/PianoCamera.cpp:222|bootArg\("piano-camera", pianoboot::(kDefaultCameraLevel)|driver level
 piano-input|A|2|package/PianoInput/PianoInput.cpp:131|bootArg\("piano-input", pianoboot::(kDefaultInputLevel)|driver level
