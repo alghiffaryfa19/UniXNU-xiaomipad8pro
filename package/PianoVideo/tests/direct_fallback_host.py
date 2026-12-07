@@ -96,9 +96,29 @@ template<class Core> struct SelfTest {
 };
 }
 }
-''' + section('struct DirectTarget {', '} gDirectStats;') + '''} gDirectStats;
-NativeOwner *gNativeOwner;
-stream::Owner gNativeState;
+''' + section('struct DirectTarget {', 'struct NativeOwner {') + '''
+struct NativeOwner {
+  Bringup<KernelHw> &core;
+  Layout &layout;
+  decltype(core.dma) &dma;
+  SelfTest<Bringup<KernelHw>> tx;
+  IOMemoryDescriptor *loans[stream::Raws] = {};
+  uint32_t directMode = 0;
+  DirectSlots slots;
+  DirectTarget targets[DirectSlots::Max];
+  IOMemoryDescriptor *uncertainMemory = nullptr;
+  int uncertainSlot = -1;
+  uint64_t *directPages = nullptr;
+  uint32_t directPageCap = 0, plannedStride = 0, plannedScanlines = 0;
+  int armed = -1;
+  bool armedDirect = false;
+  NativeOwner() : core(gBringup), layout(core.layout), dma(core.dma), tx(core,layout) {}
+};
+''' + section('// machdep.piano_video_direct_state.', '} gDirectStats;') + '''} gDirectStats;
+NativeOwner *gNativeOwner[2] = {};
+stream::Owner gNativeDecoderState[2];
+struct NativeOp { ~NativeOp() {} };
+NativeOwner *nativeOwner(uint32_t sid) { return gNativeDecoderState[0].owns(sid) ? gNativeOwner[0] : nullptr; }
 ''' + section('namespace {\nuint64_t directKey', 'extern "C" void piano_video_direct_report')
     + section('extern "C" int piano_video_native_output_arm', 'extern "C" void piano_video_native_cancel')
     + '''
@@ -118,9 +138,9 @@ static void run(bool oldMapping, bool restoreTimeout)
   const auto pristine=words;
   const Buffer &slot0=*core.layout.find(Raw,0),&slot1=*core.layout.find(Raw,1);
   NativeOwner owner;
-  gNativeOwner=&owner;gNativeState={};gDirectStats={};
+  gNativeOwner[0]=&owner;gNativeDecoderState[0]={};gDirectStats={};
   uint32_t sid;
-  assert(!gNativeState.acquire(&sid));
+  assert(!gNativeDecoderState[0].acquire(&sid));
   const uint64_t bytes=core.layout.rawBytes();
   owner.directMode=2;owner.plannedStride=core.layout.picStride();owner.plannedScanlines=core.layout.picScanlines();
   owner.directPageCap=bytes/4096;owner.directPages=new uint64_t[owner.directPageCap];

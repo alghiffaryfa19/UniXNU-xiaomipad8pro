@@ -319,6 +319,16 @@ public:
     return false;
   }
   diagnostic::History *history = nullptr; // storage belongs to the native owner, never the kernel stack
+  // A shared-core dispatcher may consume a response for the other live session
+  // without treating its session id as a protocol error.
+  int (*routeResponse)(void *, SelfTest &, const uint32_t *, uint32_t) = nullptr;
+  void *routeContext = nullptr;
+  // Native sessions can use disjoint views into the core's combined arena.
+  // Host peers without a view retain the owner's original DMA members.
+  volatile uint8_t *dmaArena = nullptr;
+  bool dmaMixedArena = false;
+  volatile uint8_t *sessionArena() const { return dmaArena ? dmaArena : o.dma.arena; }
+  bool sessionMixedArena() const { return dmaArena ? dmaMixedArena : o.dma.mixedArena; }
   void (*timeoutObserver)(void *, const SelfTest &) = nullptr;
   void *observerContext = nullptr;
   explicit SelfTest(Owner &owner, Layout &l) : o(owner), layout(l) {}
@@ -944,7 +954,7 @@ public:
     }
     o.hw.barrier();
     char hash[65];
-    o.hw.hashActive(o.dma.arena + b->off, hash);
+    o.hw.hashActive(sessionArena() + b->off, hash);
     o.hw.note("V4 active SHA256 %s", hash);
     r.checksum = sameText(hash, kGolden);
     o.hw.note("V4 RAW FBD decoded %u active 115200 checksum %s readonly %u", r.decoded, r.checksum ? "PASS" : "FAIL",
@@ -1012,11 +1022,12 @@ public:
       const bool packetTrace=!streaming || frameLogging();
       if(packetTrace) o.packetTrace("RX",seq,o.rx,bytes);
       const bool traced = streaming && history && tracePacketHistory();
-      if(traced) history->messages.add(o.rx,bytes,o.hw.nowUs());
-      const int got = receive(o.rx, bytes);
+      const bool foreign = routeResponse && o.rx[1] && (o.rx[1] != sessionId || r.closed);
+      if(traced && !foreign) history->messages.add(o.rx,bytes,o.hw.nowUs());
+      const int got = foreign ? routeResponse(routeContext,*this,o.rx,bytes) : receive(o.rx,bytes);
       if (got) {
         if(!packetTrace) o.packetTrace("RX",seq,o.rx,bytes);
-        if(streaming && history && !traced) history->messages.add(o.rx,bytes,o.hw.nowUs());
+        if(streaming && history && !traced && !foreign) history->messages.add(o.rx,bytes,o.hw.nowUs());
         rc = got;
         if (failClosedCleanup) return rc;
       }
@@ -1152,8 +1163,8 @@ public:
     deadline = o.hw.nowUs() + 5000000;
     Buffer &input = *layout.find(Bitstream, 0);
     for (unsigned i = 0; i < accessUnitBytes; ++i)
-      o.dma.arena[input.off + i] = accessUnit[i];
-    if (o.dma.mixedArena) o.hw.cleanToPoc(const_cast<const uint8_t *>(o.dma.arena + input.off), accessUnitBytes);
+      sessionArena()[input.off + i] = accessUnit[i];
+    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(sessionArena() + input.off), accessUnitBytes);
     else o.hw.barrier();
     if (streaming && (!ledger.accept(token) || !ledger.submit(token,0))) return fail(kErrHfi);
     ++r.etb;
@@ -1218,10 +1229,10 @@ public:
       // the check. Preserve the barrier and the exact descriptor/queue order.
       if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
       for (unsigned j = 0; j < layout.rawBytes(); ++j)
-        o.dma.arena[b.off + j] = 0xa5;
+        sessionArena()[b.off + j] = 0xa5;
       char hash[65];
       if(layout.general){o.hw.barrier();if(buffer(b))return r.error;continue;}
-      o.hw.hashActive(o.dma.arena + b.off, hash);
+      o.hw.hashActive(sessionArena() + b.off, hash);
       if (sameText(hash, kGolden))
         return fail(kErrHfi);
       o.hw.note("V4 sentinel RAW index %u active SHA256 %s differs-golden 1", i, hash);
@@ -1259,8 +1270,8 @@ public:
     if(!ledger.accept(t)||!ledger.submit(t,unsigned(index)))return fail(kErrHfi);
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
-    for(unsigned i=0;i<size;++i)o.dma.arena[b.off+i]=bytes[i];
-    if (o.dma.mixedArena) o.hw.cleanToPoc(const_cast<const uint8_t *>(o.dma.arena + b.off), size);
+    for(unsigned i=0;i<size;++i)sessionArena()[b.off+i]=bytes[i];
+    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(sessionArena() + b.off), size);
     else o.hw.barrier();
     token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
     if (frameLogging())
@@ -1281,7 +1292,7 @@ public:
     if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
     if (frameLogging())
       o.hw.note("V6 RAW recycle session %08x token %llu index %u raw-reuse %u",sessionId,(unsigned long long)t,index,ledger.rawReuse);
-    if (o.dma.mixedArena && (r.error || o.rep.fsr || o.watchdogSeen)) return 0;
+    if (sessionMixedArena() && (r.error || o.rep.fsr || o.watchdogSeen)) return 0;
     if(!directOutput && !cleanup && !r.error && !(r.drainAck&&r.last))return buffer(*b);
     return 0;
   }
@@ -1415,6 +1426,49 @@ public:
               psc.returned);
     shutdown();
     return rc ? rc : r.error ? r.error : r.close;
+  }
+};
+
+// Two native decoder owners share the core's message queue. Any worker may be
+// the one that reads a packet; route by the HFI session id, never by the worker
+// that happened to run. A closed/detached session's late packet is evidence,
+// not an error in the surviving session.
+template <class Owner> class ResponseDispatcher {
+  using Tx = SelfTest<Owner>;
+  Tx *slots[2] = {};
+  static int route(void *context, Tx &from, const uint32_t *b, uint32_t bytes) {
+    auto &d = *static_cast<ResponseDispatcher *>(context);
+    if (!b || bytes < 8) return from.receive(b, bytes);
+    for (auto *tx : d.slots)
+      if (tx && tx->sessionId == b[1] && !tx->r.closed) {
+        if (tx->streaming && tx->history && tx->tracePacketHistory())
+          tx->history->messages.add(b, bytes, tx->o.hw.nowUs());
+        return tx->receive(b, bytes);
+      }
+    // Preserve the existing system-error handling even for an unknown id.
+    if (!from.validate(b, bytes)) return from.receive(b, bytes);
+    for (unsigned at = 32; at < bytes; at += b[at / 4]) {
+      const uint32_t *p = b + at / 4;
+      if ((p[2] & kHfiFwSystemError) || (p[1] > 0x05000000 && p[1] < 0x05ffffff))
+        return from.receive(b, bytes);
+    }
+    ++d.stale;
+    from.o.hw.note("V6 HFI stale response session %08x header %u dropped closed-or-detached 1 stale %llu",
+                   b[1], b[2], (unsigned long long)d.stale);
+    return 0;
+  }
+public:
+  uint64_t stale = 0;
+  bool attach(unsigned slot, Tx &tx) {
+    if (slot >= 2 || slots[slot]) return false;
+    slots[slot] = &tx;
+    tx.routeResponse = route;
+    tx.routeContext = this;
+    return true;
+  }
+  void detach(Tx &tx) {
+    for (auto *&slot : slots) if (slot == &tx) slot = nullptr;
+    if (tx.routeContext == this) { tx.routeResponse = nullptr; tx.routeContext = nullptr; }
   }
 };
 } // namespace session
