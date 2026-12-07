@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The repository's self-tests: the host tests that need no Apple content, no build output (out/) and no tablet.
 
-    python3 scripts/ci/self-tests.py [--list] [--only SUBSTR ...] [--jobs N] [--junit FILE]
+    python3 scripts/ci/self-tests.py [--list] [--only SUBSTR ...] [--jobs N] [--junit FILE] [--shard I/N]
 
 What runs:
   - Python test scripts (test-*.py, test_*.py, run-*-tests.py, run-*-host.py) under package/, tooling/, firmware/, scripts/;
@@ -17,6 +17,10 @@ unless they have a skip entry, so a new test cannot fall out of CI unnoticed.
 The tests run with an empty HOME and without PIANO_* variables, so nothing local leaks in. The summary ends with up to ten of
 the slowest tests. Exit status 1 when any test fails.
 Known slow suites are queued first. For wrappers that support CI_SUBJOBS, inner jobs use CPU slots left by the outer pool.
+
+--shard I/N runs shard I of a split into N shards, for runners that would not finish the whole list in their time limit.
+The tests are taken in falling estimated time (ties by path) and each joins the shard with the least estimated time so far:
+the split depends on the paths and the estimates only, so every shard of a run computes the same one, whatever its --only.
 """
 import argparse
 import concurrent.futures
@@ -39,14 +43,33 @@ CHARGE_HOST_TESTS = 'package/PianoPower/tests/run-charge-host.sh'
 VIDEO_HOST_TESTS = 'package/PianoVideo/tests/run-bringup-host.sh'
 CAMERA_HOST_TESTS = 'package/PianoCamera/tests/run-camera-host.sh'
 PARALLEL_SHELL_SUITES = {CHARGE_HOST_TESTS, VIDEO_HOST_TESTS, CAMERA_HOST_TESTS}
-# Approximate wall times from macos-26 CI. Unmeasured suites retain discovery order.
+# Approximate wall times from macos-26 CI (run 47739358377: four workers, the heaviest suites four at a time). Unmeasured
+# suites count as one second and keep discovery order. test_pad_install.py had not finished there after 727 s when the job
+# was cancelled (359 s alone on an M5 Pro): its figure is an estimate.
 ESTIMATED_SECONDS = {
-    'tooling/persist/test-k273-only.py': 862,
-    CHARGE_HOST_TESTS: 752,
-    A830_HOST_TESTS: 472,
-    VIDEO_HOST_TESTS: 280,
-    CAMERA_HOST_TESTS: 220,
-    'tooling/k27/test-cs-native4k.sh': 210,
+    'tooling/w49-ultimate-installer/tests/test_pad_install.py': 1200,
+    'tooling/persist/test-k273-only.py': 1144,
+    CAMERA_HOST_TESTS: 1132,
+    'tooling/persist/test-persist.py': 708,
+    CHARGE_HOST_TESTS: 657,
+    A830_HOST_TESTS: 566,
+    VIDEO_HOST_TESTS: 476,
+    'tooling/userland/test-boot-quiet.py': 326,
+    'tooling/userland/test-stage.py': 283,
+    'tooling/native/piano-osk/tests/run-osk-host.sh': 272,
+    'tooling/native/piano-policy-agent/test-piano-policy-agent.py': 249,
+    'tooling/pool/test-pool-recovery-invariants.py': 190,
+    'package/NativeRamBlock/Test/run-tests.sh': 172,
+    'tooling/k27/test-cs-native4k.sh': 168,
+    'package/NativeUfs/tests/run-tests.sh': 120,
+    'package/PianoAudio/tests/run-audio-host.sh': 102,
+    'tooling/w49-ultimate-installer/tests/test_aqua_deploy.py': 102,
+    'tooling/k273/test-esp-split.py': 73,
+    'package/PianoPower/tests/mipps_host.cpp': 67,
+    'tooling/userland/test-passd-policy.py': 66,
+    'tooling/native/piano-usbnet-address/test_piano_usbnet_address.py': 55,
+    'tooling/native/piano-monitor-app/tests/run-monitor-app-host.sh': 55,
+    'tooling/pool/test-pool-device.sh': 52,
 }
 SANITIZED_SHELL_SUITES = {'package/common/tests/run.sh', 'package/include/tests/run.sh'}
 TIMEOUT = int(os.environ.get('SELFTEST_TIMEOUT', '600'))
@@ -76,6 +99,19 @@ def load_skips():
             path, _, why = line.partition('#')
             skips[path.strip()] = why.strip() or 'no reason given'
     return skips
+
+
+def split_shards(tests, count):
+    """Splits tests into `count` shards of about equal estimated time and returns them with their loads in seconds.
+    By falling estimate, ties by path, each test joins the shard with the least estimated time so far. The input order plays
+    no part, so every shard of a run computes the same split."""
+    load = [0] * count
+    shards = [[] for _ in range(count)]
+    for test in sorted(tests, key=lambda test: (-ESTIMATED_SECONDS.get(test[1], 0), test[1])):
+        i = load.index(min(load))
+        load[i] += max(1, ESTIMATED_SECONDS.get(test[1], 0))
+        shards[i].append(test)
+    return shards, load
 
 
 def build_line(path):
@@ -190,8 +226,8 @@ def run_one(kind, path, line, subjob_limit=1, processes=None):
     return path, ok, time.monotonic() - start, output
 
 
-def write_junit(path, results, skipped):
-    suite = ElementTree.Element('testsuite', name='self-tests', tests=str(len(results) + len(skipped)),
+def write_junit(path, results, skipped, name='self-tests'):
+    suite = ElementTree.Element('testsuite', name=name, tests=str(len(results) + len(skipped)),
                                 failures=str(sum(not ok for _, ok, _, _ in results)))
     for test, ok, secs, output in results:
         case = ElementTree.SubElement(suite, 'testcase', classname='selftest',
@@ -212,15 +248,32 @@ def main():
     ap.add_argument('--only', '--match', action='append', metavar='SUBSTR', help='select paths matching any supplied substring')
     ap.add_argument('--jobs', type=int, default=cpu_count)
     ap.add_argument('--junit')
+    ap.add_argument('--shard', metavar='I/N', help='run shard I of a split into N shards of about equal estimated time')
     a = ap.parse_args()
     if a.jobs < 1:
         ap.error('--jobs must be at least 1')
+    shard = None
+    if a.shard:
+        m = re.fullmatch(r'([1-9][0-9]*)/([1-9][0-9]*)', a.shard)
+        if not m or int(m[1]) > int(m[2]):
+            ap.error('--shard takes I/N with 1 <= I <= N')
+        shard = int(m[1]), int(m[2])
     skips = load_skips()
     tests, unrunnable = collect(a.only, skips)
     stale = sorted(set(skips) - {p for _, p, _ in tests}) if not a.only else []
     stale_message = 'skip entries that name no test any more: ' + ', '.join(stale) if stale else ''
+    label = ''
+    if shard:
+        # The split is taken over the whole list, never over what --only selected, so a shard can be rerun alone.
+        parts, load = split_shards(collect(None, skips)[0], shard[1])
+        mine = {p for _, p, _ in parts[shard[0] - 1]}
+        tests = [t for t in tests if t[1] in mine]
+        unrunnable = [p for p in unrunnable if p in mine]
+        label = f'shard {shard[0]}/{shard[1]} ({load[shard[0] - 1]} s estimated): '
     run = [t for t in tests if t[1] not in skips]
     if a.list:
+        if shard:
+            print(label.rstrip(': '))
         for kind, p, line in tests:
             print(f'{"skip" if p in skips else "run ":4} {kind:2} {p}' + (f'  ({skips[p]})' if p in skips else ''))
         for p in unrunnable:
@@ -267,12 +320,13 @@ def main():
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
     failed = [r for r in results if not r[1]]
-    print(f'\n{len(results) - len(failed)} passed, {len(failed)} failed, {len(tests) - len(run)} skipped '
+    print(f'\n{label}{len(results) - len(failed)} passed, {len(failed)} failed, {len(tests) - len(run)} skipped '
           f'(scripts/ci/self-tests.skip), {len(unrunnable)} C/C++ tests without a build line')
     if stale_message:
         print(stale_message)
     if a.junit:
-        write_junit(a.junit, results, [(p, skips[p]) for _, p, _ in tests if p in skips])
+        write_junit(a.junit, results, [(p, skips[p]) for _, p, _ in tests if p in skips],
+                    name=f'self-tests shard {shard[0]}/{shard[1]}' if shard else 'self-tests')
     if results:
         slowest = sorted(results, key=lambda result: (-result[2], result[0]))[:10]
         print(f'\nSlowest {len(slowest)} tests:')

@@ -192,10 +192,10 @@ class SchedulingTests(unittest.TestCase):
     def test_runs_known_slow_suites_first_and_lists_in_discovery_order(self):
         priority = [
             'tooling/persist/test-k273-only.py',
+            'package/PianoCamera/tests/run-camera-host.sh',
             'package/PianoPower/tests/run-charge-host.sh',
             'package/PianoA830/adreno830/tests/run-host-tests.py',
             'package/PianoVideo/tests/run-bringup-host.sh',
-            'package/PianoCamera/tests/run-camera-host.sh',
             'tooling/k27/test-cs-native4k.sh',
         ]
         fast = ['package/Example/test-fast.py', 'scripts/ci/test-fast.py']
@@ -220,6 +220,45 @@ class SchedulingTests(unittest.TestCase):
             with patch.object(sys, 'argv', ['self-tests.py', '--jobs', '1']), redirect_stdout(io.StringIO()):
                 self.assertEqual(self_tests.main(), 0)
             self.assertEqual(started, priority + fast)
+
+    def test_shards_split_the_whole_list_and_only_selects_inside_the_shard(self):
+        # By falling estimate each suite joins the shard with the least time so far: the two slowest go apart, the third
+        # balances, and the unmeasured ones follow. The same split for every shard of a run, whatever its --only.
+        k273 = 'tooling/persist/test-k273-only.py'
+        charge = 'package/PianoPower/tests/run-charge-host.sh'
+        a830 = 'package/PianoA830/adreno830/tests/run-host-tests.py'
+        fast = ['package/Example/test-fast.py', 'scripts/ci/test-fast.py']
+        tracked = sorted([k273, charge, a830] + fast)
+        first, second = [k273, *fast], [charge, a830]
+        started = []
+
+        def run_one(_kind, path, _line, _subjob_limit, _processes):
+            started.append(path)
+            return path, True, 0, ''
+
+        def run(*arguments):
+            started.clear()
+            with patch.object(sys, 'argv', ['self-tests.py', *arguments]), redirect_stdout(io.StringIO()):
+                return self_tests.main()
+
+        with (
+            patch.object(self_tests, 'tracked', return_value=tracked),
+            patch.object(self_tests, 'load_skips', return_value={}),
+            patch.object(self_tests, 'run_one', side_effect=run_one),
+        ):
+            self.assertEqual(run('--jobs', '1', '--shard', '1/2'), 0)
+            self.assertEqual(started, first)
+            self.assertEqual(run('--jobs', '1', '--shard', '2/2'), 0)
+            self.assertEqual(started, second)
+            self.assertEqual(sorted(first + second), tracked)
+            with tempfile.TemporaryDirectory() as tmp:
+                junit = Path(tmp) / 'shard.xml'
+                self.assertEqual(run('--jobs', '1', '--shard', '2/2', '--only', 'package/PianoA830', '--junit', str(junit)), 0)
+                self.assertEqual(started, [a830])
+                self.assertEqual(ElementTree.parse(junit).getroot().get('name'), 'self-tests shard 2/2')
+        for shard in ('3/2', '0/2', '1', 'a/2'):
+            with self.subTest(shard=shard), patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit):
+                run('--shard', shard)
 
     def test_pool_refills_while_longest_suite_is_running(self):
         longest = 'tooling/persist/test-k273-only.py'

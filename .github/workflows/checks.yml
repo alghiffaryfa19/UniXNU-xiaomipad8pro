@@ -49,9 +49,13 @@ jobs:
         run: python3 scripts/fetch-pins.py --verify
 
   self-tests:
-    name: self-tests
+    name: self-tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -77,16 +81,19 @@ jobs:
           UNIXNU_RESEARCH: ${{ runner.temp }}/self-test-sources
         run: python3 scripts/fetch-pins.py --only DarwinBoot
       - name: Host tests (including Adreno830 with pinned public kits)
-        # the charge integration test takes ~270 s and test-k273-only ~150 s on an M-series Mac; the hosted runner is slower
+        # One job for the whole list did not finish in 60 min on this runner (run 47739358377: cancelled at 3517 s with one
+        # suite still running; the slowest suite took 1144 s there while the four heaviest ran at once). The list is split into
+        # three shards of about equal estimated time, 20 min each there. A suite is failed at SELFTEST_TIMEOUT.
         env:
           DARWINBOOT: ${{ runner.temp }}/self-test-sources/DarwinBoot
-          SELFTEST_TIMEOUT: "1500"
-        run: python3 scripts/ci/self-tests.py --junit "$RUNNER_TEMP/self-tests.xml"
+          SELFTEST_TIMEOUT: "2400"
+        run: python3 scripts/ci/self-tests.py --shard ${{ matrix.shard }}/${{ strategy.job-total }} --junit "$RUNNER_TEMP/self-tests.xml"
       - name: Verify pool capture with real APFS image attachments
+        if: matrix.shard == 1
         run: bash tooling/pool/test-pool-capture-check.sh --real-apfs
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: self-tests-report
+          name: self-tests-report-${{ matrix.shard }}
           path: ${{ runner.temp }}/self-tests.xml
           retention-days: 14
