@@ -1624,9 +1624,10 @@ finally:
         self.assertIn("Aqua READY for console user leo in gui/501", output)
         self.assertNotIn("Attempting keyboard login", output)
 
-    def run_keyboard_fixture(self, *, deploy, success_on=1, helper_error=False):
+    def run_keyboard_fixture(self, *, deploy, success_on=1, helper_error=False, ax_trusted=True):
         self.prepare_manual_login(deploy=deploy)
-        self.state.update(login_window_on_boots=[2], login_on_submit=success_on, keyboard_error=helper_error)
+        self.state.update(login_window_on_boots=[2], login_on_submit=success_on, keyboard_error=helper_error,
+                          login_ax_trusted=ax_trusted)
         args = ("--userland", self.root / "userland") if deploy else ("--boots", "2")
         secret = self.write("login.secret", "Sp ace!$,argv-sentinel\n")
         device = "/fixture/input port"
@@ -1681,6 +1682,9 @@ finally:
 
     def test_keyboard_login_unchanged_stage_with_explicit_input(self):
         self.run_keyboard_fixture(deploy=False)
+
+    def test_keyboard_login_ax_denial_uses_login_frame_fallback(self):
+        self.run_keyboard_fixture(deploy=False, ax_trusted=False)
 
     def test_keyboard_login_unconfirmed_twice_is_pending(self):
         self.run_keyboard_fixture(deploy=False, success_on=0)

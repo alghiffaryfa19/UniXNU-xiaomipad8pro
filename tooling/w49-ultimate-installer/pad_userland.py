@@ -264,6 +264,33 @@ logged_out() {
         [ "$(/usr/bin/stat -f %u /dev/console)" = 0 ]
 }
 '''
+# The fallback does not pretend to prove an AX account or field. It establishes
+# the narrower safety property needed by the installer: only the live login UI
+# can receive the HID secret, and Shift really made that UI present new frames.
+LOGIN_SNAPSHOT_SHELL = LOGGED_OUT_SHELL + r'''
+login_pid() { /usr/bin/pgrep -x -u 0 loginwindow; }
+window_server_pid() { /usr/bin/pgrep -x WindowServer; }
+login_snapshot() {
+    logged_out "$1" || { echo 'focus_probe=not-at-login-window'; return 1; }
+    current=$(login_pid) || { echo 'focus_probe=loginwindow-process-unavailable'; return 1; }
+    server=$(window_server_pid) || { echo 'focus_probe=windowserver-process-unavailable'; return 1; }
+    case "$current" in ''|0*|*[!0-9]*) echo 'focus_probe=loginwindow-process-ambiguous'; return 1;; esac
+    case "$server" in ''|0*|*[!0-9]*) echo 'focus_probe=windowserver-process-ambiguous'; return 1;; esac
+    sample=$(/usr/sbin/sysctl -n machdep.piano_dpu_idle_state) || {
+        echo 'focus_probe=login-frames-unavailable'; return 1;
+    }
+    frames= content=
+    for field in $sample; do
+        case "$field" in
+            frames=*) frames=${field#frames=};;
+            content_frames=*) content=${field#content_frames=};;
+        esac
+    done
+    case "$frames" in ''|*[!0-9]*) echo 'focus_probe=login-frames-invalid'; return 1;; esac
+    case "$content" in ''|*[!0-9]*) echo 'focus_probe=login-content-frames-invalid'; return 1;; esac
+    printf 'PIANO_LOGIN_SNAPSHOT\t%s\t%s\t%s\t%s\n' "$current" "$server" "$frames" "$content"
+}
+'''
 LOGIN_WINDOW_SHELL = LOGGED_OUT_SHELL + r'''
 auto_login() {
     prefs=/Library/Preferences/com.apple.loginwindow
@@ -753,23 +780,63 @@ def read_login_secret(path):
     return secret
 
 
-def login_focus(run, session, log, mode, pid=""):
-    probe = LOGGED_OUT_SHELL + r'''
-login_pid() { /usr/bin/pgrep -x -u 0 loginwindow; }
+def parse_login_snapshot(lines):
+    snapshots = [match.groups() for line in lines if (match := re.fullmatch(
+        r"PIANO_LOGIN_SNAPSHOT\t([1-9][0-9]*)\t([1-9][0-9]*)\t([0-9]+)\t([0-9]+)", line))]
+    return snapshots[0] if len(snapshots) == 1 else None
+
+
+def log_login_proof(log, lines):
+    # remote(sudo=True) suppresses stdout because the transport carries a
+    # credential on stdin. Preserve only this helper's non-secret proof grammar.
+    safe = re.compile(r"(?:ax_trusted=(?:yes|no)|focus_probe=[a-z0-9-]+(?: ax=-?[0-9]+)?|"
+                      r"selected_login_account=yes|focused_password_field=yes|"
+                      r"PIANO_LOGIN_(?:SNAPSHOT|FOCUS_PID)\t[0-9\t]+)")
+    with log.open("a") as handle:
+        for line in lines:
+            if safe.fullmatch(line):
+                handle.write(line + "\n")
+
+
+def login_window_snapshot(run, session, log):
+    command = shlex.join(["/bin/sh", "-c", LOGIN_SNAPSHOT_SHELL + '\nlogin_snapshot "$1"',
+                          "pad-login-snapshot", session])
+    result = run.remote(command, log, timeout=15, sudo=True)
+    lines = result.stdout.splitlines()
+    log_login_proof(log, lines)
+    return parse_login_snapshot(lines) if result.returncode == 0 else None
+
+
+def login_focus(run, session, log, mode, pid="", baseline=None):
+    probe = LOGIN_SNAPSHOT_SHELL + r'''
 logged_out "$1" || exit 1
 current=$(login_pid) || { echo 'focus_probe=loginwindow-process-unavailable'; exit 1; }
 case "$current" in ''|0*|*[!0-9]*) echo 'focus_probe=loginwindow-process-ambiguous'; exit 1;; esac
 [ -z "$3" ] || [ "$current" = "$3" ] || { echo 'focus_probe=loginwindow-process-changed'; exit 1; }
-/usr/local/libexec/piano-login-readiness "$2" 501 "$current" || exit $?
+status=0
+/usr/local/libexec/piano-login-readiness "$2" 501 "$current" || status=$?
+# AX denial has a separate status. A wrong account, a non-secure field or any
+# other failed proof still fails closed rather than selecting the fallback.
+[ "$status" -eq 0 ] || [ "$status" -eq 3 ] || exit "$status"
 logged_out "$1" && [ "$(login_pid)" = "$current" ] || { echo 'focus_probe=loginwindow-session-changed'; exit 1; }
+login_snapshot "$1" || exit $?
 printf 'PIANO_LOGIN_FOCUS_PID\t%s\n' "$current"
 '''
     command = shlex.join(["/bin/sh", "-c", probe, "pad-login-focus", session, mode, pid])
     result = run.remote(command, log, timeout=15, sudo=True)
     lines = result.stdout.splitlines()
+    log_login_proof(log, lines)
     pids = [match[1] for line in lines if (match := re.fullmatch(r"PIANO_LOGIN_FOCUS_PID\t([1-9][0-9]*)", line))]
     proof = ("selected_login_account=yes", "focused_password_field=yes")
-    if result.returncode == 0 and len(pids) == 1 and all(lines.count(marker) == 1 for marker in proof):
+    if result.returncode or len(pids) != 1:
+        return None
+    if all(lines.count(marker) == 1 for marker in proof):
+        return pids[0]
+    snapshot = parse_login_snapshot(lines)
+    ax_unavailable = lines.count("ax_trusted=no") == 1 and lines.count("focus_probe=ax-not-trusted") == 1
+    if (ax_unavailable and baseline and snapshot and pids[0] == baseline[0] and
+            snapshot[:2] == baseline[:2] and int(snapshot[2]) > int(baseline[2]) and
+            int(snapshot[3]) > int(baseline[3])):
         return pids[0]
     return None
 
@@ -785,15 +852,18 @@ def keyboard_login(run, session, log):
     secret = read_login_secret(run.args.login_secret)
     if not at_login_window(run, session, log):
         return False
+    baseline = login_window_snapshot(run, session, log)
+    if not baseline:
+        return False
     send("key", "shift")
     time.sleep(6)
-    login_pid = login_focus(run, session, log, "prepare")
+    login_pid = login_focus(run, session, log, "prepare", baseline=baseline)
     if not login_pid:
         return False
     send("key", "cmd+a")
     send("key", "delete")
     time.sleep(1)
-    if login_focus(run, session, log, "ready", login_pid) != login_pid:
+    if login_focus(run, session, log, "ready", login_pid, baseline=baseline) != login_pid:
         return False
     send("--delay", "40", "type", "--stdin", "--enter", password=secret)
     return True
@@ -816,7 +886,7 @@ def login_with_retry(run, session, log):
         run.log(f"Attempting keyboard login ({attempt}/2).")
         try:
             if keyboard_login(run, session, log):
-                run.log("HID reports acknowledged after secure focus proof. Waiting for console UID 501 and Finder.")
+                run.log("HID reports acknowledged after login-window readiness proof. Waiting for console UID 501 and Finder.")
             else:
                 run.log(f"Login window or secure field unconfirmed. Password withheld. See {log}.")
         except (ValueError, OSError, subprocess.SubprocessError):

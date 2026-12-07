@@ -98,6 +98,14 @@ static int focus_probe(const char *mode, const char *shortname, const char *full
   if (stat("/dev/console", &st) || st.st_uid != 0) {
     puts("focus_probe=not-at-login-window"); return 1;
   }
+  // bsexec enters the login bootstrap; it does not grant this ad-hoc root
+  // process the per-client Accessibility/TCC approval. Never prompt from the
+  // installer: report the unavailable proof distinctly for its real GUI fallback.
+  if (!AXIsProcessTrusted()) {
+    puts("ax_trusted=no\nfocus_probe=ax-not-trusted");
+    return 3;
+  }
+  puts("ax_trusted=yes");
   alarm(10);
   AXUIElementRef system = AXUIElementCreateSystemWide();
   AXUIElementSetMessagingTimeout(system, 2);

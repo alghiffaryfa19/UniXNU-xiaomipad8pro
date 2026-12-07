@@ -113,14 +113,14 @@ else echo "The domain/default pair of ($2, autoLoginUser) does not exist" >&2; e
 case "$2" in
 kern.boottime) echo "{{ sec = $(( $(/bin/date +%s) - ${{START_UPTIME:-60}} - $(cat "$TABLET/time") )), usec = 0 }}";;
 kern.bootsessionuuid) echo "${{FIXTURE_BOOT_SESSION:-{BOOT.session}}}";;
-machdep.piano_dpu_idle_state) echo "content_frames=9 frames=${{STATIC_FRAMES:-$(cat "$TABLET/time")}}";;
+machdep.piano_dpu_idle_state) echo "content_frames=${{STATIC_FRAMES:-$(cat "$TABLET/time")}} frames=${{STATIC_FRAMES:-$(cat "$TABLET/time")}}";;
 *) exit 1;;
 esac
 ''')
         self.tool("pgrep", '''#!/bin/sh
 if [ "$*" = '-x -u 0 loginwindow' ]; then echo "${LOGIN_PID:-166}"; exit 0; fi
 [ "$1" = -x ] && [ "$2" != "${MISSING_PROCESS:-}" ] || exit 1
-case "$2" in WindowServer|loginwindow|SecurityAgent) echo 166;; *) exit 1;; esac
+case "$2" in WindowServer) echo "${WINDOWSERVER_PID:-166}";; loginwindow|SecurityAgent) echo 166;; *) exit 1;; esac
 ''')
         self.tool("ps", '#!/bin/sh\n[ "$*" = "-p 166 -o state=" ] && echo "${PROCESS_STATE:-S}"\n')
         self.tool("sleep", '#!/bin/sh\necho "$(( $(cat "$TABLET/time") + $1 ))" > "$TABLET/time"\n')
@@ -356,6 +356,70 @@ exit 1
         self.assertEqual([call.args[0][-2:] for call in send.call_args_list], [["key", "shift"]])
         self.assertTrue(all(call.kwargs["input"] is None for call in send.call_args_list))
         self.assertIn("focus_probe=focus-text", (self.run / "agents.log").read_text())
+
+    def test_keyboard_ax_denial_uses_real_login_window_frame_progress(self):
+        self.env["AT_WINDOW"] = "1"
+        self.args.input_device = "/fixture/input"
+        self.args.login_secret = self.tablet / "password"
+        self.args.login_secret.write_bytes(b"fixture-password\n")
+        self.tool("piano-login-readiness", '''#!/bin/sh
+printf 'ax_trusted=no\nfocus_probe=ax-not-trusted\n'
+exit 3
+''')
+        send = Mock()
+
+        def advance(seconds):
+            (self.tablet / "time").write_text(f"{int((self.tablet / 'time').read_text()) + seconds}\n")
+
+        with patch("pad_userland.time.sleep", side_effect=advance), \
+                patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
+            self.assertTrue(keyboard_login(self, BOOT.session, self.run / "agents.log"))
+        self.assertEqual([call.args[0][-2:] for call in send.call_args_list],
+                         [["key", "shift"], ["key", "cmd+a"], ["key", "delete"],
+                          ["--stdin", "--enter"]])
+        self.assertTrue(all(call.kwargs["input"] is None for call in send.call_args_list[:3]))
+        self.assertEqual(send.call_args_list[-1].kwargs["input"], b"fixture-password\n")
+        proof_log = (self.run / "agents.log").read_text()
+        self.assertIn("ax_trusted=no", proof_log)
+        self.assertIn("PIANO_LOGIN_SNAPSHOT\t166\t166\t6\t6", proof_log)
+        self.assertNotIn("fixture-password", proof_log)
+
+    def test_keyboard_ax_denial_withholds_secret_when_frames_do_not_advance(self):
+        self.env.update(AT_WINDOW="1", STATIC_FRAMES="9")
+        self.args.input_device = "/fixture/input"
+        self.args.login_secret = self.tablet / "password"
+        self.args.login_secret.write_bytes(b"fixture-password\n")
+        self.tool("piano-login-readiness", '''#!/bin/sh
+printf 'ax_trusted=no\nfocus_probe=ax-not-trusted\n'
+exit 3
+''')
+        send = Mock()
+        with patch("pad_userland.time.sleep"), \
+                patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
+            self.assertFalse(keyboard_login(self, BOOT.session, self.run / "agents.log"))
+        self.assertEqual([call.args[0][-2:] for call in send.call_args_list], [["key", "shift"]])
+        self.assertTrue(all(call.kwargs["input"] is None for call in send.call_args_list))
+
+    def test_keyboard_ax_denial_withholds_secret_when_windowserver_changes(self):
+        self.env["AT_WINDOW"] = "1"
+        self.args.input_device = "/fixture/input"
+        self.args.login_secret = self.tablet / "password"
+        self.args.login_secret.write_bytes(b"fixture-password\n")
+        self.tool("piano-login-readiness", '''#!/bin/sh
+printf 'ax_trusted=no\nfocus_probe=ax-not-trusted\n'
+exit 3
+''')
+        send = Mock()
+
+        def restart_windowserver(seconds):
+            self.env["WINDOWSERVER_PID"] = "167"
+            (self.tablet / "time").write_text(f"{int((self.tablet / 'time').read_text()) + seconds}\n")
+
+        with patch("pad_userland.time.sleep", side_effect=restart_windowserver), \
+                patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
+            self.assertFalse(keyboard_login(self, BOOT.session, self.run / "agents.log"))
+        self.assertEqual([call.args[0][-2:] for call in send.call_args_list], [["key", "shift"]])
+        self.assertTrue(all(call.kwargs["input"] is None for call in send.call_args_list))
 
     def test_login_ready_requires_same_boot_uid_501_and_its_finder(self):
         self.tool("pgrep", '#!/bin/sh\n[ "$*" = "-x -u 501 Finder" ] && [ "$FINDER" = 1 ]\n')

@@ -292,7 +292,18 @@ frame. Since 2026-11-18 it first wakes with Shift, requires a **new** lit-frame 
 `piano-login-readiness` AX probe to confirm the selected target account and focused secure field, clears that field,
 then types once on stdin to `piano-input.py type --stdin --enter`. Success requires a new Finder plus the matching console
 UID. AX denial or missing UI proof stops before password input. `--now` skips the SecurityAgent wait and preserves the other
-checks. Host tests covered the transaction at the time, with native login-window AX access awaiting tablet qualification. From the Mac:
+checks. Host tests covered the transaction at the time, with native login-window AX access awaiting tablet qualification.
+
+The w49 installer's HID login (12-07) retains that native AX proof when the helper is Accessibility-trusted. An ad-hoc
+root helper entered through `launchctl bsexec` does not inherit such a TCC grant: the bootstrap switch alone cannot prove
+the selected account or secure field. For the explicit `ax_trusted=no` result only, the installer uses a narrower live
+login-window proof instead: it samples the DPU content/frame counters before Shift, then requires the same boot session,
+root console owner, `loginwindow` PID and `WindowServer` PID with both counters strictly advanced. It repeats those checks
+immediately before the secret. Static frames, changed processes or console ownership, a missing helper, and every explicit
+AX account/focus refusal withhold the password. This fallback does not claim to identify the selected account or AX field;
+final success still requires console UID 501 and a matching Finder. The non-secret proof lines are retained in `agents.log`.
+
+From the Mac:
 `tooling/native/usb-console.py --port 1` (the root shell), or `tooling/native/desk-ssh.sh` (ssh with the key, bound to the Mac's
 end of the cable, to the fixed 169.254.80.2, or to `-a <address>` of the `desk-dev: usb net: enN inet ...` line; the Mac's side of
 the USB network left at "Using DHCP" self-assigns a 169.254 address; Internet Sharing gives the tablet a lease instead,

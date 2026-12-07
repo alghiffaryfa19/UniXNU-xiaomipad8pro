@@ -233,6 +233,8 @@ elif name == "piano-input":
         print(json.dumps([args, hashlib.sha256(data).hexdigest()]), file=handle)
     sys.stdout.buffer.write(data)
     sys.stderr.buffer.write(data)
+    if args[-2:] == ["key", "shift"]:
+        save(login_frames=state.get("login_frames", 100) + 1)
     if "--stdin" in args:
         submits = state.get("submits", 0) + 1
         save(submits=submits)
@@ -305,13 +307,26 @@ elif name == "ssh":
         if not state.get("login_window"):
             sys.exit(1)
         print("PIANO_LOGIN_WINDOW")
+    elif "pad-login-snapshot" in command:
+        assert sys.stdin.buffer.read() == b"fake-test-secret\n"
+        assert shlex.split(command)[-1] == boot_session()
+        if not state.get("login_window"):
+            sys.exit(1)
+        frames = state.get("login_frames", 100)
+        print("PIANO_LOGIN_SNAPSHOT", 166, 165, frames, frames, sep="\t")
     elif "pad-login-focus" in command:
         assert sys.stdin.buffer.read() == b"fake-test-secret\n"
         session, mode, pid = shlex.split(command)[-3:]
         assert session == boot_session() and (mode, pid) in (("prepare", ""), ("ready", "166"))
         if not state.get("login_window"):
             sys.exit(1)
-        print("focus_probe=secure-focus-confirmed\nselected_login_account=yes\nfocused_password_field=yes")
+        if state.get("login_ax_trusted", True):
+            print("ax_trusted=yes")
+            print("focus_probe=secure-focus-confirmed\nselected_login_account=yes\nfocused_password_field=yes")
+        else:
+            print("ax_trusted=no\nfocus_probe=ax-not-trusted")
+        frames = state.get("login_frames", 100)
+        print("PIANO_LOGIN_SNAPSHOT", 166, 165, frames, frames, sep="\t")
         print("PIANO_LOGIN_FOCUS_PID\t166")
     elif "pad-login-ready" in command:
         assert shlex.split(command)[-1] == boot_session()
